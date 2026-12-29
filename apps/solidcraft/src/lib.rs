@@ -1193,6 +1193,20 @@ impl DialogFolder {
         setting.or_else(|| state.folder.clone())
     }
 
+    /// The folder an Open dialog opens in when the command asks for one of its own
+    /// (`Services::open_dialog_folder`, #23906): that one while it exists, else the folder last used.
+    fn folder_asked(&self, asked: &str, is_dir: impl Fn(&std::path::Path) -> bool) -> Option<std::path::PathBuf> {
+        folder_setting(asked).filter(|f| is_dir(f)).or_else(|| self.folder_for(DialogKind::Open, is_dir))
+    }
+
+    /// The Open dialog, opening in the folder `asked` for ([`Self::folder_asked`]).
+    fn start_open(&self, asked: &std::cell::RefCell<String>, dialog: rfd::AsyncFileDialog) -> rfd::AsyncFileDialog {
+        match self.folder_asked(&asked.borrow(), std::path::Path::is_dir) {
+            Some(folder) => dialog.set_directory(folder),
+            None => dialog,
+        }
+    }
+
     /// The dialog, opening in the folder for its kind when there is one.
     fn start(&self, kind: DialogKind, dialog: rfd::AsyncFileDialog) -> rfd::AsyncFileDialog {
         match self.folder_for(kind, std::path::Path::is_dir) {
@@ -1372,13 +1386,16 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
     let (files_folder, folders_folder, ended_folder) = (folder.clone(), folder.clone(), folder.clone());
     #[cfg(target_os = "macos")]
     let any_folder = folder.clone();
+    let open_dialog_folder = std::rc::Rc::<std::cell::RefCell<String>>::default();
+    let (open_asked, many_asked) = (open_dialog_folder.clone(), open_dialog_folder.clone());
     Services {
+        open_dialog_folder,
         pick_open: Some(Box::new(move |filters: &[OpenFilter]| {
             // The chooser that opens may not be the desktop's own (#10159).
             #[cfg(target_os = "linux")]
             desktop_chooser::note_opening(&chooser_ctx);
             // The groups the command names come first, so the picker opens on the first of them (#1801, #26309).
-            let dialog = with_open_filters(open_folder.start(DialogKind::Open, open_parent.clone()), filters);
+            let dialog = with_open_filters(open_folder.start_open(&open_asked, open_parent.clone()), filters);
             let future = dialog.pick_file();
             let folder = open_folder.clone();
             Box::pin(async move { folder.answer(DialogKind::Open, future.await) })
@@ -1387,7 +1404,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         pick_open_many: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
             #[cfg(target_os = "linux")]
             desktop_chooser::note_opening(&chooser_many);
-            let dialog = with_open_filters(many_folder.start(DialogKind::Open, many_parent.clone()), filters);
+            let dialog = with_open_filters(many_folder.start_open(&many_asked, many_parent.clone()), filters);
             let future = dialog.pick_files();
             let folder = many_folder.clone();
             Box::pin(async move { folder.answer_all(future.await) })
@@ -4020,6 +4037,20 @@ mod dialog_folder_tests {
         folder.settings("", "/home/sam/Prints");
         folder.picked(DialogKind::Export, Path::new("/gone/output/lid.stl"));
         assert_eq!(folder.folder_for(DialogKind::Export, exists), Some(PathBuf::from("/home/sam/Prints")));
+    }
+
+    /// #23906: Insert Design, STEP and Mesh open in the folder set for them, whatever was used last;
+    /// one that is gone, or none, leaves the dialog where it opened before.
+    #[test]
+    fn a_folder_asked_for_comes_before_the_folder_last_used() {
+        let folder = DialogFolder::default();
+        assert_eq!(folder.folder_asked("", |_| true), None, "the system decides");
+        folder.design(Some("/work/lid/lid.solidcraft"));
+        let exists = |f: &Path| !f.starts_with("/gone");
+        for (asked, opens_in) in [("", "/work/lid"), ("  ", "/work/lid"), ("/gone/parts", "/work/lid"), ("/home/sam/Parts", "/home/sam/Parts")] {
+            assert_eq!(folder.folder_asked(asked, exists), Some(PathBuf::from(opens_in)), "{asked:?}");
+        }
+        assert_eq!(folder.folder(), Some(PathBuf::from("/work/lid")), "other dialogs open where they did");
     }
 
     /// #36253: choosing where to save a design is not yet a save. The folder may refuse the file,

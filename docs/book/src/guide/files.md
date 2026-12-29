@@ -802,8 +802,8 @@ flat faces; `file.export` and `file.save_mesh` take `flat_faces: compact`.
 
 ## Default folders
 
-**Preferences → Design → Folders** sets where the save dialogs open. Both settings are empty by
-default. An empty setting keeps the old behaviour: the dialog opens in the folder you used last, or
+**Preferences → Design → Folders** sets where the save and insert dialogs open. The settings are
+empty by default. An empty setting keeps the old behaviour: the dialog opens in the folder you used last, or
 in the folder of the open design.
 
 - **Designs folder**: **Save** and **Save As** open here for a design that has never been saved.
@@ -811,11 +811,15 @@ in the folder of the open design.
 - **Exports folder**: **File → Export**, **Save As Mesh**, drawings and the other files SolidCraft
   saves open here. When you choose another folder in one of these dialogs, the next one opens in
   that folder until you quit or change the setting.
+- **Insert Design folder**, **Insert STEP folder** and **Insert Mesh folder**: the file window of that
+  command always opens here, for example in your own library of parts. You can still go anywhere else
+  in it.
 
 Type a folder or choose one with **Browse…**. **Clear** empties the setting. A folder that no longer
 exists is ignored, and the dialog opens in the folder you used last. The web app saves through the
 browser, so it has no folder settings. The control channel sets them with
-`ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`.
+`ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`, and the
+others as `insert_design_folder`, `insert_step_folder` and `insert_mesh_folder`.
 
 When **Save As** can't write to the folder you chose, the message names another one to try: your
 Designs folder, or your home folder. SolidCraft doesn't remember the folder that refused the save.

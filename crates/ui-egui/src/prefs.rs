@@ -8383,6 +8383,34 @@ mod tests {
         assert_eq!(h.app.preferences.stand_up_unknown, StandUpUnknown::Note);
     }
 
+    /// #23906: Insert Design, STEP and Mesh ask for their own folder, each for its dialog only.
+    #[test]
+    fn insert_commands_open_their_dialogs_in_their_own_folder() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let (one, many) = (asked.clone(), asked.clone());
+        let (folder, folder_many) = (h.app.services.open_dialog_folder.clone(), h.app.services.open_dialog_folder.clone());
+        h.app.services.pick_open = Some(Box::new(move |_| {
+            one.borrow_mut().push(folder.borrow().clone());
+            Box::pin(async { None })
+        }));
+        h.app.services.pick_open_many = Some(Box::new(move |_| {
+            many.borrow_mut().push(folder_many.borrow().clone());
+            Box::pin(async { Vec::new() })
+        }));
+        let mut ask = |h: &mut crate::scenario::Harness| {
+            for command in ["component.insert_design", "file.insert_step", "file.insert_mesh", "pointcloud.insert", "doc.open"] {
+                h.app.start(command);
+                h.frames(2);
+            }
+            std::mem::take(&mut *asked.borrow_mut())
+        };
+        assert_eq!(ask(&mut h), [""; 5], "no folder set: the dialogs open where they did");
+        h.call("ui.prefs", json!({"insert_design_folder":"/parts/designs","insert_step_folder":" /parts/step ","insert_mesh_folder":"/parts/mesh"}));
+        assert_eq!(ask(&mut h), ["/parts/designs", "/parts/step", "/parts/mesh", "", ""], "Open and other inserts stay as they are");
+    }
+
     /// #5522: Browse… fills a folder setting with the folder chosen, starting in the one it
     /// names; Clear empties it; Defaults empties both; a host without folders shows neither.
     #[test]
@@ -8423,6 +8451,22 @@ mod tests {
         assert_eq!(h.app.preferences.designs_folder, "/home/sam/Designs", "scripts set it by name");
         h.call("ui.prefs", json!({"button":"defaults"}));
         assert_eq!((h.app.preferences.designs_folder.as_str(), h.app.preferences.exports_folder.as_str()), ("", ""));
+
+        // Insert Design, STEP and Mesh have one each, as #23906 asks; Defaults empties them too.
+        for name in ["insert_design_folder", "insert_step_folder", "insert_mesh_folder"] {
+            h.app.prefs_window.shell.filter = "Insert".into();
+            h.frames(5);
+            super::reveal_preference(&mut h, &format!("prefs:{name}:browse"));
+            h.step(&json!({"click":{"handle":format!("prefs:{name}:browse")}})).unwrap();
+            h.frames(3);
+        }
+        let inserts = |h: &crate::scenario::Harness| {
+            let p = &h.app.preferences;
+            [&p.insert_design_folder, &p.insert_step_folder, &p.insert_mesh_folder].map(|folder| folder.clone())
+        };
+        assert_eq!(inserts(&h), ["/home/sam/Picked"; 3]);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert_eq!(inserts(&h), [""; 3]);
 
         // The web app has no folders: no rows to show.
         h.app.services.pick_folder = None;

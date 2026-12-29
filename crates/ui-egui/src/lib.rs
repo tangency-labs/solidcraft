@@ -848,6 +848,10 @@ pub struct Services {
     pub install_app: Option<install::InstallApp>,
     /// A browser: open a document made in memory (its name, its media type, its bytes) in a new tab.
     pub open_bytes: Option<Box<dyn Fn(&str, &str, &[u8]) -> Result<(), String>>>,
+    /// The folder [`Self::pick_open`] or [`Self::pick_open_many`] is asked to open in, written just
+    /// before the call: the one set for Insert Design, Insert STEP or Insert Mesh (#23906). Empty,
+    /// or a folder that is gone: the host's usual one. The browser has no folders.
+    pub open_dialog_folder: std::rc::Rc<std::cell::RefCell<String>>,
     /// Open a file in the program the system opens its kind with (a PDF in its viewer, to print).
     pub open_path: Option<Box<dyn Fn(&str) -> Result<(), String>>>,
     /// A browser persists prepared design bytes and acknowledges them after the write ends.
@@ -3631,7 +3635,8 @@ impl SolveApp {
     /// file picked here is inserted the way Insert STEP or Insert Mesh would (#1240), and a KiCad
     /// board asks for its import options and opens as a design of its own (`import_options`).
     pub(crate) fn pick_design_to_insert(&mut self) {
-        self.pick_open(|app, path| {
+        let folder = self.preferences.insert_design_folder.clone();
+        self.pick_open_in(&folder, |app, path| {
             let Some(path) = path else { return };
             if solidcraft_engine::io::is_design_path(&path) {
                 dialogs_insert_design::open(app, &path, None);
@@ -4400,13 +4405,17 @@ impl SolveApp {
             // not the window that also opens and downloads designs), so the file comes straight
             // back here and nothing has to remember which command asked.
             use solidcraft_engine::io::formats::{ImportTarget, extensions_read_as};
-            self.pick_open_many_for(&extensions_read_as(ImportTarget::Mesh), |app, paths| {
-                mesh_units::insert_chosen(app, paths);
+            let folder = self.preferences.insert_mesh_folder.clone();
+            self.in_open_folder(&folder, |app| {
+                app.pick_open_many_for(&extensions_read_as(ImportTarget::Mesh), |app, paths| {
+                    mesh_units::insert_chosen(app, paths);
+                });
             });
             return;
         }
         if matches!(id, "file.insert_step" | "pointcloud.insert") {
-            self.pick_open(|app, path| {
+            let folder = if id == "file.insert_step" { self.preferences.insert_step_folder.clone() } else { String::new() };
+            self.pick_open_in(&folder, |app, path| {
                 if let Some(path) = path {
                     app.insert_path_async(&path);
                 }

@@ -94,9 +94,16 @@ macro_rules! design_preferences {
             heal_tolerance_defects: bool = true, PAGE_DESIGN => check_id("prefs.heal_tolerance_defects");
             /// Whether the browser's Origin folder shows in designs that don't keep its eye themselves.
             hide_origin: OriginDisplay = OriginDisplay::default(), PAGE_DESIGN;
+            /// The folder Insert Design's file dialog opens in (#23906). Empty: the folder last used, or the
+            /// open design's, as before. The desktop app reads it; the web app has no folders.
+            insert_design_folder: String = String::new(), PAGE_DESIGN;
             /// Insert Design lists the designs open in other tabs, each inserted with one click, then
             /// Browse… for a file (#8570). Off: it opens the file picker at once, as before.
             insert_lists_open_designs: bool = true, PAGE_DESIGN => check_id_help("settings.insert_lists_open_designs", "settings.insert_lists_open_designs_tip");
+            /// The folder Insert Mesh's file dialog opens in, as `insert_design_folder`.
+            insert_mesh_folder: String = String::new(), PAGE_DESIGN;
+            /// The folder Insert STEP's file dialog opens in, as `insert_design_folder`.
+            insert_step_folder: String = String::new(), PAGE_DESIGN;
             /// Dragging a part a ball joint holds to a part fixed in place turns it like a trackball: by
             /// the smallest turn about the joint, on a sphere at least the part's size (`joint_drag`,
             /// #13262). Off: the grabbed point goes to the pointer and the part may spin about it, as

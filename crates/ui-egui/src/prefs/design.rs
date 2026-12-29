@@ -22,6 +22,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         "prefs.slicer_file_name",
         "prefs.designs_folder",
         "prefs.exports_folder",
+        "prefs.insert_design_folder",
+        "prefs.insert_step_folder",
+        "prefs.insert_mesh_folder",
     ]
     .into_iter()
     .map(|id| ui_kit::ContentWidth::label(ui, app.tr_by_id(id)))
@@ -460,6 +463,9 @@ fn folders(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
         ui_kit::settings_form(ui, label_width, |ui| {
             folder_row(app, ui, Folder::Designs);
             folder_row(app, ui, Folder::Exports);
+            folder_row(app, ui, Folder::InsertDesign);
+            folder_row(app, ui, Folder::InsertStep);
+            folder_row(app, ui, Folder::InsertMesh);
         });
     });
 }
@@ -469,6 +475,9 @@ fn folders(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
 enum Folder {
     Designs,
     Exports,
+    InsertDesign,
+    InsertStep,
+    InsertMesh,
 }
 
 impl Folder {
@@ -476,6 +485,9 @@ impl Folder {
         match self {
             Self::Designs => &mut prefs.designs_folder,
             Self::Exports => &mut prefs.exports_folder,
+            Self::InsertDesign => &mut prefs.insert_design_folder,
+            Self::InsertStep => &mut prefs.insert_step_folder,
+            Self::InsertMesh => &mut prefs.insert_mesh_folder,
         }
     }
 
@@ -484,6 +496,9 @@ impl Folder {
         match self {
             Self::Designs => "designs_folder",
             Self::Exports => "exports_folder",
+            Self::InsertDesign => "insert_design_folder",
+            Self::InsertStep => "insert_step_folder",
+            Self::InsertMesh => "insert_mesh_folder",
         }
     }
 }
