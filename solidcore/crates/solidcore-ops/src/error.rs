@@ -77,6 +77,13 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
+    /// An intersection of solids whose result is a whole operand, though the point `at` of that
+    /// operand's boundary lies outside the other: an intersection of the operands was missed
+    /// (#37969).
+    IntersectionKeptOutside {
+        /// The operand's point the result must not hold.
+        at: [f64; 3],
+    },
     /// A union of solids whose result leaves the point `at` of an operand's boundary outside its
     /// material, though a union holds all of both: the result lost material of that operand,
     /// and an intersection of the operands was missed (#35905).
@@ -109,8 +116,30 @@ pub enum Error {
     NotSolidBecause(SolidTest),
     /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
     /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
-    /// that leaves none is [`Error::WallLeavesNoRoom`].
+    /// that leaves none is [`Error::WallLeavesNoRoom`], and a blend whose refusal gives its
+    /// reason is [`Error::NoRoomBecause`].
     NoRoom,
+    /// A blend larger than the faces it rolls on allow, refused with no size that fits but with
+    /// the kernel's reason (solidcraft#32866): what the blend's size measures (the reason is
+    /// worded for it, [`RoomReason::words_for`]), why there is no room, the kernel's own
+    /// statement of the refusal where it makes one, and where it was refused, as far as the
+    /// refusal says: the edge the kernel refused it on or the point where it noted the refusal
+    /// ([`RefusedAt`]), and a point on the face that limits it. A refusal that gives no reason
+    /// stays [`Error::NoRoom`]. Its [`Error::name`] is [`Error::NoRoom`]'s: the same refusal,
+    /// with its reason.
+    NoRoomBecause {
+        /// What the blend's size measures.
+        kind: FitKind,
+        /// Why there is no room.
+        why: RoomReason,
+        /// The kernel's statement of the refusal (without the "Fillet Error:" that says only
+        /// whose it is), more particular than `why`.
+        said: Option<String>,
+        /// Where the kernel refused the blend.
+        at: Option<RefusedAt>,
+        /// An exact point on the face that limits the blend, when the kernel names it.
+        face: Option<[f64; 3]>,
+    },
     /// A shell's inward wall for which the kernel's room test shows no cavity, with its sizes
     /// (solidcraft#27213): the wall and the required depth from the offset faces. The depth is
     /// the wall plus half the body's zone tolerance for a closed shell, or five times the
@@ -220,6 +249,13 @@ pub enum Error {
     /// though that edge would be left sharp or one ball fits both: that edge.
     StripEdgeLeftSharp {
         /// The middle of the edge that would be left sharp.
+        at: Option<[f64; 3]>,
+    },
+    /// A round of an end edge of a narrow strip whose two long edges are rounded with it, where
+    /// their rounds take the strip away and leave some of what the end edge's own round would
+    /// take: that end edge.
+    StripEndLeftOver {
+        /// The middle of the end edge.
         at: Option<[f64; 3]>,
     },
     /// Chamfers of the two long edges of a narrow strip that would take away all the material a
@@ -598,6 +634,18 @@ pub enum Error {
     /// bare status (a blend run on past its ends, a face closing to a point, a draft with its
     /// blends taken off) still do.
     NoSectorForNewEdgeuse,
+    /// A union that left one of the solids open to the outside (the kernel's
+    /// `BooleanFailure::SolidLeaks`). Status `SM_ERR`.
+    ///
+    /// A generic kernel failure ([`Error::is_generic_kernel_failure`]), as the bare status it
+    /// was before: named so that a caller knows which union can still help
+    /// ([`crate::boolean::union_after_leak`], [`crate::boolean::union_copies`]).
+    SolidLeaks {
+        /// Whether the union placed a face by the rule only [`crate::boolean::boolean`] has,
+        /// where [`crate::boolean::union_copies`] places it elsewhere. If not, the first union
+        /// of `union_copies` leaks the same way.
+        by_rule: bool,
+    },
     /// A record the conversion cannot carry to the kernel, and why.
     Record(String),
     /// The kernel panicked; the session caught it: the call, then the panic's message.
@@ -626,10 +674,13 @@ pub enum Error {
     /// the edge closes: its slope along the edge at the start differs from its slope at the end
     /// (the kernel's `BlendRefusal::LawCornerWhereItCloses`, #24765). The round's two ends at
     /// the edge's one vertex are two circles of one ball, which a round closing on itself joins
-    /// only where they nearly coincide. Given in place of the round's own failure to build (a
-    /// generic kernel failure, [`Error::BlendFailed`], or a result that is not a solid) because
-    /// the law has that corner, not as a proof that the corner caused it: the failure is kept as
-    /// `cause`. A law with one slope at both ends has no such corner.
+    /// only where they nearly coincide. A circular rim is then built from another place on it (the
+    /// kernel's `closed_rim`, #29647); this is for an edge that does not build so either. Given
+    /// in place of the round's own failure to build (a generic kernel failure,
+    /// [`Error::BlendFailed`], or a result that is not a solid) because the law has that corner,
+    /// not as a proof that the corner caused it: the failure is kept as `cause`, a circular rim's
+    /// second one where that is an [`Error::BlendFailed`]. A law with one slope at both ends has
+    /// no such corner.
     LawCornerWhereItCloses {
         /// The closed edge's index.
         edge: usize,
@@ -694,6 +745,20 @@ pub enum Error {
         vertex: usize,
         /// The bound below which a setback fits.
         largest: f64,
+    },
+    /// A corner where the rounds stop short of the vertex and a patch joins them, and no setback
+    /// the kernel tries is certified to build that patch, asked for or not (the kernel's
+    /// `BlendRefusal::SetbackUncertified` and `BlendRefusal::SetbackUncertifiedWithinRails`).
+    /// No setback is named, as none is known; it does not prove that no other one builds.
+    /// Given where the blend is otherwise [`Error::NoRoom`], and one to every caller that goes
+    /// on from it ([`Error::is_no_room`]).
+    SetbackUncertified {
+        /// The corner's vertex index; `None` where the vertex is no longer the body's.
+        vertex: Option<usize>,
+        /// The corner's point, where the kernel's session notes it.
+        at: Option<[f64; 3]>,
+        /// Which test ruled the setbacks out.
+        why: UncertifiedWhy,
     },
     /// A chamfer's angle that runs out past the other face instead of meeting it (the
     /// kernel's `BlendRefusal::ChamferAngleTooLarge`): no chamfer of the edge between its
@@ -791,27 +856,44 @@ impl Error {
     /// status (a measure that is not finite, an unclassified locate). A caller that treats every such failure
     /// alike (for example as one a thinner wall may cure) asks this rather than matching the
     /// variant, so it stays correct when the status leaves the error (RFC 0024 §7.2, §7.4).
-    /// Also true for [`Error::NoSectorForNewEdgeuse`], a kernel failure that names where the
-    /// kernel stopped and was a bare status before it was named: naming it changes no caller's
-    /// path.
+    /// Also true for [`Error::NoSectorForNewEdgeuse`] and [`Error::SolidLeaks`], kernel failures
+    /// that name where the kernel stopped and were a bare status before they were named: naming
+    /// them changes no caller's path.
     #[must_use]
     #[allow(deprecated)] // the status variant this predicate stands in for
     pub const fn is_generic_kernel_failure(&self) -> bool {
-        matches!(self, Error::Status(_) | Error::NoSectorForNewEdgeuse)
+        matches!(
+            self,
+            Error::Status(_) | Error::NoSectorForNewEdgeuse | Error::SolidLeaks { .. }
+        )
     }
 
     /// The kernel status a generic kernel failure ([`Error::is_generic_kernel_failure`])
     /// stands for: a bare status's own number, and `SM_ERR` (1001) for
-    /// [`Error::NoSectorForNewEdgeuse`]; `None` for every other error. For a caller that still
+    /// [`Error::NoSectorForNewEdgeuse`] and [`Error::SolidLeaks`]; `None` for every other error. For a caller that still
     /// reads the number; it goes with the status (RFC 0024 §7.4).
     #[must_use]
     #[allow(deprecated)] // the status variant's number
     pub const fn generic_status(&self) -> Option<i32> {
         match self {
             Error::Status(s) => Some(*s),
-            Error::NoSectorForNewEdgeuse => Some(FAILED),
+            Error::NoSectorForNewEdgeuse | Error::SolidLeaks { .. } => Some(FAILED),
             _ => None,
         }
+    }
+
+    /// True for a blend larger than its faces allow, refused with no size that fits:
+    /// [`Error::NoRoom`], [`Error::NoRoomBecause`], the same refusal with the kernel's reason,
+    /// and [`Error::SetbackUncertified`], the same refusal with the corner no setback builds and
+    /// the cause. A caller that acts on such a refusal (a retry it starts, or must not start)
+    /// asks this rather than matching the one variant, so a refusal that gained its reason takes
+    /// the same path (solidcraft#32866). A shell's [`Error::WallLeavesNoRoom`] is not one.
+    #[must_use]
+    pub const fn is_no_room(&self) -> bool {
+        matches!(
+            self,
+            Error::NoRoom | Error::NoRoomBecause { .. } | Error::SetbackUncertified { .. }
+        )
     }
 
     /// True where the error stands for status 1025 (`SM_ERR_AXIS_INSIDE_FACE`): the kernel's
@@ -866,6 +948,8 @@ impl Error {
     pub const fn passed_status(&self) -> Option<i32> {
         match self {
             Error::Status(status) => Some(*status),
+            // passed on as this before it was named, and still
+            Error::SolidLeaks { .. } => Some(FAILED),
             _ => None,
         }
     }
@@ -884,10 +968,12 @@ impl Error {
 
     name_of_every_variant! {
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
-    /// of the failure's values in it. A variant keeps its name once released. Two variants
+    /// of the failure's values in it. A variant keeps its name once released. Three variants
     /// share one: [`Error::WallLeavesNoRoom`] is named `"NoRoom"`, the name a shell's no-room
     /// refusal had before it carried its sizes, so a reader of a failure code cannot tell a
-    /// shell's from a face move's by the name alone (the call in the code does).
+    /// shell's from a face move's by the name alone (the call in the code does); and
+    /// [`Error::NoRoomBecause`] is too, the name a blend's refusal had before it carried its
+    /// reason.
     #[must_use]
     #[allow(deprecated)] // every variant has its name, the deprecated one too
     pub const fn name(&self) -> &'static str {
@@ -900,13 +986,15 @@ impl Error {
             Error::Mesh(..) => "Mesh",
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
+            Error::IntersectionKeptOutside { .. } => "IntersectionKeptOutside",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
             Error::PieceLost { .. } => "PieceLost",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
-            // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
-            Error::NoRoom | Error::WallLeavesNoRoom { .. } => "NoRoom",
+            // the same refusal as `NoRoom`, sized, or with its reason: its code stays the one a
+            // shell or a blend gave before
+            Error::NoRoom | Error::WallLeavesNoRoom { .. } | Error::NoRoomBecause { .. } => "NoRoom",
             Error::WallsTouch => "WallsTouch",
             Error::TooLarge { .. } => "TooLarge",
             Error::BlendNotCertified { .. } => "BlendNotCertified",
@@ -916,6 +1004,7 @@ impl Error {
             Error::CornerUnsupported { .. } => "CornerUnsupported",
             Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
             Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
+            Error::StripEndLeftOver { .. } => "StripEndLeftOver",
             Error::ChamferUnderBoss { .. } => "ChamferUnderBoss",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
@@ -965,6 +1054,7 @@ impl Error {
             Error::OperandSelfIntersects { .. } => "OperandSelfIntersects",
             Error::ResultBoundsNoMaterial => "ResultBoundsNoMaterial",
             Error::NoSectorForNewEdgeuse => "NoSectorForNewEdgeuse",
+            Error::SolidLeaks { .. } => "SolidLeaks",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
             Error::Unported(..) => "Unported",
@@ -976,6 +1066,7 @@ impl Error {
             Error::EdgeLeftBehind { .. } => "EdgeLeftBehind",
             Error::SetbackTooShort { .. } => "SetbackTooShort",
             Error::SetbackTooLong { .. } => "SetbackTooLong",
+            Error::SetbackUncertified { .. } => "SetbackUncertified",
             Error::ChamferAngleTooLarge { .. } => "ChamferAngleTooLarge",
             Error::OffsetRefused { .. } => "OffsetRefused",
             Error::BlendFailed { .. } => "BlendFailed",
@@ -1033,6 +1124,7 @@ impl Error {
             // a missed intersection, a caught panic, and a failure the kernel marks as its own
             // fault whatever its kind
             Error::EmptyRefuted { .. }
+            | Error::IntersectionKeptOutside { .. }
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
             | Error::PieceLost { .. }
@@ -1086,6 +1178,7 @@ impl Error {
             // names no measure yet; a revolve's turn: another angle, which the refusal names, or
             // a whole turn
             Error::StripEdgeLeftSharp { .. }
+            | Error::StripEndLeftOver { .. }
             | Error::ChamferUnderBoss { .. }
             | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
@@ -1096,6 +1189,12 @@ impl Error {
             }
             | Error::SectionPastCorner { .. }
             | Error::ChamferAngleTooLarge { .. }
+            // the kernel's kind for it is `CornersTakeWholeEdge`; `reach` bounds the setbacks
+            // tried, and none up to it is certified
+            | Error::SetbackUncertified {
+                why: UncertifiedWhy::RailsReach { .. },
+                ..
+            }
             | Error::TurnClosesInsideTolerance { .. } => SOME_SIZE,
             Error::ContinuesInto { continues_into, .. } => Some(Remedy::ChangeInput {
                 what: InputChange::AlsoBlend {
@@ -1173,6 +1272,7 @@ impl Error {
             | Error::NotSolid
             | Error::NotSolidBecause(..)
             | Error::NoRoom
+            | Error::NoRoomBecause { .. }
             | Error::BlendNotCertified { .. }
             | Error::FaceClosesToPoint { .. }
             | Error::Dome(..)
@@ -1212,11 +1312,13 @@ impl Error {
             | Error::LoopLeftOpen(..)
             | Error::OperandSelfIntersects { .. }
             | Error::NoSectorForNewEdgeuse
+            | Error::SolidLeaks { .. }
             | Error::LawCornerWhereItCloses { .. }
             | Error::Record(..)
             | Error::EdgeNotBlendable { .. }
             | Error::SeamMismatch { .. }
             | Error::EdgeLeftBehind { .. }
+            | Error::SetbackUncertified { .. }
             | Error::Datum(..)
             | Error::Develop(..) => None,
         }
@@ -2040,6 +2142,68 @@ pub enum Unblendable {
     Ambiguous,
 }
 
+/// Which test left a corner without a setback certified to build its patch
+/// ([`Error::SetbackUncertified`]): the kernel's `SetbackUncertifiedWhy`, or the reach of the
+/// rounds that its `BlendRefusal::SetbackUncertifiedWithinRails` names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum UncertifiedWhy {
+    /// Beside a curved face, no patch tried is certified no more concave than its faces.
+    ConcaveFill,
+    /// Between planes, no patch tried is certified convex.
+    ConvexFill,
+    /// The setback whose patch is certified does not fit on the corner's edges.
+    PastRoom,
+    /// At no setback tried with a certified patch is the piece it takes out of each face shown
+    /// to hold no other edge or loop of that face.
+    PieceHoldsEdge,
+    /// At no setback tried with a certified patch is the patch's border shown to stay on its
+    /// faces.
+    SpringLeaves,
+    /// No patch is certified up to where a corner at the other end of an edge cuts its round.
+    RailsReach {
+        /// The longest setback that reach leaves: the least of them where it stops more than one
+        /// edge.
+        reach: f64,
+    },
+}
+
+impl UncertifiedWhy {
+    /// The reason in words, as a fillet's message gives it; [`UncertifiedWhy::RailsReach`]'s
+    /// without its length, which the caller says after "to" in its own unit.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            UncertifiedWhy::ConcaveFill => {
+                "no patch tried is certified to be no more concave than the faces beside it"
+            }
+            UncertifiedWhy::ConvexFill => "no patch tried is certified to be convex",
+            UncertifiedWhy::PastRoom => {
+                "the setback the patch needs does not fit on the corner's edges"
+            }
+            UncertifiedWhy::PieceHoldsEdge => {
+                "no certified patch tried keeps clear of the other edges of the faces beside it"
+            }
+            UncertifiedWhy::SpringLeaves => {
+                "no certified patch tried keeps its border on the faces beside it"
+            }
+            UncertifiedWhy::RailsReach { .. } => {
+                "no patch tried is certified within the setbacks that the corner at the other end of an edge limits"
+            }
+        }
+    }
+}
+
+/// Where the kernel refused a blend that has no room and no size that fits
+/// ([`Error::NoRoomBecause`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RefusedAt {
+    /// A point at the middle of the edge it refused the blend on.
+    Edge([f64; 3]),
+    /// The point where it noted the refusal, where it names no edge or face.
+    Point([f64; 3]),
+}
+
 /// Why a blend has no room, as the kernel names its refusal (`NoRoomReason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoomReason {
@@ -2077,6 +2241,17 @@ pub enum RoomReason {
     /// The round's end misses the edge it should end on: a contact line runs past where its
     /// face meets the face the round ends on (an opening cut beside the round's end).
     EndOverflowsSideEdge,
+    /// A chamfer of two sizes ends past the face its first size runs along (solidcraft#41301).
+    PastFirstFace,
+    /// A chamfer of two sizes ends past the other face, the one its first size does not run along
+    /// (solidcraft#41301).
+    PastSecondFace,
+    /// A round over both floor edges of a groove would fill a hole in the floor, or in a side
+    /// below its contact line.
+    HoleInBand,
+    /// A round over both floor edges of a groove would bury a boss on the floor, or on a side
+    /// below its contact line.
+    BossInBand,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -2134,6 +2309,18 @@ impl RoomReason {
             }
             RoomReason::EndOverflowsSideEdge => {
                 "the round runs past the edge where it should end, into an opening beside its end"
+            }
+            RoomReason::PastFirstFace => {
+                "it reaches past the end of the face its first distance runs along"
+            }
+            RoomReason::PastSecondFace => {
+                "it reaches past the end of the other face, the one its first distance does not run along"
+            }
+            RoomReason::HoleInBand => {
+                "the round would remove the hole inside its band, which it cannot keep yet: round it smaller, or make the hole after the round"
+            }
+            RoomReason::BossInBand => {
+                "the round would remove the boss inside its band, which it cannot keep yet: round it smaller, or make the boss after the round"
             }
         }
     }
@@ -2215,7 +2402,11 @@ impl std::fmt::Display for Error {
             Error::Empty => write!(f, "the result is empty"),
             Error::EmptyRefuted { at: [x, y, z] } => write!(
                 f,
-                "the result is empty, but the operand's vertex ({x}, {y}, {z}) lies where it must have material: an intersection was missed"
+                "the result is empty, but the operand's point ({x}, {y}, {z}) lies where it must have material: an intersection was missed"
+            ),
+            Error::IntersectionKeptOutside { at: [x, y, z] } => write!(
+                f,
+                "the intersection is a whole operand, but the operand's point ({x}, {y}, {z}) lies outside the other: an intersection was missed"
             ),
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
@@ -2234,6 +2425,12 @@ impl std::fmt::Display for Error {
                 write!(f, "the body is not a closed solid facing out: {test}")
             }
             Error::NoRoom => write!(f, "no room"),
+            Error::NoRoomBecause {
+                kind, why, said, ..
+            } => match said {
+                Some(said) => write!(f, "no room: {said}"),
+                None => write!(f, "no room: {}", why.words_for(*kind)),
+            },
             &Error::WallLeavesNoRoom {
                 wall,
                 needs,
@@ -2336,6 +2533,13 @@ impl std::fmt::Display for Error {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 write!(f, " cannot be rounded together with the edge across the narrow face beside it: the other round would leave it sharp; leave this edge out, or use a smaller radius")
+            }
+            Error::StripEndLeftOver { at } => {
+                write!(f, "the edge")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, " cannot be rounded together with the long edges of the narrow face it ends: their rounds take that face away and leave a piece of this edge sharp; leave this edge out, or use a smaller radius")
             }
             Error::ChamferUnderBoss { at } => {
                 write!(f, "the chamfer would take away all the material under the boss")?;
@@ -2460,14 +2664,16 @@ impl std::fmt::Display for Error {
                 f,
                 "contact with body {other} is undecided: the boundary distance is in [{lower}, {upper}]"
             ),
-            Error::BandFeatureLost { kind, at: [x, y, z] } => {
+            Error::BandFeatureLost { kind, at } => {
+                // rounding only (3.7e-16) reads as 0, not as a coordinate or -0.000
+                let [x, y, z] = at.map(|c| if c.abs() < 1e-9 { 0.0 } else { c });
                 let what = match kind {
                     crate::blend::BandFeatureKind::Hole => "hole",
                     crate::blend::BandFeatureKind::Boss => "boss",
                 };
                 write!(
                     f,
-                    "the round would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: round it smaller, or make the {what} after the round"
+                    "the round would remove the {what} inside its band at ({x:.3}, {y:.3}, {z:.3}), which it cannot keep yet: round it smaller, or make the {what} after the round"
                 )
             }
             Error::Cancelled => write!(f, "cancelled"),
@@ -2518,6 +2724,11 @@ impl std::fmt::Display for Error {
                 f,
                 "solidcore failed (status {FAILED}): building the result's faces, no radial \
                  sector of an edge takes a new face's edge use"
+            ),
+            Error::SolidLeaks { .. } => write!(
+                f,
+                "solidcore failed (status {FAILED}): the union left one of the solids open to \
+                 the outside"
             ),
             Error::NotOneFoot { found } => write!(
                 f,
@@ -2609,6 +2820,17 @@ impl std::fmt::Display for Error {
             } => write!(f, "the setback at a corner is shorter than {least}"),
             Error::SetbackTooLong { vertex, largest } => {
                 write!(f, "the setback at vertex {vertex} does not fit: below {largest} fits")
+            }
+            Error::SetbackUncertified { vertex, why, .. } => {
+                write!(f, "no setback tried builds the corner")?;
+                if let Some(vertex) = vertex {
+                    write!(f, " at vertex {vertex}")?;
+                }
+                write!(f, ": {}", why.words())?;
+                match why {
+                    UncertifiedWhy::RailsReach { reach } => write!(f, " to {reach}"),
+                    _ => Ok(()),
+                }
             }
             Error::ChamferAngleTooLarge {
                 angle, largest, ..
@@ -2783,6 +3005,16 @@ fn typed(e: SolidError) -> Error {
         ) =>
         {
             Error::NoSectorForNewEdgeuse
+        }
+        // a union that left one of the solids open to the outside, by its name: a generic
+        // failure still
+        e if matches!(e.boolean_failure(), Some(BooleanFailure::SolidLeaks { .. })) => {
+            Error::SolidLeaks {
+                by_rule: matches!(
+                    e.boolean_failure(),
+                    Some(BooleanFailure::SolidLeaks { by_rule: true, .. })
+                ),
+            }
         }
         // a Boolean whose result face's loops touch within the tolerance (#33627)
         e if matches!(e.boolean_failure(), Some(BooleanFailure::FaceLoopsTouch)) => {
@@ -3287,7 +3519,7 @@ mod datum_tests {
 /// status number, 1025, until the status leaves the error (§7.4).
 #[cfg(test)]
 mod no_answer_tests {
-    use super::{is_no_answer, status, Error};
+    use super::{is_no_answer, status, Error, UncertifiedWhy};
     use solidcore::blend::round_room::RoundRefusal;
     use solidcore::error::blend::{BlendFailure, BlendRefusal, FitKind, FitSize, NoRoomReason};
     use solidcore::error::{
@@ -3295,8 +3527,8 @@ mod no_answer_tests {
         defeature::DefeatureFailure, fill::FillFailure, geom::GeomFailure, heal::HealFailure,
         intersect::IntersectFailure, mass::MassFailure, nurbs::NurbsFailure, offset::OffsetFailure,
         primitive::PrimitiveFailure, query::QueryFailure, surface::SurfaceFailure,
-        sweep::SweepFailure, teeth::TeethFailure, threads::ThreadFailure,
-        topology::TopologyFailure, Failure, Reason, SM_ERR, SM_ERR_INVALID_INPUT,
+        sweep::SweepFailure, threads::ThreadFailure, topology::TopologyFailure, Failure, Reason,
+        SM_ERR, SM_ERR_INVALID_INPUT,
     };
     use solidcore::surface::extend::ExtendRefusal;
     use solidcore::topology::{EdgeId, FaceId, RegionId};
@@ -3432,12 +3664,6 @@ mod no_answer_tests {
                 stations: 64,
             })),
             typed(Reason::Fill(FillFailure::NoTouchingLine)),
-            typed(Reason::Teeth(TeethFailure::OutOfRange {
-                what: "x",
-                value: 0.0,
-                above: 0.0,
-                up_to: 1.0,
-            })),
             typed(Reason::Threads(ThreadFailure::NotFinite { what: "x" })),
             typed(Reason::FootPastDomainEnd {
                 support: 0,
@@ -3529,6 +3755,28 @@ mod no_answer_tests {
         .into_error();
         assert!(!is_no_answer(&stage(mid.clone())), "{mid:?}");
         assert_eq!(is_no_answer(&stage(mid.clone())), by_status(&stage(mid)));
+    }
+
+    /// #13832: a corner no setback builds is a blend without room to every caller that goes on
+    /// from one, and says the corner and the cause.
+    #[test]
+    fn a_corner_no_setback_builds_is_no_room_and_names_its_cause() {
+        let e = |vertex, why| Error::SetbackUncertified {
+            vertex,
+            at: None,
+            why,
+        };
+        assert!(Error::NoRoom.is_no_room());
+        assert!(e(Some(2), UncertifiedWhy::ConvexFill).is_no_room());
+        assert!(!Error::Argument.is_no_room());
+        assert_eq!(
+            e(Some(2), UncertifiedWhy::ConvexFill).to_string(),
+            "no setback tried builds the corner at vertex 2: no patch tried is certified to be convex"
+        );
+        assert_eq!(
+            e(None, UncertifiedWhy::RailsReach { reach: 4.5 }).to_string(),
+            "no setback tried builds the corner: no patch tried is certified within the setbacks that the corner at the other end of an edge limits to 4.5"
+        );
     }
 
     /// The two causes a caller acts on that are still a status number, and the status a caller
@@ -3890,6 +4138,8 @@ mod remedy_tests {
             // an intersection was missed: the kernel's fault
             (Error::EmptyRefuted { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
+            (Error::IntersectionKeptOutside { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
             (Error::UnionLostMaterial { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::ToolMissed { at: p }, REPORT),
@@ -3899,6 +4149,17 @@ mod remedy_tests {
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
             (Error::NoRoom, None),
+            // and a blend's with the kernel's reason: it names no size either
+            (
+                Error::NoRoomBecause {
+                    kind: FitKind::Radius,
+                    why: RoomReason::RailLeavesFace,
+                    said: Some("the rail leaves its face".into()),
+                    at: Some(RefusedAt::Edge(p)),
+                    face: None,
+                },
+                None,
+            ),
             (
                 Error::WallLeavesNoRoom {
                     wall: 2.0,
@@ -3992,6 +4253,7 @@ mod remedy_tests {
                 None,
             ),
             (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
+            (Error::StripEndLeftOver { at: Some(p) }, SOME_SIZE),
             (Error::ChamferUnderBoss { at: Some(p) }, SOME_SIZE),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
@@ -4294,6 +4556,7 @@ mod remedy_tests {
             (Error::ResultBoundsNoMaterial, REPORT),
             // face building stopped at an edge: a generic failure, no way out named
             (Error::NoSectorForNewEdgeuse, None),
+            (Error::SolidLeaks { by_rule: true }, None),
             (Error::Record("why".into()), None),
             // a panic: the kernel's fault
             (Error::Internal("fillet: panicked".into()), REPORT),
@@ -4369,6 +4632,23 @@ mod remedy_tests {
                     largest: 3.0,
                 },
                 Some(open(3.0, Setback, Bound::AtMost)),
+            ),
+            (
+                Error::SetbackUncertified {
+                    vertex: Some(1),
+                    at: Some(p),
+                    why: UncertifiedWhy::ConvexFill,
+                },
+                None,
+            ),
+            // the rounds' reach held the setbacks: another size may leave more
+            (
+                Error::SetbackUncertified {
+                    vertex: Some(1),
+                    at: Some(p),
+                    why: UncertifiedWhy::RailsReach { reach: 3.0 },
+                },
+                SOME_SIZE,
             ),
             // an angle: no measure names it yet
             (
@@ -4611,6 +4891,38 @@ mod remedy_tests {
             .filter(|v| !said.contains(*v))
             .collect();
         assert!(unsaid.is_empty(), "add a row to `rows` for {unsaid:?}");
+    }
+
+    /// A blend with no room is one with or without the kernel's reason; a refusal that names a
+    /// size, and a shell's wall that leaves no room, are not.
+    #[test]
+    fn a_blend_with_no_room_is_one_with_its_reason_too() {
+        assert!(Error::NoRoom.is_no_room());
+        assert!(Error::NoRoomBecause {
+            kind: FitKind::Radius,
+            why: RoomReason::RunsIntoMaterial,
+            said: None,
+            at: None,
+            face: None,
+        }
+        .is_no_room());
+        assert!(!Error::TooLarge {
+            size: 1.0,
+            kind: FitKind::Radius,
+            at: None,
+            face: None,
+            why: Some(RoomReason::RunsIntoMaterial),
+            builds: false,
+            below: None,
+        }
+        .is_no_room());
+        assert!(!Error::WallLeavesNoRoom {
+            wall: 2.0,
+            needs: 3.0,
+            deepest: None,
+            unproved: false,
+        }
+        .is_no_room());
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.

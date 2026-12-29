@@ -171,10 +171,15 @@ fn a_sketch_curve_in_the_viewport_offers_the_sketch_menu() {
     };
     app.run("select.set", json!({"items": [{"type": "external_sketch_curve", "sketch": sketch, "id": curve}]})).unwrap();
     let items = context_menu::items(&app, &Target::Viewport);
-    // Item for item the browser row's menu, with the viewport's Clear Selection after it.
+    // Item for item the browser row's menu, with Normal to Selection for the picked curve after
+    // Look At, and the viewport's Clear Selection at the end.
     let row = context_menu::items(&app, &Target::Sketch { id: sketch });
     let labels = |v: &[Item]| v.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
-    assert_eq!(labels(&items), [labels(&row), vec![String::new(), "Clear Selection".to_string()]].concat());
+    let mut expected = labels(&row);
+    let look_at = expected.iter().position(|label| label == "Look At").expect("the sketch's menu has Look At");
+    expected.insert(look_at + 1, "Normal to Selection".to_string());
+    expected.extend([String::new(), "Clear Selection".to_string()]);
+    assert_eq!(labels(&items), expected);
     let edit = find(&items, "Edit Sketch");
     assert_eq!(edit.id, "ui.editSketch");
     assert_eq!(edit.params, Some(json!({"sketch": sketch})));
@@ -912,7 +917,7 @@ fn component_menu_activates_grounds_and_pastes() {
     assert_eq!(ids.get(movement + 1), Some(&"ui.group.placement"), "Placement follows Move/Copy");
     assert!(find(&rows, "Placement").children.iter().any(|i| i.id == "occurrence.ground"), "Ground sits in the Placement flyout");
     let own: Vec<_> = find(&rows, "Component").children.iter().map(|i| i.id.clone()).collect();
-    for id in ["ui.rename", "ui.appearance", "ui.material", "component.cycle_color", "component.create", "ui.properties"] {
+    for id in ["ui.rename", "ui.appearance", "ui.material", "component.cycle_color", "component.create", "ui.properties", "ui.partProperties"] {
         assert!(own.iter().any(|o| o == id) && !ids.contains(&id), "{id} sits in the Component flyout only");
     }
     assert!(find(&rows, "Organize").children.iter().any(|i| i.id == "ui.newGroup"), "New Group sits with the browser tree's entries");
@@ -2771,7 +2776,7 @@ fn empty_space_leads_with_create_sketch() {
     let mut app = sample_app();
     let items = context_menu::items(&app, &Target::Viewport);
     let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).filter(|l| !l.is_empty()).collect();
-    assert_eq!(labels[..2], ["Create Sketch", "Pan"], "{labels:?}");
+    assert_eq!(labels[..3], ["Create Sketch", "Move/Copy", "Pan"], "{labels:?}");
     assert_eq!(items.first().map(|i| i.label.as_str()), Some("Create Sketch"), "first, as on a plane");
     assert!(items.get(1).is_some_and(|i| i.id == "-"), "then a separator, as on a plane");
     assert_eq!(labels.iter().filter(|l| **l == "Create Sketch").count(), 1, "{labels:?}");
@@ -3047,7 +3052,7 @@ fn a_body_transfer_names_what_it_moves_and_leads_back_to_where_it_was_built() {
     // The tooltip line both Histories and the Browser row show.
     let tip = crate::timeline::transfer_tip(&app.session.doc, &kind).unwrap();
     assert_eq!(tip, format!("Moves {cap} from Housing to Cap"));
-    let shown = crate::timeline::feature_tooltip("BodyTransfer1", "BodyTransferFeature", None, false, None, Some(tip.clone()));
+    let shown = crate::timeline::feature_tooltip("BodyTransfer1", "Body transfer", None, false, None, Some(tip.clone()));
     assert!(shown.tail.lines().any(|line| line == tip), "{:?}", shown.tail);
     // Any other feature has none.
     assert_eq!(crate::timeline::transfer_tip(&app.session.doc, &app.session.doc.feature(disc).unwrap().kind), None);
@@ -3975,8 +3980,8 @@ fn a_flyout_opened_after_a_shorter_one_shows_all_its_entries() {
     h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.group.component"}})).unwrap();
     h.frames(3);
-    h.step(&json!({"click":{"handle":"menu:ui.properties:Properties"}})).unwrap();
-    assert!(h.app.menu.props.is_some(), "the last entry of the Component flyout is reachable");
+    h.step(&json!({"click":{"handle":"menu:ui.partProperties:ui.part_properties"}})).unwrap();
+    assert!(h.app.design_properties.as_ref().is_some_and(|d| d.edits_component()), "the last entry of the Component flyout is reachable");
 }
 
 /// A flyout taller than egui's default area size (the quick choices) is measured whole, so it
@@ -4867,6 +4872,19 @@ fn show_hide_on_a_plane_row_tells_a_selected_namesake_apart() {
     app.run("select.set", json!({"items": [{"type": "plane", "name": "Mid", "feature": mids[1]}, {"type": "feature", "id": upper}]})).unwrap();
     act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
     assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
+}
+
+/// A face of a locked body is not moved from the right-click list: the row is left out, as the
+/// body's own Move/Copy is off for it.
+#[test]
+fn a_locked_bodys_face_has_no_move_copy() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(3.0, 5.0, 20.0) }];
+    assert!(find(&context_menu::items(&app, &Target::Viewport), "Move/Copy").enabled, "an unlocked body's face");
+    app.session.visibility.locked_bodies.push("Body1".into());
+    assert!(context_menu::items(&app, &Target::Viewport).iter().all(|i| i.label != "Move/Copy"), "a locked body's face");
 }
 
 /// The menu row `label` of a component's Browser menu (in flyout `flyout`, if given): the key it

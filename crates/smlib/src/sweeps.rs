@@ -44,7 +44,7 @@ pub enum DraftCorner {
 pub enum CornerRefusal {
     /// The continued curves do not meet (two parallel lines, two circles that part).
     Apart,
-    /// A wall closes before the far end: its neighbours meet across it, or its arc shrinks to its
+    /// A wall closes before or at the far end: its neighbours meet across it, or its arc shrinks to its
     /// centre.
     WallCloses,
     /// A curve there is neither a line nor an arc: its wall has no exact continuation.
@@ -345,12 +345,17 @@ impl Brep {
     /// [`Brep::loft`] with solidcore's `options`.
     pub fn loft_with(sections: &[Vec<Curve>], degree: u32, cap: bool, options: solidcore_ops::sweep::LoftOptions) -> Result<Brep> {
         let r = core::sweep::loft(sections, degree, cap, options).map(Brep::made_core);
-        trace::made(
-            "loft",
-            &[],
-            &r,
-            || json!({"sections": sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>(), "degree": degree, "cap": cap, "homogeneous_spacing": options.homogeneous_spacing}),
-        );
+        trace::made("loft", &[], &r, || {
+            let sections = sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>();
+            let mut call = json!({"sections": sections, "degree": degree, "cap": cap, "homogeneous_spacing": options.homogeneous_spacing});
+            if !options.align_circle_seams {
+                call["align_circle_seams"] = json!(false);
+            }
+            if options.turns_matched {
+                call["turns_matched"] = json!(true);
+            }
+            call
+        });
         r
     }
 
