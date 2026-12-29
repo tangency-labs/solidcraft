@@ -8452,6 +8452,8 @@ impl Session {
         for (n, before) in prepared.computed.undo.iter_mut().enumerate() {
             if n == 0 || before.visibility == *shown {
                 before.visibility.clone_from(&self.visibility);
+            } else {
+                rebase_view(&mut before.visibility, &self.visibility, shown);
             }
         }
         for step in &prepared.steps {
@@ -9675,6 +9677,19 @@ fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     if ran.before_isolate.is_some() != start.before_isolate.is_some() || live.before_isolate == start.before_isolate {
         live.before_isolate = ran.before_isolate;
     }
+}
+
+/// A later undo snapshot `step` of a computation that began at `start`, with `live`'s changes since:
+/// what [`merge_view`] merges, here. The hidden bodies and occurrences, folders, joint origins and
+/// the opacity stay the computation's: `accept_computed` rebases those, by the names it gave them.
+/// Pinned by `a_hide_made_while_commands_computed_stays_in_each_undo_step`.
+fn rebase_view(step: &mut Visibility, live: &Visibility, start: &Visibility) {
+    let ran = step.clone();
+    let mut view = live.clone();
+    merge_view(&mut view, start, ran.clone());
+    merge_hidden(&mut view.hidden_weld_symbols, &start.hidden_weld_symbols, &ran.hidden_weld_symbols);
+    let Visibility { hidden_bodies, hidden_occurrences, disabled_occurrences, hidden_folders, hidden_joint_origins, opacity, .. } = ran;
+    *step = Visibility { hidden_bodies, hidden_occurrences, disabled_occurrences, hidden_folders, hidden_joint_origins, opacity, ..view };
 }
 
 /// A computation's undo snapshot `step` (which began at `start`) with `live`'s changes since:

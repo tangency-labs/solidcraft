@@ -742,16 +742,12 @@ impl Panel {
             extra -= usize::from(goes);
             !goes
         });
-        for row in &rows {
-            self.labels.retain(|(key, _)| *key != row.key);
-            self.labels.push((row.key.clone(), row.label.clone()));
-        }
-        // Names are kept for the operations still on screen or under way.
-        let shown = &self.shown;
-        self.labels.retain(|(key, _)| shown.iter().any(|s| s.row.key == *key) || rows.iter().any(|r| r.key == *key));
-        if self.labels.len() > 64 {
-            self.labels.drain(..self.labels.len() - 64);
-        }
+        self.name(&rows);
+        // Names are kept for the operations still on screen or under way, those the summary row
+        // stands for too: one that ends there is listed like any other.
+        let kept: std::collections::HashSet<&str> =
+            self.shown.iter().map(|s| &s.row.key).chain(rows.iter().map(|r| &r.key)).chain(&self.folded).map(String::as_str).collect();
+        self.labels.retain(|(key, _)| kept.contains(key.as_str()));
         for row in rows {
             if !self.shown.iter().any(|s| s.row.key == row.key) {
                 self.shown.push(Shown { row, gone_at: None });
@@ -766,6 +762,13 @@ impl Panel {
                 self.shown[at..=last].rotate_left(1);
             }
         }
+    }
+
+    /// Keeps the names of `rows` for when they end ([`ended`]).
+    fn name(&mut self, rows: &[Row]) {
+        let named: std::collections::HashSet<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        self.labels.retain(|(key, _)| !named.contains(key.as_str()));
+        self.labels.extend(rows.iter().map(|r| (r.key.clone(), r.label.clone())));
     }
 
     /// The rows on screen, bottom first, with how opaque each is (fading out: less).
@@ -814,6 +817,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
         app.operations.shown.retain(|s| !s.row.key.starts_with("file:"));
     }
     // An agent can queue dozens of commands, and so can a paste: those past the first few are one row.
+    app.operations.name(&rows);
     app.operations.folded.clear();
     for (kind, key, agent) in FOLDS {
         let more = folded(&rows, kind);
@@ -1103,6 +1107,21 @@ mod tests {
         done.ended = Some(Outcome::Done);
         assert_eq!(done.fraction(), Some(1.0));
         assert_eq!(row("running", None).fraction(), None);
+    }
+
+    /// #42177 (review): a copy that waits behind the summary row keeps its name, however many wait, so
+    /// that it can say how it ended.
+    #[test]
+    fn a_waiting_row_behind_the_summary_keeps_its_name() {
+        let mut panel = Panel::default();
+        let waiting: Vec<Row> = (0..100).map(|n| row(&format!("history:{n}"), None)).collect();
+        panel.name(&waiting);
+        panel.folded = waiting[4..].iter().map(|r| r.key.clone()).collect();
+        panel.update(waiting[..4].to_vec(), 0.0);
+        assert_eq!(panel.labels.len(), 100);
+        panel.folded.clear();
+        panel.update(waiting[..4].to_vec(), 10.0);
+        assert_eq!(panel.labels.len(), 4, "one that is gone keeps none");
     }
 
     /// A new operation goes on top; one that ends shows a full bar, can't be cancelled and fades
