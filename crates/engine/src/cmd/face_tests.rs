@@ -3555,7 +3555,11 @@ fn moves_the_arc_top(degrees: f64, pick: [f64; 3], d: f64) {
     let mut s = turned_under_an_arc(degrees);
     run(&mut s, "solid.offset_face", json!({"body": "Body1", "faces": [pick], "distance": d}));
     s.refresh();
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{degrees}, {d}: {:?}", s.model.results);
+    assert!(
+        s.model.results.iter().all(|r| r.error.is_none()),
+        "{degrees}, {d}: {:?}",
+        s.model.results.iter().map(|r| (&r.name, &r.error, &r.warning)).collect::<Vec<_>>()
+    );
     let state = s.model.state();
     assert_eq!(state.bodies.len(), 1, "{degrees}, {d}");
     let body = &state.body("Body1").unwrap().body;

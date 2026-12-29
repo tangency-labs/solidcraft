@@ -41,6 +41,10 @@ fn a_shell_0_69_0_refused_past_thin_rounds_at_a_tangent_edge_builds() {
     assert!(said.contains("Centre came out differently"), "{said}");
     holds(&mut s, "kept as saved", &saved);
     run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(
+        s.model.results.iter().all(|r| r.error.is_none()),
+        "{:?}",
+        s.model.results.iter().map(|r| (&r.name, &r.error, &r.warning)).collect::<Vec<_>>()
+    );
     holds(&mut s, "rebuilt", &[("Centre", 901.855, 50)]);
 }

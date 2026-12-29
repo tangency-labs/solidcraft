@@ -33,7 +33,11 @@ fn healthy(s: &Session, sketch: &str) -> (solidcraft_values::Plane, Option<FaceC
 }
 
 fn no_errors(s: &Session) {
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(
+        s.model.results.iter().all(|r| r.error.is_none()),
+        "{:?}",
+        s.model.results.iter().map(|r| (&r.name, &r.error, &r.warning)).collect::<Vec<_>>()
+    );
 }
 
 fn reopened_from(doc: &Value) -> Session {

@@ -9061,7 +9061,11 @@ fn a_design_saved_with_two_projected_coil_rims_keeps_its_picked_profiles() {
     let held = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Cap").unwrap()["sketch"]["curves"].clone();
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+    assert!(
+        s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()),
+        "{:?}",
+        s.model.results.iter().map(|r| (&r.name, &r.error, &r.warning)).collect::<Vec<_>>()
+    );
     let st = s.model.state();
     let cap = st.sketches.iter().find(|ss| ss.name == "Cap").unwrap();
     assert!(!cap.sketch.links[0].lost);
