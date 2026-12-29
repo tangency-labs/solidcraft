@@ -815,13 +815,17 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // record names a face the cut itself made. A cut or a join pasted without the feature
             // that made the body works on what the original left of it, and chooses anew.
             sketches.insert(f.id, id);
+            let kept =
+                |record: &Vec<(u64, String)>| matches!(nf.kind, FeatureKind::Split { .. }) || record.iter().all(|(id, _)| sketches.contains_key(id));
+            let anew = f.name_kept_by.as_ref().is_some_and(|record| !kept(record));
             nf.name_kept_by = f.name_kept_by.as_ref().map(|record| {
                 let pasted = |(id, piece): &(u64, String)| {
                     (sketches.get(id).copied().unwrap_or(*id), solidcraft_doc::remap_topology(piece, &sketches, &bodies))
                 };
-                let with_body = record.iter().all(|(id, _)| sketches.contains_key(id));
-                if with_body || matches!(nf.kind, FeatureKind::Split { .. }) { record.iter().map(pasted).collect() } else { Vec::new() }
+                if anew { Vec::new() } else { record.iter().map(pasted).collect() }
             });
+            // One that keeps the order of its original's pieces reads their names as that does (#42797).
+            nf.numbered_piece_order = f.numbered_piece_order && !anew;
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.
