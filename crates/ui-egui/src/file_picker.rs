@@ -420,7 +420,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 /// `name` as a save dialog is offered it. A design, body or drawing name may hold a `/`
 /// (`1/4 inch`), which no file name can. `windows`: the characters Windows refuses go too; elsewhere
 /// an open file's own name may hold them (on the web too, in browser storage), and it is offered as it is.
-fn offered_file_name(name: &str, windows: bool) -> String {
+pub(crate) fn offered_file_name(name: &str, windows: bool) -> String {
     let refused = |c: char| c == '/' || c.is_control() || (windows && matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
     name.chars().map(|c| if refused(c) { '_' } else { c }).collect()
 }
