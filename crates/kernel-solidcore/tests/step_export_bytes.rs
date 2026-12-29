@@ -203,6 +203,7 @@ const NO_READ_BACK: &[&str] = &[];
 /// `thin_plate_spline_round.step` 1.0166965944475413e-4 -> 1.0164963260401626e-4,
 /// `thread_crest_band.step` 7.33824834479552e-5 -> 7.332980942880122e-5 and
 /// `torus_ring_flat_one_loop.step` 2.5115022963742735e-4 -> 2.512526447711912e-4.
+/// `notchslit.step` is new (#40244): a block with a zero-thickness flap dropped on import.
 /// The gap between an edge and its pcurve is now also measured in the middle of each of a spline's
 /// knot spans, where the kernel does not prove it (#42078). Measured as the exports' text just
 /// before and just after, three rows move, in line #8 alone, the uncertainty, which is the widest
@@ -217,6 +218,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "d24337364b1c676a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cylinder-cross-hole-occ.step", "3d5e36248565489c"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f5811bd6d80e9a6b"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/notchslit.step", "3d253365b38181c6"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "415c6e6b30885a31"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
