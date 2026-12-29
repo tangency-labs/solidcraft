@@ -8547,3 +8547,69 @@ fn a_curve_a_side_ends_at_is_not_left_out_for_one_that_passes_beside_the_corner(
     let area: f64 = find_profiles(&sk).iter().map(|p| p.area).sum();
     assert!((area - (2.0 * 0.6 + 2.0 * 0.61)).abs() < 2e-4, "{area}");
 }
+
+/// `curve` and a circle, each an area of its own, where the circle touches it at `at` from the side
+/// `out` (a unit vector) points to.
+fn areas_with_a_touching_circle(curve: &Sketch, at: Vec2, out: Vec2, radius: f64) -> Vec<f64> {
+    let mut sk = curve.clone();
+    let c = sk.add_point(at + out * radius, None).unwrap();
+    sk.add_curve(CurveKind::Circle { c, r: radius }, None).unwrap();
+    let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    areas
+}
+
+/// #43948: a circle that touches an ellipse exactly, inside or outside, takes no area away, wherever
+/// the touch lies between the points the ellipse is sampled at.
+#[test]
+fn a_circle_that_touches_an_ellipse_anywhere_leaves_both_areas() {
+    let mut sk = Sketch::new();
+    let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(25.0, 0.0), None).unwrap());
+    sk.add_curve(CurveKind::Ellipse { c, m, r: 15.0 }, None).unwrap();
+    let whole = 25.0 * 15.0 * PI;
+    for k in 0..400 {
+        let t = 0.2 + 0.02 * f64::from(k) / 100.0;
+        let (sin, cos) = t.det_sin_cos();
+        let (at, out) = (v(25.0 * cos, 15.0 * sin), v(15.0 * cos, 25.0 * sin).normalized().unwrap());
+        for (radius, out, rest) in [(5.0, -out, whole - 25.0 * PI), (8.0, out, whole)] {
+            let round = radius * radius * PI;
+            let areas = areas_with_a_touching_circle(&sk, at, out, radius);
+            assert_eq!(areas.len(), 2, "at {t}, radius {radius}: {areas:?}");
+            assert!((areas[0] - round).abs() < 0.01 && (areas[1] - rest).abs() < 0.01, "at {t}, radius {radius}: {areas:?} for {round}, {rest}");
+        }
+    }
+}
+
+/// #43948: the same beside a closed spline and beside an outline with a conic side, at the places the
+/// solver gave the circle.
+#[test]
+fn a_circle_that_touches_a_closed_spline_or_a_conic_leaves_both_areas() {
+    let mut spline = Sketch::new();
+    let mut pts: Vec<usize> =
+        [(16.23, 0.0), (4.99, 15.36), (-12.04, 8.75), (-13.49, -9.8), (4.89, -15.04)].map(|(x, y)| spline.add_point(v(x, y), None).unwrap()).to_vec();
+    pts.push(pts[0]);
+    spline.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: true, nurbs: None, handles: Vec::new() }, None).unwrap();
+    let mut conic = Sketch::new();
+    let [a, b, apex, d, e] =
+        [(0.0, 0.0), (20.0, 0.0), (10.0, 20.0), (0.0, -15.0), (20.0, -15.0)].map(|(x, y)| conic.add_point(v(x, y), None).unwrap());
+    conic.add_curve(CurveKind::Conic { a, b, apex, rho: 0.4 }, None).unwrap();
+    for (a, b) in [(a, d), (d, e), (e, b)] {
+        conic.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    }
+    let area = |sk: &Sketch| find_profiles(sk).iter().map(|p| p.area).sum::<f64>();
+    for (name, sk, middle, inside, radius) in [("spline", &spline, v(0.0, 0.0), false, 2.0), ("conic", &conic, v(10.0, -5.0), true, 5.0)] {
+        let whole = area(sk);
+        let curve = sk.exact_segs(0).unwrap()[0];
+        for k in 0..200 {
+            let t = 0.45 + 0.1 * f64::from(k) / 200.0;
+            let (at, way) = (curve.point_at(t), curve.derivative(t).normalized().unwrap());
+            let right = v(way.y, -way.x);
+            let out = if right.dot(at - middle) > 0.0 { right } else { -right };
+            let round = radius * radius * PI;
+            let (out, rest) = if inside { (-out, whole - round) } else { (out, whole) };
+            let areas = areas_with_a_touching_circle(sk, at, out, radius);
+            assert_eq!(areas.len(), 2, "{name} at {t}: {areas:?}");
+            assert!((areas[0] - round).abs() < 0.01 && (areas[1] - rest).abs() < 0.01, "{name} at {t}: {areas:?} for {round}, {rest}");
+        }
+    }
+}
