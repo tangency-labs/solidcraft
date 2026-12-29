@@ -309,6 +309,13 @@ impl Brep {
         self.renumbered(&regions)
     }
 
+    /// Shell `shell` alone, as the outer shell of one material region, in canonical order: what
+    /// [`Brep::canonical`] gives for this record with only those two regions, without a copy of
+    /// the rest of it.
+    pub fn shell_alone(&self, shell: u32) -> Result<Part> {
+        self.renumbered(&[(vec![shell], false), (vec![shell], false)])
+    }
+
     /// The record of `source_regions` (each the source shells it lists and whether it is a void,
     /// the infinite region first), renumbered in canonical order.
     fn renumbered(&self, source_regions: &[(Vec<u32>, bool)]) -> Result<Part> {

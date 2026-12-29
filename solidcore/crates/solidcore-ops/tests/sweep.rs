@@ -7938,7 +7938,8 @@ fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
 /// the angle that builds, rounded outward: 359.999885 or 0.000115. The neighbours outside build
 /// valid solids of (angle / 360) * pi * (30^2 - 10^2) * 20 = angle * 400 pi / 9: 359.999885
 /// (the wall comes back 2.0071e-5), the issue's 359.9995 and 0.0005, and 359.99 and 0.01. Far from
-/// the origin only the turns near none are built, since the near-whole ones meet #32254 there.
+/// the origin only the turns near none are built here; the near-whole ones are in
+/// [`a_revolve_just_short_of_a_whole_turn_far_from_the_origin_is_a_checked_solid`].
 #[test]
 fn a_revolve_whose_wall_comes_back_inside_the_tolerance_is_refused() {
     rig_fixes();
@@ -7999,6 +8000,58 @@ fn a_revolve_whose_wall_comes_back_inside_the_tolerance_is_refused() {
                     }
                 }
                 Err(e) => wrong.push(format!("{at:?} {deg} deg: {e:?}, want a solid of {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #32255: the same ring turned to just short of a whole turn far from the origin is the solid it
+/// is at the origin: six faces, and a volume of turn * 400 pi / 9 by Pappus. Its walls leave a
+/// slit of 2 r sin(delta / 2) between the start and the end, delta being what the turn lacks of a
+/// whole one: from 2.6e-5 to 5.2e-4 here, past the tolerance 2e-5 at which two edges are one. The
+/// check refused these bodies ("Face crosses Seam"), because it took a slit of up to
+/// 1e-6 sqrt(1 + 200000) = 4.5e-4 there for a closed wall.
+#[test]
+fn a_revolve_just_short_of_a_whole_turn_far_from_the_origin_is_a_checked_solid() {
+    rig_fixes();
+    // About Z, and about an axis that no coordinate axis is square to.
+    let axes = [
+        ([1.0, 0.0, 0.0], Z),
+        (
+            [3.0 / 7.0, -6.0 / 7.0, 2.0 / 7.0],
+            [2.0 / 7.0, 3.0 / 7.0, 6.0 / 7.0],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for at in [[0.0; 3], [2000.0; 3], [100000.0, -200000.0, 50000.0]] {
+        for (out, up) in axes {
+            let corner = |r: f64, h: f64| -> [f64; 3] {
+                std::array::from_fn(|i| at[i] + r * out[i] + h * up[i])
+            };
+            let ring = polygon(&[
+                corner(10.0, 0.0),
+                corner(30.0, 0.0),
+                corner(30.0, 20.0),
+                corner(10.0, 20.0),
+            ]);
+            for deg in [359.999_f64, 359.9995, 359.9998, 359.99985] {
+                let body = match revolve(&ring, at, up, deg.to_radians(), true) {
+                    Ok(body) => body,
+                    Err(e) => {
+                        wrong.push(format!("{at:?} {up:?} {deg} deg: {e:?}"));
+                        continue;
+                    }
+                };
+                let check = body.check(CheckLevel::All).unwrap();
+                let faces = body.to_record().unwrap().0.faces.len();
+                let (got, want) = (body.volume(1e-9).unwrap(), deg * 400.0 * PI / 9.0);
+                if !check.is_valid() || faces != 6 || rel(got, want) > 1e-9 {
+                    wrong.push(format!(
+                        "{at:?} {up:?} {deg} deg: {faces} faces, volume {got}, want {want}: {}",
+                        check.text
+                    ));
+                }
             }
         }
     }
@@ -10074,5 +10127,52 @@ fn an_extruded_plate_with_uneven_touching_holes_is_valid() {
         let want = 5.0 * (3080.0 - area);
         let got = body.volume(1e-9).unwrap();
         assert!(rel(got, want) < 1e-9, "{i}: {got}, not {want}");
+    }
+}
+
+/// #41732: a closed profile (two lines and a cubic) swept along a cubic edge is the same solid
+/// from whichever corner its loop is drawn. The wall is skinned over the whole loop, so its two
+/// ends meet at that corner: a sample a rounding past the loop's end gave the last end another
+/// slope there (paths 1 and 2 from A), and where the corner nearly stands still on the inside of
+/// the path's bend, slopes scaled to it folded the net (path 3 from B and C). The volumes are
+/// the profile's height integrated over the swept area (from the issue).
+#[test]
+fn a_swept_profile_is_the_same_solid_from_any_start_corner() {
+    rig_fixes();
+    let cubic = |points: [[f64; 3]; 4]| Curve::Nurbs {
+        degree: 3,
+        points: points.map(|[x, y, z]| [x, y, z, 1.0]).to_vec(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let (a, b, c) = ([2.25, -30.0, 34.0], [9.0, -30.0, 34.0], [9.0, -30.0, 40.0]);
+    let top = cubic([c, [7.0, -30.0, 38.0], [2.25, -30.0, 36.0], a]);
+    let mut outline = [line(a, b), line(b, c), top];
+    for (second, third, expected) in [
+        ([4.5, -24.0], [9.0, -18.0], 456.674),
+        ([4.5, -24.0], [6.0, -18.0], 408.592),
+        ([2.25, -24.0], [9.0, -18.0], 451.925),
+        ([2.25, -24.0], [6.75, -18.0], 415.302),
+    ] {
+        let path = [[2.25, -30.0], second, third, [9.0, -12.0]].map(|[x, y]| [x, y, 34.0]);
+        let mut volumes = Vec::new();
+        for start in ["A", "B", "C"] {
+            let label = format!("along {path:?} from {start}");
+            let (body, _, _) = sweep_placed(&outline, &[cubic(path)], SweepFrame::Follow, true)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report:?}");
+            let record = body.to_record().unwrap().0;
+            assert_eq!((record.faces.len(), record.edges.len()), (5, 9), "{label}");
+            let volume = body.volume(1e-6).unwrap();
+            assert!(
+                (volume - expected).abs() < 0.01,
+                "{label}: {volume}, not {expected}"
+            );
+            volumes.push(volume);
+            outline.rotate_left(1);
+        }
+        for volume in &volumes {
+            assert!((volume - volumes[0]).abs() < 1e-3, "{volumes:?}");
+        }
     }
 }

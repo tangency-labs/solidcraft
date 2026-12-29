@@ -150,6 +150,9 @@ pub(crate) fn retired_thicken_skins(b: &ModelBody) -> Option<Names> {
     crate::history_names::retired_skin_names(b, origin, b.names.lineage.as_deref()?)
 }
 
+/// Faces of a body with the sketch lines they were made from, and the motion from where those are drawn.
+pub(crate) type LinesUnder = (Vec<usize>, crate::Mat, Arc<crate::lineage::DrawnLines>);
+
 /// The lazily computed names of a body, shared by its clones.
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
@@ -166,6 +169,8 @@ pub struct NameCell {
     vertex_names: Arc<OnceLock<(solidcraft_kernel::Body, Arc<VertexNameIndex>)>>,
     /// The body this one is a moved copy of (its names are that body's).
     copy_of: Option<Arc<ModelBody>>,
+    /// The motion from that body, where it is known.
+    copy_moved: Option<crate::Mat>,
     /// How deep the chain of features that named it is, for names taken from a saved model
     /// (which has no origin): see [`NameCell::depth`].
     saved_depth: Option<usize>,
@@ -173,6 +178,9 @@ pub struct NameCell {
     chain: usize,
     /// Whether the names came from a saved model, with nothing to work them out from again.
     saved: bool,
+    /// Of names kept without their origin: the lines of the sides made from several
+    /// ([`crate::merged_side_names::all_lines_under`]).
+    lines_under: Vec<LinesUnder>,
 }
 
 impl NameCell {
@@ -197,8 +205,10 @@ impl NameCell {
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
             copy_of: None,
+            copy_moved: None,
             saved_depth: None,
             saved: false,
+            lines_under: Vec::new(),
         }
     }
     /// Names already known, taken as they are.
@@ -215,6 +225,20 @@ impl NameCell {
         cell.copy_of = Some(Arc::new(body.clone()));
         cell
     }
+    /// These names of a copy, which its source moved by `m` is.
+    pub(crate) fn moved_by(mut self, m: &crate::Mat) -> Self {
+        self.copy_moved = Some(*m);
+        self
+    }
+    /// These names of a copy, moved from its source as the copy named by `before` was.
+    pub(crate) fn moved_as(mut self, before: &NameCell) -> Self {
+        self.copy_moved = before.copy_moved;
+        self
+    }
+    /// The body this one is a moved copy of, with the motion from it.
+    pub(crate) fn moved_source(&self) -> Option<(&ModelBody, &crate::Mat)> {
+        Some((self.copy_of.as_deref()?, self.copy_moved.as_ref()?))
+    }
     /// Names a saved model kept (worked out when it was saved), at `depth` in the chain of
     /// features that named them.
     pub(crate) fn saved(names: Arc<Names>, depth: Option<usize>) -> Self {
@@ -223,6 +247,15 @@ impl NameCell {
         cell.chain = depth.unwrap_or(1);
         cell.saved = true;
         cell
+    }
+    /// The sketch lines kept with the names.
+    pub(crate) fn lines_under(&self) -> &[LinesUnder] {
+        &self.lines_under
+    }
+    /// The same names, with the sketch lines a saved model kept with them.
+    pub(crate) fn over_lines(mut self, lines: Vec<LinesUnder>) -> Self {
+        self.lines_under = lines;
+        self
     }
     /// Names a saved model kept, worked out through `chain` bodies ([`NameCell::chain`]).
     pub(crate) fn with_chain(mut self, chain: usize) -> Self {
@@ -275,10 +308,12 @@ impl NameCell {
             }
             let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, info)), self.saved_depth).with_chain(self.chain);
             cell.lineage = self.lineage.clone();
+            cell.lines_under.clone_from(&self.lines_under);
             return cell;
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
         cell.copy_of = self.copy_of.clone();
+        cell.copy_moved = self.copy_moved;
         cell.saved_depth = self.saved_depth;
         cell.chain = self.chain;
         cell
@@ -294,9 +329,11 @@ impl NameCell {
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
             copy_of: None,
+            copy_moved: None,
             saved_depth: None,
             chain: 1,
             saved: false,
+            lines_under: Vec::new(),
         }
     }
 }
@@ -375,8 +412,8 @@ impl Drop for NameCell {
 
 pub use crate::history_names::names_split_piece;
 pub use crate::name_lookup::{
-    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_look, face_has_name, faces_with_looks, faces_with_stem, is_split_piece_match, legacy_name,
-    locate_edge, locate_face, locate_face_on_body, locate_one, locate_vertex, merged_surface_face, successor_edge,
+    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, edge_called, face_called, face_has_look, face_has_name, faces_with_looks, faces_with_stem,
+    is_split_piece_match, legacy_name, locate_edge, locate_face, locate_face_on_body, locate_one, locate_vertex, merged_surface_face, successor_edge,
 };
 pub use crate::piece_names::parent_piece;
 
@@ -454,6 +491,20 @@ fn numbered_body(b: &ModelBody) -> &ModelBody {
     at
 }
 
+/// The names of `b`'s faces as builds before #38347 gave them: by their numbers where the body is
+/// past [`MAX_DEPTH`], else as today. A body kept from an earlier evaluation or in a saved model
+/// may not know that any more (a moved copy has neither its source nor a depth of its own): there
+/// each face says it itself, by the number it answers to ([`numbered_too`]).
+pub(crate) fn names_with_numbers(b: &ModelBody) -> Arc<Vec<String>> {
+    let body = numbered_body(b);
+    if !body.names.is_saved() && body.names.depth().is_some_and(|depth| depth >= MAX_DEPTH) {
+        return Arc::new((0..face_count(body)).map(|k| by_number(&body.name, k)).collect());
+    }
+    let names = names(b);
+    let number = |face: usize| names.info.get(face).and_then(|info| info.synonyms.iter().find(|name| is_number(name)));
+    Arc::new(names.faces.iter().enumerate().map(|(face, name)| number(face).unwrap_or(name).clone()).collect())
+}
+
 /// Whether `name` is the number of a face of `b` (see [`by_number`]).
 pub(crate) fn is_own_number(b: &ModelBody, name: &str) -> bool {
     let number = name.strip_prefix(numbered_body(b).name.as_str()).and_then(|rest| rest.strip_prefix(":face:"));
@@ -501,17 +552,17 @@ fn normals(m: &Mesh, nf: usize) -> Vec<Vec<Vec3>> {
     per
 }
 
-/// Triangle centroids spread over each face: face → points.
-fn samples(m: &Mesh, nf: usize) -> Vec<Vec<Vec3>> {
+/// Triangle centroids (with unit normals) spread over each face: face → samples.
+fn samples(m: &Mesh, nf: usize) -> Vec<Vec<(Vec3, Option<Vec3>)>> {
     samples_up_to(m, nf, SAMPLES)
 }
 
 /// [`samples`] with up to `most` points per face.
-fn samples_up_to(m: &Mesh, nf: usize, most: usize) -> Vec<Vec<Vec3>> {
-    let mut per: Vec<Vec<Vec3>> = vec![Vec::new(); nf];
+fn samples_up_to(m: &Mesh, nf: usize, most: usize) -> Vec<Vec<(Vec3, Option<Vec3>)>> {
+    let mut per: Vec<Vec<(Vec3, Option<Vec3>)>> = vec![Vec::new(); nf];
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         if let (Some(v), Some([a, b, c])) = (per.get_mut(*f as usize), m.tri(t)) {
-            v.push((a + b + c) * (1.0 / 3.0));
+            v.push(((a + b + c) * (1.0 / 3.0), cad_geom::retained_triangle::triangle_unit_normal([a, b, c])));
         }
     }
     per.into_iter()
@@ -581,22 +632,50 @@ impl FaceIndex {
 
     /// The face a point lies on (within `tol`) and its distance to the point.
     fn face_and_dist_at(&self, p: Vec3, tol: f64) -> Option<(f64, usize)> {
-        let mut best: Option<(f64, usize)> = None;
+        self.face_and_dist_at_with_normal(p, None, tol)
+    }
+
+    /// The face a point lies on (within `tol`) and its distance to the point, preferring a face
+    /// whose triangle normal agrees with `normal` when candidates tie within coplanar tolerance
+    /// (for example back-to-back zero-width sheet-metal tear-relief walls).
+    fn face_and_dist_at_with_normal(&self, p: Vec3, normal: Option<Vec3>, tol: f64) -> Option<(f64, usize)> {
+        let tie_tol = (tol * 1e-4).max(1e-9);
+        let mut best_any: Option<(f64, usize)> = None;
+        let mut best_aligned: Option<(f64, usize)> = None;
         for (i, (bounds, tris)) in self.faces.iter().enumerate() {
             if !bounds.inflated(tol).contains(p) {
                 continue;
             }
-            let d = tris.iter().map(|[a, b, c]| closest(p, *a, *b, *c).dist(p)).fold(f64::MAX, f64::min);
-            if d <= tol && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, i));
+            for tri in tris {
+                let d = closest(p, tri[0], tri[1], tri[2]).dist(p);
+                if d > tol {
+                    continue;
+                }
+                if best_any.is_none_or(|(bd, _)| d < bd) {
+                    best_any = Some((d, i));
+                }
+                if let Some(n) = normal
+                    && cad_geom::retained_triangle::triangle_unit_normal(*tri).is_some_and(|tn| cad_geom::facing::normals_agree(tn, n, 0.5))
+                    && best_aligned.is_none_or(|(bd, _)| d < bd)
+                {
+                    best_aligned = Some((d, i));
+                }
             }
         }
-        best
+        match (best_aligned, best_any) {
+            (Some((da, ia)), Some((d, _))) if da <= d + tie_tol => Some((da, ia)),
+            (_, any) => any,
+        }
     }
 
     /// The face a point lies on (within `tol`).
     fn face_at(&self, p: Vec3, tol: f64) -> Option<usize> {
         self.face_and_dist_at(p, tol).map(|(_, i)| i)
+    }
+
+    /// The face a point lies on (within `tol`), breaking near-ties using `normal`.
+    fn face_at_with_normal(&self, p: Vec3, normal: Option<Vec3>, tol: f64) -> Option<usize> {
+        self.face_and_dist_at_with_normal(p, normal, tol).map(|(_, i)| i)
     }
 }
 
@@ -726,7 +805,7 @@ pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Opt
         return None;
     }
     let face = b.body.face_at(point, (b.body.size() * 1e-3).max(1e-3))?;
-    let names = face_names(b);
+    let names = names(b);
     // A face as the pick named it, whatever later split or copied it.
     let plain = |n: &str| strip_piece(&crate::piece_names::strip_qualifiers(split_instance(n).0)).to_string();
     let topology = b.body.topology();
@@ -746,7 +825,7 @@ pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Opt
         .map(|(e, _)| e as usize)
         .flat_map(|e| topology.edge_faces(e).into_iter().map(move |f| (e, f)))
         .filter(|(e, f)| *f != face && tangent(*e, *f))
-        .filter_map(|(_, f)| names.get(f))
+        .flat_map(|(_, f)| names.faces.get(f).into_iter().chain(names.info.get(f).into_iter().flat_map(|i| &i.synonyms)))
         .map(|n| plain(n))
         .collect();
     let mut found = edge_names
@@ -1132,9 +1211,11 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         edge_names: b.names.edge_names.clone(),
         vertex_names: b.names.vertex_names.clone(),
         copy_of: None,
+        copy_moved: None,
         saved_depth: b.names.depth(),
         chain: b.names.chain,
         saved: true,
+        lines_under: crate::merged_side_names::all_lines_under(b),
     })
 }
 
@@ -1200,7 +1281,9 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
     let m = b.mesh();
     let size = b.body.size().max(1e-6);
     let tol = (size * 1e-4).max(1e-6);
-    let pts = samples(&m, nf);
+    let sample_pairs = samples(&m, nf);
+    let pts: Vec<Vec<Vec3>> = sample_pairs.iter().map(|v| v.iter().map(|&(p, _)| p).collect()).collect();
+    let sample_ns: Vec<Vec<Option<Vec3>>> = sample_pairs.iter().map(|v| v.iter().map(|&(_, n)| n).collect()).collect();
     let bb = m.bounds();
     // Inputs that overlap this body.
     let overlaps = |x: &ModelBody| {
@@ -1239,7 +1322,7 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
         .collect();
     let fid = o.feature.id;
     let ns = normals(&m, nf);
-    let mut names: Vec<Option<String>> = pts.iter().map(|ps| vote(ps, &inputs, tol, None)).collect();
+    let mut names: Vec<Option<String>> = pts.iter().zip(&sample_ns).map(|(ps, sns)| vote_with_normals(ps, sns, &inputs, tol, None)).collect();
     // A pattern or mirror copy: its faces lie on its source's faces moved by one instance.
     let found = names.iter().filter(|n| n.is_some()).count();
     if !o.mats.is_empty() && found * 2 < nf.max(1) {
@@ -1258,6 +1341,9 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
             names = got.into_iter().map(|n| n.map(|n| format!("{n}@F{fid}.{}", k + 1))).collect();
         }
     }
+    if matches!(o.feature.kind, FeatureKind::SurfaceMatch { keep_other_faces: true, .. }) {
+        name_matched_sheet(b, o, named, &mut names);
+    }
     // A feature that built a tool and reported no history. Two meshes of one curved face are only
     // as close as their chord tolerances, which follow the body's size: a tool that makes the body
     // bigger divides its round walls differently, and those walls miss their own faces at `tol`.
@@ -1266,8 +1352,8 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
         let chord = b.display_tol() + inputs.iter().map(|(x, _, _)| x.display_tol()).fold(0.0, f64::max);
         for (fi, name) in names.iter_mut().enumerate().filter(|(_, name)| name.is_none()) {
             let curved = ns.get(fi).is_some_and(|n| n.windows(2).any(|w| w[0].cross(w[1]).len() > 1e-6));
-            if curved && let Some(ps) = pts.get(fi) {
-                *name = vote(ps, &inputs, chord, None);
+            if curved && let (Some(ps), Some(sns)) = (pts.get(fi), sample_ns.get(fi)) {
+                *name = vote_with_normals(ps, sns, &inputs, chord, None);
             }
         }
     }
@@ -1316,6 +1402,32 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
         })
         .collect();
     names
+}
+
+/// The faces of a sheet Match Surface kept beside the face it rebuilt, by the match's history: each
+/// has the name it had. The rebuilt face, where it lies on no face of the model before (a curved one
+/// with another end), is `F<match>:face:0`, as it is where the match gives that face alone: a feature
+/// saved on it so still finds it once the match keeps the others, wherever it comes among them.
+/// Without a history that tells the one rebuilt face the names stay as geometry gave them.
+fn name_matched_sheet(b: &ModelBody, o: &NamingOrigin, named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>, names: &mut [Option<String>]) {
+    use solidcraft_kernel::history::{Change, FaceOrigin};
+    let (Some(input), Some(history)) = (o.before.body(&b.name), b.body.history()) else { return };
+    let rebuilt = history.faces.iter().filter(|f| f.change == Change::Modified).count();
+    if history.faces.len() != names.len() || rebuilt != 1 {
+        return;
+    }
+    let had = named(input);
+    for (name, face) in names.iter_mut().zip(&history.faces) {
+        match (face.change, face.origins.as_slice()) {
+            (Change::Kept, [FaceOrigin::Face { operand: 0, face }]) => {
+                if let Some(n) = had.get(*face) {
+                    *name = Some(strip_piece(n).to_string());
+                }
+            }
+            (Change::Modified, _) if name.is_none() => *name = Some(format!("F{}:face:0", o.feature.id)),
+            _ => {}
+        }
+    }
 }
 
 /// The input face a face looks back at through the material (along minus its normal): the
@@ -1374,14 +1486,26 @@ pub(crate) fn ray_hit(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f64
 /// The input face most of a face's sample points lie on (mapped by `map` first), if it holds
 /// at least half of them.
 fn vote(ps: &[Vec3], inputs: &[(&ModelBody, FaceIndex, Arc<Vec<String>>)], tol: f64, map: Option<&crate::Mat>) -> Option<String> {
+    vote_with_normals(ps, &[], inputs, tol, map)
+}
+
+/// [`vote`] with each sample's unit normal (`sample_ns`, empty when unavailable) used only to break
+/// near-ties between coplanar faces (such as opposite-facing walls of a zero-width tear relief).
+fn vote_with_normals(
+    ps: &[Vec3],
+    sample_ns: &[Option<Vec3>],
+    inputs: &[(&ModelBody, FaceIndex, Arc<Vec<String>>)],
+    tol: f64,
+    map: Option<&crate::Mat>,
+) -> Option<String> {
     let mut votes: Vec<(String, usize)> = Vec::new();
-    for p in ps {
-        let p = match map {
-            Some(m) => crate::apply_point(m, *p),
-            None => *p,
+    for (k, p) in ps.iter().enumerate() {
+        let (p, n) = match map {
+            Some(m) => (crate::apply_point(m, *p), None),
+            None => (*p, sample_ns.get(k).copied().flatten()),
         };
         for (_, idx, nm) in inputs {
-            if let Some(f) = idx.face_at(p, tol)
+            if let Some(f) = idx.face_at_with_normal(p, n, tol)
                 && let Some(n) = nm.get(f)
             {
                 // A later operation may merge several pieces of the same input face.
@@ -1868,8 +1992,14 @@ pub fn find_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<Vec3, String> 
     locate_edge(b, name, near).map(|hit| hit.point)
 }
 
-/// Names of the edges nearest each point on a body (for storing references).
+/// Names of the edges nearest each point on a body (for storing references): of an edge of a side
+/// made from several sketch lines, by the one under the point ([`crate::merged_side_names::named_by_line_at`]).
 pub fn edge_names_at(b: &ModelBody, pts: &[Vec3]) -> Vec<String> {
+    own_edge_names_at(b, pts).iter().zip(pts).map(|(name, p)| crate::merged_side_names::named_by_line_at(b, name, *p)).collect()
+}
+
+/// [`edge_names_at`], with each edge's own name wherever it is picked.
+pub(crate) fn own_edge_names_at(b: &ModelBody, pts: &[Vec3]) -> Vec<String> {
     let edges = edge_name_index(b);
     let lines = b.edge_lines();
     pts.iter().map(|p| lines.nearest(*p).and_then(|i| edges.names.get(i).cloned()).unwrap_or_default()).collect()
@@ -1956,7 +2086,8 @@ pub fn vertex_near(b: &ModelBody, at: Vec3) -> Option<(usize, f64)> {
 
 /// Names of the faces holding each point within modelling tolerance (any body; empty when none
 /// does). Resolve against the exact trimmed faces: a display chord can put a point near a round
-/// rim nearer the adjacent wall and save that wall's name instead.
+/// rim nearer the adjacent wall and save that wall's name instead. A side made from several sketch
+/// lines is named by the one under the point ([`ModelBody::picked_face_name`]).
 pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
     // Exact distances of a point on two faces at once (walls touching along a line) differ
     // only by rounding: within `ON` the first body's face is the one, as it is at 0.
@@ -1971,7 +2102,7 @@ pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
         if open.is_empty() {
             break;
         }
-        let name = |f: usize| face_names(b).get(f).cloned().unwrap_or_default();
+        let name = |f: usize, p: Vec3| b.picked_face_name(f, p).unwrap_or_default();
         // A point on a body's face, found by exact geometry, names that face (#20260).
         let at: Vec<Vec3> = open.iter().map(|(_, p)| *p).collect();
         #[cfg(test)]
@@ -1984,7 +2115,7 @@ pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
         let mut rest = Vec::new();
         for ((i, p), f) in open.into_iter().zip(held) {
             match (f, best.get_mut(i)) {
-                (Some(f), Some(slot)) => *slot = Some((0.0, name(f))),
+                (Some(f), Some(slot)) => *slot = Some((0.0, name(f, p))),
                 _ => rest.push((i, p)),
             }
         }
@@ -2005,7 +2136,7 @@ pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
             if let (Some((d, f)), Some(slot)) = (hit, best.get_mut(i))
                 && slot.as_ref().is_none_or(|(bd, _)| d < *bd - ON)
             {
-                *slot = Some((d, name(f)));
+                *slot = Some((d, name(f, p)));
                 if d <= ON {
                     continue;
                 }
@@ -2046,7 +2177,8 @@ pub fn cylinder_face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
         .collect()
 }
 
-/// Capture a face name from the recorded projection body only.
+/// Capture a face name from the recorded projection body only: of a side made from several sketch
+/// lines, by the one under `point` ([`ModelBody::picked_face_name`]).
 pub fn face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
     if body.body.is_mesh() || !point.is_finite() {
         return None;
@@ -2055,8 +2187,7 @@ pub fn face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
         return None;
     }
     let tolerance = (body.body.size() * 1e-3).max(1e-3);
-    let index = body.body.face_at(point, tolerance)?;
-    face_names(body).get(index).filter(|name| !name.is_empty()).cloned()
+    body.picked_face_name(body.body.face_at(point, tolerance)?, point)
 }
 
 /// [`face_name_at_body`], only when that name follows exact history ([`face_name_exact`]): a name
@@ -2188,24 +2319,31 @@ fn roomiest(m: &Mesh, only: Option<usize>) -> Vec<Option<(f64, Vec3)>> {
     best
 }
 
-/// The spot of face `index` of `b` from its roomiest triangle: the triangle's incentre, so a point
-/// that lies on the face however it is shaped (the centroid of a plate with a hole is in the hole,
-/// that of a half cylinder inside the cylinder) and well away from its edges, so a pick there finds
-/// this face. On a face of an analytic surface the point is moved onto the surface itself (a facet
-/// of a curved face lies inside it by its sag), as far as that stays well inside the triangle.
+/// Keep the established roomiest-triangle point where a face has display triangles: saved
+/// picks and named-face lookup use it, including on long, narrow swept faces. Move it onto an
+/// analytic surface only while it stays well inside that triangle. A B-rep face without a
+/// usable triangle still exists and gets the kernel's trim-aware interior point instead.
 fn spot(b: &ModelBody, index: usize, roomiest: Option<(f64, Vec3)>) -> Option<FaceSpot> {
-    let (radius, centre) = roomiest?;
     let surface = solidcraft_kernel::face_surface(&b.body, index);
-    let point = surface.and_then(|s| s.nearest(centre)).filter(|q| q.dist(centre) <= radius * 0.5).unwrap_or(centre);
-    Some(FaceSpot { point, surface })
+    if let Some((radius, centre)) = roomiest {
+        let point = surface.and_then(|s| s.nearest(centre)).filter(|q| q.dist(centre) <= radius * 0.5).unwrap_or(centre);
+        return Some(FaceSpot { point, surface });
+    }
+    if !b.body.is_mesh() {
+        let point = b.body.point_inside_face(index).ok().filter(|p| p.is_finite())?;
+        return Some(FaceSpot { point, surface });
+    }
+    None
 }
 
-/// [`face_spot`] of every face of a body (`None`: the face has no triangles), in one pass.
+/// [`face_spot`] of every face of a body, in canonical order.
 pub fn face_spots(b: &ModelBody) -> Vec<Option<FaceSpot>> {
-    roomiest(&b.mesh(), None).into_iter().enumerate().map(|(i, best)| spot(b, i, best)).collect()
+    let best = roomiest(&b.mesh(), None);
+    let count = if b.body.is_mesh() { best.len() } else { b.body.face_count() };
+    (0..count).map(|i| spot(b, i, best.get(i).copied().flatten())).collect()
 }
 
-/// Where face `index` of `b` is (`None`: it has no triangles).
+/// Where face `index` of `b` is (`None`: no usable triangle or kernel interior point).
 pub fn face_spot(b: &ModelBody, index: usize) -> Option<FaceSpot> {
     spot(b, index, roomiest(&b.mesh(), Some(index)).get(index).copied().flatten())
 }
@@ -2265,13 +2403,18 @@ pub fn named_face_picks<'a>(st: &ModelState, body: Option<&str>, requested: &[&'
 pub fn named_face_point(st: &ModelState, body: Option<&str>, name: &str) -> Result<Vec3, String> {
     let hit = locate_one(st, body, name)?;
     let b = st.bodies.get(hit.body).ok_or_else(|| format!("no face is named `{name}`"))?;
-    // The spot starts on a display triangle. Project it onto the known face before exact
-    // face-name capture; a non-analytic curved face has no analytic projection in `spot`.
-    // When the exact projection finds nothing, the spot itself is returned, as it always was.
-    let spot = face_spot(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))?;
-    match solidcraft_kernel::point_closest(spot.point, &b.body, solidcraft_kernel::Members::Faces(&[hit.face])) {
-        Ok(Some(nearest)) => Ok(nearest.to),
-        _ => Ok(spot.point),
+    face_pick(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))
+}
+
+/// A point on face `face` of `b` that picks it (`None`: it has no triangles). The spot starts on a
+/// display triangle. Project it onto the known face before exact face-name capture; a non-analytic
+/// curved face has no analytic projection in `spot`. When the exact projection finds nothing, the
+/// spot itself is returned.
+pub(crate) fn face_pick(b: &ModelBody, face: usize) -> Option<Vec3> {
+    let spot = face_spot(b, face)?;
+    match solidcraft_kernel::point_closest(spot.point, &b.body, solidcraft_kernel::Members::Faces(&[face])) {
+        Ok(Some(nearest)) => Some(nearest.to),
+        _ => Some(spot.point),
     }
 }
 
@@ -2697,6 +2840,41 @@ mod tests {
         assert_eq!(vote(&points[..2], &inputs, 1e-8, None), None, "equal different-source votes must not pick a lexicographic winner");
     }
 
+    #[test]
+    fn vote_breaks_coplanar_opposite_normal_ties_and_keeps_sole_opposite_hit() {
+        let body = ModelBody::new("Input".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap(), 1);
+        let mut mesh = Mesh::default();
+        // Face 0 faces +X, face 1 lies in the exact same x = 0 plane facing -X (as across a
+        // zero-width tear relief).
+        mesh.positions.extend([
+            Vec3::new(0., 0., 0.),
+            Vec3::new(0., 1., 0.),
+            Vec3::new(0., 0., 1.),
+            Vec3::new(0., 0., 0.),
+            Vec3::new(0., 0., 1.),
+            Vec3::new(0., 1., 0.),
+        ]);
+        mesh.triangles.push([0, 1, 2]);
+        mesh.tri_face.push(0);
+        mesh.triangles.push([3, 4, 5]);
+        mesh.tri_face.push(1);
+        let names = Arc::new(vec!["F7:bend.end0".into(), "F2:far:l2".into()]);
+        let inputs = [(&body, FaceIndex::new(&mesh, 2), names)];
+        let pts = [Vec3::new(0., 0.25, 0.25), Vec3::new(0., 0.2, 0.3)];
+        let neg_x = [Some(Vec3::new(-1., 0., 0.)), Some(Vec3::new(-1., 0., 0.))];
+        let pos_x = [Some(Vec3::new(1., 0., 0.)), Some(Vec3::new(1., 0., 0.))];
+        // Even with +X listed first, -X sample normals match F2:far:l2.
+        assert_eq!(vote_with_normals(&pts, &neg_x, &inputs, 1e-4, None).as_deref(), Some("F2:far:l2"));
+        assert_eq!(vote_with_normals(&pts, &pos_x, &inputs, 1e-4, None).as_deref(), Some("F7:bend.end0"));
+        // A sole opposite-facing hit (such as a cut tool wall) still matches.
+        let mut sole = Mesh::default();
+        sole.positions.extend([Vec3::new(0., 0., 0.), Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)]);
+        sole.triangles.push([0, 1, 2]);
+        sole.tri_face.push(0);
+        let sole_inputs = [(&body, FaceIndex::new(&sole, 1), Arc::new(vec!["F3:tool".into()]))];
+        assert_eq!(vote_with_normals(&pts, &neg_x, &sole_inputs, 1e-4, None).as_deref(), Some("F3:tool"));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn release_fixture(count: usize) -> (Arc<ModelState>, Vec<std::sync::Weak<ModelState>>) {
         let body = ModelBody::new("Original release fixture".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap(), 1);
@@ -2789,6 +2967,7 @@ mod tests {
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);
         let ss = crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "S".into(),
             plane: cad_values::Plane::XY,
