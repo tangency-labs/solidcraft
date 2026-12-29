@@ -1,0 +1,1 @@
+make: a feature made from a picked sketch region follows a sketch pattern on its outline when the number of copies changes, where copies added since the pick were left filled in (#8202)
