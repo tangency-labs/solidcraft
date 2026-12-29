@@ -1470,15 +1470,17 @@ fn line_ends(s: &Session, feature: u64) -> (cad_values::Vec2, cad_values::Vec2) 
 #[test]
 fn a_dimension_between_two_free_points_driven_to_zero_and_back_keeps_its_sides() {
     // #15766 with neither end fixed: a line from (20, 5) back to (10, 0), its horizontal length
-    // `w`. Both ends share the change; at 0 they are level, and a value after that puts the end
-    // back on the side it was drawn on instead of mirroring the line.
+    // `w`. The start stays and the end moves, as with a typed length (#38040); at 0 they are
+    // level, and a value after that puts the end back on the side it was drawn on instead of
+    // mirroring the line. The distance then runs from the end to the start, so from 0 on it is the
+    // end that stays.
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
     let feature = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Free sketch"}))["sketch"].as_u64().unwrap();
     run(&mut s, "sketch.line", json!({"points": [[20, 5], [10, 0]], "ids": ["l"]}));
     run(&mut s, "sketch.dimension", json!({"entities": ["l.start", "l.end"], "type": "horizontal", "value": "w"}));
     run(&mut s, "sketch.finish", json!({}));
-    for (value, want) in [("6 mm", (18.0, 12.0)), ("0 mm", (15.0, 15.0)), ("10 mm", (20.0, 10.0)), ("0 mm", (15.0, 15.0)), ("4 mm", (17.0, 13.0))] {
+    for (value, want) in [("6 mm", (20.0, 14.0)), ("0 mm", (20.0, 20.0)), ("10 mm", (30.0, 20.0)), ("0 mm", (20.0, 20.0)), ("4 mm", (24.0, 20.0))] {
         run(&mut s, "parameters.change", json!({"name": "w", "expression": value}));
         let (start, end) = line_ends(&s, feature);
         assert!((start.x - want.0).abs() < 1e-6 && (end.x - want.1).abs() < 1e-6, "w = {value}: start {start:?}, end {end:?}, want x {want:?}");
