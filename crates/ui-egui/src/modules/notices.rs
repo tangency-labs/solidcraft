@@ -97,6 +97,9 @@ impl Notices {
                 if crate::kernel_notice::offers_report(app) {
                     n.respond("report", message("Create Issue…"), primary, Some(message("kernel_notice.report_tip")));
                 }
+                if crate::kernel_notice::first_step(app).is_some() {
+                    n.respond("show", message("ui.findInTimeline"), None, None);
+                }
                 n.dismiss();
             });
         }

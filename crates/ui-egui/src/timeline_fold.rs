@@ -453,6 +453,7 @@ struct HistoryMarksKey {
     plan: HistoryPlanKey,
     results_ptr: usize,
     results_len: usize,
+    kernel_marks: u64,
     floating: bool,
     selection: u64,
     dialog: u64,
@@ -464,6 +465,7 @@ impl HistoryMarksKey {
             plan,
             results_ptr: app.session.model.results.as_ptr() as usize,
             results_len: app.session.model.results.len(),
+            kernel_marks: app.kernel_notices.revision(),
             floating,
             selection: feature_selection_hash(&app.session.selection),
             dialog: dialog_feature_selection_hash(app),
@@ -750,6 +752,7 @@ fn marks(app: &SolveApp, strip: &Strip, view: &View) -> Vec<Marks> {
                 None => results.get(i).map_or((false, false), |r| (r.error.is_some(), r.warning.is_some())),
                 Some(map) => map.get(&f.id).copied().unwrap_or_default(),
             };
+            let warning = warning || crate::kernel_notice::marks_step(app, f.id);
             Marks { selected: picked.contains(&f.id) || last_done == Some(i), hovered: false, error, warning }
         })
         .collect()

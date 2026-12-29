@@ -24,6 +24,16 @@ pub(crate) fn body_tip(model: &Model, body: &ModelBody) -> Option<StatusTip> {
     Some(StatusTip { warning: None, tail: format!("{}\n{}", tr!("browser.defect_noted"), noted.tail), ..noted })
 }
 
+/// [`body_tip`], with what the new geometry kernel would change about the body
+/// ([`crate::kernel_notice::body_warning`]) after it.
+pub(crate) fn body_row_tip(app: &crate::SolveApp, body: &ModelBody) -> Option<StatusTip> {
+    let tip = body_tip(&app.session.model, body);
+    let Some(why) = crate::kernel_notice::body_warning(app, body) else { return tip };
+    let tip = tip.unwrap_or_else(|| StatusTip { head: body.name.clone(), error: None, warning: None, tail: String::new() });
+    let warning = tip.warning.map_or(why.clone(), |own| format!("{own}\n{why}"));
+    Some(StatusTip { warning: Some(warning), ..tip })
+}
+
 /// What each component's row says about the parts of it its import could not bring in, by
 /// component id.
 pub(crate) fn component_tips(doc: &Document, model: &Model) -> BTreeMap<u64, StatusTip> {

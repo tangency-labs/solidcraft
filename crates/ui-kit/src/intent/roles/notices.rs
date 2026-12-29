@@ -126,11 +126,11 @@ pub fn stack<'a>(
         let Some(node) = entries.iter().find(|node| source(&node.id) == name) else { continue };
         let NodeKind::Notice { actions, text, severity, lifetime } = &node.kind else { continue };
         let close = actions.iter().find(|a| leaf(&a.id) == "dismiss" && !matches!(name, "placement" | "computing"));
-        let card = actions.iter().find(|a| leaf(&a.id) == "messages");
+        let card = actions.iter().find(|a| matches!(leaf(&a.id), "messages" | "show"));
         let card_hint = card.and_then(action).map(|a| resolve(&a.label));
         let close_handle = close.map(|_| format!("toast:{name}:close"));
         let buttons: Vec<_> =
-            actions.iter().filter(|n| !matches!(leaf(&n.id), "dismiss" | "messages")).filter_map(|n| Some((n, action(n)?))).collect();
+            actions.iter().filter(|n| !matches!(leaf(&n.id), "dismiss" | "messages" | "show")).filter_map(|n| Some((n, action(n)?))).collect();
         let labels = buttons
             .iter()
             .map(|(n, a)| {

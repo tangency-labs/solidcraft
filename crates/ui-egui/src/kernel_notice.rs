@@ -1,12 +1,17 @@
 //! What a person is told about a design and the geometry kernel it opened with (#42580): the old
 //! kernel opened it because the new one can't build it or took too long, or the new one gave it
 //! another shape than it was saved with. Each stays up until it is answered, with a report already
-//! filled in, and the last offers to open the design with the old kernel.
+//! filled in, and the last offers to open the design with the old kernel. The steps and bodies it
+//! names keep a warning mark after it is answered ([`step_warning`], [`body_warning`]). The marks are
+//! the window's own: no result of the design changes, so nothing else counts them as warnings.
 //!
 //! What opens a design calls [`say`]. Nothing does yet: the app has one kernel until the code that
 //! connects the new one lands.
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use solidcraft_engine::doc::{FeatureKind, ModelBody};
 
 use crate::SolveApp;
 use crate::ui_intent::{Arg, MessageId, Text};
@@ -14,9 +19,13 @@ use crate::ui_intent::{Arg, MessageId, Text};
 /// A step that the new kernel can't build, or a body it gives another shape.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Finding {
+    /// The step, or the feature that holds the body as it was saved
+    /// ([`solidcraft_engine::cmd::kept_body::KeptBody::base`], or the join that keeps it as one). Its
+    /// mark goes by this, as names repeat and change.
+    pub feature: u64,
     /// The step or the body, as the timeline and the browser name it.
     pub name: String,
-    /// The kernel's refusal, or what differs from the saved shape. For the report only.
+    /// The kernel's refusal, or what differs from the saved shape. For the report and the mark's tooltip.
     pub detail: String,
 }
 
@@ -41,6 +50,37 @@ pub struct State {
     said: BTreeMap<u64, Opened>,
     /// Whether the design of this session and revision has a rebuilt body to use, as last looked up.
     rebuilt: Cell<Option<(u64, u64, bool)>>,
+    /// What each design's steps and bodies are marked with. It outlasts the message.
+    marked: BTreeMap<u64, Marked>,
+    /// Counts what [`Self::marked`] was changed by, for the lists that keep what they drew.
+    revision: u64,
+    standing: Mutex<Option<(StandingKey, Arc<Standing>)>>,
+}
+
+impl State {
+    /// Goes up whenever a mark may have come or gone without the design changing.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+/// The findings of one design.
+enum Marked {
+    /// Each step with its definition as it was when it was said: once it is edited, what the new
+    /// kernel said of it no longer holds. Nor is it marked while it is suppressed or rolled back, as
+    /// no step is.
+    Steps(Vec<(Finding, FeatureKind)>),
+    Bodies(Vec<Finding>),
+}
+
+/// The design's session, revision and document, and [`State::revision`].
+type StandingKey = (u64, u64, usize, u64);
+
+/// The marks that still hold: why, by the feature's id.
+#[derive(Default)]
+struct Standing {
+    steps: BTreeMap<u64, String>,
+    bodies: BTreeMap<u64, String>,
 }
 
 /// Says how the design `uid` opened, while its tab is the one shown. A design that keeps its bodies
@@ -48,11 +88,103 @@ pub struct State {
 /// ([`replaces_status`]).
 pub fn say(app: &mut SolveApp, uid: u64, opened: Opened) {
     // What was said of designs closed since goes with them.
-    let closed: Vec<u64> = app.kernel_notices.said.keys().copied().filter(|uid| crate::documents::tab_for_uid(app, *uid).is_none()).collect();
-    for uid in closed {
-        app.kernel_notices.said.remove(&uid);
+    let known = |app: &SolveApp| app.kernel_notices.said.keys().chain(app.kernel_notices.marked.keys()).copied().collect::<Vec<_>>();
+    for uid in known(app) {
+        if crate::documents::tab_for_uid(app, uid).is_none() {
+            app.kernel_notices.said.remove(&uid);
+            app.kernel_notices.marked.remove(&uid);
+        }
     }
+    let marked = match &opened {
+        Opened::WithOldKernel { steps, .. } => {
+            let doc = crate::documents::render_owner(app, uid).map(|s| s.doc.clone());
+            let kind = |f: &Finding| doc.as_ref()?.feature(f.feature).map(|step| step.kind.clone());
+            Marked::Steps(steps.iter().filter_map(|f| Some((f.clone(), kind(f)?))).collect())
+        }
+        Opened::TookTooLong { .. } => Marked::Steps(Vec::new()),
+        Opened::OtherShape { bodies, .. } => Marked::Bodies(bodies.clone()),
+    };
+    app.kernel_notices.marked.insert(uid, marked);
     app.kernel_notices.said.insert(uid, opened);
+    app.kernel_notices.revision += 1;
+}
+
+/// The new kernel builds step `feature` of the design `uid` after all: its mark goes.
+pub fn builds(app: &mut SolveApp, uid: u64, feature: u64) {
+    if let Some(Marked::Steps(steps)) = app.kernel_notices.marked.get_mut(&uid) {
+        steps.retain(|(finding, _)| finding.feature != feature);
+        app.kernel_notices.revision += 1;
+    }
+}
+
+/// The marks of the design shown now that still hold, worked out once for each change of it.
+fn standing(app: &SolveApp) -> Option<Arc<Standing>> {
+    let session = &app.session;
+    let marked = app.kernel_notices.marked.get(&session.uid)?;
+    let key = (session.uid, session.revision, Arc::as_ptr(&session.doc) as usize, app.kernel_notices.revision);
+    let mut kept = app.kernel_notices.standing.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((was, standing)) = kept.as_ref()
+        && *was == key
+    {
+        return Some(standing.clone());
+    }
+    let mut standing = Standing::default();
+    match marked {
+        Marked::Steps(steps) => {
+            let built = session.doc.marker.unwrap_or(session.doc.features.len());
+            for (finding, was) in steps {
+                let step = session.doc.features.iter().take(built).find(|step| step.id == finding.feature);
+                if step.is_some_and(|step| !step.suppressed && step.kind == *was) {
+                    standing.steps.insert(finding.feature, finding.detail.clone());
+                }
+            }
+        }
+        Marked::Bodies(bodies) => {
+            let saved = session.kept_as_saved();
+            for finding in bodies {
+                if saved.iter().any(|k| k.base == finding.feature) || !session.one_body_as_saved(finding.feature).is_empty() {
+                    standing.bodies.insert(finding.feature, finding.detail.clone());
+                }
+            }
+        }
+    }
+    let standing = Arc::new(standing);
+    *kept = Some((key, standing.clone()));
+    Some(standing)
+}
+
+fn marked_line(id: &str, reason: &str) -> String {
+    solidcraft_ui_text::format(id, &[("reason", &crate::i18n::tr_diagnostic(reason))])
+}
+
+/// The new kernel can't build step `id`, which the design shown now has from the old one.
+pub(crate) fn marks_step(app: &SolveApp, id: u64) -> bool {
+    standing(app).is_some_and(|marks| marks.steps.contains_key(&id))
+}
+
+/// What the warning mark of step `id` says of it: why the new kernel can't build it.
+pub(crate) fn step_warning(app: &SolveApp, id: u64) -> Option<String> {
+    standing(app)?.steps.get(&id).map(|why| marked_line("kernel_notice.step_mark", why))
+}
+
+/// What the warning mark of `body` says of it: how the new kernel's shape differs from the saved one it shows.
+pub(crate) fn body_warning(app: &SolveApp, body: &ModelBody) -> Option<String> {
+    standing(app)?.bodies.get(&body.feature).map(|why| marked_line("kernel_notice.body_mark", why))
+}
+
+/// Adds [`step_warning`] to the step's tooltip, after a warning it has of its own.
+pub(crate) fn add_step_warning(app: &SolveApp, id: u64, mut tip: crate::ui_kit::StatusTip) -> crate::ui_kit::StatusTip {
+    if let Some(why) = step_warning(app, id) {
+        let line = solidcraft_ui_text::format("timeline.feature_warning", &[("message", &why)]);
+        tip.warning = Some(tip.warning.map_or(line.clone(), |own| format!("{own}\n{line}")));
+    }
+    tip
+}
+
+/// The first marked step in the history, which a click on the message's text goes to.
+pub(crate) fn first_step(app: &SolveApp) -> Option<u64> {
+    let marks = standing(app)?;
+    app.session.doc.features.iter().map(|f| f.id).find(|id| marks.steps.contains_key(id))
 }
 
 /// What there is to say of the design shown now.
@@ -140,8 +272,22 @@ pub(crate) fn respond(app: &mut SolveApp, key: &str) -> bool {
             false
         }
         ("use_rebuilt", _) => {
-            changed = offers_rebuilt(app) && app.run_heavy("timeline.use_rebuilt", serde_json::json!({})).is_ok();
+            let offered = offers_rebuilt(app);
+            // The app's own message would come up while this one's work still runs, with the same
+            // button. Before the command, so that what it reports stays.
+            if replaces_status(app) {
+                app.status = None;
+                app.status_use_rebuilt = false;
+            }
+            changed = offered && app.run_heavy("timeline.use_rebuilt", serde_json::json!({})).is_ok();
             changed
+        }
+        ("show", _) => {
+            if let Some(step) = first_step(app) {
+                let item = crate::ui_kit::Item::action("ui.findTimeline", "", "").with(serde_json::json!({ "feature": step }));
+                crate::context_menu::run_item(app, &item, egui::Pos2::ZERO);
+            }
+            false
         }
         ("dismiss", _) => {
             // Closed with it, or it would come up now.
@@ -171,7 +317,7 @@ mod tests {
     const USE_REBUILT: &str = "Use Rebuilt Body";
 
     fn finding(name: &str, detail: &str) -> Finding {
-        Finding { name: name.into(), detail: detail.into() }
+        Finding { feature: 0, name: name.into(), detail: detail.into() }
     }
 
     fn old_kernel(steps: Vec<Finding>) -> Opened {
@@ -327,6 +473,72 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(h.app.session.kept_as_saved().is_empty() && current(&h.app).is_none(), "the rebuilt body, and answered");
+    }
+
+    #[test]
+    fn use_rebuilt_body_leaves_no_second_message_up_while_it_computes() {
+        let mut h = kept_plate();
+        let uid = h.app.session.uid;
+        say(&mut h.app, uid, other_shape(vec![finding("Body1", "smaller")]));
+        h.frames(3);
+        assert!(h.app.status.is_some(), "the app's own is still there, behind this one");
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let (gate, held) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(held)));
+        click(&mut h, USE_REBUILT);
+        assert!(!h.app.session.kept_as_saved().is_empty(), "still computing");
+        let shown = feed(&mut h);
+        assert!(!shown.contains("notices/kernel:") && !shown.contains("notices/status:"), "{shown}");
+        h.app.apply_gate = None;
+        gate.send(()).unwrap();
+        for _ in 0..2000 {
+            if h.app.session.kept_as_saved().is_empty() {
+                break;
+            }
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(h.app.session.kept_as_saved().is_empty(), "the rebuilt body");
+    }
+
+    #[test]
+    fn a_body_kept_as_saved_is_marked_in_the_browser_until_the_rebuilt_one_is_used() {
+        let mut h = kept_plate();
+        let (uid, base) = (h.app.session.uid, h.app.session.kept_as_saved()[0].base);
+        let warning = |h: &Harness| {
+            let state = h.app.session.model.state();
+            crate::browser_defects::body_row_tip(&h.app, state.body("Body1").unwrap()).and_then(|tip| tip.warning)
+        };
+        let before = warning(&h);
+        let differs = Finding { feature: base, name: "Body1".into(), detail: "100 mm³ saved, 90 mm³ now".into() };
+        say(&mut h.app, uid, other_shape(vec![differs]));
+        respond(&mut h.app, "dismiss");
+        h.frames(3);
+        let marked = warning(&h).unwrap();
+        assert!(marked.ends_with("different shape than it was saved with: 100 mm³ saved, 90 mm³ now"), "{marked}");
+        h.app.run("timeline.use_rebuilt", json!({})).unwrap();
+        assert_eq!(warning(&h), before, "the rebuilt body has none");
+    }
+
+    #[test]
+    fn a_click_on_the_message_goes_to_the_first_step_that_failed() {
+        let mut h = harness(old_kernel(vec![]));
+        h.app.run("solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10})).unwrap();
+        let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+        let [first, second] = ids.as_slice() else { panic!("{ids:?}") };
+        let uid = h.app.session.uid;
+        // Said in another order than the history's.
+        let steps = [second, first].map(|id| Finding { feature: *id, name: "Box".into(), detail: "refused".into() });
+        assert_eq!(first_step(&h.app), None);
+        say(&mut h.app, uid, old_kernel(steps.to_vec()));
+        h.frames(3);
+        assert!(feed(&mut h).contains("/show\""), "the message offers it");
+        h.app.run("select.set", json!({"items": []})).unwrap();
+        let text = rect_of("toast:kernel").unwrap().min + egui::vec2(40.0, 14.0);
+        h.step(&json!({"click": [text.x, text.y]})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Feature { id: *first }]);
+        assert!(current(&h.app).is_some(), "and stays up");
     }
 
     #[test]
