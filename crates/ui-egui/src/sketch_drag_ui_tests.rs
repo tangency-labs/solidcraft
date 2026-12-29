@@ -952,8 +952,13 @@ fn point_beside_a_block() -> Harness {
 
 /// Drags `free` to `to` and lets go there; what it had snapped to just before.
 fn drag_free_to(h: &mut Harness, to: Vec2) -> Option<crate::drag_snap::Snap> {
+    let b = screen(h, to.x, to.y);
+    drag_free_to_screen(h, b)
+}
+
+fn drag_free_to_screen(h: &mut Harness, b: egui::Pos2) -> Option<crate::drag_snap::Snap> {
     let from = point(h, "free");
-    let (a, b) = (screen(h, from.x, from.y), screen(h, to.x, to.y));
+    let a = screen(h, from.x, from.y);
     let mut path = vec![a];
     path.extend(steps(a, b, 6));
     press_and_move(h, &path);
@@ -1031,4 +1036,114 @@ fn a_model_snap_reuses_the_projection_and_leaves_other_drags_alone() {
     assert!(matches!(&snap.target, crate::drag_snap::Target::Point(id) if id != "origin"), "{snap:?}");
     let after = sketch_counts(&h);
     assert_eq!((after.2, after.3), (links, constraints + 1), "tied to the projection that was there");
+}
+
+/// An edge that stands square to the sketch projects to a single point, which has no middle to tie
+/// to: its middle is no target. The point goes where the pointer is, and nothing is refused.
+#[test]
+fn the_middle_of_an_edge_square_to_the_sketch_is_no_target() {
+    let mut h = point_beside_a_block();
+    h.call("ui.camera", json!({"target":[10,0,2],"yaw":-1.1,"pitch":0.6,"distance":50}));
+    h.frames(3);
+    let counts = sketch_counts(&h);
+    let [x, y] = h.at(&json!({"world": [20, 0, 2.5]})).expect("the upright edge's middle is on screen");
+    let to = egui::pos2(x as f32, y as f32);
+    let rect = h.app.viewport.rect.expect("a visible viewport");
+    let proj = crate::viewport::projection(&h.app, rect);
+    assert!(
+        crate::viewport::pick(&h.app, &proj, to).iter().any(|hit| matches!(hit, crate::viewport::Hit::Edge { .. })),
+        "the pointer is on the edge"
+    );
+    let snap = drag_free_to_screen(&mut h, to);
+    assert!(!matches!(snap.as_ref().map(|s| &s.target), Some(crate::drag_snap::Target::Model(_))), "{snap:?}");
+    assert_eq!(sketch_counts(&h), counts, "nothing projected");
+    assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "{:?}", h.app.status);
+    assert!(point(&h, "free").dist(Vec2::new(20.0, 0.0)) > 0.5, "not at the edge's foot: {:?}", point(&h, "free"));
+}
+
+/// Two blocks of the same outline, one on the other, with the lower one's front edge projected: the
+/// upper one's corners and edges project to the same places, but the projection does not follow
+/// them. A drag to the lower block takes what is there; one to the upper block projects its own.
+#[test]
+fn a_model_snap_is_tied_to_a_projection_of_the_same_edge_only() {
+    use crate::drag_snap::{Target, model::Part};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    run(&mut h, "solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Lower"}));
+    run(&mut h, "solid.box", json!({"corner":[0,0,5],"length":20,"width":10,"height":5,"operation":"new","body_name":"Upper"}));
+    run(&mut h, "sketch.create", json!({"plane":"XY"}));
+    run(&mut h, "sketch.point", json!({"point":[-8,-6],"id":"free"}));
+    run(&mut h, "sketch.options", json!({"snap":false}));
+    run(&mut h, "sketch.project", json!({"refs":[{"edge":[10,0,0],"body":"Lower"}]}));
+    h.call("ui.camera", json!({"target":[10,0,5],"yaw":-1.1,"pitch":0.6,"distance":60}));
+    h.frames(3);
+    let on_screen = |h: &mut Harness, at: [f64; 3]| {
+        let [x, y] = h.at(&json!({"world": at})).expect("on screen");
+        egui::pos2(x as f32, y as f32)
+    };
+    // What the model offers there when the sketch itself offers nothing.
+    let offered = |h: &mut Harness, at: [f64; 3]| {
+        let pointer = on_screen(h, at);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("a visible viewport"));
+        let st = crate::open_meshing::shown_world(&h.app);
+        let ss = st.sketch(h.app.session.active_sketch.expect("sketch mode")).expect("the sketch");
+        let mi = ss.sketch.point_index("free").expect("the point");
+        let place = (mi, Vec2::new(at[0], at[1]));
+        crate::drag_snap::model::reset();
+        let snap = crate::drag_snap::model::or_model(&h.app, &proj, pointer, &ss.sketch, &ss.plane, place, None, 0.1);
+        snap.unwrap_or_else(|| panic!("{at:?}: a snap")).target
+    };
+    let new = |target: &Target, part: fn(&Part) -> bool| matches!(target, Target::Model(t) if t.body == "Upper" && part(&t.part));
+    let corner = offered(&mut h, [20.0, 0.0, 10.0]);
+    assert!(new(&corner, |p| *p == Part::Corner), "{corner:?}");
+    let middle = offered(&mut h, [10.0, 0.0, 10.0]);
+    assert!(new(&middle, |p| matches!(p, Part::Middle(_))), "{middle:?}");
+    let edge = offered(&mut h, [5.0, 0.0, 10.0]);
+    assert!(new(&edge, |p| matches!(p, Part::Edge(_))), "{edge:?}");
+    for (at, held) in [([20.0, 0.0, 0.0], "corner"), ([10.0, 0.0, 0.0], "middle"), ([5.0, 0.0, 0.0], "edge")] {
+        let target = offered(&mut h, at);
+        let same = match held {
+            "corner" => matches!(target, Target::Point(_)),
+            "middle" => matches!(target, Target::Mid(_)),
+            _ => matches!(target, Target::On(_)),
+        };
+        assert!(same, "{held}: {target:?}");
+    }
+}
+
+/// Two blocks above each other, the lower one's corner or front edge projected already. A point let
+/// go on the upper one's corner or middle is tied to a projection of the upper one.
+#[test]
+fn a_point_let_go_on_a_body_is_tied_to_that_body() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    for (held, at) in [(json!({"vertex":[20,0,0],"body":"Block"}), [20.0, 0.0, 35.0]), (json!({"edge":[10,0,0],"body":"Block"}), [10.0, 0.0, 35.0])] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        run(&mut h, "solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Block"}));
+        run(&mut h, "solid.box", json!({"corner":[0,0,30],"length":20,"width":10,"height":5,"operation":"new","body_name":"Upper"}));
+        run(&mut h, "sketch.create", json!({"plane":"XY"}));
+        run(&mut h, "sketch.point", json!({"point":[-8,-6],"id":"free"}));
+        run(&mut h, "sketch.options", json!({"snap":false}));
+        run(&mut h, "sketch.project", json!({"refs":[held]}));
+        h.call("ui.view", json!({"view":"iso"}));
+        h.app.cam.distance = 150.0;
+        h.frames(3);
+        let [x, y] = h.at(&json!({"world": at})).expect("on screen");
+        let snap = drag_free_to_screen(&mut h, egui::pos2(x as f32, y as f32)).expect("a snap");
+        assert!(matches!(&snap.target, crate::drag_snap::Target::Model(t) if t.body == "Upper"), "{held}: {snap:?}");
+        assert!(point(&h, "free").dist(Vec2::new(at[0], at[1])) < 1e-6, "{held}: {:?}", point(&h, "free"));
+
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.expect("sketch mode")).expect("the sketch");
+        assert_eq!(sk.links.len(), 2, "{held}: the upper body is projected as well");
+        assert_eq!(sk.links[1].source.bodies(), ["Upper"], "{held}: {:?}", sk.links[1].source);
+        let free = sk.point_index("free").expect("the point");
+        let upper = Some(sk.links[1].id.as_str());
+        let tied = |c: &ConstraintKind| match *c {
+            ConstraintKind::Coincident { p, q } if p == free => sk.points[q].link.as_deref() == upper,
+            ConstraintKind::Coincident { p, q } if q == free => sk.points[p].link.as_deref() == upper,
+            ConstraintKind::Midpoint { p, l } => p == free && sk.curves[l].link.as_deref() == upper,
+            _ => false,
+        };
+        assert!(sk.constraints.iter().any(|c| tied(&c.kind)), "{held}: {:?}", sk.constraints);
+    }
 }

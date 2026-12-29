@@ -34,26 +34,33 @@ pub struct ModelTarget {
     pub part: Part,
 }
 
+/// What the sketch can do with a target: whether it can hold a projection of it, and the projected
+/// references that show it already.
+#[derive(Clone, Default)]
+struct Held {
+    can_link: bool,
+    links: Vec<String>,
+}
+
 thread_local! {
-    /// The last target asked about, and whether the sketch can hold a projection of it: the answer
-    /// takes the kernel in a sketch edited in place, and a drag asks again every frame.
-    static LINKS: RefCell<Option<(ModelTarget, bool)>> = const { RefCell::new(None) };
+    /// The last target asked about, and its answer: that takes the kernel, and a drag asks again
+    /// every frame.
+    static HELD: RefCell<Option<(ModelTarget, Held)>> = const { RefCell::new(None) };
 }
 
-pub(super) fn reset() {
-    LINKS.with(|l| *l.borrow_mut() = None);
+pub(crate) fn reset() {
+    HELD.with(|l| *l.borrow_mut() = None);
 }
 
-fn can_link(app: &SolveApp, t: &ModelTarget) -> bool {
-    if let Some(known) = LINKS.with(|l| l.borrow().as_ref().filter(|(x, _)| x == t).map(|x| x.1)) {
+fn held(app: &SolveApp, t: &ModelTarget) -> Held {
+    if let Some(known) = HELD.with(|l| l.borrow().as_ref().filter(|(x, _)| x == t).map(|x| x.1.clone())) {
         return known;
     }
-    let can = match t.part {
-        Part::Corner => app.session.can_link_sketch_vertex(&t.body, t.at),
-        Part::Middle(_) | Part::Edge(_) => app.session.can_link_sketch_edge(&t.body, t.at),
-    };
-    LINKS.with(|l| *l.borrow_mut() = Some((t.clone(), can)));
-    can
+    let edge = t.part != Part::Corner;
+    let can_link = if edge { app.session.can_link_sketch_edge(&t.body, t.at) } else { app.session.can_link_sketch_vertex(&t.body, t.at) };
+    let held = Held { can_link, links: app.session.sketch_links_to(&t.body, t.at, edge) };
+    HELD.with(|l| *l.borrow_mut() = Some((t.clone(), held.clone())));
+    held
 }
 
 /// The snap of a dragged point (index `mi`, `p` on the sketch plane) with the pointer at `pointer`
@@ -86,7 +93,8 @@ pub fn or_model(
 }
 
 /// The corner, middle or edge of the model under the pointer, and where it projects to on the
-/// sketch plane.
+/// sketch plane. A corner or a middle is aimed at, so it is a target however far off the plane it
+/// lies, as a corner is while drawing (`sketch_tools::refine_snap`).
 fn under(app: &SolveApp, proj: &Proj, pointer: Pos2, plane: &Plane, p: Vec2, mm_px: f64) -> Option<(ModelTarget, Vec2)> {
     let hits = crate::viewport::pick(app, proj, pointer);
     if let Some((body, point)) = hits.iter().find_map(|h| match h {
@@ -100,7 +108,7 @@ fn under(app: &SolveApp, proj: &Proj, pointer: Pos2, plane: &Plane, p: Vec2, mm_
         _ => None,
     })?;
     let near = proj.to_screen(mid).is_some_and(|m| f64::from(crate::viewport::seg_dist(pointer, m, m)) <= POINT_PX);
-    if near && is_straight(app, body, index) {
+    if near && has_middle(app, plane, body, index) {
         return Some((ModelTarget { body: body.clone(), at: mid, part: Part::Middle(index) }, plane.to_local(mid)));
     }
     // A drag crosses many edges. One that lies off the plane of a tilted sketch would pull the
@@ -109,19 +117,25 @@ fn under(app: &SolveApp, proj: &Proj, pointer: Pos2, plane: &Plane, p: Vec2, mm_
     (at.dist(p) <= CURSOR_PX * mm_px).then(|| (ModelTarget { body: body.clone(), at: mid, part: Part::Edge(index) }, at))
 }
 
-fn is_straight(app: &SolveApp, body: &str, index: usize) -> bool {
-    crate::open_meshing::shown_world(app).body(body).is_some_and(|b| solidcraft_kernel::datum::edge_line(&b.body, index).is_ok())
+/// Whether the edge is straight and projects to a line on the sketch plane, whose middle a point can
+/// be tied to. One that stands square to the plane projects to a single point.
+fn has_middle(app: &SolveApp, plane: &Plane, body: &str, index: usize) -> bool {
+    crate::open_meshing::shown_world(app).body(body).is_some_and(|b| {
+        let end = |v: u32| b.body.vertex_point(v as usize).map(|p| plane.to_local(p));
+        let ends = b.body.topology().edge_vertices(index).and_then(|[a, z]| end(a).zip(end(z)));
+        ends.is_some_and(|(a, z)| a.dist(z) > 1e-6) && solidcraft_kernel::datum::edge_line(&b.body, index).is_ok()
+    })
 }
 
 /// The snap to `t`, which projects to `at`. A projection of it that the sketch already holds is
 /// the target itself; none where the point is tied to that already.
 fn snap_to(app: &SolveApp, sk: &Sketch, mi: usize, p: Vec2, t: ModelTarget, at: Vec2, mm_px: f64) -> Option<Snap> {
     let point = sk.points.get(mi)?.id.clone();
-    // Half a pixel: the edge's place under the pointer is read from its drawn line.
-    let close = 0.5 * mm_px;
-    let linked = |link: &Option<String>| link.is_some();
+    let Held { can_link, links } = held(app, &t);
+    let shows = |link: &Option<String>| link.as_ref().is_some_and(|l| links.contains(l));
+    let curves = || sk.curves.iter().enumerate().filter(|(_, c)| shows(&c.link));
     let target = match t.part {
-        Part::Corner => match sk.points.iter().enumerate().find(|(_, q)| linked(&q.link) && q.pos.dist(at) <= 1e-6) {
+        Part::Corner => match sk.points.iter().enumerate().find(|(_, q)| shows(&q.link) && q.pos.dist(at) <= 1e-6) {
             Some((ti, _)) if super::already_coincident(sk, mi, ti) => return None,
             Some((_, q)) => Target::Point(q.id.clone()),
             None => Target::Model(t),
@@ -131,23 +145,23 @@ fn snap_to(app: &SolveApp, sk: &Sketch, mi: usize, p: Vec2, t: ModelTarget, at: 
                 CurveKind::Line { a, b } => sk.point(*a).zip(sk.point(*b)).map(|(a, b)| (a + b) * 0.5),
                 _ => None,
             };
-            match sk.curves.iter().enumerate().find(|(_, c)| linked(&c.link) && middle(&c.kind).is_some_and(|m| m.dist(at) <= 1e-6)) {
+            match curves().find(|(_, c)| middle(&c.kind).is_some_and(|m| m.dist(at) <= 1e-6)) {
                 Some((ci, _)) if super::already_midpoint(sk, mi, ci) => return None,
                 Some((_, c)) => Target::Mid(c.id.clone()),
                 None => Target::Model(t),
             }
         }
         Part::Edge(_) => {
-            let held = |i: usize| sk.shape(i).is_some_and(|s| s.dist(at) <= close);
-            if sk.curves.iter().enumerate().any(|(i, c)| linked(&c.link) && held(i) && super::already_on_curve(sk, mi, i)) {
-                return None;
+            // Half a pixel: the edge's place under the pointer is read from its drawn line.
+            let near = |i: usize| sk.shape(i).map(|s| s.dist(at)).filter(|d| *d <= 0.5 * mm_px);
+            match curves().filter_map(|(i, c)| near(i).map(|d| (d, i, c))).min_by(|a, b| a.0.total_cmp(&b.0)) {
+                Some((_, i, _)) if super::already_on_curve(sk, mi, i) => return None,
+                Some((_, _, c)) => Target::On(c.id.clone()),
+                None => Target::Model(t),
             }
-            Target::Model(t)
         }
     };
-    if let Target::Model(t) = &target
-        && !can_link(app, t)
-    {
+    if matches!(target, Target::Model(_)) && !can_link {
         return None;
     }
     Some(Snap { point, at, offset: at - p, target, guides: Vec::new(), align_targets: Vec::new() })
