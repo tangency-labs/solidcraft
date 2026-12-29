@@ -1008,6 +1008,7 @@ fn session_refusal_in(
                 Some(SizedFailure::Trim) => Some(RoomReason::PastFacesNotBuilt),
                 Some(SizedFailure::CornerVertex) => Some(RoomReason::PastFacesCornerNotBuilt),
                 Some(SizedFailure::SideFace) => Some(RoomReason::PastFacesEndNotBuilt),
+                None if s.want_of_room_sized() => Some(RoomReason::RailLeavesFaceAtEnd),
                 None => reason.and_then(room_reason),
             };
             let site = s.error_site();
@@ -3719,13 +3720,16 @@ fn overflow_first_split(
         };
         // (#10843) an edge whose blend alone fails (a corner arc of a plate's outline, whose
         // trace alone has no section where it runs on into unblended sides) is not classified:
-        // it goes as the first call, which blended it with the others, found it
+        // it goes as the first call, which blended it with the others, found it. A failure that
+        // was only given a size is one too
         let mut unclassified = false;
         let classification =
             b.with_rollback_untouched(|probe| pass(k, probe, alone, &mut stopped), |_| false)?;
         match classification {
-            Err(Refused::Error(Error::BlendFailed { class, .. }))
-                if stopped.overflow.is_none() && !class.is_refusal() =>
+            Err(Refused::Error(why))
+                if stopped.overflow.is_none()
+                    && (why.is_a_failure_given_a_size()
+                        || matches!(&why, Error::BlendFailed { class, .. } if !class.is_refusal())) =>
             {
                 unclassified = true;
             }
@@ -3837,8 +3841,12 @@ fn overflow_first_split(
     let first = match pass_or_refuse(k, &mut fresh, lead_pass)? {
         Ok(made) => made.faces,
         // carried on straight past its end, the round going first can miss the face it is to end
-        // on, where the pick it runs on into turns away: the ball rolled along both does not
-        Err(no_room @ (Error::NoRoom | Error::NoRoomBecause { .. })) => {
+        // on, where the pick it runs on into turns away: the ball rolled along both does not.
+        // That refusal can have been given a size since (#10843)
+        Err(no_room)
+            if matches!(no_room, Error::NoRoom | Error::NoRoomBecause { .. })
+                || no_room.is_no_room_given_a_size() =>
+        {
             let Some((whole, log)) = whole else {
                 return Ok(Err(no_room));
             };
@@ -7792,16 +7800,9 @@ fn blend_routes(
     // whether the blend beside a wall was refused with pieces of its edges left to join (#39360)
     let pieces_missed = std::cell::Cell::new(false);
     // (the second is the first given a size, #10843)
-    let no_room = blended.as_ref().is_err_and(|refused| {
-        refused.is_no_room()
-            || matches!(
-                refused,
-                Error::TooLarge {
-                    why: Some(RoomReason::PastFaces),
-                    ..
-                }
-            )
-    });
+    let no_room = blended
+        .as_ref()
+        .is_err_and(|refused| refused.is_no_room() || refused.is_no_room_given_a_size());
     let blended = match blended {
         // (not upstream, tangency-labs/solidcore#3466) a convex blend refused because its
         // contact line on a flat face runs off it into a wall standing on that face, or because
@@ -7823,14 +7824,13 @@ fn blend_routes(
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
                 && (refused.is_no_room()
+                    || refused.is_no_room_given_a_size()
                     || matches!(
                         refused,
                         Error::FaceClosesToPoint { .. }
                             | Error::TooLarge {
                                 why: Some(
-                                    RoomReason::RunsIntoMaterial
-                                        | RoomReason::PastFaces
-                                        | RoomReason::OverflowKeepsNothing
+                                    RoomReason::RunsIntoMaterial | RoomReason::OverflowKeepsNothing
                                 ),
                                 ..
                             }
@@ -8632,6 +8632,7 @@ fn blend_routes(
                 && edges.len() > 1
                 && (refused.is_generic_kernel_failure()
                     || matches!(refused, Error::BlendFailed { .. })
+                    || refused.is_a_failure_given_a_size()
                     || refused_as_mixed_corner(&refused))
                 && !estimated_sizes() =>
         {

@@ -74,11 +74,18 @@ fn a_failure_given_a_size_is_known_by_the_refusal_s_own_reason() {
     for why in [
         None,
         Some(R::RailLeavesFace),
+        Some(R::RailLeavesFaceAtEnd),
         Some(R::FaceConsumed),
         Some(R::CornerNotBuilt),
         Some(R::PastFaces),
     ] {
         assert!(!refused(why).is_a_failure_given_a_size(), "{why:?}");
+        // a want of room given a size is one still, for whoever builds such a blend another way
+        assert_eq!(
+            refused(why).is_no_room_given_a_size(),
+            matches!(why, Some(R::PastFaces | R::RailLeavesFaceAtEnd)),
+            "{why:?}"
+        );
         assert_eq!(
             why.is_some_and(R::sized_on_its_faces),
             why == Some(R::PastFaces)

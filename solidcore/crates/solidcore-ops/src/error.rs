@@ -875,6 +875,22 @@ impl Error {
         )
     }
 
+    /// True for a blend refused for want of room ([`Error::is_no_room`]) whose refusal was given a
+    /// size (#10843): a caller with another way to build a blend that has no room takes it for these
+    /// too. Pinned by `an_arc_too_tight_for_a_round_alone_is_rounded_with_its_chain`,
+    /// `a_round_past_a_low_end_goes_round_the_corner_before_it` and
+    /// `a_slanted_end_of_a_rounded_slope_rounds_at_every_size`: without it, those rounds are refused.
+    #[must_use]
+    pub const fn is_no_room_given_a_size(&self) -> bool {
+        matches!(
+            self,
+            Error::TooLarge {
+                why: Some(RoomReason::PastFaces | RoomReason::RailLeavesFaceAtEnd),
+                ..
+            }
+        )
+    }
+
     /// True for a blend refused as too large ([`Error::TooLarge`]) by a failure that was only given
     /// a size: its trim past its faces, or a corner or an end there, could not be built, and the
     /// size is that at which it stays on its faces. The kernel found no want of room, so a caller
@@ -2244,6 +2260,11 @@ pub enum RoomReason {
     BallDoesNotFit,
     /// A contact line leaves the face it rolls on.
     RailLeavesFace,
+    /// A contact line leaves the face it rolls on where the blend ends: a want of room the kernel
+    /// finds there with no size, given the size under which the blend stays on its faces (#10843).
+    /// Callers that build a blend with no room another way take it as they take that refusal
+    /// ([`Error::is_no_room_given_a_size`]).
+    RailLeavesFaceAtEnd,
     /// The blends take the whole of a face they roll on.
     FaceConsumed,
     /// One blend's contact line runs inside the band another takes off a face they share.
@@ -2329,7 +2350,9 @@ impl RoomReason {
     pub const fn words(self) -> &'static str {
         match self {
             RoomReason::BallDoesNotFit => "the rolling ball does not fit a face it rolls on",
-            RoomReason::RailLeavesFace => "a contact line leaves the face it rolls on",
+            RoomReason::RailLeavesFace | RoomReason::RailLeavesFaceAtEnd => {
+                "a contact line leaves the face it rolls on"
+            }
             RoomReason::FaceConsumed => "the blends take the whole of a face they roll on",
             RoomReason::BandsOverlap => {
                 "one blend runs inside the band another takes off a face they share"
@@ -2409,7 +2432,9 @@ impl RoomReason {
         }
         match self {
             RoomReason::BallDoesNotFit => "the chamfer's offset does not fit a face it runs along",
-            RoomReason::RailLeavesFace => "the chamfer's contact line leaves the face it runs along",
+            RoomReason::RailLeavesFace | RoomReason::RailLeavesFaceAtEnd => {
+                "the chamfer's contact line leaves the face it runs along"
+            }
             RoomReason::FaceConsumed => "the chamfers take the whole of a face they run along",
             RoomReason::BallsFold => "the chamfer's offsets fold over each other along the edge",
             RoomReason::OffsetCollapses => {

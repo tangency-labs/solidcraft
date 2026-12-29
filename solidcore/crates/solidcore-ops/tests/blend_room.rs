@@ -4692,7 +4692,7 @@ fn a_round_into_a_tall_round_end_names_where_it_stays_on_its_faces() {
     for r in [3.5, 5.0] {
         let b = slab_ending_in(|k| create_cylinder(k, Vec3::new(40.0, 1.5, 0.0), 1.5, 16.0));
         let (size, why) = round_front_top_refused(&b, r);
-        assert_eq!(why, Some(RoomReason::RailLeavesFace), "r {r}");
+        assert_eq!(why, Some(RoomReason::RailLeavesFaceAtEnd), "r {r}");
         assert!(2.98 < size && size < 3.0, "r {r}: {size}");
     }
 }

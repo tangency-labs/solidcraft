@@ -426,6 +426,9 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        // a blend that failed, whatever size it was given since (#10843): the wall is not why.
+        // Pinned by `a_slanted_end_of_a_rounded_slope_rounds_at_every_size`
+        Err(e) if e.is_a_failure_given_a_size() => return Ok(Through::Refused),
         Err(Error::TooLarge { why, at, .. }) => return Ok(Through::TooLarge { why, at }),
         // no room, with its reason, and the edge where the kernel names one
         Err(Error::NoRoomBecause { why, at, .. }) => {

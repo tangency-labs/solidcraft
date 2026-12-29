@@ -200,6 +200,11 @@ pub fn sized_failure(comment: &str) -> Option<SizedFailure> {
     }
 }
 
+/// The comment of the refusal of a round whose contact line passes over the whole of the closed face
+/// it ends on (#33590), noted with no size; `FilletExecutive::refuse_corner_past_its_fit` sizes it
+/// (#10843).
+const END_PASSES_OVER_ITS_FACE: &str = "Fillet Error: the blend's contact line passes over the whole of the face the blend ends on, so no section of that face ends it (the blend is larger than the faces allow)";
+
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1865,7 +1870,7 @@ fn end_missing_its_closed_end_face(
         location,
         crate::blend::fillet_geom::p1::FilStatus::Failure,
         crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
-        Some("Fillet Error: the blend's contact line passes over the whole of the face the blend ends on, so no section of that face ends it (the blend is larger than the faces allow)"),
+        Some(END_PASSES_OVER_ITS_FACE),
     );
     executive.error.no_room = Some(NoRoomReason::EndPassesOverEndFace);
     let mut failure = crate::error::Failure::new(
@@ -4893,6 +4898,25 @@ impl<'target> FilletSession<'target> {
         (error.code == crate::blend::fillet_geom::p1::FilletErrorType::NoRoom as i32)
             .then(|| sized_failure(&error.comment))
             .flatten()
+    }
+
+    /// Not the fork's (#10843): whether the session's refusal is a want of room at a blend's end, found
+    /// there with no size, that was given the size at which the blend stays on its faces
+    /// (`FilletExecutive::refuse_corner_past_its_fit`, which keeps its words). Asked of a refusal
+    /// that carries a size: without one, the same words are the refusal as it was found.
+    #[must_use]
+    pub fn want_of_room_sized(&self) -> bool {
+        use crate::blend::blend_corner::end::END_RUNS_ON_PAST_END_FACE;
+        use crate::blend::fillet_executive::{p3::END_TAKES_THE_OPEN_TURN, NoRoomReason};
+        let error = &self.executive.error;
+        error.code == crate::blend::fillet_geom::p1::FilletErrorType::NoRoom as i32
+            && error.no_room_reason() == Some(NoRoomReason::RailLeavesFace)
+            && [
+                END_TAKES_THE_OPEN_TURN,
+                END_RUNS_ON_PAST_END_FACE,
+                END_PASSES_OVER_ITS_FACE,
+            ]
+            .contains(&error.comment.as_str())
     }
 
     /// `GetFitRadius`, `GetFitEdge`, `GetFitKind` (the fork's, tangency-labs/smlib#79

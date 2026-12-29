@@ -120,7 +120,7 @@ pub(super) fn caught<T>(result: Result<T>) -> Result<Result<T>> {
 /// The comment of the refusal of a blend whose ends take all of the turn its end face leaves
 /// open (#33590, [`FilletExecutive::calculate_corner_edges`]), noted at no corner and with no
 /// size; `FilletExecutive::refuse_corner_past_its_fit` sizes it (#10843).
-const END_TAKES_THE_OPEN_TURN: &str = "Fillet Error: a blend's contact line runs past the other side of the face the blend ends on (its end would take all of the turn that face leaves open: the blend is larger than the faces allow)";
+pub(super) const END_TAKES_THE_OPEN_TURN: &str = "Fillet Error: a blend's contact line runs past the other side of the face the blend ends on (its end would take all of the turn that face leaves open: the blend is larger than the faces allow)";
 
 /// [`caught`] of a corner's vertex geometry, except that a refusal the corner made, with
 /// its typed cause ([`crate::error::blend::BlendFailure::NoRoom`], its error info and fit

@@ -9861,7 +9861,7 @@ fn a_round_past_the_arc_it_ends_on_names_the_size_that_builds() {
             Err(Error::TooLarge {
                 size,
                 kind: FitKind::Radius,
-                why: Some(solidcore_ops::RoomReason::RailLeavesFace),
+                why: Some(solidcore_ops::RoomReason::RailLeavesFaceAtEnd),
                 builds: true,
                 ..
             }) => named.push(size),
