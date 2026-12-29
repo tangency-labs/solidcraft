@@ -95,12 +95,16 @@ fn a_failed_feature_is_marked_in_the_history_grid() {
     assert_eq!(got, want, "an error mark on each failed feature and on no other");
 }
 
-/// The sample with `names` marked as steps the new geometry kernel can't build (#42580).
+/// The sample, its fillet's body picked by name, with `names` marked as steps the new geometry kernel
+/// can't build (#42580).
 fn sample_with_the_old_kernel(names: &[&str]) -> SolveApp {
     use crate::kernel_notice::{Finding, Opened, say};
     crate::i18n::install();
     let mut s = solidcraft_engine_app::session();
-    s.run_script(&solidcraft_engine::sample::script()).unwrap();
+    let mut script = solidcraft_engine::sample::script();
+    let commands = script["commands"].as_array_mut().unwrap();
+    commands.iter_mut().find(|c| c["command"] == "solid.fillet").unwrap()["params"]["body"] = json!("Plate");
+    s.run_script(&script).unwrap();
     let mut app = SolveApp::new(s, crate::Services::default());
     let step = |name: &&str| {
         let feature = app.session.doc.find_feature(name).unwrap().id;
@@ -158,7 +162,7 @@ fn a_step_loses_the_new_kernels_mark_when_it_is_edited_or_builds_and_keeps_it_by
     assert_eq!(marks(&app), [true, false]);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(marks(&app), [true, true]);
-    app.run("timeline.edit", json!({"feature": extrude, "set": {"distance": "15 mm"}})).unwrap();
+    app.run("timeline.edit", json!({"feature": extrude, "set": {"extent.distance": "15 mm"}})).unwrap();
     assert_eq!(marks(&app), [false, true], "edited: what was said of it no longer holds");
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(marks(&app), [true, true], "and holds again");
