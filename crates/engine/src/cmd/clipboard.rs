@@ -284,12 +284,7 @@ fn base_plane(mut plane: &mut PlaneRef) -> &mut PlaneRef {
 
 /// Origin planes become explicit planes so a translation can move them.
 pub(in crate::cmd) fn explicit_planes(plane: &mut PlaneRef) {
-    let base = base_plane(plane);
-    if let PlaneRef::Origin { name } = base
-        && let Some(plane) = cad_values::Plane::named(name)
-    {
-        *base = PlaneRef::Custom { plane };
-    }
+    plane.make_origin_explicit();
 }
 
 /// The placement slot of a construction plane left behind. It is empty for a live reference.
@@ -533,6 +528,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 Some((bodies.get(body)?.clone(), with.unwrap_or(m)))
             })
             .collect();
+        // An edit pasted without its body acts on the original again: the offset of the paste says
+        // where, as a split's second cut beside its first.
+        let again = f.kind.edits_in_body_frame() && f.kind.bodies_picked_on().first().is_some_and(|body| !bodies.contains_key(*body));
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
         let (participants, left) = pasted_participants(s, &f, comp, &bodies, &renames);
@@ -771,7 +769,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
                 explicit_planes(plane);
             }
-            kind.transform_geometry_with_bodies(&m, &body_moved);
+            if again {
+                kind.transform_geometry(&m);
+            } else {
+                kind.transform_geometry_with_bodies(&m, &body_moved);
+            }
             // A hole, cylinder or cone placed from the design's origin or an axis (#33236) moves
             // with its copy as a Move takes it: its references carry the paste's map, composed
             // onto any frame a Move into a placed component gave them (#34880 review).
@@ -821,6 +823,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(nf) = doc.feature_mut(id) {
             nf.body_names = copied_names;
             nf.face_names = face_names;
+            // The copied features' names mean the sides of the copied sketch as its original has them.
+            nf.guessed_side_names = f.guessed_side_names;
             nf.plain_face_names = false;
             nf.piece_face_names = false;
             nf.participant_features =
@@ -830,6 +834,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.exact_box_pick = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // A copied Boundary Surface through a curve network names its face as its original does.
+            nf.network_face_history = f.network_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
             // A copied Frame Member names its faces as its original does (by line), so a face
