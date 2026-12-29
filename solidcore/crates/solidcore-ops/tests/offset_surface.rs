@@ -2944,6 +2944,9 @@ fn assert_built(what: &str, b: &Body, want: f64, within: f64) {
 /// steps of t: `pi int max(q_x, 0)^2 dz` along the offset `q = c + 0.1 n` for the moved wall
 /// (`q_x` past the axis counts nothing), and 2 pi int x dA over the strip c + s n, s in [0, 0.1], for a
 /// thickened sheet (20 000 steps of t).
+/// The same refusals for the body and the sheet read back from their records
+/// (`Body::from_record`, whose revolved face is a plain B-spline face), as a body opened from a
+/// design or a file is.
 #[test]
 fn issue_42739_offset_through_the_axis_between_two_crossings_is_refused() {
     all_fixes();
@@ -2981,6 +2984,23 @@ fn issue_42739_offset_through_the_axis_between_two_crossings_is_refused() {
     let s = hourglass_sheet(0.5);
     solidcore_ops::offset::thicken(&s, -0.1, false).unwrap();
     assert_built("neck 0.5 thickened towards", &s, 1.647801957, 1e-5);
+    let from_record = |b: Body| {
+        Body::from_record(&b.to_record().unwrap().0, false)
+            .unwrap()
+            .0
+    };
+    let b = from_record(hourglass_solid(neck));
+    let (_, o) = b.to_record().unwrap();
+    let shell = solidcore_ops::offset::shell(&b, &o, &[], -0.1);
+    assert_wall_folds("shell, read from its record", &shell, neck);
+    let b = from_record(hourglass_solid(neck));
+    let (_, o) = b.to_record().unwrap();
+    let top = face_at(&b, &o, [0.5, 0.0, 4.0]);
+    let open = solidcore_ops::offset::shell(&b, &o, &[top], -0.1);
+    assert_wall_folds("shell, top open, read from its record", &open, neck);
+    let s = from_record(hourglass_sheet(neck));
+    let thicken = solidcore_ops::offset::thicken(&s, -0.1, false);
+    assert_wall_folds("thicken, read from its record", &thicken, neck);
 }
 
 /// solidcraft#42739: a face that holds only a stretch of the hourglass's generator (the same
