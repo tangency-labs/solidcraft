@@ -1469,6 +1469,33 @@ fn picks_on_a_thickened_midsurface_stay_when_the_angle_of_its_floors_is_edited()
     }
 }
 
+/// #43010: with the wall joined second, a turn of about 0.1 degrees changes which side the floors'
+/// sheet faces, so an edit across it can end the Fillet above on the slab's other side. It may never do
+/// so silently: the Fillet builds and asks for a check of its edge. #43074 (the side a sheet faces) may
+/// later put it on the edge it was picked on, without the message; until then the message is what counts.
+#[test]
+fn a_pick_that_ends_on_the_slabs_other_side_after_an_edit_of_the_angle_says_so() {
+    for (before, after) in [(0.02_f64, 0.3_f64), (0.3, 0.02)] {
+        for order in [[0, 2, 1], [1, 2, 0]] {
+            let mut s = nearly_flat_floors(before, order);
+            let what = format!("{before} to {after} degrees, {order:?}");
+            let slab = json!({"bodies": ["Mid"], "thickness": 1, "symmetric": true, "body_name": "Slab"});
+            s.execute("surface.thicken", &slab).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let fillet = json!({"body": "Slab", "edges": [[-5, 0, -0.5]], "radius": 0.2});
+            let id = s.execute("solid.fillet", &fillet).unwrap_or_else(|e| panic!("{what}: {e}"))["feature"].as_u64();
+            let id = id.unwrap_or_else(|| panic!("{what}: no Fillet"));
+            let said = |s: &Session| s.model.result(id).map(|r| (r.error.clone(), r.warning.clone())).unwrap_or_default();
+            assert_eq!(said(&s), (None, None), "{what}: as picked");
+            let turn = json!({"name": "turn", "expression": format!("{after} deg")});
+            s.execute("parameters.change", &turn).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (error, warning) = said(&s);
+            assert_eq!(error, None, "{what}");
+            let warning = warning.unwrap_or_else(|| panic!("{what}: moved without a message"));
+            assert!(warning.contains("was found by geometry, not exact history; check it"), "{what}: {warning}");
+        }
+    }
+}
+
 /// The midsurface of body `P` built unstitched with `extra` parameters: the areas of its level
 /// sheets (each face lying in a plane of constant z), smallest first, the area of all its upright
 /// ones together, and the reply's warning. Every body passes the kernel's check.
