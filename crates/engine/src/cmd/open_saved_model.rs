@@ -4624,7 +4624,7 @@ mod tests {
             out
         };
         let (first, second) = (widened(rounds[0]), widened(rounds[1]));
-        let area = |b: &ModelBody, i: usize| b.body.face_area(i).unwrap().unwrap();
+        let area = |b: &solidcraft_doc::ModelBody, i: usize| b.body.face_area(i).unwrap().unwrap();
         let [one, two] = [&first, &second].map(|b| [area(b, rounds[0]), area(b, rounds[1])]);
         assert!((one[0] - two[0]).abs() > 1.0 && (one[0] + one[1] - two[0] - two[1]).abs() < 1e-6, "{one:?} {two:?}");
         let said = difference(&first, Some(&second)).unwrap_or_default();
