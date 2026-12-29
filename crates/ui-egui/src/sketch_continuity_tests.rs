@@ -1,6 +1,6 @@
 //! The Continuity Analysis toolbar tool (#770): the button shades every seam, a click on an edge
 //! pins its numbers, the button again turns the analysis off, and a legend names the colours.
-//! Also the labels of the other analysis markers (Mass Center, Minimum Radius).
+//! Also the labels of the other analysis markers (Center of Mass, Minimum Radius).
 
 use super::*;
 
@@ -62,7 +62,7 @@ fn the_legend_shows_while_seams_are_shaded() {
     assert!(crate::scenario::rect_of("continuity_legend").is_none(), "gone with the analysis");
 }
 
-/// Mass Center's marker reads the centre's coordinates in the design's units, as Design
+/// Center of Mass's marker reads the centre's coordinates in the design's units, as Design
 /// Properties does, not only its name (#15233).
 #[test]
 fn the_mass_center_marker_shows_its_coordinates() {

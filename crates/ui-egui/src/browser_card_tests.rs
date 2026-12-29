@@ -155,8 +155,8 @@ fn f2_on_a_clicked_saved_view_renames_the_view() {
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
     let new_view = crate::context_menu::items(&h.app, &crate::context_menu::Target::NamedViews)
         .into_iter()
-        .find(|i| i.label == "New Named View")
-        .expect("Named Views offers New Named View");
+        .find(|i| i.label == "Save Named View")
+        .expect("Named Views offers Save Named View");
     crate::context_menu::run_item(&mut h.app, &new_view, pos2(0.0, 0.0));
     let name = h.app.session.doc.named_views.first().map(|v| v.name.clone()).expect("a saved view");
     let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::NamedView { name: name.clone() });

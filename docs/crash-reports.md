@@ -17,7 +17,7 @@ To send a report:
 
 ### Submission and fallback behavior
 
-The same reviewed report dialog is used by **Report a bug**, command errors and crash reports.
+The same reviewed report dialog is used by **Report a problem**, command errors and crash reports.
 Desktop and web builds submit through GitHub in the browser; the dialog has no direct submission
 API and needs no GitHub token in SolidCraft. It explains this beside the public-report/account notice.
 Sign in with a GitHub account to publish the report.

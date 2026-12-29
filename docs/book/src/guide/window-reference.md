@@ -9,7 +9,7 @@ read [A tour of the window](ui-tour.md) instead.
 On Windows and Linux the application bar is the window's title bar. On the left:
 the File menu (New, Open, Save, Save As, Export…), undo and redo, the Home tab (the start page)
 and one tab per open design (each with its own undo history, selection and camera; a dot marks
-unsaved changes). On the right: Report a bug, Help (?), Preferences (which hold the theme) and
+unsaved changes). On the right: Report a problem, Help (?), Preferences (which hold the theme) and
 the window's buttons.
 
 Files dragged from a file manager onto the tabs open there, each as a design

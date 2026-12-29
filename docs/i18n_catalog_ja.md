@@ -213,7 +213,7 @@
 | Create Components from Bodies | ボディからコンポーネントを作成 | `cmd.component_from_bodies` |
 | Create Copy | コピーを作成 | `ui.create_copy` |
 | Create Flat Pattern | 展開図を作成 | `cmd.sheet_flat_pattern` |
-| Create Issue — review draft | Issueを作成 — 下書きの確認 | `Create Issue — review draft` |
+| Report a problem — review draft | 問題を報告 — 下書きの確認 | `Create Issue — review draft` |
 | Create Sketch | スケッチを作成 | `ui.create_sketch` |
 | CREATE SKETCH | スケッチを作成 | `ui.heading_create_sketch` |
 | CSV or JSON: updates existing parameters, adds new ones | CSVまたはJSON：既存のパラメータを更新し、新しいパラメータを追加します | `CSV or JSON: updates existing parameters, adds new ones` |
@@ -396,7 +396,7 @@
 | INSPECT | 検査 | `ui.heading_inspect` |
 | Inspect Design | デザインを検査 | `cmd.document_inspect` |
 | Inspect Feature | フィーチャーを検査 | `cmd.timeline_inspect` |
-| Inspect Sketch | スケッチを検査 | `cmd.sketch_inspect` |
+| Sketch Report | スケッチ レポート | `cmd.sketch_inspect` |
 | Interference | 干渉 | `cmd.inspect_interference` |
 | Interferes | 干渉あり | `Interferes` |
 | Intersect | 交差 | `ui.intersect` |
@@ -499,7 +499,7 @@
 | New Design | 新規デザイン | `ui.new_design` |
 | New Group | 新規グループ | `cmd.browser_group` |
 | new name | 新しい名前 | `new name` |
-| New Named View | 新規名前付きビュー | `cmd.view_save` |
+| Save Named View | 名前付きビューを保存 | `cmd.view_save` |
 | new parameter | 新規パラメータ | `new parameter` |
 | New Physical Material | 新規物理マテリアル | `cmd.material_create` |
 | No crash reports. | クラッシュレポートはありません。 | `No crash reports.` |
@@ -640,7 +640,7 @@
 | Renderer | レンダラー | `ui.renderer` |
 | Reorder Feature | フィーチャーの順序を変更 | `cmd.timeline_reorder` |
 | Replace Face | 面を置換 | `cmd.solid_replace_face` |
-| Report a bug — review a screenshot and open a GitHub draft | バグを報告 — スクリーンショットを確認してGitHub下書きを作成 | `Report a bug — review a screenshot and open a GitHub draft` |
+| Report a problem — review a screenshot and open a GitHub draft | 問題を報告 — スクリーンショットを確認してGitHub下書きを作成 | `Report a bug — review a screenshot and open a GitHub draft` |
 | Reset | リセット | `ui.reset` |
 | Reset All | すべてリセット | `ui.reset_all` |
 | Reset the settings on this page | このページの設定をリセット | `ui.reset_the_settings_on_this_page` |

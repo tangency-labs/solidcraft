@@ -252,7 +252,7 @@
     "ui.replace_sketch.from_file": "Diseinu-fitxategi batetik…",
     "ui.replace_sketch.no_sketches": "Diseinu horrek ez du hartzeko bozetorik",
     "ui.replace_with_link_done": "Kopiak orain estekatutako diseinuaren kokapenak dira.",
-    "ui.report_a_bug": "Eman errore baten berri",
+    "ui.report_a_bug": "Eman arazo baten berri",
     "ui.report_characters_left_one": "Karaktere {count} geratzen da",
     "ui.report_characters_left_other": "{count} karaktere geratzen dira",
     "ui.report_discard_answers": "Baztertu erantzunak",

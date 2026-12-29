@@ -30,7 +30,7 @@ pub struct TicketDraft {
     pub form: payload::Form,
     pub ticks: payload::Ticks,
     pub evidence: payload::Evidence,
-    /// The report is about a failed operation (its Report… or Create Issue button).
+    /// The report is about a failed operation (its Report a problem button).
     pub from_failure: bool,
     /// The agent report this dialog is for (its id), when an agent opened it.
     pub agent: Option<String>,

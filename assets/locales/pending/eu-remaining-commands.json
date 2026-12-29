@@ -165,7 +165,7 @@
     "cmd.pointcloud_delete": "Ezabatu puntu-hodeia",
     "cmd.pointcloud_deviation": "Puntu-hodeiaren desbideratzea",
     "cmd.pointcloud_edit": "Editatu puntu-hodeia",
-    "cmd.pointcloud_insert": "Txertatu puntu-hodeia",
+    "cmd.pointcloud_insert": "Puntu-hodeia",
     "cmd.pointcloud_list": "Puntu-hodeiak",
     "cmd.pointcloud_reload": "Birkargatu puntu-hodeia",
     "cmd.pulley_insert": "Txertatu polea",
