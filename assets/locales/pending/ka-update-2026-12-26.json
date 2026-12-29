@@ -403,7 +403,6 @@
     "refused_faces.unproved": "წახნაგები, რომელთა შემოწმებაც შეუძლებელია",
     "refused_faces.unproved_advice": "ეს წახნაგები ხელით დახარეთ.",
     "render.library_favorites_full": "რენდერის ბიბლიოთეკა მაქსიმუმ {limit} რჩეულს ინახავს. ჯერ ერთ-ერთი წაშალეთ.",
-    "revision.first_issue": "პირველი გამოშვება",
     "sdf_export.mesh_paths": "პოლიგონური ბადეების ბილიკები",
     "sdf_export.mesh_paths_both": "model:// და file://",
     "sdf_export.mesh_paths_file": "file:// (RViz)",
