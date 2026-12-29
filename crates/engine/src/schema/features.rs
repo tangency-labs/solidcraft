@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::check::whole;
 use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySchema, mirror_as, mirror_symmetry};
 use super::config::NameList;
+use super::features_more::RibGrowthParam;
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, Direction3, DirectionParam,
@@ -195,6 +196,14 @@ pub struct ExtrudeParams {
     /// Which way to extrude. Default: positive.
     #[serde(default)]
     pub direction: Option<DirectionParam>,
+    /// The line the sides run along instead of square to the profile: a nonzero [x,y,z] vector,
+    /// {axis: name}, {edge: [x,y,z]} on a straight edge, or {sketch, curve} naming a line, followed
+    /// when it moves. The ends stay parallel to the profile. Which way the line points does not
+    /// matter: `direction` says which side. A distance is measured along it; `through_all` and `to`
+    /// end at the level they do without it.
+    #[serde(default)]
+    #[schemars(with = "RibGrowthParam")]
+    pub along: Option<RibGrowthParam>,
     /// Two Sides: a second distance on the side `direction` leaves free; the first side may be
     /// `through_all` or `to`. With `direction: negative` the first side goes against the normal
     /// and `distance2` along it. A negative distance only turns its own side over.

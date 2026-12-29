@@ -2477,7 +2477,10 @@ fn history_turns_no_body(doc: &Document, sketch_id: Option<u64>) -> bool {
         f.component == 0
             && (sketch_id == Some(f.id)
                 || matches!(&f.kind, crate::FeatureKind::Sketch { plane, .. } if fixed(plane))
-                || matches!(f.kind, crate::FeatureKind::Extrude { .. } | crate::FeatureKind::SurfaceExtrude { .. }))
+                || matches!(
+                    f.kind,
+                    crate::FeatureKind::Extrude { extent: crate::Extent { along: None, .. }, .. } | crate::FeatureKind::SurfaceExtrude { .. }
+                ))
     })
 }
 

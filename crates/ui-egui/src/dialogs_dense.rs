@@ -1308,6 +1308,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 start,
                 offset_start,
                 symmetric_offset,
+                along,
+                along_vector,
                 thin,
                 wall,
                 wall_side,
@@ -1368,7 +1370,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
-            let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
+            let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty() || *along != 0;
             let taper_tip = extrude_tip("Taper Angle", tr!("ui.extrude_taper_tip"));
             let mut fields =
                 vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
@@ -1382,7 +1384,27 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let first = taper.clone();
             let step_first = |text: &str, delta| angle_step(if text.trim().is_empty() { "0°" } else { text }, delta, 1.0, None);
             let step_second = |text: &str, delta| step_first(if text.trim().is_empty() { &first } else { text }, delta);
-            if extrude_taper_shown(*direction, *thin, old_start == 1 && symmetric) {
+            let by = *along;
+            fields.push(
+                Field::choice(
+                    "ex_along",
+                    "ui.extrude_along",
+                    along,
+                    &["ui.extrude_along_normal", "ui.rib_direction_axis", "ui.rib_direction_vector"],
+                )
+                .with_help(tr!("ui.extrude_along_tip"))
+                .reveals(&[ALONG_LINE]),
+            );
+            if by == 2 {
+                let [x, y, z] = along_vector;
+                fields.extend([
+                    Field::expr("along_x", "X", x, "").with_quantity(solidcraft_ui_intent::form::Quantity::Unitless),
+                    Field::expr("along_y", "Y", y, "").with_quantity(solidcraft_ui_intent::form::Quantity::Unitless),
+                    Field::expr("along_z", "Z", z, "").with_quantity(solidcraft_ui_intent::form::Quantity::Unitless),
+                ]);
+            }
+            // A direction leans the straight walls, which a taper has none of.
+            if by == 0 && extrude_taper_shown(*direction, *thin, old_start == 1 && symmetric) {
                 fields.push(Field::step("taper", "Taper Angle", taper, "", "1°", &step_first).with_help(&taper_tip));
                 if two_sided(*direction) && !*all2 && !object_on(&d.inputs, TO_OBJECT2) {
                     fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
@@ -1392,6 +1414,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *taper != first {
                 *taper_present = !taper.trim().is_empty();
             }
+            d.mode_drafts.pick(&mut d.inputs, &mut d.active, ALONG_LINE, RIB_AXIS_PICKS, *along == 1);
             if start_mode != old_start {
                 *offset_start = start_mode == 1;
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, FROM_OBJECT, start_mode == 2);

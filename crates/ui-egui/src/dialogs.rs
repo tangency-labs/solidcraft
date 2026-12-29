@@ -277,7 +277,10 @@ const PROJECT_GEOMETRY: Accept = EDGES
 /// What Intersect cuts with the sketch plane, picked one by one: faces, model edges and the
 /// curves of other sketches (#10484); an edge or a sketch line gives the points where it crosses.
 const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES;
+/// What a direction is picked from: Rib's and Web's growth, and the line an extrude goes along.
 const RIB_AXIS_PICKS: Accept = AXES | EDGES | selection::SKETCH_LINES;
+/// The input an extrude's direction is picked in.
+pub(crate) const ALONG_LINE: &str = "Axis";
 /// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
 /// circles (a frame the bodies follow, #6257).
 const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;
@@ -398,6 +401,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 offset_start: bool,
                 /// Offset both sides symmetrically away from the sketch plane.
                 symmetric_offset: bool,
+                /// Which way it goes: 0 square to the sketch, 1 along a picked line, 2 along `along_vector`.
+                along: usize,
+                along_vector: [String; 3],
                 /// Extent type All (through everything) instead of a distance.
                 all: bool,
                 /// Two Sides: the second side's Extent Type is All.
@@ -1823,6 +1829,8 @@ impl Dialog {
                     start: String::new(),
                     offset_start: false,
                     symmetric_offset: false,
+                    along: 0,
+                    along_vector: ["0".into(), "0".into(), "1".into()],
                     all: false,
                     all2: false,
                     to_offset2: String::new(),
@@ -6463,6 +6471,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     }
     if matches!(d.kind, Kind::Rib { direction: 2, .. }) && index == 1 {
         return Some("growth");
+    }
+    if matches!(d.kind, Kind::Extrude { along: 1, .. }) && d.inputs.get(index).is_some_and(|i| i.label == ALONG_LINE) {
+        return Some("along");
     }
     if matches!(d.kind, Kind::Split { trim: false, .. }) && index == 1 {
         return Some("split_tool_mode");
@@ -12428,6 +12439,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             start,
             offset_start,
             symmetric_offset,
+            along,
+            along_vector,
             all,
             all2,
             to_offset2,
@@ -12456,7 +12469,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // A taper drafts every side, the second its own when given; not where the build
             // refuses one (see `extrude_taper_shown`), so those keep building straight.
-            if extrude_taper_shown(*direction, *thin, *offset_start && *symmetric_offset) {
+            if *along == 0 && extrude_taper_shown(*direction, *thin, *offset_start && *symmetric_offset) {
                 if *taper_present || tapered {
                     common["taper"] = json!(taper);
                 }
@@ -12477,6 +12490,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 common["to"] = object_point(&d.inputs, TO_OBJECT).ok_or("select the object to extrude to")?;
                 put(&mut common, &[("to_offset", to_offset)]);
             }
+            match along {
+                1 => {
+                    let pick = d.inputs.iter().find(|i| i.label == ALONG_LINE).and_then(|i| i.items.first());
+                    common["along"] = picked_line(app, pick, d.extra.get("along"))?;
+                }
+                2 => common["along"] = typed_direction(s, along_vector)?,
+                _ => {}
+            }
             // The To bodies join only from Target Bodies, where the window shows them: an edited
             // older Join To Object, which joined them whatever its targets said, changes too.
             if OPS.get(*operation) == Some(&"join") && (common.get("to").is_some() || common.get("to2").is_some()) {
@@ -12496,7 +12517,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     for (k, v) in &d.extra {
                         // The edited targets are in Target Bodies, emptied or not; the Component
                         // Name goes with New Component only (`dialogs_new_component::apply`).
-                        if matches!(k.as_str(), "targets" | "target_features") && extrude_targets.is_some() || k == crate::dialogs_new_component::NAME
+                        if matches!(k.as_str(), "targets" | "target_features") && extrude_targets.is_some()
+                            || k == crate::dialogs_new_component::NAME
+                            || k == "along"
                         {
                             continue;
                         }
@@ -13354,31 +13377,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             match direction {
                 1 => p["direction"] = json!("normal"),
                 2 => {
-                    let pick = sels(d, 1).first().ok_or_else(|| tr!("ui.rib_direction_pick"))?;
                     p["direction"] = json!("custom");
-                    // Reuse a named reference on an unchanged edit. Re-picking its
-                    // old point alone could attach to another edge after a rebuild.
-                    p["growth"] = match (d.extra.get("growth"), pick) {
-                        (Some(saved), _) => saved.clone(),
-                        (None, Sel::Edge { body, index, point }) => {
-                            let name = crate::open_meshing::session_world(s)
-                                .body(body)
-                                .filter(|b| !b.body.is_mesh())
-                                .and_then(|b| solidcraft_engine::doc::naming::edge_names(b).get(*index).cloned())
-                                .filter(|name| !name.is_empty())
-                                .ok_or_else(|| tr!("ui.rib_direction_pick"))?;
-                            json!({"type":"edge","at":pt(*point),"name":name})
-                        }
-                        _ => construct_ref(app, pick)?,
-                    };
+                    p["growth"] = picked_line(app, sels(d, 1).first(), d.extra.get("growth"))?;
                 }
                 3 => {
-                    let values = vector
-                        .iter()
-                        .map(|value| s.doc.eval(value, ValueKind::Unitless).map_err(|e| e.to_string()))
-                        .collect::<Result<Vec<_>, _>>()?;
                     p["direction"] = json!("custom");
-                    p["growth"] = json!(values);
+                    p["growth"] = typed_direction(s, vector)?;
                 }
                 _ => {}
             }
@@ -15401,6 +15405,48 @@ fn is_mesh_body(s: &Session, body: &str) -> bool {
     crate::open_meshing::session_world(s).body(body).is_some_and(|b| b.body.is_mesh())
 }
 
+/// The line picked for a direction, as a command takes it. `saved` is the reference an edited
+/// feature has, reused while its pick is unchanged: picking its old point again alone could
+/// attach to another edge after a rebuild.
+fn picked_line(app: &SolveApp, pick: Option<&Sel>, saved: Option<&Value>) -> Result<Value, String> {
+    let pick = pick.ok_or_else(|| tr!("ui.rib_direction_pick"))?;
+    match (saved, pick) {
+        (Some(saved), _) => Ok(saved.clone()),
+        (None, Sel::Edge { body, index, point }) => {
+            let name = crate::open_meshing::session_world(&app.session)
+                .body(body)
+                .filter(|b| !b.body.is_mesh())
+                .and_then(|b| solidcraft_engine::doc::naming::edge_names(b).get(*index).cloned())
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| tr!("ui.rib_direction_pick"))?;
+            Ok(json!({"type":"edge","at":pt(*point),"name":name}))
+        }
+        _ => construct_ref(app, pick),
+    }
+}
+
+/// The three numbers of a direction typed as X, Y and Z.
+fn typed_direction(s: &Session, vector: &[String; 3]) -> Result<Value, String> {
+    let values = vector.iter().map(|value| s.doc.eval(value, ValueKind::Unitless).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
+    Ok(json!(values))
+}
+
+/// Which way the open extrude goes from a sketch with the unit `normal`: along its line, on the
+/// normal's side, and how long the line is for each unit it rises. `None` for one square to the
+/// sketch, or while its line can't be read.
+pub(crate) fn extrude_heading(app: &SolveApp, d: &Dialog, normal: Vec3) -> Option<(Vec3, f64)> {
+    let line = match &d.kind {
+        Kind::Extrude { along: 1, .. } => picked_axis(app, d.inputs.iter().find(|i| i.label == ALONG_LINE)?.items.first()?)?.1,
+        Kind::Extrude { along: 2, along_vector, .. } => {
+            let [x, y, z] = along_vector.each_ref().map(|v| app.session.doc.eval(v, ValueKind::Unitless).ok());
+            Vec3::new(x?, y?, z?)
+        }
+        _ => return None,
+    };
+    let step = |measure| cad_geom::extrude::leaning_step(normal, line, measure);
+    Some((step(cad_geom::extrude::LeanMeasure::Along)?, step(cad_geom::extrude::LeanMeasure::Level)?.len()))
+}
+
 /// A dialog pick as a construction reference (`construct.*`'s `{face|edge|vertex: [x,y,z]}`,
 /// `{plane}`, `{axis}` or `{sketch, point|curve}`).
 pub(crate) fn construct_ref(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
@@ -16161,6 +16207,20 @@ fn note_missing_bodies(s: &Session, d: &mut Dialog, f: &solidcraft_engine::doc::
     d.listed = Some(0);
 }
 
+/// Shows the saved direction `line` in the pick `label`, and keeps the reference under `key`
+/// until another line is picked ([`picked_line`]).
+fn fill_line(s: &Session, d: &mut Dialog, label: &'static str, key: &str, line: &solidcraft_engine::doc::ObjectRef) {
+    set_object_accepting(&mut d.inputs, &mut d.active, label, RIB_AXIS_PICKS, true);
+    let pick = match &line.0 {
+        solidcraft_engine::doc::construct::GeoRef::Datum { datum } => Some(Sel::Axis { name: datum.key(), feature: None }),
+        _ => saved_pick(s, &line.0),
+    };
+    if let (Some(pick), Some(input)) = (pick, d.inputs.iter_mut().find(|i| i.label == label)) {
+        input.items = vec![pick];
+        d.extra.insert(key.into(), json!(line));
+    }
+}
+
 fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     let _refill = Refill::start();
     let s = &app.session;
@@ -16168,6 +16228,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     pattern_to_world(s, &mut f);
     if f.component != 0 && matches!(f.kind, FeatureKind::Rib { growth: Some(_), .. }) {
         f.kind.transform_geometry(&feature_frame(s, f.component));
+    }
+    if f.component != 0 && matches!(&f.kind, FeatureKind::Extrude { extent, .. } if extent.along.is_some()) {
+        // The line alone: To and From Object are placed where they are filled in below.
+        let mut placed = f.kind.clone();
+        placed.transform_geometry(&feature_frame(s, f.component));
+        if let (FeatureKind::Extrude { extent, .. }, FeatureKind::Extrude { extent: placed, .. }) = (&mut f.kind, placed) {
+            extent.along = placed.along;
+        }
     }
     // A reversed plane or axis (#30164) reopens as its method's own form, with Reverse ticked.
     let reverse = match &mut f.kind {
@@ -16203,6 +16271,18 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     let mut d = match &f.kind {
         FeatureKind::Extrude { sketch, profiles, extent, operation, thin, .. } => {
             let mut d = start("solid.extrude")?;
+            let mut along_vector = ["0".into(), "0".into(), "1".into()];
+            let along = match &extent.along {
+                None => 0,
+                Some(RibGrowth::Reference { line }) => {
+                    fill_line(s, &mut d, ALONG_LINE, "along", line);
+                    1
+                }
+                Some(RibGrowth::Vector { dir }) => {
+                    along_vector = [dir.0.x, dir.0.y, dir.0.z].map(|v| v.to_string());
+                    2
+                }
+            };
             d.kind = Kind::Extrude {
                 distance: extent.distance.to_string(),
                 direction: match (extent.direction, &extent.distance2) {
@@ -16223,6 +16303,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 start: extent.start_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 offset_start: extent.start_offset.is_some(),
                 symmetric_offset: extent.symmetric_offset,
+                along,
+                along_vector,
                 all: extent.through_all,
                 all2: extent.through_all2,
                 to_offset2: extent.to_offset2.as_deref().map(str::to_string).unwrap_or_default(),
@@ -18183,15 +18265,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     3
                 }
                 Some(RibGrowth::Reference { line }) => {
-                    set_object_accepting(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, true);
-                    let pick = match &line.0 {
-                        solidcraft_engine::doc::construct::GeoRef::Datum { datum } => Some(Sel::Axis { name: datum.key(), feature: None }),
-                        _ => saved_pick(s, &line.0),
-                    };
-                    if let Some(pick) = pick {
-                        d.inputs.get_mut(1)?.items = vec![pick];
-                        d.extra.insert("growth".into(), json!(line));
-                    }
+                    fill_line(s, &mut d, "Axis", "growth", line);
                     2
                 }
             };

@@ -9940,6 +9940,7 @@ impl Feature {
                                 && extent.to2.is_none()
                                 && extent.taper.is_none()
                                 && extent.taper2.is_none()
+                                && !extent.follows_line()
                                 && !extent.to_next
                                 && doc.feature(s.0).is_some_and(|x| x.component == self.component) =>
                         {
@@ -10130,6 +10131,7 @@ impl Feature {
                     && extent.to2.is_none()
                     && extent.taper.is_none()
                     && extent.taper2.is_none()
+                    && !extent.follows_line()
                     && !extent.to_next =>
             {
                 let mut read_bodies = operated(self, feature_op(self))?;
@@ -11406,7 +11408,9 @@ fn reads_none_of(f: &Feature, st: &ModelState, moved: &[(u64, Vec<ModelBody>)], 
         FeatureKind::Mirror { features, bodies, plane, .. } if features.is_empty() && placement_reuse::local_plane(plane, 0) => {
             bodies.iter().map(|b| b.0.clone()).collect()
         }
-        FeatureKind::Extrude { extent, .. } if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() || extent.to_next => {
+        FeatureKind::Extrude { extent, .. }
+            if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some() || extent.to_next || extent.follows_line() =>
+        {
             return false;
         }
         FeatureKind::Revolve { to: Some(_), .. } | FeatureKind::Revolve { axis: AxisRef::Model { .. }, .. } => return false,
@@ -12463,6 +12467,8 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.all = true;
             }
         }
+        // The line an extrude leans along can be an edge of any body, or a line of any sketch.
+        FeatureKind::Extrude { extent, .. } if extent.follows_line() => reads.all = true,
         // Copies meet the bodies they change where those are placed relative to their source's
         // tools' frame, whatever the pattern's own placement (#14271).
         FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. }
@@ -26887,6 +26893,7 @@ fn feature_tools_with_constructor(
                 }
                 None => solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?),
             };
+            let lean = more::extrude_lean(doc, vals, st, f, extent, &ss.plane)?;
             // A thin wall's sides are named by the curves they run beside.
             let thin_roles = match thin {
                 Some(thin) => {
@@ -27250,6 +27257,11 @@ fn feature_tools_with_constructor(
             let curved = curved_face(&tst, to_end_face, Some(n))
                 .filter(|_| toward_to && from_to.is_none())
                 .filter(|_| !to_end_face.is_some_and(|face| runs_along(&tst, face, n) && !meets_footprint(&tst, face, &ss.plane, &regions)));
+            if lean.is_some() && (curved.is_some() || to_slanted.is_some()) {
+                return Err(DocError::Invalid(
+                    "not supported yet: an extrude in a direction to a curved face or one at a slant to the sketch; pick a face parallel to the sketch or a point, or use a distance".into(),
+                ));
+            }
             let to_offset = match (&extent.to, &extent.to_offset) {
                 (Some(_), Some(e)) => val(vals, e, Kind::Length)?,
                 _ => 0.0,
@@ -27893,6 +27905,12 @@ fn feature_tools_with_constructor(
                 } else {
                     tools.extend(second.into_iter().map(|(t, _)| t));
                 }
+            }
+            // In a direction, the straight tools are slid along it: their sides lean, their caps stay
+            // parallel to the sketch, and each face keeps the curve it is named after. Where its caps
+            // are over the sketch no longer says what it takes, so it is no straight extrude's interval.
+            if let Some(map) = &lean {
+                return tools.into_iter().map(|tool| more::leaning_tool(f.id, sketch.0, tool, map)).collect();
             }
             // A join's profile grows into the material it joins; its sketch plane and depth as drawn
             // still serve a join into sheet metal (`surface_sheet_join`), which takes the sketch's
@@ -35850,7 +35868,9 @@ fn source_tools_apart(
     // A To Next end is the seed's too: run again in the model the seed made, the copy would start
     // inside the seed's own body and run on through the body the seed ends on (#30177).
     let to_next = matches!(&src.kind, FeatureKind::Extrude { extent, .. } if extent.to_next);
-    let historical = (replays_finite_to_object(src) || to_next).then(|| inputs.history.seed_inputs(vals, src)).flatten();
+    // The line it leans along is the seed's as well: the seed can have cut or joined it away.
+    let follows_line = matches!(&src.kind, FeatureKind::Extrude { extent, .. } if extent.follows_line());
+    let historical = (replays_finite_to_object(src) || to_next || follows_line).then(|| inputs.history.seed_inputs(vals, src)).flatten();
     let (seed_doc, seed_state, resolved) = match &historical {
         Some((stepper, before, after)) => (stepper.as_ref().map_or(inputs.history.doc, CaptureStepper::doc), *before, *after),
         None => (doc, st, st),
@@ -37574,7 +37594,7 @@ fn replay_planned(
                 let before = inputs.before(sources, src)?;
                 let _frames = ToolFrames::install(doc, src, before);
                 let original = targets_as_shown(before, src, &["*".to_string()])?;
-                Some(more::rib_direction(doc, vals, &original, src.component, growth)?)
+                Some(more::rib_direction(doc, vals, &original, src.component, growth, "rib")?)
             } else {
                 None
             };
@@ -39463,7 +39483,7 @@ mod more;
 pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 pub(crate) use more::edge_sheet;
-pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
+pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, extrude_step, refold_cut_salt};
 #[path = "eval_ancestry.rs"]
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
@@ -42855,11 +42875,11 @@ fn eval_feature_kind(
                 }
                 st.cut_extents.insert(f.id, (c.plane, c.interval));
             }
-            // A tapered cut's walls are not square to a sheet made from surfaces: refused where it
+            // A tapered or leaning cut's walls are not square to a sheet made from surfaces: refused where it
             // stops inside a flat panel's thickness, and an intersect where it changes one. A
             // tapered cut through the sheet goes on to be read as its shadow.
             if matches!(operation, Operation::Cut | Operation::Intersect)
-                && matches!(&f.kind, FeatureKind::Extrude { extent, .. } if extent.taper.is_some() || extent.taper2.is_some())
+                && matches!(&f.kind, FeatureKind::Extrude { extent, .. } if extent.taper.is_some() || extent.taper2.is_some() || extent.along.is_some())
                 && !st.surface_sheets.is_empty()
             {
                 let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();

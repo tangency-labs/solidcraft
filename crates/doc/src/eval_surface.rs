@@ -1196,6 +1196,9 @@ pub(super) fn eval(
                 return Err(DocError::Invalid("not supported yet: a surface extrude through all, from an object, or with symmetric offset".into()));
             }
             // A surface extrude says To Next by its own flag, never the solid extrude's extent one.
+            if extent.along.is_some() {
+                return Err(DocError::Invalid("not supported yet: a surface extrude in a direction".into()));
+            }
             if extent.to_next {
                 return Err(DocError::Invalid("a surface extrude saves To Next as `to_next` on the feature, not in its extent".into()));
             }

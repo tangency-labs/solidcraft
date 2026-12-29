@@ -1393,6 +1393,15 @@ solid.emboss .face Point3
 solid.emboss .offset_x LengthExpr
 solid.emboss .offset_y LengthExpr
 solid.emboss .profiles<Profiles>[].point Point2
+solid.extrude .along<RibGrowthParam><GeoRef>.edge Point3
+solid.extrude .along<RibGrowthParam><GeoRef>.face Point3
+solid.extrude .along<RibGrowthParam><GeoRef>.plane<Plane>.origin PointExpr3
+solid.extrude .along<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>.x LengthExpr
+solid.extrude .along<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>.y LengthExpr
+solid.extrude .along<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthExpr
+solid.extrude .along<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
+solid.extrude .along<RibGrowthParam><GeoRef>.point Point3
+solid.extrude .along<RibGrowthParam><GeoRef>.vertex Point3
 solid.extrude .distance LengthExpr
 solid.extrude .distance2 LengthExpr
 solid.extrude .face Point3

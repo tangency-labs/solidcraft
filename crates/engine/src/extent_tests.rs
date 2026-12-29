@@ -3881,3 +3881,290 @@ fn extrude_to_next_from_a_turned_barrels_side_starts_at_its_level() {
     let (lo, hi) = (stub["bbox"]["min"][0].as_f64().unwrap(), stub["bbox"]["max"][0].as_f64().unwrap());
     assert!((lo - 20.0).abs() < 1e-3 && (hi - 25.0).abs() < 1e-3, "{lo}..{hi}: {stub}");
 }
+
+/// A plate 40 x 60 x 5 under XY called Plate, and a 10 x 10 square from (10, 20) on XY called S.
+/// Its extrudes lean along (0, 3, 4): a length of 5 along that line goes 3 over and 4 up.
+fn plate_and_square() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -5], "length": 40, "width": 60, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 20], "p1": [20, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The volume of `name`, and its box in Y and in Z.
+fn leaning(s: &mut Session, name: &str) -> [f64; 5] {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    let solid = &state.body(name).unwrap().body;
+    assert!(solid.validity().is_empty(), "{:?}", solid.validity());
+    drop(state);
+    let b = body(s, name);
+    let at = |end: &str, axis: usize| b["bbox"][end][axis].as_f64().unwrap();
+    [b["volume_mm3"].as_f64().unwrap(), at("min", 1), at("max", 1), at("min", 2), at("max", 2)]
+}
+
+fn leans_to(got: [f64; 5], want: [f64; 5]) -> bool {
+    got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// #3764: the sides run along the line and both ends stay level. The distance is a length along
+/// the line, so 10 rises 8, and the volume is the square's 100 mm² times the rise.
+#[test]
+fn an_extrude_along_a_direction_measures_its_distance_along_it() {
+    for (params, want) in [
+        (json!({"distance": 10}), [800.0, 20.0, 36.0, 0.0, 8.0]),
+        (json!({"distance": 10, "direction": "negative"}), [800.0, 14.0, 30.0, -8.0, 0.0]),
+        (json!({"distance": 10, "direction": "symmetric"}), [800.0, 17.0, 33.0, -4.0, 4.0]),
+        (json!({"distance": 10, "distance2": 5}), [1200.0, 17.0, 36.0, -4.0, 8.0]),
+    ] {
+        // Which way the line points does not matter: `direction` says the side.
+        for along in [json!([0, 3, 4]), json!([0, -0.6, -0.8])] {
+            let mut p = params.clone();
+            p["along"] = along;
+            p["operation"] = json!("new");
+            p["body_name"] = json!("Post");
+            let mut s = plate_and_square();
+            run(&mut s, "solid.extrude", p.clone());
+            let got = leaning(&mut s, "Post");
+            assert!(leans_to(got, want), "{p}: {got:?}, want {want:?}");
+            let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!(leans_to(leaning(&mut opened, "Post"), want), "{p}, opened again");
+        }
+    }
+}
+
+/// Through all and to an object say where the extrude ends, which a leaning one does at the same
+/// level: the hole takes 100 mm² times the plate's 5 mm, and leaves it 3.75 mm further along Y.
+#[test]
+fn an_extrude_along_a_direction_ends_at_the_level_it_is_given() {
+    let mut s = plate_and_square();
+    run(&mut s, "solid.extrude", json!({"through_all": true, "direction": "negative", "along": [0, 3, 4], "operation": "cut"}));
+    assert!(leans_to(leaning(&mut s, "Plate"), [11500.0, 0.0, 60.0, -5.0, 0.0]));
+    let state = s.model.state();
+    let plate = &state.body("Plate").unwrap().body;
+    let class = |y: f64, z: f64| plate.classify_point(cad_values::Vec3::new(15.0, y, z)).unwrap();
+    for (z, from) in [(-0.1, 20.0 - 0.075), (-4.9, 20.0 - 3.675)] {
+        assert_eq!(class(from + 0.01, z), solidcraft_kernel::PointClass::Outside, "{z}");
+        assert_eq!(class(from - 0.01, z), solidcraft_kernel::PointClass::Inside, "{z}");
+        assert_eq!(class(from + 9.99, z), solidcraft_kernel::PointClass::Outside, "{z}");
+        assert_eq!(class(from + 10.01, z), solidcraft_kernel::PointClass::Inside, "{z}");
+    }
+    drop(state);
+
+    let mut s = plate_and_square();
+    run(&mut s, "solid.extrude", json!({"to": [0, 0, 8], "along": [0, 3, 4], "operation": "new", "body_name": "Post"}));
+    let got = leaning(&mut s, "Post");
+    assert!(leans_to(got, [800.0, 20.0, 36.0, 0.0, 8.0]), "{got:?}");
+}
+
+/// The line can be an axis, a sketch line or a straight edge, and the extrude follows it. An
+/// edge's reference is lost, not moved to its neighbour, when the edge goes.
+#[test]
+fn an_extrude_along_a_picked_line_follows_it() {
+    let axis = |y: f64| json!({"name": "Lean", "a": {"point": [0, 0, 0]}, "b": {"point": [0, y, 4]}});
+    let mut s = plate_and_square();
+    run(&mut s, "construct.axis.two_points", axis(3.0));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "along": {"axis": "Lean"}, "operation": "new", "body_name": "Post"}));
+    assert!(leans_to(leaning(&mut s, "Post"), [800.0, 20.0, 36.0, 0.0, 8.0]));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut s, "timeline.redefine", json!({"feature": "Lean", "command": "construct.axis.two_points", "params": axis(-3.0)}));
+    let got = leaning(&mut s, "Post");
+    assert!(leans_to(got, [800.0, 14.0, 30.0, 0.0, 8.0]), "{got:?}");
+
+    // A line in a sketch on YZ: its x runs along Y and its y along Z.
+    let mut s = plate_and_square();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [3, 4]], "ids": ["lean"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let along = json!({"sketch": "Side", "curve": "lean"});
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "along": along, "operation": "new", "body_name": "Post"}));
+    assert!(leans_to(leaning(&mut s, "Post"), [800.0, 20.0, 36.0, 0.0, 8.0]));
+
+    // An edge of a wedge that rises 4 over 3: the slope of its side at x = 0.
+    let mut s = plate_and_square();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [43, 4], [43, 0], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": 5, "operation": "new", "body_name": "Wedge"}));
+    let along = json!({"edge": [0, 41.5, 2]});
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "along": along, "operation": "new", "body_name": "Post"}));
+    assert!(leans_to(leaning(&mut s, "Post"), [800.0, 20.0, 36.0, 0.0, 8.0]));
+}
+
+/// A direction in or near the sketch plane, and the options it is not built with yet, are refused
+/// with a reason and leave the design as it was.
+#[test]
+fn an_extrude_along_a_direction_says_what_it_can_not_do() {
+    for (params, reason) in [
+        (json!({"distance": 10, "along": [1, 0, 0]}), "along the sketch plane"),
+        (json!({"distance": 10, "along": [0, 20, 1]}), "within 5"),
+        (json!({"distance": 10, "along": [0, 0, 0]}), "nonzero"),
+        (json!({"distance": 10, "along": [0, 3, 4], "taper": "5 deg"}), "taper"),
+        (json!({"distance": 10, "along": [0, 3, 4], "start_offset": 2}), "start offset"),
+        (json!({"distance": 10, "along": [0, 3, 4], "from": [0, 0, 3]}), "From Object"),
+        (json!({"to_next": true, "along": [0, 3, 4]}), "To Next"),
+        (json!({"to": [0, 0, 8], "distance2": 5, "along": [0, 3, 4]}), "one side by a distance"),
+    ] {
+        let mut s = plate_and_square();
+        let mut p = params.clone();
+        p["operation"] = json!("new");
+        let before = s.doc.to_json();
+        let error = s.execute("solid.extrude", &p).unwrap_err().to_string();
+        assert!(error.contains(reason), "{params}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{params}");
+    }
+    // Zeroes for them ask for nothing, as without a direction.
+    let mut s = plate_and_square();
+    let p = json!({"distance": 10, "along": [0, 3, 4], "taper": "0 deg", "start_offset": 0, "operation": "new", "body_name": "Post"});
+    run(&mut s, "solid.extrude", p);
+    assert!(leans_to(leaning(&mut s, "Post"), [800.0, 20.0, 36.0, 0.0, 8.0]));
+}
+
+/// Straight up the line is what an extrude is without one, to the last digit.
+#[test]
+fn an_extrude_along_the_sketch_normal_is_the_plain_one() {
+    let made = |along: Option<Value>| {
+        let mut s = plate_and_square();
+        let mut p = json!({"distance": 7, "operation": "join"});
+        if let Some(along) = along {
+            p["along"] = along;
+        }
+        run(&mut s, "solid.extrude", p);
+        leaning(&mut s, "Plate")
+    };
+    let plain = made(None);
+    assert!(leans_to(plain, [12700.0, 0.0, 60.0, -5.0, 7.0]));
+    assert!(leans_to(made(Some(json!([0, 0, 2]))), plain));
+}
+
+/// Redefining keeps the line when it is given, takes it off when it is not, and a face of the
+/// leaning post is found again by its name when the distance changes.
+#[test]
+fn an_extrude_along_a_direction_is_edited_and_its_faces_keep_their_names() {
+    let mut s = plate_and_square();
+    let p = |distance: f64| json!({"sketch": "S", "distance": distance, "along": [0, 3, 4], "operation": "join"});
+    let made = run(&mut s, "solid.extrude", p(10.0));
+    let feature = made["feature"].clone();
+    // The top edge at y = 36 is 10 long; its faces meet at the lean's angle, so the chamfer of
+    // two equal setbacks d takes d² · sin / 2 · 10 with sin = 0.8 for the 126.87° or 53.13° edge.
+    run(&mut s, "solid.chamfer", json!({"edges": [[15, 36, 8]], "distance": 1}));
+    assert!((leaning(&mut s, "Plate")[0] - (12800.0 - 4.0)).abs() < 1e-6);
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "solid.extrude", "params": p(15.0)}));
+    let got = leaning(&mut s, "Plate");
+    assert!((got[0] - (13200.0 - 4.0)).abs() < 1e-6 && (got[4] - 12.0).abs() < 1e-6, "{got:?}");
+    let plain = json!({"sketch": "S", "distance": 10, "operation": "join"});
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "solid.extrude", "params": plain}));
+    assert!((leaning(&mut s, "Plate")[0] - (13000.0 - 5.0)).abs() < 1e-6);
+}
+
+/// A thin wall 2 wide along a 20 line leans as a region does: 40 mm² times the rise of 8.
+#[test]
+fn a_thin_extrude_along_a_direction_leans() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"thin": true, "curves": ["l"], "thickness": 2, "distance": 10, "along": [0, 3, 4], "operation": "new", "body_name": "Wall"}),
+    );
+    let got = leaning(&mut s, "Wall");
+    assert!(leans_to(got, [320.0, -1.0, 7.0, 0.0, 8.0]), "{got:?}");
+}
+
+/// Copies: a pattern repeats the lean and a mirror turns it round, also when the edge the seed
+/// leans along was taken by the seed's own join.
+#[test]
+fn copies_of_an_extrude_along_a_direction_lean_with_it() {
+    let mut s = plate_and_square();
+    // A sliver of a wedge inside the post, whose edge at x = 12 rises 4 over 3 from y = 22.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [12, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+    run(&mut s, "sketch.line", json!({"points": [[22, 0], [25, 4], [25, 0], [22, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": 1, "operation": "join"}));
+    let along = json!({"edge": [12, 23.5, 2]});
+    run(&mut s, "solid.extrude", json!({"name": "Post", "sketch": "S", "distance": 10, "along": along, "operation": "join"}));
+    assert!((leaning(&mut s, "Plate")[0] - 12800.0).abs() < 1e-6);
+    let mut patterned = s.scratch();
+    run(&mut patterned, "solid.pattern.rectangular", json!({"features": ["Post"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 15}));
+    let got = leaning(&mut patterned, "Plate");
+    assert!(leans_to(got, [13600.0, 0.0, 60.0, -5.0, 8.0]), "{got:?}");
+    // Mirrored in y = 15 the copy stands on 0..10 and leans to -6, 6 past the plate's edge.
+    run(&mut s, "solid.mirror", json!({"features": ["Post"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}}));
+    let got = leaning(&mut s, "Plate");
+    assert!(leans_to(got, [13600.0, -6.0, 60.0, -5.0, 8.0]), "{got:?}");
+}
+
+/// In a component that was turned a quarter about Z and moved, `along` is given in the design's
+/// directions and the extrude leans that way, also after an edit there.
+#[test]
+fn an_extrude_along_a_direction_in_a_placed_component_leans_in_the_world() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let turn = json!({"occurrence": part["occurrence"], "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"});
+    run(&mut s, "occurrence.move", turn);
+    let p = |distance: f64| json!({"sketch": "S", "distance": distance, "along": [0, 3, 4], "operation": "new", "body_name": "Post"});
+    let made = run(&mut s, "solid.extrude", p(10.0));
+    let world = |s: &mut Session| {
+        let got = leaning(s, "Post");
+        [got[0], got[2] - got[1], got[4] - got[3]]
+    };
+    let close = |got: [f64; 3], want: [f64; 3]| got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    // 10 of square and 6 of lean along the design's Y.
+    let got = world(&mut s);
+    assert!(close(got, [800.0, 16.0, 8.0]), "{got:?}");
+    run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.extrude", "params": p(5.0)}));
+    let got = world(&mut s);
+    assert!(close(got, [400.0, 13.0, 4.0]), "{got:?}");
+}
+
+/// With the operation left to it, the extrude looks along its line: straight up from the square there is
+/// nothing, while along (0, 3, 4) stands a block, which a cut then takes from.
+#[test]
+fn an_extrude_along_a_direction_chooses_its_operation_there() {
+    for along in [None, Some(json!([0, 3, 4]))] {
+        let mut s = Session::default();
+        // Half way along, the middle of the leaning square is at (15, 34, 12), in the shelf.
+        run(&mut s, "solid.box", json!({"corner": [0, 31, 7], "length": 40, "width": 20, "height": 10, "body_name": "Shelf"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 20], "p1": [20, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"distance": 30, "operation": "auto"});
+        if let Some(along) = &along {
+            p["along"] = along.clone();
+        }
+        run(&mut s, "solid.extrude", p);
+        let cut =
+            matches!(&s.doc.features.last().unwrap().kind, solidcraft_doc::FeatureKind::Extrude { operation: solidcraft_doc::Operation::Cut, .. });
+        assert_eq!(cut, along.is_some(), "{along:?}");
+    }
+}
+
+/// The model saved with a design says that it leans; one saved without, by a version that does
+/// not know the direction, is rebuilt instead of kept.
+#[test]
+fn an_extrude_along_a_direction_is_rebuilt_from_an_older_saved_model() {
+    let post = |along: Option<Value>| {
+        let mut s = plate_and_square();
+        let mut p = json!({"name": "Post", "distance": 10, "operation": "join"});
+        if let Some(along) = along {
+            p["along"] = along;
+        }
+        run(&mut s, "solid.extrude", p);
+        s
+    };
+    let mut s = post(Some(json!([0, 3, 4])));
+    assert_eq!(s.model.saved(&s.doc).unwrap().records["extrude_along_records"], 1);
+    let older = post(None);
+    let fallback = older.model.saved(&older.doc).unwrap();
+    assert!(fallback.supports_wall_directions(&older.doc));
+    assert!(!fallback.supports_wall_directions(&s.doc));
+    assert!(!crate::cmd::open_saved_model::keep_saved_model(&mut s, &fallback).is_empty());
+    assert!((leaning(&mut s, "Plate")[0] - 12800.0).abs() < 1e-6);
+}

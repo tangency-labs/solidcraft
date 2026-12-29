@@ -94,6 +94,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "face_body?: name (whose face, where faces of several bodies meet at the point); ",
             "fixed?: true (with face or faces: start on the face's plane as a fixed plane, which won't follow later changes to the face; for a face whose history can't keep an attachment, such as a converted mesh's); ",
             "direction?: positive|negative|symmetric (distance is total thickness, split evenly around the start plane); ",
+            "along?: [x,y,z] (unitless), {axis: name}, {edge: [x,y,z]} on a straight edge or {sketch, curve} naming a line (the sides run along this line instead of square to the profile, and the ends stay parallel to it. Which way the line points does not matter: direction says which side. A distance is measured along it; through all and to end at the level they do without it. An edge, a line or an axis is followed when it moves. Not with a taper, a start offset, from, to_next, or `to` on a curved or slanted face; refused within 5° of the profile's plane); ",
             "convention?: total_distance|legacy_per_side (how a symmetric distance is read; default total_distance, split evenly around the start plane; legacy_per_side: the distance on each side, as older symmetric extrudes keep); ",
             "distance2?: expr (Two Sides: a second distance on the side direction leaves free, the first side may be through_all or to; with direction: negative the first side goes against the normal and distance2 along it; a negative distance only turns its own side over); ",
             "through_all2?: bool (Two Sides: the second side runs through all, instead of distance2); ",
@@ -752,6 +753,8 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     if st.bodies.is_empty() || !d.is_finite() {
         return Some("new");
     }
+    // Along a line the extrude meets what lies that way, not what is straight over the profile.
+    let n = along_step(s, p, st, frame, n);
     // Match the evaluator's implicit participants: a grouped cut from a component with
     // no body to cut considers every body; otherwise keep the active scope.
     // Explicit participants override either default.
@@ -871,8 +874,7 @@ pub(crate) fn auto_operation_point_tests() -> usize {
 /// direction: past every body of the model. Without it `auto` could not tell a cut through
 /// a part from an addition and made a separate body.
 fn through_all_reach(st: &solidcraft_doc::ModelState, p: &Value, base: Vec3) -> Option<f64> {
-    let through_all = bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"));
-    if !through_all && !to_next_given(p) {
+    if !through_all_given(p) && !to_next_given(p) {
         return None;
     }
     let reach = st
@@ -885,6 +887,11 @@ fn through_all_reach(st: &solidcraft_doc::ModelState, p: &Value, base: Vec3) -> 
         .fold(1.0, f64::max);
     let dir = str_(p, "direction").map(str::to_ascii_lowercase);
     Some(if matches!(dir.as_deref(), Some("negative" | "reverse" | "flip")) { -reach } else { reach })
+}
+
+/// Whether an extrude's parameters ask for Through All: `through_all: true` or `extent: through_all`.
+fn through_all_given(p: &Value) -> bool {
+    bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"))
 }
 
 /// Whether a solid extrude's parameters ask for To Next: `to_next: true` or `extent: to_next`.
@@ -2655,6 +2662,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
     };
     let mut extent = extent_param(s, p, cmd)?;
     extent.to_next = to_next_param(p, cmd)?;
+    extent.along = along_param(s, p, cmd)?;
     // A thin extrude of `profiles` walls their outline (#29484); one of `curves`, the curves.
     let mut outline = None;
     let thin = match bool_(p, "thin") {
@@ -2747,7 +2755,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         None if thin.is_some() => outline.unwrap_or(ProfileSel::All),
         None => profiles_or_default(s, &p, sketch, cmd)?,
     };
-    let kind = FeatureKind::Extrude {
+    let mut kind = FeatureKind::Extrude {
         sketch: SketchId(sketch),
         profiles,
         extent,
@@ -2756,6 +2764,10 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         target_features,
         thin,
     };
+    // Picks mapped one by one leave the line it leans along in the world.
+    if crate::frames::mapped() {
+        super::component::along_to_active_frame(s, &mut kind);
+    }
     let mut reply = add_feature(s, &p, kind)?;
     append_extrude_advice(s, &p, &mut reply);
     Ok(reply)
@@ -3497,7 +3509,33 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         extend_to_face: extend,
         to_snapped_face: false,
         to_next: false,
+        along: None,
     })
+}
+
+/// The line an extrude leans along ([`Extent::along`]), in the world: a vector, or a straight edge,
+/// a sketch line or an axis.
+fn along_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::RibGrowth>> {
+    let Some(raw) = p.get("along").filter(|v| !v.is_null()) else { return Ok(None) };
+    // As `solid.rib`'s `growth`: the form a feature saves is taken back too.
+    if raw.is_array() || ["x", "y", "z"].iter().any(|key| raw.get(*key).is_some()) {
+        let dir = crate::params::direction3(raw).ok_or_else(|| bad(cmd, "`along` must be a direction [x, y, z] of numbers"))?;
+        return Ok(Some(solidcraft_doc::RibGrowth::Vector { dir: solidcraft_doc::Dir(dir) }));
+    }
+    let state = s.world_state()?;
+    let line = super::construct::geo_in(s, Some(raw), cmd, "along", &state)?;
+    Ok(Some(solidcraft_doc::RibGrowth::Reference { line: ObjectRef(line) }))
+}
+
+/// Which way an extrude with these parameters goes from a profile with the normal `n`, for each
+/// unit of its distance: along `n`, or along its `along`. `n` and the answer are in the frame of
+/// `component`, the model as `st` has it.
+fn along_step(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, component: u64, n: Vec3) -> Vec3 {
+    let Ok(Some(along)) = along_param(s, p, "solid.extrude") else { return n };
+    let along = if component == 0 { along } else { super::component::line_in_active_frame(s, along) };
+    let level = p.get("to").is_some() || through_all_given(p);
+    let (vals, _) = s.doc.param_values();
+    solidcraft_doc::extrude_step(&s.doc, &vals, st, component, &along, n, level).unwrap_or(n)
 }
 
 /// What [`object_target`] finds.

@@ -970,9 +970,20 @@ pub struct Extent {
     /// design saved before it (`format/v85/extrude-to-next.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_next: bool,
+    /// The straight line the sides run along instead of the sketch's normal: a vector, or an edge,
+    /// a sketch line or an axis found again on each rebuild. Only the line counts: `direction`
+    /// says which side of the sketch the extrude goes to. A distance is measured along it; an end
+    /// at an object or through all is where it is without it. Absent: along the normal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub along: Option<RibGrowth>,
 }
 
 impl Extent {
+    /// Whether the extrude leans along a picked line that is found again on each rebuild.
+    pub fn follows_line(&self) -> bool {
+        matches!(self.along, Some(RibGrowth::Reference { .. }))
+    }
+
     /// Which of the To, From and second side's To picks name a face, in that order, as the
     /// feature's `face_names` hold them: a point on a construction plane or point names none.
     pub fn named_picks(&self) -> [bool; 3] {
@@ -1217,7 +1228,8 @@ pub enum ScaleAbout {
     Pick { at: GeoRef },
 }
 
-/// A straight wall's growth, independent of the sketch plane and of its run.
+/// A straight wall's growth, independent of the sketch plane and of its run, or the line an
+/// extrude leans along ([`Extent::along`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RibGrowth {

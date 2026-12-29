@@ -3136,6 +3136,7 @@ mod tests {
                         extend_to_face: false,
                         to_snapped_face: false,
                         to_next: false,
+                        along: None,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],

@@ -185,13 +185,13 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         _ => return None,
     };
     Some(match &d.kind {
-        Kind::Extrude { start, all, taper, taper2, direction, thin, offset_start, symmetric_offset, .. } => {
+        Kind::Extrude { start, all, taper, taper2, direction, thin, offset_start, symmetric_offset, along, .. } => {
             let n = normal?;
             let plane = cad_values::Plane::from_normal(at, n)?;
             let two_sided = crate::dialogs::two_sided(*direction);
             // The tapers the window sends, as the build gets them: none where it offers none,
             // the second only with two sides.
-            let shown = crate::dialogs::extrude_taper_shown(*direction, *thin, *offset_start && *symmetric_offset);
+            let shown = *along == 0 && crate::dialogs::extrude_taper_shown(*direction, *thin, *offset_start && *symmetric_offset);
             let tapers = match (shown, two_sided) {
                 (false, _) => ["", ""],
                 (true, false) => [taper.as_str(), ""],
@@ -1381,6 +1381,12 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     } else {
         None
     };
+    // An extrude along a line: the arrow lies on it, as long as its distance, which is measured
+    // along it, and reaches the levels found above.
+    let heading = dir.and_then(|n| crate::dialogs::extrude_heading(app, d, n));
+    let reached = |height: f64| heading.map_or(height, |(_, per_height)| height * per_height);
+    let (to_span, all_span) = (to_span.map(reached), all_span.map(reached));
+    let dir = heading.map(|(line, _)| line).or(dir);
     let sign = match (to_span, &d.kind) {
         (Some(span), _) => {
             if span < 0.0 {
@@ -1715,7 +1721,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Extrude taper: a handle beside the arrow tip; dragging it sideways tilts the walls.
     let mut taper_grabbed = false;
     let cam_right = app.cam.basis().0;
-    if let (Kind::Extrude { direction: 0 | 1, distance, taper, taper_present, to_offset, smart, .. }, Some(n)) = (&mut d.kind, dir) {
+    if let (Kind::Extrude { direction: 0 | 1, distance, taper, taper_present, to_offset, smart, along: 0, .. }, Some(n)) = (&mut d.kind, dir) {
         let n = n * sign;
         let span =
             to_span.map(|span| span.abs() + crate::length_input::eval(&app.session.doc, to_offset, ValueKind::Length).unwrap_or(0.0)).or(all_span);

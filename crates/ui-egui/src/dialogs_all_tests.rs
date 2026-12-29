@@ -1899,6 +1899,84 @@ fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
     }
 }
 
+/// #3764: Extrude Along reopens with its line or its numbers, keeps the saved edge until another
+/// line is picked, points the arrow that way, and sends no taper, which it can't have.
+#[test]
+fn extrude_along_reopens_with_its_line_and_points_the_arrow_along_it() {
+    use cad_values::Vec3;
+    for along in [json!([0, 3, 4]), json!({"axis":"Slope"}), json!({"edge":[0,41.5,2]})] {
+        let mut h = Harness::new();
+        h.app.run("construct.axis.two_points", json!({"name":"Slope","a":{"point":[0,0,0]},"b":{"point":[0,3,4]}})).unwrap();
+        h.app.run("sketch.create", json!({"name":"Side","plane":{"origin":[0,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]}})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[40,0],[43,4],[43,0],[40,0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":"Side","distance":5,"operation":"new"})).unwrap();
+        h.app.run("sketch.create", json!({"name":"S","plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[10,20],"p1":[20,30]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let made = h.app.run("solid.extrude", json!({"sketch":"S","distance":10,"along":along,"operation":"new"})).unwrap();
+        let id = made["feature"].as_u64().unwrap();
+        let mut d = for_feature(&h.app, id, None).unwrap();
+        let params = |h: &Harness, dialog: &Dialog| apply_commands(&h.app, dialog).unwrap()[0].1["params"].clone();
+        let sent = params(&h, &d);
+        assert_eq!(preview_commands(&h.app, &d).unwrap()[0].1["params"]["along"], sent["along"]);
+        assert!(sent.get("taper").is_none(), "{sent}");
+        let (heading, per_height) = extrude_heading(&h.app, &d, Vec3::Z).unwrap();
+        assert!((heading - Vec3::new(0.0, 0.6, 0.8)).len() < 1e-9 && (per_height - 1.25).abs() < 1e-9, "{along}: {heading:?} {per_height}");
+        // The quick preview draws straight prisms: a leaning one is left to the engine's.
+        h.app.edit_feature(id);
+        h.frames(4);
+        let quick = |h: &Harness, dialog: &Dialog| {
+            let commands = apply_commands(&h.app, dialog).unwrap();
+            crate::extrude_preview::StraightPreview::default().compute(&h.app, &commands, crate::preview::colors(&h.app)).is_some()
+        };
+        assert!(!quick(&h, &d), "{along}");
+        let mut straight = for_feature(&h.app, id, None).unwrap();
+        let Kind::Extrude { along: by, .. } = &mut straight.kind else { panic!("extrude dialog") };
+        *by = 0;
+        assert!(quick(&h, &straight), "{along}");
+        h.app.dialog = None;
+        // What it sends builds what is there.
+        let saved = |h: &Harness| {
+            let FeatureKind::Extrude { extent, .. } = &h.app.session.doc.feature(id).unwrap().kind else { panic!("extrude") };
+            extent.along.clone()
+        };
+        let before = saved(&h);
+        assert!(before.is_some());
+        h.app.run("timeline.redefine", json!({"feature":id,"command":"solid.extrude","params":sent.clone()})).unwrap();
+        assert_eq!(saved(&h), before, "{along}");
+        if let Some(line) = d.inputs.iter().position(|i| i.label == ALONG_LINE) {
+            assert_eq!(d.inputs[line].items.len(), 1);
+            clear_input(&mut d, line);
+            assert!(apply_commands(&h.app, &d).is_err());
+        } else {
+            assert_eq!(sent["along"], json!([0.0, 3.0, 4.0]));
+        }
+        let Kind::Extrude { along: by, .. } = &mut d.kind else { panic!("extrude dialog") };
+        *by = 0;
+        let plain = params(&h, &d);
+        assert!(plain.get("along").is_none(), "{plain}");
+        assert_eq!(extrude_heading(&h.app, &d, Vec3::Z), None);
+        h.app.run("timeline.redefine", json!({"feature":id,"command":"solid.extrude","params":plain})).unwrap();
+        assert_eq!(saved(&h), None);
+    }
+}
+
+/// The Extrude Along row: a line has one pick and no taper, the numbers three fields.
+#[test]
+fn the_extrude_along_row_shows_what_it_needs() {
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.extrude");
+    for by in [1, 2, 0] {
+        if let Kind::Extrude { along, .. } = &mut d.kind {
+            *along = by;
+        }
+        draw_form(&mut h, &mut d, "solid.extrude");
+        draw_form(&mut h, &mut d, "solid.extrude");
+        assert_eq!(object_on(&d.inputs, ALONG_LINE), by == 1);
+    }
+}
+
 form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(

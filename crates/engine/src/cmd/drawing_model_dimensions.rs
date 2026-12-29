@@ -582,6 +582,9 @@ fn arc_middle(centre: Vec2, a: Vec2, b: Vec2) -> Vec2 {
 /// the sketch's plane, `top` or `bottom` off it, `end`), each one whole face of one body of the
 /// design. Whether that reads its distance is checked as every model dimension's value is.
 fn extrude_distance(s: &Session, state: &ModelState, f: &Feature) -> std::result::Result<Measure, (SkipReason, String)> {
+    if matches!(&f.kind, FeatureKind::Extrude { extent, .. } if extent.along.is_some()) {
+        return Err((SkipReason::NotSupported, "not supported yet: the distance of an extrude in a direction".into()));
+    }
     let expected = s.doc.length_input(f.id, EXTRUDE_DISTANCE).ok_or((SkipReason::NotFound, "its distance doesn't evaluate".to_string()))?;
     let caps = state.bodies.iter().find_map(|b| match naming::face_names(b).iter().filter(|name| is_cap(name, f.id)).collect::<Vec<_>>()[..] {
         [a, z] if a != z => Some((b, [a.clone(), z.clone()])),

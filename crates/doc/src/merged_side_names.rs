@@ -92,7 +92,10 @@ fn on_a_copy(doc: &Document, st: &ModelState, lost: &str, at: Vec3) -> Option<St
 /// it, and when a side copied no other way than `lost` can be what lies at `at`: that is another piece.
 fn copy_under(doc: &Document, st: &ModelState, lost: &str, at: Vec3) -> Option<String> {
     let (feature, _, copies) = side_of(lost)?;
-    let FeatureKind::Extrude { sketch, thin: None, .. } = &doc.feature(feature)?.kind else { return None };
+    // (Of a leaning extrusion, a point of a side does not lie over the line that side was made from.)
+    let FeatureKind::Extrude { sketch, extent: crate::Extent { along: None, .. }, thin: None, .. } = &doc.feature(feature)?.kind else {
+        return None;
+    };
     let ss = st.sketch(sketch.0)?;
     let on_sketch = ss.plane.to_local(at);
     let mut found = None;
@@ -213,7 +216,9 @@ fn number(suffixes: &[Suffix]) -> Option<u32> {
 /// `at`: the line can have gone to another side than the one picked. `None` as well when the line
 /// itself is nearer: the side picked was made from it and is gone.
 fn side_now(doc: &Document, st: &ModelState, feature: u64, was: &SideLine, at: Vec3) -> Option<SideLine> {
-    let FeatureKind::Extrude { sketch, profiles, thin: None, .. } = &doc.feature(feature)?.kind else { return None };
+    let FeatureKind::Extrude { sketch, profiles, extent: crate::Extent { along: None, .. }, thin: None, .. } = &doc.feature(feature)?.kind else {
+        return None;
+    };
     let ss = st.sketch(sketch.0).filter(|ss| ss.guessed_side_names)?;
     let line = |k: usize| match ss.sketch.segs(k).as_slice() {
         [Seg2::Line { a, b }] => Some((*a, *b)),

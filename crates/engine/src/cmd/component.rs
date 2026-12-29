@@ -2724,6 +2724,45 @@ pub fn to_active_frame_geometry(s: &Session, kind: &mut FeatureKind) {
     }
 }
 
+/// The line an extrude leans along ([`solidcraft_doc::Extent::along`]) taken from the world into
+/// the active component's frame, the rest of the feature left as it is.
+pub fn along_to_active_frame(s: &Session, kind: &mut FeatureKind) {
+    let FeatureKind::Extrude { extent, .. } = kind else { return };
+    extent.along = extent.along.take().map(|along| line_in_active_frame(s, along));
+}
+
+/// `along` in the active component's frame.
+pub fn line_in_active_frame(s: &Session, along: solidcraft_doc::RibGrowth) -> solidcraft_doc::RibGrowth {
+    // A feature with nothing else in it goes through the walk every new feature's geometry takes.
+    let mut carrier = FeatureKind::Rib {
+        growth: Some(along.clone()),
+        new_body: false,
+        draft: None,
+        pull: None,
+        sketch: solidcraft_doc::SketchId(0),
+        curves: Vec::new(),
+        thickness: "1".into(),
+        depth: None,
+        fillet: None,
+        flip: false,
+        web: false,
+        normal: false,
+        extend: false,
+        start_mode: Default::default(),
+        start_offset: None,
+        end_mode: Default::default(),
+        end_offset: None,
+        whole_curves: true,
+        symmetric: false,
+        copies_keep_side: true,
+    };
+    to_active_frame_geometry(s, &mut carrier);
+    match carrier {
+        FeatureKind::Rib { growth: Some(moved), .. } => moved,
+        _ => along,
+    }
+}
+
 /// Pins where each component with bodies stands, relative to the active one, on an extrude that
 /// ends To Object or starts From Object (#16732). The pick was made against the model as shown,
 /// so the extrude keeps measuring against that: a joint that slides the drawer must not

@@ -66,6 +66,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<ExtrudeParams>(),
         &[
             "all_bodies_touched",
+            "along",
             "body",
             "body_name",
             "body_names",

@@ -3,6 +3,7 @@
 use crate::det::DetMath;
 use crate::plane_geom::PlaneGeom;
 use crate::vec_geom::Vec2Geom;
+use crate::vec_geom::Vec3Geom;
 use cad_values::{Plane, Vec2, Vec3};
 use std::f64::consts::FRAC_PI_4;
 
@@ -55,6 +56,57 @@ impl WallSection {
 pub fn symmetric_offset_intervals(gap: f64, half: f64) -> [(f64, f64); 2] {
     let gap = gap.abs();
     [(gap, gap + half), (-gap - half, -gap)]
+}
+
+/// What the heights of an extrusion square to its plane become once it leans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeanMeasure {
+    /// A height is a length along the leaning direction.
+    Along,
+    /// A height stays a level over the plane.
+    Level,
+}
+
+/// Sine of 5°: a direction nearer to the plane than that makes no extrusion of it.
+const LEAST_LEAN_RISE: f64 = 0.087_155_742_747_658_17;
+
+/// Where a point one unit over a plane with the unit `normal` goes, seen from its foot, when the
+/// extrusion square to that plane leans along `direction`. The direction is a line: the step
+/// stays on the normal's side, whichever way it points. `None` where it has no length or runs
+/// within 5° of the plane.
+#[must_use]
+pub fn leaning_step(normal: Vec3, direction: Vec3, measure: LeanMeasure) -> Option<Vec3> {
+    let unit = direction.normalized()?;
+    let rise = unit.dot(normal);
+    if !rise.is_finite() || rise.abs() < LEAST_LEAN_RISE {
+        return None;
+    }
+    Some(match measure {
+        LeanMeasure::Along => unit * rise.signum(),
+        LeanMeasure::Level => unit * (1.0 / rise),
+    })
+}
+
+/// The map (column-major 4x4) that takes an extrusion square to `plane` onto one along
+/// `direction`: points on the plane stay, and the point over one of them at height `h` goes to
+/// the line through it along `direction`, `h` along that line or at the level `h` as `measure`
+/// says ([`leaning_step`], and `None` where it gives none).
+#[must_use]
+pub fn leaning_map(plane: &Plane, direction: Vec3, measure: LeanMeasure) -> Option<[[f64; 4]; 4]> {
+    let normal = plane.normal();
+    let slide = leaning_step(normal, direction, measure)? - normal;
+    let fixed = slide * -plane.origin.dot(normal);
+    let column = |axis: Vec3, by: f64| {
+        let v = axis + slide * by;
+        [v.x, v.y, v.z, 0.0]
+    };
+    let map = [
+        column(Vec3::X, normal.x),
+        column(Vec3::Y, normal.y),
+        column(Vec3::Z, normal.z),
+        [fixed.x, fixed.y, fixed.z, 1.0],
+    ];
+    map.iter().flatten().all(|v| v.is_finite()).then_some(map)
 }
 
 /// Distances from a parting plane to the two neutral planes when enlarging the outline.
@@ -179,5 +231,52 @@ mod tests {
             .unwrap();
         assert_eq!(profile.origin, plane.origin);
         assert_eq!(pull, Vec3::Y);
+    }
+
+    /// Along (0, 3, 4) a length of 5 goes 3 over and 4 up; a height of 4 needs all 5 of it. The
+    /// step stays on the normal's side, and a direction near the plane gives none.
+    #[test]
+    fn a_leaning_step_follows_its_line_on_the_normal_side() {
+        let near = |a: Vec3, b: Vec3| (a - b).len() < 1e-12;
+        for line in [Vec3::new(0.0, 3.0, 4.0), Vec3::new(0.0, -0.3, -0.4)] {
+            let along = leaning_step(Vec3::Z, line, LeanMeasure::Along).unwrap();
+            assert!(near(along, Vec3::new(0.0, 0.6, 0.8)));
+            let level = leaning_step(Vec3::Z, line, LeanMeasure::Level).unwrap();
+            assert!(near(level, Vec3::new(0.0, 0.75, 1.0)));
+        }
+        let rise = |degrees: f64| {
+            let (sin, cos) = degrees.to_radians().det_sin_cos();
+            leaning_step(Vec3::Z, Vec3::new(cos, 0.0, sin), LeanMeasure::Along)
+        };
+        assert!(rise(5.1).is_some() && rise(4.9).is_none() && rise(-4.9).is_none());
+        assert!(leaning_step(Vec3::Z, Vec3::default(), LeanMeasure::Along).is_none());
+        assert!(leaning_step(Vec3::Z, Vec3::new(f64::NAN, 0.0, 1.0), LeanMeasure::Along).is_none());
+    }
+
+    /// The map keeps the plane where it is, wherever that lies, and takes the point at a height
+    /// over it to the line through its foot.
+    #[test]
+    fn a_leaning_map_keeps_its_plane() {
+        let plane =
+            Plane::from_normal(Vec3::new(2.0, 7.0, -3.0), Vec3::new(1.0, 2.0, 2.0)).unwrap();
+        let line = Vec3::new(1.0, 0.0, 1.0);
+        for measure in [LeanMeasure::Along, LeanMeasure::Level] {
+            let step = leaning_step(plane.normal(), line, measure).unwrap();
+            let map = leaning_map(&plane, line, measure).unwrap();
+            let at = |p: Vec3| {
+                let row =
+                    |i: usize| map[0][i] * p.x + map[1][i] * p.y + map[2][i] * p.z + map[3][i];
+                Vec3::new(row(0), row(1), row(2))
+            };
+            for foot in [Vec2::new(0.0, 0.0), Vec2::new(5.0, -4.0)] {
+                let foot = plane.to_world(foot);
+                assert!((at(foot) - foot).len() < 1e-12);
+                for height in [3.0, -8.0] {
+                    let over = foot + plane.normal() * height;
+                    assert!((at(over) - (foot + step * height)).len() < 1e-12);
+                }
+            }
+        }
+        assert!(leaning_map(&plane, Vec3::new(0.0, 1.0, -1.0), LeanMeasure::Along).is_none());
     }
 }
