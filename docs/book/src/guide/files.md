@@ -316,6 +316,12 @@ panel, and in the right-click menu of a body) open the same dialog with that for
 the selected bodies as STL, 3MF or 3MF with face tags (below) to a file you name, and you can change
 the format there.
 
+**Quality** sets how closely the mesh follows curved faces. **Standard**, **Fine** and **Finest**
+follow each body's size. **Custom** shows two more rows: **Tolerance**, the farthest the mesh may
+lie from a curved face (0.001 mm to 1000 mm, the same for every body), and **Curved faces**, where
+**Compact** uses only as many triangles as the tolerance needs. That makes a smaller file, with long,
+thin triangles. SolidCraft keeps the choices for the next time.
+
 If a body cannot be meshed, STL, OBJ and 3MF exports still write the other bodies. The toast
 names each body that was left out and stays until you dismiss it, and the command's reply lists
 them in `skipped`, with the reason for each in `warnings`. If no body can be meshed, the export
