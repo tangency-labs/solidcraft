@@ -3369,6 +3369,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #43002: the drawing's own Undo, after Break Link and then a rename of the body, takes back
+    /// a step from before both and keeps the balloon on its edge: Break Link noted the body by the
+    /// name it had then.
+    #[test]
+    fn drawing_undo_after_break_link_and_a_rename_keeps_the_balloon_on_its_edge() {
+        let dir = folder("break-drawing-rename");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        let occ = s.doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+        run(&mut s, "drawing.create", json!({"name": "Drawing"}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1"}));
+        let edge = |at: [f64; 3]| json!({"point": at, "path": [occ]});
+        run(&mut s, "drawing.balloon.add", json!({"view": "Top", "edge": edge([20.0, 20.0, 5.0]), "at": [30, 20]}));
+        run(&mut s, "drawing.dimension.add", json!({"view": "Top", "kind": {"length": {"edge": edge([20.0, 0.0, 5.0])}}}));
+        run(&mut s, "drawing.close", json!({}));
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        run(&mut s, "body.rename", json!({"body": "Plate", "name": "Panel"}));
+        run(&mut s, "drawing.open", json!({"drawing": "Drawing"}));
+        run(&mut s, "edit.undo", json!({}));
+        let d = &s.doc.drawings[0];
+        assert!(d.dimensions.is_empty(), "the drawing's Undo takes the dimension back");
+        let made_by = s.model.state().body("Panel").unwrap().feature;
+        assert_eq!(d.balloons[0].edge.origin_feature, made_by);
+        let lost = check_kinds(&mut s).into_iter().filter(|k| k == "lost").count();
+        assert_eq!(lost, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn total_volume(s: &Session) -> f64 {
         s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum()
     }
