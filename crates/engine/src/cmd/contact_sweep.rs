@@ -874,8 +874,13 @@ impl ContactGeometry {
     }
 
     fn bounds(&self, doc: &Document) -> Result<Aabb3> {
+        self.bounds_of(doc, |_| true)
+    }
+
+    /// The box of the bodies `take` picks by their index, placed as `doc` has them.
+    fn bounds_of(&self, doc: &Document, take: impl Fn(usize) -> bool) -> Result<Aabb3> {
         let mut bounds = Aabb3::EMPTY;
-        for body in &self.bodies {
+        for (_, body) in self.bodies.iter().enumerate().filter(|(i, _)| take(*i)) {
             let frame = Self::frame_in(body, doc)?;
             for point in &body.mesh.positions {
                 bounds.add(apply_point(&frame, *point));
@@ -893,7 +898,31 @@ impl ContactGeometry {
         let end_doc = end.active_assembly();
         let a = joints::joint_values(&start_doc.assembly);
         let b = joints::joint_values(&end_doc.assembly);
-        let bounds = self.bounds(&start.doc)?.union(&self.bounds(end)?);
+        // Only what moves bounds how far a turn carries anything: a part that stands still far away
+        // asks for no more samples (#42845).
+        let mut jointed: BTreeSet<u64> = start_doc.assembly.rigid_groups.iter().flat_map(|g| g.members.iter().copied()).collect();
+        for joint in start_doc.assembly.joints.iter().filter(|j| !j.suppressed) {
+            for origin in [&joint.a, &joint.b] {
+                jointed.insert(origin.occurrence);
+                jointed.extend(origin.inside.iter().copied());
+            }
+        }
+        let mut moving = Vec::with_capacity(self.bodies.len());
+        for body in &self.bodies {
+            let jointed = body.path.iter().any(|id| jointed.contains(id));
+            moving.push(jointed || placed_otherwise(&Self::frame_in(body, &start.doc)?, &Self::frame_in(body, end)?));
+        }
+        let moved = |i: usize| moving.get(i).copied().unwrap_or(true);
+        let mut bounds = self.bounds_of(&start.doc, moved)?.union(&self.bounds_of(end, moved)?);
+        // A still part near what moves counts as before.
+        let near = bounds.size().len();
+        let swept = bounds;
+        for i in (0..self.bodies.len()).filter(|&i| !moved(i)) {
+            let body = self.bounds_of(&start.doc, |k| k == i)?;
+            if box_distance(&swept, &body) <= near {
+                bounds = bounds.union(&body);
+            }
+        }
         let state = start.model.state();
         let (mut linear, mut angular, mut radius) = (0.0, 0.0, 0.0_f64);
         for joint in start_doc.assembly.joints.iter().filter(|j| !j.suppressed) {
