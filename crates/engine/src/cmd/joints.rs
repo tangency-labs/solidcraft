@@ -1059,6 +1059,10 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
         let held = |o: u64| if o == 0 { "the root".to_string() } else { occurrence_name(s, o) };
         return Some((format!("both sides are held by grounded parts: {}, {}", held(j.a.occurrence), held(j.b.occurrence)), None));
     }
+    // Nor between two parts an import's rigid group holds together (#40329).
+    if let Some(why) = s.doc.locked_together(j.a.occurrence, j.b.occurrence) {
+        return Some((why, None));
+    }
     // The solver places what it reaches from the root and grounded occurrences, and holds one of
     // each other joined group. A pair joined to nothing grounded is a floating chain however its
     // group's joints place it (afloat, #26373): driving the joint moves nothing but its own
@@ -2293,7 +2297,7 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
                     Some(Snap::CircleCenter { pick, face, end, .. }) => Snap::CircleCenter { pick, face, end, x },
                     _ => {
                         let round = what == "circle" || face_is_round;
-                        if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x } }
+                        if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x, mesh_centre: false } }
                     }
                 }
             }
@@ -2542,7 +2546,8 @@ fn border_pick(s: &Session, key: &str, v: Option<&Value>, o: &JointOrigin) -> Op
     others.retain(|name| {
         let (pick, face) = (*pick, Some(name.clone()));
         let round = joints::face_is_round(&s.doc, &st, component, pick, name);
-        let snap = if round { Snap::CircleCenter { pick, face, end: None, x: None } } else { Snap::FaceCenter { pick, face, x: None } };
+        let snap =
+            if round { Snap::CircleCenter { pick, face, end: None, x: None } } else { Snap::FaceCenter { pick, face, x: None, mesh_centre: false } };
         let other = JointOrigin { snap, ..o.clone() };
         joints::resolve_origin(&s.doc, &st, &other).is_ok() && !same_frame(s, &other, at, z, false)
     });
@@ -2602,7 +2607,7 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> 
     let x = x_param(s, v, component, &inv, cmd)?;
     let face = Some(name.to_string());
     let round = what == "circle" || joints::face_is_round(&s.doc, &st, component, pick, name);
-    let snap = if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x } };
+    let snap = if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x, mesh_centre: false } };
     settle(s, JointOrigin::new(occurrence, snap), v, cmd)
 }
 
@@ -3039,6 +3044,13 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
         && let Some(why) = s.doc.assembly.joints.iter().find(|j| j.id == id).and_then(|j| joints::both_held(&s.doc, j))
     {
         warnings.push(format!("{name}: {why}; unground one to let the joint place it"));
+    }
+    // Between two parts of one import it moves nothing until they are unlocked (#40329). A rigid
+    // joint asks for no motion.
+    if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id && j.kind != JointKind::Rigid)
+        && let Some(why) = s.doc.locked_together(j.a.occurrence, j.b.occurrence)
+    {
+        warnings.push(format!("{name}: {why}"));
     }
     // A joint that moved parts captures the move at once and holds from that point of the
     // timeline: the features before it keep the parts where they were (#26617).
@@ -3803,6 +3815,11 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         out.followed = followed;
     }
     if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id) {
+        // The solver closes an import's rigid group as a loop. The lock is what stopped the drive,
+        // and `reason` says so: no loop the user made did (#40329).
+        if !out.moved && out.stopped_by_loop.is_some() && s.doc.locked_together(j.a.occurrence, j.b.occurrence).is_some() {
+            out.stopped_by_loop = None;
+        }
         out.requested = Some(named_value_list(j, &requested));
         if let Some((why, unconnected)) = cannot_move(s, &sol, id) {
             out.reason = Some(why);
@@ -3978,7 +3995,8 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
         } else if r["stopped_by_contact"].is_object() {
             format!("{name} stopped at contact")
         } else if r["stopped_by_loop"].is_object() {
-            format!("{name} stopped where a closed loop can no longer close")
+            let locked = s.doc.locked_together(j.a.occurrence, j.b.occurrence);
+            locked.unwrap_or_else(|| format!("{name} stopped where a closed loop can no longer close"))
         } else if r.get("stopped_by_budget").is_some_and(Value::is_object) {
             format!("{name} stopped where the contact check ran out of budget")
         } else {

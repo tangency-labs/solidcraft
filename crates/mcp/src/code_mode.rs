@@ -542,7 +542,7 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
             is_error = true;
         }
     } else {
-        start.finish(b);
+        start.finish(b, &mut reply);
         if go_back || skip_read_rollback {
             reply["rolled_back"] = json!(false);
             reply["undone"] = json!(0);
