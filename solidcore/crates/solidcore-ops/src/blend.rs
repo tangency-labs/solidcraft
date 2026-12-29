@@ -3800,7 +3800,39 @@ fn overflow_first_split(
         Err(e) if e.is_cancelled() => return Err(e),
         run_on => run_on.unwrap_or_default(),
     };
-    let mut whole = if run_on.is_empty() {
+    // Any non-lead edge sharing a vertex of degree >= 3 among the picked edges with a lead edge
+    // (such as a Setback corner whose top edges overflow holes while the upright edge does not).
+    // Splitting such a corner is only valid if the first pass consumes those non-lead edges; if
+    // any survives into the second pass, the corner vertex was already destroyed and the second
+    // pass cannot build the true multi-edge corner (solidcraft#43975).
+    let mut at_vertex: std::collections::BTreeMap<VertexId, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (i, &e) in edges.iter().enumerate() {
+        if let Some(v) = edge::start_vertex(b, e)? {
+            at_vertex.entry(v).or_default().push(i);
+        }
+        if let Some(v) = edge::end_vertex(b, e)? {
+            let list = at_vertex.entry(v).or_default();
+            if !list.contains(&i) {
+                list.push(i);
+            }
+        }
+    }
+    let mut split_corners: Vec<usize> = Vec::new();
+    for indices in at_vertex.values() {
+        if indices.len() >= 3
+            && indices
+                .iter()
+                .any(|&i| goes_first.get(i).copied().unwrap_or(false))
+        {
+            for &i in indices {
+                if !goes_first.get(i).copied().unwrap_or(false) && !split_corners.contains(&i) {
+                    split_corners.push(i);
+                }
+            }
+        }
+    }
+    let mut whole = if run_on.is_empty() && split_corners.is_empty() {
         None
     } else {
         match brep_copy(k, &fresh) {
@@ -3843,7 +3875,8 @@ fn overflow_first_split(
         }
         Err(e) => return Ok(Err(e)),
     };
-    let (mut rest_edges, mut rest_sizes, mut rest_turns) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut rest_edges, mut rest_sizes, mut rest_turns, mut rest_survived, mut rest_dropped) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for i in rest {
         let mut left = false;
         for e in fresh.edge_list().to_vec() {
@@ -3856,31 +3889,76 @@ fn overflow_first_split(
                 left = true;
             }
         }
-        if !left {
-            let taken = if run_on.contains(&i) {
-                whole.take()
-            } else {
-                None
-            };
-            if let Some((whole, log)) = taken {
-                // the faces logged so far are the first round's, given up if the one pass builds
-                let first_log = std::mem::replace(&mut k.blend_face_log, log);
-                let note = crate::session::note();
-                let all = (edges, sizes, edge_turns);
-                match chain_as_one(k, b, whole, all, section, turn, expect, contract, trim)? {
-                    Ok(Some(made)) => {
-                        dropped.fill(false);
-                        return Ok(Ok(made));
-                    }
-                    Ok(None) => {}
-                    Err(e) => return Ok(Err(e)),
+        if left {
+            rest_survived.push(i);
+        } else {
+            rest_dropped.push(i);
+        }
+    }
+    if split_corners.iter().any(|i| rest_survived.contains(i)) {
+        // A multi-edge corner was split across the two passes without the first pass consuming
+        // its remaining edges: run every picked edge in one pass instead of building a second
+        // pass onto the already-altered corner (which drops the corner patch or fails).
+        let Some((mut whole, log)) = whole.take() else {
+            return Ok(Err(Error::Exception));
+        };
+        k.blend_face_log = log;
+        let (order, copied) = (b.edge_list(), whole.edge_list());
+        let Some(all_again) = edges
+            .iter()
+            .map(|e| {
+                let at = order.iter().position(|x| x == e)?;
+                copied.get(at).copied()
+            })
+            .collect::<Option<Vec<EdgeId>>>()
+        else {
+            return Ok(Err(Error::Exception));
+        };
+        let all_turns: Vec<(EdgeId, EdgeEndTurns)> = all_again
+            .iter()
+            .copied()
+            .zip(edge_turns.iter().copied())
+            .collect();
+        let one = together(
+            &all_again,
+            section(sizes),
+            turn,
+            &all_turns,
+            &[],
+            contract,
+            trim,
+        );
+        if let Err(e) = pass_or_refuse(k, &mut whole, one)? {
+            return Ok(Err(e));
+        }
+        untagged_under(&mut whole, PASS_PICKED_ID)?;
+        dropped.fill(false);
+        return Ok(Ok(whole));
+    }
+    for i in rest_dropped {
+        let taken = if run_on.contains(&i) {
+            whole.take()
+        } else {
+            None
+        };
+        if let Some((whole, log)) = taken {
+            // the faces logged so far are the first round's, given up if the one pass builds
+            let first_log = std::mem::replace(&mut k.blend_face_log, log);
+            let note = crate::session::note();
+            let all = (edges, sizes, edge_turns);
+            match chain_as_one(k, b, whole, all, section, turn, expect, contract, trim)? {
+                Ok(Some(made)) => {
+                    dropped.fill(false);
+                    return Ok(Ok(made));
                 }
-                k.blend_face_log = first_log;
-                crate::session::note_back(note);
+                Ok(None) => {}
+                Err(e) => return Ok(Err(e)),
             }
-            if let Some(flag) = dropped.get_mut(i) {
-                *flag = true;
-            }
+            k.blend_face_log = first_log;
+            crate::session::note_back(note);
+        }
+        if let Some(flag) = dropped.get_mut(i) {
+            *flag = true;
         }
     }
     if !rest_edges.is_empty() {

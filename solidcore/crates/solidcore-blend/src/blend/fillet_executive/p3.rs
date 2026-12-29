@@ -3102,9 +3102,9 @@ pub trait SolverGeometryAccess<O: ClassObject + SolutionObject + Ord> {
         k: &Kernel,
         corner: O,
         fitting: &[O],
-    ) -> Result<Option<(O, O)>> {
+    ) -> Result<Vec<[O; 2]>> {
         let _ = (k, corner, fitting);
-        Ok(None)
+        Ok(Vec::new())
     }
     /// Not upstream (#20314): the target edges `corner` blends (those of its filleted edge
     /// uses, `m_pSolverEUs`), each once. Only an accessor with live corners can tell; the
@@ -3825,19 +3825,20 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             let mut index = 0;
             while let Some(corner) = self.corners.get(index).copied() {
                 index += 1;
-                if let Some((first, second)) =
-                    access.geometry_coupled_corner_edges(k, corner, &[])?
-                {
-                    self.mitred_edges.push(first);
-                    self.mitred_edges.push(second);
-                } else {
+                let mandatory = access.geometry_coupled_corner_edges(k, corner, &[])?;
+                if mandatory.is_empty() {
                     match access.geometry_coupled_corner_edges(k, corner, &fitting) {
-                        Ok(Some((first, second))) => {
-                            self.tangent_join_edges.push([first, second]);
+                        Ok(pairs) => {
+                            self.tangent_join_edges.extend(pairs);
                         }
                         Err(e) if e.is_cancelled() => return Err(e),
                         // An optional seam query must not prevent the original split.
-                        Ok(None) | Err(_) => {}
+                        Err(_) => {}
+                    }
+                } else {
+                    for [first, second] in mandatory {
+                        self.mitred_edges.push(first);
+                        self.mitred_edges.push(second);
                     }
                 }
             }
@@ -3896,16 +3897,32 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             // which that contact stays on the face (the corner of the two balls placed on its
             // boundary): open, so less the fit margin.
             if why.is_none() && bounded_cliffs.is_empty() && !rolled_overflow && !concave_crash {
-                if let Some((corner, a, b)) =
-                    self.overflows_meet_at_a_corner(access, &cliff_rounds)?
-                {
-                    if let Some(fit) = access.creation_corner_leaves_face(k, corner, a, b)? {
-                        self.note_open_fit(access, true, fit, FitKind::Radius, a)?;
-                        return self.record_no_room(
-                            NoRoomReason::RailLeavesFace,
-                            "Fillet Error: two rounds whose rails leave the face they roll on meet at a corner (not supported together)",
-                        );
+                let mut worst: Option<(f64, O)> = None;
+                for (corner, a, b) in self.overflows_meet_at_a_corner(access, &cliff_rounds)? {
+                    let Some(fit) = access.creation_corner_leaves_face(k, corner, a, b)? else {
+                        continue;
+                    };
+                    // `creation_corner_leaves_face` searches up to twice the radius; refuse
+                    // only when the asked radius actually reaches the open bound where the
+                    // corner ball's contact leaves the face (not when a distant hole or far
+                    // edge lies on the bisector between r and 2r).
+                    let exceeds = access
+                        .creation_solver_fit(a)?
+                        .and_then(|s| {
+                            s.offsets
+                                .map(|[d0, d1]| (smos_max(d0.abs(), d1.abs()), s.fit_margin))
+                        })
+                        .is_none_or(|(radius, margin)| radius > fit - margin);
+                    if exceeds && worst.is_none_or(|(best, _)| fit < best) {
+                        worst = Some((fit, a));
                     }
+                }
+                if let Some((fit, a)) = worst {
+                    self.note_open_fit(access, true, fit, FitKind::Radius, a)?;
+                    return self.record_no_room(
+                        NoRoomReason::RailLeavesFace,
+                        "Fillet Error: two rounds whose rails leave the face they roll on meet at a corner (not supported together)",
+                    );
                 }
             }
             if let Some((reason, why)) = why {
@@ -3981,12 +3998,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         Ok(())
     }
 
-    /// The first of the executive's vertex corners (three or more blended edges) where two of
-    /// the overflowing plain-cliff rounds `cliff_rounds` meet, with two of them (#20314): the
-    /// cliff overflow trims each round at its crease, and where two such rounds meet edge to
-    /// edge (a corner of two blended edges) the crease trims both; but the patch of a corner of
-    /// three is the ball touching three faces, whose contact with the face the two rounds leave
-    /// leaves it too, and no crease trims it.
+    /// Every pair of overflowing plain-cliff rounds in `cliff_rounds` that meet at one of the
+    /// executive's vertex corners (three or more blended edges), with that corner (#20314):
+    /// the cliff overflow trims each round at its crease, and where two such rounds meet edge
+    /// to edge (a corner of two blended edges) the crease trims both; but the patch of a corner
+    /// of three is the ball touching three faces, whose contact with the face the two rounds
+    /// leave can leave it too, and no crease trims it.
     ///
     /// # Errors
     /// Those of the corners' edge lookups.
@@ -3994,7 +4011,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         &self,
         access: &impl BrepCreationAccess<O>,
         cliff_rounds: &[O],
-    ) -> Result<Option<(O, O, O)>> {
+    ) -> Result<Vec<(O, O, O)>> {
+        let mut pairs = Vec::new();
         let mut index = 0;
         while let Some(corner) = self.corners.get(index).copied() {
             index += 1;
@@ -4010,11 +4028,13 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     }
                 }
             }
-            if let [first, second, ..] = met.as_slice() {
-                return Ok(Some((corner, *first, *second)));
+            for (i, &first) in met.iter().enumerate() {
+                for &second in met.iter().skip(i + 1) {
+                    pairs.push((corner, first, second));
+                }
             }
         }
-        Ok(None)
+        Ok(pairs)
     }
 
     /// Refuse blends that take the whole of a face they roll on, some meeting it at an angle
