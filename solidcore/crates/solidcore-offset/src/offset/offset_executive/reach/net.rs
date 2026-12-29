@@ -4799,8 +4799,10 @@ mod tests {
                 ends,
             );
             let surface = Surface::from(BSplineSurface::from_gw_nurb(&patch.unwrap()));
+            // a B-rep's tolerance, as the executive's nets have: the row is compared with it
             Net {
                 offset,
+                tolerance: 1e-5,
                 ..net(&k, &surface)
             }
         };
