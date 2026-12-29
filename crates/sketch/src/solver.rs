@@ -102,6 +102,12 @@ pub struct SolveReport {
     /// such a point still counts as removing a freedom.
     #[serde(default)]
     pub sliding: usize,
+    /// Freedoms `dof` leaves out although the constraints hold them only by a touch (a line's end
+    /// on a circle where the line just touches it): the place is a double root, so a small change
+    /// lets it drift. A tangent there holds it firmly (#43692). Known to whoever ran the solve,
+    /// not kept with a design.
+    #[serde(skip)]
+    pub touching: usize,
     pub iterations: usize,
     pub max_residual: f64,
     /// Constraints still violated after a failed solve, and the ones in `folded`.
@@ -5473,6 +5479,7 @@ fn solve_inner(
             status: SolveStatus::Failed,
             dof: 0,
             sliding: 0,
+            touching: 0,
             iterations: 0,
             max_residual: f64::MAX,
             failing: Vec::new(),
@@ -5808,6 +5815,7 @@ fn solve_inner(
     let mut failing: Vec<String> = Vec::new();
     let mut det = vec![false; lay.n];
     let mut rank = if analysis == Analysis::StatusOnly { 0 } else { left_out.settle_constant(&lay, &mut det) };
+    let mut touching = 0;
     let mut redundant: Vec<String> = Vec::new();
     let mut degenerate = false;
     // Tangents whose touch-free form is violated (or whose round curve collapsed): named in
@@ -5931,6 +5939,7 @@ fn solve_inner(
         let comp_rank = pin_flags.iter().filter(|p| **p).count() + rest_rank;
         let effective_comp_rank = comp_rank + locked_rank;
         rank += effective_comp_rank;
+        touching += locked_rank;
         // More rows than rank: some constraint may be implied by the others.
         if analysis == Analysis::Full && r.len() > effective_comp_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
             let (dependent, _) = redundancy::dependent_blocks(sk, &lay, &sub, vars, &mut x, lifted.as_deref_mut(), None);
@@ -6241,6 +6250,7 @@ fn solve_inner(
         status,
         dof,
         sliding,
+        touching: if status == SolveStatus::Solved { touching } else { 0 },
         iterations,
         max_residual: if max_residual.is_finite() { max_residual } else { f64::MAX },
         failing,

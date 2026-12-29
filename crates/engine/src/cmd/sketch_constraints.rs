@@ -5,7 +5,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
+use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch, SolveReport};
 
 use super::sketch::{add_c, dof_now, edit, keep_redundant, listed, redundancy, residual_of};
 use super::sketch_store;
@@ -217,16 +217,16 @@ fn c_polygon(s: &mut Session, p: &Value) -> Result<Value> {
 /// Most times AutoConstrain solves the sketch.
 const MAX_TRIALS: usize = 2000;
 
-/// `sk` solved with the constraints `ks` as well, and the degrees of freedom left; None when
-/// one of them can't be added or they don't solve together.
-fn solved_with<'a>(sk: &Sketch, ks: impl IntoIterator<Item = &'a ConstraintKind>) -> Option<(Sketch, usize)> {
+/// `sk` solved with the constraints `ks` as well, and what that solve reports; None when one of
+/// them can't be added or they don't solve together.
+fn solved_with<'a>(sk: &Sketch, ks: impl IntoIterator<Item = &'a ConstraintKind>) -> Option<(Sketch, SolveReport)> {
     let mut trial = sk.clone();
     let mut batch = trial.batch();
     for k in ks {
         batch.add_constraint(k.clone(), None).ok()?;
     }
     let rep = solidcraft_sketch::solve_with(&mut trial, &solidcraft_sketch::Hold::default(), None, solidcraft_sketch::Analysis::Freedom, None);
-    rep.ok().then_some((trial, rep.dof))
+    rep.ok().then_some((trial, rep))
 }
 
 /// Dimensions at the values the sketch already has, sorted into those that remove a degree of
@@ -259,7 +259,7 @@ impl MeasuredDims {
                 return Some(0);
             }
             self.trials += 1;
-            solved_with(&self.sk, group.iter().map(|(_, k)| k)).map(|(_, dof)| self.dof.saturating_sub(dof))
+            solved_with(&self.sk, group.iter().map(|(_, k)| k)).map(|(_, rep)| self.dof.saturating_sub(rep.dof))
         });
         if removes == Some(0) {
             return;
@@ -330,12 +330,16 @@ fn by_shape(sk: &Sketch, dims: Vec<(usize, ConstraintKind)>) -> Vec<(usize, Cons
     turn.into_iter().map(|(_, d)| d).collect()
 }
 
-fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datum: usize, mut dof: usize) -> Result<(Vec<String>, usize)> {
+fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datum: usize, solved: &SolveReport) -> Result<(Vec<String>, usize)> {
     use ConstraintKind::*;
     let tol = num(p, "tolerance").filter(|t| *t > 0.0).unwrap_or(0.01);
     let atol = num(p, "angle_tolerance").filter(|t| *t > 0.0).unwrap_or(1.0).to_radians();
     let dims = crate::params::bool_(p, "dimensions").unwrap_or(true);
     let n0 = sk.constraints.len();
+    // A freedom that only a touch takes away still wants a relation: without the tangent, the end
+    // of a line that touches an arc drifts along it when a size changes (#43692).
+    let unheld = |rep: &SolveReport| rep.dof + rep.touching;
+    let (mut dof, mut loose) = (solved.dof, unheld(solved));
     let mut trials = 0;
     // A group keeps its shape: a relation among its members, or with its axis, would only lock
     // its pose.
@@ -351,14 +355,14 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
     };
     let left_out = |k: &ConstraintKind| groups.hold(k) || outside_open(k);
     // Add `k` if it removes a degree of freedom and the sketch still solves.
-    let mut attempt = |sk: &mut Sketch, k: ConstraintKind, dof: &mut usize| {
-        if *dof == 0 || trials >= MAX_TRIALS || left_out(&k) {
+    let mut attempt = |sk: &mut Sketch, k: ConstraintKind| {
+        if loose == 0 || trials >= MAX_TRIALS || left_out(&k) {
             return;
         }
         trials += 1;
-        if let Some((solved, left)) = solved_with(sk, [&k]).filter(|(_, left)| *left < *dof) {
+        if let Some((solved, rep)) = solved_with(sk, [&k]).filter(|(_, rep)| unheld(rep) < loose) {
             *sk = solved;
-            *dof = left;
+            (dof, loose) = (rep.dof, unheld(&rep));
         }
     };
     // Coincident points.
@@ -367,7 +371,7 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
         for j in (i + 1)..np {
             let (Some(a), Some(b)) = (sk.point(i), sk.point(j)) else { continue };
             if a.dist(b) <= tol {
-                attempt(sk, Coincident { p: i, q: j }, &mut dof);
+                attempt(sk, Coincident { p: i, q: j });
             }
         }
     }
@@ -381,9 +385,9 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
             let off_h = ang.det_sin().abs().det_asin();
             let off_v = ang.det_cos().abs().det_asin();
             if off_h <= atol {
-                attempt(sk, Horizontal { l: i }, &mut dof);
+                attempt(sk, Horizontal { l: i });
             } else if off_v <= atol {
-                attempt(sk, Vertical { l: i }, &mut dof);
+                attempt(sk, Vertical { l: i });
             }
         }
     }
@@ -408,7 +412,7 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
             if let (Some(u), Some(v)) = (dir(i), dir(j))
                 && u.cross(v).abs() <= atol.det_sin()
             {
-                attempt(sk, Tangent { a: i, b: j }, &mut dof);
+                attempt(sk, Tangent { a: i, b: j });
             }
         }
     }
@@ -473,7 +477,7 @@ fn auto(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
         }
         // This is the exact state just solved for the current parameter values. Trials update
         // its freedom whenever they change constraints; no separate initial solve is needed.
-        run_auto(sk, doc, p, datum, rep.dof)
+        run_auto(sk, doc, p, datum, &rep)
     })?;
     reply(cmd, AutoConstrainResult { added, dof, sketch: info, created: None, param_warnings: Vec::new() })
 }

@@ -384,6 +384,43 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
     assert!(r["added"].as_array().unwrap().len() >= 3, "{r}");
 }
 
+/// #43692: a line that ends on an arc it touches, both the same size from the centre, is held
+/// there only by the touch. Auto Constrain still makes the two tangent, so the corner stays on
+/// the axis when the size changes; it adds nothing once they are.
+#[test]
+fn auto_constrain_makes_a_line_tangent_to_the_arc_it_only_touches() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "0 mm"}));
+    run(&mut s, "sketch.line", json!({"points": [[25.8, 8], [26.101532522, 8]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": "origin", "start": "l1.end", "end": [19.304015126, 19.304015126]}));
+    run(&mut s, "sketch.line", json!({"points": ["a1.end", [18.243354955, 18.243354955]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": "origin", "start": "l2.end", "end": [25.8, 0], "clockwise": true}));
+    run(&mut s, "sketch.line", json!({"points": ["a2.end", "l1.start"], "infer": false}));
+    for (entities, kind, value) in [
+        (json!(["a1"]), "radius", "27.3 mm - D"),
+        (json!(["a2"]), "radius", "25.8 mm - D"),
+        (json!(["origin", "l3"]), "distance", "25.8 mm - D"),
+        (json!(["origin", "l1"]), "distance", "8 mm"),
+        (json!(["l2", "x"]), "angle", "45 deg"),
+    ] {
+        run(&mut s, "sketch.dimension", json!({"entities": entities, "type": kind, "value": value, "if_redundant": "driven", "scale_sketch": false}));
+    }
+    let r = run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+    assert_eq!(r["dof"], 0, "{r}");
+    let sk = sketch(&s);
+    let (arc, line) = (sk.curve_index("a2").unwrap(), sk.curve_index("l3").unwrap());
+    let tangent = |k: &ConstraintKind| matches!(k, ConstraintKind::Tangent { a, b } if [*a, *b] == [arc, line] || [*a, *b] == [line, arc]);
+    assert_eq!(sk.constraints.iter().filter(|c| tangent(&c.kind)).count(), 1, "{:?}", sk.constraints);
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "0.1 mm"}));
+    let sk = sketch(&s);
+    let Some(CurveKind::Line { a, .. }) = sk.curves.get(line).map(|c| &c.kind) else { panic!("a line") };
+    let corner = sk.point(*a).unwrap();
+    assert!((corner.x - 25.7).abs() < 1e-7 && corner.y.abs() < 1e-7, "{corner:?}");
+    let before = sk.constraints.len();
+    run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+    assert_eq!(sketch(&s).constraints.len(), before);
+}
+
 /// #40053: judged in groups, the lengths and radii kept are the ones that trying each by itself
 /// keeps, and the dimensions come in the order of the curves and then of the points.
 #[test]
