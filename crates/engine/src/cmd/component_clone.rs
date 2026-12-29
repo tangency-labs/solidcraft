@@ -185,7 +185,10 @@ fn same_as_original(source: &Document, original: &solidcraft_doc::ModelBody, des
 /// Checks each copied body against its original, on several threads: the checks only read, and they
 /// take most of a large paste (#35940). How many are done goes to whoever watches the paste.
 fn check_copies(source: &Document, design: &Document, pairs: &[(&solidcraft_doc::ModelBody, &solidcraft_doc::ModelBody)]) -> Result<()> {
-    let threads = super::clearance::clearance_worker_limit(pairs.len(), solidcraft_kernel::available_memory_bytes());
+    // The free memory only says how many threads may work at once. Windows takes some 10 ms to tell it,
+    // as long as the copy of a small part itself, so it is not asked for one body (#42177 review).
+    let memory = if pairs.len() > 1 { solidcraft_kernel::available_memory_bytes() } else { None };
+    let threads = super::clearance::clearance_worker_limit(pairs.len(), memory);
     // Counted and told under one lock: a thread that told its count late would set the count back.
     let checked = std::sync::Mutex::new(0);
     let told = |more: usize| {
