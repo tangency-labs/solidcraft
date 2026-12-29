@@ -363,7 +363,10 @@ impl BooleanDriver for DependencyMerge {
             options,
         )?;
         let mut engine = MergeEngine::from_merge(&merge)?;
-        engine.intersector.constrain_mated_regions = self.constrain_mated_regions;
+        if self.constrain_mated_regions {
+            engine.intersector.mated_regions =
+                super::p4::MatedRegions::Constrained { differed: false };
+        }
         engine.state.diagnose_empty = self.diagnose_empty;
         if self.carry_attributes {
             // (not upstream) the operands' attributes go to the merge's objects

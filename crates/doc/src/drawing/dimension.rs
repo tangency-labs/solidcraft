@@ -38,6 +38,15 @@
 //! - **Faces**: between two flat, parallel faces the view sees edge-on, which a fillet that takes
 //!   their corners leaves measured. An outside cylinder or sphere can bound it at its tangent
 //!   square to the direction measured: an overall size to a round extreme.
+//! - **Pitch**: a pitch circle's radius or diameter, its PCD (a centre circle of the drawing, by id).
+//! - **Centres**: between two ends ([`CentreEnd`]), each a centre mark's centre, a centre line or
+//!   one of its ends, a pitch circle's centre (each of the drawing's, by id), a model point or a
+//!   straight model edge. Between points it reads as a linear one does; to a line, square to it, as
+//!   the view shows it; between two lines, only when they are parallel. A centre annotation deleted
+//!   since leaves it lost, as a pitch dimension is, until an undo brings the annotation back.
+//! - **CentreAngle**: between two lines ([`AngleLine`]), each a centre line (by id), a straight model edge
+//!   or a pitch circle's radius through one of its holes: as **Angle** between lines; between two radii of
+//!   one pitch circle, the angle at its centre from one hole to the other.
 //!
 //! A reference names its body, the feature that made the body (so a suppressed feature can be told
 //! from a deleted one) and its occurrence path (so a part placed twice has a dimension on each copy).
@@ -50,7 +59,7 @@
 //! and 1 to [`MAX_REFERENCE_EDGE_NAME_BYTES`] in an edge's, without control characters; a corner
 //! names 2 to [`MAX_VERTEX_EDGES`] edges, or one with `end_of_first` alone (the end of it no other
 //! edge reaches, such as where a revolved face closes on its axis) or midpoint (the middle of a
-//! straight edge), a centre one, an outermost point one, and only on a dimension measured along a
+//! straight edge), a slot's centre the two arcs at its ends, a centre one, an outermost point one, and only on a dimension measured along a
 //! direction of its own; a chain has 3 to
 //! [`MAX_CHAIN_POINTS`] points, a baseline set 2 to [`MAX_SET_TARGETS`] targets and an ordinate set 1
 //! to [`MAX_SET_TARGETS`], and each shows its members' numbers, never a text instead; an occurrence
@@ -78,11 +87,14 @@
 //! turn what a command picks (a point, or an edge's or a face's index) into those names, and
 //! refuse a pick that doesn't name one thing.
 
+use cad_geom::circle_points;
 use cad_geom::det::DetMath;
+use cad_geom::line_pair::{NoFoot, foot, parallel_foot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
+use super::line_maths::LineCoords;
 use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured, Reading, SilhouetteSide, Sphere, Torus};
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -99,7 +111,9 @@ use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
-use crate::display_units::{NumberFormat, decimal_text, format_value, unit_scale};
+use crate::display_units::{
+    AlternateLengthText, AlternatePlacement, AlternateUnit, NumberFormat, Shown, alternate_length, decimal_text, format_value, unit_scale,
+};
 use crate::expr;
 use crate::format::MAX_REAL;
 use crate::tolerance::{
@@ -108,12 +122,14 @@ use crate::tolerance::{
 };
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_feature_drawing::line_intersection::{self, Line3};
-use solidcraft_kernel::{EdgeCircle, EdgeCurveKind, FaceSurface, FaceSurfaceKind, PointClass, edge_circle, face_surface, face_surface_kind};
+use solidcraft_kernel::{
+    EdgeCircle, EdgeCurveKind, FaceSurface, FaceSurfaceKind, PointClass, SketchPlane, edge_circle, face_surface, face_surface_kind,
+};
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
-    AngleArm, AxisLine, BodyPoint, Candidate, CrossingPoint, EdgeCrossing, EdgeEnd, Extreme, IntersectionPoint, LineIntersection, ModelEdge,
-    ModelFace, ModelLine, ModelPoint, Reference, Status,
+    AngleArm, AxisLine, BodyPoint, Candidate, CentrePoint, CrossingPoint, EdgeCrossing, EdgeEnd, Extreme, IntersectionPoint, LineIntersection,
+    ModelEdge, ModelFace, ModelLine, ModelPoint, Reference, Status,
 };
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
 use crate::naming::{face_name_exact, face_names};
@@ -159,6 +175,50 @@ fn fraction_shown_mm(mm: f64, units: &str, format: LengthFormat) -> Option<f64> 
     let (scale, _) = unit_scale(units);
     let inch = unit_scale("in").0;
     (scale == inch).then(|| rounded_to_fraction(mm * scale, denominator)).flatten().map(|inches| inches / inch)
+}
+
+/// What a length of `mm` reads on paper ([`length_in_format`]), read back in model millimetres: the
+/// fraction or the rounded decimal it is written as; `mm` itself for one no number can show.
+fn length_shown_mm(mm: f64, units: &str, decimals: u8, format: LengthFormat, number: &NumberFormat) -> f64 {
+    fraction_shown_mm(mm, units, format).unwrap_or_else(|| {
+        let (scale, unit) = unit_scale(units);
+        format_value(mm, expr::Kind::Length, unit, decimals, number).map_or(mm, |shown| shown.value / scale)
+    })
+}
+
+/// The lower and the upper limit the text of `d`, measuring `value`, allows as it is printed, in model
+/// millimetres: 25.44 mm printed 25.4 ±0.1 allows 25.3 to 25.5, and each deviation or limit counts as rounded
+/// too. None without a tolerance, or with a fit code, whose limits are ISO 286's.
+fn limits_shown_mm(d: &Dimension, value: f64, units: &str, format: LengthFormat, number: &NumberFormat) -> Option<(f64, f64)> {
+    // The tolerance's own numbers are always decimals, in the default style.
+    let shown = |mm: f64, places: u8| length_shown_mm(mm, units, places, LengthFormat::Decimal, &NumberFormat::default());
+    let scale = unit_scale(units).0;
+    let places = |numbers| tolerance_places(d.decimals, numbers, scale);
+    // Every number shown has few decimals, so a sum of two has too: what the arithmetic adds past them goes,
+    // or a limit near zero would keep the rounding of the larger numbers it is worked out from.
+    let sum = |mm: f64| {
+        const PARTS: f64 = 1e9;
+        (mm * scale * PARTS).round() / PARTS / scale
+    };
+    match d.tolerance.as_ref()? {
+        DimensionTolerance::PlusMinus { plus, minus } => {
+            let (nominal, places) = (length_shown_mm(value, units, d.decimals, format, number), places([*plus, *minus]));
+            // One printed after a ± is the upper one.
+            let minus = if is_symmetric(*plus, *minus) { plus } else { minus };
+            Some((sum(nominal - shown(*minus, places)), sum(nominal + shown(*plus, places))))
+        }
+        DimensionTolerance::Limits { upper, lower } => {
+            let places = places([*upper, *lower]);
+            Some((shown(*lower, places), shown(*upper, places)))
+        }
+        DimensionTolerance::Fit { .. } => None,
+    }
+}
+
+/// How many decimals a tolerance's two `numbers` print with, beside a number with `decimals`: as many as they
+/// need, `scale` turning them into the unit shown.
+fn tolerance_places(decimals: u8, numbers: [f64; 2], scale: f64) -> u8 {
+    numbers.into_iter().fold(decimals, |places, number| places.max(needed_decimals(number * scale))).min(MAX_DECIMALS)
 }
 
 /// Whether showing `shown` for `value` leaves `value` outside the shown nominal's tolerance
@@ -345,6 +405,10 @@ pub struct Dimension {
     /// always a decimal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_format: Option<LengthFormat>,
+    /// Its own second unit (#22084): none, or a unit of its own; otherwise the drawing's
+    /// ([`super::Drawing::alternate_unit`]). An angle never shows one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_unit: Option<SecondUnit>,
     /// Tolerance or ISO 286 fit code on this dimension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<DimensionTolerance>,
@@ -371,6 +435,84 @@ pub struct Dimension {
     /// dimension saved before then, so an older drawing draws as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extension_from_point: bool,
+}
+
+impl Dimension {
+    /// The second unit its lengths show (#22084): its own choice, else the drawing's.
+    pub fn second_unit<'a>(&'a self, drawing: &'a Drawing) -> Option<&'a AlternateUnit> {
+        match &self.alternate_unit {
+            None => drawing.alternate_unit.as_ref(),
+            Some(SecondUnit::None) => None,
+            Some(SecondUnit::Unit(unit)) => Some(unit),
+        }
+    }
+}
+
+/// A dimension's own choice of second unit, over the drawing's (#22084).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondUnit {
+    /// No second value, whatever the drawing shows.
+    None,
+    /// This unit, its decimals and its place.
+    Unit(AlternateUnit),
+}
+
+/// A length's second value in `alternate`'s unit (#22084), converted from the unrounded `mm` with
+/// the drawing's number rules: none in the first unit itself, or for a value no unit can write. A
+/// length before its origin that reads as zero is at it, as the first value is.
+fn second_value(mm: f64, units: &str, alternate: &AlternateUnit, number: &NumberFormat) -> Option<AlternateLengthText> {
+    let scale = |unit: &str| expr::unit_info(unit).map(|(_, scale)| scale);
+    if scale(units).is_some_and(|first| Some(first) == scale(&alternate.unit)) {
+        return None;
+    }
+    let at = |mm: f64| alternate_length(mm, units, alternate, number).ok();
+    let shown = at(mm)?;
+    if mm < 0.0 && at(-mm).zip(at(0.0)).is_some_and(|(away, zero)| away.number.text == zero.number.text) {
+        return at(0.0);
+    }
+    Some(shown)
+}
+
+/// The second unit's limits for a tolerance from `lower` to `upper` (model millimetres, #22084),
+/// each rounded inward at its decimals so its range never reaches past the first unit's: the upper
+/// limit down and the lower up. Written `upper/lower`, as limits are, with the unit's mark. None
+/// where [`second_value`] shows none, or when the decimals are too few to show any of the range.
+fn second_limits(lower: f64, upper: f64, units: &str, alternate: &AlternateUnit, number: &NumberFormat) -> Option<AlternateLengthText> {
+    let mark = second_value(upper, units, alternate, number)?.unit;
+    let scale = expr::unit_info(&alternate.unit).map(|(_, scale)| scale)?;
+    let step = 10_f64.det_powi(i32::from(alternate.decimals));
+    // A limit already on a step stays there, however its millimetres round: only by what the arithmetic
+    // can lose, a thousandth of a step at most, never by a share of a long length.
+    let inward = |mm: f64, up: bool| {
+        let steps = mm / scale * step;
+        let slack = (8.0 * f64::EPSILON * steps.abs()).clamp(1e-9, 1e-3);
+        (if up { (steps - slack).ceil() } else { (steps + slack).floor() }) / step * scale
+    };
+    let (high, low) = (inward(upper, false), inward(lower, true));
+    if high < low {
+        return None;
+    }
+    let (high, low) = (second_value(high, units, alternate, number)?, second_value(low, units, alternate, number)?);
+    let number = Shown { text: format!("{}/{}", high.number.text, low.number.text), value: high.number.value };
+    Some(AlternateLengthText { number, unit: mark, place: alternate.place })
+}
+
+/// `text`, a dimension's text showing `number`, with that number's `second` value: in brackets
+/// after the number (a `{value}` in the dimension's own `template` carries both), or on a line
+/// under the whole text.
+fn with_second_value(text: Option<String>, number: &str, template: Option<&str>, second: &AlternateLengthText) -> Option<String> {
+    match second.place {
+        AlternatePlacement::Brackets => {
+            let mut both = number.to_owned();
+            second.push_to(&mut both);
+            Some(template.map_or_else(|| both.clone(), |template| text_shown(template, Some(&both))))
+        }
+        AlternatePlacement::Below => text.map(|mut text| {
+            second.push_to(&mut text);
+            text
+        }),
+    }
 }
 
 /// One of the model's own dimensions, by what defines it: ids, so it is still the same one after
@@ -418,6 +560,15 @@ pub enum DimensionKind {
         #[serde(default, skip_serializing_if = "is_false")]
         diameter: bool,
     },
+    /// A pitch circle's radius, or with `diameter` its diameter: the drawing's centre circle
+    /// `circle` on the same view, by its id, so it follows the holes the circle goes through. Lost
+    /// while the circle is deleted; an undo that brings the circle back finds it again.
+    Pitch {
+        #[serde(with = "crate::ids")]
+        circle: u64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        diameter: bool,
+    },
     /// The distances from each point to the next, in order along one line as the view shows them.
     Chain { points: Vec<ModelPoint>, direction: LinearDirection },
     /// The distances from `origin` to each of `targets`, in any order, along one line as the view
@@ -443,6 +594,22 @@ pub enum DimensionKind {
     /// The distance between two flat, parallel faces, on a view that sees both edge-on. An outside
     /// cylinder or sphere can bound it at its tangent square to the direction measured.
     Faces { a: ModelFace, b: ModelFace, direction: LinearDirection },
+    /// The distance between ends `a` and `b`, where either may be a centre annotation of the
+    /// drawing on the same view ([`CentreEnd`]): as `Linear` between two points; square to a line,
+    /// `aligned` and `projected`, when either is one ([`check_centres`]).
+    Centres { a: CentreEnd, b: CentreEnd, direction: LinearDirection, reading: Reading },
+    /// The angle between lines `a` and `b`, where either may be a centre line or a pitch circle's
+    /// radius through one of its holes ([`AngleLine`]): as `Angle` between lines, the smaller one
+    /// or with `other_side` π minus it; between two radii of one pitch circle, the angle at its
+    /// centre from one hole to the other, up to π, or with `other_side` the reflex angle round the
+    /// other side of the centre, 2π minus it.
+    CentreAngle {
+        a: AngleLine,
+        b: AngleLine,
+        reading: Reading,
+        #[serde(default, skip_serializing_if = "is_false")]
+        other_side: bool,
+    },
     /// On a flat pattern view of sheet metal body `body`: the distance between two places of its
     /// flat (#19754). Two points are measured between; a point to a line square to the line; two
     /// parallel lines (an edge and a bend line, two opposite edges) across where they face.
@@ -458,6 +625,137 @@ pub enum DimensionKind {
         #[serde(default, skip_serializing_if = "is_false")]
         diameter: bool,
     },
+}
+
+/// One line of an angle between centre lines ([`DimensionKind::CentreAngle`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum AngleLine {
+    /// A centre line, by its id.
+    Line(#[serde(with = "crate::ids")] u64),
+    /// A straight model edge as the line it lies on.
+    Edge(ModelEdge),
+    /// A pitch circle's radius through hole `hole`, one of the holes it goes through: the ray from
+    /// the circle's centre out to the hole's.
+    Radius {
+        #[serde(with = "crate::ids")]
+        circle: u64,
+        hole: ModelEdge,
+    },
+}
+
+impl AngleLine {
+    /// Its model reference: an edge's, or a radius's hole.
+    fn reference(&self) -> Option<Reference<'_>> {
+        match self {
+            AngleLine::Edge(edge) | AngleLine::Radius { hole: edge, .. } => Some(Reference::Edge(edge)),
+            AngleLine::Line(_) => None,
+        }
+    }
+    /// The centre annotation it lies on, by id: a centre line, or a radius's pitch circle.
+    pub fn annotation(&self) -> Option<u64> {
+        match self {
+            AngleLine::Line(id) | AngleLine::Radius { circle: id, .. } => Some(*id),
+            AngleLine::Edge(_) => None,
+        }
+    }
+}
+
+/// Whether an angle between `a` and `b` is at a pitch circle's centre, between two of its radii,
+/// which reads from one hole to the other rather than the smaller angle between two lines.
+pub fn at_pitch_centre(a: &AngleLine, b: &AngleLine) -> bool {
+    matches!((a, b), (AngleLine::Radius { .. }, AngleLine::Radius { .. }))
+}
+
+/// One end of a dimension between centres ([`DimensionKind::Centres`]): a centre annotation of the
+/// drawing by its id, found again through its own model references each time, or a model point or
+/// straight edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CentreEnd {
+    /// A centre mark's centre.
+    Mark(#[serde(with = "crate::ids")] u64),
+    /// One of a centre line's own ends, `end` 0 for `a` and 1 for `b`: its point, not where its
+    /// overshoot ends.
+    LineEnd {
+        #[serde(with = "crate::ids")]
+        line: u64,
+        end: u8,
+    },
+    /// A centre line, measured square to it.
+    Line(#[serde(with = "crate::ids")] u64),
+    /// A pitch circle's centre.
+    Circle(#[serde(with = "crate::ids")] u64),
+    /// A model point, as a linear dimension's corner.
+    Point(ModelPoint),
+    /// A straight model edge as the line it lies on, measured square to it.
+    Edge(ModelEdge),
+}
+
+impl CentreEnd {
+    /// Whether it is a line, which a distance is measured square to.
+    pub fn is_line(&self) -> bool {
+        matches!(self, CentreEnd::Line(_) | CentreEnd::Edge(_))
+    }
+
+    /// Its model references: a model point's or edge's. A centre annotation's are the annotation's.
+    pub fn references(&self) -> Vec<Reference<'_>> {
+        match self {
+            CentreEnd::Point(point) => point.references(),
+            CentreEnd::Edge(edge) => vec![Reference::Edge(edge)],
+            CentreEnd::Mark(_) | CentreEnd::LineEnd { .. } | CentreEnd::Line(_) | CentreEnd::Circle(_) => Vec::new(),
+        }
+    }
+    /// The point of a chain or a set it is ([`CentrePoint`]): a mark's centre, a line's own end or a
+    /// pitch circle's centre; none for a line or a model reference.
+    pub fn point(&self) -> Option<CentrePoint> {
+        match *self {
+            CentreEnd::Mark(id) => Some(CentrePoint::Mark(id)),
+            CentreEnd::LineEnd { line, end } => Some(CentrePoint::LineEnd { line, end }),
+            CentreEnd::Circle(id) => Some(CentrePoint::Circle(id)),
+            CentreEnd::Line(_) | CentreEnd::Point(_) | CentreEnd::Edge(_) => None,
+        }
+    }
+
+    /// The centre annotation it is, by id: a mark, a line (or one of its ends) or a pitch circle.
+    pub fn annotation(&self) -> Option<u64> {
+        match self {
+            CentreEnd::Mark(id) | CentreEnd::LineEnd { line: id, .. } | CentreEnd::Line(id) | CentreEnd::Circle(id) => Some(*id),
+            CentreEnd::Point(_) | CentreEnd::Edge(_) => None,
+        }
+    }
+}
+
+impl From<&CentrePoint> for CentreEnd {
+    /// A chain's or a set's centre point as the same end of a distance between centres.
+    fn from(point: &CentrePoint) -> CentreEnd {
+        match *point {
+            CentrePoint::Mark(id) => CentreEnd::Mark(id),
+            CentrePoint::LineEnd { line, end } => CentreEnd::LineEnd { line, end },
+            CentrePoint::Circle(id) => CentreEnd::Circle(id),
+        }
+    }
+}
+
+/// The rule of a dimension between centres beyond a linear one's: two ends, and to a line it is
+/// measured square to it as the view shows it, so `aligned` and `projected`.
+pub fn check_centres(a: &CentreEnd, b: &CentreEnd, direction: LinearDirection, reading: Reading) -> Result<()> {
+    require(a != b, || "it names one end twice".into())?;
+    let square = direction == LinearDirection::Aligned && reading == Reading::Projected;
+    require(square || !(a.is_line() || b.is_line()), || {
+        "a distance to a line is measured square to it as the view shows it: `aligned` and `projected`".into()
+    })
+}
+
+/// The rule of an angle at centre annotations beyond each line's own: two lines, and two radii only of
+/// one pitch circle. Checked before the angle is read, so naming one line twice says so rather than
+/// reading as parallel.
+pub fn check_centre_angle(a: &AngleLine, b: &AngleLine) -> Result<()> {
+    require(a != b, || "it names one line twice".into())?;
+    if let (AngleLine::Radius { circle: one, .. }, AngleLine::Radius { circle: other, .. }) = (a, b) {
+        require(one == other, || "an angle between radii is at the centre of one pitch circle".into())?;
+    }
+    Ok(())
 }
 
 impl DimensionKind {
@@ -499,6 +797,10 @@ impl DimensionKind {
             }
             DimensionKind::Silhouettes { a, b, .. } => vec![Reference::Face(&a.face), Reference::Face(&b.face)],
             DimensionKind::Faces { a, b, .. } => vec![Reference::Face(a), Reference::Face(b)],
+            // It names a record of the drawing; the circle's holes are the circle's references.
+            DimensionKind::Pitch { .. } => Vec::new(),
+            DimensionKind::Centres { a, b, .. } => a.references().into_iter().chain(b.references()).collect(),
+            DimensionKind::CentreAngle { a, b, .. } => a.reference().into_iter().chain(b.reference()).collect(),
             // The flat's own places, which name no model edge or face.
             DimensionKind::FlatDistance { .. } | DimensionKind::FlatLength { .. } | DimensionKind::FlatRadial { .. } => Vec::new(),
         }
@@ -515,6 +817,31 @@ impl DimensionKind {
     /// The occurrence path of each model reference it measures, in its order.
     pub fn paths(&self) -> Vec<&[u64]> {
         self.references().into_iter().map(Reference::path).collect()
+    }
+    /// The drawing's centre annotations it measures, by id: what its lines and text never break.
+    pub fn centre_annotations(&self) -> Vec<u64> {
+        match self {
+            DimensionKind::Pitch { circle, .. } => vec![*circle],
+            DimensionKind::Centres { a, b, .. } => [a, b].into_iter().filter_map(CentreEnd::annotation).collect(),
+            DimensionKind::CentreAngle { a, b, .. } => [a, b].into_iter().filter_map(AngleLine::annotation).collect(),
+            DimensionKind::Chain { points, .. } => points.iter().filter_map(ModelPoint::annotation).collect(),
+            DimensionKind::Baseline { origin, targets, .. } | DimensionKind::Ordinate { origin, targets, .. } => {
+                std::iter::once(origin).chain(targets).filter_map(ModelPoint::annotation).collect()
+            }
+            DimensionKind::Linear { .. }
+            | DimensionKind::Length { .. }
+            | DimensionKind::Angle { .. }
+            | DimensionKind::Radial { .. }
+            | DimensionKind::Cylinder { .. }
+            | DimensionKind::Sphere { .. }
+            | DimensionKind::Cone { .. }
+            | DimensionKind::Torus { .. }
+            | DimensionKind::Silhouettes { .. }
+            | DimensionKind::Faces { .. }
+            | DimensionKind::FlatDistance { .. }
+            | DimensionKind::FlatLength { .. }
+            | DimensionKind::FlatRadial { .. } => Vec::new(),
+        }
     }
 
     /// Whether it reads an angle, as its label says: between two lines, or a cone's.
@@ -639,9 +966,25 @@ impl Drawing {
                 check_arm(b)?;
             }
             DimensionKind::Radial { edge, .. } => check_edge(edge)?,
+            // A circle deleted since is no fault: the dimension is lost until an undo brings it back.
+            DimensionKind::Pitch { circle, .. } => {
+                let elsewhere = self.centre_circle(*circle).is_some_and(|c| c.view != d.view);
+                require(!elsewhere, || format!("pitch circle {} is on another view", ids::encode(*circle)))?;
+            }
+            DimensionKind::Centres { a, b, direction, reading } => {
+                self.check_centre_end(a, d.view)?;
+                self.check_centre_end(b, d.view)?;
+                check_direction(*direction, *reading)?;
+                check_centres(a, b, *direction, *reading)?;
+            }
+            DimensionKind::CentreAngle { a, b, .. } => {
+                self.check_angle_line(a, d.view)?;
+                self.check_angle_line(b, d.view)?;
+                check_centre_angle(a, b)?;
+            }
             DimensionKind::Chain { points, direction } => {
                 check_chain_length(points.len())?;
-                points.iter().try_for_each(|p| check_dimension_point(p, *direction))?;
+                points.iter().try_for_each(|point| self.check_set_point(point, d.view, *direction))?;
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a chain shows its members' numbers, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
@@ -650,7 +993,7 @@ impl Drawing {
             }
             DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
                 d.kind.set().map_or(Ok(()), |set| check_set_targets(set, targets.len()))?;
-                std::iter::once(origin).chain(targets).try_for_each(|p| check_dimension_point(p, *direction))?;
+                std::iter::once(origin).chain(targets).try_for_each(|point| self.check_set_point(point, d.view, *direction))?;
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a set shows each target's number, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
@@ -706,6 +1049,9 @@ impl Drawing {
         require(d.length_format.is_none_or(|format| format.validate().is_ok()), || {
             "its length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into()
         })?;
+        require(!matches!(&d.alternate_unit, Some(SecondUnit::Unit(unit)) if unit.validate().is_err()), || {
+            "its second unit is a length unit with at most 8 decimals".into()
+        })?;
         require(d.last_good.is_none_or(is_last_good), || format!("its last good value is from 0 to {MAX_REAL}"))?;
         let name_fits = |model: &ModelDimension| {
             let name = model.name();
@@ -716,15 +1062,56 @@ impl Drawing {
         })?;
         solidcraft_sketch::tolerance::check_annotation(d.role, d.tolerance.as_ref(), None, d.kind.is_angle()).map_err(DocError::Invalid)?;
         match &d.override_text {
-            Some(text) => {
-                require(!text.is_empty() && text.len() <= MAX_TEXT_BYTES, || {
-                    format!("the text shown instead of its number is 1 to {MAX_TEXT_BYTES} bytes")
-                })?;
-                text_pieces(text).map(|_| ()).map_err(|why| DocError::Invalid(format!("its text: {why}")))
-            }
+            Some(text) => check_text(text, "the text shown instead of its number"),
             None => Ok(()),
         }
     }
+
+    /// A dimension's end on view `view`, or a leader's ([`super::note::Anchor::Centre`]): a model
+    /// reference by its rules, a centre annotation on the same view. One deleted since is no fault, as
+    /// a pitch circle isn't ([`DimensionKind::Pitch`]).
+    pub(super) fn check_centre_end(&self, end: &CentreEnd, view: u64) -> Result<()> {
+        let (on, named, id) = match end {
+            CentreEnd::Point(point) => return check_point(point),
+            CentreEnd::Edge(edge) => return check_edge(edge),
+            CentreEnd::Mark(id) => (self.centre_mark(*id).map(|m| m.view), "centre mark", id),
+            CentreEnd::LineEnd { line, end } => {
+                require(usize::from(*end) < super::centre_line::ENDS.len(), || "a centre line's end is 0 (`a`) or 1 (`b`)".into())?;
+                (self.centre_line(*line).map(|l| l.view), "centre line", line)
+            }
+            CentreEnd::Line(id) => (self.centre_line(*id).map(|l| l.view), "centre line", id),
+            CentreEnd::Circle(id) => (self.centre_circle(*id).map(|c| c.view), "pitch circle", id),
+        };
+        require(on.is_none_or(|on| on == view), || format!("{named} {} is on another view", ids::encode(*id)))
+    }
+
+    /// A chain's point or a set's origin or target on view `view`: a model point by its rules, or a
+    /// centre annotation's point as [`Drawing::check_centre_end`] checks a dimension's end.
+    fn check_set_point(&self, point: &ModelPoint, view: u64, direction: LinearDirection) -> Result<()> {
+        match point {
+            ModelPoint::Centre(centre) => self.check_centre_end(&CentreEnd::from(centre), view),
+            ModelPoint::Body(_) | ModelPoint::Intersection(_) | ModelPoint::Crossing(_) => check_dimension_point(point, direction),
+        }
+    }
+
+    /// A line of an angle on view `view`, as [`Drawing::check_centre_end`] checks an end.
+    fn check_angle_line(&self, line: &AngleLine, view: u64) -> Result<()> {
+        match line {
+            AngleLine::Line(id) => self.check_centre_end(&CentreEnd::Line(*id), view),
+            AngleLine::Edge(edge) => check_edge(edge),
+            AngleLine::Radius { circle, hole } => {
+                check_edge(hole)?;
+                self.check_centre_end(&CentreEnd::Circle(*circle), view)
+            }
+        }
+    }
+}
+
+/// A dimension's own text, or the drawing's text for new ones (`named` says which): 1 to
+/// [`MAX_TEXT_BYTES`] bytes, readable as a template ([`text_pieces`]).
+pub(super) fn check_text(text: &str, named: &str) -> Result<()> {
+    require(!text.is_empty() && text.len() <= MAX_TEXT_BYTES, || format!("{named} is 1 to {MAX_TEXT_BYTES} bytes"))?;
+    text_pieces(text).map(|_| ()).map_err(|why| DocError::Invalid(format!("{named}: {why}")))
 }
 
 /// A chain's number of points: 3 (2 make a linear dimension) to [`MAX_CHAIN_POINTS`].
@@ -816,6 +1203,8 @@ fn check_point_along(point: &ModelPoint, direction: Option<LinearDirection>) -> 
             })?;
             // The middle of one named straight edge (#32542).
             let midpoint = point.end_of_first == Some(EdgeEnd::Midpoint);
+            // The middle of the slot whose two round ends are named (#38838).
+            let slot = point.end_of_first == Some(EdgeEnd::SlotCentre);
             if point.extreme.is_some() {
                 require(point.edges.len() == 1 && !point.centre && point.end_of_first.is_none(), || {
                     "an outermost point is of one named circle or arc".into()
@@ -832,6 +1221,8 @@ fn check_point_along(point: &ModelPoint, direction: Option<LinearDirection>) -> 
                 require(point.edges.len() == 1, || "the end no other edge reaches is of a corner of one named edge".into())?;
             } else if midpoint {
                 require(point.edges.len() == 1, || "a midpoint is of one named straight edge".into())?;
+            } else if slot {
+                require(point.edges.len() == 2, || "a slot's centre is of its two named round ends".into())?;
             } else {
                 require((2..=MAX_VERTEX_EDGES).contains(&point.edges.len()), || {
                     format!("a corner is where 2 to {MAX_VERTEX_EDGES} named edges meet")
@@ -852,6 +1243,10 @@ fn check_point_along(point: &ModelPoint, direction: Option<LinearDirection>) -> 
                 "a crossing's point is finite and within range".into()
             })?;
             check_edge(&point.crossing.edge)
+        }
+        // A chain or a set checks its own ([`Drawing::check_set_point`]).
+        ModelPoint::Centre(_) => {
+            Err(DocError::Invalid("a centre annotation is a point of a chain or a set only: between two centres, use a `centres` dimension".into()))
         }
     }
 }
@@ -931,6 +1326,9 @@ pub struct Resolved {
     pub label: Option<LabelKind>,
     /// Structured tolerance layout when the dimension displays a tolerance or fit code.
     pub tolerance: Option<ResolvedTolerance>,
+    /// The second unit's line under a stacked `tolerance` (#22084), which is laid out from its
+    /// parts; `text` has it after a line break. None otherwise.
+    pub second_line: Option<String>,
     /// Warnings about how the dimension reads (such as rounding moving the nominal outside tolerance).
     pub warnings: Vec<String>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its
@@ -951,7 +1349,9 @@ pub struct Resolved {
     /// Optional 3D segments `[start, end]` in the design's frame for a linear dimension's two
     /// endpoints: an edge-on circular/arc rim for a centre endpoint, or straight/edge-on incident
     /// edges meeting at a corner endpoint, so extension lines start a gap past the nearest end of
-    /// the edge or rim instead of running across the part. Empty for all other dimensions.
+    /// the edge or rim instead of running across the part. A dimension between centres has one where
+    /// an end's centre annotation is drawn along its extension line (`Lookup::centre_reach`): the
+    /// extension line then starts past it. Empty for all other dimensions.
     pub reach: [Vec<[Vec3; 2]>; 2],
 }
 
@@ -972,6 +1372,16 @@ pub enum EdgePick {
     /// Its index among its body's edges (or faces) as the model lists them: a [`Candidate::Edge`]'s
     /// (or a [`Candidate::Face`]'s).
     Index { body: String, index: usize },
+}
+
+impl EdgePick {
+    /// The point picked, in the design's frame.
+    fn point(&self) -> Option<Vec3> {
+        match self {
+            EdgePick::Point(p) => Some(*p),
+            EdgePick::Index { .. } => None,
+        }
+    }
 }
 
 /// How a command names a line for a virtual sharp intersection: a straight edge (or round edge
@@ -997,6 +1407,8 @@ pub enum CornerPick {
     Intersection { a: LinePick, b: LinePick },
     /// The middle of a straight edge: the edge (#32542).
     Midpoint(EdgePick),
+    /// The centre of a slot, halfway between its two round ends: either of those ends (#38838).
+    SlotCentre(EdgePick),
     /// The outermost point of a circle or an arc along the dimension's direction, or against it:
     /// the edge and the side (#35223). A point there may also be another body's corner, or lie on
     /// two arcs; this keeps the one picked. Named by [`Document::corner_reference_along`] only,
@@ -1015,8 +1427,20 @@ impl Document {
     pub fn edge_reference(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<ModelEdge> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
-        let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
+        let (body, origin_feature, mut names) = picker.names(body, &[(edge, pick.point())])?;
         Ok(ModelEdge { body, origin_feature, name: names.remove(0), path: path.to_vec() })
+    }
+
+    /// How a command picks edge `edge` on `model` (this design's) now, by its body and index, the
+    /// way back from [`Document::edge_reference`]: what a tool that holds an edge only by its name
+    /// sends, such as the rim of an automatic centre mark (#32487). None while it isn't found as one
+    /// edge.
+    pub fn edge_pick(&self, model: &Model, edge: &ModelEdge) -> Option<EdgePick> {
+        let mut lookup = Lookup::new(self, model);
+        let found = lookup.edges(edge).ok().filter(|found| found.whole)?;
+        let (index, _) = found.pieces.first()?;
+        let body = lookup.state.bodies.get(found.body)?.name.clone();
+        Some(EdgePick::Index { body, index: *index })
     }
 
     /// How far along `edge` (found on `model`, this design's) the point nearest `at` lies, as a
@@ -1033,7 +1457,7 @@ impl Document {
         let mut picker = Picker::new(self, model, path);
         let (body, face) = picker.face(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
-        let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
+        let name = picker.face_name(b, face, pick);
         let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
         Ok(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.to_vec() })
     }
@@ -1189,6 +1613,17 @@ impl Document {
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
     }
 
+    /// For a round end of a slot (#38838), the end's own centre and the slot's, in the design's frame:
+    /// `None` for any other edge.
+    pub fn slot_centre(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Option<[Vec3; 2]> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick).ok()?;
+        let b = picker.state.bodies.get(body)?;
+        let (_, centre) = slot_of(b, edge)?;
+        let frame = self.body_frame_at(b, path).ok()?;
+        Some([edge_circle(&b.body, edge)?.center, centre].map(|p| apply_point(&frame, p)))
+    }
+
     /// Whether the edge `pick` names has a centre a `{centre}` pick can name on a view drawn on
     /// `basis`: it is a circle or an arc in the model ([`Document::edge_is_round`]), or the view
     /// draws it as one, as [`Document::corner_reference_on`] accepts it (#35510). With no basis,
@@ -1203,7 +1638,7 @@ impl Document {
     /// draws it: the test `radial` reads it by ([`Lookup::whole_arc`]), one for the engine and the
     /// drawing UI alike.
     fn round_in_view(&self, model: &Model, picker: &Picker<'_>, body: usize, edge: usize, path: &[u64], basis: &Plane) -> bool {
-        let Ok((name, feature, names)) = picker.names(body, &[edge]) else { return false };
+        let Ok((name, feature, names)) = picker.names(body, &[(edge, None)]) else { return false };
         names.into_iter().next().is_some_and(|name_of_edge| {
             let edge = ModelEdge { body: name, origin_feature: feature, name: name_of_edge, path: path.to_vec() };
             Lookup::new(self, model).whole_arc(&edge, basis).is_ok()
@@ -1224,7 +1659,7 @@ impl Document {
     fn extreme_of(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Result<BodyPoint> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge])?;
+        let (body, origin_feature, edges) = picker.names(body, &[(edge, pick.point())])?;
         Ok(BodyPoint {
             body,
             origin_feature,
@@ -1271,16 +1706,39 @@ impl Document {
     /// a rounded corner's two end arcs. The length that face's outline shows runs between their
     /// centres. None unless the face has exactly two.
     pub fn face_round_ends(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Option<[usize; 2]> {
-        let mut picker = Picker::new(self, model, path);
-        let (body, face) = picker.face(pick).ok()?;
-        let edges = solidcraft_kernel::face_edge_indices(&picker.state.bodies.get(body)?.body, face);
-        let mut round: Vec<usize> = edges.into_iter().filter(|&edge| picker.round(body, edge).is_ok()).collect();
-        round.sort_unstable();
-        round.dedup();
-        match round.as_slice() {
+        match self.face_round_edges(model, pick, path).as_slice() {
             [a, b] => Some([*a, *b]),
             _ => None,
         }
+    }
+
+    /// Every round edge (circle or arc, as [`Document::edge_is_round`] reads them) that bounds the
+    /// face `pick` names, by their index among its body's edges, in order: all of them, where
+    /// [`Document::face_round_ends`] wants exactly two (a fillet's torus has more than two).
+    pub fn face_round_edges(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Vec<usize> {
+        let mut picker = Picker::new(self, model, path);
+        let Ok((body, face)) = picker.face(pick) else { return Vec::new() };
+        let Some(state) = picker.state.bodies.get(body) else { return Vec::new() };
+        let edges = solidcraft_kernel::face_edge_indices(&state.body, face);
+        let mut round: Vec<usize> = edges.into_iter().filter(|&edge| picker.round(body, edge).is_ok()).collect();
+        round.sort_unstable();
+        round.dedup();
+        round
+    }
+
+    /// The edges between the face `pick` names and another face of its body, by their index among
+    /// the body's edges: the lines a view may draw where it draws the face's outline instead, such
+    /// as where a fillet runs into the face beside it. A seam, with this face on both sides, is none.
+    pub fn face_border_edges(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Vec<usize> {
+        let mut picker = Picker::new(self, model, path);
+        let Ok((body, face)) = picker.face(pick) else { return Vec::new() };
+        let Some(state) = picker.state.bodies.get(body) else { return Vec::new() };
+        let beside: BTreeSet<usize> = solidcraft_kernel::face_neighbours(&state.body, face)
+            .into_iter()
+            .flat_map(|other| solidcraft_kernel::face_edge_indices(&state.body, other))
+            .collect();
+        let edges = solidcraft_kernel::face_edge_indices(&state.body, face);
+        edges.into_iter().filter(|edge| beside.contains(edge)).collect()
     }
 
     /// Each edge of face `face` (its index among body `body`'s faces, placed through `path`) that lies
@@ -1410,7 +1868,9 @@ impl Document {
     /// are, and says so when `body` is the name of a feature rather than of a body.
     fn no_exact_body(&self, bodies: &[ModelBody], body: &str) -> DocError {
         if bodies.iter().any(|b| b.name == body) {
-            return DocError::Invalid(format!("body `{body}` is a mesh body, which has no exact faces to measure"));
+            return DocError::Invalid(format!(
+                "body `{body}` is a mesh body, which has no exact faces to measure; use Convert Mesh to make it a solid first"
+            ));
         }
         const SHOWN: usize = 8;
         let mut names: Vec<String> = bodies.iter().filter(|b| !b.body.is_mesh()).map(|b| format!("`{}`", b.name)).collect();
@@ -1674,7 +2134,7 @@ impl Document {
         let mut lookup = Lookup::new(self, model);
         let mut at = |p: &ModelPoint| match p {
             ModelPoint::Body(point) => lookup.corner(point).ok().map(|(q, _)| q),
-            ModelPoint::Intersection(_) | ModelPoint::Crossing(_) => None,
+            ModelPoint::Intersection(_) | ModelPoint::Crossing(_) | ModelPoint::Centre(_) => None,
         };
         let (from, to) = (at(&a)?, at(&b)?);
         let measured = measure::linear(basis, from, to, direction, Reading::Projected).ok()?;
@@ -1782,6 +2242,49 @@ impl Document {
         Ok(SeenCylinder { cylinder: on.cylinder, way, on: [on.sees(b, way)?, on.sees(b, -way)?] })
     }
 
+    /// The one flat face `face` names, in the design's frame and exactly: the plane is the one the
+    /// kernel finds the face in, out of the material, and the middle its area's centroid, never its
+    /// mesh. What a tolerance zone is described on (#36626). A blend or a revolution the kernel finds
+    /// flat is flat too. `None` for a face that isn't; an error says why it isn't found as one face.
+    /// [`FlatFace::exact`] says whether it is surely the face the name was given to.
+    pub fn flat_face(&self, model: &Model, face: &ModelFace) -> std::result::Result<Option<FlatFace>, Status> {
+        let mut lookup = Lookup::new(self, model);
+        let (body, own_place) = lookup.body(&face.body, face.origin_feature, &face.path)?;
+        let state = Arc::clone(&lookup.state);
+        let b = state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        let (found, exact) = faces_named(b, &face.name);
+        let index = match *found.as_slice() {
+            [index] => index,
+            [] => return Err(lookup.lost_face(body, &face.name)),
+            _ => return Err(Status::Ambiguous(face_candidates(b, &found))),
+        };
+        let plane = match b.body.sketch_plane_of_face(index) {
+            SketchPlane::Flat(plane) => plane,
+            SketchPlane::NotFlat => return Ok(None),
+            SketchPlane::Undecided => {
+                return Err(Status::Unmeasurable(format!("the kernel stopped before it told whether face `{}` is flat", face.name)));
+            }
+        };
+        let unmeasured = |why: &str| Status::Unmeasurable(format!("the middle of face `{}` can't be worked out: {why}", face.name));
+        let (_, centroid) = b.body.face_centroid(index).map_err(|e| unmeasured(&e.to_string()))?.ok_or_else(|| unmeasured("it has no area"))?;
+        // Where the world shows this copy: inside a flexible occurrence of a linked subassembly a
+        // part has a place of its own, which `body_frame_at` doesn't follow.
+        let frame = if face.path.is_empty() {
+            own_place
+        } else {
+            let placed = self.path_transform(self.model_body_component(b), &face.path);
+            let placed = placed.ok_or_else(|| Status::lost("the occurrence its body is placed through no longer exists"))?;
+            self.model_body_offset(b).map_or(placed, |offset| crate::mat_mul(&placed, offset))
+        };
+        Ok(Some(FlatFace {
+            middle: apply_point(&frame, plane.to_world(plane.to_local(centroid))),
+            normal: apply_vector(&frame, plane.normal()),
+            exact,
+            part: (body, face.path.clone(), index),
+            own: (plane, frame),
+        }))
+    }
+
     /// The cylinder `face` lies on (the pieces it was cut into, all on one), in the design's frame
     /// with a unit axis: what a bend note finds its bend by.
     pub fn face_cylinder(&self, model: &Model, face: &ModelFace) -> std::result::Result<Cylinder, Status> {
@@ -1840,7 +2343,7 @@ impl Document {
                         "edge {edge} of `{body_name}` isn't straight or circular: give a straight edge or a cylinder or cone axis"
                     )));
                 }
-                let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
+                let (body, origin_feature, mut names) = picker.names(body, &[(edge, pick.point())])?;
                 let name = names.drain(..).next().ok_or_else(|| DocError::Invalid(format!("edge {edge} has no name")))?;
                 Ok(ModelLine::Edge(ModelEdge { body, origin_feature, name, path: path.clone() }))
             }
@@ -1855,7 +2358,7 @@ impl Document {
                         b.name
                     )));
                 }
-                let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
+                let name = picker.face_name(b, face, pick);
                 let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
                 Ok(ModelLine::Axis(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.clone() }))
             }
@@ -1924,7 +2427,7 @@ impl Document {
                     return Ok(crossing);
                 }
                 match picker.corner_among(*p, found)? {
-                    Some(corner) => corner,
+                    Some((body, edges)) => (body, edges.into_iter().map(|e| (e, Some(*p))).collect()),
                     // No corner of the model: on a section, where an edge crosses its cut.
                     None => {
                         let no_corner = format!("no corner at {}", at(&EdgePick::Point(*p)));
@@ -1944,7 +2447,7 @@ impl Document {
                 if edges.len() != 1 {
                     picker.meeting(body, &edges)?;
                 }
-                (body, edges)
+                (body, edges.into_iter().zip(picks.iter().map(EdgePick::point)).collect())
             }
             CornerPick::Centre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
@@ -1955,12 +2458,20 @@ impl Document {
                         return Err(refused);
                     }
                 }
-                (body, vec![edge])
+                (body, vec![(edge, pick.point())])
             }
             // Its edge is checked below, as the midpoint will be read.
             CornerPick::Midpoint(pick) => {
                 let (body, edge) = picker.edge(pick)?;
-                (body, vec![edge])
+                (body, vec![(edge, pick.point())])
+            }
+            CornerPick::SlotCentre(pick) => {
+                let (body, edge) = picker.edge(pick)?;
+                let other = picker.state.bodies.get(body).and_then(|b| slot_of(b, edge)).map(|(other, _)| other);
+                let other = other.ok_or_else(|| {
+                    DocError::Invalid(format!("edge {edge} isn't a round end of a slot: two equal arcs joined by two straight edges on one face"))
+                })?;
+                (body, vec![(edge, pick.point()), (other, None)])
             }
             CornerPick::Intersection { .. } => return Err(DocError::Invalid("unexpected intersection pick".into())),
             CornerPick::Extreme { .. } => return Err(DocError::Invalid(EXTREME_NEEDS_DIRECTION.into())),
@@ -1970,7 +2481,11 @@ impl Document {
         let (body, origin_feature, edges) = picker.names(body, &edges)?;
         // A corner of one edge is the end of it no other edge reaches (#30320), saved as such.
         let alone = !centre && !midpoint && edges.len() == 1;
-        let end_of_first = if midpoint { Some(EdgeEnd::Midpoint) } else { alone.then_some(EdgeEnd::Alone) };
+        let end_of_first = match pick {
+            CornerPick::Midpoint(_) => Some(EdgeEnd::Midpoint),
+            CornerPick::SlotCentre(_) => Some(EdgeEnd::SlotCentre),
+            _ => alone.then_some(EdgeEnd::Alone),
+        };
         let point = BodyPoint { body, origin_feature, edges, centre, end_of_first, extreme: None, extreme_along: None, path: path.to_vec() };
         // A midpoint is found as it will be read: the middle of one whole straight edge.
         if midpoint && let Err(status) = Lookup::new(self, model).corner(&point) {
@@ -2047,7 +2562,7 @@ impl Document {
     fn extreme_at(&self, model: &Model, at: Vec3, path: &[u64], drawn: impl Fn(&str) -> bool, along: Vec3) -> Option<ModelPoint> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge_drawn(&EdgePick::Point(at), drawn).ok()?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge]).ok()?;
+        let (body, origin_feature, edges) = picker.names(body, &[(edge, Some(at))]).ok()?;
         let mut lookup = Lookup::new(self, model);
         [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
             let point = BodyPoint {
@@ -2104,7 +2619,7 @@ impl Document {
                 return Err(DocError::Invalid(format!("{} is where {} edges cross the section's cut", at(&EdgePick::Point(p)), several.len())));
             }
         };
-        let (name, origin_feature, mut names) = picker.names(body, &[e])?;
+        let (name, origin_feature, mut names) = picker.names(body, &[(e, Some(p))])?;
         let edge = ModelEdge { body: name, origin_feature, name: names.remove(0), path: path.to_vec() };
         // It must be found again from its name, as the dimension will read it.
         let point = EdgeCrossing { edge, near: p };
@@ -2178,7 +2693,7 @@ impl Document {
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
                 let view = drawing.resolve_view(d.view)?;
-                Ok(lookup.resolve(d, &view, units, d.length_format.unwrap_or(drawing.length_format), number))
+                Ok(lookup.resolve(drawing, d, &view, units, d.length_format.unwrap_or(drawing.length_format), number))
             })
             .collect()
     }
@@ -2350,6 +2865,29 @@ pub struct SeenCylinder {
     pub way: Vec3,
     /// Whether the silhouette `way`, then the one opposite, lies on the body's faces on the cylinder.
     pub on: [bool; 2],
+}
+
+/// A flat face as the model has it now ([`Document::flat_face`]), in the design's frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatFace {
+    /// The middle (centroid) of its area, a point of its plane.
+    pub middle: Vec3,
+    /// Its unit normal, out of the material.
+    pub normal: Vec3,
+    /// Its name was found by exact history. Otherwise it may be another face: one named from
+    /// geometry, or the piece that is left of a split face when the one named is gone.
+    pub exact: bool,
+    /// Which face it is: its body, the occurrences that place it, and its index.
+    pub(crate) part: (usize, Vec<u64>, usize),
+    /// Its plane in the body's own frame, and where that frame is in the design's.
+    pub(crate) own: (Plane, Mat),
+}
+
+impl FlatFace {
+    /// Whether `other` is the same face of the same placed body, whatever names found the two.
+    pub fn is(&self, other: &FlatFace) -> bool {
+        self.part == other.part
+    }
 }
 
 /// The cylinder a face lies on as the model has it now ([`Lookup::on_cylinder`]).
@@ -2693,7 +3231,7 @@ fn own_ends(b: &ModelBody, edge: usize) -> Option<[Vec3; 2]> {
 
 /// How a reference stands when what it names isn't found, by the features that made it: suppressed
 /// or rolled back, failed, or else lost, and why.
-fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
+pub(crate) fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
     let results = || model.results.iter().filter(|r| makers.iter().any(|m| m.0 == r.id));
     if results().any(|r| r.skipped) {
         return Status::Suppressed;
@@ -2701,32 +3239,114 @@ fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
     results().find_map(|r| r.error.clone()).map_or(Status::lost(lost), Status::Failed)
 }
 
+/// One end of a dimension between centres as the model has it now ([`Lookup::centre_end`]).
+enum Ended {
+    /// A point, whether it is the model's own (not met only on paper), and whether exact history
+    /// found it.
+    At { at: Vec3, in_3d: bool, exact: bool },
+    /// A line through two points, and whether exact history found it.
+    Along { line: [Vec3; 2], exact: bool },
+}
+
+impl Ended {
+    fn exact(&self) -> bool {
+        match self {
+            Ended::At { exact, .. } | Ended::Along { exact, .. } => *exact,
+        }
+    }
+}
+
+/// A dimension's status while the centre annotation `named` `id` it names is deleted: lost, until
+/// an undo brings it back.
+fn no_longer(named: &str, id: u64) -> Status {
+    Status::lost(format!("{named} `{}` no longer exists", ids::encode(id)))
+}
+
+/// Why a distance square to a line can't be read, as a dimension's status.
+fn no_foot(why: NoFoot) -> Status {
+    Status::Unmeasurable(
+        match why {
+            NoFoot::NotFinite => "the ends lie too far out to measure between",
+            NoFoot::EndOn(_) => "a line is seen end on",
+            NoFoot::NotParallel => "the lines aren't parallel: dimension the angle between them",
+        }
+        .into(),
+    )
+}
+
 impl<'a> Lookup<'a> {
     pub(super) fn new(doc: &'a Document, model: &'a Model) -> Lookup<'a> {
         Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new(), flats: BTreeMap::new() }
     }
 
-    fn resolve(&mut self, d: &Dimension, view: &ResolvedView, units: &str, format: LengthFormat, number: NumberFormat) -> Resolved {
-        let (status, found) = match self.measure(d, view) {
-            // A text that shows the measured number follows the model, as a plain dimension does:
-            // only one that hides the number is typed over it.
-            Ok(found) => {
-                (if d.override_text.as_deref().is_some_and(|text| !text_shows_value(text)) { Status::Overridden } else { Status::Ok }, Some(found))
-            }
+    fn resolve(&mut self, drawing: &Drawing, d: &Dimension, view: &ResolvedView, units: &str, format: LengthFormat, rules: NumberFormat) -> Resolved {
+        let alternate = d.second_unit(drawing);
+        // A text that shows the measured number follows the model, as a plain dimension does: only
+        // one that hides the number is typed over it.
+        let hides_number = d.override_text.as_deref().is_some_and(|text| !text_shows_value(text));
+        let (status, found) = match self.measure(drawing, d, view) {
+            Ok(found) => (if hides_number { Status::Overridden } else { Status::Ok }, Some(found)),
             Err(status) => (status, None),
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);
-        let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number));
+        let second = |mm: f64| alternate.and_then(|alternate| second_value(mm, units, alternate, &rules));
+        let length = |m: Measured| {
+            let mut text = profiled_label(LabelKind::Length, m.value, units, d.decimals, format, rules);
+            if let Some(second) = second(m.value) {
+                second.push_to(&mut text);
+            }
+            text
+        };
+        let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, rules));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
-        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
+        let (mut text, tolerance, mut warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
+        // The second unit goes on a length the text shows: never an angle or a text that hides
+        // the number. With a tolerance it shows the limits it allows, after or under the whole text.
+        let mut tolerance = tolerance;
+        let mut second_line = None;
+        if let (Some(m), Some(kind), Some(shown), Some(alternate)) = (measured, label, number.as_deref(), alternate)
+            && kind != LabelKind::Angle
+            && !hides_number
+            && let Some(nominal) = second(m.value)
+        {
+            let second = match limits_shown_mm(d, m.value, units, format, &rules) {
+                None => Some(nominal),
+                Some((lower, upper)) => second_limits(lower, upper, units, alternate, &rules),
+            };
+            match (second, &mut tolerance) {
+                (None, _) => warnings.push("the second unit's decimals can't show this tolerance inside the first unit's".into()),
+                (Some(second), _) if d.tolerance.is_none() => text = with_second_value(text, shown, d.override_text.as_deref(), &second),
+                (Some(second), Some(ResolvedTolerance::Stacked { after, .. } | ResolvedTolerance::Limits { after, .. })) => {
+                    // A stacked tolerance is laid out from its parts: the second value goes after
+                    // them, or on a line of its own under them.
+                    if second.place == AlternatePlacement::Brackets {
+                        second.push_to(after);
+                    } else {
+                        let mut line = String::new();
+                        second.push_to(&mut line);
+                        second_line = Some(line.trim_start().to_owned());
+                    }
+                    text = text.map(|mut text| {
+                        second.push_to(&mut text);
+                        text
+                    });
+                }
+                (Some(second), _) => {
+                    text = text.map(|mut text| {
+                        second.push_to(&mut text);
+                        text
+                    })
+                }
+            }
+        }
         Resolved {
             status,
             text: text.map(|text| in_role(d.role, text)),
             number,
             label,
             tolerance,
+            second_line,
             warnings,
             members: members.into_iter().map(|m| Member { measured: m, text: length(m) }).collect(),
             exact,
@@ -2736,9 +3356,9 @@ impl<'a> Lookup<'a> {
         }
     }
 
-    /// `d` found and measured on `view`, a flat pattern view when it draws a body's flat, else the
+    /// `d` of `drawing` found and measured on `view`, a flat pattern view when it draws a body's flat, else the
     /// status that says why not.
-    fn measure(&mut self, d: &Dimension, view: &ResolvedView) -> std::result::Result<Found, Status> {
+    fn measure(&mut self, drawing: &Drawing, d: &Dimension, view: &ResolvedView) -> std::result::Result<Found, Status> {
         let basis = &view.basis;
         let flat = view.flat.as_ref().map(|of| of.body.as_str());
         let section = section_plane(view);
@@ -2801,9 +3421,62 @@ impl<'a> Lookup<'a> {
                 let measured = Measured { value, foreshortened: false };
                 Ok(Found::new(measured, points.to_vec(), exact))
             }
+            DimensionKind::Pitch { circle, diameter } => {
+                let named = drawing.centre_circle(*circle);
+                let circle = named.ok_or_else(|| no_longer("pitch circle", *circle))?;
+                let (radius, points, exact) = super::centre_circle::whole_circle(self, circle, basis)?;
+                let value = if *diameter { 2.0 * radius } else { radius };
+                Ok(Found::new(Measured { value, foreshortened: false }, points.to_vec(), exact))
+            }
+            DimensionKind::Centres { a: end_a, b: end_b, direction, reading } => {
+                let (a, b) = (self.centre_end(drawing, end_a, basis)?, self.centre_end(drawing, end_b, basis)?);
+                let exact = a.exact() && b.exact();
+                let flat = |line: [Vec3; 2]| line.map(|p| basis.to_local(p));
+                // To a line: its point square to the other end, kept at the line's depth.
+                let on = |line: [Vec3; 2], t: f64| line[0] + (line[1] - line[0]) * t;
+                let tol = solidcraft_geom::LINEAR_TOL;
+                let square = |at: Vec3, line: [Vec3; 2]| foot(basis.to_local(at), flat(line), tol).map(|t| on(line, t)).map_err(no_foot);
+                // Two points, and whether both are the model's own, not met only on paper.
+                let ([from, to], in_3d) = match (a, b) {
+                    (Ended::At { at: p, in_3d: p_3d, .. }, Ended::At { at: q, in_3d: q_3d, .. }) => ([p, q], Some(p_3d && q_3d)),
+                    (Ended::At { at, .. }, Ended::Along { line, .. }) => ([at, square(at, line)?], None),
+                    (Ended::Along { line, .. }, Ended::At { at, .. }) => ([square(at, line)?, at], None),
+                    (Ended::Along { line: first, .. }, Ended::Along { line: second, .. }) => {
+                        let t = parallel_foot(flat(first), flat(second), tol).map_err(no_foot)?;
+                        ([on(first, 0.5), on(second, t)], None)
+                    }
+                };
+                if *reading == Reading::True && in_3d != Some(true) {
+                    return Err(Status::Unmeasurable("a true length needs two 3D points".into()));
+                }
+                let mut measured = measure::linear(basis, from, to, *direction, *reading).map_err(unmeasurable)?;
+                // Square to a line is read as the view shows it, never as a longer true length.
+                let out_of_plane = measured.foreshortened;
+                measured.foreshortened = in_3d.is_some_and(|in_3d| out_of_plane || !in_3d);
+                // An annotation's own stroke along an extension line serves as it (ISO 129-1): the
+                // extension line starts past it, as past a hole's rim.
+                let across = LineCoords::forward(*direction, basis.to_local(to) - basis.to_local(from)).map(|coords| coords.unit.perp());
+                let reach =
+                    [(end_a, from), (end_b, to)].map(|(end, at)| self.centre_reach(drawing, d.view, end, at, across, basis).into_iter().collect());
+                Ok(Found { reach, ..Found::new(measured, vec![from, to], exact) })
+            }
+            DimensionKind::CentreAngle { a, b, reading, other_side } => {
+                let rays = at_pitch_centre(a, b);
+                let (a, exact_a) = self.angle_line(drawing, a, basis)?;
+                let (b, exact_b) = self.angle_line(drawing, b, basis)?;
+                let between = measure::angle(basis, (a[0], a[1]), AngleFrom::Edge(b[0], b[1]), *reading).map_err(unmeasurable)?;
+                // Two radii run out from the centre: the angle from one hole to the other, unfolded,
+                // or round the other side of the centre, the rest of the turn.
+                let value = match (rays, *other_side) {
+                    (true, false) => between.value,
+                    (true, true) => std::f64::consts::TAU - between.value,
+                    (false, _) => between_lines(between.value, *other_side),
+                };
+                Ok(Found::new(Measured { value, ..between }, vec![a[0], a[1], b[0], b[1]], exact_a && exact_b))
+            }
             DimensionKind::Chain { points, direction } => {
                 let along = along_view(basis, *direction);
-                let found = points.iter().map(|p| self.point(p, Some(basis), section, along)).collect::<std::result::Result<Vec<_>, _>>()?;
+                let found = points.iter().map(|p| self.set_point(drawing, p, basis, section, along)).collect::<std::result::Result<Vec<_>, _>>()?;
                 let exact = found.iter().all(|p| p.exact);
                 let in_3d: Vec<bool> = found.iter().map(|p| p.in_3d).collect();
                 let points: Vec<Vec3> = found.into_iter().map(|p| p.at).collect();
@@ -2822,7 +3495,7 @@ impl<'a> Lookup<'a> {
                 let along = along_view(basis, *direction);
                 let found = std::iter::once(origin)
                     .chain(targets)
-                    .map(|p| self.point(p, Some(basis), section, along))
+                    .map(|p| self.set_point(drawing, p, basis, section, along))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 let exact = found.iter().all(|p| p.exact);
                 let in_3d: Vec<bool> = found.iter().map(|p| p.in_3d).collect();
@@ -2892,6 +3565,112 @@ impl<'a> Lookup<'a> {
             self.flats.insert(body.to_string(), read);
         }
         self.flats.get(body).cloned().unwrap_or_else(|| Err(Status::lost(crate::sheet::not_sheet_metal(body))))
+    }
+
+    /// End `end` of a dimension of `drawing` on the view through `basis`: a centre annotation read
+    /// through its own references, as the sheet draws it, or a model point or edge, as `Linear` and
+    /// `Angle` read them. An annotation deleted since is lost, by its id.
+    fn centre_end(&mut self, drawing: &Drawing, end: &CentreEnd, basis: &Plane) -> std::result::Result<Ended, Status> {
+        Ok(match end {
+            CentreEnd::Mark(id) => {
+                let mark = drawing.centre_mark(*id).ok_or_else(|| no_longer("centre mark", *id))?;
+                let (_, [centre, ..], exact) = self.whole_arc(&mark.edge, basis)?;
+                Ended::At { at: centre, in_3d: true, exact }
+            }
+            CentreEnd::LineEnd { line: id, end } => {
+                let line = drawing.centre_line(*id).ok_or_else(|| no_longer("centre line", *id))?;
+                let (ends, in_3d, exact) = super::centre_line::ends_found(self, &line.runs, basis)?;
+                let end = usize::from(*end);
+                let (at, in_3d) = ends.get(end).zip(in_3d.get(end)).ok_or_else(|| Status::Unmeasurable("a centre line has two ends".into()))?;
+                Ended::At { at: *at, in_3d: *in_3d, exact }
+            }
+            CentreEnd::Line(id) => {
+                let line = drawing.centre_line(*id).ok_or_else(|| no_longer("centre line", *id))?;
+                let (line, exact) = super::centre_line::ends_in_view(self, &line.runs, basis)?;
+                Ended::Along { line, exact }
+            }
+            CentreEnd::Circle(id) => {
+                let circle = drawing.centre_circle(*id).ok_or_else(|| no_longer("pitch circle", *id))?;
+                let (at, in_3d, exact) = super::centre_circle::centre_on_part(self, circle, basis)?;
+                Ended::At { at, in_3d, exact }
+            }
+            CentreEnd::Point(point) => {
+                let found = self.point(point, Some(basis), None, None)?;
+                Ended::At { at: found.at, in_3d: found.in_3d, exact: found.exact }
+            }
+            CentreEnd::Edge(edge) => {
+                let (line, exact) = self.line(edge, basis)?;
+                Ended::Along { line, exact }
+            }
+        })
+    }
+
+    /// How far end `end` of a dimension between centres on view `view`, measured at `at`, is drawn along
+    /// its extension line, square to the measuring direction (`across`, on the view's axes): a mark's
+    /// arm there (its circle's radius and the arm's overshoots), a centre line's overshoot past its own
+    /// end, or a centre line's whole drawn length. None for a model point or edge, a pitch circle,
+    /// and a mark whose arms are off the view's axes (along an edge, or on a turned view). Overshoots
+    /// are paper millimetres, read in model millimetres through the view's scale.
+    fn centre_reach(&mut self, drawing: &Drawing, view: u64, end: &CentreEnd, at: Vec3, across: Option<Vec2>, basis: &Plane) -> Option<[Vec3; 2]> {
+        let factor = drawing.resolve_view(view).ok()?.scale.value.factor();
+        let model = |paper: f64| (factor > 0.0).then(|| paper / factor);
+        match end {
+            CentreEnd::Mark(id) => {
+                let mark = drawing.centre_mark(*id)?;
+                let turned = drawing.view(view).is_some_and(|v| v.rotation != 0.0);
+                let across = across?;
+                if mark.along.is_some() || turned {
+                    return None;
+                }
+                let [plus_x, plus_y, minus_x, minus_y] = mark.ends();
+                let (axis, plus, minus) = match (across.x.abs() <= 1e-5, across.y.abs() <= 1e-5) {
+                    (true, false) => (basis.y, plus_y, minus_y),
+                    (false, true) => (basis.x, plus_x, minus_x),
+                    _ => return None,
+                };
+                let (radius, _, _) = self.whole_arc(&mark.edge, basis).ok()?;
+                Some([at - axis * (radius + model(minus)?), at + axis * (radius + model(plus)?)])
+            }
+            CentreEnd::LineEnd { line: id, end } => {
+                let line = drawing.centre_line(*id)?;
+                let (ends, _) = super::centre_line::ends_in_view(self, &line.runs, basis).ok()?;
+                let other = ends.get(1 - usize::from(*end).min(1))?;
+                let past = model(*line.ends().get(usize::from(*end))?)?;
+                Some([at, circle_points::moved_along_3d(*other, at, past)?])
+            }
+            CentreEnd::Line(id) => {
+                let line = drawing.centre_line(*id)?;
+                let ([first, last], _) = super::centre_line::ends_in_view(self, &line.runs, basis).ok()?;
+                let [past_first, past_last] = line.ends();
+                let (before, after) = (model(past_first)?, model(past_last)?);
+                Some([circle_points::moved_along_3d(last, first, before)?, circle_points::moved_along_3d(first, last, after)?])
+            }
+            CentreEnd::Circle(_) | CentreEnd::Point(_) | CentreEnd::Edge(_) => None,
+        }
+    }
+
+    /// Line `line` of an angle of `drawing` on the view through `basis`, as two points, and whether
+    /// exact history found it: a centre line's ends, an edge's (as `Angle` reads it), or a radius
+    /// from its pitch circle's centre out to the hole's.
+    fn angle_line(&mut self, drawing: &Drawing, line: &AngleLine, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
+        match line {
+            AngleLine::Line(id) => {
+                let line = drawing.centre_line(*id).ok_or_else(|| no_longer("centre line", *id))?;
+                super::centre_line::ends_in_view(self, &line.runs, basis)
+            }
+            AngleLine::Edge(edge) => self.line(edge, basis),
+            AngleLine::Radius { circle: id, hole } => {
+                let circle = drawing.centre_circle(*id).ok_or_else(|| no_longer("pitch circle", *id))?;
+                if !circle.holes.contains(hole) {
+                    return Err(Status::lost(format!("pitch circle `{}` no longer goes through hole `{}`", ids::encode(*id), hole.name)));
+                }
+                let (_, [centre, ..], circle_exact) = super::centre_circle::whole_circle(self, circle, basis)?;
+                let (_, [at, ..], hole_exact) = self.whole_arc(hole, basis)?;
+                // The circle's centre lies in the view's plane and its holes face the view: the
+                // radius runs in that plane, so its true direction is the one the view draws.
+                Ok(([centre, cad_geom::circle_points::onto_plane(at, centre, basis.normal())], circle_exact && hole_exact))
+            }
+        }
     }
 
     /// The body a reference names, as the model has it now: its index, and the frame its geometry
@@ -3142,7 +3921,7 @@ impl<'a> Lookup<'a> {
     /// The straight line `edge` names, from end to end, in the design's frame: a straight edge
     /// (or the pieces of a split one that lie on one line), or the line the view through `basis`
     /// draws for a round edge it sees edge-on ([`Lookup::edge_on`]).
-    fn line(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
+    pub(super) fn line(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
         let found = self.edges(edge)?;
         let not_straight = || Status::Unmeasurable(format!("edge `{}` isn't straight", edge.name));
         if let Some((_, along)) = found.pieces.first().and_then(|(_, line)| as_line(line)) {
@@ -3322,6 +4101,39 @@ impl<'a> Lookup<'a> {
             }
             ModelPoint::Intersection(int) => self.intersection(&int.intersection, basis),
             ModelPoint::Crossing(crossing) => self.crossing(&crossing.crossing, section).map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true }),
+            // Read with its drawing, by a chain or a set ([`Lookup::set_point`]).
+            ModelPoint::Centre(_) => Err(Status::Unmeasurable("a centre annotation is a point of a chain or a set only".into())),
+        }
+    }
+
+    /// A chain's point or a set's origin or target of `drawing` on the view through `basis` (a section
+    /// with `section`'s cut): a centre annotation's point as a distance between centres reads the same
+    /// end, else as [`Lookup::point`].
+    fn set_point(
+        &mut self,
+        drawing: &Drawing,
+        point: &ModelPoint,
+        basis: &Plane,
+        section: Option<&SectionPlane>,
+        along: Option<Vec3>,
+    ) -> std::result::Result<ResolvedPoint, Status> {
+        let ModelPoint::Centre(centre) = point else { return self.point(point, Some(basis), section, along) };
+        match self.centre_end(drawing, &CentreEnd::from(centre), basis)? {
+            Ended::At { at, in_3d, exact } => Ok(ResolvedPoint { at, exact, in_3d }),
+            Ended::Along { .. } => Err(Status::Unmeasurable("a chain's or a set's point is a point, not a line".into())),
+        }
+    }
+
+    /// Where a leader on centre annotation `end` of `drawing` ends on the view through `basis`, and
+    /// whether exact history found it (#32487): a point as a distance between centres reads the same
+    /// end, and a centre line on its middle, between its own two ends, as an edge's leader ends on the
+    /// edge's middle ([`Lookup::along`]). An annotation deleted since is lost, by its id.
+    pub(super) fn centre_tip(&mut self, drawing: &Drawing, end: &CentreEnd, basis: &Plane) -> std::result::Result<(Vec3, bool), Status> {
+        match self.centre_end(drawing, end, basis)? {
+            Ended::At { at, exact, .. } => Ok((at, exact)),
+            Ended::Along { line, exact } => cad_geom::polyline::polyline_point_at(&line, 0.5)
+                .map(|middle| (middle, exact))
+                .ok_or_else(|| Status::Unmeasurable(super::centre_line::COINCIDE.into())),
         }
     }
 
@@ -3411,6 +4223,7 @@ impl<'a> Lookup<'a> {
         match point.end_of_first {
             Some(EdgeEnd::Alone) => return self.lone_corner(point),
             Some(EdgeEnd::Midpoint) => return self.midpoint(point),
+            Some(EdgeEnd::SlotCentre) => return self.slot_centre(point),
             _ => {}
         }
         let (i, frame) = self.body(&point.body, point.origin_feature, &point.path)?;
@@ -3434,7 +4247,7 @@ impl<'a> Lookup<'a> {
                     match end {
                         EdgeEnd::Start => line.first(),
                         EdgeEnd::End => line.last(),
-                        EdgeEnd::Alone | EdgeEnd::Midpoint => None,
+                        EdgeEnd::Alone | EdgeEnd::Midpoint | EdgeEnd::SlotCentre => None,
                     }
                     .copied()
                 });
@@ -3491,6 +4304,26 @@ impl<'a> Lookup<'a> {
         let ends = ends.ok_or_else(|| Status::Unmeasurable(format!("edge `{name}` isn't straight: a midpoint is of a straight edge")))?;
         let at = cad_geom::polyline::polyline_point_at(&ends, 0.5).ok_or_else(|| Status::lost(format!("edge `{name}` has no length")))?;
         Ok((at, found.exact))
+    }
+
+    /// The centre of the slot `point` names (#38838): halfway between the centres of its two round
+    /// ends, each found as a [`Lookup::centre`], so it follows the slot when that moves or grows. Lost
+    /// once the two edges are no longer the ends of one slot ([`slot_of`]).
+    fn slot_centre(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
+        let [one, other] = point.edges.as_slice() else { return Err(Status::lost("a slot's centre names its two round ends")) };
+        let mut found = |name: &String| {
+            self.edges(&ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() })
+        };
+        let (first, second) = (found(one)?, found(other)?);
+        if let ([(a, _)], [(b, _)]) = (first.pieces.as_slice(), second.pieces.as_slice()) {
+            let body = self.state.bodies.get(first.body).filter(|_| first.body == second.body);
+            if body.and_then(|body| slot_of(body, *a)).is_none_or(|(end, _)| end != *b) {
+                return Err(Status::lost(format!("edges `{one}` and `{other}` are no longer the two round ends of a slot")));
+            }
+        }
+        let mut end = |name: &String| self.centre(&BodyPoint { edges: vec![name.clone()], end_of_first: None, ..point.clone() });
+        let ((a, a_exact), (b, b_exact)) = (end(one)?, end(other)?);
+        Ok((a.lerp(b, 0.5), a_exact && b_exact))
     }
 
     /// The centre `point` names: of the circle or arc its one named edge is, or the one circle its
@@ -3925,6 +4758,27 @@ fn straight_ends(b: &ModelBody, e: usize, frame: &Mat) -> Option<[Vec3; 2]> {
     Some([start, end])
 }
 
+/// The other round end of the slot that arc edge `edge` of `b` is one end of, and the slot's centre in
+/// the body's frame (#38838): a boundary of one face that is two equal arcs joined by two straight
+/// edges, the same after half a turn about its centre. Read from the exact edges, never the mesh.
+fn slot_of(b: &ModelBody, edge: usize) -> Option<(usize, Vec3)> {
+    let (arc, topology, tol) = (edge_circle(&b.body, edge)?, b.body.topology(), surface_tolerance(b));
+    let straight = |e: usize| b.body.edge_exact(e).is_some_and(|e| matches!(e.curve, Curve::Line { .. }));
+    let middle = |e: usize| solidcraft_kernel::datum::point_along_edge(&b.body, e, 0.5).ok().map(|at| at.0);
+    let rings = topology.edge_faces(edge).into_iter().filter_map(|f| topology.face_edge_loops(f)).flatten();
+    rings.filter(|ring| ring.len() == 4).find_map(|ring| {
+        let at = ring.iter().position(|(e, _)| usize::try_from(*e) == Ok(edge))?;
+        let after = |k: usize| ring.get((at + k) % 4).and_then(|(e, _)| usize::try_from(*e).ok());
+        let (side, other, back) = (after(1)?, after(2)?, after(3)?);
+        let far = edge_circle(&b.body, other).filter(|_| straight(side) && straight(back))?;
+        let equal = (far.radius - arc.radius).abs() <= tol && (far.angle - arc.angle).abs() <= 1e-6;
+        // Half a turn takes one arc onto the other, not a sideways copy of it (a bent band's ends).
+        let centre = arc.center.lerp(far.center, 0.5);
+        let turned = middle(edge)?.lerp(middle(other)?, 0.5).dist(centre) <= tol;
+        (equal && turned && far.center.dist(arc.center) > tol).then_some((other, centre))
+    })
+}
+
 /// The edges where `faces` of `b` meet a face that isn't one of them, or meet none (a free edge),
 /// each once. None when the faces close up on their own, as a whole sphere's do: its seam's and
 /// its poles' uses are all its own. Read off the record's topology, so exact.
@@ -4132,18 +4986,21 @@ fn ray_span_on_faces(
 /// members', and for a sphere, whose measure says (SØ or SR).
 fn label_of(kind: &DimensionKind) -> Option<LabelKind> {
     match kind {
-        DimensionKind::Angle { .. } | DimensionKind::Cone { .. } => Some(LabelKind::Angle),
-        DimensionKind::Radial { diameter: false, .. } | DimensionKind::FlatRadial { diameter: false, .. } | DimensionKind::Torus { .. } => {
-            Some(LabelKind::Radius)
-        }
-        DimensionKind::Radial { diameter: true, .. } | DimensionKind::FlatRadial { diameter: true, .. } | DimensionKind::Cylinder { .. } => {
-            Some(LabelKind::Diameter)
-        }
+        DimensionKind::Angle { .. } | DimensionKind::Cone { .. } | DimensionKind::CentreAngle { .. } => Some(LabelKind::Angle),
+        DimensionKind::Radial { diameter: false, .. }
+        | DimensionKind::Pitch { diameter: false, .. }
+        | DimensionKind::FlatRadial { diameter: false, .. }
+        | DimensionKind::Torus { .. } => Some(LabelKind::Radius),
+        DimensionKind::Radial { diameter: true, .. }
+        | DimensionKind::Pitch { diameter: true, .. }
+        | DimensionKind::FlatRadial { diameter: true, .. }
+        | DimensionKind::Cylinder { .. } => Some(LabelKind::Diameter),
         DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. } | DimensionKind::Sphere { .. } => None,
         DimensionKind::Linear { .. }
         | DimensionKind::Length { .. }
         | DimensionKind::Silhouettes { .. }
         | DimensionKind::Faces { .. }
+        | DimensionKind::Centres { .. }
         | DimensionKind::FlatDistance { .. }
         | DimensionKind::FlatLength { .. } => Some(LabelKind::Length),
     }
@@ -4243,7 +5100,7 @@ fn resolve_display(
             (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(fit.clone())), warnings)
         }
         DimensionTolerance::PlusMinus { plus, minus } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*plus * display_scale)).max(needed_decimals(*minus * display_scale)).min(MAX_DECIMALS);
+            let tol_decimals = tolerance_places(d.decimals, [*plus, *minus], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
                 number: NumberFormat::default(),
@@ -4309,7 +5166,7 @@ fn resolve_display(
             }
         }
         DimensionTolerance::Limits { upper, lower } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*upper * display_scale)).max(needed_decimals(*lower * display_scale)).min(MAX_DECIMALS);
+            let tol_decimals = tolerance_places(d.decimals, [*upper, *lower], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
                 number: NumberFormat::default(),
@@ -4515,12 +5372,16 @@ impl<'a> Picker<'a> {
     }
 
     /// The one body called `body` that the path places here, for a pick of its `what` (edge or
-    /// face) by index.
+    /// face) by index. A mesh body placed here is refused as one, with the way out (#41170).
     fn named(&mut self, body: &str, what: &str) -> Result<usize> {
         let named: Vec<usize> = (0..self.state.bodies.len()).filter(|i| self.state.bodies.get(*i).is_some_and(|b| b.name == *body)).collect();
-        let placed: Vec<usize> = named.into_iter().filter(|i| self.placed(*i).is_some()).collect();
+        let placed: Vec<usize> = named.iter().copied().filter(|i| self.placed(*i).is_some()).collect();
+        let mesh_here = |i: &usize| self.state.bodies.get(*i).is_some_and(|b| b.body.is_mesh() && self.doc.body_frame_at(b, self.path).is_ok());
         match placed.as_slice() {
             [b] => Ok(*b),
+            [] if named.iter().any(mesh_here) => Err(DocError::Invalid(format!(
+                "`{body}` is a mesh body, which has no edges or faces to pick; use Convert Mesh to make it a solid first"
+            ))),
             [] => Err(DocError::Invalid(format!("no body `{body}` with edges is placed here"))),
             _ => Err(DocError::Invalid(format!("more than one body is called `{body}`: give a point on the {what}"))),
         }
@@ -4652,12 +5513,29 @@ impl<'a> Picker<'a> {
     }
 
     /// Body `body`'s `edges` as a reference names them: the body's name, the feature that made
-    /// it, and each edge's persistent name.
-    fn names(&self, body: usize, edges: &[usize]) -> Result<(String, u64, Vec<String>)> {
+    /// it, and each edge's persistent name: where the point it was picked at is given, by the
+    /// sketch line under it ([`crate::merged_side_names::named_by_line_at`]).
+    fn names(&self, body: usize, edges: &[(usize, Option<Vec3>)]) -> Result<(String, u64, Vec<String>)> {
         let b = self.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let named = BodyEdges::new(b);
-        let names = edges.iter().map(|e| named.name(*e).map(str::to_string).ok_or_else(|| DocError::Invalid(format!("edge {e} has no name"))));
+        let names = edges.iter().map(|(e, at)| {
+            let name = named.name(*e).ok_or_else(|| DocError::Invalid(format!("edge {e} has no name")))?;
+            Ok(at.and_then(|at| self.on_body(b, at)).map_or_else(|| name.into(), |p| crate::merged_side_names::named_by_line_at(b, name, p)))
+        });
         Ok((b.name.clone(), b.feature, names.collect::<Result<_>>()?))
+    }
+
+    /// The name of face `face` of `b`, which `pick` picks, as [`Picker::names`] names an edge.
+    fn face_name(&self, b: &ModelBody, face: usize, pick: &EdgePick) -> Option<String> {
+        match pick.point().and_then(|at| self.on_body(b, at)) {
+            Some(p) => b.picked_face_name(face, p),
+            None => face_names(b).get(face).filter(|n| !n.is_empty()).cloned(),
+        }
+    }
+
+    /// `at`, a point in the design's frame, in the own coordinates of `b`.
+    fn on_body(&self, b: &ModelBody, at: Vec3) -> Option<Vec3> {
+        Some(apply_point(&crate::mat_inverse(&self.doc.body_frame_at(b, self.path).ok()?)?, at))
     }
 }
 

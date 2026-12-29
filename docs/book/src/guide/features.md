@@ -57,7 +57,7 @@ does the same.
 
 | Panel | Features |
 |---|---|
-| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
+| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points; with a print allowance), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
@@ -176,6 +176,11 @@ shared body name and does not split the pieces into separate Browser entries. Un
 keep the original bodies separate. Changing the default does not alter operations already saved
 in a design.
 
+**Letters joined with Combine.** A text extruded with New Body makes one body per letter, and a
+Combine keeps the names of the letters you picked. When the text gets longer, the new letters stay
+separate bodies, and the Combine's warning names them. Extrude the text with the operation Join
+instead, and it joins whatever letters the text has.
+
 **A clearance round a Combine cut.** Parts that fit into each other, such as a pin in a hole
 or a slider in a slot, need a small gap. With the operation Cut, Combine's **Offset** grows each
 tool by that much before it cuts; the tool bodies themselves do not change. A negative offset
@@ -265,7 +270,8 @@ narrower than it) is refused. The refusal says as much as is known of how wide t
 far from the start it closes, a distance that builds and a taper that builds; with two sides,
 several profiles or a profile with holes it also says which part those are for. When an inward
 taper closes the whole profile before the far end, the body ends there and the feature's warning
-says how far it reached. A taper
+says how far it reached. It says the same of a hole that an outward taper closes part way, and
+of a body or a hole that closes before it reaches a slanted or curved To face. A taper
 composes with a start offset (a drafted pocket that starts part way up a part): the offset moves
 the profile along the normal and the sides are drafted from there, so the profile is the section
 at the start whatever the offset. On a symmetric extrude the taper drafts both halves from the
@@ -286,6 +292,19 @@ cross or meet (a ring and a cross, a honeycomb) become one piece. Every extent, 
 for walls of straight lines or of whole circles. A wall thicker than the
 radius of a curve it follows on the inside is refused. Spline walls follow the exact offset
 within 0.0001 mm.
+
+**Sweep** mitres the sharp corners of its path. Where lines and arcs of one plane meet at a corner,
+the two neighbouring runs of a solid sweep are cut where their walls meet, if the profile is drawn
+square to the path. Beside a curve they are still cut on the plane that halves the corner, without
+a message, in these cases: an ellipse or a spline, a side whose lines and arcs join slightly out of
+tangent within the profile's reach of the corner, a twisted or scaled sweep, a sweep with guide
+rails, a surface sweep and a profile that reaches the centre of an arc. On the inside of the corner
+such a sweep can lose a little volume. A surface sweep cuts only the walls beside the corner, and
+keeps those further on where the path curves back across that plane. For a profile drawn square
+to the path, along lines and arcs in the corner's plane: where an arc just past the corner bends
+back toward that plane before the whole profile is past it, the walls beside the corner and those
+further on can't be told apart on that plane, so the surface sweep is refused and says where. A
+wider arc there, or Sweep, makes it.
 
 Editing an extrusion retains its signed distances, From/To Object inputs, taper expressions
 and explicit body targets. Revolve edits retain world, sketch, explicit-line and model-edge or face axes, both
@@ -480,7 +499,7 @@ with a flat face through the ends of the chamfers. A chamfered corner is made fo
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
 
 To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
-**Between faces**. The faces must be adjacent on one solid. By default Fillet rounds eligible
+**Between faces**. Pick both faces on one solid. By default Fillet rounds eligible
 boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges
 can still have its hole rim rounded on its own. **Between faces** keeps only the shared edges and stops at their
 ends, even when a tangent edge continues beyond them. Editing the fillet shows the saved edges.
@@ -491,6 +510,23 @@ For example, on a 40 × 30 × 10 mm box at the origin, the top and front faces s
 ```json
 {"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
 ```
+
+If a straight chamfer separates the two flat faces, the same picks replace that bevel
+with a round. Use **Constant radius** and **Exact radius**. For example, on a fresh box
+of the same size, bevel the top front edge first and then round between the same faces.
+
+```json
+[
+  {"command":"solid.chamfer","params":{"edges":[[20,0,10]],"distance":1}},
+  {"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
+]
+```
+
+The earlier Chamfer stays in the timeline. Fillet remembers both faces and the
+single four-sided bevel made by that Chamfer. Editing the fillet shows the two
+faces. Suppressing it restores the bevel. Fillet refuses other gaps, including
+an imported bevel with no Chamfer feature. You cannot pattern or mirror this
+fillet as a feature.
 
 **Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
 **Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
@@ -649,6 +685,11 @@ or with a solid.
    a **Cut with** choice appears, and **Whole body** makes all of it cut.
 4. Press OK.
 
+The largest piece keeps the body's name, and the others are named after it: `Body1 (1)` and so on. The
+name stays on that piece when a later change of size makes another piece larger, and in a copy of the
+split. When a whole solid cuts, the part inside the solid keeps the name instead, whatever its size.
+Pieces of an open surface have no volume, so there the side of the tool decides.
+
 A solid leaves two pieces: the part inside it, and the rest. The solid itself stays as it was. A
 surface cuts as it is, without being extended, so it must reach all the way through the body.
 To cut with several bodies at once, add the rest under **Other bodies**; each of them must cut
@@ -782,6 +823,18 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
 - Right-click a cut face and choose **Edit Section View** to move or flip its plane (the others
   stay as they are), or **Turn Off Section View** to take that plane out; the last one turns the
   section off.
+- Click a cut face to select it, together with other faces if you like: the view's corner shows
+  its area and perimeter when it shows measurements, **Measure** takes it, and **Look At** faces
+  it. Each separate piece of the cut is a cut face of its own. Once the pointer was on a cut face,
+  its edges and corners can be clicked too, so **Measure** gives the distance between two points
+  or edges of the cut. None of these belong to the body, so tools that change faces or edges don't
+  take them, and they are let go when their plane moves or is hidden. Cut faces of mesh bodies
+  can't be selected.
+- **Look At** faces a cut squarely from its open side, centred on what the plane cuts, and from
+  the other side when asked again. Click the section's row in the browser and press Ctrl+8 or the
+  button, or choose it in the row's menu; in the cut face's menu it is **Look At Section**. A
+  hidden section can be faced too, and a saved one with several planes is faced on its first.
+  Scripts give `view.normal_to` a `section`: a plane's id or a saved section's name.
 - The browser's **Analysis** folder lists each plane as **Section 1**, **Section 2** and so on,
   by the plane's number. Its eye hides and shows that plane, a double-click edits it, and Delete
   in its menu removes it. The folder's own eye hides the planes on show and brings them back;
@@ -808,6 +861,32 @@ type a name and press **Save as…** to keep the section on show, **Rename** or 
 delete one. They are saved with the design. Scripts use `inspect.section.save` (`name`),
 `inspect.section.show` and `inspect.section.delete` (each by `section`),
 `inspect.section.rename` (`section` and the new `name`) and `inspect.section.list`.
+
+### Following a reference
+
+A saved plane is **Fixed** in world coordinates by default. To inspect a moving part, pick a
+construction plane or axis, a planar face, a bore or an edge and choose **Follow reference**.
+If you used several picks to position the cut, the first supported pick carries the frame.
+For a construction plane or axis shared by several copies, choose the **Instance** to follow.
+Moving the section changes only the view. Saving a copy keeps the original section on show.
+When adding cuts, coincident fixed planes share a slot. Attached planes with different saved
+sources can move apart, so each uses its own slot even when the cuts initially coincide.
+
+In **Analysis**, edit a saved section and choose **Reattach** to preview a new support with
+the same local position, orientation and distance. Select **Keep current world position**
+before picking to preserve the cut where it is. **Detach** fixes the current cut in place.
+**Save** applies the edit. Cancel keeps the old reference. A warning on the row means that
+the support or distance can no longer be resolved. The view shows the last cut until you
+repair the reference or restore the original geometry.
+
+For a construction plane called Bore, use `{"plane":"Bore","follow":true,"save":"Inside"}`
+with `inspect.section`. For one particular copy use `{"follow":{"feature":12,"path":[4,9]},"save":"Inside"}`
+with the feature ID and full path of occurrence IDs. A pick such as `{"body":"Block","face":2}`
+or `{"body":"Block","edge":1}` in `follow` uses the current display body and zero-based index
+once. Subsequent rebuilds use the stored topology and path. An explicit `plane` object sets
+the initial world position and direction. The saved `offset` can be a length expression.
+`inspect.section.list` returns the saved section ID and reports `reference` and `stale`
+for attached planes.
 
 ## Comparing two bodies
 
@@ -977,6 +1056,12 @@ preview; **Esc** discards it.
 
 Press **Delete** on anything selected (bodies, faces, sketches, features, planes, components,
 canvases). It runs as one undoable step and lists the features that would go with it or fail.
+
+**Press Pull** (Q) on a flat face of a solid moves the whole face, as Offset Face does: the faces
+beside it follow, so a flat cut along a round pin stays on the round. To stand straight walls on the
+face's outline instead, use **Extrude** (E). A profile, a flat face of an open body, and flat faces of several bodies are extruded;
+a curved face is offset, an edge gets a fillet, and a fillet's or chamfer's face opens that
+feature. The script command `solid.press_pull` extrudes a flat face; `solid.offset_face` moves it.
 
 Face Extrude, face Revolve, and Press Pull retain linked generated profiles. When a modified planar face has no construction certificate, these internal profiles use the legacy named-face attachment and projection behavior so upstream edits still update the plane and outline. This compatibility path is private to those modeling tools: newly attached user sketches require a certified face or an explicitly fixed plane. Legacy internal attachments can follow the nearest matching face after topology changes; inspect their result after major upstream edits. Activate the intended occurrence before generating a face profile from a repeated component; capture a separately moved source position before creating a legacy profile across components.
 
