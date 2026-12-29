@@ -2618,17 +2618,19 @@ fn a_pin_that_fills_its_hole_far_from_the_origin_is_checked_in_little_work() {
     }
 }
 
-/// #43183: the meshes send a pair far apart past the exact closest faces, and a near one not.
+/// #43183: the exact query tells a pair far apart from a near one and from one body inside
+/// another, whose boxes overlap either way.
 #[cfg(feature = "solidcore")]
 #[test]
-fn meshes_tell_far_bodies_from_near_ones() {
+fn apart_by_tells_far_bodies_from_near_and_enclosed_ones() {
     let mut s = Session::default();
-    for (name, x) in [("A", 0.0), ("Near", 10.1), ("Far", 40.0)] {
-        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}));
+    for (name, size, x) in [("A", 10.0, 0.0), ("Near", 10.0, 10.1), ("Far", 10.0, 40.0), ("Inside", 2.0, 4.0)] {
+        run(&mut s, "solid.box", json!({"length": size, "width": size, "height": size, "corner": [x, 4, 4], "operation": "new", "body_name": name}));
     }
     let st = s.world_state().unwrap();
-    let bodies: Vec<&solidcraft_doc::ModelBody> = ["A", "Near", "Far"].iter().map(|n| st.body(n).unwrap()).collect();
-    let near = super::NearFaces::new(bodies.len());
-    assert!(!near.meshes_apart(&bodies, 0, 1));
-    assert!(near.meshes_apart(&bodies, 0, 2));
+    let a = &st.body("A").unwrap().body;
+    let apart = |other: &str| a.apart_by(&st.body(other).unwrap().body, 0.5).unwrap();
+    assert!(apart("Far"));
+    assert!(!apart("Near"));
+    assert!(!apart("Inside"));
 }

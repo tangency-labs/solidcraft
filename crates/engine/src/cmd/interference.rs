@@ -107,35 +107,11 @@ const NEAR_FRACTION: f64 = 0.05;
 /// Each body's exact face boxes ([`Body::face_boxes`]), fetched once for all the pairs it is in,
 /// when a pair first needs them; none for a body the kernel cannot box (a mesh) or that gives a
 /// box that is empty or not finite.
-pub(super) struct NearFaces(Vec<OnceLock<Option<Vec<Aabb3>>>>, Vec<OnceLock<Option<MeshBoxes>>>);
-
-/// The boxes of a body's mesh triangles, and how far the mesh may stray from the faces.
-struct MeshBoxes(Vec<Aabb3>, f64);
-
-/// Most pairs of triangle boxes [`meshes_apart`] compares.
-const MAX_BOX_PAIRS: usize = 4_000_000;
+pub(super) struct NearFaces(Vec<OnceLock<Option<Vec<Aabb3>>>>);
 
 impl NearFaces {
     pub(super) fn new(bodies: usize) -> Self {
-        NearFaces((0..bodies).map(|_| OnceLock::new()).collect(), (0..bodies).map(|_| OnceLock::new()).collect())
-    }
-
-    fn triangles<'a>(&'a self, bodies: &[&solidcraft_doc::ModelBody], k: usize) -> Option<&'a MeshBoxes> {
-        let boxes = self.1.get(k)?.get_or_init(|| {
-            let body = &bodies.get(k)?.body;
-            let chord = (body.size() * 1e-3).max(1e-3);
-            let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).ok()?;
-            let mut boxes = Vec::with_capacity(mesh.triangles.len());
-            for triangle in &mesh.triangles {
-                let mut held = Aabb3::EMPTY;
-                for &v in triangle {
-                    held.add(*mesh.positions.get(v as usize)?);
-                }
-                boxes.push(held);
-            }
-            Some(MeshBoxes(boxes, chord))
-        });
-        boxes.as_ref()
+        NearFaces((0..bodies).map(|_| OnceLock::new()).collect())
     }
 
     fn boxes<'a>(&'a self, bodies: &[&solidcraft_doc::ModelBody], k: usize) -> Option<&'a [Aabb3]> {
@@ -158,7 +134,10 @@ impl NearFaces {
         if !a.is_surface()
             && !b.is_surface()
             && let (Some(fa), Some(fb)) = (self.boxes(bodies, i), self.boxes(bodies, j))
-            && !self.meshes_apart(bodies, i, j)
+            && let reach = near_reach(&a.body, &b.body)
+            // #43183: where the faces are further apart than that and neither body holds the
+            // other, this says so in a fraction of what their exact closest faces cost.
+            && !a.body.apart_by(&b.body, reach).is_ok_and(|apart| apart)
             && near_faces((&a.body, fa), (&b.body, fb))
         {
             return Contact::Near;
@@ -168,26 +147,6 @@ impl NearFaces {
             Ok(true) => Contact::Meets,
             Err(_) => Contact::Undecided,
         }
-    }
-}
-
-impl NearFaces {
-    /// Whether the meshes of bodies `i` and `j` show their faces further apart than the reach of
-    /// [`near_faces`], whose exact closest faces cost seconds on bodies far apart inside each
-    /// other's boxes (#43183). Only routes the pair; `false` when it can't be told cheaply.
-    fn meshes_apart(&self, bodies: &[&solidcraft_doc::ModelBody], i: usize, j: usize) -> bool {
-        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { return false };
-        let (Some(ta), Some(tb)) = (self.triangles(bodies, i), self.triangles(bodies, j)) else { return false };
-        // Twice each chord: a mesh may stray a little past the tolerance asked of it.
-        let reach = near_reach(&a.body, &b.body) + 2.0 * (ta.1 + tb.1);
-        if !reach.is_finite() {
-            return false;
-        }
-        let all = |boxes: &[Aabb3]| boxes.iter().fold(Aabb3::EMPTY, |held, x| held.union(x)).inflated(reach);
-        let (all_a, all_b) = (all(&ta.0), all(&tb.0));
-        let near_a: Vec<Aabb3> = ta.0.iter().filter(|x| x.meets(&all_b)).map(|x| x.inflated(reach)).collect();
-        let near_b: Vec<&Aabb3> = tb.0.iter().filter(|x| x.meets(&all_a)).collect();
-        near_a.len().saturating_mul(near_b.len()) <= MAX_BOX_PAIRS && !near_a.iter().any(|x| near_b.iter().any(|y| x.meets(y)))
     }
 }
 

@@ -6879,6 +6879,26 @@ impl Body {
         })
     }
 
+    /// Whether the two exact bodies are proved further apart than `reach`, neither holding the
+    /// other.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Body::meets`], and a `reach` not finite and positive.
+    pub fn apart_by(&self, other: &Body, reach: f64) -> Result<bool> {
+        const WHAT: &str = "contact test";
+        crate::guard(WHAT, || {
+            if !(reach.is_finite() && reach > 0.0) {
+                return Err(KernelError::Invalid("the reach is finite and positive".into()));
+            }
+            self.require_brep(WHAT)?;
+            other.require_brep(WHAT)?;
+            self.record_failed(WHAT)?;
+            other.record_failed(WHAT)?;
+            Ok(!self.meets_exact(other, reach)?)
+        })
+    }
+
     /// Ask solidcore about the two exact forms at the specified reach.
     pub(crate) fn meets_exact(&self, other: &Body, reach: f64) -> Result<bool> {
         const WHAT: &str = "contact test";
