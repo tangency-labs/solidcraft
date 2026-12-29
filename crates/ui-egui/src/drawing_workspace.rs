@@ -404,6 +404,12 @@ pub fn reset_document(app: &mut SolveApp) {
     app.drawing_workspace = State::default();
 }
 
+/// A command in hand, excluding the inspector that simply follows selection.
+pub(crate) fn tool_active(app: &SolveApp) -> bool {
+    let state = &app.drawing_workspace;
+    state.add_sheet.is_some() || (state.options.is_some() && state.shown_for.is_none())
+}
+
 pub(crate) fn placing_view(app: &SolveApp) -> bool {
     app.drawing_workspace.placement.is_some()
 }
@@ -489,6 +495,29 @@ pub fn can_open_options(id: &str) -> bool {
         || matches!(id, "drawing.sheet.add" | "drawing.sheet.set" | "drawing.set" | templates::APPLY | templates::SAVE)
         || runs_for_the_sheet(id)
         || to_sheet(id).is_some()
+}
+
+/// The ribbon's own entry for command `id` (`drawing.view.base.planned` for `drawing.view.base`)
+/// when picking that entry does the job. Command search lists the entry in place of the command,
+/// so the tool shows once (#17818).
+pub(crate) fn ribbon_entry(id: &str) -> Option<&'static str> {
+    let command = solidcraft_engine::find_command(id)?;
+    let entry = solidcraft_engine::find_command(&format!("{}.planned", command.id))?;
+    (entry.label == command.label && can_open_options(entry.id)).then_some(entry.id)
+}
+
+/// The command that ribbon entry `id` shares its name with when picking the entry does nothing:
+/// command search then lists the command alone.
+pub(crate) fn command_of_idle_entry(id: &str) -> Option<&'static str> {
+    let entry = solidcraft_engine::find_command(id)?;
+    let command = solidcraft_engine::find_command(entry.id.strip_suffix(".planned")?)?;
+    (entry.label == command.label && !can_open_options(entry.id)).then_some(command.id)
+}
+
+/// The id under which command search lists `id` (#17818): pins and recent commands are saved and
+/// compared under it, however the command was named.
+pub(crate) fn listed_id(id: &str) -> &str {
+    ribbon_entry(id).or_else(|| command_of_idle_entry(id)).unwrap_or(id)
 }
 
 /// Planned ribbon ids whose click runs a working command on the open drawing (#18985, #18995). The
@@ -2141,6 +2170,21 @@ mod tests {
         h.app.run("drawing.create", serde_json::json!({})).unwrap();
         h.app.run("drawing.view.base", serde_json::json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
         h.app.session.open_drawing
+    }
+
+    #[test]
+    fn add_sheet_is_active_but_a_selection_inspector_is_idle() {
+        let mut h = Harness::new();
+        let drawing = drawing_with_a_view(&mut h).unwrap();
+        let object = h.app.session.drawing("test").unwrap().views[0].id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::Drawing { drawing, object }];
+        follow_selection(&mut h.app);
+        assert_eq!(h.app.drawing_workspace.shown_for, Some(object));
+        assert!(!tool_active(&h.app));
+
+        open_add_sheet(&mut h.app);
+        assert!(h.app.drawing_workspace.options.is_none());
+        assert!(tool_active(&h.app));
     }
 
     /// The ribbon's Renumber numbers the sheet's parts list again in the order it shows, closing

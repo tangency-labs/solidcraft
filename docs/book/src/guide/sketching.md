@@ -184,6 +184,26 @@ pointer says Tangent Arc, and the next click ends an arc tangent to the last seg
 gesture goes back to lines. Arcs and lines join into one chain, each click is one undo step, and a
 right-click or Esc ends the chain as usual.
 
+To start an arc square to the last line as well, turn on **Arc start follows the pointer** under
+Feature Options in the Sketch Palette while the Line tool runs. A **Draw** row appears there: with
+a segment drawn, choose **Arc**, then move the pointer off the chain's last point.
+Moving on straight ahead, or up to 45 degrees to either side of that, makes the arc tangent to the
+line. Moving off further to one side, or backwards, makes it leave the line square, on that side,
+with a Perpendicular constraint. The choice holds however far you go on. To choose again, move back onto the point and leave it another way. If the pointer has not
+been on the point since you chose Arc, the preview changes with the side the pointer is on, and a
+click draws the arc it shows. Click where the arc ends.
+
+The tool then goes on with arcs until you choose **Line** in the Draw row. An arc that follows an
+arc is always tangent to it. Turning the option off also goes back to lines. Undo takes back one arc
+and stays on arcs. Esc, a right-click or a click on the chain's first point ends the chain, and the
+next chain starts with lines. While you drag an arc, Esc only drops that arc, and the chain goes on. To switch without the palette, give **Switch Line and Arc** a key in
+File › Keyboard Shortcuts: a function key, or a combination with Ctrl/Cmd or Alt/Option. A single
+character is typed into the value box beside the pointer instead.
+
+For a single arc, press on the chain's last point and drag: the arc ends where you let go, and a
+tool that was drawing lines is back on lines. With the option on, the way you drag off the point
+chooses its start too.
+
 Tools with several variants (line and midpoint line; two-point, three-point, centre and rounded
 rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar button with a
 drop-down. The button and the family's shortcut start the variant you picked last, so a
@@ -286,7 +306,9 @@ becomes a dimension of that side, and the other sides stay equal to it.
 **Text** is set in the built-in font (Liberation Sans) unless it is given another: `sketch.text` and
 `sketch.edit_text` take a `font`, the family or full name of an installed font ("DejaVu Sans") or the path
 of a `.ttf` / `.otf` file, and the **Edit Text** dialog has a **Font** field for it. An unknown font is an
-error, and the font is kept with the text in the design, so the text stays editable in it. `SOLIDCRAFT_FONT_DIRS`
+error, and the font is kept with the text in the design, so the text stays editable in it. **Bold** and
+**Italic** (`bold`, `italic`) take the font's own bold or italic. In a font that has none, the letters are drawn
+heavier, as high as before, or slanted. `SOLIDCRAFT_FONT_DIRS`
 adds folders to the ones searched for installed fonts. On Linux, SolidCraft also finds fonts
 registered with Fontconfig when its `fc-list` tool is available. On Windows, SolidCraft reads installed
 font files from the current user's and machine's `Software\Microsoft\Windows NT\CurrentVersion\Fonts`
@@ -494,9 +516,14 @@ without changing their saved geometry or IDs.
 This transition requires a closed convex boundary with tangent junctions and a certified
 nonempty region. An extinguished arc referenced individually by a constraint or another
 offset cannot retire. Creating another offset from an already sharp retired boundary also
-requires breaking its association first. Open, nonconvex and mixed free-form chains keep
-their existing behavior. Break Offset Association freezes the current boundary, including
+requires breaking its association first. Mixed free-form chains keep their existing
+behavior. Break Offset Association freezes the current boundary, including
 private arc centres and construction flags, for independent editing.
+
+Other chains of lines and arcs, such as an L with a small fillet in its inside corner or an
+open chain, get a sharp corner too where the offset uses up a fillet. There the arc is left
+out for good: the corner follows a new distance, but a distance that would leave the arc
+room again is refused, and the offset has to be deleted and made again.
 
 An offset's distance dimension can be made driven, as any other dimension
 (`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one
@@ -761,6 +788,13 @@ not to tool shortcuts. `width = 40` (or `#width = 40`) defines the user paramete
 in one step. While you type, the dimension text follows the cursor, and Enter places
 it there (or in its default place if you haven't moved the cursor) as one undo step. Esc
 cancels the dimension.
+
+For a turned part, press **D**, click the profile line and the sketch axis, then type
+`1:10` and press **Enter**. The ratio gives the change in **diameter** over the distance
+along the axis. Over 100 mm the radius changes by 5 mm. Change the run to 120 mm and
+the radius changes by 6 mm. Double-click the ratio and type `-1:10` to reverse the taper.
+A positive ratio turns counterclockwise from the axis. With two ordinary lines,
+pick the reference line first.
 
 The first length dimension of a sketch with nothing sized yet scales the drawing it measures
 to its value, so the shape stays as drawn; separate shapes that nothing joins keep their

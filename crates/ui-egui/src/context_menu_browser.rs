@@ -52,6 +52,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::linked_source::extract(app, component);
             }
         }
+        "ui.extractComponentKeep" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::linked_source::extract_with(app, component, true);
+            }
+        }
         "ui.savePartFile" => {
             if let Some(component) = id_of(p, "component") {
                 crate::linked_source::save_part(app, component);
@@ -209,9 +214,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             });
         }
         "ui.groupFeatures" => {
-            let ids: Vec<u64> = p.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
-            if !ids.is_empty() {
-                crate::timeline_folders::group(app, &ids, p.get("parent").and_then(ObjectId::from_json), at);
+            let list = |key: &str| p.get(key).and_then(Value::as_array).into_iter().flatten();
+            let ids: Vec<u64> = list("features").filter_map(Value::as_u64).collect();
+            let groups: Vec<ObjectId> = list("groups").filter_map(ObjectId::from_json).collect();
+            if !ids.is_empty() || !groups.is_empty() {
+                crate::timeline_folders::group(app, &ids, &groups, p.get("parent").and_then(ObjectId::from_json), at);
             }
         }
         "ui.repairLink" => {
@@ -390,6 +397,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             if let Some(id) = id_of(p, "sketch") {
                 let name = app.session.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
                 app.pick_save_command(&format!("{name}.svg"), &["svg"], "sketch.export_svg", json!({"sketch": id}));
+            }
+        }
+        "ui.exportSketchCurves" => {
+            if let Some(id) = id_of(p, "sketch") {
+                crate::toolbar::export_sketch(app, id);
             }
         }
         "ui.extrudeSketch" | "ui.revolveSketch" => {

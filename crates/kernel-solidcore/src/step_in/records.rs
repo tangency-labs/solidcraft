@@ -90,7 +90,11 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         report.issues.iter().filter(|i| i.kind == IssueKind::ImportedAsSurfaces).filter_map(|i| Some((i.item?, i.detail.clone()))).collect();
     // Pass 1: build every distinct original body (`copy_of.is_none()`) in parallel.
     let native = records.native;
-    let build_part = |r: &RecordBody| if native { native_part_of(r) } else { part_of(r) };
+    // What a record's item cap rises with: the length of the whole record set (every body, the
+    // warnings and the tree) as SolidCraft writes it again. Measured here, never a size a file
+    // states. It is not the length of the text read, which can be shorter.
+    let bytes = u64::try_from(records_digest(records)?.bytes).unwrap_or(u64::MAX);
+    let build_part = |r: &RecordBody| if native { native_part_of(r, bytes) } else { part_of(r, bytes) };
     let original_jobs: Vec<(usize, &RecordBody)> = records.bodies.iter().enumerate().filter(|(_, r)| r.copy_of.is_none()).collect();
     let built_originals: Vec<std::result::Result<Part, String>> = if original_jobs.len() > 1 && workers > 1 {
         let made = crate::par::map_on_threads(&original_jobs, workers.min(original_jobs.len()), |(_, r)| {
@@ -245,6 +249,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         bodies.push(ImportedBody {
             source_item: source as u64,
             face_origin: part.face_origin.clone(),
+            face_numbers: None,
             name: r.name.clone(),
             common_face_name: None,
             body,
@@ -283,6 +288,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         bodies,
         warnings,
         report,
+        representations: Vec::new(),
         schema: String::new(),
         system: records.system.clone(),
         preprocessor: String::new(),
@@ -440,6 +446,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         imported_bodies.push(ImportedBody {
             source_item: k as u64,
             face_origin,
+            face_numbers: None,
             name: entry.name.clone(),
             common_face_name: None,
             body,
@@ -475,6 +482,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         bodies: imported_bodies,
         warnings: imp_warnings,
         report,
+        representations: Vec::new(),
         schema: String::new(),
         system: String::new(),
         preprocessor: String::new(),
@@ -687,24 +695,27 @@ fn unit(x: f32) -> f32 {
 }
 
 /// Validate a record body from a file before turning it into a [`Part`]: structural checks and
-/// geometric agreement run identically whether or not `native` is set.
-fn checked_record_brep(r: &RecordBody) -> std::result::Result<&Brep, String> {
+/// geometric agreement run identically whether or not `native` is set. `bytes` is the length of
+/// the whole record set `r` is one of, as SolidCraft writes it again: it raises the item cap as a
+/// STEP file's length does ([`solidcore_ops::record_check::validate_file`]), so a large body
+/// SolidCraft wrote can read back, up to that cap's ceiling.
+fn checked_record_brep(r: &RecordBody, bytes: u64) -> std::result::Result<&Brep, String> {
     let brep = r.brep.as_ref().ok_or("no record")?;
     if r.face_origin.len() != brep.faces.len() {
         return Err(format!("{} face origins for {} faces", r.face_origin.len(), brep.faces.len()));
     }
-    solidcore_ops::record_check::validate(brep).map_err(|e| format!("the record is invalid: {e}"))?;
+    solidcore_ops::record_check::validate_file(brep, bytes).map_err(|e| format!("the record is invalid: {e}"))?;
     solidcore_ops::record_check::agreement(brep).map_err(|e| format!("the record's geometry disagrees: {e}"))?;
     Ok(brep)
 }
 
 /// A native SolidCraft record restored directly without an SMLib round-trip, keeping exact face
 /// numbering. Records from a file are still hostile input and pass structural and geometric checks.
-fn native_part_of(r: &RecordBody) -> std::result::Result<Part, String> {
+fn native_part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, String> {
     if let (None, Some(mesh)) = (&r.brep, &r.mesh) {
         return mesh_part(mesh);
     }
-    let brep = checked_record_brep(r)?;
+    let brep = checked_record_brep(r, bytes)?;
     // The stored list only. Inferring blend faces from this thread's rigor would be cached under
     // the records' digest and later served to a thread with the other rigor.
     let unchecked: Vec<usize> = r.unchecked_faces.iter().copied().filter(|f| *f < brep.faces.len()).collect();
@@ -716,15 +727,23 @@ fn native_part_of(r: &RecordBody) -> std::result::Result<Part, String> {
         None => body,
     };
     let sheet = sheet || body.is_surface();
-    Ok(Part { body, closed: !sheet, file_faces: r.face_origin.len(), face_origin: r.face_origin.clone(), refused: None, split_edges: 0 })
+    Ok(Part {
+        body,
+        closed: !sheet,
+        file_faces: r.face_origin.len(),
+        face_origin: r.face_origin.clone(),
+        face_numbers: None,
+        refused: None,
+        split_edges: 0,
+    })
 }
 
 /// The body SMLib makes of one record, checked first: a record from a file is hostile input.
-fn part_of(r: &RecordBody) -> std::result::Result<Part, String> {
+fn part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, String> {
     if let (None, Some(mesh)) = (&r.brep, &r.mesh) {
         return mesh_part(mesh);
     }
-    let brep = checked_record_brep(r)?;
+    let brep = checked_record_brep(r, bytes)?;
     // A sheet is what its record is, whatever the file says: no bounded region but the
     // infinite one's.
     let sheet = r.sheet || brep.regions.len() <= 1;
@@ -758,7 +777,7 @@ fn mesh_part(mesh: &RecordMesh) -> std::result::Result<Part, String> {
     }
     let body = crate::mesh_body(&positions, &mesh.triangles).map_err(|e| e.to_string())?;
     let closed = body.is_closed_mesh();
-    Ok(Part { body, closed, file_faces: 0, face_origin: Vec::new(), refused: None, split_edges: 0 })
+    Ok(Part { body, closed, file_faces: 0, face_origin: Vec::new(), face_numbers: None, refused: None, split_edges: 0 })
 }
 
 /// The part of body `k`, a copy of body `j`: `j`'s, which must be an earlier original that
