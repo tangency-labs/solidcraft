@@ -66,6 +66,8 @@ pub(crate) mod align;
 mod drag;
 #[path = "component_foreign.rs"]
 mod foreign;
+#[path = "component_inertia_about.rs"]
+pub(crate) mod inertia_about;
 #[path = "component_matrix.rs"]
 pub(super) mod matrix;
 #[path = "component_mirror.rs"]
@@ -185,7 +187,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure").noundo()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<PropertiesResult>)
-        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, integrated on its exact surfaces; a mesh body's from its triangles) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's inertia is unknown (a mesh body whose mesh does not close, or a failed exact integration, named in warnings), total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
+        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] | {point} | {axis} (what to give the moment of inertia about too: a point in mm; point: {vertex: [x, y, z]} or a construction point's name; axis: {edge: [x, y, z]} (straight or circular), {face: [x, y, z]} (cylinder, cone or torus), X, Y, Z, a construction axis's name, {sketch, curve} (a sketch line) or {origin?, dir}. A pick is a point on it in world mm, and body beside it, the body's name as the view shows it such as `Block (Block:2)`, says which placement of a part is meant; one that finds nothing, or an edge with no axis, is refused with the reason); measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, integrated on its exact surfaces; a mesh body's from its triangles) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's inertia is unknown (a mesh body whose mesh does not close, or a failed exact integration, named in warnings), total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about: {point, inertia_g_mm2} (the tensor about the point, world axes) or {axis: {origin, direction}, moment_g_mm2, radius_of_gyration_mm} (one moment about the line, the same either way along it); while total.inertia_g_mm2 is null, its inertia_g_mm2, or its moment_g_mm2 and radius_of_gyration_mm, are null too. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
     CommandSpec::new("body.collision", "Collision Shape", crate::checked!("body.collision", properties::body_collision))
         .icon("body")
         .contract(&properties::BODY_COLLISION_CONTRACT)
@@ -195,7 +197,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure")
         .contract(&properties::BODY_MASS_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyMassResult>)
-        .params("body: its name, or bodies: several, or component: id or name for all its own bodies; include: bool: false leaves the bodies out of the mass (a body there only to be seen, such as a cable or tendon drawn along its route): they keep their material and look but add no mass, centre of mass or inertia to component.properties, occurrence.properties, assembly.mass_properties, the bill of materials' weight or a URDF, MJCF, SDF or USD export, where they are still drawn and collide as body.collision says; a link holding only such bodies is written as a link with no closed body is (URDF, MJCF and SDF give it their token mass, USD writes its placement with no rigid body or mass); true counts them again; saved in the design"),
+        .params("body: its name, or bodies: several, or component: id or name for all its own bodies; include: bool: false leaves the bodies out of the mass (a body there only to be seen, such as a cable or tendon drawn along its route): they keep their material and look but add no mass, centre of mass or inertia to component.properties, occurrence.properties, assembly.mass_properties, the bill of materials' weight or a URDF, MJCF, SDF or USD export, where they are still drawn and collide as body.collision says; a link holding only such bodies is written as a link with no closed body is (URDF, MJCF and SDF give it their token mass, USD writes its placement with no rigid body or mass); true counts them again; mass?: kg (one body; null takes it off): the body weighs that instead of its volume times its material's density, in all of those and the joint tools, its centre of mass its shape's and its inertia scaled with it; include or mass or both; saved in the design"),
     CommandSpec::new("body.edge_lines", "Edge Lines", crate::checked!("body.edge_lines", properties::body_edge_lines))
         .icon("eye")
         .contract(&properties::BODY_EDGE_LINES_CONTRACT)
@@ -215,7 +217,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure").noundo()
         .contract(&OCCURRENCE_PROPERTIES_CONTRACT)
         .output(output_schema_for::<OccurrencePropertiesResult>)
-        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] (mm); with?: [[occurrence ids]…] (other placements measured together with this one, each a path from the top: bodies and total cover them all and placements has a row for each, with its mass, volume and area). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; bodies the kernel cannot measure are left out and named in unmeasured_bodies and warnings; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
+        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] | {point} | {axis} (a point in mm, or a point or axis picked or named, as in component.properties); with?: [[occurrence ids]…] (other placements measured together with this one, each a path from the top: bodies and total cover them all and placements has a row for each, with its mass, volume and area). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; bodies the kernel cannot measure are left out and named in unmeasured_bodies and warnings; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
     CommandSpec::new("component.rename", "Rename Component", crate::checked!("component.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -1000,7 +1002,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     let prev_links: Vec<(u64, Vec<String>)> =
         s.doc.links.iter().map(|(&c, l)| (c, l.inherited.iter().map(|p| p.material.clone()).collect())).collect();
     let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
-    let feature_bodies: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.body_names.clone())).collect();
+    let feature_bodies = super::browser::held_body_names(s);
     // The timeline folders that hold something now: one the removal empties goes with it (#24529).
     let held: std::collections::BTreeSet<ObjectId> =
         s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
@@ -1083,17 +1085,16 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     }
     super::component_link::prune_unused_linked_materials(d, &prune_candidates);
     remove_emptied_folders(d, &held);
-    // The configuration columns of the deleted bodies go too: a new body may take their names.
-    let surviving: std::collections::BTreeSet<&str> =
-        d.features.iter().flat_map(|f| &f.body_names).chain(d.body_components.keys()).map(String::as_str).collect();
-    let gone_bodies: Vec<(u64, String)> = feature_bodies
+    // What the design records for the deleted bodies goes too, their configuration columns
+    // included: a new body may take their names.
+    let (mut gone_bodies, left): (Vec<_>, Vec<_>) = feature_bodies
         .into_iter()
-        .filter(|(feature, _)| removed.deleted.contains(feature))
-        .flat_map(|(feature, names)| names.into_iter().filter(|name| !name.is_empty()).map(move |name| (feature, name)))
-        .filter(|(_, name)| !surviving.contains(name.as_str()))
-        .collect();
+        .flat_map(|(feature, names)| names.into_iter().map(move |name| (feature, name)))
+        .partition(|(feature, _)| removed.deleted.contains(feature));
+    let surviving: std::collections::BTreeSet<&str> = left.iter().map(|(_, name)| name).chain(d.body_components.keys()).map(String::as_str).collect();
+    gone_bodies.retain(|(_, name)| !surviving.contains(name.as_str()));
     let deleted: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
-    d.remove_configuration_bodies(&deleted);
+    d.forget_bodies(&deleted);
     let gone = removed.components;
     // Features elsewhere built on the component's sketches go with it.
     let taken = |feature: &u64| removed.deleted.contains(feature);
@@ -1240,13 +1241,21 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let mut groups: std::collections::BTreeMap<(u64, Option<Vec<u64>>), Vec<String>> = std::collections::BTreeMap::new();
     let mut placed_bodies = None;
     for name in &names {
-        if let Some(body) = state.body(name) {
-            groups.entry((s.doc.model_body_component(body), None)).or_default().push(name.clone());
-            continue;
+        let (group, source) = if let Some(body) = state.body(name) {
+            ((s.doc.model_body_component(body), None), name)
+        } else {
+            let placed = placed_bodies.get_or_insert_with(|| s.doc.body_frames_with_source(&state));
+            let (_, source, component, path, _) =
+                placed.iter().find(|(shown, ..)| shown == name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+            ((*component, Some(path.clone())), source)
+        };
+        let copied = groups.entry(group).or_default();
+        // Given twice it would be copied twice in the same place (#41338). The same body in another
+        // placement is another pick.
+        if copied.contains(source) {
+            return Err(bad(cmd, format!("body `{name}` was listed more than once")));
         }
-        let placed = placed_bodies.get_or_insert_with(|| s.doc.body_frames_with_source(&state));
-        let (_, source, component, path, _) = placed.iter().find(|(shown, ..)| shown == name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
-        groups.entry((*component, Some(path.clone()))).or_default().push(source.clone());
+        copied.push(source.clone());
     }
     drop(state);
     // A body copied with the history rolled back skips the names bodies get after the marker.
@@ -1447,7 +1456,25 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     if !valid_position(&transform) {
         return Err(bad(cmd, "copy transform exceeds supported numeric range"));
     }
-    super::component_clone::paste(s, comp, occ, transform, parent, p)
+    // A part was built where it stood before any later step or uncaptured move. Where its copy
+    // can't be built at its own place (its sketch projects another component), the copy starts
+    // where the part did, and a step brings it to its place (#42663).
+    let start = occ.as_ref().filter(|o| o.parent == parent).map(|o| o.base_transform.unwrap_or(o.transform)).filter(|start| *start != transform);
+    let refused = match super::component_clone::paste(s, comp, occ.clone(), transform, parent, p) {
+        Err(e) if start.is_some() => e,
+        done => return done,
+    };
+    let Some(start) = start else { return Err(refused) };
+    let Ok(mut made) = super::component_clone::paste(s, comp, occ, start, parent, p) else { return Err(refused) };
+    let copy = made.get("occurrence").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the copy has no occurrence"))?;
+    let step = crate::occurrences::captured_delta_move(copy, &start, &transform).ok_or(refused)?;
+    let step = add_move_step(s, parent, vec![(step, transform)])?;
+    if let Some(features) = made.get_mut("features").and_then(Value::as_array_mut) {
+        features.push(json!(step));
+    }
+    // The next copy of the same move checks the design against the model.
+    s.refresh();
+    Ok(made)
 }
 
 /// An occurrence path as a command takes it: 1 to 64 occurrence ids.
@@ -2333,6 +2360,91 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.revision += 1;
     reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), param_warnings: Vec::new() })
+}
+
+/// Capture Position for the uncaptured moves of `ids` alone, at the timeline's insertion point.
+/// Every other uncaptured move stays as it is. A step belongs to the component that holds the
+/// occurrence, so it is copied and deleted with it, and moves in that component's frame, so what
+/// it moved keeps its place there however the component is placed. It keeps the move as it was
+/// typed where that frame reads it alike, else as numbers. An occurrence that has not moved gets
+/// no step, unless its move follows a parameter.
+pub(super) fn capture_moves_of(s: &mut Session, ids: &[u64]) -> Result<()> {
+    let cmd = "component.capture_position";
+    let close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
+    // As the timeline reads the step: a bare number in a formula is in the design's unit there, where
+    // the move read millimetres.
+    let vals = s.doc.evaluation_values();
+    let look = |n: &str| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")));
+    let in_mm = solidcraft_doc::expr::unit_info(s.doc.units.trim()).is_none_or(|(_, scale)| scale == 1.0);
+    let mut steps: Vec<(u64, Vec<(CapturedOccurrenceMove, Mat)>)> = Vec::new();
+    for &id in ids {
+        let Some(next) = s.uncaptured_moves().get(&id).copied() else { continue };
+        let Some((from, parent)) = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| (o.transform, o.parent)) else { continue };
+        let typed = s.pending_move_records.iter().rev().find(|r| r.occurrence == id).and_then(|r| {
+            let mut step = r.step.clone();
+            if step.space == MoveSpace::World {
+                // A world move reads alike in a frame that isn't turned, a turn also only about
+                // the same origin. Judged by the frame: numbers can agree by chance (a gap of 0).
+                let mut frame = s.occurrence_placement_with(step.path.as_deref()?, &s.uncaptured_moves()).ok()?.parent_world;
+                if step.angle.is_none() && step.rotation.is_none() {
+                    frame[3] = [0.0, 0.0, 0.0, 1.0];
+                }
+                if !solidcraft_doc::is_identity(&frame) {
+                    return None;
+                }
+                step.space = MoveSpace::Local;
+            }
+            step.path = None;
+            // `Gap + 1` is kept as `Gap + 1 mm`, so it still follows `Gap`. A move that can't be
+            // written that way is read differently below, and is kept as numbers.
+            if !in_mm {
+                for e in step.translate.iter_mut().chain(step.origin.iter_mut().flatten()) {
+                    if let Some(written) = solidcraft_doc::expr::with_unit_on_added_numbers(e.as_str(), "mm", 1.0, &look) {
+                        *e = written.into();
+                    }
+                }
+            }
+            let to = s.doc.compute_capture_position_step(&vals, std::slice::from_ref(&step)).ok()?;
+            to.iter().any(|(_, m)| close(m, &next)).then_some(step)
+        });
+        let step = typed
+            .or_else(|| crate::occurrences::captured_delta_move(id, &from, &next))
+            .ok_or_else(|| bad(cmd, "the move can't be recorded as a step"))?;
+        let follows = step
+            .translate
+            .iter()
+            .chain(step.origin.iter().flatten())
+            .chain(&step.angle)
+            .any(|e| !solidcraft_doc::expr::references(e.as_str()).is_empty());
+        if !follows && close(&from, &next) {
+            continue;
+        }
+        match steps.iter_mut().find(|(holder, _)| *holder == parent) {
+            Some((_, moves)) => moves.push((step, next)),
+            None => steps.push((parent, vec![(step, next)])),
+        }
+    }
+    s.clear_pending_moves_of(|id| ids.contains(&id));
+    for (holder, moves) in steps {
+        add_move_step(s, holder, moves)?;
+    }
+    Ok(())
+}
+
+/// A Capture Position step of `holder` that moves occurrences it holds, each to the placement
+/// given with its move. The features before the step build with them where they are now.
+fn add_move_step(s: &mut Session, holder: u64, moves: Vec<(CapturedOccurrenceMove, Mat)>) -> Result<u64> {
+    let doc = s.doc_mut();
+    for (step, next) in &moves {
+        if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == step.occurrence) {
+            o.base_transform.get_or_insert(o.transform);
+            o.transform = *next;
+        }
+    }
+    let moves = moves.into_iter().map(|(step, _)| step).collect();
+    let step = doc.add_feature_in(FeatureKind::CapturePosition { moves, joints: Vec::new() }, None, holder)?;
+    s.revision += 1;
+    Ok(step)
 }
 
 /// Capture Position for a move just made, without asking (#26617). `moved` lists the occurrences

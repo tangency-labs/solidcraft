@@ -961,6 +961,8 @@ impl Document {
         // Bodies are named in today's form; a design saved before format 52 holds the older one.
         let name = &*crate::persistent_name::written_now(name);
         let names = crate::naming::names(body);
+        let today = names.with_same_meshes(name);
+        let name = today.as_deref().unwrap_or(name);
         // `face` is `name` itself or a piece of it (a piece of a piece, …). Compare the
         // identities in either saved spelling: 0.40 rc.3 wrote `blend:…`, now `blend(…)`.
         let piece_of = |face: &str| {
@@ -984,6 +986,11 @@ impl Document {
                 .filter(|(_, info)| info.synonyms.iter().chain(&info.aliases).any(|other| crate::persistent_name::same_face(other, name)))
                 .map(|(index, _)| index)
                 .collect();
+        }
+        if indices.is_empty() {
+            // A rim of a converted sheet, or a face made on one, by the name builds up to 0.51.2
+            // gave it (#42684).
+            indices = (0..names.faces.len()).filter(|&i| crate::history_names::old_rim_name(&names, i).is_some_and(piece_of)).collect();
         }
         if indices.is_empty() {
             let pieces: Vec<usize> = (0..names.faces.len())

@@ -177,8 +177,8 @@ impl Document {
         let used = self.referenced_names();
         let read: Vec<String> = expr::coordinate_names(name)
             .into_iter()
-            // `referenced_names` leaves out what no parameter is pruned for: a sketch pattern, a
-            // component's move, a sheet metal rule.
+            // `referenced_names` leaves out what no parameter is pruned for: a component's move, a
+            // sheet metal rule.
             .filter(|n| used.contains(n) || !self.param_users(n).is_empty())
             .map(|n| format!("`{n}`"))
             .collect();
