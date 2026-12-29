@@ -66,6 +66,16 @@ pub enum Repeat {
     X,
 }
 
+impl Repeat {
+    /// The sign after a count: `4×` or `4X`.
+    pub fn sign(self) -> char {
+        match self {
+            Repeat::Times => '×',
+            Repeat::X => 'X',
+        }
+    }
+}
+
 /// Text runs for a future paper layout; the symmetric run already includes its ± sign.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToleranceText {
@@ -290,10 +300,7 @@ pub fn format_dimension(value: &DimensionValue, style: &DimensionStyle) -> Resul
         }
     }
     let count = if value.count > 1 {
-        let repeat = match style.repeat {
-            Repeat::Times => '×',
-            Repeat::X => 'X',
-        };
+        let repeat = style.repeat.sign();
         Some(format!("{}{repeat} ", format_number(f64::from(value.count), 0, &style.number)?.text))
     } else {
         None

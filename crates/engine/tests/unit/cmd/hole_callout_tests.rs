@@ -528,6 +528,24 @@ fn words_follow_the_content_language() {
     }
 }
 
+/// The count's sign is the open drawing's profile's (#40776): `6X` on a new drawing of an inch design,
+/// which starts in ASME, `6×` on a metric one's, on one set to ISO and with none open.
+#[test]
+fn a_callouts_count_has_the_sign_of_the_drawings_profile() {
+    let mut s = crate::session();
+    let ids = flange_with_points(&mut s);
+    let read = |s: &mut Session| lines(&callout_with(s, "Holes", Some(&ids[0]), json!({"units": "mm"})));
+    run(&mut s, "drawing.create", json!({"name": "Metric"}));
+    assert_eq!(read(&mut s), ["6× ⌀9.00 THRU"]);
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    assert_eq!(read(&mut s), ["6× ⌀9.00 THRU"], "no drawing open");
+    run(&mut s, "drawing.create", json!({"name": "Inch"}));
+    assert_eq!(read(&mut s), ["6X ⌀9.00 THRU"]);
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "iso"}));
+    assert_eq!(read(&mut s), ["6× ⌀9.00 THRU"]);
+}
+
 /// A drawing whose profile writes a decimal comma writes its callouts' numbers with one, as its
 /// dimensions (#22084); a call with no drawing open, or a point drawing, keeps the point.
 #[test]

@@ -112,6 +112,49 @@ fn a_new_drawing_starts_in_its_designs_standard() {
     assert_eq!(profile, (None, iso, StandardSource::Template), "the template's profile");
 }
 
+/// #40776: callouts write `4X` under ASME's profile, which no drawing had them do before. One saved by
+/// 0.69.0 in ASME, by its standard, its paper or its own profile, is marked as it opens to keep `4×`,
+/// one in ISO needs no mark, and the mark is saved. A template keeps it for a drawing made from it,
+/// until that starts in its design's standard.
+#[test]
+fn an_older_drawing_keeps_the_sign_after_its_counts() {
+    use crate::drafting_profile::DraftingProfile;
+    use crate::tolerance::Repeat;
+    let saved = crate::drawing::tests::saved_by_0_69_0();
+    assert_eq!(saved["gdt_standard"], "asme_y14_5_2018");
+    let [iso, _, asme]: [DraftingProfile; 3] = DraftingProfile::library().try_into().unwrap();
+    for (standard, profile, marked) in [
+        (Some("asme_y14_5_2018"), None, true),
+        (None, None, true),
+        (Some("iso1101_2017_iso5459_2024"), Some(&asme), true),
+        (Some("iso1101_2017_iso5459_2024"), None, false),
+        (Some("asme_y14_5_2018"), Some(&iso), false),
+    ] {
+        let mut record = saved.clone();
+        record["gdt_standard"] = serde_json::json!(standard);
+        record["drafting_profile"] = serde_json::json!(profile);
+        let d = Drawing::from_json(&record.to_string()).unwrap();
+        let what = format!("{standard:?} {:?}", profile.map(|p| &p.id));
+        assert_eq!((d.repeats_as_saved, d.repeat()), (marked, Repeat::Times), "{what}");
+        let again = d.to_json().unwrap();
+        assert_eq!(again.contains("repeats_as_saved"), marked, "{what}");
+        assert_eq!(Drawing::from_json(&again).unwrap(), d, "{what}");
+    }
+
+    let mut new = drawing(PaperSize::A3).0;
+    new.gdt_standard = Some(Standard::AsmeY14_5_2018);
+    let json = new.to_json().unwrap();
+    assert!(!json.contains("repeats_as_saved") && Drawing::from_json(&json).unwrap().repeat() == Repeat::X, "a new drawing");
+
+    let mut older = crate::drawing::template::built_in("iso-a3-part").unwrap().unwrap();
+    older.repeats_as_saved = true;
+    let mut made = crate::drawing::template::instantiate(&older, "New", &BTreeSet::new(), &mut IdSource::seeded(3)).unwrap();
+    assert!(made.repeats_as_saved);
+    let mut doc = crate::Document::new("Plate");
+    doc.units = "in".into();
+    assert_eq!((made.follow_model_standard(&doc), made.repeat()), (StandardSource::Units, Repeat::X));
+}
+
 /// A frame or a datum alone keeps the standard too, a drawing with only a view on it doesn't, and a
 /// standard already chosen is never replaced.
 #[test]

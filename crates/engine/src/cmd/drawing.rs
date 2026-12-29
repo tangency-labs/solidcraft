@@ -296,6 +296,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
 /// Starts `d` in the `standard` asked for.
 fn start_in(d: &mut Drawing, standard: Standard) -> StandardSource {
     d.gdt_standard = Some(standard);
+    d.repeats_as_saved = false;
     StandardSource::Given
 }
 
@@ -831,6 +832,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             d.drafting_profile = Some(profile.0);
             d.use_profile_zones();
             d.prints_as_saved = false;
+            d.repeats_as_saved = false;
         }
         if let Some(name) = request.name {
             d.name = name;

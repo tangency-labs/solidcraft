@@ -336,6 +336,8 @@ impl Drawing {
             }
             self.gdt_standard = Some(standard);
         }
+        // It starts in this standard now, whatever an older template printed.
+        self.repeats_as_saved = false;
         if chosen { StandardSource::Model } else { StandardSource::Units }
     }
 

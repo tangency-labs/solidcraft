@@ -215,6 +215,11 @@ pub struct Drawing {
     /// Until its language or its profile is set again. Saved only when it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prints_as_saved: bool,
+    /// It was saved before its callouts' counts took the sign of its drafting profile (#40776), so they
+    /// print `4×` as they did, also under ASME's `4X` ([`Drawing::repeat`]). Until its standard or its
+    /// profile is set again. Saved only when it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeats_as_saved: bool,
     /// First or third angle: what every projected view shows, and the title block's symbol.
     #[serde(default)]
     pub projection: Projection,
@@ -356,6 +361,7 @@ const RECORD_FIELDS: &[&str] = &[
     "alternate_unit",
     "dates",
     "prints_as_saved",
+    "repeats_as_saved",
     words::FIELD,
     "projection",
     "updates",
@@ -687,6 +693,7 @@ impl Drawing {
             alternate_unit: None,
             dates: DateFormat::default(),
             prints_as_saved: false,
+            repeats_as_saved: false,
             projection: Projection::default(),
             updates: Updates::default(),
             language: language.into(),
@@ -766,6 +773,12 @@ impl Drawing {
     /// still does ([`Drawing::prints_as_saved`]).
     pub fn decimal_marker(&self) -> DecimalMarker {
         if self.prints_as_saved { DecimalMarker::Point } else { self.drafting_profile().number.marker }
+    }
+
+    /// The sign its callouts write after a count (`4×`, or `4X` under ASME's profile): its drafting
+    /// profile's, and `×` in a drawing saved before they took it ([`Drawing::repeats_as_saved`]).
+    pub fn repeat(&self) -> crate::tolerance::Repeat {
+        if self.repeats_as_saved { crate::tolerance::Repeat::Times } else { self.drafting_profile().repeat }
     }
 
     /// The language of the words SolidCraft gives a sheet that the drawing doesn't hold (the name of a
@@ -1663,6 +1676,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     prints_as_saved: bool,
     #[serde(default)]
+    repeats_as_saved: bool,
+    #[serde(default)]
     paper_words: words::Asides,
     #[serde(default)]
     projection: Projection,
@@ -1754,6 +1769,7 @@ impl DrawingWire<'_> {
             alternate_unit: self.alternate_unit,
             dates: self.dates,
             prints_as_saved: self.prints_as_saved,
+            repeats_as_saved: self.repeats_as_saved,
             projection: self.projection,
             updates: self.updates,
             language: self.language,

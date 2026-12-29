@@ -85,7 +85,7 @@ use solidcraft_kernel::affine;
 use crate::display_units::{DecimalMarker, NumberFormat};
 use crate::expr::{Kind, Value};
 use crate::thread_forms::ThreadHand;
-use crate::tolerance::DIAMETER_SIGN;
+use crate::tolerance::{DIAMETER_SIGN, Repeat};
 use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Operation, Result, display_units};
 
 /// The decimals a callout's numbers get unless asked for others: the one default dimensions take
@@ -219,6 +219,8 @@ pub struct TextStyle {
     pub count: CountPlace,
     /// The decimal mark its numbers print with: the drawing's, as its dimensions' (#22084).
     pub marker: DecimalMarker,
+    /// The sign after a count before the first line: `2×`, or `2X` under ASME's profile (#40776).
+    pub repeat: Repeat,
     /// The word a through hole's line ends with, in the content language (`THRU`, `DURCH`): the
     /// drawing message the engine reads in `language`, as a drawing's other printed words.
     pub through: String,
@@ -228,7 +230,7 @@ pub struct TextStyle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CountPlace {
-    /// Before the first line, `2× ⌀6 THRU` (ISO 129-1).
+    /// Before the first line, `2× ⌀6 THRU` (ISO 129-1), or `2X ⌀6 THRU` under ASME's profile.
     #[default]
     Before,
     /// After the first line, `⌀6 THRU (x2)`.
@@ -2241,7 +2243,7 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     let diameter = len(c.diameter)?;
     let (count, after) = match (c.count > 1, style.count) {
         (false, _) => (String::new(), String::new()),
-        (true, CountPlace::Before) => (format!("{}× ", c.count), String::new()),
+        (true, CountPlace::Before) => (format!("{}{} ", c.count, style.repeat.sign()), String::new()),
         (true, CountPlace::After) => (String::new(), format!(" (x{})", c.count)),
     };
     // A thread at least as deep as a blind hole runs its length: one line, as with no depth of
@@ -2344,6 +2346,7 @@ mod tests {
             language: language.into(),
             count: CountPlace::Before,
             marker: DecimalMarker::Point,
+            repeat: Repeat::Times,
             through: through.into(),
         }
     }

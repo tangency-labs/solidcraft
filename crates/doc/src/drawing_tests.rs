@@ -2909,7 +2909,8 @@ fn a_new_drawings_dates_are_iso_and_an_older_ones_follow_the_computer() {
     older["format_pending"] = json!(["alternate-unit", "centre-lines-catch-up", "paper-text-messages", "start-alignment"]);
     let opened = read(&older).unwrap();
     let mut expected = d.clone();
-    expected.dates = DateFormat::Computer;
+    // Saved before callouts took their profile's sign after a count too, a later format's mark (#40776).
+    (expected.dates, expected.repeats_as_saved) = (DateFormat::Computer, true);
     assert_eq!(opened, expected, "its dates' format alone, each row's date as it was");
     assert_eq!(read(&file(&opened)).unwrap(), opened, "and keeps it");
     older["dates"] = json!("day_month_year_dot");

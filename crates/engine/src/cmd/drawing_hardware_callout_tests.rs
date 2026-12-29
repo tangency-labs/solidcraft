@@ -569,6 +569,29 @@ fn the_holes_list_is_kept_until_the_design_changes() {
     assert_eq!(read(), 2, "the copy twice, the design's drawing kept");
 }
 
+/// A callout's count has the sign of the drawing's profile, `2X` in ASME (#40776). A drawing saved
+/// before that keeps `2×` under ASME until its standard or its profile is set again, one step to undo.
+#[test]
+fn a_callouts_count_has_the_sign_of_the_drawings_profile() {
+    let (mut s, [first, _], view) = nuts();
+    let note = note_id(&add(&mut s, view, first));
+    let text = |s: &mut Session| inspect(s, note)["text"].as_str().unwrap().to_string();
+    assert_eq!(text(&mut s), "2× FLUSH NUT M5");
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    assert_eq!(text(&mut s), "2X FLUSH NUT M5");
+    s.edit_drawing("test", |d| {
+        d.repeats_as_saved = true;
+        Ok(())
+    })
+    .unwrap();
+    for (id, p) in [("drawing.gdt.standard", json!({"standard": "asme"})), ("drawing.set", json!({"profile": "asme_y14_5"}))] {
+        assert_eq!(text(&mut s), "2× FLUSH NUT M5", "saved before");
+        run(&mut s, id, p);
+        assert_eq!(text(&mut s), "2X FLUSH NUT M5", "{id}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
 /// A callout names its hardware in the drawing's language (#22084), and again when that changes: the
 /// catalog's word, German's own where its catalog lacks it, else the English. In a drawing saved before
 /// the name was a drawing message it stays as it was, English under any language but German.
