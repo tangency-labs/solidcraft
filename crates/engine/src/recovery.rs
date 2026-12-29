@@ -392,6 +392,11 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// The file of the entry `id` that is still there, after [`remove`]: a locked one stays.
+pub fn left_of(dir: &Path, id: &str) -> Option<PathBuf> {
+    [design_file(dir, id), file(dir, id, "json")].into_iter().find(|path| valid_id(id) && path.is_file())
+}
+
 /// A recovery copy to delete, as it was when the design in it was opened or its deletion asked for.
 #[derive(Clone, Debug)]
 pub(crate) struct Discard {
@@ -427,8 +432,8 @@ impl Discard {
         if self.written != Self::written(&self.dir, &self.id) {
             return Some(format!("the recovery copy {} was written again since and is kept", path.display()));
         }
-        let removed = self.remove();
-        (removed.is_err() || path.is_file()).then(|| format!("the recovery copy {} could not be deleted", path.display()))
+        let _ = self.remove();
+        left_of(&self.dir, &self.id).map(|path| format!("the recovery copy {} could not be deleted", path.display()))
     }
 }
 
