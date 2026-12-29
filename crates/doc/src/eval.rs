@@ -5031,6 +5031,12 @@ impl EvalCache {
 }
 
 impl SolvedSketch {
+    /// Its closed 3D loops as `sketch.inspect` lists them under `profiles_3d`: the planar ones
+    /// ([`SolvedSketch::profiles_3d`]), then those that lie in no plane (#34059).
+    pub fn closed_3d_loops(&self) -> solidcraft_sketch::ClosedLoops3D<'_> {
+        solidcraft_sketch::ClosedLoops3D::new(&self.sketch, self.plane, &self.profiles_3d)
+    }
+
     /// Its evaluation-cache key: a digest of its plane and its solved geometry to the quantum
     /// ([`fingerprint_sketch`]), and whether it solved.
     fn key(&self) -> u64 {
@@ -29483,13 +29489,14 @@ fn path_points_picked(curves: &[PathCurve], start: Vec3) -> Result<Option<(kerne
 /// along the whole of each (refused where it does not, its holes too), and which loops are its
 /// holes; its sampled region is not used.
 fn loft_loop_3d(ss: &SolvedSketch, sec: &crate::LoftSection) -> Result<(Plane, Region2, Vec<bool>, Vec<String>)> {
-    let found = ss.profiles_3d.iter().find(|p| p.outline_ids() == sec.loop_3d).ok_or_else(|| {
-        DocError::Invalid(format!(
+    let loops = ss.closed_3d_loops();
+    let Some((_, solidcraft_sketch::ClosedLoop3D::Planar(found))) = loops.made_of(&sec.loop_3d) else {
+        return Err(DocError::Invalid(format!(
             "{} has no flat 3D loop through the curves {} any more: pick the section's loop again with `profiles_3d`",
             ss.name,
             sec.loop_3d.join(", ")
-        ))
-    })?;
+        )));
+    };
     // The section is the loop's whole curves, end to end. Where the loop leaves part of one out
     // they are not the loop (two curves that cross and meet at both ends make a figure eight, one
     // lobe of it the loop), so it is refused by name.
