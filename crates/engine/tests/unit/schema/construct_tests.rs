@@ -17,20 +17,20 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<AxisNormalToFaceParams>(), &["face", "name", "participants", "point", "reverse"]);
     assert_keys(input_schema_for::<AxisTwoPlanesParams>(), &["a", "b", "name", "participants", "reverse"]);
     assert_keys(input_schema_for::<AxisTwoPointsParams>(), &["a", "b", "name", "participants", "reverse"]);
-    assert_keys(input_schema_for::<AxisEdgeParams>(), &["edge", "name", "participants", "reverse"]);
+    assert_keys(input_schema_for::<AxisEdgeParams>(), &["chain", "distance", "edge", "name", "participants", "reverse", "t"]);
     assert_keys(input_schema_for::<PointVertexParams>(), &["name", "participants", "point"]);
     assert_keys(input_schema_for::<PointTwoEdgesParams>(), &["a", "b", "name", "participants"]);
     assert_keys(input_schema_for::<PointThreePlanesParams>(), &["a", "b", "c", "name", "participants"]);
     assert_keys(input_schema_for::<PointCenterParams>(), &["name", "of", "participants"]);
     assert_keys(input_schema_for::<PointEdgePlaneParams>(), &["edge", "name", "other_side", "participants", "plane"]);
-    assert_keys(input_schema_for::<PointAlongPathParams>(), &["chain", "name", "participants", "path", "t"]);
+    assert_keys(input_schema_for::<PointAlongPathParams>(), &["chain", "distance", "name", "participants", "path", "t"]);
     assert_keys(input_schema_for::<PointAverageParams>(), &["name", "participants", "points"]);
     assert_keys(input_schema_for::<MidplaneParams>(), &["a", "b", "name", "other_bisector", "participants", "reverse"]);
     assert_keys(input_schema_for::<PlaneAxisPointParams>(), &["axis", "name", "participants", "point", "reverse"]);
     assert_keys(input_schema_for::<PlaneTwoEdgesParams>(), &["a", "b", "name", "participants", "reverse"]);
     assert_keys(input_schema_for::<PlaneThreePointsParams>(), &["a", "b", "c", "name", "participants", "reverse"]);
     assert_keys(input_schema_for::<PlaneTangentParams>(), &["angle", "at", "face", "name", "participants", "point", "reference", "reverse"]);
-    assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["chain", "name", "orientation", "participants", "path", "reverse", "t"]);
+    assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["chain", "distance", "name", "orientation", "participants", "path", "reverse", "t"]);
     assert_keys(input_schema_for::<PlanePerpendicularParams>(), &["line", "name", "participants", "plane", "reverse"]);
 }
 

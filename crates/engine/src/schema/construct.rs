@@ -8,7 +8,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, LengthExpr, NumberExpr, PlaneCommon, Point3, feature_common, present};
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.
@@ -62,13 +62,30 @@ pub struct AxisTwoPointsParams {
     pub common: AxisCommon,
 }
 
-/// Add a construction axis along a straight edge or line.
+/// Add a construction axis along a straight edge or line, or along the tangent of an edge or
+/// curve at a place on it (`t` or `distance`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AxisEdgeParams {
     /// The line: a straight edge, a sketch line, X, Y, Z or a construction axis (a cylinder, cone
-    /// or torus face gives its axis).
+    /// or torus face gives its axis). With `t` or `distance`, any edge or sketch curve with some
+    /// length.
     pub edge: GeoRefParam,
+    /// For the tangent of the edge or curve instead of a straight line: how far along it the axis
+    /// touches, as a fraction of its length, 0 at its start and 1 at its end (#36618). The axis
+    /// goes through that place in the direction the path runs.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "NumberExpr")]
+    pub t: Option<NumberExpr>,
+    /// How far along the path, as a length from its start, instead of `t`: it stays that far from
+    /// the start when the path's length changes (#36618). Refused past the end. Not with `t`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "LengthExpr")]
+    pub distance: Option<LengthExpr>,
+    /// With `t` or `distance`, whether the path brings what continues it tangentially, as Point
+    /// Along Path does. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: AxisCommon,
 }
@@ -152,8 +169,13 @@ pub struct PointAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NumberExpr")]
     pub t: Option<NumberExpr>,
-    /// Whether the path brings what continues it tangentially, so `t` runs along the whole
-    /// chain: an edge the edges Fillet's Tangent chain takes, a sketch curve the curves of its
+    /// How far along the path, as a length from its start, instead of `t`: it stays that far from
+    /// the start when the path's length changes (#36618). Refused past the end. Not with `t`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "LengthExpr")]
+    pub distance: Option<LengthExpr>,
+    /// Whether the path brings what continues it tangentially, so `t` and `distance` run along
+    /// the whole chain: an edge the edges Fillet's Tangent chain takes, a sketch curve the curves of its
     /// sketch (#26900). Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<bool>,
@@ -276,8 +298,13 @@ pub struct PlaneAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NumberExpr")]
     pub t: Option<NumberExpr>,
-    /// Whether the path brings what continues it tangentially, so `t` runs along the whole
-    /// chain: an edge the edges Fillet's Tangent chain takes, a sketch curve the curves of its
+    /// How far along the path, as a length from its start, instead of `t`: it stays that far from
+    /// the start when the path's length changes (#36618). Refused past the end. Not with `t`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "LengthExpr")]
+    pub distance: Option<LengthExpr>,
+    /// Whether the path brings what continues it tangentially, so `t` and `distance` run along
+    /// the whole chain: an edge the edges Fillet's Tangent chain takes, a sketch curve the curves of its
     /// sketch (#26900). Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<bool>,
@@ -287,6 +314,10 @@ pub struct PlaneAlongPathParams {
     /// the plane's normal) it touches the wall and faces out of the material as the wall does, on
     /// a hole's rim too. A straight path has no plane of its own, so `along` needs a curved path
     /// or a chain of edges.
+    /// Or `curvature`: square to the path as `across`, but turned with its curve, the plane's x
+    /// axis towards the centre of curvature and its y axis along the binormal (#36618). Refused
+    /// where the path does not bend; `across` has axes there too, the ones any plane facing that
+    /// way has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<PathPlaneOrientation>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -302,6 +333,8 @@ pub enum PathPlaneOrientation {
     /// Holding the path's tangent, square to the path's own plane: against an upright wall
     /// beside a body's edge, facing out of the material.
     Along,
+    /// Square to the path, x towards its centre of curvature and y along its binormal.
+    Curvature,
 }
 
 /// Add a construction plane that holds a line and is square to a plane.

@@ -2463,7 +2463,7 @@ pub(crate) fn no_closed_profiles(ss: &SolvedSketch) -> DocError {
 
 /// A length of `v` mm for a message, in the design's own length unit: `25.4` reads `1 in` in an inch design. A
 /// millimetre design keeps the text `as_mm` gives.
-fn length_shown(doc: &Document, v: f64, as_mm: impl FnOnce() -> String) -> String {
+pub(crate) fn length_shown(doc: &Document, v: f64, as_mm: impl FnOnce() -> String) -> String {
     match doc.design_length(v) {
         (unit, text) if unit != "mm" => text,
         _ => as_mm(),

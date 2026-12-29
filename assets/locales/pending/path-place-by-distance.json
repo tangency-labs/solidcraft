@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.path_place_by": "Place by",
+    "ui.path_plane_curvature": "Follow curvature"
+  },
+  "ar": {
+    "ui.path_place_by": "التموضع حسب",
+    "ui.path_plane_curvature": "اتباع الانحناء"
+  },
+  "de": {
+    "ui.path_place_by": "Position nach",
+    "ui.path_plane_curvature": "Der Krümmung folgend"
+  },
+  "he": {
+    "ui.path_place_by": "מיקום לפי",
+    "ui.path_plane_curvature": "לפי העקמומיות"
+  },
+  "ja": {
+    "ui.path_place_by": "位置の指定方法",
+    "ui.path_plane_curvature": "曲率に従う"
+  },
+  "ko": {
+    "ui.path_place_by": "위치 기준",
+    "ui.path_plane_curvature": "곡률 따라가기"
+  },
+  "vi": {
+    "ui.path_place_by": "Đặt theo",
+    "ui.path_plane_curvature": "Theo độ cong"
+  },
+  "zh": {
+    "ui.path_place_by": "定位方式",
+    "ui.path_plane_curvature": "跟随曲率"
+  }
+}

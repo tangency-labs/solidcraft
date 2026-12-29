@@ -117,6 +117,17 @@ pub enum AxisDef {
     TwoPoints { a: GeoRef, b: GeoRef },
     /// Along a straight edge (or sketch line).
     Edge { edge: GeoRef },
+    /// Along the tangent of an edge or sketch curve, in the direction the path runs, through the
+    /// place on it that `t`, `by_distance` and `chain` say as [`PointDef::AlongPath`] does, so
+    /// the axis goes through the point at the same place (#36618).
+    AlongPath {
+        path: GeoRef,
+        t: crate::Expr,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_distance: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chain: bool,
+    },
 }
 
 /// How a construction point is defined.
@@ -141,9 +152,13 @@ pub enum PointDef {
     },
     /// At a fraction `t` (0…1) of the way along an edge or sketch curve. With `chain`, an edge
     /// brings the edges that continue it tangentially and `t` runs along all of them (#26900).
+    /// With `by_distance`, `t` is a length from the path's start instead of a fraction, so the
+    /// point keeps its distance when the path's length changes (#36618).
     AlongPath {
         path: GeoRef,
         t: crate::Expr,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_distance: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chain: bool,
     },
@@ -342,6 +357,7 @@ pub(crate) enum Asked {
     CentreSketch,
     CentreFace,
     AlongPath { t: f64 },
+    WithCurve { t: f64 },
     PlaneTwoEdges,
     AxisPoint,
     ThreePoints,
@@ -366,7 +382,13 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
         (Asked::CentreEdge, DatumRefusal::NotCircular { .. }) => "the edge is not circular",
         (Asked::CentreSketch, DatumRefusal::NotCircular { .. }) => "is not a circle or arc",
         (Asked::CentreFace, DatumRefusal::NoCentre { .. }) => "the face is not a sphere or torus",
-        (Asked::AlongPath { t }, DatumRefusal::PastEnd { .. }) => {
+        (Asked::AlongPath { .. } | Asked::WithCurve { .. }, DatumRefusal::NoDirection) => {
+            "the path has no tangent here (it turns back on itself, or has no length): pick another position or path"
+        }
+        (Asked::WithCurve { .. }, DatumRefusal::NoCurvature) => {
+            "the path does not bend here (a straight stretch, or where its bend changes sides), so it has no normal for the plane to turn to: pick another position, or Across"
+        }
+        (Asked::AlongPath { t } | Asked::WithCurve { t }, DatumRefusal::PastEnd { .. }) => {
             return Some(format!("t is {t}: a point along a path is 0 (its start) to 1 (its end) of the way along it"));
         }
         (Asked::PlaneTwoEdges, DatumRefusal::NotCoplanar) => "the edges are not in one plane",
@@ -902,6 +924,16 @@ pub fn sketch_line(st: &ModelState, sketch: u64, curve: &str) -> Result<(Vec3, V
             other => DocError::from(other),
         }),
         _ => Err(bad(format!("sketch curve `{curve}` is not a line"))),
+    }
+}
+
+/// Whether `g` is a model edge or a sketch curve that is no straight line, so an axis along it needs
+/// a place on it ([`AxisDef::AlongPath`]). A reference that finds nothing is not.
+pub fn runs_curved(st: &ModelState, g: &GeoRef) -> bool {
+    match g {
+        GeoRef::Edge { at, name } => supporting_edge(st, *at, name).is_ok_and(|(b, i)| kernel::datum::edge_line(&b.body, i).is_err()),
+        GeoRef::SketchCurve { sketch, curve } => sketch_curves(st, *sketch, curve).is_ok() && sketch_line(st, *sketch, curve).is_err(),
+        _ => false,
     }
 }
 
@@ -1765,6 +1797,51 @@ fn along(ctx: &Ctx, g: &GeoRef, t: f64, chain: bool) -> Result<(Vec3, Vec3)> {
     path_at(&resolve_path(ctx, g, chain)?, t)
 }
 
+/// The path `g` resolved, and the place on it a saved `t` means as a fraction of its length: `t`
+/// itself, or with `by_distance` the place that length from its start. A distance before the
+/// start or past the end is refused, naming the path's length.
+fn placed_on_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, t: &crate::Expr, by_distance: bool, chain: bool) -> Result<(PathRun<'a>, f64)> {
+    let value = Document::eval_in(ctx.vals, t, if by_distance { Kind::Length } else { Kind::Unitless })?;
+    let run = resolve_path(ctx, g, chain)?;
+    if !by_distance {
+        return Ok((run, value));
+    }
+    let length = path_length(&run)?;
+    let fraction = cad_geom::chain::fraction_at(length, value).ok_or_else(|| {
+        let shown = |v: f64| crate::eval::length_shown(ctx.doc, v, || format!("{} mm", crate::eval::show_mm(v)));
+        bad(format!("the distance along the path is {}: it goes from 0 (the path's start) to {} (its end)", shown(value), shown(length)))
+    })?;
+    Ok((run, fraction))
+}
+
+/// The exact length of a path, over all its pieces.
+fn path_length(run: &PathRun) -> Result<f64> {
+    let length = match run {
+        PathRun::Edges { b, pieces } => match pieces.as_slice() {
+            // A lone edge's piece is not measured when the path is resolved.
+            [one] => edge_length(b, one.edge),
+            many => Some(many.iter().map(Piece::length).sum()),
+        },
+        PathRun::Curves(curves) => curves.iter().map(|(c, i)| kernel::curves::arc_length(c, Some(*i)).ok()).sum(),
+        PathRun::SketchChain(pieces) => Some(pieces.iter().map(Piece::length).sum()),
+    };
+    length.filter(|l| l.is_finite() && *l > 0.0).ok_or_else(|| bad("the path has no length to measure a distance along"))
+}
+
+/// The exact length of edge `edge` of `b`; `None` where it has none.
+fn edge_length(b: &ModelBody, edge: usize) -> Option<f64> {
+    let e = b.body.edge_exact(edge)?;
+    kernel::curves::arc_length(e.parameters(), Some(e.interval)).ok().filter(|l| l.is_finite() && *l >= 0.0)
+}
+
+/// The length of `path` (an edge, with `chain` its tangent chain, or a sketch curve) in the model
+/// `st`, as the saved plane, point or axis measures a distance along it. For a caller that shows
+/// a place on a path by its distance, such as Plane Along Path's handle.
+pub fn along_path_length(doc: &Document, st: &ModelState, path: &GeoRef, chain: bool) -> Result<f64> {
+    let vals = BTreeMap::new();
+    path_length(&resolve_path(&Ctx { doc, vals: &vals, st, depth: 0, component: 0 }, path, chain)?)
+}
+
 /// The points at `positions` (each 0…1) of the way along `path` (an edge, with `chain` its
 /// tangent chain, or a sketch curve) in the model `st`, each with its position: the path
 /// picked and walked once, as the saved plane or point reads it. For a caller that shows a
@@ -1853,11 +1930,10 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
             } else {
                 let mut pieces = Vec::with_capacity(order.len());
                 for (edge, reversed) in order {
-                    let e = b.body.edge_exact(edge).ok_or_else(|| bad("an edge of the chain is gone"))?;
-                    let length = kernel::curves::arc_length(e.parameters(), Some(e.interval))
-                        .ok()
-                        .filter(|l| l.is_finite() && *l >= 0.0)
-                        .ok_or_else(|| bad("an edge of the chain has no length"))?;
+                    if b.body.edge_exact(edge).is_none() {
+                        return Err(bad("an edge of the chain is gone"));
+                    }
+                    let length = edge_length(b, edge).ok_or_else(|| bad("an edge of the chain has no length"))?;
                     pieces.push(ChainEdge { edge, reversed, length });
                 }
                 pieces
@@ -2062,6 +2138,24 @@ fn path_at(path: &PathRun, t: f64) -> Result<(Vec3, Vec3)> {
     };
     let (piece, local) = piece_at(pieces, t)?;
     read(piece, local)
+}
+
+/// The plane square to the path `run` at `t` of the way along it that turns with its curve
+/// (#36618): normal the path's tangent, x its normal (towards the centre of curvature) and y its
+/// binormal ([`kernel::datum::section_along_edge`]).
+fn turning_with(run: &PathRun, t: f64) -> Result<Plane> {
+    let plane = match run {
+        PathRun::Curves(curves) => kernel::datum::section_along_curves(curves, t, false),
+        PathRun::SketchChain(pieces) => {
+            let (piece, local) = piece_at(pieces, t)?;
+            kernel::datum::section_along_curves(&piece.curves, if piece.reversed { 1.0 - local } else { local }, piece.reversed)
+        }
+        PathRun::Edges { b, pieces } => {
+            let (piece, local) = piece_at(pieces, t)?;
+            kernel::datum::section_along_edge(&b.body, piece.edge, if piece.reversed { 1.0 - local } else { local }, piece.reversed)
+        }
+    };
+    plane.map_err(|e| worded(Asked::WithCurve { t }, e))
 }
 
 /// The piece of `pieces` at `t` of the way along them, by length, and how far along that piece
@@ -2357,6 +2451,10 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
             }
             _ => line(ctx, edge),
         },
+        AxisDef::AlongPath { path, t, by_distance, chain } => {
+            let (run, t) = placed_on_path(ctx, path, t, *by_distance, *chain)?;
+            path_at(&run, t)
+        }
         AxisDef::NormalToFace { face, point: p } => {
             let s = face_surface_at(ctx, face)?;
             let q = point(ctx, p)?;
@@ -2388,9 +2486,9 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             [first, second] => Ok(if *other_side { *second } else { *first }),
             _ => Err(bad("the curve crosses the plane more than twice")),
         },
-        PointDef::AlongPath { path, t, chain } => {
-            let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
-            along(ctx, path, t, *chain).map(|(p, _)| p)
+        PointDef::AlongPath { path, t, by_distance, chain } => {
+            let (run, t) = placed_on_path(ctx, path, t, *by_distance, *chain)?;
+            path_at(&run, t).map(|(p, _)| p)
         }
         PointDef::Average { points } => {
             if points.len() < 2 {
@@ -2585,12 +2683,14 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let (_, d) = line(ctx, l)?;
             Plane::from_normal(point(ctx, at)?, d).ok_or_else(|| bad("the line has no direction"))
         }
-        PlaneRef::AlongPath { path, t, chain, lie_along } => {
-            let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
-            let run = resolve_path(ctx, path, *chain)?;
+        PlaneRef::AlongPath { path, t, by_distance, chain, lie_along, with_curve } => {
+            let (run, t) = placed_on_path(ctx, path, t, *by_distance, *chain)?;
             let (p, tangent) = path_at(&run, t)?;
             if *lie_along {
                 return lying_along(&run, t, p, tangent);
+            }
+            if *with_curve {
+                return turning_with(&run, t);
             }
             Plane::from_normal(p, tangent).ok_or_else(degenerate)
         }
@@ -2785,6 +2885,7 @@ impl AxisDef {
         match self {
             AxisDef::ThroughFace { face } => vec![face],
             AxisDef::Edge { edge } => vec![edge],
+            AxisDef::AlongPath { path, .. } => vec![path],
             AxisDef::NormalToFace { face, point } => vec![face, point],
             AxisDef::TwoPlanes { a, b } | AxisDef::TwoPoints { a, b } => vec![a, b],
         }
@@ -2794,6 +2895,7 @@ impl AxisDef {
         match self {
             AxisDef::ThroughFace { face } => vec![face],
             AxisDef::Edge { edge } => vec![edge],
+            AxisDef::AlongPath { path, .. } => vec![path],
             AxisDef::NormalToFace { face, point } => vec![face, point],
             AxisDef::TwoPlanes { a, b } | AxisDef::TwoPoints { a, b } => vec![a, b],
         }
@@ -2944,7 +3046,7 @@ mod words_tests {
     /// construct, or one with no words of its own, reads as ops says it).
     #[test]
     fn every_refusal_reads_as_its_construct_words() {
-        let rows: [(Asked, R, &str); 22] = [
+        let rows: [(Asked, R, &str); 25] = [
             (Asked::AxisEdge, R::NotStraight { edge: None }, "the edge is not straight"),
             (Asked::ModelLine, R::NotStraight { edge: None }, "the edge is neither straight nor circular"),
             (Asked::ModelLine, R::NotCircular { edge: None }, "the edge is neither straight nor circular"),
@@ -2963,6 +3065,21 @@ mod words_tests {
                 Asked::AlongPath { t: 1.5 },
                 R::PastEnd { fraction: 0.5 },
                 "t is 1.5: a point along a path is 0 (its start) to 1 (its end) of the way along it",
+            ),
+            (
+                Asked::AlongPath { t: 0.5 },
+                R::NoDirection,
+                "the path has no tangent here (it turns back on itself, or has no length): pick another position or path",
+            ),
+            (
+                Asked::WithCurve { t: 0.5 },
+                R::NoDirection,
+                "the path has no tangent here (it turns back on itself, or has no length): pick another position or path",
+            ),
+            (
+                Asked::WithCurve { t: 0.5 },
+                R::NoCurvature,
+                "the path does not bend here (a straight stretch, or where its bend changes sides), so it has no normal for the plane to turn to: pick another position, or Across",
             ),
             (Asked::PlaneTwoEdges, R::NotCoplanar, "the edges are not in one plane"),
             (Asked::PlaneTwoEdges, R::CollinearPoints, "the edges are on one line"),

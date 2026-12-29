@@ -7363,6 +7363,128 @@ fn plane_along_path_slides_with_the_handle() {
     assert!(plane.origin.dist(Vec3::new(30.4, 0.0, 0.0)) < 1e-6, "{plane:?}");
 }
 
+/// #36618: placed by distance, Plane Along Path's handle stands that far along the path and a drag
+/// writes the distance in the design's length: the plane is made where the handle was dropped.
+#[test]
+fn plane_along_path_slides_by_distance_with_the_handle() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.start("construct.plane.along_path");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::new(20.0, 0.0, 0.0) }];
+    let Kind::PathPlane { place, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert!(!place.by_distance, "a new plane is placed by its fraction");
+    (place.by_distance, place.distance) = (true, "20 mm".into());
+    h.frames(4);
+    h.step(&json!({"drag":[{"handle":"path_plane"},{"world":[30,0,0]}]})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::PathPlane { t, place, .. } = &d.kind else { panic!("{:?}", d.kind) };
+    assert!(place.distance.ends_with(" mm") && place.distance != "20 mm" && t == "0.5", "{} {t}", place.distance);
+    let typed: f64 = place.distance.trim_end_matches(" mm").parse().unwrap();
+    // The edge is 40 long and may run either way.
+    assert!((typed - 30.0).abs() < 1.5 || (typed - 10.0).abs() < 1.5, "{typed}");
+    let (cmd, params) = apply_commands(&h.app, d).unwrap().into_iter().next().unwrap();
+    assert!(params.get("t").is_none() && params.get("distance").is_some(), "{params}");
+    h.app.dialog = None;
+    let id = h.app.run(&cmd, params).unwrap()["feature"].as_u64().unwrap();
+    let plane = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.0 == id).map(|p| p.2).expect("the plane");
+    let along = if (typed - 30.0).abs() < 1.5 { typed } else { 40.0 - typed };
+    assert!(plane.origin.dist(Vec3::new(along, 0.0, 0.0)) < 1e-6, "{plane:?}");
+}
+
+/// #36618: Axis Through Edge asks for a place on a curved edge only. On a straight one it sends
+/// the edge alone, as before; on a rim it sends the place, and Edit brings the place back.
+#[test]
+fn axis_through_edge_asks_for_a_place_on_a_curved_edge() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 10})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [50, 0, 0], "operation": "new"})).unwrap();
+    let edge_at = |h: &crate::scenario::Harness, at: Vec3| {
+        let state = crate::open_meshing::session_world(&h.app.session);
+        state
+            .bodies
+            .iter()
+            .find_map(|b| {
+                let mesh = b.mesh();
+                let index = mesh.edges.iter().position(|e| e.windows(2).any(|w| ((w[0] + w[1]) * 0.5).dist(at) < 1e-3 || w[0].dist(at) < 1e-3))?;
+                Some(Sel::Edge { body: b.name.clone(), index, point: at })
+            })
+            .expect("an edge there")
+    };
+    let straight = edge_at(&h, Vec3::new(70.0, 0.0, 0.0));
+    let rim = edge_at(&h, Vec3::new(10.0, 0.0, 10.0));
+    h.app.start("construct.axis.edge");
+    h.frames(2);
+    let rows = |h: &mut crate::scenario::Harness, pick: &Sel| {
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![pick.clone()];
+        h.frames(2);
+        let params = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+        let Kind::Construct { place, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("not Construct") };
+        (!place.hidden, params)
+    };
+    let (shown, params) = rows(&mut h, &straight);
+    assert_eq!((shown, params.get("t"), params.get("distance")), (false, None, None), "{params}");
+    let (shown, params) = rows(&mut h, &rim);
+    assert_eq!((shown, params["t"].as_str()), (true, Some("0.5")), "{params}");
+    let Kind::Construct { place, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not Construct") };
+    // A quarter of the way round the rim (20π mm long).
+    (place.by_distance, place.distance) = (true, "5 mm * pi".into());
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let feature = h.app.session.doc.features.last().unwrap().clone();
+    let axis = solidcraft_engine::view::construction_axes(&h.app.session).into_iter().find(|a| a.0 == feature.id).expect("the axis");
+    // It touches the rim: 10 mm from the cylinder's axis, square to the radius there, level.
+    let radius = Vec3::new(axis.2.x, axis.2.y, 0.0);
+    assert!((radius.len() - 10.0).abs() < 1e-6 && axis.3.dot(radius).abs() < 1e-6 && axis.3.z.abs() < 1e-9, "{axis:?}");
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(feature.id);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().expect("Edit opens the axis's dialog");
+    let Kind::Construct { command: "construct.axis.edge", place, .. } = &d.kind else { panic!("{:?}", d.kind) };
+    assert!(place.by_distance && !place.hidden && place.distance.contains("pi"), "{place:?}");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.to_json(), before, "OK without a change changes nothing");
+}
+
+/// #36618: Plane Along Path's Orientation offers the plane that follows the curvature, and Edit
+/// brings it and the distance back.
+#[test]
+fn plane_along_path_follows_the_curvature_and_edits_in_place() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let arc = h.app.run("sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "end": [0, 20]})).unwrap();
+    let id = arc["created"]["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.start("construct.plane.along_path");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::SketchCurve { id, sketch: Some(sketch) }];
+    let Kind::PathPlane { place, orientation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(*orientation, 0, "Across is the default");
+    *orientation = 2;
+    (place.by_distance, place.distance) = (true, "5 mm * pi".into());
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let feature = h.app.session.doc.features.last().unwrap().clone();
+    let plane = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.0 == feature.id).map(|p| p.2).expect("the plane");
+    // 5π mm round a quarter circle of radius 20 mm is 45°: x points back at the centre.
+    let out = Vec3::new(std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2, 0.0);
+    assert!(plane.origin.dist(out * 20.0) < 1e-9 && plane.x.dist(out * -1.0) < 1e-9 && plane.y.dist(Vec3::Z) < 1e-9, "{plane:?}");
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(feature.id);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().expect("Edit opens the plane's dialog");
+    assert!(matches!(&d.kind, Kind::PathPlane { orientation: 2, place, .. } if place.by_distance), "{:?}", d.kind);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.to_json(), before, "OK without a change changes nothing");
+}
+
 /// Plane at Angle from a body edge alone (#20233) puts its angle box beside the edge, as a picked
 /// plane does: the plane is measured from a face the engine finds, so there is no handle to drag.
 #[test]

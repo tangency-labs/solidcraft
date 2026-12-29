@@ -670,11 +670,27 @@ keeps them on the right face (see [Persistent naming](../dev/naming.md)). When a
 be found, the feature warns instead of silently picking another face.
 
 **Plane Along Path** accepts one sketch curve (including a drawn 3D wire) or model edge.
-Pick the path in the viewport and enter **Position (0 to 1)**: 0 starts the path, 1 ends it,
-and 0.5 places the plane halfway along its length. The plane is perpendicular to the path's
-local segment. Preview does not change the design; OK creates one editable timeline feature.
-The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
-reference-object placement and multi-curve chains are not yet available in this dialog.
+Pick the path in the viewport and say where on it the plane goes with **Place by**: **Fraction**
+gives **Position (0 to 1)**, where 0 is the path's start, 1 its end and 0.5 halfway along its
+length; **Distance** gives a length from the path's start. When the path gets longer, a fraction
+moves with it and a distance stays as far from the start. A distance past the path's end is
+refused, and the message gives the path's length. **Tangent chain** makes the path the whole
+smooth chain through the pick. Preview does not change the design; OK creates one editable
+timeline feature, and the plane follows later path edits.
+
+**Orientation** sets which way the plane stands:
+
+- **Across** (the default) is square to the path. Its axes are the ones any plane facing that way
+  has, so they do not turn with the path's bend.
+- **Along** holds the path's tangent and stands square to the path's own plane.
+- **Follow curvature** is square to the path like Across, but its X axis points at the path's
+  centre of curvature and its Y axis along the binormal, so a section keeps its side of the bend.
+  A straight stretch, and the spot where an S-curve changes sides, has no centre of curvature: the
+  plane is refused there with the reason. Use Across for it.
+
+**Point Along Path** has the same Place by and Tangent chain. **Axis Through Edge** has them too
+when the picked edge or sketch curve is not straight: the axis then runs along the tangent at that
+place, in the direction the path runs. On a straight edge the axis is the edge's own line.
 
 ## Splitting a body with another body
 

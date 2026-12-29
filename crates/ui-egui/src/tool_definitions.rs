@@ -126,13 +126,15 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         }
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
-        Kind::PathPlane { t, chain, lie_along, .. } => vec![
-            Field::expr("position", "Position (0 to 1)", t, ""),
-            Field::binary("orientation", "ui.orientation", lie_along, ["ui.path_plane_across", "ui.path_plane_along"]),
-            Field::toggle("chain", "Tangent chain", chain),
-        ],
-        Kind::Construct { t: Some(t), chain, .. } => {
-            let mut fields = vec![Field::expr("position", "Position (0 to 1)", t, "")];
+        Kind::PathPlane { t, place, chain, orientation, .. } => {
+            let mut fields = path_place(place, t);
+            fields.push(Field::choice("orientation", "ui.orientation", orientation, &super::PATH_PLANE_ORIENTATIONS));
+            fields.push(Field::toggle("chain", "Tangent chain", chain));
+            fields
+        }
+        Kind::Construct { t: Some(_), place: super::PathPlace { hidden: true, .. }, .. } => Vec::new(),
+        Kind::Construct { t: Some(t), place, chain, .. } => {
+            let mut fields = path_place(place, t);
             if let Some(chain) = chain {
                 fields.push(Field::toggle("chain", "Tangent chain", chain));
             }
@@ -285,4 +287,15 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::SketchIntersect { .. }
         | Kind::SketchProject { .. } => return None,
     })
+}
+
+/// Where along its path a plane, point or axis is: the value, then whether it is a fraction of the
+/// path or a distance from its start (#36618), as Pattern on Path's Start point.
+fn path_place<'a>(place: &'a mut super::PathPlace, t: &'a mut String) -> Vec<Field<'a>> {
+    let value = if place.by_distance {
+        Field::expr("path_distance", "Distance", &mut place.distance, "").with_quantity(Quantity::Length)
+    } else {
+        Field::expr("position", "Position (0 to 1)", t, "")
+    };
+    vec![value, Field::binary("path_place", "ui.path_place_by", &mut place.by_distance, ["pattern.start_fraction", "pattern.start_distance"])]
 }

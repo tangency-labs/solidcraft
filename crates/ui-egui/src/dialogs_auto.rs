@@ -178,7 +178,8 @@ pub(super) fn candidate(s: &Session, h: &Hit) -> Option<Sel> {
 /// The tool's window, with the selection as its first picks.
 pub(super) fn start(app: &SolveApp, tool: &str) -> Option<Dialog> {
     let tool = solidcraft_engine::find_command(tool)?.id;
-    // No method of Axis takes a curve that isn't straight, so a selected circle is no pick for it.
+    // Only Axis Through Edge takes a curve that isn't straight, for its tangent at a place on it
+    // (#36618), so a circle selected before is no pick for the tool; clicked in it, it is.
     let sketch_picks = if tool == "construct.axis" { PICKS & !CURVES } else { PICKS };
     let selected = app.session.selected_items().unwrap_or_default();
     let picks: Vec<Sel> = selected

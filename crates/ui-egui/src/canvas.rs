@@ -4890,14 +4890,21 @@ struct PathPlaneSamples {
     /// The component of the plane edited, whose frame a saved edge's point is in.
     component: u64,
     world: std::sync::Weak<solidcraft_engine::doc::ModelState>,
-    samples: Option<std::sync::Arc<Vec<(f64, Vec3)>>>,
+    samples: Option<std::sync::Arc<PathSamples>>,
+}
+
+/// A path's points, each with its position (0 to 1), and the path's length, for a place typed as
+/// a distance along it.
+struct PathSamples {
+    points: Vec<(f64, Vec3)>,
+    length: Option<f64>,
 }
 
 /// Where a Plane Along Path's handle can stand: the point on its path at each of
 /// [`PATH_PLANE_STEPS`] even steps of position, with the position, as the saved plane reads
 /// the path (Tangent chain included). The path is resolved once per path, chain and model, and
 /// the answer kept in the context's memory.
-fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<std::sync::Arc<Vec<(f64, Vec3)>>> {
+fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<std::sync::Arc<PathSamples>> {
     use solidcraft_engine::doc::construct::GeoRef;
     let Kind::PathPlane { sketch, chain, .. } = &d.kind else { return None };
     // A reopened plane keeps its saved edge, name included, until another is picked.
@@ -4935,7 +4942,10 @@ fn path_plane_samples(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option
     let samples = solidcraft_engine::doc::construct::along_path_points(&app.session.doc, &world, &found, *chain, &positions)
         .ok()
         .filter(|s| s.len() > 1)
-        .map(std::sync::Arc::new);
+        .map(|points| {
+            let length = solidcraft_engine::doc::construct::along_path_length(&app.session.doc, &world, &found, *chain).ok();
+            std::sync::Arc::new(PathSamples { points, length })
+        });
     let kept = PathPlaneSamples { path, chain: *chain, component, world: std::sync::Arc::downgrade(&world), samples: samples.clone() };
     ctx.data_mut(|m| m.insert_temp(slot, kept));
     samples
@@ -4980,19 +4990,29 @@ fn path_position_near(screen: &[(f64, Option<Pos2>)], pointer: Pos2) -> Option<f
 
 /// Plane Along Path: the handle that slides the plane along its path (#26900). The path is drawn
 /// faintly so its run is seen; dragging the handle moves it to the point of the path nearest
-/// the pointer, in steps of 0.01 unless the manipulators run free. The position box sits beside
+/// the pointer, in steps of 0.01 of the path unless the manipulators run free. A plane placed by
+/// distance (#36618) slides the same way, its distance written in the steps other length
+/// arrows drag in. The position box sits beside
 /// the handle (beside the pick at `bs` while there is none) for typing an exact value.
 fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, bs: Option<Pos2>, focus: bool) {
     let samples = path_plane_samples(app, ui.ctx(), d);
-    let Kind::PathPlane { t, .. } = &mut d.kind else { return };
+    let Kind::PathPlane { t, place, .. } = &mut d.kind else { return };
+    let by_distance = place.by_distance;
+    let (label, kind, t) = place.value(t);
     let before = t.clone();
     let mut handle = None;
-    // A position the plane refuses (outside 0 to 1) shows no handle.
-    let now = crate::length_input::eval(&app.session.doc, t, ValueKind::Unitless).ok().filter(|v| (0.0..=1.0).contains(v));
+    let length = samples.as_ref().and_then(|s| s.length);
+    // Where `text` puts the plane, as a fraction of the path; a position the plane refuses
+    // (outside 0 to 1, or past an end of the path) shows no handle.
+    let fraction = |text: &str| {
+        let value = crate::length_input::eval(&app.session.doc, text, kind).ok()?;
+        if by_distance { cad_geom::chain::fraction_at(length?, value) } else { Some(value).filter(|v| (0.0..=1.0).contains(v)) }
+    };
+    let now = fraction(t);
     if let (Some(samples), Some(now)) = (samples, now) {
         // Samples off screen (behind the eye) keep their place, so no segment bridges them.
         let screen: Vec<(f64, Option<Pos2>)> =
-            samples.iter().map(|(s, p)| (*s, proj.to_screen(*p).filter(|q| q.x.is_finite() && q.y.is_finite()))).collect();
+            samples.points.iter().map(|(s, p)| (*s, proj.to_screen(*p).filter(|q| q.x.is_finite() && q.y.is_finite()))).collect();
         let tokens = Tokens::get();
         for run in screen.split(|(_, q)| q.is_none()).filter(|run| run.len() > 1) {
             let line = run.iter().filter_map(|(_, q)| *q).collect();
@@ -5022,9 +5042,20 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
                 && let Some(pointer) = response.interact_pointer_pos()
                 && let Some(moved) = path_position_near(&screen, pointer)
             {
-                let digits: usize = if crate::tool_modifiers::manipulator_free() { 5 } else { 2 };
-                let typed = format!("{moved:.digits$}").trim_end_matches('0').trim_end_matches('.').to_string();
-                if typed.parse::<f64>().ok().and_then(in_view).is_some() {
+                let free = crate::tool_modifiers::manipulator_free();
+                let typed = match length.filter(|_| by_distance) {
+                    Some(length) if free => crate::length_input::model(&app.session.doc, moved * length),
+                    Some(length) => {
+                        let step = snap_step(app.cam.half_height(), grid_draw_context(app, proj));
+                        let decimals = app.preferences.length_decimals;
+                        crate::length_input::model_drag(&app.session.doc, ((moved * length / step).round() * step).min(length), step, decimals)
+                    }
+                    None => {
+                        let digits: usize = if free { 5 } else { 2 };
+                        format!("{moved:.digits$}").trim_end_matches('0').trim_end_matches('.').to_string()
+                    }
+                };
+                if fraction(&typed).and_then(in_view).is_some() {
                     *t = typed;
                 }
             }
@@ -5041,7 +5072,7 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     // the handle last was, so it keeps the keyboard.
     let box_at = handle.map(|(at, _)| at).or(d.path_plane_box).or(bs);
     if let Some(box_at) = box_at {
-        value_box(ui, "Position (0 to 1)", t, box_at + vec2(16.0, -30.0), focus || dragging, place);
+        value_box(ui, label, t, box_at + vec2(16.0, -30.0), focus || dragging, place);
     }
     d.path_plane_grip = handle.map(|(_, grip)| grip);
     d.path_plane_box = box_at;
