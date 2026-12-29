@@ -10129,3 +10129,50 @@ fn an_extruded_plate_with_uneven_touching_holes_is_valid() {
         assert!(rel(got, want) < 1e-9, "{i}: {got}, not {want}");
     }
 }
+
+/// #41732: a closed profile (two lines and a cubic) swept along a cubic edge is the same solid
+/// from whichever corner its loop is drawn. The wall is skinned over the whole loop, so its two
+/// ends meet at that corner: a sample a rounding past the loop's end gave the last end another
+/// slope there (paths 1 and 2 from A), and where the corner nearly stands still on the inside of
+/// the path's bend, slopes scaled to it folded the net (path 3 from B and C). The volumes are
+/// the profile's height integrated over the swept area (from the issue).
+#[test]
+fn a_swept_profile_is_the_same_solid_from_any_start_corner() {
+    rig_fixes();
+    let cubic = |points: [[f64; 3]; 4]| Curve::Nurbs {
+        degree: 3,
+        points: points.map(|[x, y, z]| [x, y, z, 1.0]).to_vec(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let (a, b, c) = ([2.25, -30.0, 34.0], [9.0, -30.0, 34.0], [9.0, -30.0, 40.0]);
+    let top = cubic([c, [7.0, -30.0, 38.0], [2.25, -30.0, 36.0], a]);
+    let mut outline = [line(a, b), line(b, c), top];
+    for (second, third, expected) in [
+        ([4.5, -24.0], [9.0, -18.0], 456.674),
+        ([4.5, -24.0], [6.0, -18.0], 408.592),
+        ([2.25, -24.0], [9.0, -18.0], 451.925),
+        ([2.25, -24.0], [6.75, -18.0], 415.302),
+    ] {
+        let path = [[2.25, -30.0], second, third, [9.0, -12.0]].map(|[x, y]| [x, y, 34.0]);
+        let mut volumes = Vec::new();
+        for start in ["A", "B", "C"] {
+            let label = format!("along {path:?} from {start}");
+            let (body, _, _) = sweep_placed(&outline, &[cubic(path)], SweepFrame::Follow, true)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report:?}");
+            let record = body.to_record().unwrap().0;
+            assert_eq!((record.faces.len(), record.edges.len()), (5, 9), "{label}");
+            let volume = body.volume(1e-6).unwrap();
+            assert!(
+                (volume - expected).abs() < 0.01,
+                "{label}: {volume}, not {expected}"
+            );
+            volumes.push(volume);
+            outline.rotate_left(1);
+        }
+        for volume in &volumes {
+            assert!((volume - volumes[0]).abs() < 1e-3, "{volumes:?}");
+        }
+    }
+}

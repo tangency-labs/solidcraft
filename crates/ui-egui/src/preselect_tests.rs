@@ -4187,9 +4187,10 @@ fn fair_surface_dialog_defaults_picks_and_edit_values() {
     assert_eq!(cmds[0].1, json!({"body":"Sheet", "faces":[], "strength":0.4, "iterations":7, "keep_edges":false, "tolerance":"0.2 mm"}));
 }
 
-/// Edit Feature on an Unstitch that opens edges (#34051): the dialog has no box for them, keeps
-/// them and sends them back as they were, beside the body. Another body picked, or faces picked
-/// instead, leaves them behind: they were picked on that body, and Unstitch takes faces or edges.
+/// Edit Feature on an Unstitch that opens edges (#34051) whose body is not there to pick them on:
+/// the dialog keeps them and sends them back as they were, beside the body. Another body picked,
+/// or faces picked instead, leaves them behind: they were picked on that body, and Unstitch takes
+/// faces or edges.
 #[test]
 fn unstitch_edges_survive_edit_feature() {
     use solidcraft_engine::doc::{BodyName, FeatureKind, IDENTITY, Position};
@@ -4204,6 +4205,33 @@ fn unstitch_edges_survive_edit_feature() {
     assert_eq!(crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap()[0].1, json!({"body": "Sheet", "faces": [[1.0, 2.0, 3.0]]}));
     inputs[0].items = vec![Sel::Body { name: "Other".into() }];
     assert_eq!(crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap()[0].1, json!({"body": "Other", "faces": []}));
+}
+
+/// A saved edge that an earlier edit took off its body is not shown as the edge nearest to where it
+/// was: the body stands in the box, and OK sends every saved point back for the engine to judge.
+#[test]
+fn unstitch_never_shows_another_edge_for_a_saved_one_that_is_gone() {
+    use solidcraft_engine::doc::{BodyName, FeatureKind, IDENTITY, Position};
+    let app = app_with(json!([
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "S"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [20, 20]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "surface.extrude", "params": {"sketch": "S", "distance": 20, "body_name": "Tube"}}
+    ]));
+    let reopened = |edges: &[Vec3]| {
+        let feature = FeatureKind::Unstitch { body: BodyName::from("Tube"), faces: vec![], edges: edges.iter().map(|p| Position(*p)).collect() };
+        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
+        let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
+        let sent = crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0).1;
+        (inputs[0].items.clone(), sent)
+    };
+    // The tube's upright edge at (0, 0), and a point in its middle, 10 mm from its walls.
+    let (there, gone) = (Vec3::new(0.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0));
+    let (shown, _) = reopened(&[there]);
+    assert!(matches!(shown.as_slice(), [Sel::Edge { point, .. }] if point.dist(there) < 1e-9), "{shown:?}");
+    let (shown, sent) = reopened(&[there, gone]);
+    assert_eq!(shown, vec![Sel::Body { name: "Tube".into() }]);
+    assert_eq!(sent, json!({"body": "Tube", "faces": [], "edges": [[0.0, 0.0, 10.0], [10.0, 10.0, 10.0]]}));
 }
 
 /// The same in a part moved by (20, 30, 40) (#34051): the tube's edge at (0, 0) in the part is
@@ -4224,6 +4252,7 @@ fn unstitch_edges_survive_edit_feature_in_a_moved_part() {
     let feature = app.session.doc.features.last().unwrap().clone();
     assert!(matches!(&feature.kind, solidcraft_engine::doc::FeatureKind::Unstitch { edges, .. } if edges.len() == 1));
     let d = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Edge { body, .. }] if body == "W"), "the edge is back in the box: {:?}", d.inputs[0].items);
     let (command, params) = apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!((command.as_str(), &params["command"]), ("timeline.redefine", &json!("surface.unstitch")), "{params}");
     let p = &params["params"];
@@ -4245,6 +4274,52 @@ fn unstitch_edges_survive_edit_feature_in_a_moved_part() {
     assert!(shown.len() == 3 && shown.iter().zip([25.0, 30.0, 50.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{params}");
     app.session.execute(&command, &params).unwrap();
     assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind);
+}
+
+/// Unstitch takes edges too: a square tube opened along one of its upright edges stays one body.
+/// The body picked beside the edge changes nothing. A face with an edge, or an edge of another
+/// body, is refused. An edit shows the edge again, takes a second one, and faces in their place.
+#[test]
+fn unstitch_dialog_opens_picked_edges_and_refuses_faces_with_them() {
+    let mut app = app_with(json!([
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "S"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [20, 20]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "surface.extrude", "params": {"sketch": "S", "distance": 20, "body_name": "Tube"}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "Box"}}
+    ]));
+    let edge = |x: f64, y: f64, body: &str| Sel::Edge { body: body.into(), index: 0, point: Vec3::new(x, y, 10.0) };
+    let mut d = start(&mut app, vec![], "surface.unstitch");
+    assert_eq!(d.inputs[0].accept, crate::selection::BODIES | crate::selection::FACES | crate::selection::EDGES);
+    let sent = json!({"body": "Tube", "faces": [], "edges": [[0.0, 0.0, 10.0]]});
+    for picks in [vec![edge(0.0, 0.0, "Tube")], vec![Sel::Body { name: "Tube".into() }, edge(0.0, 0.0, "Tube")]] {
+        d.inputs[0].items = picks;
+        assert_eq!(apply_commands(&app, &d).unwrap(), vec![("surface.unstitch".to_string(), sent.clone())]);
+    }
+    let face = Sel::Face { body: "Tube".into(), index: 0, point: Vec3::new(10.0, 0.0, 10.0) };
+    d.inputs[0].items = vec![edge(0.0, 0.0, "Tube"), face.clone()];
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), tr!(app, "ui.unstitch_faces_or_edges"));
+    for other in [edge(50.0, 0.0, "Box"), Sel::Body { name: "Box".into() }] {
+        d.inputs[0].items = vec![edge(0.0, 0.0, "Tube"), other];
+        assert_eq!(apply_commands(&app, &d).unwrap_err(), "pick edges of one body");
+    }
+    let bodies = app.session.model.state().bodies.len();
+    app.session.execute("surface.unstitch", &sent).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), bodies, "the tube stays one body");
+
+    let feature = app.session.doc.features.last().unwrap().clone();
+    let mut back = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
+    assert!(matches!(back.inputs[0].items.as_slice(), [Sel::Edge { .. }]), "{:?}", back.inputs[0].items);
+    let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
+    app.session.execute(&command, &params).unwrap();
+    assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind, "OK without a change");
+    back.inputs[0].items.push(edge(20.0, 20.0, "Tube"));
+    let (_, params) = apply_commands(&app, &back).unwrap().remove(0);
+    assert_eq!(params["params"]["edges"], json!([[0.0, 0.0, 10.0], [20.0, 20.0, 10.0]]), "{params}");
+    back.inputs[0].items = vec![face];
+    let (_, params) = apply_commands(&app, &back).unwrap().remove(0);
+    assert!(params["params"].get("edges").is_none(), "faces instead: {params}");
+    assert_eq!(params["params"]["faces"], json!([[10.0, 0.0, 10.0]]), "{params}");
 }
 
 #[test]
@@ -4284,6 +4359,7 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
         edges: vec![Position(point)],
         order: Continuity::G3,
         turned_side: true,
+        keep_other_faces: true,
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
     let cmds = if let Kind::Surface(k) = kind {
@@ -4533,6 +4609,7 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
         edges: vec![edge],
         order: Continuity::G2,
         turned_side: true,
+        keep_other_faces: true,
     };
     let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &matched, &IDENTITY, &[]).unwrap();
     assert!(matches!(inputs[0].items.as_slice(), [Sel::Face { body, .. }] if body == "Target"), "{:?}", inputs[0].items);
@@ -5462,6 +5539,326 @@ fn extend_dialog_chooses_the_continuity() {
     assert_eq!(sent(&h), Some(json!("law")));
 }
 
+/// What OK on the open window runs: the command's own params, whether it makes a feature or
+/// changes one (`timeline.redefine` carries them inside).
+fn extend_sent(h: &crate::scenario::Harness) -> serde_json::Value {
+    let (command, sent) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    if command == "timeline.redefine" { sent["params"].clone() } else { sent }
+}
+
+/// Opens the last feature for editing, as a double-click on its History row does.
+fn edit_last(h: &mut crate::scenario::Harness) {
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature": name}})).unwrap();
+    h.frames(4);
+}
+
+fn press_ok(h: &mut crate::scenario::Harness) {
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+}
+
+/// Whether the open window draws `row` (a labelled row or a checkbox).
+fn row_shown(row: &str) -> bool {
+    crate::scenario::rect_of(&format!("dialog:row:{row}")).is_some()
+}
+
+/// Every pick box of the open window is drawn by some control.
+fn assert_picks_placed() {
+    assert_eq!(crate::scenario::count_of("dialog:unplaced_picks"), Some(0.0), "a pick box no control drew");
+}
+
+/// A half cylinder of radius 10, 20 high, trimmed by a plane sloping from z = 15 at its two
+/// straight sides (y = 0) to z = 10 at y = 10: 371.238898 mm².
+fn half_cylinder_cut() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for (command, params) in [
+        ("sketch.create", json!({"plane":"XY","name":"S"})),
+        ("sketch.arc.three_point", json!({"id":"a","start":[10,0],"through":[0,10],"end":[-10,0]})),
+        ("sketch.finish", json!({})),
+        ("surface.extrude", json!({"sketch":"S","curves":["a"],"distance":20,"body_name":"Sheet"})),
+        ("surface.trim", json!({"body":"Sheet","plane":{"origin":[0,0,15],"normal":[0,0.5,1]},"keep":[0,10,1]})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    h.frames(4);
+    h
+}
+
+/// Back to Bounds is an Extent Type of its own: no Distance, Type, Continuity or pick box, only
+/// `up_to: "bounds"` sent. The half cylinder's slanted trim is undone up to the height its sides
+/// still reach: 10π × 15 = 150π mm². The Type chosen for a distance waits and comes back with it.
+/// Editing opens on Back to Bounds, and OK leaves the feature exactly as it was; Distance drops it.
+#[test]
+fn extend_dialog_goes_back_to_the_surfaces_bounds() {
+    let mut h = half_cylinder_cut();
+    open_extend_on(&mut h, Vec3::new(0.0, 10.0, 10.0));
+    for row in ["Extent Type", "Distance", "Type", "Continuity"] {
+        assert!(row_shown(row), "a new Extend shows {row}");
+    }
+    choose_in(&mut h, "Type", "ui.angle");
+    type_extend(&mut h, "5 mm", "30 deg");
+    choose_in(&mut h, "Extent Type", "ui.extend_bounds");
+    for row in ["Distance", "Type", "Continuity", "Angle", "Flip", "ui.extend_target_too"] {
+        assert!(!row_shown(row), "Back to Bounds has no {row}");
+    }
+    assert!(h.app.dialog.as_ref().unwrap().inputs.iter().all(|i| i.label != "To Object"), "nor a pick box");
+    assert_picks_placed();
+    let sent = extend_sent(&h);
+    assert_eq!(sent["up_to"], "bounds", "{sent}");
+    for key in ["distance", "mode", "angle", "extend_target"] {
+        assert!(sent.get(key).is_none(), "{key}: {sent}");
+    }
+    // Distance again: the Angle type and its values are as they were left.
+    choose_in(&mut h, "Extent Type", "ui.distance");
+    assert_eq!(extend_values(&h), ("5 mm".into(), false, crate::dialogs_surface::EXTEND_LAW, "30 deg".into()));
+    let sent = extend_sent(&h);
+    assert_eq!((&sent["distance"], &sent["mode"], &sent["angle"]), (&json!("5 mm"), &json!("law"), &json!("30 deg")), "{sent}");
+    assert!(sent.get("up_to").is_none(), "{sent}");
+
+    choose_in(&mut h, "Extent Type", "ui.extend_bounds");
+    press_ok(&mut h);
+    let want = 150.0 * std::f64::consts::PI;
+    let area = sheet_measure(&h).area;
+    assert!((area - want).abs() < 1e-3 * want, "{area} vs {want}");
+    let saved = last_extend(&h);
+    assert_eq!(saved["up_to"], "bounds", "{saved}");
+
+    // Edit Feature shows Back to Bounds, and OK changes nothing.
+    edit_last(&mut h);
+    assert!(
+        matches!(&h.app.dialog, Some(Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Extend { bounds: true, .. }), .. })),
+        "a saved Back to Bounds opens as one"
+    );
+    assert!(row_shown("Extent Type") && !row_shown("Distance") && !row_shown("Type") && !row_shown("Continuity"));
+    assert_eq!(extend_sent(&h)["up_to"], "bounds");
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h), saved, "OK without a change keeps the feature");
+
+    // Distance shows its field and clears the stored bounds; To Object then needs a pick.
+    edit_last(&mut h);
+    choose_in(&mut h, "Extent Type", "ui.distance");
+    assert!(row_shown("Distance") && row_shown("Type") && row_shown("Continuity"));
+    assert_eq!(extend_values(&h).0, "10 mm", "it starts as in a new window, not at the 0 mm saved for none");
+    type_extend(&mut h, "5 mm", "0 deg");
+    let sent = extend_sent(&h);
+    assert!(sent["up_to"].is_null() && sent["distance"] == "5 mm", "{sent}");
+    choose_in(&mut h, "Extent Type", "ui.to_object");
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "the dropped bounds are no target");
+    assert_picks_placed();
+}
+
+/// A distance a script saved beside `up_to: "bounds"`, which the extension doesn't use, stays with
+/// Back to Bounds: OK leaves the feature as it was, also after a look at the other extents.
+/// Distance shows and sends that value; To Object and Each Other send none.
+#[test]
+fn extend_dialog_keeps_a_distance_saved_beside_the_bounds() {
+    let mut h = half_cylinder_cut();
+    h.app.run("surface.extend", json!({"body":"Sheet","edges":[[0,10,10]],"up_to":"bounds","distance":"7 mm"})).unwrap();
+    h.frames(4);
+    let saved = last_extend(&h);
+    assert_eq!((&saved["up_to"], &saved["distance"]), (&json!("bounds"), &json!("7 mm")), "{saved}");
+    edit_last(&mut h);
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h), saved, "OK without a change keeps the feature");
+
+    edit_last(&mut h);
+    choose_in(&mut h, "Extent Type", "ui.distance");
+    let sent = extend_sent(&h);
+    assert!(sent["up_to"].is_null() && sent["distance"] == "7 mm", "{sent}");
+    type_extend(&mut h, "5 mm", "0 deg");
+    assert_eq!(extend_sent(&h)["distance"], "5 mm", "the value typed wins");
+    choose_in(&mut h, "Extent Type", "ui.extend_each_other");
+    assert!(extend_sent(&h).get("distance").is_none());
+    choose_in(&mut h, "Extent Type", "ui.to_object");
+    extend_to(&mut h, Sel::Plane { name: "XY".into(), feature: None });
+    assert!(extend_sent(&h).get("distance").is_none());
+    choose_in(&mut h, "Extent Type", "ui.extend_bounds");
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h), saved, "back on Back to Bounds, it is as it was saved");
+}
+
+/// Each Other shows Continuity and no Type: it only continues the two faces. A Type chosen for a
+/// distance waits unsent, Continuity reading Natural (what is sent), and is there again with
+/// Distance; a Continuity chosen under Each Other is sent.
+#[test]
+fn extend_dialog_shows_only_continuity_for_each_other() {
+    let mut h = law_sheet();
+    open_extend_on(&mut h, Vec3::new(10.0, 5.0, 0.0));
+    choose_in(&mut h, "Type", "ui.extend_perpendicular");
+    assert!(row_shown("Flip") && !row_shown("Continuity"));
+    choose_in(&mut h, "Extent Type", "ui.extend_each_other");
+    assert!(row_shown("Continuity"));
+    for row in ["Distance", "Type", "Flip", "Angle", "ui.extend_target_too"] {
+        assert!(!row_shown(row), "Each Other has no {row}");
+    }
+    let sent = extend_sent(&h);
+    assert_eq!(sent["up_to"], "each_other", "{sent}");
+    assert!(sent.get("mode").is_none() && sent.get("angle").is_none() && sent.get("distance").is_none(), "{sent}");
+    choose_in(&mut h, "Extent Type", "ui.distance");
+    assert_eq!(extend_values(&h).2, crate::dialogs_surface::EXTEND_PERPENDICULAR, "the Type is as it was left");
+    assert!(row_shown("Type") && row_shown("Flip"));
+
+    choose_in(&mut h, "Extent Type", "ui.extend_each_other");
+    choose_in(&mut h, "Continuity", "Tangent (G1)");
+    let sent = extend_sent(&h);
+    assert_eq!((&sent["up_to"], &sent["mode"]), (&json!("each_other"), &json!("tangent")), "{sent}");
+
+    // That choice is Continuity's own: Perpendicular, then Angle, are still there with Distance,
+    // and Tangent with Each Other after them.
+    for (option, mode) in
+        [("ui.extend_perpendicular", crate::dialogs_surface::EXTEND_PERPENDICULAR), ("ui.angle", crate::dialogs_surface::EXTEND_LAW)]
+    {
+        choose_in(&mut h, "Extent Type", "ui.distance");
+        choose_in(&mut h, "Type", option);
+        choose_in(&mut h, "Extent Type", "ui.extend_each_other");
+        assert_eq!(extend_sent(&h)["mode"], "tangent", "{option}: Continuity is as it was left");
+        choose_in(&mut h, "Continuity", "Curvature (G2)");
+        choose_in(&mut h, "Continuity", "Tangent (G1)");
+        choose_in(&mut h, "Extent Type", "ui.distance");
+        assert_eq!(extend_values(&h).2, mode, "{option}: the Type is as it was left");
+        assert_eq!(extend_sent(&h)["mode"], "law", "{option}");
+    }
+    choose_in(&mut h, "Type", "ui.extend_continue");
+    assert_eq!(extend_sent(&h)["mode"], "tangent", "Continue shows the Continuity chosen");
+}
+
+/// The 20 × 20 sheet on XY with, past its edge at x = 20: a surface body Wall across x = 30,
+/// y 5…11 and z -2…2 (24 mm²), narrower than the sheet, and a solid Block from x = 40.
+fn sheet_and_wall() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for (command, params) in [
+        ("sketch.create", json!({"plane":"XY","name":"F"})),
+        ("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,20]})),
+        ("sketch.finish", json!({})),
+        ("surface.patch", json!({"sketch":"F","body_name":"Sheet"})),
+        ("sketch.create", json!({"plane":{"origin":[30,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"W"})),
+        ("sketch.rectangle.two_point", json!({"p0":[5,-2],"p1":[11,2]})),
+        ("sketch.finish", json!({})),
+        ("surface.patch", json!({"sketch":"W","body_name":"Wall"})),
+        ("solid.box", json!({"corner":[40,-5,-5],"length":5,"width":30,"height":10,"body_name":"Block"})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    h.frames(4);
+    h
+}
+
+/// Puts `target` in the open Extend window's To Object box.
+fn extend_to(h: &mut crate::scenario::Harness, target: Sel) {
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs.iter_mut().find(|i| i.label == "To Object").expect("the To Object box").items = vec![target];
+    h.frames(2);
+}
+
+fn area_of(h: &crate::scenario::Harness, body: &str) -> f64 {
+    solidcraft_engine::kernel::measure(&h.app.session.world_state().unwrap().body(body).unwrap().body).unwrap().area
+}
+
+/// Extend the target too shows with a whole surface body in To Object and nowhere else: not with
+/// a distance, a plane, one face, a solid (whose faces can't grow), nor with nothing picked. It is
+/// sent with every whole body, on or off, and never with another target.
+#[test]
+fn extend_dialog_shows_extend_the_target_with_a_surface_body_only() {
+    const ROW: &str = "ui.extend_target_too";
+    let mut h = sheet_and_wall();
+    open_extend_on(&mut h, Vec3::new(20.0, 10.0, 0.0));
+    assert!(!row_shown(ROW), "not with a distance");
+    assert!(extend_sent(&h).get("extend_target").is_none());
+    choose_in(&mut h, "Extent Type", "ui.to_object");
+    assert!(!row_shown(ROW), "not with nothing picked");
+
+    extend_to(&mut h, Sel::Body { name: "Wall".into() });
+    assert!(row_shown(ROW), "with a surface body");
+    assert_eq!(extend_sent(&h)["extend_target"], false, "said when it is off");
+    let type_at = crate::scenario::rect_of("dialog:row:Type").unwrap();
+    assert!(crate::scenario::rect_of(&format!("dialog:row:{ROW}")).unwrap().top() > type_at.bottom(), "below the rows that were there");
+    assert_picks_placed();
+
+    for (what, target) in [
+        ("a plane", Sel::Plane { name: "YZ".into(), feature: None }),
+        ("one face", crate::dialogs::face_sel_on(&h.app.session, Some("Wall"), Vec3::new(30.0, 8.0, 0.0)).expect("the wall's face")),
+    ] {
+        extend_to(&mut h, target);
+        assert!(!row_shown(ROW), "not with {what}");
+        assert!(extend_sent(&h).get("extend_target").is_none(), "{what}");
+    }
+    extend_to(&mut h, Sel::Body { name: "Block".into() });
+    assert!(!row_shown(ROW), "not with a solid");
+    assert_eq!(extend_sent(&h)["extend_target"], false);
+
+    // Turned on for the wall and then moved to the solid, it stays in view to be turned off.
+    extend_to(&mut h, Sel::Body { name: "Wall".into() });
+    h.step(&json!({"click": {"handle": format!("dialog:{ROW}")}})).unwrap();
+    h.frames(2);
+    assert_eq!(extend_sent(&h)["extend_target"], true);
+    extend_to(&mut h, Sel::Body { name: "Block".into() });
+    assert!(row_shown(ROW), "on, so it can be turned off");
+    choose_in(&mut h, "Extent Type", "ui.distance");
+    assert!(!row_shown(ROW));
+    assert!(extend_sent(&h).get("extend_target").is_none(), "a distance has no target");
+}
+
+/// Extend the target too through OK and Edit Feature. On: the sheet reaches x = 30 (600 mm²) and
+/// the wall grows from 6 to 20 wide, 4 high (80 mm²). The feature opens with it on, OK leaves it,
+/// and turned off it stays off: the wall is 24 mm² again, then and after opening it once more.
+#[test]
+fn extend_dialog_keeps_extend_the_target_as_it_was_set() {
+    const ROW: &str = "ui.extend_target_too";
+    let mut h = sheet_and_wall();
+    let areas = |h: &crate::scenario::Harness, wall: f64| {
+        let got = (area_of(h, "Sheet"), area_of(h, "Wall"));
+        assert!((got.0 - 600.0).abs() < 1e-6 && (got.1 - wall).abs() < 1e-6, "{got:?}, want 600 and {wall}");
+    };
+    open_extend_on(&mut h, Vec3::new(20.0, 10.0, 0.0));
+    choose_in(&mut h, "Extent Type", "ui.to_object");
+    extend_to(&mut h, Sel::Body { name: "Wall".into() });
+    h.step(&json!({"click": {"handle": format!("dialog:{ROW}")}})).unwrap();
+    press_ok(&mut h);
+    areas(&h, 80.0);
+    let saved = last_extend(&h);
+    assert_eq!(saved["extend_target"], true, "{saved}");
+
+    edit_last(&mut h);
+    assert!(row_shown(ROW));
+    assert_eq!(extend_sent(&h)["extend_target"], true, "it opens as saved");
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h), saved, "OK without a change keeps the feature");
+    areas(&h, 80.0);
+
+    edit_last(&mut h);
+    h.step(&json!({"click": {"handle": format!("dialog:{ROW}")}})).unwrap();
+    h.frames(2);
+    press_ok(&mut h);
+    areas(&h, 24.0);
+    edit_last(&mut h);
+    assert!(row_shown(ROW));
+    assert_eq!(extend_sent(&h)["extend_target"], false, "turned off, it stays off");
+    press_ok(&mut h);
+    areas(&h, 24.0);
+}
+
+/// Values a script saved that the window has no row for go through OK unchanged: the neighbouring
+/// edges left as they are (`neighbours: false`), here with each extent the window sends.
+#[test]
+fn extend_dialog_keeps_neighbours_turned_off_by_a_script() {
+    let mut h = half_cylinder_cut();
+    h.app.run("surface.extend", json!({"body":"Sheet","edges":[[0,10,10]],"up_to":"bounds","neighbours":false})).unwrap();
+    h.frames(4);
+    let saved = last_extend(&h);
+    assert_eq!(saved["neighbours"], false, "{saved}");
+    edit_last(&mut h);
+    assert_eq!(extend_sent(&h)["neighbours"], false);
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h), saved);
+    edit_last(&mut h);
+    choose_in(&mut h, "Extent Type", "ui.distance");
+    assert_eq!(extend_sent(&h)["neighbours"], false);
+}
+
 /// A trim whose curves are projected along the surface's normal, made by a script. Edit
 /// Feature keeps the choice: the dialog sends
 /// `direction: "face_normal"` again, so OK does not turn the trim into a sweep along the
@@ -5574,8 +5971,8 @@ fn untrim_dialog_takes_a_face_its_holes_and_the_outer_boundary() {
 }
 
 /// An Untrim saved with `outer: "full"` (#34053) comes back through Edit Feature with its full
-/// boundary kept: the dialog has no control for it, and applying sends `"full"` again while
-/// "Restore outer boundary" stays on (off, it sends no `outer`).
+/// boundary kept: applying sends `"full"` again while the outer boundary is restored at all
+/// (kept as it is, no `outer` is sent).
 #[test]
 fn untrim_dialog_keeps_a_full_outer_boundary_through_an_edit() {
     let app = app_with(json!([
@@ -5605,7 +6002,7 @@ fn offset_surface_dialog_takes_faces_a_distance_and_the_chain() {
     let mut d = start(&mut app, vec![], "surface.offset");
     assert!(apply_commands(&app, &d).is_err(), "no faces yet");
     d.inputs[0].items = vec![Sel::Face { body: "Box".into(), index: 0, point: Vec3::new(5.0, 5.0, 10.0) }];
-    if let Kind::Surface(crate::dialogs_surface::Surf::Offset { distance, chain }) = &mut d.kind {
+    if let Kind::Surface(crate::dialogs_surface::Surf::Offset { distance, chain, .. }) = &mut d.kind {
         *distance = "5 mm".into();
         *chain = true;
     }
@@ -5621,6 +6018,141 @@ fn offset_surface_dialog_takes_faces_a_distance_and_the_chain() {
     let fid = app.session.doc.features.last().unwrap().id;
     let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
     assert_eq!(back.inputs[0].items.len(), 1);
+}
+
+/// Two faces of a box that share an edge, offset: a new feature sends joined corners and no
+/// tolerance; an edit shows what was saved and changes only what is changed. An emptied tolerance
+/// goes back to the default. A feature saved before the choice of corners shows Apart, and keeps it.
+#[test]
+fn offset_surface_dialog_sets_the_corners_and_the_tolerance() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::{FeatureKind, IDENTITY};
+    use solidcraft_engine::kernel::OffsetCorners;
+    let mut app = app_with(json!([{"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Box"}}]));
+    let mut d = start(&mut app, vec![], "surface.offset");
+    d.inputs[0].items = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(10.0, 5.0, 5.0)].map(|p| crate::dialogs::face_sel(&app.session, p).unwrap()).to_vec();
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((&p["corners"], p.get("tolerance"), p.get("chain")), (&json!("extended"), None, None), "{p}");
+    if let Kind::Surface(Surf::Offset { apart, tolerance, .. }) = &mut d.kind {
+        (*apart, *tolerance) = (true, "0.02 mm".into());
+    }
+    let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((&p["corners"], &p["tolerance"], &p["distance"]), (&json!("apart"), &json!("0.02 mm"), &json!("2 mm")), "{p}");
+    app.session.execute(&id, &p).unwrap();
+    let saved = app.session.doc.features.last().unwrap().clone();
+
+    let mut back = crate::dialogs::for_feature(&app, saved.id, None).unwrap();
+    assert!(
+        matches!(&back.kind, Kind::Surface(Surf::Offset { apart: true, tolerance, chain: false, .. }) if tolerance == "0.02 mm"),
+        "{:?}",
+        back.kind
+    );
+    let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
+    app.session.execute(&command, &params).unwrap();
+    assert_eq!(app.session.doc.feature(saved.id).unwrap().kind, saved.kind, "OK without a change");
+    if let Kind::Surface(Surf::Offset { apart, tolerance, .. }) = &mut back.kind {
+        *apart = false;
+        tolerance.clear();
+    }
+    let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
+    assert_eq!((&params["params"]["corners"], &params["params"]["tolerance"]), (&json!("extended"), &json!(null)), "{params}");
+    app.session.execute(&command, &params).unwrap();
+    let mut expected = saved.kind.clone();
+    if let FeatureKind::SurfaceOffset { corners, tolerance, .. } = &mut expected {
+        (*corners, *tolerance) = (Some(OffsetCorners::Extended), None);
+    }
+    assert_eq!(app.session.doc.feature(saved.id).unwrap().kind, expected, "the corners and the tolerance alone change");
+
+    let mut old = saved.kind;
+    if let FeatureKind::SurfaceOffset { corners, tolerance, .. } = &mut old {
+        (*corners, *tolerance) = (None, None);
+    }
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &old, &IDENTITY, &[]).unwrap();
+    let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
+    let (_, p) = crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0);
+    assert_eq!((&p["corners"], p.get("tolerance")), (&json!("apart"), None), "{p}");
+}
+
+/// Corners and the tolerance show only where faces can share an edge. Hidden (one face left, no
+/// chain), they are not sent, so a tolerance the command refuses doesn't stop the offset, and an
+/// edit keeps what the feature has saved. They are sent again with the second face.
+#[test]
+fn offset_surface_hidden_corners_and_tolerance_do_nothing() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::FeatureKind;
+    use solidcraft_engine::kernel::OffsetCorners;
+    let mut app = app_with(json!([{"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Box"}}]));
+    let faces = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(10.0, 5.0, 5.0)].map(|p| crate::dialogs::face_sel(&app.session, p).unwrap());
+    let set = |d: &mut Dialog, value: &str| {
+        let Kind::Surface(Surf::Offset { apart, tolerance, .. }) = &mut d.kind else { panic!("expected the Offset Surface dialog") };
+        (*apart, *tolerance) = (true, value.into());
+    };
+    let mut d = start(&mut app, vec![], "surface.offset");
+    d.inputs[0].items = faces.to_vec();
+    set(&mut d, "100 mm");
+    let (id, two) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((&two["corners"], &two["tolerance"]), (&json!("apart"), &json!("100 mm")), "{two}");
+    assert!(app.session.execute(&id, &two).is_err(), "the command refuses that tolerance");
+    d.inputs[0].items.truncate(1);
+    let (id, one) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!(one.get("corners").is_none() && one.get("tolerance").is_none(), "{one}");
+    app.session.execute(&id, &one).unwrap();
+    d.inputs[0].items = faces.to_vec();
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1, two, "both are there again with the second face");
+
+    set(&mut d, "0.02 mm");
+    let (id, two) = apply_commands(&app, &d).unwrap().remove(0);
+    let feature = app.session.execute(&id, &two).unwrap()["feature"].as_u64().unwrap();
+    for value in ["100 mm", ""] {
+        let mut back = crate::dialogs::for_feature(&app, feature, None).unwrap();
+        set(&mut back, value);
+        back.inputs[0].items.truncate(1);
+        let (id, sent) = apply_commands(&app, &back).unwrap().remove(0);
+        assert!(sent["params"].get("corners").is_none() && sent["params"].get("tolerance").is_none(), "{sent}");
+        app.session.execute(&id, &sent).unwrap();
+        let FeatureKind::SurfaceOffset { faces, corners, tolerance, .. } = &app.session.doc.feature(feature).unwrap().kind else { panic!() };
+        assert_eq!((faces.len(), *corners), (1, Some(OffsetCorners::Apart)));
+        assert_eq!(tolerance.as_ref().map(ToString::to_string).as_deref(), Some("0.02 mm"), "the saved value stays");
+    }
+}
+
+/// Stitch's switches: a new one sends both off; both on are saved, shown again and kept by an
+/// edit, and turned off they stay off.
+#[test]
+fn stitch_dialog_keeps_a_surface_and_takes_open_edges_as_intended() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::FeatureKind;
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Box"}},
+        {"command": "surface.unstitch", "params": {"body": "Box", "faces": [[5, 5, 10]]}}
+    ]));
+    let sheets: Vec<Sel> = app.session.model.state().bodies.iter().map(|b| Sel::Body { name: b.name.clone() }).collect();
+    assert_eq!(sheets.len(), 2);
+    let mut d = start(&mut app, vec![], "surface.stitch");
+    d.inputs[0].items = sheets;
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((&p["allow_open"], &p["stays_surface"], p.get("tolerance")), (&json!(false), &json!(false), None), "{p}");
+    if let Kind::Surface(Surf::Stitch { allow_open, stays_surface, .. }) = &mut d.kind {
+        (*allow_open, *stays_surface) = (true, true);
+    }
+    let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
+    app.session.execute(&id, &p).unwrap();
+    assert!(app.session.model.state().bodies.last().unwrap().body.is_surface(), "closed, and still a surface");
+    let saved = app.session.doc.features.last().unwrap().clone();
+    let mut back = crate::dialogs::for_feature(&app, saved.id, None).unwrap();
+    let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
+    app.session.execute(&command, &params).unwrap();
+    assert_eq!(app.session.doc.feature(saved.id).unwrap().kind, saved.kind, "OK without a change");
+    if let Kind::Surface(Surf::Stitch { allow_open, stays_surface, .. }) = &mut back.kind {
+        assert!(*allow_open && *stays_surface, "both are shown on");
+        (*allow_open, *stays_surface) = (false, false);
+    }
+    let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
+    app.session.execute(&command, &params).unwrap();
+    assert!(matches!(app.session.doc.feature(saved.id).unwrap().kind, FeatureKind::Stitch { allow_open: false, stays_surface: false, .. }));
+    assert!(!app.session.model.state().bodies.last().unwrap().body.is_surface(), "the closed result is a solid again");
+    let again = crate::dialogs::for_feature(&app, saved.id, None).unwrap();
+    assert!(matches!(again.kind, Kind::Surface(Surf::Stitch { allow_open: false, stays_surface: false, .. })));
 }
 
 #[test]
@@ -5679,6 +6211,85 @@ fn the_patch_tool_takes_a_3d_spline() {
     let st = app.session.model.state();
     assert_eq!(st.bodies.len(), 1, "the patch is a body of its own");
     assert!(st.bodies[0].body.is_surface() && st.bodies[0].body.face_count() == 1);
+}
+
+#[test]
+fn the_patch_tool_takes_a_3d_loop_that_lies_in_no_plane() {
+    // #34059: the saddle of four 3D lines (corners rising and falling 4 mm in turn) is in no
+    // plane, so it is listed after the planar loops, here as index 0. Picking one of its lines
+    // fills the Patch with that loop.
+    let mut app = app_with(json!([
+        {"command": "sketch.create3d", "params": {"name": "A"}},
+        {"command": "sketch.line3d", "params": {"points": [[0, 0, 0], [20, 0, 4], [20, 20, 0], [0, 20, 4], [0, 0, 0]]}},
+        {"command": "sketch.finish", "params": {}}
+    ]));
+    let sk = app.session.doc.features.last().unwrap().id;
+    let st = app.session.model.state();
+    let ss = st.sketch(sk).unwrap();
+    assert!(ss.profiles_3d.is_empty(), "no planar loop");
+    let line = ss.sketch.wires[1].id.clone();
+    let mut d = start(&mut app, vec![], "surface.patch");
+    d.inputs[0].items = vec![Sel::SketchCurve { id: line, sketch: Some(sk) }];
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds[0].1, json!({"sketch": sk, "profiles_3d": [0]}), "the loop the line bounds");
+    app.session.execute(&cmds[0].0, &cmds[0].1).unwrap();
+    let st = app.session.model.state();
+    assert!(st.bodies.len() == 1 && st.bodies[0].body.face_count() == 1);
+    // Edited after a flat triangle took index 0, the Patch shows the saddle's four curves, and
+    // keeps the saddle on OK.
+    let patch = app.session.doc.features.last().unwrap().clone();
+    for (cmd, params) in [
+        ("sketch.edit", json!({"sketch": sk})),
+        ("sketch.line3d", json!({"points": [[40, 0, 0], [50, 0, 0], [40, 0, 10], [40, 0, 0]]})),
+        ("sketch.finish", json!({})),
+        ("timeline.rollback", json!({})),
+    ] {
+        app.session.execute(cmd, &params).unwrap();
+    }
+    let d = crate::dialogs::for_feature(&app, patch.id, None).unwrap();
+    assert_eq!(d.inputs[0].items.len(), 4, "{:?}", d.inputs[0].items);
+    let (edit, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(p["params"]["profiles_3d"], json!([1]), "{p}");
+    app.session.execute(&edit, &p).unwrap();
+    assert_eq!(app.session.doc.feature(patch.id).unwrap().kind, patch.kind);
+    // Its two high corners moved down, the saddle is a flat square, listed before the triangle or
+    // after it. Shown in the dialog and left as it is, OK keeps the patch as it was saved, and bent
+    // again it is the saddle's patch still (a flat loop saved by its index is refused once bent).
+    let bend = |app: &mut SolveApp, z: f64| {
+        let wires = app.session.model.state().sketch(sk).unwrap().sketch.wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+        for (cmd, params) in [
+            ("sketch.edit", json!({"sketch": sk})),
+            ("sketch.move3d", json!({"wire": wires[0], "index": 1, "to": [20, 0, z]})),
+            ("sketch.move3d", json!({"wire": wires[2], "index": 1, "to": [0, 20, z]})),
+            ("sketch.finish", json!({})),
+            ("timeline.rollback", json!({})),
+        ] {
+            app.session.execute(cmd, &params).unwrap();
+        }
+    };
+    bend(&mut app, 0.0);
+    assert_eq!(app.session.model.state().sketch(sk).unwrap().profiles_3d.len(), 2, "the square and the triangle");
+    let d = crate::dialogs::for_feature(&app, patch.id, None).unwrap();
+    assert_eq!(d.inputs[0].items.len(), 4, "{:?}", d.inputs[0].items);
+    let (edit, p) = apply_commands(&app, &d).unwrap().remove(0);
+    app.session.execute(&edit, &p).unwrap();
+    assert_eq!(app.session.doc.feature(patch.id).unwrap().kind, patch.kind);
+    bend(&mut app, 4.0);
+    let result = app.session.model.result(patch.id).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    // A 3D line across the saddle makes two flat triangles of its curves and leaves no loop that is
+    // the patch's own: the dialog shows no boundary to turn into those triangles on OK.
+    for (cmd, params) in [
+        ("sketch.edit", json!({"sketch": sk})),
+        ("sketch.line3d", json!({"points": [[0, 0, 0], [20, 20, 0]]})),
+        ("sketch.finish", json!({})),
+        ("timeline.rollback", json!({})),
+    ] {
+        app.session.execute(cmd, &params).unwrap();
+    }
+    let d = crate::dialogs::for_feature(&app, patch.id, None).unwrap();
+    assert!(d.inputs[0].items.is_empty(), "{:?}", d.inputs[0].items);
+    assert!(apply_commands(&app, &d).is_err(), "the boundary is to be picked again");
 }
 
 #[test]
@@ -7466,6 +8077,52 @@ fn delete_face_dialog_marks_and_names_the_floor_a_blind_holes_wall_takes() {
     let after = h.app.session.model.state();
     let plate = &after.body("Plate").unwrap().body;
     assert_eq!(plate.face_count(), 6, "the plate is whole again");
+}
+
+/// #36916: Delete Face with Tangent Chain on takes a pocket's flat and round walls from a click on
+/// one of them, and Apply keeps the dialog open, with the switch on, for the next pocket.
+#[test]
+fn delete_face_takes_tangent_walls_in_one_click_and_stays_open_for_the_next() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    let volume =
+        |h: &crate::scenario::Harness| solidcraft_engine::kernel::measure(&h.app.session.model.state().body("Plate").unwrap().body).unwrap().volume;
+    let whole = volume(&h);
+    for (name, x) in [("One", 10.0), ("Two", 50.0)] {
+        h.app.run("solid.box", json!({"corner": [x, 10, -5], "length": 20, "width": 20, "height": 20, "body_name": name})).unwrap();
+        let corners: Vec<_> = [(0.0, 10.0), (20.0, 10.0), (0.0, 30.0), (20.0, 30.0)].map(|(dx, y)| json!([x + dx, y, 5])).into();
+        h.app.run("solid.fillet", json!({"body": name, "edges": corners, "radius": 4})).unwrap();
+        h.app.run("solid.combine", json!({"target": "Plate", "tools": [name], "operation": "cut"})).unwrap();
+    }
+    let wall = |h: &crate::scenario::Harness, x: f64| crate::dialogs::face_sel(&h.app.session, Vec3::new(x, 20.0, 5.0)).expect("a pocket's wall");
+    let picks = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+
+    h.app.start("face.delete");
+    h.frames(2);
+    let first = wall(&h, 10.0);
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, first.clone());
+    h.frames(1);
+    assert_eq!(picks(&h), vec![first.clone()], "Tangent Chain is off to begin with");
+    h.step(&json!({"click": {"handle": "dialog:Tangent Chain"}})).unwrap();
+    assert_eq!(picks(&h).len(), 8, "four flat walls and four round corners");
+    h.step(&json!({"click": {"handle": "dialog:Tangent Chain"}})).unwrap();
+    assert_eq!(picks(&h), vec![first], "unticked, the face picked by hand is left");
+    h.step(&json!({"click": {"handle": "dialog:Tangent Chain"}})).unwrap();
+
+    h.frames_after_preview(2);
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames_after_preview(2);
+    assert!(picks(&h).is_empty(), "open for the next pocket: {:?}", h.app.dialog.as_ref().unwrap().error);
+    assert!((volume(&h) - whole).abs() > 100.0, "the second pocket is still there");
+
+    let second = wall(&h, 50.0);
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, second);
+    h.frames_after_preview(2);
+    assert_eq!(picks(&h).len(), 8, "the switch stayed on");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert!((volume(&h) - whole).abs() < 1e-6, "the plate is whole again");
+    assert_eq!(h.app.session.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::DeleteFace { .. })).count(), 2);
 }
 
 /// #2494: two planes selected first, Axis Through Two Planes takes both and makes the axis
