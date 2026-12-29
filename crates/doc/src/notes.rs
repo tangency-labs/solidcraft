@@ -15,6 +15,7 @@ use cad_values::Vec3;
 use serde::{Deserialize, Deserializer, Serialize};
 use solidcraft_geom::prelude::*;
 
+use crate::drawing::dimension::NoteFinder;
 use crate::ids::ObjectId;
 use crate::model_ref::{BodyPoint, ModelEdge, ModelFace, Status};
 use crate::{Document, Mat, Model, PlaneRef, apply_point, mat_inverse};
@@ -97,16 +98,21 @@ impl NoteColor {
 
 /// What a note's anchor is linked to. A reference's empty `path` is the design's own body or
 /// feature; one in a component has the occurrences it is placed through, from the top.
+///
+/// A place on a body is kept in the frame the body was made in ([`Document::body_made_at`]), so the
+/// note keeps its spot when the body is placed elsewhere, moved or turned by a Move, or moved to
+/// another component.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum NoteLink {
-    /// A face: the anchor is the point of it nearest `at`, which is in the body's own frame, so
-    /// the note moves with the part as well as with the face.
+    /// A face: the anchor is the point of it nearest `at`.
     Face { face: ModelFace, at: Vec3 },
-    /// An edge: the anchor is `along` it, as a part of its length from its start (0 to 1).
-    Edge { edge: ModelEdge, along: f64 },
-    /// A corner.
-    Corner { point: BodyPoint },
+    /// An edge: the anchor is `along` it, as a part of its length from its start (0 to 1). `at` is
+    /// its last place on the body: once the edge is split, the note is on the piece nearest it.
+    Edge { edge: ModelEdge, along: f64, at: Vec3 },
+    /// A corner, and its last place on the body, `at`: once it is several, the note is on the
+    /// nearest.
+    Corner { point: BodyPoint, at: Vec3 },
     /// A body: the anchor is `offset` in the body's own frame.
     Body {
         body: String,
@@ -151,7 +157,7 @@ impl NoteLink {
         match self {
             NoteLink::Face { face, .. } => Some(&face.body),
             NoteLink::Edge { edge, .. } => Some(&edge.body),
-            NoteLink::Corner { point } => Some(&point.body),
+            NoteLink::Corner { point, .. } => Some(&point.body),
             NoteLink::Body { body, .. } => Some(body),
             NoteLink::Plane { .. } | NoteLink::Feature { .. } => None,
         }
@@ -162,7 +168,7 @@ impl NoteLink {
         match self {
             NoteLink::Face { face, .. } => Some(&mut face.body),
             NoteLink::Edge { edge, .. } => Some(&mut edge.body),
-            NoteLink::Corner { point } => Some(&mut point.body),
+            NoteLink::Corner { point, .. } => Some(&mut point.body),
             NoteLink::Body { body, .. } => Some(body),
             NoteLink::Plane { .. } | NoteLink::Feature { .. } => None,
         }
@@ -173,8 +179,19 @@ impl NoteLink {
         match self {
             NoteLink::Face { face, .. } => Some(face.name.clone()),
             NoteLink::Edge { edge, .. } => Some(edge.name.clone()),
-            NoteLink::Corner { point } => Some(point.edges.join("+")),
+            NoteLink::Corner { point, .. } => Some(point.edges.join("+")),
             NoteLink::Body { .. } | NoteLink::Plane { .. } | NoteLink::Feature { .. } => None,
+        }
+    }
+
+    /// The feature that made the body it names, when it names one.
+    pub fn body_maker(&self) -> Option<u64> {
+        match self {
+            NoteLink::Face { face, .. } => Some(face.origin_feature),
+            NoteLink::Edge { edge, .. } => Some(edge.origin_feature),
+            NoteLink::Corner { point, .. } => Some(point.origin_feature),
+            NoteLink::Body { origin_feature, .. } => Some(*origin_feature),
+            NoteLink::Plane { .. } | NoteLink::Feature { .. } => None,
         }
     }
 
@@ -191,7 +208,16 @@ impl NoteLink {
         match self {
             NoteLink::Face { face, .. } => &face.path,
             NoteLink::Edge { edge, .. } => &edge.path,
-            NoteLink::Corner { point } => &point.path,
+            NoteLink::Corner { point, .. } => &point.path,
+            NoteLink::Body { path, .. } | NoteLink::Plane { path, .. } | NoteLink::Feature { path, .. } => path,
+        }
+    }
+
+    fn path_mut(&mut self) -> &mut Vec<u64> {
+        match self {
+            NoteLink::Face { face, .. } => &mut face.path,
+            NoteLink::Edge { edge, .. } => &mut edge.path,
+            NoteLink::Corner { point, .. } => &mut point.path,
             NoteLink::Body { path, .. } | NoteLink::Plane { path, .. } | NoteLink::Feature { path, .. } => path,
         }
     }
@@ -220,6 +246,26 @@ pub struct NotePlace {
     pub state: LinkState,
 }
 
+/// A linked note that is no longer at its saved place, and where it is now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MovedNote {
+    /// Its index in the design's notes.
+    pub index: usize,
+    pub anchor: Vec3,
+    /// An edge's or a corner's: its place on the body.
+    on_body: Option<Vec3>,
+}
+
+impl MovedNote {
+    /// Save the place in `note`, the one it was found for.
+    pub fn keep(&self, note: &mut Note) {
+        note.anchor = self.anchor;
+        if let (Some(on), Some(NoteLink::Edge { at, .. } | NoteLink::Corner { at, .. })) = (self.on_body, &mut note.link) {
+            *at = on;
+        }
+    }
+}
+
 impl Document {
     /// What the point `at` lies on in `model` (this design's), to link a note to: a corner there,
     /// else the one edge it is on, else the one face. None when it lies on none of them: a point
@@ -234,14 +280,16 @@ impl Document {
         for path in &paths {
             if let Ok(ModelPoint::Body(mut point)) = self.corner_reference(model, &CornerPick::Point(at), path) {
                 self.name_placement(model, &point.body, point.origin_feature, &mut point.path);
-                return Some(NoteLink::Corner { point });
+                let at = self.on_body(model, &point.body, point.origin_feature, &point.path, at)?;
+                return Some(NoteLink::Corner { point, at });
             }
         }
         for path in &paths {
             if let Ok(mut edge) = self.edge_reference(model, &EdgePick::Point(at), path) {
                 let Some(along) = self.along_edge(model, &edge, at).filter(|t| t.is_finite()) else { continue };
                 self.name_placement(model, &edge.body, edge.origin_feature, &mut edge.path);
-                return Some(NoteLink::Edge { edge, along: along.clamp(0.0, 1.0) });
+                let at = self.on_body(model, &edge.body, edge.origin_feature, &edge.path, at)?;
+                return Some(NoteLink::Edge { edge, along: along.clamp(0.0, 1.0), at });
             }
         }
         paths.iter().find_map(|path| {
@@ -249,21 +297,21 @@ impl Document {
             self.name_placement(model, &face.body, face.origin_feature, &mut face.path);
             let state = model.state();
             let body = state.bodies.iter().find(|b| b.name == face.body && b.feature == face.origin_feature)?;
-            let local = apply_point(&mat_inverse(&self.body_frame_at(body, &face.path).ok()?)?, at);
+            let local = self.on_body(model, &face.body, face.origin_feature, &face.path, at)?;
             // The pick reaches a little way off a face; a note is linked only where it is on one.
-            let (_, on) = self.note_on_face(model, &face, local);
+            let (_, on) = NoteFinder::new(self, model).on_face(&face, local);
             on.filter(|p| p.dist(at) <= body.display_tol().max(1e-6)).map(|_| NoteLink::Face { face, at: local })
         })
     }
 
     /// A link to body `body` (as the design names it) placed through `path` (empty: its first
-    /// placement), for a note anchored at `at`, or `offset` in the body's frame.
+    /// placement), for a note anchored at `at`, or `offset` in the frame the body was made in.
     pub fn note_link_to_body(&self, model: &Model, body: &str, path: &[u64], place: LinkPlace) -> crate::Result<NoteLink> {
         let state = model.state();
         let found = state.bodies.iter().find(|b| b.name == body).ok_or_else(|| crate::DocError::Unknown(format!("body `{body}`")))?;
         let mut path = path.to_vec();
         self.name_placement(model, body, found.feature, &mut path);
-        let frame = self.body_frame_at(found, &path)?;
+        let frame = self.body_made_at(found, &path)?;
         Ok(NoteLink::Body { body: body.to_owned(), origin_feature: found.feature, path, offset: place.offset_in(&frame)? })
     }
 
@@ -278,17 +326,38 @@ impl Document {
         Ok(if plane { NoteLink::Plane { feature: id, path, offset } } else { NoteLink::Feature { feature: id, path, offset } })
     }
 
-    /// Where `note` stands with `model` (this design's) now.
+    /// Where `note` stands with `model` (this design's) now. For several, [`Document::note_places`].
     pub fn note_place(&self, model: &Model, note: &Note) -> NotePlace {
+        self.find_note(&mut NoteFinder::new(self, model), model, note)
+    }
+
+    /// Where each of the design's notes stands with `model` (this design's) now, in their order.
+    /// What the bodies hold is looked up once for all of them.
+    pub fn note_places(&self, model: &Model) -> Vec<NotePlace> {
+        let mut finder = NoteFinder::new(self, model);
+        finder
+            .measure_faces(self.notes.iter().filter_map(|n| if let Some(NoteLink::Face { face, at }) = &n.link { Some((face, *at)) } else { None }));
+        self.notes.iter().map(|n| self.find_note(&mut finder, model, n)).collect()
+    }
+
+    fn find_note(&self, finder: &mut NoteFinder, model: &Model, note: &Note) -> NotePlace {
         let Some(link) = &note.link else { return NotePlace { anchor: note.anchor, state: LinkState::Ok } };
+        // A body that is another component's now is found where that component is placed first.
+        let there;
+        let link = match self.placement_now(model, link) {
+            None => link,
+            Some(path) => {
+                let mut now = link.clone();
+                *now.path_mut() = path;
+                there = now;
+                &there
+            }
+        };
         let (status, at) = match link {
-            NoteLink::Face { face, at } => self.note_on_face(model, face, *at),
-            NoteLink::Edge { edge, along } => self.note_on_edge(model, edge, *along, note.anchor),
-            NoteLink::Corner { point } => self.note_on_corner(model, point, note.anchor),
-            NoteLink::Body { body, origin_feature, path, offset } => match self.note_body_frame(model, body, *origin_feature, path) {
-                Ok(frame) => (Status::Ok, Some(apply_point(&frame, *offset))),
-                Err(status) => (status, None),
-            },
+            NoteLink::Face { face, at } => finder.on_face(face, *at),
+            NoteLink::Edge { edge, along, at } => finder.on_edge(edge, *along, *at),
+            NoteLink::Corner { point, at } => finder.on_corner(point, *at),
+            NoteLink::Body { body, origin_feature, path, offset } => finder.on_body(body, *origin_feature, path, *offset),
             NoteLink::Plane { feature, path, offset } | NoteLink::Feature { feature, path, offset } => {
                 match crate::drawing::dimension::feature_status(self, model, *feature) {
                     Status::Ok => match self.note_feature_frame(model, *feature, path, matches!(link, NoteLink::Plane { .. })) {
@@ -317,16 +386,56 @@ impl Document {
         }
     }
 
-    /// Each linked note's place now, for the ones that have moved from their saved anchor: what
-    /// the design keeps, so a link lost later leaves its note at its last good place.
-    pub fn moved_notes(&self, model: &Model) -> Vec<(usize, Vec3)> {
-        let linked = self.notes.iter().enumerate().filter(|(_, n)| n.link.is_some());
+    /// Each linked note's place now, for the ones that have moved from their saved one: what the
+    /// design keeps, so a link lost later leaves its note at its last good place.
+    pub fn moved_notes(&self, model: &Model) -> Vec<MovedNote> {
+        let places = self.note_places(model);
+        let linked = self.notes.iter().zip(places).enumerate().filter_map(|(i, (n, place))| Some((i, n, n.link.as_ref()?, place)));
         linked
-            .filter_map(|(i, n)| {
-                let place = self.note_place(model, n);
-                (!matches!(place.state, LinkState::Lost(_)) && place.anchor.dist(n.anchor) > 1e-9).then_some((i, place.anchor))
+            .filter(|(.., place)| !matches!(place.state, LinkState::Lost(_)))
+            .filter_map(|(index, n, link, place)| {
+                let on_body = match link {
+                    NoteLink::Edge { at, .. } | NoteLink::Corner { at, .. } => {
+                        let path = self.note_path(model, link);
+                        self.on_body(model, link.body()?, link.body_maker()?, &path, place.anchor).filter(|now| now.dist(*at) > 1e-6)
+                    }
+                    _ => None,
+                };
+                (on_body.is_some() || place.anchor.dist(n.anchor) > 1e-9).then_some(MovedNote { index, anchor: place.anchor, on_body })
             })
             .collect()
+    }
+
+    /// Body `body`, made by `feature`, was just moved to another component, where it is placed
+    /// through `path`: the links to it are through that placement now. Their places on the body stay.
+    pub fn move_note_links(&mut self, body: &str, feature: u64, path: &[u64]) {
+        for link in self.notes.iter_mut().filter_map(|n| n.link.as_mut()) {
+            if link.body() == Some(body) && link.body_maker() == Some(feature) {
+                *link.path_mut() = path.to_vec();
+            }
+        }
+    }
+
+    /// The first placement of the body `link` names, when that body is in another component than the
+    /// link's placement places: the step that moved it there was suppressed, say. None for a
+    /// placement that still holds, or is gone.
+    fn placement_now(&self, model: &Model, link: &NoteLink) -> Option<Vec<u64>> {
+        let placed = self.occurrences.iter().find(|o| Some(&o.id) == link.path().last())?.component;
+        let (name, feature) = (link.body()?, link.body_maker()?);
+        let owner = self.model_body_component(model.state().bodies.iter().find(|b| b.name == name && b.feature == feature)?);
+        (owner != placed).then(|| self.first_path(owner))
+    }
+
+    /// The placement `link` is found through now.
+    pub fn note_path(&self, model: &Model, link: &NoteLink) -> Vec<u64> {
+        self.placement_now(model, link).unwrap_or_else(|| link.path().to_vec())
+    }
+
+    /// The point `at`, in the design's frame, in the frame `body` was made in.
+    fn on_body(&self, model: &Model, body: &str, feature: u64, path: &[u64], at: Vec3) -> Option<Vec3> {
+        let state = model.state();
+        let b = state.bodies.iter().find(|b| b.name == body && b.feature == feature)?;
+        Some(apply_point(&mat_inverse(&self.body_made_at(b, path).ok()?)?, at))
     }
 
     /// The placements a point may lie on a body through: each component's first (an empty path),
@@ -439,6 +548,7 @@ mod tests {
             link: Some(NoteLink::Edge {
                 edge: ModelEdge { body: "Block".into(), origin_feature: 2, name: "e:top-front".into(), path: vec![4] },
                 along: 0.25,
+                at: Vec3::new(5.0, 0.0, 6.5),
             }),
         });
         let json = serde_json::to_string(&doc).unwrap();

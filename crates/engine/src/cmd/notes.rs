@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<NoteId>)
-        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); color?: red, orange, yellow, green, blue or purple (the callout's fill; default: none); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root); link?: true (follow the corner, edge or face the anchor lies on; a point on none of them stays a point) | {body: name, path?, offset?} | {feature: id, path?, offset?} (follow it; offset: [x,y,z] in its own frame, in place of anchor); default: a point in space → note: id"),
+        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); color?: red, orange, yellow, green, blue or purple (the callout's fill; default: none); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root); link?: true (follow the corner, edge or face the anchor lies on; a point on none of them stays a point; on a face, the note is at the face's point nearest its place on the body, so a face that moves away along itself has it on its rim) | {body: name, path?, offset?} | {feature: id, path?, offset?} (follow it; offset: [x,y,z] in its own frame, in place of anchor; a body's turns and shifts with its Moves); default: a point in space → note: id"),
     CommandSpec::new("note.update", "Edit Note", crate::checked!("note.update", note_update)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .contract(&UPDATE)
@@ -96,10 +96,18 @@ fn found_at(s: &Session, cmd: &str, anchor: Vec3, link: Option<NoteLink>) -> Res
 
 /// A linked note's link once its anchor is moved to `at`: the same body or feature, or whatever
 /// corner, edge or face is there.
-fn moved(s: &Session, cmd: &str, link: &NoteLink, at: Vec3) -> Result<(Vec3, Option<NoteLink>)> {
-    let refused = |e: solidcraft_doc::DocError| bad(cmd, format!("{e}: give `link: false` to let its link go"));
+fn moved(s: &Session, cmd: &str, note: &Note, link: &NoteLink, at: Vec3) -> Result<(Vec3, Option<NoteLink>)> {
+    let refuse = |why: &str| bad(cmd, format!("{why}: give `link: false` to let its link go"));
+    let refused = |e: solidcraft_doc::DocError| refuse(&e.to_string());
     let link = match link {
-        NoteLink::Body { body, path, .. } => Some(s.doc.note_link_to_body(&s.model, body, path, LinkPlace::At(at)).map_err(refused)?),
+        // By its own body, never another that took its name.
+        NoteLink::Body { body, .. } => {
+            if let LinkState::Lost(why) = s.doc.note_place(&s.model, note).state {
+                return Err(refuse(&why));
+            }
+            let path = s.doc.note_path(&s.model, link);
+            Some(s.doc.note_link_to_body(&s.model, body, &path, LinkPlace::At(at)).map_err(refused)?)
+        }
         NoteLink::Plane { feature, path, .. } | NoteLink::Feature { feature, path, .. } => {
             Some(s.doc.note_link_to_feature(&s.model, *feature, path, LinkPlace::At(at)).map_err(refused)?)
         }
@@ -119,9 +127,9 @@ pub(crate) fn keep_places(s: &mut Session) -> bool {
         return false;
     }
     let notes = &mut s.doc_mut().notes;
-    for (i, at) in places {
-        if let Some(note) = notes.get_mut(i) {
-            note.anchor = at;
+    for place in places {
+        if let Some(note) = notes.get_mut(place.index) {
+            place.keep(note);
         }
     }
     true
@@ -217,7 +225,7 @@ fn note_update(s: &mut Session, p: &Value) -> Result<Value> {
             let at = s.doc.note_place(&s.model, note).anchor;
             Some(linked(s, CMD, &link, given, at)?)
         }
-        (None, Some(at), Some(Note { link: Some(link), .. })) => Some(moved(s, CMD, link, at)?),
+        (None, Some(at), Some(note @ Note { link: Some(link), .. })) => Some(moved(s, CMD, note, link, at)?),
         (None, Some(at), _) => Some((at, None)),
         _ => None,
     };
@@ -251,7 +259,7 @@ fn note_list(s: &mut Session, _p: &Value) -> Result<Value> {
         .doc
         .notes
         .iter()
-        .map(|n| (n, s.doc.note_place(&s.model, n)))
+        .zip(s.doc.note_places(&s.model))
         .map(|(n, place)| NoteItem {
             id: n.id,
             anchor: [place.anchor.x, place.anchor.y, place.anchor.z],

@@ -368,3 +368,137 @@ fn a_note_on_a_split_edge_takes_the_nearest_piece_and_says_so() {
     assert_eq!(notes[1]["link"]["status"], "ok", "both pieces are still the one flat face: {}", notes[1]);
     assert_at(&notes[1], [18.0, 10.0, 20.0]);
 }
+
+/// A block of 40 × 30 × 20 mm with a note on its top face, on an edge, on a corner and on the body
+/// itself, in that order; and where each is.
+fn noted_block(s: &mut Session) -> [[f64; 3]; 4] {
+    run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    for at in [[10, 10, 20], [21, 0, 20], [40, 0, 20]] {
+        run(s, "note.add", json!({"anchor": at, "text": "x", "link": true}));
+    }
+    run(s, "note.add", json!({"text": "body", "link": {"body": "Block", "offset": [1, 2, 3]}}));
+    let kinds: Vec<Value> = listed(s).iter().map(|n| n["link"]["kind"].clone()).collect();
+    assert_eq!(kinds, [json!("face"), json!("edge"), json!("corner"), json!("body")]);
+    [[10., 10., 20.], [21., 0., 20.], [40., 0., 20.], [1., 2., 3.]]
+}
+
+/// Every note is found, each where `want` puts it.
+fn assert_all_at(s: &mut Session, want: [[f64; 3]; 4], when: &str) {
+    let notes = listed(s);
+    assert!(notes.iter().all(|n| n["link"]["status"] == "ok"), "{when}: {notes:?}");
+    for (note, want) in notes.iter().zip(want) {
+        assert_at(note, want);
+    }
+}
+
+/// #34414: a Move changes its body's geometry, not its placement. Every note stays on its spot of the
+/// body: moved, turned, moved by a parameter, cut after it, and with the Move taken away.
+#[test]
+fn a_linked_note_stays_on_its_spot_when_its_body_is_moved_or_turned() {
+    let shifted = |at: [[f64; 3]; 4], x: f64| at.map(|p| [p[0] + x, p[1], p[2]]);
+    let mut s = crate::session();
+    let at = noted_block(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "shift", "expression": "500 mm"}));
+    let moved = run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": ["shift", 0, 0]}))["feature"].clone();
+    assert_all_at(&mut s, shifted(at, 500.0), "moved");
+    run(&mut s, "parameters.change", json!({"name": "shift", "expression": "60 mm"}));
+    assert_all_at(&mut s, shifted(at, 60.0), "moved by a parameter");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [85, 20, 15], "operation": "cut"}));
+    assert_all_at(&mut s, shifted(at, 60.0), "cut after the Move");
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_str(&saved).unwrap());
+    assert_all_at(&mut reopened, shifted(at, 60.0), "reopened");
+    run(&mut s, "parameters.change", json!({"name": "shift", "expression": "70 mm"}));
+    assert_all_at(&mut s, shifted(at, 70.0), "moved again under the cut");
+    run(&mut s, "timeline.suppress", json!({"feature": moved, "suppressed": true}));
+    assert_all_at(&mut s, at, "the Move suppressed");
+
+    let mut s = crate::session();
+    let at = noted_block(&mut s);
+    run(&mut s, "solid.move", json!({"bodies": ["Block"], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": "90 deg"}));
+    assert_all_at(&mut s, at.map(|p| [-p[1], p[0], p[2]]), "turned");
+    let id = listed(&mut s)[3]["id"].clone();
+    run(&mut s, "note.update", json!({"note": id, "anchor": [-5, 6, 7]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [0, 0, 10]}));
+    assert_at(&listed(&mut s)[3], [-5.0, 6.0, 17.0]);
+}
+
+/// #34414: a body moved into a part, and out of it, stays where it is in the design, and so do its
+/// notes, on the placement it is in now. Suppressing the step that moved it doesn't lose them.
+#[test]
+fn a_linked_note_stays_put_when_its_body_moves_into_or_out_of_a_part() {
+    let mut s = crate::session();
+    let at = noted_block(&mut s);
+    let part = run(&mut s, "component.create", json!({"name": "Part", "parent": 0}))["component"].as_u64().unwrap();
+    let placed = s.doc.occurrences.iter().find(|o| o.component == part).unwrap().id;
+    let mut far = solidcraft_doc::IDENTITY;
+    far[3][0] = 100.0;
+    s.doc_mut().occurrences.iter_mut().find(|o| o.id == placed).unwrap().transform = far;
+    s.refresh();
+    let into = run(&mut s, "component.move_bodies", json!({"bodies": ["Block"], "component": part}))["features"][0].clone();
+    assert_all_at(&mut s, at, "into the part");
+    assert!(listed(&mut s).iter().all(|n| n["link"]["path"] == json!([placed])), "{:?}", listed(&mut s));
+    run(&mut s, "timeline.suppress", json!({"feature": into, "suppressed": true}));
+    assert_all_at(&mut s, at, "the step suppressed");
+    run(&mut s, "timeline.suppress", json!({"feature": into, "suppressed": false}));
+
+    s.doc_mut().occurrences.iter_mut().find(|o| o.id == placed).unwrap().transform[3][1] = 7.0;
+    s.refresh();
+    let at = at.map(|p| [p[0], p[1] + 7.0, p[2]]);
+    assert_all_at(&mut s, at, "the part moved");
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Block"], "component": 0}));
+    assert_all_at(&mut s, at, "out of the part");
+}
+
+/// #34414: a note on the nearest piece of a split edge stays on that piece's spot when the body goes
+/// elsewhere: the pieces are compared with where the note was on the body, not in the design.
+#[test]
+fn a_note_on_a_split_edge_keeps_its_spot_when_the_part_moves() {
+    let slot = json!({"length": 8, "width": 40, "height": 10, "corner": [18, -5, 15], "operation": "cut"});
+    let mut s = crate::session();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": part}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "note.add", json!({"anchor": [21, 0, 20], "text": "edge", "link": true}));
+    run(&mut s, "solid.box", slot);
+    assert_at(&listed(&mut s)[0], [18.0, 0.0, 20.0]);
+    s.doc_mut().occurrences.iter_mut().find(|o| o.component == part).unwrap().transform[3][0] += 25.0;
+    s.refresh();
+    let notes = listed(&mut s);
+    assert_eq!(notes[0]["link"]["status"], "ambiguous", "{}", notes[0]);
+    assert_at(&notes[0], [43.0, 0.0, 20.0]);
+    run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [25, 0, 0]}));
+    assert_at(&listed(&mut s)[0], [68.0, 0.0, 20.0]);
+}
+
+/// #34414: a note whose body is gone is not moved onto another body that took its name.
+#[test]
+fn moving_a_note_never_links_it_to_another_body_of_the_same_name() {
+    let mut s = crate::session();
+    let block = run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}))["feature"].clone();
+    let id = run(&mut s, "note.add", json!({"text": "body", "link": {"body": "Block", "offset": [1, 2, 3]}}))["note"].clone();
+    run(&mut s, "timeline.delete", json!({"feature": block}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "body_name": "Block"}));
+    assert_eq!(listed(&mut s)[0]["link"]["status"], "lost");
+    let refused = s.execute("note.update", &json!({"note": id, "anchor": [4, 5, 6]})).unwrap_err().to_string();
+    assert!(refused.contains("link: false"), "{refused}");
+    assert_eq!(listed(&mut s)[0]["link"]["status"], "lost", "a refusal changes nothing");
+    run(&mut s, "note.update", json!({"note": id, "anchor": [4, 5, 6], "link": false}));
+    assert_at(&listed(&mut s)[0], [4.0, 5.0, 6.0]);
+}
+
+/// #34414: edits left for later keep each note's place once they are evaluated, whatever evaluates
+/// them: a link lost after that leaves its note there.
+#[test]
+fn a_linked_note_keeps_its_place_when_a_deferred_edit_is_evaluated() {
+    let mut s = crate::session();
+    let block = run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}))["feature"].clone();
+    run(&mut s, "note.add", json!({"anchor": [10, 10, 20], "text": "Top", "link": true}));
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", json!({"feature": block, "set": {"height": "35"}}));
+    s.set_defer_edit_refreshes(false);
+    assert_at(&listed(&mut s)[0], [10.0, 10.0, 35.0]);
+    assert_eq!(s.doc.notes[0].anchor.z, 35.0, "saved, not only shown");
+    run(&mut s, "timeline.suppress", json!({"feature": block, "suppressed": true}));
+    assert_at(&listed(&mut s)[0], [10.0, 10.0, 35.0]);
+}

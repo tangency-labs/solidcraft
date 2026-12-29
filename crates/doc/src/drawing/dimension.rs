@@ -2404,68 +2404,6 @@ impl Document {
         Ok(Lookup::new(self, model).on_cylinder(face)?.cylinder)
     }
 
-    /// Where a note linked to `face` stands now (#34414): the point of the face nearest `at`, which
-    /// is in the body's own frame, and how the face stands. A face cut into separate faces takes the
-    /// nearest piece, [`Status::Ambiguous`]; pieces still on one surface are that face, as a
-    /// dimension reads them.
-    pub(crate) fn note_on_face(&self, model: &Model, face: &ModelFace, at: Vec3) -> (Status, Option<Vec3>) {
-        let mut lookup = Lookup::new(self, model);
-        let (i, frame) = match lookup.body(&face.body, face.origin_feature, &face.path) {
-            Ok(found) => found,
-            Err(status) => return (status, None),
-        };
-        let state = Arc::clone(&lookup.state);
-        let Some(b) = state.bodies.get(i) else { return (Status::lost("its body no longer exists"), None) };
-        let (found, _) = faces_named(b, &face.name);
-        if found.is_empty() {
-            return (lookup.lost_face(i, &face.name), None);
-        }
-        let pairs: Vec<(usize, [f64; 3])> = found.iter().map(|f| (*f, [at.x, at.y, at.z])).collect();
-        let nearest = match b.body.closest_on_faces(&pairs) {
-            Ok(near) => near.into_iter().flatten().min_by(|a, b| a.distance.total_cmp(&b.distance)),
-            Err(why) => return (Status::Unmeasurable(why.to_string()), None),
-        };
-        let status = if found.len() == 1 || lookup.on_one_surface(face) { Status::Ok } else { Status::Ambiguous(face_candidates(b, &found)) };
-        (status, nearest.map(|near| apply_point(&frame, Vec3::from(near.to))))
-    }
-
-    /// Where a note linked `along` `edge` stands now, and how the edge stands. A split edge takes the
-    /// point of its pieces nearest `last`, the note's last place, [`Status::Ambiguous`].
-    pub(crate) fn note_on_edge(&self, model: &Model, edge: &ModelEdge, along: f64, last: Vec3) -> (Status, Option<Vec3>) {
-        let mut lookup = Lookup::new(self, model);
-        let (status, at, _) = lookup.along(edge, Some(along));
-        if !matches!(status, Status::Ambiguous(_)) {
-            return (status, at);
-        }
-        let Ok(found) = lookup.edges(edge) else { return (status, None) };
-        let on = |line: &Vec<Vec3>| cad_geom::polyline::polyline_point_at(line, cad_geom::polyline::polyline_fraction_at(line, last)?);
-        let nearest = found.pieces.iter().filter_map(|(_, line)| on(line)).min_by(|a, b| a.dist(last).total_cmp(&b.dist(last)));
-        (status, nearest)
-    }
-
-    /// Where a note linked to the corner `point` names stands now, and how the corner stands. When
-    /// its edges meet at several points now, the one nearest `last` is taken, [`Status::Ambiguous`].
-    pub(crate) fn note_on_corner(&self, model: &Model, point: &BodyPoint, last: Vec3) -> (Status, Option<Vec3>) {
-        match Lookup::new(self, model).corner(point) {
-            Ok((at, _)) => (Status::Ok, Some(at)),
-            Err(status) => {
-                let corners = if let Status::Ambiguous(found) = &status { found.as_slice() } else { &[] };
-                let points = corners.iter().filter_map(|c| if let Candidate::Corner(p) = c { Some(*p) } else { None });
-                let nearest = points.min_by(|a, b| a.dist(last).total_cmp(&b.dist(last)));
-                (status, nearest)
-            }
-        }
-    }
-
-    /// The frame of the body a note is linked to, a mesh body's too.
-    pub(crate) fn note_body_frame(&self, model: &Model, body: &str, feature: u64, path: &[u64]) -> std::result::Result<Mat, Status> {
-        let state = model.state();
-        match state.bodies.iter().find(|b| b.name == body && b.feature == feature) {
-            Some(b) => self.body_frame_at(b, path).map_err(|_| Status::lost("the occurrence its body is placed through no longer exists")),
-            None => Err(gone(model, &[FeatureId(feature)], format!("body `{body}` no longer exists"))),
-        }
-    }
-
     /// Whether `reference` still finds on `model` (this design's) the one edge, corner or face it
     /// names, neither lost nor cut into pieces: a repair keeps such a reference, whatever else its
     /// dimension lost.
@@ -3461,6 +3399,126 @@ fn no_foot(why: NoFoot) -> Status {
         }
         .into(),
     )
+}
+
+/// Finds what notes are linked to (#34414), one [`Lookup`] for all of a design's notes. Places on a
+/// body are in the frame it was made in ([`Document::body_made_at`]); the points found are in the
+/// design's.
+pub(crate) struct NoteFinder<'a> {
+    lookup: Lookup<'a>,
+    /// The points of faces nearest notes, measured together ([`NoteFinder::measure_faces`]).
+    near: BTreeMap<FaceProbe, Near>,
+}
+
+/// A body by its index, a face of it, and a point in the frame its geometry is in, by its bits.
+type FaceProbe = (usize, usize, [u64; 3]);
+
+/// How far the nearest point of a face is, and that point.
+type Near = Option<(f64, Vec3)>;
+
+fn face_probe(body: usize, face: usize, at: [f64; 3]) -> FaceProbe {
+    (body, face, at.map(f64::to_bits))
+}
+
+impl<'a> NoteFinder<'a> {
+    pub(crate) fn new(doc: &'a Document, model: &'a Model) -> NoteFinder<'a> {
+        NoteFinder { lookup: Lookup::new(doc, model), near: BTreeMap::new() }
+    }
+
+    /// Measure all of `faces` with their notes' places on the body, one call for each body: the
+    /// kernel makes its search ready once a call, which costs far more than a point does. A body
+    /// whose call fails is left for [`NoteFinder::on_face`] to measure face by face.
+    pub(crate) fn measure_faces<'n>(&mut self, faces: impl Iterator<Item = (&'n ModelFace, Vec3)>) {
+        let state = Arc::clone(&self.lookup.state);
+        let mut asked: BTreeMap<usize, Vec<(usize, [f64; 3])>> = BTreeMap::new();
+        for (face, at) in faces {
+            let on = |b: &&ModelBody| b.name == face.body && b.feature == face.origin_feature && !b.body.is_mesh();
+            let Some((i, b)) = state.bodies.iter().enumerate().find(|(_, b)| on(b)) else { continue };
+            let at = apply_point(&b.support_frame(), at);
+            asked.entry(i).or_default().extend(faces_named(b, &face.name).0.into_iter().map(|f| (f, [at.x, at.y, at.z])));
+        }
+        for (i, pairs) in asked {
+            let Some(Ok(found)) = state.bodies.get(i).map(|b| b.body.closest_on_faces(&pairs)) else { continue };
+            let found = found.into_iter().map(|near| near.map(|near| (near.distance, Vec3::from(near.to))));
+            self.near.extend(pairs.iter().map(|(face, at)| face_probe(i, *face, *at)).zip(found));
+        }
+    }
+
+    /// The point `at` on the body, in the design's frame.
+    fn placed(&self, body: &str, feature: u64, path: &[u64], at: Vec3) -> Option<Vec3> {
+        let b = self.lookup.state.bodies.iter().find(|b| b.name == body && b.feature == feature)?;
+        Some(apply_point(&self.lookup.doc.body_made_at(b, path).ok()?, at))
+    }
+
+    /// The point of `face` nearest `at`, and how the face stands. A face cut into separate faces
+    /// takes the nearest piece, [`Status::Ambiguous`]; pieces still on one surface are that face, as
+    /// a dimension reads them.
+    pub(crate) fn on_face(&mut self, face: &ModelFace, at: Vec3) -> (Status, Option<Vec3>) {
+        let (i, frame) = match self.lookup.body(&face.body, face.origin_feature, &face.path) {
+            Ok(found) => found,
+            Err(status) => return (status, None),
+        };
+        let state = Arc::clone(&self.lookup.state);
+        let Some(b) = state.bodies.get(i) else { return (Status::lost("its body no longer exists"), None) };
+        let (found, _) = faces_named(b, &face.name);
+        if found.is_empty() {
+            return (self.lookup.lost_face(i, &face.name), None);
+        }
+        let at = apply_point(&b.support_frame(), at);
+        let pairs: Vec<(usize, [f64; 3])> = found.iter().map(|f| (*f, [at.x, at.y, at.z])).collect();
+        let known: Option<Vec<Near>> = pairs.iter().map(|(face, at)| self.near.get(&face_probe(i, *face, *at)).copied()).collect();
+        let near = match known.map_or_else(
+            || b.body.closest_on_faces(&pairs).map(|near| near.into_iter().map(|n| n.map(|n| (n.distance, Vec3::from(n.to)))).collect()),
+            Ok,
+        ) {
+            Ok(near) => near,
+            Err(why) => return (Status::Unmeasurable(why.to_string()), None),
+        };
+        let nearest = near.into_iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0));
+        let status = if found.len() == 1 || self.lookup.on_one_surface(face) { Status::Ok } else { Status::Ambiguous(face_candidates(b, &found)) };
+        (status, nearest.map(|(_, on)| apply_point(&frame, on)))
+    }
+
+    /// The point `along` `edge`, and how the edge stands. A split edge takes the point of its pieces
+    /// nearest `last`, the note's last place on the body, [`Status::Ambiguous`].
+    pub(crate) fn on_edge(&mut self, edge: &ModelEdge, along: f64, last: Vec3) -> (Status, Option<Vec3>) {
+        let (status, at, _) = self.lookup.along(edge, Some(along));
+        if !matches!(status, Status::Ambiguous(_)) {
+            return (status, at);
+        }
+        let Some(last) = self.placed(&edge.body, edge.origin_feature, &edge.path, last) else { return (status, None) };
+        let Ok(found) = self.lookup.edges(edge) else { return (status, None) };
+        let on = |line: &Vec<Vec3>| cad_geom::polyline::polyline_point_at(line, cad_geom::polyline::polyline_fraction_at(line, last)?);
+        let nearest = found.pieces.iter().filter_map(|(_, line)| on(line)).min_by(|a, b| a.dist(last).total_cmp(&b.dist(last)));
+        (status, nearest)
+    }
+
+    /// The corner `point` names, and how it stands. When its edges meet at several points now, the
+    /// one nearest `last`, the note's last place on the body, is taken, [`Status::Ambiguous`].
+    pub(crate) fn on_corner(&mut self, point: &BodyPoint, last: Vec3) -> (Status, Option<Vec3>) {
+        match self.lookup.corner(point) {
+            Ok((at, _)) => (Status::Ok, Some(at)),
+            Err(status) => {
+                let corners = if let Status::Ambiguous(found) = &status { found.as_slice() } else { &[] };
+                let points = corners.iter().filter_map(|c| if let Candidate::Corner(p) = c { Some(*p) } else { None });
+                let nearest = self
+                    .placed(&point.body, point.origin_feature, &point.path, last)
+                    .and_then(|last| points.min_by(|a, b| a.dist(last).total_cmp(&b.dist(last))));
+                (status, nearest)
+            }
+        }
+    }
+
+    /// The point `offset` on a body, a mesh body too.
+    pub(crate) fn on_body(&self, body: &str, feature: u64, path: &[u64], offset: Vec3) -> (Status, Option<Vec3>) {
+        if !self.lookup.state.bodies.iter().any(|b| b.name == body && b.feature == feature) {
+            return (gone(self.lookup.model, &[FeatureId(feature)], format!("body `{body}` no longer exists")), None);
+        }
+        match self.placed(body, feature, path, offset) {
+            Some(at) => (Status::Ok, Some(at)),
+            None => (Status::lost("the occurrence its body is placed through no longer exists"), None),
+        }
+    }
 }
 
 /// How feature `id` stands on `model`: there, suppressed or rolled back, failed, or gone.

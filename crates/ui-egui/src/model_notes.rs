@@ -88,7 +88,7 @@ pub(crate) fn place(app: &SolveApp, note: &Note) -> NotePlace {
     let key = (Arc::downgrade(doc), Arc::downgrade(&model.state()));
     let known = PLACES.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(.., places)| places.clone()));
     let places = known.unwrap_or_else(|| {
-        let places: Rc<HashMap<_, _>> = Rc::new(doc.notes.iter().filter(|n| n.link.is_some()).map(|n| (n.id, doc.note_place(model, n))).collect());
+        let places: Rc<HashMap<_, _>> = Rc::new(doc.notes.iter().map(|n| n.id).zip(doc.note_places(model)).collect());
         PLACES.with(|c| *c.borrow_mut() = Some((key.0, key.1, places.clone())));
         places
     });

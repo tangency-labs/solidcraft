@@ -81,7 +81,7 @@ fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, meas
     let name = named.own.as_str();
     let state = s.model.state();
     let body = state.body(name).ok_or_else(|| bad(cmd, "body is missing"))?;
-    let from = s.doc.model_body_component(body);
+    let (from, maker) = (s.doc.model_body_component(body), body.feature);
     let doc = s.design_document();
     let unique = |component| {
         frames.get(&component).and_then(Option::as_ref).ok_or_else(|| {
@@ -148,6 +148,8 @@ fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, meas
         item.component = to;
         item.path = destination.0.clone();
     });
+    // Its notes go with it, on the placement it is in now (#34414).
+    s.doc_mut().move_note_links(name, maker, &destination.0);
     Ok(id)
 }
 

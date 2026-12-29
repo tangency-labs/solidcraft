@@ -5065,6 +5065,11 @@ impl Session {
     pub(crate) fn flush_deferred_edits(&mut self) {
         if self.deferred_dirty {
             self.refresh();
+            // The edits' own steps kept no places: nothing was evaluated then.
+            let noted = self.doc.clone();
+            if cmd::notes::keep_places(self) {
+                self.refresh_render(&noted);
+            }
         }
     }
 

@@ -11314,6 +11314,13 @@ impl Document {
         Ok(frame)
     }
 
+    /// The frame `body` was made in, placed as [`Document::body_frame_at`] places its geometry: with
+    /// the turns and shifts of the Moves and the transfers since. A spot kept in it stays on the
+    /// body wherever the body goes.
+    pub(crate) fn body_made_at(&self, body: &crate::ModelBody, path: &[u64]) -> Result<crate::Mat> {
+        Ok(crate::mat_mul(&self.body_frame_at(body, path)?, &body.support_frame()))
+    }
+
     /// Add a component under `parent` and return its id.
     pub fn add_component(&mut self, name: Option<&str>, parent: u64) -> Result<u64> {
         let id = self.add_component_unplaced(name, parent)?;
