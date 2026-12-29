@@ -1708,6 +1708,9 @@ pub struct GpuImage {
     /// [`bead_texture`]), drawn with mip levels so it fades, not shimmers, as it gets smaller.
     /// Off: a reference image, clamped to its edges.
     pub tiled: bool,
+    /// A large picture that rarely changes (a canvas): drawn with mip levels, so its thin lines
+    /// stay whole where it is shown smaller than it is (#14172). They cost time at each upload.
+    pub smooth: bool,
 }
 
 /// Texture dimensions are adapter limits, independently of the source image's tracing grid.
@@ -4208,50 +4211,58 @@ pub(crate) struct Group0 {
 }
 
 /// How an image's picture is bound for the image pipeline: its group's layout, the sampler of a
-/// reference image (clamped to its edges) and that of a tiled one (repeating along, mip mapped).
+/// reference image (clamped to its edges), that of a tiled one (repeating along, mip mapped) and
+/// that of a smooth one (clamped, mip mapped, sharp at a slant).
 #[derive(Clone)]
 pub(crate) struct ImageBinding {
     pub layout: wgpu::BindGroupLayout,
     pub clamped: wgpu::Sampler,
     pub tiled: wgpu::Sampler,
+    pub smooth: wgpu::Sampler,
 }
 
 impl ImageBinding {
     /// `img`'s picture uploaded, bound with its sampler; `None` when the device can't take it.
-    /// A tiled picture gets its mip levels ([`bead_texture::mip_levels`]).
+    /// A tiled or smooth picture gets its mip levels ([`bead_texture::mip_level_below`]).
     fn bind(&self, device: &wgpu::Device, queue: &wgpu::Queue, img: &GpuImage) -> Option<wgpu::BindGroup> {
         let [w, h] = img.size;
         if !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
             return None;
         }
-        let levels = if img.tiled { bead_texture::mip_levels(img.size, &img.rgba) } else { Vec::new() };
+        let levels = if img.tiled || img.smooth { w.max(h).ilog2() + 1 } else { 1 };
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sc_image"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: u32::try_from(levels.len()).unwrap_or(1).max(1),
+            mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let first = [(img.size, img.rgba.as_slice())];
-        let all: Vec<([u32; 2], &[u8])> = if levels.is_empty() { first.to_vec() } else { levels.iter().map(|(s, p)| (*s, p.as_slice())).collect() };
-        for (mip, ([lw, lh], pixels)) in all.into_iter().enumerate() {
+        let write = |mip_level: u32, [lw, lh]: [u32; 2], pixels: &[u8]| {
             queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: u32::try_from(mip).unwrap_or(0),
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
+                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 pixels,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * lw), rows_per_image: Some(lh) },
                 wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: 1 },
             );
+        };
+        write(0, img.size, &img.rgba);
+        // Each level from the one above it, which is dropped then: a large picture isn't held twice.
+        let mut above: Option<([u32; 2], Vec<u8>)> = None;
+        for mip in 1..levels {
+            let (size, pixels) = above.as_ref().map_or((img.size, img.rgba.as_slice()), |(size, pixels)| (*size, pixels.as_slice()));
+            let below = bead_texture::mip_level_below(size, pixels);
+            write(mip, below.0, &below.1);
+            above = Some(below);
         }
         let view = tex.create_view(&Default::default());
-        let sampler = if img.tiled { &self.tiled } else { &self.clamped };
+        let sampler = match (img.tiled, img.smooth) {
+            (true, _) => &self.tiled,
+            (false, true) => &self.smooth,
+            (false, false) => &self.clamped,
+        };
         Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sc_image"),
             layout: &self.layout,
@@ -4904,6 +4915,14 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let smooth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sc_image_smooth"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
         let ss_module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_ssaa"), source: wgpu::ShaderSource::Wgsl(SS_SHADER.into()) });
         let ss_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -5291,7 +5310,7 @@ impl Renderer {
                     environment: environment.clone(),
                     motions: motions.view().clone(),
                     edges: edge_layout.clone(),
-                    image: ImageBinding { layout: image_bgl.clone(), clamped: sampler.clone(), tiled: tile_sampler },
+                    image: ImageBinding { layout: image_bgl.clone(), clamped: sampler.clone(), tiled: tile_sampler, smooth: smooth_sampler },
                 },
                 motions,
                 bind,
@@ -8480,6 +8499,7 @@ mod tests {
             region: None,
             moved_by: Vec::new(),
             tiled: false,
+            smooth: false,
         }
     }
 
@@ -9386,6 +9406,7 @@ mod glass_tests {
                 region: Some(Arc::new(vec![tri])),
                 moved_by: Vec::new(),
                 tiled: true,
+                smooth: false,
             }
         };
         let scene = |numbers: Option<[f32; 12]>, rgba: [u8; 4], class: TriClass| {
@@ -9415,6 +9436,39 @@ mod glass_tests {
         let see_through = |numbers: Option<[f32; 12]>| middle_pixel(scene(numbers, ghost, TriClass::Glass), false).unwrap_or_default();
         let (with, without) = (see_through(Some(ripple)), see_through(None));
         assert!(with[0] + 20 < without[0], "the stop line shows on a see-through bead: {with:?}, without {without:?}");
+    }
+
+    /// #14172: a canvas shown much smaller than its picture keeps its thin lines. A white picture
+    /// of 1024 pixels with a black line every 8 is drawn 64 pixels wide, 16 of its pixels to one:
+    /// each shows two lines, so 7/8 of white. Read without mip levels, a pixel is as white as the
+    /// few picture pixels at its middle, and most lines are gone. Skipped without a GPU.
+    #[test]
+    fn a_smooth_picture_shown_small_keeps_its_thin_lines() {
+        let side = 1024;
+        let rgba: Vec<u8> = (0..side * side).flat_map(|i| if i % 8 == 4 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+        let rgba = Arc::new(rgba);
+        let scene = |smooth: bool| GpuScene {
+            images: vec![GpuImage {
+                id: 1,
+                version: 1,
+                size: [side, side],
+                rgba: rgba.clone(),
+                corners: [[-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.0], [-10.0, 10.0, 0.0]],
+                opacity: 1.0,
+                region: None,
+                moved_by: Vec::new(),
+                tiled: false,
+                smooth,
+            }],
+            ..GpuScene::default()
+        };
+        let Some(with) = middle_pixel(scene(true), false) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        assert!(with[..3].iter().all(|c| c.abs_diff(223) <= 2), "7/8 of white is 223: {with:?}");
+        let without = middle_pixel(scene(false), false).unwrap_or_default();
+        assert!(without[0].abs_diff(223) > 10, "one place of the picture, not its mean: {without:?}");
     }
 
     /// A tiled picture repeats along: a point a whole picture further along the bead reads the

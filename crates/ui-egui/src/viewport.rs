@@ -406,6 +406,8 @@ pub struct ViewportState {
     /// The GPU rounds depth off (OpenGL and WebGL): the perspective near plane stays further out
     /// ([`Camera::clip_bounds_rounded`]).
     pub(crate) rounded_depth: bool,
+    /// The largest picture side `gpu`'s device takes; `None` where the host didn't say.
+    pub(crate) picture_side: Option<u32>,
     /// The view's pipelines could not be built (the thread compiling them at start failed): the
     /// view says so where the model would be, instead of staying empty (#1210).
     pub gpu_unavailable: bool,
@@ -5553,6 +5555,7 @@ fn bead_images(
             region: None,
             moved_by: Vec::new(),
             tiled: true,
+            smooth: false,
         });
     }
     for (key, mut more) in tris {

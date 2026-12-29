@@ -481,44 +481,50 @@ pub fn tile_key(numbers: &[f32; 12], face: [u8; 3]) -> u64 {
     h.finish() | 1 << 63
 }
 
-/// Mip levels of a straight RGBA8 picture `size` wide and high that repeats along its width,
-/// each half the last (rounded down, at least one), down to one pixel: averaged with each pixel's
-/// alpha, so a line fades to the colour it is, not to black. The first is `rgba` itself.
+/// The mip level under a straight RGBA8 picture `w` wide and `h` high: half of it each way
+/// (rounded down, at least one), averaged with each pixel's alpha, so a line fades to the colour
+/// it is, not to black.
 #[must_use]
-pub fn mip_levels(size: [u32; 2], rgba: &[u8]) -> Vec<([u32; 2], Vec<u8>)> {
-    let mut levels = vec![(size, rgba.to_vec())];
-    while let Some(([w, h], last)) = levels.last().map(|(s, p)| (*s, p)).filter(|(s, _)| *s != [1, 1]) {
-        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut next = Vec::with_capacity((nw * nh * 4) as usize);
-        for y in 0..nh {
-            for x in 0..nw {
-                let mut sum = [0.0_f32; 4];
-                // the 2 by 2 (or 1 by 2, 2 by 1) pixels under it
-                for (sx, sy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let px = (2 * x + sx).min(w - 1);
-                    let py = (2 * y + sy).min(h - 1);
-                    let at = ((py * w + px) * 4) as usize;
-                    let a = f32::from(last[at + 3]) / 255.0;
-                    for k in 0..3 {
-                        sum[k] += f32::from(last[at + k]) * a;
-                    }
-                    sum[3] += a;
-                }
-                let a = sum[3] / 4.0;
+pub fn mip_level_below([w, h]: [u32; 2], rgba: &[u8]) -> ([u32; 2], Vec<u8>) {
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut next = Vec::with_capacity(nw as usize * nh as usize * 4);
+    for y in 0..nh {
+        for x in 0..nw {
+            let mut sum = [0.0_f32; 4];
+            // the 2 by 2 (or 1 by 2, 2 by 1) pixels under it
+            for (sx, sy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let px = (2 * x + sx).min(w - 1) as usize;
+                let py = (2 * y + sy).min(h - 1) as usize;
+                let at = (py * w as usize + px) * 4;
+                let a = f32::from(rgba[at + 3]) / 255.0;
                 for k in 0..3 {
-                    next.push(if sum[3] > 0.0 { (sum[k] / sum[3]).round().clamp(0.0, 255.0) as u8 } else { 0 });
+                    sum[k] += f32::from(rgba[at + k]) * a;
                 }
-                next.push((a * 255.0).round() as u8);
+                sum[3] += a;
             }
+            let a = sum[3] / 4.0;
+            for k in 0..3 {
+                next.push(if sum[3] > 0.0 { (sum[k] / sum[3]).round().clamp(0.0, 255.0) as u8 } else { 0 });
+            }
+            next.push((a * 255.0).round() as u8);
         }
-        levels.push(([nw, nh], next));
     }
-    levels
+    ([nw, nh], next)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mip levels of a straight RGBA8 picture `size` wide and high that repeats along its width,
+    /// each half the last ([`mip_level_below`]), down to one pixel. The first is `rgba` itself.
+    fn mip_levels(size: [u32; 2], rgba: &[u8]) -> Vec<([u32; 2], Vec<u8>)> {
+        let mut levels = vec![(size, rgba.to_vec())];
+        while let Some(next) = levels.last().filter(|(s, _)| *s != [1, 1]).map(|(s, p)| mip_level_below(*s, p)) {
+            levels.push(next);
+        }
+        levels
+    }
 
     fn pixel(t: &BeadTile, i: u32, j: u32) -> [u8; 4] {
         let at = ((j * t.size[0] + i) * 4) as usize;

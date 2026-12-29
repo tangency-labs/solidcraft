@@ -1036,6 +1036,10 @@ starts at 0.5. The same window flips the image and, unless the canvas follows a 
 its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is locked: right-click it
 and choose **Unlock**.
 
+A picture is shown with all its pixels up to 8192 on its longer side (4096 in a browser), less if
+the graphics card takes less. A larger one is scaled down for display only; the design keeps the
+file as it is. To trace fine lines on a very large scan, crop it to the part you need first.
+
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
 open **Opacity** and choose a percentage.
 

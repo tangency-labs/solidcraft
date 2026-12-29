@@ -2185,6 +2185,7 @@ impl SolveApp {
         self.viewport.gpu = Some(installed);
         // wgpu rewrites each depth as `2z - w` there.
         self.viewport.rounded_depth = rs.adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl;
+        self.viewport.picture_side = Some(rs.device.limits().max_texture_dimension_2d);
         self.viewport.gpu_preparing = false;
         self.viewport.tess_ready = tess_ready;
         self.viewport.draw_stats = Some(stats);

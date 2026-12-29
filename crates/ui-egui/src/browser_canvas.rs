@@ -692,6 +692,7 @@ fn overlay_image(app: &SolveApp, c: &Canvas, overlay: &TraceOverlay) -> Option<c
         region: None,
         moved_by: Vec::new(),
         tiled: false,
+        smooth: false,
     })
 }
 

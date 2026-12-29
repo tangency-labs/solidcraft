@@ -14,8 +14,12 @@ use crate::SolveApp;
 use crate::gpu::GpuImage;
 use crate::viewport::Proj;
 
-/// Largest texture side; bigger images are scaled down for display.
+/// Largest picture side in the CPU viewport; bigger images are scaled down for display.
 const MAX_SIDE: u32 = 2048;
+/// Largest picture side in the GPU viewport, where its device takes as much, and the most pixels:
+/// 128 MB of them in memory, and a third more on the device. A browser has less to give.
+const MAX_GPU_SIDE: u32 = if cfg!(target_arch = "wasm32") { 4096 } else { 8192 };
+const MAX_GPU_PIXELS: u64 = if cfg!(target_arch = "wasm32") { 8 << 20 } else { 32 << 20 };
 /// Grid cells per side, so perspective views bend the image only slightly (CPU path).
 const CELLS: usize = 8;
 
@@ -28,6 +32,8 @@ struct Cached {
     /// The orientation the pixels were turned by (#19112): a canvas can share its data with one turned
     /// otherwise (another open document's, or one saved before orientations were).
     orientation: u8,
+    /// The largest side the pixels were scaled down for.
+    side: u32,
     decoded: Option<Decoded>,
 }
 
@@ -69,27 +75,46 @@ fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
     }
 }
 
-/// `c`'s picture decoded and turned by its orientation (#19112), at most `MAX_SIDE` on a side.
+/// The size a picture is shown at: its own, or scaled down evenly to `side` and `MAX_GPU_PIXELS`.
+fn shown_size([w, h]: [u32; 2], side: u32) -> [u32; 2] {
+    let (width, height) = (f64::from(w), f64::from(h));
+    let scale = (f64::from(side) / width.max(height)).min((MAX_GPU_PIXELS as f64 / (width * height)).sqrt());
+    if scale >= 1.0 { [w, h] } else { [width, height].map(|s| ((s * scale) as u32).max(1)) }
+}
+
+/// The largest side a canvas's picture has on the viewport's device.
+fn gpu_side(app: &SolveApp) -> u32 {
+    app.viewport.picture_side.map_or(MAX_SIDE, |side| side.min(MAX_GPU_SIDE))
+}
+
+/// `c`'s picture as the CPU viewport shows it: see [`pixels_within`].
 fn pixels(c: &Canvas) -> Option<Decoded> {
+    pixels_within(c, MAX_SIDE)
+}
+
+/// `c`'s picture decoded and turned by its orientation (#19112), at most `side` on a side.
+fn pixels_within(c: &Canvas, side: u32) -> Option<Decoded> {
     PIXELS.with(|m| {
         let mut m = m.borrow_mut();
         if let Some(cached) = m.get(&c.id)
             && std::ptr::eq(cached.data.as_bytes(), c.bytes())
             && cached.orientation == c.orientation
+            && cached.side == side
         {
             return cached.decoded.clone();
         }
         let d = decode_reference(c.bytes()).map(|mut i| {
             solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
-            let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
-            let rgba = i.to_rgba8();
+            let [w, h] = shown_size([i.width(), i.height()], side);
+            let i = if [w, h] == [i.width(), i.height()] { i } else { i.thumbnail_exact(w, h) };
+            let rgba = i.into_rgba8();
             let v = VERSION.with(|v| {
                 v.set(v.get() + 1);
                 v.get()
             });
             (v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
         });
-        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, decoded: d.clone() });
+        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, side, decoded: d.clone() });
         d
     })
 }
@@ -266,11 +291,12 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
 /// The visible canvases as GPU quads.
 pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
     forget_removed(app);
+    let side = gpu_side(app);
     placed_canvases(app)
         .into_iter()
         .filter(|(c, _, _)| c.opacity > 0.0)
         .flat_map(|(c, corners, region)| {
-            let Some((version, size, rgba)) = pixels(c) else { return Vec::new() };
+            let Some((version, size, rgba)) = pixels_within(c, side) else { return Vec::new() };
             let region = placed_cover(corners, &region);
             let corners = corners.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
             let image = GpuImage {
@@ -283,6 +309,7 @@ pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
                 region: region.clone(),
                 moved_by: Vec::new(),
                 tiled: false,
+                smooth: true,
             };
             // Keep the mask next to its reference image so later images retain their draw order;
             // it covers the same part of the picture.
@@ -458,6 +485,32 @@ fn cover_mesh(mesh: &mut Mesh, tris: &[[[f32; 2]; 3]], vertex: impl Fn(f64, f64)
 mod codec_tests {
     use super::decode_reference;
 
+    /// #14172: a canvas keeps its own pixels up to what the viewport's device takes, where every
+    /// picture over 2048 a side was scaled down to it. A drawing scanned at 11025 x 4675 is shown
+    /// 8192 wide, 4 times as sharp each way as before (2048 x 868).
+    #[test]
+    fn a_large_picture_is_shown_as_sharp_as_the_device_takes() {
+        use serde_json::json;
+
+        assert_eq!(super::shown_size([11025, 4675], 8192), [8192, 3473]);
+        assert_eq!(super::shown_size([11025, 4675], 2048), [2048, 868]);
+        assert_eq!(super::shown_size([4000, 3000], 8192), [4000, 3000], "a photo as it is");
+        assert_eq!(super::shown_size([20000, 1], 8192), [8192, 1]);
+        let [w, h] = super::shown_size([8000, 8000], 8192);
+        assert!(w == h && u64::from(w) * u64::from(h) <= super::MAX_GPU_PIXELS && w > 5700, "{w}");
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(3000, 20).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("canvas.insert", json!({"path": crate::scenario::image_file(png.get_ref()), "plane": "XY"})).unwrap();
+        for (device, size) in [(None, [2048, 13]), (Some(16384), [3000, 20]), (Some(2500), [2500, 16]), (Some(16384), [3000, 20])] {
+            h.app.viewport.picture_side = device;
+            let image = super::gpu_images(&h.app).remove(0);
+            assert_eq!((image.size, image.rgba.len()), (size, size[0] as usize * size[1] as usize * 4), "device {device:?}");
+            assert!(image.smooth, "thin lines stay when it is shown small");
+        }
+    }
+
     #[test]
     fn trace_texture_updates_in_place_and_is_released_after_closing_the_tool() {
         use std::sync::Arc;
@@ -473,6 +526,7 @@ mod codec_tests {
             region: None,
             moved_by: Vec::new(),
             tiled: false,
+            smooth: false,
         };
         let first = super::trace_texture(&h.ctx, &image);
         image.version += 1;
