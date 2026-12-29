@@ -144,12 +144,13 @@ fn command_id(job: &ButtonJob) -> String {
         ButtonJob::View(view) => format!("view.{view}"),
         ButtonJob::Key(key) => format!("key.{key:?}").to_lowercase(),
         ButtonJob::Command(id) => id.clone(),
+        ButtonJob::Ring(id) => format!("ring.{id}"),
     }
 }
 
 /// The icon a job shows: a command's own, the 3D mouse settings', for Fit and Home the toolbar's,
 /// and for a standard view its view command's (`front` is `view.front`, `iso` is
-/// `view.isometric`). Keys show their label only.
+/// `view.isometric`). Keys and the user's own ring menus show their label only.
 fn job_icon(job: &ButtonJob) -> Option<&'static str> {
     match job {
         ButtonJob::Command(id) => command_icon(id),
@@ -158,7 +159,7 @@ fn job_icon(job: &ButtonJob) -> Option<&'static str> {
         ButtonJob::View(view) if view == "home" => Some("home"),
         ButtonJob::View(view) if view == "iso" => command_icon("view.isometric"),
         ButtonJob::View(view) => command_icon(&format!("view.{view}")),
-        ButtonJob::Key(_) => None,
+        ButtonJob::Key(_) | ButtonJob::Ring(_) => None,
     }
 }
 

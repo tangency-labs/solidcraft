@@ -3446,7 +3446,7 @@ pub fn button_job_label(app: &SolveApp, long: bool, job: Option<&crate::space_mo
         .to_string(),
         Some(ButtonJob::Command(id)) => solidcraft_engine::find_command(id).map_or_else(|| id.clone(), |c| app.tr_command(c.id, c.label).to_string()),
         Some(ButtonJob::Ring(id)) => crate::radial_context::ring(app, *id)
-            .map_or_else(|| tr!("ui.3d_mouse_button_nothing").to_string(), |ring| tr!("radial.own_job", name = ring.label())),
+            .map_or_else(|| tr!("ui.3d_mouse_button_nothing").to_string(), |ring| tr!("radial.own_job", name = &ring.label())),
     }
 }
 

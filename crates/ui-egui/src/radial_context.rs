@@ -73,7 +73,7 @@ impl Ring {
     /// Its name, or "Menu 2" while it has none.
     pub(crate) fn label(&self) -> String {
         let name = self.name.trim();
-        if name.is_empty() { tr!("radial.own_unnamed", number = self.id) } else { name.to_owned() }
+        if name.is_empty() { tr!("radial.own_unnamed", number = &self.id.to_string()) } else { name.to_owned() }
     }
 }
 
