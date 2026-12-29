@@ -1,0 +1,65 @@
+{
+  "en": {
+    "cmd.select.every_nth": "Select Every Nth Item",
+    "ui.every_nth.invalid": "Enter whole numbers: 2 or more for every, and a start from 1 to {count}.",
+    "ui.every_nth.kept": "{kept} of {count} stay selected.",
+    "ui.every_nth.needs_items": "Select two or more items first.",
+    "ui.every_nth.reverse": "Other direction",
+    "ui.every_nth.start": "Start at",
+    "ui.every_nth.step": "Every"
+  },
+  "ar": {
+    "cmd.select.every_nth": "تحديد كل عنصر رقم N",
+    "ui.every_nth.invalid": "أدخل أعدادًا صحيحة: 2 أو أكثر للخطوة، وبداية من 1 إلى {count}.",
+    "ui.every_nth.kept": "يبقى {kept} من {count} محددًا.",
+    "ui.every_nth.needs_items": "حدد عنصرين أو أكثر أولًا.",
+    "ui.every_nth.reverse": "الاتجاه الآخر",
+    "ui.every_nth.start": "البدء من",
+    "ui.every_nth.step": "كل"
+  },
+  "de": {
+    "cmd.select.every_nth": "Jedes n-te Element auswählen",
+    "ui.every_nth.invalid": "Ganze Zahlen eingeben: 2 oder mehr für den Schritt und einen Beginn von 1 bis {count}.",
+    "ui.every_nth.kept": "{kept} von {count} bleiben ausgewählt.",
+    "ui.every_nth.needs_items": "Zuerst zwei oder mehr Elemente auswählen.",
+    "ui.every_nth.reverse": "Andere Richtung",
+    "ui.every_nth.start": "Beginnen bei",
+    "ui.every_nth.step": "Jedes"
+  },
+  "he": {
+    "cmd.select.every_nth": "בחירת כל פריט N-י",
+    "ui.every_nth.invalid": "יש להזין מספרים שלמים: 2 או יותר לצעד, והתחלה מ-1 עד {count}.",
+    "ui.every_nth.kept": "{kept} מתוך {count} נשארים בבחירה.",
+    "ui.every_nth.needs_items": "יש לבחור תחילה שני פריטים או יותר.",
+    "ui.every_nth.reverse": "כיוון הפוך",
+    "ui.every_nth.start": "התחלה מ-",
+    "ui.every_nth.step": "כל"
+  },
+  "ja": {
+    "cmd.select.every_nth": "N 個ごとに選択",
+    "ui.every_nth.invalid": "整数を入力してください。間隔は 2 以上、開始位置は 1～{count} です。",
+    "ui.every_nth.kept": "{count} 個中 {kept} 個が選択されたままになります。",
+    "ui.every_nth.needs_items": "先に 2 個以上の項目を選択してください。",
+    "ui.every_nth.reverse": "逆方向",
+    "ui.every_nth.start": "開始位置",
+    "ui.every_nth.step": "間隔"
+  },
+  "vi": {
+    "cmd.select.every_nth": "Chọn mỗi mục thứ N",
+    "ui.every_nth.invalid": "Nhập số nguyên: bước từ 2 trở lên và vị trí bắt đầu từ 1 đến {count}.",
+    "ui.every_nth.kept": "{kept} trên {count} mục vẫn được chọn.",
+    "ui.every_nth.needs_items": "Trước tiên hãy chọn hai mục trở lên.",
+    "ui.every_nth.reverse": "Hướng ngược lại",
+    "ui.every_nth.start": "Bắt đầu từ",
+    "ui.every_nth.step": "Mỗi"
+  },
+  "zh": {
+    "cmd.select.every_nth": "每隔 N 个选择",
+    "ui.every_nth.invalid": "请输入整数：间隔为 2 或更大，起始位置为 1 到 {count}。",
+    "ui.every_nth.kept": "{count} 个中有 {kept} 个保持选中。",
+    "ui.every_nth.needs_items": "请先选择两个或更多项目。",
+    "ui.every_nth.reverse": "反方向",
+    "ui.every_nth.start": "起始位置",
+    "ui.every_nth.step": "间隔"
+  }
+}

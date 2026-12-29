@@ -278,6 +278,56 @@ pub struct EdgeLoopResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Keep every n-th of the selected items, or those at given places, and deselect the rest
+/// (`select.every_nth`). Three or more faces, or edges, of one body that follow each other in a
+/// ring or a row (faces share an edge, edges a corner) are counted along it: a ring from the item
+/// picked first, towards the one beside it that was picked earlier; a row from the end picked
+/// earlier. Any other selection is counted in the order it was picked. Give `step` and `start`, or
+/// `items`. Refused with fewer than two items selected. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct EveryNthParams {
+    /// Keep one item, then pass over `step` - 1. Default: 2, every other item.
+    #[schemars(range(min = 2))]
+    pub step: Option<usize>,
+    /// The place of the first item kept, from 1. Default: 1.
+    #[schemars(range(min = 1))]
+    pub start: Option<usize>,
+    /// Count a ring the other way round, still from the same item, or anything else from its other
+    /// end. Default: false.
+    pub reverse: Option<bool>,
+    /// The places of the items to keep, from 1, for a rhythm that no step gives.
+    #[schemars(length(min = 1))]
+    pub items: Option<Vec<usize>>,
+}
+
+/// How `select.every_nth` counted the selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionOrder {
+    /// Along faces or edges that close on themselves.
+    Ring,
+    /// Along faces or edges that follow each other from one end to the other.
+    Row,
+    /// In the order they were picked.
+    Picked,
+}
+
+/// What `select.every_nth` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct EveryNthResult {
+    /// How many items are selected now.
+    pub selected: usize,
+    /// How many were selected before.
+    pub of: usize,
+    /// How they were counted.
+    pub order: SelectionOrder,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// `select.all`: in an open sketch it selects every curve of that sketch, construction curves
 /// too, and every point of it that is on no curve; projected geometry and the sketch's origin are
 /// left out. With a drawing open and the model not focused it selects the views, dimensions,

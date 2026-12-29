@@ -420,6 +420,7 @@ mod pulleys_tests;
 pub(crate) mod scan_align;
 mod script;
 mod section;
+mod select_every;
 mod selection;
 pub mod settings;
 mod shaft_spline;
@@ -1149,6 +1150,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
     v.extend(model_select::COMMANDS.iter());
+    v.extend(select_every::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
     v.extend(compare_picture::COMMANDS.iter());

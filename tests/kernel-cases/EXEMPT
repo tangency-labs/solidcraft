@@ -643,6 +643,7 @@ select.boundary                   the selection; crates/engine/src/cmd/edit_test
 select.clear                      the selection
 select.dimensions_on_click        a view setting, no geometry; crates/engine/src/schema/edit.rs::dimensions_on_click_echoes_the_request_without_editing_the_design
 select.edge_loop                  the selection; crates/engine/src/cmd/edit_tests.rs::select_edge_loop_takes_the_rim_of_a_pocket_from_one_edge
+select.every_nth                  the selection; crates/engine/src/cmd/edit_tests.rs::every_nth_counts_a_ring_a_row_or_the_picks
 select.filter                     the selection
 select.invert                     the selection
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs

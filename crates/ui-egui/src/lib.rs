@@ -453,6 +453,7 @@ mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
 pub(crate) mod section_look_at;
+pub mod select_every;
 pub mod select_other;
 pub mod selection;
 pub(crate) mod selection_mode;
@@ -1377,6 +1378,8 @@ pub struct SolveApp {
     pub(crate) quick_measure: quick_measure::QuickMeasure,
     /// Finding a section's cut faces for the picks and the highlight (#6620).
     pub(crate) cut_faces: cut_face::Finder,
+    /// The open Select Every Nth Item window (`select_every`).
+    pub every_nth: Option<select_every::EveryNth>,
     /// An STL or OBJ file waiting for the unit its coordinates are in (`mesh_units`).
     pub mesh_units: Option<mesh_units::Ask>,
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
@@ -1888,6 +1891,7 @@ impl SolveApp {
             recovery_discard_all: false,
             quick_measure: Default::default(),
             cut_faces: Default::default(),
+            every_nth: None,
             mesh_units: None,
             revision_dialog: None,
             import_options: None,
@@ -4534,6 +4538,11 @@ impl SolveApp {
         // Inspect → Measure → Properties: the window, not a reply nobody sees (#8095).
         if matches!(id, "component.properties" | "occurrence.properties") {
             design_properties::open_selected(self);
+            return;
+        }
+        // Step, start and direction are asked in a small window (#18111).
+        if id == "select.every_nth" {
+            select_every::open(self);
             return;
         }
         if id == "sketch.edit" {
@@ -7509,6 +7518,7 @@ impl SolveApp {
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
         design_properties::show(self, ui.ctx());
+        select_every::show(self, ui.ctx());
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());

@@ -1651,6 +1651,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     // Faces, edges or bodies selected: the others of their kind can be selected instead (#18107).
     if has(|s| matches!(s, Sel::Face { .. } | Sel::Edge { .. } | Sel::Body { .. })) {
         v.push(cmd(app, "select.invert", "Invert Selection"));
+        // Three or more of them can be thinned out (#18111).
+        if sel.len() > 2 {
+            v.push(cmd(app, "select.every_nth", "Select Every Nth Item"));
+        }
         v.push(Item::sep());
     }
     // Leave the camera to app.start so menu picks use Ctrl+8's visible-area centring.
@@ -5239,10 +5243,12 @@ mod tests {
         let menu = items(&h.app, &Target::Viewport);
         let item = menu.iter().find(|i| i.id == "select.invert").expect("faces offer Invert Selection");
         assert!(item.enabled);
+        assert!(!menu.iter().any(|i| i.id == "select.every_nth"), "one face is nothing to thin out");
         run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
         let faces: Vec<usize> =
             h.app.session.selection.iter().filter_map(|s| if let Sel::Face { index, .. } = s { Some(*index) } else { None }).collect();
         assert_eq!(faces, [1, 2, 3, 4, 5]);
+        assert!(items(&h.app, &Target::Viewport).iter().any(|i| i.id == "select.every_nth"), "five are (#18111)");
     }
 
     /// #20660: a point's distance from a construction line offers Toggle Radius / Diameter; the

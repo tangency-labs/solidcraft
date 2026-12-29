@@ -1408,6 +1408,7 @@ mod tests {
             "select.boundary",
             "select.clear",
             "select.edge_loop",
+            "select.every_nth",
             "select.filter",
             "select.invert",
             "select.mode",

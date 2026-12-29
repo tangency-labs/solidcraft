@@ -3389,6 +3389,74 @@ fn select_parallel_edges_takes_a_box_edges_four_parallels_and_refuses_a_curved_e
     assert_eq!(history, (s.undo.len(), s.redo.len()));
 }
 
+/// Select Every Nth Item (#18111): a ring of side faces is counted round the block from the first
+/// one picked, a row from its end picked earlier, whatever the order between, and anything else in
+/// the order it was picked. Nothing is an undo step, and a refused call leaves the selection alone.
+#[test]
+fn every_nth_counts_a_ring_a_row_or_the_picks() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":10,"height":5,"body_name":"Block"}));
+    let history = (s.undo.len(), s.redo.len());
+    let (left, right) = ([0.0, 5.0, 2.5], [20.0, 5.0, 2.5]);
+    let (front, back) = ([10.0, 0.0, 2.5], [10.0, 10.0, 2.5]);
+    let every = |s: &mut Session, kind: &str, picks: &[[f64; 3]], params: Value| -> (Value, Vec<usize>) {
+        let items: Vec<Value> = picks.iter().map(|at| json!({"type": kind, "body": "Block", "point": at})).collect();
+        run(s, "select.set", json!({ "items": items }));
+        let picked = s.selection.clone();
+        let reply = run(s, "select.every_nth", params);
+        assert_eq!(reply["of"], picks.len());
+        assert_eq!(reply["selected"], s.selection.len());
+        // The items kept, by their place among the picks.
+        let kept = s.selection.iter().map(|sel| picked.iter().position(|p| p == sel).unwrap()).collect();
+        (reply["order"].clone(), kept)
+    };
+    let ring = [left, right, front, back];
+    assert_eq!(every(&mut s, "face", &ring, json!({})), (json!("ring"), vec![0, 1]), "left, then right across the front");
+    assert_eq!(every(&mut s, "face", &ring, json!({"start": 2})), (json!("ring"), vec![2, 3]));
+    assert_eq!(every(&mut s, "face", &ring, json!({"start": 2, "step": 3})), (json!("ring"), vec![2]));
+    assert_eq!(every(&mut s, "face", &ring, json!({"start": 2, "step": 3, "reverse": true})), (json!("ring"), vec![3]));
+    assert_eq!(every(&mut s, "face", &ring, json!({"items": [4, 1, 2]})), (json!("ring"), vec![0, 2, 3]));
+    let row = [front, right, left];
+    assert_eq!(every(&mut s, "face", &row, json!({})), (json!("row"), vec![1, 2]), "from the right, over the front, to the left");
+    assert_eq!(every(&mut s, "face", &row, json!({"step": 5, "reverse": true})), (json!("row"), vec![2]));
+    // The top's rim, its edges picked across: they meet at the corners.
+    let rim = [[0.0, 5.0, 5.0], [20.0, 5.0, 5.0], [10.0, 0.0, 5.0], [10.0, 10.0, 5.0]];
+    assert_eq!(every(&mut s, "edge", &rim, json!({})), (json!("ring"), vec![0, 1]));
+    // Three edges at one corner, and faces that touch no other, are neither: as they were picked.
+    let corner = [[10.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 2.5]];
+    assert_eq!(every(&mut s, "edge", &corner, json!({"step": 2, "start": 2})).1.len(), 1);
+    assert_eq!(every(&mut s, "face", &[left, right], json!({"start": 2})), (json!("picked"), vec![1]));
+
+    for (name, x) in [("B", 50), ("C", 60), ("A", 70)] {
+        run(&mut s, "solid.box", json!({"corner":[x,0,0],"length":5,"width":5,"height":5,"operation":"new","body_name":name}));
+    }
+    let names = |s: &Session| s.selection.iter().filter_map(|sel| sel.body_name().map(str::to_string)).collect::<Vec<_>>();
+    let bodies = json!([{"type":"body","name":"C"}, {"type":"body","name":"A"}, {"type":"body","name":"Block"}, {"type":"body","name":"B"}]);
+    run(&mut s, "select.set", json!({ "items": bodies }));
+    assert_eq!(run(&mut s, "select.every_nth", json!({"step": 3}))["order"], "picked");
+    assert_eq!(names(&s), ["C", "B"]);
+    run(&mut s, "select.set", json!({ "items": bodies }));
+    let undo = history.0 + 3;
+    for params in [
+        json!({"step": 1}),
+        json!({"step": 0}),
+        json!({"start": 0}),
+        json!({"start": 5}),
+        json!({"items": []}),
+        json!({"items": [0]}),
+        json!({"items": [1, 5]}),
+        json!({"items": [1], "step": 2}),
+        json!({"step": 2.5}),
+        json!({"every": 2}),
+    ] {
+        assert!(s.execute("select.every_nth", &params).is_err(), "{params}");
+        assert_eq!(names(&s), ["C", "A", "Block", "B"]);
+    }
+    run(&mut s, "select.set", json!({"items":[{"type":"body","name":"A"}]}));
+    assert!(s.execute("select.every_nth", &json!({})).is_err());
+    assert_eq!((undo, 0), (s.undo.len(), s.redo.len()));
+}
+
 /// A body changed by a few hundred features in a row whose names nothing asks for, then
 /// filleted: reordering or moving an earlier feature evaluates them all again, and the fillet
 /// finds its edge by the names of the body before it, which are worked out from the body before

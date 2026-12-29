@@ -186,6 +186,16 @@ Click to select, Shift or Ctrl to add (Preferences › Selection), drag for a wi
 box. While sketching, Ctrl/Cmd or Alt/Option suppress auto-snap by default; Shift prefers a
 midpoint; the pointer also snaps to where two curves cross.
 
+### Select Every Nth Item
+
+Right-click three or more selected faces, edges or bodies, or use the command search, and choose **Select
+Every Nth Item** to keep every second one, every third and so on. **Every** is the step, **Start
+at** the first one kept, and the view shows at once what stays selected. Faces or edges of a body
+that follow each other in a ring or a row, such as the sides of a knob or an edge loop, are counted
+along it from the one picked first (a row: from its end picked first), and **Other direction** turns
+the count round. Anything else is counted in the order it was picked. Scripts can also name the
+places, `select.every_nth {"items": [1, 3, 5]}`.
+
 ### Select Other
 
 To reach something under something else (two lines drawn on top of each other, coincident points,
