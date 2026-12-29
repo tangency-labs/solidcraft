@@ -2436,7 +2436,9 @@ pub(crate) fn apply_new_design_to_session(session: &mut solidcraft_engine::Sessi
 /// template for a drawing of a part or of an assembly, as the design is one
 /// ([`template::is_assembly`]), in the preferred projection and the interface font when that is a
 /// family (drawings name fonts by family, never a file), unless it names them. A template it names
-/// keeps its own projection and font. The language is not here: [`drawing_started_in_app`].
+/// keeps its own projection and font. The preferred template is nobody's choice for this drawing, so
+/// the drawing takes its design's standard as one made without the app does (#40776). The language is
+/// not here: [`drawing_started_in_app`].
 pub fn new_drawing_params(app: &SolveApp, params: Value) -> Value {
     new_drawing_params_for(&app.session.doc, &app.preferences, params)
 }
@@ -2451,6 +2453,7 @@ pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: 
     if !given.contains_key("template") {
         given.insert("template".into(), json!(new_drawing_template(doc, p)));
         given.entry("projection").or_insert_with(|| json!(p.default_projection));
+        given.entry("standard").or_insert_with(|| json!("follow_model"));
         let font = p.ui_font.trim();
         if solidcraft_engine::sketch::check_family(font).is_ok() {
             given.entry("font").or_insert_with(|| json!(font));
@@ -15625,6 +15628,36 @@ mod tests {
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
         assert_eq!(other.preferences.navigation.nav, "hfss");
+    }
+
+    /// #40776: the preferred template is not one named for the drawing, so the app starts a drawing in
+    /// the same standard as a script without it: the design's. A template named keeps its paper's.
+    #[test]
+    fn new_drawings_take_the_designs_standard_as_a_scripts_do() {
+        for (units, chosen, expected) in [("mm", None, "iso"), ("in", None, "asme"), ("mm", Some("asme"), "asme"), ("in", Some("iso"), "iso")] {
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            let mut engine = solidcraft_engine::Session::default();
+            let solid = json!({"length": 40, "width": 30, "height": 10});
+            app.run("solid.box", solid.clone()).unwrap();
+            engine.execute("solid.box", &solid).unwrap();
+            app.run("document.units", json!({"units": units})).unwrap();
+            engine.execute("document.units", &json!({"units": units})).unwrap();
+            if let Some(standard) = chosen {
+                app.run("annotation.standard", json!({"standard": standard})).unwrap();
+                engine.execute("annotation.standard", &json!({"standard": standard})).unwrap();
+            }
+            let started = |made: &Value| (made["standard"].clone(), made["source"].clone());
+            let params = drawing_started_in_app(&app, json!({}));
+            let made = app.run("drawing.create", params).unwrap();
+            let by_script = engine.execute("drawing.create", &json!({})).unwrap();
+            assert_eq!(started(&made), started(&by_script), "{units} {chosen:?}");
+            assert_eq!(made["standard"], expected, "{units} {chosen:?}");
+            let (ours, theirs) = (app.session.drawing("test").unwrap(), engine.drawing("test").unwrap());
+            assert_eq!(ours.gdt_standard, theirs.gdt_standard, "{units} {chosen:?}: saved alike");
+            app.run("drawing.close", json!({})).unwrap();
+            let named = app.run("drawing.create", json!({"template": "iso-a3-part"})).unwrap();
+            assert_eq!(started(&named), (json!("iso"), json!("paper")), "{units} {chosen:?}: a template named");
+        }
     }
 
     /// The templates of new drawings: ISO A3 for a part and ISO A2 for an assembly unless chosen, each
