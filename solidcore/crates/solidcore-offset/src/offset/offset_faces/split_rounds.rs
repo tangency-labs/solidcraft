@@ -105,26 +105,26 @@ fn past_walls(
     }
 }
 
-/// Whether a piece of `round` with the faces `beside` it runs into the flat face `moved`, of the
-/// plane `own`, and into another at an angle to it: a round no hole has cut through.
+/// Whether a piece of `round` with the faces `beside` it runs into a flat face level with `own`, and
+/// into another at an angle to it: a round no hole has cut through there.
 fn is_whole(
     b: &Brep,
     beside: &[FaceId],
     round: &Round,
-    (moved, own): (FaceId, consumed::Plane),
+    own: consumed::Plane,
     tol: f64,
 ) -> Result<bool> {
-    if !beside.contains(&moved) {
-        return Ok(false);
-    }
+    let (mut level, mut across) = (false, false);
     for &g in beside {
         if let Some(p) = consumed::plane(b, g)? {
-            if round.touches(p, tol) && p.normal.dot(own.normal).abs() < least_turn() {
-                return Ok(true);
+            if round.touches(p, tol) {
+                let cos = p.normal.dot(own.normal);
+                level |= cos >= least_turn();
+                across |= cos.abs() < least_turn();
             }
         }
     }
-    Ok(false)
+    Ok(level && across)
 }
 
 /// Whether a hole has cut a round between the flat face `moved` and another flat face right
@@ -161,12 +161,14 @@ fn split_round(k: &Kernel, b: &Brep, moved: FaceId, faces: &[FaceId], tol: f64) 
             continue;
         }
         let mut beside = Vec::new();
-        // the pieces a hole may have left: from a whole round the walk goes on over the body, to
-        // faces that only lie level with those it touches, as another boss's do
+        // the pieces a hole may have left. A whole round, this one or another boss's in line with
+        // it, is none: the walk from it goes on over the body, to faces that only lie level with
+        // those it touches. It may still end at a cut that parts the rest of its corner from the
+        // moved face, and that rest is a piece of its own
         let mut cut = Vec::new();
         for (piece, past) in &pieces {
             let at = neighbours(b, *piece)?;
-            if !is_whole(b, &at, &round, (moved, own), tol)? {
+            if !is_whole(b, &at, &round, own, tol)? {
                 cut.push((at.clone(), past));
             }
             beside.push(at);
@@ -189,7 +191,7 @@ fn split_round(k: &Kernel, b: &Brep, moved: FaceId, faces: &[FaceId], tol: f64) 
             let whole = (beside.iter()).any(|at| at.contains(&moved) && at.contains(&support));
             // (with no piece beside the moved face, the hole's wall ends that face, as a notch
             // ends it that parts a side: it moves up to there, and leaves no round behind)
-            let left = cut.iter().any(|(at, _)| at.contains(&moved));
+            let left = beside.iter().any(|at| at.contains(&moved));
             let met =
                 (cut.iter()).any(|(at, past)| at.contains(&support) || past.contains(&support));
             if !whole && left && met {
