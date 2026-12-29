@@ -1,0 +1,1 @@
+blend: a round whose edge turns smooth at one end (a loft that leaves a face tangentially) is traced from its other end, away from where it narrows to nothing (#44221)

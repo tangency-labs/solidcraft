@@ -129,6 +129,62 @@ fn the_cut_from_a_pocket_floor_takes_the_same_closed_forms() {
     }
 }
 
+/// tangency-labs/solidcraft#44221: a block whose corner a loft cuts, the loft's upper section
+/// tangent to the block's two faces, so each edge along the loft turns smooth at its upper end
+/// (0, 28, 10) or (10, 28, 15.757): the round narrows to nothing there. Its trace ran toward
+/// that end, where the faces' offsets touch, and stopped short: every radius was refused.
+///
+/// The edge on the bottom face is the segment from (6.024695, 17, 10) of length
+/// `hypot(6.024695, 11)`. At a fraction `s` of it from the top the loft leaves the face at
+/// `theta = atan(v / (h cos))`, `(h, v)` its section's derivative (the lower arc's tangent
+/// (0.98114, 0.19334) at 2.561 mm per section, the upper's (1, 0) at 6.0543), and a small
+/// round takes `r^2 (tan(theta/2) - theta/2)` of the section; the loft's bend adds a share
+/// of the order of the radius (16 % at 1 mm, 0.1 % at 0.1 mm).
+#[test]
+fn an_edge_that_turns_smooth_at_its_end_takes_a_round_that_narrows_to_nothing() {
+    fixes();
+    let operand = || {
+        Body::from_smb(
+            include_bytes!("data/issue_44221_loft_cut_tangent_to_faces.smb").to_vec(),
+            false,
+        )
+        .unwrap()
+    };
+    let before = volume(&operand());
+    let length = det::hypot(6.024695, 11.0);
+    let steps = 2000_u32;
+    let share: f64 = (0..steps)
+        .map(|i| {
+            let s = (f64::from(i) + 0.5) / f64::from(steps);
+            let h = s * 2.561 * 0.98114 + (1.0 - s) * 6.0543;
+            let half = det::atan(s * 2.561 * 0.19334 / (h * 11.0 / length)) / 2.0;
+            det::tan(half) - half
+        })
+        .sum::<f64>()
+        * length
+        / f64::from(steps);
+    for r in [0.1, 0.2, 1.0] {
+        for (p, on_bottom) in [
+            ([3.0123475, 22.5, 10.0], true),
+            ([10.0, 22.5, 14.599382], false),
+        ] {
+            let b = operand();
+            let e = edge_at(&b, p);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{p:?} r {r}");
+            let took = before - volume(&b);
+            assert!(took > 0.0, "{p:?} r {r}: {took}");
+            if on_bottom {
+                let want = share * r * r;
+                assert!(
+                    (took / want - 1.0).abs() < 0.01 + 0.2 * r,
+                    "r {r}: {took} {want}"
+                );
+            }
+        }
+    }
+}
+
 /// Writes the operand and each blended body for the PR's pictures, when asked.
 #[test]
 #[ignore = "writes the bodies for the PR's pictures"]

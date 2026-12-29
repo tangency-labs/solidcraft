@@ -2559,6 +2559,26 @@ fn c3_make_intersector<'s>(
     Ok(fi)
 }
 
+/// Not upstream (#44221): whether the offsets' normals at the through point `at` are parallel
+/// to within `EFF_ZERO_RAD`, as `c6_compute_point_values` judges a tangent point.
+fn offsets_touch_at(
+    ops: &mut dyn FilletSolverOps,
+    cx: &Cx<'_>,
+    st: &CalcState,
+    at: TsRef,
+) -> Result<bool> {
+    use crate::intersect::surface_intersector::p1::SrfIndex;
+
+    let point = st.store.get(cx.fillets, at)?;
+    let (uv0, uv1) = (
+        point.uv_pos(SrfIndex::First),
+        point.uv_pos(SrfIndex::Second),
+    );
+    let n0 = offset_evaluate_normal(cx.k, ops, 0, uv0)?;
+    let n1 = offset_evaluate_normal(cx.k, ops, 1, uv1)?;
+    Ok(n0.cross(n1).length() < crate::math::EFF_ZERO_RAD)
+}
+
 /// The vertices a tip's rails run to.
 fn rail_far_ends(
     fillets: &FilletBrep,
@@ -2650,10 +2670,23 @@ fn c3_trace_start(
         // `check_and_fix_degeneracy` marks SM_IP_SINGULARITY, is such a tangency too: the
         // rails meet at the vertex there, so the offsets touch at the ball's centre and a
         // trace toward it runs past it.
-        if matches!(
+        //
+        // Not upstream (#44221): so is an end where the offsets' normals are parallel, however
+        // the corner that found it typed it (`compute_point_values` leaves every point a
+        // crossing): an edge along which the faces turn tangent at its end, as a loft's side
+        // that leaves a block's face. The offsets' other branch passes through it, and a trace
+        // toward it stops short. Both ends so leave the order as it is.
+        let typed_tangent = matches!(
             st.store.get(cx.fillets, end)?.point_type,
             IntersectionPointType::TangentPoint | IntersectionPointType::Singularity
-        ) {
+        );
+        let turns_tangent = !typed_tangent
+            && offsets_touch_at(ops, cx, st, end)?
+            && match st.tsect_pnts.first() {
+                Some(&first) if first != end => !offsets_touch_at(ops, cx, st, first)?,
+                _ => false,
+            };
+        if typed_tangent || turns_tangent {
             st.tsect_pnts.reverse();
             st.trace.dir = -st.pv_end[1];
             st.trace.reverse_tracing = true;
