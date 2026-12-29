@@ -426,13 +426,27 @@ pub(crate) fn locate_points_beside(
     points: &[([f64; 3], f64)],
 ) -> solidcore::Result<Vec<std::result::Result<Located, LocateFailure>>> {
     if points.len() <= POINTS_BESIDE {
-        return Ok(locate_points_with_tolerances(k, b, points));
+        return unless_stopped(locate_points_with_tolerances(k, b, points));
     }
     let lots = points.chunks(POINTS_BESIDE).collect();
     let located = crate::session::run_parallel(k, lots, |wk, lot| {
-        Ok(locate_points_with_tolerances(wk, b, lot))
+        unless_stopped(locate_points_with_tolerances(wk, b, lot))
     })?;
     Ok(located.into_iter().flatten().collect())
+}
+
+/// `located`, or the stop (a cancel, a spent work budget) that one of its points met. Every other
+/// failure stays its point's own.
+fn unless_stopped(
+    located: Vec<std::result::Result<Located, LocateFailure>>,
+) -> solidcore::Result<Vec<std::result::Result<Located, LocateFailure>>> {
+    let stop = located.iter().find_map(|l| match l {
+        Err(LocateFailure::Classify(e) | LocateFailure::Region(e)) if e.is_cancelled() => {
+            Some(e.clone())
+        }
+        _ => None,
+    });
+    stop.map_or(Ok(located), Err)
 }
 
 /// One point of [`locate_points`] through `classifier` at zone tolerance `tol`.
@@ -5028,6 +5042,27 @@ pub(crate) mod tests {
         for side in [true, false] {
             let there = |l: &Located| matches!(l, Located::InRegion { material: Some(m), .. } if *m == side);
             assert!(count(&there) > 0, "material: {side}");
+        }
+    }
+
+    /// A stopped call is an error of the whole check, for one lot of points and for many, never
+    /// an answer about a point.
+    #[test]
+    fn points_located_beside_each_other_stop_with_the_call() {
+        let block = make_box([0.0; 3], [8.0, 8.0, 8.0]).unwrap();
+        let brep = block.lock();
+        for count in [3, 5 * POINTS_BESIDE] {
+            let points = vec![([4.0, 4.0, 4.0], 0.0); count];
+            let stopped = session::run("test", |k| {
+                let token = solidcore::kernel::CancelToken::new();
+                token.cancel();
+                let before = k.cancel.replace(token);
+                let answer = locate_points_beside(k, &brep, &points);
+                k.cancel = before;
+                Ok(Some(answer.is_err_and(|e| e.is_cancelled())))
+            })
+            .unwrap();
+            assert_eq!(stopped, Some(true), "{count} points");
         }
     }
 
