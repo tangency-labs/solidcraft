@@ -1016,6 +1016,22 @@ fn tear_rip(
     Some((near_at, far_at, Relief::Tear { normal, offset }))
 }
 
+/// Which way the side of a panel runs at a bend's end, from the end of the panel's edge along its
+/// anchor (see [`outline_ends`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SideWay {
+    /// On across the panel's tangent line, its far end clear past it: the panel's outline leaves the
+    /// bend's band there, and all of the panel that lies past the zone's end in the band is the
+    /// corner the side cuts off between its tangent line and its anchor.
+    Across,
+    /// Beside a part of the panel that runs on past the bend's end: the side runs away from the bend
+    /// (an inside corner of the outline, such as a leg beside the edge), or steps back short of the
+    /// tangent line to an edge that runs on along the anchor.
+    BesideMore,
+    /// Neither: the panel has nothing past the end that the bend is to part from.
+    Ends,
+}
+
 /// Where a bend's free end at `end` along its anchors meets each panel's tangent line, `(a, b)`,
 /// for a panel whose outline ends there: the side beside the end of the panel's edge along its
 /// anchor nearest the bend's end, or, for a panel with no edge on its anchor (its sharp drawn
@@ -1023,11 +1039,9 @@ fn tear_rip(
 /// end on the anchor's line and reaches the band between that and the tangent line. The zone then
 /// carries on that side, as the blank does: a flange on a slanted edge continues the plate's
 /// edges beside it. `None` for a panel that runs on past the end, or ends square to it otherwise.
-/// With each, whether that side runs from the end of the panel's edge along its anchor on across
-/// its tangent line, its far end clear past it: the panel's outline then leaves the bend's band
-/// there, and all of the panel that lies past the zone's end in the band is the corner the side
-/// cuts off between its tangent line and its anchor.
-fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) -> (Option<(f64, bool)>, Option<(f64, bool)>) {
+/// With each, which way that side runs from the end of the panel's edge along its anchor (see
+/// [`SideWay`]).
+fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) -> (Option<(f64, SideWay)>, Option<(f64, SideWay)>) {
     let t = sheet.thickness;
     let (width, setback) = (bend.allowance(t, sheet.k_factor), bend.setback(t));
     let reach = (width.abs() + setback + t) * 4.0;
@@ -1037,7 +1051,8 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
     // A profile flange's leaning side leaves the bend's end on the outer sharp, this far in from
     // the `b` anchor where the bend turns away from the material.
     let past = anchor_past_outer_sharp(bend.toward_material, bend.angle, t);
-    let side = |an: &Anchor, into: Vec2, base: f64, sign: f64, tangent: f64, past: f64| -> Option<(f64, bool)> {
+    let inward = if end < b.len / 2.0 { 1.0 } else { -1.0 };
+    let side = |an: &Anchor, into: Vec2, base: f64, sign: f64, tangent: f64, past: f64| -> Option<(f64, SideWay)> {
         let region = &sheet.panels.get(an.panel)?.region;
         let flat = |p: Vec2| ((p - an.origin).dot(an.dir), base + sign * (p - an.origin).dot(into));
         // Each loop's segments in order, its lines laid out (a curve, `None`, has no line to
@@ -1096,14 +1111,26 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
             let (h0, h1) = (g0.1 - tangent, g1.1 - tangent);
             (h0 < 0.0) != (h1 < 0.0) && h0.abs() > tol && h1.abs() > tol
         };
-        let mut beside: Option<(f64, f64, bool)> = None;
+        let way = |across: bool| if across { SideWay::Across } else { SideWay::Ends };
+        // Whether the side from the anchor to `to` has more of the panel past the bend's end beside
+        // it: it runs away from the bend, or stops short of the tangent line where the outline's
+        // next line, to `then`, runs on past the end along the anchor.
+        let out = (base - tangent).signum();
+        let beside_more = |to: (f64, f64), then: Option<(f64, f64)>| {
+            (to.1 - base) * out > tol
+                || (to.1 - tangent) * out > tol && then.is_some_and(|then| (then.1 - to.1).abs() <= tol && (to.0 - then.0) * inward > tol)
+        };
+        let mut beside: Option<(f64, f64, SideWay)> = None;
         for segs in &lines {
             let n = segs.len();
             for (k, &(p, q)) in segs.iter().enumerate().filter_map(|(k, s)| s.as_ref().map(|s| (k, s))) {
                 if !(on_anchor(p) && on_anchor(q)) {
                     continue;
                 }
-                for (corner, next) in [(p, segs.get((k + n - 1) % n)), (q, segs.get((k + 1) % n))] {
+                let line = |i: usize| segs.get(i % n).copied().flatten();
+                let before = (line(k + n - 1).map(|(g0, _)| g0), line(k + 2 * n - 2).map(|(g0, _)| g0));
+                let after = (line(k + 1).map(|(_, g1)| g1), line(k + 2).map(|(_, g1)| g1));
+                for (corner, next, (to, then)) in [(p, segs.get((k + n - 1) % n), before), (q, segs.get((k + 1) % n), after)] {
                     // At the end: on it, or as far off it as the side's slant carries it from
                     // the `a` anchor's line to this one (a side laid on in the flat).
                     let Some(&Some((g0, g1))) = next else { continue };
@@ -1114,13 +1141,14 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
                         && beside.is_none_or(|(o, ..)| off < o)
                         && let Some(s) = meets((g0, g1))
                     {
-                        beside = Some((off, s, crosses((g0, g1))));
+                        let more = to.is_some_and(|to| beside_more(to, then));
+                        beside = Some((off, s, if more { SideWay::BesideMore } else { way(crosses((g0, g1))) }));
                     }
                 }
             }
         }
-        if let Some((_, s, across)) = beside {
-            return Some((s, across));
+        if let Some((_, s, way)) = beside {
+            return Some((s, way));
         }
         // Where the panel's edge runs on along its anchor either side of the end, no side of the
         // panel ends there on the anchor. A cut-out that only touches the edge at the end (one drawn
@@ -1129,7 +1157,6 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
         let runs_on = |(p, q): ((f64, f64), (f64, f64))| on_anchor(p) && on_anchor(q) && p.0.min(q.0) < end - tol && p.0.max(q.0) > end + tol;
         // Whether the panel's edge along its anchor comes from the bend and ends at `s`: a side of the
         // panel stands there. A cut-out beside the bend has the panel on its far side.
-        let inward = if end < b.len / 2.0 { 1.0 } else { -1.0 };
         let ends_at = |s: f64| {
             lines.iter().flatten().flatten().any(|&(p, q)| {
                 on_anchor(p) && on_anchor(q) && [(p, q), (q, p)].iter().any(|(at, other)| (at.0 - s).abs() <= tol && (other.0 - s) * inward > tol)
@@ -1167,7 +1194,8 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
         // past it), the side through the end bounds the panel there all the same: it crosses
         // the tangent line where it runs on across it.
         let on_the_anchor = if lines.iter().flatten().flatten().any(|&l| runs_on(l)) { None } else { through_at(base, false) };
-        on_the_anchor.or_else(|| if past > 0.0 { through_at(base - past, true) } else { None })
+        let through = on_the_anchor.or_else(|| if past > 0.0 { through_at(base - past, true) } else { None });
+        through.map(|(s, across)| (s, way(across)))
     };
     (side(&b.a, b.a.dir.perp(), 0.0, -1.0, -setback, 0.0), side(&b.b, -b.b.dir.perp(), width - 2.0 * setback, 1.0, width - setback, past))
 }
@@ -3930,14 +3958,20 @@ pub(crate) fn settle(
                     // tangent lines, and no bend relief is cut: no panel runs on. The zone's end
                     // is what the two sides make of it under the bend, carried into the zone
                     // square through the sheet (`Relief::Outline`).
-                    if let (Some((_, true)), Some((_, true))) = (n, f) {
+                    if let (Some((_, SideWay::Across)), Some((_, SideWay::Across))) = (n, f) {
                         slot.2 = Relief::Outline;
                     }
                     // A tear bend relief cuts nothing: the panel that runs on past the end parts
-                    // from the bend along it (see [`tear_slits`]).
+                    // from the bend along it (see [`tear_slits`]). So does a panel whose side stands at
+                    // the end with more of the panel beside it, such as a leg at an inside corner,
+                    // where the bend ends square (#43001). Where the zone's end leans, that side is
+                    // followed and no straight cut parts the two.
                     let shape = shaped(b.joint).unwrap_or(reliefs.shape);
-                    if matches!(slot.2, Relief::None) && matches!(shape, BendReliefShape::Tear) && n.is_none() != f.is_none() {
-                        torn.push((b.joint, e, n.is_none()));
+                    let more = |side: Option<(f64, SideWay)>| side.is_some_and(|(_, way)| way == SideWay::BesideMore);
+                    let square = (slot.0 - end).abs() <= tol && (slot.1 - end).abs() <= tol;
+                    let a_runs_on = if n.is_none() != f.is_none() { Some(n.is_none()) } else { (square && more(n) != more(f)).then(|| more(n)) };
+                    if let (Relief::None, BendReliefShape::Tear, Some(a_runs_on)) = (slot.2, shape, a_runs_on) {
+                        torn.push((b.joint, e, a_runs_on));
                     }
                 }
             }
@@ -6299,7 +6333,9 @@ impl SurfaceSheet {
     }
 
     /// Cut each bore in its panel's frame, keeping the body's face parts and identifying new
-    /// faces by the exact cut history and the drill that made them.
+    /// faces by the exact cut history and the drill that made them. A bore is its panel's alone:
+    /// where it runs out past a slanted rim that a bend was put on later, the bend stays whole
+    /// (#41520).
     fn bored(
         &self,
         mut body: Body,
@@ -6313,8 +6349,8 @@ impl SurfaceSheet {
             let Some(plane) = axis.normalized().and_then(|a| Plane::new(base, a.any_perp(), a.cross(a.any_perp()))) else { continue };
             let circle = Region2 { outer: Loop2::circle(Vec2::new(0.0, 0.0), b.radius), holes: Vec::new() };
             let (from, to) = (b.height.min(0.0), b.height.max(0.0));
-            let tool = solidcraft_kernel::extrude_planar_regions(&plane, std::slice::from_ref(&circle), from, to)?;
-            let tool_names = match (&b.source, tool.history().filter(|h| h.operands == 0)) {
+            let mut tool = solidcraft_kernel::extrude_planar_regions(&plane, std::slice::from_ref(&circle), from, to)?;
+            let mut tool_names = match (&b.source, tool.history().filter(|h| h.operands == 0)) {
                 (Some(source), Some(history)) => history
                     .faces
                     .iter()
@@ -6332,11 +6368,43 @@ impl SurfaceSheet {
                     .collect(),
                 _ => Vec::new(),
             };
+            for ground in self.ground_of_bends(b) {
+                let level = Plane::new(frame.shift, frame.x, frame.y).ok_or_else(|| DocError::Invalid("a bored panel has no plane".into()))?;
+                let ground = Region2 { outer: Loop2::polygon(&ground), holes: Vec::new() };
+                // Clear of the bore above and below, which lies inside the sheet's thickness.
+                let block = solidcraft_kernel::extrude_planar_regions(&level, std::slice::from_ref(&ground), 0.0, self.thickness)?;
+                tool = solidcraft_kernel::boolean(&tool, &block, solidcraft_kernel::BoolOp::Cut)?
+                    .ok_or_else(|| DocError::Invalid("a bore lies outside its panel".into()))?;
+                tool_names = crate::sheet::carried_from(&tool_names, &[], &tool);
+            }
             body = solidcraft_kernel::boolean(&body, &tool, solidcraft_kernel::BoolOp::Cut)?
                 .ok_or_else(|| DocError::Invalid("a bore takes the whole sheet".into()))?;
             names = crate::sheet::carried_from(&names, &tool_names, &body);
         }
         Ok((body, names))
+    }
+
+    /// The ground past the slanted rims bore `b` runs out of that bends on its panel take up, in
+    /// the panel's chart (see [`cad_geom::panel_drill::ground_past_rim`]).
+    fn ground_of_bends(&self, b: &crate::sheet::SheetBore) -> Vec<[Vec2; 4]> {
+        let hair = self.thickness * 1e-2;
+        self.sheet
+            .joints
+            .iter()
+            .filter_map(|j| match &j.kind {
+                JointKind::Bend(bend) => Some((j, bend.length, bend.setback(self.sheet.thickness))),
+                JointKind::Seam | JointKind::Rip(_) => None,
+            })
+            // The material of the joint's `a` panel lies on the left of its anchor, that of its `b`
+            // panel on the right.
+            .flat_map(|(j, length, setback)| {
+                let ends = |a: &Anchor| [a.origin, a.origin + a.dir * length];
+                let [b0, b1] = ends(&j.b);
+                [(j.a.panel, ends(&j.a), setback), (j.b.panel, [b1, b0], setback)]
+            })
+            .filter(|(panel, ..)| *panel == b.panel)
+            .filter_map(|(_, line, setback)| cad_geom::panel_drill::ground_past_rim(b.base, b.axis, b.height, b.radius, line, setback, hair))
+            .collect()
     }
 
     /// `body` with the sheet's recesses cut from it, each from its panel where `frames` put it.
@@ -6503,11 +6571,13 @@ impl SurfaceSheet {
         out
     }
 
-    /// Adds `cuts`, each with no width, to [`SurfaceSheet::slits`], as far as they run through
-    /// the flat's material.
+    /// Cuts the sides of flanges free only where material remains and no earlier slit
+    /// (including a tear made by `laid_out`) already parts it.
     fn cut_along(&mut self, cuts: Vec<[Vec2; 2]>) {
-        let cuts: Vec<[Vec2; 2]> = cuts.into_iter().flat_map(|s| in_material(&self.regions, s)).collect();
-        self.slits.extend(cuts);
+        for side in cuts.into_iter().flat_map(|s| in_material(&self.regions, s)) {
+            let left = solidcraft_feature_sheet_metal::flat::uncut_stretches(side, &self.slits);
+            self.slits.extend(left);
+        }
     }
 
     /// Keeps the flat `regions` of the development `dev` (joined from its `pieces`), with its
@@ -6753,7 +6823,7 @@ mod tests {
         use cad_values::Vec3;
         use solidcraft_feature_sheet_metal::{Anchor, Bend, Datum, Panel, Relief, Sheet, Tail, ZoneEnds};
 
-        use super::{BendEdge, outline_ends};
+        use super::{BendEdge, SideWay, outline_ends};
         let poly =
             |pts: &[(f64, f64)]| Region2 { outer: Loop2::polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>()), holes: Vec::new() };
         let flange = Panel { name: "flange".into(), region: poly(&[(0.0, 0.0), (15.0, -20.0), (100.0, -20.0), (100.0, 0.0)]), ..Panel::default() };
@@ -6791,7 +6861,7 @@ mod tests {
         };
         let starts_at_the_cut = read(&[(-3.0, 4.0), (0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (-45.0, 60.0)]);
         let cut_inside = read(&[(100.0, 0.0), (100.0, 60.0), (-45.0, 60.0), (-3.0, 4.0), (0.0, 0.0)]);
-        let near = |got: Option<(f64, bool)>, want: f64| got.is_some_and(|(s, across)| (s - want).abs() < 1e-9 && across);
+        let near = |got: Option<(f64, SideWay)>, want: f64| got.is_some_and(|(s, way)| (s - want).abs() < 1e-9 && way == SideWay::Across);
         assert!(near(starts_at_the_cut.0, -3.0) && near(starts_at_the_cut.1, 3.0), "{starts_at_the_cut:?}");
         assert_eq!(starts_at_the_cut, cut_inside);
     }
@@ -7053,6 +7123,21 @@ mod tests {
         let region =
             Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)]), holes: Vec::new() };
         crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region, &[], 1).unwrap().0
+    }
+
+    #[test]
+    fn side_cuts_keep_earlier_slits_and_skip_the_hole() {
+        let mut sheet = review_source_plate();
+        let p = Vec2::new;
+        sheet.regions = vec![Region2 {
+            outer: Loop2::polygon(&[p(0.0, 0.0), p(16.0, 0.0), p(16.0, 8.0), p(0.0, 8.0)]),
+            holes: vec![Loop2::polygon(&[p(8.0, 2.0), p(8.0, 6.0), p(12.0, 6.0), p(12.0, 2.0)])],
+        }];
+        let cut = |x, y| [p(x, 4.0), p(y, 4.0)];
+        sheet.slits = vec![cut(16.0, 14.0), cut(4.0, 2.0)];
+        // Only x = 0..8 and 12..16 are material. The last cut retraces part of the first.
+        sheet.cut_along(vec![cut(-8.0, 24.0), cut(7.0, 5.0)]);
+        assert_eq!(sheet.slits, [cut(16.0, 14.0), cut(4.0, 2.0), cut(0.0, 2.0), cut(4.0, 8.0), cut(12.0, 14.0)]);
     }
 
     #[test]

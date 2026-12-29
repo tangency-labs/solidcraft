@@ -1,1 +1,0 @@
-blend: a fillet over several bodies stops at far edges on each of them with Keep Edges, where every body but the first was rolled past

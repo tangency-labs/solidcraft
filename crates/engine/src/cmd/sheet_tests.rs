@@ -16546,6 +16546,145 @@ fn a_tear_is_cut_only_where_material_lies_on_both_sides() {
     assert_cuts(&cuts, &[[90.0, 27.5, 90.0, 30.0], [110.0, 27.5, 110.0, 30.0]], "in a hole");
 }
 
+/// A tear beside a leg is cut on either face and at every bend position (#43001: only a sharp up to a
+/// thickness inside the edge got its cut). A plate 160 x 30 whose leg stands past the inside corner at
+/// (20, 30); T 1, R 1, K 0.44, the flange 15 high from its outer sharp. The bend starts `start` inside
+/// the edge, takes BA = 1.44 x its angle, and the flat wall is 15 - 2 tan(angle / 2) long, so the cut
+/// runs from 0.5 inside the bend's start to 30 - start + BA + wall. Between two legs both ends are
+/// cut, and beside the stem of a T the one that stands at the stem. A plate with no leg has no cut.
+#[test]
+fn a_tear_beside_a_leg_is_cut_on_either_face_and_at_every_position() {
+    let leg = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
+    let half = |angle: f64| (angle.to_radians() / 2.0).det_tan();
+    let cut = |x: f64, angle: f64, start: f64| [x, 30.0 - start - 0.5, x, 30.0 - start + 1.44 * angle.to_radians() + 15.0 - 2.0 * half(angle)];
+    // Each angle and position, with how far inside the edge the bend starts.
+    let rows = [
+        (45.0, "inside", 2.0 * half(45.0)),
+        (90.0, "inside", 2.0),
+        (90.0, "tangent", 2.0),
+        (90.0, "middle", 1.0),
+        (90.0, "material_outside", 1.0),
+        (90.0, "outside", 0.0),
+        (120.0, "inside", 2.0 * half(120.0)),
+        (120.0, "middle", half(120.0)),
+        (120.0, "outside", 0.0),
+    ];
+    for z in [0, 1] {
+        for (angle, position, start) in rows {
+            let flange = json!({"edges": [[90, 30, z]], "height": 15, "angle": angle, "position": position});
+            let what = format!("face z {z}, {angle} deg, {position}");
+            assert_cuts(&torn_flat(&[&leg], flange)[0], &[cut(20.0, angle, start)], &what);
+        }
+        let on = |x: f64| json!({"edges": [[x, 30, z]], "height": 15});
+        let two_legs = [[0.0, 0.0], [160.0, 0.0], [160.0, 60.0], [140.0, 60.0], [140.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
+        assert_cuts(&torn_flat(&[&two_legs], on(90.0))[0], &[cut(20.0, 90.0, 2.0), cut(140.0, 90.0, 2.0)], &format!("two legs, z {z}"));
+        let stem = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [90.0, 30.0], [90.0, 60.0], [70.0, 60.0], [70.0, 30.0], [0.0, 30.0]];
+        assert_cuts(&torn_flat(&[&stem], on(120.0))[0], &[cut(90.0, 90.0, 2.0)], &format!("right of a stem, z {z}"));
+        assert_cuts(&torn_flat(&[&stem], on(30.0))[0], &[cut(70.0, 90.0, 2.0)], &format!("left of a stem, z {z}"));
+        let plate = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [0.0, 30.0]];
+        for position in ["inside", "middle", "outside"] {
+            let flange = json!({"edges": [[90, 30, z]], "height": 15, "position": position});
+            assert_cuts(&torn_flat(&[&plate], flange)[0], &[], &format!("no leg, z {z}, {position}"));
+        }
+    }
+}
+
+/// A set back flange whose bend starts nearer to the edge than its sharp steps the plate out to the
+/// sharp: beside the step the plate runs on past the bend's end, and the tear is cut from 0.5 inside
+/// the bend's start out to the plate's edge at y = 30. A bend that starts on the edge has no plate
+/// beside it.
+#[test]
+fn a_tear_beside_a_set_back_bend_is_cut_at_every_position() {
+    let plate = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [0.0, 30.0]];
+    let from = |y: f64| vec![[10.0, y, 10.0, 30.0], [150.0, y, 150.0, 30.0]];
+    for z in [0, 1] {
+        for (position, want) in [("inside", from(27.5)), ("middle", from(28.5)), ("material_outside", from(28.5)), ("outside", Vec::new())] {
+            let flange = json!({"edges": [[90, 30, z]], "height": 15, "position": position, "start_setback": 10, "end_setback": 10});
+            assert_cuts(&torn_flat(&[&plate], flange)[0], &want, &format!("face z {z}, {position}"));
+        }
+    }
+}
+
+/// The plate and leg of [`a_tear_beside_a_leg_is_cut_on_either_face_and_at_every_position`] with the
+/// tear rule and no flange yet.
+fn plate_with_a_leg_that_tears(s: &mut Session) {
+    run(
+        s,
+        "sheet.manage_rules",
+        json!({"name": "R", "thickness": "1 mm", "k_factor": 0.44, "bend_radius": "1 mm",
+        "relief_width": "1 mm", "relief_depth": "0.5 mm", "bend_relief_shape": "tear", "active": true}),
+    );
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [160, 0], [160, 30], [20, 30], [20, 60], [0, 60]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"type": "base", "sketch": "Base", "body_name": "Sheet"}));
+}
+
+/// A tear takes no metal, and a sheet with one beside a leg still splits into two sheets. The plate is
+/// 160 x 30 and its leg 20 x 30, 1 thick; a flange 15 high takes 2 of the plate and adds the bend,
+/// 0.75π for each mm, and 13 of wall. Cut at x = 90, the left piece keeps the leg, 70 of the flange and
+/// the tear; the right one is 70 wide and has none.
+#[test]
+fn a_sheet_torn_beside_a_leg_keeps_its_volume_and_splits_into_two_sheets() {
+    let across = 0.75 * PI + 13.0;
+    for z in [0, 1] {
+        let mut s = Session::default();
+        plate_with_a_leg_that_tears(&mut s);
+        run(&mut s, "sheet.flange", json!({"edges": [[90, 30, z]], "height": 15}));
+        let whole = 160.0 * 30.0 + 20.0 * 30.0 + 140.0 * (across - 2.0);
+        assert!((volume(&mut s) - whole).abs() < 1e-3, "z {z}: {} vs {whole}", volume(&mut s));
+        run(&mut s, "solid.split_body", json!({"body": "Sheet", "plane": {"origin": [90, 0, 0], "normal": [1, 0, 0]}}));
+        assert!(no_errors_or_warnings(&s), "z {z}: {:?}", s.model.results);
+        let mut flats: Vec<(f64, usize)> = Vec::new();
+        for body in ["Sheet", "Sheet (1)"] {
+            let f = run(&mut s, "sheet.flat_pattern", json!({"body": body}));
+            flats.push((flat_area(&f), f["slits"].as_array().map_or(0, Vec::len)));
+        }
+        flats.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The flat's bend takes 0.72π.
+        let right = 70.0 * (28.0 + 0.72 * PI + 13.0);
+        assert!((flats[0].0 - right).abs() < 1e-3 && flats[0].1 == 0, "z {z}: {flats:?} vs {right}");
+        assert!((flats[1].0 - right - 20.0 * 60.0).abs() < 1e-3 && flats[1].1 == 1, "z {z}: {flats:?}");
+    }
+}
+
+/// A profile flange whose sides lean in beside a leg builds with a tear on the lower face as it did
+/// before that end was found to be torn (#43001): the bend's end leans there and no straight cut parts
+/// it. The profile is 140 wide on the edge and 130 at 15, so 2/3 narrower for each mm up from the outer
+/// sharp: the wall from 2 to 15 holds 13 x 140 - (15² - 2²) / 3, and the bend, narrowed by 2/3 on
+/// average, 0.75π x (140 - 2/3).
+#[test]
+fn a_leaning_profile_flange_beside_a_leg_still_builds_with_a_tear() {
+    let mut s = Session::default();
+    plate_with_a_leg_that_tears(&mut s);
+    let plane = json!({"origin": [0, 30, 1], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "Shape"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [160, 0], [155, 15], [25, 15]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"edges": [[90, 30, 0]], "height": 1, "profile": "Shape"}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    let want = 160.0 * 28.0 + 20.0 * 32.0 + 13.0 * 140.0 - 221.0 / 3.0 + 0.75 * PI * (140.0 - 2.0 / 3.0);
+    assert!((volume(&mut s) - want).abs() < 1e-3, "{} vs {want}", volume(&mut s));
+}
+
+/// `sheet-tear-beside-a-leg-0.76.0.sc`, saved by the released SolidCraft 0.76.0, holds the plate and leg
+/// of [`a_tear_beside_a_leg_is_cut_on_either_face_and_at_every_position`] with the flange on the lower
+/// face, whose flat had no cut beside the leg. Opened, the flat has it, from y = 27.5 to
+/// 28 + 0.72π + 13, and the body is the same: nothing is said to have come out differently.
+#[test]
+fn a_flat_saved_by_0_76_0_without_its_tear_beside_a_leg_gets_it_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-tear-beside-a-leg-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    let whole = 160.0 * 30.0 + 20.0 * 30.0 + 140.0 * (0.75 * PI + 11.0);
+    assert!((volume(&mut s) - whole).abs() < 1e-3, "{} vs {whole}", volume(&mut s));
+    let slits: Vec<[[f64; 2]; 2]> = serde_json::from_value(flat(&mut s)["slits"].clone()).unwrap_or_default();
+    let cuts: Vec<[cad_values::Vec2; 2]> = slits.into_iter().map(|c| c.map(|p| cad_values::Vec2::new(p[0], p[1]))).collect();
+    assert_cuts(&cuts, &[[20.0, 27.5, 20.0, 41.0 + 0.72 * PI]], "saved by 0.76.0");
+}
+
 /// The cut between two segments of an edge that turn opposite ways, with no tear, leaves out the side
 /// of a hole that lies on it (#39416). A plate 60 x 40, T 1, R 1, K 0.44, its edge at x = 60 split at
 /// y = 20 into two walls 15 high: one up from z = 0 (y 0 … 20), one down from z = 1 (y 20 … 40). The
@@ -18196,7 +18335,8 @@ fn a_hem_clear_of_an_edge_bend_or_on_a_folds_flat_does_not_warn() {
 /// them where it comes down past 20 mm. Each tool that folds metal off an edge was silent there. It
 /// builds what was asked, as before, and says where the metal runs through: in an end wall (its y
 /// within the 0.6 mm at either end), below its top. The same metal kept short of the end walls, or
-/// turned away from them, says nothing.
+/// turned away from them, says nothing. Nor does a flange turned down through them: it is notched
+/// at both (#41347), and nothing crosses.
 #[test]
 fn metal_folded_down_through_another_wall_says_where() {
     let tray = |more: &[(&str, Value)]| {
@@ -18218,7 +18358,7 @@ fn metal_folded_down_through_another_wall_says_where() {
             run(&mut s, id, p.clone());
         }
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{more:?}: {:?}", s.model.results);
-        s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default()
+        s
     };
     let inward = ("sheet.flange", json!({"edges": [[0.6, 150, 25]], "height": 10}));
     let down = |height: f64, flip: bool| ("sheet.flange", json!({"edges": [[10, 150, 24.4]], "height": height, "angle": "45 deg", "flip": flip}));
@@ -18233,7 +18373,7 @@ fn metal_folded_down_through_another_wall_says_where() {
         ]
     };
     let cases = [
-        ("a 10 mm flange turned down 45 degrees", vec![inward.clone(), down(10.0, false)], true),
+        ("a 10 mm flange turned down 45 degrees", vec![inward.clone(), down(10.0, false)], false),
         ("a 4 mm one", vec![inward.clone(), down(4.0, false)], false),
         ("one turned up", vec![inward.clone(), down(10.0, true)], false),
         ("a 10 mm hem on the inside", vec![hem(10.0, false)], true),
@@ -18243,8 +18383,12 @@ fn metal_folded_down_through_another_wall_says_where() {
         ("a path 3 mm down", path(21.4), false),
     ];
     for (what, steps, through) in cases {
-        let said = tray(&steps);
+        let mut s = tray(&steps);
+        let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
         assert_eq!(said.contains(solidcraft_doc::RUNS_THROUGH), through, "{what}: {said:?}");
+        if what == "a 10 mm flange turned down 45 degrees" {
+            assert_eq!(face_crossings(&mut s), 0, "{what}");
+        }
         if through {
             let at = said.split_once("near (").and_then(|(_, rest)| rest.split_once(')')).map(|(at, _)| at).unwrap_or_default();
             let at: Vec<f64> = at.split(", ").filter_map(|x| x.parse().ok()).collect();
@@ -19805,4 +19949,177 @@ fn a_flange_beside_a_cut_with_a_rounded_corner_keeps_the_strip() {
             holds(&mut s, "rebuilt", expected(4.5), 2);
         }
     }
+}
+
+/// The rule of the lipped sheets below, 1.5 thick with R 1.5 (setback 3 at 90 degrees), and the gap
+/// a mitred corner keeps a flange off the wall beside it: 1.5/√2.
+const LIP_T: f64 = 1.5;
+const LIP_GAP: f64 = LIP_T * FRAC_1_SQRT_2;
+
+/// A contour flange 80 wide over `points` (y, z), its lines l1, l2, … .
+fn lipped(points: &[[f64; 2]]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S15", "thickness": LIP_T, "bend_radius": 1.5, "k_factor": 0.44, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+    let curves: Vec<String> = (1..points.len()).map(|i| format!("l{i}")).collect();
+    run(&mut s, "sketch.line", json!({"points": points, "ids": curves}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": curves, "distance": 80}));
+    s
+}
+
+/// The wall at y = -16 up to z = 70, the web over it and a lip at y = 0 down to z = 58.
+const LIP: [[f64; 2]; 4] = [[0.0, 58.0], [0.0, 70.0], [-16.0, 70.0], [-16.0, 0.0]];
+
+fn wall_end_flange(s: &mut Session, x: &[f64], height: f64, position: &str) {
+    let edges: Vec<Value> = x.iter().map(|&x| json!([x, -16, 35])).collect();
+    run(s, "sheet.flange", json!({"type": "edge", "edges": edges, "height": height, "angle": 90, "position": position}));
+}
+
+/// How often the model's faces run through each other.
+fn face_crossings(s: &mut Session) -> usize {
+    run(s, "diagnostics.validation", json!({"prove": true}))["crossings"].as_array().map_or(0, Vec::len)
+}
+
+/// The blank's area, its cut-outs left out, off the sheet's own flat.
+fn blank_area(s: &Session) -> f64 {
+    s.model.state().surface_sheets.last().map_or(f64::NAN, |sheet| sheet.regions.iter().map(|r| r.area()).sum())
+}
+
+/// What a notch round the lip of [`LIP`] takes of a flange that reaches to `y`, up to the mitre's
+/// line z = 70 - g, by hand. The lip's metal is y 0 to 1.5, z 58 to 68.5; its bend the quarter ring
+/// from 1.5 to 3 round (-1.5, 68.5). With the gap g, the notch is the rectangle y from -g to
+/// 1.5 + g over z from 58 - g to 68.5, and above it what lies between the circles of radius
+/// 1.5 - g and 3 + g round (-1.5, 68.5), up to the mitre's line: which is 1.5 - g over the centre,
+/// so it touches the inner circle there.
+#[allow(clippy::disallowed_methods, reason = "the expected area, by hand")]
+fn lip_notch(y: f64) -> f64 {
+    let (g, low) = (LIP_GAP, 1.5 - LIP_GAP);
+    let out = 3.0 + g;
+    let below = (y.min(1.5 + g) + g).max(0.0) * (10.5 + g);
+    // Over the centre's level: the strip `low` high from the centre to `y`, less the quarter disc
+    // of radius `low`, and, where `y` lies past the outer circle, less what is outside that.
+    let reach = |h: f64| (out * out - h * h).sqrt().min(y + 1.5) - (low * low - h * h).max(0.0).sqrt();
+    below + simpson(reach, 0.0, low, 20_000)
+}
+
+/// #41347: a flange `inside` on the end of a contour flange's wall ran through the lip, one bend
+/// past the web it is trimmed against. It leaves out the lip and its bend with the gap it keeps from
+/// the web, and is as it was where it doesn't reach them.
+///
+/// The flange's metal is x 78.5 to 80, y from -17.5 to h - 17.5, z 0 to 70 - g: each mm of height
+/// adds 1.5 (70 - g) mm³. The inside of the lip's bend curves back past the lip's inner face (y = 0):
+/// at the flange's top, 1.5 - g over the bend's centre, it stands at y = -0.066, which the flange
+/// reaches at h = 17.434. At 17.4 it is clear of both; at 17.5 it crosses the bend and only touches
+/// the lip, and keeps the gap from the two.
+#[test]
+fn an_inside_flange_on_a_contour_flanges_wall_keeps_clear_of_its_lip() {
+    let build = |h: f64, position: &str| {
+        let mut s = lipped(&LIP);
+        wall_end_flange(&mut s, &[80.0], h, position);
+        assert!(no_errors_or_warnings(&s), "{position} {h}: {:?}", s.model.results);
+        assert_eq!(face_crossings(&mut s), 0, "{position} {h}");
+        s
+    };
+    let per_mm = LIP_T * (70.0 - LIP_GAP);
+    let low = build(10.0, "inside");
+    let (volume_10, area_10) = (exact_volume(&low), blank_area(&low));
+    for (h, notch) in
+        [(14.0, 0.0), (17.0, 0.0), (17.4, 0.0), (17.5, lip_notch(0.0)), (18.5, lip_notch(1.0)), (20.0, lip_notch(2.5)), (25.0, lip_notch(7.5))]
+    {
+        let s = build(h, "inside");
+        let want = volume_10 + (h - 10.0) * per_mm - LIP_T * notch;
+        let got = exact_volume(&s);
+        assert!((got - want).abs() < 1e-4, "{h}: {got} vs {want}");
+        let (want, got) = (area_10 + (want - volume_10) / LIP_T, blank_area(&s));
+        assert!((got - want).abs() < 1e-4, "{h}: the blank is {got}, not {want}");
+        assert_eq!(s.model.state().surface_sheets.last().map(|x| x.regions.len()), Some(1), "{h}: one blank");
+    }
+    // Outside, the flange stands past the end of the lip and never reaches it.
+    let (a, b) = (exact_volume(&build(10.0, "outside")), exact_volume(&build(25.0, "outside")));
+    assert!((b - a - 15.0 * per_mm).abs() < 1e-4, "outside: {b} vs {a}");
+}
+
+/// The same flange elsewhere: on both ends of the wall, in one feature and in two, each notched for
+/// itself; `tangent`, which at 90 degrees stands where `inside` does; `middle` and
+/// `material_outside`, whose metal starts at x = 80 and only touches the lip's end, but beside which
+/// the lip's bend gets the rule's bend relief once the flange passes it, 1.5 past the web's end at
+/// 80 - g (a quarter ring from 1.5 to 3; in the flat, the bend's allowance π/2 (1.5 + 0.44 · 1.5)); on a wall with a
+/// lip at its foot too, two notches; and beside a lip bent the other way, which is not in its way.
+/// Each mm of height adds 1.5 mm³ for each mm of the flange's length: 70 - g, with the second web
+/// 70 - 2g, and beside the lip bent away 67, as the flange ends at that bend's tangent line, 3 in.
+#[test]
+fn a_flange_keeps_clear_of_a_lip_at_each_end_and_in_each_position() {
+    let far = |x: f64| [[x, 58.0], [x, 70.0], [-16.0, 70.0], [-16.0, 0.0]];
+    let two_lips = [[0.0, 58.0], [0.0, 70.0], [-16.0, 70.0], [-16.0, 0.0], [0.0, 0.0], [0.0, 12.0]];
+    let (near, away) = (far(0.0), far(-32.0));
+    let both: &[&[f64]] = &[&[0.0, 80.0]];
+    let in_two: &[&[f64]] = &[&[80.0], &[0.0]];
+    let one: &[&[f64]] = &[&[80.0]];
+    let web = 70.0 - LIP_GAP;
+    let cases: [(&str, &[[f64; 2]], &[&[f64]], &str, f64, f64); 7] = [
+        ("both ends", &near, both, "inside", 2.0 * web, 2.0),
+        ("both ends, two features", &near, in_two, "inside", 2.0 * web, 2.0),
+        ("tangent", &near, one, "tangent", web, 1.0),
+        ("middle", &near, one, "middle", web, 0.0),
+        ("material outside", &near, one, "material_outside", web, 0.0),
+        ("two lips", &two_lips, one, "inside", 70.0 - 2.0 * LIP_GAP, 2.0),
+        ("a lip bent away", &away, one, "inside", 67.0, 0.0),
+    ];
+    for (name, points, features, position, length, notches) in cases {
+        let build = |h: f64| {
+            let mut s = lipped(points);
+            for x in features {
+                wall_end_flange(&mut s, x, h, position);
+            }
+            assert!(no_errors_or_warnings(&s), "{name} {h}: {:?}", s.model.results);
+            assert_eq!(face_crossings(&mut s), 0, "{name} {h}");
+            (exact_volume(&s), blank_area(&s))
+        };
+        let ((v0, a0), (v1, a1)) = (build(10.0), build(25.0));
+        let added = 15.0 * length - notches * lip_notch(7.5);
+        let relief = if matches!(position, "middle" | "material_outside") { 1.5 + LIP_GAP } else { 0.0 };
+        let (area, metal) = (added - FRAC_PI_2 * 2.16 * relief, LIP_T * added - PI / 4.0 * 6.75 * relief);
+        assert!((a1 - a0 - area).abs() < 1e-4, "{name}: the blank grows by {}, not {area}", a1 - a0);
+        assert!((v1 - v0 - metal).abs() < 1e-4, "{name}: {} vs {metal}", v1 - v0);
+    }
+}
+
+/// Where a notch can't be cut the flange is built as drawn, and a warning names the wall. Leaning in
+/// at 120 degrees it meets the lip on a slant. And in a sheet 2 thick with R 0.5 the lip is so
+/// near the wall that its gap, 2/√2, reaches past y = -15.5, where the flange's bend ends: with the
+/// lip's metal at y -14.5 to -12.5 over z 20 to 30 the notch would take part of the flange off its
+/// bend; with the lip as long as the wall it would leave nothing, which is refused.
+#[test]
+fn a_flange_through_a_wall_it_cannot_clear_says_which() {
+    let mut s = lipped(&LIP);
+    let flange = |h: f64, z: f64, angle: f64| json!({"type": "edge", "edges": [[80, -16, z]], "height": h, "angle": angle, "position": "inside"});
+    run(&mut s, "sheet.flange", flange(25.0, 35.0, 120.0));
+    let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(said.contains("the flange runs through the wall"), "{said}");
+
+    let narrow = |low: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "S20", "thickness": 2, "bend_radius": 0.5, "k_factor": 0.44, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+        run(&mut s, "sketch.line", json!({"points": [[-14.5, low], [-14.5, 30], [-16, 30], [-16, 0]], "ids": ["l1", "l2", "l3"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": ["l1", "l2", "l3"], "distance": 80}));
+        s
+    };
+    // 3 high, it ends at y = -15, short of the lip; each mm more adds 2 (30 - 2/√2) mm³.
+    let build = |h: f64| {
+        let mut s = narrow(20.0);
+        run(&mut s, "sheet.flange", flange(h, 15.0, 90.0));
+        let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        (exact_volume(&s), said.contains("the flange runs through the wall"))
+    };
+    let ((low, quiet), (high, warned)) = (build(3.0), build(6.0));
+    assert!(!quiet && warned);
+    assert!((high - low - 3.0 * 2.0 * (30.0 - 2.0 * FRAC_1_SQRT_2)).abs() < 1e-3, "{high} vs {low}");
+
+    let mut s = narrow(0.0);
+    let refused = s.execute("sheet.flange", &flange(6.0, 15.0, 90.0)).err().map(|e| e.to_string());
+    let said = refused.or_else(|| s.model.results.last().and_then(|r| r.error.clone())).unwrap_or_default();
+    assert!(said.contains("leaves nothing of it past its bend"), "{said}");
 }
