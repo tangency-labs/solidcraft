@@ -1967,6 +1967,7 @@ plain!(
     Vec<u8>,
     Vec<usize>,
     Vec<solidcore::query::brep::FaceHit>,
+    Vec<solidcore::eval::pcurve::LoopArea>,
     Vec<Vec<[f64; 3]>>,
     Brep,
 );
