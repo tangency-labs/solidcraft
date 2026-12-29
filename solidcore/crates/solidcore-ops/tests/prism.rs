@@ -14,7 +14,6 @@ mod common;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
-use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::plane_section_regions_within;
 use solidcore_ops::prism::section_measure;
@@ -25,9 +24,10 @@ use solidcore_ops::prism::{
     FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{
-    blend, make_box, make_cone, make_cylinder, make_sphere, make_torus, session, Blend, Body,
-    BooleanOp, CheckLevel, Corners, Error,
+    blend, make_box, make_cone, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel,
+    Corners, Error,
 };
+use solidcore_ops::{make_sphere, make_torus};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 fn all_fixes() {
@@ -3885,7 +3885,9 @@ fn a_plane_holding_a_step_of_the_body_sections_the_material_beside_it_too() {
         ),
     ];
     for (name, tool, op, z, expected) in cases {
-        let body = boolean(plate(), tool, op).unwrap().unwrap();
+        let body = solidcore_ops::boolean::boolean(plate(), tool, op)
+            .unwrap()
+            .unwrap();
         let cut = plane_section_regions(&body, &level(z), 1e-6)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let found = cut.iter().map(area).sum::<f64>();
@@ -3904,7 +3906,9 @@ fn a_plane_holding_a_step_of_an_elliptic_plate_sections_all_of_it() {
     };
     let plate = extrude_planar_regions(&Plane::XY, &[outline], 0.0, 4.0).unwrap();
     let boss = make_cylinder([2.0, 0.5, 1.0], 2.5, 6.0).unwrap();
-    let body = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    let body = solidcore_ops::boolean::boolean(plate, boss, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
     let cut = plane_section_regions(&body, &level(4.0), 1e-6).unwrap();
     let found = cut.iter().map(area).sum::<f64>();
     assert!((found - 45.0 * PI).abs() < 1e-6, "{found}");
@@ -3969,7 +3973,9 @@ fn a_plane_touching_a_body_adds_and_takes_no_area() {
     }
     let block = make_box([-14.0, -14.0, -6.0], [28.0, 28.0, 6.0]).unwrap();
     let ring = make_torus([0.0; 3], 8.0, 2.0).unwrap();
-    let grooved = boolean(block, ring, BooleanOp::Subtract).unwrap().unwrap();
+    let grooved = solidcore_ops::boolean::boolean(block, ring, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
     let cut = plane_section_regions(&grooved, &level(-2.0), 1e-6).unwrap();
     let found = cut.iter().map(area).sum::<f64>();
     assert!((found - 784.0).abs() < 1e-6, "{found}");
