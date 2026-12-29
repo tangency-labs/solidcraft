@@ -245,6 +245,12 @@ sketches start with the choice you made last, in other designs and after a resta
 you already have keeps its own choice. Outside a sketch, **Grid** in the view bar's **Display**
 menu decides: with it off, selecting a plane shows no grid either.
 
+With **Snap** on, a point that lines up with nothing else lands on the grid, whose spacing follows
+the zoom. To keep one spacing at every zoom, switch on **Fixed snap step** under **More** and set
+the **Snap step**, say 0.5 mm: points then land on multiples of it, counted from the sketch's
+origin, and the arrows of the sketch's Move/Copy take the same step. The grid on screen stays as it
+is. The step is kept for your next sketches until you switch it off.
+
 The Sketch Palette's **Construction Geometries** option hides construction curves while you
 work. A hidden construction curve cannot be picked by a click or by a box. Nothing invisible
 is selectable. The option belongs to one sketch and is saved with the design. Centerlines are

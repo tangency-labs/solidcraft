@@ -911,7 +911,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                     let step = crate::sketch_move_ui::grid_step(app, grid_ctx);
                     crate::gizmo::show_with_snap(ui, painter, proj, sketch_move_id, &t, (step > 0.0).then_some(step))
                 } else {
-                    crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, snap_step(app.cam.half_height(), grid_ctx))
+                    crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, crate::sketch_move_ui::arrow_step(app, grid_ctx))
                 };
                 if let Some(g) = drag {
                     dragged = !anchor_mode && crate::dialogs_move::show_handle_value(&mut d, g.handle);

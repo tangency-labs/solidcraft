@@ -13641,6 +13641,9 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     } else if ss.sketch.view.no_snap {
         // With Snap off (Sketch Palette) the point is where the cursor is.
         (lp, None)
+    } else if let Some(step) = crate::prefs::sketch_snap_step(&app.preferences) {
+        // On the user's own step, the same at every zoom (#2604).
+        (solidcraft_engine::view::sketch_grid_lattice(lp, step), None)
     } else if app.preferences.sketch_snap_to_visible_grid {
         // On the lines the grid draws. The lattice is that same step, so a point between crossings
         // lands on the nearest one (#7114).

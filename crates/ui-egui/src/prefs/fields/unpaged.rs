@@ -205,6 +205,10 @@ macro_rules! unpaged_preferences {
             /// resets it. The point keeps plain coordinates: moving, reloading or deleting the cloud
             /// leaves it where it is. Off (the default): clouds take no snap.
             sketch_snap_to_point_clouds: bool = false;
+            /// The step, in millimetres, a sketch's points snap to instead of the drawn grid, whatever the
+            /// zoom (#2604). Set in the Sketch Palette under More and kept for the next sketch; no
+            /// Preferences page shows or resets it. Zero (the default): the step follows the drawn grid.
+            sketch_snap_step_mm: f64 = 0.0;
             /// The variant last started in each split tool family (Rectangle, Circle, Arc, Slot, Polygon, Line,
             /// Spline): the family's button and shortcut start it again (`sketch_families`).
             sketch_variants: crate::sketch_families::Choices = crate::sketch_families::Choices::default();

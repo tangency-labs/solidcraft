@@ -7,7 +7,7 @@
 //! Done leaves the running tool, and Finish Sketch stays on the ribbon. Toggles run `sketch.options`, line types
 //! `sketch.construction` / `sketch.centerline`. Under Snap, in a design with a point cloud,
 //! Snap to point clouds is a drawing mode kept as a preference (`sketch_snap_to_point_clouds`,
-//! #14352), not with the sketch.
+//! #14352), not with the sketch. So is the fixed snap step under More (`sketch_snap_step_mm`, #2604).
 //!
 //! The line type is also a drawing mode: with nothing selected, Construction (or X) makes what
 //! is drawn next construction geometry until it is switched back.
@@ -675,6 +675,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let has_clouds = !app.session.doc.point_clouds.is_empty();
     let cloud_snap = app.preferences.sketch_snap_to_point_clouds;
     let mut cloud_snap_clicked = false;
+    // A snap step of the user's own (#2604): kept for the next sketch, like the snap modes.
+    let snap_step = crate::prefs::sketch_snap_step(&app.preferences);
+    let mut chosen_snap_step = None;
+    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, 0.0);
+    let drawn_step = solidcraft_engine::view::sketch_grid_step_with(app.cam.half_height(), grid_ctx).0;
+    let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
     // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
@@ -997,6 +1003,25 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 picks_inside,
                 tr!("ui.palette_picks_inside_sketch_tip"),
             );
+            if crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "fixed_snap_step",
+                tr!("ui.palette_fixed_snap_step"),
+                snap_step.is_some(),
+                tr!("ui.palette_fixed_snap_step_tip"),
+            ) {
+                // Switched on, it starts at the spacing of the lines on screen, so nothing jumps.
+                chosen_snap_step = Some(if snap_step.is_some() { 0.0 } else { drawn_step });
+            }
+            if let Some(mut step) = snap_step {
+                crate::ui_kit::row(ui, tr!("ui.palette_snap_step"), |ui| {
+                    let field = crate::ui_kit::bounded_length_field(ui, &mut step, &units, decimals, crate::prefs::SKETCH_SNAP_STEP_MM, 0.1);
+                    crate::scenario::publish_target("sketch_palette:snap_step", field.rect);
+                    if field.changed() {
+                        chosen_snap_step = Some(step);
+                    }
+                });
+            }
             for &(key, label) in TOGGLES {
                 if !["show_constraints", "show_dimensions", "show_points", "snap"].contains(&key)
                     && crate::ui_kit::checkbox_row(ui, key, option_label(label), shown(key))
@@ -1097,6 +1122,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     if set.is_none() && slice_changed {
         set = Some(("slice".into(), !opts.slice));
+    }
+    if let Some(step) = chosen_snap_step {
+        app.preferences.sketch_snap_step_mm = step;
     }
     if cloud_snap_clicked {
         app.preferences.sketch_snap_to_point_clouds = !cloud_snap;
@@ -1299,6 +1327,29 @@ mod tests {
         h.call("ui.set", json!({"perspective": false}));
         h.call("ui.set", json!({"layout": "docked"}));
         assert!(h.app.ui.dimension_hide_design_unit, "ui.set keeps the palette's display choice");
+    }
+
+    /// #2604: the fixed snap step is off at first, starts at the spacing of the lines on screen, and
+    /// its field is there only while it is on.
+    #[test]
+    fn fixed_snap_step_is_a_palette_option_that_starts_at_the_drawn_grid() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.preferences.sketch_snap_step_mm, 0.0);
+        let more = scroll_into_options(&mut h, "sketch_palette:options_fold");
+        h.call("ui.click", json!({"x": more.x, "y": more.y}));
+        h.settle();
+        assert!(crate::scenario::rect_of("sketch_palette:snap_step").is_none(), "no field while the step is automatic");
+        let drawn = solidcraft_engine::view::sketch_grid_step(h.app.cam.half_height()).0;
+        for on in [true, false] {
+            let at = scroll_into_options(&mut h, "sketch_palette:toggle:fixed_snap_step");
+            h.call("ui.click", json!({"x": at.x, "y": at.y}));
+            h.settle();
+            assert_eq!(h.app.preferences.sketch_snap_step_mm, if on { drawn } else { 0.0 });
+            assert_eq!(crate::scenario::rect_of("sketch_palette:snap_step").is_some(), on);
+        }
     }
 
     #[test]
