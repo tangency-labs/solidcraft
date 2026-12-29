@@ -5541,6 +5541,60 @@ fn a_round_face_picked_as_an_axis_where_two_faces_touch_is_the_clicked_face() {
     assert_eq!(axis["name"], json!(name), "the axis names the clicked face: {axis}");
 }
 
+/// #35622: a 90 x 68 x 6 plate with its long side drawn as two lines that meet at x = 10, 3.8e-8 mm off straight, and
+/// a Rib and a Coil along that side's bottom edge, picked at x = 40. Once the right corner moves up by 3, each is
+/// where it is in a plate drawn so from the start: along the sloped piece, not along the straight one.
+#[test]
+fn a_rib_and_a_coil_along_an_edge_of_a_merged_side_stay_on_the_piece_picked() {
+    let made = |corner: f64, command: &str| {
+        let mut h = Harness::new();
+        let joint = -44.000000038;
+        let outline = json!([[45, corner], [10, joint], [-45, -44], [-45, 24], [10, 24], [45, 24]]);
+        h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+        h.app.run("sketch.line", json!({"points":outline,"closed":true})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,joint],[10,24]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":"S","profiles":"all","distance":6,"operation":"new","body_name":"Plate"})).unwrap();
+        let across = json!({"origin":[30,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]});
+        let sketch = h.app.run("sketch.create", json!({"plane":across,"name":"R"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points":[[50,0],[60,0]],"ids":["r1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let point = Vec3::new(40.0, -44.0 + (corner + 44.0) * 30.0 / 35.0, 0.0);
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let (index, _) = state.body("Plate").unwrap().body.nearest_edge(point, 1e-3).unwrap().unwrap();
+        let mut d = Dialog::for_command(&h.app, command).unwrap();
+        if let Kind::Rib { direction, depth, new_body, .. } = &mut d.kind {
+            (*direction, *depth, *new_body) = (2, "5 mm".into(), true);
+            d.inputs[0].items = vec![Sel::SketchCurve { id: "r1".into(), sketch: Some(sketch) }];
+            // The form adds this row once the direction is an axis or edge.
+            d.inputs.push(SelInput::new("Direction", AXES | EDGES, false));
+        }
+        d.inputs[1].items = vec![Sel::Edge { body: "Plate".into(), index, point }];
+        let (command, mut params) = apply_commands(&h.app, &d).unwrap().remove(0);
+        if command == "solid.coil" {
+            for (key, value) in [("diameter", 40), ("section_size", 2), ("pitch", 8), ("revolutions", 2)] {
+                params[key] = json!(value);
+            }
+        }
+        params["body_name"] = json!("New");
+        h.app.run(&command, params).unwrap();
+        h
+    };
+    let bounds = |h: &Harness| {
+        let bounds = h.app.session.model.state().body("New").unwrap().body.exact_bounds().unwrap();
+        (bounds.min, bounds.max)
+    };
+    let apart = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0 - b.0).len().max((a.1 - b.1).len());
+    for command in ["solid.rib", "solid.coil"] {
+        let mut h = made(-44.0, command);
+        let before = bounds(&h);
+        h.app.run("sketch.move_point", json!({"sketch":"S","point":"l1.start","to":[45,-41]})).unwrap();
+        let (now, want) = (bounds(&h), bounds(&made(-41.0, command)));
+        assert!(apart(now, want) < 1e-3, "{command}: {now:?} against {want:?}");
+        assert!(apart(now, before) > 0.1, "{command}: it follows the piece that turned");
+    }
+}
+
 #[test]
 fn coil_from_a_profile_hides_the_primitive_section() {
     let mut h = fixture();

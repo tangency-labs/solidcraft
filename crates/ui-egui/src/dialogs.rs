@@ -13318,8 +13318,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                             let name = crate::open_meshing::session_world(s)
                                 .body(body)
                                 .filter(|b| !b.body.is_mesh())
-                                .and_then(|b| solidcraft_engine::doc::naming::edge_names(b).get(*index).cloned())
-                                .filter(|name| !name.is_empty())
+                                .and_then(|b| b.picked_edge_name(*index, *point))
                                 .ok_or_else(|| tr!("ui.rib_direction_pick"))?;
                             json!({"type":"edge","at":pt(*point),"name":name})
                         }
@@ -14841,10 +14840,9 @@ fn coil_axis_param(app: &SolveApp, sel: &Sel, profile_sketch: Option<u64>) -> Re
             if source_body.body.is_mesh() {
                 return axis_param(app, sel);
             }
-            let name =
-                solidcraft_engine::doc::naming::edge_names(source_body).into_iter().nth(*index).filter(|name| !name.is_empty()).ok_or(AXIS_PICK)?;
             let inverse = solidcraft_kernel::affine::inverse(&frame).map_err(|_| AXIS_PICK)?;
             let at = solidcraft_kernel::affine::apply_point(&inverse, (*point).into());
+            let name = source_body.picked_edge_name(*index, at.into()).ok_or(AXIS_PICK)?;
             Ok(json!({"type":"placed_edge", "body":source, "path":path, "at":at, "name":name}))
         }
         Sel::Face { body, index, point } if round_axis(&app.session, sel).is_none() && coil_end_face(&app.session, sel).is_some() => {
