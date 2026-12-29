@@ -384,11 +384,25 @@ pub fn icon_options(ui: &mut Ui, selected: &mut usize, options: &[&str], icons: 
     let last = options.len().saturating_sub(1);
     let width = rect.width() / options.len().max(1) as f32;
     let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
-    let current = (*selected).min(last);
-    let (mut picked, mut focused) = (false, false);
+    let column_of = |index: usize| if rtl { last.saturating_sub(index) } else { index };
+    let segment_of = |index: usize| egui::Rect::from_min_size(rect.min + vec2(column_of(index) as f32 * width, 0.0), vec2(width, rect.height()));
+    let mut picked = false;
+    // An arrow chooses before the row is drawn, so the whole row shows the new choice.
+    let mut current = (*selected).min(last);
+    let id = ui.make_persistent_id(("icon_option", current));
+    if ui.is_enabled()
+        && ui.memory(|memory| memory.has_focus(id))
+        && let Some(next) = arrow_choice(ui, id, current, last, rtl)
+    {
+        let chosen = ui.make_persistent_id(("icon_option", next));
+        ui.memory_mut(|memory| memory.request_focus(chosen));
+        ui.ctx().request_repaint();
+        (*selected, current, picked) = (next, next, true);
+    }
+    let mut focused = false;
     for (index, option) in options.iter().enumerate() {
-        let column = if rtl { last - index } else { index };
-        let segment = egui::Rect::from_min_size(rect.min + vec2(column as f32 * width, 0.0), vec2(width, rect.height()));
+        let column = column_of(index);
+        let segment = segment_of(index);
         // Only the chosen option takes the focus, so Tab goes on to the next row.
         let sense = if index == current { egui::Sense::click() } else { egui::Sense::CLICK };
         let response = ui.interact(segment, ui.make_persistent_id(("icon_option", index)), sense);
@@ -419,12 +433,7 @@ pub fn icon_options(ui: &mut Ui, selected: &mut usize, options: &[&str], icons: 
         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, name));
         solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{option}"), segment);
         if index == current {
-            solidcraft_ui_registry::publish_handle(&format!("dialog:{row}"), segment.center());
             focused = response.has_focus();
-            if focused && let Some(next) = arrow_choice(ui, response.id, current, last, rtl) {
-                *selected = next;
-                picked = true;
-            }
         }
         let response = match &help {
             Some(help) => response.backing_on_hover_text(format!("{name}\n\n{help}")),
@@ -439,7 +448,8 @@ pub fn icon_options(ui: &mut Ui, selected: &mut usize, options: &[&str], icons: 
             }
         }
     }
-    // The focus goes with the choice. egui takes it back from an option drawn as not chosen, so it
+    solidcraft_ui_registry::publish_handle(&format!("dialog:{row}"), segment_of((*selected).min(last)).center());
+    // The focus goes with a clicked choice. egui takes it back from an option drawn as not chosen, so it
     // moves once the whole row is drawn.
     if focused && *selected != current {
         let chosen = ui.make_persistent_id(("icon_option", *selected));
@@ -466,6 +476,11 @@ fn arrow_choice(ui: &Ui, id: egui::Id, current: usize, last: usize, rtl: bool) -
         let mut pressed = |key| input.consume_key(Modifiers::NONE, key);
         (pressed(onward) | pressed(Key::ArrowDown), pressed(back) | pressed(Key::ArrowUp))
     });
+    if forward || backward {
+        // The filter holds from the frame after the focus arrives. An arrow before that has
+        // already started a move of the focus, which stops here.
+        ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
     let next = match (forward, backward) {
         (true, false) => current.saturating_add(1).min(last),
         (false, true) => current.saturating_sub(1),
