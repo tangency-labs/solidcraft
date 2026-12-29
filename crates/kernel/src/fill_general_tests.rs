@@ -729,6 +729,9 @@ fn a_box_top_patched_through_a_point_stitches_to_the_open_box() {
 
 /// scx PF11841: a patch through a point over a round opening whose rim is two half ellipses rising `rise`
 /// from the corners they share folds beside those corners. It is said; over a flat rim there is no fold.
+/// The angle in the notice is scx's own (`IsoAchieved::normal_deviation_all`), read at the fill's stations
+/// along the seams between the patch's faces and not proved between them, so the test asks no size of it:
+/// only that there is a fold, and none over the flat rim, where the patch is a disc bulged by 0.02 mm.
 #[test]
 fn a_patch_through_a_point_that_folds_at_the_rims_corners_says_so() {
     for (rise, folds) in [(0.0, false), (1.0, true)] {

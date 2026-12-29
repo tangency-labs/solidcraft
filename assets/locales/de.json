@@ -3283,7 +3283,7 @@
   "help.surface.offset": "Erzeugt eine Kopie von Flächen in einem Abstand entlang ihrer Normalen, als neuen Flächenkörper. Für Häute, Freiräume oder die Gegenseite einer Wand.",
   "help.surface.offset_curve": "Fügt der aktiven Skizze eine 3D-Kurve in einem Abstand zu einer Kante einer Fläche oder zu einer Kurve auf ihr hinzu, gemessen entlang der Fläche. Für Schnittlinien in festem Abstand zur Kante.",
   "help.surface.patch": "Füllt einen Skizzenbereich oder eine geschlossene Kantenschleife mit einer Fläche, eben oder glatt gekrümmt. Damit schließen Sie Löcher in einem Flächenkörper.",
-  "help.surface.reverse_normal": "Dreht Flächen eines Flächenkörpers um, sodass ihre Außenseite in die andere Richtung zeigt. Vor dem Aufdicken oder Vernähen, wenn die Flächen nach innen zeigen.",
+  "help.surface.reverse_normal": "Dreht Flächen eines Flächenkörpers um, sodass ihre Außenseite in die andere Richtung zeigt. Vor dem Vernähen oder vor dem Aufdicken einer offenen Fläche, wenn die Flächen nach innen zeigen. Bei einer geschlossenen Fläche bestimmt das Vorzeichen der Dicke die Seite.",
   "help.surface.revolve": "Dreht Skizzenkurven oder Profile um eine Achse zu einer Fläche, ohne Deckel. Für runde Schalen wie Lampenschirme, Schüsseln und Düsen.",
   "help.surface.ruled": "Erzeugt einen Streifen aus geraden Linien, der von einer Kantenkette ausgeht, entlang der Flächennormalen, tangential oder unter einem Winkel. Für Schrägwände, Ausläufe und Trennflächen.",
   "help.surface.stitch": "Vernäht Flächenkörper entlang ihrer gemeinsamen Kanten. Bilden die Flächen eine geschlossene Hülle, entsteht ein Volumenkörper. Verwenden Sie diese Funktion, um mehrere Flächen zu einem Körper zu verbinden.",
