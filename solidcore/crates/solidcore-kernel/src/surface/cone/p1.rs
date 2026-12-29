@@ -1358,16 +1358,18 @@ impl Cone {
             .is_some_and(|bound| bound > tolerance + 1.0e-9 * size)
     }
 
-    /// Where the line through `origin` along unit `direction` crosses this cylinder, in closed
-    /// form, as distances along it, nearest first: `Some(vec![])` when the line passes farther
-    /// than `reach` from the whole cylinder, `Some([s, t])` when it crosses its side at two clearly
-    /// apart points. `None` (decide by a solve) for a cone that is not a cylinder or has no
-    /// square axes, a line within about 3° of the axis, one passing within `reach` of tangency
-    /// (grazing the side), and anything not finite.
+    /// Where the line through `origin` along unit `direction` crosses this cylinder or cone, in
+    /// closed form, as distances along it, nearest first: `Some(vec![])` when the line passes
+    /// farther than `reach` from the whole side, carried on past its domain to a cone's apex,
+    /// `Some([s, t])` when it crosses it at two clearly apart points, and `Some([t])` when it is
+    /// steeper than a cone's side and so crosses it once. `None` (decide by a solve) for no square
+    /// axes, a line within about 3° of the side's own direction, one passing within `reach` of
+    /// tangency (grazing the side), a cone whose domain reaches past its apex, and anything not
+    /// finite.
     #[must_use]
     pub fn line_crossings(&self, origin: Point3, direction: Vec3, reach: f64) -> Option<Vec<f64>> {
         if !self.is_cylinder() {
-            return None;
+            return self.leaning_side_crossings(origin, direction, reach);
         }
         let (x, y, _) = self.orthonormal_axes()?;
         let r = self.radius(0.0).abs();
@@ -1393,6 +1395,74 @@ impl Cone {
         }
         let half = (r * r - nearest * nearest).sqrt() / a.sqrt();
         Some(vec![at - half, at + half])
+    }
+
+    /// [`Self::line_crossings`] of a cone that leans. With `ρ` the distance from the axis and `R`
+    /// the radius at the same height, `(ρ - R) cos α` is no more than the distance from the
+    /// side, and zero on it. Along a line `ρ` is convex and `R` linear, so it is convex too: it
+    /// is zero twice about a lowest value below zero, never where that is above, or once where
+    /// it only falls or only rises. The zeros are those of `ρ² = R²` with `R` not negative.
+    fn leaning_side_crossings(
+        &self,
+        origin: Point3,
+        direction: Vec3,
+        reach: f64,
+    ) -> Option<Vec<f64>> {
+        let (x, y, z) = self.orthonormal_axes()?;
+        // the side of the apex the domain is on: there the radius counts as positive
+        let (bottom, top) = (self.bot_radius(), self.top_radius());
+        let sign = if bottom >= 0.0 && top >= 0.0 {
+            1.0
+        } else if bottom <= 0.0 && top <= 0.0 {
+            -1.0
+        } else {
+            return None;
+        };
+        let slope = sign * self.tan_semi_angle();
+        let cosine = 1.0 / det::sqrt(1.0 + slope * slope);
+        // distances from the line's point nearest the frame's origin, for the rounding
+        let from = origin - self.rev.position.origin();
+        let start = -from.dot(direction);
+        let p = from + direction * start;
+        let (px, py, dx, dy) = (p.dot(x), p.dot(y), direction.dot(x), direction.dot(y));
+        let radius = sign * self.radius(p.dot(z));
+        // what the line gains along itself: across the axis, and in the radius
+        let (across, widening) = (det::hypot(dx, dy), slope * direction.dot(z));
+        let known = [start, px, py, radius, across, widening];
+        if !known.iter().all(|x| x.is_finite()) || (across - widening.abs()).abs() * cosine < 0.05 {
+            return None;
+        }
+        // `a t² + 2 b t + c = 0` where `ρ² = R²`
+        let a = (across - widening) * (across + widening);
+        let b = px * dx + py * dy - radius * widening;
+        let c = px * px + py * py - radius * radius;
+        if a > 0.0 {
+            // the lowest value of `ρ - R`
+            let nearest = (px * dy - py * dx).abs() / across;
+            let there = radius - widening * (px * dx + py * dy) / (across * across);
+            let lowest = (nearest * det::sqrt(a) / across - there) * cosine;
+            if lowest > reach {
+                return Some(Vec::new());
+            }
+            if lowest.is_nan() || lowest > -reach {
+                return None;
+            }
+        }
+        let root = det::sqrt((b * b - a * c).max(0.0));
+        let sum = if b > 0.0 { -b - root } else { -b + root };
+        if sum == 0.0 {
+            return None;
+        }
+        let (one, other) = (sum / a, c / sum);
+        let (first, last) = (one.min(other), one.max(other));
+        Some(if a > 0.0 {
+            vec![start + first, start + last]
+        } else if widening > 0.0 {
+            // (the other zero is on the far side of the apex)
+            vec![start + last]
+        } else {
+            vec![start + first]
+        })
     }
 
     /// Not upstream: whether every point of the segment from `a` to `b` lies farther than
@@ -2706,6 +2776,79 @@ mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         a.distance(b) < 1e-12
+    }
+
+    /// A leaning side is crossed where its circles say. The cone of radii 6 at z = 0 and 2 at
+    /// z = 8 (radius `6 - z / 2`, its apex at z = 12): a level line at height z and `y` beside
+    /// the axis crosses at `±√(R² - y²)`, a line along the axis at `x` beside it once, at
+    /// `z = 12 - 2 |x|`, and one that passes over the apex or beside the side never. A line that
+    /// touches the side, or runs along it, is a solve's.
+    #[test]
+    fn a_line_crosses_a_cone_where_its_circles_say() {
+        let placement = Axis2Placement::new(Vec3::new(3.0, -2.0, 5.0), Vec3::X, Vec3::Y);
+        let half = 0.5_f64.atan().to_degrees();
+        let base = placement.origin();
+        let cone = crate::primitive::api_primitives::create_cone_surface(&k(), base, 6.0, 2.0, 8.0)
+            .unwrap();
+        assert!((cone.semi_angle_deg().abs() - half).abs() < 1e-9);
+        let near = |got: Option<Vec<f64>>, want: &[f64]| {
+            let got = got.unwrap();
+            assert_eq!(got.len(), want.len(), "{got:?} {want:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-10, "{got:?} {want:?}");
+            }
+        };
+        let cross = |o: Vec3, d: Vec3| cone.line_crossings(base + o, d * (1.0 / d.length()), 1e-3);
+        for i in 0..=16 {
+            let z = 0.5 * f64::from(i);
+            let r = 6.0 - 0.5 * z;
+            for y in [0.0, -0.7, 1.9] {
+                let half = (r * r - y * y).sqrt();
+                let o = Vec3::new(-40.0, y, z);
+                near(cross(o, Vec3::X), &[40.0 - half, 40.0 + half]);
+            }
+            let up = Vec3::new(0.0, r, -30.0);
+            near(cross(up, Vec3::Z), &[30.0 + z]);
+            near(cross(up + Vec3::Z * 60.0, Vec3::Z * -1.0), &[30.0 - z]);
+        }
+        near(cross(Vec3::new(-40.0, 0.0, 12.1), Vec3::X), &[]);
+        near(cross(Vec3::new(-40.0, 5.1, 2.0), Vec3::X), &[]);
+        // past the apex only the mirrored side is there, which no face of this cone is on
+        near(cross(Vec3::new(-40.0, 0.0, 20.0), Vec3::X), &[]);
+        assert_eq!(cross(Vec3::new(-40.0, 5.0, 2.0), Vec3::X), None);
+        assert_eq!(cross(Vec3::new(-40.0, 0.0, 12.0), Vec3::X), None);
+        assert_eq!(
+            cross(Vec3::new(6.0, 0.0, 0.0), Vec3::new(-0.5, 0.0, 1.0)),
+            None
+        );
+        // slanted lines: on the side at every crossing, and the sign of `ρ - R` changes nowhere
+        // else
+        let mut counts = [0; 3];
+        for i in -12..=12 {
+            for j in -8..=8 {
+                let o = Vec3::new(-17.0, 4.0, 1.5 * f64::from(j));
+                let to = Vec3::new(1.0, 0.61 * f64::from(i), 4.0);
+                let d = (to - o) * (1.0 / (to - o).length());
+                let Some(at) = cross(o, d) else {
+                    continue;
+                };
+                let past = |t: f64| {
+                    let p = o + d * t;
+                    (p.x * p.x + p.y * p.y).sqrt() - (6.0 - 0.5 * p.z)
+                };
+                for &t in &at {
+                    assert!(past(t).abs() < 1e-10, "{o:?} {d:?}: {at:?}");
+                }
+                let changes = (-20_000..20_000)
+                    .map(|n| 0.01 * f64::from(n))
+                    .filter(|&t| (past(t) < 0.0) != (past(t + 0.01) < 0.0))
+                    .count();
+                let within = at.iter().filter(|t| t.abs() < 200.0).count();
+                assert_eq!(changes, within, "{o:?} {d:?}: {at:?}");
+                counts[at.len()] += 1;
+            }
+        }
+        assert!(counts[0] > 5 && counts[2] > 50, "{counts:?}");
     }
 
     /// Cylinders of radius 3 about the z axis, their form 10 or 1000 high, against written ones

@@ -1561,8 +1561,9 @@ enum PlaneCrossing {
     Solve,
     /// The ray's segment passes the plane farther off than the reach: no point.
     Clear,
-    /// The segment crosses the surface at these points (a plane once, a cylinder's side at
-    /// most twice, a torus at most four times), none of them within the reach of the segment's ends.
+    /// The segment crosses the surface at these points (a plane once, a cylinder's or a cone's
+    /// side at most twice, a torus at most four times), none of them within the reach of the
+    /// segment's ends.
     At(Vec<Point3>),
     /// As [`Self::At`], on a sphere. At a pole the face's own classifier may not place a point,
     /// so one it does not know is the B-rep's boundary solve to place, as a solve's is.
@@ -1602,13 +1603,14 @@ fn round_crossing(
 }
 
 /// Where `ray`, over `0..far`, crosses the surface face `f` lies on, without a solve, for a
-/// plane, a cylinder, a sphere or a torus: [`PlaneCrossing::Clear`] when it does not come within
-/// `reach` of it there, [`PlaneCrossing::At`] the crossings. [`PlaneCrossing::Solve`] (the solves decide) for a
-/// face on any other surface; a ray lying within about 3° of a plane (`|n·d| < 0.05`) or of a
-/// cylinder's axis, or passing within `reach` of a round side without crossing it clearly,
-/// where the solves find stretches and grazes ([`crate::surface::cone::Cone::line_crossings`]);
-/// and a crossing within `reach` of either end of the segment. Whether a crossing is on the face
-/// is the face's to say ([`face_class`]).
+/// plane, a cylinder, a cone, a sphere or a torus: [`PlaneCrossing::Clear`] when it does not
+/// come within `reach` of it there, [`PlaneCrossing::At`] the crossings.
+/// [`PlaneCrossing::Solve`] (the solves decide) for a face on any other surface; a ray lying
+/// within about 3° of a plane (`|n·d| < 0.05`), of a cylinder's axis or of a cone's side, or
+/// passing within `reach` of a round side without crossing it clearly, where the solves find
+/// stretches and grazes ([`crate::surface::cone::Cone::line_crossings`]); and a crossing within
+/// `reach` of either end of the segment. Whether a crossing is on the face is the face's to say
+/// ([`face_class`]).
 ///
 /// # Errors
 ///
@@ -3467,6 +3469,46 @@ mod tests {
             }
         }
         assert!(told > 60, "{told}");
+    }
+
+    /// A leaning side is crossed in closed form too: rays through the frustum of radii 6 at z = 0
+    /// and 2 at z = 8 go in and out where its circles say, level ones at `±√(R² - y²)` with
+    /// `R = 6 - z / 2`, and ones along the axis from the side to the base or the other way.
+    #[test]
+    fn rays_enter_and_leave_a_leaning_side_where_its_circles_say() {
+        let mut k = Kernel::default();
+        let mut frustum =
+            crate::primitive::api_primitives::create_cone(&mut k, Point3::ZERO, 6.0, 2.0, 8.0)
+                .unwrap();
+        for i in 1..=15 {
+            let z = 0.5 * f64::from(i);
+            let r = 6.0 - 0.5 * z;
+            let half = (r * r - 1.21).sqrt();
+            for (o, d, want) in [
+                (
+                    Point3::new(-30.0, 1.1, z),
+                    Vec3::X,
+                    [30.0 - half, 30.0 + half],
+                ),
+                (
+                    Point3::new(1.1, 30.0, z),
+                    Vec3::Y * -1.0,
+                    [30.0 - half, 30.0 + half],
+                ),
+                (Point3::new(0.0, r, 20.0), Vec3::Z * -1.0, [20.0 - z, 20.0]),
+                (Point3::new(-r, 0.0, -20.0), Vec3::Z, [20.0, 20.0 + z]),
+            ] {
+                let hits = face_hits(&k, &mut frustum, Ray::new(o, d).unwrap()).unwrap();
+                assert_eq!(hits.len(), 2, "{o:?} {d:?}: {hits:?}");
+                for (hit, want) in hits.iter().zip(want) {
+                    assert!((hit.distance - want).abs() < 1e-9, "{o:?} {d:?}: {hits:?}");
+                }
+                assert_eq!((hits[0].enters, hits[1].enters), (Some(true), Some(false)));
+            }
+        }
+        // level with the cone's missing tip, where the side carried on is crossed: nothing
+        let over = Ray::new(Point3::new(-30.0, 0.0, 9.0), Vec3::X).unwrap();
+        assert!(face_hits(&k, &mut frustum, over).unwrap().is_empty());
     }
 
     /// A torus is crossed without a solve (`Torus::line_crossings`): rays through a ring of radii
