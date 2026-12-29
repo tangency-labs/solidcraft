@@ -30,10 +30,10 @@
     "ui.tspline.star_point": "별점: 선 {count}개"
   },
   "ar": {
-    "ui.tspline.merge_round_star": "دمج ما حول نقطة النجمة",
+    "ui.tspline.merge_round_star": "دمج ما حول النقطة النجمية",
     "ui.tspline.sides": "الأضلاع",
-    "ui.tspline.split_round_star": "تقسيم ما حول نقطة النجمة",
-    "ui.tspline.star_point": "نقطة نجمة: {count} خطوط"
+    "ui.tspline.split_round_star": "تقسيم ما حول النقطة النجمية",
+    "ui.tspline.star_point": "نقطة نجمية: {count} خطوط"
   },
   "he": {
     "ui.tspline.merge_round_star": "מיזוג סביב נקודת כוכב",
