@@ -3268,7 +3268,7 @@ fn spun_profile_of_a_perforated_plate_is_one_line() {
     let [curve] = curves.as_slice() else { panic!("one profile line, got {}", curves.len()) };
     let Some(Shape::Line { a, b }) = sketch.sketch.shape(*curve) else { panic!("profile line") };
     // At every height the same four corners attain the greatest radius.
-    let radius = 60_f64.hypot(40.0);
+    let radius = det::hypot(60.0, 40.0);
     assert!((a.x.abs() - radius).abs() < 1e-6 && (b.x.abs() - radius).abs() < 1e-6, "{a:?}, {b:?}");
     let za = sketch.plane.to_world(a).z;
     let zb = sketch.plane.to_world(b).z;
@@ -3286,7 +3286,7 @@ fn spun_profile_of_a_tilted_toothed_wheel_stays_inside_its_outer_radius() {
         .map(|i| {
             let a = std::f64::consts::TAU * f64::from(i) / 400.0;
             let r = if i % 2 == 0 { 23.0 } else { 20.0 };
-            [r * a.cos(), r * a.sin()]
+            [r * det::cos(a), r * det::sin(a)]
         })
         .collect();
     run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
@@ -3294,7 +3294,7 @@ fn spun_profile_of_a_tilted_toothed_wheel_stays_inside_its_outer_radius() {
     run(&mut s, "solid.extrude", json!({"distance": 15, "body_name": "Wheel"}));
     run(&mut s, "sketch.create", json!({"plane": "XZ"}));
     let angle = 21_f64.to_radians();
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = det::sin_cos(angle);
     run(&mut s, "sketch.line", json!({"points": [[3.0, -2.0], [3.0 + sin, -2.0 - cos]], "ids": ["axis"]}));
     run(&mut s, "sketch.spun_profile", json!({"body": "Wheel", "axis": "axis"}));
     let st = s.model.state();

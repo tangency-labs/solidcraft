@@ -474,7 +474,11 @@ pub fn radial_profile(
             .chain(std::iter::once(hi))
         {
             k.check_cancelled(OP)?;
-            if let Some(radius) = radius_of_section(k, b, z, &opts, &bi)? {
+            let mut radius = radius_of_section(k, b, z, &opts, &bi)?;
+            if radius.is_none() && (z == first || z == last) {
+                radius = radius_of_end_contact(k, b, z, tolerance, &opts, &bi)?;
+            }
+            if let Some(radius) = radius {
                 let point = [z, radius];
                 if let Some(&[height, last_radius]) = run.last().filter(|p| p[0] == z) {
                     if (last_radius - radius).abs() <= tolerance {
@@ -521,6 +525,47 @@ pub fn radial_profile(
         }
     }
     Ok(Some(runs))
+}
+
+/// A supporting plane can touch the trim in one point. There is then no trimmed
+/// intersection curve, even if the plane cuts the untrimmed surface in a curve.
+/// Find the witnesses on the actual trim edges at that height.
+fn radius_of_end_contact(
+    k: &Kernel,
+    b: &Brep,
+    z: f64,
+    tolerance: f64,
+    opts: &PlanarSectionOptions,
+    bi: &Binomials,
+) -> Result<Option<f64>> {
+    let mut radius: Option<f64> = None;
+    let mut seen = std::collections::HashSet::new();
+    for &face in opts.subset_faces.iter().flatten() {
+        for id in face4::edges(b, face, None, false, None)? {
+            if !seen.insert(id) {
+                continue;
+            }
+            k.check_cancelled(OP_SECTION)?;
+            let Some(curve) = edge::curve(b, id)? else {
+                continue;
+            };
+            let interval = edge::interval(b, id)?;
+            let [low, high] = curve.directional_ends(k, &interval, Vec3::Z)?;
+            let on = |p: Point3| (p.z - z).abs() <= tolerance;
+            if low.z == high.z && on(low) {
+                let r = crate::query::farthest_point::farthest_radius_on_section(
+                    k, curve, &interval, face, bi,
+                )?;
+                radius = Some(radius.map_or(r, |previous| previous.max(r)));
+            } else {
+                for p in [low, high].into_iter().filter(|&p| on(p)) {
+                    let r = crate::math::det::hypot(p.x, p.y);
+                    radius = Some(radius.map_or(r, |previous| previous.max(r)));
+                }
+            }
+        }
+    }
+    Ok(radius)
 }
 
 fn radius_of_section(
@@ -1167,7 +1212,7 @@ mod tests {
             let upper = base + side * top_radius * Vec3::X + 50.0 * Vec3::Z;
             let station = |point: Point3| {
                 let p = point - origin;
-                [p.dot(axis), (axis.z * p.x - axis.x * p.z).hypot(p.y)]
+                [p.dot(axis), det::hypot(axis.z * p.x - axis.x * p.z, p.y)]
             };
             for (p, want) in [
                 (points.first(), station(lower)),
@@ -1189,10 +1234,13 @@ mod tests {
                     let zz = origin.z + (height - axis.x * (xx - origin.x)) / axis.z;
                     let t = (zz - base.z) / 50.0;
                     let rr = base_radius + t * (top_radius - base_radius);
-                    let dy2 = rr * rr - (xx - x).powi(2);
+                    let dx = xx - x;
+                    let dy2 = rr * rr - dx * dx;
                     ((0.0..=1.0).contains(&t) && dy2 >= 0.0).then(|| {
-                        (axis.z * (xx - origin.x) - axis.x * (zz - origin.z))
-                            .hypot(y.abs() + dy2.sqrt())
+                        det::hypot(
+                            axis.z * (xx - origin.x) - axis.x * (zz - origin.z),
+                            y.abs() + det::sqrt(dy2),
+                        )
                     })
                 })
                 .reduce(f64::max)
