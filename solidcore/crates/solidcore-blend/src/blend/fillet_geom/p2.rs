@@ -1403,6 +1403,58 @@ fn point_on_plane_solve(
     Ok((found, tsect))
 }
 
+/// The two feet of the ball `tsect` of solver `fs`, each with the face its rail rolls on.
+///
+/// # Errors
+/// Those of the topology lookups and the evaluations.
+fn feet_with_faces(
+    k: &Kernel,
+    target: &Brep,
+    fs: &FilletSolver,
+    tsect: &TsectPnt,
+) -> Result<[(Option<FaceId>, Point3); 2]> {
+    let mut feet = [(None, Point3::default()); 2];
+    for (rail, slot) in feet.iter_mut().enumerate() {
+        let face = match fs.rolled_faces.get(rail).copied().flatten() {
+            Some(face) => Some(face),
+            None => eu1::face(target, solver_edgeuse(fs, rail, OP_JOIN)?)?,
+        };
+        let base = solver_surface(fs, rail, OP_JOIN)?.base_surface();
+        *slot = (
+            face,
+            base.evaluate_point(k, tsect.uv_pos(srf(rail, OP_JOIN)?))?,
+        );
+    }
+    Ok(feet)
+}
+
+/// The parameters on `base` of a foot of `feet`, found by the earlier blends of a join, that lies
+/// on it within `tol`; none of those on the face `other`, which the blend asked for rolls its
+/// other rail on. `None` where no such foot lies on `base`.
+///
+/// # Errors
+/// Those of the drops.
+fn foot_shared_with(
+    k: &Kernel,
+    base: &Surface,
+    feet: &[(Option<FaceId>, Point3)],
+    other: Option<FaceId>,
+    tol: f64,
+) -> Result<Option<Point2>> {
+    let domain = base.natural_uv_domain_with_nurb(k)?;
+    for &(face, foot) in feet {
+        if face == other {
+            continue;
+        }
+        let dropped =
+            base.drop_point::<NoObject>(k, foot, &domain, &DropPointOptions::default())?;
+        if dropped.success && base.evaluate_point(k, dropped.result_uv)?.distance(foot) <= tol {
+            return Ok(Some(dropped.result_uv));
+        }
+    }
+    Ok(None)
+}
+
 /// The two contact points in the order of the shared section's vertices. The
 /// continued plane is evaluated beyond the cliff rim, and a curved support keeps
 /// the same extension that its solver used.
@@ -6579,32 +6631,61 @@ impl FilletBrep {
         let check_cliff = at_cliff && stationwise && !any_rolled && geoms.len() == 2;
         let mut cliff_section = None;
         let mut ends = None;
-        for (gg, &g) in geoms.iter().enumerate() {
-            let sid = self.geom_solver_id(g, OP)?;
-            let fs = solvers.solver(sid)?;
+        // the feet found so far where the join is of an edge split at a tangent seam
+        // (`FilletSolver::seam_split`), each with the face its blend rolls on there
+        let mut feet_found: Vec<(Option<FaceId>, Point3)> = Vec::new();
+        if let Some(&g) = geoms.first() {
+            let fs = solvers.solver(self.geom_solver_id(g, OP)?)?;
             let eu = solver_edgeuse(fs, 0, OP)?;
             let e = eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP, eu))?;
-            let curve = edge::curve(target, e)?
-                .ok_or_else(|| edge_without_curve(OP, e))?
-                .clone();
             let ivl = edge::interval(target, e)?;
             let param = if edge::start_vertex(target, e)? == Some(cp_vertex) {
                 ivl.min()
             } else {
                 ivl.max()
             };
-            if gg == 0 {
-                let pv = curve.evaluate(k, param, 1, true, true)?;
-                plane_orig = pv
-                    .first()
-                    .copied()
-                    .ok_or_else(|| defect(OP, SHORT_EVALUATION))?;
-                plane_normal = pv
-                    .get(1)
-                    .copied()
-                    .ok_or_else(|| defect(OP, SHORT_EVALUATION))?;
+            let pv = edge::curve(target, e)?
+                .ok_or_else(|| edge_without_curve(OP, e))?
+                .evaluate(k, param, 1, true, true)?;
+            plane_orig = pv
+                .first()
+                .copied()
+                .ok_or_else(|| defect(OP, SHORT_EVALUATION))?;
+            plane_normal = pv
+                .get(1)
+                .copied()
+                .ok_or_else(|| defect(OP, SHORT_EVALUATION))?;
+        }
+        // The pieces of such an edge meet in one ball: where the first one's blend is rolled over
+        // and another's rolls on its own faces, that one's ball is found first, for its feet alone
+        let mut leads = None;
+        for (gg, &g) in geoms.iter().enumerate() {
+            let fs = solvers.solver(self.geom_solver_id(g, OP)?)?;
+            let on_its_own = fs.rolled_faces.iter().all(Option::is_none);
+            if !fs.seam_split || (gg == 0 && on_its_own) {
+                break;
             }
-
+            if on_its_own {
+                leads = Some((gg, g));
+                break;
+            }
+        }
+        let in_turn = geoms.iter().copied().enumerate();
+        let in_turn = leads
+            .into_iter()
+            .map(|(gg, g)| (gg, g, true))
+            .chain(in_turn.map(|(gg, g)| (gg, g, false)));
+        for (gg, g, feet_alone) in in_turn {
+            let sid = self.geom_solver_id(g, OP)?;
+            let fs = solvers.solver(sid)?;
+            let eu = solver_edgeuse(fs, 0, OP)?;
+            let e = eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP, eu))?;
+            let ivl = edge::interval(target, e)?;
+            let param = if edge::start_vertex(target, e)? == Some(cp_vertex) {
+                ivl.min()
+            } else {
+                ivl.max()
+            };
             // the ball's feet at the vertex, on each of the blend's faces
             let mut uvs = [Point2::new(0.0, 0.0); 2];
             // (#21940) the solver's rail on the face whose seam ends inside the band
@@ -6640,6 +6721,21 @@ impl FilletBrep {
                     }
                 }
                 if let Some(onto) = fs.rolled_faces.get(ii).copied().flatten() {
+                    // The pieces of an edge split at a tangent seam meet in one ball: where the
+                    // earlier one's foot lies on the face beyond too, the solve starts from it. The
+                    // nearest point of the rolled-over edge can be that edge's end, half a radius
+                    // and more from the foot, and from there the solve can end on another section
+                    // altogether.
+                    let own_other = match fs.rolled_faces.get(1 - ii).copied().flatten() {
+                        Some(face) => Some(face),
+                        None => eu1::face(target, solver_edgeuse(fs, 1 - ii, OP)?)?,
+                    };
+                    if let Some(uv) =
+                        foot_shared_with(k, &base, &feet_found, own_other, fs.approx_tol_3d)?
+                    {
+                        *slot = uv;
+                        continue;
+                    }
                     let tangency = fs.tangency_tolerance;
                     let foot = b.point + bin;
                     let Some(from) = eu1::face(target, side_eu)? else {
@@ -6752,6 +6848,12 @@ impl FilletBrep {
                 uv1,
                 &tsect,
             )?;
+            if feet_alone {
+                if found {
+                    feet_found.extend(feet_with_faces(k, target, solvers.solver(sid)?, &tsect)?);
+                }
+                continue;
+            }
             if !found {
                 if !check_cliff {
                     self.fillet_vertexuse_mut(vu)?.set_tsect_pnt(&tsect);
@@ -6816,6 +6918,9 @@ impl FilletBrep {
                     Some(face) => Some(face),
                     None => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
                 };
+            }
+            if fs.seam_split {
+                feet_found.extend(feet_with_faces(k, target, fs, &tsect)?);
             }
             let first = if !any_rolled && gg == 0 && rolls_on.contains(&Some(first_face)) {
                 Some(usize::from(eu1::face(target, eu)? != Some(first_face)))

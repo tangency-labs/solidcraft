@@ -334,8 +334,7 @@ fn a_face_merged_into_another_asks_for_its_face_again() {
     assert!(solid_at(&s, [50.0, 15.0, 5.5]) && !solid_at(&s, [20.0, 15.0, 10.5]));
 }
 
-#[test]
-fn mirrored_twins_keep_their_own_edges() {
+fn chamfered_mirror_pair() -> Session {
     let mut s = crate::session();
     block(&mut s);
     run(&mut s, "parameters.add", json!({"name": "hole_x", "expression": "10 mm"}));
@@ -349,8 +348,15 @@ fn mirrored_twins_keep_their_own_edges() {
     let twin = id(&s, "Twin");
     // Chamfer the twin's rim (at x = 30) only.
     run(&mut s, "solid.chamfer", json!({"edges": [[33, 15, 10]], "distance": 1, "name": "Bevel"}));
-    let bevel = s.doc.find_feature("Bevel").cloned().unwrap();
+    let bevel = s.doc.find_feature("Bevel").unwrap();
+    assert!(!bevel.edge_names.is_empty());
     assert!(bevel.edge_names.iter().all(|n| n.contains(&format!("@F{twin}.1"))), "{:?}", bevel.edge_names);
+    s
+}
+
+#[test]
+fn mirrored_twins_keep_their_own_edges() {
+    let mut s = chamfered_mirror_pair();
     let rim = |c: f64| [c + 3.5, 15.0, 9.8];
     assert!(!solid_at(&s, rim(30.0)) && solid_at(&s, rim(10.0)));
     // The holes move toward each other: the chamfer's picked point is now off both rims, and
@@ -360,6 +366,33 @@ fn mirrored_twins_keep_their_own_edges() {
     assert_eq!(warning(&s, "Bevel"), None);
     assert!(!solid_at(&s, rim(26.0)), "the twin's rim is chamfered");
     assert!(solid_at(&s, rim(14.0)), "its source's is not");
+}
+
+/// #23: the old pick is exactly on the other rim after the swap. Even the volume is unchanged.
+#[test]
+fn a_chamfer_follows_the_mirrored_hole_when_the_holes_exchange_places() {
+    let mut s = chamfered_mirror_pair();
+    let saved = s.doc.find_feature("Bevel").unwrap().edge_names.clone();
+    let check = |s: &Session, mirror_x: f64, source_x: f64| {
+        assert_eq!(error(s, "Bevel"), None);
+        assert_eq!(warning(s, "Bevel"), None);
+        assert_eq!(s.doc.find_feature("Bevel").unwrap().edge_names, saved);
+        // At z = 9.8 the 1 mm chamfer opens the radius 3 bore to 3.8 mm.
+        assert!(!solid_at(s, [mirror_x + 3.5, 15.0, 9.8]), "mirror at {mirror_x} should have the chamfer");
+        assert!(solid_at(s, [source_x + 3.5, 15.0, 9.8]), "source at {source_x} should keep its sharp rim");
+    };
+    check(&s, 30.0, 10.0);
+    change(&mut s, "hole_x", "30 mm");
+    check(&s, 10.0, 30.0);
+    run(&mut s, "edit.undo", json!({}));
+    check(&s, 30.0, 10.0);
+    run(&mut s, "edit.redo", json!({}));
+    check(&s, 10.0, 30.0);
+
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    check(&cold, 10.0, 30.0);
 }
 
 #[test]

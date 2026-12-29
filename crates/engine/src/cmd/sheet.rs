@@ -909,6 +909,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                 end_extension: end_extension.clone(),
                 k_factor: k_factor.clone(),
                 bend_allowance: bend_allowance.clone(),
+                open_picks: Vec::new(),
             };
             let mut before = surface_panel_counts(s);
             // Drawing the profile, the sketch and the flange are one step to undo.
@@ -975,6 +976,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         end_extension: None,
                         k_factor: k_factor.clone(),
                         bend_allowance: bend_allowance.clone(),
+                        open_picks: Vec::new(),
                     },
                 )?;
             }
@@ -2190,14 +2192,7 @@ pub(crate) fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, 
             row
         })
         .collect();
-    let bend_zones: Vec<Value> = sk
-        .bends
-        .iter()
-        .map(|b| {
-            let z = b.zone.outer.polyline(1e-3).bounds();
-            json!([z.min.x, z.max.x, z.min.y, z.max.y])
-        })
-        .collect();
+    let bend_zones: Vec<_> = sk.bend_zone_bounds().into_iter().map(|zone| zone.map(|z| [z.min.x, z.max.x, z.min.y, z.max.y])).collect();
     let pockets: Vec<Value> = sk.pockets.iter().map(|p| pocket_json(p, sk.thickness, summary)).collect::<Result<_>>()?;
     let roll_lines: Vec<Value> =
         sk.roll_lines.iter().map(|l| json!({"panel": l.panel, "line": l.kind.name(), "start": pt(&l.start), "end": pt(&l.end)})).collect();
