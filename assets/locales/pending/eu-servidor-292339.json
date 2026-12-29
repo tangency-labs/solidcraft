@@ -1,0 +1,24 @@
+{
+  "eu": {
+    "cmd.canvas.check_dimensions": "Egiaztatu kalkatutako kotak",
+    "cmd.inspect.value_at": "Puntu bateko balioa",
+    "mirror.cut": "Ebaki simetrikoa",
+    "mirror.cut_offer": "Elkartzeak ebakia bete dezake. {body}(e)n errepikatzeko, egin simetria hauekin: {features}.",
+    "mirror.cut_target": "Ebaki simetrikoa {body}(e)i aplikatzen zaio.",
+    "move.translate_along": "Zehar",
+    "move.translate_direction_help": "Mugitu munduko X, Y eta Z ardatzetan zehar, edo hautatzen duzun ertz zuzen, bozeto-lerro edo ardatz batean zehar distantzia batean, edo aurpegi lau batetik zuzen kanpora. Distantzia negatiboak kontrako aldera eramaten du.",
+    "move.translate_direction_needed": "Hautatu ertz zuzen bat, bozeto-lerro bat, ardatz bat edo aurpegi lau bat norabiderako.",
+    "move.translate_direction_picked": "Hautatutako norabidea",
+    "move.translate_direction_world": "Munduko XYZ",
+    "parts.offset_help": "Piezak aurpegitik zenbat urruntzen den, hautatutako zulo bakoitzean zehar; negatiboak zuloan sartzen du. Luzera bat edo adierazpen bat.",
+    "sketch.extend_offset_released": "Luzatuta. Desplazamendua askatu da: bere kurbek jatorrizko kurbekiko distantzia mantentzen dute, eta muturrak libre daude orain.",
+    "ui.drawing_panel.tolerance_of_sketch": "Bozetoaren kotan ezarrita dago. Aldatu bozetoan.",
+    "ui.insert_drawing.flip_horizontal": "Biratu horizontalki",
+    "ui.insert_drawing.flip_horizontal_tip": "Islatu SVGa ezkerretik eskuinera ainguraren inguruan, biratu aurretik.",
+    "ui.insert_drawing.flip_vertical": "Biratu bertikalki",
+    "ui.insert_drawing.flip_vertical_tip": "Islatu SVGa goitik behera ainguraren inguruan, biratu aurretik.",
+    "ui.menu.find_in": "Bilatu hemen",
+    "ui.menu.modify": "Aldatu",
+    "ui.model_gdt.other_plane": "Hautatu marko edo datum hau dagoen planoko kota bat."
+  }
+}
