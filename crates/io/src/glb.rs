@@ -258,19 +258,21 @@ fn moved(mut mesh: Mesh, m: &Mat) -> Mesh {
     mesh
 }
 
-/// How a GLB is written: the mesh quality, whether an assembly keeps its occurrence nodes, and
-/// the Glass a render setup gives bodies, by world name.
+/// How a GLB is written: the mesh quality, whether an assembly keeps its occurrence nodes, the
+/// Glass a render setup gives bodies, by world name, and whether every point says which face it is
+/// on.
 #[derive(Clone, Debug)]
 pub struct GlbOptions {
     pub quality: MeshQuality,
     pub hierarchy: bool,
     pub glass: BTreeMap<String, OpticalMaterial>,
+    pub face_ids: bool,
 }
 
 impl GlbOptions {
-    /// Options with no Glass.
+    /// Options with no Glass and no face numbers.
     pub fn new(quality: MeshQuality, hierarchy: bool) -> GlbOptions {
-        GlbOptions { quality, hierarchy, glass: BTreeMap::new() }
+        GlbOptions { quality, hierarchy, glass: BTreeMap::new(), face_ids: false }
     }
 }
 
@@ -493,23 +495,25 @@ fn export_glb_with(
         total = add_to_budget(total, &body)?;
         out.push(body);
     }
-    glb(name, &tree.nodes, &out, &materials)
+    write_glb(name, &tree.nodes, &out, &materials, opts.face_ids)
 }
 
 /// A body's arrays as they go in the binary chunk, checked: positions (mm, f32), unit normals
-/// (left out when the mesh has none, or one is not a direction), and its triangles grouped by
-/// material.
+/// (left out when the mesh has none, or one is not a direction), its triangles grouped by
+/// material, and each point's face when the file says it.
 struct Arrays {
     positions: Vec<[f32; 3]>,
     min: [f32; 3],
     max: [f32; 3],
     normals: Option<Vec<[f32; 3]>>,
     groups: BTreeMap<usize, Vec<[u32; 3]>>,
+    face_ids: Option<Vec<f32>>,
 }
 
 /// `b`'s mesh as [`Arrays`], refused when a point is not finite, a triangle uses a point the mesh
-/// does not have, or a material index is not one of the `materials`.
-fn arrays(b: &GlbBody, materials: usize) -> Result<Arrays> {
+/// does not have, or a material index is not one of the `materials`. With `face_ids` each point is
+/// on one face: a point two faces share is written once for each.
+fn arrays(b: &GlbBody, materials: usize, face_ids: bool) -> Result<Arrays> {
     let m = &b.mesh;
     let count = u32::try_from(m.positions.len()).ok().filter(|n| *n < u32::MAX).ok_or_else(|| too_large(&b.name))?;
     let mut positions = Vec::new();
@@ -526,7 +530,7 @@ fn arrays(b: &GlbBody, materials: usize) -> Result<Arrays> {
         }
         positions.push(v);
     }
-    let normals = (m.normals.len() == m.positions.len())
+    let mut normals = (m.normals.len() == m.positions.len())
         .then(|| {
             m.normals
                 .iter()
@@ -542,6 +546,7 @@ fn arrays(b: &GlbBody, materials: usize) -> Result<Arrays> {
         |i: usize| -> Result<usize> { if i < materials { Ok(i) } else { Err(IoError::Invalid(format!("{}: material {i} does not exist", b.name))) } };
     let base = check(b.material)?;
     let mut groups: BTreeMap<usize, Vec<[u32; 3]>> = BTreeMap::new();
+    let mut points = face_ids.then(|| FacePoints { faces: vec![None; m.positions.len()], ..FacePoints::default() });
     for (i, t) in m.triangles.iter().enumerate() {
         if t.iter().any(|v| *v >= count) {
             return Err(IoError::Invalid(format!("{}: triangle {i} uses a point the mesh does not have", b.name)));
@@ -555,9 +560,70 @@ fn arrays(b: &GlbBody, materials: usize) -> Result<Arrays> {
             Some(&f) => check(f)?,
             None => base,
         };
-        groups.entry(material).or_default().push(*t);
+        let t = match &mut points {
+            None => *t,
+            Some(points) => {
+                let face = face.filter(|f| *f < MAX_FACE_IDS).ok_or_else(|| {
+                    IoError::Invalid(format!("{}: triangle {i} has no face number a GLB file can hold; export it without `face_ids`", b.name))
+                })?;
+                let [p, q, r] = t.map(|v| points.on_face(v, face));
+                p.zip(q).zip(r).map(|((p, q), r)| [p, q, r]).ok_or_else(|| too_large(&b.name))?
+            }
+        };
+        groups.entry(material).or_default().push(t);
     }
-    Ok(Arrays { positions, min, max, normals, groups })
+    let face_ids = points.map(|points| {
+        let copied = |v: &[[f32; 3]]| -> Vec<[f32; 3]> { points.copied.iter().filter_map(|p| v.get(*p as usize).copied()).collect() };
+        let more = copied(&positions);
+        positions.extend(more);
+        if let Some(n) = &mut normals {
+            let more = copied(n);
+            n.extend(more);
+        }
+        // A point no triangle uses is on no face; it is not drawn, so its number is never read.
+        points.faces.iter().map(|f| f.unwrap_or(0) as f32).collect()
+    });
+    Ok(Arrays { positions, min, max, normals, groups, face_ids })
+}
+
+/// The vertex attribute that holds a point's B-rep face: 0-based, in the body's own face order, as
+/// `ft:face` is in a tagged 3MF (#30354). glTF asks that a name of one's own starts with an
+/// underscore.
+const FACE_ID: &str = "_FACE_ID";
+/// The most faces whose numbers a 32-bit float all holds exactly. glTF takes no 32-bit integers
+/// in a vertex attribute, so the numbers are written as floats.
+const MAX_FACE_IDS: u32 = 1 << 24;
+
+/// The points of a mesh whose every point is on one face. A display mesh has points of its own for
+/// each face; an imported mesh may share them, and such a point is written once more for each
+/// further face, after the mesh's own.
+#[derive(Default)]
+struct FacePoints {
+    /// The face of each point, the copies' too; `None` while no triangle uses it.
+    faces: Vec<Option<u32>>,
+    /// The point each copy is of.
+    copied: Vec<u32>,
+    /// The copy of a point on a face.
+    copies: std::collections::HashMap<(u32, u32), u32>,
+}
+
+impl FacePoints {
+    /// The point to write for point `v` in a triangle on `face`. `None` when there is no such
+    /// point, or no number is left for a copy.
+    fn on_face(&mut self, v: u32, face: u32) -> Option<u32> {
+        let on = self.faces.get_mut(v as usize)?;
+        if *on.get_or_insert(face) == face {
+            return Some(v);
+        }
+        if let Some(copy) = self.copies.get(&(v, face)) {
+            return Some(*copy);
+        }
+        let copy = u32::try_from(self.faces.len()).ok().filter(|n| *n < u32::MAX)?;
+        self.faces.push(Some(face));
+        self.copied.push(v);
+        self.copies.insert((v, face), copy);
+        Some(copy)
+    }
 }
 
 impl Arrays {
@@ -573,7 +639,7 @@ impl Arrays {
             (None, None) => true,
             _ => false,
         };
-        normals && self.groups == other.groups && close(&self.positions, &other.positions, 1e-6, 2e-6)
+        normals && self.groups == other.groups && self.face_ids == other.face_ids && close(&self.positions, &other.positions, 1e-6, 2e-6)
     }
 }
 
@@ -654,8 +720,9 @@ impl Chunk {
 }
 
 /// The GLB of `bodies` with `materials` under the occurrence nodes `tree`, its scene named `name`.
-/// The root is node 0, the occurrences follow in order, then the bodies.
-pub(crate) fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbMaterial]) -> Result<Vec<u8>> {
+/// The root is node 0, the occurrences follow in order, then the bodies. With `face_ids` every
+/// point has its face's number as [`FACE_ID`].
+fn write_glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbMaterial], face_ids: bool) -> Result<Vec<u8>> {
     check_budget(bodies)?;
     let mut chunk = Chunk::default();
     // Each node's children by the node they sit in: 0 the root, 1 + i occurrence i.
@@ -683,7 +750,7 @@ pub(crate) fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &
     // other occurrences) points its node at that mesh instead of writing it again.
     let mut written: std::collections::HashMap<u64, Vec<(&str, Arrays, usize)>> = std::collections::HashMap::new();
     for b in bodies {
-        let a = arrays(b, materials.len())?;
+        let a = arrays(b, materials.len(), face_ids)?;
         if a.groups.is_empty() {
             continue;
         }
@@ -705,6 +772,13 @@ pub(crate) fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &
             }
             None => None,
         };
+        let faces = match &a.face_ids {
+            Some(f) => {
+                let view = chunk.view(f.iter().map(|x| x.to_le_bytes()), ARRAY_BUFFER)?;
+                Some(chunk.accessor(json!({"bufferView": view, "componentType": FLOAT, "count": f.len(), "type": "SCALAR"})))
+            }
+            None => None,
+        };
         let mut primitives = Vec::new();
         for (material, tris) in &a.groups {
             let view = chunk.view(tris.iter().flatten().map(|i| i.to_le_bytes()), ELEMENT_ARRAY_BUFFER)?;
@@ -713,6 +787,9 @@ pub(crate) fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &
             let mut attributes = json!({"POSITION": position});
             if let Some(n) = normal {
                 attributes["NORMAL"] = json!(n);
+            }
+            if let Some(f) = faces {
+                attributes[FACE_ID] = json!(f);
             }
             primitives.push(json!({"attributes": attributes, "indices": indices, "material": material}));
         }
@@ -786,6 +863,12 @@ fn container(json: &[u8], bin: &[u8]) -> Result<Vec<u8>> {
         out.extend(std::iter::repeat_n(0u8, pad(bin.len())));
     }
     Ok(out)
+}
+
+/// [`write_glb`] without face numbers.
+#[cfg(test)]
+fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbMaterial]) -> Result<Vec<u8>> {
+    write_glb(name, tree, bodies, materials, false)
 }
 
 #[cfg(test)]
