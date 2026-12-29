@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.drawing_export.dxf_image": "Placed image {id}",
+    "ui.drawing_export.dxf_logo": "Title block logo {id}",
+    "ui.drawing_export.dxf_omitted": "Pictures left out of the DXF ({count}). See Messages for details.",
+    "ui.drawing_export.dxf_omitted_from": "The DXF left these pictures out of “{sheet}” ({id})",
+    "ui.drawing_export.dxf_view": "Shaded view {view}"
+  },
+  "ar": {
+    "ui.drawing_export.dxf_image": "صورة موضوعة {id}",
+    "ui.drawing_export.dxf_logo": "شعار خانة العنوان {id}",
+    "ui.drawing_export.dxf_omitted": "الصور المستبعدة من ملف DXF ‏({count}). راجع «الرسائل» للتفاصيل.",
+    "ui.drawing_export.dxf_omitted_from": "استبعد ملف DXF الصور التالية من الورقة «{sheet}» ‏({id})",
+    "ui.drawing_export.dxf_view": "منظر مظلل {view}"
+  },
+  "de": {
+    "ui.drawing_export.dxf_image": "Platziertes Bild {id}",
+    "ui.drawing_export.dxf_logo": "Schriftfeld-Logo {id}",
+    "ui.drawing_export.dxf_omitted": "In der DXF-Datei ausgelassene Bilder ({count}). Einzelheiten unter „Meldungen“.",
+    "ui.drawing_export.dxf_omitted_from": "In der DXF-Datei fehlen diese Bilder von „{sheet}“ ({id})",
+    "ui.drawing_export.dxf_view": "Schattierte Ansicht {view}"
+  },
+  "he": {
+    "ui.drawing_export.dxf_image": "תמונה שהוצבה {id}",
+    "ui.drawing_export.dxf_logo": "לוגו בטבלת הכותרת {id}",
+    "ui.drawing_export.dxf_omitted": "תמונות שהושמטו מקובץ DXF ‏({count}). לפרטים ראו ״הודעות״.",
+    "ui.drawing_export.dxf_omitted_from": "התמונות הבאות מהגיליון ״{sheet}״ ‏({id}) הושמטו מקובץ DXF",
+    "ui.drawing_export.dxf_view": "מבט מוצלל {view}"
+  },
+  "ja": {
+    "ui.drawing_export.dxf_image": "配置画像 {id}",
+    "ui.drawing_export.dxf_logo": "表題欄のロゴ {id}",
+    "ui.drawing_export.dxf_omitted": "DXF で省略した画像は {count} 件です。詳細は「メッセージ」で確認できます。",
+    "ui.drawing_export.dxf_omitted_from": "「{sheet}」（{id}）の DXF で省略した画像",
+    "ui.drawing_export.dxf_view": "シェーディングビュー {view}"
+  },
+  "ko": {
+    "ui.drawing_export.dxf_image": "배치된 이미지 {id}",
+    "ui.drawing_export.dxf_logo": "표제란 로고 {id}",
+    "ui.drawing_export.dxf_omitted": "DXF에서 이미지 {count}개를 생략했습니다. 자세한 내용은 메시지에서 확인하세요.",
+    "ui.drawing_export.dxf_omitted_from": "‘{sheet}’({id}) 시트의 DXF에서 생략한 이미지",
+    "ui.drawing_export.dxf_view": "음영 처리된 뷰 {view}"
+  },
+  "vi": {
+    "ui.drawing_export.dxf_image": "Ảnh đã đặt {id}",
+    "ui.drawing_export.dxf_logo": "Biểu trưng khung tên {id}",
+    "ui.drawing_export.dxf_omitted": "Ảnh bị bỏ qua trong DXF ({count}). Xem chi tiết trong Thông báo.",
+    "ui.drawing_export.dxf_omitted_from": "Các ảnh sau trên trang “{sheet}” ({id}) đã bị bỏ qua trong DXF",
+    "ui.drawing_export.dxf_view": "Hình chiếu tô bóng {view}"
+  },
+  "zh": {
+    "ui.drawing_export.dxf_image": "放置的图像 {id}",
+    "ui.drawing_export.dxf_logo": "标题栏徽标 {id}",
+    "ui.drawing_export.dxf_omitted": "DXF 省略了 {count} 张图像。详情请查看“消息”。",
+    "ui.drawing_export.dxf_omitted_from": "DXF 省略了图纸“{sheet}”({id}) 中的以下图像",
+    "ui.drawing_export.dxf_view": "着色视图 {view}"
+  }
+}

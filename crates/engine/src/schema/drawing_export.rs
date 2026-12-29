@@ -249,6 +249,29 @@ impl LineColours {
     }
 }
 
+/// What drew a picture the DXF left out.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureKind {
+    Image,
+    ShadedView,
+    TitleBlockLogo,
+}
+
+/// One omitted picture. A view can draw separate pictures for the model and its reference parts.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PictureOmission {
+    /// The sheet's id and name at export.
+    pub sheet: String,
+    pub sheet_name: String,
+    pub kind: PictureKind,
+    /// The placement's id, the view's id or the logo's image file id.
+    pub id: String,
+    /// The name given to the view, when any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// What a writer did that the scene didn't say.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ExportReport {
@@ -262,6 +285,9 @@ pub struct ExportReport {
     /// A DXF's pictures (shaded views, images), left out: it holds only lines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pictures_left_out: Option<usize>,
+    /// Each picture counted in `pictures_left_out`, in paint order. Absent when none were omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picture_omissions: Vec<PictureOmission>,
 }
 
 /// What `drawing.export` returns.
