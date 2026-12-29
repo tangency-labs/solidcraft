@@ -2903,6 +2903,62 @@ fn a_slot_boss_with_a_pin_beside_its_foot_is_not_rounded_in_part() {
     }
 }
 
+/// solidcraft#43469: a low rib's top edge rounded with a radius larger than the rib is wide, and
+/// then its foot on the other side with one larger than the rib is high. The ball of the foot's
+/// round rolls on the rib's far top edge. The first guess of its section there was arbitrary, so
+/// 23 of the 60 rounds on the rib as drawn were refused, changing with the length and the radius.
+/// Here also with the rib the other way round, and turned in space.
+#[test]
+fn a_foot_round_rolls_onto_a_low_ribs_rounded_top_at_every_length() {
+    all_fixes();
+    let (width, height) = (1.0, 2.4);
+    let turn = rotation([3.0, -2.0, 1.0], [0.36, 0.48, 0.8], 0.61).unwrap();
+    for (mirrored, turned) in [(false, false), (true, false), (false, true)] {
+        // flush with the plate's side, and 1 mm in from it
+        for x in [0.0, 1.0] {
+            for length in [5.0, 10.0, 20.0, 24.0, 28.0, 38.0] {
+                // the rib's side whose top is rounded, and the side of the foot
+                let (front, back) = if mirrored { (20.0, 19.0) } else { (10.0, 11.0) };
+                let plate = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 5.0]).unwrap();
+                let rib = make_box([x, f64::min(front, back), 5.0], [length, width, height]);
+                let part = boolean(plate, rib.unwrap(), BooleanOp::Union);
+                let part = part.unwrap().unwrap();
+                let mid = x + length / 2.0;
+                let top = edge_at(&part, [mid, front, 5.0 + height]);
+                let foot = [mid, back, 5.0];
+                blend(&part, Blend::Round, &[top], &[3.0], &[], Corners::Filled).unwrap();
+                for radius in [2.5, 2.6, 2.8, 3.0, 3.4] {
+                    let case = format!(
+                        "x={x} length={length} radius={radius} mirrored={mirrored} turned={turned}"
+                    );
+                    let out = part.copy().unwrap();
+                    let foot = edge_at(&out, foot);
+                    if turned {
+                        out.transform(&turn).unwrap();
+                    }
+                    blend(&out, Blend::Round, &[foot], &[radius], &[], Corners::Filled)
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert!(out.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+                    let added = (volume(&out) - volume(&part)) / length;
+                    let want = foot_round_on_a_top_edge(radius, height);
+                    assert!((added - want).abs() < 1e-6, "{case}: {added}, want {want}");
+                }
+            }
+        }
+    }
+}
+
+/// The section a round of `radius` adds at the foot of a wall `height` high, lower than `radius`:
+/// the ball touches the plate and rests on the wall's top edge.
+#[allow(clippy::disallowed_methods)] // closed-form test expectation, not kernel geometry
+fn foot_round_on_a_top_edge(radius: f64, height: f64) -> f64 {
+    let over = radius - height;
+    // from the wall to the contact on the plate
+    let out = (radius * radius - over * over).sqrt();
+    let turn = std::f64::consts::FRAC_PI_2 - (over / radius).asin();
+    0.5 * out * (radius + height) - 0.5 * radius * radius * turn
+}
+
 /// #40031: a low step whose top slopes along it, with a hole through the band of its top round.
 /// Neither order builds its two rounds in one blend: the top round first is refused, and the foot
 /// round first moves the step (the fifth: 17.3 mm³ too much of 11443.659, integrated over the
