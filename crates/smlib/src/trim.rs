@@ -281,6 +281,27 @@ impl Brep {
     }
 }
 
+impl Brep {
+    /// A copy with each face cut along its own `chains`, as [`Brep::trim_faces_by_curves`] cuts it,
+    /// every piece kept: solidcore's `trim::split_faces_by_curves`. Tags follow each face to its
+    /// pieces.
+    pub fn split_faces_by_curves(&self, chains: &[(usize, Vec<Curve>)], tolerance: f64) -> Result<Brep> {
+        let given: Vec<(usize, Vec<solidcore_ops::sweep::Curve>)> =
+            chains.iter().map(|(face, chain)| (*face, chain.iter().map(ops_curve).collect())).collect();
+        let r = core::call::ops_as("split_faces_by_curves", &[("brep", self.core())], trim_refusal, || {
+            solidcore_ops::trim::split_faces_by_curves(self.core(), &given, tolerance)
+        })
+        .map(Brep::made_core);
+        trace::made(
+            "split_faces_by_curves",
+            &[self],
+            &r,
+            || json!({"chains": chains.iter().map(|(face, chain)| json!({"face": face, "curves": trace::curves(chain)})).collect::<Vec<_>>(), "tolerance": tolerance}),
+        );
+        r
+    }
+}
+
 /// A trim's refusals an application words itself (a dropped-curve or a whole-sheet trim's),
 /// carried as solidcore-ops types them; any other error as every call's ([`core::call::error`]).
 fn trim_refusal(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> crate::Error {

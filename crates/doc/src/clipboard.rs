@@ -965,6 +965,14 @@ impl crate::Feature {
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => {
                 remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
             }
+            // The vertex is named after its body's faces: looked up on that body first (#35519). `body` is
+            // already the copy's name where it was copied; one the copy left behind still has the faces the
+            // name says, though a feature they are named after (a cut's kept tool) was copied.
+            K::SurfaceExtend { up_to: Some(crate::ExtendTo::Vertex(crate::VertexAt { body, name: Some(n), .. })), .. } => {
+                if matches!(placements, PlacementRemap::InPlace) || bodies.values().any(|copy| *copy == body.0) {
+                    *n = remap_frozen_faces(n, ids, bodies, frozen_faces.on_copy(body, bodies))?;
+                }
+            }
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => {
                 remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
             }
@@ -1122,6 +1130,13 @@ impl crate::FeatureKind {
     pub fn remap_pasted_picks(&mut self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> crate::Result<()> {
         use crate::feature_geometry::Geo;
         use crate::walk::Walk;
+        // `body` is already the copy's name where the paste copied it. A vertex of a body left behind
+        // keeps its name, though the paste copied a feature its faces are named after (a cut's tool).
+        if let FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Vertex(crate::VertexAt { body, name: Some(n), .. })), .. } = self
+            && bodies.values().any(|copy| *copy == body.0)
+        {
+            *n = remap_topology_faces(n, ids, bodies, &BTreeMap::new())?;
+        }
         let mut result = Ok(());
         self.walk_geometry_mut(&mut |g| {
             if result.is_ok() {
@@ -1445,6 +1460,52 @@ mod clone_tests {
         assert_eq!(on(faces.on("Tool"), "F2:top").unwrap(), "F8:face:2");
         for (faces, name) in [(faces, "F4:side"), (faces.on("Other"), "F4:side"), (faces.on("Tool"), "F4:top")] {
             assert!(on(faces, name).is_err(), "{name}");
+        }
+    }
+    #[test]
+    fn an_extension_s_vertex_is_read_on_the_frozen_body_it_is_on() {
+        // The plate's cut and the kept tool both have F4:side (#35519): the corner is the tool's, so
+        // its name takes the tool's faces, not the plate's, and isn't refused as on two bodies.
+        let plate = FaceMap::from([("F4:side".into(), Some("F8:face:1".into()))]);
+        let tool = FaceMap::from([
+            ("F4:side".into(), Some("F9:face:3".into())),
+            ("F4:top".into(), Some("F9:face:4".into())),
+            ("F4:end".into(), Some("F9:face:5".into())),
+        ]);
+        let mut shared = tool.clone();
+        shared.insert("F4:side".into(), None);
+        let by_body = BTreeMap::from([("Plate", &plate), ("Tool", &tool)]);
+        let vertex = serde_json::json!({"body": "Tool", "point": [1, 2, 3], "name": "F4:end|F4:side|F4:top"});
+        let mut feature: crate::Feature = serde_json::from_value(serde_json::json!({
+            "type": "surface_extend", "id": 6, "name": "Extend", "body": "Sheet", "edges": [[0, 0, 0]], "distance": "5", "up_to": {"vertex": vertex}
+        }))
+        .unwrap();
+        let bodies = BTreeMap::from([("Plate".into(), "Plate (2)".into()), ("Tool".into(), "Tool (2)".into())]);
+        let none = BTreeMap::new();
+        feature
+            .remap_clone_with_frozen(&BTreeMap::new(), &none, &bodies, &none, None, &BTreeMap::new(), FrozenFaces::of_bodies(&shared, &by_body))
+            .unwrap();
+        let FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Vertex(v)), .. } = &feature.kind else { panic!("expected a vertex") };
+        assert_eq!(v.body, crate::BodyName("Tool (2)".into()));
+        assert_eq!(v.name.as_deref(), Some("F9:face:3|F9:face:4|F9:face:5"));
+    }
+    /// A component holds the sheet and the tool F4, kept by the cut that shaped `Plate` outside it. The plate's
+    /// corner is named after the tool, and stays so in the component's copy, whose tool is F9: the
+    /// plate still has F4's faces. A corner of the copied tool itself is the copy's.
+    #[test]
+    fn an_extension_s_vertex_on_a_body_the_clone_leaves_behind_keeps_its_name() {
+        let ids = BTreeMap::from([(4, 9)]);
+        let bodies = BTreeMap::from([("Sheet".into(), "Sheet (2)".into()), ("Tool".into(), "Tool (2)".into())]);
+        let none = BTreeMap::new();
+        for (on, copied, name) in [("Plate", "Plate", "F4:end|F4:side|F4:top"), ("Tool", "Tool (2)", "F9:end|F9:side|F9:top")] {
+            let vertex = serde_json::json!({"body": on, "point": [1, 2, 3], "name": "F4:end|F4:side|F4:top"});
+            let mut feature: crate::Feature = serde_json::from_value(serde_json::json!({
+                "type": "surface_extend", "id": 6, "name": "Extend", "body": "Sheet", "edges": [[0, 0, 0]], "distance": "5", "up_to": {"vertex": vertex}
+            }))
+            .unwrap();
+            feature.remap_clone(&ids, &none, &bodies, &none, None).unwrap();
+            let FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Vertex(v)), .. } = &feature.kind else { panic!("expected a vertex") };
+            assert_eq!((v.body.0.as_str(), v.name.as_deref()), (copied, Some(name)));
         }
     }
     #[test]

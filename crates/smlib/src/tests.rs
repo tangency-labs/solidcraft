@@ -266,6 +266,7 @@ const ANSWERING: &[&str] = &[
     "face_point",
     "trim_by_dropped_curves",
     "trim_faces_by_curves",
+    "split_faces_by_curves",
     "stitch",
     "stitch_sheets",
     "stitch_at_requested_tolerance",
@@ -497,6 +498,7 @@ fn every_entry_point_answers() {
     says("face_point", a.face_point(0));
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("trim_faces_by_curves", sheet.trim_faces_by_curves(&[(0, lines.clone())], &[p(5.0, 5.0, 5.0)], 1e-6));
+    says("split_faces_by_curves", sheet.split_faces_by_curves(&[(0, lines.clone())], 1e-6));
     says("stitch", sheet.stitch(0.1));
     says("stitch_sheets", sheet.stitch_sheets(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));

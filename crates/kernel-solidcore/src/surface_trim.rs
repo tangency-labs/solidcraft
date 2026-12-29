@@ -676,16 +676,42 @@ pub(crate) fn trim_faces_by_curves(
     let points: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
     crate::guard(name, || {
         let (target, order) = crate::splitface::tagged(name, body)?;
-        let named = |face: usize| if order.faces.is_empty() { Some(face) } else { order.faces.iter().position(|&f| f == face) };
-        let chains = chains
-            .iter()
-            .map(|(face, c)| named(*face).map(|f| (f, c.clone())).ok_or_else(|| KernelError::Invalid(format!("{name}: the body has no face {face}"))))
-            .collect::<Result<Vec<_>>>()?;
+        let chains = chains_in_smlib(name, &order, chains)?;
         let result = target.trim_faces_by_curves(&chains, &points, crate::smlib_sweeps::curve_tolerance(body)).map_err(refusal)?;
         let (mut out, history) = crate::splitface::brought_back(name, body, &order, &result)?;
         // An authored boundary: later rebuilds keep it.
         out.regularization_protected = true;
         Ok(out.with_checked_history(Some(history), &crate::record::counts(&[body])))
+    })
+}
+
+/// `chains`, each for a face in the body's order, for the faces as SMLib numbers them (`order`).
+fn chains_in_smlib(name: &str, order: &solidcraft_smlib::history::Order, chains: &[FaceChain]) -> Result<Vec<FaceChain>> {
+    let named = |face: usize| if order.faces.is_empty() { Some(face) } else { order.faces.iter().position(|&f| f == face) };
+    chains
+        .iter()
+        .map(|(face, c)| named(*face).map(|f| (f, c.clone())).ok_or_else(|| KernelError::Invalid(format!("{name}: the body has no face {face}"))))
+        .collect()
+}
+
+/// A face, and curves on it that meet end to end.
+type FaceChain = (usize, Vec<solidcraft_smlib::sweeps::Curve>);
+
+/// `body` with each face cut along its own `chains`, as [`trim_faces_by_curves`] cuts it, every piece
+/// kept, and the face of `body` each piece is of (history over `[body]`).
+pub(crate) fn split_faces_by_curves(
+    name: &str,
+    body: &Body,
+    chains: &[FaceChain],
+    refusal: fn(solidcraft_smlib::Error) -> KernelError,
+) -> Result<(Body, Vec<usize>)> {
+    crate::guard(name, || {
+        let (target, order) = crate::splitface::tagged(name, body)?;
+        let chains = chains_in_smlib(name, &order, chains)?;
+        let result = target.split_faces_by_curves(&chains, crate::smlib_sweeps::curve_tolerance(body)).map_err(refusal)?;
+        let (out, history) = crate::splitface::brought_back(name, body, &order, &result)?;
+        let map = crate::splitface::face_of_each(name, &history)?;
+        Ok((out.with_checked_history(Some(history), &crate::record::counts(&[body])), map))
     })
 }
 
