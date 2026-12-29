@@ -556,12 +556,14 @@ impl FilletSession<'_> {
     /// ball rests on that edge the whole length and is carried by both supports together
     /// ([`rails_wholly_past`]). A boss's foot beside its own seam and a slot is one (SolidCraft
     /// #41577): the ball rolls over the seam up the boss, and rests on the slot's edge. `None`
-    /// where the closed form rolls no side or both, the other face has no such edge, or the ball
-    /// is not carried so: the closed form's one side then rolls alone. The round is lone or
-    /// apart from the others: only then has it a closed form.
+    /// where the closed form rolls no side or both, the smooth edge is no seam of one surface
+    /// ([`rolls_over_own_seam`]), the other face has no such edge, or the ball is not carried so:
+    /// the closed form's one side then rolls alone. The round is lone or apart from the others:
+    /// only then has it a closed form.
     ///
     /// # Errors
-    /// Those of [`sharp_far_edge`] and [`rails_wholly_past`], and of the body's copy.
+    /// Those of [`rolls_over_own_seam`], [`sharp_far_edge`] and [`rails_wholly_past`], and of the
+    /// body's copy.
     fn onto_edge_beside_rolled(
         &mut self,
         k: &Kernel,
@@ -571,12 +573,14 @@ impl FilletSession<'_> {
         tangency: &mut Tangency,
     ) -> Result<Option<[Option<Rollover>; 2]>> {
         let [first, second] = inputs.faces;
-        let (other, side) = match closed {
-            [Some(_), None] => (second, 1),
-            [None, Some(_)] => (first, 0),
+        let (own, rolled, other, side) = match closed {
+            [Some(rolled), None] => (first, rolled, second, 1),
+            [None, Some(rolled)] => (second, rolled, first, 0),
             _ => return Ok(None),
         };
-        if !sharp_far_edge(k, &*self.objects.target, inputs, &[other], tangency)? {
+        if !rolls_over_own_seam(&*self.objects.target, own, rolled)?
+            || !sharp_far_edge(k, &*self.objects.target, inputs, &[other], tangency)?
+        {
             return Ok(None);
         }
         // on a copy: the probe's tests build edge uses' UV trims
@@ -1978,6 +1982,32 @@ fn copy_of<'c>(copy: &'c mut Option<Brep>, target: &Brep) -> Result<&'c mut Brep
 /// Those of the concavity test.
 fn own_edge_concave(k: &Kernel, target: &mut Brep, inputs: &Inputs) -> Result<bool> {
     Ok(edge_bounds_material(target, inputs.edge)? && is_concave_edge(k, target, inputs.edge)?)
+}
+
+/// Whether the smooth far edge that `rolled` rolls over from `own` is a seam: the face beyond lies
+/// on the same plane or cylinder. There the ball touches what it would touch on one face not cut in
+/// two, so the round must come out as it does there. Over an edge onto another surface it is another
+/// round: the foot of a low step rolls on over the round at the step's top, and past the edge of the
+/// step's floor it is cut off there, not rested on that edge (SolidCraft
+/// `both_edges_of_a_low_step_are_rounded_where_the_rounds_meet`).
+///
+/// # Errors
+/// Those of [`support_of`].
+fn rolls_over_own_seam(target: &Brep, own: FaceId, rolled: &Rollover) -> Result<bool> {
+    let near = target.tolerance();
+    Ok(
+        match (support_of(target, own)?, support_of(target, rolled.face)?) {
+            (Some(Support::Plane(a, normal)), Some(Support::Plane(b, beyond))) => {
+                normal.cross(beyond).length() <= SAME_AXIS && (b - a).dot(normal).abs() <= near
+            }
+            (Some(Support::Cylinder(a, axis, r)), Some(Support::Cylinder(b, beyond, s))) => {
+                axis.cross(beyond).length() <= SAME_AXIS
+                    && (b - a).cross(axis).length() <= near
+                    && (r - s).abs() <= near
+            }
+            _ => false,
+        },
+    )
 }
 
 /// Whether one of `faces`, of `inputs`' two, has a sharp convex far edge the round may roll onto: a
