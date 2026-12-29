@@ -52,3 +52,68 @@ fn a_foot_round_0_76_0_built_too_large_says_so_when_opened_and_rebuilds() {
         assert!((got - want).abs() < 1e-3, "{length} long: {got}, want {want}");
     }
 }
+
+/// An L-shaped rib and a frame, each with its outer top edges and its inner feet in one Fillet: the
+/// top rounds roll past the far top edges, and the feet's rounds rest on the lower edges they leave.
+/// 0.76.0 refused most of these, changing with the part's place and the order of the picks. The
+/// volumes are integrals over the two sections by hand, with their mitres.
+#[test]
+fn ribs_that_turn_corners_are_rounded_wherever_they_stand_and_in_any_order_of_the_picks() {
+    let (h, r) = (9.135716878101274, 8.50810507390517);
+    let picks = [
+        [8.15004961434516, -0.24283362559302013, h],
+        [-2.306421111028907, 14.609640675692528, h],
+        [8.15004961434516, 1.535063793889465, 0.0],
+        [-0.5285236915464218, 14.609640675692528, 0.0],
+    ];
+    for (dx, dy, first) in [(0.0, 0.0, 0), (0.0, 0.0, 3), (0.01, 0.0, 0), (0.0, 0.01, 0), (-0.37, 0.21, 0), (5.5, -7.25, 0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-60, -60, -20], "length": 120, "width": 120, "height": 20, "operation": "new", "body_name": "P"}));
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        let ([x, y], [xi, yi], [xe, ye]) = (
+            [-2.306421111028907 + dx, -0.24283362559302013 + dy],
+            [-0.5285236915464218 + dx, 1.535063793889465 + dy],
+            [16.828622920236743 + dx, 27.684217557495593 + dy],
+        );
+        run(&mut s, "sketch.line", json!({"points": [[x, y], [xe, y], [xe, yi], [xi, yi], [xi, ye], [x, ye]], "closed": true}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": h, "operation": "join", "targets": ["P"]}));
+        let before = volume(&mut s);
+        let mut edges = picks.map(|[x, y, z]| [x + dx, y + dy, z]);
+        edges.rotate_left(first);
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": r}));
+        let added = volume(&mut s) - before;
+        assert!((added - 101.43624).abs() < 1e-3, "the L moved by {dx}, {dy}, picks from {first}: {added}");
+    }
+    let picks = [
+        [30.0, 17.15, 9.28],
+        [30.0, 32.85, 9.28],
+        [21.57, 25.0, 9.28],
+        [38.43, 25.0, 9.28],
+        [30.0, 17.86, 8.0],
+        [30.0, 32.14, 8.0],
+        [22.28, 25.0, 8.0],
+        [37.72, 25.0, 8.0],
+    ];
+    for (dx, dy, backwards) in [(0.0, 0.0, false), (0.0, 0.0, true), (0.0, 0.01, false), (1.0, 2.0, false), (-3.3, 2.2, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 50, "height": 8, "operation": "new", "body_name": "P"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [21.57 + dx, 17.15 + dy, 8], "length": 16.86, "width": 15.7, "height": 1.28, "operation": "join", "targets": ["P"]}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [22.28 + dx, 17.86 + dy, 8], "length": 15.44, "width": 14.28, "height": 2.28, "operation": "cut", "targets": ["P"]}),
+        );
+        let before = volume(&mut s);
+        let mut edges = picks.map(|[x, y, z]| [x + dx, y + dy, z]);
+        if backwards {
+            edges.reverse();
+        }
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1.23}));
+        let added = volume(&mut s) - before;
+        assert!((added + 0.81727).abs() < 1e-3, "the frame moved by {dx}, {dy}, backwards {backwards}: {added}");
+    }
+}

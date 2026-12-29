@@ -2948,6 +2948,56 @@ fn a_foot_round_rolls_onto_a_low_ribs_rounded_top_at_every_length() {
     }
 }
 
+/// The same on ribs a sixth to a twelfth of the radius wide, with an end flush with the plate's
+/// side and without. The ball can take almost any direction at such a rib's top edge, and past the
+/// edge's fan there is a second section, on the far side of the rib. With the trace's domains
+/// extended at the plate's side, that one was found.
+#[test]
+fn a_foot_round_rolls_onto_a_thin_ribs_rounded_top_at_the_plates_side() {
+    all_fixes();
+    for (radius, width, height) in [
+        (3.0, 0.5, 2.0),
+        (4.0, 0.5, 2.4),
+        (5.0, 0.5, 3.0),
+        (5.0, 0.5, 3.5),
+        (6.0, 0.5, 3.0),
+        (6.0, 1.0, 4.0),
+    ] {
+        for (x, length) in [
+            (0.0, 8.0),
+            (0.0, 25.0),
+            (0.0, 40.0),
+            (0.0, 60.0),
+            (35.0, 25.0),
+            (0.01, 25.0),
+            (5.0, 25.0),
+        ] {
+            let case = format!("r={radius} w={width} h={height} x={x} length={length}");
+            let plate = make_box([0.0, 0.0, 0.0], [60.0, 30.0, 5.0]).unwrap();
+            let rib = make_box([x, 10.0, 5.0], [length, width, height]).unwrap();
+            let part = boolean(plate, rib, BooleanOp::Union).unwrap().unwrap();
+            let mid = x + length / 2.0;
+            let top = edge_at(&part, [mid, 10.0, 5.0 + height]);
+            blend(&part, Blend::Round, &[top], &[radius], &[], Corners::Filled).unwrap();
+            let before = volume(&part);
+            let foot = edge_at(&part, [mid, 10.0 + width, 5.0]);
+            blend(
+                &part,
+                Blend::Round,
+                &[foot],
+                &[radius],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let added = (volume(&part) - before) / length;
+            let want = foot_round_on_a_top_edge(radius, height);
+            assert!((added - want).abs() < 1e-6, "{case}: {added}, want {want}");
+        }
+    }
+}
+
 /// The section a round of `radius` adds at the foot of a wall `height` high, lower than `radius`:
 /// the ball touches the plate and rests on the wall's top edge.
 #[allow(clippy::disallowed_methods)] // closed-form test expectation, not kernel geometry

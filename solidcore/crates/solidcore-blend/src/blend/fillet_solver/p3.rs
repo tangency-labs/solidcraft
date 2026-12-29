@@ -67,6 +67,7 @@ use super::p1::{
     FilletSolver, FilletSolverOps, FilletSolverType, FilletSphereSolveEnfo, FindClippedRadiusEfo,
     RailOwnership,
 };
+use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_classification::{FilletClassObject, LegacyClassificationObjects};
 use crate::blend::fillet_geom::p1::{
     BoundaryTrimmingType, FilStatus, FilletBrep, FilletCornerId, FilletEdgeType, FilletGeomId,
@@ -195,12 +196,48 @@ fn tsect_guess(
     Ok(Point2::new(first.start.param(0)?, first.start.param(1)?))
 }
 
+/// `domain` of `surface`, the base surface of the solver's side `side`, held to the edge's fan
+/// where that side is rolled onto an edge; `None` where that changes nothing.
+///
+/// Not upstream (SolidCraft #43469): a trace's domains are extended past the faces, and past the
+/// fan of an edge too. Another section lies there, with the ball on the far side of the edge. The
+/// guess at the middle of a wide fan (a thin rib's rounded top) led to it.
+///
+/// # Errors
+///
+/// Those of the surface's domain.
+fn domain_within_fan(
+    solver: &FilletSolver,
+    k: &Kernel,
+    side: usize,
+    surface: &Surface,
+    domain: &Extent2d,
+) -> Result<Option<Extent2d>> {
+    let Some(rolled) = solver.rolled_edges.get(side).copied().flatten() else {
+        return Ok(None);
+    };
+    let own = surface.natural_uv_domain_with_nurb(k)?;
+    let mut held = *domain;
+    match rolled.fan {
+        FanParameter::U => {
+            held.min.x = held.min.x.max(own.min.x);
+            held.max.x = held.max.x.min(own.max.x);
+        }
+        FanParameter::V => {
+            held.min.y = held.min.y.max(own.min.y);
+            held.max.y = held.max.y.min(own.max.y);
+        }
+    }
+    Ok((held != *domain && !held.has_negative_area()).then_some(held))
+}
+
 /// `sm_FindFilletTsectPnt(pFilSolver, cpSurf1, cpSurf2, rPntToDrop, rTraceDir,
 /// rNewTsectPnt)`: drops the guess point onto both base surfaces (minimum distance,
 /// every solution kept; on an edge's support see [`tsect_guess`]), then solves for the rail
 /// points whose offset point lies on the plane through `pnt_to_drop` normal to `trace_dir`
 /// (`PointOnPlaneSolve`, given the target `brep` holding the solver's edge uses) and stores
-/// `trace_dir` as the curve derivative of `new_tsect`.
+/// `trace_dir` as the curve derivative of `new_tsect`. On an edge the section is looked for within
+/// the edge's fan first ([`domain_within_fan`]).
 ///
 /// # Errors
 ///
@@ -242,7 +279,7 @@ pub fn find_fillet_tsect_pnt(
 pub fn find_fillet_tsect_pnt_in(
     ops: &mut dyn FilletSolverOps,
     k: &Kernel,
-    brep: Option<&mut Brep>,
+    mut brep: Option<&mut Brep>,
     surf1: &Surface,
     surf2: &Surface,
     pnt_to_drop: Point3,
@@ -291,17 +328,35 @@ pub fn find_fillet_tsect_pnt_in(
 
     // Find surface uvPnts on plane = [rPntToDrop, rTraceDir]
     // (virtual: the solver's override, the base's in unit blend.fillet_solver_p2)
-    let found_solution = ops.point_on_plane_solve(
-        k,
-        brep,
-        pnt_to_drop,
-        trace_dir,
-        &domain1,
-        &domain2,
-        uv1,
-        uv2,
-        new_tsect,
-    )?;
+    let fan1 = domain_within_fan(ops.solver(), k, 0, surf1, &domain1)?;
+    let fan2 = domain_within_fan(ops.solver(), k, 1, surf2, &domain2)?;
+    let mut found_solution = false;
+    if fan1.is_some() || fan2.is_some() {
+        found_solution = ops.point_on_plane_solve(
+            k,
+            brep.as_deref_mut(),
+            pnt_to_drop,
+            trace_dir,
+            &fan1.unwrap_or(domain1),
+            &fan2.unwrap_or(domain2),
+            uv1,
+            uv2,
+            new_tsect,
+        )?;
+    }
+    if !found_solution {
+        found_solution = ops.point_on_plane_solve(
+            k,
+            brep,
+            pnt_to_drop,
+            trace_dir,
+            &domain1,
+            &domain2,
+            uv1,
+            uv2,
+            new_tsect,
+        )?;
+    }
     if !found_solution {
         return Err(
             SolidError::blend_solver(OP_F, SolverFailure::CrossSectionNotFound)
