@@ -817,116 +817,128 @@ pub(super) fn join_two_fillet_verts_by_curves_resolved<'s>(
     while curr_fv != end_fv && made_connection {
         made_connection = false;
 
-        // for every SideEdgeuse: try direct UV-tolerance matches first; only fall back to a
-        // same-degenerate-pole match (e.g. a collapsed ball-patch pole) if no direct match exists.
+        // for every SideEdgeuse: prefer an edge that reaches `end_fv` directly before
+        // stepping to an intermediate vertex (when a degenerate rail collapses two loop corners
+        // onto one vertex, both side edges meet there and only one goes to `end_fv`); try direct
+        // UV-tolerance matches before falling back to a same-degenerate-pole match.
         for allow_pole_jump in [false, true] {
-            let mut ii = 0;
-            while ii < copy_side_eus.len() {
-                let side_eu = *copy_side_eus
-                    .get(ii)
-                    .ok_or_else(|| broken_link(OP_JOIN, SIDE_EU_PAST_LIST))?;
-                let curr_edge = eu1::edge(fb.brep(), side_eu)?
-                    .ok_or_else(|| broken_link(OP_JOIN, EU_NO_EDGE))?;
-                let curve = fb.brep().edge(curr_edge)?.curve.as_ref();
-                let edge_start = edge::vertex(fb.brep(), curr_edge)?;
-                let edge_end = edge::other_vertex(fb.brep(), curr_edge, edge_start)?;
-                let side_uv_curve = eu1::uv_trim_curve(fb.brep(), side_eu)?.0;
+            for require_target in [true, false] {
+                let mut ii = 0;
+                while ii < copy_side_eus.len() {
+                    let side_eu = *copy_side_eus
+                        .get(ii)
+                        .ok_or_else(|| broken_link(OP_JOIN, SIDE_EU_PAST_LIST))?;
+                    let curr_edge = eu1::edge(fb.brep(), side_eu)?
+                        .ok_or_else(|| broken_link(OP_JOIN, EU_NO_EDGE))?;
+                    let curve = fb.brep().edge(curr_edge)?.curve.as_ref();
+                    let edge_start = edge::vertex(fb.brep(), curr_edge)?;
+                    let edge_end = edge::other_vertex(fb.brep(), curr_edge, edge_start)?;
+                    let side_uv_curve = eu1::uv_trim_curve(fb.brep(), side_eu)?.0;
 
-                // skip edges not connected to the current FilletVertex
-                if edge_start != curr_fv && edge_end != curr_fv {
-                    ii += 1;
-                    continue;
-                }
-
-                // Found 'NEXT' curve
-                let side_ivl = side_uv_curve.map(Curve::natural_interval);
-                let (orient, next_fv) = if edge_start == curr_fv {
-                    (OrientType::Same, edge_end)
-                } else {
-                    (OrientType::Opposite, edge_start)
-                };
-
-                // when testing in 2D with UVTrimCurves - skip Curves with bad gaps - no
-                // skips in 3D
-                if let (true, Some(side_uv), Some(side_ivl)) = (do_2d_test, side_uv_curve, side_ivl)
-                {
-                    // get ordered endParameters
-                    let mut start_param = side_ivl.min();
-                    let mut end_param = side_ivl.max();
-                    if orient == OrientType::Opposite {
-                        core::mem::swap(&mut end_param, &mut start_param);
+                    // skip edges not connected to the current FilletVertex
+                    if edge_start != curr_fv && edge_end != curr_fv {
+                        ii += 1;
+                        continue;
                     }
 
-                    // when distance between last and current curve endPoints is out of
-                    // tolerance
-                    let start_pnt = side_uv.evaluate_point(k, start_param)?;
-                    let uv_dist = start_pnt.distance(end_pnt);
+                    // Found 'NEXT' curve
+                    let side_ivl = side_uv_curve.map(Curve::natural_interval);
+                    let (orient, next_fv) = if edge_start == curr_fv {
+                        (OrientType::Same, edge_end)
+                    } else {
+                        (OrientType::Opposite, edge_start)
+                    };
+                    if require_target && next_fv != end_fv {
+                        ii += 1;
+                        continue;
+                    }
 
-                    if uv_dist > uv_tol {
-                        // (not upstream; #18204) `uv_tol` is the tolerance of a gap along
-                        // u; the gap is too large by the tolerance in its own direction
-                        let gap_tol = match fillet_surface {
-                            Some(surface) if uv_dist > 0.0 => {
-                                let dir = Vec2::new(
-                                    (start_pnt.x - end_pnt.x) / uv_dist,
-                                    (start_pnt.y - end_pnt.y) / uv_dist,
-                                );
-                                let tol_3d = crate::geom::tol::approx_tol3d(k, d3d_tolerance);
-                                uv_tol_towards(k, surface, tol_3d, uv_tol, dir)?
+                    // when testing in 2D with UVTrimCurves - skip Curves with bad gaps - no
+                    // skips in 3D
+                    if let (true, Some(side_uv), Some(side_ivl)) =
+                        (do_2d_test, side_uv_curve, side_ivl)
+                    {
+                        // get ordered endParameters
+                        let mut start_param = side_ivl.min();
+                        let mut end_param = side_ivl.max();
+                        if orient == OrientType::Opposite {
+                            core::mem::swap(&mut end_param, &mut start_param);
+                        }
+
+                        // when distance between last and current curve endPoints is out of
+                        // tolerance
+                        let start_pnt = side_uv.evaluate_point(k, start_param)?;
+                        let uv_dist = start_pnt.distance(end_pnt);
+
+                        if uv_dist > uv_tol {
+                            // (not upstream; #18204) `uv_tol` is the tolerance of a gap along
+                            // u; the gap is too large by the tolerance in its own direction
+                            let gap_tol = match fillet_surface {
+                                Some(surface) if uv_dist > 0.0 => {
+                                    let dir = Vec2::new(
+                                        (start_pnt.x - end_pnt.x) / uv_dist,
+                                        (start_pnt.y - end_pnt.y) / uv_dist,
+                                    );
+                                    let tol_3d = crate::geom::tol::approx_tol3d(k, d3d_tolerance);
+                                    uv_tol_towards(k, surface, tol_3d, uv_tol, dir)?
+                                }
+                                _ => uv_tol,
+                            };
+
+                            // skip curves with large gaps, unless we are in the fallback pass and
+                            // both UVs sit on the same open degenerate boundary side where arbitrary
+                            // parameter values along that side name one 3D point.
+                            if uv_dist > 20.0 * gap_tol {
+                                let on_same_pole = allow_pole_jump
+                                    && match fillet_surface {
+                                        Some(surface) => same_degenerate_boundary(
+                                            k,
+                                            surface,
+                                            Point2::new(start_pnt.x, start_pnt.y),
+                                            Point2::new(end_pnt.x, end_pnt.y),
+                                        )?,
+                                        None => false,
+                                    };
+                                if !on_same_pole {
+                                    ii += 1;
+                                    continue; // Too much of a gap
+                                }
                             }
-                            _ => uv_tol,
-                        };
 
-                        // skip curves with large gaps, unless we are in the fallback pass and
-                        // both UVs sit on the same open degenerate boundary side where arbitrary
-                        // parameter values along that side name one 3D point.
-                        if uv_dist > 20.0 * gap_tol {
-                            let on_same_pole = allow_pole_jump
-                                && match fillet_surface {
-                                    Some(surface) => same_degenerate_boundary(
-                                        k,
-                                        surface,
-                                        Point2::new(start_pnt.x, start_pnt.y),
-                                        Point2::new(end_pnt.x, end_pnt.y),
-                                    )?,
-                                    None => false,
-                                };
-                            if !on_same_pole {
+                            // for slightly out of tolerance gaps - test 3D distance between
+                            // endPoints
+                            let surface = fillet_surface
+                                .ok_or_else(|| broken_link(OP_JOIN, GEOM_NO_SURFACE))?;
+                            let uv_start = Point2::new(start_pnt.x, start_pnt.y);
+                            let uv_end = Point2::new(end_pnt.x, end_pnt.y);
+                            let s3d_start_pnt = surface.evaluate_point(k, uv_start)?;
+                            let s3d_end_pnt = surface.evaluate_point(k, uv_end)?;
+                            let gap = s3d_start_pnt.distance(s3d_end_pnt);
+
+                            // reject gaps larger than 10*tolerance
+                            if gap > 10.0 * d3d_tolerance {
                                 ii += 1;
-                                continue; // Too much of a gap
+                                continue;
                             }
-                        }
+                        } // end 2D gap larger than tolerance check
 
-                        // for slightly out of tolerance gaps - test 3D distance between
-                        // endPoints
-                        let surface =
-                            fillet_surface.ok_or_else(|| broken_link(OP_JOIN, GEOM_NO_SURFACE))?;
-                        let uv_start = Point2::new(start_pnt.x, start_pnt.y);
-                        let uv_end = Point2::new(end_pnt.x, end_pnt.y);
-                        let s3d_start_pnt = surface.evaluate_point(k, uv_start)?;
-                        let s3d_end_pnt = surface.evaluate_point(k, uv_end)?;
-                        let gap = s3d_start_pnt.distance(s3d_end_pnt);
+                        // found a keeper edge -increment EndPoint
+                        end_pnt = side_uv.evaluate_point(k, end_param)?;
+                    } // end 2DTest check
 
-                        // reject gaps larger than 10*tolerance
-                        if gap > 10.0 * d3d_tolerance {
-                            ii += 1;
-                            continue;
-                        }
-                    } // end 2D gap larger than tolerance check
-
-                    // found a keeper edge -increment EndPoint
-                    end_pnt = side_uv.evaluate_point(k, end_param)?;
-                } // end 2DTest check
-
-                // Add Edge to Arrays - prepare for next iteration
-                curves_3d.push(curve.cloned());
-                uv_curves.push(side_uv_curve.cloned());
-                curve_orients.push(orient);
-                copy_side_eus.remove(ii);
-                curr_fv = next_fv;
-                made_connection = true;
-                break;
-            } // end iter every sideEdgeuse
+                    // Add Edge to Arrays - prepare for next iteration
+                    curves_3d.push(curve.cloned());
+                    uv_curves.push(side_uv_curve.cloned());
+                    curve_orients.push(orient);
+                    copy_side_eus.remove(ii);
+                    curr_fv = next_fv;
+                    made_connection = true;
+                    break;
+                } // end iter every sideEdgeuse
+                if made_connection {
+                    break;
+                }
+            }
             if made_connection || !do_2d_test {
                 break;
             }

@@ -12466,3 +12466,332 @@ mod round_consumes_small_arc {
         }
     }
 }
+
+/// SolidCraft #35915: two symmetric profile bosses extruded radially out of a cylindrical body
+/// with a hemispherical dome at 45 degrees apart. Along the concave V-valley between the bosses,
+/// the lower flat walls transition tangentially onto bottom cylindrical arcs (R = 9.652 mm) right
+/// where the V-valley meets the main cylinder (R = 34.29 mm).
+///
+/// Above r ≈ 4.72485 mm, both rails of the concave round leave the flat walls across their tangent
+/// edges onto the bottom arcs before reaching the main cylinder, while the circular cross-section
+/// seam between the flat-wall piece and the rolled piece bulges inward and crosses the main
+/// cylinder twice. Splitting that End corner into two three-sided ears on the rolled surface plus
+/// a middle end rib on the main piece builds a valid manifold solid across the rollover boundary.
+#[cfg(test)]
+mod concave_two_sided_end_rollover {
+    use super::*;
+    use solidcore::curve::curve::Curve as KCurve;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_curves::{create_arc, create_line_segment};
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    use solidcore_ops::blend::tangent_chain;
+
+    const R_CYL: f64 = 34.29;
+    const DOME_Z: f64 = 50.800254;
+    const U_BOT: f64 = 9.18693745;
+    const Z_BOT: f64 = 34.37805333;
+    const U_MID: f64 = 14.7474522;
+    const Z_MID: f64 = 51.63650659;
+    const ZC_BOT: f64 = 37.338;
+    const ZC_MID: f64 = 56.388;
+    const ZC_TOP: f64 = 75.438;
+    const Z_MID_TOP: f64 = 61.13949341;
+    const Z_TOP: f64 = 78.39794667;
+
+    fn make_boss(scale: f64) -> Body {
+        common::built(|k| {
+            let p = |u: f64, v: f64| Point3::new(u * scale, v * scale, 0.0);
+            let a_top_s = det::atan2(Z_TOP - ZC_TOP, U_BOT).to_degrees();
+            let a_top_e = det::atan2(Z_TOP - ZC_TOP, -U_BOT).to_degrees();
+            let a_lmid_s = det::atan2(Z_MID_TOP - ZC_MID, -U_MID).to_degrees();
+            let a_lmid_e = det::atan2(Z_MID - ZC_MID, -U_MID).to_degrees() + 360.0;
+            let a_bot_s = det::atan2(Z_BOT - ZC_BOT, -U_BOT).to_degrees();
+            let a_bot_e = det::atan2(Z_BOT - ZC_BOT, U_BOT).to_degrees();
+            let a_rmid_s = det::atan2(Z_MID - ZC_MID, U_MID).to_degrees();
+            let a_rmid_e = det::atan2(Z_MID_TOP - ZC_MID, U_MID).to_degrees();
+            let r_top = U_BOT.hypot(Z_TOP - ZC_TOP) * scale;
+            let r_mid = U_MID.hypot(Z_MID_TOP - ZC_MID) * scale;
+            let r_bot = U_BOT.hypot(Z_BOT - ZC_BOT) * scale;
+            let curves = [
+                KCurve::from(create_arc(p(0.0, ZC_TOP), r_top, a_top_s, a_top_e)?),
+                KCurve::from(create_line_segment(p(-U_BOT, Z_TOP), p(-U_MID, Z_MID_TOP))?),
+                KCurve::from(create_arc(p(0.0, ZC_MID), r_mid, a_lmid_s, a_lmid_e)?),
+                KCurve::from(create_line_segment(p(-U_MID, Z_MID), p(-U_BOT, Z_BOT))?),
+                KCurve::from(create_arc(
+                    p(0.0, ZC_BOT),
+                    r_bot,
+                    a_bot_s + 360.0,
+                    a_bot_e + 360.0,
+                )?),
+                KCurve::from(create_line_segment(p(U_BOT, Z_BOT), p(U_MID, Z_MID))?),
+                KCurve::from(create_arc(p(0.0, ZC_MID), r_mid, a_rmid_s, a_rmid_e)?),
+                KCurve::from(create_line_segment(p(U_MID, Z_MID_TOP), p(U_BOT, Z_TOP))?),
+            ];
+            let refs: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
+            create_linear_sweep(k, &refs, -solidcore::Vec3::Z, 69.6 * scale, true)
+        })
+    }
+
+    fn part(scale: f64) -> Body {
+        let cyl = make_cylinder([0.0, 0.0, 0.0], R_CYL * scale, DOME_Z * scale).unwrap();
+        let sph = make_sphere([0.0, 0.0, DOME_Z * scale], R_CYL * scale).unwrap();
+        let dome = boolean(cyl, sph, BooleanOp::Union).unwrap().unwrap();
+        // Map sketch (u, v, w) -> (u, -69.85*scale - w, v), det = +1.
+        let to_world = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, -69.85 * scale, 0.0, 1.0],
+        ];
+        let boss1 = make_boss(scale);
+        boss1.transform(&to_world).unwrap();
+        let boss2 = make_boss(scale);
+        boss2.transform(&to_world).unwrap();
+        let (s, c) = det::sin_cos(45.0_f64.to_radians());
+        let rot_z = [
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        boss2.transform(&rot_z).unwrap();
+        let b = boolean(dome, boss1, BooleanOp::Union).unwrap().unwrap();
+        boolean(b, boss2, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// Independent first-principles volume oracle for the single lower V-valley fillet of radius
+    /// `r`, integrated in the bosses' symmetry frame `(s, t, z)` (`alpha = 22.5 deg`):
+    /// - Boss 1 and Boss 2 are extruded perpendicular to `(u_i, z)` with `u_{1,2} = s sin a +- t cos a`,
+    ///   so for `t >= 0` Boss 2 bounds air by `t <= (s sin a - u_boss(z)) / cos a`.
+    /// - The main cylinder bounds air by `t >= sqrt(max(0, R_cyl^2 - s^2))`.
+    /// - The rolling ball of radius `r` moves in the symmetry plane `t = 0` along the flat-wall
+    ///   spine (`u_c = u_bot + p t_u + r n_u`) and, below the tangent seam, along the bottom-arc
+    ///   spine (`u_c = (R_bot + r) cos theta`), carving `t >= sqrt(max(0, r^2 - d_spine^2))` on
+    ///   the material side of the contact chord.
+    /// - The single-edge open upper end terminates at the plane through the edge's top vertex
+    ///   perpendicular to the lower V-edge.
+    fn single_lower_added_volume(r: f64) -> f64 {
+        let (sin_a, cos_a) = det::sin_cos(22.5_f64.to_radians());
+        let r_bot = U_BOT.hypot(Z_BOT - ZC_BOT);
+        let r_mid = U_MID.hypot(Z_MID - ZC_MID);
+        let du = U_MID - U_BOT;
+        let dz = Z_MID - Z_BOT;
+        let wall_len = du.hypot(dz);
+        let (tu, tz) = (du / wall_len, dz / wall_len);
+        let (nu, nz) = (tz, -tu);
+        let ed_len = (-nz).hypot(nu * sin_a);
+        let (ed_s, ed_z) = (-nz / ed_len, nu * sin_a / ed_len);
+        let (s_top, z_top) = (U_MID / sin_a, Z_MID);
+
+        let sc0 = (U_BOT + r * nu) / sin_a;
+        let zc0 = Z_BOT + r * nz;
+        let th_start = det::atan2(Z_BOT - ZC_BOT, U_BOT);
+        let n_arc = 240_u32;
+        let mut arc_stations = Vec::with_capacity(n_arc as usize + 1);
+        for i in 0..=n_arc {
+            let th = th_start - 0.8 * (f64::from(i) / f64::from(n_arc));
+            let (st, ct) = det::sin_cos(th);
+            let sc = (r_bot + r) * ct / sin_a;
+            let zc = ZC_BOT + (r_bot + r) * st;
+            let sct = sc - r * ct * sin_a;
+            let zct = zc - r * st;
+            arc_stations.push((sc, zc, sct, zct, ct, st / sin_a));
+        }
+
+        let (ns, nz_g) = (320, 320);
+        let (s_min, s_max) = (33.5, 44.5);
+        let (z_min, z_max) = (36.0, 52.8);
+        let ds = (s_max - s_min) / f64::from(ns);
+        let dz_g = (z_max - z_min) / f64::from(nz_g);
+
+        let mut sum = 0.0;
+        for iz in 0..nz_g {
+            let z = z_min + (f64::from(iz) + 0.5) * dz_g;
+            let u_boss = if z < Z_BOT {
+                (r_bot * r_bot - (z - ZC_BOT).powi(2)).max(0.0).sqrt()
+            } else if z <= Z_MID {
+                U_BOT + (z - Z_BOT) * (tu / tz)
+            } else {
+                (r_mid * r_mid - (z - ZC_MID).powi(2)).max(0.0).sqrt()
+            };
+            for is in 0..ns {
+                let s = s_min + (f64::from(is) + 0.5) * ds;
+                if (s - s_top) * ed_s + (z - z_top) * ed_z > 0.0 {
+                    continue;
+                }
+                let t_hi = (s * sin_a - u_boss) / cos_a;
+                if t_hi <= 0.0 {
+                    continue;
+                }
+                let t_cyl = (R_CYL * R_CYL - s * s).max(0.0).sqrt();
+                if t_hi <= t_cyl {
+                    continue;
+                }
+                let proj = (s - sc0) * ed_s + (z - zc0) * ed_z;
+                let (min_d2, behind_ct) = if proj >= 0.0 {
+                    let perp = (s - sc0) * (-ed_z) + (z - zc0) * ed_s;
+                    let sct = (sc0 + proj * ed_s) - r * nu * sin_a;
+                    let zct = (zc0 + proj * ed_z) - r * nz;
+                    let behind = (s - sct) * nu + (z - zct) * (nz / sin_a) <= 0.0;
+                    (perp * perp, behind)
+                } else {
+                    let mut best_d2 = f64::INFINITY;
+                    let mut best = arc_stations[0];
+                    for &st in &arc_stations {
+                        let d2 = (s - st.0).powi(2) + (z - st.1).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best = st;
+                        }
+                    }
+                    let behind = (s - best.2) * best.4 + (z - best.3) * best.5 <= 0.0;
+                    (best_d2, behind)
+                };
+                if !behind_ct {
+                    continue;
+                }
+                let t_ball = (r * r - min_d2).max(0.0).sqrt();
+                let t_lo = t_cyl.max(t_ball);
+                if t_hi > t_lo {
+                    sum += t_hi - t_lo;
+                }
+            }
+        }
+        2.0 * sum * ds * dz_g
+    }
+
+    fn check_manifold_and_roundtrip(b: &Body, label: &str) -> f64 {
+        let (_, brep) = common::kernel_copy(b);
+        assert!(
+            solidcore::topology::brep::p2::is_manifold_solid(&brep).unwrap(),
+            "{label}: not a manifold solid"
+        );
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        let vol = b.volume(1e-7).unwrap();
+        let (record, _) = b.to_record().unwrap();
+        let (rebuilt, _) = Body::from_record(&record, true).unwrap();
+        let rebuilt_report = rebuilt.check(CheckLevel::All).unwrap();
+        assert!(
+            rebuilt_report.is_valid(),
+            "{label} round-trip: {rebuilt_report}"
+        );
+        let rebuilt_vol = rebuilt.volume(1e-7).unwrap();
+        assert!(
+            (rebuilt_vol - vol).abs() < 1e-4,
+            "{label}: round-trip volume {rebuilt_vol} vs {vol}"
+        );
+        vol
+    }
+
+    #[test]
+    fn single_edge_concave_end_rollover_matches_volume_oracle() {
+        fixes();
+        let base_vol = part(1.0).volume(1e-7).unwrap();
+        for r in [4.70, 4.7752, 5.0] {
+            let b = part(1.0);
+            let e = common::nearest_edge(&b, [13.935, -33.642, 49.114]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("single edge r={r}: {err:?}"));
+            let vol = check_manifold_and_roundtrip(&b, &format!("single_r_{r}"));
+            let added = vol - base_vol;
+            let expected = single_lower_added_volume(r);
+            assert!(
+                (added - expected).abs() < 0.6,
+                "single edge r={r}: added volume {added:.4}, expected {expected:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn tangent_chain_concave_end_rollover_builds_across_radii_and_transforms() {
+        fixes();
+        let base_vol = part(1.0).volume(1e-7).unwrap();
+        let mut prev_vol = base_vol;
+        let mut vol_47752 = 0.0;
+        for r in [4.70, 4.73, 4.7752, 5.0, 5.5, 6.0] {
+            let b = part(1.0);
+            let seed = common::nearest_edge(&b, [15.494, -37.406, 56.388]);
+            let chain = tangent_chain(&b, None, &[seed], &[], 0.5_f64.to_radians()).unwrap();
+            assert_eq!(
+                chain.members.len(),
+                4,
+                "r={r}: expected 4-edge tangent chain"
+            );
+            blend(&b, Blend::Round, &chain.members, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("chain r={r}: {err:?}"));
+            let vol = check_manifold_and_roundtrip(&b, &format!("chain_r_{r}"));
+            assert!(
+                vol > prev_vol,
+                "chain r={r}: volume {vol} did not grow past {prev_vol}"
+            );
+            prev_vol = vol;
+            if (r - 4.7752).abs() < 1e-9 {
+                vol_47752 = vol;
+            }
+        }
+
+        // Mirrored + rotated orientation: swaps rail/corner ordering and must keep exact volume.
+        let mirrored = part(1.0);
+        let mirror_x = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        mirrored.transform(&mirror_x).unwrap();
+        let seed = common::nearest_edge(&mirrored, [-15.494, -37.406, 56.388]);
+        let chain = tangent_chain(&mirrored, None, &[seed], &[], 0.5_f64.to_radians()).unwrap();
+        blend(
+            &mirrored,
+            Blend::Round,
+            &chain.members,
+            &[4.7752],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let mirrored_vol = check_manifold_and_roundtrip(&mirrored, "chain_mirrored_4.7752");
+        assert!(
+            (mirrored_vol - vol_47752).abs() < 1e-2,
+            "mirrored volume {mirrored_vol} vs {vol_47752}"
+        );
+
+        // 2x uniform scale: volume scales by 8.
+        let scaled = part(2.0);
+        let seed = common::nearest_edge(&scaled, [30.988, -74.812, 112.776]);
+        let chain = tangent_chain(&scaled, None, &[seed], &[], 0.5_f64.to_radians()).unwrap();
+        blend(
+            &scaled,
+            Blend::Round,
+            &chain.members,
+            &[4.7752 * 2.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let scaled_vol = check_manifold_and_roundtrip(&scaled, "chain_2x_4.7752");
+        assert!(
+            (scaled_vol - 8.0 * vol_47752).abs() < 0.1,
+            "scaled volume {scaled_vol} vs {}",
+            8.0 * vol_47752
+        );
+
+        // Genuinely too large radius must still be cleanly refused.
+        let too_large = part(1.0);
+        let seed = common::nearest_edge(&too_large, [15.494, -37.406, 56.388]);
+        let chain = tangent_chain(&too_large, None, &[seed], &[], 0.5_f64.to_radians()).unwrap();
+        assert!(
+            blend(
+                &too_large,
+                Blend::Round,
+                &chain.members,
+                &[15.0],
+                &[],
+                Corners::Filled
+            )
+            .is_err(),
+            "r=15.0 should be refused"
+        );
+    }
+}
