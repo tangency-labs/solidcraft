@@ -8187,12 +8187,12 @@ impl<'a, T: PartialOrd + Copy> Near<'a, T> {
     }
 }
 
-/// How near a corner is to the pointer, for [`Near`]: its distance `on_screen`, then its `depth`
-/// along the pointer's ray. Seen along an edge, both its ends are drawn in one place, and the one
-/// nearer the eye is meant. Two such ends differ by rounding on the screen, so distances in the
-/// same sixteenth of a point count as equal.
-fn corner_nearness(on_screen: f32, depth: f64) -> (f32, f64) {
-    ((on_screen * 16.0).floor() / 16.0, depth)
+/// How near a corner is to the pointer, for [`Near`]: its distance `on_screen` in steps, then its
+/// `depth` along the pointer's ray, then the distance itself. Seen along an edge, both its ends are
+/// drawn in one place, and the one nearer the eye is meant. Two such ends differ by rounding on the
+/// screen, so distances in the same sixteenth of a point count as equal.
+fn corner_nearness(on_screen: f32, depth: f64) -> (f32, f64, f32) {
+    ((on_screen * 16.0).floor() / 16.0, depth, on_screen)
 }
 
 fn interaction_state(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::doc::ModelState> {
@@ -8894,6 +8894,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     #[cfg(test)]
     EDGE_SEARCHES.with(|n| n.set(n.get() + 1));
     let mut bestv = Near::new(all);
+    let along_ray = |p: Vec3| solidcraft_kernel::affine::distance_along(o.into(), d.into(), p.into());
     let mut beste = Near::new(all);
     // Conservative 8.01 px margin on the BVH screen-box query avoids f32 projection rounding
     // misses on ancestor boxes; the exact 8.0 px check still runs per body below.
@@ -8947,7 +8948,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     let Some(v) = p.map(|p| at(*p)) else { continue };
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
-                        let key = corner_nearness(dd, (v - o).dot(d));
+                        let key = corner_nearness(dd, along_ray(v));
                         if dd < 7.0 && visible(v, body_slack) && bestv.wants(key) && !running_on.get_or_init(|| b.running_on()).at(ei, end) {
                             bestv.offer(key, Hit::Vertex { body: b.name.clone(), point: v });
                         }
@@ -8981,7 +8982,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         for corner in corners {
             let Some(at) = proj.to_screen(corner) else { continue };
             let dd = cad_geom::dimension::screen_distance([at.x.into(), at.y.into()], [pos.x.into(), pos.y.into()]) as f32;
-            let key = corner_nearness(dd, (corner - o).dot(d));
+            let key = corner_nearness(dd, along_ray(corner));
             if dd < 7.0 && visible(corner, slack) && bestv.wants(key) {
                 bestv.offer(key, Hit::Vertex { body: body.clone(), point: corner });
             }
@@ -8993,7 +8994,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             match hit {
                 Hit::CutVertex { point, .. } if dd < 7.0 && visible(point, slack) => {
                     // By `slack` the model's own corner in the same place comes first.
-                    let key = corner_nearness(dd, (point - o).dot(d) + slack);
+                    let key = corner_nearness(dd, along_ray(point) + slack);
                     if bestv.wants(key) {
                         bestv.offer(key, hit);
                     }
@@ -9010,7 +9011,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     {
         let dd = sp.distance(pos);
         // By `slack` a body's own corner in the same place comes first.
-        let key = corner_nearness(dd, (Vec3::ZERO - o).dot(d) + slack);
+        let key = corner_nearness(dd, along_ray(Vec3::ZERO) + slack);
         if dd < 7.0 && bestv.wants(key) {
             bestv.offer(key, Hit::Vertex { body: String::new(), point: Vec3::ZERO });
         }
@@ -9036,7 +9037,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         .v
         .iter()
         .filter(|(_, h)| matches!(h, Hit::Vertex { body, .. } if !body.is_empty() && woken_body.is_some_and(|w| w != body)))
-        .map(|x| x.0.0)
+        .map(|x| x.0.2)
         .fold(f32::INFINITY, f32::min);
     let (woken, behind_points): (Vec<_>, Vec<_>) = crate::snap_wake::hits(app, proj, pos)
         .into_iter()

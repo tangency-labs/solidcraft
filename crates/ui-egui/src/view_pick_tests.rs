@@ -997,6 +997,39 @@ fn of_two_corners_drawn_in_one_place_the_nearer_the_eye_is_picked() {
     }
 }
 
+/// A woken centre exactly under the pointer is picked, though another body's corner is drawn 0.03
+/// points beside it.
+#[test]
+fn a_woken_centre_under_the_pointer_is_picked_before_a_corner_just_beside_it() {
+    use crate::viewport::{Hit, pick as mouse_pick, projection};
+    use solidcraft_engine::geom::prelude::*;
+    use solidcraft_engine::snap::{SnapKind, SnapPoint};
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 600.0));
+    let mut h = top_view();
+    // The centre is of a second body, away from the first; it is awake from the last hover.
+    h.call("engine.execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [30, 30, 0]}}));
+    h.settle();
+    let other = h.app.session.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    assert_eq!(h.app.session.model.state().bodies.len(), 2);
+    h.app.start("construct.point.vertex");
+    // The box's top corner (10, 10, 10) is drawn at the pointer's left; the centre lies beside it.
+    let corner = Vec3::new(10.0, 10.0, 10.0);
+    let proj = projection(&h.app, rect);
+    let at = |p: Vec3| proj.to_screen(p).unwrap();
+    let points_per_mm = at(corner + Vec3::X).distance(at(corner));
+    let centre = corner + Vec3::X * (0.03 / f64::from(points_per_mm));
+    let pointer = at(centre);
+    let beside = pointer.distance(at(corner));
+    assert!((0.02..0.04).contains(&beside), "the corner is {beside} points from the centre");
+    let revision = h.app.session.revision;
+    h.app.viewport.woken.revision = revision;
+    h.app.viewport.woken.points = vec![SnapPoint { at: centre, kind: SnapKind::Centre, body: other }];
+    match mouse_pick(&h.app, &proj, pointer).first() {
+        Some(Hit::Vertex { point, .. }) => assert!(point.dist(centre) < 1e-9, "{point:?}, not the centre {centre:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// #23999: a disabled placement's faces let a click through to an enabled part behind them, and
 /// are picked as any face where nothing enabled is behind; its edges and vertices stay pickable in
 /// front of the enabled part, so a sketch or a reference can snap to them. `view.pick` agrees.
