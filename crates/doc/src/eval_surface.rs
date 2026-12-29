@@ -226,7 +226,21 @@ pub(super) fn eval(
                         (false, true) => kernel::stitch_sheets_at_requested_tolerance(bodies, tol),
                         (false, false) => kernel::stitch_at_requested_tolerance(bodies, tol),
                     })?;
-                (sewn, kernel::stitch_distance(&refs, tol))
+                let distance = kernel::stitch_distance(&refs, tol);
+                // The kernel's history is over the bodies in this order, each as it was sewn, so a
+                // face keeps the name it had on its own body (#20633).
+                let sources: Vec<Traced> = idx
+                    .iter()
+                    .zip(placed)
+                    .filter_map(|(&i, p)| {
+                        let kept = st.bodies.get(i)?.traced();
+                        Some(match p {
+                            Some(moved) => Traced::step(moved, &[&kept]),
+                            None => kept,
+                        })
+                    })
+                    .collect();
+                (Traced::step(sewn, &sources.iter().collect::<Vec<_>>()), distance)
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -255,12 +269,12 @@ pub(super) fn eval(
                 }
                 None => (mb.name, mb.feature),
             };
-            let open = sewn.open_edge_count()?;
+            let open = sewn.body.open_edge_count()?;
             if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
-                note_shared_edges(&sewn, distance, warning)?;
+                note_shared_edges(&sewn.body, distance, warning)?;
             }
-            let mut out = ModelBody::new(name, sewn, creator);
+            let mut out = ModelBody::traced_new(name, sewn, creator);
             // Sewn closed, the result is a solid unless the Stitch keeps it a surface body.
             out.sheet = *stays_surface;
             out.component = mb.component;
@@ -978,7 +992,7 @@ pub(super) fn eval(
             st.bodies.push(ModelBody::new(name, made, f.id));
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order, curve } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, curve, turned_side } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             // Picked by a point on the face; without picks, the body's first face.
@@ -996,7 +1010,7 @@ pub(super) fn eval(
                     if edges.is_empty() {
                         return Err(DocError::Invalid("a match needs a chain of the target's edges".into()));
                     }
-                    kernel::match_surface(&mb.body, &picked, &tb.body, &crate::plain(edges), *order)?
+                    kernel::match_surface(&mb.body, &picked, &tb.body, &crate::plain(edges), *order, *turned_side)?
                 }
                 (None, Some(_)) if !edges.is_empty() => {
                     return Err(DocError::Invalid("a match to a sketch's curves takes no edges of a body: its `edges` must be empty".into()));
