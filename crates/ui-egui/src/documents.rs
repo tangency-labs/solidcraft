@@ -2590,9 +2590,9 @@ pub(crate) struct Beside {
     left: u64,
     /// The design left open, for the reply ([`left_open`]).
     kept: Value,
-    /// The recovery entry (`{dir, id}`) the batch's first step opened with `discard: true`: it goes
-    /// once the design it holds stays open, not when the batch is taken back.
-    pub(crate) recovered: Option<Value>,
+    /// The checkpoint a batch holds in the tab opened for it: a recovery copy its steps discard goes
+    /// once the tab stays open, not when the batch is taken back.
+    held: Option<u64>,
 }
 
 impl Beside {
@@ -2604,14 +2604,34 @@ impl Beside {
         }
     }
 
-    /// [`Beside::tell`] for a batch whose tab stays open: what it recovered needs its entry no more.
+    /// Hold a checkpoint in the tab opened, until [`Beside::stays`] or the tab closes.
+    pub(crate) fn hold(&mut self, app: &mut SolveApp) {
+        self.held = Some(app.session.held_checkpoint());
+    }
+
+    /// The design in the tab opened, shown or behind another one.
+    fn session<'a>(&self, app: &'a mut SolveApp) -> Option<&'a mut Session> {
+        if app.docs.current_tab() == self.opened {
+            return Some(&mut app.session);
+        }
+        app.docs.slot_for_tab_mut(self.opened).map(|slot| &mut slot.session)
+    }
+
+    /// The tab stays open, but its batch did not end well: a recovery copy it discarded is kept.
+    pub(crate) fn stays_unfinished(&self, app: &mut SolveApp) {
+        if let Some((held, session)) = self.held.zip(self.session(app)) {
+            session.dry_checkpoint(held);
+            session.drop_checkpoint(held);
+        }
+    }
+
+    /// [`Beside::tell`] for a batch whose tab stays open: what it recovered needs its copy no more.
     pub(crate) fn stays(&self, app: &mut SolveApp, document_id: &str, reply: &mut Value) {
         self.tell(document_id, reply);
-        if let Some(entry) = &self.recovered
-            && let Err(e) = app.session.execute("doc.recovery_discard", entry)
-            && let Some(o) = reply.as_object_mut()
-        {
-            o.insert("note".into(), json!(format!("the recovered design is open, and its recovery copy could not be deleted: {e}")));
+        let Some((held, session)) = self.held.zip(self.session(app)) else { return };
+        let kept = session.drop_checkpoint(held);
+        if !kept.is_empty() {
+            reply["recovery_kept"] = json!(kept);
         }
     }
 
@@ -2664,7 +2684,7 @@ pub(crate) fn run_beside(app: &mut SolveApp, id: &str, mut params: Value) -> Res
     take_new_tab(&mut params);
     // Checked at the level of the design left open: the new tab's design has its own.
     let warnings = crate::control::contract_check_before_run(id, &params, app.session.param_check)?;
-    let beside = Beside { opened: 0, left: 0, kept: left_open(app), recovered: None };
+    let beside = Beside { opened: 0, left: 0, kept: left_open(app), held: None };
     let mut reply = run_in_new_tab(app, id, params)?;
     beside.tell(&app.session.document_id, &mut reply);
     if !warnings.is_empty() {
@@ -2694,7 +2714,7 @@ pub(crate) fn open_beside(app: &mut SolveApp, id: &str) -> Result<Beside, String
     open_tab(app, Session::default())?;
     crate::prefs::apply_new_design(app);
     app.session.param_check = level;
-    Ok(Beside { opened: tab_id_mut(app, app.docs.active), left, kept, recovered: None })
+    Ok(Beside { opened: tab_id_mut(app, app.docs.active), left, kept, held: None })
 }
 
 /// Why step `id` of a batch or script, or a line of the command search, is not run: it can't change
@@ -3544,7 +3564,7 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         doc.print_faces.clear();
     }
     let replaced = app.docs.active;
-    let left = (shown_unsaved(app) && !has_no_tabs(app)).then(|| Beside { opened: 0, left: 0, kept: left_open(app), recovered: None });
+    let left = (shown_unsaved(app) && !has_no_tabs(app)).then(|| Beside { opened: 0, left: 0, kept: left_open(app), held: None });
     if left.is_some() {
         room_beside(app)?;
     }

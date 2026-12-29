@@ -509,7 +509,7 @@ fn execute_step(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, St
 /// [`checked_batch`], in a tab of its own where its first step starts another design over unsaved
 /// work. The tab goes again when nothing of the batch is to stay: it was refused or rolled back, or
 /// it was a dry run (`discarded`: the design its client would put back never changed).
-fn batch_beside(app: &mut SolveApp, mut q: params::Batch) -> Outcome {
+fn batch_beside(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let Some(id) = starts_beside(app, &q.commands).filter(|_| batch_refusal(&q.commands).is_none()) else {
         return checked_batch(app, q);
     };
@@ -517,7 +517,7 @@ fn batch_beside(app: &mut SolveApp, mut q: params::Batch) -> Outcome {
         Ok(beside) => beside,
         Err(e) => return err(e),
     };
-    beside.recovered = keep_recovery_entry(id, &mut q.commands);
+    beside.hold(app);
     let discard = q.discard;
     app.batch_beside = Some(beside);
     let mut outcome = checked_batch(app, q);
@@ -526,19 +526,6 @@ fn batch_beside(app: &mut SolveApp, mut q: params::Batch) -> Outcome {
     let Outcome::Done(reply) = &mut outcome else { return outcome };
     batch_ended_beside(app, &beside, discard, reply);
     outcome
-}
-
-/// The recovery entry (`{dir, id}`) that the first of `steps`, `id`, would delete as it opens it. The step
-/// then only opens it: were the batch taken back, the recovered work would be in no tab and no
-/// entry ([`crate::documents::Beside::stays`] deletes it).
-fn keep_recovery_entry(id: &str, steps: &mut [Value]) -> Option<Value> {
-    let step = steps.first_mut().filter(|_| id == "doc.recover")?;
-    let mut params = step_params(step).ok()?;
-    let p = params.as_object_mut().filter(|p| p.get("discard") == Some(&Value::Bool(true)))?;
-    p.remove("discard");
-    let entry = p.iter().filter(|(key, _)| matches!(key.as_str(), "dir" | "id")).map(|(key, value)| (key.clone(), value.clone())).collect();
-    step["params"] = params;
-    Some(Value::Object(entry))
 }
 
 /// The answer `reply` of a batch that ran in the tab opened for it ([`batch_beside`]).
@@ -882,6 +869,10 @@ pub(crate) fn batch_saved(app: &mut SolveApp, tail: BatchTail, saved: Result<Val
                 let note = "the new design was changed while it was being saved, so it stays open and nothing was taken back";
                 let mut reply = json!({"completed": index, "results": results, "failed": failed, "undone": 0, "rolled_back": false, "note": note});
                 beside.tell(&document_id, &mut reply);
+                if let Some(id) = checkpoint {
+                    let _ = restore(app, json!({"checkpoint": id, "forget": true}));
+                }
+                beside.stays_unfinished(app);
                 return reply;
             }
             let restored = checkpoint.and_then(|id| restore(app, json!({"checkpoint": id}))).is_some();
@@ -4383,6 +4374,7 @@ pub(crate) mod tests {
         for (params, stands) in [
             (json!({"commands": [recover, bad]}), false),
             (json!({"commands": [recover], "discard": true}), false),
+            (json!({"commands": [recover], "discard": true, "rollback": false}), false),
             (json!({"commands": [recover, unsavable]}), false),
             // Last: the entry is gone after it.
             (json!({"commands": [recover, step("solid.box", boxed.clone())]}), true),
@@ -4396,7 +4388,8 @@ pub(crate) mod tests {
             assert_eq!(h.app.session.document_id == kept, !stands, "{params}: {reply}");
             assert_eq!(entries().len(), if stands { 0 } else { 1 }, "{params}: {reply}");
             assert_eq!(h.app.session.doc.features.len(), if stands { 2 } else { 1 }, "{params}: {reply}");
-            assert!(reply["result"]["note"].is_null(), "{params}: {reply}");
+            assert!(reply["result"]["note"].is_null() && reply["result"]["recovery_kept"].is_null(), "{params}: {reply}");
+            assert_eq!(h.app.session.checkpoints().count(), 0, "{params}: nothing is held on");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
