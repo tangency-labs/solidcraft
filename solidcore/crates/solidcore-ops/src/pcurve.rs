@@ -13,9 +13,8 @@ use solidcore_record::brep::{
     check_curve, check_curve2, check_interval, check_surface, Budget, Curve, Curve2, Surface,
 };
 
-pub use solidcore::eval::pcurve::{
-    drop_unsupported_knots, largest_loop, Error, LoopArea, SURFACE_GAP_MARGIN,
-};
+pub use solidcore::eval::pcurve::{drop_unsupported_knots, Error, SURFACE_GAP_MARGIN};
+pub use solidcore::mass::loop_area::{largest_loop, LoopArea};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -694,7 +693,7 @@ pub fn loop_is_clockwise(pcurves: &[(&Curve2, bool)]) -> crate::Result<Option<bo
 /// paired with its forward sense), and how far the area meant may lie from theirs (0 where
 /// they are the loop). They tell which way each loop runs ([`LoopArea::clockwise`]) and which
 /// encloses the most ([`largest_loop`]), as far as that can be proved
-/// ([`solidcore::eval::pcurve::loop_areas`]).
+/// ([`solidcore::mass::loop_area::pcurve_loop_areas`]).
 ///
 /// # Errors
 /// The pcurve records are malformed or the kernel cancelled the check.
@@ -713,7 +712,9 @@ pub fn loop_areas(loops: &[(Vec<(&Curve2, bool)>, f64)]) -> crate::Result<Vec<Lo
         .iter()
         .map(|(curves, slack)| (curves.iter().map(|(c, f)| (c, *f)).collect(), *slack))
         .collect();
-    crate::session::run("pcurve::loop_areas", |k| k::loop_areas(k, &loops))
+    crate::session::run("pcurve::loop_areas", |k| {
+        solidcore::mass::loop_area::pcurve_loop_areas(k, &loops)
+    })
 }
 
 /// The point of pcurve `c` at `t` (`None` outside its interval or for a malformed record)

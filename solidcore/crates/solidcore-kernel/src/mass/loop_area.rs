@@ -55,6 +55,7 @@ use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::knot;
+use crate::eval::Curve2;
 use crate::kernel::Kernel;
 use crate::nurbs::curve_enclosure::ders_basis_flat;
 use crate::{Result, SolidError};
@@ -126,7 +127,7 @@ impl LoopArea {
 pub fn largest_loop<'a>(areas: impl IntoIterator<Item = &'a LoopArea>) -> Option<usize> {
     let (best, rival) = leaders(areas.into_iter().map(LoopArea::size))?;
     match rival {
-        Some((_, [_, most])) if !(best.1[0] > most) => None,
+        Some((_, [_, most])) if best.1[0] <= most => None,
         _ => Some(best.0),
     }
 }
@@ -759,6 +760,82 @@ pub fn loop_areas(k: &Kernel, loops: &[AreaLoop<'_>]) -> Result<Vec<LoopArea>> {
         }
     }
     Ok(all.into_iter().map(|e| e.area).collect())
+}
+
+/// A trim curve in the parameter plane as the certificate's curve.
+fn trim_curve(curve: &Curve2) -> Result<NurbsCurve> {
+    let (u, n, pw) = match curve {
+        Curve2::Spline { knots, points } => (
+            knots,
+            points.len(),
+            points.iter().flat_map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
+        ),
+        Curve2::RationalSpline { knots, homogeneous } => (
+            knots,
+            homogeneous.len(),
+            homogeneous
+                .iter()
+                .flat_map(|&[xw, yw, w]| [xw, yw, 0.0, w])
+                .collect(),
+        ),
+    };
+    let p = u
+        .len()
+        .checked_sub(n)
+        .and_then(|d| d.checked_sub(1))
+        .ok_or_else(|| SolidError::invalid_input(OP, "pcurve degree"))?;
+    let u = u.clone();
+    Ok(NurbsCurve { p, n, u, pw })
+}
+
+/// The certificate's curves of a loop of pcurves, each with its forward sense.
+fn trim_curves(pcurves: &[(&Curve2, bool)]) -> Result<Vec<(NurbsCurve, bool)>> {
+    let curve = |&(c, forwards): &(&Curve2, bool)| Ok((trim_curve(c)?, forwards));
+    pcurves.iter().map(curve).collect()
+}
+
+/// Whether a loop of pcurves, each with its forward sense, winds clockwise, by
+/// [`loop_area_sign`]. `None` where the sign is not decided.
+///
+/// # Errors
+///
+/// As [`loop_area_sign`], and [`SolidError::InvalidInput`] for a pcurve of no degree.
+pub fn pcurves_wind_clockwise(k: &Kernel, pcurves: &[(&Curve2, bool)]) -> Result<Option<bool>> {
+    let trims = trim_curves(pcurves)?;
+    let curves: Vec<(&NurbsCurve, bool)> = trims.iter().map(|(c, f)| (c, *f)).collect();
+    Ok(match loop_area_sign(k, &curves)? {
+        LoopAreaSign::Positive(_) => Some(false),
+        LoopAreaSign::Negative(_) => Some(true),
+        LoopAreaSign::Undecided(_) => None,
+    })
+}
+
+/// [`loop_areas`] of loops of pcurves: each loop its pcurves in turn, each with its forward
+/// sense, and its slack ([`AreaLoop::slack`]).
+///
+/// # Errors
+///
+/// As [`pcurves_wind_clockwise`].
+pub fn pcurve_loop_areas(
+    k: &Kernel,
+    loops: &[(Vec<(&Curve2, bool)>, f64)],
+) -> Result<Vec<LoopArea>> {
+    let mut trims = Vec::new();
+    for (pcurves, slack) in loops {
+        trims.push((trim_curves(pcurves)?, *slack));
+    }
+    let uses: Vec<(Vec<(&NurbsCurve, bool)>, f64)> = trims
+        .iter()
+        .map(|(curves, slack)| (curves.iter().map(|(c, f)| (c, *f)).collect(), *slack))
+        .collect();
+    let loops: Vec<AreaLoop<'_>> = uses
+        .iter()
+        .map(|(curves, slack)| AreaLoop {
+            curves,
+            slack: *slack,
+        })
+        .collect();
+    loop_areas(k, &loops)
 }
 
 /// The enclosure of one loop's area, narrowed cell by cell (see the module).

@@ -49,40 +49,6 @@ use crate::surface::side::BoxSide;
 use crate::SolidError;
 use std::collections::HashMap;
 
-pub use crate::mass::loop_area::{largest_loop, LoopArea};
-
-/// `curve` as the certificate's curve.
-fn area_curve(
-    curve: &Curve2,
-) -> crate::Result<crate::blend::fillet_section::certificate::NurbsCurve> {
-    let (u, n, pw) = match curve {
-        Curve2::Spline { knots, points } => (
-            knots,
-            points.len(),
-            points.iter().flat_map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
-        ),
-        Curve2::RationalSpline { knots, homogeneous } => (
-            knots,
-            homogeneous.len(),
-            homogeneous
-                .iter()
-                .flat_map(|&[xw, yw, w]| [xw, yw, 0.0, w])
-                .collect(),
-        ),
-    };
-    let p = u
-        .len()
-        .checked_sub(n)
-        .and_then(|d| d.checked_sub(1))
-        .ok_or_else(|| SolidError::invalid_input("pcurve::loop_area", "pcurve degree"))?;
-    Ok(crate::blend::fillet_section::certificate::NurbsCurve {
-        p,
-        n,
-        u: u.clone(),
-        pw,
-    })
-}
-
 /// Whether the oriented pcurves wind clockwise, using a certified signed area. `None`
 /// means the bounds on the signed area could not establish its sign.
 ///
@@ -92,56 +58,7 @@ pub fn loop_is_clockwise(
     k: &crate::Kernel,
     pcurves: &[(&Curve2, bool)],
 ) -> crate::Result<Option<bool>> {
-    use crate::mass::loop_area::{loop_area_sign, LoopAreaSign};
-
-    let mut nurbs = Vec::new();
-    for &(curve, forward) in pcurves {
-        nurbs.push((area_curve(curve)?, forward));
-    }
-    let curves: Vec<_> = nurbs
-        .iter()
-        .map(|(curve, forward)| (curve, *forward))
-        .collect();
-    Ok(match loop_area_sign(k, &curves)? {
-        LoopAreaSign::Positive(_) => Some(false),
-        LoopAreaSign::Negative(_) => Some(true),
-        LoopAreaSign::Undecided(_) => None,
-    })
-}
-
-/// The certified signed areas of the loops of one face, each its pcurves in turn (each with
-/// its forward sense) and how far the area meant may lie from theirs: which way each runs
-/// ([`LoopArea::clockwise`], the sign [`loop_is_clockwise`] gives) and, by [`largest_loop`],
-/// which encloses the most ([`crate::mass::loop_area::loop_areas`]).
-///
-/// # Errors
-/// Invalid pcurves or cancellation, as in [`crate::mass::loop_area::loop_area_sign`].
-pub fn loop_areas(
-    k: &crate::Kernel,
-    loops: &[(Vec<(&Curve2, bool)>, f64)],
-) -> crate::Result<Vec<LoopArea>> {
-    use crate::mass::loop_area::AreaLoop;
-
-    let mut nurbs = Vec::new();
-    for (pcurves, slack) in loops {
-        let mut curves = Vec::new();
-        for &(curve, forward) in pcurves {
-            curves.push((area_curve(curve)?, forward));
-        }
-        nurbs.push((curves, *slack));
-    }
-    let uses: Vec<(Vec<_>, f64)> = nurbs
-        .iter()
-        .map(|(curves, slack)| (curves.iter().map(|(c, f)| (c, *f)).collect(), *slack))
-        .collect();
-    let loops: Vec<AreaLoop<'_>> = uses
-        .iter()
-        .map(|(curves, slack)| AreaLoop {
-            curves,
-            slack: *slack,
-        })
-        .collect();
-    crate::mass::loop_area::loop_areas(k, &loops)
+    crate::mass::loop_area::pcurves_wind_clockwise(k, pcurves)
 }
 
 /// Why no pcurves: the records are malformed or out of bounds (`Invalid`), no pcurve within
