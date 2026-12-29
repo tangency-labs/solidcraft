@@ -86,6 +86,7 @@ browser.toggle_reference          the browser: crates/engine/src/cmd/browser.rs 
 browser.ungroup                   the browser tree: order, groups and folding
 browser.unisolate                 visibility only: crates/engine/src/cmd/browser.rs tests
 canvas.calibrate                  reference images, and sketches traced from them (sketch only)
+canvas.check_dimensions           compares manually confirmed readings only; crates/engine/src/cmd/sketch_canvas.rs tests
 canvas.decal                      reference images, and sketches traced from them (sketch only)
 canvas.delete                     reference images, and sketches traced from them (sketch only)
 canvas.edit                       reference images, and sketches traced from them (sketch only)
