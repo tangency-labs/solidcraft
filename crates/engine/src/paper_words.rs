@@ -29,7 +29,7 @@ use std::sync::LazyLock;
 
 use solidcraft_doc::DEFAULT_MATERIAL;
 use solidcraft_doc::bom::Unmade;
-use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::{Drawing, gost};
 use solidcraft_doc::hardware_catalog::HardwareKind;
 use solidcraft_doc::sheet::BendWords;
 use solidcraft_geom::cell::{CellAlign, PaperText};
@@ -241,16 +241,25 @@ pub enum BuiltInBlock {
     /// The built-in one until #22084, with every ISO 7200 cell.
     Iso7200,
     Compact,
+    /// GOST 2.104's Form 1 for a part.
+    GostForm1,
+    /// GOST 2.104's Form 1 for an assembly, without the material.
+    GostForm1Assembly,
+    /// GOST 2.104's Form 2a for a later sheet.
+    GostForm2a,
 }
 
 /// Which built-in block `block` is, as a drawing has it now or as the last release saved it: its words
 /// as messages or as their English. None for a block of someone's own.
 pub fn built_in_block(block: &TitleBlock) -> Option<BuiltInBlock> {
-    static BLOCKS: LazyLock<[(BuiltInBlock, TitleBlock); 3]> = LazyLock::new(|| {
+    static BLOCKS: LazyLock<[(BuiltInBlock, TitleBlock); 6]> = LazyLock::new(|| {
         [
             (BuiltInBlock::Standard, in_english(&title_block::default_block())),
             (BuiltInBlock::Iso7200, in_english(&title_block::iso_7200_block())),
             (BuiltInBlock::Compact, in_english(&title_block::compact_block())),
+            (BuiltInBlock::GostForm1, in_english(&gost::form_1(false))),
+            (BuiltInBlock::GostForm1Assembly, in_english(&gost::form_1(true))),
+            (BuiltInBlock::GostForm2a, in_english(&gost::form_2a())),
         ]
     });
     // Most blocks of someone's own differ in their size or their cells already.

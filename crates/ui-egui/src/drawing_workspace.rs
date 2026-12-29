@@ -4145,6 +4145,9 @@ mod tests {
             (BuiltInBlock::Compact, tr!("ui.drawing_panel.block_180x49")),
             (BuiltInBlock::Iso7200, tr!("ui.drawing_panel.iso_7200")),
             (BuiltInBlock::Standard, tr!("ui.drawing_panel.built_in")),
+            (BuiltInBlock::GostForm1, tr!("ui.drawing_panel.gost_form_1")),
+            (BuiltInBlock::GostForm1Assembly, tr!("ui.drawing_panel.gost_form_1_assembly")),
+            (BuiltInBlock::GostForm2a, tr!("ui.drawing_panel.gost_form_2a")),
         ];
         toggle_sheet_settings(&mut h.app);
         h.frames(3);
@@ -4159,14 +4162,23 @@ mod tests {
         }
         toggle_sheet_settings(&mut h.app);
         h.frames(3);
-        for (count, (index, wanted)) in [(3, BuiltInBlock::Compact), (4, BuiltInBlock::Iso7200), (1, BuiltInBlock::Standard)].into_iter().enumerate()
+        for (count, (index, wanted)) in [
+            (3, BuiltInBlock::Compact),
+            (2, BuiltInBlock::Iso7200),
+            (1, BuiltInBlock::Standard),
+            (4, BuiltInBlock::GostForm1),
+            (5, BuiltInBlock::GostForm1Assembly),
+            (6, BuiltInBlock::GostForm2a),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let before: Vec<u64> = h.app.session.drawing("test").unwrap().sheets.iter().map(|sheet| sheet.id).collect();
             open_add_sheet(&mut h.app);
             h.frames(3);
             // It starts at the block of the sheet it follows.
             pick(&mut h, now, &format!("drawing_add_sheet_block_{index}"));
-            now = named.iter().find(|(block, _)| *block == wanted).expect("one of the three").1;
+            now = named.iter().find(|(block, _)| *block == wanted).expect("one of the named blocks").1;
             h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
             h.frames(4);
             assert_eq!(h.app.session.drawing("test").unwrap().sheets.len(), count + 2, "{wanted:?}: the sheet is added");
@@ -5817,5 +5829,26 @@ mod tests {
         assert_eq!(views(&h), 1);
         assert_eq!(h.app.session.doc.features.len(), features);
         assert_eq!(h.app.session.open_drawing, drawing);
+    }
+
+    /// The title block menus name every block a sheet can name (GOST's too), send that name, and call anything
+    /// else Custom.
+    #[test]
+    fn the_title_block_menus_name_the_gost_blocks() {
+        use solidcraft_engine::doc::drawing::{gost, template};
+        assert_eq!(panels::block_label(Some(&gost::form_1(true))), tr!("ui.drawing_panel.gost_form_1_assembly"));
+        assert_eq!(panels::block_label(Some(&gost::form_2a())), tr!("ui.drawing_panel.gost_form_2a"));
+        assert_eq!(panels::block_label(None), tr!("ui.drawing_panel.none"));
+        let mut own = gost::form_1(false);
+        own.cells.pop();
+        assert_eq!(panels::block_label(Some(&own)), tr!("ui.graphics_custom"));
+        // Add Sheet: inherit sends nothing, each named block its name, and the last choice none.
+        assert_eq!(panels::add_sheet_block(0), None);
+        for (index, name) in template::BLOCK_NAMES.iter().enumerate() {
+            let sent = panels::add_sheet_block(index + 1);
+            assert_eq!(sent, Some(serde_json::json!(name)), "{name}");
+            assert_ne!(panels::block_label(template::named_block(name).as_ref()), tr!("ui.graphics_custom"), "{name}");
+        }
+        assert_eq!(panels::add_sheet_block(template::BLOCK_NAMES.len() + 1), Some(serde_json::Value::Null));
     }
 }

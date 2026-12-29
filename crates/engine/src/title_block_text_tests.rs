@@ -839,7 +839,8 @@ fn a_templates_note_and_type_print_in_the_drawings_language_and_typed_ones_as_ty
     // The open drawing's first sheet's block, its runs one space apart: a note wraps to several runs.
     let sheet = |s: &Session| s.drawing("test").unwrap().sheets[0].id;
     let printed = |s: &Session| runs(s, sheet(s)).into_iter().map(|r| r.text).collect::<Vec<_>>().join(" ");
-    for name in template::BUILT_INS {
+    let iso: Vec<&str> = template::BUILT_INS.iter().copied().filter(|name| name.starts_with("iso-")).collect();
+    for name in iso {
         run(&mut s, "drawing.close", json!({}));
         run(&mut s, "drawing.create", json!({"template": name, "name": name, "language": "fr"}));
         let (note, kind) = if template::assembly(name) == Some(true) {
@@ -1891,10 +1892,14 @@ fn every_built_in_word_fits_its_cell() {
         for cell in cells(&mut s) {
             let fit: Vec<&Value> = cell["notes"].as_array().into_iter().flatten().filter(|note| note.get("fit").is_some()).collect();
             let assembly_note = cell["name"] == "general_tolerances" && template.ends_with("assembly") && fit == [&json!({"fit": "width"})];
+            let gost_caption = template.starts_with("gost-") && cell["name"] == "change_number_heading" && fit == [&json!({"fit": "width"})];
             if assembly_note {
                 let sheet = s.drawing("test").unwrap().sheets[0].id;
                 let row = runs(&s, sheet).into_iter().find(|r| r.text.starts_with("Unless stated")).unwrap();
                 assert!(row.scale * 1409.0 > 2.45, "{template}: {} mm high", row.scale * 1409.0);
+            } else if gost_caption {
+                // GOST 2.304's smallest caption "Изм." is narrower than its 7 mm column at 1.8 mm until a
+                // narrow GOST lettering font exists; it is set smaller to fit, whole, and noted.
             } else if !fit.is_empty() {
                 over.push(format!("{template} {}: {:?} {fit:?}", cell["name"], cell["text"]));
             }
@@ -2146,4 +2151,28 @@ fn a_twenty_letter_name_stays_whole_in_the_name_cells() {
             assert!(!notes.iter().any(|note| matches!(note, Note::Fit(Warning::Clipped | Warning::TooLong))), "{person} in {name}: {notes:?}");
         }
     }
+}
+
+/// A GOST drawing (#20015) sets Form 1's Russian captions in the drawing font, which has Cyrillic, and reads its
+/// fields as the ISO block does (graph 7 the sheet's number, graph 8 the count). Nothing is refused. The one note is
+/// "Изм.": at 1.8 mm, GOST 2.304's smallest size, it is wider than its 7 mm column leaves inside the cell padding, so
+/// it is set smaller to fit, whole, and noted, until a narrow GOST font comes.
+#[test]
+fn a_gost_drawing_sets_its_russian_captions() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    let made = run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    assert_eq!(made["language"], json!("ru"));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let drawn = runs(&s, sheet);
+    for caption in
+        ["Изм.", "№ докум.", "Подп.", "Дата", "Разраб.", "Пров.", "Т.контр.", "Н.контр.", "Утв.", "Лит.", "Масса", "Масштаб", "Лист 1", "Листов 1"]
+    {
+        find(&drawn, caption);
+    }
+    let noted: Vec<(Value, Value)> =
+        cells(&mut s).into_iter().filter(|c| !c["notes"].is_null()).map(|c| (c["name"].clone(), c["notes"].clone())).collect();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(noted[0].0, json!("change_number_heading"), "{noted:?}");
+    assert!(noted[0].1.to_string().contains("width") && !noted[0].1.to_string().contains("clipped"), "{noted:?}");
 }

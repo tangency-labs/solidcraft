@@ -15,8 +15,10 @@
 //! ([`default_block`](title_block::default_block)), the kind's general tolerances over its cell
 //! ([`PART_NOTE`], [`ASSEMBLY_NOTE`]) and its document type over its type cell ([`PART_TYPE`],
 //! [`ASSEMBLY_TYPE`]), each a built-in message that prints in the drawing's language (#19884) until
-//! someone types over it. A part's drawing starts from ISO A3 and an assembly's from
-//! ISO A2 ([`default_for`]). A drawing saved as a template replaces or changes them: a copy of a
+//! someone types over it. GOST A4 to A0 come the same way, in Russian, with GOST 2.104's frame and
+//! Form 1 ([`gost`]) and nothing typed over a cell, A4 upright as 2.104 puts its block. A part's
+//! drawing starts from ISO A3 and an assembly's from ISO A2 ([`default_for`]). A drawing saved as a
+//! template replaces or changes them: a copy of a
 //! built-in with a company's changes, its own note among them, is a template like any other. A later
 //! built-in never changes a drawing made from an earlier one: a drawing keeps copies, never names.
 //! An older name (`iso-a3`, before the built-ins came in two kinds) reads as that size's part one.
@@ -35,12 +37,12 @@ use super::image::ImageFile;
 use super::note::{Anchor, Note};
 use super::sketch::{Owner, SheetSketch};
 use super::table::Kind;
-use super::{Drawing, FillPaint, OnSheet, PatternSnapshot, SheetComponent, SketchFill};
+use super::{Drawing, FillPaint, OnSheet, PatternSnapshot, SheetComponent, SketchFill, gost};
 use crate::format::DRAWING;
 use crate::ids::{self, IdSource};
 use crate::{DocError, Document, Result};
 
-/// The built-in templates, by name: each ISO size for a part and for an assembly.
+/// The built-in templates, by name: each ISO and each GOST size for a part and for an assembly.
 pub const BUILT_INS: &[&str] = &[
     "iso-a4-part",
     "iso-a4-assembly",
@@ -52,6 +54,16 @@ pub const BUILT_INS: &[&str] = &[
     "iso-a1-assembly",
     "iso-a0-part",
     "iso-a0-assembly",
+    "gost-a4-part",
+    "gost-a4-assembly",
+    "gost-a3-part",
+    "gost-a3-assembly",
+    "gost-a2-part",
+    "gost-a2-assembly",
+    "gost-a1-part",
+    "gost-a1-assembly",
+    "gost-a0-part",
+    "gost-a0-assembly",
 ];
 /// Where every built-in's ids come from, so one built-in is always the same bytes.
 const BUILT_IN_SEED: u64 = 3875;
@@ -475,51 +487,100 @@ fn with_logos(block: &TitleBlock, logos: &BTreeMap<u64, u64>) -> TitleBlock {
     block
 }
 
-/// The built-in `name`'s paper size, its title ("ISO A3") and whether it is an assembly's; none for
-/// another name. An older name without its kind is the part's.
-fn parse(name: &str) -> Option<(PaperSize, String, bool)> {
-    let rest = name.strip_prefix("iso-")?;
+/// The standard a built-in follows, as its name and title begin.
+#[derive(Clone, Copy, PartialEq)]
+enum Standard {
+    Iso,
+    Gost,
+}
+
+/// The built-in `name`'s standard, paper size, title ("ISO A3") and whether it is an assembly's;
+/// none for another name. An older ISO name without its kind is the part's.
+fn parse(name: &str) -> Option<(Standard, PaperSize, String, bool)> {
+    let (standard, rest) = match name.strip_prefix("iso-") {
+        Some(rest) => (Standard::Iso, rest),
+        None => (Standard::Gost, name.strip_prefix("gost-")?),
+    };
     let (size, assembly) = match rest.split_once('-') {
-        None => (rest, false),
+        None if standard == Standard::Iso => (rest, false),
         Some((size, "part")) => (size, false),
         Some((size, "assembly")) => (size, true),
-        Some(_) => return None,
+        _ => return None,
     };
     let (paper, label) = SIZES.into_iter().find(|(_, label)| label.to_ascii_lowercase() == size)?;
-    Some((paper, format!("ISO {label}"), assembly))
+    let prefix = if standard == Standard::Iso { "ISO" } else { "GOST" };
+    Some((standard, paper, format!("{prefix} {label}"), assembly))
 }
 
 /// The title of the built-in template `name` ("ISO A3"), without making it; none for another name.
 pub fn title(name: &str) -> Option<String> {
-    parse(name).map(|(_, title, _)| title)
+    parse(name).map(|(_, _, title, _)| title)
 }
 
 /// Whether the built-in template `name` is an assembly's; none for another name.
 pub fn assembly(name: &str) -> Option<bool> {
-    parse(name).map(|(.., assembly)| assembly)
+    parse(name).map(|(_, _, _, assembly)| assembly)
 }
 
 /// The built-in template `name` ([`BUILT_INS`]), made now; none for another name.
 pub fn built_in(name: &str) -> Option<Result<Drawing>> {
-    let (size, title, assembly) = parse(name)?;
-    let (note, kind) = if assembly { (ASSEMBLY_NOTE, ASSEMBLY_TYPE) } else { (PART_NOTE, PART_TYPE) };
-    // Every size lies flat, A4 too: a sheet stands upright only when Portrait is chosen (#21676).
-    Some(made(&title, drawing_sheet::Sheet::standard(size, Orientation::Landscape), note, kind))
+    let (standard, size, title, assembly) = parse(name)?;
+    Some(match standard {
+        Standard::Iso => {
+            let (note, kind) = if assembly { (ASSEMBLY_NOTE, ASSEMBLY_TYPE) } else { (PART_NOTE, PART_TYPE) };
+            // Every size lies flat, A4 too: a sheet stands upright only when Portrait is chosen (#21676).
+            let paper = drawing_sheet::Sheet::standard(size, Orientation::Landscape);
+            let typed = [(TOLERANCES_CELL, PaperText::built_in(note)), (TYPE_CELL, PaperText::built_in(kind))];
+            made(&title, "en", paper, DrawingBorderProfile::iso(), title_block::default_block(), &typed)
+        }
+        Standard::Gost => {
+            // GOST 2.104 5.3: on A4 the block runs along the short side, so A4 stands upright.
+            let orientation = if size == PaperSize::A4 { Orientation::Portrait } else { Orientation::Landscape };
+            made(&title, "ru", drawing_sheet::Sheet::standard(size, orientation), gost::border(), gost::form_1(assembly), &[])
+        }
+    })
 }
 
-/// One sheet of `paper` with the ISO border and the built-in title block, the built-in messages
-/// `note` over its general tolerances and `kind` over its document type.
-fn made(title: &str, paper: drawing_sheet::Sheet, note: &str, kind: &str) -> Result<Drawing> {
+/// One sheet of `paper`, in `language`, with `border` and `block`, each (cell, text) of `typed` typed
+/// over its cell.
+fn made(
+    title: &str,
+    language: &str,
+    paper: drawing_sheet::Sheet,
+    border: DrawingBorderProfile,
+    block: TitleBlock,
+    typed: &[(&str, PaperText)],
+) -> Result<Drawing> {
     let mut id_source = IdSource::seeded(BUILT_IN_SEED);
-    let mut d = Drawing::new(title, "en", "Sheet 1", paper, Some(DrawingBorderProfile::iso()), &BTreeSet::new(), &mut id_source)?;
+    let mut d = Drawing::new(title, language, "Sheet 1", paper, Some(border), &BTreeSet::new(), &mut id_source)?;
     if let Some(first) = d.sheets.first_mut() {
         let first = Arc::make_mut(first);
-        first.title_block = Some(title_block::default_block());
-        first.title_block_overrides.insert(TOLERANCES_CELL.into(), PaperText::built_in(note));
-        first.title_block_overrides.insert(TYPE_CELL.into(), PaperText::built_in(kind));
+        first.title_block = Some(block);
+        for (cell, text) in typed {
+            first.title_block_overrides.insert((*cell).into(), text.clone());
+        }
     }
     check(&d)?;
     Ok(d)
+}
+
+/// The names [`named_block`] knows, in the order the title block menus list them.
+pub const BLOCK_NAMES: [&str; 6] = ["built-in", "iso-7200", "compact", "gost-form-1", "gost-form-1-assembly", "gost-form-2a"];
+
+/// The title block a sheet takes by name (`drawing.sheet.add` and `drawing.sheet.set`): `built-in`,
+/// `iso-7200` (every ISO 7200 cell), `compact` (its 49 mm form), `gost-form-1` (GOST 2.104's Form 1,
+/// a part's), `gost-form-1-assembly` (an assembly's, without the material) or `gost-form-2a`; none
+/// for another name.
+pub fn named_block(name: &str) -> Option<TitleBlock> {
+    match name {
+        "built-in" => Some(title_block::default_block()),
+        "iso-7200" => Some(title_block::iso_7200_block()),
+        "compact" => Some(title_block::compact_block()),
+        "gost-form-1" => Some(gost::form_1(false)),
+        "gost-form-1-assembly" => Some(gost::form_1(true)),
+        "gost-form-2a" => Some(gost::form_2a()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

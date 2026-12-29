@@ -450,6 +450,15 @@ fn a_sheets_title_block_by_command() {
     unchanged(&mut s, json!({"sheet": "Sheet 2", "title_block": "iso-7201"}), "title_block");
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "compact"}));
     assert_eq!(sheets(&s)[1].title_block, Some(solidcraft_geom::title_block::compact_block()));
+    // And GOST 2.104's Form 2a and Form 1 (#20015), for a new sheet too; a name there is none of is refused.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "gost-form-2a"}));
+    assert_eq!(sheets(&s)[1].title_block, Some(solidcraft_doc::drawing::gost::form_2a()));
+    run(&mut s, "drawing.sheet.add", json!({"title_block": "gost-form-1"}));
+    assert_eq!(sheets(&s)[2].title_block, Some(solidcraft_doc::drawing::gost::form_1(false)));
+    // An assembly's Form 1 leaves the material out.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheets(&s)[2].name.clone(), "title_block": "gost-form-1-assembly"}));
+    assert_eq!(sheets(&s)[2].title_block, Some(solidcraft_doc::drawing::gost::form_1(true)));
+    unchanged(&mut s, json!({"sheet": "Sheet 1", "title_block": "gost-form-3"}), "`title_block`");
 }
 
 /// A view a new block covers is listed with the ones the drawing space leaves out, and nothing
