@@ -1378,11 +1378,10 @@ fn a_two_sided_tube_of_a_loft_keeps_its_names_and_takes_a_hole_and_a_new_wall() 
 /// 25 mm^3 too large with nothing said.
 ///
 /// Equal quarters alone would also hold if all four corners went wrong alike, so the whole is
-/// checked too. Each volume is four times a quarter whose corner is right, and lies within
-/// 0.01 mm^3 of the curve through the volumes of the walls beside it.
+/// checked too, against a volume worked out without the kernel ([`quarters_are_alike`]).
 #[test]
 fn the_four_corners_of_a_lofted_shell_are_alike() {
-    let walls = [(3.45, 55_393.188), (3.55, 56_832.800), (3.75, 59_684.840), (4.9, 75_389.696)];
+    let walls = [(3.45, 55_393.251), (3.55, 56_832.865), (3.75, 59_684.919), (4.9, 75_389.905)];
     quarters_are_alike(&walls.map(|(t, whole)| (ROUND_END, t, whole)));
 }
 
@@ -1391,12 +1390,10 @@ fn the_four_corners_of_a_lofted_shell_are_alike() {
 /// step is within the edge's tolerance, but it turns on too small a radius for SMLib's check, which
 /// refused these walls: 4.05 and 4.3 mm with the round end open, five with both ends open. The
 /// kernel bridges the step (`heal_trim_cusps`).
-///
-/// Each volume lies within 0.002 mm^3 of the curve through the volumes of the walls beside it.
 #[test]
 fn a_lofted_shell_whose_edge_steps_sideways_builds() {
-    let round = [(4.05, 63_895.311), (4.3, 67_342.486)];
-    let both = [(3.8, 53_470.958), (4.05, 56_724.951), (4.15, 58_017.429), (4.2, 58_661.714), (4.35, 60_586.752)];
+    let round = [(4.05, 63_895.417), (4.3, 67_342.617)];
+    let both = [(3.8, 53_471.042), (4.05, 56_725.056), (4.15, 58_017.544), (4.2, 58_661.833), (4.35, 60_586.888)];
     let round = round.map(|(t, whole)| (ROUND_END, t, whole));
     quarters_are_alike(&[&round[..], &both.map(|(t, whole)| (BOTH_ENDS, t, whole))].concat());
 }
@@ -1407,7 +1404,7 @@ fn a_lofted_shell_whose_edge_steps_sideways_builds() {
 /// 18185.635 four times.
 #[test]
 fn a_later_way_that_builds_a_lofted_shell_keeps_its_corners_alike() {
-    let shells: &[(&[[i32; 3]], f64, f64)] = &[(ROUND_END, 4.7, 72_742.541)];
+    let shells: &[(&[[i32; 3]], f64, f64)] = &[(ROUND_END, 4.7, 72_742.722)];
     quarters_are_alike(shells);
     // As the app and the CLI make it: a fast run first, which has not that later way.
     solidcraft_kernel::rigor::following_designs(|| quarters_are_alike(shells));
@@ -1728,7 +1725,14 @@ const ROUND_END: &[[i32; 3]] = &[[0, 0, 30]];
 const BOTH_ENDS: &[[i32; 3]] = &[[0, 0, 30], [0, 80, 30]];
 
 /// Shells #20595's loft open at each of the ends to each wall (mm), cuts the shell at x = 0 and at
-/// z = 30, and holds the four quarters to one volume (0.01 mm^3) and to the whole (0.05 mm^3).
+/// z = 30, and holds the four quarters to one volume (0.01 mm^3) and to the whole (0.3 mm^3).
+///
+/// The whole is worked out without the kernel, from the control points of the file's ten walls: at each
+/// height every wall is moved by the thickness along its own normal, the cavity's section is what lies
+/// inside all of those curves, two that part at a hollow crease run on to where they meet, and its
+/// area is integrated over the height (Gauss, converged to 0.001 mm^3). The kernel's walls are nets
+/// fitted to those offsets within the body's 1e-5 mm, which over 15 000 to 21 000 mm^2 is up to
+/// 0.21 mm^3; the shells come out 0.06 to 0.21 mm^3 below. A corner gone wrong was 1.9 mm^3 or more.
 fn quarters_are_alike(shells: &[(&[[i32; 3]], f64, f64)]) {
     const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/shell_ruled_loft_circle_to_slot.step");
     let mut failures = Vec::new();
@@ -1761,7 +1765,7 @@ fn quarters_are_alike(shells: &[(&[[i32; 3]], f64, f64)]) {
             failures.push(format!("{case}: the quarters differ by {:.3} mm^3: {quarters:.3?}", most - least));
         }
         let got: f64 = quarters.iter().sum();
-        if (got - whole).abs() > 0.05 {
+        if (got - whole).abs() > 0.3 {
             failures.push(format!("{case}: {got:.3} mm^3 in all, want {whole:.3}"));
         }
     }

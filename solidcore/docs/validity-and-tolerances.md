@@ -510,18 +510,26 @@ a certified one (§10).
 
 A bridge over a sharp place of a trim (`heal/curve_cusps/bridges.rs`) raises the edge's tolerance
 to the gap proved between the trim's image and the edge's curve, and its two vertices' with it,
-where no other vertex or edge of the shell lies within that tube (`raise_is_clear`). Without a
+where no vertex or edge of the shell lies within that tube but those named below
+(`raise_is_clear`). Without a
 caller that proves the clearance, a bridge has to keep within the edge's own tolerance.
 
 Where the loop close trims the gap's own edge and moves its end onto the vertex instead of adding
 a bridge, the edge takes the tolerance of that move. It is installed only where a proved bound
 keeps the edited curve within it on every face of the edge, where the curve crosses no other edge
-of those faces, and where the wider tube reaches nothing else (`raise_is_clear`).
+of those faces, and where the wider tube reaches nothing but what is named here (`raise_is_clear`).
+
+These clearance checks ask what a growth newly takes in. They pass over the edges that end at the
+grown vertex or edge, what its ball or tube reached before it grew, and the copies of the same corner
+or edge of the input that the neighbouring offset faces hold until they are merged. So they do not say
+that a grown ball or tube holds nothing else, only that it holds nothing it did not hold before.
 
 The healing before the final gate (`sound_or_healed`) is an exception to invariant 9, listed here
 as one. Where the gate finds an edge or a vertex off its face or its edge, `heal_bad_gaps` grows
-its tolerance to a certified bound of that distance, up to the gap a loop is closed over, with the
-clearance of the grown tube or ball proved, and the gate then judges the whole body again. The
+its tolerance from a certified bound of that distance, which may be no larger than the gap a loop is
+closed over: a vertex takes twice that bound, as the loop close does, so that the check's own reading
+of the distance passes. The clearance of the grown tube or ball is proved, and the gate then judges
+the whole body again. The
 bound is certified, but it is taken from the finished body, not carried by the construction. On the
 outward shells of a loft from a square with cut corners into a circle it is 0.0001 mm against a
 tolerance of 0.00002; without it they are refused. The edge's curve with its own δ, carried from
@@ -530,8 +538,9 @@ where the two moved faces were intersected, would replace it (§10).
 These two raises go past `δ + ε`, and are an exception to what is said above of a construction. What
 that rule guards against is a wrong curve passed off by a wide tolerance. Here the curve is made
 anew, and its gap is no sample: an enclosure over the whole bridge proves it. It is also small: at
-most 64 tolerances of the body for the corner, and for the bridge that or 64 times the edge's own,
-whichever is more. Past that, or without the clearance, the shell is refused.
+most 64 tolerances of the body for the gap at the corner, whose vertex takes twice the gap, so 128 at
+most, and for the bridge 64 tolerances of the body or 64 times the edge's own, whichever is more. Past
+that, or without the clearance, the shell is refused.
 
 The gap of a bridge is proved to the face's net. Where the net is fitted to an exact offset, how far
 it lies from the offset is the face's own bound, the same for the trim the bridge takes the place of,

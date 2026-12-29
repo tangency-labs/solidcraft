@@ -525,6 +525,8 @@ mod smlib {
             };
             match combine(a, b, turned(sa, turn)?, turned(sb, turn)?, op, turn) {
                 Ok(r) => return Ok(r),
+                // a stop ends the boolean, also one met in the heal of its result (#35649 review)
+                Err(e) if stopped(&e) => return Err(e),
                 Err(e) => log::debug!(target: "smlib", "boolean with touching solids shared: {e}"),
             }
         }
