@@ -4471,6 +4471,30 @@ mod tests {
         assert!(side.at.is_some_and(|p| (p - at[0]).len() < 1e-9) && side.left_short.is_some(), "{side:?}");
     }
 
+    /// Surface Extend up to a whole sheet beside an arch, whose circle meets the sheet's surface short of
+    /// a full turn: the quarter and the half arch of radius 5 about z = 1 (y = 2…8), from x = 5 down to
+    /// z = 0, asin(1/5) of the circle on. The longest extension the search builds is the full turn, its
+    /// far end back on the arch, and still ends on the floor's surface there: over y = 10…20 a floor of
+    /// one face, one that lies right of the circle's middle only, and one of two level faces. A solid
+    /// beside the arch has no border to run on past, and is not reached.
+    #[test]
+    fn an_arch_beside_a_sheet_ends_on_its_surface_short_of_a_full_turn() {
+        let low = 0.2_f64.det_asin();
+        let right = rect(&Plane::XY, 0.0, 10.0, 10.0, 20.0);
+        let level = stitch(&[&rect(&Plane::XY, -10.0, 10.0, 0.0, 20.0), &right], 0.0).unwrap();
+        assert_eq!(level.face_count(), 2);
+        let at = [Vec3::new(5.0, 5.0, 1.0)];
+        for sweep in [PI / 2.0, PI] {
+            let arch = arch(1.0, &[(0.0, sweep)]);
+            for (what, sheet) in [("one face", &rect(&Plane::XY, -10.0, 10.0, 10.0, 20.0)), ("right", &right), ("two level faces", &level)] {
+                let out = crate::extend_surface(&arch, &at, &natural(ExtendLimit::UpToBody(sheet))).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(rel(area(&out), 30.0 * (sweep + low)) < 1e-9, "{what}: {}", area(&out));
+            }
+            let solid = crate::build::box_solid(Vec3::new(-10.0, 10.0, -2.0), Vec3::new(10.0, 20.0, 0.0)).unwrap();
+            crate::extend_surface(&arch, &at, &natural(ExtendLimit::UpToBody(&solid))).unwrap_err();
+        }
+    }
+
     /// A side that a cut runs into is not extended, and that is told where it would have come down on
     /// the other sheet (#42906): the quarter of [`a_kept_part_is_extended_at_an_end_of_its_own`], cut
     /// along y = 5 too, whose foot ends at that cut.

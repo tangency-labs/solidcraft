@@ -2580,10 +2580,13 @@ const NEARLY: f64 = 0.99;
 /// is too long is accepted (the stop says where part of it never meets the body). Where no
 /// shorter length is stopped whole by the body as it is, the longest one is stopped by the faces
 /// it meets first, as the whole extension is: a body smaller than the extension (a lid narrower
-/// than the edge) is still reached. Just short of a full turn the far edge has come round to the
-/// surface, and the cut of the longest one can fail for that: then the longest that has not come
-/// round is stopped so, where it is nearly as long ([`NEARLY`]). A refusal that is an answer (a face
-/// set back behind another's surface) stands.
+/// than the edge) is still reached. At a full turn the far edge has come round to the
+/// surface, and the cut of the longest one can fail for that, or keep the far end with the surface it
+/// has come round to ([`runs_past_the_body`]): then the longest that has not come
+/// round is stopped so, where it is nearly as long ([`NEARLY`]), or one built that long where the
+/// search tried none. What that one passes beside stops it only where the longest meets no face of the
+/// body from in front either. A refusal that is an answer (a face set back behind another's surface)
+/// stands.
 fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], (target, beside): (&Body, Beside), mode: ExtendMode) -> Result<(Body, StoppedBy)> {
     let inside = inside_points(body)?;
     let reach = reach_of(body, at, target)?;
@@ -2593,8 +2596,8 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], (target, besi
     // the longest shortened extension that missed part of the body, with its sides run on free
     // and the stop's refusal: where no length is cut whole, the faces it meets first may still
     // stop it. One with a moved side that ends on the surface (`longest_on`) is kept apart
-    let mut longest: Option<(f64, Body, GrownPast, BTreeSet<usize>, KernelError)> = None;
-    let mut longest_on: Option<(f64, Body, GrownPast, BTreeSet<usize>, KernelError)> = None;
+    let mut longest: Option<Missing> = None;
+    let mut longest_on: Option<Missing> = None;
     let attempt = |length: f64| -> Attempted<Option<((Body, StoppedBy), BTreeSet<usize>)>> {
         let (long, grown, free, _, _) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
         let sides = sides_ending_on(body, &long, &grown)?;
@@ -2627,7 +2630,19 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], (target, besi
         _ => {
             longest_on = longest_on.filter(|(on, ..)| longest.as_ref().is_none_or(|(l, ..)| on > l));
             let least = longest_on.as_ref().map_or(0.0, |(on, ..)| on * NEARLY);
-            let longest = longest.filter(|(l, ..)| *l >= least);
+            let mut longest = longest.filter(|(l, ..)| *l >= least);
+            let mut beside = beside;
+            if let Some((on, long, ..)) = &longest_on {
+                match crate::surface_trim::faces_met_first(long, body, &inside, target) {
+                    Ok(met) if met.is_empty() => {}
+                    Err(e) if halts(&e) => return Err(e),
+                    // It meets one, or can't be told not to.
+                    _ => beside = Beside::Misses,
+                }
+                if longest.is_none() {
+                    longest = short_of_a_turn(body, at, picked, on * NEARLY, mode)?;
+                }
+            }
             for (_, long, grown, free, e) in longest_on.into_iter().chain(longest) {
                 match met_first(body, &long, &grown, &inside, (target, beside), e) {
                     Ok(cut) => {
@@ -2636,6 +2651,8 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], (target, besi
                         return Ok(cut);
                     }
                     Err(e) if halts(&e) => return Err(e),
+                    // Come round to the surface, the far end is joined to it and kept with it.
+                    Err(e) if e == runs_past_the_body() => {}
                     Err(KernelError::Invalid(_)) => break,
                     Err(_) => {}
                 }
@@ -2656,6 +2673,23 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], (target, besi
     // A side run on free is checked as it is kept, after the cut.
     crosses_nothing_now(&out.0, &free)?;
     Ok(out)
+}
+
+/// An extension part of which never meets the body it extends up to: its length, the extension, the
+/// faces that grew, its sides run on free ([`continued`]), and the stop's refusal.
+type Missing = (f64, Body, GrownPast, BTreeSet<usize>, KernelError);
+
+/// The extension of `body` by `length`, which is nearly a full turn, to be stopped instead of one that
+/// has come round ([`up_to_body`]). `None` where it does not build, or has a moved side that ends on
+/// the surface all the same ([`sides_ending_on`]).
+fn short_of_a_turn(body: &Body, at: &[Vec3], picked: &[(usize, usize)], length: f64, mode: ExtendMode) -> Result<Option<Missing>> {
+    let (long, grown, free, _, _) = match continued(body, at, picked, length, mode, false) {
+        Ok(built) => built,
+        Err(r) if r.halts() => return Err(r.into()),
+        Err(_) => return Ok(None),
+    };
+    let on_surface = !sides_ending_on(body, &long, &grown)?.is_empty();
+    Ok((!on_surface).then(|| (length, long, grown, free, missed_the_body())))
 }
 
 /// `long`, an extension of `body` (its faces `grown` continued) that passes `target` by in part
