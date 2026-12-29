@@ -503,6 +503,14 @@ impl TurnedAxes {
     }
 }
 
+/// The way the near side of a ring about the unit axis `n` goes as the ring turns on (right hand),
+/// for a unit view direction that sees the ring edge-on, within about a degree. `None` for a ring
+/// that opens wider to the view.
+#[must_use]
+pub fn edge_on_travel(view: Vec3, n: Vec3) -> Option<Vec3> {
+    (view.dot(n).abs() < 0.02).then(|| view.cross(n))
+}
+
 /// The corners of the square on `plane` round its origin, `half` to each side, in turn from the
 /// one at −x −y.
 #[must_use]
@@ -1678,13 +1686,29 @@ mod tests {
             (Vec3::Y, Vec3::Z, [Vec3::Y, Vec3::Z, Vec3::X])
         );
         // a 3-4-5 angle about x, then a quarter turn: x goes to where minus z was
-        let first = 4f64.atan2(3.0);
+        let first = crate::det::atan2(4.0, 3.0);
         let turned = TurnedAxes::new(Vec3::X, Vec3::Y, [first, std::f64::consts::FRAC_PI_2]);
         near(turned.y, Vec3::new(0.0, 0.6, 0.8));
         near(turned.about[0], Vec3::X);
         near(turned.about[1], turned.y);
         near(turned.about[2], Vec3::new(0.0, -0.8, 0.6));
         near(turned.x, Vec3::new(0.0, 0.8, -0.6));
+    }
+
+    #[test]
+    fn the_near_side_of_an_edge_on_ring_goes_as_it_turns() {
+        // seen from above, the top of a ring about x goes to minus y
+        let down = -Vec3::Z;
+        assert_eq!(edge_on_travel(down, Vec3::X), Some(-Vec3::Y));
+        assert_eq!(edge_on_travel(down, Vec3::Y), Some(Vec3::X));
+        assert_eq!(edge_on_travel(down, Vec3::Z), None);
+        // a degree off still shows a line, two degrees a narrow ring
+        let leaning = |by: f64| {
+            let (sin, cos) = crate::det::sin_cos(by);
+            Vec3::new(sin, 0.0, cos)
+        };
+        assert!(edge_on_travel(down, leaning(89f64.to_radians())).is_some());
+        assert_eq!(edge_on_travel(down, leaning(88f64.to_radians())), None);
     }
 
     #[test]

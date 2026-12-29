@@ -222,17 +222,16 @@ pub(crate) fn on_plane(proj: &Proj, pos: Pos2, o: Vec3, n: Vec3) -> Option<Vec3>
     Some(ro + rd * ((o - ro).dot(n) / den))
 }
 
-/// Whether the ring about the unit axis `n` is seen edge-on, as a line: a view square to `n` within
-/// about a degree. The pointer's place on the ring says nothing of the angle there.
-fn edge_on(view: Vec3, n: Vec3) -> bool {
-    view.dot(n).abs() < 0.02
-}
+/// Radians per unit of a drag's component along [`edge_on`]'s way, which is a ring's radius long: a
+/// drag by one radius turns the ring by one radian.
+const EDGE_ON_SCALE: f64 = 1.0 / (RING * LEN_PX * RING * LEN_PX);
 
-/// The way along the screen that turns the ring about `n`, seen edge-on, on: its near side goes
-/// that way, as a wheel is rolled. Square to where `n` points on the screen.
-fn ring_way(proj: &Proj, c: Vec3, n: Vec3, l: f64) -> Option<egui::Vec2> {
-    let axis = proj.to_screen(c + n * l)? - proj.to_screen(c)?;
-    (axis.length() > 1.0).then(|| -axis.normalized().rot90())
+/// For a ring about the unit axis `n` seen edge-on, as a line: the way along the screen its near
+/// side goes when it turns on, as a wheel is rolled, as long as its radius there. The pointer's
+/// place on such a ring says nothing of the angle.
+fn edge_on(proj: &Proj, c: Vec3, view: Vec3, n: Vec3, l: f64) -> Option<egui::Vec2> {
+    let way = cad_geom::plane_geom::edge_on_travel(view, n)?;
+    Some(proj.to_screen(c + way * (RING * l))? - proj.to_screen(c)?)
 }
 
 /// Parameter along the line `o + d t` closest to the view ray through `pos`.
@@ -586,12 +585,14 @@ fn show_with(
                     Some(dir) => s.head_on = Some((from, dir, mm_per_px(proj, c)?)),
                     None => s.t0 = along(proj, from, c, t.frame[i])?,
                 },
-                Handle::Ring(i) if edge_on(view, t.frame[i]) => s.head_on = Some((from, ring_way(proj, c, t.frame[i], l)?, 1.0 / (RING * LEN_PX))),
-                Handle::Ring(i) => {
-                    let q = on_plane(proj, from, c, t.frame[i])? - c;
-                    let (e1, e2) = t.basis(i);
-                    s.last = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
-                }
+                Handle::Ring(i) => match edge_on(proj, c, view, t.frame[i], l) {
+                    Some(way) => s.head_on = Some((from, way, EDGE_ON_SCALE)),
+                    None => {
+                        let q = on_plane(proj, from, c, t.frame[i])? - c;
+                        let (e1, e2) = t.basis(i);
+                        s.last = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
+                    }
+                },
                 _ => s.grab = on_plane(proj, from, c, plane_normal(h))?,
             }
             started = true;
