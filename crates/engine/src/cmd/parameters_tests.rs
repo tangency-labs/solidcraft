@@ -398,6 +398,51 @@ fn rules_and_canvases_follow_a_renamed_parameter() {
     assert_eq!(s.doc.sheet.rules[0].thickness, "gauge");
 }
 
+/// #39394: a change of only the unit of a parameter that a sheet metal rule uses rebuilds the sheet,
+/// and a rule that can't be read any more fails at once, not at the next Compute All.
+#[test]
+fn a_new_unit_alone_rebuilds_the_sheet_metal_of_a_rule() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "0.1", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "0.44", "unit": ""}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "t", "k_factor": "k", "bend_radius": "1 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "S", "body_name": "Sheet"}));
+    // 60 x 40 mm, first 0.1 in thick, then 0.1 mm.
+    assert!(rel(volume(&mut s), 60.0 * 40.0 * 2.54) < 1e-9, "{}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "t", "expression": "0.1", "unit": "mm"}));
+    assert!(rel(volume(&mut s), 60.0 * 40.0 * 0.1) < 1e-9, "{}", volume(&mut s));
+    // A K-factor is no length: the rule, and so the sheet, can't be worked out.
+    let failing = |s: &Session| s.model.results.iter().filter(|r| r.error.is_some()).count();
+    assert_eq!(failing(&s), 0);
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "0.44", "unit": "mm"}));
+    assert_eq!(failing(&s), 1);
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "0.44", "unit": ""}));
+    assert_eq!(failing(&s), 0);
+}
+
+/// #39394: the same for a plastic rule: a draft of 0.03 is degrees, and 0.03 rad is 1.72 degrees.
+#[test]
+fn a_new_unit_alone_rebuilds_the_plastic_features_of_a_rule() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "taper", "expression": "0.03", "unit": ""}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 3, "body_name": "Plate"}));
+    run(&mut s, "plastic.manage_rules", json!({"name": "Housing", "draft": "taper"}));
+    run(&mut s, "plastic.assign_rule", json!({"bodies": ["Plate"], "rule": "Housing"}));
+    run(&mut s, "plastic.boss", json!({"position": [30, 30, 3], "diameter": 10, "height": 12}));
+    // The plate and a cone frustum: radius 5 at the foot, less the draft at the top.
+    let want = |draft: f64| {
+        let top = 5.0 - 12.0 * draft.det_tan();
+        60.0 * 60.0 * 3.0 + std::f64::consts::PI * 12.0 / 3.0 * (25.0 + 5.0 * top + top * top)
+    };
+    assert!(rel(volume(&mut s), want(0.03f64.to_radians())) < 1e-4, "{}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "taper", "expression": "0.03", "unit": "rad"}));
+    assert!(rel(volume(&mut s), want(0.03)) < 1e-4, "{} {}", volume(&mut s), want(0.03));
+}
+
 /// #9623: outside a rule's own `thickness`, `Thickness` is the rule's thickness, not a design
 /// parameter of that name: renaming that parameter leaves it, and it doesn't count as a user.
 #[test]
@@ -876,6 +921,17 @@ fn csv_import_accepts_a_bom_before_the_header() {
     let mut s = Session::default();
     let csv = "\u{feff}\"NAME\",expression\r\n\r\nA,5";
     let imported = run(&mut s, "parameters.import", json!({"text": csv}));
+    assert_eq!(imported["imported"], json!(["A"]));
+    assert_eq!(row(&run(&mut s, "parameters.list", json!({})), "A")["value"], 5.0);
+}
+
+/// Windows Notepad and others put a byte order mark in front of a `.json` file. The list is still
+/// JSON, not a CSV with odd quoting.
+#[test]
+fn json_import_accepts_a_bom_before_the_list() {
+    let mut s = Session::default();
+    let json = "\u{feff}\r\n[{\"name\":\"A\",\"expression\":\"5\"}]";
+    let imported = run(&mut s, "parameters.import", json!({"text": json}));
     assert_eq!(imported["imported"], json!(["A"]));
     assert_eq!(row(&run(&mut s, "parameters.list", json!({})), "A")["value"], 5.0);
 }
@@ -2084,6 +2140,33 @@ fn a_value_that_over_constrains_a_sketch_names_what_it_conflicts_with() {
     named.sort();
     want.sort();
     assert_eq!(named, want, "{e}: the two angles and the Parallel, not the join to the origin");
+    assert!(e.contains("(`A`) is already set by `d") && e.contains("(`B`) through"), "{e}: the angles by the names the person set");
+}
+
+/// Two lengths that vertical lines tie to one size (#34270): changing one of them alone is
+/// refused naming the other's parameter and what to do, not only constraint ids. Setting the
+/// other to the expression the message gives lets the change through.
+#[test]
+fn a_value_held_by_another_dimension_names_that_dimension() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [60, 20]], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0]], "infer": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "60", "text_at": [30, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "60", "text_at": [30, -10]}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.start", "l2.start"], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.end", "l2.end"], "infer": true}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let params: Vec<String> = sk.constraints.iter().filter_map(|c| c.param.clone()).collect();
+    let [a, b] = params.as_slice() else { panic!("two dimensions: {params:?}") };
+    run(&mut s, "sketch.finish", json!({}));
+    let e = err(&mut s, "parameters.change", json!({"name": a, "expression": "65"}));
+    assert!(e.contains("would conflict (") && e.contains("the values were not changed"), "{e}");
+    assert!(e.contains(&format!("`{a}` is already set by `{b}`")), "{e}: names the other dimension");
+    assert!(e.contains(&format!("set `{b}` to the expression `{a}`")), "{e}: says how to keep them equal");
+    run(&mut s, "parameters.change", json!({"name": b, "expression": a}));
+    let r = run(&mut s, "parameters.change", json!({"name": a, "expression": "65"}));
+    assert_eq!(r["errors"], json!([]), "{r}");
 }
 
 /// A circle of diameter 36 centred on the origin, with line `rim` from (18,0) out to (40,10)
@@ -2121,6 +2204,72 @@ fn a_dimension_change_a_fixed_line_blocks_names_the_line() {
     let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
     let start = sk.point(sk.resolve_point("rim.start").unwrap()).unwrap();
     assert!(((start.x * start.x + start.y * start.y).sqrt() - 13.0).abs() < 1e-6, "{start:?}");
+}
+
+/// A length held by both another dimension and a fixed line gets both causes in one refusal. The
+/// 40 and 20 long lines run end to end to `wall` at x = 60: with `wall` fixed, 50 for the first
+/// needs the second to be 10 while its dimension says 20.
+#[test]
+fn a_length_held_by_a_dimension_and_a_fixed_line_names_both() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.end", [60, 0]], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["l2.end", [60, 30]], "ids": ["wall"], "infer": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "40", "text_at": [20, 10]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "20", "text_at": [50, 10]}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let params: Vec<String> = sk.constraints.iter().filter_map(|c| c.param.clone()).collect();
+    let [a, b] = params.as_slice() else { panic!("two dimensions: {params:?}") };
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["wall"], "fixed": true}));
+    let before = s.doc.to_json();
+    let e = err(&mut s, "parameters.change", json!({"name": a, "expression": "50"}));
+    assert!(e.contains(&format!("`{a}` is already set by `{b}`")), "{e}: names the other dimension");
+    assert!(e.contains("`wall` (a line) is fixed, so it cannot move"), "{e}: names the fixed line");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// Two lines of 25 end to end, up to a line fixed at x = 50 (#34371 review): they were equal,
+/// but setting one to the other would still be refused, since together they must make 50. The
+/// message names both reasons and does not tell the person to keep them equal.
+#[test]
+fn a_length_held_by_an_equal_dimension_and_a_fixed_line_is_not_told_to_equal_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [25, 0]], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.end", [50, 0]], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["l2.end", [50, 30]], "ids": ["wall"], "infer": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "25", "text_at": [12, 10]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "25", "text_at": [38, 10]}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let params: Vec<String> = sk.constraints.iter().filter_map(|c| c.param.clone()).collect();
+    let [a, b] = params.as_slice() else { panic!("two dimensions: {params:?}") };
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["wall"], "fixed": true}));
+    let e = err(&mut s, "parameters.change", json!({"name": a, "expression": "35"}));
+    assert!(e.contains(&format!("`{a}` is already set by `{b}`")), "{e}: names the other dimension");
+    assert!(e.contains("`wall` (a line) is fixed, so it cannot move"), "{e}: names the fixed line");
+    assert!(!e.contains("to keep them equal"), "{e}: 35 and 35 do not make 50");
+}
+
+/// The same two lines of 25 up to a projected edge at x = 50 (#34371 review): an edge that stays
+/// with its source holds the ends as a fixed line does, but Fix/Unfix cannot release it, so it is
+/// not named. Setting one length to the other is refused there too, so it is not suggested.
+#[test]
+fn a_length_held_by_an_equal_dimension_and_a_projected_edge_is_not_told_to_equal_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 30, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [25, 0]], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.end", [50, 0]], "infer": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "25", "text_at": [12, 10]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "25", "text_at": [38, 10]}));
+    // Last, as the lengths already end there: with the edge first, the second would be refused as
+    // already determined.
+    let edge = run(&mut s, "sketch.project", json!({"refs": [{"body": "Block", "edge": [50, 15, 0]}]}))["links"][0]["curves"][0].clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l2.end", "b": edge}));
+    let e = refusal_naming_the_other(&mut s, "35");
+    assert!(!e.contains("to keep them equal"), "{e}: 35 and 35 do not make 50");
+    assert!(!e.contains("Fix/Unfix"), "{e}: nothing here can be released");
 }
 
 /// A conflict that is there without the fixed line does not blame it: the parallel lines' angles
@@ -3067,6 +3216,46 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
 
+/// The JSON path of every negative zero in `v`.
+fn negative_zeros(v: &Value, at: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Number(n) => {
+            if n.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative()) {
+                out.push(at.to_string());
+            }
+        }
+        Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| negative_zeros(x, &format!("{at}[{i}]"), out)),
+        Value::Object(m) => m.iter().for_each(|(k, x)| negative_zeros(x, &format!("{at}.{k}"), out)),
+        _ => {}
+    }
+}
+
+/// A value that works out to negative zero (`-0`, `0 * -3`, the negative of a zero parameter) is reported as 0, not
+/// `-0.0`, by the commands that report parameters and expressions, and in the exported table. Other values read as before.
+#[test]
+fn a_value_that_works_out_to_negative_zero_is_reported_as_zero() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0 mm"}));
+    let mut found = Vec::new();
+    for expression in ["-0", "-0 mm", "0 * -3", "-(5 mm - 5 mm)", "-gap"] {
+        let reply = run(&mut s, "expr.evaluate", json!({"expression": expression}));
+        assert_eq!((reply["ok"].as_bool(), reply["value"].as_f64()), (Some(true), Some(0.0)), "{expression}: {reply}");
+        negative_zeros(&reply, expression, &mut found);
+    }
+    negative_zeros(&run(&mut s, "expr.evaluate", json!({"expression": "-0 deg", "kind": "angle"})), "-0 deg", &mut found);
+    negative_zeros(&run(&mut s, "parameters.add", json!({"name": "back", "expression": "-gap"})), "parameters.add", &mut found);
+    run(&mut s, "parameters.add", json!({"name": "turn", "expression": "-0 deg"}));
+    negative_zeros(&run(&mut s, "parameters.list", json!({})), "parameters.list", &mut found);
+    assert!(found.is_empty(), "negative zero in: {found:?}");
+    let exported = run(&mut s, "parameters.export", json!({}));
+    let text = exported["text"].as_str().unwrap_or_default();
+    assert!(text.lines().any(|l| l.starts_with("back,") && l.ends_with(",0,,false")), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("turn,") && l.ends_with(",0,,false")), "{text}");
+    // Nothing else changes: a value that is not zero reads as it did, and the zero still adds up.
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "-gap + 5 mm"}))["value"], json!(5.0));
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "-0.1 - 0.2"}))["value"], json!(-0.3));
+}
+
 /// #23248: a 10 x `E` rectangle with its two top corners rounded r 1. `E` from 3 to 2 would turn
 /// the rounds' corners over, and from 2 to 2.2 the sketch conflicts. Either change, one value or
 /// in `changes`, is refused with the values as they were, so the solid still matches `E`: the
@@ -3168,6 +3357,28 @@ fn a_configuration_row_its_sketch_cannot_take_opens_unless_refused() {
     assert_eq!(row(&list, "E")["expression"], "3 mm", "{list}");
 }
 
+/// Two equal circles, one sized by its radius and the other by its diameter (#34270 review):
+/// the refusal names the diameter but does not tell the person to set it to the radius, which
+/// would still conflict (the diameter needs twice it).
+#[test]
+fn a_diameter_held_by_a_radius_is_not_told_to_equal_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 10}));
+    let (c1, c2) = ("c1", "c2");
+    run(&mut s, "sketch.dimension", json!({"entities": [c1], "type": "radius", "value": 10}));
+    run(&mut s, "sketch.dimension", json!({"entities": [c2], "type": "diameter", "value": 20}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": c1, "b": c2}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let params: Vec<String> = sk.constraints.iter().filter_map(|c| c.param.clone()).collect();
+    let [r, d] = params.as_slice() else { panic!("two dimensions: {params:?}") };
+    run(&mut s, "sketch.finish", json!({}));
+    let e = err(&mut s, "parameters.change", json!({"name": r, "expression": "12"}));
+    assert!(e.contains(&format!("`{r}` is already set by `{d}`")), "{e}: names the diameter");
+    assert!(!e.contains("to keep them equal"), "{e}: a diameter is not kept equal to a radius");
+}
+
 fn occ_of(s: &Session, component: &str) -> u64 {
     let c = s.doc.find_component(component).unwrap_or(0);
     s.doc.occurrence_of(c).map(|o| o.id).unwrap_or(0)
@@ -3261,6 +3472,30 @@ fn a_mate_conflict_warning_gives_the_gap_in_the_designs_unit_and_undo_is_unchang
     let redone = run(&mut s, "edit.redo", json!({}));
     assert!(redone.get("mate_warnings").is_none(), "{redone}");
     assert_eq!(expr_of(&mut s, "G"), "0.3 in");
+}
+
+#[test]
+fn a_parameter_import_that_leaves_a_mate_in_conflict_says_which_and_by_how_much() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    second_mate(&mut s, "10 mm - G");
+    // Rows that keep every mate (G as it is, and a new parameter): nothing to say.
+    let quiet = run(&mut s, "parameters.import", json!({"text": "name,expression\nG,5 mm\nextra,1 mm\n"}));
+    assert!(quiet.get("mate_warnings").is_none(), "{quiet}");
+    assert_eq!(quiet["imported"], json!(["G", "extra"]), "{quiet}");
+    // D1 wants the block 8 mm off the plate, D2 wants 2: they disagree by 6 mm.
+    let imported = run(&mut s, "parameters.import", json!({"text": "name,expression\nG,8 mm\n"}));
+    let warnings = imported["mate_warnings"].as_array().unwrap_or_else(|| panic!("no mate_warnings in {imported}"));
+    assert_eq!(warnings.len(), 1, "{imported}");
+    let line = warnings[0].as_str().unwrap_or_default();
+    for part in ["D2", "Plate", "Block", "6.0000 mm"] {
+        assert!(line.contains(part), "`{part}` missing from: {line}");
+    }
+    // The import itself stays, as it always has.
+    assert_eq!(expr_of(&mut s, "G"), "8 mm");
+    // Importing the value back puts the mates right, and the reply is silent again.
+    let back = run(&mut s, "parameters.import", json!({"text": "name,expression\nG,5 mm\n"}));
+    assert!(back.get("mate_warnings").is_none(), "{back}");
 }
 
 #[test]
@@ -3375,6 +3610,67 @@ fn a_group_that_reopening_would_drop_is_refused() {
     let error = err(&mut s, "parameters.group.create", json!({"name":"C"}));
     assert!(error.contains("too many items"), "{error}");
     assert_eq!(s.doc.user_parameter_groups.groups().len(), 2);
+}
+
+/// Changes the sketch's first driving dimension to `to` and returns the refusal, after checking
+/// it names the second one as the one that holds it.
+fn refusal_naming_the_other(s: &mut Session, to: &str) -> String {
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let params: Vec<String> = sk.constraints.iter().filter(|c| !c.driven).filter_map(|c| c.param.clone()).collect();
+    let [a, b] = params.as_slice() else { panic!("two dimensions: {params:?}") };
+    run(s, "sketch.finish", json!({}));
+    let e = err(s, "parameters.change", json!({"name": a, "expression": to}));
+    assert!(e.contains(&format!("`{a}` is already set by `{b}`")), "{e}: names the other dimension");
+    e
+}
+
+/// A line of 60 and 30 from its start to its midpoint (#34371 review): the half is held by the
+/// whole, but setting it to the whole would be refused again, so that is not suggested.
+#[test]
+fn a_half_length_held_by_the_whole_is_not_told_to_equal_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0]], "ids": ["l"], "infer": false}));
+    run(&mut s, "sketch.point", json!({"point": [30, 5], "id": "m"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l"], "value": "60"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l.start", "m"], "type": "distance", "value": "30"}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"point": "m", "line": "l"}));
+    let e = refusal_naming_the_other(&mut s, "80");
+    assert!(!e.contains("to keep them equal"), "{e}: 30 is not kept equal to 60");
+}
+
+/// Two equal lines of 60 end to end, and a line of 120 above them joined at both ends by
+/// vertical lines (#34371 review): the 120 holds the 60, but not at its value.
+#[test]
+fn a_length_held_by_twice_it_is_not_told_to_equal_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0]], "ids": ["a"], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["a.end", [120, 0]], "ids": ["b"], "infer": true}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": "a", "b": "b"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["a"], "value": "60", "text_at": [30, -10]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [120, 20]], "ids": ["top"], "infer": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["top"], "value": "120", "text_at": [60, 30]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.start", "top.start"], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["b.end", "top.end"], "infer": true}));
+    let e = refusal_naming_the_other(&mut s, "80");
+    assert!(!e.contains("to keep them equal"), "{e}: 60 is not kept equal to 120");
+}
+
+/// Two parallel lines at 60 and 120 degrees to a base line (#34371 review): the second angle
+/// holds the first, as its supplement, not its equal.
+#[test]
+fn an_angle_held_by_its_supplement_is_not_told_to_equal_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0]], "ids": ["base"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [20, 27.32]], "ids": ["p"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[50, 27.32], [40, 10]], "ids": ["q"], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["base", "p"], "type": "angle", "value": "60 deg"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["base", "q"], "type": "angle", "value": "120 deg"}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "p", "b": "q"}));
+    let e = refusal_naming_the_other(&mut s, "50 deg");
+    assert!(!e.contains("to keep them equal"), "{e}: 60 degrees is not kept equal to 120");
 }
 
 /// #37974: a table typed with thousands separators is refused, naming each such row with both

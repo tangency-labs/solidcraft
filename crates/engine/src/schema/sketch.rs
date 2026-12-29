@@ -105,6 +105,12 @@ pub struct FinishResult {
     /// Features that worked when the sketch was opened and fail after finishing the edit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<super::edit::FailingFeature>,
+    /// The features whose warning the edit gave, changed or ended since the sketch was opened,
+    /// such as a joined wall left floating. The entries that are a text are about the design: a
+    /// body kept as it was saved, or the pieces of a body to check. Absent when there is nothing
+    /// to say, and for a sketch just created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<super::edit::ReplyWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -1099,7 +1105,7 @@ impl SymmetryMode {
 #[schemars(deny_unknown_fields, transform = symmetry_required)]
 pub struct SymmetryParams {
     /// The first point or curve (circles and arcs mirror their centres). It stays; the second
-    /// moves onto its mirror image.
+    /// moves onto its mirror image. In 3D, either may move unless it is fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub a: Option<Operand>,
@@ -1109,9 +1115,10 @@ pub struct SymmetryParams {
     pub b: Option<Operand>,
     /// The symmetry line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins;
     /// an axis becomes a linked construction line, reported in `created`). A point's id (or
-    /// `origin`) instead makes the symmetry about that point. Read when `point` is not given.
+    /// `origin`) instead makes the symmetry about that point. For 3D points and curves, the plane
+    /// they mirror across. Read when `point` is not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Operand")]
+    #[schemars(with = "ParallelOperand")]
     pub line: Option<Operand>,
     /// The point the symmetry is about. When the key is given (`null` too), `line` is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1142,7 +1149,7 @@ impl<'de> Deserialize<'de> for SymmetryParams {
                 // A `null` is a value here, which the handler refuses.
                 point = operand_of(&m, "point", "`point` must be a point reference")?;
             } else {
-                line = operand_of(&m, "line", "`line` must be a curve id, or x / y for a sketch axis")?;
+                line = parallel_operand_of(&m, "line", "`line` must be a curve id, or x / y for a sketch axis")?;
             }
             let a = operand_of(&m, "a", "`a` must be a point or curve")?;
             let b = operand_of(&m, "b", "`b` must be a point or curve")?;
