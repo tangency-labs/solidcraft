@@ -1,0 +1,26 @@
+{
+  "eu": {
+    "cmd.form.revolve": "Formaren errebolbuzioa",
+    "forms.revolve.around": "Ardatzaren inguruan",
+    "forms.revolve.axis_x": "X ardatza",
+    "forms.revolve.axis_y": "Y ardatza",
+    "forms.revolve.axis_z": "Z ardatza",
+    "forms.revolve.create": "Profil bat errebolbutzatu…",
+    "forms.revolve.edit_title": "Editatu formaren errebolbuzioa",
+    "forms.revolve.help": "Profila ardatzetik igarotzen den plano bateko kurba-kate bat da, ardatzaren alde batean. Bere muturretan ardatza ukitu dezake, eta ardatzaren gainean dagoen profileko lerro bat kanpoan uzten da. Profilak ardatza ukitzen duen tokian, bira osoak ardatzaren inguruko 8ren multiplo bat segmentu hartzen ditu. Izkina-angeluak (graduetan) baino gehiago biratzen duten izkinak zorrotz geratzen dira.",
+    "forms.revolve.parametric": "Jatorrizko profila eta ardatza jarraitzen ditu.",
+    "forms.revolve.regenerate": "Birsortu profiletik",
+    "forms.revolve.sculpted": "Editatutako kaiola gordetzen da. Erabili Errebolbuzio-ezarpenak jatorritik birsortzeko.",
+    "forms.revolve.sculpted_help": "Birsortzeak zizelkatutako edizioak profilaren bira berri batekin ordezkatzen ditu.",
+    "forms.revolve.segments": "Profilean zehar",
+    "forms.revolve.settings": "Errebolbuzio-ezarpenak…",
+    "forms.revolve.summary": "Profila: {source}",
+    "help.form.revolve": "Sortu Form editagarri bat bozeto-profil bat edo CAD ertzen kate bat ardatz baten inguruan biratuz. Erabili erdiko lerro baten inguruan biribila den forma librea hasteko, esaterako sudur-kono bat, spinner bat edo kanopia bat.",
+    "prefs.number_pad": "Erakutsi zenbaki-teklatu bat hatzentzat eta arkatzentzat",
+    "prefs.number_pad_tip": "Hatzarekin edo arkatzarekin ukitutako balio-eremu batek zenbaki-teklatu bat jasotzen du. Desaktibatuta: sistemaren teklatua jasotzen du, teklatuarekin edo sistemak arkatztzat hartzen duen sagu batekin erabiltzen den tabletarako.",
+    "sketch.hint.project_to_surface.add_faces": "Shift+klik eginez gero, hainbat aurpegi aukeratzen dira",
+    "sketch.hint.project_to_surface.last_face": "Proiektatu gainazalean: aukeratutako kurbak: {count}, aurpegiak: {faces}. Egin Shift+klik aurpegi gehiagotan (edo aukeratu batean kentzeko), eta egin klik azken aurpegian guztietan proiektatzeko",
+    "sketch.hint.project_to_surface.left_out_faces": "{landed} kurba proiektatu dira; {count}-k ez dute aukeratutako aurpegirik ukitzen eta kanpoan utzi dira: {curves}",
+    "ui.pattern_even": "Uniformea"
+  }
+}
