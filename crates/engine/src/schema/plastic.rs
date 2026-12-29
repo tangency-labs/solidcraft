@@ -302,11 +302,11 @@ pub struct RulesResult {
 
 /// `v` as `params::direction3` reads it, with a length: the handlers make it a unit vector and
 /// refuse a zero one.
-fn direction(v: &Value) -> Option<Vec3> {
+fn vector(v: &Value) -> Option<Vec3> {
     crate::params::direction3(v)?.normalized()
 }
 
-/// A direction key of the plastic features: read as [`direction`] reads it, refused with the
+/// A direction key of the plastic features: read as [`vector`] reads it, refused with the
 /// handler's whole message, published as a [`Direction3`] with the key's own description.
 macro_rules! plastic_direction {
     ($(#[$doc:meta])* $name:ident, $message:literal, $description:literal) => {
@@ -316,7 +316,7 @@ macro_rules! plastic_direction {
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                direction(&Value::deserialize(d)?).map($name).ok_or_else(|| D::Error::custom(whole($message)))
+                vector(&Value::deserialize(d)?).map($name).ok_or_else(|| D::Error::custom(whole($message)))
             }
         }
 
