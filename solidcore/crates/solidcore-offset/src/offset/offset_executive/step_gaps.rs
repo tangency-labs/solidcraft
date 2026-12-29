@@ -8366,13 +8366,15 @@ mod tests {
         let corner = Point3::new(-1.0, -2.0, 0.0);
         let original = create_box(&mut kernel, corner, 3.0, 4.0, 1.0).unwrap();
         let level = |f: FaceId, z: f64| {
-            let vertices = face::vertices(&original, f, None).unwrap();
+            let vertices =
+                crate::topology::face::p4::vertices(&original, f, None, false, None).unwrap();
             let at = |&v: &VertexId| original.vertex(v).unwrap().point.z;
             vertices.iter().all(|v| (at(v) - z).abs() < 1e-9)
         };
         let faces = bp1::faces(&original, None).unwrap();
         let [plane, f] = [0.0, 1.0].map(|z| *faces.iter().find(|&&f| level(f, z)).unwrap());
-        let v0 = face::vertices(&original, plane, None).unwrap()[0];
+        let v0 =
+            crate::topology::face::p4::vertices(&original, plane, None, false, None).unwrap()[0];
         let mut records = crate::topology::topology::NotifyRecords::new();
         let mut attributes = AttributeStore::default();
         let dummy = ObjectRef {
@@ -8399,7 +8401,9 @@ mod tests {
             if cap {
                 exec.relate_vertex_face(v0, plane);
             } else {
-                let fu = face::upward_faceuse(&original, plane).unwrap().unwrap();
+                let fu = crate::topology::face::p2::upward_faceuse(&original, plane)
+                    .unwrap()
+                    .unwrap();
                 exec.relate_faceuse(fu, plane);
             }
             let made = exec.section_bridge(
