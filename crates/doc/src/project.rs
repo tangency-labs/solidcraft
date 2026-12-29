@@ -8447,7 +8447,7 @@ mod projection_cache_tests {
         assert!(sketch.curves[curve].fit_parameters.is_some());
 
         let expected: Vec<LinkGeom> = sketch.exact_segs(curve).unwrap().iter().map(LinkGeom::from_seg).collect::<Option<_>>().unwrap();
-        let projected = project_sketch_curve(&sketch, &Plane::XY, curve, &Plane::XY).unwrap();
+        let projected = project_sketch_curve(&sketch, &Plane::XY, curve, &Plane::XY, false).unwrap();
         assert_eq!(projected, expected);
     }
 
