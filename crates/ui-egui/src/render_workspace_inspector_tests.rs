@@ -1954,6 +1954,38 @@ fn output_sections_check_report_copies_success_staleness_and_errors_through_plat
 }
 
 #[test]
+fn output_size_chips_show_profile_advice_for_selectable_full_hd() {
+    let mut h = fixture();
+    h.app.preferences.render_legacy_image_defaults = true;
+    super::super::select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    h.app.render_workspace.view.raytrace.primary_samples = 16;
+    assert_eq!(cpu::size_selection_limits(&h.app).fit(1920, 1080, None), Some((1920, 1080)));
+    let hint = size_mark(&h.app, h.app.tr_by_id("render.size_full_hd"), Some((1920, 1080))).unwrap();
+    let ctx = crate::fonts::test_context();
+    ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    crate::scenario::clear_handles();
+    let mut events = Vec::new();
+    for frame in 0..6 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 900.0))),
+            events,
+            time: Some(f64::from(frame)),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| ui_kit::scope(ui, |ui| output_controls(&mut h.app, ui)));
+        let chip = crate::scenario::rect_of("render:size:1080").unwrap();
+        let shown = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == hint));
+        if frame == 0 {
+            assert!(!shown);
+        } else if shown {
+            return;
+        }
+        events = vec![egui::Event::PointerMoved(chip.center())];
+    }
+    panic!("missing selectable size tooltip: {hint}");
+}
+
+#[test]
 fn output_size_chips_keep_disabled_presets_inside_the_inspector() {
     let mut h = fixture();
     h.app.preferences.render_legacy_image_defaults = true;

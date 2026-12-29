@@ -589,16 +589,27 @@ fn output_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 for (key, label, size) in choices {
                     let allowed = size.filter(|&(w, h)| cpu::size_selection_limits(app).fit(w, h, None) == Some((w, h)));
-                    // Keep the full profile advice in the disabled tooltip and preset list.
+                    // Keep profile advice in tooltips for selectable and disabled sizes.
                     // Allocate each chip directly in the wrapping row, like quick quality.
                     let selected = *size == Some((u64::from(before[0]), u64::from(before[1])));
                     let response = ui.add_enabled(allowed.is_some(), |ui: &mut egui::Ui| ui_kit::choice_chip(ui, key, label, selected));
                     crate::scenario::publish_target(&format!("render:size:{key}"), response.rect);
-                    let reason = match (size_mark(app, label, *size).is_some(), *size) {
-                        (true, Some((w, h))) => size_limit_reason(app, u32::try_from(w).unwrap_or(u32::MAX), u32::try_from(h).unwrap_or(u32::MAX)),
-                        _ => tr!(app, "render.output_over_budget").to_string(),
+                    let mark = size_mark(app, label, *size);
+                    let response = if allowed.is_some() {
+                        match mark {
+                            Some(hint) => response.backing_on_hover_text(hint),
+                            None => response,
+                        }
+                    } else {
+                        let reason = match (mark, *size) {
+                            (Some(_), Some((w, h))) => {
+                                size_limit_reason(app, u32::try_from(w).unwrap_or(u32::MAX), u32::try_from(h).unwrap_or(u32::MAX))
+                            }
+                            _ => tr!(app, "render.output_over_budget").to_string(),
+                        };
+                        response.backing_on_disabled_hover_text(reason)
                     };
-                    if response.backing_on_disabled_hover_text(reason).clicked()
+                    if response.clicked()
                         && let Some((w, h)) = allowed
                         && let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h))
                         && let Err(error) = apply_size(app, w, h, false)
