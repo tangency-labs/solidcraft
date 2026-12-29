@@ -8,8 +8,6 @@ use super::{
     pattern_hole_side, pattern_members, pattern_slots, pattern_tool_positions, skipped_members,
 };
 use cad_values::Vec3;
-use solidcraft_geom::prelude::*;
-
 use crate::{DocError, FeatureId, Mat, PatternAddress, PatternKind, PatternMember, PatternMemberIdentity, PatternMemberKey, PatternStep};
 
 /// The most openings looked through for the one a component sits in.
@@ -366,7 +364,7 @@ pub fn follow_pattern(doc: &Document, st: &ModelState, own: u64, id: FeatureId, 
             places.push((k, address, m));
         }
     }
-    // How far each component's middle is from the axis of each hole, and from its point.
+    // How far `p`, a component's middle, is from the axis of each hole, and the hole's point.
     let near = |p: Vec3| {
         let mut out = Vec::with_capacity(places.len().saturating_mul(frames.len()));
         for (at, (_, frame)) in frames.iter().enumerate() {
@@ -375,7 +373,7 @@ pub fn follow_pattern(doc: &Document, st: &ModelState, own: u64, id: FeatureId, 
                 let m = crate::mat_mul(frame, m);
                 let spot = crate::apply_point(&m, opening.at);
                 let off = cad_geom::vec_geom::line_point_distance(spot, crate::apply_vector(&m, opening.axis), p);
-                out.push(((at, k), off, spot.distance(p)));
+                out.push(((at, k), off, spot));
             }
         }
         out
@@ -386,14 +384,18 @@ pub fn follow_pattern(doc: &Document, st: &ModelState, own: u64, id: FeatureId, 
             return Err(refused("a component to place in the holes has no placement".into()));
         };
         let at = component_in(doc, own, seed.parent).map_or(seed.transform, |m| crate::mat_mul(&m, &seed.transform));
-        let distances = near(crate::apply_point(&at, middle(doc, st, seed.component)));
+        let p = crate::apply_point(&at, middle(doc, st, seed.component));
+        let distances = near(p);
         let nearest = distances.iter().map(|(_, off, _)| *off).filter(|off| off.is_finite()).min_by(f64::total_cmp);
         let Some(nearest) = nearest else {
             return Err(refused(format!("`{}` has no hole that components can be placed in", holes.name)));
         };
         let on_axis = |off: f64| off <= nearest + SAME_AXIS;
         match seat {
-            None => seat = distances.iter().filter(|(_, off, _)| on_axis(*off)).min_by(|a, b| a.2.total_cmp(&b.2)).map(|(place, ..)| *place),
+            None => {
+                let on_it = distances.iter().filter(|(_, off, _)| on_axis(*off)).map(|(place, _, spot)| (*place, *spot));
+                seat = cad_geom::vec_geom::nearest_point(on_it, p);
+            }
             Some(seat) if distances.iter().any(|(place, off, _)| *place == seat && on_axis(*off)) => {}
             Some(_) => {
                 return Err(refused(
