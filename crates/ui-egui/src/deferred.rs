@@ -824,10 +824,17 @@ impl SolveApp {
         // any one command: with a frame drawn for each, hundreds of them took twice as long as
         // before they left the window's thread (#42177 review).
         let since = crate::now_ms();
+        let wait = self.apply_off_thread;
         while self.start_next_queued()
-            && self.apply_off_thread.is_some_and(|wait| crate::now_ms() - since < 1000.0 * wait.as_secs_f64())
             && self.deferred_queue.first().is_some_and(|(id, _, _)| crate::paste_job::runs(id))
-        {}
+            && let Some(wait) = wait
+        {
+            // The next is waited for no longer than what is left of that.
+            let spent = std::time::Duration::from_secs_f64((crate::now_ms() - since).max(0.0) / 1000.0);
+            let Some(left) = wait.checked_sub(spent).filter(|left| !left.is_zero()) else { break };
+            self.apply_off_thread = Some(left);
+        }
+        self.apply_off_thread = wait;
         // The queue goes on by itself, whether or not anything on screen moves
         // (#42177 review).
         if self.deferred.is_none() && (!self.whole_waits() || self.deferred_queue.iter().any(|(id, _, _)| !computes_whole(id))) {
