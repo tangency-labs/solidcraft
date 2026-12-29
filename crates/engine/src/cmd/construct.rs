@@ -60,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("axis_normal_to_face")
         .contract(&AXIS_NORMAL_TO_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("face: ref (a face, or a construction or origin plane, #23006); point: ref (the axis goes through it, square to the face or plane); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
+        .params("face: ref (a face, or a construction or origin plane, #23006); point?: ref (the axis goes through it, square to the face or plane; default: the middle of the face, for a flat face of a body); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
     CommandSpec::new("construct.axis.two_planes", "Axis Through Two Planes", crate::checked!("construct.axis.two_planes", axis_planes)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("axis_two_planes")
@@ -510,8 +510,22 @@ fn axis_face(s: &mut Session, p: &Value) -> Result<Value> {
 fn axis_normal(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.axis.normal_to_face";
     let face = pick_ref(s, p.get("face"), cmd, "face")?;
-    let point = pick_ref(s, p.get("point"), cmd, "point")?;
-    axis(s, p, AxisDef::NormalToFace { face, point })
+    let point = given(p, "point").map(|v| pick_ref(s, Some(v), cmd, "point")).transpose()?;
+    axis(s, p, square_to(cmd, face, point)?)
+}
+
+/// A parameter that is there and not null.
+fn given<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
+    p.get(key).filter(|v| !v.is_null())
+}
+
+/// The axis square to `face` through `point`, or without one through the middle of the face (#11065).
+fn square_to(cmd: &str, face: GeoRef, point: Option<GeoRef>) -> Result<AxisDef> {
+    match (point, &face) {
+        (Some(point), _) => Ok(AxisDef::NormalToFace { face, point }),
+        (None, GeoRef::Face { .. }) => Ok(AxisDef::normal_at_middle(face)),
+        (None, _) => Err(bad(cmd, "`point` is required: only a flat face of a body has a middle to go through")),
+    }
 }
 
 fn axis_planes(s: &mut Session, p: &Value) -> Result<Value> {
@@ -714,7 +728,7 @@ pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_
     let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
     Ok(Some(match cmd {
         "construct.axis.through_cylinder" => AxisDef::ThroughFace { face: pick("face")? },
-        "construct.axis.normal_to_face" => AxisDef::NormalToFace { face: pick("face")?, point: pick("point")? },
+        "construct.axis.normal_to_face" => square_to(cmd, pick("face")?, given(p, "point").map(|_| pick("point")).transpose()?)?,
         "construct.axis.two_planes" => AxisDef::TwoPlanes { a: pick("a")?, b: pick("b")? },
         "construct.axis.two_points" => AxisDef::TwoPoints { a: pick("a")?, b: pick("b")? },
         "construct.axis.edge" => AxisDef::Edge { edge: pick("edge")? },
@@ -727,6 +741,8 @@ pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_
 pub fn picked_axis_refs(def: &AxisDef) -> (&'static str, Vec<(&'static str, &GeoRef)>) {
     match def {
         AxisDef::ThroughFace { face } => ("construct.axis.through_cylinder", vec![("face", face)]),
+        // Through the middle of its own face: made with no point.
+        AxisDef::NormalToFace { face, point } if AxisDef::is_middle(face, point) => ("construct.axis.normal_to_face", vec![("face", face)]),
         AxisDef::NormalToFace { face, point } => ("construct.axis.normal_to_face", vec![("face", face), ("point", point)]),
         AxisDef::TwoPlanes { a, b } => ("construct.axis.two_planes", vec![("a", a), ("b", b)]),
         AxisDef::TwoPoints { a, b } => ("construct.axis.two_points", vec![("a", a), ("b", b)]),

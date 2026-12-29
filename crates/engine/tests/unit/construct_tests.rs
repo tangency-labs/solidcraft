@@ -459,6 +459,45 @@ fn axis_perpendicular_to_a_face_at_a_point() {
     assert!(near(o, Vec3::new(3.0, 4.0, 7.0)) && parallel(d, Vec3::Z), "{o:?} {d:?}");
 }
 
+/// #11065: with no point the axis goes through the middle of a flat face, its holes left out, and
+/// follows it. A round face or a plane has no middle, so the point is asked for.
+#[test]
+fn axis_through_the_middle_of_a_flat_face() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "name": "Box"}));
+    let id = run(&mut s, "construct.axis.normal_to_face", json!({"face": {"face": [3, 4, 10]}, "name": "M"}))["feature"].as_u64().unwrap();
+    let (o, d) = axis(&s, "M");
+    assert!(near(o, Vec3::new(20.0, 10.0, 10.0)) && parallel(d, Vec3::Z), "{o:?} {d:?}");
+    // Edit Feature shows its face alone, and the same parameters make it again.
+    let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &s.doc.feature(id).unwrap().kind else { panic!("no axis") };
+    let (command, refs) = crate::cmd::picked_axis_refs(def);
+    assert_eq!((command, refs.iter().map(|r| r.0).collect::<Vec<_>>()), ("construct.axis.normal_to_face", vec!["face"]));
+    let face = serde_json::to_value(refs[0].1).unwrap();
+    run(&mut s, "timeline.redefine", json!({"feature": "M", "command": command, "params": {"face": face}}));
+    // A longer and higher box: still its middle, also in the saved design opened again.
+    run(&mut s, "timeline.edit", json!({"feature": "Box", "set": {"length": "60", "height": "15"}}));
+    let mut reopened = crate::session_new(serde_json::from_slice(&serde_json::to_vec(&*s.doc).unwrap()).unwrap());
+    reopened.refresh();
+    for session in [&s, &reopened] {
+        let (o, d) = axis(session, "M");
+        assert!(near(o, Vec3::new(30.0, 10.0, 15.0)) && parallel(d, Vec3::Z), "{o:?} {d:?}");
+    }
+    // A 10 by 10 hole with its middle at x = 50: (1200 * 30 - 100 * 50) / 1100.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [45, 5, -5], "operation": "cut"}));
+    run(&mut s, "construct.axis.normal_to_face", json!({"face": {"face": [3, 4, 15]}, "name": "H"}));
+    let (o, _) = axis(&s, "H");
+    assert!(near(o, Vec3::new(31000.0 / 1100.0, 10.0, 15.0)), "{o:?}");
+
+    let mut s = part();
+    let why = s.execute("construct.axis.normal_to_face", &json!({"face": {"face": [65, 0, 5]}})).unwrap_err().to_string();
+    assert!(why.contains("only a flat face of a body has a middle"), "{why}");
+    let why = s.execute("construct.axis.normal_to_face", &json!({"face": {"plane": "XZ"}})).unwrap_err().to_string();
+    assert!(why.contains("only a flat face of a body has a middle"), "{why}");
+    // The report's own command says which one does it.
+    let why = s.execute("construct.axis.through_cylinder", &json!({"face": {"face": [20, 15, 20]}})).unwrap_err().to_string();
+    assert!(why.contains("the face is not a cylinder, cone or torus") && why.contains("Axis Perpendicular To Face or Plane"), "{why}");
+}
+
 #[test]
 fn axis_through_two_planes() {
     let mut s = part();

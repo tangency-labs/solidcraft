@@ -101,6 +101,8 @@ pub enum SnapAt {
     Centre,
     /// The middle of an edge or sketch curve, along its length.
     Middle,
+    /// The middle of a flat face: the centroid of its area, holes left out (#11065).
+    FaceCentre,
 }
 
 /// How a construction axis is defined.
@@ -1025,6 +1027,19 @@ fn nearest(found: Vec<Vec3>, at: Vec3) -> Option<(usize, Vec3)> {
     found.into_iter().enumerate().filter(|(_, p)| p.is_finite()).min_by(|(_, p), (_, q)| p.dist(at).total_cmp(&q.dist(at)))
 }
 
+/// The middle of the flat face `of`, from its exact outline ([`crate::face_anchor::face_centroid`]).
+fn flat_face_centre(st: &ModelState, of: &GeoRef) -> Result<Vec3> {
+    let GeoRef::Face { at, name, body } = of else { return Err(bad(NO_MIDDLE)) };
+    let (b, fi, _) = face_of(st, *at, name, body)?;
+    if b.body.planar_face(fi).is_none() {
+        return Err(bad(NO_MIDDLE));
+    }
+    crate::face_anchor::face_centroid(b, &[fi]).ok_or_else(|| bad("the middle of the face can't be measured: pick a point"))
+}
+
+/// Why a point is needed where none is picked ([`flat_face_centre`]).
+const NO_MIDDLE: &str = "only a flat face of a body has a middle: pick the point";
+
 /// A snap point found from the model alone: a cylinder's or cone's end centre (the `end` one,
 /// else the one nearest `at`), a face's circular edge centre, or a face's edge middle.
 fn snap_point(st: &ModelState, of: &GeoRef, kind: SnapAt, at: Vec3, end: Option<usize>) -> Result<Vec3> {
@@ -1053,6 +1068,7 @@ fn snap_point(st: &ModelState, of: &GeoRef, kind: SnapAt, at: Vec3, end: Option<
             }
             Err(bad("the face is not a cylinder, cone, sphere or torus, and has no circular edges"))
         }
+        (SnapAt::FaceCentre, GeoRef::Face { .. }) => flat_face_centre(st, of),
         (SnapAt::Middle, GeoRef::Face { .. }) => {
             let middles = face_edge_middles(st, of).ok_or_else(|| bad("the face has no edges"))?;
             match end {
@@ -1082,6 +1098,7 @@ fn snap_point_ctx(ctx: &Ctx, of: &GeoRef, kind: SnapAt, at: Vec3) -> Result<Vec3
             }
         }
         (SnapAt::Centre, GeoRef::Edge { .. } | GeoRef::SketchCurve { .. }) => vec![centre(ctx, of)?],
+        (SnapAt::FaceCentre, GeoRef::Face { .. }) => vec![flat_face_centre(ctx.st, of)?],
         _ => return Err(bad("a snap point is on an edge, a face or a sketch curve")),
     };
     nearest(found, at).map(|(_, p)| p).ok_or_else(|| bad("the snap point is gone"))
@@ -2349,7 +2366,13 @@ fn vertex_body(st: &ModelState, p: Vec3) -> Option<&ModelBody> {
 
 pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
     match d {
-        AxisDef::ThroughFace { face } => line(ctx, face),
+        AxisDef::ThroughFace { face } => line(ctx, face).map_err(|e| match face_surface_at(ctx, face) {
+            // #11065: what the pick asks for has a command of its own.
+            Ok(FaceSurface::Plane { .. }) if matches!(face, GeoRef::Face { .. }) => {
+                bad(format!("{e}: for an axis through the middle of a flat face, use Axis Perpendicular To Face or Plane"))
+            }
+            _ => e,
+        }),
         AxisDef::Edge { edge } => match edge {
             GeoRef::Edge { at, name } => {
                 let (b, i) = supporting_edge(ctx.st, *at, name)?;
@@ -2781,6 +2804,20 @@ impl GeoRef {
 }
 
 impl AxisDef {
+    /// The axis square to `face` through its own middle, where it is a flat face of a body (#11065).
+    #[must_use]
+    pub fn normal_at_middle(face: GeoRef) -> Self {
+        let at = if let GeoRef::Face { at, .. } = &face { *at } else { Vec3::ZERO };
+        let point = GeoRef::Snap { of: Box::new(face.clone()), kind: SnapAt::FaceCentre, at, end: None };
+        Self::NormalToFace { face, point }
+    }
+
+    /// Whether `point`, which the axis square to `face` goes through, is that face's own middle.
+    #[must_use]
+    pub fn is_middle(face: &GeoRef, point: &GeoRef) -> bool {
+        matches!(point, GeoRef::Snap { of, kind: SnapAt::FaceCentre, .. } if **of == *face)
+    }
+
     pub fn refs(&self) -> Vec<&GeoRef> {
         match self {
             AxisDef::ThroughFace { face } => vec![face],
