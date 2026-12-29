@@ -1041,3 +1041,51 @@ fn blend_with_crossing_in_turns_propagates_changed_meanwhile() {
         "concurrent edit body was not overwritten"
     );
 }
+
+#[test]
+fn a_selected_run_out_keeps_its_build_failure() {
+    let unbuilt = |()| Ok(None);
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), unbuilt),
+        Err(Error::Empty)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), |()| Err(Error::NotSolid)),
+        Err(Error::NotSolid)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), |()| Ok(Some(vec![3]))),
+        Ok(Some(made)) if made == [3]
+    ));
+}
+
+#[test]
+fn an_inconclusive_run_out_probe_leaves_the_session_its_turn_unless_stopped() {
+    let unused = |()| Err(Error::NotSolid);
+    assert!(matches!(run_out_if_planned(Ok(None), unused), Ok(None)));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::Argument), unused),
+        Ok(None)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::Cancelled), unused),
+        Err(Error::Cancelled)
+    ));
+    let fuel = Error::OutOfFuel {
+        op: "blend_running_out",
+        spent: 8,
+        limit: 8,
+    };
+    assert!(matches!(
+        run_out_if_planned(Err(fuel), unused),
+        Err(Error::OutOfFuel {
+            spent: 8,
+            limit: 8,
+            ..
+        })
+    ));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::ChangedMeanwhile), unused),
+        Err(Error::ChangedMeanwhile)
+    ));
+}

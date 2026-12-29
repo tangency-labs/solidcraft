@@ -298,7 +298,12 @@ square to the path. Beside a curve they are still cut on the plane that halves t
 a message, in these cases: an ellipse or a spline, a side whose lines and arcs join slightly out of
 tangent within the profile's reach of the corner, a twisted or scaled sweep, a sweep with guide
 rails, a surface sweep and a profile that reaches the centre of an arc. On the inside of the corner
-such a sweep can lose a little volume.
+such a sweep can lose a little volume. A surface sweep cuts only the walls beside the corner, and
+keeps those further on where the path curves back across that plane. For a profile drawn square
+to the path, along lines and arcs in the corner's plane: where an arc just past the corner bends
+back toward that plane before the whole profile is past it, the walls beside the corner and those
+further on can't be told apart on that plane, so the surface sweep is refused and says where. A
+wider arc there, or Sweep, makes it.
 
 Editing an extrusion retains its signed distances, From/To Object inputs, taper expressions
 and explicit body targets. Revolve edits retain world, sketch, explicit-line and model-edge or face axes, both
