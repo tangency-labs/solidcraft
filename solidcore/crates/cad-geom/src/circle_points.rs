@@ -222,11 +222,11 @@ pub fn jogged_radius(
     across: f64,
     [last, jog, first]: [f64; 3],
 ) -> Option<[Vec2; 4]> {
-    let lengths = [last, jog, first];
-    if !(centre.is_finite() && out.is_finite() && across.is_finite())
-        || !lengths.iter().all(|l| l.is_finite() && *l >= 0.0)
-        || last + jog + first >= out.len()
-    {
+    let lengths = [last, jog, first]
+        .iter()
+        .all(|l| l.is_finite() && *l >= 0.0);
+    let finite = lengths && centre.is_finite() && out.is_finite() && across.is_finite();
+    if !finite || last + jog + first >= out.len() {
         return None;
     }
     let along = out.normalized()?;
