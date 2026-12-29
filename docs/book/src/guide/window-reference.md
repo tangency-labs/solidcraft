@@ -186,6 +186,13 @@ Click to select, Shift or Ctrl to add (Preferences › Selection), drag for a wi
 box. While sketching, Ctrl/Cmd or Alt/Option suppress auto-snap by default; Shift prefers a
 midpoint; the pointer also snaps to where two curves cross.
 
+### Grow and Shrink Selection
+
+Right-click selected faces or edges and choose **Grow Selection** to add their neighbours, one
+step at a time: the faces that share an edge with a selected face, or the edges that meet a
+selected edge at a corner. **Shrink Selection** takes the outermost ones out again. Both are in
+the command search and can have a key of their own.
+
 ### Select Other
 
 To reach something under something else (two lines drawn on top of each other, coincident points,
