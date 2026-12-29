@@ -513,7 +513,7 @@ fn edge_partners_are_indexed_once_for_multiple_bodies() {
     let mut first = None;
     for item in items {
         let mut reader = Reader::new(&ex, context.units);
-        let solid = read_with(&ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &edge_partners, None).unwrap();
+        let solid = read_with(&ex, &mut reader, item, context, None, &mut budget, None, &HashSet::new(), false, &edge_partners, None).unwrap();
         assert!(!solid.sheet);
         assert_eq!(counts(&solid.brep), [2, 1, 6, 12, 8]);
         solidcore_ops::record_check::validate(&solid.brep).unwrap();
