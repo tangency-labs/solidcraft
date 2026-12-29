@@ -109,7 +109,7 @@ const OPEN_WINDOWS: &[OpenWindow] = &[
     OpenWindow { commands: &["parameters.change"], open: crate::params_dialog::is_open, close: crate::params_dialog::close },
     OpenWindow {
         commands: &["document.metadata", "document.metadata.set"],
-        open: |app| app.design_properties.is_some(),
+        open: |app| app.design_properties.as_ref().is_some_and(|d| !d.edits_component()),
         close: |app| app.design_properties = None,
     },
     OpenWindow { commands: &["sketch.inspect"], open: |app| app.sketch_report.is_some(), close: |app| app.sketch_report = None },
@@ -3991,6 +3991,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         // Only Esc pressed twice in a row finishes a sketch: any other key in between resets it.
         if k != Key::Escape {
             app.last_escape = None;
+        }
+        // The Browser, drawn later in the frame, has the keyboard and takes this key.
+        if crate::browser::takes_key(app, ctx, k) {
+            continue;
         }
         if shown
             && (crate::keymap::drag_zoom_key(app, k, mods)

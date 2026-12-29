@@ -31,8 +31,9 @@ use solidcore_ops::sweep::{
     arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
     join_profile_arcs, loft, loft_row_params, loft_sheet, loft_to_point, loft_to_point_tangent,
     loft_to_point_through, planar_faces, project_curves, project_curves_past_face,
-    project_curves_with_turns, revolve, screw_sweep, sweep_placed, sweep_stations, Affine,
-    CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame, SweepRoute, Verdict,
+    project_curves_with_turns, revolve, screw_sweep, sweep_along_open_path, sweep_placed,
+    sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame,
+    SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
     loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
@@ -2254,6 +2255,163 @@ fn the_route_taken_is_reported() {
         route(&spline, SweepFrame::Translate),
         SweepRoute::Curve(SweepFrame::Translate)
     );
+}
+
+/// The path of a line and a quarter arc of radius 10 about z, tangent where they meet.
+fn line_then_arc() -> Vec<Curve> {
+    vec![
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        Curve::Arc {
+            center: [10.0, 10.0, 0.0],
+            axis: Z,
+            reference: [0.0, -1.0, 0.0],
+            radius: 10.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+    ]
+}
+
+/// Two lines along x that turn by 5e-7 where they meet, the second ending 5e-6 off the first's
+/// line, are one line to the zone tolerance: a 2 x 2 square sweeps one wall a side between two
+/// caps, ends where the path ends, by its motion and by the body's corners, and has the volume of
+/// its sections square to x, `4 * 20`. In both frames.
+#[test]
+fn a_path_of_nearly_collinear_lines_is_one_line_to_its_end() {
+    rig_fixes();
+    let path = [
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [20.0, 5e-6, 0.0]),
+    ];
+    let square = across(0.0, 1.0, 2.0);
+    for frame in [SweepFrame::Follow, SweepFrame::Translate] {
+        let (b, placed, route) = sweep_placed(&square, &path, frame, true).unwrap();
+        assert_eq!(route, SweepRoute::Line, "{frame:?}");
+        assert_eq!(faces(&b), 6, "{frame:?}");
+        let end = placed[2].t;
+        let off = [end[0] - 20.0, end[1] - 5e-6, end[2]];
+        assert!(off.iter().all(|x| x.abs() < 1e-12), "{frame:?}: {end:?}");
+        let v = b.volume(1e-8).unwrap();
+        assert!(rel(v, 80.0) < 1e-9, "{frame:?}: {v}");
+        let (record, _) = b.to_record().unwrap();
+        for (y, z) in [(-1.0, 0.0), (1.0, 0.0), (1.0, 2.0), (-1.0, 2.0)] {
+            let there = |p: &[f64; 3]| {
+                let off = [p[0] - 20.0, p[1] - y - 5e-6, p[2] - z];
+                off.iter().all(|x| x.abs() < 1e-9)
+            };
+            assert!(
+                record.vertices.iter().any(|v| there(&v.point)),
+                "{frame:?} {y} {z}: {:?}",
+                record.vertices
+            );
+        }
+    }
+}
+
+/// [`sweep_along_open_path`] is `sweep_placed`'s own exact sweep along a line, an arc, and a line
+/// into an arc: the same bytes and placements. It gives none for a path `sweep_placed` sweeps
+/// another way: a corner, a spline, a closed loop, an arc or a line into an arc the section only
+/// moves along, lines that run back along themselves, and a path left undecided (`sweep_placed`
+/// refuses that one). An up direction that is not finite is refused.
+#[test]
+fn the_exact_open_sweep_is_the_one_sweep_placed_takes() {
+    rig_fixes();
+    let open = |path: &[Curve], frame| {
+        sweep_along_open_path(&rod(), path, frame, true, Contract::Proved).unwrap()
+    };
+    let straight = vec![line([0.0; 3], [10.0, 0.0, 0.0])];
+    let bent = line_then_arc();
+    let quarter = vec![Curve::Arc {
+        center: [0.0, 10.0, 0.0],
+        axis: Z,
+        reference: [0.0, -1.0, 0.0],
+        radius: 10.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    }];
+    for (path, frame) in [
+        (&straight, SweepFrame::Follow),
+        (&straight, SweepFrame::Translate),
+        (&quarter, SweepFrame::Follow),
+        (&bent, SweepFrame::Follow),
+    ] {
+        let (b, placed) = open(path, frame).unwrap();
+        let (whole, motions, _) = sweep_placed(&rod(), path, frame, true).unwrap();
+        assert_eq!(b.to_smb(false).unwrap(), whole.to_smb(false).unwrap());
+        assert_eq!(placed, motions);
+    }
+    let corner = vec![
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [10.0, 10.0, 0.0]),
+    ];
+    let spline = vec![Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [5.0, 0.0, 0.0, 1.0],
+            [10.0, 3.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    }];
+    // two lines exactly the path gap (1e-9) apart
+    let undecided = vec![
+        line([0.0; 3], [5.0, 0.0, 0.0]),
+        line([5.0, 1e-9, 0.0], [10.0, 1e-9, 0.0]),
+    ];
+    // back along itself
+    let back = vec![
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+    ];
+    for (path, frame) in [
+        (&corner, SweepFrame::Follow),
+        (&back, SweepFrame::Follow),
+        (&back, SweepFrame::Translate),
+        (&spline, SweepFrame::Follow),
+        (&rounded_rectangle(20.0, 10.0, 2.0), SweepFrame::Follow),
+        (&quarter, SweepFrame::Translate),
+        (&bent, SweepFrame::Translate),
+        (&undecided, SweepFrame::Follow),
+    ] {
+        assert!(open(path, frame).is_none(), "{frame:?} {path:?}");
+    }
+    let nan = SweepFrame::Upright([0.0, f64::NAN, 1.0]);
+    assert_eq!(
+        sweep_along_open_path(&rod(), &straight, nan, true, Contract::Proved).err(),
+        Some(Error::Argument)
+    );
+}
+
+/// A section reaching past the centre of an open path's arc makes no solid, but an open one is
+/// swept as a sheet. The line from z = 0 to 2 at y = 2, along 10 of line and a quarter arc of
+/// radius 1.5 about (10, 1.5): a plane 10 long, and, half a unit past the centre, a quarter of a
+/// cylinder of radius 0.5, `2 (10 + 0.5 pi / 2)` of area. The 4 x 2 rectangle round the path is
+/// refused as a solid, with its reach of 2.
+#[test]
+fn a_sheet_past_the_centre_of_an_arc_is_swept_where_a_solid_is_refused() {
+    rig_fixes();
+    let path = [
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        Curve::Arc {
+            center: [10.0, 1.5, 0.0],
+            axis: Z,
+            reference: [0.0, -1.0, 0.0],
+            radius: 1.5,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+    ];
+    let upright = [line([0.0, 2.0, 0.0], [0.0, 2.0, 2.0])];
+    let (b, placed, route) = sweep_placed(&upright, &path, SweepFrame::Follow, false).unwrap();
+    assert_eq!(route, SweepRoute::Segments);
+    assert_eq!(faces(&b), 2);
+    let area = b.area(1e-8).unwrap();
+    assert!(rel(area, 20.0 + 0.5 * PI) < 1e-9, "{area}");
+    let end = placed[2].t;
+    let off = [end[0] - 11.5, end[1] - 1.5, end[2]];
+    assert!(off.iter().all(|x| x.abs() < 1e-12), "{end:?}");
+    let got = sweep_placed(&across(0.0, 2.0, 2.0), &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.0, 1.5);
 }
 
 #[test]
@@ -7780,7 +7938,8 @@ fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
 /// the angle that builds, rounded outward: 359.999885 or 0.000115. The neighbours outside build
 /// valid solids of (angle / 360) * pi * (30^2 - 10^2) * 20 = angle * 400 pi / 9: 359.999885
 /// (the wall comes back 2.0071e-5), the issue's 359.9995 and 0.0005, and 359.99 and 0.01. Far from
-/// the origin only the turns near none are built, since the near-whole ones meet #32254 there.
+/// the origin only the turns near none are built here; the near-whole ones are in
+/// [`a_revolve_just_short_of_a_whole_turn_far_from_the_origin_is_a_checked_solid`].
 #[test]
 fn a_revolve_whose_wall_comes_back_inside_the_tolerance_is_refused() {
     rig_fixes();
@@ -7841,6 +8000,58 @@ fn a_revolve_whose_wall_comes_back_inside_the_tolerance_is_refused() {
                     }
                 }
                 Err(e) => wrong.push(format!("{at:?} {deg} deg: {e:?}, want a solid of {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #32255: the same ring turned to just short of a whole turn far from the origin is the solid it
+/// is at the origin: six faces, and a volume of turn * 400 pi / 9 by Pappus. Its walls leave a
+/// slit of 2 r sin(delta / 2) between the start and the end, delta being what the turn lacks of a
+/// whole one: from 2.6e-5 to 5.2e-4 here, past the tolerance 2e-5 at which two edges are one. The
+/// check refused these bodies ("Face crosses Seam"), because it took a slit of up to
+/// 1e-6 sqrt(1 + 200000) = 4.5e-4 there for a closed wall.
+#[test]
+fn a_revolve_just_short_of_a_whole_turn_far_from_the_origin_is_a_checked_solid() {
+    rig_fixes();
+    // About Z, and about an axis that no coordinate axis is square to.
+    let axes = [
+        ([1.0, 0.0, 0.0], Z),
+        (
+            [3.0 / 7.0, -6.0 / 7.0, 2.0 / 7.0],
+            [2.0 / 7.0, 3.0 / 7.0, 6.0 / 7.0],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for at in [[0.0; 3], [2000.0; 3], [100000.0, -200000.0, 50000.0]] {
+        for (out, up) in axes {
+            let corner = |r: f64, h: f64| -> [f64; 3] {
+                std::array::from_fn(|i| at[i] + r * out[i] + h * up[i])
+            };
+            let ring = polygon(&[
+                corner(10.0, 0.0),
+                corner(30.0, 0.0),
+                corner(30.0, 20.0),
+                corner(10.0, 20.0),
+            ]);
+            for deg in [359.999_f64, 359.9995, 359.9998, 359.99985] {
+                let body = match revolve(&ring, at, up, deg.to_radians(), true) {
+                    Ok(body) => body,
+                    Err(e) => {
+                        wrong.push(format!("{at:?} {up:?} {deg} deg: {e:?}"));
+                        continue;
+                    }
+                };
+                let check = body.check(CheckLevel::All).unwrap();
+                let faces = body.to_record().unwrap().0.faces.len();
+                let (got, want) = (body.volume(1e-9).unwrap(), deg * 400.0 * PI / 9.0);
+                if !check.is_valid() || faces != 6 || rel(got, want) > 1e-9 {
+                    wrong.push(format!(
+                        "{at:?} {up:?} {deg} deg: {faces} faces, volume {got}, want {want}: {}",
+                        check.text
+                    ));
+                }
             }
         }
     }
@@ -9916,5 +10127,52 @@ fn an_extruded_plate_with_uneven_touching_holes_is_valid() {
         let want = 5.0 * (3080.0 - area);
         let got = body.volume(1e-9).unwrap();
         assert!(rel(got, want) < 1e-9, "{i}: {got}, not {want}");
+    }
+}
+
+/// #41732: a closed profile (two lines and a cubic) swept along a cubic edge is the same solid
+/// from whichever corner its loop is drawn. The wall is skinned over the whole loop, so its two
+/// ends meet at that corner: a sample a rounding past the loop's end gave the last end another
+/// slope there (paths 1 and 2 from A), and where the corner nearly stands still on the inside of
+/// the path's bend, slopes scaled to it folded the net (path 3 from B and C). The volumes are
+/// the profile's height integrated over the swept area (from the issue).
+#[test]
+fn a_swept_profile_is_the_same_solid_from_any_start_corner() {
+    rig_fixes();
+    let cubic = |points: [[f64; 3]; 4]| Curve::Nurbs {
+        degree: 3,
+        points: points.map(|[x, y, z]| [x, y, z, 1.0]).to_vec(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let (a, b, c) = ([2.25, -30.0, 34.0], [9.0, -30.0, 34.0], [9.0, -30.0, 40.0]);
+    let top = cubic([c, [7.0, -30.0, 38.0], [2.25, -30.0, 36.0], a]);
+    let mut outline = [line(a, b), line(b, c), top];
+    for (second, third, expected) in [
+        ([4.5, -24.0], [9.0, -18.0], 456.674),
+        ([4.5, -24.0], [6.0, -18.0], 408.592),
+        ([2.25, -24.0], [9.0, -18.0], 451.925),
+        ([2.25, -24.0], [6.75, -18.0], 415.302),
+    ] {
+        let path = [[2.25, -30.0], second, third, [9.0, -12.0]].map(|[x, y]| [x, y, 34.0]);
+        let mut volumes = Vec::new();
+        for start in ["A", "B", "C"] {
+            let label = format!("along {path:?} from {start}");
+            let (body, _, _) = sweep_placed(&outline, &[cubic(path)], SweepFrame::Follow, true)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report:?}");
+            let record = body.to_record().unwrap().0;
+            assert_eq!((record.faces.len(), record.edges.len()), (5, 9), "{label}");
+            let volume = body.volume(1e-6).unwrap();
+            assert!(
+                (volume - expected).abs() < 0.01,
+                "{label}: {volume}, not {expected}"
+            );
+            volumes.push(volume);
+            outline.rotate_left(1);
+        }
+        for volume in &volumes {
+            assert!((volume - volumes[0]).abs() < 1e-3, "{volumes:?}");
+        }
     }
 }
