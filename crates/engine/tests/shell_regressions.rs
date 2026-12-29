@@ -192,6 +192,32 @@ fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_hollow() {
     assert!(4.98976 < got && got < 5.01042, "{got}");
 }
 
+/// #43048: a taller cone with a variable round on its top rim, 0.6626 mm at the start and 0.3932
+/// opposite, shelled 0.2456 mm with no face opened and with its bottom opened. 0.75.0 built both;
+/// then they were refused. The volume is between the walls of the same cone with a constant round
+/// of 0.6626 mm and of 0.3932 mm, worked out as in the test above.
+#[test]
+fn a_shell_of_a_tall_cone_with_a_variable_rim_round_builds() {
+    let open_bottom = json!([[0, 0, 0]]);
+    for (faces, shells, low, high) in [(json!([]), 2, 443.88647, 444.48600), (open_bottom, 1, 382.28123, 382.88075)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cone", json!({"radius": 9.1995, "top_radius": 4.5546, "height": 35.1077, "base": [0, 0, 0], "body_name": "Part"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, -4.5546, 35.1077]], "radius": 0.6626, "type": "variable", "radius2": 0.6626, "start": [4.5546, 0, 35.1077], "mid": [[0.5, 0.3932]]}),
+        );
+        run(&mut s, "solid.shell", json!({"faces": faces, "thickness": 0.2456, "body": "Part"}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let body = &s.model.state().bodies[0].body;
+        assert_eq!(body.shell_count(), shells);
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let got = volume(&s);
+        assert!(low < got && got < high, "{got}");
+    }
+}
+
 /// #17158: a box with a round pocket cut into its top through two of its sides, and the two
 /// edges where the pocket's wall meets those sides rounded, so each round is tangent to the
 /// pocket's wall. An outside shell moves the round and the wall out together: they stay
@@ -568,6 +594,28 @@ fn cut_into_shelled_spline_extrusion_void() {
     let state = s.model.state();
     assert_eq!(state.bodies.len(), 1);
     assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+}
+
+/// #20539: a loft from a Ø40 circle on XZ to a 40 × 16 slot (centres ±20, radius 8) 40 mm
+/// along y, both sketches flipped about x, shelled 2 mm with the slot's end face open. It built
+/// on 0.44.1 and was refused from 0.45.0 by SMLib's check (`Bad CurveCusp` on a 2D trim). It must
+/// give one closed, valid body that weighs less than the loft.
+#[test]
+fn shell_of_a_circle_to_slot_loft_open_at_the_slot() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20.0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": "40"}));
+    run(&mut s, "sketch.create", json!({"plane": "Plane1", "flip": "x"}));
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0": [-20.0, 0], "p1": [20.0, 0], "width": 16.0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": 1}, {"sketch": 3}]}));
+    let solid = volume(&s);
+    run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [[0, 40.0, 0]], "thickness": "2 mm", "tangent_chain": true}));
+    sound(&s);
+    let shelled = volume(&s);
+    assert!(shelled > 0.0 && shelled < solid, "{shelled} vs {solid}");
 }
 
 /// Refs #2178: removing the top after a negative-taper extrusion used to lose the face pick.
@@ -995,6 +1043,38 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
         assert!(body.validity().is_empty(), "corner at {o}: {:?}", body.validity());
         let got = volume(&s);
         assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
+    }
+}
+
+/// The hole splits the top. Opening its larger piece leaves the smaller piece solid
+/// where the enlarged bore (radius 6) meets the inset bar (radius 18).
+#[test]
+fn shell_keeps_the_wall_of_a_cross_hole_at_the_open_rim() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 30, "axis": "Z", "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-40, 12, 28], "radius": 4, "height": 80, "axis": "X", "operation": "cut", "targets": ["A"]}));
+    run(&mut s, "solid.shell", json!({"thickness": 2, "direction": "inside", "faces": [[0, -18.6, 30]]}));
+    sound(&s);
+    let m = s.execute("inspect.measure", &json!({})).unwrap();
+    let got = m["total"]["volume_mm3"].as_f64().unwrap();
+    // Integrating the two circular segments on either side of the hole, as in
+    // solidcore-ops' test of the same name, gives the cut bar less its cavity.
+    let want = 36_422.812_973 - 26_479.609_337;
+    assert!((got - want).abs() < 0.01, "shell volume {got}, want {want}");
+}
+
+/// The bore touches the top along y = 3. Only the picked side opens.
+/// Volumes from the circular segments in the corresponding solidcore-ops test.
+#[test]
+fn shell_opens_the_picked_piece_when_the_cross_hole_touches_the_end() {
+    for (y, want) in [(12, 11_819.852_144), (-6, 11_412.585_446)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 30, "axis": "Z", "operation": "new", "body_name": "A"}));
+        run(&mut s, "solid.cylinder", json!({"base": [-40, 3, 25], "radius": 5, "height": 80, "axis": "X", "operation": "cut", "targets": ["A"]}));
+        run(&mut s, "solid.shell", json!({"thickness": 2, "direction": "inside", "faces": [[0, y, 30]]}));
+        sound(&s);
+        let got = volume(&s);
+        assert!((got - want).abs() < 0.01, "pick y = {y}: shell volume {got}, want {want}");
     }
 }
 

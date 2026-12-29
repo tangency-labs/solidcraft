@@ -1002,11 +1002,12 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub alternate_unit: Option<SecondUnitChoice>,
     /// Tolerance or ISO 286 fit code (`{plus, minus}`, `{upper, lower}`, or `{fit: "H7"}`), or
-    /// `null` to remove it.
+    /// `null` to remove it. Refused while it shows that of the sketch dimension it was brought in
+    /// from: `sketch.dimension_tolerance` changes it there.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<Option<ToleranceParam>>,
     /// `normal`, `auxiliary` (a reference dimension, in parentheses) or `exact` (a basic dimension,
-    /// boxed); an auxiliary or exact one takes no tolerance.
+    /// boxed); an auxiliary or exact one takes no tolerance. Refused as `tolerance` is.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RoleParam")]
     pub role: Option<RoleParam>,
@@ -1123,6 +1124,10 @@ pub struct EditResult {
     pub dimension: String,
     /// The fields the edit changed.
     pub changed: Vec<String>,
+    /// What to know about it: a sketch dimension's tolerance it no longer shows, as it measures
+    /// another way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -1146,6 +1151,16 @@ pub struct MemberResult {
     /// Model millimetres: an ordinate set's negative for a target before its origin.
     pub value: f64,
     pub text: String,
+}
+
+/// What the sketch dimension a dimension follows says beside its value.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FollowedResult {
+    /// The tolerance beside the value this reads: deviations and limits in mm, or radians for an angle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<Value>,
+    /// `normal`, `auxiliary` or `exact`.
+    pub role: RoleParam,
 }
 
 /// An arrowhead of a dimension on its sheet.
@@ -1210,6 +1225,10 @@ pub struct DimensionResult {
     /// dimension whose text hides it would show again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measured_text: Option<String>,
+    /// The tolerance and role of the sketch dimension it was brought in from (`record.tolerance_from`),
+    /// when that one has any and this still reads its value: shown unless the record has its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub followed: Option<FollowedResult>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<MemberResult>,
