@@ -3657,36 +3657,32 @@ struct UsedTogether {
 /// projects. With the source renamed to such a name the feature would use one body twice and leave out
 /// the other once it is back, or leave no body at all (#41557).
 ///
-/// A feature uses a body by its name, or picks a feature that makes or changes it. Of two bodies of one
-/// name the one made first keeps it, so only a body used by its name and made after the other is mistaken
-/// ([`mistaken`]). A Combine that has the source as target and the other body as a named tool refuses the
-/// name itself ([`remap_feature_bodies`]).
+/// A feature uses a body by its name, or picks a feature that makes it. Of two bodies of one name the
+/// one made first keeps it, so only a body used by its name and made after the other is mistaken
+/// ([`mistaken`]). A Combine of the two, one its target and one a named tool, refuses the name itself
+/// ([`remap_feature_bodies`]).
 fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool) -> Vec<UsedTogether> {
     let st = s.model.state();
-    let feature = |id: &u64| s.doc.feature(*id);
-    let combined = |source: &str, name: &str| {
-        s.doc
-            .features
-            .iter()
-            .any(|f| matches!(&f.kind, FeatureKind::Combine { target, tools, .. } if target.0 == source && tools.iter().any(|tool| tool.0 == name)))
+    let combined = |a: &str, b: &str, from: usize| {
+        let of = |f: &solidcraft_doc::Feature, a: &str, b: &str| matches!(&f.kind, FeatureKind::Combine { target, tools, .. } if target.0 == a && tools.iter().any(|tool| tool.0 == b));
+        s.doc.features.iter().skip(from).any(|f| of(f, a, b) || of(f, b, a))
     };
     // Per source: the feature that holds its name, where that is, and the first feature whose name for it is
     // that body.
     let mut held: std::collections::HashMap<&str, (u64, usize, usize)> = std::collections::HashMap::new();
     let mut found = Vec::new();
     for (i, f) in s.doc.features.iter().enumerate() {
-        let ids = features_picked(f);
-        let mut named = bodies_used(f);
-        // A picked feature finds the bodies it changes by name too.
-        named.extend(ids.iter().filter_map(feature).flat_map(bodies_changed));
+        let picked = features_picked(&s.doc, f);
+        // What a picked feature uses by name, the feature that picks it depends on too.
+        let named: Vec<String> = std::iter::once(f).chain(picked.iter().copied()).flat_map(bodies_used).collect();
         // Read from the features: one that isn't built has no bodies in the model.
-        let made: HashSet<&str> = ids.iter().filter_map(feature).flat_map(|f| f.stored_body_names()).map(String::as_str).collect();
+        let made: HashSet<&str> = picked.iter().copied().flat_map(stored_names).collect();
         let is_gone = |name: &&str| wanted(name) && st.body(name).is_none();
         let gone: BTreeSet<&str> = named.iter().map(String::as_str).chain(made.iter().copied()).filter(is_gone).collect();
         if gone.is_empty() {
             continue;
         }
-        let by_feature: HashSet<&str> = ids.iter().flat_map(|id| st.feature_body_names(*id)).chain(made).collect();
+        let by_feature: HashSet<&str> = picked.iter().flat_map(|g| st.feature_body_names(g.id)).chain(made).collect();
         for source in sources {
             let by_name = named.contains(source);
             if !by_name && !by_feature.contains(source.as_str()) {
@@ -3701,10 +3697,10 @@ fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool)
             if f.id == holder || i < from {
                 continue;
             }
-            for name in &gone {
+            for &name in &gone {
                 let gone_by_name = named.iter().any(|n| n == name);
-                if mistaken(&s.doc, name, at, by_name, gone_by_name) && !combined(source, name) {
-                    found.push(UsedTogether { source: source.clone(), name: (*name).to_string(), feature: f.name.clone() });
+                if mistaken(&s.doc, name, at, by_name, gone_by_name) && !combined(source, name, from) {
+                    found.push(UsedTogether { source: source.clone(), name: name.to_string(), feature: f.name.clone() });
                 }
             }
         }
@@ -3715,35 +3711,50 @@ fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool)
 /// Whether a feature that uses two bodies would take one for the other if both were called `name`: the
 /// body to rename, held by the feature at `at` and used by its name or not (`by_name`), and the body that
 /// has the name now (`gone_by_name`). The one made first keeps the name, and what uses the other by its
-/// name finds the first. With no feature known to make the second, any use by name counts.
+/// name finds the first. With both made by one feature, or no feature known to make the second, any use
+/// by name counts.
 fn mistaken(doc: &solidcraft_doc::Document, name: &str, at: usize, by_name: bool, gone_by_name: bool) -> bool {
-    let mut makers = doc.features.iter().enumerate().filter(|(_, f)| f.stored_body_names().any(|n| n == name)).map(|(i, _)| i).peekable();
+    let mut makers = doc.features.iter().enumerate().filter(|(_, f)| stored_names(f).any(|n| n == name)).map(|(i, _)| i).peekable();
     if makers.peek().is_none() {
         return by_name || gone_by_name;
     }
-    makers.any(|made| if made < at { by_name } else { gone_by_name })
+    makers.any(|made| (made <= at && by_name) || (made >= at && gone_by_name))
 }
 
-/// The features `f` picks for their bodies: a sketch's projections of a feature's bodies too.
-fn features_picked(f: &solidcraft_doc::Feature) -> Vec<u64> {
-    let mut ids: Vec<u64> = f.feature_body_ids().iter().map(|id| id.0).collect();
-    if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-        ids.extend(sketch.links.iter().filter_map(|link| match &link.source {
-            solidcraft_sketch::LinkSource::FeatureBodies { feature } => Some(*feature),
-            _ => None,
-        }));
-    }
-    ids
-}
-
-/// The bodies feature `f` changes, as far as it names them.
-fn bodies_changed(f: &solidcraft_doc::Feature) -> Vec<String> {
-    let targets: &[BodyName] = match &f.kind {
-        FeatureKind::Combine { target, .. } => std::slice::from_ref(target),
-        FeatureKind::Move { bodies, .. } | FeatureKind::Scale { bodies, .. } | FeatureKind::Align { bodies, .. } => bodies,
-        kind => named_targets(kind),
+/// The names stored in feature `f` for the bodies it makes. A Frame Member keeps its members' by line.
+fn stored_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &str> {
+    let members = match &f.kind {
+        FeatureKind::FrameMember { names, .. } => Some(names.values()),
+        _ => None,
     };
-    if targets.is_empty() { f.participants.clone() } else { targets.iter().map(|body| body.0.clone()).collect() }
+    f.stored_body_names().chain(members.into_iter().flatten()).map(String::as_str).filter(|name| !name.is_empty())
+}
+
+/// The features `f` picks for their bodies, those that these pick, and so on.
+fn features_picked<'a>(doc: &'a solidcraft_doc::Document, f: &solidcraft_doc::Feature) -> Vec<&'a solidcraft_doc::Feature> {
+    let picks = |f: &solidcraft_doc::Feature| {
+        let mut ids: Vec<u64> = f.feature_body_ids().iter().map(|id| id.0).collect();
+        // A sketch can project the bodies of a feature.
+        if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+            ids.extend(sketch.links.iter().filter_map(|link| match &link.source {
+                solidcraft_sketch::LinkSource::FeatureBodies { feature } => Some(*feature),
+                _ => None,
+            }));
+        }
+        ids
+    };
+    let mut seen = BTreeSet::new();
+    let mut next = picks(f);
+    let mut out = Vec::new();
+    while let Some(id) = next.pop() {
+        if seen.insert(id)
+            && let Some(picked) = doc.feature(id)
+        {
+            next.extend(picks(picked));
+            out.push(picked);
+        }
+    }
+    out
 }
 
 /// The targets a feature of this kind names itself.
@@ -3765,15 +3776,9 @@ fn named_targets(kind: &FeatureKind) -> &[BodyName] {
     }
 }
 
-/// The bodies feature `f` uses by name. A Combine's target is left out where its tools are all named:
-/// the Combine itself refuses one of them that takes the target's name ([`remap_feature_bodies`]).
-/// Targets of the feature's own, named or picked by feature, stand in place of its participants, which
-/// are then not read.
+/// The bodies feature `f` uses by name. Targets of the feature's own, named or picked by feature, stand
+/// in place of its participants, which are then not read.
 fn bodies_used(f: &solidcraft_doc::Feature) -> Vec<String> {
-    if let FeatureKind::Combine { target, tools, tool_features, .. } = &f.kind {
-        let target = (!tool_features.is_empty()).then_some(target);
-        return tools.iter().chain(target).map(|body| body.0.clone()).collect();
-    }
     let mut names = f.kind.input_bodies();
     if named_targets(&f.kind).is_empty() && f.kind.target_features().is_empty() {
         names.extend(f.participants.iter().cloned());
@@ -7262,14 +7267,17 @@ mod tests {
     }
 
     /// The same for a sketch that projects both bodies, by name or by the feature that makes one: each
-    /// keeps its own outline, A from x = 0 to 20 and `peg` from 12 to 32, also once `peg` is back.
+    /// keeps its own outline, A from x = 0 to 20 and `peg` from 12 to 32, also once `peg` is back. A has
+    /// the name where the body made later is picked by its feature.
     #[test]
     fn renaming_a_body_to_the_name_of_a_suppressed_body_projected_with_it_is_refused() {
         use std::collections::BTreeSet;
-        for (refs, named, made) in [
-            (json!([{"body": "A"}, {"body": "peg"}]), vec!["peg", "peg (2)"], ["A", "peg"]),
-            (json!([{"feature": "BoxA"}, {"body": "peg"}]), vec!["peg"], ["A", "peg"]),
-            (json!([{"body": "A"}, {"feature": "Boxpeg"}]), vec!["peg (2)"], ["peg", "A"]),
+        for (refs, named, made, given) in [
+            (json!([{"body": "A"}, {"body": "peg"}]), vec!["peg", "peg (2)"], ["A", "peg"], false),
+            (json!([{"feature": "BoxA"}, {"body": "peg"}]), vec!["peg"], ["A", "peg"], false),
+            (json!([{"feature": "BoxA"}, {"body": "peg"}]), vec!["peg"], ["peg", "A"], true),
+            (json!([{"body": "A"}, {"feature": "Boxpeg"}]), vec!["peg (2)"], ["peg", "A"], false),
+            (json!([{"body": "A"}, {"feature": "Boxpeg"}]), vec!["peg"], ["A", "peg"], true),
         ] {
             let mut s = overlapping_a_and_peg(made);
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outlines"}));
@@ -7288,10 +7296,13 @@ mod tests {
             assert_eq!(sides(&s), both, "{refs}");
             suppress_peg(&mut s, true);
             let before = serde_json::to_value(&*s.doc).unwrap();
-            let error = s.execute("body.rename", &json!({"body": "A", "name": "peg"})).unwrap_err().to_string();
-            assert!(error.contains("`Outlines`"), "{refs}: {error}");
-            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "{refs}");
-            run(&mut s, "body.rename", json!({"bodies": ["A"], "name": "peg"}));
+            if !given {
+                let error = s.execute("body.rename", &json!({"body": "A", "name": "peg"})).unwrap_err().to_string();
+                assert!(error.contains("`Outlines`"), "{refs}: {error}");
+                assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "{refs}");
+            }
+            let renamed = run(&mut s, "body.rename", json!({"bodies": ["A"], "name": "peg"}));
+            assert_eq!(renamed["name"], if given { "peg" } else { "peg (2)" }, "{refs}: {renamed}");
             let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &s.doc.find_feature("Outlines").unwrap().kind else { panic!("a sketch") };
             assert_eq!(sketch.linked_bodies().into_iter().collect::<BTreeSet<_>>(), named.into_iter().collect(), "{refs}");
             suppress_peg(&mut s, false);
@@ -7323,15 +7334,20 @@ mod tests {
         }
     }
 
-    /// A body picked by a feature the history marker leaves out: `ChangeA`, which makes A 2 longer or
-    /// moves it by nothing, is picked by the join, whose other target `peg` isn't built yet either
-    /// (#41557). The two are 32 x 12 x 8 and the join's own box adds 8 x 12 x 6 on top: 3,648.
+    /// A body picked by a feature the history marker leaves out: `ChangeA`, which makes A 2 longer,
+    /// moves it by nothing, or moves by nothing what another such Move moved, is picked by the join,
+    /// whose other target `peg` isn't built yet either (#41557). The two are 32 x 12 x 8 and the join's
+    /// own box adds 8 x 12 x 6 on top: 3,648.
     #[test]
     fn renaming_a_body_to_the_name_of_a_body_past_the_marker_used_with_it_is_refused() {
         let grow = json!({"length": 4, "width": 12, "height": 8, "corner": [18, 0, 0], "operation": "join", "targets": ["A"], "name": "ChangeA"});
         let still = json!({"bodies": ["A"], "translate": [0, 0, 0], "name": "ChangeA"});
-        for (command, change) in [("solid.box", grow), ("solid.move", still)] {
+        let again = json!({"body_features": ["StillA"], "translate": [0, 0, 0], "name": "ChangeA"});
+        for (command, change) in [("solid.box", grow), ("solid.move", still), ("solid.move", again)] {
             let mut s = overlapping_a_and_peg(["A", "peg"]);
+            if change["body_features"].is_array() {
+                run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [0, 0, 0], "name": "StillA"}));
+            }
             run(&mut s, command, change);
             run(
                 &mut s,
