@@ -8128,6 +8128,15 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
     Ok(())
 }
 
+/// How the picked bodies meet the mirror plane. A plane through a body can put the
+/// reflected material inside the original. A plane at its boundary cannot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirrorContact {
+    Apart,
+    Touching,
+    Crossing,
+}
+
 impl Session {
     /// Whether mirroring bodies (`solid.mirror`'s parameters, `bodies` and `plane`) leaves a
     /// copy overlapping or touching the body it was made from: the Mirror dialog then joins it
@@ -8140,6 +8149,12 @@ impl Session {
     /// is an axis unless it is one already. `None` when there is no body to mirror or it cannot be
     /// checked (a feature mirrored, a missing body, a mesh body).
     pub fn mirror_meets(&self, p: &Value) -> Result<Option<bool>> {
+        Ok(self.mirror_contact(p)?.map(|contact| contact != MirrorContact::Apart))
+    }
+
+    /// Distinguish a touching copy from one that can fill a cut in its source.
+    /// With several picks, a crossing takes precedence over a touch.
+    pub fn mirror_contact(&self, p: &Value) -> Result<Option<MirrorContact>> {
         let cmd = "solid.mirror";
         let sources = string_list(cmd, p, "bodies")?;
         if sources.is_empty() {
@@ -8183,25 +8198,27 @@ impl Session {
                 world
             }
         };
+        // Once one copy touches, a later body we cannot check must not undo Join.
+        let mut contact = None;
         for (k, name) in resolved.bodies.iter().enumerate() {
             let (b, mut body_world) = match resolved.placements.get(k) {
                 Some(path) => {
-                    let Some((comp, m)) = placed_doc.path_placement(path) else { return Ok(None) };
+                    let Some((comp, m)) = placed_doc.path_placement(path) else { return Ok(contact) };
                     let Some(b) =
                         state.bodies.iter().find(|b| b.name == *name && self.doc.model_body_component(b) == comp).or_else(|| state.body(name))
                     else {
-                        return Ok(None);
+                        return Ok(contact);
                     };
                     (b, m)
                 }
                 None => {
-                    let Some(b) = state.body(name) else { return Ok(None) };
+                    let Some(b) = state.body(name) else { return Ok(contact) };
                     let m = placed_doc.component_transform(self.doc.model_body_component(b));
                     (b, m)
                 }
             };
             if b.body.is_mesh() {
-                return Ok(None);
+                return Ok(contact);
             }
             if let Some(offset) = self.doc.model_body_offset(b) {
                 body_world = solidcraft_doc::mat_mul(&body_world, offset);
@@ -8209,11 +8226,11 @@ impl Session {
             let pl = if solidcraft_doc::is_identity(&body_world) {
                 pl_world
             } else {
-                let Some(inv) = solidcraft_doc::mat_inverse(&body_world) else { return Ok(None) };
-                let Some(local) = solidcraft_doc::map_plane(&inv, &pl_world) else { return Ok(None) };
+                let Some(inv) = solidcraft_doc::mat_inverse(&body_world) else { return Ok(contact) };
+                let Some(local) = solidcraft_doc::map_plane(&inv, &pl_world) else { return Ok(contact) };
                 local
             };
-            let Some(n) = pl.normal().normalized() else { return Ok(None) };
+            let Some(n) = pl.normal().normalized() else { return Ok(contact) };
             let level = pl.origin.dot(n);
             // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
             let axis = [(0, n.x), (1, n.y), (2, n.z)].into_iter().find(|(_, c)| (c.abs() - 1.0).abs() < 1e-12).map(|(i, c)| (i, c.signum()));
@@ -8230,7 +8247,7 @@ impl Session {
                 None => {
                     // Otherwise a turn taking the normal to z, with two directions square to it.
                     let side = if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-                    let Some(u) = side.cross(n).normalized() else { return Ok(None) };
+                    let Some(u) = side.cross(n).normalized() else { return Ok(contact) };
                     let v = n.cross(u);
                     let onto = [[u.x, v.x, n.x, 0.0], [u.y, v.y, n.y, 0.0], [u.z, v.z, n.z, 0.0], [0.0, 0.0, 0.0, 1.0]];
                     let bb = solidcraft_kernel::transform_matrix(&b.body, onto)?.exact_bounds()?;
@@ -8238,11 +8255,14 @@ impl Session {
                 }
             };
             let tol = 2.0 * b.body.tolerance();
+            if low < level - tol && high > level + tol {
+                return Ok(Some(MirrorContact::Crossing));
+            }
             if low <= level + tol && high >= level - tol {
-                return Ok(Some(true));
+                contact = Some(MirrorContact::Touching);
             }
         }
-        Ok(Some(false))
+        Ok(Some(contact.unwrap_or(MirrorContact::Apart)))
     }
 }
 
