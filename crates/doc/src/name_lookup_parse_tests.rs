@@ -502,3 +502,55 @@ fn a_long_edge_name_is_compared_once_for_each_edge() {
         assert_eq!((hit, compared, read), (None, 0, 0), "{} bytes", many.len());
     }
 }
+
+/// Builds before gave every face of a copy whose body had lost its history to the copying feature, 9
+/// here, and today's names give them to the feature copied, 8 (#43436). An edge name saved then that
+/// finds no edge now is still replaced, or refused, by who made the faces as that build saw it.
+#[test]
+fn an_edge_saved_under_guessed_names_is_replaced_by_who_made_the_faces_then() {
+    // A 10 x 6 x 4 box, its top the plate's and the others the copy's. The kernel gives the faces their order.
+    let mut body = named_body("Box", &[]);
+    let sides = [
+        (Vec3::new(-1., 0., 0.), "F8:side:l1@F9.1", Some("F9:face:0")),
+        (Vec3::new(1., 0., 0.), "F8:side:l2@F9.1", Some("F9:face:1")),
+        (Vec3::new(0., -1., 0.), "F8:side:l3@F9.1", Some("F9:face:2")),
+        (Vec3::new(0., 1., 0.), "F8:side:l4@F9.1", Some("F9:face:3")),
+        (Vec3::new(0., 0., -1.), "F8:start@F9.1", Some("F9:face:4")),
+        (Vec3::new(0., 0., 1.), "F2:top", None),
+    ];
+    let (names, info): (Vec<String>, Vec<FaceInfo>) = (0..6)
+        .map(|f| {
+            let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(&body.body, f) else {
+                panic!("face {f} is not flat")
+            };
+            let normal = Vec3::from(normal);
+            let (_, name, guess) = sides.iter().find(|(out, ..)| out.dot(normal) > 0.9).unwrap();
+            (name.to_string(), FaceInfo { verified: true, guessed_former: guess.is_some(), former: guess.map(String::from), ..FaceInfo::default() })
+        })
+        .unzip();
+    let back = names.iter().position(|name| name == "F8:side:l4@F9.1").unwrap();
+    body.names = NameCell::shared(Arc::new(Names::new(names.clone(), info.clone())));
+    let (nearer_top, on_bottom, on_top) = (Vec3::new(5., 0., 2.5), Vec3::new(5., 0., 0.), Vec3::new(5., 0., 4.));
+    let replaced = |body: &ModelBody, name: &str| successor_edge(body, name, nearer_top, Vec3::X, &[]).map(|hit| (hit.point, hit.verified));
+    // The front and the back do not meet: the corner nearest the pick that is the copy's own takes the
+    // edge's place, the front's with the underside, though the one with the plate's top is nearer.
+    assert_eq!(replaced(&body, "F9:face:2|F9:face:3"), Some((on_bottom, false)));
+    // A name of today is told by today's names.
+    assert_eq!(replaced(&body, "F8:side:l3@F9.1|F8:side:l4@F9.1"), Some((on_bottom, false)));
+    // A face the copy no longer has: the edge at the pick is the front's with a face something else
+    // made, or it is the copy's own corner, which is another edge.
+    let found = |body: &ModelBody, near: Vec3| locate_edge(body, "F9:face:2|F9:face:7", near).ok().map(|hit| (hit.point, hit.verified));
+    assert_eq!(found(&body, on_top), Some((on_top, false)));
+    assert_eq!(found(&body, on_bottom), None);
+    // The back had that name, and another face has had it since: it is not gone, and does not meet the front.
+    let mut kept = info.clone();
+    kept[back] = FaceInfo { former: None, edge_former: Some("F9:face:7".into()), ..kept[back].clone() };
+    body.names = NameCell::shared(Arc::new(Names::new(names.clone(), kept)));
+    assert_eq!(found(&body, on_top), None);
+    // A number a face has today is that face's name: the front's guess makes it no part of feature 9 then.
+    let mut numbered = names;
+    let top = numbered.iter().position(|name| name == "F2:top").unwrap();
+    numbered[top] = "F9:face:9".into();
+    body.names = NameCell::shared(Arc::new(Names::new(numbered, info)));
+    assert_eq!(replaced(&body, "F9:face:9|F8:start@F9.1"), Some((on_bottom, false)));
+}

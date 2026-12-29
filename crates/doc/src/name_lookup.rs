@@ -1715,6 +1715,28 @@ fn resuffixed_vertex(
     on.next().filter(|_| on.next().is_none())
 }
 
+/// Whether the saved face name `x` is one builds before guessed on a body that had lost its history
+/// ([`crate::history_names::FaceInfo::guessed_former`]), or a number, as those were, that no face has
+/// now. A name a face has today is read as today's.
+fn saved_as_guess(faces: &Names, x: &str) -> bool {
+    faces.guessed(x) || crate::history_names::named_by_index(strip_piece(x)) && !faces.faces.iter().any(|name| name == x)
+}
+
+/// Whether a face had the guessed name `x` that another face has had since, so that it finds none
+/// ([`crate::history_names::FaceInfo::edge_former`]): the face is still there.
+fn guessed_for_an_edge(faces: &Names, x: &str) -> bool {
+    faces.info.iter().any(|i| i.guessed_former && i.edge_former.as_deref() == Some(x))
+}
+
+/// The feature that made face `f`. For a reference that holds a guessed name (`by_guess`, see
+/// [`saved_as_guess`]) that is the one the face's own guess names: builds before gave every face of a
+/// copy to the copying feature (`F9:face:23`), and the name it has now (`F8:start@F9.1`) gives it to
+/// the original's.
+fn maker_of(faces: &Names, f: usize, by_guess: bool) -> Option<u64> {
+    let guess = faces.info.get(f).filter(|i| by_guess && i.guessed_former).and_then(|i| i.edge_former.as_ref().or(i.former.as_ref()));
+    crate::persistent_name::made_by(guess.or(faces.faces.get(f))?)
+}
+
 fn renamed_vertex(body: &solidcraft_kernel::Body, incident: &[Vec<u32>], faces: &Names, wanted: &[String], reach: f64, near: Vec3) -> Option<usize> {
     if !near.is_finite() || wanted.len() < 2 {
         return None;
@@ -1725,35 +1747,36 @@ fn renamed_vertex(body: &solidcraft_kernel::Body, incident: &[Vec<u32>], faces: 
         hits.next().filter(|_| hits.next().is_none())
     };
     let lost = |y: &str| {
+        let by_guess = saved_as_guess(faces, y);
         crate::persistent_name::made_by(y)
-            .filter(|id| faces.faces.iter().any(|f| crate::persistent_name::made_by(f) == Some(*id)))
-            .filter(|_| (0..count).all(|f| crate::history_names::matches(faces, f, y).is_none()))
+            .filter(|id| (0..count).any(|f| maker_of(faces, f, by_guess) == Some(*id)))
+            .filter(|_| (0..count).all(|f| crate::history_names::matches(faces, f, y).is_none()) && !guessed_for_an_edge(faces, y))
+            .map(|id| (id, by_guess))
     };
     // Exactly one face is lost while its feature still exists on the body, and all remaining faces are found.
     let mut kept_faces: Vec<usize> = Vec::with_capacity(wanted.len() - 1);
-    let mut lost_by: Option<u64> = None;
+    let mut lost_by: Option<(u64, bool)> = None;
     for w in wanted {
         if let Some(f) = found(w)
             && !kept_faces.contains(&f)
         {
             kept_faces.push(f);
         } else if lost_by.is_none()
-            && let Some(id) = lost(w)
+            && let Some(gone) = lost(w)
         {
-            lost_by = Some(id);
+            lost_by = Some(gone);
         } else {
             return None;
         }
     }
-    let lost_by = lost_by?;
-    let made_by = |f: usize| faces.faces.get(f).and_then(|name| crate::persistent_name::made_by(name));
+    let (lost_by, by_guess) = lost_by?;
     let mut on = incident.iter().enumerate().filter_map(|(v, fs)| {
         let pt = body.vertex_point(v)?;
         if !pt.is_finite() || pt.dist(near) > reach || fs.len() != wanted.len() {
             return None;
         }
         let bounds_kept = kept_faces.iter().all(|k| fs.iter().any(|f| *f as usize == *k));
-        let replaced = fs.iter().any(|f| !kept_faces.contains(&(*f as usize)) && made_by(*f as usize) == Some(lost_by));
+        let replaced = fs.iter().any(|f| !kept_faces.contains(&(*f as usize)) && maker_of(faces, *f as usize, by_guess) == Some(lost_by));
         (bounds_kept && !replaced).then_some(v)
     });
     on.next().filter(|_| on.next().is_none())
@@ -1940,7 +1963,8 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
     };
     let lost = |y: &str| {
         let id = crate::persistent_name::made_by(y)?;
-        let has_feature = faces.faces.iter().any(|f| crate::persistent_name::made_by(f) == Some(id));
+        let by_guess = saved_as_guess(faces, y);
+        let has_feature = (0..count).any(|f| maker_of(faces, f, by_guess) == Some(id));
         if !has_feature {
             return None;
         }
@@ -1950,7 +1974,7 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
         } else {
             (0..count).all(|f| crate::history_names::matches(faces, f, y).is_none())
         };
-        lost_face.then_some(id)
+        (lost_face && !guessed_for_an_edge(faces, y)).then_some(id)
     };
     // Every way the name splits into two face names (a face name may hold `|` itself); they must
     // agree on the face still found.
@@ -1965,10 +1989,10 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
     let &[(face, lost_by, lost_name)] = kept.as_slice() else { return None };
     let edge = exact_edge_through(b, near)?;
     let uses: Vec<usize> = b.body.topology().edge_uses(edge)?.map(|u| u.face as usize).collect();
-    let made_by = |f: usize| faces.faces.get(f).and_then(|name| crate::persistent_name::made_by(name));
     let bounds_face = uses.contains(&face);
     let other = uses.iter().copied().find(|&f| f != face);
-    let same_feature = other.and_then(made_by) == Some(lost_by);
+    let by_guess = saved_as_guess(faces, lost_name);
+    let same_feature = other.and_then(|f| maker_of(faces, f, by_guess)) == Some(lost_by);
     let is_revolve = feature_is_revolve(b, lost_by);
     let side_migration =
         same_feature && is_revolve && (qualified(lost_name) || other.and_then(|f| faces.faces.get(f)).is_some_and(|n| n.contains(":side:")));
@@ -2019,12 +2043,11 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     }
     // Face `f` answers to a face of the name, and face `g` was made by the same feature: the
     // edge between them is that feature's own corner, never one against another feature's face.
-    let made_by = |f: u32| faces.faces.get(f as usize).and_then(|n| crate::persistent_name::made_by(n));
+    let named_faces: Vec<(&str, bool)> = pairs.iter().flat_map(|&(x, y)| [x, y]).map(|x| (x, saved_as_guess(&faces, x))).collect();
     let own = |f: u32, g: u32| {
-        pairs
-            .iter()
-            .flat_map(|&(x, y)| [x, y])
-            .any(|x| answers(f as usize, x) && made_by(g).is_some_and(|m| crate::persistent_name::made_by(x) == Some(m)))
+        named_faces.iter().any(|&(x, by_guess)| {
+            answers(f as usize, x) && maker_of(&faces, g as usize, by_guess).is_some_and(|m| crate::persistent_name::made_by(x) == Some(m))
+        })
     };
     let named = |fa: u32, fb: u32| own(fa, fb) || own(fb, fa);
     let plane = |f: u32| match solidcraft_kernel::face_surface(&b.body, f as usize) {

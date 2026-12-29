@@ -283,7 +283,7 @@ impl NameCell {
         cell.chain = self.chain;
         cell
     }
-    fn shared(names: Arc<Names>) -> Self {
+    pub(crate) fn shared(names: Arc<Names>) -> Self {
         let cell = OnceLock::new();
         let _ = cell.set(names);
         NameCell {
