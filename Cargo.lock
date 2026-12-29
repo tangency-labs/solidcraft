@@ -8175,6 +8175,7 @@ dependencies = [
  "scx-stitch",
  "scx-surface",
  "scx-testkit",
+ "sha2 0.10.9",
 ]
 
 [[package]]

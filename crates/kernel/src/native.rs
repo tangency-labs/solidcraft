@@ -473,7 +473,7 @@ mod tests {
         let body = crate::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let bytes = encode_native_body(&body).unwrap();
         let stored_by = |who: &str| {
-            let here = format!("scx {} {}", env!("CARGO_PKG_VERSION"), crate::scx_epoch());
+            let here = format!("scx {} {}", env!("CARGO_PKG_VERSION"), crate::results_key());
             let at = bytes.windows(here.len()).position(|w| w == here.as_bytes()).unwrap();
             assert!(who.len() <= here.len());
             let mut other = bytes.clone();
@@ -486,6 +486,11 @@ mod tests {
         assert!(read.same_faces && read.whole);
         equal(&body, &read.body);
         assert!(decode_saved_body(&stored_by("another kernel 1")).is_err());
+        // The same scx with another reader of bodies saved before scx: that body may have come from it.
+        let other_reader = crate::results_key_of(&crate::scx_epoch(), &"0".repeat(32));
+        let other = stored_by(&format!("scx {} {other_reader}", env!("CARGO_PKG_VERSION")));
+        assert!(decode_native_body(&other).is_err());
+        assert!(decode_saved_body(&other).unwrap().same_faces);
     }
 
     /// A ball, as a build that counted poles as edges saved it: its history has an entry more for each

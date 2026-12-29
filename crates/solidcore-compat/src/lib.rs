@@ -22,6 +22,10 @@
 
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
+/// The digest of this crate's source (build.rs), 32 hex digits. A result stored by a build with
+/// another one may hold a body this build's reader makes otherwise, so it is not this build's.
+pub const SOURCE: &str = env!("SOLIDCORE_COMPAT_SOURCE");
+
 pub mod build;
 pub mod native;
 pub mod open;

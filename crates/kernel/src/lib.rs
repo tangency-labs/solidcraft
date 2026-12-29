@@ -1835,6 +1835,20 @@ pub fn scx_epoch() -> String {
     scx_epoch::KEY.to_string()
 }
 
+/// What a stored result of this build's kernel is keyed by: [`scx_epoch`], and the digest of the
+/// reader of bodies saved before scx ([`solidcraft_solidcore_compat::SOURCE`]), which is not scx's
+/// source and can make another body of an old record while scx stays the same.
+#[must_use]
+pub fn results_key() -> String {
+    results_key_of(&scx_epoch(), solidcraft_solidcore_compat::SOURCE)
+}
+
+/// [`results_key`] of the scx epoch and the reader given.
+#[must_use]
+pub fn results_key_of(scx_epoch: &str, reader: &str) -> String {
+    format!("{scx_epoch} reader {reader}")
+}
+
 /// The selected geometry backend for this process, including the opt-in measurement backend: its
 /// bodies are stored in its own form, so the caches it writes are its own.
 pub fn active_backend() -> &'static str {

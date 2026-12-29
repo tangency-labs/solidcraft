@@ -712,15 +712,15 @@ pub(crate) fn prove(b: &ScxBody, faces: Option<&[u64]>) -> Option<Result<Vec<(u6
 }
 
 /// The model cache's form of an scx body: scx's own record (`scx_record`) under a header that
-/// names `scx_epoch::KEY` (the record format and the results epoch). To a cache any other key is a
-/// miss, and the design replays; a saved design's own body is read whichever build wrote it
-/// ([`store::read_saved`]). scx's ids, and so SolidCraft's indices, come back as they were.
+/// names [`crate::results_key`] (the record format, the results epoch and the reader of bodies
+/// saved before scx). To a cache any other key is a miss, and the design replays; a saved design's
+/// own body is read whichever build wrote it ([`store::read_saved`]). scx's ids, and so SolidCraft's indices, come back as they were.
 mod store {
     use super::*;
 
-    /// What this kernel writes, and reads back only from itself: the crate, and scx's cache key.
+    /// What this kernel writes, and reads back only from itself: the crate, and its results' key.
     pub(super) fn version() -> String {
-        format!("scx {} {}", env!("CARGO_PKG_VERSION"), scx_epoch::KEY)
+        format!("scx {} {}", env!("CARGO_PKG_VERSION"), crate::results_key())
     }
     const MAGIC: &[u8; 8] = b"SCXHELD3";
 

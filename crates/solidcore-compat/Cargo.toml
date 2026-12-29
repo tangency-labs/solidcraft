@@ -20,6 +20,10 @@ scx-brep = { workspace = true }
 # The heal of an opened record: sewing and orienting its sheets.
 scx-stitch = { workspace = true }
 
+[build-dependencies]
+# The digest of this crate's source (build.rs).
+sha2 = { workspace = true }
+
 [dev-dependencies]
 scx-mass = { workspace = true }
 # A Boolean on an opened threaded body.

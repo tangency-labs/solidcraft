@@ -65,10 +65,10 @@ fn build() -> String {
 /// computes the same numbers, so only caches of that source are its results. An update that left
 /// that source as it was (only the interface or the commands changed) reads the caches of the
 /// build before it; one that changed it (a kernel fix, the codec) evaluates the design again.
-/// scx's source is not in that digest, so its results epoch is named beside it: a build of the same
-/// source on another scx computes other numbers.
+/// scx's source is not in that digest, so the kernel's results key, which holds scx's results
+/// epoch, is named beside it: a build of the same source on another scx computes other numbers.
 pub(super) fn evaluation() -> String {
-    evaluation_on(&solidcraft_kernel::scx_epoch())
+    evaluation_on(&solidcraft_kernel::results_key())
 }
 
 /// [`evaluation`] with the scx key given.
@@ -92,9 +92,10 @@ pub(super) fn kept_identity() -> Value {
 }
 
 /// The cache identity for `kernel`. scx lives outside this repository, so its source is not in
-/// the evaluation digest; its results epoch ([`solidcraft_kernel::scx_epoch`]) stands for it.
+/// the evaluation digest; the kernel's results key ([`solidcraft_kernel::results_key`]: scx's
+/// results epoch and the digest of the reader of bodies saved before scx) stands for it.
 pub(super) fn identity_for_kernel(kernel: &str) -> Value {
-    identity_with_epoch(kernel, &solidcraft_kernel::scx_epoch())
+    identity_with_epoch(kernel, &solidcraft_kernel::results_key())
 }
 
 /// [`identity_for_kernel`] with the scx key given, so a test can vary it.

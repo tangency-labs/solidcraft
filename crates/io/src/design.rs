@@ -5639,7 +5639,7 @@ mod tests {
         occt_identity.as_array_mut().unwrap().push(json!("occt"));
         assert_eq!(native_cache::identity_for_kernel("occt"), occt_identity);
         let mut scx_identity = base;
-        scx_identity.as_array_mut().unwrap().extend([json!("scx"), json!(solidcraft_kernel::scx_epoch())]);
+        scx_identity.as_array_mut().unwrap().extend([json!("scx"), json!(solidcraft_kernel::results_key())]);
         assert_eq!(native_cache::identity_for_kernel("scx"), scx_identity);
         assert_eq!(native_cache::identity(), native_cache::identity_for_kernel(active));
         // A route that asks a registered kernel for an operation keeps caches of its own; the
@@ -5668,13 +5668,17 @@ mod tests {
     /// with another scx results epoch must not trust this build's cache.
     #[test]
     fn the_scx_epoch_keys_the_cache() {
-        let here = solidcraft_kernel::scx_epoch();
+        let here = solidcraft_kernel::results_key();
         assert_eq!(native_cache::identity_for_kernel("scx"), native_cache::identity_with_epoch("scx", &here));
         assert_ne!(native_cache::identity_with_epoch("scx", &here), native_cache::identity_with_epoch("scx", "scx-record 1 epoch other"));
         assert_eq!(native_cache::identity_with_epoch("occt", &here), native_cache::identity_with_epoch("occt", "other"), "only scx carries it");
         // The model a design keeps and the kept imports are this build's only on the same scx.
         assert_eq!(native_cache::evaluation(), native_cache::evaluation_on(&here));
         assert_ne!(native_cache::evaluation(), native_cache::evaluation_on("scx-record 1 epoch other"));
+        // Nor on the same scx with another reader of bodies saved before scx.
+        let other_reader = solidcraft_kernel::results_key_of(&solidcraft_kernel::scx_epoch(), "other");
+        assert_ne!(native_cache::identity_with_epoch("scx", &here), native_cache::identity_with_epoch("scx", &other_reader));
+        assert_ne!(native_cache::evaluation(), native_cache::evaluation_on(&other_reader));
         assert!(import_store_identity().is_none_or(|who| who.contains(&native_cache::evaluation())));
     }
 
