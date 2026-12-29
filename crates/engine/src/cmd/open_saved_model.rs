@@ -54,6 +54,7 @@ use solidcraft_doc::display_quality::DisplayQuality;
 use solidcraft_doc::naming::{edge_names, face_names, strip_edge_piece, strip_piece};
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::{Vec2Geom as _, Vec3Geom as _};
+use solidcraft_kernel::{SaidVolume, Unsaid};
 use solidcraft_math::narrow_bump::{Along, FlatSide};
 
 use super::remove_history::{Frozen, FrozenPayload, freeze_as_saved, moved};
@@ -228,7 +229,7 @@ fn diagnosed(what: String, saved: &ModelBody, rebuilt: &ModelBody) -> String {
 /// with the saved body's past what their tolerances allow (a consistency check of the comparison,
 /// never a way to a match), or could not be measured to be checked. `None` when they agree.
 fn inconsistent(saved: &ModelBody, rebuilt: &ModelBody) -> Option<String> {
-    let (Ok(s), Ok(r)) = (solidcraft_kernel::measure(&saved.body), solidcraft_kernel::measure(&rebuilt.body)) else {
+    let (Ok(s), Ok(r)) = (solidcraft_kernel::measure_mass(&saved.body), solidcraft_kernel::measure_mass(&rebuilt.body)) else {
         return Some("its boundary matches, but its volume and area could not be measured to check it".into());
     };
     let area = s.area.abs().max(r.area.abs());
@@ -244,15 +245,24 @@ fn inconsistent(saved: &ModelBody, rebuilt: &ModelBody) -> Option<String> {
 
 /// `what` and, when the volumes differ, both of them.
 fn with_volume(what: String, saved: &ModelBody, rebuilt: &ModelBody) -> String {
-    match (volume(saved), volume(rebuilt)) {
-        (Some(s), Some(r)) if (s - r).abs() > 1e-6 * s.abs().max(r.abs()).max(1.0) => format!("{what}; volume {s:.3} mm³ saved, {r:.3} mm³ rebuilt"),
+    match volume(saved).and_then(|s| Ok((s, volume(rebuilt)?))) {
+        Ok((s, r)) if apart(s, r) => format!("{what}; volume {} mm³ saved, {} mm³ rebuilt", s.text(), r.text()),
+        Err(Unsaid::TooLong) => format!("{what}; {NOT_COMPARED}"),
         _ => what,
     }
 }
 
-/// The volume of `b` (mm³), where it can be measured.
-fn volume(b: &ModelBody) -> Option<f64> {
-    solidcraft_kernel::measure(&b.body).ok().map(|m| m.volume)
+/// What the message says in place of volumes that would take too long: without a word they would seem unchanged.
+const NOT_COMPARED: &str = "volumes not compared: the body takes too long to measure";
+
+/// Whether two volumes measured for a message differ, past what their own errors could make.
+fn apart(a: SaidVolume, b: SaidVolume) -> bool {
+    (a.volume - b.volume).abs() > (1e-6 * a.volume.abs().max(b.volume.abs()).max(1.0)).max(a.error + b.error)
+}
+
+/// The volume of `b` for a message, where it can be measured with the little work that is worth.
+fn volume(b: &ModelBody) -> Result<SaidVolume, Unsaid> {
+    solidcraft_kernel::volume_to_say(&b.body)
 }
 
 /// What the open says of a body kept as saved. A measured difference is always named. Where
@@ -886,12 +896,22 @@ impl Session {
         let line = |(body, differs, _): &(&ModelBody, Differs, bool)| {
             let (Differs::Changed(why) | Differs::Unverified(why)) = differs;
             let now = rebuilt.body(&body.name);
-            let volumes = match (volume(body), now.and_then(volume)) {
+            let volumes = match (volume(body), now) {
                 // `why` has them where they differ, and always for a mesh.
-                _ if why.contains(" mm³ rebuilt") => String::new(),
-                (Some(x), Some(y)) => format!("; volume {x:.3} mm³ saved, {y:.3} mm³ rebuilt"),
-                (Some(x), None) => format!("; volume {x:.3} mm³ saved"),
-                (None, _) => String::new(),
+                _ if why.contains(" mm³ rebuilt") || why.contains(NOT_COMPARED) => String::new(),
+                (Ok(x), Some(now)) => match volume(now) {
+                    Ok(y) if (x.volume - y.volume).abs() > x.error + y.error => format!("; volume {} mm³ saved, {} mm³ rebuilt", x.text(), y.text()),
+                    // Too close together to tell apart: one number for both, not two that seem to differ.
+                    Ok(y) => {
+                        let both = SaidVolume { error: x.error.max(y.error), ..x }.text();
+                        format!("; volume {both} mm³ saved, {both} mm³ rebuilt")
+                    }
+                    Err(Unsaid::TooLong) => format!("; {NOT_COMPARED}"),
+                    Err(Unsaid::Unmeasured) => format!("; volume {} mm³ saved", x.text()),
+                },
+                (Ok(x), None) => format!("; volume {} mm³ saved", x.text()),
+                (Err(Unsaid::TooLong), Some(_)) => format!("; {NOT_COMPARED}"),
+                (Err(_), _) => String::new(),
             };
             let used = if now.is_some() { "the rebuilt body is used" } else { "the design is used without it" };
             let why = format!("{why}{volumes}");
@@ -1241,9 +1261,9 @@ fn shown_wrong(saved: &SavedModel, now: &ModelState) -> Vec<String> {
 
 /// The volume of the body `name` of `rebuilt` as it is put behind its name, where it has one.
 fn said_size(name: &str, rebuilt: &ModelState) -> String {
-    match rebuilt.body(name).and_then(volume).filter(|v| *v > 0.0) {
-        Some(v) if v < 0.001 => " (less than 0.001 mm³)".into(),
-        Some(v) => format!(" ({v:.3} mm³)"),
+    match rebuilt.body(name).and_then(|b| volume(b).ok()).filter(|v| v.volume > 0.0) {
+        Some(v) if v.volume < 0.001 => " (less than 0.001 mm³)".into(),
+        Some(v) => format!(" ({} mm³)", v.text()),
         None => String::new(),
     }
 }
@@ -4553,6 +4573,30 @@ mod tests {
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             println!("faces={} compare_ms={ms:.1} build_ms={build_ms:.0} {found:?}", pa.body.face_count());
         }
+    }
+
+    /// The offset walls of a shelled loft take more work to measure than the message is worth: it says that
+    /// the volumes were not compared. Two boxes take little: it has both volumes.
+    #[test]
+    fn a_body_too_long_to_measure_is_said_to_be_without_volumes() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shell-thick-at-a-seam-0.70.0.sc");
+        let read = solidcraft_io::read_design_file_to_open(&path.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false, false);
+        let (file, unread) = read.unwrap();
+        let shelled = file.model.or(file.stale).or_else(|| unread.and_then(|u| u.read().0)).unwrap().final_state().unwrap();
+        let shelled = shelled.body("B").unwrap();
+        let block = |height: f64| {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"body_name": "B", "length": 40, "width": 20, "height": height})).unwrap();
+            s.model.state().body("B").unwrap().clone()
+        };
+        let (low, high) = (block(10.0), block(20.0));
+        let said = |a: &solidcraft_doc::ModelBody, b: &solidcraft_doc::ModelBody| super::with_volume("it moved".into(), a, b);
+        assert_eq!(said(&high, &low), "it moved; volume 16000.000 mm³ saved, 8000.000 mm³ rebuilt");
+        assert_eq!(said(&low, &low.clone()), "it moved");
+        for (a, b) in [(shelled, &low), (&low, shelled)] {
+            assert_eq!(said(a, b), "it moved; volumes not compared: the body takes too long to measure");
+        }
+        assert_eq!(solidcraft_kernel::volume_to_say(&shelled.body), Err(solidcraft_kernel::Unsaid::TooLong));
     }
 
     /// Manual timing on the saved designs of the fixtures, each final body as its file keeps it against the

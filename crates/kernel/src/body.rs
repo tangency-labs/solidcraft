@@ -73,6 +73,9 @@ pub struct Body {
     pub(crate) mass: std::sync::Arc<std::sync::Mutex<Option<(f64, f64, Vec3)>>>,
     /// The last volume measured for this body, shared by clones and rigidly moved copies.
     pub(crate) volume: std::sync::Arc<std::sync::Mutex<Option<f64>>>,
+    /// [`crate::volume_to_say`]'s answer, a refusal included, so that no body is measured for a
+    /// message twice; shared by clones.
+    pub(crate) said_volume: std::sync::Arc<std::sync::OnceLock<std::result::Result<crate::SaidVolume, crate::Unsaid>>>,
     /// The exact box ([`Body::exact_bounds`]), measured on first use and shared by clones.
     pub(crate) bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
     /// Set on a rigidly moved copy: the body it was moved from, whose exact box is measured once
@@ -246,6 +249,7 @@ impl Body {
             size: if size.is_finite() { size.max(0.0) } else { 0.0 },
             mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
             volume: std::sync::Arc::default(),
+            said_volume: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             placed: None,
             topo: std::sync::Arc::default(),
