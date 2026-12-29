@@ -575,6 +575,11 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"bodies": ["A"], "entry": 4}), false),
             (json!({"bodies": ["A"], "follow": true}), true),
             (json!({"bodies": ["A"], "follow": "yes"}), false),
+            (json!({"bodies": ["A"], "follow": false}), false),
+            (json!({"bodies": ["A"], "follow": false, "material": "Steel"}), true),
+            (json!({"bodies": ["A"], "follow": false, "entry": "user.shop/material-steel"}), true),
+            (json!({"bodies": ["A"], "follow": true, "material": "Steel"}), false),
+            (json!({"bodies": ["A"], "follow": true, "entry": "user.shop/material-steel"}), false),
         ],
     );
     takes(

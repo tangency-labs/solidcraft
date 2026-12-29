@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::document::BodyCreators;
+use crate::document::{BodyCreators, CopyMaterialSources};
 use crate::{Document, FeatureKind, PlaneRef};
 
 /// The material a Frame Member or an Endplate Connector gives its bodies.
@@ -70,8 +70,39 @@ impl Document {
     /// whose step has no material says it for having none of its own, as in every design saved before
     /// steps had one: it has its source's.
     pub(crate) fn default_cell_is_kept(&self, body: &str) -> bool {
-        let of_step = || self.body_origins.get(body).and_then(|origin| self.feature(origin.step)).is_some_and(|f| f.material.is_some());
-        self.keeps_default(body) && (!self.has_copy_material_lineage(body) || of_step())
+        if !self.has_copy_material_lineage(body) {
+            return self.keeps_default(body);
+        }
+        match self.body_origins.get(body) {
+            Some(origin) => self.feature(origin.step).is_some_and(|f| f.material.is_some()),
+            None => self.copied_from_an_unbuilt_step_with_a_material(body),
+        }
+    }
+
+    /// Whether `body` is a copy, of a copy or not, of a body no step names, in a design with a frame or
+    /// connector that has a material and is not built now: `body` has no origin while it isn't, and
+    /// those steps don't keep the names of their bodies as others do.
+    fn copied_from_an_unbuilt_step_with_a_material(&self, body: &str) -> bool {
+        let built = |id: u64| self.body_origins.values().any(|origin| origin.step == id);
+        if !self.features.iter().any(|f| crate::body_origin::gives_origins(&f.kind) && f.material.is_some() && !built(f.id)) {
+            return false;
+        }
+        let gives = |name: &str| !self.features.iter().any(|f| f.body_names.iter().any(|n| n == name));
+        let creators = BodyCreators::search(self);
+        let mut seen = std::collections::HashSet::new();
+        let mut left = vec![body];
+        while let Some(name) = left.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            match creators.copy_material_sources(name) {
+                CopyMaterialSources::None if gives(name) => return true,
+                CopyMaterialSources::None => {}
+                CopyMaterialSources::Single(seed) => left.push(seed),
+                CopyMaterialSources::Unanimous(seeds) => left.extend(seeds.iter().map(|seed| seed.0.as_str())),
+            }
+        }
+        false
     }
 
     /// Gives `body` an entry of its own for the material in force, before the history it has it from

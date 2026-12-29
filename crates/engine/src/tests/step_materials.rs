@@ -800,6 +800,51 @@ fn an_older_default_cell_on_a_copied_tube_leaves_it_following() {
     }
 }
 
+/// `Default` for a copy of a frame's tube is kept in a row taken while the frame is suppressed, as in
+/// one taken with it built; a copy of any other body goes on following it.
+#[test]
+fn a_default_cell_on_a_copied_tube_survives_a_row_without_its_frame() {
+    let (mut s, id) = frame(json!(S355));
+    solid_box(&mut s, "Block");
+    run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": S275}));
+    let mut copy = |of: &str, y: i32| {
+        let r = run(&mut s, "solid.move", json!({"bodies": [of], "translate": [0, y, 0], "copy": true}));
+        r["created_bodies"][0].as_str().unwrap().to_string()
+    };
+    let (tube, block) = (copy("T", 1000), copy("Block", 2000));
+    run(&mut s, "config.configure", json!({"materials": [tube, block], "features": [id]}));
+    let columns = s.doc.configs.columns.clone();
+    let cells = |s: &Session, suppressed: &str| -> Value {
+        let value =
+            |c: &solidcraft_doc::config::Column| if matches!(c, solidcraft_doc::config::Column::Material(_)) { "Default" } else { suppressed };
+        columns.iter().map(|c| (s.doc.config_key(c), json!(value(c)))).collect::<serde_json::Map<_, _>>().into()
+    };
+    let (full, bare) = (cells(&s, "false"), cells(&s, "true"));
+    run(&mut s, "config.row", json!({"name": "Full", "values": full}));
+    run(&mut s, "config.row", json!({"name": "Bare", "values": bare}));
+    for row in ["Full", "Bare", "Bare", "Full"] {
+        run(&mut s, "config.activate", json!({"row": row}));
+    }
+    let got = materials(&mut s);
+    assert_eq!((got[&tube].as_str(), got[&block].as_str()), (solidcraft_doc::DEFAULT_MATERIAL, S275), "{got:?}");
+    assert_eq!(got["T"], S355);
+}
+
+/// Every command that edits a frame says the material it has.
+#[test]
+fn trimming_a_frame_and_taking_a_tube_out_reply_its_material() {
+    let mut s = Session::default();
+    steels(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [2500, 0], [2500, 1000]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "frame.member", member("Frame", "T", json!({"material": S355})));
+    let trimmed = run(&mut s, "frame.multi_trim", json!({"feature": made["feature"], "members": ["l1", "l2"], "kind": "butt"}));
+    assert_eq!(trimmed["material"], S355, "{trimmed}");
+    let fewer = run(&mut s, "frame.remove_member", json!({"members": [{"feature": made["feature"], "line": "l2"}]}));
+    assert_eq!(fewer["material"], S355, "{fewer}");
+}
+
 /// Copied, then its material renamed or deleted: the paste has what was copied, its material too.
 #[test]
 fn a_pasted_frame_brings_back_a_material_the_design_no_longer_has() {

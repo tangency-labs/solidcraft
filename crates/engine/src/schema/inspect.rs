@@ -734,11 +734,13 @@ fn require_keys(schema: &mut Schema, keys: &[&str]) {
     schema.insert("required".into(), Value::Array(required));
 }
 
-/// `material.assign` takes its bodies and one of `material`, `entry` and `follow`.
+/// `material.assign` takes its bodies and one of `material`, `entry` and `follow: true`.
 fn bodies_and_material_required(schema: &mut Schema) {
     require_keys(schema, &["bodies"]);
-    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}, {"required": ["follow"]}]));
-    schema.insert("not".into(), json!({"required": ["material", "entry"]}));
+    let follow = json!({"required": ["follow"], "properties": {"follow": {"enum": [true]}}});
+    let both = |key: &str| json!({"allOf": [follow, {"required": [key]}]});
+    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}, follow]));
+    schema.insert("not".into(), json!({"anyOf": [{"required": ["material", "entry"]}, both("material"), both("entry")]}));
 }
 
 /// The message of a handler's parameter error, for a reader the contract shares.
