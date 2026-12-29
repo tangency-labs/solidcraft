@@ -2080,7 +2080,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         (None, None) => &mut *value,
     };
     let hint = if shows_all && taper_before.is_none() { "All" } else { "" };
-    value_box_noted(ui, label, shown, box_at, select_all, hint, note.as_deref(), BoxPlace { dialog: None, ..place });
+    // The user can move and widen the box after its initial placement. Keep the dialog
+    // bounds for the final placement too.
+    value_box_noted(ui, label, shown, box_at, select_all, hint, note.as_deref(), place);
     // The box's distance, or the arrow's, is the one being edited now.
     let box_has_keyboard = ui.ctx().memory(|m| m.has_focus(egui::Id::unique("sc_canvas_value")));
     let editing_now = if two_distances && (dragged1 || *value != before) {
@@ -2317,7 +2319,10 @@ pub(crate) fn share_box_drag(ctx: &egui::Context) {
     let frame = ctx.cumulative_frame_nr();
     let shown_last = ctx.data(|d| d.get_temp::<u64>(box_dropped_id().with("shown"))).is_some_and(|f| f.saturating_add(1) >= frame);
     if !shown_last {
-        ctx.data_mut(|d| d.insert_temp(box_dropped_id(), None::<Pos2>));
+        ctx.data_mut(|d| {
+            d.insert_temp(box_dropped_id(), None::<Pos2>);
+            d.remove::<BoxWidth>(box_dropped_id().with("width"));
+        });
     }
 }
 
@@ -2329,6 +2334,7 @@ fn own_box_drag(ctx: &egui::Context, opened: u64) {
         ctx.data_mut(|d| {
             d.insert_temp(owner, opened);
             d.insert_temp(box_dropped_id(), None::<Pos2>);
+            d.remove::<BoxWidth>(box_dropped_id().with("width"));
         });
     }
 }
@@ -2518,6 +2524,47 @@ fn box_grip(ui: &mut egui::Ui, area: egui::Id, view: egui::Rect) {
     }
 }
 
+/// Keep room for the label, optional note and frame when the view gets narrower.
+#[derive(Clone, Copy)]
+struct BoxWidth {
+    field: f32,
+    extra: f32,
+}
+
+/// Only the right margin resizes. The label and the rest of the frame still move the box.
+fn resize_box(ui: &mut egui::Ui, rect: egui::Rect, field: egui::Rect, view: egui::Rect, label: &str) {
+    let t = Tokens::get();
+    let id = box_dropped_id().with("width");
+    let (_, edge) = rect.split_left_right_at_x(rect.right() - t.space_6);
+    let grip = crate::motion::primary_only(crate::ui_kit::panel_host_sash(
+        ui,
+        id,
+        edge,
+        edge.shrink2(vec2(t.space_2, t.space_6)),
+        solidcraft_ui_text::tr_label(label),
+        crate::ui_kit::SashAxis::Vertical,
+        field.width(),
+        false,
+    ));
+    // Measure from the press, even if keeping clear of the dialog moves the box mid-drag.
+    let start = id.with("start");
+    if grip.drag_started()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin())
+    {
+        ui.data_mut(|d| d.insert_temp(start, field.width() - p.x));
+    }
+    if (grip.dragged() || grip.drag_stopped())
+        && let Some(p) = grip.interact_pointer_pos()
+        && let Some(offset) = ui.data(|d| d.get_temp::<f32>(start))
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        let extra = rect.width() - field.width();
+        let width = (p.x + offset).min(view.width() - extra).max(0.0);
+        ui.data_mut(|d| d.insert_temp(id, BoxWidth { field: width, extra }));
+        ui.ctx().request_repaint();
+    }
+}
+
 /// [`value_box_with`] under its own ids (its area's and its field's), for a value beside the main
 /// one (a hole's reference distances), with the point of the box that sits at `at`. Returns where
 /// the field is.
@@ -2557,9 +2604,15 @@ fn value_box_full(
         ui.ctx().data_mut(|d| d.insert_temp(box_dropped_id().with("shown"), frame));
     }
     let view = place.view.unwrap_or_else(|| ui.clip_rect());
+    let resized = main.then(|| ui.data(|d| d.get_temp::<BoxWidth>(box_dropped_id().with("width")))).flatten();
     let pinned = main.then(|| dropped(ui.ctx())).flatten().map(|p| {
         let size = box_size(ui, area, label, note);
-        (p.clamp(view.min, (view.max - size).max(view.min)), egui::Align2::LEFT_TOP)
+        let mut at = p.clamp(view.min, (view.max - size).max(view.min));
+        // A wider box can reach under the command window even if the original drop was clear.
+        if resized.is_some() && !crate::motion::primary_dragging(ui.ctx(), area.with("grip")) {
+            at = clear_of_dialog(egui::Rect::from_min_size(at, size), place).min;
+        }
+        (at, egui::Align2::LEFT_TOP)
     });
     let pinned = pinned.or_else(|| {
         let (dock, bar) = (main.then(|| box_dock(ui.ctx())).flatten()?, nav_bar_in(ui.ctx(), view)?);
@@ -2592,7 +2645,7 @@ fn value_box_full(
     // already kept clear of the command window (#6608), which floats at Middle with Features.
     Container::new(ui.ctx(), Surface::Canvas).area(area).fixed_pos(at).pivot(pivot).order(egui::Order::Background).show(ui.ctx(), |ui| {
         let frame = Container::popup_frame(ui.style()).inner_margin(egui::Margin::symmetric(6, 3));
-        Container::show_backing(ui, frame, |ui| {
+        let backing = Container::show_backing(ui, frame, |ui| {
             ui.horizontal(|ui| {
                 if main {
                     box_grip(ui, area, view);
@@ -2605,7 +2658,8 @@ fn value_box_full(
                 } else {
                     ui.label(caption);
                 }
-                let r = crate::ui_kit::canvas_value_field(ui, id, value, keep_tab, hint);
+                let min_width = resized.map_or(0.0, |w| w.field.min(view.width() - w.extra));
+                let r = crate::ui_kit::canvas_value_field_with_min_width(ui, id, value, keep_tab, hint, min_width);
                 crate::params_dialog::complete(ui, &r, value);
                 if select_all {
                     // At every step of a drag (#25765).
@@ -2621,6 +2675,9 @@ fn value_box_full(
                 field = Some(r.rect);
             });
         });
+        if main && let Some(field) = field {
+            resize_box(ui, backing.response.rect, field, view, label);
+        }
     });
     field
 }
@@ -5774,6 +5831,40 @@ mod tests {
 
     fn main_box(h: &crate::scenario::Harness) -> egui::Rect {
         h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the value box")
+    }
+
+    #[test]
+    fn resizing_a_value_box_widens_the_formula_only_for_this_dialog() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let formula = "outerDiameter + mountingHoleDiameter / 2";
+        for (name, expression) in [("outerDiameter", "24 mm"), ("mountingHoleDiameter", "8 mm")] {
+            h.app.run("parameters.change", serde_json::json!({"name": name, "expression": expression})).unwrap();
+        }
+        h.app.run("construct.plane.offset", serde_json::json!({"base": "YZ", "offset": formula, "name": "Clearance"})).unwrap();
+        h.frames(4);
+        let edit = serde_json::json!({"call": "ui.editFeature", "params": {"feature": "Clearance"}});
+        h.step(&edit).unwrap();
+        h.frames(6);
+        let id = egui::Id::unique("sc_canvas_value");
+        let width = |h: &crate::scenario::Harness| h.ctx.read_response(id).unwrap().rect.width();
+        let initial = width(&h);
+        let label = main_box(&h).left_center() + vec2(20.0, 0.0);
+        h.step(&serde_json::json!({"drag": [[label.x, label.y], [420, 260]], "steps": 8})).unwrap();
+        h.frames(6);
+        let from = main_box(&h).right_center() - vec2(3.0, 0.0);
+        h.step(&serde_json::json!({"drag": [[from.x, from.y], [from.x + 140.0, from.y]], "steps": 8})).unwrap();
+        h.frames(6);
+        assert!((width(&h) - initial - 140.0).abs() < 2.0, "the field itself grows with the drag");
+        assert!(h.ctx.memory(|m| m.has_focus(id)));
+        assert_eq!(h.app.dialog.as_mut().unwrap().primary().unwrap().2.as_str(), formula);
+        h.call("ui.resize", serde_json::json!({"width": 900, "height": 560}));
+        h.frames(10);
+        assert!(!main_box(&h).intersects(h.app.viewport.dialog_rect.unwrap()), "the resize edge stays reachable");
+        crate::dialogs::cancel(&mut h.app);
+        h.step(&edit).unwrap();
+        h.frames(6);
+        assert!((width(&h) - initial).abs() < 1.0, "a new dialog sizes to its expression again");
     }
 
     /// The value box drags by its frame, and stays.

@@ -3508,10 +3508,16 @@ fn add_length(ui: &mut Ui, drag: egui::DragValue<'_>, units: &str, decimals: u8,
 /// keyboard to the next widget. `hint` is a label shown, translated, while the field is empty
 /// (what stands in for a value there); `""` for none.
 pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_tab: bool, hint: &str) -> Response {
+    canvas_value_field_with_min_width(ui, id, value, keep_tab, hint, 0.0)
+}
+
+/// A [`canvas_value_field`] widened by its owner. Dragging back to the automatic
+/// width leaves the usual growth with the expression in place.
+pub fn canvas_value_field_with_min_width(ui: &mut Ui, id: egui::Id, value: &mut String, keep_tab: bool, hint: &str, min_width: f32) -> Response {
     let t = Tokens::get();
     // Its frame's side margins are the theme's text-edit padding.
     let margins = 2.0 * ui.spacing().button_padding.x;
-    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0, margins);
+    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0, margins).max(min_width);
     // At least that wide: in an area the space left is last frame's width, which can't grow.
     let mut edit = egui::TextEdit::singleline(value).id(id).desired_width(width).min_size(vec2(width, 0.0)).background_color(t.input_fill());
     if !hint.is_empty() {
