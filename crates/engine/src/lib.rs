@@ -4911,7 +4911,7 @@ impl Session {
                 doc.appearances.bodies.entry((*part).clone()).or_insert_with(|| (*look).clone());
             }
             for (part, tint) in &tints {
-                doc.identification.bodies.entry((*part).clone()).or_insert_with(|| (*tint).clone());
+                doc.identification.bodies.entry((*part).clone()).or_insert(**tint);
             }
         }
     }
