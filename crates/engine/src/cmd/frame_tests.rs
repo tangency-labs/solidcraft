@@ -15642,6 +15642,33 @@ fn a_piece_a_new_crossing_cuts_off_keeps_its_tubes_material_and_colour() {
     }
 }
 
+/// #43123: the piece a new crossing cuts off a tube follows the frame's material as the tube does, with none of
+/// its own, and takes the tube's own material where it has one.
+#[test]
+fn a_piece_a_new_crossing_cuts_off_follows_the_frames_material() {
+    let cross = [("a", [-300, -200], [300, 200]), ("c", [-280, 200], [280, -200])];
+    let params = |corner: &str, material: &str| {
+        let mut p = crossing_params(corner);
+        p["material"] = json!(material);
+        p
+    };
+    let redefine = |p: Value| json!({"feature": "X", "command": "frame.member", "params": p});
+    for own in [None, Some("Brass")] {
+        let mut s = crossing_tubes(&cross, "none");
+        run(&mut s, "timeline.redefine", redefine(params("none", "Steel")));
+        if let Some(own) = own {
+            run(&mut s, "material.assign", json!({"bodies": ["C"], "material": own}));
+        }
+        run(&mut s, "timeline.redefine", redefine(params("mitre", "Steel")));
+        let piece = "C · A";
+        assert!(s.model.state().bodies.iter().any(|b| b.name == piece), "{:?}", made_of(&s));
+        assert_eq!(s.doc.materials.get(piece).map(String::as_str), own);
+        run(&mut s, "timeline.redefine", redefine(params("mitre", "Aluminum")));
+        assert_eq!(s.doc.body_material(piece), own.unwrap_or("Aluminum"));
+        assert_eq!(s.doc.body_material("C"), own.unwrap_or("Aluminum"));
+    }
+}
+
 /// #42976: the design of the issue, in the window's way too: in the open sketch, with the later features rolled
 /// back, by a point moved or dragged, or built after every command. Undo takes the piece's material
 /// and colour back, a piece that comes back has what was chosen for it, and all of it is saved.
