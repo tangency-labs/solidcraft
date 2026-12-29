@@ -763,6 +763,151 @@ fn a_torus_cut_a_hair_beside_its_axis_keeps_the_half_less_the_slab() {
     one_valid_solid_of_volume(&cut, [3, 3, 2], want, 1e-9);
 }
 
+/// #43946: a torus of radii 10 and 3 about z, and a slab whose bottom face is tilted `tilt` rad
+/// about y (one way or the other, `turn`) and lies `depth` inside the torus at its highest point
+/// in that direction. The cut takes that cap off and the common part is the cap, with the volume
+/// of [`torus_cap_volume`]. Turned -1, the cap lies across the torus's seam, and the loop the
+/// face cuts in it is two edges between two vertices on the seam, each with its middle at an end
+/// of the loop, where the face and the torus run within the tolerance of each other: a cap 0.0001
+/// deep under a face tilted 0.0001 rad (9 long, 0.05 wide, 1.728e-5) left the torus whole, as did
+/// one under a face tilted 0.01 rad; 0.001 deep at 0.01 rad the common part was refused. A level
+/// face, 0.001 deep at 0.0001 rad, and turned 1 at 0.0001 rad were cut right before and are
+/// kept beside them. Not covered: turned 1 at 0.01 rad, the loop (0.9 or 2.8 long) lies inside
+/// the torus's face, and the intersection of the two surfaces does not find it.
+#[test]
+fn a_tilted_slab_cuts_a_thin_cap_off_the_top_of_a_torus() {
+    all_fixes();
+    let cases = [
+        (0.0, 1e-4, 1.0),
+        (0.0, 1e-4, -1.0),
+        (1e-4, 1e-3, 1.0),
+        (1e-4, 1e-3, -1.0),
+        (1e-4, 1e-4, 1.0),
+        (1e-4, 1e-4, -1.0),
+        (0.01, 1e-4, -1.0),
+        (0.01, 1e-3, -1.0),
+    ];
+    let failures: Vec<String> = cases
+        .into_iter()
+        .filter_map(|(tilt, depth, turn)| {
+            torus_cap_cut(tilt, depth, turn)
+                .err()
+                .map(|e| format!("tilt {tilt} turned {turn}, depth {depth}: {e}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The cut and the common part of [`a_tilted_slab_cuts_a_thin_cap_off_the_top_of_a_torus`],
+/// the slab turned about y by `turn` times `tilt` (either way gives the same cap, the torus being
+/// symmetric about the yz plane): each one valid solid, the common part the cap, the cut the
+/// torus less it.
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn torus_cap_cut(tilt: f64, depth: f64, turn: f64) -> Result<(), String> {
+    let (big, small) = (10.0, 3.0);
+    let (s, c) = det::sin_cos(tilt);
+    let level = big * s + small - depth;
+    let s_turned = turn * s;
+    let slab = || {
+        let b = make_box([-20.0, -20.0, level], [40.0, 40.0, 10.0]).unwrap();
+        b.transform(&[
+            [c, 0.0, s_turned, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [-s_turned, 0.0, c, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        b
+    };
+    let torus = || solidcore_ops::make_torus([0.0; 3], big, small).unwrap();
+    let cap = torus_cap_volume(big, small, tilt, level);
+    let whole = 2.0 * PI * PI * big * small * small;
+    for (op, want) in [
+        (BooleanOp::Subtract, whole - cap),
+        (BooleanOp::Intersect, cap),
+    ] {
+        let r = match boolean(torus(), slab(), op) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Err(format!("{op:?}: empty, want {want}")),
+            Err(e) => return Err(format!("{op:?}: {e:?}")),
+        };
+        let report = r.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            return Err(format!("{op:?}: invalid:\n{}", report.text));
+        }
+        let (solids, got) = (r.solid_count().unwrap(), r.volume(1e-11).unwrap());
+        // within a thousandth of the cap, which is all the cut takes off
+        if solids != 1 || (got - want).abs() > 1e-3 * cap {
+            return Err(format!(
+                "{op:?}: {solids} solids, volume {got}, want {want} (cap {cap})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The volume of the torus of radii `big` and `small` about z, centred on the origin, beyond
+/// the plane `n . x = level`, `n = (sin tilt, 0, cos tilt)`. At the angle `t` about z the plane
+/// meets the tube's disc (centre `(big, 0)` in the half-plane's `(ρ, z)`) in the line
+/// `sin tilt cos t ρ + cos tilt z = level`, which cuts off a circular segment, its distance
+/// from the disc's centre `h`: area `r² acos(h / r) − h √(r² − h²)`, centroid
+/// `2 (r² − h²)^{3/2} / (3 area)` from the centre along the line's normal. By Pappus the
+/// slice's volume is its area times the centroid's `ρ`, integrated over `t` (Simpson, on the
+/// angles where `h < r`).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn torus_cap_volume(big: f64, small: f64, tilt: f64, level: f64) -> f64 {
+    let (s, c) = det::sin_cos(tilt);
+    // the slice at the angle t: the segment's area times its centroid's distance from z
+    let slice = |t: f64| {
+        let (a, b) = (s * det::cos(t), c);
+        let l = det::sqrt(a * a + b * b);
+        let h = (level - a * big) / l;
+        if h >= small {
+            return 0.0;
+        }
+        let w = det::sqrt(small * small - h * h);
+        let area = small * small * det::acos(h / small) - h * w;
+        let centroid = 2.0 * w * w * w / (3.0 * area);
+        area * (big + a / l * centroid)
+    };
+    // the angles where the plane reaches into the tube: |t| up to where h = r (all of them for
+    // a level plane), found by bisection on h, which grows with |t| over [0, π]
+    let reach = |t: f64| {
+        let (a, b) = (s * det::cos(t), c);
+        (level - a * big) / det::sqrt(a * a + b * b) < small
+    };
+    let end = if reach(PI) {
+        PI
+    } else {
+        let (mut lo, mut hi) = (0.0, PI);
+        for _ in 0..200 {
+            let m = 0.5 * (lo + hi);
+            if reach(m) {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        hi
+    };
+    // Simpson over [-end, end], in t = end sin(u) so the square-root ends are smooth
+    let n = 20_000_u32;
+    let du = PI / f64::from(n);
+    let mut sum = 0.0;
+    for i in 0..=n {
+        let u = -0.5 * PI + f64::from(i) * du;
+        let weight = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += weight * slice(end * det::sin(u)) * end * det::cos(u);
+    }
+    sum * du / 3.0
+}
+
 /// Two 2° wedges of a ring (radii 4 to 10, 4 high) grooved by a whole turn of a torus (radii
 /// 7 and 1, its centre circle in the top face), the second the first's mirror image in the
 /// plane at 2°, both through their records: they meet in that plane only, and their union is
