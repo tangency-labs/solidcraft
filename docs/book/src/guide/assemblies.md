@@ -1316,6 +1316,8 @@ it never treats display-mesh volume drift as material removal.
 
 One **Invert alignment** checkbox reverses the relative secondary orientation. The authored **Angle**
 expression, component **Flip**, motion values, limits and degrees of freedom keep their meaning.
+The **+90°** button under **Angle** turns it a quarter turn further: a plain angle stays under a
+full turn, and an expression gains `+ 90 deg`.
 After choosing the primary origins, picking and highlighting continue on the solved placement.
 An incomplete or invalid secondary input keeps the last valid pose while explaining the error.
 Once its counterpart is confirmed, hovering a valid reference previews that candidate

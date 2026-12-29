@@ -2309,6 +2309,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     host.show([Field::hint("alignment_problem", solidcraft_ui_text::tr_by_id(problem))]);
                 }
                 enter |= host.show([Field::expr("angle", "Angle", &mut f.angle, "").enabled(!f.keep_in_place)]);
+                let mut turn = false;
+                host.show([Field::action("angle_quarter_turn", "+90°", !f.keep_in_place, &mut turn)]);
+                if turn {
+                    f.angle = quarter_turn(&f.angle);
+                }
                 let lateral = f.lateral_offsets(&app.session.doc);
                 let offsets = JOINT_OFFSETS
                     .into_iter()
@@ -6239,6 +6244,24 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
     }
     index.attach = attach.into_iter().map(|(o, list)| (o, list.into())).collect();
     index
+}
+
+/// The joint's angle a quarter turn further on. A plain angle stays one, under a full turn; an
+/// expression keeps its text and gains the turn at its end (#44003).
+fn quarter_turn(angle: &str) -> String {
+    let degrees = |t: &str| t.trim().trim_end_matches("deg").trim_end_matches('°').trim().parse::<f64>().ok();
+    let angle = angle.trim();
+    if angle.is_empty() {
+        return "90 deg".into();
+    }
+    if let Some(a) = degrees(angle) {
+        return num((a + 90.0) % 360.0, "deg");
+    }
+    match angle.rsplit_once(" + ").and_then(|(head, tail)| Some((head, degrees(tail)?))) {
+        Some((head, a)) if (a + 90.0) % 360.0 == 0.0 => head.to_string(),
+        Some((head, a)) => format!("{head} + {}", num((a + 90.0) % 360.0, "deg")),
+        None => format!("{angle} + 90 deg"),
+    }
 }
 
 #[cfg(test)]
