@@ -8152,30 +8152,21 @@ mod tests {
                     );
                 }
                 // Intel Ivy Bridge OpenGL 4.0 (`ig7icd64.dll`) corrupts subsequent UI draws when
-                // `vs_line` / `vs_line_lit` spills registers via local stack arrays (`float[6]`)
-                // and duplicated octahedral/motion-normal decode blocks.
+                // `vs_line` / `vs_line_lit` spills registers via local stack arrays (`float[6]`).
                 if name == "viewport" && matches!(ep.name.as_str(), "vs_line" | "vs_line_lit") {
                     assert!(
                         !glsl_out.contains("float[6]"),
                         "{name}::{} allocates a local `float[6]` stack array (triggers Intel Ivy Bridge GL 4.0 spill bug):\n{glsl_out}",
                         ep.name
                     );
-                    let octahedral_calls = glsl_out.lines().filter(|l| l.contains("octahedral(") && !l.trim_start().starts_with("vec3 ")).count();
-                    assert!(
-                        octahedral_calls <= 2,
-                        "{name}::{} calls `octahedral` {octahedral_calls} times (expected <= 2 to keep VS register pressure low):\n{glsl_out}",
-                        ep.name
-                    );
-                    let turned_by_calls = glsl_out.lines().filter(|l| l.contains("turned_by(") && !l.trim_start().starts_with("vec3 ")).count();
-                    assert!(
-                        turned_by_calls <= 2,
-                        "{name}::{} calls `turned_by` {turned_by_calls} times (expected <= 2 to keep VS register pressure low):\n{glsl_out}",
-                        ep.name
-                    );
                     saw_line_vertex += 1;
                 }
             }
         }
+        let line =
+            super::SHADER.split("fn line_vertex_as(").nth(1).and_then(|rest| rest.split("\n}").next()).expect("line_vertex_as in viewport shader");
+        assert_eq!(line.matches("octahedral(").count(), 2, "decode both normals once: Intel HD 4000 spills otherwise");
+        assert_eq!(line.matches("turned_by(").count(), 2, "turn both normals once: Intel HD 4000 spills otherwise");
         assert_eq!(saw_invariant_vertex, 4);
         assert_eq!(saw_line_vertex, 2);
         assert!(saw_fragment > 0);
