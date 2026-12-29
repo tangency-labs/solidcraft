@@ -1,1 +1,1 @@
-blend: keep a closed spline rim's plain Join wherever the whole blend builds; after refusal only, try a corner where its end sections exceed the intersection tolerance (#40673)
+blend: keep a closed spline rim's plain Join wherever the whole blend builds; after refusal only, try a corner where its end sections turn by 0.75 degrees or more (#40673)

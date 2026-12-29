@@ -526,7 +526,7 @@ fn check_control_spline_plain_join(body: &Body, picked: usize, radius: f64) {
     let (mut k, mut raw) = common::kernel_copy(body);
     let rim = raw.edge_list()[picked];
     assert!(edge::is_closed(&raw, rim).unwrap());
-    let (_, observed) = with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
+    let ((), observed) = with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
         let mut s = FilletSession::new(&mut k, &mut raw).unwrap();
         s.prepare_constant_radius_edges(&mut k, &[rim], radius, 1, 0, 1.0)
             .unwrap();

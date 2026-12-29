@@ -920,24 +920,6 @@ fn closed_budget_rim(sign: f64, distance: f64) -> (Body, usize, (f64, f64)) {
     (body, picked, (upper - loss, upper))
 }
 
-fn closed_budget_top(body: &Body, height: f64) -> usize {
-    let (k, raw) = common::kernel_copy(body);
-    let at = raw
-        .edge_list()
-        .iter()
-        .filter(|&&e| edge::is_closed(&raw, e).unwrap())
-        .map(|&e| {
-            edge::curve(&raw, e)
-                .unwrap()
-                .unwrap()
-                .evaluate_point(&k, raw.edge(e).unwrap().interval.evaluate(0.5))
-                .unwrap()
-        })
-        .find(|q| (q.z - height).abs() < 1e-9)
-        .unwrap();
-    edge_at(body, [at.x, at.y, at.z])
-}
-
 /// The issue's natural fit spline has an 8.8-degree seam, inside plain tangency but
 /// outside the section's intersection bound. Its chamfer and reflection already build
 /// in the seam tests. The unbudgeted `Tight` construction supplies only the bit comparison.
@@ -1082,7 +1064,7 @@ fn a_budgeted_closed_rim_retry_keeps_the_first_refusal_and_text() {
         )
     };
     let saw_total = std::cell::Cell::new(false);
-    let actual = solidcore_ops::blend::then_with_closed_rim_corners(
+    let actual = blend::then_with_closed_rim_corners(
         || {
             if solidcore::blend::fillet_executive::session::closed_rim_joins()
                 == ClosedRimJoins::Tight
@@ -1111,7 +1093,7 @@ fn a_budgeted_closed_rim_retry_keeps_the_first_refusal_and_text() {
     // Exercise exhaustion deterministically, independently of where the real Tight corner
     // refuses: two separate ops calls in the same retry must spend the same total. This is
     // deliberately a work-count fixture, not a timing assertion or a geometry expectation.
-    let actual = solidcore_ops::blend::then_with_closed_rim_corners(
+    let actual = blend::then_with_closed_rim_corners(
         || {
             if solidcore::blend::fillet_executive::session::closed_rim_joins()
                 == ClosedRimJoins::Tight
