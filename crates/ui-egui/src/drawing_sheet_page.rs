@@ -1079,6 +1079,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         hit.filter(|hit| hit.kind == ObjectKind::PartsList && hovered_object == Some(hit.object)).map(|hit| hit.object);
     app.drawing_workspace.page.drawn_at = Some((sheet, at));
     app.drawing_workspace.page.objects = view.objects.clone();
+    // A choice from the menu's list ends with its selection: selecting the same object again later,
+    // on its own, says nothing about what covers it elsewhere.
+    if app.drawing_workspace.page.chosen.as_ref().is_some_and(|(_, sel)| app.session.selection.as_slice() != std::slice::from_ref(sel)) {
+        app.drawing_workspace.page.chosen = None;
+    }
     // A right-click, as in the model and a sketch: it finishes the tool in hand, keeping its work as
     // the card's Finish does, or else opens the menu on what is under the pointer.
     if owns_tools

@@ -852,6 +852,22 @@ fn a_right_click_lists_every_object_under_the_pointer_and_keeps_the_chosen_one()
     assert_eq!(picked(&h), [front]);
     assert_eq!(others(&h), [""; 0]);
     crate::context_menu::close(&mut h.app);
+
+    // The choice ends with its selection. The view selected later by a click of its own doesn't
+    // take the note's right-click.
+    right_click(&mut h, at, false);
+    crate::context_menu::pick(&mut h.app, &view_name).unwrap();
+    h.frames(3);
+    assert_eq!(picked(&h), [front]);
+    h.app.session.selection.clear();
+    h.frames(2);
+    h.step(&json!({"click": on_screen(118.0, 177.0)})).unwrap();
+    h.frames(3);
+    assert_eq!(picked(&h), [front]);
+    right_click(&mut h, at, false);
+    assert_eq!(picked(&h), [note]);
+    crate::context_menu::close(&mut h.app);
+
     // With Shift held, the chosen one joins what was selected before the click.
     let dimension = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
