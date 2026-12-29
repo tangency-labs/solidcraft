@@ -820,6 +820,53 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
     Ok(Some(json!({"constraint": ids.first(), "sketch": info})))
 }
 
+/// `p` with the 3D points under `keys` (a ref, or a list of them) named as the commands name them.
+/// The selection names point `n` of a 3D curve with its sketch, `<sketch id>:<curve>:<n>`; here it
+/// becomes `<curve>@<n>`, or the curve's own id when that is one included point. Only for a point
+/// of the sketch the command works in: any other id stays as given.
+pub(super) fn selected_points<'a>(s: &Session, p: &'a Value, cmd: &str, keys: &[&str]) -> std::borrow::Cow<'a, Value> {
+    use std::borrow::Cow;
+    let parts = |r: &str| {
+        let (sketch, point) = crate::Sel::point_sketch(r)?;
+        let (curve, index) = point.rsplit_once(':')?;
+        Some((sketch, curve.to_string(), index.parse::<usize>().ok()?))
+    };
+    let refs = |v: &Value| match v {
+        Value::Array(list) => list.iter().any(|r| r.as_str().and_then(parts).is_some()),
+        v => v.as_str().and_then(parts).is_some(),
+    };
+    if s.sheet_sketching() || !keys.iter().any(|k| p.get(k).is_some_and(refs)) {
+        return Cow::Borrowed(p);
+    }
+    // A sketch that cannot be found is the command's to report.
+    let Some((id, sk)) = sketch_store::target(s, p, cmd).ok().and_then(|id| Some((id, sketch_store::read(&s.doc, id).ok()?))) else {
+        return Cow::Borrowed(p);
+    };
+    let own = |r: &str| -> Option<String> {
+        let (_, curve, index) = parts(r).filter(|(sketch, ..)| *sketch == id && sk.point_index(r).is_none())?;
+        let wire = sk.wires.iter().find(|w| w.id == curve)?;
+        if wire.link.is_some() {
+            return (wire.pts.len() == 1 && index == 0).then_some(curve);
+        }
+        let named = format!("{curve}@{index}");
+        sk.wire_point(&named).map(|_| named)
+    };
+    let rename = |v: &mut Value| {
+        if let Some(named) = v.as_str().and_then(own) {
+            *v = Value::String(named);
+        }
+    };
+    let mut p = p.clone();
+    for key in keys {
+        match p.get_mut(*key) {
+            Some(Value::Array(list)) => list.iter_mut().for_each(rename),
+            Some(v) => rename(v),
+            None => {}
+        }
+    }
+    Cow::Owned(p)
+}
+
 /// Whether a ref names 3D sketch geometry: a 3D point, a drawn or included 3D curve, or an
 /// included curve's end.
 pub(super) fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
@@ -1100,8 +1147,9 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
 /// `sketch.constraint.parallel`, `.perpendicular`, `.collinear`, `.equal` and `.tangent` on 3D
 /// refs: two drawn 3D lines (equal: or two drawn 3D arcs, either one also a model edge or a 2D
 /// curve; tangent: a line and an arc that meet;
-/// parallel: or a line and an origin plane, `xy`, `yz` or `xz`; parallel, perpendicular and
-/// collinear: or a line and a model edge `{edge: [x,y,z], body?}`, which is included first).
+/// parallel: or a line and an origin plane, `xy`, `yz` or `xz`; parallel and perpendicular: or a
+/// line and an origin axis `{axis: X|Y|Z}`; parallel, perpendicular and collinear: or a line and a
+/// model edge `{edge: [x,y,z], body?}`, which is included first).
 /// `None` when neither operand is 3D, for the planar command.
 pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Constrained>> {
     if s.sheet_sketching() {
@@ -1118,6 +1166,46 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
     // The side that is not 3D geometry may be a plane (an origin or construction plane, or a
     // planar model face).
     let (line_key, plane_key) = if three("a") { ("a", "b") } else { ("b", "a") };
+    // An origin axis: along it, or square to it, which is parallel to the origin plane it is the
+    // normal of.
+    if matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+        && let Some(axis) = p.get(plane_key).and_then(|v| v.get("axis"))
+        && let Ok(axis) = serde_json::from_value::<AxisName>(axis.clone())
+    {
+        let line = text(line_key).unwrap_or_default();
+        if !sk.is_drawn_line(&line) {
+            return Err(bad(cmd, "with an origin axis, this takes a drawn 3D line"));
+        }
+        let world = match axis {
+            AxisName::X => Axis::X,
+            AxisName::Y => Axis::Y,
+            AxisName::Z => Axis::Z,
+        };
+        // The axis is the design's, and the line is kept in its component's coordinates: the
+        // component's own axis that lies along it is the one held to.
+        let in_component = sk.wire_index(&line).and_then(|i| sk.wires.get(i)).is_some_and(|w| w.space == WireSpace::Component);
+        let along =
+            if in_component { Axis::along(solidcraft_doc::apply_vector(&inverse_owner_frame(s, p, cmd)?, world.unit())) } else { Some(world) };
+        let Some(axis) = along else {
+            return Err(bad(
+                cmd,
+                "the component is turned so that none of its own axes lies along that origin axis; draw a line along the axis and use it instead",
+            ));
+        };
+        let square = match axis {
+            Axis::X => OriginPlane::Yz,
+            Axis::Y => OriginPlane::Xz,
+            Axis::Z => OriginPlane::Xy,
+        };
+        let kind = if cmd == "sketch.constraint.parallel" {
+            WireConstraintKind::AlongAxis { line, axis }
+        } else {
+            WireConstraintKind::ParallelToPlane { line, plane: square.into() }
+        };
+        let (ids, info) = add_3d(s, p, cmd, vec![kind])?;
+        let constraint = ids.into_iter().next().ok_or_else(|| bad(cmd, "no 3D constraint was added"))?;
+        return Ok(Some(Constrained { constraint, sketch: info, redundant: None, determined_by: None }));
+    }
     let plane = match p.get(plane_key) {
         Some(v) if !three(plane_key) => plane_target(s, id, v, cmd)?,
         _ => None,
