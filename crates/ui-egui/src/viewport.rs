@@ -117,6 +117,7 @@ pub(crate) struct ViewScenes {
     hl_key: u64,
     hl_blocks: std::sync::Mutex<std::collections::HashSet<u64>>,
     hl_made: u64,
+    hl_follows_view: bool,
     hover_body: Option<String>,
     scene_target: Option<u64>,
     drag: Option<drag_layer::DragLayer>,
@@ -193,6 +194,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.hl_blocks, &mut vp.hl_blocks);
         std::mem::swap(&mut self.hl_made, &mut vp.hl_made);
         std::mem::swap(&mut self.hl_key, &mut vp.hl_key);
+        std::mem::swap(&mut self.hl_follows_view, &mut vp.hl_follows_view);
         std::mem::swap(&mut self.hover_body, &mut vp.hover_body);
         std::mem::swap(&mut self.scene_target, &mut vp.scene_target);
         std::mem::swap(&mut self.drag, &mut vp.drag);
@@ -479,6 +481,9 @@ pub struct ViewportState {
     /// the same for every slice of one camera move, so this is what gives the highlight built again
     /// a key the renderer does not hold yet.
     hl_made: u64,
+    /// The highlight last built drew dashed axes cut to its view ([`axis_dashes`]), so it is
+    /// built again when the view moves.
+    hl_follows_view: bool,
     /// Browser/timeline body feedback, independent of the camera and reference widget scale.
     hover_block: std::sync::Mutex<Option<HoverBlock>>,
     /// A component's Move triad drag drawn as a layer of its own (`viewport_drag_layer.rs`),
@@ -535,9 +540,9 @@ pub struct ViewportState {
     /// window (`focused == false`), modifiers may arrive on the focus-gaining frame (#20352),
     /// so the mode is resolved again once the window has focus.
     pub(crate) button_nav: Option<ButtonNav>,
-    /// The current CATIA two-button turn has entered the orbit circle. Moving back
+    /// The current two-button turn has entered the orbit circle. Moving back
     /// outside it keeps orbiting until a new turn starts.
-    pub(crate) catia_entered: bool,
+    pub(crate) orbit_circle_entered: bool,
     /// A chord's second button has been held during the middle drag under way, so letting it go
     /// switches the drag to the preset's release mode (CATIA: zoom, #14589) until it is pressed
     /// again. Cleared when the middle button is let go.
@@ -735,6 +740,8 @@ pub struct ViewportState {
     /// The plane the grid was last drawn on while Preferences ▸ Grid follows the view is on
     /// (#1470), kept so the choice is hysteretic near the thresholds (#1993).
     pub(crate) grid_plane: std::sync::Mutex<GridPlane>,
+    /// Last unambiguous side of the active sketch, for Slice when seen edge-on.
+    pub(crate) slice_side: std::sync::Mutex<Option<(u64, bool)>>,
     /// Pencil mode's fingers on the view (`pencil::filter`).
     pub(crate) fingers: crate::pencil::Fingers,
     /// The layer the view was drawn in last frame, and its axes: a finger elsewhere is on
@@ -821,6 +828,19 @@ pub enum Hit {
         #[serde(skip)]
         face: Option<usize>,
     },
+    /// An edge around such a cut face: its middle, and its point under the pointer.
+    CutEdge {
+        body: String,
+        plane: u64,
+        mid: Vec3,
+        point: Vec3,
+    },
+    /// A corner of such a cut face.
+    CutVertex {
+        body: String,
+        plane: u64,
+        point: Vec3,
+    },
     /// An origin plane (XY, XZ, YZ) or a construction plane (by name, and its `feature` id).
     Plane {
         name: String,
@@ -871,6 +891,10 @@ pub enum Hit {
 impl ViewportState {
     pub fn pixels_per_point(&self) -> f32 {
         if self.physical_scale > 0.0 { self.physical_scale } else { 1.0 }
+    }
+    /// The highlight last built is built again when the view moves (its key hashes the view).
+    pub(crate) fn highlight_follows_view(&self) -> bool {
+        self.hl_follows_view
     }
     #[cfg(test)]
     pub(crate) fn set_pixels_per_point(&mut self, scale: f32) {
@@ -1748,9 +1772,10 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     app.preferences.ground_shadow_style.hash(&mut h);
     // Crossing the ground plane toggles ground shadow visibility even when no grid is shown.
     (app.cam.pitch > 0.0).hash(&mut h);
-    // The ground shadow lies under the bodies where a joint drag draws them.
+    // The ground shadow lies under the bodies where a joint drag or a preview draws them.
     if ground_shadow_shown(app) {
         joint_motions::key(app).hash(&mut h);
+        hash_shadow_casts(app, &mut h);
     }
     // The grid this scene draws follows the view when the preference says so (#1470): turning it
     // on or off redraws even while the camera holds still.
@@ -3413,7 +3438,11 @@ fn taken_shared_tris(mesh: &std::sync::Arc<solidcraft_engine::geom::Mesh>) -> Op
 /// keeps distances (turned, moved, mirrored) moves them where it stands, the same edges as
 /// simplifying its moved copy, so a part placed many times is simplified once per tolerance.
 #[derive(Clone, Default)]
-struct SimplifiedEdges(std::sync::Arc<std::sync::Mutex<SimplifiedMap>>);
+struct SimplifiedEdges(std::sync::Arc<std::sync::Mutex<SimplifiedMap>>, std::sync::Arc<std::sync::Mutex<SidesMap>>);
+
+/// The faces beside each edge of a mesh ([`cad_geom::edge_sides`]), kept as the simplified edges are.
+type SidesMap =
+    std::collections::HashMap<usize, (std::sync::Arc<solidcraft_engine::geom::Mesh>, std::sync::Arc<Vec<Option<cad_geom::edge_sides::EdgeSides>>>)>;
 
 type SimplifiedMap = std::collections::HashMap<(usize, u64), (std::sync::Arc<solidcraft_engine::geom::Mesh>, std::sync::Arc<Vec<Vec<Vec3>>>)>;
 
@@ -3435,11 +3464,34 @@ impl SimplifiedEdges {
         edges
     }
 
+    /// The faces beside `mesh`'s edges, worked out the first time.
+    fn sides(&self, mesh: &std::sync::Arc<solidcraft_engine::geom::Mesh>) -> std::sync::Arc<Vec<Option<cad_geom::edge_sides::EdgeSides>>> {
+        let key = std::sync::Arc::as_ptr(mesh) as usize;
+        if let Ok(map) = self.1.lock()
+            && let Some((_, sides)) = map.get(&key).filter(|(held, _)| std::sync::Arc::ptr_eq(held, mesh))
+        {
+            return sides.clone();
+        }
+        let sides = std::sync::Arc::new(cad_geom::edge_sides::edge_sides(mesh));
+        if let Ok(mut map) = self.1.lock() {
+            map.insert(key, (mesh.clone(), sides.clone()));
+        }
+        sides
+    }
+
     /// Let go of the edges of meshes nothing else holds any more (a part no longer shown).
     fn prune(&self) {
-        if let Ok(mut map) = self.0.lock() {
-            map.retain(|_, (mesh, _)| std::sync::Arc::strong_count(mesh) > 1);
+        let (Ok(mut map), Ok(mut sides)) = (self.0.lock(), self.1.lock()) else { return };
+        // A mesh is held here once for each tolerance and once for its sides.
+        let mut held: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for at in map.keys().map(|(at, _)| at).chain(sides.keys()) {
+            *held.entry(*at).or_default() += 1;
         }
+        let meshes = map.iter().map(|((at, _), (mesh, _))| (at, mesh)).chain(sides.iter().map(|(at, (mesh, _))| (at, mesh)));
+        let shown: std::collections::HashSet<usize> =
+            meshes.filter(|(at, mesh)| std::sync::Arc::strong_count(mesh) > held.get(at).copied().unwrap_or(0)).map(|(at, _)| *at).collect();
+        map.retain(|(at, _), _| shown.contains(at));
+        sides.retain(|at, _| shown.contains(at));
     }
 }
 
@@ -3683,12 +3735,24 @@ impl BodyDraw {
             .then(|| self.simplified.of(m, self.edge_tol));
         let bead_lines =
             (shaded && edges && self.shaded_bead && !self.edges_shared).then(|| solidcraft_engine::doc::weld_contact::shaded_bead_edges(m));
+        // The faces beside each edge of a closed body, so the edges it hides are left out where it is
+        // drawn solid (its edge colour's entry says so, [`crate::gpu::Palette::set_solid`]).
+        let sides =
+            (shaded && edges && !hidden_edges && !self.edges_shared && self.closed && !self.faded && self.place.as_ref().is_none_or(keeps_distances))
+                .then(|| self.simplified.sides(m));
         for (ei, e) in m.edges.iter().enumerate().filter(|_| edges && !self.edges_shared) {
             if !m.edge_visible(ei) || (shaded && !m.shaded_edge_visible(ei)) || bead_lines.as_ref().is_some_and(|visible| !visible[ei]) {
                 continue;
             }
+            let word = sides.as_ref().and_then(|s| s.get(ei).copied().flatten()).map(|s| match &self.place {
+                Some(m) => crate::gpu::sided_width(&s.turned(|n| solidcraft_engine::doc::apply_vector(m, n)), false),
+                None => crate::gpu::sided_width(&s, false),
+            });
             let mut emit = |a: [f32; 3], b: [f32; 3]| {
-                out.line(a, b, self.edge, 1.3);
+                match word {
+                    Some(word) => out.sided_line(a, b, self.edge, word),
+                    None => out.line(a, b, self.edge, 1.3),
+                }
                 if hidden_edges {
                     out.hidden_line(a, b, self.hidden_edge, 1.0);
                 }
@@ -4201,12 +4265,12 @@ fn shared_edges(cache: &SharedEdgesCache, mesh: &std::sync::Arc<solidcraft_engin
 
 /// `mesh`'s shown edges at one level: each simplified to `tolerance` (mm), and those whose whole
 /// extent is under it left out ([`make_shared_edges`]).
-fn level_polylines(mesh: &solidcraft_engine::geom::Mesh, shown: &impl Fn(usize) -> bool, tolerance: f64) -> Vec<Vec<[f32; 3]>> {
+fn level_polylines(mesh: &solidcraft_engine::geom::Mesh, shown: &impl Fn(usize) -> bool, tolerance: f64) -> crate::gpu::EdgePolylines {
     mesh.edges
         .iter()
         .enumerate()
         .filter(|(i, e)| shown(*i) && e.len() > 1 && !(edge_extent(e) < tolerance))
-        .map(|(_, e)| crate::edge_detail::simplify(e, tolerance).iter().map(|p| p.to_f32()).collect())
+        .map(|(i, e)| (i, crate::edge_detail::simplify(e, tolerance).iter().map(|p| p.to_f32()).collect()))
         .collect()
 }
 
@@ -4239,7 +4303,7 @@ fn make_shared_edges(mesh: &solidcraft_engine::geom::Mesh) -> std::sync::Arc<cra
             break;
         }
         let polylines = level_polylines(mesh, &shown, tolerance);
-        let segments = polylines.iter().map(|p: &Vec<[f32; 3]>| p.len().saturating_sub(1)).sum::<usize>();
+        let segments = polylines.iter().map(|(_, p)| p.len().saturating_sub(1)).sum::<usize>();
         // A level that saves little is not worth its own draw; but the finest is kept whenever
         // it straightens anything, or a part with a few wandering edges among many curved ones
         // would draw them raw when seen large.
@@ -4249,7 +4313,7 @@ fn make_shared_edges(mesh: &solidcraft_engine::geom::Mesh) -> std::sync::Arc<cra
         last = segments;
         levels.push((tolerance as f32, polylines));
     }
-    std::sync::Arc::new(crate::gpu::SharedEdges::new(mesh, shown, levels))
+    std::sync::Arc::new(crate::gpu::SharedEdges::sided(mesh, shown, levels, &cad_geom::edge_sides::edge_sides(mesh)))
 }
 
 /// The shared mesh `b`'s faces are drawn from and the move that places it ([`drawn_mesh`]
@@ -5226,6 +5290,16 @@ fn body_scene(
             }
         };
         let closed = b.is_closed();
+        // Drawn solid, the body hides the edges behind it: the shader leaves them out. Not while
+        // hidden edges are shown, which these are.
+        let solid = shaded
+            && !hidden_edges
+            && !wire
+            && closed
+            && !faded
+            && opacity * display >= 0.999
+            && face_classes.iter().all(|c| matches!(c, crate::gpu::TriClass::Opaque | crate::gpu::TriClass::Pbr));
+        std::sync::Arc::make_mut(&mut sc.palette).set_solid(slots.edge, solid);
         let class = plan_class(app, &face_classes);
         // A Thickness analysis colours the faces by a value at each position of the mesh it
         // measured: the body is drawn from that mesh's triangles, not from a plan or an instance,
@@ -6161,6 +6235,16 @@ struct ShadowGeometry {
     projection: Option<std::sync::Arc<solidcraft_viewport_gpu::view::ground_shadow::Projection>>,
 }
 
+/// Where a preview shows its bodies, for the keys of what holds the ground shadow: a move's step
+/// changes only that.
+fn hash_shadow_casts(app: &SolveApp, h: &mut impl std::hash::Hasher) {
+    let casts = app.preview.shadow_casts();
+    casts.is_some().hash(h);
+    for p in casts.into_iter().flatten().flat_map(|b| [b.min, b.max]) {
+        [p.x, p.y, p.z].map(f64::to_bits).hash(h);
+    }
+}
+
 /// Changing sides of the ground only changes whether this small shadow is drawn; it never
 /// rebuilds the model's bodies or uploads their plans and colours again.
 fn shadow_geometry(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::ModelState>) -> ShadowGeometry {
@@ -6168,6 +6252,7 @@ fn shadow_geometry(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::M
     let key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (scene_key(app), joint_motions::key(app), app.preferences.ground_shadow_style).hash(&mut h);
+        hash_shadow_casts(app, &mut h);
         h.finish()
     };
     if let Some(geometry) =
@@ -6176,7 +6261,7 @@ fn shadow_geometry(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::M
         return geometry;
     }
     let mut scene = GpuScene::default();
-    ground_shadow(&mut scene, app, joint_motions::ground_boxes(app).unwrap_or_else(|| ground_boxes(app, st)));
+    ground_shadow(&mut scene, app, joint_motions::ground_boxes(app).unwrap_or_else(|| shadow_boxes(app, st)));
     let geometry = ShadowGeometry {
         key,
         state: st.clone(),
@@ -6197,10 +6282,30 @@ fn ground_shadow_shown(app: &SolveApp) -> bool {
         && (app.cam.pitch > 0.0 || app.preferences.ground_shadow_style == crate::prefs::GroundShadowStyle::Projected)
 }
 
+/// The boxes the ground shadow lies under, in the camera's Z-up frame: the shown bodies', and a
+/// preview's own bodies in place of the ones it stands in for, so the shadow is under a moved
+/// body where the preview shows it (#40987).
+fn shadow_boxes(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::ModelState>) -> Vec<solidcraft_engine::geom::Aabb3> {
+    let Some(casts) = app.preview.shadow_casts() else { return ground_boxes(app, st) };
+    let replaced = app.preview.effective_replaced();
+    let mut boxes = ground_boxes_of(app, st, |name| !replaced.iter().any(|r| r == name));
+    boxes.extend(casts.iter().filter(|b| !b.is_empty()).map(|b| frame_bounds(app, box_corners(b).into_iter())));
+    boxes
+}
+
 /// Each shown body's box in the camera's Z-up frame (the ground is its XY plane).
 fn ground_boxes(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::ModelState>) -> Vec<solidcraft_engine::geom::Aabb3> {
+    ground_boxes_of(app, st, |_| true)
+}
+
+/// [`ground_boxes`] of the bodies `keep` takes by name.
+fn ground_boxes_of(
+    app: &SolveApp,
+    st: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<solidcraft_engine::geom::Aabb3> {
     let boxes = body_bounds(app, st);
-    let shown = st.bodies.iter().zip(boxes.iter()).filter(|(x, (_, bb))| !bb.is_empty() && app.body_drawn(&x.name));
+    let shown = st.bodies.iter().zip(boxes.iter()).filter(|(x, (_, bb))| !bb.is_empty() && app.body_drawn(&x.name) && keep(&x.name));
     shown.map(|(_, (_, bb))| frame_bounds(app, box_corners(bb).into_iter())).collect()
 }
 
@@ -6899,6 +7004,52 @@ pub(crate) fn line_in_view(vp: &Mat4, o: Vec3, d: Vec3) -> Option<(f64, f64)> {
         }
     }
     (t0.is_finite() && t1.is_finite() && t0 <= t1).then_some((t0, t1))
+}
+
+/// The view [`axis_dashes`] cuts an axis to: `vp`'s grown by a twentieth of it each way, as a line
+/// is drawn a few pixels wide, so one just past the view's edge still shows its side in it.
+fn axis_clip_view(vp: &Mat4) -> Mat4 {
+    let k = 1.0 / 1.1;
+    Mat4([[k, 0.0, 0.0, 0.0], [0.0, k, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).mul(vp)
+}
+
+/// The most dashes [`axis_dashes`] draws on one axis. Only a line running nearly along the view
+/// direction has more in view, and then its dashes shrink on screen from the end nearest the eye
+/// on: once this many don't fit across the view, those past them are each well under a pixel.
+const AXIS_DASHES_MOST: f64 = 4_000.0;
+
+/// The dashes of the line from `a` to `b`, each `dash` long with a gap of 0.6 of that, of only
+/// its part in the view `vp` and a margin (none when it misses them; without a view, the whole line). The
+/// pattern is counted from `a`, so a dash keeps its place on the line while the view moves. A
+/// close view of a long axis so draws as many dashes as fit in the view, not as fit on the line.
+/// Past [`AXIS_DASHES_MOST`] dashes from the end nearest the eye, the rest of the part in view
+/// is one line, as its dashes would look.
+pub(crate) fn axis_dashes(vp: Option<&Mat4>, a: Vec3, b: Vec3, dash: f64) -> Vec<(Vec3, Vec3)> {
+    let (t0, t1) = match vp {
+        Some(vp) => match line_in_view(&axis_clip_view(vp), a, b - a) {
+            Some((t0, t1)) => (t0.max(0.0), t1.min(1.0)),
+            None => return Vec::new(),
+        },
+        None => (0.0, 1.0),
+    };
+    if t0 >= t1 {
+        return Vec::new();
+    }
+    let len = a.dist(b);
+    let (s0, s1) = (t0 * len, t1 * len);
+    let pattern = [dash, dash * 0.6];
+    let most = AXIS_DASHES_MOST * (dash * 1.6);
+    if !(dash.is_finite() && dash > 0.0 && s1 - s0 > most) {
+        return dashes(&[a.lerp(b, t0), a.lerp(b, t1)], &pattern, s0);
+    }
+    let at = |s: f64| a.lerp(b, s / len);
+    // The end with the smaller clip-space w is the nearer one in perspective; in a flat view
+    // either end is.
+    let from_start = vp.is_none_or(|vp| vp.apply(at(s0))[3] <= vp.apply(at(s1))[3]);
+    let ((d0, d1), (l0, l1)) = if from_start { ((s0, s0 + most), (s0 + most, s1)) } else { ((s1 - most, s1), (s0, s1 - most)) };
+    let mut out = dashes(&[at(d0), at(d1)], &pattern, d0);
+    out.push((at(l0), at(l1)));
+    out
 }
 
 /// The point of the line through the origin along unit `a` nearest the ray from `o` along unit
@@ -7750,6 +7901,12 @@ pub fn pick(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
     pick_with_sketch_points(app, proj, pos, false)
 }
 
+/// The body under `pos`, also where the section on show cuts it open, whatever the active input takes.
+pub(crate) fn body_under(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<String> {
+    let hits = picks_with(app, proj, pos, PickOptions { cut_parts: true, ..PickOptions::default() })?;
+    hits.iter().find_map(crate::select_other::body_of).map(str::to_owned)
+}
+
 /// Operand picking excludes idle MID selection, including while a tool is temporarily taken
 /// out of `app.tool` to handle its click.
 pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
@@ -7937,6 +8094,13 @@ fn picks_with(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) 
     Some(hits)
 }
 
+impl Hit {
+    /// Whether it is a section's cut face, or an edge or a corner of one.
+    pub(crate) fn is_cut(&self) -> bool {
+        matches!(self, Hit::CutFace { .. } | Hit::CutEdge { .. } | Hit::CutVertex { .. })
+    }
+}
+
 /// The same thing picked twice (one row per target in [`pick_all`]).
 pub fn same_target(a: &Hit, b: &Hit) -> bool {
     match (a, b) {
@@ -7952,6 +8116,8 @@ pub fn same_target(a: &Hit, b: &Hit) -> bool {
         | (Hit::Face { body: a, index: i, .. }, Hit::Face { body: b, index: j, .. }) => a == b && i == j,
         (Hit::Profile { sketch: s, index: i }, Hit::Profile { sketch: t, index: j }) => s == t && i == j,
         (Hit::CutFace { body: a, plane: p, face: f, .. }, Hit::CutFace { body: b, plane: q, face: g, .. }) => a == b && p == q && f == g,
+        (Hit::CutEdge { body: a, plane: p, mid: m, .. }, Hit::CutEdge { body: b, plane: q, mid: n, .. })
+        | (Hit::CutVertex { body: a, plane: p, point: m }, Hit::CutVertex { body: b, plane: q, point: n }) => a == b && p == q && m == n,
         (Hit::Plane { name: a, feature: f, .. }, Hit::Plane { name: b, feature: g, .. })
         | (Hit::Axis { name: a, feature: f }, Hit::Axis { name: b, feature: g })
         | (Hit::ConstructionPoint { name: a, feature: f }, Hit::ConstructionPoint { name: b, feature: g }) => a == b && f == g,
@@ -8095,6 +8261,8 @@ struct PickOptions<'a> {
     /// Offer the section's cut faces too (#6620): for what a click selects and Select Other. Other
     /// askers look for things of the model, where a cut face counts as nothing.
     cut_faces: bool,
+    /// Offer the section's cut of any body, whatever input waits: for menus about the part itself.
+    cut_parts: bool,
     feedback: Option<&'a egui::Context>,
     tool: Option<&'a crate::tools::Tool>,
     #[cfg(test)]
@@ -8772,6 +8940,16 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
     }
+    // The edges and corners of a section's cut faces, after the model's own as near.
+    if options.cut_faces {
+        for (dd, hit) in crate::cut_face::borders(app, proj, pos, edge_reach) {
+            match hit {
+                Hit::CutVertex { point, .. } if dd < 7.0 && bestv.wants(dd) && visible(point, slack) => bestv.offer(dd, hit),
+                Hit::CutEdge { point, .. } if beste.wants((dd, false)) && visible(point, slack) => beste.offer((dd, false), hit),
+                _ => {}
+            }
+        }
+    }
     // The origin point, for an input that takes it: a vertex of no body, drawn over everything.
     if app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::ORIGIN != 0)
         && origin_point_shown(app)
@@ -9064,11 +9242,14 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         surf.push(f);
     }
     // After a face at the same depth: the sort below keeps their order.
-    if options.cut_faces
+    if (options.cut_faces || options.cut_parts)
         && let Some((t_cap, plane, body)) = cut
-        && let Some(hit) = section.get(plane).and_then(|c| crate::cut_face::hit(app, c, body, o + d * t_cap))
+        && let Some(c) = section.get(plane)
     {
-        surf.push((t_cap, hit));
+        let point = o + d * t_cap;
+        let hit =
+            if options.cut_parts { Some(Hit::CutFace { body, plane: c.id, point, face: None }) } else { crate::cut_face::hit(app, c, body, point) };
+        surf.extend(hit.map(|h| (t_cap, h)));
     }
     let mut planes: Vec<(f64, Hit)> = Vec::new();
     for (name, _, q) in origin_planes(app) {
@@ -9231,7 +9412,15 @@ fn slice_plane(app: &SolveApp) -> Option<(Vec3, Vec3)> {
     let id = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(id).filter(|ss| ss.sketch.view.slice)?;
-    Some((ss.plane.origin, ss.plane.normal()))
+    // The positive half-space is hidden. Face only the clip normal towards the eye,
+    // leaving the sketch's frame (and thus its coordinates) alone.
+    let mut last = app.viewport.slice_side.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Looking along the plane, keep the previous side through camera round-off.
+    // looking_from can stop a microradian short of a pole.
+    let was_flipped = *last == Some((id, true));
+    let (normal, flip) = cad_geom::plane_geom::normal_towards(ss.plane.normal(), app.cam.back(), 2e-6, was_flipped);
+    *last = Some((id, flip));
+    Some((ss.plane.origin, normal))
 }
 
 /// Whether the section [`section_planes`] shows has hatched cut faces: an open Section Analysis
@@ -10036,6 +10225,8 @@ pub fn hit_sel(h: &Hit) -> Option<Sel> {
         Hit::Profile { sketch, index } => Sel::Profile { sketch: *sketch, index: *index },
         Hit::Face { body, index, point } => Sel::Face { body: body.clone(), index: *index, point: *point },
         Hit::CutFace { body, plane, point, .. } => Sel::CutFace { body: body.clone(), plane: *plane, point: *point },
+        Hit::CutEdge { body, plane, mid, .. } => Sel::CutEdge { body: body.clone(), plane: *plane, point: *mid },
+        Hit::CutVertex { body, plane, point } => Sel::CutVertex { body: body.clone(), plane: *plane, point: *point },
         Hit::Plane { name, feature, .. } => Sel::Plane { name: name.clone(), feature: *feature },
         Hit::Axis { name, feature } => Sel::Axis { name: name.clone(), feature: *feature },
         Hit::ConstructionPoint { name, feature } => Sel::ConstructionPoint { name: name.clone(), feature: *feature },
@@ -10069,6 +10260,8 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
             let face = Some(crate::cut_face::lit(app, sel)).filter(|f| *f != 0);
             Hit::CutFace { body: body.clone(), plane: *plane, point: *point, face }
         }
+        Sel::CutEdge { body, plane, point } => Hit::CutEdge { body: body.clone(), plane: *plane, mid: *point, point: *point },
+        Sel::CutVertex { body, plane, point } => Hit::CutVertex { body: body.clone(), plane: *plane, point: *point },
         Sel::Vertex { body, point } => Hit::Vertex { body: body.clone(), point: *point },
         Sel::Profile { sketch, index } => Hit::Profile { sketch: *sketch, index: *index },
         Sel::Plane { name, feature } => Hit::Plane { name: name.clone(), point: Vec3::ZERO, feature: *feature },
@@ -11138,6 +11331,7 @@ pub(crate) fn hover_drawn(hover: &Option<Hit>) -> String {
     match hover {
         Some(Hit::Face { body, index, .. }) => format!("face {body:?} {index}"),
         Some(Hit::CutFace { body, plane, face, .. }) => format!("cut face {body:?} {plane} {face:?}"),
+        Some(Hit::CutEdge { body, plane, mid, .. }) => format!("cut edge {body:?} {plane} {mid:?}"),
         Some(Hit::Plane { name, .. }) => format!("plane {name:?}"),
         Some(Hit::Edge { body, index, mid, .. }) => format!("edge {body:?} {index} {mid:?}"),
         Some(Hit::SketchCurve { sketch, id, straight, ink_frame: Some(placement), .. }) => format!("ink {sketch} {id:?} {straight} {placement:?}"),
@@ -11172,6 +11366,7 @@ fn highlighted_cow(app: &SolveApp) -> std::borrow::Cow<'_, [Sel]> {
         && app.viewport.text_drag.is_none()
         && crate::joint_handles::began_on(app).is_none()
         && crate::agent_chat::hovered_chip(app).is_empty()
+        && crate::sketch_tools::highlighted(app).is_empty()
     {
         std::borrow::Cow::Borrowed(&app.session.selection)
     } else {
@@ -11280,8 +11475,13 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
             19u8.hash(h);
             name.hash(h);
         }
-        Sel::CutFace { body, plane, point } => {
-            20u8.hash(h);
+        Sel::CutFace { body, plane, point } | Sel::CutEdge { body, plane, point } | Sel::CutVertex { body, plane, point } => {
+            match sel {
+                Sel::CutFace { .. } => 20u8,
+                Sel::CutEdge { .. } => 21,
+                _ => 22,
+            }
+            .hash(h);
             body.hash(h);
             plane.hash(h);
             hash_vec3(*point, h);
@@ -11317,7 +11517,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     selected.len().hash(&mut h);
     for item in selected {
         hash_sel(item, &mut h);
-        if matches!(item, Sel::CutFace { .. }) {
+        if item.cut().is_some() {
             crate::cut_face::lit(app, item).hash(&mut h);
         }
     }
@@ -11525,8 +11725,15 @@ fn refresh_highlight(app: &mut SolveApp, model_key: u64, proj: Proj) {
     if key == app.viewport.hl_key {
         return;
     }
-    let hl = build_highlight_with_projection(app, &routes, || proj);
+    let (hl, follows_view) = build_highlight_with_projection(app, &routes, Some(proj));
     drop(routes);
+    // The key hashes the view only while the highlight follows it: keep the key of what was built.
+    let key = if follows_view == app.viewport.hl_follows_view {
+        key
+    } else {
+        app.viewport.hl_follows_view = follows_view;
+        highlight_key_with_projection_and_scene(app, model_key, &shown_route_lines(app), || proj)
+    };
     // Rebuilding one of these blocks builds it again.
     if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
         *lit = lit_blocks(&hl);
@@ -11578,7 +11785,8 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
         || !selected_sketches(app, &selected).is_empty()
         || app.viewport.ink_move.is_some();
     let long_axes = app.preferences.origin_axes_across_view && !crate::render_workspace::active(app) && !origin_axes(app).is_empty();
-    if projected || long_axes {
+    // Dashed construction axes are cut to the view (`axis_dashes`).
+    if projected || long_axes || app.viewport.hl_follows_view {
         crate::sketch_display::projection_key(&projection(), app.viewport.pixels_per_point()).hash(&mut h);
     }
     h.finish()
@@ -12011,11 +12219,26 @@ fn patch_edges<'a>(m: &'a solidcraft_engine::geom::Mesh, patch: &'a [usize]) -> 
 }
 
 /// The highlight scene: origin widget, construction planes, selection and hover.
+#[cfg(test)]
 pub(crate) fn build_highlight(app: &SolveApp) -> GpuScene {
-    build_highlight_with_projection(app, &shown_route_lines(app), || display_proj(app))
+    build_highlight_with_projection(app, &shown_route_lines(app), None).0
 }
 
-fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)], projection: impl FnOnce() -> Proj) -> GpuScene {
+/// [`build_highlight`] for the view drawing now, keeping whether it follows the view for its key
+/// ([`highlight_key`]), as a view's own frame does.
+pub(crate) fn rebuild_highlight(app: &mut SolveApp) -> GpuScene {
+    let (sc, follows_view) = build_highlight_with_projection(app, &shown_route_lines(app), None);
+    app.viewport.hl_follows_view = follows_view;
+    sc
+}
+
+/// The highlight, and whether it drew dashed axes cut to the view `projection` (the one drawing
+/// now when `None`), so it is built again when the view moves: the viewport's `hl_follows_view`.
+#[inline(never)]
+fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)], projection: Option<Proj>) -> (GpuScene, bool) {
+    // Made once, when something drawn follows the view.
+    let projection = std::cell::LazyCell::new(|| projection.unwrap_or_else(|| display_proj(app)));
+    let mut follows_view = false;
     let began = crate::now_ms();
     let t = Tokens::get();
     // The model scene's stable palette slots first: whole faded or see-through bodies are drawn
@@ -12196,7 +12419,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // axis inside a body stays visible to pick (#28555).
         let axes_through = through || app.picking_axis();
         let axes: Vec<_> = origin_axes(app).into_iter().chain(hidden_axis).collect();
-        let across = (app.preferences.origin_axes_across_view && !axes.is_empty()).then(projection);
+        let across = (app.preferences.origin_axes_across_view && !axes.is_empty()).then(|| &*projection);
         for (name, dir) in axes {
             let col = match name {
                 "X" => t.axis_x,
@@ -12262,11 +12485,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             let col = c4(if on { t.sel_edge } else { t.construction_geom });
             let w = if on { 3.0 } else { 1.6 };
-            let mut s = 0.0;
-            while s < len {
-                let e = (s + dash).min(len);
-                reference_line(&mut sc, a.lerp(b, s / len).to_f32(), a.lerp(b, e / len).to_f32(), col, w, through);
-                s += dash * 1.6;
+            follows_view = true;
+            for (p, q) in axis_dashes(Some(&projection.vp), a, b, dash) {
+                reference_line(&mut sc, p.to_f32(), q.to_f32(), col, w, through);
             }
         }
         for (name, feature, p) in construction_points_in(&shown_session).into_iter().chain(hidden_construction.points) {
@@ -12313,15 +12534,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let (round_axes, round_centres) = round_pick_feedback(app);
     let construction = sc.color(c4(t.construction_geom));
     for (a, b) in round_axes.into_iter().chain(preview_axis_segments(app)) {
-        let len = a.dist(b);
-        // The line spans the whole model, so a close view of a large one lengthens the dashes to
-        // keep their count (each a line of the scene) bounded.
-        let dash = (view_size * 0.08).max(len / 400.0);
-        let mut s = 0.0;
-        while s < len {
-            let e = (s + dash).min(len);
-            sc.line(a.lerp(b, s / len).to_f32(), a.lerp(b, e / len).to_f32(), construction, 2.0, true);
-            s += dash * 1.6;
+        follows_view = true;
+        for (p, q) in axis_dashes(Some(&projection.vp), a, b, view_size * 0.08) {
+            sc.line(p.to_f32(), q.to_f32(), construction, 2.0, true);
         }
     }
     for p in round_centres {
@@ -12439,8 +12654,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         .hover_feature
         .filter(|id| crate::sketch_view::active_sketch(app) != Some(*id) && !sketches.contains(id) && st.sketch(*id).is_some());
     let projected = sel.iter().any(|s| matches!(s, Sel::Profile { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
-        || matches!(hover, Some(Hit::Profile { .. } | Hit::CutFace { .. }))
-        || sel.iter().any(|s| matches!(s, Sel::CutFace { .. }))
+        || matches!(hover, Some(Hit::Profile { .. } | Hit::CutFace { .. } | Hit::CutEdge { .. }))
+        || sel.iter().any(|s| s.cut().is_some())
         || !sketches.is_empty()
         || hover_sketch.is_some()
         || app.viewport.ink_move.is_some();
@@ -12466,7 +12681,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         sc.hover_instanced = cached.hover_instanced;
         sc.hover_body = cached.hover_body;
         sc.selected_instanced = cached.selected_instanced;
-        return sc;
+        return (sc, follows_view);
     }
     let mut feedback = GpuScene { palette: std::sync::Arc::new((*sc.palette).clone()), ..Default::default() };
     let (hover_edge, selected_edge) =
@@ -12625,6 +12840,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             Sel::CutFace { body, .. } if crate::viewport::body_shown(app, body) && !replaced(body) => {
                 crate::cut_face::light(&mut feedback, app, x, t.sel_profile, t.sel_profile_edge);
+            }
+            Sel::CutEdge { body, .. } if crate::viewport::body_shown(app, body) && !replaced(body) => {
+                crate::cut_face::light(&mut feedback, app, x, t.sel_edge, t.sel_edge);
             }
             Sel::Body { name } => {
                 let moved = move_outlined.contains(name);
@@ -13182,6 +13400,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 crate::cut_face::light(&mut feedback, app, &x, t.hover_profile, t.hover_profile_edge);
             }
         }
+        Some(hit @ Hit::CutEdge { body, .. }) if !replaced(body) => {
+            if let Some(x) = hit_sel(hit).filter(|x| !sel.contains(x)) {
+                crate::cut_face::light(&mut feedback, app, &x, t.hover_edge, t.hover_edge);
+            }
+        }
         // While a dimension's value is typed the sketch is drawn at it: the design's profile
         // would show over the resized one.
         // A letter of a sketch text lights the whole text, as a click picks it.
@@ -13221,6 +13444,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 edge_lines(&mut feedback, p, outline, 1.5, &[]);
             }
         }
+    }
+    // Render does not draw the Form.
+    if !product {
+        crate::forms_prototype::light_faces(app, &mut feedback);
     }
     feedback.hover_instanced = hover_instances.finish();
     feedback.hover_face_instanced = hover_face_instances.finish();
@@ -13337,7 +13564,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             sc.selected_instanced.len(),
         );
     }
-    sc
+    (sc, follows_view)
 }
 
 /// Whether a preview may draw the bodies it moves as the renderer's moving layer
@@ -13391,7 +13618,7 @@ pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Opt
 }
 
 /// Point on the active sketch plane under the cursor (sketch coordinates), snapped to sketch
-/// points within a few pixels and otherwise to a fine grid. Returns the snapped point and the
+/// points within a few pixels and otherwise to the grid. Returns the snapped point and the
 /// id of the sketch point it snapped to.
 pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, Option<String>)> {
     crate::sketch_tools::clear_reference_snap();
@@ -13425,10 +13652,11 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
         (lp, None)
     } else if app.preferences.sketch_snap_to_visible_grid {
         // On the lines the grid draws. The lattice is that same step, so a point between crossings
-        // lands on the nearest line. With the preference off the point still uses that step (#7114).
+        // lands on the nearest one (#7114).
         (solidcraft_engine::view::sketch_grid_point(lp, minor, fine), None)
     } else {
-        (solidcraft_engine::view::sketch_grid_lattice(lp, fine), None)
+        // With the preference off, on the finer lattice between the lines (#41286).
+        (solidcraft_engine::view::sketch_grid_lattice(lp, solidcraft_engine::view::sketch_grid_fine_step(minor)), None)
     };
     // The drawn grid's crossing takes the whole cell. A click the point pick did not take
     // (outside the usual reach, and not a woken centre) must not land on that point, or
@@ -14759,6 +14987,28 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     && crate::dialogs::split_trim::pick_piece(app, &name)
                 {
                     // The trim preview takes this click before the uncut body beneath it.
+                } else if app.dialog.as_ref().is_some_and(|d| {
+                    d.active == 0
+                        && matches!(
+                            d.kind,
+                            crate::dialogs::Kind::SketchModify(
+                                crate::sketch_modify_ui::Mod::Scale { .. }
+                                    | crate::sketch_modify_ui::Mod::Mirror
+                                    | crate::sketch_modify_ui::Mod::Move { .. }
+                                    | crate::sketch_modify_ui::Mod::Transform { .. }
+                                    | crate::sketch_modify_ui::Mod::PatternRect { .. }
+                                    | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                            )
+                        )
+                }) && let Some(group) = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0))
+                    && let Some(member) = crate::sketch_group_tree::a_member(app, &group)
+                {
+                    if app.applying.is_none()
+                        && let Some(mut d) = app.dialog.take()
+                    {
+                        d.pick(&app.session, member);
+                        app.dialog = Some(d);
+                    }
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
@@ -15131,6 +15381,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A rim marker of T-spline Fill's Opening: Corner, Straight, Remove.
             } else if crate::tspline_edit::open_menu(app, p) {
                 // The T-spline cage editor: its menu, on the hovered point, line or square.
+            } else if crate::dialogs_assembly::open_part_menu(app, &proj, p) {
+                // A part, or the space beside the parts, while the Joint window is open: hide and show (#40808).
             } else if app.preferences.right_click_confirms {
                 crate::dialogs::right_click(app);
             }
@@ -16503,8 +16755,23 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 }
             }
         }
-        // A closed group is taken whole or not at all, as a click takes it.
-        if app.dialog.is_none() {
+        // A closed group is taken whole or not at all, as a click takes it (also for SketchModify
+        // Entities inputs such as Pattern, Move, Transform, Scale and Mirror).
+        let group_box = app.dialog.as_ref().is_none_or(|d| {
+            d.active == 0
+                && matches!(
+                    d.kind,
+                    crate::dialogs::Kind::SketchModify(
+                        crate::sketch_modify_ui::Mod::Scale { .. }
+                            | crate::sketch_modify_ui::Mod::Mirror
+                            | crate::sketch_modify_ui::Mod::Move { .. }
+                            | crate::sketch_modify_ui::Mod::Transform { .. }
+                            | crate::sketch_modify_ui::Mod::PatternRect { .. }
+                            | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                    )
+                )
+        });
+        if group_box {
             out = crate::sketch_group_tree::box_groups(&app.session, out, bx.crossing && !bx.is_lasso());
         }
         if app.dialog.is_none() && crate::tools::takes_box(app) {
@@ -17105,7 +17372,7 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         || app.dialog.is_some()
         || app.viewport.text_drag.is_some()
         || !crate::agent_chat::hovered_chip(app).is_empty()
-        || app.session.selection.iter().any(|x| matches!(x, Sel::Vertex { .. } | Sel::PointCloudPoint { .. }));
+        || app.session.selection.iter().any(|x| matches!(x, Sel::Vertex { .. } | Sel::CutVertex { .. } | Sel::PointCloudPoint { .. }));
     let highlighted = needs_highlighted.then(|| highlighted_cow(app));
     if !points.is_empty() {
         // The feature names the loop below asks for, cached per document Arc (#7313 review).
@@ -17157,7 +17424,7 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         });
         for x in items {
             let point = match x {
-                Sel::Vertex { body, point } if app.display_opacity(body) > 0.0 => Some(*point),
+                Sel::Vertex { body, point } | Sel::CutVertex { body, point, .. } if app.display_opacity(body) > 0.0 => Some(*point),
                 Sel::PointCloudPoint { cloud, index, point } => match &preview_cloud {
                     Some(c) if c.id == *cloud => c.world_point(*index),
                     _ => Some(*point),
@@ -17169,7 +17436,7 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
             }
         }
     }
-    if let Some(hit @ (Hit::Vertex { point, .. } | Hit::PointCloudPoint { point, .. })) = &app.viewport.hover
+    if let Some(hit @ (Hit::Vertex { point, .. } | Hit::CutVertex { point, .. } | Hit::PointCloudPoint { point, .. })) = &app.viewport.hover
         && !matches!(hit, Hit::Vertex { body, .. } if app.display_opacity(body) <= 0.0)
         && let Some(p) = proj.to_screen(*point)
     {
@@ -17877,6 +18144,10 @@ pub(crate) struct DrawnNote {
     pub text_rect: Rect,
     /// The note's text.
     pub text: String,
+    /// The box's fill: the panel's, or the colour given to the note.
+    pub fill: Color32,
+    /// The text's colour on that fill.
+    pub ink: Color32,
     /// The text as laid out for the box: wrapped at the callout's width, so the box and the
     /// text drawn in it are measured from the same layout.
     pub galley: std::sync::Arc<egui::Galley>,
@@ -17900,9 +18171,10 @@ pub(crate) fn note_callouts(app: &SolveApp, painter: &egui::Painter, proj: &Proj
         .filter(|n| !n.hidden && Some(n.id) != editing && crate::model_annotations::note_shown(app, n))
         .filter_map(|n| {
             let anchor = proj.to_screen(n.anchor)?;
-            let galley = painter.layout(n.text.clone(), FontId::proportional(t.font_small), t.text, NOTE_WRAP_WIDTH);
+            let (fill, ink) = crate::model_notes::look(n.color, &t).unwrap_or((t.panel, t.text));
+            let galley = painter.layout(n.text.clone(), FontId::proportional(t.font_small), ink, NOTE_WRAP_WIDTH);
             let text_rect = Rect::from_min_size(anchor + vec2(14.0, -14.0) - vec2(0.0, galley.size().y + 8.0), galley.size() + vec2(12.0, 8.0));
-            Some(DrawnNote { id: n.id, anchor, text_rect, text: n.text.clone(), galley })
+            Some(DrawnNote { id: n.id, anchor, text_rect, text: n.text.clone(), fill, ink, galley })
         })
         .collect()
 }
@@ -17917,7 +18189,7 @@ pub(crate) fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         // a rounded panel with the text, always parallel to the screen.
         painter.line_segment([note.anchor, note.text_rect.left_bottom() + vec2(6.0, -4.0)], Stroke::new(1.0, t.accent));
         painter.circle_filled(note.anchor, 3.0, t.accent);
-        painter.rect_filled(note.text_rect, 4.0, t.panel);
+        painter.rect_filled(note.text_rect, 4.0, note.fill);
         // A selected callout is outlined as a selected edge is; the one under the pointer, thicker.
         let outline = if app.viewport.notes.selected == Some(note.id) {
             Stroke::new(2.0, t.sel_edge)
@@ -17929,7 +18201,7 @@ pub(crate) fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.rect_stroke(note.text_rect, 4.0, outline, egui::StrokeKind::Inside);
         // The wrapped layout the box was sized from, not a fresh single-line one: a long note
         // wraps inside its box instead of running out of it.
-        painter.galley(note.text_rect.min + vec2(6.0, 4.0), note.galley.clone(), t.text);
+        painter.galley(note.text_rect.min + vec2(6.0, 4.0), note.galley.clone(), note.ink);
     }
 }
 
@@ -18404,6 +18676,9 @@ pub fn show_hidden_under_cursor(app: &mut SolveApp) {
 }
 
 pub fn look_at_selection(app: &mut SolveApp) {
+    if crate::section_look_at::look_at_picked(app) {
+        return;
+    }
     if solidcraft_engine::find_command("view.normal_to").is_some_and(|command| command.info(&app.session).disabled_reason.is_none()) {
         app.start("view.normal_to");
     } else {
@@ -23525,6 +23800,7 @@ mod tests {
 
     #[test]
     fn imported_mesh_edges_draw_in_each_style_without_brep_picks() {
+        let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("box.3mf");
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
@@ -23604,6 +23880,7 @@ mod tests {
 
     #[test]
     fn mesh_outline_hover_cache_follows_measure_and_preserves_modeling_picks() {
+        let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("box.stl");
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
@@ -27515,6 +27792,7 @@ mod tests {
                                 width: 1.2,
                                 on_top: false,
                                 motion_slot: 0,
+                                sides: None,
                             });
                         }
                     }
@@ -27832,6 +28110,30 @@ mod tests {
         h.app.run("sketch.finish", json!({})).unwrap();
         h.frames(2);
         assert!(across_y(&h));
+    }
+
+    #[test]
+    fn sketch_slice_follows_the_eye_both_ways_for_drawing_and_picking() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":{"origin":[10,2,3],"x_dir":[0,1,0],"y_dir":[0,0,1]}})).unwrap();
+        h.app.run("sketch.options", json!({"slice":true})).unwrap();
+        h.frames(2);
+        let id = h.app.session.active_sketch.unwrap();
+        let undo = h.app.session.undo.len();
+        let on_plane = Vec3::new(10.0, 6.0, 8.0);
+        for (x, side) in [(1.0, 1.0_f32), (-1e-9, 1.0), (-1.0, -1.0), (0.0, -1.0), (1e-9, -1.0), (1.0, 1.0)] {
+            h.app.cam = h.app.cam.looking_from(Vec3::new(x, 1.0, 0.0));
+            let (clip, _) = section_clip(&h.app);
+            assert_eq!(clip[0], [side, 0.0, 0.0, 10.0 * side]);
+            let planes = section_planes(&h.app);
+            let toward_eye = Vec3::X * f64::from(side);
+            assert!(!crate::view_pick::section_keeps(&planes, on_plane + toward_eye));
+            assert!(crate::view_pick::section_keeps(&planes, on_plane - toward_eye));
+            assert!(crate::view_pick::section_keeps(&planes, on_plane));
+            let plane = h.app.session.world_state().unwrap().sketch(id).unwrap().plane;
+            assert_eq!(plane.to_world(Vec2::new(4.0, 5.0)), on_plane);
+        }
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     #[test]
@@ -30596,6 +30898,246 @@ mod tests {
         assert!(o.dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-6 && dir.dist(d) < 1e-6);
         app.session.visibility.hidden_origin.push(name);
         assert!(construction_axis_segments(&app).is_empty());
+    }
+
+    /// The ends of the lines in one of a scene's line lists.
+    fn line_ends(bytes: &[u8]) -> Vec<(Vec3, Vec3)> {
+        let word = |r: &[u8], i: usize| f64::from(f32::from_le_bytes([r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]]));
+        bytes
+            .as_chunks::<{ crate::gpu::LINE_SIZE }>()
+            .0
+            .iter()
+            .map(|r| (Vec3::new(word(r, 0), word(r, 1), word(r, 2)), Vec3::new(word(r, 3), word(r, 4), word(r, 5))))
+            .collect()
+    }
+
+    /// The lines of `bytes` on the metre box's top front edge, where [`metre_edge_axis`] puts its axis.
+    fn on_the_edge(bytes: &[u8]) -> Vec<(Vec3, Vec3)> {
+        let on = |p: Vec3| (p.y + 500.0).abs() < 1e-3 && (p.z - 500.0).abs() < 1e-3;
+        line_ends(bytes).into_iter().filter(|(a, b)| on(*a) && on(*b)).collect()
+    }
+
+    /// A metre box with a construction axis "Edge" along its top front edge, the Origin hidden,
+    /// and a flat view `half_height` mm high centred on the middle of the edge.
+    fn metre_edge_axis(half_height: f64) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 1000, "width": 1000, "height": 1000, "corner": [-500, -500, -500]})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"a": {"point": [-500, -500, 500]}, "b": {"point": [500, -500, 500]}, "name": "Edge"})).unwrap();
+        h.app.set_origin_shown(false);
+        h.settle();
+        h.app.cam.fov = 0.0;
+        h.app.cam.target = Vec3::new(0.0, -500.0, 500.0);
+        h.app.cam.distance = half_height / 0.4;
+        h.frames(2);
+        h
+    }
+
+    /// Dashes `dashes` (in order along their line) are each `dash` long with gaps of 0.6 of that,
+    /// but the first and the last, which the view's edges may cut, and reach the view's edges.
+    fn dashed_across_the_view(h: &crate::scenario::Harness, dashes: &[(Vec3, Vec3)], dash: f64) {
+        let rect = h.app.viewport.rect.unwrap();
+        let proj = projection(&h.app, rect);
+        assert!(dashes.len() > 10, "dashes fill the view: {}", dashes.len());
+        // f32 ends a metre out are good to about 1e-4 mm.
+        let near = |x: f64, want: f64| (x - want).abs() < 0.02 * want + 2e-4;
+        for (a, b) in &dashes[1..dashes.len() - 1] {
+            assert!(near(a.dist(*b), dash), "a dash {} long, not {dash}", a.dist(*b));
+        }
+        for w in dashes.windows(2) {
+            assert!(near(w[0].1.dist(w[1].0), 0.6 * dash), "a gap {} long, not {}", w[0].1.dist(w[1].0), 0.6 * dash);
+        }
+        let screen = |p: Vec3| proj.to_screen(p).unwrap();
+        // `axis_dashes` cuts to the view grown by a twentieth each way.
+        let grown = rect.expand2(rect.size() * 0.05 + egui::vec2(1.0, 1.0));
+        for (a, b) in dashes {
+            assert!(grown.contains(screen(*a)) && grown.contains(screen(*b)), "{a:?}..{b:?} is in the view");
+        }
+        let px_per_mm = f64::from(rect.height()) / (2.0 * h.app.cam.half_height());
+        let at_edge = |p| !rect.shrink((1.6 * dash * px_per_mm) as f32 + 2.0).contains(p);
+        assert!(at_edge(screen(dashes[0].0)) && at_edge(screen(dashes[dashes.len() - 1].1)), "the dashes run from edge to edge");
+    }
+
+    /// A close view of a long construction axis draws dashes over the part in the view, the length
+    /// they are at every zoom, not over the whole axis (a metre: tens of thousands of dashes in a
+    /// view a millimetre high) and not stretched to fewer: the old cap of 400 dashes made them
+    /// longer than the view, so the part in the view could fall in a gap.
+    #[test]
+    fn a_close_view_of_a_long_axis_dashes_only_the_part_in_view() {
+        for half_height in [5.0, 0.5] {
+            let h = metre_edge_axis(half_height);
+            let dashes = on_the_edge(&build_highlight(&h.app).merged().guide_lines);
+            assert!(dashes.len() < 1000, "{half_height} mm: as many dashes as fit in the view, not {}", dashes.len());
+            dashed_across_the_view(&h, &dashes, origin_size(half_height) * 0.08);
+        }
+    }
+
+    /// The axis an axis's Edit Feature previews is dashed as a saved one is, over the model: in a
+    /// close view, dashes of the length they are at every zoom over the part in view, where the
+    /// old cap of 400 dashes stretched each to 2.75 mm, longer than the view is high.
+    #[test]
+    fn a_previewed_axis_is_dashed_as_a_saved_one_over_the_model() {
+        let mut h = metre_edge_axis(5.0);
+        let edge = h.app.session.doc.features.iter().find(|f| f.name == "Edge").map(|f| f.id).unwrap();
+        h.app.edit_feature(edge);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !(h.app.preview.active && !h.app.preview.busy) && std::time::Instant::now() < deadline {
+            h.frames(2);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(preview_axis_segments(&h.app).len(), 1, "the window previews its axis");
+        h.app.cam.target = Vec3::new(0.0, -500.0, 500.0);
+        h.app.cam.distance = 5.0 / 0.4;
+        let dashes = on_the_edge(&build_highlight(&h.app).merged().overlay);
+        assert!(dashes.len() < 1000, "as many dashes as fit in the view, not {}", dashes.len());
+        dashed_across_the_view(&h, &dashes, origin_size(5.0) * 0.08);
+    }
+
+    /// The dashes of an axis keep their place on it while the view pans: the pattern is counted
+    /// from the axis's end, not from the view's edge.
+    #[test]
+    fn panning_keeps_an_axis_s_dashes_where_they_were() {
+        let mut h = metre_edge_axis(5.0);
+        let before = on_the_edge(&build_highlight(&h.app).merged().guide_lines);
+        h.app.cam.target.x += 1.3;
+        let after = on_the_edge(&build_highlight(&h.app).merged().guide_lines);
+        assert_ne!(before, after, "the view shows another part of the axis");
+        let same = |(a, b): &(Vec3, Vec3), (c, d): &(Vec3, Vec3)| a.dist(*c) < 1e-4 && b.dist(*d) < 1e-4;
+        let kept = after.iter().filter(|x| before.iter().any(|y| same(x, y))).count();
+        assert!(kept > after.len() / 2, "the dashes still in view stay put: {kept} of {}", after.len());
+    }
+
+    /// A saved axis's dashes are depth-tested, and drawn over everything with Preferences' reference
+    /// geometry through bodies on; hovering it or selecting it changes only its colour and width.
+    #[test]
+    fn a_saved_axis_hides_behind_the_model_unless_the_preference_shows_it_through() {
+        let mut h = metre_edge_axis(5.0);
+        let sc = build_highlight(&h.app).merged();
+        let (behind, over) = (on_the_edge(&sc.guide_lines).len(), on_the_edge(&sc.overlay).len());
+        assert!(behind > 10 && over == 0, "depth-tested: {behind} behind, {over} over");
+        let widths = |bytes: &[u8]| -> Vec<f32> {
+            let on = on_the_edge(bytes);
+            let records = bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>().0;
+            let all = line_ends(bytes);
+            records.iter().zip(all).filter(|(_, ends)| on.contains(ends)).map(|(r, _)| f32::from_le_bytes([r[28], r[29], r[30], r[31]])).collect()
+        };
+        assert!(widths(&sc.guide_lines).iter().all(|w| *w == 1.6), "drawn thin");
+        h.app.viewport.hover = Some(Hit::Axis { name: "Edge".into(), feature: None });
+        let sc = build_highlight(&h.app).merged();
+        assert_eq!((on_the_edge(&sc.guide_lines).len(), on_the_edge(&sc.overlay).len()), (behind, 0), "hovered: still depth-tested");
+        assert!(widths(&sc.guide_lines).iter().all(|w| *w == 3.0), "and drawn bolder");
+        h.app.viewport.hover = None;
+        h.app.preferences.reference_geometry_through_bodies = true;
+        let sc = build_highlight(&h.app).merged();
+        assert_eq!((on_the_edge(&sc.guide_lines).len(), on_the_edge(&sc.overlay).len()), (0, behind), "through bodies: over the model");
+    }
+
+    /// The highlight is built again when the view moves while it draws a dashed axis (its dashes
+    /// are cut to the view), and not while it draws none. When an axis comes or goes, the key kept
+    /// is the one the next frame makes, so that frame doesn't build it once more.
+    #[test]
+    fn the_highlight_follows_the_view_only_while_it_dashes_an_axis() {
+        let mut h = metre_edge_axis(5.0);
+        // As a frame with a GPU does it (the harness has none).
+        let refresh = |app: &mut SolveApp| refresh_highlight(app, scene_key(app), display_proj(app));
+        refresh(&mut h.app);
+        assert!(h.app.viewport.hl_follows_view);
+        assert_eq!(h.app.viewport.hl_key, highlight_key(&h.app), "the axis came: the next frame keeps the highlight");
+        let key = highlight_key(&h.app);
+        h.app.cam.target.x += 1.3;
+        assert_ne!(highlight_key(&h.app), key, "a pan cuts the axis anew");
+        h.app.session.visibility.hidden_origin.push("Edge".into());
+        refresh(&mut h.app);
+        assert!(!h.app.viewport.hl_follows_view, "no axis drawn");
+        assert_eq!(h.app.viewport.hl_key, highlight_key(&h.app), "the axis went: the next frame keeps the highlight");
+        let key = highlight_key(&h.app);
+        h.app.cam.target.x += 1.3;
+        assert_eq!(highlight_key(&h.app), key, "with the axis hidden a pan keeps the highlight");
+    }
+
+    /// Each view keeps whether its own highlight follows the view: another view's highlight that
+    /// draws no dashed axis (a Render view, say) leaves this view's built again as it pans.
+    #[test]
+    fn each_view_keeps_whether_its_highlight_follows_the_view() {
+        let mut h = metre_edge_axis(5.0);
+        let refresh = |app: &mut SolveApp| refresh_highlight(app, scene_key(app), display_proj(app));
+        refresh(&mut h.app);
+        assert!(h.app.viewport.hl_follows_view);
+        // Another view draws, with the axis hidden: its highlight follows nothing.
+        let mut other = ViewScenes::default();
+        other.swap(&mut h.app.viewport);
+        h.app.session.visibility.hidden_origin.push("Edge".into());
+        refresh(&mut h.app);
+        assert!(!h.app.viewport.hl_follows_view);
+        h.app.session.visibility.hidden_origin.clear();
+        other.swap(&mut h.app.viewport);
+        assert!(h.app.viewport.hl_follows_view, "the first view's highlight still follows its view");
+        let key = highlight_key(&h.app);
+        h.app.cam.target.x += 1.3;
+        assert_ne!(highlight_key(&h.app), key, "so a pan there cuts its axis anew");
+        // The Render workspace builds the view's highlight itself, and keeps the same.
+        let _ = rebuild_highlight(&mut h.app);
+        assert!(h.app.viewport.hl_follows_view);
+    }
+
+    /// An axis cut to a broken view, or of no length, draws nothing rather than fail.
+    #[test]
+    fn axis_dashes_take_any_input() {
+        let (a, b) = (Vec3::ZERO, Vec3::X * 10.0);
+        assert!(axis_dashes(Some(&Mat4([[f64::NAN; 4]; 4])), a, b, 1.0).is_empty());
+        assert!(axis_dashes(Some(&Mat4([[f64::INFINITY; 4]; 4])), a, b, 1.0).is_empty());
+        assert!(axis_dashes(None, a, a, 1.0).is_empty());
+        let vp = Camera::default().view_proj(1.0, 50.0);
+        assert!(axis_dashes(Some(&vp), a, a, 1.0).is_empty());
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(axis_dashes(Some(&vp), a, b, bad).len() <= 1, "{bad}: at most the line itself");
+        }
+        assert!(axis_dashes(Some(&vp), a, Vec3::new(f64::NAN, 0.0, 0.0), 1.0).is_empty());
+        assert_eq!(axis_dashes(None, a, b, 1.0).len(), 7, "the whole line without a view: dashes at 0, 1.6, … 9.6");
+    }
+
+    /// An axis just past the view's edge is still drawn, as the side of its width that reaches
+    /// into the view shows; one well off the view is not.
+    #[test]
+    fn an_axis_just_past_the_view_s_edge_still_shows_its_width() {
+        // A flat view whose clip space is the world: x and y within ±1 are in it.
+        let dashed = |x: f64| axis_dashes(Some(&Mat4::IDENTITY), Vec3::new(x, -0.8, 0.5), Vec3::new(x, 0.8, 0.5), 0.1);
+        assert!(!dashed(1.0005).is_empty(), "its centre 0.2 px past the edge of an 800 px view, the line's width shows");
+        assert!(dashed(1.5).is_empty(), "a quarter of the view away it is not drawn");
+    }
+
+    /// Looking along a long axis in perspective from close by puts far more dashes in view than
+    /// [`AXIS_DASHES_MOST`]: the axis still reaches from the near plane to as far as the view
+    /// shows it, dashed from the end nearest the eye and one line past the most dashes, whichever
+    /// way the axis runs.
+    #[test]
+    fn an_axis_seen_along_its_length_is_drawn_all_the_way_with_its_near_part_dashed() {
+        let cam = Camera { fov: 0.6, distance: 10.0, ..Camera::default() };
+        let vp = cam.view_proj(16.0 / 9.0, 20_000.0);
+        let (right, _, back) = cam.basis();
+        let near = cam.eye() + right * 0.01;
+        let far = near - back * 10_000.0;
+        let dash = origin_size(cam.half_height()) * 0.08;
+        for (a, b) in [(far, near), (near, far)] {
+            let (t0, t1) = line_in_view(&axis_clip_view(&vp), a, b - a).unwrap();
+            let (p0, p1) = (a.lerp(b, t0.max(0.0)), a.lerp(b, t1.min(1.0)));
+            assert!(p0.dist(p1) / (1.6 * dash) > 10.0 * AXIS_DASHES_MOST, "the view shows far more dashes than the most");
+            let pieces = axis_dashes(Some(&vp), a, b, dash);
+            // The dashed stretch may start and end part way through a dash.
+            let most = AXIS_DASHES_MOST as usize;
+            assert!((most + 1..=most + 2).contains(&pieces.len()), "the most dashes and one line, not {}", pieces.len());
+            let (line, dashed) = pieces.split_last().unwrap();
+            let from_eye = |p: Vec3| p.dist(cam.eye());
+            let reach = |f: fn(f64, f64) -> f64| pieces.iter().flat_map(|(p, q)| [from_eye(*p), from_eye(*q)]).fold(from_eye(line.0), f);
+            // The near plane may cut it in a gap: the dashes keep their place on the line.
+            let starts = reach(f64::min) - from_eye(p0).min(from_eye(p1));
+            assert!((-1e-6..0.6 * dash + 1e-6).contains(&starts), "it starts at the near plane, not {starts} on");
+            assert!((reach(f64::max) - from_eye(p0).max(from_eye(p1))).abs() < 1e-3, "it reaches as far as the view shows it");
+            let line_starts = from_eye(line.0).min(from_eye(line.1));
+            assert!(dashed.iter().all(|(p, q)| from_eye(*p).max(from_eye(*q)) <= line_starts + 1e-9), "the dashes are the near part");
+            let inner = &dashed[1..dashed.len() - 1];
+            assert!(inner.iter().all(|(p, q)| (p.dist(*q) - dash).abs() < 1e-6), "dashes keep their length");
+        }
     }
 
     /// Draft Analysis on the GPU takes its colours from the tokens: the sample design through the
