@@ -68,10 +68,12 @@ mod control_joint_drive;
 mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
+pub mod copy_notes;
 pub mod crash_ui;
 pub(crate) mod cut_face;
 pub mod deferred;
 pub mod delete;
+pub mod design_notes_window;
 pub mod design_properties;
 pub mod design_report;
 pub mod design_tab_prefs;
@@ -1194,6 +1196,10 @@ pub struct SolveApp {
     pub pending_drawing_file: Option<(String, String)>,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
+    /// The Design Notes window, when it is open (#33142).
+    pub design_notes_window: Option<design_notes_window::DesignNotesWindow>,
+    /// The notes being written, each design's own (#33142).
+    pub design_note_drafts: design_notes_window::Drafts,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
     /// The Bill of Materials window, when open.
@@ -1358,6 +1364,8 @@ pub struct SolveApp {
     pub lock_prompts: Vec<open_elsewhere::LockPrompt>,
     /// A Save waiting for "the file changed on disk" to be answered.
     pub disk_prompt: bool,
+    /// A Save As, Package or download waiting for whether the design's saved notes go along.
+    pub(crate) copy_notes: Option<copy_notes::Question>,
     /// Update Links, Open Linked Design or Reload from file waiting for a network server to be allowed.
     pub network_prompt: Option<network_prompt::NetworkPrompt>,
     /// Designs just opened whose out-of-date links are in other folders, asking whether to load
@@ -1803,6 +1811,8 @@ impl SolveApp {
             existing_drawing: None,
             pending_drawing_file: None,
             sketch_report: None,
+            design_notes_window: None,
+            design_note_drafts: Default::default(),
             design_report: None,
             bom: None,
             material_card_review: None,
@@ -1880,6 +1890,7 @@ impl SolveApp {
             locks: None,
             lock_prompts: Vec::new(),
             disk_prompt: false,
+            copy_notes: None,
             network_prompt: None,
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),
@@ -2649,7 +2660,12 @@ impl SolveApp {
         if id == "document.list" {
             return documents::command(self, id, &params);
         }
-        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || edit_in_place::saving_finish_host(self) {
+        if self.file_load_holds()
+            || self.file_picker.is_some()
+            || self.saving.is_some()
+            || self.copy_notes.is_some()
+            || edit_in_place::saving_finish_host(self)
+        {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {
@@ -4517,6 +4533,10 @@ impl SolveApp {
         }
         if id == "sketch.inspect" {
             sketch_report::open(self);
+            return;
+        }
+        if id == "design_notes.list" {
+            design_notes_window::open(self, None);
             return;
         }
         if id == "document.inspect" {
@@ -7403,6 +7423,9 @@ impl SolveApp {
                 dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
+            // Save As works by its key here too: its question about the saved notes must show, or the
+            // save would wait for an answer nobody can give.
+            copy_notes::show(self, ui.ctx());
             // Quitting waits for an export, then for its answer, clean view or not. The operations
             // panel is in the clean view too; the card is there for when it can't show the export.
             if self.quit_waits_for_export() {
@@ -7428,6 +7451,7 @@ impl SolveApp {
         open_meshing::show(self, ui.ctx());
         documents::prompt(self, ui.ctx());
         open_elsewhere::show(self, ui.ctx());
+        copy_notes::show(self, ui.ctx());
         network_prompt::show(self, ui.ctx());
         forms_prototype::repair_prompt(self, ui.ctx());
         link_folders_prompt::show(self, ui.ctx());
@@ -7511,6 +7535,7 @@ impl SolveApp {
         design_properties::show(self, ui.ctx());
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
+        design_notes_window::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
@@ -7629,15 +7654,17 @@ impl SolveApp {
     fn control_waits(&self) -> bool {
         // A file loading (also when the person can go on working: an agent's open and the edit
         // after it go in that order), a ready file result waiting to land on the active tab, a
-        // save being written, a quit under way, an agent's design change computing, or the agent
-        // cursor acting one out: commands that change the design wait their turn (the window,
-        // inspection and screenshots still answer, #1989). `engine.script` runs directly, past `SolveApp::run`'s
+        // save being written or waiting for whether the design's notes go along, a quit under way, an
+        // agent's design change computing, or the agent cursor acting one out: commands that change the
+        // design wait their turn (the window, inspection and
+        // screenshots still answer, #1989). `engine.script` runs directly, past `SolveApp::run`'s
         // guard, so without the save here it changed the design the save was taken up for (#6003).
         self.file_load.holds_tab(self.docs.current_tab(), self.session.path.as_deref())
             || self.file_picker.is_some()
             || self.insert_design_options.is_some()
             || self.quit_under_way()
             || self.saving.is_some()
+            || self.copy_notes.is_some()
             || self.control_job.is_some()
             || self.chat_jobs.job.is_some()
             || self.agent.busy()

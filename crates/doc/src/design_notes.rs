@@ -190,17 +190,13 @@ impl DesignNotes {
     /// Keep a turn's entry. The entries the agent wrote during the turn (`written`, by id) hold its
     /// reasons: they become one entry with what the turn changed, so a turn leaves one entry, not
     /// two. Reasons that together are longer than one text may be stay entries of their own, with
-    /// the agent's name, from the first that does not fit: none is cut. Without any reason, `note` is
-    /// added when it lists a change.
+    /// the agent's name, from the first that does not fit: none is cut. So does one with a request of
+    /// its own, which the turn's would replace. `note` is added when it lists a change or holds a
+    /// reason: never an empty one.
     pub fn finish_turn(&mut self, written: &std::collections::HashSet<u64>, note: DesignNote) {
         let (reasons, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries).into_iter().partition(|e| written.contains(&e.id));
         self.entries = kept;
-        if reasons.is_empty() {
-            if let Some(note) = note.within_caps() {
-                self.push(note);
-            }
-            return;
-        }
+        let (own, reasons): (Vec<_>, Vec<_>) = reasons.into_iter().partition(|e| !e.request.is_empty());
         let mut note = note;
         let mut length = 0usize;
         let joined = reasons
@@ -212,7 +208,7 @@ impl DesignNotes {
             })
             .count();
         let (joined, apart) = reasons.split_at(joined);
-        self.entries.extend(apart.iter().map(|r| DesignNote { agent: note.agent.clone(), ..r.clone() }));
+        self.entries.extend(own.iter().chain(apart).map(|r| DesignNote { agent: note.agent.clone(), ..r.clone() }));
         self.entries.sort_by_key(|e| e.id);
         let texts: Vec<&str> = joined.iter().map(|r| r.text.as_str()).filter(|t| !t.is_empty()).collect();
         note.text = texts.join("\n");
@@ -221,7 +217,9 @@ impl DesignNotes {
                 note.about.push(*id);
             }
         }
-        self.push(note);
+        if note.has_changes() || !note.text.is_empty() || !note.about.is_empty() {
+            self.push(note);
+        }
     }
 
     /// Number the entries 1, 2, 3… oldest first.
@@ -235,6 +233,54 @@ impl DesignNotes {
     /// them, and none is the largest there is.
     fn ids_are_sound(&self) -> bool {
         self.entries.windows(2).all(|w| matches!(w, [a, b] if a.id < b.id)) && self.entries.last().is_none_or(|e| e.id < u64::MAX)
+    }
+}
+
+/// The notes' section in a design's file.
+pub const SECTION: &str = "design_notes";
+
+/// Taking the saved notes out of a design, wherever that is done (#33142): the entries this build
+/// read, and what it keeps of a newer build's notes it could not read ([`crate::newer_file`]), which
+/// a save would write back.
+impl crate::Document {
+    /// Whether the design holds saved notes, read or kept unread.
+    pub fn has_saved_notes(&self) -> bool {
+        self.has_saved_notes_beside(&[])
+    }
+
+    /// [`Self::has_saved_notes`], not counting the entries in `keep`.
+    pub fn has_saved_notes_beside(&self, keep: &[DesignNote]) -> bool {
+        self.design_notes.entries.iter().any(|note| !keep.contains(note)) || self.newer_file.as_ref().is_some_and(|file| file.holds(SECTION))
+    }
+
+    /// Take every saved note out; recording stays as it is. Returns how many entries there were.
+    pub fn clear_saved_notes(&mut self) -> usize {
+        let read = self.design_notes.entries.len();
+        self.leave_out_saved_notes(&[]);
+        read
+    }
+
+    /// Take the saved notes out but for the entries in `keep`.
+    pub fn leave_out_saved_notes(&mut self, keep: &[DesignNote]) {
+        self.design_notes.entries.retain(|note| keep.contains(note));
+        if !self.newer_file.as_ref().is_some_and(|file| file.holds(SECTION)) {
+            return;
+        }
+        // A part of the container the notes named stays when something else kept unread names it.
+        let mut used = std::collections::HashSet::new();
+        for feature in &self.features {
+            if let crate::FeatureKind::NewerFileFeature { raw } = &feature.kind {
+                solidcraft_format::newer::strings_in(&raw.0, &mut |s| {
+                    used.insert(s.to_owned());
+                });
+            }
+        }
+        for file in self.drawings.iter().filter_map(|drawing| drawing.newer_file.as_ref()) {
+            used.extend(file.part_names().map(str::to_owned));
+        }
+        if let Some(file) = &mut self.newer_file {
+            std::sync::Arc::make_mut(file).forget(SECTION, |name| used.contains(name));
+        }
     }
 }
 
@@ -474,6 +520,54 @@ mod tests {
         assert_eq!(notes.entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1, 2]);
     }
 
+    /// #33142: a newer build's notes this build can't read, or fields of them it doesn't know, are kept
+    /// for the next save; taking the notes out takes them too, and only them, with no word of them left
+    /// in what is said about the file.
+    #[test]
+    fn notes_kept_unread_are_taken_out_with_the_others() {
+        const WORDS: &str = "zebra-quilt-4711";
+        let mut file: serde_json::Value = serde_json::from_str(&crate::Document::new("Part").to_json()).unwrap();
+        file["format"] = serde_json::json!(crate::format::format_string(crate::format::FORMAT + 1));
+        file["future_section"] = serde_json::json!({"keep": "me"});
+        for (notes, read) in [
+            (serde_json::json!({"record": true, "entries": [{"id": WORDS, "request": WORDS}]}), 0),
+            (serde_json::json!(WORDS), 0),
+            (serde_json::json!({"record": true, "entries": [{"id": 1, "at": 1, "request": "x", "reply": WORDS}]}), 1),
+            (serde_json::json!({"record": true, "transcript": [WORDS]}), 0),
+        ] {
+            file["design_notes"] = notes.clone();
+            let mut doc = crate::format::read(&file.to_string()).unwrap();
+            assert_eq!(doc.design_notes.entries.len(), read, "{notes}");
+            assert!(doc.to_json().contains(WORDS), "{notes}: a save keeps them");
+            let said = doc.newer_file.as_ref().unwrap().warnings().join("\n");
+            assert!(said.contains("design_notes") && !said.contains(WORDS), "{notes}: named, not quoted: {said}");
+            assert!(doc.has_saved_notes(), "{notes}");
+            let recorded = doc.design_notes.record;
+            assert_eq!(doc.clear_saved_notes(), read, "{notes}");
+            assert!(!doc.has_saved_notes() && doc.design_notes.record == recorded, "{notes}");
+            let json = doc.to_json();
+            assert!(!json.contains(WORDS) && json.contains("future_section"), "{notes}: {json}");
+            assert!(!doc.newer_file.as_ref().unwrap().warnings().join("\n").contains("design_notes"), "{notes}");
+        }
+        file["design_notes"] = serde_json::json!({"record": false, "entries": []});
+        assert!(!crate::format::read(&file.to_string()).unwrap().has_saved_notes(), "nothing is noted");
+    }
+
+    /// A container's part that only the notes named goes with them; one something else names stays.
+    #[test]
+    fn a_part_only_the_notes_named_goes_with_them() {
+        let mut file: serde_json::Value = serde_json::from_str(&crate::Document::new("Part").to_json()).unwrap();
+        file["format"] = serde_json::json!(crate::format::format_string(crate::format::FORMAT + 1));
+        file["design_notes"] = serde_json::json!({"later": ["blobs/notes", "blobs/shared"]});
+        file["future_section"] = serde_json::json!({"part": "blobs/shared"});
+        let mut doc = crate::format::read(&file.to_string()).unwrap();
+        let kept = std::sync::Arc::make_mut(doc.newer_file.as_mut().unwrap());
+        kept.parts = ["blobs/notes", "blobs/shared", "blobs/other"].map(|name| (name.to_owned(), std::sync::Arc::from(&b"x"[..]))).to_vec();
+        doc.clear_saved_notes();
+        let names: Vec<&str> = doc.newer_file.as_ref().unwrap().parts.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["blobs/shared", "blobs/other"]);
+    }
+
     /// The reasons an agent wrote during a turn and what the turn changed are one entry; an entry
     /// that is not the turn's stays as it is, and a turn without a reason still leaves its changes.
     #[test]
@@ -494,6 +588,35 @@ mod tests {
         assert_eq!(notes.entries.len(), 3);
         notes.finish_turn(&Default::default(), DesignNote::default());
         assert_eq!(notes.entries.len(), 3, "no reason and no change, no entry");
+    }
+
+    /// An entry the agent wrote with a request of its own keeps it, with the agent's name, whether or
+    /// not the turn has an entry of its own; an empty entry is never left.
+    #[test]
+    fn a_reason_with_a_request_of_its_own_stays_an_entry() {
+        let own = DesignNote { at: 3, request: "Remember oak".into(), ..DesignNote::default() };
+        // Save notes off: the turn's entry has no request and no changes.
+        let mut notes = DesignNotes::default();
+        let id = notes.push(own.clone());
+        notes.finish_turn(&[id].into_iter().collect(), DesignNote { at: 7, agent: "Agent".into(), ..DesignNote::default() });
+        assert_eq!(notes.entries, [DesignNote { id, agent: "Agent".into(), ..own.clone() }], "kept, and no empty entry after it");
+
+        // On: the turn's own entry has the message as its request.
+        let mut notes = DesignNotes::default();
+        let id = notes.push(own.clone());
+        let reason = notes.push(DesignNote { text: "3 mm is stiff enough.".into(), ..DesignNote::default() });
+        let turn = DesignNote { at: 7, agent: "Agent".into(), request: "stiffer".into(), added: vec![4], ..DesignNote::default() };
+        notes.finish_turn(&[id, reason].into_iter().collect(), turn);
+        assert_eq!(notes.entries.len(), 2, "{notes:?}");
+        assert_eq!(notes.entries[0], DesignNote { id, agent: "Agent".into(), ..own });
+        assert_eq!((notes.entries[1].request.as_str(), notes.entries[1].text.as_str()), ("stiffer", "3 mm is stiff enough."));
+        assert_eq!(notes.entries[1].added, [4]);
+
+        // A reason emptied again leaves nothing.
+        let mut notes = DesignNotes::default();
+        let id = notes.push(DesignNote::default());
+        notes.finish_turn(&[id].into_iter().collect(), DesignNote { agent: "Agent".into(), request: "why".into(), ..DesignNote::default() });
+        assert!(notes.entries.is_empty(), "{notes:?}");
     }
 
     /// Reasons too long for one text are not cut: those that do not fit stay entries of their own.

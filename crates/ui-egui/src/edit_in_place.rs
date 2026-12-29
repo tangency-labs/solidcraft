@@ -1106,6 +1106,7 @@ pub(crate) fn tick(app: &mut SolveApp) {
     let waiting = app.saving.is_some()
         || app.file_picker.is_some()
         || app.disk_prompt
+        || app.copy_notes.is_some()
         || app.tree.capture_prompt.is_some()
         || app.edit_in_place.finish_after_save.as_deref().is_some_and(|part| crate::save_job::host_path_pending(app, part));
     if !waiting && let Some(part) = app.edit_in_place.finish_after_save.take() {

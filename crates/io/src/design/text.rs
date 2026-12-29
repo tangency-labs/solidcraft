@@ -25,7 +25,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{Cursor, Read};
 
-use serde::de::IgnoredAny;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use sha2::{Digest, Sha256};
 use solidcraft_doc::json_layout::{compact, depth, pretty_within};
 use solidcraft_format::container::digest;
@@ -109,6 +109,148 @@ pub fn design_text(bytes: &[u8]) -> String {
         Ok(text) if serde_json::from_str::<IgnoredAny>(text).is_ok() => laid_out(text, budget(text.len())).0,
         Ok(_) => summary("not JSON and not a SolidCraft container", bytes),
         Err(_) => summary("not text and not a SolidCraft container", bytes),
+    }
+}
+
+/// Whether the design file `bytes` has a property called `key` anywhere: in the design's JSON, in the
+/// other JSON a container holds, or in JSON kept as the text of a string. Told by every property as
+/// it stands in the file, so one that a later property of the same name replaces when the file is
+/// read counts too, and by its name as JSON reads it, whatever escapes it is written with. The design
+/// need not read as one: a damaged file is told too. `None` when it can't be told for certain: a part
+/// doesn't read, or what is there is not the JSON of a design.
+///
+/// Left out are a container's `blobs/` (the payloads the design names) and `cache/`.
+pub fn design_names_property(bytes: &[u8], key: &str) -> Option<bool> {
+    if !is_design_container(bytes) {
+        return NameSearch::of(crate::without_byte_order_mark(bytes), key)?.answer(true);
+    }
+    let mut reader = PackageReader::new(Cursor::new(bytes)).ok()?;
+    let names = reader.indexed_part_names();
+    // An entry the directory doesn't list is a part nobody reads, but still in the file.
+    if bytes.windows(4).filter(|at| *at == b"PK\x03\x04").count() != names.len() {
+        return None;
+    }
+    let (mut design, mut named) = (false, false);
+    for (name, index) in names.iter().filter(|(name, _)| !name.starts_with("blobs/") && !name.starts_with("cache/")) {
+        let part = reader.limited_part_at(*index, part_limit(name)).ok()?;
+        let is_design = name == "document.json";
+        design |= is_design;
+        match NameSearch::of(&part, key) {
+            Some(search) => named |= search.answer(is_design)?,
+            // A plugin's or another version's part need not be JSON.
+            None if name.ends_with(".json") => return None,
+            None => {}
+        }
+    }
+    design.then_some(named)
+}
+
+/// How deep JSON inside a string inside JSON is looked into.
+const MAX_NESTED_TEXTS: usize = 4;
+
+/// Every property name of a JSON text, as it is parsed: nothing of the text is kept, and nothing in it
+/// is passed over, unlike in a `Value`, which keeps only the last of two properties of one name.
+struct NameSearch<'k> {
+    key: &'k str,
+    /// The property is there.
+    named: bool,
+    /// Something could not be looked into.
+    unsure: bool,
+    /// The outermost object has `features`, as a design has.
+    design: bool,
+    depth: usize,
+    /// How many strings this text is inside.
+    nested: usize,
+}
+
+impl<'k> NameSearch<'k> {
+    /// Look through `text`; `None` when it is not JSON.
+    fn of(text: &[u8], key: &'k str) -> Option<Self> {
+        Self::within(text, key, 0)
+    }
+
+    fn within(text: &[u8], key: &'k str, nested: usize) -> Option<Self> {
+        let mut search = Self { key, named: false, unsure: false, design: false, depth: 0, nested };
+        let mut json = serde_json::Deserializer::from_slice(text);
+        (&mut search).deserialize(&mut json).ok()?;
+        json.end().ok()?;
+        Some(search)
+    }
+
+    /// Whether the property is there, of a text that has to be a design's or not.
+    fn answer(&self, of_design: bool) -> Option<bool> {
+        if self.named {
+            return Some(true);
+        }
+        (!self.unsure && (self.design || !of_design)).then_some(false)
+    }
+
+    /// A string can be JSON itself.
+    fn look_into(&mut self, text: &str) {
+        if !text.trim_start().starts_with(['{', '[']) {
+            return;
+        }
+        if self.nested >= MAX_NESTED_TEXTS {
+            self.unsure = true;
+            return;
+        }
+        match Self::within(text.as_bytes(), self.key, self.nested + 1) {
+            Some(inner) => {
+                self.named |= inner.named;
+                self.unsure |= inner.unsure;
+            }
+            // Not JSON, or damaged: the name can stand in it as it is or escaped.
+            None => self.unsure |= text.contains(self.key) || text.contains("\\u"),
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for &mut NameSearch<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, json: D) -> Result<(), D::Error> {
+        json.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut NameSearch<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        self.depth += 1;
+        while let Some(name) = map.next_key::<String>()? {
+            self.named |= name == self.key;
+            self.design |= self.depth == 1 && name == "features";
+            map.next_value_seed(&mut *self)?;
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        self.depth += 1;
+        while seq.next_element_seed(&mut *self)?.is_some() {}
+        self.depth -= 1;
+        Ok(())
+    }
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<(), E> {
+        self.look_into(text);
+        Ok(())
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
     }
 }
 

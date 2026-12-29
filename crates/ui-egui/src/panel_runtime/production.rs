@@ -257,6 +257,7 @@ impl Product {
                 ("new-chat", "ui.agent_chat_new", "new"),
                 #[cfg(not(target_arch = "wasm32"))]
                 ("export-chat", "ui.agent_chat_export", "export"),
+                (SHOW_NOTES, "ui.design_notes_title", "drawing_note"),
                 (DELETE_NOTES, "cmd.design_notes.clear", "delete"),
             ],
             Self::RenderBrowser => vec![
@@ -772,6 +773,7 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
                     app.preferences.agent_follow_opened_tabs = !app.preferences.agent_follow_opened_tabs;
                 }
                 "new-chat" => crate::agent_chat::request_new_chat(app),
+                SHOW_NOTES => crate::design_notes_window::open(app, None),
                 DELETE_NOTES => crate::agent_chat::delete_saved_notes(app),
                 #[cfg(not(target_arch = "wasm32"))]
                 "export-chat" => crate::agent_chat::request_export(&mut app.agent_chat),
@@ -1399,6 +1401,8 @@ pub(crate) const TIMELINE_COLLAPSE: &str = "timeline-collapse";
 pub(crate) const TIMELINE_SETTINGS: &str = "settings";
 /// The side History's ⋯ menu row that lists sketches' projections under them (T-7454).
 pub(crate) const SKETCH_CONTENTS: &str = "sketch-contents";
+/// The Assistant's ⋯ menu row that opens the design's notes (#33142).
+pub(crate) const SHOW_NOTES: &str = "show-notes";
 /// The Assistant's ⋯ menu row that deletes the notes the design keeps (#33142).
 pub(crate) const DELETE_NOTES: &str = "delete-notes";
 

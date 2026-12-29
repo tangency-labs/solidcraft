@@ -7,7 +7,7 @@
 //! by hand, or by the agent during a turn, whose entry then holds it as the reason.
 
 use serde_json::{Value, json};
-use solidcraft_doc::design_notes::{DesignNote, MAX_TEXT_CHARS};
+use solidcraft_doc::design_notes::{DesignNote, MAX_REQUEST_CHARS, MAX_TEXT_CHARS};
 
 use super::CommandSpec;
 use crate::params::bad;
@@ -30,7 +30,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<DesignNotesWritten>)
-        .params("text: what was decided and why (at most 4000 characters), features?: [feature ids it is about] → entry. While the Assistant answers a message, the text becomes the reason in that message's own entry"),
+        .params("text: what was decided and why (at most 4000 characters; may be empty with a request), request?: what was asked (at most 500 characters), features?: [feature ids it is about] → entry. While the Assistant answers a message, the text becomes the reason in that message's own entry; with a request it stays an entry of its own"),
     CommandSpec::new("design_notes.clear", "Delete Saved Notes", crate::checked!("design_notes.clear", clear))
         .icon("delete")
         .contract(&CLEAR)
@@ -58,7 +58,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("edit")
         .contract(&UPDATE)
         .output(output_schema_for::<DesignNotesWritten>)
-        .params("id, text?: what was decided and why (at most 4000 characters), request?: what was asked, features?: [feature ids it is about] → entry. What is left out stays; the features and parameters the turn changed always stay"),
+        .params("id, text?: what was decided and why (at most 4000 characters; empty takes it out, of a note that still has a request, changes or features), request?: what was asked (at most 500 characters), features?: [feature ids it is about] → entry. What is left out stays; the features and parameters the turn changed always stay"),
 ];
 
 /// Turn recording on or off, or read it. Setting what it already is changes nothing (no undo step).
@@ -87,7 +87,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "design_notes.clear";
     let DesignNotesClearParams {} = none(CMD, p)?;
-    let deleted = if s.doc.design_notes.entries.is_empty() { 0 } else { s.doc_mut().design_notes.clear() };
+    let deleted = if s.doc.has_saved_notes() { s.doc_mut().clear_saved_notes() } else { 0 };
     serde_json::to_value(DesignNotesCleared { deleted, on: s.doc.design_notes.record }).map_err(|e| bad(CMD, e.to_string()))
 }
 
@@ -95,11 +95,15 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
 /// when its turn ends.
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "design_notes.add";
-    let DesignNotesAddParams { text, features } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
-    let text = reason(CMD, &text)?;
+    let DesignNotesAddParams { text, request, features } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    if text.trim().is_empty() && request.trim().is_empty() {
+        return Err(bad(CMD, "text is empty"));
+    }
+    whole(CMD, "text", &text, MAX_TEXT_CHARS)?;
+    whole(CMD, "request", &request, MAX_REQUEST_CHARS)?;
     let about = linked(CMD, s, features, &[])?;
     let at = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let id = s.doc_mut().design_notes.push(DesignNote { at, text, about, ..DesignNote::default() });
+    let id = s.doc_mut().design_notes.push(DesignNote { at, text, request, about, ..DesignNote::default() });
     written(CMD, s, id)
 }
 
@@ -110,7 +114,8 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(was) = s.doc.design_notes.entries.iter().find(|e| e.id == id).cloned() else {
         return Err(bad(CMD, format!("there is no note {id}")));
     };
-    let text = text.map(|t| reason(CMD, &t)).transpose()?;
+    whole(CMD, "text", text.as_deref().unwrap_or_default(), MAX_TEXT_CHARS)?;
+    whole(CMD, "request", request.as_deref().unwrap_or_default(), MAX_REQUEST_CHARS)?;
     // What the turn changed is listed as such already.
     let about = features.map(|f| linked(CMD, s, f.into_iter().filter(|id| !was.changed(*id)).collect(), &was.about)).transpose()?;
     let mut notes = s.doc.design_notes.clone();
@@ -120,6 +125,9 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         note.about = about.unwrap_or_else(|| std::mem::take(&mut note.about));
     });
     if notes != s.doc.design_notes {
+        if notes.entries.iter().any(|e| e.id == id && says_nothing(e)) {
+            return Err(bad(CMD, "text is empty, and the note has nothing else: delete it with design_notes.delete"));
+        }
         s.doc_mut().design_notes = notes;
     }
     written(CMD, s, id)
@@ -140,24 +148,32 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(DesignNotesDeleted { deleted, entries: s.doc.design_notes.entries.len() }).map_err(|e| bad(CMD, e.to_string()))
 }
 
-/// A note's text, without the space around it: a note says something.
-fn reason(cmd: &str, text: &str) -> Result<String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(bad(cmd, "text is empty"));
-    }
-    whole(cmd, text)?;
-    Ok(text.to_owned())
+/// Whether a note has nothing to read: no text, no request, no change and no feature it is about.
+fn says_nothing(note: &DesignNote) -> bool {
+    note.text.is_empty() && note.request.is_empty() && note.about.is_empty() && !note.has_changes()
 }
 
-/// Refuse a text longer than a note keeps: it is never cut without a word.
-fn whole(cmd: &str, text: &str) -> Result<()> {
-    let length = text.trim().chars().count();
-    if length > MAX_TEXT_CHARS {
-        return Err(bad(
-            cmd,
-            format!("text has {length} characters and a note holds at most {MAX_TEXT_CHARS}: shorten it, or write it as several notes"),
-        ));
+/// Put the design back to `doc` as a cancelled sketch or mode does, with the notes as they are now:
+/// a note is about the design's history, not part of what is cancelled (#33142). The step that
+/// Undo of the cancel goes back to holds the same notes.
+pub(super) fn restore_design(s: &mut Session, doc: std::sync::Arc<solidcraft_doc::Document>) {
+    let left = std::mem::replace(&mut s.doc, doc);
+    if left.design_notes != s.doc.design_notes {
+        s.doc_mut().design_notes = left.design_notes.clone();
+    }
+    // Nor do a newer version's notes, kept unread, come back once they were taken out.
+    let unread = |doc: &solidcraft_doc::Document| doc.has_saved_notes_beside(&doc.design_notes.entries);
+    if unread(&s.doc) && !unread(&left) {
+        s.doc_mut().leave_out_saved_notes(&left.design_notes.entries);
+    }
+}
+
+/// Refuse a text or request (`what`) longer than a note keeps: it is never cut without a word. (The
+/// message a turn answers is not given by anyone here: the turn's entry shortens it.)
+fn whole(cmd: &str, what: &str, given: &str, most: usize) -> Result<()> {
+    let length = given.trim().chars().count();
+    if length > most {
+        return Err(bad(cmd, format!("{what} has {length} characters and a note holds at most {most}: shorten it, or write it as several notes")));
     }
     Ok(())
 }

@@ -13,6 +13,9 @@ fn schemas_and_the_key_check_agree() {
     let keys =
         ["also_export", "cache", "cache_level", "compression", "format", "linked_bodies", "overwrite", "path", "preview", "sign", "signing_key"];
     assert_keys(input_schema_for::<SaveParams>(), &keys);
+    // Only a copy can be written without the design's saved notes (#33142).
+    let mut keys = keys.to_vec();
+    keys.insert(keys.partition_point(|key| *key < "design_notes"), "design_notes");
     assert_keys(input_schema_for::<SaveAsParams>(), &keys);
 }
 

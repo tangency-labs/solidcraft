@@ -233,3 +233,22 @@ fn assemble_cancel_puts_back_moves_not_captured() {
     assert_eq!(origin(&s, free), [0.0, 0.0, 0.0], "Cancel takes the move back");
     assert!(s.pending_moves.is_empty());
 }
+
+/// #33142: a note written in the mode stays when the mode is cancelled; Undo of the cancel brings the
+/// drag back, with the same note.
+#[test]
+fn assemble_cancel_keeps_the_design_notes_written_in_it() {
+    let (mut s, free) = two_parts();
+    let steps = s.undo.len();
+    run(&mut s, "assemble.begin", json!({}));
+    drag(&mut s, free, [0.0, 10.0, 0.0]);
+    run(&mut s, "design_notes.add", json!({"text": "10 mm clears the base."}));
+    let notes = s.doc.design_notes.clone();
+    run(&mut s, "assemble.cancel", json!({}));
+    assert_eq!((origin(&s, free), &s.doc.design_notes), ([0.0, 0.0, 0.0], &notes));
+    assert_eq!(s.undo.len(), steps + 1, "one step");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((origin(&s, free), &s.doc.design_notes), ([0.0, 10.0, 0.0], &notes));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((origin(&s, free), &s.doc.design_notes), ([0.0, 0.0, 0.0], &notes));
+}

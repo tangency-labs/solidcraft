@@ -37,6 +37,10 @@ pub struct SendToAppParams {
     /// Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_overwrite: Option<bool>,
+    /// For `sc`: keep the design's saved notes, which hold the requests typed to the Assistant, in
+    /// the copy. false leaves them out of it; the open design keeps them. Default: true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_notes: Option<bool>,
     /// Milliseconds to wait for the app to end, 0 to 10000. An app that ends within that time has
     /// its exit code in the reply, and a non-zero one in `app_error`; one that is still running is
     /// left running. Default: 0 (do not wait).
