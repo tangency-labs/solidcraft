@@ -1255,15 +1255,9 @@ fn a_split_low_wall_s_foot_round_keeps_no_ledge_with_or_without_a_hole() {
                     json!({"faces": [[3.0, y, 0.0]], "body": "P", "plane": {"origin": [0.0, y, 0.0], "normal": [0.0, 1.0, 0.0]}}),
                 );
             }
-            let res = s.execute("solid.fillet", &json!({"edges": [[3, 0, 0]], "radius": r}));
-            if dy == 0.0 || dy.abs() <= 4e-5 || dy < 0.0 {
-                res.unwrap_or_else(|e| panic!("h={h} r={r} dy={dy}: {e}"));
-                let got = volume(&mut s);
-                assert!((got - expected_sized).abs() < 1e-3, "h={h} r={r} dy={dy}: {got} against {expected_sized}");
-            } else if res.is_ok() {
-                let got = volume(&mut s);
-                assert!((got - expected_sized).abs() < 1e-3, "h={h} r={r} dy={dy}: {got} against {expected_sized} (must not leave a ledge)");
-            }
+            s.execute("solid.fillet", &json!({"edges": [[3, 0, 0]], "radius": r})).unwrap_or_else(|e| panic!("h={h} r={r} dy={dy}: {e}"));
+            let got = volume(&mut s);
+            assert!((got - expected_sized).abs() < 1e-3, "h={h} r={r} dy={dy}: {got} against {expected_sized}");
         }
     }
 }

@@ -1038,21 +1038,21 @@ fn carried_on_round(
             Ok(solidcore_ops::OverHoles::No) => {}
             Err(f) => return Err(carried_on_failure(failed_step(f))),
         }
-        // A rolling round never carries on a flat face whose entire contact line lies past a
-        // sharp far edge (`Raised::wholly_past_ledge` with a planar other face and no smooth turn):
-        // carrying that low wall on builds an unrolled quarter-circle and chops it off square into
-        // a flat ledge instead of rolling over the rim (or refusing).
-        let mut no_ledge = Vec::with_capacity(keep_found.len());
+        // Try faces that hold the round without cutting it off square into a flat ledge first (so
+        // carrying a split floor lets the round roll over a low wall), keeping `wholly_past_ledge`
+        // faces as the fallback when no other face builds (e.g. a wall whose curved or slotted top
+        // cannot roll over, #39163).
+        let (mut no_ledge, mut past_ledge) = (Vec::with_capacity(keep_found.len()), Vec::new());
         for c in keep_found {
-            let skip =
+            let ledge =
                 c.other.is_some() && c.turn.is_none() && c.other_turns.is_none() && solidcore_ops::CarryOnOps::raised(&steps, &c)?.wholly_past_ledge;
-            if !skip {
+            if ledge {
+                past_ledge.push(c);
+            } else {
                 no_ledge.push(c);
             }
         }
-        if no_ledge.is_empty() {
-            return Ok(None);
-        }
+        no_ledge.extend(past_ledge);
         keep_found = no_ledge;
     }
     carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside), blend)
@@ -1484,10 +1484,15 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
 
     fn carried_face_survives(&self, c: &solidcore_ops::CarriedFace, joined: &Traced, history: bool) -> Result<bool> {
         if history {
-            return Ok(joined
-                .body
-                .history()
-                .is_some_and(|h| h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face }))));
+            let Some(h) = joined.body.history() else { return Ok(false) };
+            if h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face })) {
+                return Ok(true);
+            }
+            let raised = solidcore_ops::CarryOnOps::raised(self, c)?;
+            return Ok(h
+                .faces
+                .iter()
+                .any(|f| raised.faces.iter().any(|&face| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face }))));
         }
         let what = "checking the carried face";
         let jform = joined.body.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
