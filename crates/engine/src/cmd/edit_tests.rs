@@ -8147,6 +8147,81 @@ fn a_file_inserted_beside_a_suppressed_one_shares_its_bodys_name_and_material() 
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// #42560: a design inserted without its components: its body has the name, the material and the
+/// mass of its own design, not the settings of a body of that name that a Remove or a Combine took.
+/// The one that is gone moves aside with them, or the new one is numbered where it can't.
+#[test]
+fn an_inserted_design_does_not_start_in_the_material_of_a_body_that_is_gone() {
+    for own in ["Default", "Brass"] {
+        let (dir, path) = file_in_own_folder(&format!("design-{own}"), "Spacer.sc");
+        let mut part = Session::default();
+        small_box(&mut part, "Spacer", 0.0);
+        if own != "Default" {
+            run(&mut part, "material.assign", json!({"bodies": ["Spacer"], "material": own}));
+        }
+        let in_part = weighed(&mut part, "Spacer");
+        assert!(in_part.0 == own && in_part.1 > 0.7, "{in_part:?}");
+        run(&mut part, "file.save_as", json!({"path": path, "cache": false}));
+        let insert = |s: &mut Session| run(s, "component.insert_design", json!({"path": path, "structure": false}))["created_bodies"].clone();
+        for (used_up, stuck) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut s, taker) = spacer_gone(used_up);
+            if stuck {
+                let other = small_box(&mut s, "Other", 100.0)["feature"].clone();
+                run(&mut s, "timeline.suppress", json!({"features": [other], "suppressed": true}));
+            }
+            let (new, old) = if stuck { ("Spacer (2)", "Spacer") } else { ("Spacer", "Spacer (old)") };
+            let case = format!("{own}, used up {used_up}, stuck {stuck}");
+            let base = weighed(&mut s, "Base");
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            assert_eq!(insert(&mut s), json!([new]), "{case}");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "{case}: one undo step");
+            run(&mut s, "edit.redo", json!({}));
+            for s in [&mut reopened(&s), &mut s] {
+                assert_eq!(weighed(s, new), in_part, "{case}");
+                assert_eq!(weighed(s, "Base"), base, "{case}");
+            }
+            run(&mut s, "timeline.delete", json!({"feature": taker}));
+            assert_eq!(weighed(&mut s, old), ("Steel".to_string(), 0.0), "{case}");
+            assert_eq!(weighed(&mut s, new), in_part, "{case}");
+            assert_no_errors(&s);
+        }
+        // Inserted and removed again and again: a script finds the body by the same name.
+        let mut s = Session::default();
+        for _ in 0..3 {
+            assert_eq!(insert(&mut s), json!(["Spacer"]), "{own}");
+            assert_eq!(weighed(&mut s, "Spacer"), in_part, "{own}");
+            run(&mut s, "solid.remove", json!({"bodies": ["Spacer"]}));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// #42560: the first mesh body a linked design gets, brought by Update Links, does not start in the
+/// material of a removed body of its name.
+#[test]
+fn a_links_first_mesh_body_does_not_start_in_the_material_of_a_removed_body() {
+    let (dir, path) = file_in_own_folder("link-mesh", "Part.sc");
+    let scan = dir.join("Scan.stl").to_string_lossy().to_string();
+    small_boxes_file("file.export_stl", &scan, &["Scan".to_string()]);
+    let mut part = Session::default();
+    small_box(&mut part, "Plug", 0.0);
+    run(&mut part, "file.save_as", json!({"path": path, "cache": false}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path, "structure": false}));
+    small_box(&mut s, "Scan", 60.0);
+    steel_without_mass(&mut s, "Scan");
+    run(&mut s, "solid.remove", json!({"bodies": ["Scan"]}));
+    run(&mut part, "file.insert_mesh", json!({"path": scan}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(live_names(&s), ["Plug", "Scan (2)"]);
+    let (material, mass) = weighed(&mut s, "Scan (2)");
+    assert!(material == "Default" && (mass - 0.774).abs() < 1e-6, "{material}, {mass} g");
+    assert_no_errors(&s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #42482: with nothing kept for the body that is gone, the file's body takes its name as before.
 #[test]
 fn a_file_inserted_again_keeps_its_bodys_name_when_nothing_is_kept_for_it() {

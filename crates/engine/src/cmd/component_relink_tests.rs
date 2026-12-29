@@ -2516,6 +2516,33 @@ fn relink_of_one_placement_preserves_rectangular_circular_and_mirror_copies() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// #42560: the same where the old design's body is removed after the pattern: the insert moves it
+/// aside, and the pattern still follows to the new design's body.
+#[test]
+fn relink_of_one_placement_retargets_the_pattern_of_a_removed_body() {
+    let dir = folder("placement-removed-body");
+    let (original, taller) = (dir.join("original.solidcraft"), dir.join("taller.solidcraft"));
+    for (path, height) in [(&original, 10), (&taller, 20)] {
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": height, "corner": [0,0,0], "body_name": "Block"}));
+        run(&mut part, "file.save", json!({"path": path}));
+    }
+    let mut s = Session::default();
+    let insert = |x: u32| json!({"path": original, "reuse": true, "structure": false, "translate": [x, 0, 0]});
+    let first = run(&mut s, "component.insert_design", insert(20));
+    run(&mut s, "component.insert_design", insert(120));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 25}));
+    run(&mut s, "solid.remove", json!({"bodies": ["Block"]}));
+    // The pattern's copy is left.
+    assert!((volume(&mut s) - 1000.0).abs() < 1e-3, "before: {}", volume(&mut s));
+    run(&mut s, "component.relink", json!({"component": first["component"], "occurrence": first["occurrence"], "path": taller}));
+    let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    // The new body and its copy, 2,000 mm³ each.
+    assert!((volume(&mut s) - 4000.0).abs() < 1e-3, "after: {}", volume(&mut s));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// #21378: relinking a placement to a design that is already linked later in the timeline moves
 /// that reused Import earlier without renumbering existing bodies, and multi-body relinks
 /// retarget matched bodies while warning about genuinely removed ones.

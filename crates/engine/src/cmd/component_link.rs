@@ -5331,6 +5331,12 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(parent) = p.get("parent") {
         create["parent"] = parent.clone();
     }
+    if !structure {
+        // As for an inserted STEP file: a body that is gone and keeps settings under one of these
+        // names moves aside with them (#42560).
+        let names = sf.body_names.iter().cloned().chain(meshes.iter().map(|m| m.name.clone()));
+        super::file::import::move_gone_bodies_aside(s, names);
+    }
     let made = super::component::new_component(s, &create)?;
     let comp = made["component"].as_u64().ok_or_else(|| bad(cmd, "the component was not created"))?;
     let occ = made["occurrence"].as_u64();
@@ -5344,8 +5350,10 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     // the component and frame of its name: number the new bodies past such a name (#30982). The
     // link keeps the file's own names (`source_names`), which Update Links matches bodies by.
     // A link that keeps the design's components also writes such a record for each of its
-    // bodies, which would move an older body of the same name that has none.
-    let held = if structure { stored_body_names(&s.doc) } else { Default::default() };
+    // bodies, which would move an older body of the same name that has none. A link in one
+    // component passes over the names bodies that are gone still keep a material or a mass setting
+    // under, as its bodies would start in them (#42560).
+    let held = if structure { stored_body_names(&s.doc) } else { super::file::import::kept_by_gone_bodies(s).into_iter().collect() };
     super::file::import::avoid_stale_body_names(s, &sf.kind, Some(&sf.import), &[], &held, &mut sf.body_names);
     // The names the solid bodies will have, which the mesh bodies' names must be numbered past.
     let solid_names: Vec<String> = match &sf.kind {
@@ -7237,7 +7245,8 @@ fn set_link_meshes(s: &mut Session, comp: u64, link: &DesignLink, name: &str, fi
         }
         None => {
             // The link's first mesh bodies: no body there now is renamed.
-            let held = if link.tree.is_some() { stored_body_names(&s.doc) } else { Default::default() };
+            let held =
+                if link.tree.is_some() { stored_body_names(&s.doc) } else { super::file::import::kept_by_gone_bodies(s).into_iter().collect() };
             let made = add_link_meshes(s, comp, name, file, meshes)?;
             if let Some(mesh) = made {
                 number_new_link_meshes(s, mesh, &[], &held);
@@ -8764,9 +8773,10 @@ fn relink_placement(
     let failing_before: std::collections::BTreeSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
     let warned_before: std::collections::BTreeSet<u64> = s.model.results.iter().filter(|r| r.warning.is_some()).map(|r| r.id).collect();
     let old_mesh_feature = link_mesh_feature(s, comp, link).map(|(id, _)| id);
+    let made = insert_design(s, &insert)?;
+    // Read now: the insert can move a removed body of the old link aside, under another name.
     let old_solid_bodies = linked_body_entries(s, link.feature);
     let old_mesh_bodies = old_mesh_feature.map(|id| linked_body_entries(s, id)).unwrap_or_default();
-    let made = insert_design(s, &insert)?;
     let linked = made["component"].as_u64().ok_or_else(|| bad(cmd, "the linked component was not created"))?;
     if s.doc.links.get(&linked).and_then(selected_configuration) != configuration {
         return Err(bad(cmd, "the selected configuration changed while relinking; try again"));
