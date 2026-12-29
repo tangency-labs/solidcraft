@@ -685,6 +685,18 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   face's chart seam split off past the neighbours' offsets, nearer the edge's middle than the
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
   by that curve.
+  Where the faces are tangent at both of the edge's ends and only part between (a loft's faces
+  between two sections), the two offsets' intersection has a node at each end, and the marched
+  curve can be a scrap at one end or run off on the other branch. If the two offsets meet at both
+  ends and no curve found runs between them (it may end a little off an end, where the edge's two
+  offsets still lie on each other), the mitre is solved from the edge instead
+  (`offset_geometry_creation/mitre.rs`): at each station, the point both offsets share next to
+  the edge's own two offset points. Where the faces turn from meeting outward to meeting inward
+  inside the edge, their offsets are nearly tangent there too, and across the edge that point is
+  only as certain as the offsets over the small angle between them; the curve between two stations
+  is therefore measured by its height off both offsets, not by its distance from the next station.
+  It is trimmed as a tangent edge is, and taken only where `curve_on_surfaces` proves it within the
+  edge's tolerance of both offsets.
 - **An edge ending where its two faces touch** (`run_through_contacts`,
   `offset_geometry_creation/contact_branches.rs`; only in a shell's second try, "The rules for a
   touching wall" below): the faces cross along the edge but are tangent

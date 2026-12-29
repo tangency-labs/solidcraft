@@ -10897,14 +10897,15 @@ fn sheet_thickens(b: &Body, points: &[[f64; 3]], t: f64, want: f64, counts: [usi
 ///
 /// The volume is the two slabs, with the square `t` x `t` along the crease added outside and
 /// counted once inside. Inside, the floor's side runs on into the wall's back, and the wall
-/// stands on the floor's new top. Outside each end of the wall has its triangle.
+/// stands on the floor's new top. Outside, the triangle at each end of the wall lies in the plane of
+/// that end and is part of its face.
 #[test]
 fn a_wall_on_a_part_of_a_floors_side_thickens_to_both_sides() {
     all_fixes();
     let floor = make_box([0.0, 0.0, -10.0], [50.0, 50.0, 10.0]).unwrap();
     for ([from, to], inside, outside) in [
-        ([10.0, 40.0], [12, 28, 18], [14, 30, 18]),
-        ([0.0, 20.0], [10, 23, 15], [11, 24, 15]),
+        ([10.0, 40.0], [12, 28, 18], [12, 28, 18]),
+        ([0.0, 20.0], [10, 23, 15], [10, 23, 15]),
     ] {
         let length = to - from;
         let post = make_box([50.0, from, -10.0], [10.0, length, 20.0]).unwrap();
@@ -11024,7 +11025,7 @@ fn a_wall_that_ends_where_the_floor_bends_thickens_to_both_sides() {
         let inside = slabs + ring(10.0 - t) - t * t * 50.0;
         let outside = slabs + ring(10.0 + t) + t * t * 50.0;
         sheet_thickens(&b, &points, t, inside, [12, 27, 17]);
-        sheet_thickens(&b, &points, -t, outside, [13, 28, 17]);
+        sheet_thickens(&b, &points, -t, outside, [12, 27, 17]);
     }
 }
 
