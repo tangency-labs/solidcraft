@@ -111,7 +111,7 @@ impl PlacementCell {
 type CamCurves = Vec<Vec<Vec3>>;
 
 /// A body in the evaluated model.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ModelBody {
     /// Physical round-member data, valid only for the exact shape it certifies.
     pub(crate) round_member: Option<Arc<crate::frame_cope::CertifiedMember>>,
@@ -419,6 +419,13 @@ const CUTS_KEPT: usize = 2;
 
 /// Sections a body remembers: a drawing's section views and the one being moved.
 const SECTIONS_KEPT: usize = 2;
+
+/// Its name, the feature that made it, and its body in short: not its caches or its geometry.
+impl std::fmt::Debug for ModelBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelBody").field("name", &self.name).field("feature", &self.feature).field("body", &self.body).finish_non_exhaustive()
+    }
+}
 
 impl ModelBody {
     /// This body, an operand of the feature being evaluated, cut (`bop`) by `tools` in turn;

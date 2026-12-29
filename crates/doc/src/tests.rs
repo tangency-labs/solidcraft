@@ -11974,3 +11974,15 @@ fn parameters_import_from_a_csv_saved_on_a_mac() {
     let names = doc.import_params("name,unit,expression,comment\rwidth,mm,12 mm,\rheight,mm,width * 2,\r").unwrap();
     assert_eq!(names, ["width", "height"]);
 }
+
+/// A failing test or a log prints a body in a line, however large it is.
+#[test]
+fn a_body_prints_its_counts_and_measured_volume_not_its_geometry() {
+    let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+    let body = ModelBody::new("Block".into(), block, 7);
+    let short = format!("{body:?}");
+    assert!(short.starts_with("ModelBody { name: \"Block\", feature: 7, body: Body { faces: 6, edges: 12"), "{short}");
+    let volume = solidcraft_kernel::measure(&body.body).unwrap().volume;
+    let measured = format!("{body:?}");
+    assert!(measured.contains(&format!("volume: {volume:?}")) && measured.len() < 200, "{measured}");
+}

@@ -58,7 +58,7 @@ pub trait BodyQueries {
 /// A B-rep body is an scx body ([`crate::scx::ScxBody`]) held behind [`HeldBody`]; kernel code
 /// reaches it through [`Body::scx`]. Faces, edges and vertices are numbered by their position in
 /// scx's live id order ([`crate::scx::Ids`]), which history, naming and meshes use.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Body {
     /// The body as its kernel holds it. `None` for a mesh body.
     pub(crate) held: Option<std::sync::Arc<dyn HeldBody>>,
@@ -207,6 +207,21 @@ pub struct FaceOrderTies {
     pub loops: usize,
     /// How many edge uses its loops have.
     pub edges: usize,
+}
+
+/// How many faces and edges, and the volume (mm³) where it was measured already: never the geometry,
+/// which made one failing test's message 3.6 GB.
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let volume = self.volume.try_lock().ok().and_then(|v| *v);
+        let volume = volume.or_else(|| self.mass.try_lock().ok().and_then(|m| (*m).map(|(volume, ..)| volume)));
+        let mut out = f.debug_struct(if self.is_mesh() { "MeshBody" } else { "Body" });
+        out.field("faces", &self.face_count()).field("edges", &self.edge_count());
+        if let Some(volume) = volume {
+            out.field("volume", &volume);
+        }
+        out.finish()
+    }
 }
 
 impl Body {
