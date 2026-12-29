@@ -1003,6 +1003,9 @@ fn classify_rays(cylinders: &[(Point3, Vec3, f64)], point: Point3, tol: f64) -> 
 enum RayGrade {
     /// The hit settles it.
     Settled,
+    /// The ray meets nothing and passes no edge: its start is outside, unless an edge or vertex
+    /// hit before it says otherwise ([`region_from_rays`]).
+    Missed,
     /// A hit on an edge or a vertex, with no edge passed before it.
     Boundary,
     /// Any other hit.
@@ -1013,15 +1016,27 @@ enum RayGrade {
 /// ([`BrepQuery::ray_hit_is_certain`]), so the next ray is fired; for a point that no ray
 /// settles the first such hit that passed no other edge answers, and without one the first
 /// uncertain hit, so that no body that could be classified is refused.
+///
+/// A ray that meets nothing settles it too, except where that first edge or vertex hit found
+/// another region: one of the two is then wrong, and it can be the miss (solidcraft#42727: from
+/// inside a hollowed cone, just under the seam of its rim's round). The next ray that settles it
+/// answers then, or a second miss.
 fn region_from_rays(
     rays: impl IntoIterator<Item = (Vec3, Vec3)>,
     mut fire: impl FnMut(Vec3) -> Result<Option<(Option<RegionId>, RayGrade)>>,
 ) -> Result<RegionId> {
     let (mut boundary, mut uncertain) = (None, None);
+    let mut missed = false;
     for (forward, backward) in rays {
         for direction in [forward, backward] {
             match fire(direction)? {
                 Some((Some(region), RayGrade::Settled)) => return Ok(region),
+                Some((Some(region), RayGrade::Missed)) => {
+                    if missed || boundary.is_none_or(|b| b == region) {
+                        return Ok(region);
+                    }
+                    missed = true;
+                }
                 Some((found, RayGrade::Boundary)) => boundary = boundary.or(found),
                 Some((found, _)) => uncertain = uncertain.or(found),
                 None => {}
@@ -2228,7 +2243,8 @@ impl<'a> BrepQuery<'a> {
     /// when that fails), then `+y`/`-y`, then `+z`/`-z`, then four oblique lines in both
     /// directions. Only a transverse hit in a face's interior, or a ray with no hit,
     /// settles a region, and only where the ray passes no edge within its tolerance before
-    /// that hit. A boundary hit can be a near miss snapped onto an edge or vertex, whose
+    /// that hit. A ray with no hit that contradicts an edge or vertex hit before it waits for
+    /// one more. A boundary hit can be a near miss snapped onto an edge or vertex, whose
     /// sectors need not contain the original ray. Ambiguous rays are passed over; the first
     /// one's region answers only where none of the fourteen rays settles it. The point's
     /// tolerance is used for the boundary test at the origin; remote ray solves use the
@@ -2418,7 +2434,11 @@ impl<'a> BrepQuery<'a> {
             // A ray that passes an edge before its hit is not certain (solidcraft#29727): it can
             // slip between the edge's faces, and miss the body's boundary there.
             let grade = if self.ray_hit_is_certain(k, target.mutable()?, hit, direction, ray_tol)? {
-                RayGrade::Settled
+                if hit.object().is_none() {
+                    RayGrade::Missed
+                } else {
+                    RayGrade::Settled
+                }
             } else if matches!(
                 hit.object(),
                 Some(EntityRef::Edge(_) | EntityRef::Vertex(_))
@@ -3623,6 +3643,40 @@ mod tests {
                 none.unwrap_err().query_failure(),
                 Some(&QueryFailure::RegionNotFound)
             );
+        }
+    }
+
+    /// A miss after an edge or vertex hit that found another region waits for one more ray that
+    /// settles it, or a second miss; any other miss answers at once.
+    #[test]
+    fn a_miss_after_an_edge_hit_that_disagrees_waits_for_another_ray() {
+        use RayGrade::{Boundary, Missed, Settled, Uncertain};
+        type Hits<'a> = &'a [(RegionId, RayGrade)];
+        let (outside, inside) = (RegionId::from_index(0), RegionId::from_index(1));
+        // the hits in the order of the rays, the last one repeated; the answer and the rays fired
+        let cases: [(Hits<'_>, RegionId, usize); 5] = [
+            (
+                &[(inside, Boundary), (outside, Missed), (inside, Settled)],
+                inside,
+                3,
+            ),
+            (&[(inside, Boundary), (outside, Missed)], outside, 3),
+            (
+                &[(inside, Boundary), (outside, Missed), (outside, Uncertain)],
+                inside,
+                14,
+            ),
+            (&[(outside, Boundary), (outside, Missed)], outside, 2),
+            (&[(outside, Missed)], outside, 1),
+        ];
+        for (hits, answer, rays) in cases {
+            let mut fired = 0;
+            let region = region_from_rays(classify_rays(&[], Point3::ZERO, 1e-5), |_| {
+                let (region, grade) = hits[fired.min(hits.len() - 1)];
+                fired += 1;
+                Ok(Some((Some(region), grade)))
+            });
+            assert_eq!((region.unwrap(), fired), (answer, rays), "{hits:?}");
         }
     }
 
