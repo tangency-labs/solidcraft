@@ -6078,6 +6078,7 @@ name = "scx-blend"
 version = "0.2.0"
 dependencies = [
  "scx-algo",
+ "scx-base",
  "scx-bodyq",
  "scx-boolean",
  "scx-brep",
@@ -6164,7 +6165,7 @@ dependencies = [
 
 [[package]]
 name = "scx-cadir-model"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "scx-check"

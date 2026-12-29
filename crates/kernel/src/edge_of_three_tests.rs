@@ -57,12 +57,16 @@ fn extend_says_the_edge_joins_three_faces_and_still_extends_the_ribs_top() {
     assert!((area - 10700.0).abs() < 1e-6, "{area}");
 }
 
-/// scx builds no such solid yet, either way or on both sides; the refusal says which edge.
+/// Half to each side a T has one wall (scx PF7243): the floor 80 x 100 x 2, and the rib 2 thick from the
+/// floor's top at 1 up to 22: 16000 + 4200. To one side it isn't said which side the rib grows to: refused.
 #[test]
-fn thicken_says_the_sheet_has_an_edge_that_joins_three_faces() {
+fn a_tee_is_thickened_half_to_each_side_only() {
     let t = tee();
-    for (thickness, symmetric) in [(2.0, false), (-2.0, false), (2.0, true)] {
-        let why = why("thicken", crate::thicken(&t, thickness, symmetric));
-        assert!(why.contains("an edge that joins three faces"), "{why}");
+    let both = crate::thicken(&t, 2.0, true).unwrap();
+    let volume = crate::measure(&both).unwrap().volume;
+    assert!((volume - 20200.0).abs() < 1e-6, "{volume}");
+    for thickness in [2.0, -2.0] {
+        let why = why("thicken", crate::thicken(&t, thickness, false));
+        assert!(why.contains("three or more faces meet in an edge") && why.contains("Unstitch"), "{why}");
     }
 }

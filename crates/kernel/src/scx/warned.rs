@@ -255,6 +255,12 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
             let place = edge_place(on, w.entity, sites);
             format!("the {what}: Run On changed nothing at {place}: the part goes on past no end of the picked edges, so the shape is the same without it")
         }
+        // The rib of a sheet lower than the wall on the floor it stands on (scx PF7243): the solid is right.
+        WarningKind::PartInsideWall { reach } => format!(
+            "the {what}: {} of the sheet lies wholly inside the wall made on the faces beside it, {} mm to that side, so nothing of it stands out",
+            face(on, w.entity, sites),
+            trimmed_mm(reach.mm())
+        ),
         // The quiet ones, and what a later scx adds.
         other => {
             let name = format!("{other:?}");

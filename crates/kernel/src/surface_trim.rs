@@ -535,7 +535,11 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
         Ok((body_of(k)?, face))
     };
     let dir = XVec3::new(along.x, along.y, along.z);
-    let found = with_cx(|cx| scx_prismatic::prism_to_next(&from.body, dir, &breps, cx));
+    // The prism's caps are square to its way: the sketch's plane and the same plane carried along it.
+    let found = with_cx(|cx| {
+        let ends = scx_prismatic::PrismEnds::square(&from.body, dir, cx)?;
+        scx_prismatic::prism_to_next(&from.body, &ends, dir, &breps, cx)
+    });
     let next = match found {
         Ok(next) => next,
         Err(FeatureError::Op { cause, .. }) => {
@@ -547,9 +551,14 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
                 UpToCause::Mixed => Ok(ToNextEnd::Mixed),
                 UpToCause::Cancelled => Err(crate::watch::cancelled_error("extrude To Next")),
                 UpToCause::Boolean(e) => Err(crate::scx::ops::boolean::boolean_error(NAME, &e)),
-                UpToCause::Direction | UpToCause::NoStops | UpToCause::TooManyBodies(_) | UpToCause::NoStartCap | UpToCause::Reach(_) => {
-                    Err(KernelError::Invalid(format!("{NAME}: {cause:?}")))
-                }
+                UpToCause::Direction
+                | UpToCause::NoStops
+                | UpToCause::TooManyBodies(_)
+                | UpToCause::NoStartCap
+                | UpToCause::NoFarCap
+                | UpToCause::NotOfPrism
+                | UpToCause::StartIsFar { .. }
+                | UpToCause::Reach(_) => Err(KernelError::Invalid(format!("{NAME}: {cause:?}"))),
                 other => Err(KernelError::Failed(format!("{NAME}: {other:?}"))),
             };
         }

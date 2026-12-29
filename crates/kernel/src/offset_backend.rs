@@ -8,7 +8,7 @@ use scx_brep::FaceId;
 use scx_brep::op::WarningKind;
 use scx_num::error::ErrorKind;
 use scx_num::units::Length;
-use scx_offset::{Join, OffsetError, OffsetFacesError, OffsetSurfaceError, OffsetUnsupported, Part, Thicken, WallLimit};
+use scx_offset::{Join, OffsetError, OffsetFacesError, OffsetSurfaceError, OffsetUnsupported, Part, SheetWhy, Thicken, WallLimit};
 use solidcraft_values::Vec3;
 
 use crate::body::Body;
@@ -111,8 +111,17 @@ pub(crate) fn refused_on(b: Option<&Body>, op: &str, wall: Option<f64>, e: Offse
             "{op}: the face would move past the curved face beside it; keep the distance below {} mm in magnitude",
             mm(largest.mm())
         )),
-        // scx thickens no sheet with an edge of three faces or more (`SheetWhy::Edge`), whichever
-        // place it names first: said so, at that edge.
+        // An edge of three faces or more that scx does not join the walls at (scx PF7243), and why.
+        OffsetError::Unsupported(OffsetUnsupported::Sheet(SheetWhy::Shared { edge, why })) if op == "thicken" => {
+            let said = format!("not supported yet: {op}: {}: take the sheet apart there with Unstitch and thicken the parts", why.words());
+            let middle = b.and_then(|b| scx_bodyq::edge_middle(b.scx().ok()?, edge));
+            let e = KernelError::Failed(said);
+            match middle {
+                Some(p) => e.at(crate::failure::location::Site::at([p.x, p.y, p.z])),
+                None => e,
+            }
+        }
+        // A sheet with such an edge refused for another place that scx names first: said so, at that edge.
         OffsetError::Unsupported(OffsetUnsupported::Sheet(_)) if op == "thicken" && many_faces(b).is_some() => {
             let (faces, at) = many_faces(b).unwrap_or_default();
             KernelError::Failed(format!(
