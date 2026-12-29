@@ -17,6 +17,12 @@
 //! nearly parallel) only as far as the run is swept straight on past its next corner.
 //!
 //! Beside a free curve (an ellipse, a spline) the locus is no conic: that mitre is not known here.
+//!
+//! Where a sweep is cut on the plane halving the corner instead, that plane is a mitre only if each
+//! side's walls come wholly past it before the side turns back toward it
+//! ([`PathCorner::turns_back`]). Beside an arc that bends in tighter than the section reaches, part
+//! of the section never comes past the plane: the walls behind it at the corner run on behind it
+//! round the whole arc, and no cut on the plane parts the two.
 
 use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
 
@@ -475,6 +481,94 @@ impl PathCorner {
         self.steps(side)
             .first()
             .map_or(Vec2::ZERO, |s| s.normals()[0])
+    }
+
+    /// Where the path along `side` turns back toward the plane halving the corner while part of
+    /// the section, square to the path at the corner and carried along `side`, is still behind
+    /// that plane, on the other run's side of it: the point of the path there. That part never
+    /// comes past the plane, so a cut on the plane cannot part the walls behind it at the corner
+    /// from those further on, which are behind it too: the plane is no mitre there.
+    ///
+    /// A point of the section keeps its level (how far in from the path it is, from
+    /// `-section.outer` to `section.inner`), so along a line it moves with the path, and round an
+    /// arc it turns with it about the arc's centre, on a circle of the arc's radius less its level
+    /// where the centre is inside. So its distance past the plane grows exactly while the path's
+    /// does, and is greatest where the path turns back. The section is wholly past the plane there
+    /// if its two outermost levels are, by more than `FLAT`: a point nearer the plane than that is
+    /// on it. A line turns back at once if it runs no farther from the plane; an arc, where its
+    /// radius points square away from the plane.
+    ///
+    /// `None` where the section is wholly past the plane before the path turns back, where the
+    /// side ends first (all its walls behind the plane are then the corner's), where a segment is
+    /// not known (no line or arc in the corner's plane) and where the section reaches an arc's
+    /// centre (or comes within `FLAT` of it).
+    #[must_use]
+    pub fn turns_back(&self, side: CornerSide, section: &SectionReach) -> Option<Vec3> {
+        // The normal of the plane halving the corner, toward this side's run.
+        let out = self.steps(CornerSide::After).first()?.ways[0];
+        let across = (Vec2::new(1.0, 0.0) + out).normalized()?;
+        let toward = match side {
+            CornerSide::Before => across * -1.0,
+            CornerSide::After => across,
+        };
+        let levels = [section.inner, -section.outer];
+        if !levels.iter().all(|l| l.is_finite()) {
+            return None;
+        }
+        let past = |p: Vec2| p.dot(toward) > FLAT;
+        let behind_at = |p: Vec2| Some(self.frame.to_world(p));
+        for step in self.steps(side) {
+            let away = step.ways[0].dot(toward) > 0.0;
+            match step.round {
+                None => {
+                    let n = step.normals()[0];
+                    let wholly_past = |p: Vec2| levels.iter().all(|l| past(p + n * *l));
+                    if !away {
+                        return if wholly_past(step.from) {
+                            None
+                        } else {
+                            behind_at(step.from)
+                        };
+                    }
+                    if wholly_past(step.to) {
+                        return None;
+                    }
+                }
+                Some(r) => {
+                    let radii = levels.map(|l| r.radius - r.toward * l);
+                    if radii.iter().any(|q| *q <= FLAT) {
+                        return None;
+                    }
+                    let wholly_past = |angle: f64| {
+                        let spoke = Vec2::from_angle(angle);
+                        radii.iter().all(|q| past(r.center + spoke * *q))
+                    };
+                    if !away {
+                        return if wholly_past(r.start) {
+                            None
+                        } else {
+                            behind_at(step.from)
+                        };
+                    }
+                    // Going away, the radius turns toward `toward` and points along it less
+                    // than half a turn on.
+                    let sense = if r.turn < 0.0 { -1.0 } else { 1.0 };
+                    let on = ((toward.angle() - r.start) * sense).rem_euclid(std::f64::consts::TAU);
+                    if on < r.turn.abs() {
+                        let back = r.start + on * sense;
+                        return if wholly_past(back) {
+                            None
+                        } else {
+                            behind_at(r.center + Vec2::from_angle(back) * r.radius)
+                        };
+                    }
+                    if wholly_past(r.start + r.turn) {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// What the mitre takes from the sweep of a section along `side`, carried straight on past the
@@ -986,6 +1080,99 @@ mod tests {
                 let p = cut.plane.to_world(s.point_at(f64::from(i) / 10.0));
                 assert!(p.x > 0.0 || p.y > 15.0, "{p:?}");
             }
+        }
+    }
+
+    /// A line up y to (0, 20), a right-angle corner, then an arc about (0, 17) bending on to the
+    /// left. The plane halving the corner has the normal (-1, 1)/√2 toward the arc, and the arc's
+    /// centre stands 3 sin 45° = 2.1213 behind it, so the arc comes at most 3 - 2.1213 = 0.8787
+    /// past it, where its radius points along that normal: at (0, 17) + 3 (-1, 1)/√2, an eighth
+    /// of a turn on. A section reaching 1 in from the path is still 0.1213 behind the plane there,
+    /// on round any arc past it; one reaching 0.5 in is past it first (by 0.3787). So is one
+    /// reaching 1 round an arc of radius 3.5 (1.0251 past) or 4 (1.1716). Past a corner of 60
+    /// degrees an arc of radius 2 comes 2 (1 - sin 30°) = 1 past the plane: a section reaching 1
+    /// in only touches it, which is not past it. An arc of a twelfth of a turn ends before it turns
+    /// back; one bending the other way, about (0, 23), comes past the plane by 2.1213 + 3, with the
+    /// section's points 2.1213 + 2 and more; the line, followed back from the corner, never turns
+    /// back. The same path the other way round turns back at the same point, before the corner.
+    #[test]
+    fn a_tight_arc_past_a_corner_turns_back_before_the_section_is_past_its_plane() {
+        let up = [line([0.0, 0.0], [0.0, 20.0])];
+        let bend = |radius: f64, angle: f64| [arc([0.0, 20.0], [0.0, 20.0 - radius], angle)];
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let top = Vec3::new(-3.0 * h, 17.0 + 3.0 * h, 0.0);
+        for angle in [FRAC_PI_2, PI, 1.5 * PI] {
+            let c = PathCorner::new(&up, &bend(3.0, angle)).unwrap();
+            let back = c.turns_back(CornerSide::After, &reach(1.0, 1.0)).unwrap();
+            assert!(back.dist(top) < 1e-12, "{angle}: {back:?}");
+            assert!(c.turns_back(CornerSide::After, &reach(0.5, 1.0)).is_none());
+            assert!(c.turns_back(CornerSide::Before, &reach(1.0, 1.0)).is_none());
+        }
+        for radius in [3.5, 4.0] {
+            let c = PathCorner::new(&up, &bend(radius, PI)).unwrap();
+            assert!(
+                c.turns_back(CornerSide::After, &reach(1.0, 1.0)).is_none(),
+                "{radius}"
+            );
+        }
+        let sixty =
+            PathCorner::new(&up, &[arc([0.0, 20.0], [-1.0, 20.0 - 3f64.sqrt()], PI)]).unwrap();
+        assert!(
+            sixty
+                .turns_back(CornerSide::After, &reach(1.0, 1.0))
+                .is_some()
+        );
+        assert!(
+            sixty
+                .turns_back(CornerSide::After, &reach(0.9, 1.0))
+                .is_none()
+        );
+        let short = PathCorner::new(&up, &bend(3.0, PI / 6.0)).unwrap();
+        assert!(
+            short
+                .turns_back(CornerSide::After, &reach(1.0, 1.0))
+                .is_none()
+        );
+        let away = PathCorner::new(&up, &[arc([0.0, 20.0], [0.0, 23.0], -PI)]).unwrap();
+        assert!(
+            away.turns_back(CornerSide::After, &reach(1.0, 1.0))
+                .is_none()
+        );
+        let reversed = PathCorner::new(
+            &[arc([0.0, 14.0], [0.0, 17.0], -PI)],
+            &[line([0.0, 20.0], [0.0, 0.0])],
+        )
+        .unwrap();
+        let back = reversed
+            .turns_back(CornerSide::Before, &reach(1.0, 1.0))
+            .unwrap();
+        assert!(back.dist(top) < 1e-12, "{back:?}");
+    }
+
+    /// The same corner with 1 along -x before an arc of radius 3 about (-1, 17): its centre stands
+    /// (1 - 3)/√2 = -1.4142 from the plane halving the corner, so the path comes 3 - 1.4142 =
+    /// 1.5858 past it, at (-1, 17) + 3 (-1, 1)/√2. A section reaching 2 in is 0.4142 behind there,
+    /// one reaching 1.5 is past it. One reaching 3 or 3.5 in reaches the arc's centre: not known.
+    #[test]
+    fn a_side_turns_back_on_its_second_segment() {
+        let up = [line([0.0, 0.0], [0.0, 20.0])];
+        let on = [
+            line([0.0, 20.0], [-1.0, 20.0]),
+            arc([-1.0, 20.0], [-1.0, 17.0], PI),
+        ];
+        let c = PathCorner::new(&up, &on).unwrap();
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let back = c.turns_back(CornerSide::After, &reach(2.0, 1.0)).unwrap();
+        assert!(
+            back.dist(Vec3::new(-1.0 - 3.0 * h, 17.0 + 3.0 * h, 0.0)) < 1e-12,
+            "{back:?}"
+        );
+        assert!(c.turns_back(CornerSide::After, &reach(1.5, 1.0)).is_none());
+        for inner in [3.0, 3.5] {
+            assert!(
+                c.turns_back(CornerSide::After, &reach(inner, 1.0))
+                    .is_none()
+            );
         }
     }
 
