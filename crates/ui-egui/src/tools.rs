@@ -35,6 +35,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.undercuts",
+            reason: "it only reads a body and returns a report, called with its parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",
             reason: "it switches the Line tool that is already out between lines and arcs",
         })
@@ -295,7 +301,8 @@ pub fn hint(id: &str) -> String {
         "sketch.slot.center_to_center" | "sketch.slot.overall" => tr!("sketch.hint.slot").into(),
         "sketch.constraint.midpoint" => tr!("sketch.hint.constraint.midpoint").into(),
         "sketch.constraint.fix" => tr!("sketch.hint.constraint.fix").into(),
-        _ if id.starts_with("sketch.constraint.") => tr!("sketch.hint.constraint.generic").into(),
+        // Curvature and Polygon have a hint of their own.
+        _ if id.starts_with("sketch.constraint.") => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.constraint.generic").into()),
         _ => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.fallback").into()),
     }
 }
@@ -1005,13 +1012,13 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
         }
         if tool.pts.len() >= 2 {
             let (a, b) = (tool.pts[tool.pts.len() - 2].clone(), tool.pts[tool.pts.len() - 1].clone());
-            let angled = crate::sketch_dims::has_locked(&tool, "Angle");
+            let infer = app.preferences.sketch_infer_constraints && !crate::sketch_dims::has_locked(&tool, "Angle");
             let dimensioned = tool.dims.iter().any(crate::sketch_dims::is_typed);
-            if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": !angled})) {
+            if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": infer})) {
                 let curves: Vec<String> = v["curves"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
                 // Chain: the next segment starts at this one's end point.
                 if let Some(id) = curves.first() {
-                    if angled {
+                    if !infer {
                         crate::inference::clear();
                         tool.lined.clear();
                     } else {
@@ -2026,10 +2033,16 @@ pub(crate) fn preview_curve(
             sk.add_arc(c1, c1 - n, c1 + n, [None; 3], None).ok()?;
             sk.add_line(c1 + n, c0 + n, None, None, None).ok()?;
             sk.add_arc(c0, c0 + n, c0 - n, [None; 3], None).ok()?;
-            // The construction line between the arc centres the slot's middle sits on (#7908).
-            let axis = sk.add_line(c0, c1, None, None, None).ok()?;
+            // Overall Slot spans its construction centre line between the outer ends (#35713);
+            // the other straight slots span between the arc centres (#7908).
+            let (ax0, ax1) = if t.cmd == "sketch.slot.overall" { (*a, *b) } else { (c0, c1) };
+            let axis = sk.add_line(ax0, ax1, None, None, None).ok()?;
             sk.curves.get_mut(axis)?.construction = true;
             sk.add_point((c0 + c1) * 0.5, None).ok()?;
+            if t.cmd == "sketch.slot.overall" {
+                sk.add_point(*a, None).ok()?;
+                sk.add_point(*b, None).ok()?;
+            }
         }
         ("sketch.slot.arc_center" | "sketch.slot.arc_three_point", [a, b, c]) => {
             let (centre, start, end, radius, width) = if t.cmd == "sketch.slot.arc_center" {

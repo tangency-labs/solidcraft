@@ -5360,6 +5360,94 @@ fn a_pick_inside_a_sub_assembly_names_the_occurrence_and_path_that_take_it() {
     assert_eq!(s.doc.assembly.joints.len(), 1);
 }
 
+/// When a mating part with a smaller occurrence id touches a nested hole's rim (or lies closer to
+/// its bore center in air than the bore wall), global `placement_at` picks the mating part rather
+/// than the nested part inside `Sub`. `nested_pick_hint` must fall back to placements strictly
+/// inside `Sub` so `joint.as_built` still names the nested `occurrence` and `path` without mutating
+/// the document.
+#[test]
+fn as_built_nested_pick_hint_ignores_closer_mating_part_outside_subassembly() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Mate", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "body_name": "MateBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Sub", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "Part", "parent": "Sub"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.2, "height": 14, "base": [10, 10, -2], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (mate, sub, part) = (occ(&s, "Mate"), occ(&s, "Sub"), occ(&s, "Part"));
+    assert!(mate < sub && sub < part, "expected mate ({mate}) < sub ({sub}) < part ({part})");
+    run(&mut s, "occurrence.ground", json!({"occurrence": mate, "grounded": true}));
+    let before = s.doc.clone();
+    // Both the rim point (distance tie broken by mate < [sub, part]) and the bore center in air
+    // (mate's face at z = 10 is closer than the bore wall 4.2 mm away) resolve to `mate` globally.
+    for pick in [[14.2, 10.0, 10.0], [10.0, 10.0, 10.0]] {
+        let error = s
+            .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": sub, "at": {"occurrence": sub, "circle": pick}}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("is on occurrence {part} (")), "pick {pick:?}: {error}");
+        assert!(error.contains(&format!("inside occurrence {sub}")), "pick {pick:?}: {error}");
+        assert!(error.contains(&format!("pass `occurrence: {part}, path: [{sub}, {part}]`")), "pick {pick:?}: {error}");
+        assert_eq!(s.doc, before);
+    }
+    let r = run(
+        &mut s,
+        "joint.as_built",
+        json!({"type": "rigid", "a": mate, "b": sub, "at": {"occurrence": part, "path": [sub, part], "circle": [14.2, 10, 10]}}),
+    );
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+}
+
+/// Multi-level nesting reports the full path strictly inside the requested occurrence, while
+/// existing behavior is preserved when the cylindrical face belongs to `given` itself or when no
+/// cylindrical face exists inside `given`.
+#[test]
+fn as_built_nested_pick_hint_handles_multi_level_and_preserves_direct_and_missing_cases() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Mate", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "body_name": "MateBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Outer", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "Mid", "parent": "Outer"}));
+    run(&mut s, "component.create", json!({"name": "Leaf", "parent": "Mid"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.2, "height": 14, "base": [10, 10, -2], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "PlainSub", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "PlainChild", "parent": "PlainSub"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [100, 0, 0], "body_name": "PlainBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "OwnCyl", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [200, 0, 0], "axis": [0, 0, 1], "body_name": "OwnRod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (mate, outer, mid, leaf) = (occ(&s, "Mate"), occ(&s, "Outer"), occ(&s, "Mid"), occ(&s, "Leaf"));
+    let (plain_sub, own_cyl) = (occ(&s, "PlainSub"), occ(&s, "OwnCyl"));
+    assert!(mate < outer && outer < mid && mid < leaf);
+    run(&mut s, "occurrence.ground", json!({"occurrence": mate, "grounded": true}));
+    let before = s.doc.clone();
+    let error = s
+        .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": outer, "at": {"occurrence": outer, "circle": [14.2, 10, 10]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&format!("pass `occurrence: {leaf}, path: [{outer}, {mid}, {leaf}]`")), "{error}");
+    assert_eq!(s.doc, before);
+    // No cylindrical face exists inside `PlainSub` (nor on `PlainSub` itself).
+    let missing = s
+        .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": plain_sub, "at": {"occurrence": plain_sub, "circle": [110, 10, 10]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("no cylindrical face there"), "{missing}");
+    assert!(!missing.contains("pass `occurrence:"), "{missing}");
+    assert_eq!(s.doc, before);
+    // A cylindrical face truly on `given` itself keeps working directly.
+    let r = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": mate, "b": own_cyl, "at": {"occurrence": own_cyl, "circle": [204, 0, 10]}}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+}
+
 /// A sub-assembly placed twice: Board (holding Header, a 10 mm cube from the origin, turned 90
 /// degrees about Z and moved 20 mm along Y in Board, so its top's centre is at (-5, 25, 10)) at
 /// the origin and again at +100 mm X, both grounded, and a free 2 mm Probe cube from the origin.
@@ -9585,6 +9673,113 @@ fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
         assert!(e.contains("no such motion link"), "link {huge}: {e}");
     }
     assert_eq!(s.doc.to_json(), before, "nothing changed");
+}
+
+/// The reaches of a drag lay the joint graph out once: each reach takes up the layout the reach
+/// before it carried on (every solve and reach on it is checked against one laid out afresh, as in
+/// every test). Anything else run in between drops it, as do a command that fails and a change made
+/// to the document directly: the reach after lays the graph out again and carries that on.
+#[test]
+fn a_reach_takes_up_the_layout_the_reach_before_carried_on() {
+    let (mut s, p0, _) = four_bar();
+    // Three places of the crank's pin, 20 from its pivot, in turn: each reach moves the linkage, also
+    // the one after an undo.
+    let places = [[-12.0, 16.0], [-16.0, 12.0], [-20.0, 0.0]];
+    let reach = |s: &mut Session, k: usize| {
+        super::solve_counts::take_shared();
+        let [x, y] = places[k % places.len()];
+        run(s, "joint.reach", json!({"occurrence": "Coupler", "at": [p0.x, p0.y, p0.z], "point": [x, y, p0.z]}));
+        super::solve_counts::take_shared()
+    };
+    assert!(reach(&mut s, 0).0 >= 1, "the first reach lays the graph out");
+    for k in 1..5 {
+        let (laid, served) = reach(&mut s, k);
+        assert_eq!((laid, served > 0), (0, true), "reach {k}: served the layout carried on");
+    }
+    type Between = fn(&mut Session);
+    let between: [(&str, Between); 9] = [
+        ("a command that reads", |s| {
+            run(s, "joint.list", json!({}));
+        }),
+        ("undo", |s| {
+            run(s, "edit.undo", json!({}));
+        }),
+        ("undo and redo", |s| {
+            run(s, "edit.undo", json!({}));
+            run(s, "edit.redo", json!({}));
+        }),
+        ("a joint suppressed", |s| {
+            run(s, "joint.edit", json!({"joint": "Rocker pin", "suppressed": true}));
+        }),
+        ("a joint no longer suppressed", |s| {
+            run(s, "joint.edit", json!({"joint": "Rocker pin", "suppressed": false}));
+        }),
+        ("an occurrence grounded", |s| {
+            let rocker = occ(s, "Rocker");
+            run(s, "occurrence.ground", json!({"occurrence": rocker, "grounded": true}));
+        }),
+        ("an occurrence no longer grounded", |s| {
+            let rocker = occ(s, "Rocker");
+            run(s, "occurrence.ground", json!({"occurrence": rocker, "grounded": false}));
+        }),
+        ("a command that fails", |s| {
+            assert!(s.execute("joint.reach", &json!({"occurrence": "Coupler", "point": "nowhere"})).is_err());
+        }),
+        ("a change made to the document", |s| {
+            s.doc_mut();
+        }),
+    ];
+    for (k, (what, between)) in between.into_iter().enumerate() {
+        between(&mut s);
+        let k = 5 + 2 * k;
+        assert!(reach(&mut s, k).0 >= 1, "{what}: laid out again");
+        let (laid, served) = reach(&mut s, k + 1);
+        assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
+    }
+}
+
+/// A layout carried on from a reach is not taken up once the document is written through the
+/// session's own field, which goes through none of its commands: an arm on a hinge at the middle of
+/// a base's top face, whose body is then moved by its offset, in place or in a new document. The
+/// reach after lays the graph out on the document as it is, and the one after that is served.
+#[test]
+fn a_reach_lays_out_again_after_a_write_to_the_document_itself() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0]);
+    part(&mut s, "Arm", [0.0, 0.0, 2.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let (a, b) = (json!({"occurrence": "Base", "face": [1, 1, 2]}), json!({"occurrence": "Arm", "face": [1, 1, 2]}));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": a, "b": b, "flip": true, "name": "Hinge"}));
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("the base's body");
+    let reach = |s: &mut Session, to: [f64; 3]| {
+        super::solve_counts::take_shared();
+        run(s, "joint.reach", json!({"occurrence": "Arm", "at": [2, 1, 3], "point": to}));
+        super::solve_counts::take_shared()
+    };
+    assert!(reach(&mut s, [1.0, 2.0, 3.0]).0 >= 1, "the first reach lays the graph out");
+    let (laid, served) = reach(&mut s, [0.0, 1.0, 3.0]);
+    assert_eq!((laid, served > 0), (0, true), "served the layout carried on");
+    type Write = fn(&mut Session, &str, solidcraft_doc::Mat);
+    let writes: [(&str, Write); 2] = [
+        ("in place", |s, body, offset| {
+            std::sync::Arc::make_mut(&mut s.doc).body_offsets.insert(body.into(), offset);
+        }),
+        ("a new document", |s, body, offset| {
+            let mut doc = (*s.doc).clone();
+            doc.body_offsets.insert(body.into(), offset);
+            s.doc = std::sync::Arc::new(doc);
+        }),
+    ];
+    for (k, (what, write)) in writes.into_iter().enumerate() {
+        let x = 4.0 * (k + 1) as f64;
+        let revision = s.doc_revision();
+        write(&mut s, &body, solidcraft_doc::rigid(Vec3::new(x, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert_eq!(s.doc_revision(), revision, "{what}: the session is not told");
+        assert!(reach(&mut s, [x + 1.0, 2.0, 3.0]).0 >= 1, "{what}: laid out again");
+        let (laid, served) = reach(&mut s, [x, 1.0, 3.0]);
+        assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
+    }
 }
 
 /// The box of the body `solid.box` made in `part`, in the world (`shown_box` has the parts inside

@@ -306,7 +306,9 @@ becomes a dimension of that side, and the other sides stay equal to it.
 **Text** is set in the built-in font (Liberation Sans) unless it is given another: `sketch.text` and
 `sketch.edit_text` take a `font`, the family or full name of an installed font ("DejaVu Sans") or the path
 of a `.ttf` / `.otf` file, and the **Edit Text** dialog has a **Font** field for it. An unknown font is an
-error, and the font is kept with the text in the design, so the text stays editable in it. `SOLIDCRAFT_FONT_DIRS`
+error, and the font is kept with the text in the design, so the text stays editable in it. **Bold** and
+**Italic** (`bold`, `italic`) take the font's own bold or italic. In a font that has none, the letters are drawn
+heavier, as high as before, or slanted. `SOLIDCRAFT_FONT_DIRS`
 adds folders to the ones searched for installed fonts. On Linux, SolidCraft also finds fonts
 registered with Fontconfig when its `fc-list` tool is available. On Windows, SolidCraft reads installed
 font files from the current user's and machine's `Software\Microsoft\Windows NT\CurrentVersion\Fonts`
@@ -599,6 +601,11 @@ to prefer a line midpoint instead; hold Ctrl/Cmd or Alt/Option (the default supp
 to stop snapping for that gesture. Scripts pass `"x:<curve>+<curve>:x,y"` as a point
 argument, the same way `"mid:<line>"` and `"on:<curve>:x,y"` work.
 
+To trace between existing points, start **Line** and clear **Infer constraints** in the Sketch
+Palette under **Feature Options**. The endpoints still snap to the points you pick. Guides still
+show where the line will land, but the line stays free to change direction when the points move.
+Dimensions you type still apply. Inference is on by default. Line remembers your choice.
+
 With Preferences › Sketch › **Line up with other sketch points while drawing** turned on (it's
 off by default), the pointer also **lines up** while drawing with the sketch's points on screen:
 line ends, centres, standalone points and the origin, and the shape's own earlier points. It also
@@ -606,10 +613,11 @@ lines up with the midpoint of a line you just hovered, whose dotted guide is sho
 lines up on both axes at once, level with one point and plumb with another, so a rectangle drawn
 beside another can take its height from one and its width from a point below. A line kept
 horizontal or vertical from its start can still end under or beside another point. A dotted guide
-runs from each point it lines up with, and the snap hint shows **H**, **V** or **H+V**. The click
-keeps the alignment: the new point gets a Horizontal or Vertical constraint with each sketch
-point it lined up with, in the shape's undo step, unless the sketch already sets it. With the
-preference off, drawing lines up only with the previous point, one axis at a time.
+runs from each point it lines up with, and the snap hint shows **H**, **V** or **H+V**.
+With **Infer constraints** off in Line, the guides only position the point. Otherwise, the click
+adds a Horizontal or Vertical constraint for each alignment the sketch does not already specify.
+Undo removes these constraints with the shape. With **Line up with other sketch points while
+drawing** off, drawing lines up only with the previous point, one axis at a time.
 
 ### Move and copy about world axes
 
@@ -808,6 +816,9 @@ To change a dimension you already have, double-click it, or, with Sketch Dimensi
 nothing picked yet, click it once: its value box opens with the value selected, Enter applies,
 and the tool stays on for the next dimension. The dimension's text always takes the click; its
 lines take it only away from sketch points and curves, which still start a new dimension.
+
+To move a dimension's text, drag it. To move several together, select them and drag one of them:
+they all move by the same amount, in one undo step. Geometry selected with them stays where it is.
 
 To type values in a small window instead, set **Preferences › Sketch › Dimension values** to
 **In a window**. The Dimension tool then places the text first: click what you want to
