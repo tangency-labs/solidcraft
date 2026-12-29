@@ -288,7 +288,9 @@ fn trim_bound_key(
         | (eval_flags << 7)
         | (u64::from(leap) << 12)
         | (u64::from(verdict) << 13)
-        | (u64::from(end_row) << 14);
+        | (u64::from(end_row) << 14)
+        // (a moved pair's outcome past the cutoffs is not its bound: [`bound_trim_pair`])
+        | (u64::from(pair.grid_residual.is_some()) << 15);
     bits.extend([
         r0.to_bits(),
         r1.to_bits(),
@@ -2741,7 +2743,19 @@ fn bisect_core(
         ends,
         None,
         None,
+        None,
     )
+}
+
+/// Not upstream: the bounds a caller has no use for ([`bisect_core_with`]): those above `past`.
+#[derive(Debug, Clone, Copy)]
+struct NoUse {
+    /// A bound above it changes nothing the caller does.
+    past: f64,
+    /// Whether the end values of all the first pieces are looked at before any is bounded: for
+    /// a gap that may well be past `past`, which one of them then mostly shows. The pieces take
+    /// the same values again.
+    look_first: bool,
 }
 
 /// Not upstream: asks a caller whether it needs a bound past its `enough` ([`bisect_core_with`]).
@@ -2754,6 +2768,11 @@ pub(crate) type Needed<'n> = &'n dyn Fn() -> Result<bool>;
 /// With a budget and `needed`, the bisection asks it once the largest end value is above
 /// `enough`, before it cuts the gap to the whole depth: where the caller has no use for a bound
 /// past `enough`, it stops there ([`BisectOutcome::NotNeeded`]).
+///
+/// With `no_use`, the bisection stops ([`BisectOutcome::ExceedsOver`]) once its bound is sure to
+/// be above [`NoUse::past`]: at an end value above it (it is part of the bound of a piece that
+/// closes, and no cut lowers it, [`bisect`]), or once a closed piece's bound is. A bound at most
+/// `past` meets neither, so it is the same number, over the same pieces.
 #[allow(clippy::too_many_arguments)]
 fn bisect_core_with(
     [lo, hi]: [f64; 2],
@@ -2769,6 +2788,7 @@ fn bisect_core_with(
     mut ends: Option<&mut dyn FnMut(f64) -> Result<Option<f64>>>,
     mut ahead: Option<&mut Ahead<'_>>,
     mut needed: Option<Needed<'_>>,
+    no_use: Option<NoUse>,
 ) -> Result<(BisectOutcome, u64)> {
     if !(lo.is_finite() && hi.is_finite() && lo < hi) || first_pieces == 0 {
         return Ok((BisectOutcome::Unproved, 0));
@@ -2790,6 +2810,16 @@ fn bisect_core_with(
             a = x;
         }
         stack.push((a, b, 0, f64::INFINITY));
+    }
+    let of_no_use = |bound: f64| no_use.is_some_and(|n| bound > n.past);
+    if let (Some(NoUse { past, .. }), Some(end)) = (no_use.filter(|n| n.look_first), ends.as_mut())
+    {
+        if matches!(
+            look_ends(&stack, &mut **end, past, past)?,
+            EndsLook::ExceedsOver
+        ) {
+            return Ok((BisectOutcome::ExceedsOver, 0));
+        }
     }
     stack.reverse();
     let mut worst = 0.0_f64;
@@ -2826,7 +2856,7 @@ fn bisect_core_with(
             match got {
                 Ok(Some(p)) => {
                     let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
-                    if p.ends > over {
+                    if p.ends > over || of_no_use(p.ends) {
                         return Ok((BisectOutcome::ExceedsOver, evaluated));
                     }
                     if budget.is_some() {
@@ -2862,7 +2892,7 @@ fn bisect_core_with(
                         continue;
                     }
                     if bottom || out_of_pieces || closed {
-                        if bound > over {
+                        if bound > over || of_no_use(bound) {
                             return Ok((BisectOutcome::ExceedsOver, evaluated));
                         }
                         worst = worst.max(bound);
@@ -8316,9 +8346,26 @@ struct TrimPair {
     /// surface of the pair it was moved from ([`bisection_residual`]), which the moved net no
     /// longer lies on. `None` for a pair read from its surface and curves.
     grid_residual: Option<f64>,
+    /// A test's switch: every bisection of the pair runs to its end, where [`bound_trim_pair`]
+    /// stops one whose bound has no use any more ([`NoUse`]).
+    #[cfg(test)]
+    to_the_end: bool,
 }
 
 impl TrimPair {
+    /// Whether a bisection of the pair may stop where its bound has no use any more: always,
+    /// but in a test that compares the bounds with those of the whole bisections.
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)] // (the test build reads its switch)
+    const fn stops_early(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    const fn stops_early(&self) -> bool {
+        !self.to_the_end
+    }
+
     /// The data of `curve` over `range` against `surface` through the UV trim `uv`; `None`
     /// where `range` is not a finite interval within both curves' domains, the surface has no
     /// exact net ([`NetSurface::of_exact`]: its own, or an offset's base's), a curve no exact
@@ -8389,6 +8436,8 @@ impl TrimPair {
             net,
             net_digest,
             grid_residual: None,
+            #[cfg(test)]
+            to_the_end: false,
         }))
     }
 
@@ -8509,6 +8558,8 @@ impl TrimPair {
             },
             net_digest,
             grid_residual: Some(residual),
+            #[cfg(test)]
+            to_the_end: self.to_the_end,
         })
     }
 }
@@ -10063,6 +10114,9 @@ fn trim_gap_bound_with(
 /// ([`trim_image_gap_within`]): a pair that cannot have one is then `ExceedsOver`, where the
 /// bisection may call it not enclosed. `needed` is asked before the pair is bounded past `enough`
 /// ([`bisect_core_with`]); where it says no, the pair is `Unproved`.
+///
+/// Of a pair moved onto the grid ([`TrimPair::on_grid`]) only a bound at most `enough` and
+/// `over` is asked: it is that number, and any other outcome says only that there is none.
 #[allow(clippy::fn_params_excessive_bools)]
 fn bound_trim_pair(
     k: &Kernel,
@@ -10240,11 +10294,14 @@ fn bound_trim_pair(
     // proof back from the moved pair's key. A Join of a moved copy proves each trim the copy
     // carries, and each copy's exact bits are new. The moved pair's bound is taken where it
     // is within `enough` and `over`; elsewhere this pair is bisected as before. Both depend
-    // only on this pair's data. A fitted pair is moved the same way: the moved pair's
-    // bisection bounds `|c'(t) - n'(w(ψ(t)))|` for the correspondence `ψ` it fits, and any
-    // correspondence bounds the gap as sets, so the same `ψ` with [`TrimPair::on_grid`]'s
-    // pointwise argument bounds this pair's. A screw sweep's turns are translated copies whose
-    // flank trims the stitch fits, and each turn bisected its own: a fine thread's 21 turns.)
+    // only on this pair's data. The moved pair's bisections stop once their bound is sure to
+    // be past `enough` or `over` ([`NoUse`]): a trim that is that far off its edge was
+    // bisected whole for a bound nobody read, then whole again as it stands. A fitted pair is
+    // moved the same way: the moved pair's bisection bounds `|c'(t) - n'(w(ψ(t)))|` for the
+    // correspondence `ψ` it fits, and any correspondence bounds the gap as sets, so the same
+    // `ψ` with [`TrimPair::on_grid`]'s pointwise argument bounds this pair's. A screw sweep's
+    // turns are translated copies whose flank trims the stitch fits, and each turn bisected
+    // its own: a fine thread's 21 turns.)
     if enough.is_finite() {
         if let Some(moved) = pair.on_grid(enough, to_surface) {
             let outcome = bound_trim_pair(
@@ -10286,6 +10343,17 @@ fn bound_trim_pair(
     };
     if !c_slack.is_finite() {
         return finish(memo_key, TrimBoundOutcome::Unproved);
+    }
+    // (the gaps whose bound, the slack added and rounded up, is above `most`: `c_slack` plus a
+    // gap above the difference rounded up is above `most` before any rounding)
+    let above = |most: f64| (Ivl::from(most) - Ivl::from(c_slack)).hi;
+    let grid_no_use = (pair.grid_residual.is_some() && pair.stops_early()).then(|| NoUse {
+        past: above(enough.min(over)),
+        look_first: true,
+    });
+    // (a gap is at least 0)
+    if grid_no_use.is_some_and(|n| n.past < 0.0) {
+        return finish(memo_key, TrimBoundOutcome::ExceedsOver);
     }
     let [r0, r1] = range;
     let curve_kinks = kinks(cn, r0, r1);
@@ -10475,6 +10543,7 @@ fn bound_trim_pair(
                collapse: bool,
                centre: bool,
                leap: bool,
+               no_use: Option<NoUse>,
                endpoints: &mut BTreeMap<u64, f64>|
      -> Result<Option<f64>> {
         let sides = Sides {
@@ -10534,6 +10603,7 @@ fn bound_trim_pair(
                 Some(&mut look),
                 Some(&mut ahead),
                 needed,
+                no_use,
             )
         };
         *endpoints = cache.into_inner();
@@ -10569,6 +10639,19 @@ fn bound_trim_pair(
     // (The cuts are `ψ`'s distinct interior knots: one per interpolated point, so at most
     // [`PSI_MAX_POINTS`]. The first pieces are then at most [`FIRST_PIECES`] plus the cuts,
     // and no piece is cut further past [`MAX_PIECES`]: the work stays bounded.)
+    // Of the cut pass and the recentred one only a bound below the bound found before counts,
+    // so each stops once its own is sure to be above it. (Not with a budget: a pass it stops
+    // says so to the caller, and `needed` is asked in it.)
+    let below = |found: Option<f64>| {
+        grid_no_use.or_else(|| {
+            found
+                .filter(|g| g.is_finite() && budget.is_none() && pair.stops_early())
+                .map(|g| NoUse {
+                    past: above(g),
+                    look_first: false,
+                })
+        })
+    };
     let with_psi = |psi: &NurbsCurve| -> Result<Option<f64>> {
         let mut endpoints = BTreeMap::new();
         // (#22467: when the caller treats every proved bound at most `enough` identically, try a
@@ -10599,6 +10682,7 @@ fn bound_trim_pair(
                     false,
                     far,
                     leap && !far,
+                    grid_no_use,
                     &mut endpoints,
                 )? {
                     if g.is_finite() && g <= enough && g <= over {
@@ -10624,6 +10708,7 @@ fn bound_trim_pair(
             collapse_unproved,
             centre,
             false,
+            grid_no_use,
             &mut endpoints,
         )?;
         // (#22820: when `collapse_unproved` is enabled and `first` stopped on the piece budget
@@ -10656,6 +10741,7 @@ fn bound_trim_pair(
                     collapse_unproved,
                     centre,
                     false,
+                    below(first),
                     &mut endpoints,
                 )? {
                     first = Some(first.map_or(g, |b| b.min(g)));
@@ -10678,6 +10764,7 @@ fn bound_trim_pair(
                 collapse_unproved,
                 false,
                 false,
+                below(first),
                 &mut BTreeMap::new(),
             )
         })
@@ -17856,6 +17943,192 @@ mod tests {
         let mut bad_net = cylinder_net.clone();
         bad_net.pw[7] *= 1.5;
         assert_eq!(iso_ruling_gap_bound(&cn, &wn, &bad_net, [0.0, 1.0]), None);
+    }
+
+    /// A bisection told the bounds its caller has no use for ([`NoUse`]) gives the caller the
+    /// number the whole one gives, bit for bit: the bound where it is at most `past`, and only
+    /// that it is above it otherwise, whichever way the gap swings, whether the end values of
+    /// the first pieces are looked at beforehand, and with first pieces cut at corners. The
+    /// smaller of two passes' bounds is then the same, the second stopped past the first's. It
+    /// never bounds more pieces, and one end value past `past` among the first pieces' spares
+    /// them all.
+    #[test]
+    fn a_bisection_stopped_past_the_use_of_its_bound_changes_no_bound_used() {
+        let profiles: [fn(f64) -> f64; 4] = [
+            |t| 0.5 + 0.25 * t,
+            |t| {
+                if (0.703..=0.704).contains(&t) {
+                    1.0
+                } else {
+                    0.5
+                }
+            },
+            |t| 0.75 - 1.0e-4 * det::sin(40.0 * t),
+            |_| 0.75,
+        ];
+        let cuts: Vec<f64> = (1..100).map(|i| f64::from(i) / 100.0 + 1.0e-7).collect();
+        let (mut stopped, mut same) = (0, 0);
+        for profile in profiles {
+            // (a term each half has an eighth of, more on the right of the range)
+            let run = |corners: &[f64], enough: f64, no_use: Option<NoUse>| {
+                let mut end = |t: f64| Ok(Some(profile(t)));
+                bisect_core_with(
+                    [0.0, 1.0],
+                    32,
+                    corners,
+                    1.0e-3,
+                    1.0e-6,
+                    [enough, f64::INFINITY],
+                    None,
+                    false,
+                    false,
+                    |a, b| {
+                        let h = b - a;
+                        let term = 900.0 * (1.0 + a) * h * h * h;
+                        let ends = profile(a).max(profile(b));
+                        Ok(Some(PieceBound::exact(ends, term)))
+                    },
+                    Some(&mut end),
+                    None,
+                    None,
+                    no_use,
+                )
+                .unwrap()
+            };
+            for enough in [0.4, 0.6, 0.751, 1.5] {
+                let mut found: Option<f64> = None;
+                for corners in [&[][..], &cuts[..]] {
+                    let (whole, all) = run(corners, enough, None);
+                    let BisectOutcome::Proved(whole) = whole else {
+                        panic!("{whole:?}");
+                    };
+                    let pasts = [whole, next_down(whole), enough, 0.6, 2.0];
+                    for past in pasts.into_iter().chain(found) {
+                        for look_first in [false, true] {
+                            let (got, pieces) =
+                                run(corners, enough, Some(NoUse { past, look_first }));
+                            if whole <= past {
+                                same += 1;
+                                assert!(
+                                    matches!(got, BisectOutcome::Proved(g) if g.to_bits() == whole.to_bits()),
+                                    "{got:?} for {whole:e}, {past:e}"
+                                );
+                                assert_eq!(pieces, all);
+                            } else {
+                                stopped += 1;
+                                assert_eq!(got, BisectOutcome::ExceedsOver, "{whole:e} {past:e}");
+                                assert!(pieces <= all, "{pieces} of {all}");
+                                if look_first && past < 0.5 {
+                                    assert_eq!(pieces, 0);
+                                }
+                            }
+                        }
+                    }
+                    found = Some(found.map_or(whole, |f| f.min(whole)));
+                }
+            }
+        }
+        assert!(stopped > 50 && same > 50, "{stopped} stopped, {same} not");
+    }
+
+    /// The bound of a trim off its edge is the one the whole bisections give, bit for bit, where
+    /// the pair moved onto the grid is given up once it is past the cutoffs, and the later
+    /// passes once they are past the bound found ([`NoUse`]). The trims leave a sphere's
+    /// parallel in their middle, by more and by less than the cutoff, on the edge's parameter
+    /// and on one of their own, beside the origin and far from it, with and without a budget of
+    /// pieces and a finite `over`, bounded as fitted trims and at equal parameters. Past the
+    /// cutoff they make at most two thirds of the pieces.
+    #[test]
+    fn a_trims_bound_is_that_of_the_whole_bisections() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Vec3;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::sphere::Sphere;
+
+        let (mut past, mut within) = (0, 0);
+        let mut made = [0_u64; 2];
+        for (at, budgets) in [
+            (Point3::new(0.0, 0.0, 0.0), &[None, Some(512)][..]),
+            (Point3::new(540_010.0, 6_580_005.0, 10.0), &[None][..]),
+        ] {
+            let place = Axis2Placement::new(at, Vec3::X, Vec3::Y);
+            let sphere = Sphere::create_canonical(&Kernel::default(), &place, 4.0).unwrap();
+            let curve = sphere
+                .create_iso_parametric_curve(&Kernel::default(), SurfParamType::V, 0.5, None, true)
+                .unwrap()
+                .curve;
+            let surface = Surface::from(sphere);
+            for (middle, off) in [(0.5, 1e-4), (0.48, 1e-4), (0.5, 1e-7), (0.48, 1e-7)] {
+                let points = [[0.0, 0.5], [middle, 0.5 + off], [1.0, 0.5]];
+                let uv = Curve::from(
+                    BSplineCurve::from_data(
+                        2,
+                        2,
+                        5,
+                        2,
+                        &points.map(|[u, v]| CPoint::new(u, v, 0.0, NOW)),
+                        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    )
+                    .unwrap(),
+                );
+                for &budget in budgets {
+                    for limits in [[1e-5, f64::INFINITY], [1e-5, 1e-3], [1e-5, 1e-5]] {
+                        for correspondence in
+                            [Correspondence::Fitted, Correspondence::SameParameter]
+                        {
+                            let run = |to_the_end: bool| {
+                                let k = Kernel {
+                                    memoize_curve_caches: false,
+                                    ..Kernel::default()
+                                };
+                                let mut pair = TrimPair::of(&k, &surface, &curve, &uv, [0.0, 1.0])
+                                    .unwrap()
+                                    .unwrap();
+                                pair.to_the_end = to_the_end;
+                                let outcome = bound_trim_pair(
+                                    &k,
+                                    &surface,
+                                    &curve,
+                                    &uv,
+                                    [0.0, 1.0],
+                                    1e-8,
+                                    limits,
+                                    budget,
+                                    correspondence,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    None,
+                                    &pair,
+                                )
+                                .unwrap();
+                                (outcome, k.work_counters.trim_bisection_pieces())
+                            };
+                            let (whole, all) = run(true);
+                            let (got, pieces) = run(false);
+                            assert_eq!(
+                                got.to_certificate().to_bits(),
+                                whole.to_certificate().to_bits(),
+                                "{got:?} {whole:?}: {at:?} {middle} {off:e} {budget:?} \
+                                 {limits:?} {correspondence:?}"
+                            );
+                            assert!(pieces <= all, "{pieces} pieces, {all} before");
+                            match whole {
+                                TrimBoundOutcome::Proved(g) if g <= limits[0] => within += 1,
+                                _ => past += 1,
+                            }
+                            if matches!(whole, TrimBoundOutcome::Proved(g) if g > limits[0]) {
+                                made = [made[0] + pieces, made[1] + all];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(past > 10 && within > 10, "{past} past, {within} within");
+        assert!(3 * made[0] < 2 * made[1], "{made:?}");
     }
 
     /// Even with `budget == None`, [`bisect`] stops immediately with `Some(INFINITY)` as soon
