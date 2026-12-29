@@ -1,0 +1,58 @@
+{
+  "en": {
+    "save_name.where": "Kept in this browser. File > Download design makes a copy on your computer.",
+    "save_name.taken": "{file} is already stored in this browser. Save asks before replacing it.",
+    "save_name.open": "{file} is open in another tab. Choose another name, or close that tab first.",
+    "save_name.replace_title": "Replace {file}?",
+    "save_name.replace_detail": "The design stored under this name is lost. This can't be undone."
+  },
+  "de": {
+    "save_name.where": "Wird in diesem Browser aufbewahrt. Datei > Design herunterladen legt eine Kopie auf Ihrem Computer ab.",
+    "save_name.taken": "{file} ist in diesem Browser bereits gespeichert. Vor dem Ersetzen wird gefragt.",
+    "save_name.open": "{file} ist in einem anderen Tab geöffnet. Wählen Sie einen anderen Namen oder schließen Sie zuerst diesen Tab.",
+    "save_name.replace_title": "{file} ersetzen?",
+    "save_name.replace_detail": "Das unter diesem Namen gespeicherte Design geht verloren. Dies kann nicht rückgängig gemacht werden."
+  },
+  "ar": {
+    "save_name.where": "يُحفظ في هذا المتصفح. الأمر «ملف > تنزيل التصميم» ينشئ نسخة على جهازك.",
+    "save_name.taken": "{file} محفوظ بالفعل في هذا المتصفح. سيُطلب تأكيدك قبل استبداله.",
+    "save_name.open": "{file} مفتوح في علامة تبويب أخرى. اختر اسمًا آخر أو أغلق علامة التبويب تلك أولاً.",
+    "save_name.replace_title": "هل تريد استبدال {file}؟",
+    "save_name.replace_detail": "سيُفقد التصميم المحفوظ بهذا الاسم. لا يمكن التراجع عن ذلك."
+  },
+  "he": {
+    "save_name.where": "נשמר בדפדפן הזה. קובץ > הורדת התכן יוצר עותק במחשב שלך.",
+    "save_name.taken": "{file} כבר שמור בדפדפן הזה. לפני ההחלפה תוצג שאלה.",
+    "save_name.open": "{file} פתוח בכרטיסייה אחרת. יש לבחור שם אחר או לסגור קודם את הכרטיסייה ההיא.",
+    "save_name.replace_title": "להחליף את {file}?",
+    "save_name.replace_detail": "התכן השמור בשם הזה יאבד. לא ניתן לבטל פעולה זו."
+  },
+  "ja": {
+    "save_name.where": "このブラウザーに保存されます。「ファイル > デザインをダウンロード」でコンピューターにコピーを作成できます。",
+    "save_name.taken": "{file} はこのブラウザーに既に保存されています。置き換える前に確認します。",
+    "save_name.open": "{file} は別のタブで開いています。別の名前を選ぶか、先にそのタブを閉じてください。",
+    "save_name.replace_title": "{file} を置き換えますか？",
+    "save_name.replace_detail": "この名前で保存されているデザインは失われます。この操作は元に戻せません。"
+  },
+  "vi": {
+    "save_name.where": "Được giữ trong trình duyệt này. Tệp > Tải xuống thiết kế tạo một bản sao trên máy tính của bạn.",
+    "save_name.taken": "{file} đã được lưu trong trình duyệt này. Bạn sẽ được hỏi trước khi thay thế.",
+    "save_name.open": "{file} đang mở trong một thẻ khác. Hãy chọn tên khác hoặc đóng thẻ đó trước.",
+    "save_name.replace_title": "Thay thế {file}?",
+    "save_name.replace_detail": "Thiết kế đã lưu với tên này sẽ bị mất. Không thể hoàn tác thao tác này."
+  },
+  "zh": {
+    "save_name.where": "保存在此浏览器中。“文件 > 下载设计”可在您的电脑上生成副本。",
+    "save_name.taken": "{file} 已存储在此浏览器中。替换前会先询问。",
+    "save_name.open": "{file} 已在另一个标签页中打开。请选择其他名称，或先关闭该标签页。",
+    "save_name.replace_title": "要替换 {file} 吗？",
+    "save_name.replace_detail": "以此名称存储的设计将丢失。此操作无法撤消。"
+  },
+  "ko": {
+    "save_name.where": "이 브라우저에 보관됩니다. 파일 > 디자인 다운로드로 컴퓨터에 사본을 만들 수 있습니다.",
+    "save_name.taken": "{file}은(는) 이미 이 브라우저에 저장되어 있습니다. 교체하기 전에 확인합니다.",
+    "save_name.open": "{file}이(가) 다른 탭에서 열려 있습니다. 다른 이름을 선택하거나 해당 탭을 먼저 닫으세요.",
+    "save_name.replace_title": "{file}을(를) 교체하시겠습니까?",
+    "save_name.replace_detail": "이 이름으로 저장된 디자인이 사라집니다. 이 작업은 취소할 수 없습니다."
+  }
+}

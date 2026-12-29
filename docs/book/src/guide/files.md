@@ -996,8 +996,9 @@ reload the page the first **Save** asks once for permission to write to it, and 
 A design you open from your computer saves back to the file you opened.
 
 In Firefox and Safari, which can't write to a folder, **Save** and **Save As** keep designs in
-this browser's private storage instead, and the app says so. Clearing the site's data
-can remove those designs. Download a copy to keep it outside the browser or move it to
+this browser's private storage instead. **Save As**, and the first **Save** of a new design, ask
+for the name in a window of the app, which says so too. If another stored design has that name,
+SolidCraft asks before replacing it. Clearing the site's data can remove those designs. Download a copy to keep it outside the browser or move it to
 another device.
 
 To get a copy as a download in any browser, choose **File → Download design**. It holds the

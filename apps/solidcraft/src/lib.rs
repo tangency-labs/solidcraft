@@ -1501,6 +1501,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         persist_design: None,
         // The system's save dialog asks before it replaces a file.
         save_dialog_own: Default::default(),
+        stored_file: None,
         can_restore: None,
         restore_file: None,
         download_design: None,
