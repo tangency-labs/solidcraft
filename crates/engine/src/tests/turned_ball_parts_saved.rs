@@ -70,3 +70,30 @@ fn turned_ball_parts_joined_beside_a_pole_by_0_70_0_reopen_as_saved() {
     reopens("pole-whole-0.70.0", ball_without(0.0), 1);
     reopens("pole-cut-0.70.0", ball_without(40.0), 3);
 }
+
+/// #42940: a tube of radius 5 and 40 long whose circle leans by 0.5 or 1 degree, cut by a ball of its
+/// own radius in the middle. 0.75.0 left one of the two ends and lost the other without a word, and
+/// saved that. The cut at 1 degree is right now, two ends of 1308.7583 each (the tube's `1000 pi cos`
+/// less what it shares with the ball, by Gauss' rule), and the one at half a degree is refused.
+///
+/// Both open with the end that was saved, the note says that the tube came out differently, and it is
+/// kept; Undo shows what this version makes of the steps.
+#[test]
+fn a_leaning_tube_cut_in_half_by_0_75_0_opens_as_saved() {
+    for (name, saved, rebuilt, refused) in [("half", 1308.9371278887468, 3141.4730313679224, true), ("one", 1308.7576991068563, 2617.516580, false)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/ball-in-{name}-degree-tube-0.75.0.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        holds(&mut s, &format!("{name}, shown as saved"), saved, 3);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Tube came out differently"), "{name}: {said}");
+        holds(&mut s, &format!("{name}, kept as saved"), saved, 3);
+
+        run(&mut s, "edit.undo", json!({}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert_eq!(errors.len(), usize::from(refused), "{name}: {errors:?}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let got = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(got, rebuilt) < 1e-7, "{name}, rebuilt: {got}, not {rebuilt}");
+    }
+}
