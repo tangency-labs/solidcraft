@@ -1955,6 +1955,49 @@ fn a_definition_that_is_not_its_nets_costs_the_definition_alone() {
     assert_eq!(back.not_kept.iter().filter(|n| n.kind == DefinitionKind::ScrewWall).count(), walls, "{:?}", back.not_kept);
 }
 
+#[test]
+fn what_is_lost_of_a_face_or_edge_no_original_is_named_for_is_named_by_the_body_read() {
+    // A round said to be of 0.51, whose face the giver names no original for.
+    let round = to_neutral(&crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap()).unwrap();
+    let mut bad = with_one(&round, |d| {
+        let SurfaceDefinition::Blend(b) = &mut d.definition else { return false };
+        b.size = Size::Constant(0.51);
+        true
+    });
+    let net = |s: &&model::Surface| matches!(s.carrier, model::SurfaceCarrier::Defined(_));
+    let id = bad.model.surfaces.iter().find(net).expect("the round's surface").id.clone();
+    let face = bad.model.faces.iter().find(|f| f.surface == id).expect("its face").id.clone();
+    bad.faces.retain(|(_, name)| *name != face);
+    let back = from_neutral(&bad).unwrap();
+    let [NotKept { item: Item::MadeFace(f), kind: DefinitionKind::Blend, reason: NotKeptReason::Other(why) }] = back.not_kept.as_slice() else {
+        panic!("{:?}", back.not_kept)
+    };
+    assert!(why.contains("not proved"), "{why}");
+    assert_eq!(back.made_faces, [*f], "the one face without an original");
+    let read = &back.body.record().faces[*f as usize];
+    assert!(matches!(read.surface, Surface::Spline { .. } | Surface::RationalSpline { .. }) && read.nurbs.is_none(), "on its net");
+    // The true round, its original as little named, loses nothing.
+    let mut good = round.clone();
+    good.faces.retain(|(_, name)| *name != face);
+    let back = from_neutral(&good).unwrap();
+    assert!(back.not_kept.is_empty() && back.made_faces.len() == 1, "{:?}", back.not_kept);
+
+    // An edge on a net of its circle, read on the circle: the net is named as well.
+    let rims = on_forms(&cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 2.0, 5.0).unwrap());
+    let named = from_neutral(&rims).unwrap();
+    let mut bare = rims.clone();
+    bare.edges.clear();
+    let back = from_neutral(&bare).unwrap();
+    let mut made = Vec::new();
+    for n in &back.not_kept {
+        let Item::MadeEdge(e) = n.item else { panic!("{n}") };
+        assert!(back.made_edges.contains(&e), "{n}");
+        made.push((n.kind, n.reason.clone()));
+    }
+    let was: Vec<_> = named.not_kept.iter().map(|n| (n.kind, n.reason.clone())).collect();
+    assert!(!was.is_empty() && made == was, "{made:?}, with originals {was:?}");
+}
+
 /// A move by `x` along x.
 fn shifted(x: f64) -> model::Placement {
     model::Placement { rows: [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] }

@@ -89,20 +89,36 @@ pub fn from_neutral(given: &NeutralBody) -> Result<HandedOver<Body>> {
     let read: HashSet<usize> = from.iter().copied().flatten().collect();
     let gone = left_out(&given.model.faces, &read, &of_faces)?;
     let (faces, made_faces) = against(&from, &of_faces);
+    let unnamed_edges = unnamed(&edges, &of_edges);
     let (edges, made_edges) = against(&edges, &of_edges);
-    let of_face = |f: usize, kind, why: String| Some(NotKept { item: Item::Face(*of_faces.get(&f)?), kind, reason: NotKeptReason::Other(why) });
+    // By the original face; where the giver named none, by each face of the body read that is it.
+    let unnamed_faces = unnamed(&from, &of_faces);
+    let of_face = |f: usize, kind, why: String| -> Vec<NotKept> {
+        let items = match of_faces.get(&f) {
+            Some(id) => vec![Item::Face(*id)],
+            None => unnamed_faces.get(&f).into_iter().flatten().map(|made| Item::MadeFace(*made)).collect(),
+        };
+        items.into_iter().map(|item| NotKept { item, kind, reason: NotKeptReason::Other(why.clone()) }).collect()
+    };
     let mut not_kept: Vec<NotKept> = extrusions
         .into_iter()
         .filter(|f| read.contains(f))
-        .filter_map(|f| of_face(f, DefinitionKind::Extrusion, "solidcore's record has no extrusion, and holds its exact spline".into()))
+        .flat_map(|f| of_face(f, DefinitionKind::Extrusion, "solidcore's record has no extrusion, and holds its exact spline".into()))
         .collect();
     // Proved whatever the calling design builds with: a claim taken as stated is no proof.
     let (body, lost) = with_rigor(Rigor::Certified, || defined(&r, record, &from))?;
-    not_kept.extend(lost.into_iter().filter_map(|(f, kind, why)| of_face(f, kind, why)));
+    not_kept.extend(lost.into_iter().flat_map(|(f, kind, why)| of_face(f, kind, why)));
     not_kept.extend(gone);
     let held: HashSet<u64> = edges.iter().map(|(from, _)| *from).collect();
     for (index, edge) in given.model.edges.iter().enumerate() {
-        let Some(id) = of_edges.get(&index) else { continue };
+        let Some(id) = of_edges.get(&index) else {
+            if let Some(made) = unnamed_edges.get(&index)
+                && let Some((kind, reason)) = r.edge_form(edge)?
+            {
+                not_kept.extend(made.iter().map(|made| NotKept { item: Item::MadeEdge(*made), kind, reason: reason.clone() }));
+            }
+            continue;
+        };
         if !used.edges.contains(&index) && !used.wire_edges.contains(edge.id.as_str()) {
             return Err(refused(format!("edge {} is in no body", edge.id)));
         }
@@ -294,6 +310,17 @@ fn against(from: &[Option<usize>], originals: &HashMap<usize, u64>) -> (Vec<(u64
         }
     }
     (pairs, made)
+}
+
+/// The record items made from each model item the giver named no original for.
+fn unnamed(from: &[Option<usize>], originals: &HashMap<usize, u64>) -> HashMap<usize, Vec<u64>> {
+    let mut out: HashMap<usize, Vec<u64>> = HashMap::new();
+    for (i, from) in (0_u64..).zip(from) {
+        if let Some(m) = from.filter(|m| !originals.contains_key(m)) {
+            out.entry(m).or_default().push(i);
+        }
+    }
+    out
 }
 
 /// One kind of the model's things by id.

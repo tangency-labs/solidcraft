@@ -47,8 +47,7 @@ comes in:
 - Prefer `workspace = true`: declare the version once in the root `[workspace.dependencies]` (or
   `solidcore/Cargo.toml`'s) and inherit it in each crate, so two crates can't drift to different
   requirements for the same dependency.
-- Only crates.io is allowed as a source; git dependencies and other registries are denied. The one
-  exception is wgpu's git repository, which `deny.toml` allows at a fixed revision.
+- Only crates.io is allowed as a source; git dependencies and other registries are denied.
 
 ## What CI checks
 
@@ -58,7 +57,7 @@ pull request or merge group that changes `Cargo.lock`, a `Cargo.toml` or `deny.t
 - a known vulnerability or unsound API anywhere in the graph (`unsound = "all"`);
 - a yanked crate (`yanked = "deny"`);
 - a crate with a build script that is not on the allow-list;
-- a git dependency other than wgpu's, or an unknown registry.
+- a git dependency or an unknown registry.
 
 Unmaintained notices are reported but don't fail. The graph is checked with every feature turned
 on, so a crate behind a feature flag is covered too.

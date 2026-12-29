@@ -54,8 +54,9 @@ pub struct HandedOver<B = Arc<dyn HeldBody>> {
     /// The edges of `body` the reading made (a seam on a closed surface), or that it cannot
     /// follow back to an edge the giver named.
     pub made_edges: Vec<u64>,
-    /// What the reader could not make again, by the original body's ids. What the giver already
-    /// said ([`NeutralBody::not_kept`]) is not repeated.
+    /// What the reader could not make again, by the original body's ids, and of a face or edge the
+    /// giver named no original for, by its id in `body`. What the giver already said
+    /// ([`NeutralBody::not_kept`]) is not repeated.
     pub not_kept: Vec<NotKept>,
 }
 
@@ -99,7 +100,7 @@ fn repeated(pairs: &[(u64, u64)]) -> Vec<u64> {
 /// listed: it is its point and tolerance, and both cross.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotKept {
-    /// The face or edge, by its id in the original body.
+    /// The face or edge, by its id in the original body where it has one.
     pub item: Item,
     /// What it was.
     pub kind: DefinitionKind,
@@ -113,13 +114,18 @@ impl fmt::Display for NotKept {
     }
 }
 
-/// A face or an edge of the original body.
+/// A face or an edge of the original body; or one of the body read, where the model has it and the
+/// giver named no original for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Item {
     /// A face, by its id.
     Face(u64),
     /// An edge, by its id.
     Edge(u64),
+    /// A face of the body read, by its id there: one of [`HandedOver::made_faces`].
+    MadeFace(u64),
+    /// An edge of the body read, by its id there: one of [`HandedOver::made_edges`].
+    MadeEdge(u64),
 }
 
 impl fmt::Display for Item {
@@ -127,6 +133,8 @@ impl fmt::Display for Item {
         match self {
             Item::Face(id) => write!(f, "face {id}"),
             Item::Edge(id) => write!(f, "edge {id}"),
+            Item::MadeFace(id) => write!(f, "face {id} of the body read"),
+            Item::MadeEdge(id) => write!(f, "edge {id} of the body read"),
         }
     }
 }
@@ -235,5 +243,7 @@ mod tests {
         assert_eq!(lost.to_string(), "face 4: a round or chamfer whose definition is not carried");
         let lost = NotKept { item: Item::Edge(2), kind: DefinitionKind::Conic, reason: NotKeptReason::Other("no angles".into()) };
         assert_eq!(lost.to_string(), "edge 2: a circle or ellipse not kept: no angles");
+        let lost = NotKept { item: Item::MadeFace(3), kind: DefinitionKind::Offset, reason: NotKeptReason::NotCarried };
+        assert_eq!(lost.to_string(), "face 3 of the body read: an offset surface whose definition is not carried");
     }
 }
