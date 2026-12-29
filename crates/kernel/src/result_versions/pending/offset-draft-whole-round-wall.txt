@@ -1,1 +1,0 @@
-offset: a draft picked by one point on a round wall stored in pieces tilts the whole wall (#42979)

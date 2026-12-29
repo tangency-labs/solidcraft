@@ -1013,7 +1013,7 @@ fn rib_draft_keeps_the_sketch_thickness_and_follows_the_pull() {
         let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
-        assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-draft");
+        assert_eq!(manifest["format"], "solidcraft-model-cache/12+rib-draft");
         saved.records.as_object_mut().unwrap().remove("rib_draft_records");
         assert!(!saved.supports_rib_draft(&s.doc));
         assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
@@ -1374,6 +1374,28 @@ fn an_area_closed_by_a_side_drawn_twice_saved_by_0_70_0_opens_as_saved_and_undo_
     assert!((volume(&mut s) - 2.0 * 548.168).abs() < 2.0 * 0.07, "{}", volume(&mut s));
 }
 
+/// `area-beside-a-side-drawn-twice-0.74.0.sc` was saved by SolidCraft 0.74.0: a plate with a small
+/// block on it and a curved side drawn twice, 0.0005 mm apart, the block and the plate each
+/// extruded 2 mm. 0.75.0 ran the two areas together and found neither (#42633). Both build as they
+/// were saved, and follow an edit.
+#[test]
+fn areas_beside_a_side_drawn_twice_saved_by_0_74_0_rebuild_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/area-beside-a-side-drawn-twice-0.74.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently") && !said.contains("can't be rebuilt"), "{said:?}");
+    let volume = |s: &mut Session, body: &str| {
+        let all = run(s, "inspect.measure", json!({}));
+        all["bodies"].as_array().unwrap().iter().find(|b| b["name"] == body).unwrap()["volume_mm3"].as_f64().unwrap()
+    };
+    for (feature, body, saved) in [("Extrude1", "Block", 71.91828), ("Extrude2", "Plate", 2610.19732)] {
+        assert!((volume(&mut s, body) - saved).abs() < 1e-4, "{body}: {}", volume(&mut s, body));
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"extent.distance": "3"}}));
+        assert!((volume(&mut s, body) - 1.5 * saved).abs() < 1e-4, "{body}, 3 mm: {}", volume(&mut s, body));
+    }
+}
+
 /// `plate-across-splines-0.72.0.sc` was saved by SolidCraft 0.72.0: a 96.3 x 59.962 mm rectangle
 /// with a spline drawn twice across it, 1e-5 mm apart, its one area extruded 1 mm. 0.72.0 did not
 /// see that the splines divide the rectangle. Rebuilt, the pick takes both parts, so it is the
@@ -1633,6 +1655,220 @@ fn rib_finds_a_tray_floor_whatever_the_tray_length() {
         let long = if extend { 26.0 } else { 20.0 };
         assert!(rel(volume(&mut s), tray + long * 6.0 * t) < 1e-6, "L = {l}, t = {t}, extend = {extend}: {}", volume(&mut s));
         assert_eq!(measure(&mut s)["body_count"], 1, "L = {l}, t = {t}, extend = {extend}");
+    }
+}
+
+/// #36666: changing either end of the wall leaves the shared 40 mm sketch line alone.
+#[test]
+fn rib_path_ends_trim_the_wall_and_follow_sketch_edits() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    for (command, normal) in [("solid.rib", false), ("solid.web", true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":60,"width":40,"height":5,"corner":[0,0,0],"body_name":"Plate"}));
+        let y = if normal { [0, 1, 0] } else { [0, 0, 1] };
+        run(&mut s, "sketch.create", json!({"plane":{"origin":[0,20,15],"x_dir":[1,0,0],"y_dir":y},"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[10,0],[50,0]],"ids":["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = s.doc.to_json();
+        let mut params = json!({"sketch":"R","curves":["l1"],"thickness":2,
+            "start_mode":"distance","start_offset":"3 mm","end_mode":"distance","end_offset":5});
+        if normal {
+            params["direction"] = json!("normal");
+        }
+        let plate = 60. * 40. * 5.;
+        run(&mut s, command, params.clone());
+        assert!(rel(volume(&mut s) - plate, 32. * 2. * 10.) < 1e-8);
+        let probes = [12.9, 13.1, 44.9, 45.1].map(|x| Vec3::new(x, 20., 10.));
+        let state = s.model.state();
+        assert_eq!(state.body("Plate").unwrap().body.classify_points(&probes).unwrap(), [Outside, Inside, Inside, Outside]);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(volume(&mut reopened) - plate, 640.) < 1e-8);
+        run(&mut reopened, "sketch.edit", json!({"sketch":"R"}));
+        run(&mut reopened, "sketch.move_point", json!({"point":"l1.end","to":[54,0]}));
+        run(&mut reopened, "sketch.finish", json!({}));
+        assert!(rel(volume(&mut reopened) - plate, 36. * 2. * 10.) < 1e-8);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before);
+        params["start_offset"] = json!(35);
+        let err = s.execute(command, &params).unwrap_err();
+        assert!(err.to_string().contains("longer than"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+        let mut missing = params.clone();
+        missing["start_mode"] = json!("support");
+        missing["start_offset"] = json!("");
+        let err = s.execute(command, &missing).unwrap_err();
+        assert!(err.to_string().contains("no support"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+        params["start_offset"] = json!(-3);
+        run(&mut s, command, params);
+        assert!(rel(volume(&mut s) - plate, 38. * 2. * 10.) < 1e-8);
+    }
+}
+
+#[test]
+fn rib_path_ends_keep_small_in_plane_clearances_open() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"body_name":"Tray","length":60,"width":40,"height":25,"corner":[-30,-20,0]}));
+        run(&mut s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+        run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,12],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[-20,0],[20,0]],"ids":["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let tray = volume(&mut s);
+        let mut p = json!({"sketch":"R","curves":["l1"],"thickness":2,"start_mode":"support","start_offset":0.1});
+        run(&mut s, command, p.clone());
+        // The floor is at z=2. Leave the gap between the inside wall at -28 and the tip at -27.9.
+        let probes = [-27.95, -27.85].map(|x| Vec3::new(x, 0., 7.));
+        assert_eq!(s.model.state().body("Tray").unwrap().body.classify_points(&probes).unwrap(), [Outside, Inside]);
+        assert!(rel(volume(&mut s) - tray, 47.9 * 2. * 10.) < 1e-8);
+        run(&mut s, "edit.undo", json!({}));
+        p["start_offset"] = json!(0);
+        run(&mut s, command, p);
+        assert_eq!(s.model.state().body("Tray").unwrap().body.classify_points(&probes).unwrap(), [Inside, Inside]);
+        assert!(rel(volume(&mut s) - tray, 48. * 2. * 10.) < 1e-8);
+    }
+}
+
+#[test]
+fn rib_path_ends_find_the_nearest_support_and_leave_a_gap() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":60,"width":40,"height":25,"corner":[-30,-20,0]}));
+        run(&mut s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":12,"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[-20,8],[20,8]],"ids":["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let tray = volume(&mut s);
+        let mut p = json!({"name":"Wall","sketch":"R","curves":["l1"],"thickness":2,"direction":"normal",
+            "start_mode":"support","start_offset":-1,"end_mode":"sketch"});
+        assert!(s.execute(command, &p).is_err());
+        p["start_offset"] = json!("");
+        run(&mut s, command, p.clone());
+        assert!(rel(volume(&mut s) - tray, 48. * 2. * 10.) < 1e-8);
+        run(&mut s, "edit.undo", json!({}));
+        p["start_offset"] = json!(2);
+        run(&mut s, command, p.clone());
+        // The inside walls stand at x = ±28, floor at z = 2. Only the start moves to -26.
+        assert!(rel(volume(&mut s) - tray, 46. * 2. * 10.) < 1e-8);
+        run(&mut s, "edit.undo", json!({}));
+        p["end_mode"] = json!("support");
+        p["end_offset"] = json!(3);
+        run(&mut s, command, p);
+        assert!(rel(volume(&mut s) - tray, 51. * 2. * 10.) < 1e-8);
+        run(&mut s, "solid.mirror", json!({"features":["Wall"],"plane":"XZ"}));
+        assert!(rel(volume(&mut s) - tray, 2. * 51. * 2. * 10.) < 1e-8);
+    }
+}
+
+/// Chosen ends and root rounds together: the wall is as long as the ends leave it, and each of its
+/// two long roots gains 1 - pi/4 per mm. Trimmed 3 and 5 it is 32 long, run on 3 and trimmed 5 it is
+/// 38 long, and a drawn end kept beside a trimmed one leaves 35.
+#[test]
+fn rib_path_ends_and_root_fillets_work_together() {
+    for (command, normal) in [("solid.rib", false), ("solid.web", true)] {
+        for (start, long) in [
+            (json!({"start_mode":"distance","start_offset":3}), 32.),
+            (json!({"start_mode":"distance","start_offset":-3}), 38.),
+            (json!({"start_mode":"sketch"}), 35.),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":60,"width":40,"height":5,"corner":[0,0,0],"body_name":"Plate"}));
+            let y = if normal { [0, 1, 0] } else { [0, 0, 1] };
+            run(&mut s, "sketch.create", json!({"plane":{"origin":[0,20,15],"x_dir":[1,0,0],"y_dir":y},"name":"R"}));
+            run(&mut s, "sketch.line", json!({"points":[[10,0],[50,0]],"ids":["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut p = json!({"sketch":"R","curves":["l1"],"thickness":2,"fillet":1,"end_mode":"distance","end_offset":5});
+            for (key, value) in start.as_object().unwrap() {
+                p[key] = value.clone();
+            }
+            if normal {
+                p["direction"] = json!("normal");
+            }
+            run(&mut s, command, p);
+            let want = 60. * 40. * 5. + long * (2. * 10. + 2. * (1. - std::f64::consts::FRAC_PI_4));
+            assert!(rel(volume(&mut s), want) < 1e-8, "{command} {start}: {} for {want}", volume(&mut s));
+            assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty(), "{command} {start}");
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!(rel(volume(&mut reopened), want) < 1e-8, "{command} {start}, reopened");
+        }
+    }
+}
+
+/// Chosen ends move the run a wall along a selected direction grows from. That wall adds
+/// 2 x 12.5 mm² per mm of its run, as in [`inclined_rib_plate`]'s other tests, and with 1 mm roots
+/// 5/2 - pi/2 more. The run is 20 long from x = 10. A post stands at x = 35.
+#[test]
+fn rib_path_ends_move_the_run_of_an_inclined_wall() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    for (command, ids, walls) in [("solid.rib", json!(["l1"]), 1.), ("solid.web", json!(["l1", "l2"]), 2.)] {
+        for (ends, from, to) in [
+            (json!({"start_mode":"distance","start_offset":3,"end_mode":"distance","end_offset":5}), 13., 25.),
+            (json!({"start_mode":"distance","start_offset":-3,"end_mode":"sketch"}), 7., 30.),
+            (json!({"start_mode":"sketch","end_mode":"support","end_offset":1}), 10., 34.),
+        ] {
+            for radius in [0., 1.] {
+                let mut s = inclined_rib_plate();
+                run(&mut s, "solid.box", json!({"corner":[35,0,0],"length":5,"width":40,"height":20,"operation":"join"}));
+                let before = volume(&mut s);
+                let mut p = json!({"sketch":"R","curves":ids,"thickness":2,"direction":"custom","growth":[0,3,-4],"fillet":radius});
+                for (key, value) in ends.as_object().unwrap() {
+                    p[key] = value.clone();
+                }
+                run(&mut s, command, p);
+                let want = walls * (to - from) * (25. + 2. * radius * radius * (1.25 - std::f64::consts::FRAC_PI_4));
+                let got = volume(&mut s) - before;
+                assert!((got - want).abs() < 1e-3, "{command} {ends} {radius}: {got} for {want}");
+                let state = s.model.state();
+                let body = &state.body("Base").unwrap().body;
+                assert!(body.validity().is_empty(), "{command} {ends} {radius}");
+                // Half way down, the first wall's middle is at y = 13.75.
+                let probes = [from - 0.1, from + 0.1, to - 0.1, to + 0.1].map(|x| Vec3::new(x, 13.75, 5.));
+                assert_eq!(body.classify_points(&probes).unwrap(), [Outside, Inside, Inside, Outside], "{command} {ends} {radius}");
+            }
+        }
+        let mut s = inclined_rib_plate();
+        let before = s.doc.to_json();
+        let short = json!({"sketch":"R","curves":ids,"thickness":2,"direction":"custom","growth":[0,3,-4],"start_mode":"distance","start_offset":20});
+        let err = s.execute(command, &short).unwrap_err();
+        assert!(err.to_string().contains("longer than"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+/// On a round wall, an end run to the support closes against it across the whole thickness, as one
+/// drawn on that wall does (#29931): both make the same part. An end with a gap stays where it was
+/// asked to stop. The boss has a radius of 10 and the wall runs along its axis plane to x = 10.
+#[test]
+fn rib_path_ends_meet_a_round_wall_only_in_contact() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    for command in ["solid.rib", "solid.web"] {
+        let part = |to: f64, more: Value| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":80,"width":40,"height":5,"corner":[-40,-20,-5],"body_name":"Plate"}));
+            run(&mut s, "solid.cylinder", json!({"base":[0,0,0],"radius":10,"height":20,"operation":"join"}));
+            run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,10],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"R"}));
+            run(&mut s, "sketch.line", json!({"points":[[30,0],[to,0]],"ids":["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut p = json!({"sketch":"R","curves":["l1"],"thickness":6});
+            for (key, value) in more.as_object().unwrap() {
+                p[key] = value.clone();
+            }
+            run(&mut s, command, p);
+            s
+        };
+        // At the wall's faces, y = 3, the boss is at x = 9.539.
+        let beside = [9.7, 9.95].map(|x| Vec3::new(x, 2.9, 5.));
+        let at = |s: &Session, points: &[Vec3]| s.model.state().body("Plate").unwrap().body.classify_points(points).unwrap();
+        let mut drawn = part(10., json!({}));
+        let mut run_to = part(20., json!({"end_mode":"support"}));
+        assert_eq!(at(&drawn, &beside), [Inside, Inside], "{command}");
+        assert_eq!(at(&run_to, &beside), [Inside, Inside], "{command}");
+        let (drawn, run_to) = (volume(&mut drawn), volume(&mut run_to));
+        assert!(rel(run_to, drawn) < 1e-8, "{command}: {run_to} for {drawn}");
+        let gap = part(20., json!({"end_mode":"support","end_offset":0.5}));
+        let tip = [10.4, 10.6].map(|x| Vec3::new(x, 0., 5.));
+        assert_eq!(at(&gap, &tip), [Outside, Inside], "{command}");
     }
 }
 
@@ -1898,7 +2134,7 @@ fn rib_and_web_make_separate_fitted_walls() {
         let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
-        assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-new-body");
+        assert_eq!(manifest["format"], "solidcraft-model-cache/12+rib-new-body");
         saved.records.as_object_mut().unwrap().remove("rib_new_body_records");
         assert!(!saved.supports_rib_new_body(&s.doc));
         assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
@@ -1947,7 +2183,7 @@ fn drafted_and_separate_walls_are_saved_together() {
     let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
-    assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-draft+rib-new-body");
+    assert_eq!(manifest["format"], "solidcraft-model-cache/12+rib-draft+rib-new-body");
     assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_ok());
     for (record, draft, new_body) in [("rib_draft_records", false, true), ("rib_new_body_records", true, false)] {
         let mut older = s.model.saved(&s.doc).unwrap();
@@ -2386,6 +2622,18 @@ fn normal_wall_between_plates(command: &str, more: &Value) -> Session {
     s
 }
 
+/// Both walls reach the upper plate. Each adds (20 - 3 - 5) × 2 × 10 = 240 mm³.
+#[test]
+fn mirrored_normal_walls_keep_both_trims_and_the_growth_side() {
+    for command in ["solid.rib", "solid.web"] {
+        let trims = json!({"start_mode": "distance", "start_offset": 3, "end_mode": "distance", "end_offset": 5});
+        let mut s = normal_wall_between_plates(command, &trims);
+        run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Wall"]}));
+        assert!(rel(body_volume(&s, "High"), 20480.0) < 1e-7, "{command}");
+        assert!(rel(body_volume(&s, "Low"), 20000.0) < 1e-7, "{command}");
+    }
+}
+
 /// With a plate on each side of its sketch the wall goes along the sketch's normal, and its
 /// mirrored copy goes the same way as the mirror carries it (#37240): the copy's own sketch plane
 /// has its normal turned over. Each wall is 20 long, 2 thick and 10 from the sketch to a plate,
@@ -2472,6 +2720,61 @@ fn a_mirrored_wall_along_the_normal_saved_by_0_69_0_keeps_its_side() {
     // The edited walls are 4 thick: 800 mm3, one on each plate.
     for name in ["Low", "High"] {
         assert!(rel(body_volume(&opened, name), 20800.0) < 1e-7, "{name}: {}", body_volume(&opened, name));
+    }
+}
+
+/// At radius 72 the top of the rib is just above z = 21. The foot at z = 10
+/// is below it and above the floor at 8, clear of the wall at 74 (#43040).
+#[test]
+fn a_rib_on_the_inside_of_a_round_wall_reaches_the_floor_at_every_angle() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    // Fixed points on the 72 mm circle, spaced by 45 degrees from 0 and 10 degrees.
+    const STRAIGHT: [[f64; 2]; 8] = [
+        [72.0, 0.0],
+        [50.9116882, 50.9116882],
+        [0.0, 72.0],
+        [-50.9116882, 50.9116882],
+        [-72.0, 0.0],
+        [-50.9116882, -50.9116882],
+        [0.0, -72.0],
+        [50.9116882, -50.9116882],
+    ];
+    const TURNED: [[f64; 2]; 8] = [
+        [70.9061582, 12.5026688],
+        [41.2975034, 58.9789472],
+        [-12.5026688, 70.9061582],
+        [-58.9789472, 41.2975034],
+        [-70.9061582, -12.5026688],
+        [-41.2975034, -58.9789472],
+        [12.5026688, -70.9061582],
+        [58.9789472, -41.2975034],
+    ];
+
+    for (degrees, foot) in [(0, false), (10, false), (0, true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":80,"height":40,"operation":"new","body_name":"Cup"}));
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,8],"radius":74,"height":40,"operation":"cut"}));
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,8],"radius":15,"height":52,"operation":"join"}));
+        let (x, y, feet) = if degrees == 0 { (1.0, 0.0, &STRAIGHT) } else { (0.984807753012208, 0.17364817766693033, &TURNED) };
+        run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[x,y,0],"y_dir":[0,0,1]},"name":"Path"}));
+        // The end can also run down the inside of the wall to the floor, as in the report.
+        let (points, ids) =
+            if foot { (json!([[15, 50], [74, 20], [74, 8]]), json!(["slope", "foot"])) } else { (json!([[15, 50], [74, 20]]), json!(["slope"])) };
+        run(&mut s, "sketch.line", json!({"points":points,"ids":ids}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"sketch":"Path","curves":ids,"thickness":6,"extend":foot,"name":"Rib"}));
+        let check = |s: &Session, count: usize| {
+            let state = s.model.state();
+            let body = &state.body("Cup").unwrap().body;
+            for (i, &[x, y]) in feet.iter().take(count).enumerate() {
+                let points = [10.0, 24.0].map(|z| Vec3::new(x, y, z));
+                assert_eq!(body.classify_points(&points).unwrap(), [Inside, Outside], "{degrees} degrees, foot={foot}, rib {i}");
+            }
+        };
+        check(&s, 1);
+        run(&mut s, "solid.pattern.circular", json!({"features":["Rib"],"axis":"Z","count":8}));
+        check(&s, 8);
     }
 }
 
@@ -11517,6 +11820,74 @@ fn align_onto_a_face_moves_only_along_its_normal() {
     assert_bounds(&mut s, "Cube", [60., 20., 10.], [70., 30., 20.]);
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"to": [5, 5, 10]}}));
     assert_bounds(&mut s, "Cube", [0., 0., 10.], [10., 10., 20.]);
+}
+
+/// `timeline.inspect` prints an Align's `from` and `to` as points, with the ways and the plane
+/// its picks gave. Sent back with `timeline.edit`, the points are the picks it has, not new bare
+/// points, which face no way: the bodies stay where they are.
+#[test]
+fn an_align_sent_back_as_printed_keeps_the_ways_its_picks_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "B"}));
+    // B's top face onto A's: B turns over and moves up onto the face's plane.
+    let id = run(&mut s, "solid.align", json!({"bodies": ["B"], "from_face": [55, 5, 10], "to_face": [5, 5, 10]}))["feature"].clone();
+    let made = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": id}))["definition"].clone();
+    let def = made(&mut s);
+    for set in [def.clone(), json!({"from": def["from"], "to": def["to"]}), json!({"from": def["from"]}), json!({"to": def["to"]})] {
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+        assert_eq!(made(&mut s), def, "{set}");
+        assert_bounds(&mut s, "B", [50., 0., 10.], [60., 10., 20.]);
+    }
+    // The whole definition with another `from`: a bare point there, onto the face `to` keeps.
+    let mut set = def.clone();
+    set["from"] = json!([50, 0, 5]);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+    assert_eq!(made(&mut s)["to_plane"], def["to_plane"]);
+    assert_bounds(&mut s, "B", [50., 0., 5.], [60., 10., 15.]);
+    // Other points are new picks, and bare ones.
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"from": [50, 0, 0], "to": [0, 0, 30]}}));
+    assert_bounds(&mut s, "B", [0., 0., 30.], [10., 10., 40.]);
+}
+
+/// A face onto a bare point stores the point's way as the opposite of the face's. The printed
+/// definition with one side changed gives both sides, so it is not refused as giving only one.
+#[test]
+fn a_printed_align_with_one_side_changed_counts_both_sides_as_given() {
+    for (picks, side) in [
+        (json!({"from_face": [55, 5, 10], "to": [0, 0, 30]}), "from"),
+        (json!({"from_face": [55, 5, 10], "to": [0, 0, 30]}), "to"),
+        (json!({"from": [50, 0, 0], "to_face": [5, 5, 10]}), "from"),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "B"}));
+        let mut align = picks.clone();
+        align["bodies"] = json!(["B"]);
+        let id = run(&mut s, "solid.align", align)["feature"].clone();
+        let mut set = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"].clone();
+        let was = set.clone();
+        set[side] = json!([50, 5, 5]);
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+        let now = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"].clone();
+        assert_eq!(now[side], json!([50.0, 5.0, 5.0]), "{picks} {side}");
+        let kept = if side == "from" { "to" } else { "from" };
+        for key in [kept.to_string(), format!("{kept}_normal"), format!("{kept}_plane")] {
+            assert_eq!(now[&key], was[&key], "{picks} {side}: {key}");
+        }
+    }
+}
+
+/// An Align of an older design, sent back as it is printed, keeps its reading of `flip`.
+#[test]
+fn an_older_align_sent_back_as_printed_stays_as_it_was_read() {
+    let old = legacy_flipped_point_onto_a_plane();
+    let mut old = reopen(&old.doc.to_json());
+    let (id, _) = align_moves_only(&old);
+    let def = run(&mut old, "timeline.inspect", json!({"feature": id}))["definition"].clone();
+    run(&mut old, "timeline.edit", json!({"feature": id, "set": def}));
+    assert!(align_moves_only(&old).1);
+    assert_bounds(&mut old, "C", [50., 0., 0.], [60., 10., 10.]);
 }
 
 /// A start that faces no way (a vertex) onto a face stores no way taken from that face: a later

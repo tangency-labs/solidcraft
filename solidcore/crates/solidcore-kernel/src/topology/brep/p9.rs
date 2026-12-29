@@ -704,7 +704,10 @@ const CLEAR_RAYS: usize = 24;
 /// a clear angle (`SECTOR_CLEAR_ANGLE`, as the sectors of an edge are read). The rays of
 /// [`find_infinite_region`] aim at edges, and the side a ray comes from is read by steps back
 /// along it: beside a curved face it runs almost along, they can read the face's other side. A
-/// plane does not bend back towards the ray and is not asked. `None` where it cannot be told.
+/// plane does not bend back towards the ray and is not asked. An edge two of the faces leave
+/// almost together (the thin end of a wedge, [`closes_at`]) is not met clearly from any side
+/// (solidcraft#41734): a step back along the ray lies as well in the sliver between them. `None`
+/// where it cannot be told.
 ///
 /// # Errors
 ///
@@ -718,6 +721,9 @@ fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result
                 return Ok(None);
             };
             let point = curve.evaluate_point(k, found.t_param());
+            if closes_at(k, b, e, found.t_param())? {
+                return Ok(Some(false));
+            }
             (
                 edge::faces(b, e, None)?,
                 crate::error::native_failure(point)?,
@@ -766,6 +772,52 @@ fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result
         }
     }
     Ok(Some(true))
+}
+
+/// Whether two faces leave edge `e` at its parameter `t` within `SECTOR_CLEAR_ANGLE` of each
+/// other, one of them curved: the body, or the space outside it, can close to nothing there. Two
+/// planes part at the same angle all along the edge and never close, so a hit between them reads
+/// right however narrow they are. Reads `b` only. An edge use whose direction into its face cannot
+/// be told is passed over.
+///
+/// # Errors
+///
+/// Those of the topology queries and evaluations with no upstream status.
+fn closes_at(k: &Kernel, b: &Brep, e: EdgeId, t: f64) -> Result<bool> {
+    use crate::query::brep::LazyBrep;
+    use crate::topology::edgeuse::p3::{evaluate_binormal_in, BinormalOptions};
+
+    let mut leaving: Vec<(FaceId, Vec3)> = Vec::new();
+    for eu in edge::edgeuses(b, e, None, None)? {
+        let Some(face) = crate::topology::edgeuse::p1::face(b, eu)? else {
+            continue;
+        };
+        // an edge use and its mate are on one face
+        if leaving.last().is_some_and(|(last, _)| *last == face) {
+            continue;
+        }
+        let mut read = LazyBrep::from(b);
+        let into = evaluate_binormal_in(k, &mut read, eu, t, true, BinormalOptions::default());
+        if let Some(into) = crate::error::native_failure(into)? {
+            leaving.push((face, into.eval.binormal));
+        }
+    }
+    let apart = crate::math::det::cos(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    Ok(leaving.iter().enumerate().any(|(i, (face, into))| {
+        let mut others = leaving.iter().skip(i + 1);
+        others.any(|(other, there)| {
+            other != face
+                && into.dot(*there) > apart
+                && !(on_a_plane(b, *face) && on_a_plane(b, *other))
+        })
+    }))
+}
+
+/// Whether `face` lies on a plane.
+fn on_a_plane(b: &Brep, face: FaceId) -> bool {
+    use crate::surface::surface::SurfaceKind;
+    let surface = b.face(face).ok().and_then(|face| face.surface.as_ref());
+    surface.is_some_and(|surface| matches!(surface.kind(), SurfaceKind::Plane(_)))
 }
 
 /// Not upstream (solidcraft#38764): the region `start`, a point outside `b`, lies in, as nearly
