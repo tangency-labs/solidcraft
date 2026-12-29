@@ -139,6 +139,7 @@ impl CageEditor for FormCage {
     fn cage<R>(app: &SolveApp, with: impl FnOnce(&Cage) -> R) -> Option<R> {
         let form = app.session.forms_prototype.as_ref().filter(|_| on(app))?;
         let points = form.control_positions();
+        let section = crate::viewport::section_planes(app);
         let lines: Vec<[usize; 2]> = form.surface.boundaries.iter().map(|(edge, _)| *edge).collect();
         let squares: Vec<&[usize]> = form.logical.faces.iter().map(|face| face.as_slice()).collect();
         let pick = app.forms_prototype.pick;
@@ -150,7 +151,8 @@ impl CageEditor for FormCage {
         };
         Some(with(&Cage {
             points: &points,
-            shown: &|id| form.selectable_control(id),
+            // A point a section view cuts away is not there to pick (#43453).
+            shown: &|id| form.selectable_control(id) && points.get(id).is_some_and(|p| crate::view_pick::section_keeps(&section, *p)),
             locked: &|id| form.frozen.contains(&id),
             pick_locked: true,
             behind: &|proj, id| points.get(id).is_some_and(|p| !visible(proj, *p)),

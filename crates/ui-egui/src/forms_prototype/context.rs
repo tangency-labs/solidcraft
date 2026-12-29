@@ -422,8 +422,11 @@ pub(super) fn render_entries(app: &SolveApp) -> impl Iterator<Item = &Entry> {
 /// Boolean replacement meshes include the authored Form/cutter itself: its editing
 /// handles retain their existing overlay semantics, rather than guessing triangle ownership.
 pub(super) fn occludes(app: &SolveApp, origin: Vec3, direction: Vec3, depth: f64) -> bool {
+    let section = crate::viewport::section_planes(app);
     retained_entries(app).any(|entry| {
-        let Some((hit, _)) = entry.index.as_ref().and_then(|index| index.face_hit(&entry.mesh, origin, direction)) else { return false };
+        let Some((hit, _)) = entry.index.as_ref().and_then(|index| super::surface::kept_hit(&section, index, &entry.mesh, origin, direction)) else {
+            return false;
+        };
         // Only arithmetic roundoff at a coincident hit is allowed, independent of fit
         // tolerance, camera pixel size or a world-space geometry/display lift.
         solidcraft_kernel::form_maths::occludes(origin, depth, hit)
@@ -657,6 +660,18 @@ mod tests {
                 assert!(surface::visible(&app, &above, point));
                 assert_eq!(surface::nearest_with(&app, &above, above.to_screen(point).unwrap(), Pick::Vertex), Some(Element::Vertex(id)));
             }
+            // #43453: a section between the two points hides one of them from the view and from picks.
+            let x = (points[0].x + points[1].x) / 2.0;
+            app.session.execute("inspect.section", &json!({"plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}})).unwrap();
+            let section = crate::viewport::section_planes(&app);
+            let kept = points.map(|p| crate::view_pick::section_keeps(&section, p));
+            assert_ne!(kept[0], kept[1]);
+            for ((id, point), kept) in [5, 6].into_iter().zip(points).zip(kept) {
+                assert_eq!(surface::visible(&app, &above, point), kept);
+                let picked = surface::nearest_with(&app, &above, above.to_screen(point).unwrap(), Pick::Vertex);
+                assert_eq!(picked == Some(Element::Vertex(id)), kept);
+            }
+            app.session.execute("inspect.section", &json!({"clear": true})).unwrap();
             // The edit-only switch removes the same occluder for drawing and picking
             // without changing the support's visibility in the document.
             app.session.execute("form.prototype.isolate", &json!({"isolated":true})).unwrap();
