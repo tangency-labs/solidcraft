@@ -4849,14 +4849,17 @@ mod tests {
         // As before: the whole history is checked.
         assert!(!h.app.preferences.delete_check_to_marker);
         super::delete_features(&mut h.app, vec![plate]);
+        h.settle();
         assert_eq!(asked(&h), Some((list(&["Early", "Late"]), Vec::new())));
         h.app.dialog = None;
         h.app.preferences.delete_check_to_marker = true;
         super::delete_features(&mut h.app, vec![plate]);
+        h.settle();
         assert_eq!(asked(&h), Some((list(&["Early"]), list(&["Late"]))));
         h.app.dialog = None;
         // Nothing is known to go or fail with these: only the note asks.
         super::delete_features(&mut h.app, vec![first, second]);
+        h.settle();
         assert_eq!(asked(&h), Some((Vec::new(), list(&["Late"]))));
         h.frames(3);
         let again = crate::scenario::handle_at("sketch_palette:toggle:delete_unchecked_again").expect("the box under the note");
@@ -4865,11 +4868,12 @@ mod tests {
         assert!(h.app.session.doc.feature(first).is_some(), "ticking the box deletes nothing");
         h.app.dialog = None;
         super::delete_features(&mut h.app, vec![plate]);
+        h.settle();
         assert_eq!(asked(&h), Some((list(&["Early"]), Vec::new())), "a known failure is still asked about");
         h.app.dialog = None;
         super::delete_features(&mut h.app, vec![first, second]);
-        assert_eq!(asked(&h), None, "deleted without a question");
         h.settle();
+        assert_eq!(asked(&h), None, "deleted without a question");
         assert!(h.app.session.doc.feature(first).is_none() && h.app.session.doc.feature(second).is_none());
     }
 
