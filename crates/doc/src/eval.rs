@@ -22267,6 +22267,7 @@ fn blend_raw(
             gone = removed;
             (b, input)
         }
+        FeatureKind::Fillet { style: crate::FilletStyle::Inverted, .. } => (kernel::fillet_inverted(&mb.body, edges, r)?, input),
         FeatureKind::Fillet { style: crate::FilletStyle::Variable { radius2, start, mid, smooth }, tangent_chain, .. } => {
             let r2 = val(vals, radius2, Kind::Length)?;
             let mut pts = vec![(0.0, r), (1.0, r2)];

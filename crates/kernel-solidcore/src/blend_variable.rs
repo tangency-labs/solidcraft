@@ -540,6 +540,127 @@ pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<
     })
 }
 
+/// Inverted (concave/cove) constant-radius fillet on straight and circular convex edges:
+/// keeps the same contact lines (rails) and radius `radius` as a standard rolling-ball fillet,
+/// reflecting the circular arc's centre across the chord between the two contact lines.
+///
+/// For a wedge of interior dihedral angle `alpha` (`cos(alpha) = -(n0 . n1)`), the reflected
+/// arc centre sits at offset `radius * cos(alpha) / sin(alpha / 2)` along the inward bisector
+/// from the edge (exactly on the edge itself for a 90-degree corner).
+pub fn fillet_inverted(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "fillet_inverted");
+    body.require_brep("fillet")?;
+    crate::checks::fillet_g2(edges, radius)?;
+
+    let unit = |v: Vec3| -> Option<Vec3> {
+        let len = v.length();
+        (len.is_finite() && len > 1e-12).then(|| v / len)
+    };
+
+    let mut seen: Vec<usize> = Vec::with_capacity(edges.len());
+    let mut tools: Vec<Body> = Vec::with_capacity(edges.len());
+    let rec = body.record();
+
+    for &pick in edges {
+        let edge_idx = body
+            .nearest_edge(pick, 1e6)?
+            .map(|(idx, _)| idx)
+            .ok_or_else(|| KernelError::Invalid("inverted fillet: could not find selected edge".into()))?;
+        if seen.contains(&edge_idx) {
+            continue;
+        }
+        seen.push(edge_idx);
+
+        let rec_edge = rec.edges.get(edge_idx).ok_or_else(|| KernelError::Invalid("inverted fillet: edge index out of range".into()))?;
+        if rec_edge.uses.len() != 2 {
+            return Err(KernelError::Invalid("inverted fillet requires manifold edges shared by two faces".into()));
+        }
+        let f0 = rec_edge.uses[0].face as usize;
+        let f1 = rec_edge.uses[1].face as usize;
+
+        if let Some(line) = body.edge_line(edge_idx) {
+            let len = (line.end - line.start).length();
+            if len <= 1e-6 {
+                return Err(KernelError::Invalid("inverted fillet: degenerate edge".into()));
+            }
+            let mid = (line.start + line.end) * 0.5;
+            let n0 = body
+                .face_normal_at(f0, mid)?
+                .and_then(unit)
+                .ok_or_else(|| KernelError::Invalid("inverted fillet: could not evaluate face normal".into()))?;
+            let n1 = body
+                .face_normal_at(f1, mid)?
+                .and_then(unit)
+                .ok_or_else(|| KernelError::Invalid("inverted fillet: could not evaluate face normal".into()))?;
+            let dot = n0.dot(n1).clamp(-1.0, 1.0);
+            if dot.abs() > 1.0 - 1e-6 {
+                return Err(KernelError::Invalid("inverted fillet cannot be applied to a tangent or degenerate edge".into()));
+            }
+            let bisector_out = unit(n0 + n1).ok_or_else(|| KernelError::Invalid("inverted fillet: opposing face normals".into()))?;
+            let bisector_in = -bisector_out;
+            let sin_half = ((1.0 + dot) * 0.5).max(1e-12).sqrt();
+            // Reflected centre offset along inward bisector: R * cos(alpha) / sin(alpha/2), where cos(alpha) = -dot
+            let offset = radius * (-dot) / sin_half;
+            let shift = bisector_in * offset;
+            let pad = radius * 1.5 + 1.0;
+            let base = line.start + shift - line.direction * pad;
+            let tool = crate::build::cylinder(base, line.direction, radius, len + 2.0 * pad)?;
+            tools.push(tool);
+        } else if let solidcraft_kernel_api::body_values::EdgeCurveKind::Circle { center, axis, radius: rc, .. } = body.edge_curve_kind(edge_idx) {
+            let axis_vec = axis.vec();
+            let rel = pick - center;
+            let radial = unit(rel - axis_vec * rel.dot(axis_vec))
+                .ok_or_else(|| KernelError::Invalid("inverted fillet: could not resolve circular edge point".into()))?;
+            let on_circle = center + radial * rc;
+            let n0 = body
+                .face_normal_at(f0, on_circle)?
+                .and_then(unit)
+                .ok_or_else(|| KernelError::Invalid("inverted fillet: could not evaluate circular face normal".into()))?;
+            let n1 = body
+                .face_normal_at(f1, on_circle)?
+                .and_then(unit)
+                .ok_or_else(|| KernelError::Invalid("inverted fillet: could not evaluate circular face normal".into()))?;
+            let dot = n0.dot(n1).clamp(-1.0, 1.0);
+            if dot.abs() > 1.0 - 1e-6 {
+                return Err(KernelError::Invalid("inverted fillet cannot be applied to a tangent circular edge".into()));
+            }
+            let bisector_out = unit(n0 + n1).ok_or_else(|| KernelError::Invalid("inverted fillet: opposing circular face normals".into()))?;
+            let bisector_in = -bisector_out;
+            let sin_half = ((1.0 + dot) * 0.5).max(1e-12).sqrt();
+            let offset = radius * (-dot) / sin_half;
+            let o_prime = on_circle + bisector_in * offset;
+            let h = (o_prime - center).dot(axis_vec);
+            let tc = center + axis_vec * h;
+            let major = (o_prime - tc).length();
+            if major <= radius + 1e-4 {
+                return Err(KernelError::Invalid("inverted fillet radius is too large for this circular edge".into()));
+            }
+            let raw_torus = crate::build::torus(Vec3::ZERO, major, radius)?;
+            let z = Vec3::Z;
+            let cos_t = z.dot(axis_vec).clamp(-1.0, 1.0);
+            let tool = if (cos_t - 1.0).abs() < 1e-9 {
+                crate::ops::transform(&raw_torus, tc, Vec3::ZERO, Vec3::Z, 0.0)?
+            } else if (cos_t + 1.0).abs() < 1e-9 {
+                crate::ops::transform(&raw_torus, tc, Vec3::ZERO, Vec3::X, std::f64::consts::PI)?
+            } else {
+                let rot_axis = unit(z.cross(axis_vec)).ok_or_else(|| KernelError::Invalid("inverted fillet: invalid torus rotation axis".into()))?;
+                let rot_angle = cos_t.acos();
+                crate::ops::transform(&raw_torus, tc, Vec3::ZERO, rot_axis, rot_angle)?
+            };
+            tools.push(tool);
+        } else {
+            return Err(KernelError::Invalid("inverted fillet currently supports straight and circular edges".into()));
+        }
+    }
+
+    let mut current = body.clone();
+    for tool in &tools {
+        current = crate::ops::boolean(&current, tool, crate::ops::BoolOp::Cut)?
+            .ok_or_else(|| KernelError::Invalid("inverted fillet radius is too large for this body".into()))?;
+    }
+    Ok(current)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

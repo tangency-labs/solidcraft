@@ -152,7 +152,7 @@ mod blends;
 #[cfg(feature = "solidcore")]
 pub use blends::{
     chamfer_vertices, fillet_chord, fillet_chord_removing, fillet_g2, fillet_g2_corners, fillet_g2_corners_removing,
-    fillet_g2_with_g2_corners_removing, fillet_hold_line, fillet_radii, fillet_tapered, fillet_two_distances, fillet_variable,
+    fillet_g2_with_g2_corners_removing, fillet_hold_line, fillet_inverted, fillet_radii, fillet_tapered, fillet_two_distances, fillet_variable,
     fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
 };
 #[cfg(feature = "solidcore")]

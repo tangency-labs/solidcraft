@@ -148,6 +148,21 @@ pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<
     }
 }
 
+/// Inverted (concave/cove) constant-radius fillet: keeps the same contact lines and radius
+/// as a standard rolling-ball fillet with the arc centre reflected across the chord.
+///
+/// # Errors
+/// The kernel's refusal (radius out of range, unsupported edge curve, radius too large).
+pub fn fillet_inverted(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
+    let op = OpKind::Fillet;
+    if let Some(made) = held_body(body, op, || checks::fillet_g2(edges, radius), |k, h| k.fillet_inverted(h, edges, radius)) {
+        return made;
+    }
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_inverted(body, edges, radius)),
+    }
+}
+
 /// Fillet one straight edge with radius `r0` at its end nearest `start` and `r1` at the other.
 ///
 /// # Errors

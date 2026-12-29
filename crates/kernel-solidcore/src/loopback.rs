@@ -352,6 +352,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held_removing(crate::fillet_chord_removing(Self::own(body)?, edges, chord))
     }
 
+    fn fillet_inverted(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], radius: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_inverted(Self::own(body)?, edges, radius))
+    }
+
     fn fillet_g2(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], radius: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::fillet_g2(Self::own(body)?, edges, radius))
     }

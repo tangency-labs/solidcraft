@@ -5656,6 +5656,9 @@ pub enum FilletStyle {
     FullRound,
     /// `radius` is the chord: the width across the blend.
     Chord,
+    /// Inverted (concave/cove) constant-radius fillet: keeps the same contact lines and radius
+    /// with the arc centre reflected across the chord between the contact lines.
+    Inverted,
     /// The feature's `radius` stores Distance 1. Both distances are measured along
     /// their faces from the edge. Flipping swaps which face receives each distance.
     TwoDistance {
@@ -5723,7 +5726,7 @@ impl FilletStyle {
     /// What the feature's `radius` is in this style (the label of its parameter).
     pub fn radius_label(&self) -> &'static str {
         match self {
-            FilletStyle::Constant | FilletStyle::AcrossChamfer | FilletStyle::FullRound => "Radius",
+            FilletStyle::Constant | FilletStyle::AcrossChamfer | FilletStyle::FullRound | FilletStyle::Inverted => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
             FilletStyle::TwoDistance { .. } => "Distance 1",

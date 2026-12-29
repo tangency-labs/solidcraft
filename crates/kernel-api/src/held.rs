@@ -1104,6 +1104,18 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Inverted (concave/cove) constant-radius fillets of the edges of `body` nearest `edges` at
+    /// `radius`: the arc centre is reflected across the chord between the two contact lines.
+    /// `None`: the router runs solidcore's.
+    fn fillet_inverted(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _radius: f64,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// Curvature-continuous (G2) rounds of the edges of `body` nearest `edges` at `radius`, held
     /// by this kernel, with its history over `[body]`. `None`: the router runs solidcore's.
     fn fillet_g2(&self, _body: &dyn HeldBody, _edges: &[crate::Vec3], _radius: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
