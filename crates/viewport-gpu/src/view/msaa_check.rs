@@ -138,7 +138,6 @@ impl Renderer {
             outline: false,
             eye: [0.0, 0.0, 100.0, 0.0],
             ao_radius: 0.0,
-            ao_strength: 1.0,
             ao_samples: crate::view::AO_SAMPLES,
             occlusion: false,
             coarse_lod_px: None,

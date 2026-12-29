@@ -239,7 +239,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 });
                 ui_kit::row(ui, shadow_style, |ui| super::ground_shadow_selector(app, ui));
                 ui.add_enabled_ui(app.ui.perspective || app.ui.auto_ortho_faces, |ui| field_of_view_row(app, ui));
-                ui.add_enabled_ui(app.preferences.ambient_occlusion, |ui| ambient_occlusion_row(app, ui));
             });
         });
         ui_kit::settings_section(ui, "in_view", tr!(app, "prefs.graphics_page.in_view"), |ui| {
@@ -705,21 +704,6 @@ fn field_of_view_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         let response = ui_kit::slider(ui, &mut degrees, 15.0..=90.0, ui_kit::Slider { format: |v| format!("{v:.0}°"), ..Default::default() });
         if response.changed() {
             app.preferences.perspective_fov = degrees.round().to_radians();
-        }
-        response
-    });
-}
-
-/// How strongly ambient occlusion darkens (#23541): the kit slider as a multiple of the shading as
-/// it always was, kept to tenths.
-fn ambient_occlusion_row(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let mut strength = f64::from(ambient_occlusion_strength(&app.preferences));
-    let range = solidcraft_viewport_gpu::view::AO_STRENGTHS;
-    let range = f64::from(*range.start())..=f64::from(*range.end());
-    ui_kit::row(ui, tr!(app, "prefs.ambient_occlusion_strength"), |ui| {
-        let response = ui_kit::slider(ui, &mut strength, range, ui_kit::Slider { format: |v| format!("{v:.1}×"), ..Default::default() });
-        if response.changed() {
-            app.preferences.ambient_occlusion_strength = ((strength * 10.0).round() / 10.0) as f32;
         }
         response
     });

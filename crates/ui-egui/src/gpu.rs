@@ -987,7 +987,6 @@ fn offscreen_layers(
         outline: false,
         eye,
         ao_radius,
-        ao_strength: 1.0,
         ao_samples,
         occlusion: false,
         coarse_lod_px: None,

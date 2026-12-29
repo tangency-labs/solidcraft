@@ -4039,7 +4039,6 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             outline: false,
             // Product rendering has its own lighting; AO is a Design viewport setting.
             ao_radius: 0.0,
-            ao_strength: 1.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
             occlusion: false,
             coarse_lod_px: None,

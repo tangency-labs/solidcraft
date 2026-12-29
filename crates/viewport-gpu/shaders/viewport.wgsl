@@ -10,7 +10,7 @@ struct U {
     acc_u: vec4<f32>,  // accessibility map axes (xyz, offset)
     acc_v: vec4<f32>,
     eye: vec4<f32>,    // eye position, w = 1 for perspective (0: orthographic, looking along -back)
-    ao: vec4<f32>,     // x: radius in world units (zero: disabled), y: samples per pixel, z: strength (1: as sampled)
+    ao: vec4<f32>,     // x: radius in world units (zero: disabled), y: samples per pixel
     // analysis colours (`theme::AnalysisColors`): draft positive, between, negative; reachable,
     // blocked; curvature flat, middle, tight; thickness clip below-min (black), above-max (white)
     ana_c: array<vec4<f32>, 10>,
@@ -755,6 +755,10 @@ fn ao_turn(pos: vec2<f32>) -> f32 {
     return (f32(v) + 0.5) / 16.0;
 }
 
+/// The power the visibility is raised to, so that corners and contacts can be told from the light
+/// falling off by itself (#23541). Open surfaces, where it is 1, keep their colour.
+const AO_STRENGTH: f32 = 2.5;
+
 /// The lit pass's occlusion: the blurred term where this point falls in the map, whatever the
 /// window's viewport offset and supersampling.
 fn occlusion(i: TOut) -> f32 {
@@ -766,9 +770,7 @@ fn occlusion(i: TOut) -> f32 {
     if (q.w <= 0.0) { return 1.0; }
     let uv = vec2<f32>(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5);
     let visible = textureLoad(ao_map, clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1)), 0).x;
-    // A power keeps open surfaces clear and never darkens past black. At 1 the term is used as it is.
-    if (u.ao.z == 1.0) { return visible; }
-    return pow(max(visible, 0.0), u.ao.z);
+    return pow(max(visible, 0.0), AO_STRENGTH);
 }
 
 // Cosine-weighted hemisphere samples, the pattern turned by a different angle at each pixel.

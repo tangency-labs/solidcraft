@@ -1021,12 +1021,6 @@ pub fn perspective_fov(p: &Prefs) -> f64 {
     if accepted::perspective_fov(p) { p.perspective_fov } else { PERSPECTIVE_FOV }
 }
 
-/// How strongly the view draws ambient occlusion: the preference, or 1 when a saved value is
-/// outside the accepted range (a hand edit).
-pub fn ambient_occlusion_strength(p: &Prefs) -> f32 {
-    if accepted::ambient_occlusion_strength(p) { p.ambient_occlusion_strength } else { 1.0 }
-}
-
 /// Length unit for the viewport grid anchor at level `0` (one unit of that measure).
 pub fn grid_length_unit(p: &Prefs, doc_units: &str) -> &'static str {
     let pick = |units: &str| {
@@ -5295,9 +5289,6 @@ fn prepare_preferences(
     }
     if !HOME_FIT_SIZE.contains(&new.navigation.home_fit_size) {
         return Err("`home_fit_size` must be 0.1…1".into());
-    }
-    if !accepted::ambient_occlusion_strength(&new) {
-        return Err("`ambient_occlusion_strength` must be 0.2…4".into());
     }
     if !accepted::perspective_fov(&new) {
         return Err("`perspective_fov` must be 15°…90° in radians (0.2618…1.5708)".into());
@@ -16237,59 +16228,6 @@ mod ambient_occlusion_tests {
         assert_eq!(h.app.cam, camera);
         assert_eq!(h.app.session.doc.to_json(), design);
         assert!(h.app.session.undo.is_empty());
-    }
-
-    /// #23541: how strongly ambient occlusion darkens. 1 for older and new preferences, typed on the
-    /// Graphics page while ambient occlusion is on, kept, put back by Cancel and by the page's
-    /// Defaults; a value outside the range is refused, or drawn as 1 when a file holds it.
-    #[test]
-    fn ambient_occlusion_strength_is_typed_kept_and_bounded() {
-        use egui::{Event, Key, Modifiers, PointerButton};
-        let older: Prefs = serde_json::from_value(json!({"msaa": 4})).unwrap();
-        assert_eq!((older.ambient_occlusion_strength, Prefs::default().ambient_occlusion_strength), (1.0, 1.0));
-        let mut h = crate::scenario::Harness::new();
-        let typed = |h: &mut crate::scenario::Harness, text: &str| {
-            h.call("ui.prefs", json!({"open": "Graphics"}));
-            let label = solidcraft_ui_text::tr_by_id("prefs.ambient_occlusion_strength");
-            super::reveal_preference(h, &format!("dialog:slider:{label}"));
-            let track = crate::scenario::rect_of(&format!("dialog:slider_track:{label}")).expect("the strength slider");
-            let value = egui::pos2(track.right() + 30.0, track.center().y);
-            h.app.synthetic.push(Event::PointerMoved(value));
-            for pressed in [true, false] {
-                h.app.synthetic.push(Event::PointerButton { pos: value, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-                h.frames(3);
-            }
-            h.app.synthetic.push(Event::Text(text.into()));
-            h.app.synthetic.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
-            h.frames(3);
-            h.app.preferences.ambient_occlusion_strength
-        };
-        assert_eq!(typed(&mut h, "2.53"), 2.5, "kept to tenths");
-        h.call("ui.prefs", json!({"button": "cancel"}));
-        assert_eq!(h.app.preferences.ambient_occlusion_strength, 1.0);
-        assert_eq!(typed(&mut h, "2.5"), 2.5);
-        h.call("ui.prefs", json!({"button": "ok"}));
-        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        restored.load_prefs(&h.app.prefs());
-        assert_eq!(restored.preferences.ambient_occlusion_strength, 2.5);
-        super::defaults(&mut restored, super::PAGE_GRAPHICS);
-        assert_eq!(restored.preferences.ambient_occlusion_strength, 1.0);
-
-        for fine in [0.2, 1.0, 4.0] {
-            assert_eq!(h.call("ui.prefs", json!({"ambient_occlusion_strength": fine}))["ok"], true, "{fine}");
-        }
-        for bad in [json!(0.1), json!(4.1), json!(-1.0), json!(1e300), json!("strong"), json!(null)] {
-            let r = h.call("ui.prefs", json!({"ambient_occlusion_strength": bad}));
-            assert!(r["ok"] == false && h.app.preferences.ambient_occlusion_strength == 4.0, "{bad}: {r}");
-        }
-        for saved in [f32::NAN, f32::INFINITY, -1.0, 0.0, 5.0] {
-            h.app.preferences.ambient_occlusion_strength = saved;
-            assert_eq!(ambient_occlusion_strength(&h.app.preferences), 1.0, "{saved}");
-        }
-
-        h.app.preferences.ambient_occlusion_strength = 1.0;
-        h.call("ui.prefs", json!({"ambient_occlusion": false}));
-        assert_eq!(typed(&mut h, "3"), 1.0, "nothing to set while ambient occlusion is off");
     }
 
     /// #7974: shading dark parts in linear light with a sky fill is off for older and new

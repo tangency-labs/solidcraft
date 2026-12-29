@@ -14194,7 +14194,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             access: crate::access::map(app),
             outline: matches!(app.ui.visual_style, 0 | 3),
             ao_radius,
-            ao_strength: crate::prefs::ambient_occlusion_strength(&app.preferences),
             eye: {
                 let e = proj.cam.eye().to_f32();
                 [e[0], e[1], e[2], if proj.cam.fov > 0.0 { 1.0 } else { 0.0 }]
@@ -23921,7 +23920,6 @@ mod tests {
                     outline: true,
                     eye: [e[0], e[1], e[2], if proj.cam.fov > 0.0 { 1.0 } else { 0.0 }],
                     ao_radius: 0.0,
-                    ao_strength: 1.0,
                     ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
                     occlusion: false,
                     coarse_lod_px: None,

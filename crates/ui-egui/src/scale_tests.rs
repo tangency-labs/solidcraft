@@ -362,7 +362,6 @@ pub(crate) fn view_frame(
         outline: false,
         eye: [e[0], e[1], e[2], if proj.cam.fov > 0.0 { 1.0 } else { 0.0 }],
         ao_radius: 0.0,
-        ao_strength: 1.0,
         ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
         occlusion: false,
         coarse_lod_px: None,
