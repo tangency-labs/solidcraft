@@ -731,6 +731,12 @@ fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
             // extend_sheet asks all along
             let plain = extend_sheet(&sheet, &order, edge, d, how).unwrap();
             assert_eq!(plain.to_record().unwrap().0, out.to_record().unwrap().0);
+            // and so is the first of several sides, which is still all of a side of the box
+            let its_side = Measure::AllAlongItsSide;
+            let (out, note) =
+                extend_sheet_measured(&sheet, &order, edge, d, how, its_side).unwrap();
+            assert_eq!(note, None, "{d} {how:?}, its side");
+            far_is_the_distance(&far_of(&out), &old, d, &format!("{d} {how:?}, its side"));
         }
     }
     let (out, note) = extend_sheet_measured(

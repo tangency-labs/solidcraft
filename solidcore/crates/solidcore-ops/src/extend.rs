@@ -698,7 +698,12 @@ fn one_face(
             }
             Err(e) => return Ok(Err(e)),
         };
-        if measure != Measure::AllAlong || surf.distance_is_uniform(k, grow, how)? {
+        // (each way named, so that a new one has to say here which it is)
+        let at_middle = match measure {
+            Measure::AtMiddle | Measure::ToTarget => true,
+            Measure::AllAlong | Measure::AllAlongItsSide => false,
+        };
+        if at_middle || surf.distance_is_uniform(k, grow, how)? {
             return Ok(surface_grown(
                 k,
                 b,

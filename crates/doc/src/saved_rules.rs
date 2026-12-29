@@ -15,12 +15,18 @@ use crate::{Feature, FeatureKind};
 /// missing here is built as before the rule, also when new.
 type Row = (Rule, fn(&FeatureKind) -> bool);
 
-const TABLE: &[Row] = &[(Rule::ExtendAlongLines, measures_along_faces), (Rule::ExtendFollowsEdges, measures_along_faces)];
+const TABLE: &[Row] = &[(Rule::ExtendAlongLines, measures_along_faces), (Rule::ExtendFollowsEdges, extends_sheets)];
 
-/// The features that extend a sheet or inset one, or may: whether one does is up to its own fields and
-/// the shape. Not a sketch: each of its offset curves on a face says it for itself
-/// (`LinkSource::FaceOffset`), so one added to a saved sketch is as new beside those it has.
+/// The features that extend a sheet or inset one, or may ([`extends_sheets`]). Not a sketch: each of its
+/// offset curves on a face says it for itself (`LinkSource::FaceOffset`), so one added to a saved sketch
+/// is as new beside those it has.
 pub(crate) fn measures_along_faces(kind: &FeatureKind) -> bool {
+    extends_sheets(kind) || matches!(kind, FeatureKind::SurfaceInset { .. })
+}
+
+/// The features that extend a sheet, or may: whether one does is up to its own fields and the shape. An
+/// inset doesn't: it has no picked edge to follow ([`Rule::ExtendFollowsEdges`]).
+fn extends_sheets(kind: &FeatureKind) -> bool {
     matches!(
         kind,
         FeatureKind::SurfaceExtend { .. }
@@ -28,7 +34,6 @@ pub(crate) fn measures_along_faces(kind: &FeatureKind) -> bool {
             | FeatureKind::SurfaceFillet { .. }
             | FeatureKind::SurfaceChamfer { .. }
             | FeatureKind::SurfaceMidsurface { .. }
-            | FeatureKind::SurfaceInset { .. }
     )
 }
 
@@ -58,7 +63,7 @@ pub(crate) fn built_by(f: &Feature) -> Rules {
 /// where releases before it took the edge nearest each point by then, and it saves the same picks. Which
 /// of the two a feature is built by, only the design's format tells.
 pub(crate) fn mark_followed_edges(d: &mut crate::Document) {
-    for f in d.features.iter_mut().filter(|f| measures_along_faces(&f.kind)) {
+    for f in d.features.iter_mut().filter(|f| extends_sheets(&f.kind)) {
         if !names_it(f, Rule::ExtendFollowsEdges) {
             f.rules.push(Rule::ExtendFollowsEdges.name().to_owned());
         }
