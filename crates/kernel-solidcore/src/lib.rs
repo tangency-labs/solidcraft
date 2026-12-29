@@ -731,6 +731,7 @@ pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
 pub use solidcraft_kernel_api::OffsetsCross;
 pub use solidcraft_kernel_api::op_values::ClosedLoftSection;
+pub use solidcraft_kernel_api::{FurtherSide, OtherThere, ShortSides};
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -895,11 +896,13 @@ pub use surface_ruled::RuledCorners;
 pub use surface_ruled::RuledMode;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
-pub use surface_ruled::ruled_surface_with;
+pub use surface_ruled::ruled_surface_noted;
 pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
 pub use surface_trim::extended_to_meet;
 pub use surface_trim::extrude_to_next;
+pub use surface_trim::further_ends;
+pub use surface_trim::kept_ends_to_meet;
 pub use surface_trim::mutual_trim;
 pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::mutual_trim_part;
