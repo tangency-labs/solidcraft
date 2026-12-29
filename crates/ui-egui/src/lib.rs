@@ -2467,7 +2467,7 @@ impl SolveApp {
                 if self.unknown_top_prefs.len() >= MAX_UNKNOWN_PREFS {
                     break;
                 }
-                if k == panel_runtime::PREFERENCES_KEY || k == "pick_bodies" || k == "theme_default" {
+                if k == panel_runtime::PREFERENCES_KEY || k == "pick_bodies" || k == "theme_default" || k == "document_library" {
                     continue;
                 }
                 if known_top_obj.is_some_and(|o| o.contains_key(k)) {
@@ -2482,7 +2482,9 @@ impl SolveApp {
                     if self.unknown_inner_prefs.len() >= MAX_UNKNOWN_PREFS {
                         break;
                     }
-                    if prefs::is_legacy_panel_field(k) || prefs::RETIRED_PREFERENCES.contains(&k.as_str()) {
+                    let key = k.as_str();
+                    let gone = prefs::RETIRED_PREFERENCES.contains(&key) || prefs::DROPPED_PREFERENCES.contains(&key);
+                    if gone || prefs::is_legacy_panel_field(k) {
                         continue;
                     }
                     if known_inner_obj.is_some_and(|o| o.contains_key(k)) {

@@ -3519,6 +3519,10 @@ const WINDOWS_SMOOTH_WINDOW_DRAG_UNAVAILABLE: &str =
 /// - `forms_compact_editor`: Form mode has one layout, the shared environment card (owner, 2026-12-15).
 pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads", "forms_compact_editor"];
 
+/// Settings of parts of the window that are gone (the classic panels and the documents browser).
+/// An older version saved them; they are read past and not written back.
+pub(crate) const DROPPED_PREFERENCES: &[&str] = &["shared_panel_layout", "show_document_browser", "library_thumbnail_size"];
+
 fn refuse_unavailable_preferences(p: &serde_json::Value, available: bool) -> Result<(), String> {
     if !available && p.get("windows_smooth_window_drag").is_some() {
         return Err(WINDOWS_SMOOTH_WINDOW_DRAG_UNAVAILABLE.into());
