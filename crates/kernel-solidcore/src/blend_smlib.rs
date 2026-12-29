@@ -185,6 +185,12 @@ pub(crate) fn hold_line_radii(body: &Body, edges: &[Vec3], start: Vec3, hold: &[
     imp::hold_line_radii(body, edges, start, hold, on)
 }
 
+/// Each of `chains`, the edges of one tangent chain, rounded with the radius `spline` (checked by
+/// the caller) along it, all in one blend ([`crate::fillet_variable_spline_chains`]).
+pub(crate) fn fillet_variable_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    imp::variable_chains(body, chains, start, spline)
+}
+
 /// How a pick near no edge is refused ([`picked_edges`]): the start of its message, for a caller
 /// that takes that miss as "not on this body" ([`crate::bead::edge_near`]).
 pub(crate) const NO_EDGE_NEAR: &str = "no edge near the pick";
@@ -957,6 +963,27 @@ mod imp {
                 SmError::Unported(why) => KernelError::Invalid(format!("the hold line gives no round: {why}")),
                 e => failed("hold line", "law", e),
             })
+        })
+    }
+
+    pub(super) fn variable_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+        body.require_brep("fillet")?;
+        let (mut edges, mut counts, mut points) = (Vec::new(), Vec::with_capacity(chains.len()), Vec::with_capacity(chains.len()));
+        for chain in chains {
+            let picked = resolve(body, chain)?;
+            counts.push(picked.edges.len());
+            edges.extend(picked.edges);
+            points.push(picked.points);
+        }
+        let tol = pick_tolerance(body);
+        run(body, "variable fillet", &edges, |b, edge_ids| match edge_ids {
+            // one index per edge, in the chains' order
+            Some(edge_ids) => {
+                let mut ids = edge_ids.iter().copied();
+                let chains: Vec<Vec<usize>> = counts.iter().map(|&n| ids.by_ref().take(n).collect()).collect();
+                b.fillet_variable_chains_edges(&chains, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii)
+            }
+            None => b.fillet_variable_chains(&points, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
         })
     }
 

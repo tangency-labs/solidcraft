@@ -3574,6 +3574,7 @@ mod trim_three_kept_end_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;
+mod variable_round_of_cut_rims_saved;
 mod variable_round_one_face_saved;
 mod varying_round_curved_side_saved;
 mod weaving_blend_saved;
@@ -10899,6 +10900,57 @@ fn a_variable_round_peaking_halfway_round_a_cone_rim_builds_at_every_height() {
         assert!(v14 < v && v < v07, "height {height}: {v} not between {v14} and {v07}");
         assert_eq!(s.world_state().unwrap().body("C").unwrap().body.face_count(), 5, "height {height}");
     }
+}
+
+/// A variable round of a cone's or a cylinder's top rim and of the round notch cut through it
+/// builds as the constant round of the same edges (#29650): with one radius all along, to its
+/// volume and its number of faces; with 0.3 rising to 0.6 halfway along each edge and back,
+/// between the constant rounds' of 0.3 and 0.6. Each was refused, the picked edges being
+/// rounded only one after another.
+#[test]
+fn a_variable_round_of_a_notched_rim_builds_as_the_constant_one() {
+    let part = |cone: bool| {
+        let mut s = Session::default();
+        let (body, notch) = if cone {
+            run(
+                &mut s,
+                "solid.cone",
+                json!({"radius": 25, "top_radius": 10, "height": 50, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}),
+            );
+            ([0.0, -10.0, 50.0], json!({"radius": 1.2, "height": 5, "base": [10, 0, 45], "operation": "cut", "targets": ["Part"]}))
+        } else {
+            run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+            ([0.0, -20.0, 60.0], json!({"radius": 2.4, "height": 20, "base": [20, 0, 40], "operation": "cut", "targets": ["Part"]}))
+        };
+        run(&mut s, "solid.cylinder", notch);
+        let notch = if cone { [8.8, 0.0, 50.0] } else { [17.6, 0.0, 60.0] };
+        (s, body, notch)
+    };
+    let round = |cone: bool, radius: f64, mid: Option<f64>, variable: bool| {
+        let (mut s, rim, notch) = part(cone);
+        let mut params = json!({"edges": [rim, notch], "radius": radius});
+        if variable {
+            params["type"] = json!("variable");
+            params["radius2"] = json!(radius);
+            params["start"] = json!(rim);
+        }
+        if let Some(mid) = mid {
+            params["mid"] = json!([[0.5, mid]]);
+        }
+        run(&mut s, "solid.fillet", params);
+        let state = s.world_state().unwrap();
+        let body = &state.body("Part").unwrap().body;
+        (solidcraft_kernel::measure(body).unwrap().volume, body.face_count())
+    };
+    for (cone, radius) in [(true, 0.3), (true, 1.0), (false, 1.0)] {
+        let (want, faces) = round(cone, radius, None, false);
+        let (v, n) = round(cone, radius, None, true);
+        assert!(rel(v, want) < 1e-9, "cone {cone}, {radius}: {v} against {want}");
+        assert_eq!(n, faces, "cone {cone}, {radius}");
+    }
+    let (v3, v6) = (round(true, 0.3, None, false).0, round(true, 0.6, None, false).0);
+    let (v, _) = round(true, 0.3, Some(0.6), true);
+    assert!(v6 < v && v < v3, "{v} not between {v6} and {v3}");
 }
 
 /// The volume of the cone frustum 25 to 15 in radius and 30 high whose top rim has a variable fillet
@@ -19802,13 +19854,29 @@ fn a_round_refused_with_no_size_that_fits_says_why_and_where() {
     // #29651: a 4.8 mm square slot cut down into a block's back edge, its three top edges rounded
     // with a variable radius of 0.28 at both ends. The round's contact line on the top beside the
     // slot's front edge (y = 17.6 - 0.28) reaches the slot's side (x = -2.4), where the top face
-    // between the side and the round comes to a point.
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "body_name": "Part"}));
-    run(&mut s, "solid.box", json!({"length": 4.8, "width": 4.8, "height": 12.5, "corner": [-2.4, 17.6, 12.5], "operation": "cut"}));
-    let round = json!({"edges": [[0, 17.6, 25], [-2.4, 18.8, 25], [2.4, 18.8, 25]], "radius": 0.28, "type": "variable", "radius2": 0.28, "start": [-2.4, 20, 25]});
-    let e = s.execute("solid.fillet", &round).unwrap_err().to_string();
-    let said = "the variable fillet is larger than the faces beside its edges allow, at (-2.400, 17.320, 25.000): the blend's band runs \
+    // between the side and the round comes to a point. The rounds of the two corners meet in a mitre.
+    // They take (1 - pi/4) r^2 off along the 4.8 + 2.4 + 2.4 = 9.6 mm of edge, and
+    // 2 r^3 (5/6 - pi/4) more at each corner, in the square past the ends of both its edges.
+    let slot = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 4.8, "width": 4.8, "height": 12.5, "corner": [-2.4, 17.6, 12.5], "operation": "cut"}));
+        s
+    };
+    let round = |from: f64, to: f64| json!({"edges": [[0, 17.6, 25], [-2.4, 18.8, 25], [2.4, 18.8, 25]], "radius": from, "type": "variable", "radius2": to, "start": [-2.4, 20, 25]});
+    let mut s = slot();
+    run(&mut s, "solid.fillet", round(0.28, 0.28));
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let r = 0.28;
+    let off = (1.0 - quarter) * r * r * 9.6 + 4.0 * r * r * r * (5.0 / 6.0 - quarter);
+    let want = 60.0 * 40.0 * 25.0 - 4.8 * 2.4 * 12.5 - off;
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"].as_array().map(Vec::len), Some(1), "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    assert!((volume(&mut s) - want).abs() < 1e-5, "{} vs {want}", volume(&mut s));
+    // From 0.1 to 1 it is still refused, at the slot's corner by the radius there (y = 17.6 - 0.1).
+    let e = slot().execute("solid.fillet", &round(0.1, 1.0)).unwrap_err().to_string();
+    let said = "the variable fillet is larger than the faces beside its edges allow, at (-2.400, 17.500, 25.000): the blend's band runs \
                 off its face, which comes to a point at the vertex (a side edge leaves it along the blended edge)";
     assert!(e.contains(said), "{e}");
 }
