@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use solidcraft_engine::doc::metadata::{Owner, keys};
-use solidcraft_engine::doc::{BrowserGroup, FeatureKind, MAX_GROUP_NESTING, Metadata};
+use solidcraft_engine::doc::{BrowserGroup, FeatureKind, MAX_GROUP_NESTING, MAX_PLACEMENT_DEPTH, Metadata};
 
 /// Placeholder name for the design's name.
 const DESIGN: &str = "design";
@@ -103,18 +103,62 @@ fn is_windows_device(name: &str) -> bool {
 /// the entire design (including a single-body part). A subset of a multi-body design keeps
 /// the first exported body's name. The `{body}` template restores that earlier choice.
 pub(crate) fn default_for_bodies(app: &crate::SolveApp, bodies: &[String]) -> String {
+    group_or_design(app, bodies).or_else(|| bodies.first().cloned()).unwrap_or_else(|| safe_design_name(app))
+}
+
+/// The file name, without extension, that Save As Mesh offers for `bodies`: as [`offered`] over
+/// [`default_for_bodies`], but bodies that are exactly those of one component, and neither a group
+/// nor the whole design, are offered under the component's name (#35733). A template's
+/// `{component}` takes that component's name as it is; only the finished file name is made safe.
+pub(crate) fn offered_for_mesh(app: &crate::SolveApp, bodies: &[String]) -> String {
+    let id = component_of(app, bodies);
+    let of_component = || {
+        let component = app.session.doc.components.iter().find(|c| Some(c.id) == id)?;
+        Some(safe_name(app, &component.name, bodies.first()?))
+    };
+    let default_name = group_or_design(app, bodies).or_else(of_component).unwrap_or_else(|| default_for_bodies(app, bodies));
+    offered_for_component(app, bodies.first().map(String::as_str), id, &default_name)
+}
+
+/// The name of the browser group that holds exactly `bodies`, else the design's when they are all
+/// of its bodies.
+fn group_or_design(app: &crate::SolveApp, bodies: &[String]) -> Option<String> {
     if let Some(name) = group_of(&app.session.doc.browser_groups, bodies) {
-        return stem(
-            "{body}",
-            &Names { design: "", body: Some(name), component: None, source: None, metadata: &app.session.doc.metadata },
-            "Untitled",
-        );
+        return Some(safe_name(app, name, "Untitled"));
     }
     let all = crate::open_meshing::session_world(&app.session);
-    if !bodies.is_empty() && all.bodies.len() == bodies.len() && all.bodies.iter().all(|body| bodies.contains(&body.name)) {
-        return safe_design_name(app);
+    let whole = !bodies.is_empty() && all.bodies.len() == bodies.len() && all.bodies.iter().all(|body| bodies.contains(&body.name));
+    whole.then(|| safe_design_name(app))
+}
+
+/// `name` made safe as a file name, or `unusable` when nothing of it can be used.
+fn safe_name(app: &crate::SolveApp, name: &str, unusable: &str) -> String {
+    let names = Names { design: "", body: Some(name), component: None, source: None, metadata: &app.session.doc.metadata };
+    stem("{body}", &names, unusable)
+}
+
+/// The component whose bodies, with those of the components inside it, are exactly `bodies`: in
+/// one of its placements, or in all of them. The outermost one when a component holds nothing but
+/// another. Only the placements around the first body are looked into, so a large assembly's other
+/// components are not compared one by one.
+fn component_of(app: &crate::SolveApp, bodies: &[String]) -> Option<u64> {
+    let first = bodies.first()?;
+    let wanted: BTreeSet<&str> = bodies.iter().map(String::as_str).collect();
+    let is_wanted = |held: &[String]| held.iter().map(String::as_str).collect::<BTreeSet<_>>() == wanted;
+    let (mut path, mut owner) = (Vec::new(), 0);
+    while path.len() < MAX_PLACEMENT_DEPTH {
+        let (inner, component, held) = app.session.doc.active_occurrences().filter(|o| o.parent == owner).find_map(|o| {
+            let mut inner = path.clone();
+            inner.push(o.id);
+            let held = app.session.occurrence_bodies_shared(&inner, true).ok()?;
+            held.contains(first).then_some((inner, o.component, held))
+        })?;
+        if is_wanted(&held) || is_wanted(&crate::browser::bodies_of_component(app, component)) {
+            return Some(component);
+        }
+        (path, owner) = (inner, component);
     }
-    bodies.first().cloned().unwrap_or_else(|| safe_design_name(app))
+    None
 }
 
 /// The name of the body group that holds exactly `bodies`, counting the groups inside it; the
@@ -300,6 +344,93 @@ mod tests {
         assert_eq!(offered(&h, &["Base", "Lid", "Pin"]), "Bracket", "more than the group");
         h.app.run("browser.group", json!({"folder": "bodies", "items": ["Pin"], "name": "container"})).unwrap();
         assert_eq!(offered(&h, &["Pin"]), "container");
+    }
+
+    /// Bodies named `names`, made in the active component at `x` and beyond.
+    fn boxes(h: &mut crate::scenario::Harness, x: i32, names: &[&str]) {
+        for (i, name) in (0..).zip(names) {
+            let corner = [x + 10 * i, 0, 0];
+            let params = json!({"length": 2, "width": 3, "height": 4, "corner": corner, "operation": "new_body", "body_name": name});
+            h.app.run("solid.box", params).unwrap();
+        }
+    }
+
+    /// A new component `name` inside `parent`, left active.
+    fn component(h: &mut crate::scenario::Harness, name: &str, parent: u64) -> u64 {
+        h.app.run("component.create", json!({"name": name, "parent": parent})).unwrap()["component"].as_u64().unwrap()
+    }
+
+    /// #35733: the bodies of one component were offered under the first one's name.
+    #[test]
+    fn exactly_a_components_bodies_are_offered_under_the_components_name() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.doc_mut().name = "Printer".into();
+        let hinge = component(&mut h, "Hinge: left/right?", 0);
+        boxes(&mut h, 0, &["Leaf", "Knuckle", "Pin"]);
+        let whole = crate::browser::bodies_of_component(&h.app, hinge);
+        assert_eq!(whole.len(), 3);
+        assert_eq!(offered_for_mesh(&h.app, &whole), "Printer", "a component that is the whole design");
+
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        boxes(&mut h, 100, &["Bed"]);
+        let mut reversed = whole.clone();
+        reversed.reverse();
+        assert_eq!(offered_for_mesh(&h.app, &whole), "Hinge_ left_right_", "the component, safe as a file name");
+        assert_eq!(offered_for_mesh(&h.app, &reversed), "Hinge_ left_right_", "in any order");
+        assert_eq!(default_for_bodies(&h.app, &whole), whole[0], "the right-click Export… keeps the body's name");
+        assert_eq!(offered_for_mesh(&h.app, &whole[..2]), whole[0], "part of the component");
+        let more = [&whole[..2], &["Bed".to_string()]].concat();
+        assert_eq!(offered_for_mesh(&h.app, &more), whole[0], "as many bodies, one from outside");
+        assert_eq!(offered_for_mesh(&h.app, &["Bed".into()]), "Bed", "a body in no component");
+        let all = [&whole[..], &["Bed".to_string()]].concat();
+        assert_eq!(offered_for_mesh(&h.app, &all), "Printer", "the whole design");
+
+        h.app.preferences.export_name = "{body}".into();
+        assert_eq!(offered_for_mesh(&h.app, &whole), whole[0], "a template still decides");
+        h.app.run("component.rename", json!({"component": hinge, "name": "CON"})).unwrap();
+        for (template, name) in [("", "_CON"), ("{component}", "_CON"), ("print_{component}", "print_CON")] {
+            h.app.preferences.export_name = template.into();
+            assert_eq!(offered_for_mesh(&h.app, &whole), name, "{template:?}: only the finished name is made safe");
+        }
+        h.app.preferences.export_name = String::new();
+        h.app.run("component.rename", json!({"component": hinge, "name": "///"})).unwrap();
+        assert_eq!(offered_for_mesh(&h.app, &whole), whole[0], "a name with nothing usable in it");
+        h.app.run("browser.group", json!({"component": hinge, "folder": "bodies", "items": whole, "name": "Hardware"})).unwrap();
+        assert_eq!(offered_for_mesh(&h.app, &whole), "Hardware", "a group of the same bodies comes first");
+    }
+
+    #[test]
+    fn a_components_name_counts_the_components_inside_it_and_every_placement() {
+        let mut h = crate::scenario::Harness::new();
+        boxes(&mut h, 100, &["Bed"]);
+        let arm = component(&mut h, "Arm", 0);
+        boxes(&mut h, 0, &["Beam"]);
+        let grip = component(&mut h, "Grip", arm);
+        boxes(&mut h, 20, &["Jaw", "Pad"]);
+        let held = |h: &crate::scenario::Harness, id| crate::browser::bodies_of_component(&h.app, id);
+        let (whole, inner) = (held(&h, arm), held(&h, grip));
+        assert_eq!((whole.len(), inner.len()), (3, 2));
+        assert_eq!(offered_for_mesh(&h.app, &whole), "Arm");
+        assert_eq!(offered_for_mesh(&h.app, &inner), "Grip");
+
+        // A component that holds nothing but another: the outer one.
+        let case = component(&mut h, "Case", 0);
+        let lid = component(&mut h, "Lid", case);
+        boxes(&mut h, 40, &["Plate"]);
+        let plate = held(&h, lid);
+        assert_eq!(plate, held(&h, case));
+        assert_eq!(offered_for_mesh(&h.app, &plate), "Case");
+
+        // A second placement: either one alone, or both, are the component.
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": "Arm", "translate": [0, 50, 0]})).unwrap();
+        let both = held(&h, arm);
+        assert_eq!(both.len(), 6);
+        let second: Vec<String> = both.iter().filter(|name| !whole.contains(name)).cloned().collect();
+        assert_eq!(second.len(), 3);
+        for bodies in [&both, &whole, &second] {
+            assert_eq!(offered_for_mesh(&h.app, bodies), "Arm", "{bodies:?}");
+        }
     }
 
     #[test]
