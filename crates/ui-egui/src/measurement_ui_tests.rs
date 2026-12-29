@@ -886,15 +886,20 @@ fn measure_shift_click_extends_an_open_path_but_a_plain_third_click_starts_over(
 #[test]
 fn measure_shift_pick_through_select_other_extends_the_path() {
     let (mut h, path) = open_path();
+    // Select Other identifies the picked curve by both its sketch and its local ID.
+    let Sel::SketchCurve { id, .. } = &path[2] else { panic!("{path:?}") };
+    let third = Sel::ExternalSketchCurve { sketch: h.app.session.active_sketch.unwrap(), id: id.clone() };
     h.app.session.selection = path[..2].to_vec();
     h.app.start("inspect.measure");
     h.frames(3);
     h.step(&json!({"hold":{"sketch":[10,5]}})).unwrap();
     let rows = crate::select_other::describe(&h.app)["rows"].clone();
-    let i = rows.as_array().unwrap().iter().position(|row| row["sel"] == json!(path[2])).unwrap();
+    let i = rows.as_array().unwrap().iter().position(|row| row["sel"] == json!(third)).unwrap_or_else(|| panic!("{rows}"));
     h.step(&json!({"click":{"handle":format!("select_other:{i}")},"shift":true})).unwrap();
     h.frames(3);
-    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, path);
+    let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert_eq!(items[..2], path[..2]);
+    assert_eq!(items[2..], [third]);
     assert!((result(&h)["total_length_mm"].as_f64().unwrap() - (50.0 + 5.0 * std::f64::consts::PI)).abs() < 1e-6);
 }
 
