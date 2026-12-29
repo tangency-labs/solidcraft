@@ -1,1 +1,0 @@
-split: a surface extended to its tool by Trim carries a closed planar cylinder rim along its rulings, so sides that were refused before now extend (#42095)
