@@ -1913,6 +1913,19 @@ fn history_feature(b: &ModelBody, fid: u64) -> Option<&crate::Feature> {
     history_origin(b, fid).map(|o| &o.feature)
 }
 
+/// Whether the face name `name` holds the place a face has in the kernel's order (`F3:face:0`, a
+/// Midsurface's sheet), which an edit can change (#33935, #39192): as the whole name, or in it, as
+/// the face an offset was made from (`F4:inner(F3:face:0)`), a blended edge's or a neighbour's. The
+/// number an Import gives a face is its place in the file, which only another file changes.
+pub(crate) fn names_place_in_order(doc: &crate::Document, name: &str) -> bool {
+    name.match_indices(":face:").any(|(at, _)| {
+        let before = &name[..at];
+        let maker = before.trim_end_matches(|c: char| c.is_ascii_digit());
+        let id = maker.strip_suffix('F').filter(|rest| !rest.ends_with(|c: char| c.is_alphanumeric())).and(before[maker.len()..].parse().ok());
+        !id.and_then(|id| doc.feature(id)).is_some_and(|f| matches!(f.kind, FeatureKind::Import { .. }))
+    })
+}
+
 /// [`history_feature`] with the model just before the feature.
 fn history_origin(b: &ModelBody, fid: u64) -> Option<&naming::NamingOrigin> {
     let mut origin = b.names.origin.as_deref();

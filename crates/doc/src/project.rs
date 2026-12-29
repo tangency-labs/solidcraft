@@ -3096,12 +3096,15 @@ pub fn names_numbered_piece(name: &str) -> bool {
 
 /// The persistent name of the face a curve made on one face resolved to
 /// ([`LinkSource::on_one_face`]), for its link to keep ([`Link::keep_face`]) and be found by from
-/// then on. None on a mesh body, and for a name that does not find this very face again: such a
-/// link stays with its point.
-pub fn resolved_curve_face_name(st: &ModelState, r: &Resolved) -> Option<String> {
+/// then on. None on a mesh body, for a name that does not find this very face again, and for one
+/// that goes by a face's place in the kernel's order: such a link stays with its point.
+pub fn resolved_curve_face_name(doc: &Document, st: &ModelState, r: &Resolved) -> Option<String> {
     let ((body, at), index) = (r.source.on_one_face()?, r.face_index?);
     let body = st.body(body).filter(|body| !body.body.is_mesh())?;
     let name = crate::naming::face_names(body).get(index).filter(|name| !name.is_empty()).cloned()?;
+    if crate::name_lookup::names_place_in_order(doc, &name) {
+        return None;
+    }
     crate::naming::face_on_body(body, &name, at).is_some_and(|(found, _)| found == index).then_some(name)
 }
 
@@ -4642,7 +4645,7 @@ pub(crate) fn refresh_sketch_links_with(
                     && r.source.on_one_face().is_some()
                     && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
                 {
-                    link.keep_face(if on_face.is_some() { l.face_name.clone() } else { resolved_curve_face_name(st, &r) });
+                    link.keep_face(if on_face.is_some() { l.face_name.clone() } else { resolved_curve_face_name(doc, st, &r) });
                 }
                 match updated {
                     Ok(update) => {
