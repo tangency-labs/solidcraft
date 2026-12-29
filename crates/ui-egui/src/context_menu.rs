@@ -846,7 +846,12 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
 /// common rows of a face, an edge or a body in submenus.
 pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
     let rows = items(app, target);
-    let solid = match target {
+    if has_submenus(app, target) { submenus::arrange(rows) } else { rows }
+}
+
+/// Whether `target` is a face, an edge or a body whose menu [`submenus`] arranges.
+fn has_submenus(app: &SolveApp, target: &Target) -> bool {
+    match target {
         // The Render workspace's body menu is a few rows already.
         Target::Body { .. } => !crate::render_workspace::active(app),
         Target::Viewport => {
@@ -856,8 +861,7 @@ pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
                     || app.session.selection.iter().any(|s| matches!(s, Sel::Face { .. } | Sel::Edge { .. } | Sel::Body { .. })))
         }
         _ => false,
-    };
-    if solid { submenus::arrange(rows) } else { rows }
+    }
 }
 
 /// Every row a menu offers, in one list; [`shown`] puts some of them in submenus.
@@ -1188,7 +1192,17 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             _ => isolation_bodies(app, &v[at]),
         };
         if !bodies.is_empty() {
-            v.insert(at, cmd(app, "tab.view.preview_selection", "Preview Selection").with(json!({ "bodies": bodies })));
+            let row = cmd(app, "tab.view.preview_selection", "Preview Selection").with(json!({ "bodies": bodies }));
+            // Never a row of the first list: beside Isolate in Inspect, or in a component's own flyout.
+            if has_submenus(app, target) {
+                let enable = v.get(at + 1).is_some_and(|item| item.id == "occurrence.enable");
+                v.insert(at + 1 + usize::from(enable), row);
+            } else if let Some(own) = v.iter_mut().find(|item| matches!(item.id.as_str(), "ui.group.component" | "ui.group.design")) {
+                own.enabled |= row.enabled;
+                own.children.push(row);
+            } else {
+                v.push(Item::submenu("ui.menu.inspect", tr!(app, "ui.inspect"), "measure", vec![row]));
+            }
         }
     }
     add_unisolate(app, &mut v);
@@ -6751,6 +6765,15 @@ mod tests {
         h
     }
 
+    /// Preview Selection of a menu, which offers it once, in a submenu and never in the first list.
+    fn preview_row(h: &crate::scenario::Harness, target: &Target) -> Item {
+        let is_preview = |item: &Item| item.id == "tab.view.preview_selection";
+        assert!(!shown(&h.app, target).iter().any(is_preview), "{target:?}");
+        let mut found: Vec<Item> = entries(&h.app, target).into_iter().filter(is_preview).collect();
+        assert_eq!(found.len(), 1, "{target:?}");
+        found.remove(0)
+    }
+
     #[test]
     fn selection_preview_in_the_viewport_and_browser_keeps_the_picked_bodies() {
         let mut h = three_root_boxes();
@@ -6760,7 +6783,7 @@ mod tests {
             (Target::Body { name: "BoxC".into() }, json!(["BoxA", "BoxC"])),
             (Target::Body { name: "BoxB".into() }, json!(["BoxB"])),
         ] {
-            let item = items(&h.app, &target).into_iter().find(|i| i.id == "tab.view.preview_selection").unwrap();
+            let item = preview_row(&h, &target);
             assert!(item.enabled);
             assert_eq!(item.params, Some(json!({"bodies": names})));
             run_item(&mut h.app, &item, Pos2::ZERO);
@@ -6776,7 +6799,7 @@ mod tests {
         let placed = h.app.session.occurrence_bodies(&[copy], true).unwrap();
         assert_eq!(placed.len(), 2);
         let target = Target::Occurrence { path: vec![copy] };
-        let row = items(&h.app, &target).into_iter().find(|i| i.id == "tab.view.preview_selection").unwrap();
+        let row = preview_row(&h, &target);
         assert_eq!(row.params, Some(json!({"bodies": placed})));
         let occurrence = |id| Sel::Occurrence { path: vec![id] };
         h.app.session.selection = vec![occurrence(copy), occurrence(second)];
@@ -6784,7 +6807,7 @@ mod tests {
         expected.extend(h.app.session.occurrence_bodies(&[second], true).unwrap());
         expected.sort();
         for target in [target, Target::Viewport] {
-            let row = items(&h.app, &target).into_iter().find(|i| i.id == "tab.view.preview_selection").unwrap();
+            let row = preview_row(&h, &target);
             let reply = h.app.run(&row.id, row.params.unwrap()).unwrap();
             assert_eq!(reply["bodies"], json!(expected));
         }

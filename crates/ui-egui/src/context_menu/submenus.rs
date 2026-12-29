@@ -45,7 +45,7 @@ const MODIFY: Blocks = &[
 const INSPECT: Blocks = &[
     &["ui.properties", "ui.sectionView"],
     &["ui.addNoteHere"],
-    &["ui.isolate", "ui.isolateOccurrence"],
+    &["ui.isolate", "ui.isolateOccurrence", "tab.view.preview_selection"],
     &["body.edge_lines", "body.triangle_edges"],
 ];
 
