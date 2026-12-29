@@ -179,65 +179,354 @@ fn a_bored_ring_shells_where_its_bore_runs_out_through_the_cavitys_roof() {
     }
 }
 
-/// #22792's 10 s part: a ball r 20 cut flat at z = 12 (the flat r 16), a notch r 2 from z = 0
-/// up through the flat's rim, its axis 3 along the rim from the sphere's seam on either side
-/// (10.742 degrees), shelled 1.6 inward with the flat open. The notch wall's offset loses its
-/// seam (the line on its side away from the ball's axis), which meets the face's boundary at
-/// one end only, and the boundary is rebuilt only where a seam meets one closed rim at two
-/// ends: refused, naming the face, the seam and how it meets the boundary (it read "periodic
-/// rim needs exactly two boundary ends", which named none of them). The retry with the seams
-/// turned clear gets further, to a gap in the loops of another face's offset, and the kernel's
-/// words for the refusal now end with the retry's (they were dropped).
-#[test]
+/// The area of a disc of radius `a` outside one of radius `b` whose centre is `d` away.
+#[allow(clippy::disallowed_methods)] // independent closed form
+fn disc_less_disc(a: f64, b: f64, d: f64) -> f64 {
+    if a <= 0.0 || a + d <= b {
+        return 0.0;
+    }
+    if a + b <= d {
+        return PI * a * a;
+    }
+    if b + d <= a {
+        return PI * (a * a - b * b);
+    }
+    let segment = |r: f64, chord_at: f64| {
+        let half = (chord_at / r).acos();
+        r * r * (half - half.sin() * half.cos())
+    };
+    let at = (d * d + a * a - b * b) / (2.0 * d);
+    PI * a * a - segment(a, at) - segment(b, d - at)
+}
+
+/// The space in a ball r 20 cut flat at z = 12, its axis `z`, with a notch r 2 from z = 0 up
+/// about an axis 16 away, moved in by `wall` everywhere but at the flat: each height's disc less
+/// the notch's, r `2 + wall` from `z = -wall` up, by the midpoint rule.
+#[allow(clippy::disallowed_methods)] // independent closed form
+fn notched_ball_hollow(wall: f64) -> f64 {
+    let (r, steps) = (20.0 - wall, 200_000_u32);
+    let part = |from: f64, to: f64, notch: f64| {
+        let step = (to - from) / f64::from(steps);
+        (0..steps)
+            .map(|i| from + step * (f64::from(i) + 0.5))
+            .map(|z| step * disc_less_disc((r * r - z * z).max(0.0).sqrt(), notch, 16.0))
+            .sum::<f64>()
+    };
+    part(-r, -wall, 0.0) + part(-wall, 12.0, 2.0 + wall)
+}
+
+/// #22792's notched ball: r 20 cut flat at z = 12 (the flat r 16), with a notch r 2 from z = 0
+/// up through the flat's rim, `deg` round from the sphere's seam; and the record face of the flat.
 #[allow(clippy::disallowed_methods)] // the notch's placement, not ops geometry
-fn a_cut_sphere_notched_beside_its_seam_names_how_the_seam_meets_its_boundary() {
+fn notched_ball(deg: f64) -> (Body, usize) {
+    let cut = crate::boolean::boolean(
+        make_sphere([0.0; 3], 20.0).unwrap(),
+        make_box([-30.0, -30.0, 12.0], [60.0, 60.0, 20.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let (s, c) = deg.to_radians().sin_cos();
+    let b = crate::boolean::boolean(
+        cut,
+        make_cylinder([16.0 * c, 16.0 * s, 0.0], 2.0, 12.0).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let flat = face(&b, &order(&b), |bx| {
+        (bx.min().z - 12.0).abs() < 1e-9 && (bx.max().z - 12.0).abs() < 1e-9
+    });
+    (b, flat)
+}
+
+/// #22792: from a wall of 1 the notch, grown by the wall, breaks through the ball's inset all
+/// the way down and past its floor, so the hollow has other edges there than the body. The
+/// offset of the faces alone is refused, naming the face, the seam and how it meets the boundary
+/// where the notch's axis is 3 along the rim from the sphere's seam (10.742 degrees); its words
+/// end with those of the retry with the seams turned clear. The shell grows the notch on its own.
+#[test]
+fn a_cut_sphere_notched_through_its_rim_shells_past_the_notch() {
     all_fixes();
-    for deg in [10.742_f64, -10.742] {
-        let sphere = make_sphere([0.0; 3], 20.0).unwrap();
-        let cut = crate::boolean::boolean(
-            sphere,
-            make_box([-30.0, -30.0, 12.0], [60.0, 60.0, 20.0]).unwrap(),
-            crate::BooleanOp::Subtract,
-        )
-        .unwrap()
-        .unwrap();
-        let (s, c) = deg.to_radians().sin_cos();
-        let b = crate::boolean::boolean(
-            cut,
-            make_cylinder([16.0 * c, 16.0 * s, 0.0], 2.0, 12.0).unwrap(),
-            crate::BooleanOp::Subtract,
-        )
-        .unwrap()
-        .unwrap();
+    for deg in [10.742, -10.742] {
+        let (b, flat) = notched_ball(deg);
         let o = order(&b);
-        let flat = face(&b, &o, |bx| {
-            (bx.min().z - 12.0).abs() < 1e-9 && (bx.max().z - 12.0).abs() < 1e-9
-        });
-        let before = volume(&b);
-        let e = shell(&b, &o, &[flat], -1.6).unwrap_err().to_string();
-        assert!(
-            e.contains("loses its surface's seam") && e.contains("at 1 end on 1 rim:"),
-            "{deg}: {e}"
-        );
-        // the kernel's own words for the refusal (ops types it): the first attempt's, then
-        // the retry's
         let words = session::with_body("SmApiShellBrepFull", &b, |k, brep| {
+            let options = solidcore::offset::offset_executive::p2::ShellOptions {
+                offset: super::offset_options(-1.6),
+                create_offset_solid: true,
+                merge_sheet_side_walls: true,
+            };
             let open = super::faces_of(brep, &o, &[flat]).unwrap();
-            Ok(super::shell_brep_full(k, brep, -1.6, &open)
-                .err()
-                .map(|e| e.to_string()))
+            let made =
+                solidcore::offset::offset_executive::p2::shell_brep_simple(k, brep, options, &open);
+            Ok(made.err().map(|e| e.to_string()))
         })
         .unwrap()
-        .unwrap_or_else(|| panic!("{deg}: the kernel's shell built"));
+        .unwrap_or_else(|| panic!("{deg}: the faces' own offset built"));
         let (first, retry) = words
             .split_once("; with the seams turned clear: ")
             .unwrap_or_else(|| panic!("{deg}: no retry in {words}"));
-        assert!(first.contains("at 1 end on 1 rim:"), "{deg}: {words}");
+        assert!(
+            first.contains("loses its seam") && first.contains("at 1 end on 1 rim:"),
+            "{deg}: {words}"
+        );
         assert!(
             retry.contains("leaves a gap in its loops") && retry.contains("the gap stays open"),
             "{deg}: {words}"
         );
-        assert!(rel(volume(&b), before) < 1e-12, "{deg}");
+        let before = volume(&b);
+        shell(&b, &o, &[flat], -1.6).unwrap();
+        assert!(b.check(crate::CheckLevel::All).unwrap().is_valid(), "{deg}");
+        let hollow = before - volume(&b);
+        assert!(
+            rel(hollow, notched_ball_hollow(1.6)) < 1e-6,
+            "{deg}: {hollow}"
+        );
+    }
+}
+
+/// #22792: the same just after the grown notch breaks through, with a thick wall, and
+/// turned, far from the origin, large and small.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn a_notched_ball_shells_at_any_wall_size_and_place() {
+    all_fixes();
+    for (wall, turned, size, shift) in [
+        (1.01, false, 1.0, 0.0),
+        (3.0, true, 1.0, 3000.0),
+        (2.0, true, 1.0, 5000.0),
+        (2.0, false, 1000.0, 0.0),
+        (2.0, false, 0.01, 0.0),
+    ] {
+        let name = format!("wall {wall}, turned {turned}, size {size}, shifted {shift}");
+        let (b, flat) = notched_ball(30.0);
+        b.transform(&placed(turned, size, shift)).unwrap();
+        let before = volume(&b);
+        shell(&b, &order(&b), &[flat], -wall * size).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{name}"
+        );
+        let hollow = (before - volume(&b)) / size.powi(3);
+        let expected = notched_ball_hollow(wall);
+        assert!(
+            (hollow / expected - 1.0).abs() < 1e-6,
+            "{name}: {hollow} vs {expected}"
+        );
+    }
+}
+
+/// Where `turned`, turned about x and then about z by the angle of a 3-4-5 triangle, `size` times
+/// as large, and moved off. The rows of that turn are of length 1 as computed too: a thread moved
+/// by a map that is longer one way than another, be it by a last digit, is no thread any more.
+fn placed(turned: bool, size: f64, shift: f64) -> [[f64; 4]; 4] {
+    let (s, c) = if turned { (0.6, 0.8) } else { (0.0, 1.0) };
+    let rows = [[c, s, 0.0], [-c * s, c * c, s], [s * s, -s * c, c]];
+    let [x, y, z] = rows.map(|[x, y, z]| [x * size, y * size, z * size, 0.0]);
+    [x, y, z, [shift, 0.4 * shift, -0.7 * shift, 1.0]]
+}
+
+/// A cylinder of radius `r` from z = 0 to `height`, its top edge chamfered by `chamfer` where
+/// that is not zero, with a modelled 60 degree thread of pitch `pitch` cut from end to end the
+/// way the app cuts one: its root, a quarter of the pitch wide, at `r - 5 sqrt(3)/16 pitch`.
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn threaded(r: f64, pitch: f64, height: f64, chamfer: f64) -> Body {
+    use crate::sweep::{screw_sweep_faces_with, Curve, ScrewSweepOptions, ScrewWalls};
+    let bolt = make_cylinder([0.0; 3], r, height).unwrap();
+    if chamfer > 0.0 {
+        let rim = edge_at(&bolt, [0.0, -r, height]);
+        blend(
+            &bolt,
+            Blend::Chamfer,
+            &[rim],
+            &[chamfer],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+    }
+    let root = thread_root(r, pitch);
+    let outside = r + pitch / 20.0;
+    let flank = (outside - root) / 3f64.sqrt();
+    let (low, high) = (-1.125 * pitch, -0.875 * pitch);
+    let corners = [
+        [0.0, root, low],
+        [0.0, outside, low - flank],
+        [0.0, outside, high + flank],
+        [0.0, root, high],
+    ];
+    let line = |i: usize| Curve::Line {
+        start: corners[i],
+        end: corners[(i + 1) % 4],
+    };
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: pitch * 1e-4,
+        walls: ScrewWalls::Joined,
+    };
+    let turns = (height / pitch).ceil() + 2.0;
+    let profile = [0, 1, 2, 3].map(line);
+    let axis = [0.0, 0.0, 1.0];
+    let (groove, _) =
+        screw_sweep_faces_with(&profile, [0.0; 3], axis, pitch, turns, &options).unwrap();
+    crate::boolean::boolean(bolt, groove, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn thread_root(r: f64, pitch: f64) -> f64 {
+    r - 5.0 * 3f64.sqrt() / 16.0 * pitch
+}
+
+/// The room inside a threaded cylinder ([`threaded`]) from `from` up to a wall of `t` under its
+/// top, where the wall takes the whole thread: the root's cylinder less the wall, cut by the
+/// chamfer's cone moved in by the wall.
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn threaded_room(r: f64, height: f64, chamfer: f64, root: f64, t: f64, from: f64) -> f64 {
+    let (top, radius) = (height - t, root - t);
+    // the cone's radius, moved in, at the height `top`: it grows by 1 for each 1 down
+    let cone = r - chamfer + t * (1.0 - 2f64.sqrt());
+    if chamfer == 0.0 || cone >= radius {
+        return PI * radius * radius * (top - from);
+    }
+    let under = top - (radius - cone);
+    PI * radius * radius * (under - from) + PI * (radius.powi(3) - cone.powi(3)) / 3.0
+}
+
+/// #22792's threaded plate: an M1 x 0.25 boss, 0.5 high and chamfered by 0.25, on a plate 1
+/// thick, shelled 0.24. The plate is 200 square here, 1000 by 200 there. The wall takes the whole
+/// thread, so the boss leaves the root's cylinder less the wall in the hollow, r 0.1247. It was
+/// refused after minutes ("periodic boundary arcs do not close in their prescribed order").
+#[test]
+fn a_plate_with_a_small_threaded_boss_shells() {
+    all_fixes();
+    for open in [false, true] {
+        let plate = make_box([-100.0, -100.0, -1.0], [200.0, 200.0, 1.0]).unwrap();
+        let bolt = threaded(0.5, 0.25, 0.5, 0.25);
+        let b = crate::boolean::boolean(plate, bolt, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let below = face(&b, &o, |bx| bx.max().z < -0.9);
+        let faces = if open { vec![below] } else { Vec::new() };
+        let before = volume(&b);
+        shell(&b, &o, &faces, -0.24).unwrap();
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{open}"
+        );
+        let height = if open { 0.76 } else { 0.52 };
+        let boss = threaded_room(0.5, 0.5, 0.25, thread_root(0.5, 0.25), 0.24, -0.24);
+        let (hollow, expected) = (before - volume(&b), 199.52 * 199.52 * height + boss);
+        assert!(
+            (hollow - expected).abs() < 1e-5,
+            "{open}: {hollow} vs {expected}"
+        );
+    }
+}
+
+/// #22792: a threaded boss on a plate, and a threaded rod with a chamfered end, with chamfers
+/// inside the thread, past its root and into the room inside; turned, far from the origin, large
+/// and small; and with a wall that leaves a thin room inside.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn threaded_bosses_and_chamfered_rods_shell_at_any_size_and_place() {
+    all_fixes();
+    let (r, pitch, height) = (5.0, 1.5, 12.0);
+    let root = thread_root(r, pitch);
+    for (on_a_plate, chamfer, wall, turned, size, shift) in [
+        (true, 0.0, 1.0, false, 1.0, 0.0),
+        (true, 0.6, 1.0, true, 1.0, 5000.0),
+        (true, 2.5, 1.2, false, 1.0, 3000.0),
+        (true, 1.2, 1.0, false, 1000.0, 0.0),
+        (true, 1.2, 4.0, false, 1.0, 0.0),
+        (false, 0.6, 1.0, false, 1.0, 0.0),
+        (false, 2.0, 1.0, true, 1.0, 0.0),
+        (false, 1.2, 1.0, false, 0.01, 0.0),
+    ] {
+        let name = format!(
+            "plate {on_a_plate}, chamfer {chamfer}, wall {wall}, turned {turned}, size {size}, \
+             shifted {shift}"
+        );
+        let mut b = threaded(r, pitch, height, chamfer);
+        if on_a_plate {
+            let plate = make_box([-30.0, -30.0, -10.0], [60.0, 60.0, 10.0]).unwrap();
+            b = crate::boolean::boolean(plate, b, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        b.transform(&placed(turned, size, shift)).unwrap();
+        let before = volume(&b);
+        shell(&b, &order(&b), &[], -wall * size).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{name}"
+        );
+        let from = if on_a_plate { -wall } else { wall };
+        let room = threaded_room(r, height, chamfer, root, wall, from);
+        let side = 60.0 - 2.0 * wall;
+        let plate = if on_a_plate {
+            side * side * (10.0 - 2.0 * wall)
+        } else {
+            0.0
+        };
+        let hollow = (before - volume(&b)) / size.powi(3);
+        let expected = plate + room;
+        assert!(
+            (hollow / expected - 1.0).abs() < 1e-6,
+            "{name}: {hollow} vs {expected}"
+        );
+    }
+}
+
+/// #22792: a threaded stud (M10 x 1.5) and a plain pin of 3 mm on one plate, both 12 high, so that
+/// their ends lie in one plane. Shell opens the ends that are picked and no other: the stud's end
+/// loses the ridge's share when the thread is taken off, more than the pin's whole end holds.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn only_the_picked_end_of_a_stud_beside_a_pin_opens() {
+    all_fixes();
+    let (r, pitch, height, wall) = (5.0, 1.5, 12.0, 1.0);
+    let (root, pin) = (thread_root(r, pitch), 1.5);
+    for (stud_open, pin_open) in [(true, false), (false, true), (true, true)] {
+        let name = format!("stud open {stud_open}, pin open {pin_open}");
+        let mut b = make_box([-30.0, -30.0, -10.0], [60.0, 60.0, 10.0]).unwrap();
+        for part in [
+            threaded(r, pitch, height, 0.0),
+            make_cylinder([15.0, 0.0, 0.0], pin, height).unwrap(),
+        ] {
+            b = crate::boolean::boolean(b, part, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        let o = order(&b);
+        let mut picked = Vec::new();
+        if stud_open {
+            picked.push(face(&b, &o, |bx| bx.min().z > 11.9 && bx.max().x < 10.0));
+        }
+        if pin_open {
+            picked.push(face(&b, &o, |bx| bx.min().z > 11.9 && bx.min().x > 10.0));
+        }
+        let before = volume(&b);
+        shell(&b, &o, &picked, -wall).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{name}"
+        );
+        // each room starts at the plate's, a wall under its top, and ends a wall under its own
+        // end or runs out through it
+        let room = |radius: f64, open: bool| {
+            let long = if open { height + wall } else { height };
+            PI * (radius - wall).powi(2) * long
+        };
+        let expected = 58.0 * 58.0 * 8.0 + room(root, stud_open) + room(pin, pin_open);
+        let hollow = before - volume(&b);
+        assert!(
+            (hollow - expected).abs() < 1e-5,
+            "{name}: {hollow} vs {expected}"
+        );
     }
 }
 
