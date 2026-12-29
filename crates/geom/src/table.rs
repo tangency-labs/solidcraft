@@ -445,10 +445,12 @@ impl Table {
                 let align = column.align.on_paper(right_to_left);
                 let ((x0, x1), (left, right)) = (edges.get(i).copied().unwrap_or_default(), insets.get(i).copied().unwrap_or_default());
                 let cell_rect = Aabb2 { min: Vec2::new(outline.min.x + x0, rect.min.y), max: Vec2::new(outline.min.x + x1, rect.max.y) };
-                let inside = Aabb2 { min: cell_rect.min + Vec2::new(left, below), max: cell_rect.max - Vec2::new(right, above) };
+                // Inside its lines, then inside its padding. A fitted column with nothing in it is only as wide as
+                // those, and rounding may not turn either box inside out.
+                let inside = cell_rect.inset(Vec2::new(left, below), Vec2::new(right, above));
                 let (texts, too_wide) = wrapped.get_mut(r).and_then(|cells| cells.get_mut(i)).map(std::mem::take).unwrap_or_default();
                 let padding = Vec2::new(self.padding_horizontal_mm, self.padding_vertical_mm);
-                let value_box = Aabb2 { min: inside.min + padding, max: inside.max - padding };
+                let value_box = inside.inset(padding, padding);
                 let (at, height) =
                     cell::place_lines_over(value_box, texts.len(), self.cap_mm, pitch, align, false, self.padding_vertical_mm).map_err(cell_rule)?;
                 let lines = texts.into_iter().enumerate().map(|(k, text)| Line { at: at - Vec2::new(0.0, k as f64 * pitch), text }).collect();

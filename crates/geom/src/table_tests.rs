@@ -269,6 +269,25 @@ fn a_row_warns_when_its_letters_reach_past_its_padding() {
     assert_eq!((warning(1.0), warning(0.75), warning(0.5)), (None, None, Some(Warning::Height)));
 }
 
+/// A fitted column with no heading and empty cells is as wide as its padding and lines, wherever the
+/// table stands and whatever its padding: rounding must not refuse it, and with it the table.
+#[test]
+fn a_column_with_nothing_in_it_is_laid_out_anywhere() {
+    for padding in [0.0, 0.1, PADDING_MM, 2.3] {
+        let mut table = Table { padding_horizontal_mm: padding, ..table() };
+        table.columns.push(Column { content: Content(vec![]), ..column("notes", "", HAlign::Left) });
+        for tenths in 200..600 {
+            let corner = Vec2::new(f64::from(tenths) * 0.1, 100.0);
+            let layout = table.layout(&rows(), corner, &fixed, &words).unwrap();
+            let notes = &layout.rows[0].cells[3];
+            assert!(notes.lines.is_empty() && notes.warning.is_none(), "{padding} {corner:?}");
+            // Half a line between cells, half the outline.
+            let wide = 2.0 * padding + 0.35 / 2.0 + 0.7 / 2.0;
+            assert!((notes.rect.max.x - notes.rect.min.x - wide).abs() < 1e-9, "{padding} {corner:?}: {:?}", notes.rect);
+        }
+    }
+}
+
 #[test]
 fn a_set_width_wraps_between_words_and_grows_the_row() {
     let mut table = table();
