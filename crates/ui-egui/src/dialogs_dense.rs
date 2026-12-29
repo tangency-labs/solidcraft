@@ -1529,6 +1529,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
                     .with_help(tr!("ui.fillet_color_edges_tip")),
             );
+            options.push(
+                Field::toggle("hidden_edges", "ui.fillet_hidden_edges", &mut app.preferences.blend_hidden_edges)
+                    .with_help(tr!("ui.fillet_hidden_edges_tip")),
+            );
             render(host, [Field::section("fillet_options", "Options", true, options)]);
             if keep_edges != kept_edges {
                 d.extra.insert("overflow".into(), json!(if keep_edges { "keep_edges" } else { "roll_past" }));
@@ -3849,6 +3853,10 @@ mod tests {
         assert!(!h.app.preferences.hover_edge_lit);
         h.step(&json!({"click":{"handle":"dialog:ui.fillet_color_edges"}})).unwrap();
         assert!(h.app.preferences.hover_edge_lit);
+        // So is Hidden edges.
+        assert!(!h.app.preferences.blend_hidden_edges);
+        h.step(&json!({"click":{"handle":"dialog:ui.fillet_hidden_edges"}})).unwrap();
+        assert!(h.app.preferences.blend_hidden_edges);
         assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("type"), Some(&json!("curvature")));
         h.step(&json!({"click":{"handle":"dialog:section:Options"}})).unwrap();
         h.frames(2);

@@ -87,6 +87,9 @@ pub struct Colors {
     /// behind it stays in sight to align with. A part a joint poses is drawn in the style
     /// whatever it is ([`build_motion`]), as the view draws it before and after (#32861).
     pub style: u8,
+    /// Whether a feature's preview also draws its edges behind the model, in `hidden_edge`:
+    /// Fillet and Chamfer with their Hidden edges option on.
+    pub hidden_edges: bool,
     /// A posed part's edges in wireframe, and its edges behind the model in shaded with hidden
     /// edges: the colours the view draws bodies' edges in for those styles
     /// (`viewport::body_scene`). Read from the theme here, on the window's thread: the preview is
@@ -119,6 +122,7 @@ impl Colors {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
+            hidden_edges: false,
             // The view's side, not `t`'s window text (#34528).
             wire_edge: c(crate::viewport::wire_ink()),
             hidden_edge: c(crate::viewport::wire_ink().gamma_multiply(0.35)),
@@ -1275,6 +1279,7 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
     colors.tint_new = app.preferences.preview_tint_new_faces;
     colors.cut_tint = app.preferences.cut_preview_tint;
     colors.style = app.ui.visual_style;
+    colors.hidden_edges = crate::viewport::blend_hidden_edges(app);
     // Ghost Frame Members: this feature's new members see-through in the new-body tint, apart
     // from the grey other frame members are drawn in (#15705).
     if crate::viewport::frame_ghosting(app) {
@@ -2578,7 +2583,7 @@ impl PosedStyle {
     /// In wireframe a mesh with no edge to draw (a sphere) keeps its faces, so it never vanishes.
     fn of(motion: bool, c: Colors, mesh: &Mesh) -> PosedStyle {
         if !motion {
-            return PosedStyle { faces: true, edges: true, hidden_edges: false };
+            return PosedStyle { faces: true, edges: true, hidden_edges: c.hidden_edges };
         }
         match c.style {
             1 => PosedStyle { faces: true, edges: false, hidden_edges: false },
@@ -3401,6 +3406,7 @@ mod tests {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
+            hidden_edges: false,
             wire_edge: [8, 8, 8, 255],
             hidden_edge: [9, 9, 9, 255],
         }
@@ -4816,6 +4822,8 @@ mod tests {
         for style in 0..4 {
             assert_eq!(drawn(&build(&before, &after, Colors { style, ..c })), (true, true, false, false), "a feature's preview in style {style}");
         }
+        // Fillet and Chamfer with Hidden edges on keep them in sight on the body they preview (#2511).
+        assert_eq!(drawn(&build(&before, &after, Colors { hidden_edges: true, ..c })), (true, true, false, true));
     }
 
     fn plate() -> Session {

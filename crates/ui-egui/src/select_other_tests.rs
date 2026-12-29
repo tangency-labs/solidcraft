@@ -1287,6 +1287,39 @@ fn edges_are_picked_through_faces_in_every_display_style_when_the_preference_is_
     }
 }
 
+/// #2511: with Hidden edges on in their Options, Fillet and Chamfer draw the edges behind the model
+/// faintly and pick them in every style. Off, with no window or in another tool, nothing changes.
+#[test]
+fn fillet_and_chamfer_show_and_pick_hidden_edges_when_asked() {
+    use crate::viewport::{Hit, build_scene, pick_all, pick_cached, projection};
+    let (mut h, pos) = covered_edge();
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let target = |hit: &Hit| matches!(hit, Hit::Edge { body, .. } if body == "Target");
+    assert!(!h.app.preferences.select_hidden_edges && !h.app.preferences.blend_hidden_edges, "both off by default");
+    for (command, on, takes) in [
+        (None, true, false),
+        (Some("solid.extrude"), true, false),
+        (Some("solid.fillet"), false, false),
+        (Some("solid.fillet"), true, true),
+        (Some("solid.chamfer"), true, true),
+        // Closing the window goes back by itself.
+        (None, true, false),
+    ] {
+        h.app.dialog = command.and_then(|c| crate::dialogs::Dialog::for_command(&h.app, c));
+        assert_eq!(h.app.dialog.is_some(), command.is_some());
+        h.app.preferences.blend_hidden_edges = on;
+        for style in [0, 1, 2, 3] {
+            h.app.ui.visual_style = style;
+            let case = format!("{command:?}, option {on}, style {style}");
+            // Wireframe has no faces to hide an edge, and shaded with hidden edges always draws them.
+            assert_eq!(pick_cached(&mut h.app, &proj, pos).iter().any(target), takes || style == 2, "{case}");
+            assert_eq!(pick_all(&h.app, &proj, pos).iter().any(target), takes || style == 2, "{case}");
+            assert_eq!(!build_scene(&h.app).merged().hidden.is_empty(), style == 3 || (takes && style != 2), "{case}");
+            assert_eq!(h.app.ui.visual_style, style, "the chosen style stays");
+        }
+    }
+}
+
 #[test]
 fn hidden_edge_mode_keeps_section_caps_as_occluders() {
     use crate::viewport::{Hit, pick, pick_all, projection};

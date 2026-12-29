@@ -1572,7 +1572,7 @@ fn view_keys(
     previous_names: Option<&std::collections::BTreeMap<&str, &str>>,
 ) -> (u64, u64) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    app.ui.visual_style.hash(&mut h);
+    drawn_style(app).hash(&mut h);
     app.preferences.weld_section_lines.hash(&mut h);
     app.preferences.vertex_markers.hash(&mut h);
     // The cached ground AO receiver and the ellipse share the selected ground plane.
@@ -2521,11 +2521,26 @@ pub(crate) fn ao_settled(app: &SolveApp, ctx: &egui::Context) -> bool {
         && (fine_already || ctx.input(|i| i.time) - app.viewport.ss_view.1 >= SS_SETTLE)
 }
 
+/// Whether Fillet or Chamfer is open with its Hidden edges option on: edges behind the model are
+/// then drawn faintly and can be picked.
+pub(crate) fn blend_hidden_edges(app: &SolveApp) -> bool {
+    app.preferences.blend_hidden_edges && app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Fillet { .. }))
+}
+
+/// The visual style the bodies are drawn in: the chosen one, or shaded with hidden edges while
+/// [`blend_hidden_edges`] holds. Wireframe shows every edge already and stays.
+fn drawn_style(app: &SolveApp) -> u8 {
+    match app.ui.visual_style {
+        0 | 1 if blend_hidden_edges(app) => 3,
+        style => style,
+    }
+}
+
 /// Whether the visual style draws placements' edges from their shared edges, whose level
 /// [`edge_px`] picks: the shaded styles with edges. Shaded draws no edges, and wireframe draws
 /// no instances ([`Instances::new`]), so its edges are the bodies' own lines.
 fn draws_instanced_edges(app: &SolveApp) -> bool {
-    matches!(app.ui.visual_style, 0 | 3)
+    matches!(drawn_style(app), 0 | 3)
 }
 
 /// Whether the view (its view-projection and pixels) has held still for [`SS_SETTLE`]. Until it
@@ -4634,12 +4649,12 @@ fn patch_blocks(app: &mut SolveApp, published: &mut PublishedBlocks, key: u64) -
 /// Which parts of a block's bytes the view draws: shaded faces, edges, the edges behind the
 /// model, and vertex markers (the flags [`BodyDraw::key`] and [`BodyDraw::build`] take).
 fn block_flags(app: &SolveApp) -> (bool, bool, bool, bool) {
-    let (shaded, edges) = match app.ui.visual_style {
+    let (shaded, edges) = match drawn_style(app) {
         1 => (true, false),
         2 => (false, true),
         _ => (true, true),
     };
-    (shaded, edges, app.ui.visual_style == 3, app.preferences.vertex_markers)
+    (shaded, edges, drawn_style(app) == 3, app.preferences.vertex_markers)
 }
 
 /// The key of a block drawing `draws`, in order: how [`body_scene`] keys each run.
@@ -4934,7 +4949,7 @@ fn thin_edges(
     app: &SolveApp,
     world: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
 ) -> (u64, std::sync::Arc<std::collections::BTreeSet<String>>) {
-    let Some(rect) = app.viewport.rect.filter(|rect| rect.is_positive() && app.ui.visual_style == 0 && !crate::render_workspace::active(app)) else {
+    let Some(rect) = app.viewport.rect.filter(|rect| rect.is_positive() && drawn_style(app) == 0 && !crate::render_workspace::active(app)) else {
         return (0, Default::default());
     };
     // The clipping depths affect z only. The mask needs the same x, y and w as the picture.
@@ -5049,14 +5064,14 @@ fn body_scene(
     let s = &app.session;
     let active_bodies = active_body_names(app);
     let (_, thin_bodies) = thin_edges(app, st);
-    let (shaded, edges) = match app.ui.visual_style {
+    let (shaded, edges) = match drawn_style(app) {
         1 => (true, false),
         2 => (false, true),
         _ => (true, true),
     };
     let edge_col = if shaded { c4(tk.body_edge) } else { c4(wire_ink()) };
     // Shaded with hidden edges: edges behind the model show faintly.
-    let hidden_edges = app.ui.visual_style == 3;
+    let hidden_edges = drawn_style(app) == 3;
     // Vertex markers are an option (#7834), off by default.
     let markers = app.preferences.vertex_markers;
     let hidden_col = c4(wire_ink().gamma_multiply(0.35));
@@ -7796,9 +7811,9 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     // The lost-projection rings are offered only when the selection filter takes them.
     app.ui.pick_off.hash(&mut h);
     app.preferences.sketch_picks_inside_only.hash(&mut h);
-    app.preferences.select_hidden_edges.hash(&mut h);
+    (app.preferences.select_hidden_edges || blend_hidden_edges(app)).hash(&mut h);
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
-    app.ui.visual_style.hash(&mut h);
+    drawn_style(app).hash(&mut h);
     dialog_accepts_3d_curve_points(app).hash(&mut h);
     picking_3d_curve_points(app).hash(&mut h);
     app.viewport.woken_centre.hash(&mut h);
@@ -8829,7 +8844,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // Wireframe draws no faces, so nothing hides an edge or a vertex. `slack` is the body's own:
     // what counts as lying on the face in front depends on how coarsely that body is meshed.
     let wireframe = app.ui.visual_style == 2;
-    let hidden_edges = app.preferences.select_hidden_edges;
+    let hidden_edges = app.preferences.select_hidden_edges || blend_hidden_edges(app);
     let visible = |p: Vec3, slack: f64| kept(p) && (through || wireframe || cover.as_ref().is_none_or(|c| !c.hides(p, slack)));
     if !crate::render_workspace::active(app) && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves") {
         let visible = |point| visible(point, slack);
@@ -11568,7 +11583,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.viewport.gpu.map(|g| g.tess).hash(&mut h);
     app.session.active_component.hash(&mut h);
     app.session.active_occurrence_path.hash(&mut h);
-    app.ui.visual_style.hash(&mut h);
+    drawn_style(app).hash(&mut h);
     // A surface analysis colours the faces itself: a whole hovered body is then drawn again,
     // not lit in the model's draw (`hovered_in_model`).
     app.session.analysis.is_some().hash(&mut h);
@@ -14315,7 +14330,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             analysis: analysis_uniform(app),
             analysis_colors: crate::gpu::analysis_colors(&t.analysis),
             access: crate::access::map(app),
-            outline: matches!(app.ui.visual_style, 0 | 3),
+            outline: matches!(drawn_style(app), 0 | 3),
             ao_radius,
             eye: {
                 let e = proj.cam.eye().to_f32();
@@ -17180,7 +17195,7 @@ struct OriginHiddenCache {
 fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
-    app.ui.visual_style.hash(&mut h);
+    drawn_style(app).hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);

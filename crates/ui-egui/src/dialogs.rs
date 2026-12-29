@@ -18729,6 +18729,7 @@ mod refused_ok_tests {
                     cut_tint: true,
                     replaced_ghost: true,
                     style: 0,
+                    hidden_edges: false,
                     wire_edge: [0, 0, 0, 255],
                     hidden_edge: [0, 0, 0, 255],
                 },
@@ -18992,6 +18993,7 @@ mod refused_ok_tests {
                 replaced_ghost: true,
                 glass_new: false,
                 style: 0,
+                hidden_edges: false,
                 wire_edge: [0, 0, 0, 255],
                 hidden_edge: [0, 0, 0, 255],
             },
@@ -19039,6 +19041,7 @@ mod refused_ok_tests {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
+            hidden_edges: false,
             wire_edge: [0, 0, 0, 255],
             hidden_edge: [0, 0, 0, 255],
         };
