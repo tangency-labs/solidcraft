@@ -188,7 +188,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "PATTERN")
         .icon("sketch_mirror")
         .enabled(in_sketch)
-        .params(concat!("entities: [curve/point ids], line: straight curve id, x / y for a sketch axis, or {axis: X|Y|Z} for an origin axis (the mirror line is the axis's projection into the sketch plane; an axis perpendicular to the plane is refused) (symmetry constraints are added)", sketch_target_doc!(), created_doc!())),
+        .params(concat!("entities: [curve/point ids], line: straight curve id, x / y for a sketch axis, or {axis: X|Y|Z} for an origin axis (the mirror line is the axis's projection into the sketch plane; an axis perpendicular to the plane is refused) (symmetry constraints are added); join?: bool (default false), for curves mirrored one after another across one line: a point already tied to its copy across it keeps that copy, so the copies meet as their sources do, and a line, circle, arc or ellipse whose mirror image is already in the sketch is not copied again", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.pattern.circular", "Circular Pattern", crate::checked!("sketch.pattern.circular", pattern_circular))
         .contract(&CIRCULAR_PATTERN_CONTRACT)
         .output(output_schema_for::<PatternResult>)
@@ -7195,6 +7195,20 @@ fn copy_through(
     keep: &dyn Fn(Vec2) -> bool,
     scale_r: f64,
 ) -> Result<(Vec<usize>, Vec<(usize, usize)>)> {
+    copy_onto(sk, cs, ps, f, flip, &|q, pos| keep(pos).then_some(q), scale_r)
+}
+
+/// [`copy_through`], with the point that stands for a copy chosen by index: `stand_in(q, pos)`
+/// is the existing point the copy of point `q` at `pos` uses, or `None` for a new one.
+fn copy_onto(
+    sk: &mut Sketch,
+    cs: &[usize],
+    ps: &[usize],
+    f: &dyn Fn(Vec2) -> Vec2,
+    flip: bool,
+    stand_in: &dyn Fn(usize, Vec2) -> Option<usize>,
+    scale_r: f64,
+) -> Result<(Vec<usize>, Vec<(usize, usize)>)> {
     let mut sources = cs.to_vec();
     let spline_ids: std::collections::BTreeSet<String> = cs
         .iter()
@@ -7229,7 +7243,10 @@ fn copy_through(
     let mut copy_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for q in &pts {
         let pos = batch.sketch().point(*q).unwrap_or_default();
-        let n = if keep(pos) { *q } else { batch.add_point(f(pos), None)? };
+        let n = match stand_in(*q, pos) {
+            Some(point) => point,
+            None => batch.add_point(f(pos), None)?,
+        };
         map.push((*q, n));
         copy_of.entry(*q).or_insert(n);
     }
@@ -7295,8 +7312,35 @@ fn copy_through(
     Ok((made, map))
 }
 
+/// Is the mirror image of curve `c` through `f` already in the sketch: another curve, or `c`
+/// itself (a circle on the mirror line)? Read for lines, circles, arcs and ellipses; the image of
+/// a spline or a conic counts as new.
+fn image_is_drawn(sk: &Sketch, c: usize, f: &dyn Fn(Vec2) -> Vec2) -> bool {
+    let at = |q: usize| sk.point(q).unwrap_or_default();
+    let same = |a: Vec2, b: Vec2| (a - b).len() < TOL * 10.0;
+    let Some(source) = sk.curves.get(c).filter(|curve| curve.spline_guide_owner().is_none()) else { return false };
+    sk.curves.iter().any(|other| match (&source.kind, &other.kind) {
+        (CurveKind::Line { a, b }, CurveKind::Line { a: p, b: q }) => {
+            let (a, b, p, q) = (f(at(*a)), f(at(*b)), at(*p), at(*q));
+            source.infinite == other.infinite && (same(a, p) && same(b, q) || same(a, q) && same(b, p))
+        }
+        (CurveKind::Circle { c, r }, CurveKind::Circle { c: d, r: s }) => same(f(at(*c)), at(*d)) && (r - s).abs() < TOL * 10.0,
+        // A mirrored arc runs the other way round, so its ends change places.
+        (CurveKind::Arc { c, a, b }, CurveKind::Arc { c: d, a: p, b: q }) => {
+            same(f(at(*c)), at(*d)) && same(f(at(*a)), at(*q)) && same(f(at(*b)), at(*p))
+        }
+        (CurveKind::Ellipse { c, m, r }, CurveKind::Ellipse { c: d, m: n, r: s }) => {
+            let (centre, end) = (f(at(*c)), f(at(*m)));
+            // Either end of the major axis draws the same ellipse.
+            same(centre, at(*d)) && (same(end, at(*n)) || same(centre * 2.0 - end, at(*n))) && (r - s).abs() < TOL * 10.0
+        }
+        _ => false,
+    })
+}
+
 fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.mirror";
+    let join = bool_(p, "join").unwrap_or(false);
     let origin_axis =
         p.get("line").filter(|line| line.is_object()).map(|line| super::sketch_project::origin_axis_line(s, p, line, cmd)).transpose()?;
     let (out, info) = edit(s, p, cmd, false, |sk, _| {
@@ -7334,12 +7378,31 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
         // Each curve once: the copies come one per curve, in this order, and each is tied to its
         // source by position below (#24228).
         let mut listed = std::collections::BTreeSet::new();
-        let cs: Vec<usize> = cs.into_iter().filter(|c| *c != l && listed.insert(*c)).collect();
-        let (made, map) = copy_through(sk, &cs, &ps, &refl, true, &on_line, 1.0)?;
+        let mut cs: Vec<usize> = cs.into_iter().filter(|c| *c != l && listed.insert(*c)).collect();
+        // With `join`, a point an earlier mirror across this line tied to its copy keeps that
+        // copy, so curves mirrored one after another meet there as their sources do (#15341).
+        let mut copies = std::collections::BTreeMap::new();
+        if join {
+            cs.retain(|c| !image_is_drawn(sk, *c, &refl));
+            for constraint in &sk.constraints {
+                if let ConstraintKind::Symmetric { p, q, l: line } = constraint.kind
+                    && line == l
+                {
+                    copies.entry(p).or_insert(q);
+                    copies.entry(q).or_insert(p);
+                }
+            }
+        }
+        let stand_in = |q: usize, pos: Vec2| if on_line(pos) { Some(q) } else { copies.get(&q).copied() };
+        let (made, map) = copy_onto(sk, &cs, &ps, &refl, true, &stand_in, 1.0)?;
         let mut cons = Vec::new();
         for (o, n) in &map {
-            if o != n {
+            if copies.get(o) == Some(n) {
+                // They are tied already.
+            } else if o != n {
                 cons.push(add_c(sk, ConstraintKind::Symmetric { p: *o, q: *n, l })?);
+            } else if join && sk.constraints.iter().any(|x| matches!(x.kind, ConstraintKind::PointOnCurve { p, c } if p == *o && c == l)) {
+                // Drawn onto the line, or mirrored with an earlier curve: it is held there.
             } else if !sk.curves.get(l).is_some_and(|curve| curve.kind.point_ids().contains(o)) {
                 // A shared endpoint must stay on the mirror line as the source changes.
                 cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: *o, c: l })?);

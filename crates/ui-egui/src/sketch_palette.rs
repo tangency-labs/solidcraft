@@ -17,7 +17,7 @@
 
 use crate::i18n::LocaleNames as _;
 use crate::ui_kit::BackingTooltipExt as _;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,6 +57,9 @@ impl SketchOpenView {
 thread_local! {
     /// The drawing line type (0 normal, 1 construction, 2 centerline) and the sketch it is for.
     static MODE: Cell<(u8, Option<u64>)> = const { Cell::new((0, None)) };
+    /// The line new curves are mirrored about, as `sketch.mirror` names it, and the sketch it is
+    /// in; `None` while Mirror while drawing is off.
+    static MIRROR: RefCell<Option<(u64, String)>> = const { RefCell::new(None) };
 }
 
 /// Option keys and existing localized labels. The primary design rows are selected below;
@@ -238,6 +241,74 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     }
     if !rest.is_empty() {
         let _ = app.session.execute("sketch.construction", &json!({ "curves": rest, "value": true }));
+    }
+    start.join(&mut app.session.undo);
+}
+
+/// Is `id` still a line of the sketch being edited, or one of its axes (`x`, `y`)?
+fn is_straight(app: &SolveApp, id: &str) -> bool {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return false };
+    match ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i)) {
+        Some(curve) => matches!(curve.kind, solidcraft_engine::sketch::CurveKind::Line { .. }),
+        None => matches!(id, "x" | "y"),
+    }
+}
+
+/// The line new curves are mirrored about in the sketch being edited (#15341), while Mirror while
+/// drawing is on. A line deleted since, or another sketch, leaves it off.
+pub fn drawing_mirror(app: &SolveApp) -> Option<String> {
+    let (sketch, line) = MIRROR.with(|c| c.borrow().clone())?;
+    (app.session.active_sketch == Some(sketch) && is_straight(app, &line)).then_some(line)
+}
+
+/// Switch Mirror while drawing on, about the one line or sketch axis selected, or off.
+pub fn toggle_drawing_mirror(app: &mut SolveApp) {
+    if drawing_mirror(app).is_some() {
+        MIRROR.with(|c| c.replace(None));
+        app.set_status(tr!(app, "sketch.mirror_drawing_off"), false);
+        return;
+    }
+    let lines: Vec<String> = app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::SketchCurve { id, .. } if is_straight(app, id) => Some(id.clone()),
+            Sel::Axis { name, feature: None } => crate::tools::sketch_axis_of(app, name).map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    let (Some(sketch), [line]) = (app.session.active_sketch, lines.as_slice()) else {
+        app.set_status(tr!(app, "sketch.mirror_drawing_needs_line"), false);
+        return;
+    };
+    MIRROR.with(|c| c.replace(Some((sketch, line.clone()))));
+    app.set_status(tr!(app, "sketch.mirror_drawing_on"), false);
+}
+
+/// Curves and points a drawing command just made are mirrored about the chosen line, in the
+/// drawing's own undo step. Text and geometry that follows a source, such as a projected edge,
+/// are left out.
+pub fn apply_mirror(app: &mut SolveApp, id: &str, result: &Value) {
+    if id == "sketch.text" || !solidcraft_engine::find_command(id).is_some_and(|c| c.tab == "SKETCH" && c.panel == "CREATE") {
+        return;
+    }
+    let Some(line) = drawing_mirror(app) else { return };
+    let made = |key: &str| result["created"][key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    let entities: Vec<String> = {
+        let st = crate::open_meshing::session_world(&app.session);
+        let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return };
+        let own = |id: &String| ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i)).is_some_and(|c| c.link.is_none());
+        let curves: Vec<String> = made("curves").into_iter().filter(own).collect();
+        if id == "sketch.point" { made("points") } else { curves }
+    };
+    if entities.is_empty() {
+        return;
+    }
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
+    if let Err(error) = app.session.execute("sketch.mirror", &json!({"entities": entities, "line": line, "join": true})) {
+        app.set_status(tr!(app, "sketch.mirror_drawing_failed", error = &error.to_string()), true);
     }
     start.join(&mut app.session.undo);
 }
@@ -712,6 +783,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // without the Dimension tool, so it never moves and can be set before the tool starts.
     let dim_auto = crate::dim_view::auto_place();
     let mut dim_auto_clicked = false;
+    let mirroring = drawing_mirror(app).is_some();
+    let mut mirror_clicked = false;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
@@ -999,6 +1072,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             // only its visible part: the palette scrolls, and a row scrolled out of view must not
             // take canvas clicks below a short palette (#29994 review)
             auto_row = Some(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()).intersect(ui.clip_rect()));
+            mirror_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "mirror_while_drawing",
+                tr!("ui.palette_mirror_drawing"),
+                mirroring,
+                tr!("ui.palette_mirror_drawing_tip"),
+            );
             toggle_selected_only =
                 crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
             picks_inside_clicked = crate::ui_kit::checkbox_row_with_help(
@@ -1191,6 +1271,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Err(error) = app.run("sketch.line.segment_kind", json!({"kind": kind})) {
             app.set_status(error, true);
         }
+        crate::sketch_dims::restore_box_focus(app, &ctx);
+    }
+    if mirror_clicked {
+        toggle_drawing_mirror(app);
         crate::sketch_dims::restore_box_focus(app, &ctx);
     }
     if picks_inside_clicked {
@@ -1660,6 +1744,38 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(under, &last), "mode {m}: the step under the line is the one made before it");
             set_mode(&mut h.app, 0);
         }
+    }
+
+    /// #15341: with Mirror while drawing on, what is drawn appears on the other side of the
+    /// selected line too, in the drawing's own undo step. It is off by default, needs a line, and
+    /// ends with that line.
+    #[test]
+    fn mirror_while_drawing_repeats_each_new_curve_across_the_selected_line() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let sketch = h.app.session.active_sketch.unwrap();
+        let curves = |h: &crate::scenario::Harness| h.app.session.doc.sketch(sketch).unwrap().curves.len();
+        h.app.run("sketch.line", json!({"points":[[0,-20],[0,40]],"ids":["ax"],"construction":true,"infer":false})).unwrap();
+        toggle_drawing_mirror(&mut h.app);
+        assert_eq!(drawing_mirror(&h.app), None, "no line is selected");
+        h.app.session.selection = vec![Sel::SketchCurve { sketch: Some(sketch), id: "ax".into() }];
+        toggle_drawing_mirror(&mut h.app);
+        h.app.session.selection.clear();
+        assert_eq!(drawing_mirror(&h.app).as_deref(), Some("ax"));
+        h.fill_undo_history();
+        h.app.run("sketch.line", json!({"points":[[5,0],[20,0]],"infer":false})).unwrap();
+        assert_eq!(curves(&h), 3);
+        h.app.run("sketch.line", json!({"points":[[20,0],[20,10]],"infer":false})).unwrap();
+        assert_eq!(curves(&h), 5);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(curves(&h), 3, "one undo takes the line and its copy away");
+        toggle_drawing_mirror(&mut h.app);
+        h.app.run("sketch.line", json!({"points":[[5,20],[20,20]],"infer":false})).unwrap();
+        assert_eq!(curves(&h), 4, "switched off");
+        h.app.session.selection = vec![Sel::SketchCurve { sketch: Some(sketch), id: "ax".into() }];
+        toggle_drawing_mirror(&mut h.app);
+        h.app.run("sketch.delete", json!({"entities":["ax"]})).unwrap();
+        assert_eq!(drawing_mirror(&h.app), None, "it ends with its line");
     }
 
     #[test]

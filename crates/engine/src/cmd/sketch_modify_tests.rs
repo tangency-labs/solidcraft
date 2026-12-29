@@ -9650,6 +9650,38 @@ fn a_mirrored_ellipse_follows_the_minor_radius_of_its_source() {
     assert!(centre(&copy).dist(Vec2::new(-20.0, 10.0)) < 1e-6, "still mirrored: {:?}", centre(&copy));
 }
 
+/// #15341: curves mirrored one after another with `join` meet on the other side as they do on this
+/// one, nothing is drawn twice, and nothing new is free.
+#[test]
+fn curves_mirrored_one_after_another_join_up_on_the_other_side() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    let mut corners = Vec::new();
+    for ends in [[[0, 10], [20, 10]], [[20, 10], [20, 0]], [[20, 0], [0, 0]]] {
+        let line = run(&mut s, "sketch.line", json!({"points": ends}))["curves"].clone();
+        let dof = run(&mut s, "sketch.inspect", json!({}))["dof"].clone();
+        let out = run(&mut s, "sketch.mirror", json!({"entities": line, "line": "ax", "join": true}));
+        assert_eq!(out["curves"].as_array().unwrap().len(), 1, "{out}");
+        // The first line's start is held on the mirror line from now on, so that may leave less.
+        assert!(out["sketch"]["dof"].as_u64() <= dof.as_u64(), "the copy adds nothing free: {dof}, {out}");
+        corners.push(out["curves"][0].as_str().unwrap().to_string());
+    }
+    let sk = sketch(&s);
+    let ends = |id: &str| [".start", ".end"].map(|end| sk.resolve_point(&format!("{id}{end}")).unwrap());
+    // A copy runs the other way round, so its start mirrors its source's end.
+    assert_eq!(ends(&corners[0])[0], ends(&corners[1])[1], "the first two copies share their corner");
+    assert_eq!(ends(&corners[1])[0], ends(&corners[2])[1], "so do the next two");
+    // A circle on the line, and a line across it, are their own mirror images.
+    let count = sk.curves.len();
+    let circle = run(&mut s, "sketch.circle.center", json!({"center": [0, 30], "radius": 5}))["curves"][0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[-20, 30], [20, 30]], "ids": ["across"], "connect": false}));
+    let out = run(&mut s, "sketch.mirror", json!({"entities": [circle, "across"], "line": "ax", "join": true}));
+    assert_eq!(out["curves"], json!([]), "{out}");
+    assert_eq!(sketch(&s).curves.len(), count + 2);
+    // Mirror itself still copies whatever it is given.
+    assert_eq!(run(&mut s, "sketch.mirror", json!({"entities": [circle], "line": "ax"}))["curves"].as_array().unwrap().len(), 1);
+}
+
 #[test]
 fn dragging_a_mirrored_conic_reshapes_both_sides_alike() {
     let mut s = new_sketch();

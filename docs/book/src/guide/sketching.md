@@ -962,6 +962,15 @@ Drag the distance or an X, Y or Z label to move it away from the part; a moved l
 line to what it measures. Double-click a label to put it back. Measuring other items starts the
 labels in their own places again.
 
+### Mirroring while you draw
+
+Select a straight line or a sketch axis, then turn on **Mirror while drawing** under **More** in
+the Sketch Palette. Every curve and point you draw next also appears on the other side of that
+line, tied to the original by symmetry as Mirror ties it, and one undo takes both away. Lines
+drawn one after another join up on the other side too. A curve that is its own mirror image, such
+as a circle on the line, is not doubled. Text and projected edges are not mirrored. Turn the option
+off to draw on one side only; it is off in every sketch until you turn it on.
+
 ### Reviewing mirror, pattern, and offset results
 
 Mirror, rectangular/circular Pattern, and Offset show the active selection step in their

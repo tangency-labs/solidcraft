@@ -970,6 +970,11 @@ pub struct MirrorParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MirrorLine")]
     pub line: Option<MirrorLine>,
+    /// For curves mirrored one after another across one line: a point already tied to its copy
+    /// across it keeps that copy, so the copies meet as their sources do, and a line, circle, arc
+    /// or ellipse whose mirror image is already in the sketch is not copied again.
+    #[serde(default)]
+    pub join: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -989,7 +994,8 @@ impl MirrorParams {
         };
         let sketch = sketch_of(p)?;
         let entities = names(p, "entities")?;
-        Ok(MirrorParams { entities, line, sketch })
+        let join = flag(p, "join")?;
+        Ok(MirrorParams { entities, line, join, sketch })
     }
 }
 
