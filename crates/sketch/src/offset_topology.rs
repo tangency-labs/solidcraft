@@ -676,6 +676,7 @@ impl Sketch {
             closed: true,
             free_ends: false,
             topology: Some(OffsetTopology { version: 1, id: association.clone(), roles }),
+            left_out: Vec::new(),
         });
         candidate.validate_offset_topologies()?;
         *self = candidate;
@@ -688,11 +689,15 @@ impl Sketch {
             return Ok(false);
         }
         let boundary = self.convex_boundary(&record.sources)?;
-        let spans = boundary.as_ref().map(|b| b.build(record.distance)).transpose()?.flatten();
-        let (Some(boundary), Some(spans)) = (&boundary, spans) else {
+        let Some(boundary) = boundary else {
+            // A corner, or an outline that bends inwards, since: it follows as any other offset
+            // ([`OffsetChain::of_its_curves`]).
+            return Ok(false);
+        };
+        let Some(spans) = boundary.build(record.distance)? else {
             // The ordinary offset places an uncertified boundary's curves too, one for each source,
             // so it needs every one of them: it cannot bring back a retired arc.
-            let ordinary = record.topology.as_ref().is_none_or(|t| boundary.is_some() && t.roles.iter().all(|r| !r.retired));
+            let ordinary = record.topology.as_ref().is_none_or(|t| t.roles.iter().all(|r| !r.retired));
             return if ordinary { Ok(false) } else { Err(invalid("topology-aware offset source is no longer convex G1")) };
         };
         let mut topology = match record.topology.clone() {

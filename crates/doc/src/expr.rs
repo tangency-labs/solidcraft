@@ -1031,6 +1031,14 @@ pub fn is_bare_number(s: &str) -> bool {
 /// The millimetres a bare length is in each unit a design can be in (`document.units`).
 const DESIGN_UNIT_SCALES: [f64; 5] = [1.0, 10.0, 1000.0, INCH_MM, FOOT_MM];
 
+/// Whether the value of `e` depends on which of the units a design can be in reads its bare
+/// numbers (`w / max(h, 1)` with lengths `w` and `h`), or has no value in one of them.
+pub fn differs_between_design_units(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    let at = |len: f64| eval_with_defaults(e, lookup, Defaults { len, ..Defaults::default() }).ok().map(|v| v.v);
+    let first = at(1.0);
+    first.is_none() || DESIGN_UNIT_SCALES.iter().any(|len| at(*len) != first)
+}
+
 /// `s` with `unit` written after each bare number that is added to or taken from something
 /// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
 /// number as another unit. A number that scales (`2 * w`, `w * -2`) is left alone. `None` when
@@ -1112,6 +1120,42 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     let name = name.strip_prefix('#').unwrap_or(name);
     // `w == 3` is not a definition: a second `=` would read as a formula marker (#4681).
     (parameter_path(name) && !rhs.starts_with('=')).then_some((name, rhs))
+}
+
+/// A sketch diameter taper is the change in diameter over the axial run. Store it as an
+/// ordinary angle expression, so older versions also solve it with the correct half-slope.
+/// Keep the two numbers separate so the editor can show the ratio as entered.
+pub fn diametral_taper_expression(text: &str) -> Option<String> {
+    if text.len() > MAX_LEN {
+        return None;
+    }
+    let (diameter, run) = text.split_once(':')?;
+    let (diameter, run) = (diameter.trim().replace('−', "-"), run.trim());
+    let number = |text: &str| {
+        if text.contains(',') {
+            // Use the lexer's decimal comma rules, including a leading comma but not a trailing one.
+            is_bare_number(text).then_some(())?;
+            text.replace(',', ".").parse::<f64>().ok()
+        } else {
+            text.parse::<f64>().ok()
+        }
+    };
+    let change = number(&diameter)?;
+    let length = number(run)?;
+    let slope = (change / 2.0) / length;
+    if !length.is_finite() || length <= 0.0 || !slope.is_finite() || slope == 0.0 {
+        return None;
+    }
+    let expression = format!("atan2(({diameter}) / 2; ({run}))");
+    (expression.len() <= MAX_LEN).then_some(expression)
+}
+
+/// Only the literal form written by [`diametral_taper_expression`] is a ratio. Leave general
+/// angle formulas, including those with references, editable as formulas.
+pub fn diametral_taper_ratio(expression: &str) -> Option<String> {
+    let (diameter, run) = expression.strip_prefix("atan2((")?.strip_suffix("))")?.split_once(") / 2; (")?;
+    let ratio = format!("{diameter}:{run}");
+    (diametral_taper_expression(&ratio)? == expression).then_some(ratio)
 }
 
 /// A diameter typed as a definition and kept as a radius, `(name = expression) / 2` (#34233):

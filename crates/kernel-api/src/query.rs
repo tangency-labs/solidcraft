@@ -7,7 +7,8 @@
 use cad_values::Vec3;
 use solidcore_record::brep::{Brep, Surface};
 
-use crate::Backend;
+use crate::body_values::PointClass;
+use crate::{Backend, KernelError};
 
 /// One stretch of an edge on a body's outline ([`Queries::query_outline_stretches`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,6 +110,27 @@ pub struct FaceHit {
     pub point: [f64; 3],
     /// The distance from the ray's origin to the point, along the ray.
     pub distance: f64,
+    /// Whether the ray goes into the material there (`true`) or out of it: told only for a clear
+    /// crossing inside the face. `None` where the kernel doesn't tell it.
+    pub enters: Option<bool>,
+}
+
+/// One body asked many questions in a row, where each may depend on the last answer: where rays
+/// meet its faces and where points lie (the router's `Body::queries`). Each answer is the one the
+/// body's own call gives; a kernel keeps what a question sets up for the next. A question that
+/// fails leaves the others as they were.
+pub trait BodyQueries {
+    /// Every point where the ray from `origin` along `direction` meets a face, nearest first.
+    ///
+    /// # Errors
+    /// Those of the router's `Body::face_hits_by_ray`.
+    fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<FaceHit>, KernelError>;
+
+    /// Where `point` lies against the body.
+    ///
+    /// # Errors
+    /// Those of the router's `Body::classify_point`.
+    fn classify_point(&mut self, point: Vec3) -> Result<PointClass, KernelError>;
 }
 
 /// What a wall between two faces may be (the router's `Body::offset_walls`).
@@ -241,6 +263,19 @@ pub struct MembersClosest {
     pub to: [f64; 3],
 }
 
+/// A face of a body of several solids, against the faces of its other solids, on the exact geometry:
+/// two solids of one body that touch have faces that lie on each other, where a point names either.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TouchingFace {
+    /// A point inside the face where no face of another solid lies. `None` where one lies at every
+    /// point tried.
+    pub free: Option<[f64; 3]>,
+    /// A point inside the face: `free`, or else one where another solid's face lies.
+    pub point: Option<[f64; 3]>,
+    /// Whether a face of another solid lies on part of it or all of it.
+    pub touched: bool,
+}
+
 /// A query the kernel refuses, in its words: a view not a finite unit vector, a size not
 /// finite and positive, an edge or face it cannot read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -280,6 +315,9 @@ pub trait Queries: Backend {
     fn query_outline_stretches(&self, query: &Self::Query<'_>, view: Vec3, size: f64) -> Result<Vec<OutlineStretch>, QueryRefused>;
     /// How far `p` is from edge `e`.
     fn query_edge_distance(&self, query: &Self::Query<'_>, e: usize, p: Vec3, sag: f64) -> Option<f64>;
+    /// As [`Queries::query_edge_distance`], from `points`, the edge's own
+    /// [`Queries::query_edge_points`] taken once by a caller measuring many points from one edge.
+    fn query_edge_distance_from(&self, query: &Self::Query<'_>, e: usize, points: &[(f64, Vec3)], p: Vec3) -> Option<f64>;
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface.
     fn query_face_uv(&self, query: &Self::Query<'_>, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]>;
     /// Face `f`'s unit normal at its parameters `uv`, out of the material.

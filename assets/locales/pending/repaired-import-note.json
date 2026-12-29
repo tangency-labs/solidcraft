@@ -1,0 +1,32 @@
+{
+  "en": {
+    "browser.defect_noted": "The import noted only small flaws in this part."
+  },
+  "ar": {
+    "browser.defect_noted": "لم يسجّل الاستيراد سوى عيوب صغيرة في هذا الجزء."
+  },
+  "de": {
+    "browser.defect_noted": "Beim Import wurden an diesem Teil nur kleine Fehler vermerkt."
+  },
+  "es": {
+    "browser.defect_noted": "La importación solo anotó pequeños defectos en esta pieza."
+  },
+  "fr": {
+    "browser.defect_noted": "L’importation n’a relevé que de petits défauts dans cette pièce."
+  },
+  "he": {
+    "browser.defect_noted": "הייבוא מצא רק פגמים קטנים בחלק זה."
+  },
+  "ja": {
+    "browser.defect_noted": "インポート時にこの部品で見つかったのは小さな欠陥だけです。"
+  },
+  "ko": {
+    "browser.defect_noted": "가져오기에서 이 부품에 작은 결함만 발견되었습니다."
+  },
+  "vi": {
+    "browser.defect_noted": "Quá trình nhập chỉ ghi nhận các lỗi nhỏ ở chi tiết này."
+  },
+  "zh": {
+    "browser.defect_noted": "导入时仅发现此零件有细小缺陷。"
+  }
+}
