@@ -1327,6 +1327,15 @@ hollow within the chamfer (`ends_once_from_the_edge`). A round there is refused.
 `a_rim_that_would_fall_in_two_keeps_its_corner`,
 `a_post_behind_the_rims_corner_is_not_cut_away_with_it`.
 
+An equal chamfer of a concave edge between flat faces, one of which goes on past the edge's end (a
+tab under a wall, flush with it), whose contact line reaches the face's far edge or lies beside the
+tab, is filled between the planes square to the edge's ends after the executives refused it
+(`blend::run_out::plan_chamfer_fill_to_square_ends`): the prism between its plane and the edge,
+joined to the part, what goes on past an end left as it was. Its band must lie whole on both faces,
+nothing may stand in the prism, and a wall across an end must hold the whole of the chamfer's end.
+A tab that begins at the edge itself is refused. Test: `blend_chamfer_corner.rs`
+`a_chamfer_as_wide_as_its_wall_ends_beside_a_tab_that_carries_the_wall_on`.
+
 Equal chamfers that meet at a corner between flat faces, one of them wider than a face beside its
 edge, are cut as their flats too, the narrow face swallowed: the line `d` from the edge lies on that
 face's plane past its far edge, and the chamfer's plane crosses the next face instead, the same one

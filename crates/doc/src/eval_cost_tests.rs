@@ -16,7 +16,8 @@ use solidcraft_kernel as kernel;
 use solidcraft_sketch::Sketch;
 
 use crate::eval::{
-    DESIGN_LEN, ImportDigests, PlacementReads, Value, body_world, fingerprint, hash_feature_json, hash_placement, param_names, placement_digest,
+    DESIGN_LEN, ImportDigests, ImportHeal, PlacementReads, Value, body_world, fingerprint, hash_feature_json, hash_placement, param_names,
+    placement_digest,
 };
 use crate::*;
 
@@ -2276,6 +2277,139 @@ fn an_import_held_for_its_feature_is_not_read_ahead() {
     let mut fresh = Model::new();
     fresh.evaluate(&doc);
     assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+}
+
+/// A copy of `model` set up as a live preview's is: without checks.
+fn unchecked_preview(model: &Model) -> Model {
+    let mut preview = model.clone();
+    preview.set_preview(true);
+    preview.set_validation(kernel::Validation::Off);
+    preview
+}
+
+/// A live preview of a feature after imported parts in components of their own reads none of
+/// their files: the timeline takes everything before the feature as it is, and the work ahead of
+/// it must see that too. (A preview evaluates without checks, so every result was taken as made
+/// in another context, each component was evaluated again beside every preview, and its import's
+/// file was read again for nothing, #42602.)
+#[test]
+fn a_preview_after_imports_in_components_reads_no_file_ahead() {
+    let mut doc = Document::new("preview beside imported parts");
+    for (i, part) in ["A", "B"].into_iter().enumerate() {
+        let x = 40.0 * i as f64;
+        let (comp, _) = add_imported_part(&mut doc, &format!("Part{part}"), &format!("Block{part}"), x, 10.0);
+        block(&mut doc, &format!("Pad{part}"), Vec3::new(x + 15.0, 0.0, 0.0), [5.0, 5.0, 5.0]);
+        doc.features.last_mut().unwrap().component = comp;
+    }
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(initial.imports_read, 2, "{initial:?}");
+
+    for height in [3.0, 4.0, 5.0] {
+        let mut edited = doc.clone();
+        block(&mut edited, "New", Vec3::new(0.0, 30.0, 0.0), [5.0, 5.0, height]);
+        let mut preview = unchecked_preview(&model);
+        // Two cores at least, so the work ahead of the timeline runs on any machine.
+        let work = counted(|| super::parallel::with_cores(2, || preview.evaluate(&edited)));
+        assert!(preview.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(work.imports_read, 0, "height {height}: {work:?}");
+        assert_eq!(work.imports_prefetched, 0, "height {height}: {work:?}");
+        assert_eq!(preview.last_recomputed, 1, "only the new block is made");
+    }
+}
+
+/// A live preview of an edit before a repaired import shows the repaired part and doesn't read
+/// the file: the import's change was made with checks and stands for the preview. The change a
+/// preview makes never stands for a checked one, and another file is read.
+#[test]
+fn a_preview_takes_a_repaired_import_from_the_checked_design() {
+    let _on = kernel::heal_preference_for_tests(true);
+    let mut doc = Document::new("preview before a repaired import");
+    block(&mut doc, "Spacer", Vec3::new(0.0, 30.0, 0.0), [5.0, 5.0, 5.0]);
+    let (_, import) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    // The import's check repairs the part: a smaller block, to tell it from the part as read.
+    let healed = kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+    let n = healed.face_count();
+    let issue = kernel::ImportIssue {
+        kind: kernel::IssueKind::Repaired,
+        item: Some(1),
+        part: String::new(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "healed SMLib's check failures".into(),
+    };
+    let checks = kernel::ImportChecks::ended_for_tests(
+        vec![issue],
+        vec![kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() }],
+    );
+    let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
+    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 1, solids: 1, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+    assert!(model.settle_import_checks_under(true));
+    model.evaluate(&doc);
+    for report in model.results.iter().filter_map(|r| r.import_report.as_ref()) {
+        report.checks.wait();
+    }
+    let part = |m: &Model| m.state().bodies.iter().find(|b| b.name == "BlockA").unwrap().body.volume_at(1e-6).unwrap();
+    assert!((part(&model) - 27.0).abs() < 1e-6, "the design holds the repaired part");
+
+    let edit = |height: &str| {
+        let mut edited = doc.clone();
+        let FeatureKind::Box { height: h, .. } = &mut edited.features[0].kind else { panic!("another kind of feature") };
+        *h = height.into();
+        edited
+    };
+    for height in ["6", "7"] {
+        let mut preview = unchecked_preview(&model);
+        let work = counted(|| preview.evaluate(&edit(height)));
+        assert!(preview.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(work.imports_read, 0, "height {height}: {work:?}");
+        assert!((part(&preview) - 27.0).abs() < 1e-6, "the preview shows the repaired part: {}", part(&preview));
+    }
+
+    // Another file is read, by a preview too.
+    let mut other = edit("6");
+    let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0)).unwrap();
+    let FeatureKind::Import { step, .. } = &mut other.feature_mut(import).unwrap().kind else { panic!("another kind of feature") };
+    *step = kernel::step_export(&[&solid], "Other").unwrap().into();
+    let mut preview = unchecked_preview(&model);
+    let work = counted(|| preview.evaluate(&other));
+    assert_eq!(work.imports_read, 1, "{work:?}");
+    assert!((part(&preview) - 64.0).abs() < 1e-6, "{}", part(&preview));
+    // What that preview read was not checked: the design reads the file for itself.
+    let work = counted(|| model.evaluate(&other));
+    assert_eq!(work.imports_read, 1, "{work:?}");
+}
+
+/// A design opened from its saved model knows an import's repair by its digest alone. Where the
+/// import's own result is gone too, the first live preview has to read the file; the ones after
+/// it take what that one read, though each starts from the design's model, which still holds the
+/// digest.
+#[test]
+fn previews_after_a_repair_known_by_its_digest_read_the_file_once() {
+    let _on = kernel::heal_preference_for_tests(true);
+    let mut doc = Document::new("a repair known by its digest");
+    block(&mut doc, "Spacer", Vec3::new(0.0, 30.0, 0.0), [5.0, 5.0, 5.0]);
+    let (_, import) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let text = model.import_digests.steps.get(&import).unwrap().1;
+    model.import_digests.heals.insert(import, (text, ImportHeal::Digest(7)));
+    *model.cache.lock().unwrap() = EvalCache::default();
+
+    let mut read = Vec::new();
+    for height in ["6", "7", "8"] {
+        let mut edited = doc.clone();
+        let FeatureKind::Box { height: h, .. } = &mut edited.features[0].kind else { panic!("another kind of feature") };
+        *h = height.into();
+        let mut preview = unchecked_preview(&model);
+        read.push(counted(|| preview.evaluate(&edited)).imports_read);
+        assert!(preview.results.iter().all(|r| r.error.is_none()));
+    }
+    assert_eq!(read, [1, 0, 0]);
 }
 
 /// Snapshot of a model's bodies (name, cache key, owning component, quantized volume, face names)
