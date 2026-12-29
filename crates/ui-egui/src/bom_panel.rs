@@ -147,12 +147,12 @@ const COLUMN_KEYS: [&str; 7] = ["part_number", "description", "count", "revision
 
 /// The keys a picked row edits, in the order of [`BomPanel::fields`]: [`BOM_KEYS`], then the static
 /// material and the finish.
-fn edit_keys() -> impl Iterator<Item = &'static str> {
+pub(crate) fn edit_keys() -> impl Iterator<Item = &'static str> {
     BOM_KEYS.iter().copied().chain([MATERIAL, FINISH])
 }
 
 /// The label of one of [`edit_keys`].
-fn field_label(key: &str) -> &str {
+pub(crate) fn field_label(key: &str) -> &str {
     metadata::key(key).map_or(key, |k| solidcraft_ui_text::tr_by_id(k.label))
 }
 
@@ -224,7 +224,6 @@ fn take_current(app: &mut SolveApp) -> Option<BomPanel> {
     app.bom.take().filter(|d| d.document == app.session.document_id)
 }
 
-const REPORT_MAX_HEIGHT: f32 = 320.0;
 const EDITOR_MAX_HEIGHT: f32 = 200.0;
 
 fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) {
@@ -239,13 +238,9 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) {
     let footer = crate::ui_kit::Panel::pinned_footer(ui, "bom-actions", rows, |ui| actions(ui, selected));
     let available = ui.available_height().max(1.0);
     let max = if selected || d.error.is_some() { available * 0.55 } else { available };
-    let scroll = egui::ScrollArea::vertical()
-        .id_salt("report")
-        .min_scrolled_height(0.0)
-        .max_height(max.min(REPORT_MAX_HEIGHT))
-        .show(ui, |ui| report(app, ui, d));
+    let scroll = egui::ScrollArea::vertical().id_salt("report").min_scrolled_height(0.0).max_height(max).show(ui, |ui| report(app, ui, d));
     let row = scroll.inner;
-    let report_extent = scroll.content_size.y.min(REPORT_MAX_HEIGHT);
+    let report_extent = scroll.content_size.y;
 
     let mut editor_extent = 0.0;
     if row.is_some() || d.error.is_some() {
@@ -390,22 +385,34 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
     let t = Tokens::get();
     let available = ui.available_width();
     let (mut item_width, mut part_width, mut qty_width) = (0.0_f32, 0.0_f32, 0.0_f32);
+    let (mut rev_width, mut def_width, mut mat_width, mut finish_width) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
     let children_of: Vec<Vec<(String, &Value)>> = rows.iter().enumerate().map(|(i, row)| flattened_children(row, &i.to_string())).collect();
     for (row, picker) in rows.iter().map(|row| (row, true)).chain(children_of.iter().flat_map(|list| list.iter().map(|(_, child)| (*child, false)))) {
         item_width =
             item_width.max(ui_kit::ContentWidth::monospace(ui, &text(row, "item")) + if picker { ui.spacing().button_padding.x * 2.0 } else { 0.0 });
         part_width = part_width.max(ui_kit::ContentWidth::label(ui, &text(row, "part_number")));
         qty_width = qty_width.max(ui_kit::ContentWidth::monospace(ui, &text(row, "count")));
+        rev_width = rev_width.max(ui_kit::ContentWidth::label(ui, &text(row, "revision")));
+        def_width = def_width.max(ui_kit::ContentWidth::label(ui, &text(row, "definition")));
+        mat_width = mat_width.max(ui_kit::ContentWidth::label(ui, &text(row, MATERIAL)));
+        finish_width = finish_width.max(ui_kit::ContentWidth::label(ui, &text(row, FINISH)));
     }
+    let cap = (available * 0.18).max(t.control_height * 2.0);
+    let width_key = ui.make_persistent_id("bom_column_widths");
+    let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(width_key).unwrap_or_default());
+    let m = |idx: usize| manual.get(idx).copied().flatten();
     let columns = vec![
-        ui_kit::Column::new(tr!("bom.column.item"), 0.0).min_content_width(item_width.min(t.control_height * 2.0)),
-        ui_kit::Column::new("Part number", 0.0).min_content_width(part_width.min(available * 0.3)),
-        ui_kit::Column::new("Description", 1.0).flex().min_content_width(ui_kit::ContentWidth::label(ui, "Description") + t.space_4),
-        ui_kit::Column::new(tr!("bom.column.quantity"), 0.0).min_content_width(qty_width.min(t.control_height * 2.0)),
-        ui_kit::Column::new(tr!("bom.column.revision"), 0.0),
-        ui_kit::Column::new(tr!("bom.column.definition"), 0.0),
-        ui_kit::Column::new("Material", 0.0),
-        ui_kit::Column::new(tr!("ui.design_properties.finish"), 0.0),
+        ui_kit::Column::new(tr!("bom.column.item"), 0.0).min_content_width(item_width.min(t.control_height * 2.0)).manual_width(m(0)),
+        ui_kit::Column::new("Part number", 0.0).min_content_width(part_width.min(available * 0.3)).manual_width(m(1)),
+        ui_kit::Column::new("Description", 1.0)
+            .flex()
+            .min_content_width(ui_kit::ContentWidth::label(ui, "Description") + t.space_4)
+            .manual_width(m(2)),
+        ui_kit::Column::new(tr!("bom.column.quantity"), 0.0).min_content_width(qty_width.min(t.control_height * 2.0)).manual_width(m(3)),
+        ui_kit::Column::new(tr!("bom.column.revision"), 0.0).min_content_width(rev_width.min(cap)).manual_width(m(4)),
+        ui_kit::Column::new(tr!("bom.column.definition"), 0.0).min_content_width(def_width.min(cap)).manual_width(m(5)),
+        ui_kit::Column::new("Material", 0.0).min_content_width(mat_width.min(cap)).manual_width(m(6)),
+        ui_kit::Column::new(tr!("ui.design_properties.finish"), 0.0).min_content_width(finish_width.min(cap)).manual_width(m(7)),
     ];
     let keys = COLUMN_KEYS.to_vec();
     // Every column stays reachable: a narrow panel scrolls the table sideways.
@@ -426,7 +433,7 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
     ui.scope(|ui| {
         ui.set_max_width(available.min((ui.clip_rect().right() - ui.cursor().left() - Tokens::get().space_12 * 2.0).max(0.0)));
         ui_kit::table_custom(ui, "bom", &columns, tr!("manage.empty"), |ui, table| {
-            table.headers(ui, |_, _| false);
+            table.headers_resizable(ui, width_key, |_, _| false);
             for (i, row) in rows.iter().enumerate() {
                 let editable = row["components"].as_array().is_some_and(|c| !c.is_empty());
                 let picked = editable && d.picked == Some(i);
@@ -1006,6 +1013,25 @@ mod tests {
         h.frames(2);
         assert!(h.widget("1 rows, 2 placed").is_some());
         assert!(h.widget("1.1").is_some(), "the nut under its bolt");
+    }
+
+    #[test]
+    fn panel_height_does_not_creep_with_many_parts() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1600, "height": 1000}));
+        for i in 0..24 {
+            h.app.run("component.create", json!({"name": format!("Part {i}")})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 5})).unwrap();
+            h.app.run("component.activate", json!({"component": 0})).unwrap();
+        }
+        h.step(&json!({"start": "assembly.bom"})).unwrap();
+        h.frames(2);
+        let section_height =
+            |h: &Harness| h.app.universal_panel_frame().unwrap().layout.sections.iter().find(|s| s.instance.0 == "bom").unwrap().outer.size.height;
+        let first = section_height(&h);
+        h.frames(10);
+        let later = section_height(&h);
+        assert!((later - first).abs() <= 1.0, "panel height should stay settled: first={first}, later={later}");
     }
 
     #[test]

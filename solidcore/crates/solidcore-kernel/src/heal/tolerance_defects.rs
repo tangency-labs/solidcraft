@@ -4165,6 +4165,8 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
                                             continue;
                                         };
                                         if ta < tb {
+                                            // One trim can have hundreds of spans (#43295).
+                                            k.check_cancelled(OP)?;
                                             // (nor below the largest gap so far: the
                                             // bound is the largest of the pieces')
                                             let d = bounds::curves_within(
@@ -4179,6 +4181,8 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
                                     }
                                     Ok(max_diff)
                                 })();
+                                // A stop is not a failed comparison: hand it on.
+                                k.check_cancelled(OP)?;
                                 if let Ok(uv_diff) = uv_diff_res {
                                     if let Some((lu2, lv2, net_eps2)) = surface_uv_lipschitz(
                                         k,
