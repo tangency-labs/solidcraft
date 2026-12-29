@@ -934,14 +934,13 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
 /// # Errors
 /// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
-    mutual_trim_noted(a, b, keep_a, keep_b, extend, ShortSides::Every, false).map(|(ta, tb, _, _)| (ta, tb))
+    mutual_trim_noted(a, b, keep_a, keep_b, extend, ShortSides::Every).map(|(ta, tb, _, _)| (ta, tb))
 }
 
 /// [`mutual_trim`] with a surface that stops short extended at `sides`, and what solidcore made of
 /// its sides besides the one nearest the other
 /// (`solidcraft_kernel_solidcore::mutual_trim_noted`): a side it left short the feature shows as
-/// its warning; last, in words, what else is left free beside the other. `onto_solid`: `b` is faces
-/// copied out of a solid, which aren't extended first to meet `a`.
+/// its warning; last, in words, what else is left free beside the other.
 ///
 /// # Errors
 /// As [`mutual_trim`].
@@ -952,15 +951,14 @@ pub fn mutual_trim_noted(
     keep_b: TrimKeep,
     extend: bool,
     sides: ShortSides,
-    onto_solid: bool,
 ) -> Result<(Body, Body, Vec<FurtherSide>, Vec<String>)> {
     if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
         return made.map(|(ta, tb)| (ta, tb, Vec::new(), Vec::new()));
     }
     match which(OpKind::Split) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || {
-            solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend, sides, onto_solid)
-        }),
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend, sides))
+        }
     }
 }
 
@@ -1066,6 +1064,65 @@ fn held_mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exte
     let [oa, ob] = &operands[..] else { return None };
     let made = crate::held_kernel::ask(what, |k| k.mutual_trim(oa.held(), ob.held(), keep_a, keep_b, false))?;
     Some(made.and_then(|(ta, tb)| Ok((adopt::made_from(ta, a)?, adopt::made_from(tb, b)?))))
+}
+
+/// As [`mutual_trim_noted`], except `b` is extended only when its gap all along its nearest boundary
+/// edge(s) is at most `max_second_gap` mm (`0.0` never extends `b`). Returns
+/// [`crate::SecondTrim::Short`] with the measured gap when `b` stops short past `max_second_gap`.
+/// Routed here so that it is marked a split ([`crate::result_versions`]).
+///
+/// # Errors
+/// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
+pub fn mutual_trim_extending_first(
+    a: &Body,
+    b: &Body,
+    keep_a: TrimKeep,
+    keep_b: TrimKeep,
+    extend_a: bool,
+    max_second_gap: f64,
+    sides: ShortSides,
+) -> Result<crate::SecondTrim> {
+    if let Some(made) = held_mutual_trim_extending_first(a, b, keep_a, keep_b, extend_a, max_second_gap) {
+        return made;
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || {
+            solidcraft_kernel_solidcore::mutual_trim_extending_first(a, b, keep_a, keep_b, extend_a, max_second_gap, sides)
+        }),
+    }
+}
+
+/// [`mutual_trim_extending_first`] made by the kernel the route asks for splits, when it holds
+/// both surfaces or imports the other; `None` when no kernel is asked or it does not take it. One
+/// that may extend a surface is solidcore's, as in [`held_mutual_trim`].
+fn held_mutual_trim_extending_first(
+    a: &Body,
+    b: &Body,
+    keep_a: TrimKeep,
+    keep_b: TrimKeep,
+    extend_a: bool,
+    max_second_gap: f64,
+) -> Option<Result<crate::SecondTrim>> {
+    crate::result_versions::mark(OpKind::Split);
+    let what = OpKind::Split.name();
+    let operands = match crate::held_kernel::holds_all(&[a, b], what)? {
+        Ok(operands) => operands,
+        Err(e) => return Some(Err(e)),
+    };
+    let [oa, ob] = &operands[..] else { return None };
+    let made = crate::held_kernel::ask(what, |k| {
+        if extend_a || max_second_gap > 0.0 {
+            None
+        } else {
+            k.mutual_trim_extending_first(oa.held(), ob.held(), keep_a, keep_b, extend_a, max_second_gap)
+        }
+    })?;
+    Some(made.and_then(|trim| match trim {
+        solidcraft_kernel_api::op_values::SecondTrim::Trimmed { a: ta, b: tb, further, extended_second } => {
+            Ok(crate::SecondTrim::Trimmed { a: adopt::made_from(ta, a)?, b: adopt::made_from(tb, b)?, further, extended_second })
+        }
+        solidcraft_kernel_api::op_values::SecondTrim::Short { gap } => Ok(crate::SecondTrim::Short { gap }),
+    }))
 }
 
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
@@ -2448,7 +2505,7 @@ mod tests {
             let kernel = Arc::new(Trims { takes: true, asked: Mutex::new(0), imported: Mutex::new(0) });
             // The floor is solidcore's, so the kernel would have to import it to be asked.
             let arch = Body::held(Arc::new(Stubbed("trims", arch.clone())));
-            let trimmed = || mutual_trim_noted(&floor, &arch, under, top, true, sides, false);
+            let trimmed = || mutual_trim_noted(&floor, &arch, under, top, true, sides);
             let made = crate::held_kernel::with(kernel.clone(), trimmed);
             let (_, kept, further, _) = made.unwrap_or_else(|e| panic!("{sides:?}: {e}"));
             let refused = with_fallback(Fallback::Refuse, || crate::held_kernel::with(kernel.clone(), trimmed));

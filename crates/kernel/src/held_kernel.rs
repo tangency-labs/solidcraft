@@ -329,10 +329,11 @@ pub(crate) fn holds<'a>(body: &'a crate::Body, what: &str) -> Option<crate::Resu
     }
 }
 
-/// `body` as `kernel` holds it for operation `what`: its own body, or imported from its record
-/// (`adopt::import`) the first time an operation sends it there, counted
-/// ([`solidcraft_kernel_api::asked::Outcome::Imported`]) and timed. `Ok(None)` when it is not its
-/// own and the kernel imports nothing; an error (logged) when the import failed.
+/// `body` as `kernel` holds it for operation `what`: its own body, or imported (`adopt::import`:
+/// from its record, or from the neutral model where the kernel reads no record) the first time an
+/// operation sends it there, counted ([`solidcraft_kernel_api::asked::Outcome::Imported`]) and
+/// timed, with what did not cross whole logged. `Ok(None)` when it is not its own and the kernel
+/// imports nothing; an error (logged) when the import failed.
 #[cfg(feature = "solidcore")]
 pub(crate) fn operand<'a>(body: &'a crate::Body, kernel: &dyn HeldKernel, what: &str) -> Result<Option<Operand<'a>>, String> {
     use solidcraft_kernel_api::asked::{Outcome, counted, import_took};
@@ -343,9 +344,12 @@ pub(crate) fn operand<'a>(body: &'a crate::Body, kernel: &dyn HeldKernel, what: 
     let started = std::time::Instant::now();
     let (made, fresh) = solidcraft_kernel_solidcore::adopt::import(body, kernel);
     match &made {
-        Ok(Some(_)) if fresh => {
+        Ok(Some(imported)) if fresh => {
             counted(what, name, Outcome::Imported);
             import_took(what, name, started.elapsed());
+            for lost in imported.not_kept() {
+                log::info!("{what}: {} body did not cross whole to the kernel {name}: {lost}", whose(body));
+            }
         }
         Err(e) if fresh => log::warn!("{what}: the kernel {name} did not import {} body ({e}); solidcore runs it", whose(body)),
         _ => {}

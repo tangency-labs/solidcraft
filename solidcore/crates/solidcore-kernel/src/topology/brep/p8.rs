@@ -468,7 +468,8 @@ pub fn create_faces_from_surface(
 /// differ by no more than `angle_deg` degrees. Other knots retain the ordinary continuity
 /// rule, including every knot in U (across sections).
 ///
-/// With `Some(d)` for `leave_out_lines`, a piece within `d` of one straight line gets no face
+/// With `Some((d, left_out))` for `leave_out_lines`, a piece within `d` of one straight line gets
+/// no face and is added to `left_out`, after the number of faces made before it
 /// (`net_on_a_line`): it has no area. Where every piece is such a line none is left out, and the
 /// surface is taken as it is with `None`: refused, or, where one of its directions vanishes at a
 /// point the degeneracy test samples, made a face of no area, which the full check refuses.
@@ -484,7 +485,7 @@ pub fn create_faces_from_surface_within(
     continuity: ContinuityType,
     angle_deg: Option<f64>,
     vertices: &[f64],
-    leave_out_lines: Option<f64>,
+    leave_out_lines: Option<(f64, &mut Vec<(usize, Surface)>)>,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Vec<FaceId>> {
     let _ = uv_domain; // SM_REF1(crUVDomain)
@@ -545,12 +546,15 @@ pub fn create_faces_from_surface_within(
         for srf in sub_patches {
             parts.extend(split_pole_lines(k, srf, b.tolerance())?);
         }
-        if let Some(d) = leave_out_lines {
-            if !parts.iter().all(|part| net_on_a_line(part, d)) {
-                parts.retain(|part| !net_on_a_line(part, d));
-            }
-        }
+        let mut leave_out_lines =
+            leave_out_lines.filter(|(d, _)| !parts.iter().all(|part| net_on_a_line(part, *d)));
         for part in parts {
+            if let Some((d, left_out)) = &mut leave_out_lines {
+                if net_on_a_line(&part, *d) {
+                    left_out.push((new_faces.len(), part));
+                    continue;
+                }
+            }
             let dom = part.natural_uv_domain_with_nurb(k)?;
             let region = b.infinite_region();
             let made = create_face_in_region_from_surface(k, b, region, Some(part), &dom, fenv)?;
