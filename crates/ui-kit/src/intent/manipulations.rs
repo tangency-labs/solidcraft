@@ -95,7 +95,7 @@ impl HandleStyle {
     }
 
     fn arrow(self, tip: Pos2, dir: Vec2, recipe: ArrowRecipe, state: HandleState, t: &Tokens) -> Arrow {
-        let length = recipe.length * self.scale() * Self::bounded(self.head_length_scale, 0.5, 2.0, 1.0) * (1.0 + state as f32 * 0.06);
+        let length = recipe.length * self.scale() * Self::bounded(self.head_length_scale, 0.5, 2.0, 1.0) * (1.0 + [0.0, 0.06, 0.12][state as usize]);
         let back = tip - dir * length;
         let wing = dir.rot90() * (length * Self::bounded(self.head_half_width_ratio, 0.2, 1.0, 0.56));
         let width = (recipe.width + t.space_10 * [0.0, 0.065, 0.115][state as usize]) * self.scale();
