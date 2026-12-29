@@ -49,12 +49,7 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
 ///
 /// # Errors
 /// The first cut that fails.
-pub fn cut_in_turn(
-    body: &Body,
-    tools: &[&Body],
-    last_try: bool,
-    cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>,
-) -> Result<Vec<Option<Body>>> {
+pub fn cut_in_turn(body: &Body, tools: &[&Body], last_try: bool, cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Vec<Option<Body>>> {
     crate::smlib_boolean::cut_in_turn(body, tools, last_try, cut)
 }
 

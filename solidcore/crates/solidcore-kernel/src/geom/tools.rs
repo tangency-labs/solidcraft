@@ -378,7 +378,9 @@ pub fn find_edge_proved_along(
         if k.contact_readings().cylinder_boundaries().are_apart() {
             if let Some(other) = crossing {
                 if let Some(support) =
-                    crate::surface::implicit::AnalyticSupport::for_boundary_classification(k, other)?
+                    crate::surface::implicit::AnalyticSupport::for_boundary_classification(
+                        k, other,
+                    )?
                 {
                     if crate::curve::contact::spline_outside_surface(
                         k,

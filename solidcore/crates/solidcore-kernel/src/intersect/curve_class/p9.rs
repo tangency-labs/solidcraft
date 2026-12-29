@@ -2428,7 +2428,11 @@ mod tests {
             let watched = CylinderBoundaries::watched();
             let usual = found(&CylinderBoundaries::default());
             assert_eq!(usual == 0, gap > 2e-5, "gap {gap}");
-            assert_eq!(found(&watched), usual, "gap {gap}: the first try is as it was");
+            assert_eq!(
+                found(&watched),
+                usual,
+                "gap {gap}: the first try is as it was"
+            );
             assert_eq!(watched.misread(), clear && usual > 0, "gap {gap}");
             assert_eq!(found(&CylinderBoundaries::apart()) == 0, clear, "gap {gap}");
         }

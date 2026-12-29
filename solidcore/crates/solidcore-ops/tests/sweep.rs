@@ -899,7 +899,9 @@ fn normal_plane_groove_case(radius: f64, c: f64, s: f64, mirror: f64, command: b
     };
     let imported = |body: Body| {
         if command {
-            Body::from_record(&body.to_record().unwrap().0, true).unwrap().0
+            Body::from_record(&body.to_record().unwrap().0, true)
+                .unwrap()
+                .0
         } else {
             body
         }
@@ -950,14 +952,10 @@ fn normal_plane_groove_case(radius: f64, c: f64, s: f64, mirror: f64, command: b
         Err(_) => false,
     };
     let once = || settled(&ring, &coil, BooleanOp::Subtract);
-    let result = solidcore_ops::session::settling_cylinder_boundaries(
-        once,
-        Result::is_err,
-        sound,
-        sound,
-    )
-    .unwrap_or_else(|e| panic!("R={radius}, c={c}, mirror={mirror}: {e:?}"))
-    .unwrap();
+    let result =
+        solidcore_ops::session::settling_cylinder_boundaries(once, Result::is_err, sound, sound)
+            .unwrap_or_else(|e| panic!("R={radius}, c={c}, mirror={mirror}: {e:?}"))
+            .unwrap();
     let d = (radius * radius - s * s * b * b).sqrt();
     let removed = height / h
         * (c * (radius * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0)

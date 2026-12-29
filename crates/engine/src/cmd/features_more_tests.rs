@@ -7958,18 +7958,8 @@ fn coil_grooves_other_bores_and_rods_with_corners_a_hair_off_them() {
         let [c, s, _] = NormalPlaneGroove::square_to(radius, pitch);
         let off = radius.det_hypot(s * half_width) - radius;
         assert!((1e-5..2e-5).contains(&off), "r={radius}: the corners are {off} off");
-        let groove = NormalPlaneGroove {
-            radius,
-            ring,
-            height,
-            start: -pitch / 2.0,
-            pitch,
-            turns: 3.0,
-            depth,
-            half_width,
-            beyond: 0.6,
-            frame: [c, s, hand],
-        };
+        let groove =
+            NormalPlaneGroove { radius, ring, height, start: -pitch / 2.0, pitch, turns: 3.0, depth, half_width, beyond: 0.6, frame: [c, s, hand] };
         groove.cut();
     }
 }

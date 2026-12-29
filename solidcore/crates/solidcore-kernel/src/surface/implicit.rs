@@ -8545,7 +8545,10 @@ mod tests {
             let watched = CylinderBoundaries::watched();
             assert!(read(&CylinderBoundaries::default()).is_none());
             assert!(read(&watched).is_none());
-            assert!(watched.met(), "the second try could read it as the cylinder");
+            assert!(
+                watched.met(),
+                "the second try could read it as the cylinder"
+            );
             assert!(matches!(
                 read(&CylinderBoundaries::apart()),
                 Some(AnalyticSupport::Cylinder { .. })
