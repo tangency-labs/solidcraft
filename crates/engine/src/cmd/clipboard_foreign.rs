@@ -204,8 +204,8 @@ pub(crate) fn length_with_unit(e: &str, units: &str, scale: f64, values: &BTreeM
         return expr::with_unit_on_added_numbers(e, units.trim(), scale, &look).filter(|written| written.len() <= 4096);
     }
     let written = format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e));
-    // As long as an expression may be.
-    (written.len() <= 4096).then_some(written)
+    // As long and as deeply nested as an expression may be.
+    (written.len() <= 4096 && expr::eval_with(&written, &look).is_ok()).then_some(written)
 }
 
 /// A clearance hole copied into another design whose bolt is a text parameter or words expression
@@ -309,14 +309,34 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
 /// their size too: each is marked with the unit its plain numbers were typed in
 /// (`EquationCurve::units`), since a formula such as `h + x` cannot have the unit written into it.
 /// Changing a design's own units leaves its curves unmarked: there a plain number follows the
-/// unit (#9333).
-pub(super) fn keep_foreign_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) {
+/// unit (#9333). A length whose bare number is no plain term (`max(w, 1)`, `w + 2 * 3`) gets the unit in its place too.
+/// Returns the lengths that nothing could be written into and that read otherwise in other units.
+pub(super) fn keep_foreign_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> Vec<String> {
+    use solidcraft_doc::expr::{self, Kind};
     keep_length_units(kind, units, values);
+    let mut left = Vec::new();
+    if let Some((Kind::Length, scale)) = expr::unit_info(units.trim()) {
+        let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+        let mut keep = |e: &mut solidcraft_doc::Expr| {
+            // One that doesn't read here is left for the rebuild to report.
+            let Some(value) = expr::eval_with(e, &look).ok().filter(|_| !expr::is_literal(e)) else { return };
+            if !value.unitless() && expr::eval_with_units_given(e, &look).is_some() {
+                return;
+            }
+            match expr::with_unit_on_bare_lengths(e, units.trim(), scale, &look).filter(|written| written.len() <= 4096) {
+                Some(written) => *e = written.into(),
+                None => left.push(String::from(&**e)),
+            }
+        };
+        kind.inputs_mut().into_iter().filter(|(_, _, input)| *input == Kind::Length).for_each(|(_, e, _)| keep(e));
+        kind.placement_lengths_mut().into_iter().for_each(keep);
+    }
     if let FeatureKind::Sketch { sketch, .. } = kind {
         for equation in &mut sketch.equations {
             equation.units.get_or_insert_with(|| units.trim().to_string());
         }
     }
+    left
 }
 
 /// Rename the parameters (`mapped`, old to new) a sketch's patterns and text words name: their
