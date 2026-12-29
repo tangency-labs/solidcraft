@@ -352,7 +352,7 @@ fn create(app: &mut SolveApp, mut params: Value) -> bool {
             true
         }
         Err(error) => {
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.create", &error);
             false
         }
     }

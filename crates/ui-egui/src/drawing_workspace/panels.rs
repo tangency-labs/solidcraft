@@ -810,7 +810,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if let Some((feature, copy)) = callout {
         let params = json!({"view": ids::encode(view), "feature": feature, "copy": copy, "at": [0, 0]});
         if let Err(error) = app.run("drawing.hardware_callout.add", params) {
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.hardware_callout.add", &error);
         }
         app.drawing_workspace.view_edit = Some(edit);
         return false;
@@ -890,7 +890,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         // The view's list changed, so the next frame reads the rows again.
         Ok(_) => ok,
         Err(error) => {
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.view.edit", &error);
             false
         }
     }
@@ -1230,7 +1230,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         Ok(_) => ok,
         Err(error) => {
             app.drawing_workspace.dimension_edit = Some(edit);
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.dimension.edit", &error);
             false
         }
     }
@@ -1498,7 +1498,11 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                         }
                     })
                 });
-                let names = drawing.sheets.iter().map(|sheet| tr!("ui.drawing_first.after_named", name = &sheet.name)).collect::<Vec<_>>();
+                let names = drawing
+                    .sheets
+                    .iter()
+                    .map(|sheet| tr!("ui.drawing_first.after_named", name = &crate::i18n::tr_sheet_name(&sheet.name)))
+                    .collect::<Vec<_>>();
                 let names = names.iter().map(String::as_str).collect::<Vec<_>>();
                 ui_kit::choice_row(fields, tr!("ui.drawing_first.position"), "drawing_add_sheet_after", &mut form.after, &names);
             });
@@ -1539,7 +1543,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                 }
                 return None;
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, "drawing.sheet.add", &error),
         }
     }
     Some(form)
@@ -1719,7 +1723,7 @@ pub(super) fn set_sheet(app: &mut SolveApp, sheet: u64, mut params: Value) -> bo
             true
         }
         Err(error) => {
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.sheet.set", &error);
             false
         }
     }
@@ -1981,7 +1985,7 @@ fn change_drawing(app: &mut SolveApp, key: &str, value: Value) {
     let mut params = json!({});
     params[key] = value;
     if let Err(error) = app.run("drawing.set", params) {
-        app.set_status(error, true);
+        super::say_refused(app, "drawing.set", &error);
     }
 }
 

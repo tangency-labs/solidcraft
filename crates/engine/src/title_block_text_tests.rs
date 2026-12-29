@@ -1262,6 +1262,19 @@ fn mass_cell_formats_old_default_kg_g_and_auto_for_small_part() {
     }
 }
 
+/// A part too light for the cell's decimals prints two significant digits, never zero: an 8 mm steel cube is 4.0 g.
+#[test]
+fn mass_cell_never_prints_a_small_part_as_zero() {
+    let (mut s, _sheet) = mass_drawing(8.0, 8.0, 8.0, Some("Steel"));
+    assert_eq!(inspect_cell_on(&mut s, 0, "mass"), "0.0040 kg");
+    assert_eq!(paper_cell_runs_on(&s, 0, "mass"), "0.0040 kg");
+    let (mut s, _sheet) = mass_drawing(1.2, 1.2, 1.2, Some("Steel"));
+    for (unit, expected) in [("kg", "0.000014 kg"), ("g", "0.014 g"), ("auto", "0.014 g"), ("both", "0.014 g (0.000014 kg)")] {
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block_with_mass_unit(Some(unit))}));
+        assert_eq!(inspect_cell_on(&mut s, 0, "mass"), expected, "unit={unit}");
+    }
+}
+
 /// A drawing's mass takes its decimal mark, its drafting profile's (#19884), on paper and in
 /// `drawing.inspect`: a profile that writes a comma writes one, and the drawing's language alone
 /// changes nothing, so an older French drawing prints as it did. Its material is as typed.

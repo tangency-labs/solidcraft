@@ -13,16 +13,19 @@ use egui::{Color32, Pos2};
 use solidcraft_engine::cut_face::CutFace;
 use solidcraft_engine::doc::{Mat, joints::PlacedPose};
 use solidcraft_engine::geom::Mesh;
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{SectionPlane, Sel, Session};
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::gpu::GpuScene;
-use crate::selection::{CUT_FACES, FACES, PLANAR_FACES};
-use crate::viewport::{Hit, Proj};
+use crate::selection::{Accept, CUT_FACES, EDGES, FACES, PLANAR_FACES, VERTICES};
+use crate::viewport::{Hit, Proj, polyline_mid, ray_segment_closest, seg_dist};
 
 /// Why a tool that needs a face of the model doesn't take a cut face.
 const NO_MODEL_FACE: &str = "cut_face.no_model_face";
+/// Why a tool that needs an edge or a corner of the model doesn't take one of a cut.
+const NO_MODEL_EDGE: &str = "cut_edge.no_model_edge";
 
 /// Finding cut faces off the window thread, one body at a time.
 #[derive(Default)]
@@ -30,10 +33,23 @@ pub struct Finder {
     job: Option<(Sought, Receiver<()>)>,
     /// A search that ended without an answer isn't started again while the design stays the same.
     gave_up: Option<Sought>,
+    /// The cut faces the pointer was on: their edges and corners can be picked, too.
+    found: Vec<Sel>,
     /// The session last seen and what its section cut with, to let go of what an open window has
     /// picked of a cut that moved.
     cuts: Option<(u64, Vec<SectionPlane>)>,
 }
+
+impl Finder {
+    /// How many cut faces offer their edges and corners now.
+    #[cfg(test)]
+    pub(crate) fn offered(&self) -> usize {
+        self.found.len()
+    }
+}
+
+/// How many cut faces offer their edges and corners at once.
+const OFFERED: usize = 24;
 
 /// What a search was for.
 #[derive(Clone, PartialEq)]
@@ -67,6 +83,54 @@ pub(crate) fn hit(app: &SolveApp, plane: &SectionPlane, body: String, point: Vec
     Some(Hit::CutFace { body, plane: plane.id, point, face })
 }
 
+/// The corners of the cut faces found so far and their edges near the pointer, each with how far
+/// it is on screen.
+pub(crate) fn borders(app: &SolveApp, proj: &Proj, pos: Pos2, reach: f32) -> Vec<(f32, Hit)> {
+    let mut out = Vec::new();
+    if !offered(app) {
+        return out;
+    }
+    let (o, d) = proj.ray(pos);
+    for sel in &app.cut_faces.found {
+        let (Some((body, plane, _)), Some((face, mesh))) = (sel.cut(), known(&app.session, sel)) else { continue };
+        if !crate::viewport::body_shown(app, body) {
+            continue;
+        }
+        if crate::viewport::screen_box(proj, &mesh.bounds(), 8.0).is_some_and(|r| !r.contains(pos)) {
+            continue;
+        }
+        for point in face.corners() {
+            if let Some(at) = proj.to_screen(point) {
+                out.push((seg_dist(pos, at, at), Hit::CutVertex { body: body.into(), plane, point }));
+            }
+        }
+        let across = mesh.bounds().diagonal();
+        for (i, line) in mesh.edges.iter().enumerate() {
+            let near = line.windows(2).filter_map(|w| {
+                let (a, b) = (proj.to_screen(w[0])?, proj.to_screen(w[1])?);
+                Some((seg_dist(pos, a, b), ray_segment_closest(o, d, w[0], w[1])))
+            });
+            let Some(drawn) = near.min_by(|a, b| a.0.total_cmp(&b.0)).filter(|(dd, _)| *dd < reach) else { continue };
+            // A curved edge's lines can run further off it than the other rim of a thin ring is
+            // away: how near the edge is to the pointer is measured on its exact curve.
+            let exact = face.edge_beside(i, drawn.1 - d * across, drawn.1 + d * across);
+            let exact = exact.and_then(|p| proj.to_screen(p).map(|at| (seg_dist(pos, at, at), p)));
+            let (dd, point) = exact.unwrap_or(drawn);
+            out.push((dd, Hit::CutEdge { body: body.into(), plane, mid: middle(&mesh, i), point }));
+        }
+    }
+    out
+}
+
+/// The middle of an edge, the same for every piece of one circle: where a pick of it is kept. On a
+/// curved edge a point its line is drawn through: those lie on the edge, and the line between two
+/// of them can run nearer to the other rim of a thin ring.
+pub(crate) fn middle(mesh: &Mesh, edge: usize) -> Vec3 {
+    let first = mesh.circular_rim(edge).into_iter().min().unwrap_or(edge);
+    let Some(line) = mesh.edges.get(first) else { return Vec3::default() };
+    if line.len() > 2 { line.get(line.len() / 2).copied().unwrap_or_default() } else { polyline_mid(line) }
+}
+
 /// The exact face of a picked cut face and the mesh it is drawn as, once both are made.
 fn known(s: &Session, sel: &Sel) -> Option<(Arc<CutFace>, Arc<Mesh>)> {
     let face = s.cut_face_ready(sel)?.ok()?;
@@ -93,10 +157,10 @@ pub struct CutBy {
     poses: Option<Vec<PlacedPose>>,
 }
 
-/// What cuts the cut faces among `items`, or nothing without such an item, which the section
-/// leaves as it is. A measurement of `items` holds while this stays the same.
+/// What cuts the cut faces, edges and corners among `items`, or nothing without such an item, which
+/// the section leaves as it is. A measurement of `items` holds while this stays the same.
 pub(crate) fn cut_by(s: &Session, items: &[Sel]) -> Option<CutBy> {
-    items.iter().any(|x| matches!(x, Sel::CutFace { .. })).then(|| CutBy {
+    items.iter().any(|x| x.cut().is_some()).then(|| CutBy {
         planes: s.section_cuts(),
         moves: [s.pending_moves.clone(), s.drag_moves().clone()],
         poses: s.pending_poses.clone(),
@@ -122,10 +186,10 @@ fn hovered(app: &SolveApp) -> Option<Sel> {
     app.viewport.hover.as_ref().filter(|h| matches!(h, Hit::CutFace { .. })).and_then(crate::viewport::hit_sel)
 }
 
-/// Every cut face picked: in the selection, and in the open window's inputs.
+/// Every cut face, edge and corner of one picked: in the selection, and in the open window's inputs.
 fn picked(app: &SolveApp) -> impl Iterator<Item = &Sel> {
     let inputs = app.dialog.iter().flat_map(|d| &d.inputs).flat_map(|i| &i.items);
-    app.session.selection.iter().chain(inputs).filter(|s| matches!(s, Sel::CutFace { .. }))
+    app.session.selection.iter().chain(inputs).filter(|s| s.cut().is_some())
 }
 
 /// Each frame: look for the exact faces of the cut faces hovered and picked, and let go of picks
@@ -152,11 +216,12 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.request_repaint();
     }
     drop_gone(app);
+    offer_borders(app);
     let chips = || crate::agent_chat::chip_cuts(app);
-    app.session.keep_cut_faces(picked(app).count() + chips().count());
-    let sought = |sel: &Sel| match sel {
-        Sel::CutFace { body, plane, .. } => Some(Sought { uid: app.session.uid, revision: app.session.revision, body: body.clone(), plane: *plane }),
-        _ => None,
+    app.session.keep_cut_faces(picked(app).count() + app.cut_faces.found.len() + chips().count());
+    let sought = |sel: &Sel| {
+        let (body, plane, _) = sel.cut()?;
+        Some(Sought { uid: app.session.uid, revision: app.session.revision, body: body.to_string(), plane })
     };
     let next = hovered(app).iter().chain(picked(app)).chain(chips()).find_map(|sel| {
         let what = sought(sel).filter(|w| app.cut_faces.gave_up.as_ref() != Some(w))?;
@@ -183,6 +248,21 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     find();
     app.cut_faces.job = Some((what, rx));
     ctx.request_repaint_after(std::time::Duration::from_millis(30));
+}
+
+/// The cut face under the pointer offers its edges and corners from now on.
+fn offer_borders(app: &mut SolveApp) {
+    let Some(sel) = hovered(app).filter(|sel| known(&app.session, sel).is_some()) else { return };
+    if app.cut_faces.found.iter().any(|x| app.session.same_cut_face(x, &sel)) {
+        return;
+    }
+    let SolveApp { cut_faces, session, .. } = app;
+    cut_faces.found.retain(|x| !matches!(session.cut_face_ready(x), Some(Err(_))));
+    if cut_faces.found.len() >= OFFERED {
+        cut_faces.found.remove(0);
+    }
+    cut_faces.found.push(sel);
+    app.viewport.last_pick = None;
 }
 
 /// Whether a cut face among `items` is still being looked for ([`poll`]): measured now, it would
@@ -249,30 +329,48 @@ fn drop_gone(app: &mut SolveApp) {
     app.set_status(why, false);
 }
 
-/// Light a cut face: its fill and its outline, exactly on the section's plane, where neither the
-/// section clips them nor the cut's own fill covers them.
+/// Light a cut face, its fill and its outline, or an edge of one: exactly on the section's plane,
+/// where neither the section clips them nor the cut's own fill covers them.
 pub(crate) fn light(sc: &mut GpuScene, app: &SolveApp, sel: &Sel, fill: Color32, edge: Color32) {
-    let Some((_, mesh)) = known(&app.session, sel) else { return };
+    let Some((face, mesh)) = known(&app.session, sel) else { return };
     let fill = sc.color(crate::viewport::c4(fill));
     let edge = sc.color(crate::viewport::c4(edge));
-    crate::viewport::mesh_faces(&mesh, |_| true, |_, p, _| sc.trans_tri(p, [0.0; 3], fill));
-    for line in &mesh.edges {
+    let mut draw = |line: &[Vec3], width: f32| {
         for pair in line.windows(2) {
-            sc.line(pair[0].to_f32(), pair[1].to_f32(), edge, 2.0, false);
+            sc.line(pair[0].to_f32(), pair[1].to_f32(), edge, width, false);
         }
+    };
+    if let Sel::CutEdge { point, .. } = sel {
+        // A script's pick may be anywhere on the edge.
+        let clicked = (0..mesh.edges.len()).find(|i| middle(&mesh, *i) == *point);
+        let Some(picked) = clicked.or_else(|| face.edge_at(*point).map(|(i, _)| i)) else { return };
+        for i in mesh.circular_rim(picked).into_iter().chain([picked]) {
+            mesh.edges.get(i).into_iter().for_each(|line| draw(line, 3.0));
+        }
+        return;
+    }
+    mesh.edges.iter().for_each(|line| draw(line, 2.0));
+    crate::viewport::mesh_faces(&mesh, |_| true, |_, p, _| sc.trans_tri(p, [0.0; 3], fill));
+}
+
+/// Why the active input doesn't take what a section cuts: `None` when it does, or takes nothing of
+/// the model.
+fn refusal(d: &Dialog) -> Option<&'static str> {
+    let takes = |a: Accept| d.active_input().is_some_and(|i| i.accept & a != 0);
+    if takes(CUT_FACES) {
+        None
+    } else if takes(FACES | PLANAR_FACES) {
+        Some(NO_MODEL_FACE)
+    } else {
+        takes(EDGES | VERTICES).then_some(NO_MODEL_EDGE)
     }
 }
 
-/// Whether an input takes faces of the model, and no cut face.
-fn wants_model_face(d: &Dialog) -> bool {
-    d.active_input().is_some_and(|i| i.accept & (FACES | PLANAR_FACES) != 0 && i.accept & CUT_FACES == 0)
-}
-
-/// A click that picked nothing on a cut face, in a window that waits for a face of the model: say
-/// why the cut face isn't one. A click beside the cut takes that back.
+/// A click that picked nothing on a cut face, in a window that waits for a face or an edge of the
+/// model: say why the cut isn't one. A click beside the cut takes that back.
 pub(crate) fn refuse_click(app: &SolveApp, d: &mut Dialog, proj: &Proj, at: Pos2) {
-    if wants_model_face(d) && crate::view_pick::section_cap_point(app, proj, at).is_some() {
-        d.pick_refused = Some(NO_MODEL_FACE);
+    if let Some(why) = refusal(d).filter(|_| crate::view_pick::section_cap_point(app, proj, at).is_some()) {
+        d.pick_refused = Some(why);
     } else {
         d.pick_refused = d.pick_refused.filter(|why| !refused(why));
     }
@@ -281,13 +379,15 @@ pub(crate) fn refuse_click(app: &SolveApp, d: &mut Dialog, proj: &Proj, at: Pos2
 /// Whether the note `why` is about something of a cut. It stays while a value field has the
 /// keyboard, as the first one has from the start in many windows.
 pub(crate) fn refused(why: &str) -> bool {
-    why == NO_MODEL_FACE
+    why == NO_MODEL_FACE || why == NO_MODEL_EDGE
 }
 
-/// A window opened with a cut face selected that it can't take says so.
+/// A window opened with something of a cut selected that it can't take says so.
 pub(crate) fn refuse_selected(d: &mut Dialog, selected: &[Sel]) {
-    let cut = |s: &Sel| matches!(s, Sel::CutFace { .. });
-    if selected.iter().any(cut) && wants_model_face(d) && !d.inputs.iter().any(|i| i.items.iter().any(cut)) {
-        d.pick_refused = Some(NO_MODEL_FACE);
+    let taken = |s: &Sel| d.inputs.iter().any(|i| i.items.contains(s));
+    let Some(cut) = selected.iter().find(|s| s.cut().is_some() && !taken(s)) else { return };
+    let face = matches!(cut, Sel::CutFace { .. });
+    if let Some(why) = refusal(d) {
+        d.pick_refused = Some(if face { why } else { NO_MODEL_EDGE });
     }
 }
