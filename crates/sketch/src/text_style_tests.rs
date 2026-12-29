@@ -566,3 +566,52 @@ fn missing_glyphs_are_reported_once_in_order_and_formatted_cleanly() {
         assert_eq!(missing_glyph_warning(None, &missing), None);
     }
 }
+
+/// A box (#16738): lines break between words to fit its width, as they would if they were typed
+/// that way, and the alignment sets them inside it.
+#[test]
+fn a_box_breaks_lines_between_words_and_aligns_them_inside_it() {
+    let font = font_data(None).unwrap();
+    let metrics = TextMetrics::new(&font, &TextStyle::default()).unwrap();
+    let wide = |line: &str| metrics.line_width(line, 10.0).unwrap();
+    let boxed = |text: &str, width: f64, align| styled(text, &TextStyle { width, align, ..TextStyle::default() }, None);
+    let left = |text: &str, width: f64| boxed(text, width, TextAlign::Left);
+    let plain = |text: &str| styled(text, &TextStyle::default(), None);
+    // Just wide enough for two words, or a hair less.
+    let two = wide("HH HH");
+    assert_eq!(left("HH HH HH", two), plain("HH HH\nHH"));
+    assert_eq!(left("HH HH HH", two - 1e-3), plain("HH\nHH\nHH"));
+    assert_eq!(left("HH HH HH", 1e6), plain("HH HH HH"));
+    // Typed line breaks stay, empty lines too, and the spaces at a break go.
+    assert_eq!(left("HH\n\nHH   HH HH", two), plain("HH\n\nHH\nHH HH"));
+    // A word wider than the box stays whole on a line of its own.
+    assert_eq!(left("H HHHHHH H", wide("HH")), plain("H\nHHHHHH\nH"));
+    // Every line lies inside: centred, both lines are about the box's middle; right, they end at its side.
+    let (lo, hi) = extent(&boxed("HH HH H", two, TextAlign::Center));
+    assert!((lo.x + hi.x - two).abs() < 0.05, "{lo:?} {hi:?}");
+    let bearing = extent(&plain("H")).0.x;
+    let (lo, hi) = extent(&boxed("HH HH H", two, TextAlign::Right));
+    assert!((lo.x - bearing).abs() < 1e-9 && hi.x < two && two - hi.x < 2.0, "{lo:?} {hi:?}");
+    let (last, _) = extent(&boxed("H", two, TextAlign::Right));
+    assert!((last.x - (two - wide("H") + bearing)).abs() < 1e-9, "{last:?}");
+    // The block counts the lines it was broken into.
+    let top = TextStyle { width: two, vertical_align: TextVerticalAlign::Bottom, ..TextStyle::default() };
+    assert!((extent(&styled("HH HH HH", &top, None)).0.y - metrics.descent(10.0).unwrap()).abs() < 1e-9);
+    for width in [-1.0, 2e6, f64::NAN, f64::INFINITY] {
+        let style = TextStyle { width, ..TextStyle::default() };
+        assert!(text_geometry_styled(None, "H", Vec2::ZERO, 10.0, 0.0, &style, None).is_err(), "{width}");
+    }
+}
+
+/// The longest text in the narrowest box, and words of any script, are laid out in good time.
+#[test]
+fn a_box_takes_any_text() {
+    for text in ["a ".repeat(499) + "a", "W".repeat(1000), " ".repeat(999) + "a", "\u{5e9}\u{5dc} ".repeat(300), "\u{7ed3}\u{679c} ".repeat(300)] {
+        for width in [1e-9, 5.0, 1e6] {
+            let start = std::time::Instant::now();
+            let made = text_geometry_styled(None, &text, Vec2::ZERO, 1.0, 0.0, &TextStyle { width, ..TextStyle::default() }, None);
+            assert!(made.is_ok() || matches!(made, Err(SketchError::TooLarge)), "{width}: {made:?}");
+            assert!(start.elapsed().as_secs() < 20, "{width}: {:?}", start.elapsed());
+        }
+    }
+}

@@ -231,6 +231,10 @@ fn text_style_parameters_are_checked() {
         (json!({"link":link,"line_spacing":0}), "`line_spacing` must be a positive factor"),
         (json!({"link":link,"letter_spacing":"wide"}), "`letter_spacing`: "),
         (json!({"link":link,"letter_spacing":true}), "`letter_spacing` must be a length"),
+        (json!({"link":link,"width":-1}), "`width` must be a length"),
+        (json!({"link":link,"width":"0 - 1"}), "`width` must be a length"),
+        (json!({"link":link,"width":true}), "`width` must be a length"),
+        (json!({"link":link,"width":1e7}), "`width` must be a length"),
         (json!({"link":link,"path":"no-such-curve"}), "not a curve of this sketch"),
     ] {
         let before = s.doc.to_json();
@@ -251,6 +255,44 @@ fn text_style_parameters_are_checked() {
     run(&mut s, "sketch.edit_text", json!({"link":link,"text":"I"}));
     let LinkSource::Text { style, .. } = &s.doc.sketch(1).unwrap().link(&link).unwrap().source else { panic!() };
     assert!(style.italic && style.letter_spacing == 1.5 && style.vertical_align == solidcraft_sketch::TextVerticalAlign::Middle);
+}
+
+/// #16738: a text in a box breaks its lines at the box's width, which can follow a parameter; it
+/// is saved, scales with the text and goes away with 0.
+#[test]
+fn a_text_in_a_box_follows_its_width() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"W","expression":"40 mm"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    let text = json!({"text":"HHH HHH HHH","at":[5,30],"height":5,"width":"W","align":"center","vertical_align":"top"});
+    let made = run(&mut s, "sketch.text", text);
+    assert_eq!(made["exprs"]["width"], "W");
+    let link = made["link"].as_str().unwrap().to_string();
+    let entity = made["curves"][0].as_str().unwrap().to_string();
+    let size = |s: &Session| {
+        let (lo, hi) = text_box(s, &link);
+        (hi.x - lo.x, hi.y - lo.y, (lo.x + hi.x) / 2.0)
+    };
+    // Two words fit 40 mm: two lines, about the box's middle.
+    let (_, two_lines, middle) = size(&s);
+    assert!(two_lines > 10.0 && two_lines < 15.0 && (middle - 25.0).abs() < 0.1, "{two_lines} {middle}");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name":"W","expression":"20 mm"}));
+    let (_, three_lines, middle) = size(&s);
+    assert!(three_lines > two_lines + 5.0 && (middle - 15.0).abs() < 0.1, "{three_lines} {middle}");
+    let saved = s.doc.to_json();
+    assert_eq!(solidcraft_doc::Document::from_json(&saved).unwrap().to_json(), saved);
+    // Twice as large: the box too, so the lines break where they did.
+    run(&mut s, "sketch.edit", json!({"sketch":1}));
+    let before = size(&s);
+    run(&mut s, "sketch.scale", json!({"entities":[entity],"factor":2,"base":[5,30]}));
+    let after = size(&s);
+    assert!((after.0 - 2.0 * before.0).abs() < 1e-6 && (after.1 - 2.0 * before.1).abs() < 1e-6, "{before:?} {after:?}");
+    let LinkSource::Text { style, exprs, .. } = &s.doc.sketch(1).unwrap().link(&link).unwrap().source else { panic!() };
+    assert_eq!((style.width, &exprs.width), (40.0, &None));
+    // 0: no box, one line.
+    run(&mut s, "sketch.edit_text", json!({"link":link,"width":0}));
+    assert!((size(&s).1 - 10.0).abs() < 0.1, "{:?}", size(&s));
 }
 
 /// `base` with the keys of `extra` set (a null `extra` value is sent as null).

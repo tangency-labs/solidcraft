@@ -2339,6 +2339,66 @@ mod tests {
         assert_eq!(tx(&h.app).values[5], "1.25");
     }
 
+    /// #16738: a press and drag with the Text tool draws the box the text goes in; the text breaks
+    /// its lines at the box's width while it is typed, and 0 in Width takes the box away.
+    #[test]
+    fn dragging_with_the_text_tool_lays_the_text_out_in_a_box() {
+        let (mut h, undo) = text_tool();
+        h.step(&json!({"drag": [{"sketch": [5, 5]}, {"sketch": [45, 25]}], "steps": 8})).unwrap();
+        h.frames(2);
+        assert!(editing(&h.app));
+        let source = |h: &Harness| match texts(h).as_slice() {
+            [LinkSource::Text { text, at, style, .. }] => (text.clone(), *at, style.clone()),
+            other => panic!("{other:?}"),
+        };
+        let (text, at, style) = source(&h);
+        assert_eq!(text, PLACEHOLDER);
+        // Whatever corner the drag starts at, the text starts at the box's top left one.
+        assert!(at.dist(cad_values::Vec2::new(5.0, 25.0)) < 0.5, "{at:?}");
+        assert!((style.width - 40.0).abs() < 0.5 && style.vertical_align == TextVerticalAlign::Top, "{style:?}");
+        let extent = |h: &Harness| {
+            let sk = &h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+            let points = (0..sk.curves.len()).flat_map(|c| sk.polyline(c));
+            points.fold((f64::MAX, f64::MIN, f64::MAX), |(l, r, b), p| (l.min(p.x), r.max(p.x), b.min(p.y)))
+        };
+        replace(&mut h, "dialog:Height", "5");
+        h.step(&json!({"click":{"handle":"dialog:Align right"}})).unwrap();
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Text(k)) => k.text = "HHH HHH HHH".into(),
+            _ => panic!("Edit Text is not open"),
+        }
+        h.frames(3);
+        let (left, right, bottom) = extent(&h);
+        assert!(left >= at.x && right <= at.x + style.width && at.x + style.width - right < 1.0, "{left} {right}");
+        assert!(bottom < at.y - 10.0, "two lines: {bottom}");
+        replace(&mut h, "dialog:Width", "0");
+        h.frames(2);
+        assert!((extent(&h).2 - (at.y - 5.0)).abs() < 0.1, "one line: {:?}", extent(&h));
+        ok(&mut h);
+        assert_eq!(source(&h).2.width, 0.0);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+    }
+
+    /// The box of a text placed after Apply is the one dragged out for it; a click takes the last
+    /// one's width along with the other settings.
+    #[test]
+    fn after_apply_a_dragged_box_is_the_new_one() {
+        let (mut h, _) = text_tool();
+        h.step(&json!({"drag": [{"sketch": [5, 5]}, {"sketch": [45, 25]}], "steps": 8})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"dialog:Apply"}})).unwrap();
+        h.frames(2);
+        assert!(waiting(&h.app));
+        h.step(&json!({"drag": [{"sketch": [30, -10]}, {"sketch": [5, -30]}], "steps": 8})).unwrap();
+        h.frames(2);
+        let widths = |h: &Harness| {
+            let width = |s: &LinkSource| if let LinkSource::Text { style, .. } = s { style.width } else { 0.0 };
+            texts(h).iter().map(width).collect::<Vec<_>>()
+        };
+        let made = widths(&h);
+        assert!(matches!(made.as_slice(), [a, b] if (a - 40.0).abs() < 0.5 && (b - 25.0).abs() < 0.5), "{made:?}");
+    }
+
     /// #5004: the built-in font has no bold face, and Bold makes its letters heavier.
     #[test]
     fn bold_in_a_font_without_a_bold_face_is_drawn_heavier() {

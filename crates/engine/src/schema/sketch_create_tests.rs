@@ -270,6 +270,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "text",
             "text_expression",
             "vertical_align",
+            "width",
         ],
     );
     assert_keys(
@@ -295,6 +296,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "text",
             "text_expression",
             "vertical_align",
+            "width",
         ],
     );
     // Every command has a contract and an output schema, and the edit's items too.
@@ -465,6 +467,8 @@ fn strict_keeps_todays_errors_before_the_sketch() {
         ("sketch.text", json!({"at": at, "text": "x", "vertical_align": "left"})),
         ("sketch.text", json!({"at": at, "text": "x", "vertical_align": 5})),
         ("sketch.text", json!({"at": at, "text": "x", "letter_spacing": "wide"})),
+        ("sketch.text", json!({"at": at, "text": "x", "width": -5})),
+        ("sketch.text", json!({"at": at, "text": "x", "width": "wide"})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": 0})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "1 - 1"})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "no_such_parameter"})),
@@ -581,6 +585,7 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.edit_text", json!({"link": t, "align": "middle"})),
         ("sketch.edit_text", json!({"link": t, "vertical_align": "left"})),
         ("sketch.edit_text", json!({"link": t, "letter_spacing": true})),
+        ("sketch.edit_text", json!({"link": t, "width": true})),
         ("sketch.edit_text", json!({"link": t, "line_spacing": -1})),
         ("sketch.edit_text", json!({"link": t, "path": 3})),
         ("sketch.edit_text", json!({"edits": []})),
