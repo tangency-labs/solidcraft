@@ -1897,14 +1897,13 @@ mod tests {
         crate::i18n::install();
         let exec = |id: &str, p: &Value| json!({"command": id, "params": p});
         for reach in [Reach::AppOnly, Reach::OwnFiles] {
-            for (id, p) in [("file.revert_saved", json!({}))] {
-                let verdict = request_on("engine.execute", &exec(id, &p), 5, reach, true);
-                assert!(matches!(verdict, Verdict::Ask(ref a) if a.contains(id) && a.contains("throw away")), "{reach:?} {id} {p}: {verdict:?}");
-                assert_eq!(asking_keys_on("engine.execute", &exec(id, &p), 5, reach, true), [format!("{id} (discard)")], "{reach:?} {p}");
-                let batch = json!({"commands": [{"command": "solid.box"}, exec(id, &p)]});
-                assert!(matches!(request_on("engine.batch", &batch, 5, reach, true), Verdict::Ask(_)), "{reach:?} {id} {p}");
-                assert_eq!(asking_keys_on("engine.batch", &batch, 5, reach, true), [format!("{id} (discard)")], "{reach:?} {p}");
-            }
+            let (id, p) = ("file.revert_saved", json!({}));
+            let verdict = request_on("engine.execute", &exec(id, &p), 5, reach, true);
+            assert!(matches!(verdict, Verdict::Ask(ref a) if a.contains(id) && a.contains("throw away")), "{reach:?} {id} {p}: {verdict:?}");
+            assert_eq!(asking_keys_on("engine.execute", &exec(id, &p), 5, reach, true), [format!("{id} (discard)")], "{reach:?} {p}");
+            let batch = json!({"commands": [{"command": "solid.box"}, exec(id, &p)]});
+            assert!(matches!(request_on("engine.batch", &batch, 5, reach, true), Verdict::Ask(_)), "{reach:?} {id} {p}");
+            assert_eq!(asking_keys_on("engine.batch", &batch, 5, reach, true), [format!("{id} (discard)")], "{reach:?} {p}");
             // Nothing to lose, or nothing replaced: as before.
             for (id, p, unsaved) in [
                 ("file.new", json!({}), false),
