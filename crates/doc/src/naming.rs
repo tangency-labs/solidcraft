@@ -1341,6 +1341,9 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
             names = got.into_iter().map(|n| n.map(|n| format!("{n}@F{fid}.{}", k + 1))).collect();
         }
     }
+    if matches!(o.feature.kind, FeatureKind::SurfaceMatch { keep_other_faces: true, .. }) {
+        name_matched_sheet(b, o, named, &mut names);
+    }
     // A feature that built a tool and reported no history. Two meshes of one curved face are only
     // as close as their chord tolerances, which follow the body's size: a tool that makes the body
     // bigger divides its round walls differently, and those walls miss their own faces at `tol`.
@@ -1399,6 +1402,32 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
         })
         .collect();
     names
+}
+
+/// The faces of a sheet Match Surface kept beside the face it rebuilt, by the match's history: each
+/// has the name it had. The rebuilt face, where it lies on no face of the model before (a curved one
+/// with another end), is `F<match>:face:0`, as it is where the match gives that face alone: a feature
+/// saved on it so still finds it once the match keeps the others, wherever it comes among them.
+/// Without a history that tells the one rebuilt face the names stay as geometry gave them.
+fn name_matched_sheet(b: &ModelBody, o: &NamingOrigin, named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>, names: &mut [Option<String>]) {
+    use solidcraft_kernel::history::{Change, FaceOrigin};
+    let (Some(input), Some(history)) = (o.before.body(&b.name), b.body.history()) else { return };
+    let rebuilt = history.faces.iter().filter(|f| f.change == Change::Modified).count();
+    if history.faces.len() != names.len() || rebuilt != 1 {
+        return;
+    }
+    let had = named(input);
+    for (name, face) in names.iter_mut().zip(&history.faces) {
+        match (face.change, face.origins.as_slice()) {
+            (Change::Kept, [FaceOrigin::Face { operand: 0, face }]) => {
+                if let Some(n) = had.get(*face) {
+                    *name = Some(strip_piece(n).to_string());
+                }
+            }
+            (Change::Modified, _) if name.is_none() => *name = Some(format!("F{}:face:0", o.feature.id)),
+            _ => {}
+        }
+    }
 }
 
 /// The input face a face looks back at through the material (along minus its normal): the

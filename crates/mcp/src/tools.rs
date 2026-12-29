@@ -3587,10 +3587,14 @@ impl Undo {
         }
     }
 
-    /// The batch went through: forget the checkpoint.
-    pub(crate) fn finish(self, b: &mut dyn Backend) {
-        if let Undo::Checkpoint(id) = self {
-            let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+    /// The batch went through: forget the checkpoint. `reply` names the recovery copies its steps
+    /// discarded that are still there.
+    pub(crate) fn finish(self, b: &mut dyn Backend, reply: &mut Value) {
+        if let Undo::Checkpoint(id) = self
+            && let Ok(forgotten) = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}))
+            && let Some(kept) = forgotten.get("recovery_kept")
+        {
+            reply["recovery_kept"] = kept.clone();
         }
     }
 }
@@ -4465,7 +4469,7 @@ fn batch_run(
         note_failing(b, failures, &mut reply);
     }
     crate::batch_report::attach(b, before.as_ref(), &mut reply);
-    start.finish(b);
+    start.finish(b, &mut reply);
     BatchOutcome::ok(reply)
 }
 
