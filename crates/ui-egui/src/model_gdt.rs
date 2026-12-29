@@ -1236,6 +1236,17 @@ mod tests {
         assert_eq!(with.0 - without.0, 2 * segments, "every rim, once for each boundary");
         assert!(with.1 > without.1);
         assert!(painted(&h) < plain + segments, "the rims are not painted a frame at a time");
+        // In its own see-through colours, though the pointer has not moved since it was off.
+        let t = Tokens::get();
+        let scene = crate::viewport::build_highlight(&h.app);
+        for ink in [t.preview_cut, t.accent] {
+            let fill = crate::viewport::c4(ink.gamma_multiply(0.13));
+            let used = scene.xray.as_chunks::<{ crate::gpu::TRI_SIZE }>().0.iter().filter(|corner| {
+                let index = corner.get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+                index.and_then(|i| scene.palette.get(crate::gpu::PaletteIndex(i))) == Some(fill)
+            });
+            assert_eq!(used.count(), (with.1 - without.1) / 2, "one boundary's fill in {fill:?}");
+        }
         let key = crate::viewport::highlight_key(&h.app);
         h.frames(2);
         assert_eq!(crate::viewport::highlight_key(&h.app), key, "nothing new on a later frame");
