@@ -544,6 +544,7 @@ parameters.users                  parameter bookkeeping; a value change that reb
 parts.hole_size                   a read-only size for a hole in a family, tested in crates/engine/src/cmd/parts.rs
 parts.library                     a listing of the parts library
 parts.seats                       read-only bore seat frames from the current model
+plastic.core_cavity               the mold halves round a part, sizes worked out by hand: crates/engine/src/cmd/plastic.rs::tests::a_mold_is_the_stock_less_the_part_on_both_sides_of_the_plane
 plugin.check                      plugins: checks a package's manifest and component without running it, no geometry; crates/engine/src/plugin/tests.rs
 plugin.edit                       plugins: reads an existing plugin operation's stored values into its command form, no geometry; crates/engine/src/plugin/tests.rs
 plugin.grants                     plugins: lists the stored approvals, no geometry; apps/solidcraft-cli/tests/run_results.rs
