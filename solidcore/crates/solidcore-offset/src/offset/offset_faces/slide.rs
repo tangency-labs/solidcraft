@@ -32,6 +32,10 @@
 //! moved in, one is left alone. Anything else is left as it is, for the caller to move in another
 //! way.
 //!
+//! What is near is read off the faces' boxes. Those along x, y and z hold much that a part standing
+//! askew has no face in, so where they overlap the boxes along the move decide
+//! ([`clear_in_its_own_frame`]): how the part is turned does not matter.
+//!
 //! Deviations: clearance subdivision stops after twelve bisections along a branch. Every
 //! unresolved cell is a refusal of this construction, never an assumed clearance.
 
@@ -126,7 +130,9 @@ pub fn slide_with_fillets(k: &mut Kernel, b: &mut Brep, picked: FaceId, by: Vec3
         }
         return continued(k, b, picked, &moving, &leaning, along, reach);
     }
-    if !clear(k, b, &moving, along, reach, &[], &[])? {
+    if !(clear(k, b, &moving, along, reach, &[], &[])?
+        || clear_in_its_own_frame(k, b, &moving, along, reach, tol)?)
+    {
         return Ok(false);
     }
     let Some(slide) = planned(k, b, &moving, along, reach, tol)? else {
@@ -487,6 +493,49 @@ fn clear(
         }
     }
     Ok(true)
+}
+
+/// [`clear`] asked of a copy of `b` turned so that the move goes along z and the longest straight
+/// edge of the flat, the first of `moving`, along x, any way round where it has none
+/// (solidcraft#42096). On a part standing askew the boxes along x, y and z of a flat and of a
+/// slot's floor 1 mm under it overlap; these do not.
+/// `false` where all that already lies along the axes: the answer would be the one [`clear`] gave.
+fn clear_in_its_own_frame(
+    k: &mut Kernel,
+    b: &Brep,
+    moving: &[FaceId],
+    along: Vec3,
+    reach: f64,
+    tol: f64,
+) -> Result<bool> {
+    let Some(&flat) = moving.first() else {
+        return Ok(false);
+    };
+    let mut side = Vec3::ZERO;
+    for e in face_edges(b, flat)? {
+        let (Some(curve), (Some(start), Some(end))) =
+            (edge::curve(b, e)?, edge::start_end_vertices(b, e)?)
+        else {
+            continue;
+        };
+        let span = vertex::point(b, end)? - vertex::point(b, start)?;
+        if span.length() > side.length() && curve.is_linear(k, tol, false)?.linear {
+            side = span;
+        }
+    }
+    let on_an_axis = |v: Vec3| v.x.abs().max(v.y.abs()).max(v.z.abs()) >= 1.0;
+    let own = if side.length() > tol {
+        let x = along.normal_in_plane(side).unitize()?;
+        Axis2Placement::new(Vec3::ZERO, x, along.cross(x))
+    } else {
+        Axis2Placement::from_plane(along, 0.0)
+    };
+    if on_an_axis(along) && on_an_axis(own.x_axis()) {
+        return Ok(false);
+    }
+    let mut turned = b.clone_for_trial_keeping_definitions()?;
+    transform(k, &mut turned, &own.invert(), None, false)?;
+    clear(k, &turned, moving, Vec3::Z, reach, &[], &[])
 }
 
 /// Proves the whole box `at` clear of the translated face's sweep. Reverse the sweep on

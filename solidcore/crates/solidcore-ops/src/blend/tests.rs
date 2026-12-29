@@ -488,6 +488,51 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
     assert!(coupled.is_ok(), "{coupled:?}");
 }
 
+/// A variable round is tried as before first, and in the other ways only where that is refused
+/// (#29650): the first that builds is the round, and where none does the first refusal is the
+/// answer. A stop, and a refusal that no run-on changes, is passed on at once.
+#[test]
+fn a_round_s_other_run_ons_are_tried_only_after_it_is_refused() {
+    use RunOn::{Held, NearerEnd, ShortOfOtherEnd};
+    let tried_of = |says: [Result<()>; 3]| {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let done =
+            first_run_on_that_builds(held_then(|| &[ShortOfOtherEnd, NearerEnd]), |run_on| {
+                tried.borrow_mut().push(run_on);
+                let [held, short, nearer] = &says;
+                match run_on {
+                    Held => held.clone(),
+                    ShortOfOtherEnd => short.clone(),
+                    _ => nearer.clone(),
+                }
+            });
+        (done, tried.into_inner())
+    };
+    // (the other ways are not even asked for where the first builds)
+    let built = first_run_on_that_builds(held_then(|| unreachable!()), |_| Ok(()));
+    assert_eq!(built, Ok(()));
+    let no = |why| Err(Error::Unsupported(why));
+    let stop = || Err(Error::Cancelled);
+    for (says, want, tried) in [
+        ([Ok(()), no("b"), no("c")], Ok(()), &[Held][..]),
+        ([no("a"), Ok(()), no("c")], Ok(()), &[Held, ShortOfOtherEnd]),
+        (
+            [no("a"), no("b"), no("c")],
+            no("a"),
+            &[Held, ShortOfOtherEnd, NearerEnd],
+        ),
+        ([stop(), Ok(()), Ok(())], stop(), &[Held]),
+        ([no("a"), stop(), Ok(())], stop(), &[Held, ShortOfOtherEnd]),
+        (
+            [Err(Error::Argument), Ok(()), Ok(())],
+            Err(Error::Argument),
+            &[Held],
+        ),
+    ] {
+        assert_eq!(tried_of(says), (want, tried.to_vec()));
+    }
+}
+
 /// The ledge's concave foot and a convex edge meet at its end. Even when the
 /// blend is refused, separating them would discard their corner construction.
 #[test]
@@ -1040,4 +1085,52 @@ fn blend_with_crossing_in_turns_propagates_changed_meanwhile() {
         counts_before,
         "concurrent edit body was not overwritten"
     );
+}
+
+#[test]
+fn a_selected_run_out_keeps_its_build_failure() {
+    let unbuilt = |()| Ok(None);
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), unbuilt),
+        Err(Error::Empty)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), |()| Err(Error::NotSolid)),
+        Err(Error::NotSolid)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), |()| Ok(Some(vec![3]))),
+        Ok(Some(made)) if made == [3]
+    ));
+}
+
+#[test]
+fn an_inconclusive_run_out_probe_leaves_the_session_its_turn_unless_stopped() {
+    let unused = |()| Err(Error::NotSolid);
+    assert!(matches!(run_out_if_planned(Ok(None), unused), Ok(None)));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::Argument), unused),
+        Ok(None)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::Cancelled), unused),
+        Err(Error::Cancelled)
+    ));
+    let fuel = Error::OutOfFuel {
+        op: "blend_running_out",
+        spent: 8,
+        limit: 8,
+    };
+    assert!(matches!(
+        run_out_if_planned(Err(fuel), unused),
+        Err(Error::OutOfFuel {
+            spent: 8,
+            limit: 8,
+            ..
+        })
+    ));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::ChangedMeanwhile), unused),
+        Err(Error::ChangedMeanwhile)
+    ));
 }

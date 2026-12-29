@@ -357,6 +357,7 @@ fn thread_round_trims_in_domain(
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
 use crate::offset::offset_geometry_creation::make_edges_on_analytics_exact;
+use crate::offset::screw_reach;
 use crate::offset::shell_seams::SeamReport;
 use crate::sweep::topology_sweep::store::SweepIdentities;
 use crate::topology::edge::{NotificationStores, NotifyState};
@@ -6092,6 +6093,24 @@ fn offset_brep_plain(
     result
 }
 
+/// (not upstream) [`seamed_faces_onto_nets`](super::p1::seamed_faces_onto_nets) with notification
+/// identities of its own, preserving `brep`'s own attributes: for a caller that keeps no
+/// notification stores.
+///
+/// # Errors
+///
+/// Those of [`seamed_faces_onto_nets`](super::p1::seamed_faces_onto_nets) and of carrying the
+/// attributes.
+pub fn seamed_faces_onto_nets_simple(
+    kernel: &mut Kernel,
+    brep: &mut Brep,
+    nets: Vec<(FaceId, crate::surface::surface::Surface)>,
+) -> Result<()> {
+    crate::offset::construction::extract::with_simple_notification_stores(brep, |brep, stores| {
+        super::p1::seamed_faces_onto_nets(kernel, brep, nets, stores)
+    })
+}
+
 /// Whether [`offset_brep_simple`] by `distance`, its convex edges extended, leaves out a face of
 /// `original` whose surface has no offset there: a bend moved in by its radius or more. The
 /// sheet it makes no longer shows where that face was, so nothing built from it can bring
@@ -7048,12 +7067,19 @@ fn run_shell_offset_closing(
         }
         // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
         // cavity is its core's
-        let clipped =
-            match crate::offset::screw_reach::thread_core::rod_core(kernel, &attributed, faces, t)?
-            {
-                Some(core) => Some(core),
-                None => super::consumed::regularize(kernel, &attributed, faces, t)?,
-            };
+        let core = screw_reach::thread_core::rod_core(kernel, &attributed, faces, t)?;
+        let clipped = if core.is_some() {
+            core
+        } else {
+            // (not upstream, solidcraft#22792) nor does the wall keep a thread on a foot, or one
+            // with a chamfered end: the cavity is that of the body with the thread's core in its
+            // place
+            let cored = screw_reach::thread_off::threads_off(kernel, &attributed, faces, t)?;
+            let (from, kept) = cored
+                .as_ref()
+                .map_or((&attributed, faces), |(b, open)| (b, open.as_slice()));
+            super::consumed::regularize(kernel, from, kept, t)?.or(cored)
+        };
         let was_clipped = clipped.is_some();
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets

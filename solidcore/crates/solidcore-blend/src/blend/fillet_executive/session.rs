@@ -108,6 +108,7 @@ mod corner_marks;
 mod ease;
 mod edge_refusals;
 mod end_rib_knees;
+mod end_under_a_ceiling;
 pub(crate) mod finish;
 pub mod fit_size;
 mod keep_features;
@@ -5324,6 +5325,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 vertex: FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(vertex)),
                 end_face: FilletObject::Topology(FilletBody::Target, EntityRef::Face(end_face)),
                 section,
+                ceiling: None,
             });
             Ok(())
         };
@@ -8616,9 +8618,11 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         }
         Ok(true)
     }
-    fn geometry_mitred_corner_edges(
+    fn geometry_coupled_corner_edges(
         &self,
+        k: &Kernel,
         corner: FilletObject,
+        fitting: &[FilletObject],
     ) -> Result<Option<(FilletObject, FilletObject)>> {
         let FilletObject::Corner(id) = corner else {
             return Err(invalid("object is not a corner"));
@@ -8626,11 +8630,13 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let Some(corner) = self.corners.get(id.0 as usize) else {
             return Ok(None);
         };
-        // Couple two-edge mitred corners and TightCorner joins so `overflow_first` never splits
-        // a TightCorner bridge away from its flanking straight rounds on sharp acute noses.
+        // Mitres and tight bridges require a shared construction in both tries.
+        // With no fitting edges, report only those mandatory pairs. Fitting
+        // tangent joins with tilted side seams are additional retry candidates:
+        // their untrimmed rails do not prove the joined construction will build.
         let coupled = corner.tight_corner.is_some()
             || (corner.corner_type() == FilletCornerType::NByTwo && corner.is_mitre());
-        if !coupled {
+        if !coupled && (fitting.is_empty() || !corner.is_tangent_corner()) {
             return Ok(None);
         }
         let (first, second) = corner.filleted_edgeuses()?;
@@ -8642,7 +8648,14 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 EntityRef::Edge(edge),
             ))
         };
-        Ok(Some((edge(first)?, edge(second)?)))
+        let pair = (edge(first)?, edge(second)?);
+        if coupled {
+            return Ok(Some(pair));
+        }
+        if !fitting.contains(&pair.0) || !fitting.contains(&pair.1) {
+            return Ok(None);
+        }
+        Ok((!corner.join_has_square_side_seams(k, self.target)?).then_some(pair))
     }
     fn geometry_corner_blended_edges(&self, corner: FilletObject) -> Result<Vec<FilletObject>> {
         let FilletObject::Corner(id) = corner else {
