@@ -306,6 +306,26 @@ fn a_mirrored_curved_face_keeps_its_appearance() {
     assert_eq!((colors[0].1.color, colors[0].1.opacity), ([160, 48, 208], 0.7));
 }
 
+/// The colour a mirrored copy takes is saved at a point of the painted face alone. It was saved at
+/// the face's point nearest the origin, a corner here, so clearing the colour of an unpainted face
+/// at that corner took the painted face's colour.
+#[test]
+fn a_mirrored_face_appearance_is_not_taken_by_the_faces_beside_it() {
+    let painted = |s: &Session| s.doc.appearances.faces.iter().filter(|f| f.body == "Block (2)").count();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":10,"height":30,"corner":[5,0,0],"body_name":"Block"}));
+    run(&mut s, "appearance.assign", json!({"body":"Block","faces":[[25,5,15]],"color":"#00ff00"}));
+    run(&mut s, "solid.mirror", json!({"bodies":["Block"],"plane":"YZ"}));
+    // The copy's front and bottom faces meet its painted end at the corner [-25, 0, 0].
+    for beside in [[-15, 0, 15], [-15, 5, 0]] {
+        run(&mut s, "appearance.assign", json!({"body":"Block (2)","faces":[beside]}));
+        assert_eq!(painted(&s), 1, "clearing the face at {beside:?} leaves the painted face's colour");
+    }
+    // Clearing the painted face itself still takes its colour.
+    run(&mut s, "appearance.assign", json!({"body":"Block (2)","faces":[[-25,5,15]]}));
+    assert_eq!(painted(&s), 0, "{:?}", s.doc.appearances.faces);
+}
+
 #[test]
 fn a_mirror_over_the_face_appearance_limit_leaves_the_design_unchanged() {
     let mut s = Session::default();
