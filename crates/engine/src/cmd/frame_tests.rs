@@ -4109,6 +4109,43 @@ fn auto_lines_up_a_3d_chain_in_its_plane() {
     );
 }
 
+/// The 40 × 40 × 3 tube with corner Auto on a 3D sketch of a rail along X, (0, 0, 0)…(600, 0, 0), then a post from the
+/// rail's middle to `first` and one to `second`; `extra` goes into the command too.
+fn posts_on_a_3d_rail(first: [f64; 3], second: [f64; 3], extra: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "Rail"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [600, 0, 0]]}));
+    for end in [first, second] {
+        run(&mut s, "sketch.line3d", json!({"points": [[300, 0, 0], end]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let mut p = json!({"sketch": "Rail", "profile": tube(), "corner": "auto"});
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        p[k] = v.clone();
+    }
+    run(&mut s, "frame.member", p);
+    s
+}
+
+#[test]
+fn auto_ends_two_posts_of_a_3d_sketch_at_the_rail_between_them() {
+    // The rail runs through, A·600; each post is 200 long from the rail's line and starts at its face, 20 off: A·180.
+    let (rail, post) = (([0.0, -20.0, -20.0], [600.0, 20.0, 20.0], tube_area() * 600.0), tube_area() * 180.0);
+    let up = ([280.0, 20.0, -20.0], [320.0, 200.0, 20.0], post);
+    let mut s = posts_on_a_3d_rail([300.0, 200.0, 0.0], [300.0, -200.0, 0.0], json!({}));
+    assert_boxes(&sorted_boxes(&mut s), &[rail, ([280.0, -200.0, -20.0], [320.0, -20.0, 20.0], post), up]);
+    // The second post square to the first: their tubes only meet along the rail's edge.
+    let mut s = posts_on_a_3d_rail([300.0, 200.0, 0.0], [300.0, 0.0, 200.0], json!({}));
+    assert_boxes(&sorted_boxes(&mut s), &[rail, ([280.0, -20.0, 20.0], [320.0, 20.0, 200.0], post), up]);
+    // A weld gap of 2 holds each off the rail's face: A·178.
+    let mut s = posts_on_a_3d_rail([300.0, 200.0, 0.0], [300.0, -200.0, 0.0], json!({"gap": 2}));
+    let post = tube_area() * 178.0;
+    assert_boxes(
+        &sorted_boxes(&mut s),
+        &[rail, ([280.0, -200.0, -20.0], [320.0, -22.0, 20.0], post), ([280.0, 22.0, -20.0], [320.0, 200.0, 20.0], post)],
+    );
+}
+
 #[test]
 fn an_end_cap_sits_on_a_tube_auto_runs_against_its_line() {
     // The bottom, drawn (600, 0) → (0, 0), runs through and lies inside the rectangle, y 0…40, z 0…40; its ends are
