@@ -1160,6 +1160,31 @@ fn nested_clearance_of_a_stepped_shaft_in_its_bore() {
     check_nested_clearance(&mut s, 4.0, 1.0, |_| 0.5, -2.0);
 }
 
+/// A ball of radius 10 mm in a socket of radius 10.4 mm. The ball is nearest the socket's rim, so a
+/// slide by `t` leaves `sqrt(10.4² + t²) - 10`. The search for the last digit runs out of work on this
+/// pair, and its triangles gave gaps up to 0.044 mm short (#43778).
+#[test]
+fn a_ball_in_its_socket_is_measured_on_the_solids() {
+    let mut s = Session::default();
+    block(&mut s, "Fixed", [-16.0, -16.0, -18.0], [32.0, 32.0, 18.0]);
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10.4, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Moving"}));
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10}));
+    clearance_joint(&mut s, "Moving", "slider", [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 4, "step": 1, "report_gaps": true}));
+    assert!(r["stopped_by"].is_null() && r["budget_ran_out"].is_null(), "{r}");
+    assert_eq!(r["gap_method"], "brep", "{r}");
+    let samples = r["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 5, "{r}");
+    let allowance = num(&r["gap_tolerance_mm"]);
+    for (t, sample) in samples.iter().enumerate() {
+        let expected = 10.4_f64.det_hypot(t as f64) - 10.0;
+        let error = (num(&sample["min_gap_mm"]) - expected).abs();
+        assert!(error <= allowance && error < 1e-3, "{sample}: gap {expected}, off by {error}, allowance {allowance}");
+    }
+}
+
 /// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.
 fn bolt_on_block(side: f64) -> Session {
     let mut s = Session::default();
