@@ -106,7 +106,7 @@ use solidcraft_kernel::api::record::brep::{Curve, Frame};
 use super::centre_mark::MarkCircle;
 use super::coverage::{edge_makers, face_maker};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
-use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
+use super::length_format::{LengthFormat, feet_and_inches, fractional_inches, rounded_to_fraction};
 use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
@@ -166,15 +166,24 @@ fn rounded_as_asked(value: f64, kind: expr::Kind, unit: &str, decimals: u8, conv
     }
 }
 
-/// Fractional inches when the drawing asks for them, or a decimal in the resolved units.
-/// Where a length of `mm` reads on paper when `format` writes it as fractional inches in `units`,
+/// Whether `format` writes fractions of an inch where the length unit's `scale` is this one:
+/// fractional inches in inches, feet and inches in inches or feet.
+fn writes_fractions(scale: f64, format: LengthFormat) -> bool {
+    let inch = scale == unit_scale("in").0;
+    match format {
+        LengthFormat::Decimal => false,
+        LengthFormat::FractionalInch { .. } => inch,
+        LengthFormat::FeetInches { .. } => inch || scale == unit_scale("ft").0,
+    }
+}
+
+/// Where a length of `mm` reads on paper when `format` writes it with a fraction of an inch in `units`,
 /// in model millimetres: the fraction [`length_in_format`] shows, read back. `None` when it is
 /// written as a decimal (another unit, the decimal format, or a length no fraction can show).
 fn fraction_shown_mm(mm: f64, units: &str, format: LengthFormat) -> Option<f64> {
-    let LengthFormat::FractionalInch { denominator } = format else { return None };
-    let (scale, _) = unit_scale(units);
+    let denominator = format.denominator().filter(|_| writes_fractions(unit_scale(units).0, format))?;
     let inch = unit_scale("in").0;
-    (scale == inch).then(|| rounded_to_fraction(mm * scale, denominator)).flatten().map(|inches| inches / inch)
+    rounded_to_fraction(mm * inch, denominator).map(|inches| inches / inch)
 }
 
 /// What a length of `mm` reads on paper ([`length_in_format`]), read back in model millimetres: the
@@ -233,14 +242,14 @@ fn shown_leaves_tolerance(value: f64, shown: f64, upper: f64, lower: f64) -> boo
 
 fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat, number: NumberFormat) -> String {
     let (scale, unit) = unit_scale(units);
-    let value = mm * scale;
-    if let LengthFormat::FractionalInch { denominator } = format
-        && scale == unit_scale("in").0
-        && let Some(text) = fractional_inches(value, denominator)
-    {
-        return text;
-    }
-    rounded_as_asked(mm, expr::Kind::Length, unit, decimals, value, number)
+    let inches = mm * unit_scale("in").0;
+    let fraction = match format {
+        _ if !writes_fractions(scale, format) => None,
+        LengthFormat::Decimal => None,
+        LengthFormat::FractionalInch { denominator } => fractional_inches(inches, denominator),
+        LengthFormat::FeetInches { denominator } => feet_and_inches(inches, denominator),
+    };
+    fraction.unwrap_or_else(|| rounded_as_asked(mm, expr::Kind::Length, unit, decimals, mm * scale, number))
 }
 
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
@@ -400,9 +409,9 @@ pub struct Dimension {
     /// drawing's height ([`super::Drawing::text_height`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_height: Option<f64>,
-    /// How it writes a length, when it sets its own (#27833): a decimal with its own `decimals`, or
-    /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]). An angle is
-    /// always a decimal.
+    /// How it writes a length, when it sets its own (#27833): a decimal with its own `decimals`,
+    /// fractional inches, or feet and inches; otherwise the drawing's
+    /// ([`super::Drawing::length_format`]). An angle is always a decimal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_format: Option<LengthFormat>,
     /// Its own second unit (#22084): none, or a unit of its own; otherwise the drawing's
@@ -3271,6 +3280,13 @@ impl<'a> Lookup<'a> {
 
     fn resolve(&mut self, drawing: &Drawing, d: &Dimension, view: &ResolvedView, units: &str, format: LengthFormat, rules: NumberFormat) -> Resolved {
         let alternate = d.second_unit(drawing);
+        // Deviations are decimals of the drawing's unit. In a drawing in feet, one after `10' 3"` would
+        // be taken for inches, so there the length it belongs to stays a decimal of a foot as well.
+        let deviations = matches!(d.tolerance, Some(DimensionTolerance::PlusMinus { .. }));
+        let format = match format {
+            LengthFormat::FeetInches { .. } if deviations && unit_scale(units).0 == unit_scale("ft").0 => LengthFormat::Decimal,
+            other => other,
+        };
         // A text that shows the measured number follows the model, as a plain dimension does: only
         // one that hides the number is typed over it.
         let hides_number = d.override_text.as_deref().is_some_and(|text| !text_shows_value(text));

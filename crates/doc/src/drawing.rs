@@ -193,8 +193,8 @@ pub struct Drawing {
     /// The drawing's own copy of a drafting profile, if specified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafting_profile: Option<DraftingProfile>,
-    /// How a dimension writes its length: a decimal, or fractional inches where the unit is the
-    /// inch. Saved only when it isn't the decimal.
+    /// How a dimension writes its length: a decimal, fractional inches where the unit is the inch,
+    /// or feet and inches where it is the inch or the foot. Saved only when it isn't the decimal.
     #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
     pub length_format: LengthFormat,
     /// The second unit its dimensions' lengths show after or under the first (#22084), unless a
