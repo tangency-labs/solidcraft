@@ -13,6 +13,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use solidcraft_doc::bom::{self, Tree};
 use solidcraft_doc::drawing::balloon::balloons_by_row;
+use solidcraft_doc::drawing::gdt::StandardSource;
 use solidcraft_doc::drawing::length_format::{DEFAULT_DENOMINATOR, LengthFormat};
 use solidcraft_doc::drawing::table::Kind;
 use solidcraft_doc::drawing::view::{Diagonal, MAX_VIEW_DEPTH, View, ViewKind};
@@ -21,6 +22,7 @@ use solidcraft_doc::drawing_view::ViewDirection;
 use solidcraft_doc::ids;
 use solidcraft_geom::cell::Warning;
 use solidcraft_geom::drawing_view::ProjectedSide;
+use solidcraft_geom::gdt::Standard;
 use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_sketch::PaperFonts;
@@ -29,9 +31,11 @@ use super::CommandSpec;
 use super::design_link::{absolute, link_presence, same_file, stored};
 use crate::params::{bad, str_};
 use crate::schema::drawing::{
-    DrawingCreateParams, DrawingOpenParams, DrawingReplyKind, DrawingSetParams, DrawingSheetShortReply, DrawingShortReply, SheetTemplateChange,
-    TemplateApplyParams, TemplateApplyResult, TemplateEntry, TemplateListParams, TemplateListResult, TemplateSaveParams, TemplateSaveResult,
+    DrawingCreateParams, DrawingOpenParams, DrawingReplyKind, DrawingSetParams, DrawingSheetShortReply, DrawingShortReply, NewDrawingStandard,
+    NewStandardParam, SheetTemplateChange, TemplateApplyParams, TemplateApplyResult, TemplateEntry, TemplateListParams, TemplateListResult,
+    TemplateSaveParams, TemplateSaveResult, standard_source_word,
 };
+use crate::schema::drawing_gdt::standard_word;
 use crate::schema::drawing_view::{EndStyleParam, LineGroupParam, TangentEdgesParam};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::title_block_text::{self, CellText, Note};
@@ -48,7 +52,7 @@ const TEMPLATE_SAVE_CONTRACT: TypedContract<TemplateSaveParams> = TypedContract:
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.create", "Create Drawing", crate::checked!("drawing.create", create)).any_part().icon("new").doc_only().contract(&CREATE_CONTRACT).params(
-        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: the template's, 3.5 for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model). reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]})",
+        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: the template's, 3.5 for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); standard?: iso, asme or follow_model, the standard its dimensions and GD&T start in (default: follow_model without template; with one, the template's). follow_model takes the template's own standard or drafting profile when it has one, else the standard chosen on the design's model (annotation.standard), else ASME for a design in inches or feet; any other design, and one drawn from another file, takes its paper's (ISO on ISO A sizes, ASME on others). Paper and projection don't change; source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model). reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]}). Both also give standard: iso or asme, the standard it starts in, source: what decided it (given, template, model, units or paper), and other_standards: the ids of the components whose model has another standard chosen, when there are any",
     ),
     CommandSpec::new("drawing.template.apply", "Apply Drawing Template", crate::checked!("drawing.template.apply", template_apply))
         .in_drawing()
@@ -228,6 +232,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     {
         Arc::make_mut(sheet).documents = Some(SheetComponent { source, component: 0 });
     }
+    let own = linked.is_none();
     d.sources.push(Source { id: source, path: linked });
     if d.tables.iter().any(|table| matches!(table.kind, Kind::PartsList(_))) {
         s.drawn(&d, source).map_err(|why| bad(cmd, why.to_string()))?;
@@ -246,6 +251,22 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(font) = font(cmd, request.font.as_deref())? {
         d.font = font.to_string();
     }
+    // Before the views are placed: ASME's border zones leave them a little less room.
+    let decided = match request.standard {
+        Some(NewStandardParam::Iso) => start_in(&mut d, Standard::Iso1101_2017Iso5459_2024),
+        Some(NewStandardParam::Asme) => start_in(&mut d, Standard::AsmeY14_5_2018),
+        // A linked design's file can't be read yet, so its standard isn't known.
+        Some(NewStandardParam::FollowModel) if own => d.follow_model_standard(&s.doc),
+        None if own && request.template.is_none() => d.follow_model_standard(&s.doc),
+        Some(NewStandardParam::FollowModel) | None => d.standard_from_template(),
+    };
+    let standard = d.gdt_standard_in_use();
+    let others = s.doc.annotations.standards.iter().filter(|(component, chosen)| own && **component != 0 && **chosen != standard);
+    let starts = NewDrawingStandard {
+        standard: standard_word(standard).into(),
+        source: standard_source_word(decided).into(),
+        other_standards: others.map(|(component, _)| *component).collect(),
+    };
     d.validate().map_err(fail)?;
     if request.standard_views {
         d = super::drawing_view::first_standard_views(s, &d)?;
@@ -264,7 +285,18 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         // As drawing.table.add does: what is printed doesn't move when the design changes.
         let _ = super::bom::keep_shown_numbers(s, request);
     }
-    drawing_reply(s, request.reply)
+    let mut reply = drawing_reply(s, request.reply)?;
+    let starts = serde_json::to_value(starts).map_err(|e| EngineError::Other(e.to_string()))?;
+    if let (Value::Object(reply), Value::Object(starts)) = (&mut reply, starts) {
+        reply.extend(starts);
+    }
+    Ok(reply)
+}
+
+/// Starts `d` in the `standard` asked for.
+fn start_in(d: &mut Drawing, standard: Standard) -> StandardSource {
+    d.gdt_standard = Some(standard);
+    StandardSource::Given
 }
 
 /// The whole path of the design file `given` names as a new drawing's source, or why it can't be one,

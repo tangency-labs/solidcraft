@@ -18,7 +18,8 @@
 //!   datum on it, saved once it is chosen. Until then a drawing on an ISO 216 A-size first sheet reads
 //!   as ISO and any other as ASME ([`Drawing::gdt_standard_in_use`]). A drawing with a dimension, a
 //!   frame or a datum on it keeps the standard it reads in when its paper changes
-//!   ([`Drawing::keep_standard`]).
+//!   ([`Drawing::keep_standard`]). A new drawing whose template nobody named starts in its design's
+//!   standard instead, saved where its paper would say another ([`Drawing::follow_model_standard`]).
 //! - **Datum letters** a frame names are the letters of the drawing's datum features. A letter no
 //!   datum feature has, a frame whose grammar its standard or its pick refuses, and a frame or datum
 //!   whose reference is lost are never refused when a drawing is read and never deleted: the drawing
@@ -238,6 +239,21 @@ impl Record for DatumFeature {
     }
 }
 
+/// What decided the standard a new drawing starts in ([`Drawing::follow_model_standard`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StandardSource {
+    /// The one asked for.
+    Given,
+    /// Its template, which has a standard or a drafting profile of its own.
+    Template,
+    /// The one chosen on the design's model.
+    Model,
+    /// The design's units.
+    Units,
+    /// Its first sheet's paper ([`Drawing::gdt_standard_in_use`]).
+    Paper,
+}
+
 /// Why a GD&T record needs attention, beside its reference's own status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Attention {
@@ -288,6 +304,39 @@ impl Drawing {
         if self.gdt_standard.is_none() && written && self.gdt_standard_in_use() != standard {
             self.gdt_standard = Some(standard);
         }
+    }
+
+    /// What decides the standard of a drawing just made from a template: the template when it has a
+    /// standard or a profile of its own (one a newer file saved, which can't be read, among them),
+    /// else the paper.
+    pub fn standard_from_template(&self) -> StandardSource {
+        let unread_profile = self.newer_file.as_ref().is_some_and(|file| file.has_unread_profile());
+        if self.gdt_standard.is_some() || self.drafting_profile.is_some() || unread_profile {
+            StandardSource::Template
+        } else {
+            StandardSource::Paper
+        }
+    }
+
+    /// Starts a drawing just made from a template in the standard of `doc`, the design it draws
+    /// (#40776): the one chosen on its model, else ASME for a design in inches or feet. The template's
+    /// own standard or profile wins. It is saved only where the paper would say another, and paper,
+    /// projection and profile stay. A metric design with nothing chosen leaves the drawing as it is:
+    /// ISO, or ASME on paper that isn't ISO's. Answers what decided.
+    pub fn follow_model_standard(&mut self, doc: &crate::Document) -> StandardSource {
+        if self.standard_from_template() == StandardSource::Template {
+            return StandardSource::Template;
+        }
+        // The design's own is its root component's.
+        let chosen = doc.annotations.standards.contains_key(&0);
+        let standard = doc.annotations.standard_in_use(0, &doc.units);
+        if self.gdt_standard_in_use() != standard {
+            if !chosen && standard == Standard::Iso1101_2017Iso5459_2024 {
+                return StandardSource::Paper;
+            }
+            self.gdt_standard = Some(standard);
+        }
+        if chosen { StandardSource::Model } else { StandardSource::Units }
     }
 
     pub fn feature_frame(&self, id: u64) -> Option<&FeatureFrame> {

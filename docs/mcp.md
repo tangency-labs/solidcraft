@@ -1385,6 +1385,8 @@ of `verbose`:
 
 - `drawing.create` and `drawing.open`: `{id, name, sheets: [{id, name, views}]}`, where `views`
   is the number of views on that sheet. Title blocks and view records are left out.
+  `drawing.create` also gives `standard` (`iso` or `asme`, what the drawing starts in) and `source`
+  (what decided it: `given`, `template`, `model`, `units` or `paper`), here and in the full reply.
 - `config.table`: `{columns, rows: [{id, name}], row_count, active}`. `columns` lists column keys;
   cells, rules, rebuild problems and style records are left out.
 - `config.activate`: `{active, row_count, errors, created_bodies, changed_bodies, removed_bodies}`.

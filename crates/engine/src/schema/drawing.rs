@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::AlternateUnit;
 use solidcraft_doc::drawing::dimension::SecondUnit;
+use solidcraft_doc::drawing::gdt::StandardSource;
 use solidcraft_doc::drawing::{Units, Updates};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::date::DateFormat;
@@ -72,6 +73,11 @@ pub struct DrawingCreateParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_height: Option<f64>,
+    /// The standard its dimensions and GD&T start in: iso, asme or follow_model. Default: follow_model
+    /// without a `template`; with one, the template's.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "NewStandardParam")]
+    pub standard: Option<NewStandardParam>,
     /// Another design file to draw instead of this design, which may then be empty: a design
     /// file's path, at most 4096 bytes. A template with a parts list requires the current design.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -93,6 +99,43 @@ pub struct DrawingOpenParams {
     /// each sheet's id, name and view count. Default: full.
     #[serde(default)]
     pub reply: DrawingReplyKind,
+}
+
+/// The standard a new drawing starts in.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NewStandardParam {
+    /// ISO 1101:2017 with ISO 5459:2024.
+    Iso,
+    /// ASME Y14.5-2018.
+    Asme,
+    /// The template's own standard or drafting profile when it has one, else the standard chosen on
+    /// the design's model, else ASME for a design in inches or feet and the paper's for any other.
+    FollowModel,
+}
+
+/// What a `drawing.create` reply says of the standard the drawing starts in, beside the drawing.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NewDrawingStandard {
+    /// iso or asme.
+    pub standard: String,
+    /// What decided it: given (`standard`), template (its own standard or profile), model (the one
+    /// chosen on the design's model), units (the design's) or paper (the first sheet's).
+    pub source: String,
+    /// The components whose model has another standard chosen, by id.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_standards: Vec<u64>,
+}
+
+/// The word a reply gives what decided a new drawing's standard.
+pub fn standard_source_word(source: StandardSource) -> &'static str {
+    match source {
+        StandardSource::Given => "given",
+        StandardSource::Template => "template",
+        StandardSource::Model => "model",
+        StandardSource::Units => "units",
+        StandardSource::Paper => "paper",
+    }
 }
 
 /// How creating or opening a drawing replies.
