@@ -2521,18 +2521,35 @@ pub(crate) fn ao_settled(app: &SolveApp, ctx: &egui::Context) -> bool {
         && (fine_already || ctx.input(|i| i.time) - app.viewport.ss_view.1 >= SS_SETTLE)
 }
 
+/// Whether Fillet or Chamfer is open.
+fn blending(app: &SolveApp) -> bool {
+    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Fillet { .. }))
+}
+
 /// Whether Fillet or Chamfer is open with its Hidden edges option on: edges behind the model are
 /// then drawn faintly and can be picked.
 pub(crate) fn blend_hidden_edges(app: &SolveApp) -> bool {
-    app.preferences.blend_hidden_edges && app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Fillet { .. }))
+    app.preferences.blend_hidden_edges && blending(app)
 }
 
-/// The visual style the bodies are drawn in: the chosen one, or shaded with hidden edges while
-/// [`blend_hidden_edges`] holds. Wireframe shows every edge already and stays.
-fn drawn_style(app: &SolveApp) -> u8 {
+/// The visual style the bodies are drawn in, which the navigation bar names: the chosen one, but
+/// while Fillet or Chamfer is open its Hidden edges option says whether the shaded styles show
+/// the edges behind the model. Wireframe shows every edge already and stays.
+pub(crate) fn drawn_style(app: &SolveApp) -> u8 {
     match app.ui.visual_style {
         0 | 1 if blend_hidden_edges(app) => 3,
+        3 if blending(app) && !app.preferences.blend_hidden_edges => 0,
         style => style,
+    }
+}
+
+/// A display style was chosen, in the navigation bar or by the command. While Fillet or Chamfer is
+/// open its Hidden edges option follows, so both places say the same; wireframe, which hides
+/// nothing, leaves it.
+pub(crate) fn style_chosen(app: &mut SolveApp, style: u8) {
+    app.ui.set_visual_style(style);
+    if blending(app) && style != 2 {
+        app.preferences.blend_hidden_edges = style == 3;
     }
 }
 
@@ -11583,7 +11600,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.viewport.gpu.map(|g| g.tess).hash(&mut h);
     app.session.active_component.hash(&mut h);
     app.session.active_occurrence_path.hash(&mut h);
-    drawn_style(app).hash(&mut h);
+    (drawn_style(app), blending(app)).hash(&mut h);
     // A surface analysis colours the faces itself: a whole hovered body is then drawn again,
     // not lit in the model's draw (`hovered_in_model`).
     app.session.analysis.is_some().hash(&mut h);
@@ -12916,7 +12933,16 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                         edge_of_within(&m, *index, point, tol)
                     } {
                         let cols = weld_colour(x).map_or(selected_edge, |c| EdgeColours::new(&mut feedback, c, c.gamma_multiply(0.5)));
-                        edge_lines(&mut feedback, e, cols, 3.0, &edge_normals(&m, e));
+                        if blending(app) {
+                            // An edge to round or chamfer is picked behind the model as often as in
+                            // front of it: it shows through in the full colour and width (#2511).
+                            seen_edge_lines(&mut feedback, e, cols, 3.0, &edge_normals(&m, e));
+                            for p in e.windows(2) {
+                                feedback.hidden_line(p[0].to_f32(), p[1].to_f32(), cols.core, 3.0);
+                            }
+                        } else {
+                            edge_lines(&mut feedback, e, cols, 3.0, &edge_normals(&m, e));
+                        }
                     }
                 }
             }

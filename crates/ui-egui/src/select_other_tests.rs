@@ -1287,15 +1287,16 @@ fn edges_are_picked_through_faces_in_every_display_style_when_the_preference_is_
     }
 }
 
-/// #2511: with Hidden edges on in their Options, Fillet and Chamfer draw the edges behind the model
-/// faintly and pick them in every style. Off, with no window or in another tool, nothing changes.
+/// #2511: Fillet and Chamfer draw the edges behind the model faintly and pick them in every style,
+/// from the start. With their Hidden edges option off they do neither, whatever the style. With no
+/// window or in another tool nothing changes.
 #[test]
-fn fillet_and_chamfer_show_and_pick_hidden_edges_when_asked() {
+fn fillet_and_chamfer_show_and_pick_hidden_edges_until_switched_off() {
     use crate::viewport::{Hit, build_scene, pick_all, pick_cached, projection};
     let (mut h, pos) = covered_edge();
     let proj = projection(&h.app, h.app.viewport.rect.unwrap());
     let target = |hit: &Hit| matches!(hit, Hit::Edge { body, .. } if body == "Target");
-    assert!(!h.app.preferences.select_hidden_edges && !h.app.preferences.blend_hidden_edges, "both off by default");
+    assert!(!h.app.preferences.select_hidden_edges && h.app.preferences.blend_hidden_edges, "on in these tools only");
     for (command, on, takes) in [
         (None, true, false),
         (Some("solid.extrude"), true, false),
@@ -1314,10 +1315,162 @@ fn fillet_and_chamfer_show_and_pick_hidden_edges_when_asked() {
             // Wireframe has no faces to hide an edge, and shaded with hidden edges always draws them.
             assert_eq!(pick_cached(&mut h.app, &proj, pos).iter().any(target), takes || style == 2, "{case}");
             assert_eq!(pick_all(&h.app, &proj, pos).iter().any(target), takes || style == 2, "{case}");
-            assert_eq!(!build_scene(&h.app).merged().hidden.is_empty(), style == 3 || (takes && style != 2), "{case}");
+            let drawn = if command.is_some_and(|c| c != "solid.extrude") { on && style != 2 } else { style == 3 };
+            assert_eq!(!build_scene(&h.app).merged().hidden.is_empty(), drawn, "{case}");
             assert_eq!(h.app.ui.visual_style, style, "the chosen style stays");
         }
     }
+}
+
+/// A box of 40 x 30 x 20 seen from its front right corner above, with Fillet open: of its 12 edges
+/// the three that meet at the far bottom corner (0, 30, 0) lie behind it.
+fn box_with_fillet_open() -> Harness {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1400,"height":1000}));
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.step(&json!({"start":"solid.fillet"})).unwrap();
+    h.frames(4);
+    h
+}
+
+/// The middles of the edges picked in the open tool, in whole millimetres, sorted.
+fn picked_edges(h: &Harness) -> Vec<[i64; 3]> {
+    let items = h.app.dialog.as_ref().unwrap().items();
+    let mut at: Vec<[i64; 3]> = items
+        .iter()
+        .map(|item| match item {
+            Sel::Edge { point, .. } => [point.x, point.y, point.z].map(|v| v.round() as i64),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    at.sort_unstable();
+    at
+}
+
+/// The middles of the three edges of the box that lie behind it in the home view.
+const BEHIND: [[i64; 3]; 3] = [[0, 15, 0], [0, 30, 10], [20, 30, 0]];
+
+fn pick_behind(h: &mut Harness, at: &[[i64; 3]]) {
+    for p in at {
+        let on_screen = h.at(&json!({"world": p})).unwrap();
+        h.step(&json!({"click": on_screen})).unwrap();
+        h.frames(2);
+    }
+}
+
+/// #2511: edges picked behind the model stay picked when the view turns and when the Hidden edges
+/// option goes off, and the highlight draws them through the model in the full selection colour,
+/// with a preview shown and without.
+#[test]
+fn picked_edges_behind_the_model_stay_picked_and_lit() {
+    let mut h = box_with_fillet_open();
+    pick_behind(&mut h, &BEHIND[..2]);
+    assert_eq!(picked_edges(&h), BEHIND[..2]);
+    let full = solidcraft_theme::Tokens::get().sel_edge.to_srgba_unmultiplied();
+    let through = |h: &Harness| {
+        let scene = crate::viewport::build_highlight(&h.app).merged();
+        let colour = |line: &[u8]| {
+            let entry = line.get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+            entry.and_then(|i| scene.palette.get(crate::gpu::PaletteIndex(i)))
+        };
+        scene.hidden.chunks(crate::gpu::LINE_SIZE).filter(|line| colour(line) == Some(full)).count()
+    };
+    assert_eq!(through(&h), 2, "without the preview");
+    h.frames_after_preview(2);
+    assert!(h.app.preview.active, "the rounds are previewed");
+    assert_eq!(through(&h), 2, "with the preview");
+    for view in ["top", "back", "home"] {
+        h.call("ui.view", json!({"view": view}));
+        h.frames(2);
+        assert_eq!((picked_edges(&h), through(&h)), (BEHIND[..2].to_vec(), 2), "{view}");
+    }
+    h.step(&json!({"click":{"handle":"dialog:ui.fillet_hidden_edges"}})).unwrap();
+    h.frames(2);
+    assert!(!h.app.preferences.blend_hidden_edges);
+    assert_eq!((picked_edges(&h), through(&h)), (BEHIND[..2].to_vec(), 2), "the option off");
+}
+
+/// #2511: a box drawn round the whole model takes all 12 edges of a box, those behind it too.
+#[test]
+fn a_selection_box_in_fillet_takes_the_edges_behind_the_model() {
+    let mut h = box_with_fillet_open();
+    let r = h.app.viewport.rect.unwrap();
+    let corners: Vec<egui::Pos2> = (0..8)
+        .map(|i| {
+            let world = json!([if i & 1 == 0 { 0 } else { 40 }, if i & 2 == 0 { 0 } else { 30 }, if i & 4 == 0 { 0 } else { 20 }]);
+            let at = h.at(&json!({"world": world})).unwrap();
+            egui::pos2(at[0] as f32, at[1] as f32)
+        })
+        .collect();
+    let around = egui::Rect::from_points(&corners).expand(12.0).intersect(r);
+    h.step(&json!({"drag": [[around.min.x, around.min.y], [around.max.x, around.max.y]]})).unwrap();
+    h.frames(2);
+    let picked = picked_edges(&h);
+    assert_eq!(picked.len(), 12, "{picked:?}");
+    assert!(BEHIND.iter().all(|e| picked.contains(e)), "{picked:?}");
+}
+
+/// #2511: an edge picked behind the model brings the edges it runs on into, as one in front does.
+/// The far upright edge of a 40 x 30 x 20 box has a round of 5, so its bottom back edge runs on into
+/// the round's bottom edge and that into the bottom left one. A round of 2 takes (1 - pi/4) r^2 =
+/// 0.858 mm^2 along 35 mm, a quarter turn of 5 mm and 25 mm: near 58 mm^3, with the back edge alone
+/// 30 mm^3.
+#[test]
+fn an_edge_picked_behind_the_model_brings_its_tangent_chain() {
+    let volume = |h: &Harness| {
+        use solidcraft_engine::geom::MeshGeom;
+        crate::open_meshing::session_world(&h.app.session).body("Body1").unwrap().mesh().measure().volume
+    };
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1400,"height":1000}));
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[0, 30, 10]], "radius": "5"})).unwrap();
+    let before = volume(&h);
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.step(&json!({"start":"solid.fillet"})).unwrap();
+    h.frames(4);
+    let at = h.at(&json!({"world": [25, 30, 0]})).unwrap();
+    h.step(&json!({"click": at})).unwrap();
+    h.frames(2);
+    let picked = picked_edges(&h);
+    let (left, back) = (picked.iter().any(|e| e[0] == 0), picked.iter().any(|e| e[1] == 30));
+    assert!(picked.len() == 3 && left && back && picked.iter().all(|e| e[2] == 0), "{picked:?}");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.settle();
+    let removed = before - volume(&h);
+    assert!((52.0..64.0).contains(&removed), "removed {removed} mm^3");
+}
+
+/// #2511: while Fillet is open the display style in the navigation bar and the tool's Hidden edges
+/// option are one setting: each shows what the other was set to, and a style without hidden edges
+/// turns the option off. Wireframe, where nothing is hidden, leaves it.
+#[test]
+fn the_navigation_bar_and_fillet_agree_on_hidden_edges() {
+    let mut h = box_with_fillet_open();
+    let named = |h: &Harness| crate::navigation_bar_view::current_style(&h.app).to_owned();
+    let label = |h: &Harness, id: &str| h.app.tr_by_id(id).to_owned();
+    let (with, without) = (label(&h, "navbar.style.shaded_with_hidden_edges"), label(&h, "navbar.style.shaded_with_edges"));
+    assert_eq!((h.app.ui.visual_style, named(&h)), (0, with.clone()));
+    h.app.run("view.visual_style", json!({"style":"shaded_with_edges"})).unwrap();
+    assert!(!h.app.preferences.blend_hidden_edges);
+    assert_eq!(named(&h), without);
+    h.app.run("view.visual_style", json!({"style":"shaded_with_hidden_edges"})).unwrap();
+    assert!(h.app.preferences.blend_hidden_edges);
+    h.step(&json!({"click":{"handle":"dialog:ui.fillet_hidden_edges"}})).unwrap();
+    assert_eq!((h.app.preferences.blend_hidden_edges, named(&h)), (false, without));
+    h.step(&json!({"click":{"handle":"dialog:ui.fillet_hidden_edges"}})).unwrap();
+    h.app.run("view.visual_style", json!({"style":"wireframe"})).unwrap();
+    assert!(h.app.preferences.blend_hidden_edges);
+    // With the tool closed the style is the view's own again and leaves the option alone.
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    h.app.run("view.visual_style", json!({"style":"shaded"})).unwrap();
+    assert!(h.app.preferences.blend_hidden_edges);
+    assert_eq!(named(&h), label(&h, "navbar.style.shaded"));
 }
 
 #[test]

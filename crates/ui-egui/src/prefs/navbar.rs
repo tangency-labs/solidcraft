@@ -281,7 +281,7 @@ fn drop_on_preview(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State, tar
                 ui_kit::NavigationButton {
                     id: slot.id,
                     label: app.tr_by_id(slot.label),
-                    icon: slot.current_icon(crate::navigation_slots::value(&app.ui, slot)),
+                    icon: slot.current_icon(crate::navigation_slots::value(app, slot)),
                     selected: false,
                     kind: slot.kind,
                     labels: false,
@@ -362,7 +362,7 @@ fn inspector_header(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State, in
     ui.scope_builder(egui::UiBuilder::new().max_rect(name).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         if !slot.icon.is_empty() && name.width() >= t.form_icon_size {
             let (icon, _) = ui.allocate_exact_size(vec2(t.form_icon_size, t.form_icon_size), Sense::hover());
-            crate::icons::paint_ink(ui.painter(), icon, slot.current_icon(crate::navigation_slots::value(&app.ui, slot)), t.form_dim);
+            crate::icons::paint_ink(ui.painter(), icon, slot.current_icon(crate::navigation_slots::value(app, slot)), t.form_dim);
         }
         ui_kit::text(ui, app.tr_by_id(slot.label), ui_kit::Text::NameCell(true));
     });
@@ -447,7 +447,7 @@ fn available(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
                     ui,
                     slot.id,
                     app.tr_by_id(slot.label),
-                    slot.current_icon(crate::navigation_slots::value(&app.ui, slot)),
+                    slot.current_icon(crate::navigation_slots::value(app, slot)),
                     dragging,
                 );
                 let tile = tile.backing_on_hover_text(&caption);

@@ -1078,7 +1078,7 @@ mod tests {
         run(&mut h, "assembly.drag_scope", json!({"scope": "none"}));
         assert_eq!(h.app.ui.drag_scope, DragScope::Nothing);
         let slot = crate::navigation_bar::find(crate::navigation_slots::DRAG_SCOPE).expect("the Drag slot");
-        assert_eq!(slot.current_icon(crate::navigation_slots::value(&h.app.ui, slot)), "drag_none");
+        assert_eq!(slot.current_icon(crate::navigation_slots::value(&h.app, slot)), "drag_none");
         // The Assemble Mode tab's Drag button shows it too.
         let tab = crate::workspace::ASSEMBLE_MODE_TAB;
         assert!(

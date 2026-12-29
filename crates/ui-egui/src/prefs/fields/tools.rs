@@ -12,9 +12,10 @@ macro_rules! tools_preferences {
             /// #6901). Off: they keep the operation they open with (Extrude its own Join or Cut), as before.
             auto_operation: bool = true, PAGE_TOOLS => check_id("prefs.auto_operation");
             /// While Fillet or Chamfer is open, edges behind the model are drawn faintly and can be picked,
-            /// also in the styles that hide them (#2511). Off by default. Switched in the tool's Options
-            /// section, never in Preferences; remembered between uses.
-            blend_hidden_edges: bool = false, PAGE_TOOLS;
+            /// also in the styles that hide them (#2511). On by default; off draws them in no style, as if
+            /// the view hid them. Switched in the tool's Options section or by a display style chosen
+            /// while the tool is open, never in Preferences; remembered between uses.
+            blend_hidden_edges: bool = true, PAGE_TOOLS;
             /// Work on the model directly in the viewport (pull a face to extrude or cut); off by default.
             direct_interaction: bool = false, PAGE_TOOLS;
             /// Drive Joints shows the moved parts' old place as a ghost (its Show ghost box, #5905).

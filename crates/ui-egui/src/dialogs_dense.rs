@@ -3853,10 +3853,10 @@ mod tests {
         assert!(!h.app.preferences.hover_edge_lit);
         h.step(&json!({"click":{"handle":"dialog:ui.fillet_color_edges"}})).unwrap();
         assert!(h.app.preferences.hover_edge_lit);
-        // So is Hidden edges.
-        assert!(!h.app.preferences.blend_hidden_edges);
-        h.step(&json!({"click":{"handle":"dialog:ui.fillet_hidden_edges"}})).unwrap();
+        // So is Hidden edges, which is on until it is switched off.
         assert!(h.app.preferences.blend_hidden_edges);
+        h.step(&json!({"click":{"handle":"dialog:ui.fillet_hidden_edges"}})).unwrap();
+        assert!(!h.app.preferences.blend_hidden_edges);
         assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("type"), Some(&json!("curvature")));
         h.step(&json!({"click":{"handle":"dialog:section:Options"}})).unwrap();
         h.frames(2);
