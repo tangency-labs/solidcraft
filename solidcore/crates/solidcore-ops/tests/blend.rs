@@ -8696,6 +8696,174 @@ fn a_tangent_chain_is_one_chamfer_held_at_every_station() {
     }
 }
 
+/// A stadium in the plane x = 0 of radius `radius` round the centres (0, 0, -30) and
+/// (0, 0, -10), its straights at y = +-radius, counterclockwise seen from +x.
+fn stadium_across_x(radius: f64) -> [Curve; 4] {
+    let (low, high) = (-30.0, -10.0);
+    let up = [0.0, 1.0, 0.0];
+    let along = [1.0, 0.0, 0.0];
+    [
+        Curve::Line {
+            start: [0.0, radius, low],
+            end: [0.0, radius, high],
+        },
+        Curve::Arc {
+            center: [0.0, 0.0, high],
+            axis: along,
+            reference: up,
+            radius,
+            start: 0.0,
+            end: PI,
+        },
+        Curve::Line {
+            start: [0.0, -radius, high],
+            end: [0.0, -radius, low],
+        },
+        Curve::Arc {
+            center: [0.0, 0.0, low],
+            axis: along,
+            reference: up,
+            radius,
+            start: PI,
+            end: 2.0 * PI,
+        },
+    ]
+}
+
+/// #26005's part: a cylinder r 10 about z, from z = -40 to 0, with a racetrack groove cut
+/// into its side, 1 wide and 0.2 deep. The groove is the band between the stadiums of
+/// radius 1.5 and 2.5 across x, outside the cylinder r 9.8. Its walls run along x and its
+/// floor is the cylinder r 9.8.
+fn racetrack_grooved_cylinder() -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    let prism = |radius: f64| {
+        extrude(
+            &stadium_across_x(radius),
+            [1.0, 0.0, 0.0],
+            11.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let band = boolean(prism(2.5), prism(1.5), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let floor = make_cylinder([0.0, 0.0, -41.0], 9.8, 42.0).unwrap();
+    let groove = boolean(band, floor, BooleanOp::Subtract).unwrap().unwrap();
+    let part = make_cylinder([0.0, 0.0, -40.0], 10.0, 40.0).unwrap();
+    boolean(part, groove, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// What of `body` lies in the slab z = -20.5 to -19.5 across both straight runs of the groove.
+fn racetrack_slab_volume(body: Body) -> f64 {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    let slab = make_box([8.0, -5.0, -20.5], [3.0, 10.0, 1.0]).unwrap();
+    volume(&boolean(body, slab, BooleanOp::Intersect).unwrap().unwrap())
+}
+
+/// The section an equal setback `d` cuts when both feet are measured in the tangent planes
+/// where they meet the edge's section (a line and a circle of radius `rho`). A circle of
+/// radius `r` inside the groove is tangent to the wall `y = wall` and to the floor. Its
+/// feet and the point where the floor's tangent meets the wall are the construction in
+/// #26005; `r` is the one whose tangent length from that point is `d`. The section is the
+/// triangle from the edge to the two feet, less the floor's circular segment.
+fn tangent_plane_section(rho: f64, wall: f64, d: f64) -> f64 {
+    let ball = |r: f64| {
+        let cy = wall + r;
+        let cx = ((rho + r) * (rho + r) - cy * cy).sqrt();
+        let on_floor = (cx * rho / (rho + r), cy * rho / (rho + r));
+        let meet = ((rho * rho - wall * on_floor.1) / on_floor.0, wall);
+        ((cx, wall), on_floor, meet)
+    };
+    let mut lo = 1e-6;
+    let mut hi = 1.0;
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        let (on_wall, _, meet) = ball(mid);
+        if on_wall.0 - meet.0 < d {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let (on_wall, on_floor, _) = ball(lo);
+    let at_edge = (wall / rho).asin();
+    let edge = (rho * at_edge.cos(), wall);
+    let triangle = 0.5
+        * ((on_floor.0 - edge.0) * (on_wall.1 - edge.1)
+            - (on_wall.0 - edge.0) * (on_floor.1 - edge.1))
+            .abs();
+    let turn = on_floor.1.atan2(on_floor.0) - at_edge;
+    triangle - 0.5 * rho * rho * (turn - turn.sin())
+}
+
+/// #26005: an equal chamfer of a tangent chain follows the angle between the two faces at
+/// each edge, with the point-by-point solve the program already uses. The groove's
+/// island-side floor edges are one chain: two straight runs and two half circles. On a
+/// straight run the floor (the circle r 9.8) and the wall (the plane y = 1.5) meet at
+/// 90° + asin(1.5 / 9.8). Feet a distance d along each face (#25592) add 0.00492859 mm²
+/// per mm at d = 0.1, and an edge chamfered on its own gives that. The point-by-point
+/// solve holds an equal setback in the tangent planes, which on this curved floor is
+/// [`tangent_plane_section`]: 0.00495001 mm² per mm, about 0.43% more. One offset for the
+/// whole chain, taken where the half circles meet at 90°, added 0.00357167 mm² per mm,
+/// about 28% too little.
+///
+/// The slab across both runs, 1 thick, takes the section of two runs.
+#[test]
+fn a_tangent_chain_chamfers_each_run_at_its_own_faces_angle() {
+    all_fixes();
+    let (rho, wall, d) = (9.8_f64, 1.5_f64, 0.1_f64);
+    let at_edge = (wall / rho).asin();
+    let edge = (rho * at_edge.cos(), wall);
+    let on_wall = (edge.0 + d, wall);
+    let turn = d / rho;
+    let on_floor = (rho * (at_edge + turn).cos(), rho * (at_edge + turn).sin());
+    let triangle = 0.5
+        * ((on_floor.0 - edge.0) * (on_wall.1 - edge.1)
+            - (on_wall.0 - edge.0) * (on_floor.1 - edge.1))
+            .abs();
+    let along_faces = triangle - 0.5 * rho * rho * (turn - turn.sin());
+    assert!((along_faces - 0.004_928_59).abs() < 1e-8, "{along_faces}");
+    let planes = tangent_plane_section(rho, wall, d);
+    assert!((planes - 0.004_950_009_638_546).abs() < 1e-12, "{planes}");
+
+    let before = racetrack_slab_volume(racetrack_grooved_cylinder());
+    let run_at = |b: &Body, y: f64| edge_at(b, [(rho * rho - wall * wall).sqrt(), y, -20.0]);
+    let chamfered = |chain: bool| {
+        let body = racetrack_grooved_cylinder();
+        let runs = [run_at(&body, wall), run_at(&body, -wall)];
+        let edges = if chain {
+            let chain = tangent_chain(&body, None, &runs[..1], &[], HALF_DEGREE).unwrap();
+            assert!(chain.undecided.is_empty(), "{chain:?}");
+            // the two runs and the half circles, which may come in more than one edge each
+            assert!(chain.members.len() >= 4, "{chain:?}");
+            assert!(chain.members.contains(&runs[1]), "{chain:?}");
+            chain.members
+        } else {
+            runs.to_vec()
+        };
+        blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled).unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "chain {chain}: {report:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        (racetrack_slab_volume(body) - before) / 2.0
+    };
+    let alone = chamfered(false);
+    assert!(
+        (alone - along_faces).abs() < 1e-6,
+        "alone {alone}, along the faces {along_faces}"
+    );
+    let in_chain = chamfered(true);
+    assert!(
+        (in_chain - planes).abs() < 1e-6,
+        "in the chain {in_chain}, tangent planes {planes}, along the faces {along_faces}"
+    );
+}
+
 #[test]
 fn a_round_larger_than_its_faces_is_refused_with_the_size_that_fits() {
     all_fixes();
@@ -9317,6 +9485,137 @@ fn a_chamfer_wider_than_the_round_wall_beside_its_edge_is_refused_at_every_size(
             built.is_empty(),
             "{at:?}: not refused as too large {built:?}"
         );
+    }
+}
+
+// The seam of the circles the application extrudes.
+fn upright_bar(x: f64, radius: f64) -> Body {
+    let up = [0.0, 0.0, 1.0];
+    let circle = Curve::Arc {
+        center: [x, 0.0, 0.0],
+        axis: up,
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start: 0.6131,
+        end: 0.6131 + 2.0 * PI,
+    };
+    extrude(&[circle], up, 10.0, 0.0, DraftCorner::default(), true).unwrap()
+}
+
+/// On these upright edges the two faces tie along Z. Flip takes the other face.
+/// Measure the distance to the new rail and the dihedral there on the finished solid.
+fn check_upright_chamfer(body: &Body, pick: [f64; 3], flip: bool, distance: f64, angle: f64) {
+    use solidcore::query::api_queries::surface_closest_point;
+    use solidcore::topology::face::p2::surface;
+
+    let edge = edge_at(body, pick);
+    let faces = edge_faces_along(body, edge, [0.0, 0.0, 1.0]).unwrap();
+    let face = faces[usize::from(flip)].0;
+    let (original, before) = kernel_copy(body);
+    let first = surface(&before, before.face_list()[face]).unwrap().unwrap();
+    chamfer_sides(
+        body,
+        &[edge],
+        &[face],
+        distance,
+        ChamferSecond::Angle(angle),
+    )
+    .unwrap_or_else(|e| panic!("{pick:?} flip {flip} distance {distance}: {e:?}"));
+    let (k, b) = kernel_copy(body);
+    let [x, y, z] = pick;
+    let at = Vec3::new(x, y, z);
+    let fits = b.edge_list().iter().any(|&e| {
+        let foot = edge_closest_point(&k, &b, e, at).unwrap().closest;
+        (foot.distance - distance).abs() < 1e-8
+            && surface_closest_point(&original, first, foot.point)
+                .unwrap()
+                .closest
+                .distance
+                < 1e-8
+            && (wall_angle(&k, &b, e, foot.point) - angle).abs() < 1e-8
+    });
+    assert!(
+        fits,
+        "{pick:?} flip {flip} distance {distance} angle {angle}"
+    );
+}
+
+#[test]
+fn chamfer_between_upright_bars_names_the_distance_that_fits() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let pick = [4.6, 1.9595917942265424, 5.0];
+    let angle = PI / 4.0;
+    for flip in [true, false] {
+        let body = boolean(
+            upright_bar(0.0, 5.0),
+            upright_bar(5.0, 2.0),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let edge = edge_at(&body, pick);
+        let faces = edge_faces_along(&body, edge, [0.0, 0.0, 1.0]).unwrap();
+        let face = faces[usize::from(flip)].0;
+        let before = body.to_record().unwrap().0;
+        let mut fit = 0.0;
+        for distance in [4.8, 4.1, 3.0] {
+            let err = chamfer_sides(
+                &body,
+                &[edge],
+                &[face],
+                distance,
+                ChamferSecond::Angle(angle),
+            )
+            .unwrap_err();
+            let Error::TooLarge {
+                kind: FitKind::Distance,
+                size,
+                at: Some(at),
+                why: Some(solidcore_ops::RoomReason::RailLeavesFace),
+                ..
+            } = err
+            else {
+                panic!("{err:?}")
+            };
+            assert!(at.iter().zip(pick).all(|(x, y)| (x - y).abs() < 1e-9));
+            // Same tangent limit for every request, with the edge tolerance margin.
+            assert!(size > 0.0 && (fit == 0.0 || (fit - size).abs() < 1e-12));
+            assert_eq!(body.to_record().unwrap().0, before);
+            fit = size;
+        }
+        check_upright_chamfer(&body, pick, flip, fit, angle);
+    }
+}
+
+#[test]
+fn chamfer_between_upright_faces_keeps_the_distance_and_angle_on_either_side() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let plate = || make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+    for flip in [false, true] {
+        // A bar on a plate, a round groove and a shaft cut flat through its axis.
+        for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
+            let body = boolean(plate(), upright_bar(5.0, 2.0), op)
+                .unwrap()
+                .unwrap();
+            check_upright_chamfer(&body, [5.0, 2.0, 5.0], flip, 0.25, PI / 6.0);
+        }
+        // Joined bars and a round bite out of a bar. At 0.4 the chamfer of the
+        // joined bars reaches past the seam of the larger cylinder.
+        for op in [BooleanOp::Union, BooleanOp::Subtract] {
+            let body = boolean(upright_bar(0.0, 5.0), upright_bar(5.0, 2.0), op)
+                .unwrap()
+                .unwrap();
+            let d = if flip && matches!(op, BooleanOp::Union) {
+                0.4
+            } else {
+                0.25
+            };
+            check_upright_chamfer(&body, [4.6, 1.9595917942265424, 5.0], flip, d, PI / 4.0);
+        }
     }
 }
 
@@ -44960,6 +45259,92 @@ mod round_into_wall {
         }
     }
 
+    /// #39350: a round of the rim of a ball's flat, beside a post that stands out over the round's
+    /// contact line and, in the first, a leg out of the ball. With the post's column cut away its
+    /// foot and the flat lie side by side on one plane, facing opposite ways, and were taken for
+    /// the two sides of a slit: the join that gives the column back failed. What the round takes is
+    /// what it takes of the ball alone, less what the leg and the post hold of it: the leg's own
+    /// solid, which starts inside the ball, and the post's carried on down through the round.
+    #[test]
+    fn a_ball_flat_round_beside_a_leg_and_a_post_is_not_refused_for_a_slit() {
+        all_fixes();
+        let post = |[x, y, z]: [f64; 3], r: f64, up: f64, down: f64| {
+            make_cylinder([x, y, z - down], r, up + down).unwrap()
+        };
+        let leg = make_cylinder([0.0; 3], 5.674_115_165_711_997_5, 30.500_610_052_372_238).unwrap();
+        // x up, z out along the leg
+        let (cos, sin) = (0.089_291_299_602_005_76, 0.996_005_554_108_703_2);
+        leg.transform(&[
+            [0.0, 0.0, 1.0, 0.0],
+            [sin, -cos, 0.0, 0.0],
+            [cos, sin, 0.0, 0.0],
+            [
+                0.681_389_799_567_349_2,
+                7.600_606_418_621_898,
+                0.677_506_351_065_428_4,
+                1.0,
+            ],
+        ])
+        .unwrap();
+        for (radius, flat, leg, foot, post_r, r) in [
+            (
+                19.077_720_970_701_47,
+                8.605_468_371_989_247,
+                Some(leg),
+                [11.355_460_094_350_64, 3.975_787_096_435_026],
+                4.203_347_286_213_526,
+                1.273_270_314_163_953,
+            ),
+            (
+                19.650_343_341_792_517,
+                4.233_635_315_130_074,
+                None,
+                [11.523_866_214_270_65, 10.703_794_158_113_67],
+                2.893_416_936_916_193,
+                0.704_283_968_582_301_4,
+            ),
+        ] {
+            let ball = make_sphere([0.0; 3], radius).unwrap();
+            let wide = 4.0 * radius;
+            let above = make_box([-wide / 2.0, -wide / 2.0, flat], [wide, wide, wide]).unwrap();
+            let ball = boolean(ball, above, BooleanOp::Subtract).unwrap().unwrap();
+            let rho = (radius * radius - flat * flat).sqrt();
+            let rim = |b: &Body| -> Vec<usize> {
+                let rim: std::collections::BTreeSet<usize> = (0..24)
+                    .map(|i| (f64::from(i) * 15.0 + 7.3).to_radians().sin_cos())
+                    .map(|(sin, cos)| edge_at(b, [rho * cos, rho * sin, flat]))
+                    .collect();
+                rim.into_iter().collect()
+            };
+            let join = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+            let foot = [foot[0], foot[1], flat];
+            let with_leg = |b: Body| match &leg {
+                Some(leg) => join(b, leg.copy().unwrap()),
+                None => b,
+            };
+            let part = join(
+                with_leg(ball.copy().unwrap()),
+                post(foot, post_r, radius / 2.0, 0.0),
+            );
+            let held = boolean(
+                part.copy().unwrap(),
+                post(foot, post_r, radius / 2.0, 2.0 * r),
+                BooleanOp::Intersect,
+            )
+            .unwrap()
+            .unwrap();
+            blend(&ball, Blend::Round, &rim(&ball), &[r], &[], Corners::Filled).unwrap();
+            let want = volume(&part) - volume(&join(with_leg(ball), held));
+            let before = volume(&part);
+            blend(&part, Blend::Round, &rim(&part), &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{r}: {e:?}"));
+            assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{r}");
+            assert_eq!(part.solid_count().unwrap(), 1, "{r}");
+            let got = before - volume(&part);
+            assert!(rel(got, want) < 1e-6, "{r}: took {got} for {want}");
+        }
+    }
+
     /// The same between two such legs, out of the ball either way along x: each gives back what
     /// it holds.
     #[test]
@@ -51833,6 +52218,41 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn distance_angle_chamfer_refusal_does_not_name_an_unbuildable_section_limit() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+
+    // A ball of radius 5 joined to a plate, chamfered 3 mm at 45 degrees: the section alone
+    // stops near 0.699 mm, which still fails downstream in the solver. The refusal must not
+    // name that unbuildable distance (size == 0.0 lets the caller search for what builds).
+    let plate = make_box([-40.0, -40.0, -40.0], [40.0, 80.0, 80.0]).unwrap();
+    let ball = solidcore_ops::make_sphere([-3.0, 0.0, 0.0], 5.0).unwrap();
+    let body = boolean(plate, ball, BooleanOp::Union).unwrap().unwrap();
+    let e = edge_at(&body, [0.0, 2.4, 3.2]);
+    let err = chamfer_sides_facing(
+        &body,
+        &[e],
+        3.0,
+        ChamferSecond::Angle(45.0_f64.to_radians()),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::TooLarge {
+                size,
+                kind: FitKind::Distance,
+                why: Some(solidcore_ops::RoomReason::RailLeavesFace),
+                ..
+            } if size == 0.0
+        ),
+        "expected unsized TooLarge when section limit does not build, got {err:?}"
+    );
 }
 
 /// #40113: a fillet or chamfer on a surface body where three sheets meet at a line must never

@@ -1469,8 +1469,26 @@ impl ModelBody {
     /// body itself. Every placement of a part, and every pose a motion study moves it to, is
     /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
     pub fn refined_source(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
-        let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
-        match body.mesh_plan_and_mesh(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) }) {
+        self.refined_plan(k, |body| body.mesh_plan_and_mesh(&q.refined_tolerance(body.size(), k)))
+    }
+
+    /// [`ModelBody::refined_source`] `k` steps finer than `q` only within a box of that frame, and at
+    /// `q` elsewhere: one closed mesh. For a body much longer than the view, whose far ends would
+    /// otherwise be planned finer for nothing (#7961).
+    pub fn refined_source_near(
+        &self,
+        q: crate::display_quality::DisplayQuality,
+        k: u8,
+        within: &solidcraft_geom::Aabb3,
+    ) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
+        self.refined_plan(k, |body| {
+            body.mesh_plan_and_mesh_finer_in(&q.refined_tolerance(body.size(), 0), &q.refined_tolerance(body.size(), k), within)
+        })
+    }
+
+    /// The plan and mesh `make` makes of the body this one's refinements are made of.
+    fn refined_plan(&self, k: u8, make: impl Fn(&Body) -> kernel::Result<(Arc<TessPlan>, Mesh)>) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
+        match make(self.reference_body()) {
             Ok((plan, mesh)) => Some((plan, Arc::new(mesh))),
             Err(e) => {
                 log::debug!("{}: no display plan refined {k} steps ({e})", self.name);
@@ -6116,6 +6134,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // feature's component frame, on a sheet in another component where it is modelled
         // (#32918): they now take them into the sheet's frame first, and rebuild once.
         "extend-picks-read-where-saved-32918".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SurfaceMatch { .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+        // Saved matches in a design with placed components read their target where it is modelled
+        // rather than where it is shown (#36313): they rebuild once.
+        "surface-match-target-shown-36313".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::Thicken { operation, .. } if *operation != Operation::NewBody)
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
@@ -12291,6 +12314,12 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 }
             }
         }
+        // A match reads its target where it is shown from the sheet's frame (#36313).
+        FeatureKind::SurfaceMatch { body, target, .. } => {
+            frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+            reads.placed_body(st, body);
+            reads.placed_body(st, target);
+        }
         // A Stitch sews each body where it is shown from its first body's frame.
         FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {
             let first = bodies
@@ -13814,6 +13843,31 @@ impl Model {
     pub fn state_before(&self, id: u64) -> Arc<ModelState> {
         let Some(i) = self.results.iter().position(|r| r.id == id) else { return self.state() };
         self.results.get(..i).and_then(|s| s.iter().rev().find(|r| !r.skipped)).map(|r| r.state.clone()).unwrap_or_else(|| self.empty.clone())
+    }
+
+    /// The bodies the cuts among the features `ids` leave a closed cavity in: those their warnings
+    /// name, for a window that says so while the cut is made (#35111). A feature that failed or did
+    /// not run leaves none.
+    pub fn sealed_by_cut(&self, doc: &Document, ids: impl IntoIterator<Item = u64>) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for id in ids {
+            let (Some(f), Some(r)) = (doc.feature(id), self.result(id)) else { continue };
+            if r.skipped || r.error.is_some() {
+                continue;
+            }
+            let before = self.state_before(id);
+            for (_, now) in sealed_by_cut(doc, &before, &r.state, f) {
+                if !names.contains(&now.name) {
+                    names.push(now.name.clone());
+                }
+            }
+        }
+        names
+    }
+
+    /// Whether feature `id` cuts or copies a cut, so that [`Model::sealed_by_cut`] can name a body.
+    pub fn may_seal(doc: &Document, id: u64) -> bool {
+        doc.feature(id).is_some_and(|f| cuts_or_copies_a_cut(doc, f))
     }
 
     pub fn result(&self, id: u64) -> Option<&FeatureResult> {
@@ -18137,18 +18191,7 @@ impl Model {
 /// voids than it had, and so does a Mirror or Pattern whose copy of such a cut does. A Combine that
 /// cuts with a tool body lying wholly inside its target is such a cut too.
 fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
-    let cuts =
-        |g: &Feature| feature_operation(g) == Some(Operation::Cut) || matches!(&g.kind, FeatureKind::Combine { operation: Operation::Cut, .. });
-    if !(cuts(f) || copies_one(doc, f, &cuts, 0)) || before.bodies.is_empty() || after.bodies.is_empty() {
-        return;
-    }
-    let after_by_name = after.bodies_by_name();
-    for was in &before.bodies {
-        let Some(now) = after_by_name.get(was.name.as_str()).copied() else { continue };
-        // Only a body with more shells can have gained a void, and it is the cheap test.
-        if now.body.shell_count() <= was.body.shell_count() || now.body.same_shape(&was.body) || voids(&now.body) <= voids(&was.body) {
-            continue;
-        }
+    for (was, now) in sealed_by_cut(doc, before, after, f) {
         // The exact volumes before and after: what the cut took, the cavity when it took nothing else.
         let removed = match (kernel::measure_mass(&was.body), kernel::measure_mass(&now.body)) {
             (Ok(a), Ok(b)) if (a.volume - b.volume).is_finite() && a.volume > b.volume => {
@@ -18158,6 +18201,29 @@ fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &
         };
         append_warning(warning, format!("{}{removed}{CAVITY_NOTE_END}", cavity_note_start(&now.name)));
     }
+}
+
+/// Whether `f` is a Cut or a Combine that cuts, or a Mirror or Pattern that copies one.
+fn cuts_or_copies_a_cut(doc: &Document, f: &Feature) -> bool {
+    let cuts =
+        |g: &Feature| feature_operation(g) == Some(Operation::Cut) || matches!(&g.kind, FeatureKind::Combine { operation: Operation::Cut, .. });
+    cuts(f) || copies_one(doc, f, &cuts, 0)
+}
+
+/// The bodies a Cut, Combine, Mirror or Pattern `f` leaves with more closed voids than they had
+/// ([`note_cut_cavity`]), each as it was and as it is now.
+fn sealed_by_cut<'a>(doc: &Document, before: &'a ModelState, after: &'a ModelState, f: &Feature) -> Vec<(&'a ModelBody, &'a ModelBody)> {
+    if !cuts_or_copies_a_cut(doc, f) || before.bodies.is_empty() || after.bodies.is_empty() {
+        return Vec::new();
+    }
+    let after_by_name = after.bodies_by_name();
+    let sealed = |was: &'a ModelBody| {
+        let now = after_by_name.get(was.name.as_str()).copied()?;
+        // Only a body with more shells can have gained a void, and it is the cheap test.
+        let more = now.body.shell_count() > was.body.shell_count() && !now.body.same_shape(&was.body) && voids(&now.body) > voids(&was.body);
+        more.then_some((was, now))
+    };
+    before.bodies.iter().filter_map(sealed).collect()
 }
 
 /// The closed voids of a body: its shells beyond the one outside each of its pieces.
@@ -41340,7 +41406,7 @@ fn chamfer_with(
                 let why = match chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
-                        kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
+                        kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::api::fit::chamfer_distance_note(&why, d * scale)),
                     },
                     Ok(kernel::FitSearch {
                         found: None,
