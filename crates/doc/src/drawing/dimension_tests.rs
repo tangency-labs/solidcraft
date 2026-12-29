@@ -96,6 +96,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             role: Default::default(),
             last_good: None,
             from_model: None,
+            tolerance_from: None,
             text_height: None,
             length_format: None,
             alternate_unit: None,
@@ -509,6 +510,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         alternate_unit: None,
@@ -557,6 +559,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         alternate_unit: None,
@@ -621,6 +624,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         alternate_unit: None,
@@ -688,6 +692,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         alternate_unit: None,
@@ -746,6 +751,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             role: Default::default(),
             last_good: None,
             from_model: None,
+            tolerance_from: None,
             text_height: None,
             length_format: None,
             alternate_unit: None,
@@ -907,6 +913,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         alternate_unit: None,
@@ -997,6 +1004,35 @@ fn a_dimension_saves_which_model_dimension_it_shows() {
     dim(&mut doubled, &length_id)["from_model"] = json!({"sketch": {"sketch": 3, "constraint": "c12"}});
     let read = Drawing::from_json(&doubled.to_string()).unwrap();
     assert_eq!(read.showing(&width), Some(linear.min(length)));
+}
+
+/// A dimension saves whose tolerance it shows (#39134), by the sketch dimension and never the
+/// tolerance; one that follows none writes nothing, an older drawing's has none, and the name keeps
+/// the rule of the one it shows. A model dimension the design doesn't have says nothing.
+#[test]
+fn a_dimension_saves_whose_tolerance_it_shows() {
+    let (mut d, [linear, ..]) = measured();
+    let id = ids::encode(linear);
+    let plain = file(&d);
+    assert_eq!(dim(&mut plain.clone(), &id).get("tolerance_from"), None, "none: not written");
+    let width = ModelDimension::Sketch { sketch: 3, constraint: "c12".into() };
+    let i = d.dimension_index(linear).unwrap();
+    Arc::make_mut(&mut d.dimensions[i]).tolerance_from = Some(width.clone());
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &id)["tolerance_from"], json!({"sketch": {"sketch": 3, "constraint": "c12"}}));
+    let read = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(read, d);
+    assert!(read.dimension(linear).unwrap().own().is_plain(), "the tolerance isn't copied");
+    assert_eq!(read.showing(&width), None, "it only borrows the tolerance: another may still show the dimension");
+    dim(&mut v, &id).as_object_mut().unwrap().remove("tolerance_from");
+    assert_eq!(v, plain, "an older drawing's reads with none");
+
+    let rule = format!("dimension {id}: the model dimension whose tolerance it shows is named in 1 to 256 bytes, without control characters");
+    for bad in [String::new(), "x".repeat(257), "c\n1".into()] {
+        let said = refused(&d, |v| dim(v, &id)["tolerance_from"] = json!({"sketch": {"sketch": 3, "constraint": bad}}));
+        assert!(said.ends_with(&rule), "{said}");
+    }
+    assert_eq!(Document::default().annotated(&width), None);
 }
 
 /// A model dimension's constraint id or parameter label is 1 to 256 bytes without control
@@ -1884,6 +1920,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         first_end: None,
         second_end: None,
@@ -1953,8 +1990,16 @@ fn a_drawing_writes_the_unit_after_its_lengths_only_when_asked() {
     let mut reads = |tolerance: Option<DimensionTolerance>, own: Option<&str>, kind: LabelKind, bare: &str, after: &str| {
         one.tolerance = tolerance;
         one.override_text = own.map(str::to_owned);
-        let (text, tolerance, _) =
-            resolve_display(&one, Some(Measured { value: 80.0, foreshortened: false }), Some(kind), Some(bare), after, "mm", LengthFormat::Decimal);
+        let (text, tolerance, _) = resolve_display(
+            &one,
+            one.tolerance.as_ref(),
+            Some(Measured { value: 80.0, foreshortened: false }),
+            Some(kind),
+            Some(bare),
+            after,
+            "mm",
+            LengthFormat::Decimal,
+        );
         (text.unwrap(), tolerance)
     };
     let (length, bore) = (LabelKind::Length, LabelKind::Diameter);
@@ -2204,7 +2249,7 @@ fn a_second_unit_rounds_a_tolerance_inward() {
     let mut printed = |mm, units, decimals, by, format, other: &AlternateUnit| {
         d.decimals = decimals;
         d.tolerance = Some(DimensionTolerance::PlusMinus { plus: by, minus: by });
-        let (lower, upper) = limits_shown_mm(&d, mm, units, format, &point).unwrap();
+        let (lower, upper) = limits_shown_mm(&d, d.tolerance.as_ref(), mm, units, format, &point).unwrap();
         limits(lower, upper, units, other)
     };
     assert_eq!(printed(25.44, "mm", 1, 0.1, LengthFormat::Decimal, &unit("in", 3)).as_deref(), Some("1.003/0.997"));
@@ -2301,7 +2346,7 @@ fn a_second_units_limits_stay_inside_the_printed_ones() {
 
         let shown = profiled_label(LabelKind::Length, value, units, d.decimals, format, point);
         let measured = Measured { value, foreshortened: false };
-        let (text, ..) = resolve_display(&d, Some(measured), Some(LabelKind::Length), Some(&shown), "", units, format);
+        let (text, ..) = resolve_display(&d, d.tolerance.as_ref(), Some(measured), Some(LabelKind::Length), Some(&shown), "", units, format);
         let text = text.unwrap();
         // What the paper allows, the lower limit first.
         let (low, high) = if limits {
@@ -2317,7 +2362,7 @@ fn a_second_units_limits_stay_inside_the_printed_ones() {
         };
         // 25.4 mm is one inch exactly: both sides as whole numbers of the same thing.
         let (first, second) = if units == "mm" { (10, 254) } else { (254, 10) };
-        let (lower, upper) = limits_shown_mm(&d, value, units, format, &point).unwrap();
+        let (lower, upper) = limits_shown_mm(&d, d.tolerance.as_ref(), value, units, format, &point).unwrap();
         let step = 10i128.pow(12 - u32::from(other.decimals));
         let Some(limits) = second_limits(lower, upper, units, &other, &point) else {
             // Nothing prints only when no step is inside.
@@ -2378,6 +2423,7 @@ fn a_pitch_dimension_saves_its_circle_by_id_and_whether_it_is_a_diameter() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         alternate_unit: None,
@@ -2475,6 +2521,7 @@ fn a_centres_dimension_saves_its_ends_by_id_and_refuses_a_slanted_line() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         alternate_unit: None,
@@ -2547,6 +2594,7 @@ fn a_chain_saves_a_centre_point_by_id_and_a_linear_corner_refuses_one() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         alternate_unit: None,
@@ -2603,6 +2651,7 @@ fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         text_height: None,
         length_format: None,
         alternate_unit: None,

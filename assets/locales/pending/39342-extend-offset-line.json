@@ -1,0 +1,26 @@
+{
+  "en": {
+    "sketch.extend_offset_released": "Extended. The offset was released: its curves keep their distance from the source curves, and their ends are now free."
+  },
+  "ar": {
+    "sketch.extend_offset_released": "تم التمديد. فُك ارتباط الإزاحة: تحتفظ منحنياتها بمسافتها عن المنحنيات المصدر، وأصبحت أطرافها حرة."
+  },
+  "de": {
+    "sketch.extend_offset_released": "Verlängert. Die Versatzverknüpfung wurde getrennt: Die Kurven behalten ihren Abstand zu den Ursprungskurven, ihre Enden sind jetzt frei."
+  },
+  "he": {
+    "sketch.extend_offset_released": "הוארך. הקשר להיסט נותק: העקומות שומרות על מרחקן מעקומות המקור, וקצותיהן חופשיים כעת."
+  },
+  "ja": {
+    "sketch.extend_offset_released": "延長しました。オフセット関連付けは解除されました。曲線は元の曲線からの距離を保ち、端は自由になりました。"
+  },
+  "ko": {
+    "sketch.extend_offset_released": "연장했습니다. 오프셋 연결이 끊어졌습니다. 곡선은 원본 곡선과의 거리를 유지하며 끝은 이제 자유롭습니다."
+  },
+  "vi": {
+    "sketch.extend_offset_released": "Đã kéo dài. Liên kết khoảng dời đã được hủy: các đường cong giữ khoảng cách tới đường cong gốc, còn các đầu mút nay tự do."
+  },
+  "zh": {
+    "sketch.extend_offset_released": "已延伸。偏移关联已断开：曲线与源曲线保持原有距离，端点现在可自由移动。"
+  }
+}
