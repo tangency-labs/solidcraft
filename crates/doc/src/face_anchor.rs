@@ -241,16 +241,28 @@ fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> 
     candidates.next().is_none().then_some(found)
 }
 
-/// Whether a joint picked at `point` on the face `name` of `old` may go to face `index` of `new`, which
+/// Whether, and how surely, a joint picked at `point` on the face `name` of `old` may go to face `index` of `new`, which
 /// lies there now: it still has the name, is the same face, or is the only one on that surface that can
 /// be it, since every other one there is accounted for.
-fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&ModelBody, usize)) -> bool {
+fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&ModelBody, usize)) -> Option<Follows> {
     if crate::naming::faces_with_stem(new, name).contains(&index) {
-        return true;
+        return Some(Follows::Surely);
     }
     let on = |&was: &usize| old.body.point_lies_on_face(was, point, 1e-6).ok().flatten().is_some();
-    let Some(was) = crate::naming::faces_with_stem(old, name).into_iter().find(on) else { return false };
-    same_place((new, index), (old, was)) || only_one_left((old, was), (new, index))
+    let was = crate::naming::faces_with_stem(old, name).into_iter().find(on)?;
+    if same_place((new, index), (old, was)) {
+        return Some(Follows::Surely);
+    }
+    only_one_left((old, was), (new, index)).then_some(Follows::OnlyOneLeft)
+}
+
+/// How sure it is that a joint's face is the one found where it was picked ([`joint_follows`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Follows {
+    /// It has the name or the place and size the joint's face had.
+    Surely,
+    /// It is not in the same place and of the same size, but no other face is left that could be it.
+    OnlyOneLeft,
 }
 
 /// Whether faces `was` of `old` and `index` of `new` are the only ones on `was`'s surface that no other
@@ -363,14 +375,13 @@ impl Document {
             None
         };
         // A joint face that Update Links split follows the piece at its own pick, per source.
-        for &(feature, before, after) in links {
-            for origin in self
-                .assembly
-                .joints
-                .iter_mut()
-                .flat_map(|joint| [&mut joint.a, &mut joint.b])
-                .chain(self.assembly.origins.iter_mut().map(|named| &mut named.origin))
-            {
+        for (note, &(feature, before, after)) in notes.iter_mut().zip(links) {
+            let joints = self.assembly.joints.iter_mut().flat_map(|joint| {
+                let label = format!("joint {}", joint.name);
+                [(label.clone(), &mut joint.a), (label, &mut joint.b)]
+            });
+            let origins = self.assembly.origins.iter_mut().map(|named| (format!("joint origin {}", named.name), &mut named.origin));
+            for (label, origin) in joints.chain(origins) {
                 let Some(component) = self.occurrences.iter().find(|o| o.id == origin.part()).map(|o| o.component) else { continue };
                 for (name, pick) in joint_face_picks(&mut origin.snap) {
                     for old in before.bodies.iter().filter(|b| b.component == component && b.feature == feature) {
@@ -381,10 +392,16 @@ impl Document {
                         let local =
                             self.body_offsets.get(old.definition_name()).and_then(crate::mat_inverse).map_or(pick, |m| crate::apply_point(&m, pick));
                         if let Some(index) = linked_face_at(old, new, name, local)
-                            && joint_follows((old, name, local), (new, index))
+                            && let Some(follows) = joint_follows((old, name, local), (new, index))
                             && let Some(replacement) = crate::naming::face_names(new).get(index)
                         {
                             *name = replacement.clone();
+                            let line = format!(
+                                "{label} is now on a face that is not in the same place and of the same size as the one it was on. Check that it is the right face"
+                            );
+                            if follows == Follows::OnlyOneLeft && !note.contains(&line) {
+                                note.push(line);
+                            }
                         }
                     }
                 }
@@ -407,7 +424,7 @@ impl Document {
                 (target.origin_feature == feature && matches!(target.certificate, Some(crate::config::FaceCertificate::Imported { .. })))
                     .then(|| target.name.clone())
             };
-            *note = self.rebind_faces(Some(&snapshot), None, Become::Feature(feature), before, After::Now(after), &pick, &|_| true);
+            note.extend(self.rebind_faces(Some(&snapshot), None, Become::Feature(feature), before, After::Now(after), &pick, &|_| true));
         }
         notes
     }
