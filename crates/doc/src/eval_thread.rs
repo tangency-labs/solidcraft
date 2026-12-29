@@ -129,7 +129,8 @@ pub fn thread_start_in(st: &ModelState, p: Vec3, ask: &ThreadStartAsk) -> Result
     // A modelled thread that can't be cut (its groove goes through the wall) still has its start.
     let on = thread_on(st, 0, p, &ThreadAsk { modeled: ask.modeled, ..short }).or_else(|_| thread_on(st, 0, p, &short))?;
     let (at, into) = if on.from == 0 { (on.info.start, *on.cyl.axis) } else { (on.info.end, -*on.cyl.axis) };
-    Ok((p + *on.cyl.axis * (at - (p - on.cyl.axis_point).dot(*on.cyl.axis)), into))
+    let beside = Plane::from_normal(on.cyl.axis_point + *on.cyl.axis * at, into).and_then(|end| end.intersect_ray(p, into));
+    Ok((beside.ok_or_else(|| DocError::Invalid("the thread's start".into()))?, into))
 }
 
 /// Why a Thread's `offset` below zero is refused, by the command (a typed value) and by evaluation
