@@ -1403,11 +1403,19 @@ pub(super) fn read_left_out_bodies_with_repairs(
                             realigned = Some((next_inherited, Vec::new()));
                         }
                     } else {
+                        let old_records = match &f.kind {
+                            FeatureKind::Import { records, .. } => records.as_deref(),
+                            _ => None,
+                        };
+                        let new_records = match &kind {
+                            FeatureKind::Import { records, .. } => records.as_deref(),
+                            _ => None,
+                        };
                         let out = realign_linked_bodies_with_records(
                             old_source_names,
                             "",
-                            None,
-                            None,
+                            old_records,
+                            new_records,
                             "",
                             solidcraft_io::StepNames::default(),
                             false,
@@ -16781,6 +16789,103 @@ mod tests {
             assert_eq!(names(&mut s), saved, "structure={structure}: updated after the design changed");
             assert_eq!(s.doc.body_material("sub"), "Copper", "structure={structure}: updated after the design changed");
             assert_eq!(s.doc.links[&comp].source_names[..2], ["Tube", "Body1"], "structure={structure}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a design saved with `linked_bodies: false` must pass the read design's native
+    /// B-rep records to `realign_linked_bodies_with_records` (Pass 1b), matching `update_links`:
+    /// a locally named generic root body (`Body7`) stays `Body7` with its material instead of
+    /// colliding as `<design_name> (2)`.
+    #[test]
+    fn opening_without_linked_bodies_keeps_locally_named_generic_root_body() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-left-out-root-generic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = |s: &mut Session| -> Vec<String> {
+            let measured = run(s, "inspect.measure", json!({"names_only": true}));
+            measured["bodies"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap().to_string()).collect()
+        };
+        let (old_part, part, left_out) = (dir.join("old_part.sc"), dir.join("part.sc"), dir.join("left-out.sc"));
+        let mut old_source = Session::default();
+        run(&mut old_source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body7"}));
+        run(&mut old_source, "file.save", json!({"path": &old_part}));
+        std::fs::copy(&old_part, &part).unwrap();
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "part"}));
+        let comp = run(&mut s, "component.insert_design", json!({"path": &part, "name": "PART"}))["component"].as_u64().unwrap();
+        assert_eq!(names(&mut s), ["part", "old_part"]);
+        run(&mut s, "body.rename", json!({"body": "old_part", "name": "Body7"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Body7"], "material": "Copper"}));
+        assert_eq!(names(&mut s), ["part", "Body7"]);
+        run(&mut s, "file.save", json!({"path": &left_out, "linked_bodies": false}));
+
+        let mut new_source = Session::default();
+        run(&mut new_source, "solid.box", json!({"length": 12, "width": 10, "height": 10, "body_name": "Body7"}));
+        run(&mut new_source, "file.save", json!({"path": &part}));
+
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": &left_out}));
+        assert_eq!(names(&mut opened), ["part", "Body7"], "opened without its bodies");
+        assert_eq!(opened.doc.body_material("Body7"), "Copper", "opened without its bodies");
+        assert_eq!(opened.doc.links[&comp].source_names, ["part"]);
+
+        let updated = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(updated["updated"], json!(["PART"]), "{updated}");
+        assert_eq!(names(&mut s), ["part", "Body7"], "updated after the design changed");
+        assert_eq!(s.doc.body_material("Body7"), "Copper", "updated after the design changed");
+        assert_eq!(s.doc.links[&comp].source_names, ["part"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a root generic body alongside a placed component's generic body (`Body1`),
+    /// `source_names_as_now` keeps pre-#29450 `source_names` unchanged because the design name
+    /// still appears in `new_names`. Passing `new_records` on `doc.open` (`linked_bodies: false`)
+    /// lets Pass 1b match `Body1` against `old_names`, keeping it and its material like
+    /// `component.update_links`.
+    #[test]
+    fn opening_without_linked_bodies_keeps_pre_29450_component_body_with_root_generic_body() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-left-out-pre29450-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = |s: &mut Session| -> Vec<String> {
+            let measured = run(s, "inspect.measure", json!({"names_only": true}));
+            measured["bodies"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap().to_string()).collect()
+        };
+        let sub = dir.join("sub.sc");
+        let save_sub = |bar: f64| {
+            let mut source = Session::default();
+            run(&mut source, "solid.box", json!({"length": bar, "width": 4, "height": 4, "body_name": "Body7"}));
+            run(&mut source, "component.create", json!({"name": "Screw"}));
+            run(&mut source, "solid.box", json!({"length": 2, "width": 2, "height": 6, "corner": [0, 0, 4], "body_name": "Body1"}));
+            run(&mut source, "component.activate", json!({"component": "root"}));
+            run(&mut source, "file.save", json!({"path": &sub}));
+        };
+        for structure in [false, true] {
+            save_sub(40.0);
+            let mut s = Session::default();
+            let comp =
+                run(&mut s, "component.insert_design", json!({"path": &sub, "name": "SUB", "structure": structure}))["component"].as_u64().unwrap();
+            assert_eq!(names(&mut s), ["sub", "Body1"], "structure={structure}");
+            assert_eq!(s.doc.links[&comp].source_names, ["sub", "Body1"], "structure={structure}");
+            s.doc_mut().links.get_mut(&comp).unwrap().source_names = vec!["sub".into(), "sub".into()];
+            run(&mut s, "material.assign", json!({"bodies": ["Body1"], "material": "Copper"}));
+            let left_out = dir.join(format!("left-out-{structure}.sc"));
+            run(&mut s, "file.save", json!({"path": &left_out, "linked_bodies": false}));
+
+            let mut opened = Session::default();
+            run(&mut opened, "doc.open", json!({"path": &left_out}));
+            assert_eq!(names(&mut opened), ["sub", "Body1"], "structure={structure}: opened without its bodies");
+            assert_eq!(opened.doc.body_material("Body1"), "Copper", "structure={structure}: opened without its bodies");
+            assert_eq!(opened.doc.links[&comp].source_names, ["sub", "Body1"], "structure={structure}");
+
+            save_sub(50.0);
+            let updated = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(updated["updated"], json!(["SUB"]), "structure={structure}: {updated}");
+            assert_eq!(names(&mut s), ["sub", "Body1"], "structure={structure}: updated after the design changed");
+            assert_eq!(s.doc.body_material("Body1"), "Copper", "structure={structure}: updated after the design changed");
+            assert_eq!(s.doc.links[&comp].source_names, ["sub", "Body1"], "structure={structure}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
