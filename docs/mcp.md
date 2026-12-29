@@ -329,16 +329,33 @@ The working folder the server was started in does not count by itself, so `~/.ss
 `~/.bashrc` and other dotfiles are never in reach by default. stderr lists the folders at
 start-up and says when the `--in` design's folder was left out; `--allow-path` adds it back.
 
+A folder on a network share counts when you name it, by its share (`--allow-path \\nas\cad\jobs`) or
+by its mapped drive (`--allow-path Z:\jobs`). The agent then reaches that folder by the same server
+name or through a drive mapped to it. Windows signs in to a server as soon as a path on it is
+opened, so a network path to any other share, or by another name of the same server, is refused
+before anything connects. A path on a mapped drive names no server: the drive is resolved first, which can
+make Windows connect to its server, and the path is refused after that when it leads outside your
+folders. A folder the server itself links elsewhere (a junction on the NAS) can't be told
+from an ordinary one, so name only folders whose contents you trust. A path elsewhere on a named share is
+looked up on that server before it is refused, so a link there can take Windows to another server. A folder on a local drive that
+is a link to a share doesn't open the share, and neither does a folder on one share that is a link
+to another: name the network folder itself. SolidCraft's own folders (recovery, scratch and the Assistant's working folder) open no
+share either, and stay out of reach there when another folder on the share is named: to use one, name the folder above it. `file.locks` and `where_used`
+keep to the network rule for files that a design names as well: with a `\\server\share` path they also
+need that server allowed under Preferences › General › Network locations, or the mapped drive's spelling.
+
 Paths are resolved before they are compared, so `..` and symlinks that lead out are refused
 (saving through a link writes the file it points to, so the link's target is what counts), and
 a new file must go into a folder that exists (a missing folder inside an allowed one is reported as missing; it is not created and does not call for a wider `--allow-path`). On Windows a path must be on a local drive
-(`C:\…` or `\\?\C:\…`): UNC, device and NT paths in any spelling (`\\server\share`,
+(`C:\…` or `\\?\C:\…`) or on a network share that holds a folder you named, as above: other UNC, device and NT paths in any spelling (`\\server\share`,
 `//server/share`, `\\?\UNC\…`, `\??\…`, `\\.\…`), drive-relative paths (`C:file`), a `:` in a
 file name (alternate data streams), reserved device names with any extension (`NUL`, `CON`,
 `COM1.txt`, …) and short 8.3 names (`PROGRA~1`) are refused before any file system call, and the
-resolved path is checked again, so a link or junction that leads to a share is refused too. This
+resolved path is checked again, so a link or junction that leads to a share is refused too, unless it ends in a folder you named there. Finding out
+where a link leads can make Windows connect to that server before the path is refused. This
 includes a `sketch.text` font given as a file path and the font file a design's text names when
-the design is opened; installed fonts named by family still work. Font reads, and only those,
+the design is opened, and a font with a `\\server\share` path also needs that server allowed under
+Preferences › General › Network locations; installed fonts named by family still work. Font reads, and only those,
 may also use the installed-font folders (the system's, the user's and those in
 `SOLIDCRAFT_FONT_DIRS`) on every system.
 The server spells its own folders (scratch, recovery) with long names, so they work when the

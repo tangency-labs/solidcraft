@@ -691,7 +691,8 @@ fn renamed_piece(was: &ModelState, old: &ModelBody, new: &ModelBody, piece: &str
         .filter(|name| !name.is_empty() && piece.contains(strip_piece(name)))
         .filter_map(|name| Some((name.clone(), Some(renamed(was, &[new], name, Vec3::ZERO)?))))
         .collect();
-    // A split and a join record a face of the body, without the number of its piece.
+    // A split, a join, and a cut beside the face it made (#43524), record a face of the body,
+    // without the number of its piece.
     if let Some(face) = faces.iter().filter(|(name, _)| strip_piece(name) == piece).find_map(|(_, now)| now.as_deref()) {
         return Some(strip_piece(face).to_string());
     }

@@ -2350,7 +2350,15 @@ fn a_preview_takes_a_repaired_import_from_the_checked_design() {
         vec![kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() }],
     );
     let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
-    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 1, solids: 1, issues: Vec::new(), single_root: false, split_edges: 0, holes: Default::default(), checks }));
+    r.import_report = Some(Arc::new(kernel::ImportReport {
+        parts: 1,
+        solids: 1,
+        issues: Vec::new(),
+        single_root: false,
+        split_edges: 0,
+        holes: Default::default(),
+        checks,
+    }));
     assert!(model.settle_import_checks_under(true));
     model.evaluate(&doc);
     for report in model.results.iter().filter_map(|r| r.import_report.as_ref()) {
