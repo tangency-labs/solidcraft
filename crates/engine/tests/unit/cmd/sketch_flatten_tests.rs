@@ -194,3 +194,55 @@ fn a_face_that_would_stretch_is_refused_and_leaves_the_sketch() {
     assert!(why.contains("square to the face"), "{why}");
     assert_eq!(s.doc.to_json(), before);
 }
+
+/// The stretch a reply says the flat took: the least and the largest ratio of lengths, and of areas.
+fn stretch(r: &Value) -> [f64; 3] {
+    ["least", "most", "area"].map(|k| r["stretch"][k].as_f64().unwrap_or_else(|| panic!("no {k} in {r}")))
+}
+
+/// A dome opens at its rim, not along its seam: one round outline of the rim's two edges (the cut left
+/// it in two halves) and nothing of the seam, between the rim's own radius and
+/// the way from the top down to it. Its area is what the reply says.
+#[test]
+fn a_dome_is_stretched_flat_to_a_disc() {
+    let mut s = crate::session();
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "Dome"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 40, "corner": [-30, -30, -30], "operation": "cut", "targets": ["Dome"]}));
+    let (r, area) = flat_area(&mut s, json!({"face": [0, 0, 20], "stretch": true}));
+    assert_eq!(r["curves"].as_array().unwrap().len(), 2, "{r}");
+    let [least, most, whole] = stretch(&r);
+    assert!(least > 0.9 && least < 1.0 && most > 1.0 && most < 1.2, "{r}");
+    // To 0.2 %: the triangles' sides bow off the rim by about half of that.
+    near(area, whole * 2.0 * PI * 20.0 * 10.0, 2.5);
+    let ([x, y], rim, down) = (span(&s), 2.0 * f64::hypot(20.0, 0.0) * (PI / 3.0).sin(), 2.0 * 20.0 * PI / 3.0);
+    near(x, y, 0.05);
+    assert!(x > rim && x < down, "{rim} < {x} < {down}");
+}
+
+/// A band of a ball opens at its seam, and its flat follows the ball: the two halves of each rim and the
+/// seam's two sides.
+#[test]
+fn a_band_of_a_ball_opens_at_its_seam_and_follows_it() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "20 mm"}));
+    run(&mut s, "solid.sphere", json!({"radius": "r", "center": [0, 0, 0], "body_name": "Ball"}));
+    for z in [5, -45] {
+        run(&mut s, "solid.box", json!({"length": 80, "width": 80, "height": 40, "corner": [-40, -40, z], "operation": "cut", "targets": ["Ball"]}));
+    }
+    let (r, area) = flat_area(&mut s, json!({"face": [-20, 0, 0], "direction": [0, 0, 1], "stretch": true}));
+    assert_eq!(r["curves"].as_array().unwrap().len(), 6, "{r}");
+    near(area, stretch(&r)[2] * 2.0 * PI * 20.0 * 10.0, 2.5);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "22 mm"}));
+    let wider = sheet(&s) / area;
+    near(wider, 1.1, 0.02);
+}
+
+/// `stretch` changes nothing for a face that lies flat as it is, and names no stretch then.
+#[test]
+fn a_wall_that_lies_flat_is_not_stretched() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "name": "Bar"}));
+    let (r, area) = flat_area(&mut s, json!({"face": [10, 0, 20], "direction": [0, 0, 1], "stretch": true}));
+    assert!(r.get("stretch").is_none(), "{r}");
+    near(area, 20.0 * PI * 40.0, 1e-6);
+}

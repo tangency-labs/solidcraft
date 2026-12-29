@@ -6,7 +6,8 @@ use solidcore_ops::develop::DevelopFailure;
 use solidcore_record::brep::{Brep, Curve, Curve2, Surface};
 use solidcore_record::projection::{PlanarSpline, Projection};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{DevelopRefused, Developables, FlatEdge, FlatFace, FlattenOnto, FlattenRefused};
+use solidcore_tess::{FlatCurve, FlatPlace, FlatRefused};
+use solidcraft_kernel_api::{DevelopRefused, Developables, FlatEdge, FlatFace, FlattenOnto, FlattenRefused, StretchedFace};
 
 use super::Solidcore;
 
@@ -135,6 +136,25 @@ impl Developables for Solidcore {
                 FlatFace::Loops(read.ok_or_else(|| FlattenRefused::Other("an edge laid flat has no degree".into()))?)
             }
         })
+    }
+
+    fn stretch_face(&self, record: &Brep, face: usize, onto: &FlattenOnto, target: f64) -> Result<StretchedFace, FlattenRefused> {
+        let sheet = crate::surfaces::face_alone(record, face).map_err(|e| FlattenRefused::Other(e.to_string()))?;
+        let place = FlatPlace { plane: onto.plane, at: onto.at, along: onto.along, behind: onto.inside };
+        let laid = solidcore_tess::stretched_flat(sheet.record(), sheet.size(), &place, target).map_err(|why| match why {
+            FlatRefused::Direction => FlattenRefused::Direction,
+            FlatRefused::NoOutline => FlattenRefused::NoSeam,
+            why => FlattenRefused::Other(why.to_string()),
+        })?;
+        let curve = |c: FlatCurve| {
+            drawn_edge(match c {
+                FlatCurve::Seg(seg) => ops::DrawnEdge::Seg(seg),
+                FlatCurve::Curve(curve) => ops::DrawnEdge::Curve(curve),
+            })
+        };
+        let loops = laid.loops.into_iter().map(|l| l.into_iter().map(curve).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>();
+        let loops = loops.ok_or_else(|| FlattenRefused::Other("an edge laid flat has no degree".into()))?;
+        Ok(StretchedFace { loops, stretch: laid.stretch, area: laid.area })
     }
 
     fn smooth_pieces(&self, curve: &Curve, span: [f64; 2]) -> Option<Vec<ops::Smooth>> {

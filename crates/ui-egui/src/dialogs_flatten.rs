@@ -1,8 +1,8 @@
 //! The Flatten Surface dialog (#29493): `sketch.flatten_surface` from the SKETCH tab's REFERENCE
 //! panel while a sketch is being edited. Picks: the face (where it is clicked is the point that
 //! stays at its place in the sketch) and, optionally, an edge or axis along the face that becomes
-//! the sketch's x direction. Value: whether the face is seen from inside the body. The flat curves
-//! are previewed live; the command's refusals show in the dialog and leave the sketch as it was.
+//! the sketch's x direction. Values: whether the face is seen from inside the body, and whether it
+//! may be stretched to lie flat, with the stretch the preview took. The flat curves are previewed live; the command's refusals show in the dialog and leave the sketch as it was.
 //! The dialog computes nothing.
 
 use serde_json::{Value, json};
@@ -24,6 +24,8 @@ pub const COMMAND: &str = "sketch.flatten_surface";
 pub struct FlattenOpts {
     /// The face as seen from inside the body.
     pub inside: bool,
+    /// A face that curves both ways may be stretched to lie flat.
+    pub stretch: bool,
 }
 
 /// The picks: the face, and what gives the sketch's x direction.
@@ -39,16 +41,42 @@ fn inside(o: &mut FlattenOpts) -> Field<'_> {
     Field::toggle("flatten_inside", tr!("ui.flatten_inside"), &mut o.inside).with_help(tr!("ui.flatten_inside_tip"))
 }
 
+/// The row that lets a face stretch.
+fn stretch(o: &mut FlattenOpts) -> Field<'_> {
+    Field::toggle("flatten_stretch", tr!("ui.flatten_stretch"), &mut o.stretch).with_help(tr!("ui.flatten_stretch_tip"))
+}
+
+/// The stretch the preview's flat took, in words; `None` for a face that lies flat as it is.
+fn stretched(reply: Option<&Value>) -> Option<String> {
+    let of = |key: &str| reply?.get("stretch")?.get(key)?.as_f64().map(percent);
+    let (least, most, area) = (of("least")?, of("most")?, of("area")?);
+    Some(tr!("ui.flatten_stretched", least = &least, most = &most, area = &area).to_string())
+}
+
+/// A ratio as the change it is, in percent to one place.
+fn percent(ratio: f64) -> String {
+    let tenths = ((ratio - 1.0) * 1000.0).round();
+    if tenths == 0.0 { "0.0 %".into() } else { format!("{:+.1} %", tenths / 10.0) }
+}
+
 /// The dialog's rows after the picks.
 pub(crate) fn rows(host: &mut impl ToolBody, o: &mut FlattenOpts) {
     render(host, [inside(o)]);
+    render(host, [stretch(o)]);
+}
+
+/// Under the rows, the stretch the previewed flat took (`reply`, the preview's).
+pub(crate) fn report(host: &mut impl ToolBody, o: &FlattenOpts, reply: Option<&Value>) {
+    if let Some(line) = stretched(reply).filter(|_| o.stretch) {
+        render(host, [Field::status("flatten_stretched", &line)]);
+    }
 }
 
 /// What the dialog gives of the command's parameters, for the check that a new tool leaves none out
 /// ([`crate::tools::REGISTRATIONS`]).
 pub(crate) fn registration() -> Result<Registration, String> {
     let id = |path: &str| NodeId::new(path).map_err(|e| e.to_string());
-    let (mut o, mut shows) = (FlattenOpts::default(), [PickOutcome::default(), PickOutcome::default()]);
+    let (mut o, mut p, mut shows) = (FlattenOpts::default(), FlattenOpts::default(), [PickOutcome::default(), PickOutcome::default()]);
     let [face, direction] = &mut shows;
     let pick = GeometryPick {
         label: "",
@@ -67,6 +95,7 @@ pub(crate) fn registration() -> Result<Registration, String> {
         Field::accessory("face", Accessory::GeometryPick(&pick, face)),
         Field::accessory("direction", Accessory::GeometryPick(&pick, direction)),
         inside(&mut o),
+        stretch(&mut p),
     ];
     let routes = [
         Input {
@@ -82,6 +111,7 @@ pub(crate) fn registration() -> Result<Registration, String> {
             },
         },
         Input { parameter: Some("inside"), route: Route::Panel(id("flatten/flatten_inside")?) },
+        Input { parameter: Some("stretch"), route: Route::Panel(id("flatten/flatten_stretch")?) },
     ];
     let boundary = id("flatten")?;
     let mode = Mode::bind(id("flatten")?, &boundary, &fields, &routes, None)?;
@@ -100,6 +130,9 @@ pub fn command(app: &SolveApp, o: &FlattenOpts, inputs: &[SelInput]) -> Result<(
     }
     if o.inside {
         p["inside"] = json!(true);
+    }
+    if o.stretch {
+        p["stretch"] = json!(true);
     }
     Ok((COMMAND, p))
 }

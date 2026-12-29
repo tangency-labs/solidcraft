@@ -2894,6 +2894,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if matches!(k, crate::dialogs_surface::Surf::Stitch { .. }) {
                 crate::dialogs_surface::stitch_warning(app, host);
             }
+            if let crate::dialogs_surface::Surf::Flatten(o) = k {
+                crate::dialogs_flatten::report(host, o, app.preview.report.as_ref());
+            }
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
             // going back to To Object needs a new pick, and a stored Each Other or Back to Bounds;
             // the null clears it from the feature.

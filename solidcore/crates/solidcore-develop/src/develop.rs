@@ -48,6 +48,8 @@
 //! | [`face`]             | (none)   |
 //! | [`inverse`]          | (none)   |
 //! | [`spiral`]           | (none)   |
+//! | [`spread`]           | (none)   |
+//! | [`stretched`]        | (none)   |
 //! | [`tangent`]          | (none)   |
 //! | [`walk`]             | (none)   |
 //! | [`onto`]             | (none)   |
@@ -71,6 +73,8 @@ pub(crate) mod patch;
 pub mod rigid;
 pub(crate) mod segment;
 pub mod spiral;
+pub mod spread;
+pub mod stretched;
 pub mod tangent;
 #[cfg(test)]
 pub(crate) mod test_surfaces;

@@ -67,6 +67,18 @@ pub enum FlatFace {
     Loops(Vec<Vec<Projection>>),
 }
 
+/// A face laid flat with stretch ([`Developables::stretch_face`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StretchedFace {
+    /// The curves of each outline in turn, in the plane's coordinates, the longest outline first.
+    pub loops: Vec<Vec<Projection>>,
+    /// The least and the largest ratio of a length in the flat to its length on the face: 1.02 is
+    /// 2 % longer in the flat.
+    pub stretch: [f64; 2],
+    /// The flat's area over the face's.
+    pub area: f64,
+}
+
 /// Why a kernel does not lay a face flat ([`Developables::flatten_face`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum FlattenRefused {
@@ -128,6 +140,16 @@ pub trait Developables: Backend {
     ///
     /// [`FlattenRefused`]: a face that does not lie flat without stretch, or cannot be placed so.
     fn flatten_face(&self, record: &Brep, face: usize, onto: &FlattenOnto, target: f64) -> Result<FlatFace, FlattenRefused>;
+
+    /// Face `face` of `record`, one that may curve both ways, laid flat in a plane with as little
+    /// stretch as it takes and that spread evenly: an approximation, its outlines' curves within
+    /// `target` of the flat they are read from. A full round is cut open at its seam, unless the face
+    /// closes over a pole (a dome), which opens at its rim.
+    ///
+    /// # Errors
+    ///
+    /// [`FlattenRefused`]: a face with no outline to open it at, or one that cannot be placed so.
+    fn stretch_face(&self, record: &Brep, face: usize, onto: &FlattenOnto, target: f64) -> Result<StretchedFace, FlattenRefused>;
 
     /// The pieces of `curve` from parameter `span[0]` to `span[1]` over which it is smooth, in
     /// order, each with bounds on its first four derivatives. `None` for a curve whose pieces

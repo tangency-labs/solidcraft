@@ -2,7 +2,8 @@
 //! active sketch, as linked curves that follow the face (#29493, #1431). A flat, cylindrical or
 //! conical face and any other face that is straight one way lie flat exactly; the kernel lays them
 //! (`solidcraft_kernel::developables::flatten_face`), reached through the link's resolution in the
-//! document (`solidcraft_doc::project::face_laid_flat`). A face that curves both ways is refused.
+//! document (`solidcraft_doc::project::face_laid_flat`). A face that curves both ways is refused, or with
+//! `stretch` laid flat with the least stretch, and the reply says how much that is.
 
 use serde_json::Value;
 use solidcraft_sketch::{LinkKind, LinkSource};
@@ -10,7 +11,7 @@ use solidcraft_sketch::{LinkKind, LinkSource};
 use super::sketch_project::one_link;
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction3, str_, vec3};
-use crate::schema::sketch_flatten::{FlattenSurfaceParams, FlattenSurfaceResult};
+use crate::schema::sketch_flatten::{FaceStretch, FlattenSurfaceParams, FlattenSurfaceResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
@@ -27,7 +28,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&FLATTEN_CONTRACT)
 .output(output_schema_for::<FlattenSurfaceResult>)
 .params(concat!(
-    "face: [x,y,z] (a point on a flat, cylindrical or conical face, or another face that is straight one way: an extruded curve), body? (default: the body nearest the point); direction?: [x,y,z] (a direction along the face at the point, which becomes the sketch's x direction; default: the sketch's own x direction stays where it is); inside?: bool (default false: the face as seen from outside the body). The point stays where the sketch plane is nearest it, and lengths, angles and areas are the face's own. A full round of a cylinder or a cone is cut open at its seam. Needs an active sketch: linked curves that follow the face",
+    "face: [x,y,z] (a point on a flat, cylindrical or conical face, or another face that is straight one way: an extruded curve), body? (default: the body nearest the point); direction?: [x,y,z] (a direction along the face at the point, which becomes the sketch's x direction; default: the sketch's own x direction stays where it is); inside?: bool (default false: the face as seen from outside the body); stretch?: bool (default false: a face that curves both ways is refused; true lays it flat with the least stretch and returns `stretch`: {least, most, area} as ratios, 1.02 is 2 % more in the flat). The point stays where the sketch plane is nearest it, and lengths, angles and areas are the face's own. A full round of a cylinder or a cone is cut open at its seam. Needs an active sketch: linked curves that follow the face",
     created_doc!()
 ))];
 
@@ -40,6 +41,22 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(direction3(v).ok_or_else(|| bad(cmd, "`direction` must be a direction [x,y,z]"))?),
     };
     let inside = bool_(p, "inside").unwrap_or(false);
-    let made = one_link(s, cmd, LinkKind::Project, LinkSource::Flattened { body, at, along, inside })?;
-    serde_json::to_value(FlattenSurfaceResult { made, created: None, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    let allowed = bool_(p, "stretch").unwrap_or(false);
+    let src = LinkSource::Flattened { body, at, along, inside, stretch: allowed };
+    // The stretch of the flat as the link will resolve it, from the model the link reads: the one
+    // before the active sketch, in the sketch's frame.
+    let stretch = match super::sketch_store::active(s) {
+        Some(id) if allowed => {
+            let before = s.model.state_before(id);
+            let doc = super::sketch_project::placed_candidate(s, &s.doc);
+            let named: Vec<&str> = src.bodies().into_iter().filter(|b| !b.is_empty()).collect();
+            let st = super::sketch_project::state_for_sketch(s, &doc, id, &before, &named).map_err(|e| bad(cmd, e.to_string()))?;
+            let plane = super::sketch_project::sketch_plane(&doc, id, &st)?;
+            let laid = solidcraft_doc::project::face_laid_flat(&st, &plane, &src).map_err(|e| bad(cmd, e.to_string()))?;
+            laid.stretch.map(|k| FaceStretch { least: k.least, most: k.most, area: k.area })
+        }
+        _ => None,
+    };
+    let made = one_link(s, cmd, LinkKind::Project, src)?;
+    serde_json::to_value(FlattenSurfaceResult { made, stretch, created: None, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }

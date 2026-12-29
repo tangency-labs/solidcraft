@@ -872,7 +872,7 @@ fn link_source_bodies_only(src: &LinkSource) -> bool {
     }
 }
 
-fn sketch_plane(doc: &Document, id: u64, st: &solidcraft_doc::ModelState) -> Result<Plane> {
+pub(super) fn sketch_plane(doc: &Document, id: u64, st: &solidcraft_doc::ModelState) -> Result<Plane> {
     let vals = if sketch_plane_needs_params(doc, id) { doc.evaluation_values() } else { std::collections::BTreeMap::new() };
     sketch_plane_with(doc, &vals, id, st)
 }

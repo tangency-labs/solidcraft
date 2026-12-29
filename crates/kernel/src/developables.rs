@@ -10,7 +10,7 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::brep::{Curve, Curve2, Surface};
 use solidcraft_kernel_api::record::{Seg2, Vec2, Vec3};
 
-pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge, FlatFace, FlattenOnto, FlattenRefused};
+pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge, FlatFace, FlattenOnto, FlattenRefused, StretchedFace};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{Never, unanswered};
@@ -92,6 +92,20 @@ pub fn flatten_face(body: &crate::Body, face: usize, onto: &FlattenOnto, target:
     match which(OpKind::Developables) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.flatten_face(body.record(), face, onto, target),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(FlattenRefused::NoKernel),
+    }
+}
+
+/// Face `face` of `body`, one that may curve both ways, laid flat in a plane with as little stretch as
+/// it takes: an approximation, its outlines' curves within `target` of the flat they are read from.
+///
+/// # Errors
+/// [`FlattenRefused`]: a face with no outline to open it at, or one that cannot be placed so.
+pub fn stretch_face(body: &crate::Body, face: usize, onto: &FlattenOnto, target: f64) -> Result<StretchedFace, FlattenRefused> {
+    match which(OpKind::Developables) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.stretch_face(body.record(), face, onto, target),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(FlattenRefused::NoKernel),
     }

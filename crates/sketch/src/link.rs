@@ -217,7 +217,8 @@ pub enum LinkSource {
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),
     /// `v` (along it) or an explicit direction `[x, y, z]` (as text).
     Iso { body: String, at: Vec3, dir: String },
-    /// The body face through `at` laid flat into the sketch plane without stretch (#29493): the
+    /// The body face through `at` laid flat into the sketch plane (#29493), without stretch where
+    /// it can: the
     /// image of `at` is its foot on the plane, and `along`, a direction on the face there, takes the
     /// sketch's x direction (none: the sketch's own x direction keeps its place, as if the face were
     /// rolled off onto the plane). A full round of a cylinder or a cone is cut open at its seam.
@@ -229,6 +230,10 @@ pub enum LinkSource {
         along: Option<Vec3>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         inside: bool,
+        /// A face that does not lie flat as it is may be stretched to: its flat is then the one
+        /// with the least stretch. Without it such a face is refused.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stretch: bool,
     },
     /// A helix wound on the cylinder or cone face through `at`, about its axis: where it starts
     /// and ends, its turns or pitch and which way it winds are `helix`'s. A 3D curve.
