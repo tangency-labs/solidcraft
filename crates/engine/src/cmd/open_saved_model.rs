@@ -4611,8 +4611,8 @@ mod tests {
     }
 
     /// Two equal half balls on opposite sides of a block, scaled 1.05 times along Y, so both are splines
-    /// of one area. In one body the first ball's trims are a tenth too wide, in the other the
-    /// second's: one round's area grows by what the other's shrinks, and the sums are the same.
+    /// of one area. In one body the first ball's trims are too wide, by 100 mm² of its area, in the
+    /// other the second's: one round grows by what the other shrinks, and the sums are the same.
     /// It is said all the same. A round with none in its place is said to be alone.
     #[cfg(feature = "solidcore")]
     #[test]
@@ -4635,15 +4635,15 @@ mod tests {
         // (the flat sides are splines too, of other areas: a stretched half ball has 1461.070 mm²)
         let rounds: Vec<usize> = (0..good.body.face_count()).filter(|i| (area(good, *i) - 1461.070).abs() < 0.01).collect();
         assert_eq!(rounds.len(), 2);
-        let widened = |face: usize| {
+        let widened = |face: usize, by: f64| {
             let mut record = good.body.record().clone();
             for r#loop in &mut record.faces[face].loops {
                 let Loop::Edges { edges } = r#loop else { panic!("a round without edges") };
                 for used in edges {
                     let mut trim = (*used.pcurve).clone();
                     match &mut trim {
-                        Curve2::Spline { points, .. } => points.iter_mut().for_each(|p| p[0] *= 1.1),
-                        Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter_mut().for_each(|p| p[0] *= 1.1),
+                        Curve2::Spline { points, .. } => points.iter_mut().for_each(|p| p[0] *= by),
+                        Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter_mut().for_each(|p| p[0] *= by),
                     }
                     used.pcurve = trim.into();
                 }
@@ -4652,7 +4652,16 @@ mod tests {
             out.body = solidcraft_kernel::Body::from_record(record).unwrap();
             out
         };
-        let (first, second) = (widened(rounds[0]), widened(rounds[1]));
+        // The area grows with the width, so halving finds the width that adds 100 mm².
+        let grown = |face: usize| {
+            let (mut low, mut high) = (1.0, 1.1);
+            for _ in 0..40 {
+                let by = (low + high) / 2.0;
+                if area(&widened(face, by), face) < area(good, face) + 100.0 { low = by } else { high = by }
+            }
+            widened(face, high)
+        };
+        let (first, second) = (grown(rounds[0]), grown(rounds[1]));
         let [one, two] = [&first, &second].map(|b| [area(b, rounds[0]), area(b, rounds[1])]);
         assert!((one[0] - two[0]).abs() > 1.0 && (one[0] + one[1] - two[0] - two[1]).abs() < 1e-6, "{one:?} {two:?}");
         let said = difference(&first, Some(&second)).unwrap_or_default();
