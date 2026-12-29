@@ -1235,11 +1235,15 @@ impl<'t> Assembly<'t> {
     /// beside a closed form.
     fn loose_forms(&self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], exact: &mut [Vec<Option<Curve2>>]) -> R<bool> {
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
+        let mut uses_by_edge: BTreeMap<u32, usize> = BTreeMap::new();
+        for &(e, _) in edge_loops.iter().flatten() {
+            *uses_by_edge.entry(e).or_default() += 1;
+        }
         let mut loose: BTreeMap<u32, bool> = BTreeMap::new();
         for (pcs, es) in exact.iter().zip(edge_loops) {
             for (_, &(e, _)) in pcs.iter().zip(es).filter(|(pc, _)| pc.is_none()) {
                 if let std::collections::btree_map::Entry::Vacant(slot) = loose.entry(e) {
-                    let seam = edge_loops.iter().flatten().filter(|u| u.0 == e).count() > 1;
+                    let seam = uses_by_edge.get(&e).is_some_and(|n| *n > 1);
                     slot.insert(self.is_loose(e, seam, &on)?);
                 }
             }
@@ -3622,7 +3626,8 @@ fn anchoring_bound(direction: Vec3, from: Vec3, to: Vec3, t0: f64, length: f64) 
 }
 
 /// Whether a spline surface is a curve moved along a vector: of degree 1 in v, its two rows of
-/// control points one vector apart to rounding.
+/// control points one vector apart to rounding: the wall's width's and each coordinate's own, as a
+/// wall far out along x is no less exact in y.
 fn is_swept_wall(surface: &BSurface) -> bool {
     let swept = |v_knots: &[f64], rows: &[Vec<[f64; 4]>]| {
         let step = |row: &Vec<[f64; 4]>| match row.as_slice() {
@@ -3630,8 +3635,15 @@ fn is_swept_wall(surface: &BSurface) -> bool {
             _ => None,
         };
         let (4, Some(d)) = (v_knots.len(), rows.first().and_then(step)) else { return false };
-        let size = rows.iter().flatten().flat_map(|&[x, y, z, w]| [x, y, z].map(|c| (c / w).abs())).fold(0.0, f64::max);
-        rows.iter().all(|row| step(row).is_some_and(|s| s.iter().zip(d).all(|(a, b)| (a - b).abs() <= 1e-14 * size)))
+        let mut boxed = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
+        for &[x, y, z, w] in rows.iter().flatten() {
+            for ([lo, hi], c) in boxed.iter_mut().zip([x / w, y / w, z / w]) {
+                (*lo, *hi) = (lo.min(c), hi.max(c));
+            }
+        }
+        let wide = boxed.iter().map(|[lo, hi]| hi - lo).fold(0.0, f64::max);
+        let off = boxed.map(|[lo, hi]| 1e-14 * (wide + lo.abs().max(hi.abs())));
+        rows.iter().all(|row| step(row).is_some_and(|s| s.iter().zip(d).zip(off).all(|((a, b), off)| (a - b).abs() <= off)))
     };
     match surface {
         BSurface::RationalSpline { v_knots, homogeneous, .. } => swept(v_knots, homogeneous),
