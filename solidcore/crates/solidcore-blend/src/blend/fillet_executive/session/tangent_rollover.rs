@@ -1536,6 +1536,36 @@ fn rolled_end_unbuilt(
 /// The bisection steps of [`rolled_end_unbuilt`] on the ball's radius.
 const LIMIT_BISECTIONS: usize = 40;
 
+/// Whether the ball `solver` traces needs a rim on a side that has none in `rolled`, what each
+/// side alone was found to roll onto: neither side has one, or one rolls onto a sharp rim and the
+/// other contact is not back on its own face then ([`back_on_face`]).
+///
+/// # Errors
+/// Those of [`back_on_face`] and of the copy.
+fn other_stays_off(
+    k: &Kernel,
+    copy: &mut Option<Brep>,
+    target: &Brep,
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    sides: &Sides,
+    rolled: [Option<Rollover>; 2],
+) -> Result<bool> {
+    let (rail, on) = match rolled {
+        [None, None] => return Ok(true),
+        [Some(on), None] => (1, on),
+        [None, Some(on)] => (0, on),
+        [Some(_), Some(_)] => return Ok(false),
+    };
+    if !on.onto_edge {
+        return Ok(false);
+    }
+    let target = copy_of(copy, target)?;
+    Ok(!back_on_face(
+        k, target, solver, inputs, sides, rolled, rail,
+    )?)
+}
+
 /// The faces `solver`'s ball rolls onto across a smooth far edge of the face on each side, the
 /// whole length of its edge, or `None` on a side where it touches its own face.
 ///
@@ -1547,7 +1577,8 @@ const LIMIT_BISECTIONS: usize = 40;
 /// ([`carried`]). The first such edge in the face's edge order is taken. Where both sides roll
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
 /// rolls, unless the one side was a ledge rolled off by a hair: then the other rolls alone.
-/// Two sharp rims are also tried together where neither carries the ball on its own: both
+/// Two sharp rims are also tried together where neither carries the ball on its own, or only one
+/// does and the other contact stays past its face then: both
 /// contacts can lie past their original faces until the ball rests on both rims. A
 /// side whose rail comes onto its own face at one of `joints` (the vertices of the edge another
 /// round of the blend runs on from) does not roll over: its contact lies on its face past the
@@ -1634,11 +1665,20 @@ fn rails_wholly_past(
     // Neither sharp edge need carry the ball while the other contact stays on its face:
     // both contacts can lie past their faces until the ball rests on both edges together.
     // Try those pairs before leaving both sides unrolled. The same fan and section checks
-    // apply, including the tangency margin for a ball carried on two edges.
-    if rims_together && out.iter().all(Option::is_none) && sides.wholly_off.iter().all(|off| *off) {
+    // apply, including the tangency margin for a ball carried on two edges. One edge can also
+    // carry the ball alone while the other contact stays past its face: that is no blend
+    // either, so that edge is tried with those of the other side.
+    if rims_together
+        && sides.wholly_off.iter().all(|off| *off)
+        && other_stays_off(k, &mut copy, target, solver, inputs, &sides, out)?
+    {
         let [first, second] = &sides.candidates;
-        for &a in first.iter().filter(|r| r.onto_edge) {
-            for &b in second.iter().filter(|r| r.onto_edge) {
+        let [on_first, on_second] = out;
+        let fits = |r: &&Rollover, on: Option<Rollover>| {
+            r.onto_edge && on.is_none_or(|on| on.edge == r.edge)
+        };
+        for &a in first.iter().filter(|r| fits(r, on_first)) {
+            for &b in second.iter().filter(|r| fits(r, on_second)) {
                 k.check_cancelled(OP)?;
                 let trial = [Some(a), Some(b)];
                 let on = copy_of(&mut copy, target)?;

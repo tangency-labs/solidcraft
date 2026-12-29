@@ -4828,6 +4828,62 @@ fn a_round_over_a_floor_with_a_blind_boss_hole_keeps_both_outer_rims() {
     }
 }
 
+/// The part of `a_round_past_a_short_wall_saved_by_0_76_0_is_said_and_made_again` with a round of `radius`:
+/// what the fillet command answers, and the volume after it.
+#[cfg(feature = "solidcore")]
+fn round_past_a_short_wall(radius: f64) -> (Result<serde_json::Value, String>, f64) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[4, 0], [0, 0], [0, 4], [-20, 4], [-20, -10], [4, -10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [-30, 0, 28], "length": 60, "width": 30, "height": 30, "operation": "cut", "targets": ["P"]}));
+    let made = s.execute("solid.fillet", &json!({"edges": [[0, 0, 14]], "radius": radius})).map_err(|e| e.to_string());
+    if made.is_ok() {
+        let state = s.model.state();
+        let body = &state.body("P").unwrap().body;
+        assert!(body.shell_count() == 1 && body.validity().is_empty(), "R{radius}: {:?}", body.validity());
+    }
+    (made, volume(&mut s))
+}
+
+/// A wall 4 high stops at 28 along a floor 4 wide and 40 long: `40·24·10 + 28·20·4 = 11840`. Up to a
+/// radius of 4 the round is tangent to both faces and adds `28 r² (1 - π/4)`. From 5 on it rests on both
+/// outer edges and adds 28 times their triangle of 8 less the circle's segment over the chord √32,
+/// `r² (θ - sin θ) / 2`, `θ = 2 asin(√32 / 2r)`.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_round_past_both_rims_stops_at_a_short_walls_end_through_commands() {
+    for (radius, added) in [(3.0, 54.079_663), (5.0, 129.648_354), (6.0, 148.255_888), (8.0, 169.078_408), (12.0, 188.197_045), (20.0, 202.752_988)] {
+        let (made, got) = round_past_a_short_wall(radius);
+        let reply = made.unwrap_or_else(|e| panic!("R{radius}: {e}"));
+        assert!(reply["warning"].is_null(), "R{radius}: {reply}");
+        assert!((got - 11_840.0 - added).abs() < 1e-5, "R{radius}: {got}");
+    }
+}
+
+/// `round-past-a-short-wall-0.76.0.sc` was saved by SolidCraft 0.76.0 (`solidcraft-cli run --save`):
+/// a floor 4 wide and 40 long, a wall 4 high on its first 28, and a radius-8 round at the wall's foot.
+/// The round rests on the floor's outer edge and the wall's top edge, 4√2 apart, so its section is the
+/// triangle of 8 less the circle's segment over that chord: `8 - 32 (θ - sin θ)`, `θ = 2 asin(√2 / 4)`.
+/// It ends with the wall, which leaves `11840 + 28 (8 - 32 (θ - sin θ)) = 12009.0784`. The release made
+/// 12050.6937 without a message. It opens as saved, says that it came out differently, and Undo shows
+/// the round that ends with the wall.
+#[test]
+fn a_round_past_a_short_wall_saved_by_0_76_0_is_said_and_made_again() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-past-a-short-wall-0.76.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 12_050.693_682_2).abs() < 1e-4, "shown as 0.76.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.76.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - 12_009.078_407_6).abs() < 1e-4, "{rebuilt}");
+}
+
 /// `round-past-both-rims-ledge-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`)
 /// from the part above with the radius-8 round. The release kept the round on the floor's plane and cut
 /// it off at the floor's edge: its centre is (3.6, 8) in x,z, tangent to z = 0 and through (-1.2, 1.6),

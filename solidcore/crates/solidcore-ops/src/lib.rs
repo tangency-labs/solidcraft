@@ -185,6 +185,7 @@ pub mod wall_scan;
 #[cfg(test)]
 mod wall_scan_tests;
 
+pub use blend::any_edge_along;
 pub use blend::band_room;
 pub use blend::blend;
 pub use blend::blend_ordered;

@@ -8142,6 +8142,59 @@ fn a_round_past_both_faces_tries_the_two_sharp_rims_together() {
     }
 }
 
+/// A floor 40 mm long whose wall stops at z = 28. In section the foot O = (0, 0) and the outer
+/// edges E = (w, 0), W = (0, h) enclose a triangle of area wh/2, and the chord EW = sqrt(w² + h²)
+/// of the round's circle has the angle theta = 2 asin(EW / (2r)), so the round adds
+/// 28 (wh/2 - r² (theta - sin(theta)) / 2) and ends on the wall's end plane.
+#[test]
+fn a_round_past_both_rims_stops_at_a_short_walls_end() {
+    fixes();
+    let plane = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    for (w, h, radii) in [
+        (4.0_f64, 4.0_f64, [6.0_f64, 8.0, 12.0, 20.0]),
+        (4.0, 5.0, [8.0, 10.0, 12.0, 20.0]),
+        (5.0, 3.0, [10.0, 12.0, 16.0, 20.0]),
+    ] {
+        let points = [
+            (w, 0.0),
+            (0.0, 0.0),
+            (0.0, h),
+            (-20.0, h),
+            (-20.0, -10.0),
+            (w, -10.0),
+        ]
+        .map(|(x, y)| Vec2::new(x, y));
+        let region = Region2 {
+            outer: Loop2::polygon(&points),
+            holes: vec![],
+        };
+        let base = 40.0 * 10.0 * (20.0 + w) + 28.0 * 20.0 * h;
+        for r in radii {
+            let full =
+                extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, 40.0).unwrap();
+            let cut = make_box([-30.0, 0.0, 28.0], [60.0, 30.0, 30.0]).unwrap();
+            let b = boolean(full, cut, BooleanOp::Subtract).unwrap().unwrap();
+            let pick = edge_at(&b, [0.0, 0.0, 14.0]);
+            blend(&b, Blend::Round, &[pick], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("w {w} h {h} r {r}: {e:?}"));
+            let theta = 2.0 * (det::hypot(w, h) / (2.0 * r)).asin();
+            let want = base + 28.0 * (w * h / 2.0 - r * r * (theta - theta.sin()) / 2.0);
+            let got = b.volume(1e-9).unwrap();
+            assert!(
+                (got - want).abs() < 1e-5,
+                "w {w} h {h} r {r}: {got}, not {want}"
+            );
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "w {w} h {h} r {r}: {report}");
+            assert_eq!(b.solid_count().unwrap(), 1, "w {w} h {h} r {r}");
+        }
+    }
+}
+
 /// An L-bracket whose inside faces are both 35 mm long (`40x20x5` joined with `5x20x40`) refuses
 /// a 36 mm concave round with `RailLeavesFace` just below 35 mm (matching
 /// `every-l-bracket-inside-bend-r36-refused`): rolling onto both sharp far edges at once lies

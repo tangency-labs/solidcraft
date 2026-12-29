@@ -646,6 +646,73 @@ pub(crate) fn edge_support_guess(
     Ok(Some(g))
 }
 
+/// The first guesses of a ball's section in the plane through `point` (of the filleted edge)
+/// normal to `normal`, where the ball rolls on an edge on both rails: the ball's own contacts with
+/// the two edges, on each support's fan. `bases` are the edge supports, `guesses` those of
+/// [`edge_support_guess`], which fix where along its edge each support is met. The middles of the
+/// two fans are no start there: with both fans turned alike, both offset points move in one
+/// direction, and the section's equations are singular.
+///
+/// The ball's centre is one of the two points of the plane at the pipes' radius from both edges:
+/// the farther from `point`, which the ball that rolls between the edges leaves outside. `None`
+/// for a support that is no edge support, pipes of two radii, edges a ball of that radius does
+/// not reach across, or where a pipe's drop fails.
+pub(crate) fn edge_pair_guesses(
+    k: &Kernel,
+    bases: [&Surface; 2],
+    (point, normal): (Point3, Vec3),
+    guesses: [Point2; 2],
+) -> Result<Option<[Point2; 2]>> {
+    use crate::surface::surface::SurfaceKind;
+
+    let [SurfaceKind::OffsetSurface(s0), SurfaceKind::OffsetSurface(s1)] = bases.map(Surface::kind)
+    else {
+        return Ok(None);
+    };
+    let radius = s0.offset_distance().abs();
+    if (s1.offset_distance().abs() - radius).abs() > EFF_ZERO * (1.0 + radius) {
+        return Ok(None);
+    }
+    // the edges' points, in the section's plane
+    let [b0, b1] = bases;
+    let [g0, g1] = guesses;
+    let in_plane = |p: Point3| p - normal * (p - point).dot(normal);
+    let p0 = in_plane(b0.evaluate_point(k, g0)?);
+    let p1 = in_plane(b1.evaluate_point(k, g1)?);
+    let half = (p1 - p0) * 0.5;
+    let rise = radius * radius - half.dot(half);
+    let Some((_, across)) = normal.cross(half).length_and_unit() else {
+        return Ok(None);
+    };
+    if rise.is_nan() || rise <= 0.0 {
+        return Ok(None);
+    }
+    let middle = p0 + half;
+    let up = across * rise.sqrt();
+    let centre = if (middle - point).dot(up) < 0.0 {
+        middle - up
+    } else {
+        middle + up
+    };
+    let mut contacts = guesses;
+    for ((contact, base), support) in contacts.iter_mut().zip(bases).zip([s0, s1]) {
+        let domain = base.natural_uv_domain_with_nurb(k)?;
+        let dropped = support
+            .base_surface()
+            .drop_point::<crate::surface::surface::p4::NoObject>(
+                k,
+                centre,
+                &domain,
+                &crate::surface::surface::p5::DropPointOptions::default(),
+            )?;
+        if !dropped.success {
+            return Ok(None);
+        }
+        *contact = dropped.result_uv;
+    }
+    Ok(Some(contacts))
+}
+
 /// The exact section's contacts at edge parameter `t`, converted to the original supports'
 /// UVs. Offsets alone do not identify their crossing: two components can have the same
 /// offsets but different distances from the edge along the faces. Drop the requested
@@ -6103,6 +6170,66 @@ mod tests {
         let c = std::f64::consts::FRAC_1_SQRT_2;
         let off_pt = pipe.evaluate_point(&k, g).unwrap();
         assert!((off_pt - p(-7.0 - 10.0 * c, 0.0, 10.0 + 10.0 * c)).length() < 1e-12);
+    }
+
+    /// A ball of radius 8 on the edges x = 4, y = 0 and x = 0, y = 4, both along z, beside the
+    /// corner of a wall and a floor each 4 long: its centre (c, c) has (c - 4)^2 + c^2 = 64, so
+    /// c = 2 + sqrt(28). A ball of radius 2.5 does not reach across the edges, 4 sqrt(2) apart.
+    #[test]
+    fn a_ball_s_guess_on_two_edges_is_its_own_contact_with_both() {
+        use crate::blend::edge_support::{edge_support, FanReach};
+
+        let k = Kernel::default();
+        let support = |at: [f64; 2], radius: f64| {
+            let [x, y] = at;
+            let line = BSplineCurve::create_line_segment(3, p(x, y, 0.0), p(x, y, 28.0)).unwrap();
+            let ivl = Extent1d::from_min_max(0.0, 1.0);
+            edge_support(
+                &k,
+                &Curve::from(line),
+                ivl,
+                [Vec3::X, Vec3::Y],
+                0.5,
+                radius,
+                1e-9,
+                FanReach::Normals,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let pair = |radius: f64| {
+            let [a, b] = [[4.0, 0.0], [0.0, 4.0]].map(|at| {
+                let e = support(at, radius);
+                let pipe: Surface = crate::surface::offset_surface::OffsetSurface::new(
+                    &k,
+                    e.offset,
+                    e.surface.clone_for_evaluation().unwrap(),
+                    false,
+                    SS_UNKNOWN,
+                )
+                .unwrap()
+                .into();
+                let foot = edge_support_guess(&k, &e.surface, Some(e.fan), p(at[0], at[1], 14.0))
+                    .unwrap()
+                    .unwrap();
+                (e.surface, pipe, foot)
+            });
+            let found =
+                edge_pair_guesses(&k, [&a.0, &b.0], (p(0.0, 0.0, 14.0), Vec3::Z), [a.2, b.2])
+                    .unwrap();
+            found.map(|[g0, g1]| {
+                [
+                    a.1.evaluate_point(&k, g0).unwrap(),
+                    b.1.evaluate_point(&k, g1).unwrap(),
+                ]
+            })
+        };
+
+        let c = 2.0 + 28.0_f64.sqrt();
+        for centre in pair(8.0).unwrap() {
+            assert!((centre - p(c, c, 14.0)).length() < 1e-9, "{centre:?}");
+        }
+        assert!(pair(2.5).is_none());
     }
 
     /// A plane has no edge support guess: the guess is only for a rail rolled onto an edge.

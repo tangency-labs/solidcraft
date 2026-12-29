@@ -172,8 +172,9 @@ pub trait CarryOnOps {
         carried: &Self::Body,
         rounded: &Self::Body,
     ) -> Result<bool, Self::Error>;
-    /// Whether `face` survives in `joined`, by its history where `history` holds, else by where
-    /// it lies.
+    /// Whether `face` survives in `joined` where the blend meets it: by its history where
+    /// `history` holds (the blend's contact line lies on it, [`super::any_edge_along`]), else
+    /// by where it lies.
     ///
     /// # Errors
     /// The application's.
