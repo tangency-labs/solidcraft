@@ -6,7 +6,7 @@ use crate::nurbs::bezier::binomial;
 use crate::nurbs::math::{gamma, CPoint};
 use crate::nurbs::srf_basic::Surface as Patch;
 use crate::surface::implicit::{net_size, rounding_index};
-use cad_geom::interval::box3::{add, boxed, cross, dot, norm, scale, subtract, Box3};
+use cad_geom::interval::box3::{add, boxed, dot, norm, scale, subtract, Box3};
 use cad_geom::interval::{round_up, Ivl};
 
 // Dimensionless comparison of repeated knot-insertion weights, not a length tolerance.
@@ -181,6 +181,61 @@ fn bounds(frames: &[Frame]) -> Option<Ivl> {
     radii.is_finite().then_some(radii)
 }
 
+/// A circle swept obliquely gives an ellipse in a cut normal to the path.
+/// Bound the angle between the centre tangent and the section normal on
+/// the entire span. A loss of r (1 - cos(angle)) must fit in the tolerance.
+fn normal_sections(frames: &[Frame], radii: Ivl, tol: f64) -> Option<()> {
+    let n = frames.len().checked_sub(1)?;
+    let chord = subtract(frames.last()?.centre, frames.first()?.centre);
+    let length = norm(chord);
+    if !(length.lo > tol && radii.lo > tol) {
+        return None;
+    }
+    let along = chord.map(|v| v / length);
+    // sin²(angle) <= e (2 - e) implies 1 - cos(angle) <= e.
+    let e = Ivl::from(tol) / Ivl::from(radii.hi);
+    let limit = Ivl::from(radii.lo) * (e * (Ivl::from(2.0) - e)).sqrt();
+
+    // Include the binomial in each coefficient, leaving the nonnegative
+    // basis t^k (1-t)^(degree-k). For centre C = P/W, the numerator
+    // D = P'W - PW' of C' has degree 2n-2. Pairing i < j gives the
+    // difference of centres times (j-i) at index i+j-1.
+    let weights = frames
+        .iter()
+        .enumerate()
+        .map(|(i, f)| Some(f.weight * Ivl::from(binomial(n, i).ok()?)))
+        .collect::<Option<Vec<_>>>()?;
+    let mut tangent = vec![boxed([0.0; 3]); (2 * n).checked_sub(1)?];
+    let controls = frames.iter().zip(&weights).enumerate();
+    for (i, (a, &wa)) in controls.clone() {
+        for (j, (b, &wb)) in controls.clone().skip(i + 1) {
+            let w = (wa * wb).mul_f64((j - i) as f64);
+            let d = tangent.get_mut(i + j - 1)?;
+            *d = add(*d, scale(subtract(b.centre, a.centre), w));
+        }
+    }
+
+    // For section axes X,Y, |(D·X, D·Y)| >= radii.lo |D| sin(angle).
+    // The projection along the chord is a lower bound on |D|. Multiply
+    // both sides of the test by W and compare matching coefficients.
+    // The triangle inequality then proves the bound for every t.
+    for k in 0..tangent.len() + n {
+        let [mut x, mut y, mut speed] = [Ivl::from(0.0); 3];
+        for (i, (f, &w)) in controls.clone().take(k + 1) {
+            if let Some(&d) = tangent.get(k - i) {
+                let v = scale(d, w);
+                x = x + dot(v, f.x);
+                y = y + dot(v, f.y);
+                speed = speed + dot(v, along);
+            }
+        }
+        if !(speed.is_positive() && (x.square() + y.square()).sqrt().hi <= (speed * limit).lo) {
+            return None;
+        }
+    }
+    Some(())
+}
+
 fn across(patches: &[Vec<Patch>], along_u: bool, tol: f64, slack: f64) -> Option<Ivl> {
     let (rows, cols) = (patches.len(), patches.first()?.len());
     let (arcs, spans) = if along_u { (rows, cols) } else { (cols, rows) };
@@ -225,20 +280,13 @@ fn across(patches: &[Vec<Patch>], along_u: bool, tol: f64, slack: f64) -> Option
                 }
                 frames.push(f);
             }
-            // A family of arcs sliding in their own plane is a flat face.
-            let first = frames.first()?;
-            let normal = cross(first.x, first.y);
-            if !frames.iter().any(|f| {
-                dot(subtract(f.centre, first.centre), normal).mig() > norm(normal).mul_f64(tol).hi
-            }) {
-                return None;
-            }
             let span = bounds(&frames)? + Ivl::new(-slack, slack);
             low = low.min(span.lo);
             high = high.max(span.hi);
             if round_up(high - low) > tol {
                 return None;
             }
+            normal_sections(&frames, span, tol)?;
             previous = Some(frames);
         }
     }
@@ -296,30 +344,46 @@ mod tests {
     }
 
     // A circular arc with half-angle cosine 3/5 raised from quadratic to
-    // cubic in homogeneous space. Carry it along a curved cubic spine.
-    fn strip(radii: [f64; 4], transpose: bool, stretch: f64, rise: f64) -> Patch {
-        let arc = [
-            (-0.8, 0.6, 1.0),
-            (-0.8 / 3.0, 2.6 / 3.0, 2.2 / 3.0),
-            (0.8 / 3.0, 2.6 / 3.0, 2.2 / 3.0),
-            (0.8, 0.6, 1.0),
-        ];
+    // cubic in homogeneous space.
+    const ARC: [(f64, f64, f64); 4] = [
+        (-0.8, 0.6, 1.0),
+        (-0.8 / 3.0, 2.6 / 3.0, 2.2 / 3.0),
+        (0.8 / 3.0, 2.6 / 3.0, 2.2 / 3.0),
+        (0.8, 0.6, 1.0),
+    ];
+
+    fn cubic(transpose: bool, pole: impl Fn(f64, f64, f64, usize) -> CPoint) -> Patch {
         let mut net = vec![vec![CPoint::ZERO; 4]; 4];
-        for (i, (x, y, w)) in arc.into_iter().enumerate() {
-            for (j, r) in radii.into_iter().enumerate() {
-                let t = j as f64;
+        for (i, (x, y, w)) in ARC.into_iter().enumerate() {
+            for j in 0..4 {
                 let (u, v) = if transpose { (j, i) } else { (i, j) };
-                net[u][v] = CPoint::new(x * r + w * t * t, y * r * stretch, w * t * rise, w);
+                net[u][v] = pole(x, y, w, j);
             }
         }
         let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
         Patch::new(net, 3, 3, knots.clone(), knots).unwrap()
     }
 
+    fn strip(radii: [f64; 4], stretch: f64) -> Patch {
+        cubic(false, |x, y, w, j| {
+            CPoint::new(x * radii[j], y * radii[j] * stretch, w * j as f64 * 4.0, w)
+        })
+    }
+
+    fn bend(transpose: bool) -> Patch {
+        // The centre runs on a circle of radius 20 in XZ. The section
+        // spans its radial direction and Y, both normal to the tangent.
+        cubic(transpose, |x, y, w, j| {
+            let (s, c, q) = ARC[j];
+            let radial = 20.0 * w + 6.35 * x;
+            CPoint::new(radial * c, 6.35 * y * q, radial * s, w * q)
+        })
+    }
+
     #[test]
     fn raised_arc_on_a_curved_spine_in_either_direction() {
         for transpose in [false, true] {
-            let patch = strip([6.35; 4], transpose, 1.0, 4.0);
+            let patch = bend(transpose);
             let r = radius(&[vec![patch]], 1e-6).unwrap();
             assert!((r - 6.35).abs() < 1e-10);
         }
@@ -327,22 +391,22 @@ mod tests {
 
     #[test]
     fn equal_end_and_middle_radii_do_not_prove_constancy() {
-        let varying = strip([6.35, 6.45, 6.25, 6.35], false, 1.0, 4.0);
+        let varying = strip([6.35, 6.45, 6.25, 6.35], 1.0);
         assert_eq!(radius(&[vec![varying]], 1e-6), None);
-        let first = strip([6.35; 4], false, 1.0, 4.0);
-        let last = strip([6.36; 4], false, 1.0, 4.0);
+        let first = strip([6.35; 4], 1.0);
+        let last = strip([6.36; 4], 1.0);
         assert_eq!(radius(&[vec![first, last]], 1e-6), None);
     }
 
     #[test]
     fn reject_twisted_cubics_and_bad_weights() {
-        let mut twisted = strip([6.35; 4], false, 1.0, 4.0);
+        let mut twisted = strip([6.35; 4], 1.0);
         // Opposite errors cancel at the middle of the arc.
         twisted.cpt_mut(1, 2).unwrap().z += 0.01;
         twisted.cpt_mut(2, 2).unwrap().z -= 0.01;
         assert_eq!(radius(&[vec![twisted]], 1e-6), None);
         for weight in [0.0, -1.0, f64::NAN] {
-            let mut bad = strip([6.35; 4], false, 1.0, 4.0);
+            let mut bad = strip([6.35; 4], 1.0);
             bad.cpt_mut(1, 2).unwrap().w = weight;
             assert_eq!(radius(&[vec![bad]], 1e-6), None);
         }
@@ -350,11 +414,13 @@ mod tests {
 
     #[test]
     fn reject_ellipses_flat_sweeps_and_arcs_that_do_not_join() {
-        let ellipse = strip([6.35; 4], false, 1.01, 4.0);
-        let flat = strip([6.35; 4], false, 1.0, 0.0);
+        let ellipse = strip([6.35; 4], 1.01);
+        let flat = cubic(false, |x, y, w, j| {
+            CPoint::new(6.35 * x + w * (j * j) as f64, 6.35 * y, 0.0, w)
+        });
         assert_eq!(radius(&[vec![ellipse]], 1e-6), None);
         assert_eq!(radius(&[vec![flat]], 1e-6), None);
-        let arc = || vec![strip([6.35; 4], false, 1.0, 4.0)];
+        let arc = || vec![strip([6.35; 4], 1.0)];
         assert_eq!(radius(&[arc(), arc()], 1e-6), None);
     }
 
@@ -368,7 +434,7 @@ mod tests {
     #[test]
     fn cubic_section_on_a_quartic_spine_in_either_direction() {
         for transpose in [false, true] {
-            let cubic = strip([6.35; 4], transpose, 1.0, 4.0);
+            let cubic = bend(transpose);
             let dir = if transpose {
                 Direction::U
             } else {
@@ -406,6 +472,54 @@ mod tests {
             vec![0.0, 0.0, 1.0, 1.0],
         )
         .unwrap()
+    }
+
+    fn loft(radius: f64, shift: f64, rise: f64) -> Patch {
+        let mut loft = arc(radius, 0.0, 0.0, 0.0);
+        for i in 0..=2 {
+            let p = loft.cpt_mut(i, 1).unwrap();
+            p.x += shift * p.w;
+            p.z = rise * p.w;
+        }
+        loft
+    }
+
+    #[test]
+    fn a_slanted_loft_has_no_round_radius() {
+        // A normal section has semiaxes 5.353 and 5.353 / sqrt(2).
+        assert_eq!(measure(loft(5.353, 13.514, 13.514), 1e-6), None);
+    }
+
+    #[test]
+    fn tilt_is_limited_by_the_loss_in_radius() {
+        // 5 (1 - 1/sqrt(1 + shift²)) is about 0.625e-6 and 2.5e-6 mm.
+        let r = measure(loft(5.0, 0.0005, 1.0), 1e-6).unwrap();
+        assert!((r - 5.0).abs() < 1e-10);
+        assert_eq!(measure(loft(5.0, 0.001, 1.0), 1e-6), None);
+    }
+
+    #[test]
+    fn parallel_circles_on_a_bent_path_are_not_normal_sections() {
+        for transpose in [false, true] {
+            let skew = cubic(transpose, |x, y, w, j| {
+                let t = j as f64;
+                CPoint::new(x * 6.35 + w * t * t, y * 6.35, w * t * 4.0, w)
+            });
+            assert_eq!(measure(skew, 1e-6), None);
+        }
+    }
+
+    #[test]
+    fn normal_sections_at_the_ends_and_midpoint_do_not_prove_the_whole_span() {
+        // Lateral shift 6t²(1-t)²: the tangent is perpendicular to the
+        // section at both ends and the midpoint, but not in between.
+        let straight = strip([6.35; 4], 1.0);
+        let mut bent = elevate_degree(&straight, 1, Direction::V).unwrap();
+        for i in 0..=3 {
+            let p = bent.cpt_mut(i, 2).unwrap();
+            p.x += p.w;
+        }
+        assert_eq!(measure(bent, 1e-6), None);
     }
 
     #[test]
