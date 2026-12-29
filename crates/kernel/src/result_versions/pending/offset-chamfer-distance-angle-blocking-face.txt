@@ -1,0 +1,1 @@
+offset: a distance-and-angle chamfer put back after moving faces checks the face that is in the way, not the other one (#35661)
