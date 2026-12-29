@@ -298,7 +298,12 @@ square to the path. Beside a curve they are still cut on the plane that halves t
 a message, in these cases: an ellipse or a spline, a side whose lines and arcs join slightly out of
 tangent within the profile's reach of the corner, a twisted or scaled sweep, a sweep with guide
 rails, a surface sweep and a profile that reaches the centre of an arc. On the inside of the corner
-such a sweep can lose a little volume.
+such a sweep can lose a little volume. A surface sweep cuts only the walls beside the corner, and
+keeps those further on where the path curves back across that plane. For a profile drawn square
+to the path, along lines and arcs in the corner's plane: where an arc just past the corner bends
+back toward that plane before the whole profile is past it, the walls beside the corner and those
+further on can't be told apart on that plane, so the surface sweep is refused and says where. A
+wider arc there, or Sweep, makes it.
 
 Editing an extrusion retains its signed distances, From/To Object inputs, taper expressions
 and explicit body targets. Revolve edits retain world, sketch, explicit-line and model-edge or face axes, both
@@ -825,9 +830,11 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   section off.
 - Click a cut face to select it, together with other faces if you like: the view's corner shows
   its area and perimeter when it shows measurements, **Measure** takes it, and **Look At** faces
-  it. Each separate piece of the cut is a cut face of its own. It is not a face of the body, so
-  tools that change faces don't take it, and it is let go when its plane moves or is hidden. Cut
-  faces of mesh bodies can't be selected.
+  it. Each separate piece of the cut is a cut face of its own. Once the pointer was on a cut face,
+  its edges and corners can be clicked too, so **Measure** gives the distance between two points
+  or edges of the cut. None of these belong to the body, so tools that change faces or edges don't
+  take them, and they are let go when their plane moves or is hidden. Cut faces of mesh bodies
+  can't be selected.
 - **Look At** faces a cut squarely from its open side, centred on what the plane cuts, and from
   the other side when asked again. Click the section's row in the browser and press Ctrl+8 or the
   button, or choose it in the row's menu; in the cut face's menu it is **Look At Section**. A
