@@ -21641,7 +21641,7 @@ mod tests {
         };
 
         for (cmd, params, want) in [
-            ("solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 2}), 4800.0 - 80.0 / 3.0 + 40.0 * 0.8_f64.acos()),
+            ("solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 2}), 4800.0 - 80.0 / 3.0 + 40.0 * 0.8_f64.det_acos()),
             ("solid.chamfer", json!({"edges": [[0, 0, 10]], "distance": 2}), 4800.0 - 80.0 + 80.0 * 0.9_f64.sqrt()),
         ] {
             let mut s = build(true);
