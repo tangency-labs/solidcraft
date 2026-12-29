@@ -34,6 +34,12 @@
   const LOCAL_PREFIXES = [`${CHANNEL ? `${CHANNEL}:` : ""}solidcraft.file.`];
   const RECOVERY = ["recovery.sc", "recovery.solidcraft"];
   const RECOVERY_META = "recovery.json";
+  /**
+   * Unsaved work kept for the next visit (apps/solidcraft-web/src/keep.rs): `keep-<id>.sc` and, with
+   * the design's name, `keep-<id>.json`, the id being `<page>-<number>`.
+   */
+  const KEPT = /^keep-(?=[^.]{1,64}\.)([A-Za-z0-9-]+-[A-Za-z0-9]*)\.(sc|json)$/;
+  const MAX_META_BYTES = 1024 * 1024;
   /** Everything else in this site's local storage belongs to the documentation. */
   const SETTINGS = ["solidcraft.prefs", "solidcraft.webgl", "egui_memory_ron"];
 
@@ -121,22 +127,29 @@
     }
   }
 
+  /** The design's name in the metadata of unsaved work, or "" when it can't be told. */
+  async function nameIn(meta) {
+    if (!meta || meta.blob.size >= MAX_META_BYTES) return "";
+    return meta.blob.text().then((t) => String(JSON.parse(t).name ?? "")).catch(() => "");
+  }
+
   /**
    * What the app would show or recover: the autosave counts when it's the one the app would
-   * offer, which takes its recovery.json too (files.rs `start`).
+   * offer, which takes its recovery.json too (files.rs `start`). `unsaved` is the design's name for
+   * unsaved work of either kind, else null.
    */
   async function listing() {
     const files = await storedFiles();
     const meta = files.get(RECOVERY_META);
     const autosave = meta ? (RECOVERY.find((name) => files.has(name)) ?? null) : null;
-    let autosaveName = "";
-    if (autosave && meta.blob.size < 1024 * 1024) {
-      autosaveName = await meta.blob.text().then((t) => JSON.parse(t).name ?? "").catch(() => "");
-    }
+    const autosaveName = autosave ? await nameIn(meta) : "";
     const entries = new Map();
     for (const [name, file] of files) {
       if (name === RECOVERY_META || (RECOVERY.includes(name) && name !== autosave)) continue;
-      entries.set(name, { name, ...file, autosave: name === autosave, autosaveName: name === autosave ? String(autosaveName) : "" });
+      const kept = KEPT.exec(name);
+      if (kept?.[2] === "json") continue;
+      const unsaved = kept ? await nameIn(files.get(`keep-${kept[1]}.json`)) : name === autosave ? autosaveName : null;
+      entries.set(name, { name, ...file, autosave: name === autosave, autosaveName: name === autosave ? autosaveName : "", unsaved });
     }
     return entries;
   }
@@ -223,7 +236,7 @@
     document.getElementById("table").hidden = false;
     const rows = document.getElementById("rows");
     for (const entry of entries) {
-      const shown = entry.autosave ? `${(entry.autosaveName || "Untitled").replace(/[\\/]/g, "-")} (unsaved work).sc` : entry.name;
+      const shown = entry.unsaved !== null ? `${(entry.unsaved || "Untitled").replace(/[\\/]/g, "-")} (unsaved work).sc` : entry.name;
       const row = rows.insertRow();
       row.insertCell().textContent = shown;
       const sizeCell = row.insertCell();
