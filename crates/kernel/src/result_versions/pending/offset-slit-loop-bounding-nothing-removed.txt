@@ -1,0 +1,1 @@
+offset: a shell, thicken or offset whose boolean leaves a zero-area inner loop whose edges bound no other face goes on without it, and may build where it was refused (#38928)

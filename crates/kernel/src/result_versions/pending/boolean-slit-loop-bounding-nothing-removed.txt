@@ -1,0 +1,1 @@
+boolean: a union, intersection or difference drops a zero-area inner loop whose edges bound no other face, with the edges and vertices it leaves unused; such a body failed the check, so only a design saved with the check off held one (#38928)
