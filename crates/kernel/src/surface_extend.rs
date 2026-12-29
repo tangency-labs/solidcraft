@@ -1221,6 +1221,12 @@ fn law(body: &Body, at: &[Vec3], count: usize, angle: f64, distance: f64) -> Res
 /// takes only the failures named so as folds): one that folds over itself or runs into itself, one whose corners
 /// cut a strip away, and one so near the fold its far edge has a piece shrunk under the
 /// resolution, which scx's region refuses rather than folds.
+///
+/// Only an extension up to a target asks this. The length there is the search's own, never one the
+/// user typed, and a strip is taken only where the target cuts it along the whole of the picked
+/// edges ([`keeps_far_edge`], and for a body the stop's own answer), so a shorter one that builds
+/// ends where the user asked; one that falls short anywhere is refused. A typed distance goes to
+/// [`law`] once and is refused, never shortened.
 fn strip_folds(e: &KernelError) -> bool {
     match e.peeled() {
         KernelError::Invalid(m) => ["fold over itself", "run into itself", "cut a strip away entirely"].iter().any(|why| m.contains(why)),
@@ -1281,7 +1287,11 @@ fn law_up_to_tools(body: &Body, at: &[Vec3], edges: &BTreeSet<usize>, angle: f64
         }
         Ok(Some((long, cut, tol)))
     };
-    let folded = || KernelError::Invalid("the strip would fold over itself before it reaches the face it extends up to: use a smaller angle".into());
+    let folded = || {
+        KernelError::Invalid(
+            "the strip would fold over itself or run into itself before it reaches the face it extends up to: use a smaller angle".into(),
+        )
+    };
     // Any failure but a fold is told as it is, wherever the search meets it.
     let (long, cut, tol) = match scx_surface::ruled_strip::up_to_target(first, longest, attempt, |e| refused_as(e, strip_folds, Refused::Ends))? {
         Reach::Cut(cut) => cut,
@@ -1409,9 +1419,9 @@ fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>) -> Result<T> {
         (Reach::Cut(cut), _) => Ok(cut),
         (_, Some(e)) => Err(e),
         (Reach::Missed, None) => Err(never_meets()),
-        (Reach::Folded, None) => {
-            Err(KernelError::Invalid("the strip would fold over itself before it reaches the body it extends up to: use a smaller angle".into()))
-        }
+        (Reach::Folded, None) => Err(KernelError::Invalid(
+            "the strip would fold over itself or run into itself before it reaches the body it extends up to: use a smaller angle".into(),
+        )),
     }
 }
 
@@ -2642,6 +2652,19 @@ mod tests {
         let want = 2.0 * length - 2.0 * 60f64.to_radians().det_sin() * (PI + 2.0 * 0.5f64.det_atan());
         assert!((covers(&out) - want).abs() < 1e-2, "{} for {want}", covers(&out)); // (measured on meshes)
         assert!((measure(&out).unwrap().bbox.max.z - 26.0).abs() < 1e-6, "{:?}", measure(&out).unwrap().bbox);
+        // Up to a slab over the whole wall, z 26 to 27: its underside stops the strip there too.
+        let slab = |z: f64| crate::box_solid(Vec3::new(-20.0, -10.0, z), Vec3::new(20.0, 30.0, 27.0)).unwrap();
+        let out = extend_surface(&wall, &top, &law(into, ExtendLimit::UpToBody(&slab(26.0)))).unwrap();
+        assert!((covers(&out) - want).abs() < 1e-2, "{} for {want}", covers(&out)); // (measured on meshes)
+        // A strip that clears itself rises to 25 + 2.58 / 2 = 26.29 at most. The line z = 26.2 + x / 15
+        // lies lower on the left (25.8 at x = -6) and higher on the right (26.6 at x = 6), so a shorter
+        // strip meets it at one end only: refused, never left short there. So is a slab at z = 26.4.
+        let slant = vec![Seg2::Line { a: v(-30.0, 24.2), b: v(30.0, 28.2) }];
+        let slant = SplitTool::Curves { plane: xz, curves: vec![slant], along: None, one_curve: Vec::new() };
+        for limit in [ExtendLimit::UpTo(&slant), ExtendLimit::UpToBody(&slab(26.4))] {
+            let e = extend_surface(&wall, &top, &law(into, limit)).expect_err("short of the target").to_string();
+            assert!(e.contains("run into itself before it reaches"), "{e}");
+        }
     }
 
     /// The pin's part of [`a_law_extension_up_to_a_target_short_of_a_fold_or_far_out`] over a
