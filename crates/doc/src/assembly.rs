@@ -2636,6 +2636,19 @@ impl crate::CapturedOccurrenceMove {
     }
 }
 
+/// The value of `e`, which the timeline keeps for degree of freedom `i` of a joint. The joint holds
+/// the same expression, so it is read as the joint reads it ([`crate::joints::expressed`]): a bare
+/// number is a millimetre, even when `vals` carries the design's unit (#43120).
+pub(crate) fn recorded_joint_value(
+    vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+    joint: crate::joints::JointKind,
+    i: usize,
+    e: &str,
+) -> Result<f64> {
+    let kind = if joint.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+    crate::expr::eval_with(e, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
+}
+
 /// Evaluate any parameter expressions on a [`crate::CapturedJoint`] against `vals`, updating its
 /// resolved DOF values while leaving non-expressed DOFs unchanged.
 pub fn eval_captured_joint(
@@ -2650,8 +2663,7 @@ pub fn eval_captured_joint(
         let dofs = joint.kind.dofs();
         for (i, expr) in out.exprs.iter_mut().enumerate().take(dofs.len()) {
             let Some(e) = expr.as_deref() else { continue };
-            let kind = if joint.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
-            let v = crate::eval::val(vals, e, kind)?;
+            let v = recorded_joint_value(vals, joint.kind, i, e)?;
             if !v.is_finite() || v.abs() >= 1e9 {
                 return Err(DocError::Invalid(format!("captured joint {} expression `{e}` is out of range", joint.name)));
             }
