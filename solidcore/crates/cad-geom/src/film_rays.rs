@@ -117,6 +117,9 @@ mod tests {
         r.up[1] = f64::NAN;
         assert!(!r.misses(b, [10, 10], [0, 0, 1, 1]));
     }
+
+    // Replay the scalar f32 primary shader at a grid of subpixel locations
+    // including the complete tile boundary. Compare to the original slabs.
     #[test]
     fn empty_tiles_rotated_frusta_keep_all_sampled_root_crossings() {
         let bounds = [[-0.63, -0.19, -0.23], [0.52, 0.36, 0.41]];

@@ -164,7 +164,4 @@ mod tests {
             assert!(root.empty(&changed, 1).is_none(), "{slot}");
         }
     }
-
-    // Replay the scalar f32 primary shader at a grid of subpixel locations
-    // including the complete tile boundary. Compare to the original slabs.
 }
