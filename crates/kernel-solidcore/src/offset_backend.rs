@@ -17,6 +17,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
+use solidcore_record::brep::Surface;
 use solidcraft_smlib::history::Order;
 use solidcraft_smlib::{Brep, Error as SmError, ShellRules};
 
@@ -1305,10 +1306,26 @@ pub(crate) fn draft<'a>(b: &Body, faces: impl Into<Draft<'a>>, neutral: &solidco
     b.require_brep(DRAFT)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = match faces.into() {
-        Draft::At(at) => picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?,
+        Draft::At(at) => whole_round_walls(b, &sb, order.as_ref(), picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?)?,
         Draft::Numbered(faces) => numbered(b, &sb, order.as_ref(), faces)?,
     };
     draft_picked(b, &sb, order, picked, neutral, pull, normal, angle)
+}
+
+/// `picked`, with every curved face picked made whole: the pieces on its surface joined to it, as a
+/// round wall is stored split at its seam, so one point tilts the whole wall (#42979). A flat face
+/// stays as picked, and so do the pieces of a face split on purpose.
+fn whole_round_walls(b: &Body, sb: &Brep, order: Option<&Order>, picked: PickedFaces) -> Result<PickedFaces> {
+    let faces = &b.record().faces;
+    let curved: Vec<usize> = picked
+        .input
+        .iter()
+        .copied()
+        .filter(|&f| faces.get(f).is_some_and(|face| !matches!(face.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. })))
+        .collect();
+    let mut whole = picked.input.clone();
+    whole.extend(crate::offset::with_same_surface(b, &curved).into_iter().filter(|f| !picked.input.contains(f)));
+    if whole.len() == picked.input.len() { Ok(picked) } else { numbered(b, sb, order, &whole) }
 }
 
 /// Which faces [`draft`] tilts.

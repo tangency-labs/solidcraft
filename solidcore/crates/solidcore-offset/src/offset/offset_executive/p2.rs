@@ -3281,6 +3281,13 @@ impl OffsetExecutive {
                 (BTreeMap::new(), BTreeMap::new())
             };
 
+            // (solidcraft#39040) the walls that turn on round their axis, while the relations tell
+            // which faces were made of them
+            let grown = if moved_skin.is_empty() {
+                Vec::new()
+            } else {
+                self.grown_walls(original)?
+            };
             // (not upstream, solidcraft#35926) where the vertices stood before the merge
             let before_merge = match self.offset_brep() {
                 Some(offset) if self.shell_cavity => Some(vertex_balls(offset)?),
@@ -3452,7 +3459,11 @@ impl OffsetExecutive {
                 // (not upstream) the outer skin did not close and was dropped, and the hollows
                 // of the body or its other pieces were kept as the body: refused as the same skin
                 // alone is (not one that closed and lies inside another piece's material now)
-                if !dropped && super::breakthrough::moved_skin_lost(&result, &moved_skin)? {
+                // (solidcraft#39040) nor is a body without a wall that closed on itself
+                if !dropped
+                    && (self.closed_wall_lost(kernel, &grown, &result)?
+                        || super::breakthrough::moved_skin_lost(&result, &moved_skin)?)
+                {
                     let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                     return Err(SolidError::offset(
                         OP_EXTENDED,
@@ -4216,12 +4227,12 @@ impl OffsetExecutive {
                             None => return Ok(false),
                         },
                     };
-                    let extended = match super::reach::carried_on_by_margin(k, wall, margin, round)
-                    {
-                        Ok(extended) => extended,
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        Err(_) => return Ok(false),
-                    };
+                    let extended =
+                        match super::reach::carried_on_by_margin(k, wall, margin, round, &[]) {
+                            Ok(extended) => extended,
+                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                            Err(_) => return Ok(false),
+                        };
                     let Some(on) = nearest_on(k, &extended, foot)? else {
                         return Ok(false);
                     };
@@ -4908,9 +4919,11 @@ impl OffsetExecutive {
                 )? {
                     self.collapsed_faces.push(id);
                     self.eliminated_strips.insert(id, mitred.rails);
-                    for v in mitred.ends {
-                        self.known_ends.insert(v, mitred.foot);
+                    for (floor, upright) in mitred.ends {
+                        self.known_ends.insert(floor, mitred.foot);
+                        self.known_ends.insert(upright, mitred.top);
                     }
+                    self.mitre_feet.push(mitred.foot);
                     return Ok(());
                 }
             }
@@ -5496,7 +5509,7 @@ impl OffsetExecutive {
                 // Face-owned surfaces use the caller's result-arena identities.
                 let margin = self.offset_extension_margin(id);
                 let extension = self
-                    .get_create_extended_surface(kernel, key.key.0, surface, margin)?
+                    .extended_offset_face(kernel, key.key.0, id, surface, margin)?
                     .clone();
                 let extension_domain = extension.natural_uv_domain_with_nurb(kernel)?;
                 let extension_trims = if self.has_thread_reach()
@@ -6286,6 +6299,11 @@ pub struct SimpleShell {
 /// cancelled; the last retry's own refusal follows its message, so a reader sees how far the
 /// retry got (#22792).
 ///
+/// (not upstream, solidcraft#43041) A closed shell whose inset the merge left open, and that the
+/// full check refuses, is made again with the seams turned clear too: where a seam's end moves off
+/// the rim of an off-centre reducer, the shell closes over what the merge left there. The first
+/// one stands where the second is refused or fails the check as well.
+///
 /// Where all of these are refused and open faces are pieces of one surface, which the shell
 /// joins (`open_splits`), they are made again with the pieces kept apart: walls whose insets
 /// meet each other before they reach the opening (a block open at a round along its edge) build
@@ -6324,8 +6342,7 @@ pub fn shell_brep_simple_reporting(
         return shell_trying_splits(kernel, original, options, faces);
     }
     kernel.closed_ledges.leave_out(false);
-    // (a shell with no face open is refused past the upright rounds either way)
-    if options.offset.extend_convex_edges && !faces.is_empty() {
+    if options.offset.extend_convex_edges {
         let mut seams = SeamReport::default();
         let mitred =
             with_foot_corners(kernel, original, options.offset.distance, faces, |k, b| {
@@ -6542,20 +6559,28 @@ fn shell_trying_clearances(
     splits: OpenSplits,
 ) -> Result<SimpleShell> {
     use crate::offset::shell_seams::Clearance;
-    let refused = {
-        let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
-        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
-            // (#24729) An offset face whose trims cannot be implanted refuses the shape this
-            // shell made, not the source: the retries make theirs from the source again.
-            Err(e @ SolidError::FaceTrimsUnavailable { .. }) => {
-                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
-                Failure::new(OP_SHELL, OffsetFailure::Unsound { what })
-                    .caused_by(e)
-                    .into_error()
-            }
-            Err(e) if !e.is_unported_or_cancelled() => e,
-            r => return r,
+    let _ = kernel.open_insets.take();
+    let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
+    let first = shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits);
+    let left_open = kernel.open_insets.take();
+    let refused = match first {
+        // (#24729) An offset face whose trims cannot be implanted refuses the shape this
+        // shell made, not the source: the retries make theirs from the source again.
+        Err(e @ SolidError::FaceTrimsUnavailable { .. }) => {
+            let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+            Failure::new(OP_SHELL, OffsetFailure::Unsound { what })
+                .caused_by(e)
+                .into_error()
         }
+        Err(e) if !e.is_unported_or_cancelled() => e,
+        Ok(made) if left_open && fails_the_check(kernel, original, &made.shell)? => {
+            return match shell_with_rim_clearance(kernel, original, options, faces, splits) {
+                Ok(Ok(again)) if !fails_the_check(kernel, original, &again.shell)? => Ok(again),
+                Err(e) if e.is_cancelled() => Err(e),
+                _ => Ok(made),
+            };
+        }
+        r => return r,
     };
     match shell_with_rim_clearance(kernel, original, options, faces, splits) {
         Ok(Ok(shell)) => Ok(shell),
@@ -6563,6 +6588,26 @@ fn shell_trying_clearances(
         Ok(Err(Some(retry))) => Err(refused.with_retry("with the seams turned clear", retry)),
         _ => Err(refused),
     }
+}
+
+/// Whether the full check finds faults in the shell `made` that `original` does not have. A check
+/// that cannot run finds none.
+///
+/// # Errors
+///
+/// A cancellation of a check; those of copying the bodies.
+fn fails_the_check(kernel: &mut Kernel, original: &Brep, made: &Brep) -> Result<bool> {
+    let mut check = |b: &Brep| -> Result<_> {
+        let mut copy = b.clone_standing_for_self()?;
+        match standing(kernel, &mut copy) {
+            Err(e) if e.is_cancelled() => Err(e),
+            checked => Ok(checked.ok()),
+        }
+    };
+    let Some(found) = check(made)?.filter(|s| s.check.failures().next().is_some()) else {
+        return Ok(false);
+    };
+    Ok(check(original)?.is_none_or(|had| !found.check.failures_beyond(&had.check).is_empty()))
 }
 
 /// Try the cone and cylinder rim clearance first so a shell it can already build keeps
@@ -8319,6 +8364,84 @@ mod tests {
         assert!(foot_arcs(&mut k, &b, 3.5, &[]).unwrap().is_empty());
         let leaning = turned(b, &mut k);
         assert!(foot_arcs(&mut k, &leaning, 3.6, &[]).unwrap().is_empty());
+    }
+
+    /// solidcraft#33240: how the first corner of that boss (its upright's axis at 16, 15) is taken
+    /// out for a wall of 3.5. Its tube has the radius 2 + 3.5 = 5.5 about an arc of radius 5, 12 up.
+    /// The axes of its foot's cylinders cross 5 outside the axis both ways, at (11, 10), so the
+    /// mitre ends at (11, 10, 12 - 5.5). The walls' insets stand 3.5 - 3 = 0.5 past the axis, so
+    /// it starts at (16.5, 15.5, 12).
+    #[test]
+    fn a_boss_foots_corner_is_mitred_between_its_walls_and_its_floor() {
+        use crate::math::Point3;
+        use crate::offset::offset_executive::foot_corner::mitred;
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let b = boss_with_a_rounded_foot(&mut k, None);
+        let (foot, top) = (Point3::new(11.0, 10.0, 6.5), Point3::new(16.5, 15.5, 12.0));
+        let (mut found, mut first) = (0, 0);
+        for f in crate::topology::brep::p1::faces(&b, None).unwrap() {
+            let Some(m) = mitred(&k, &b, f, 3.5, &[]).unwrap() else {
+                continue;
+            };
+            found += 1;
+            if m.foot.distance(foot) > 1e-9 {
+                continue;
+            }
+            first += 1;
+            assert!(m.top.distance(top) < 1e-9, "{:?}", m.top);
+            for (floor, upright) in m.ends {
+                let [low, high] = [floor, upright].map(|v| vertex::point(&b, v).unwrap());
+                assert!((low.z - 10.0).abs() < 1e-9 && (high.z - 12.0).abs() < 1e-9);
+            }
+        }
+        assert_eq!((found, first), (4, 1));
+    }
+
+    /// solidcraft#33240: that boss shelled by 3.5, past its uprights' radius of 3, and by 5.5,
+    /// past 3 + 2, with its bottom open and with no face open. The body has 6 faces of the plate, 8
+    /// walls, 8 foot faces and a top, 23. The hollow has no upright rounds, 19: 42 faces, one fewer
+    /// where the bottom is open. Closed, the hollow is a region of its own: the outside, the wall
+    /// and the hollow. (5.5 twice is more than the plate's 10, so that wall is asked open only.)
+    #[test]
+    fn a_boss_with_a_rounded_foot_shells_past_its_uprights_closed_too() {
+        use crate::math::Point3;
+        use crate::topology::brep::p1::{faces, regions};
+        use crate::topology::brep::p2::is_manifold_solid;
+        let mut k = Kernel::default();
+        let b = boss_with_a_rounded_foot(&mut k, None);
+        let bottom = faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let at = crate::query::api_queries::face_bounding_box(&k, &b, f, true).unwrap();
+                at.max().distance(Point3::new(50.0, 40.0, 0.0)) < 0.1
+            })
+            .unwrap();
+        for (wall, open) in [(3.5, true), (3.5, false), (5.5, true)] {
+            let options = ShellOptions {
+                offset: OffsetOptions {
+                    distance: -wall,
+                    extend_convex_edges: true,
+                    merge_results: true,
+                },
+                create_offset_solid: true,
+                merge_sheet_side_walls: true,
+            };
+            let opened = if open { vec![bottom] } else { Vec::new() };
+            let made = shell_brep_simple(&mut k, &b, options, &opened)
+                .unwrap_or_else(|e| panic!("wall {wall}, open {open}: {e:?}"));
+            assert!(
+                is_manifold_solid(&made).unwrap(),
+                "wall {wall}, open {open}"
+            );
+            let counts = (
+                faces(&made, None).unwrap().len(),
+                regions(&made, None).unwrap().len(),
+            );
+            let want = if open { (41, 2) } else { (42, 3) };
+            assert_eq!(counts, want, "wall {wall}, open {open}");
+        }
     }
 
     /// check-once: the fold test of a face's offset is proved once. A cylinder's side offset by
