@@ -24,7 +24,7 @@ const HINDI_TABLE: &[u8] = &[];
 
 static ENGLISH: Catalog = Catalog::numbered(
     "en",
-    "English",
+    "English (US)",
     include_str!(concat!(env!("OUT_DIR"), "/locales/en.json")),
     include_bytes!(concat!(env!("OUT_DIR"), "/locales/en.tbl.z")),
 );
@@ -155,6 +155,9 @@ pub trait LocaleNames {
     /// is given in display order like a catalog message (see [`solidcraft_ui_text::bidi`]), so a
     /// multi-word Hebrew or Arabic name reads from the right like the interface's own labels (#10471).
     fn given_name(self, text: &str) -> String;
+    /// A design's own name, from its file or typed: shown as it is, also when it is a feature's
+    /// default name (a file `Wedge2`, #42127). Only `Untitled`, a design never named, is translated.
+    fn design_name(self, text: &str) -> String;
     /// Evaluation errors stay English for scripts; the empty Cut/Intersect hint that names
     /// another component, a feature's request to reselect a reference it lost, an open Stitch
     /// result, a revolve axis hint, a profile pick with too many curves and a pattern's coordinate
@@ -190,7 +193,8 @@ fn split_piece_suffix(text: &str) -> Option<(&str, &str)> {
 }
 
 /// The default names SolidCraft gives (`Untitled` for a new design, `Sketch1`, `Body2`,
-/// `Component3`, `Extrude1`, `Chamfer1`, …), translated.
+/// `Component3`, `Extrude1`, `Chamfer1`, …), translated. A drawing's paper reads the first four through
+/// [`solidcraft_engine::paper_words::default_name`].
 fn default_name(locale: Locale, text: &str) -> Option<String> {
     if let Some((base, number)) = split_piece_suffix(text)
         && let Some(base) = default_name(locale, base)
@@ -234,6 +238,15 @@ fn default_name(locale: Locale, text: &str) -> Option<String> {
 fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     let (before, after) = text.split_once(Locale::new(&ENGLISH).text(id))?;
     Some(format!("{before}{}{after}", locale.text(id)))
+}
+
+/// Only the hint after the body's name is translated. The name itself may be
+/// identical to the English hint, and the kernel's explanation follows it.
+fn tessellation_hint(locale: Locale, text: &str) -> Option<String> {
+    let id = "diagnostic.body_tessellation_failed";
+    let english = Locale::new(&ENGLISH).text(id);
+    let (body, reason) = text.split_once(&format!(" — {english}"))?;
+    Some(format!("{} — {}{reason}", locale.given_name(body), locale.text(id)))
 }
 
 /// An airfoil error ends in the hint. The filename may itself contain the same words.
@@ -310,6 +323,8 @@ fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
 /// The catalog ids of a Delete Face's note of the faces it deleted beyond its pick, the one-face
 /// form of each before the other.
 const DELETE_FACE_GREW: &[&str] = &[
+    "diagnostic.delete_face_grew_continued_one",
+    "diagnostic.delete_face_grew_continued",
     "diagnostic.delete_face_grew_enclosed_one",
     "diagnostic.delete_face_grew_enclosed",
     "diagnostic.delete_face_grew_emptied_one",
@@ -389,6 +404,121 @@ fn delete_face_grew(locale: Locale, text: &str) -> Option<String> {
     }
     out.push_str(rest);
     changed.then_some(out)
+}
+
+/// What a Stitch or a Trim says of a face left apart at an edge two others share, translated where
+/// it stands in `text`; `None` where it does not.
+fn shared_edge_note(locale: Locale, text: &str) -> Option<String> {
+    let found = solidcraft_engine::doc::stitch_text::shared_edge_parts(text)?;
+    let message = match found.count {
+        1 => tr!(locale, "diagnostic.stitch_shared_edge_one", at = found.at),
+        count => tr!(locale, "diagnostic.stitch_shared_edge", count = &count.to_string(), at = found.at),
+    };
+    Some(format!("{}{message}{}", found.before, found.after))
+}
+
+/// Each Stitch result said to remain open in `text`, with what the Stitch says after it, translated
+/// where it stands: a pattern of a Stitch says so of each of its results, joined as
+/// `append_warning` joins notes. `None` where there is none.
+fn stitch_results_open(locale: Locale, text: &str) -> Option<String> {
+    const JOIN: &str = "; ";
+    let (mut out, mut rest) = (String::new(), text);
+    // One result's part of the text ends where the next one's starts. A body's name can hold the
+    // words a result starts with, so the text is parted only behind a result that is complete.
+    while let Some((one, after)) = rest.match_indices("; Stitch result `").find_map(|(at, _)| {
+        let (one, more) = rest.split_at_checked(at)?;
+        Some((stitch_result_open(locale, one)?, more.strip_prefix(JOIN)?))
+    }) {
+        out.push_str(&one);
+        out.push_str(JOIN);
+        rest = after;
+    }
+    match stitch_result_open(locale, rest) {
+        Some(last) => out.push_str(&last),
+        None if out.is_empty() => return None,
+        None => out.push_str(rest),
+    }
+    Some(out)
+}
+
+/// The one Stitch result `text` says remains open ([`stitch_results_open`]).
+fn stitch_result_open(locale: Locale, text: &str) -> Option<String> {
+    let (before, detail) = text.split_once("Stitch result `")?;
+    let (body, detail) = detail.rsplit_once("` remains open (boundary edges: ")?;
+    let (count, after) = detail.split_once(").")?;
+    let counted = !count.is_empty() && count.bytes().all(|c| c.is_ascii_digit()) && count.parse::<usize>().is_ok_and(|count| count > 0);
+    if body.is_empty() || !counted {
+        return None;
+    }
+    let body = locale.given_name(body);
+    let message = tr!(locale, "diagnostic.stitch_open_edges", body = &body, count = count);
+    let after = shared_edge_note(locale, after).unwrap_or_else(|| after.to_string());
+    Some(format!("{before}{message}{after}"))
+}
+
+/// Translate a single Mutual Trim extension-gap warning clause when it matches one of the three
+/// English forms emitted by `crates/doc/src/eval_surface.rs`.
+fn mutual_trim_extension_gap_clause(locale: Locale, clause: &str) -> Option<String> {
+    if let Some(rest) = clause.strip_prefix("the side of `").and_then(|s| s.strip_suffix('`'))
+        && let Some((before_name, name)) = rest.rsplit_once(" mm short of extended `")
+        && let Some((other, mid)) = before_name.split_once("` at ")
+        && let Some((point, gap)) = mid.rsplit_once(" stops ")
+        && !other.is_empty()
+        && !name.is_empty()
+        && !gap.is_empty()
+        && point.starts_with('[')
+        && point.ends_with(']')
+    {
+        let (other, name) = (locale.given_name(other), locale.given_name(name));
+        return Some(tr!(locale, "diagnostic.mutual_trim_side_stops_short", other = &other, point = point, gap = gap, name = &name));
+    }
+    if let Some(rest) = clause.strip_prefix("extended `").and_then(|s| s.strip_suffix(", leaving an open gap"))
+        && let Some((bodies, point)) = rest.rsplit_once("` only at ")
+        && let Some((name, other)) = bodies.split_once("` touches `")
+        && !name.is_empty()
+        && !other.is_empty()
+        && point.starts_with('[')
+        && point.ends_with(']')
+    {
+        let (name, other) = (locale.given_name(name), locale.given_name(other));
+        return Some(tr!(locale, "diagnostic.mutual_trim_touches_point", name = &name, other = &other, point = point));
+    }
+    if let Some(rest) = clause.strip_prefix("there is an open gap between extended `").and_then(|s| s.strip_suffix('`'))
+        && let Some((name, other)) = rest.split_once("` and `")
+        && !name.is_empty()
+        && !other.is_empty()
+    {
+        let (name, other) = (locale.given_name(name), locale.given_name(other));
+        return Some(tr!(locale, "diagnostic.mutual_trim_open_gap", name = &name, other = &other));
+    }
+    None
+}
+
+/// Translate Mutual Trim extension-gap warnings joined by `; `, keeping any other clauses intact.
+fn mutual_trim_extension_gap(locale: Locale, text: &str) -> Option<String> {
+    let mut changed = false;
+    let parts: Vec<String> = text
+        .split("; ")
+        .map(|clause| match mutual_trim_extension_gap_clause(locale, clause) {
+            Some(translated) => {
+                changed = true;
+                translated
+            }
+            None => clause.to_string(),
+        })
+        .collect();
+    changed.then(|| parts.join("; "))
+}
+
+/// A Shell's note of a wall that runs out thin beside its opening (`doc::thin_wall_notice`),
+/// wherever it stands in `text`.
+fn thin_wall_beside_round(locale: Locale, text: &str) -> Option<String> {
+    let id = "diagnostic.shell_thin_beside_round";
+    let english = Locale::new(&ENGLISH).text(id);
+    let (start, end) = english.split_once("{point}")?;
+    let (before, from) = text.split_once(start)?;
+    let (point, after) = from.split_once(end)?;
+    Some(format!("{before}{}{after}", locale.format(id, &[("point", point)])))
 }
 
 /// Each Boundary Surface note of a side that turns back over itself (`doc::boundary_notice`) in
@@ -641,7 +771,14 @@ impl LocaleNames for Locale {
         default_name(self, text).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(text).into_owned())
     }
 
+    fn design_name(self, text: &str) -> String {
+        if text == "Untitled" { tr!(self, "ui.untitled").to_string() } else { solidcraft_ui_text::bidi::visual(text).into_owned() }
+    }
+
     fn diagnostic(self, text: &str) -> String {
+        if let Some(message) = tessellation_hint(self, text) {
+            return message;
+        }
         if let Some(message) = airfoil_binary_hint(self, text) {
             return message;
         }
@@ -665,12 +802,19 @@ impl LocaleNames for Locale {
             let described = solidcraft_engine::doc::reselect_lost(text)
                 .and_then(solidcraft_engine::doc::lost_edge::LostEdge::read)
                 .and_then(|edge| lost_edge(self, &edge));
-            return tr!(
+            let message = tr!(
                 self,
                 "diagnostic.reselect_reference",
                 feature = &self.given_name(feature),
                 reference = described.as_deref().unwrap_or(reference)
             );
+            use solidcraft_engine::doc::tspline_surface::LostTip;
+            return match LostTip::of(reference) {
+                None => message,
+                Some(LostTip::Side) => tr!(self, "diagnostic.tspline_lost_side", message = &message),
+                Some(LostTip::Fill) => tr!(self, "diagnostic.tspline_lost_fill", message = &message),
+                Some(LostTip::Replace) => tr!(self, "diagnostic.tspline_lost_face", message = &message),
+            };
         }
         if let Some(lost) = solidcraft_engine::doc::lost_projection_parts(text) {
             let feature = self.given_name(lost.feature);
@@ -682,17 +826,8 @@ impl LocaleNames for Locale {
                 _ => self.format("diagnostic.lost_projections_more", &args),
             };
         }
-        if let Some((before, detail)) = text.split_once("Stitch result `")
-            && let Some((body, detail)) = detail.rsplit_once("` remains open (boundary edges: ")
-            && let Some((count, after)) = detail.split_once(").")
-            && !body.is_empty()
-            && !count.is_empty()
-            && count.bytes().all(|c| c.is_ascii_digit())
-            && count.parse::<usize>().is_ok_and(|count| count > 0)
-        {
-            let body = self.given_name(body);
-            let message = tr!(self, "diagnostic.stitch_open_edges", body = &body, count = count);
-            return format!("{before}{message}{after}");
+        if let Some(message) = stitch_results_open(self, text) {
+            return message;
         }
         // The profile search reuses a close profile when an exact pick is gone. The engine keeps
         // the English wording; this warning is shown in the timeline, so translate it here.
@@ -742,10 +877,17 @@ impl LocaleNames for Locale {
             return format!("{out}{rest}");
         }
 
+        if let Some(note) = solidcraft_engine::doc::loose_letters_parts(text) {
+            let message = tr!(self, "diagnostic.loose_letters", bodies = note.bodies, text = note.text);
+            return format!("{}{message}{}", note.before, note.after);
+        }
         if let Some(before) = text.strip_suffix(solidcraft_engine::doc::WHOLE_PROFILE_TOO_MANY_CURVES) {
             return format!("{before}{}", tr!(self, "diagnostic.whole_profile_too_many_curves"));
         }
         if let Some(message) = delete_face_grew(self, text) {
+            return message;
+        }
+        if let Some(message) = mutual_trim_extension_gap(self, text) {
             return message;
         }
         if let Some(message) = sheet_recognition_refusal(self, text) {
@@ -754,7 +896,13 @@ impl LocaleNames for Locale {
         if let Some(message) = boundary_turns_back(self, text) {
             return message;
         }
+        if let Some(message) = thin_wall_beside_round(self, text) {
+            return message;
+        }
         if let Some(message) = curve_pick_error(self, text) {
+            return message;
+        }
+        if let Some(message) = shared_edge_note(self, text) {
             return message;
         }
         for id in [
@@ -816,6 +964,10 @@ pub fn tr_dyn(text: &str) -> String {
 pub fn tr_name(text: &str) -> String {
     solidcraft_ui_text::locale().given_name(text)
 }
+/// A design's own name ([`LocaleNames::design_name`]).
+pub fn tr_design_name(text: &str) -> String {
+    solidcraft_ui_text::locale().design_name(text)
+}
 pub fn tr_diagnostic(text: &str) -> String {
     solidcraft_ui_text::locale().diagnostic(text)
 }
@@ -844,6 +996,9 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
+    if let Some(message) = tessellation_hint(locale, text) {
+        return message;
+    }
     if let Some(message) = translated_detail(locale, text, "error.emboss_plane_orientation") {
         return message;
     }
@@ -923,6 +1078,12 @@ pub fn tr_engine_error(error: &str) -> String {
     }
     if text == "a closed curve needs two crossings to trim" {
         return tr!("sketch.error.closed_curve_two_crossings").to_string();
+    }
+    if let Some(id) = text
+        .strip_prefix("point `")
+        .and_then(|rest| rest.strip_suffix("` is projected and follows its source: change the source, or use Break Link on it first"))
+    {
+        return tr!("sketch.error.point_is_projected_follows_source", id = id);
     }
     if let Some(id) = point_error_id(text, "projected") {
         return tr!("sketch.error.point_is_projected", id = id);
@@ -1067,6 +1228,35 @@ mod tests {
         assert!(failure.text().starts_with("Dutchman konnte cube.f3d nicht öffnen: Es verlangt 2048 MiB Arbeitsspeicher, Plugins dürfen 128 MiB"));
     }
 
+    /// A drawing's built-in paper words (#19884): the engine's English is the catalog's, every
+    /// language a drawing can be written in (Drawing Settings offers every catalog) has each word, so
+    /// none prints a word of English left over, and a word whose English a label already had leaves
+    /// that label as it was: [`Locale::label`] still shows the older message's text. English and its
+    /// regional forms print the English, through their base language.
+    #[test]
+    fn the_paper_words_are_in_every_label_language_and_take_over_no_label() {
+        use solidcraft_engine::paper_words::MESSAGES;
+        install();
+        let english = Locale::for_language("en").catalog().messages();
+        for (id, text) in MESSAGES {
+            assert_eq!(Locale::for_language("en").text(id), *text, "{id}: the engine's English is the catalog's");
+            let older: Vec<&str> = english
+                .iter()
+                .filter(|(other, said)| said.as_str() == *text && !other.starts_with("drawing.paper."))
+                .map(|(other, _)| other.as_str())
+                .collect();
+            for catalog in LOCALES.iter().filter(|catalog| catalog.id.split('-').next() != Some("en")) {
+                let (language, locale) = (catalog.id, Locale::new(catalog));
+                assert!(locale.catalog().messages().contains_key(*id), "{language} has no {id}");
+                let label = locale.label(text);
+                assert!(
+                    older.is_empty() || older.iter().any(|other| locale.text(other) == label),
+                    "{language}: `{text}` now shows `{label}`, none of {older:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn component_ambiguity_is_translated_without_truncating_names() {
         install();
@@ -1112,6 +1302,42 @@ mod tests {
             let translated = format!("invalid input: {german}{after}");
             assert_eq!(super::tr_engine_error(&message), translated);
             assert_eq!(Locale::for_language("de").diagnostic(&format!("Fillet1: {message}")), format!("Fillet1: {translated}"));
+        }
+    }
+
+    #[test]
+    fn body_tessellation_failure_translates_the_hint_and_keeps_the_name_and_reason() {
+        use solidcraft_engine::{doc::ModelBody, kernel, kernel::api::record::Vec3, view};
+
+        install();
+        let _scope = scope("de");
+        let id = "diagnostic.body_tessellation_failed";
+        let english = Locale::for_language("en").text(id);
+        let body = ModelBody::new("Bob's plate".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap(), 1);
+        let error = kernel::KernelError::Invalid("can't mesh\nthis face".into());
+        let message = view::tessellation_error(&body, &error);
+        let expected = |hint: &str| format!("Bob's plate — {hint} {}", error.to_string().replace('\n', " "));
+        assert_eq!(message, expected(english));
+        for language in ["de", "ja", "zh", "ko", "vi", "ar", "he"] {
+            let locale = Locale::for_language(language);
+            let translated = locale.text(id);
+            assert_ne!(english, translated, "{language}");
+            assert_eq!(locale.diagnostic(&message), expected(translated));
+        }
+        assert_eq!(super::tr_engine_error(&message), expected(Locale::for_language("de").text(id)));
+    }
+
+    #[test]
+    fn body_tessellation_shows_the_name_in_display_order_even_when_it_matches_the_hint() {
+        install();
+        let id = "diagnostic.body_tessellation_failed";
+        let english = Locale::for_language("en").text(id);
+        for (language, name, displayed) in [("he", "לוח עליון קטן", "קטן עליון לוח"), ("de", english, english)] {
+            let _scope = scope(language);
+            let message = format!("{name} — {english} missing boss boundary");
+            let expected = format!("{displayed} — {} missing boss boundary", Locale::for_language(language).text(id));
+            assert_eq!(super::tr_diagnostic(&message), expected);
+            assert_eq!(super::tr_engine_error(&message), expected);
         }
     }
 
@@ -1185,6 +1411,23 @@ mod tests {
     }
 
     #[test]
+    fn the_loose_letters_of_a_text_are_named_in_the_interface_language() {
+        install();
+        let before = "Combine Join keeps the 3 separate pieces of `Body1` in one body; ";
+        for (bodies, text) in [("`Body1 (4)`, `Body1 (5)`", "\"KLMNO\""), ("`Body1 (4)`, \u{2026} (+3)", "\"A of the text B\", \u{2026}")] {
+            let english = format!(
+                "letters left as separate bodies: {bodies} of the text {text} (extrude the text with the operation Join, and new letters join too)"
+            );
+            assert_eq!(Locale::for_language("en").diagnostic(&english), english);
+            for language in ["ar", "de", "es", "fr", "he", "ja", "vi", "zh"] {
+                let said = Locale::for_language(language).diagnostic(&format!("{before}{english}"));
+                assert!(said.starts_with(before) && !said.contains("letters left"), "{language}: {said}");
+                assert!(said.contains(bodies) && said.contains(text), "{language}: {said}");
+            }
+        }
+    }
+
+    #[test]
     fn boundary_fill_refusals_are_translated() {
         install();
         let _scope = scope("de");
@@ -1221,6 +1464,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mutual_trim_extension_gap_warnings_are_translated() {
+        install();
+        let de = Locale::for_language("de");
+        let en = Locale::for_language("en");
+        let joined = "the side of `Plate` at [30, 25, 12.5] stops 5 mm short of extended `Wall`; the side of `Plate` at [30, 35, 12.5] stops 5 mm short of extended `Wall`";
+        assert_eq!(en.diagnostic(joined), joined);
+        assert_eq!(
+            de.diagnostic(joined),
+            "Die Seite von `Plate` bei [30, 25, 12.5] endet 5 mm vor dem verlängerten `Wall`; Die Seite von `Plate` bei [30, 35, 12.5] endet 5 mm vor dem verlängerten `Wall`"
+        );
+        let touch = "extended `Body1` touches `Body2` only at [0, 10, 0], leaving an open gap";
+        assert_eq!(en.diagnostic(touch), touch);
+        assert_eq!(
+            de.diagnostic(touch),
+            format!(
+                "Das verlängerte `{}` berührt `{}` nur bei [0, 10, 0] und lässt eine offene Lücke",
+                de.given_name("Body1"),
+                de.given_name("Body2")
+            )
+        );
+        let fallback = "there is an open gap between extended `Wall` and `Plate`";
+        assert_eq!(en.diagnostic(fallback), fallback);
+        assert_eq!(de.diagnostic(fallback), "Zwischen dem verlängerten `Wall` und `Plate` bleibt eine offene Lücke");
+    }
+
     /// #16164: the refusal to move a point the sketch holds fixed, or projects from a body, says
     /// which of the two it is; the translation names the point as well.
     #[test]
@@ -1230,6 +1499,13 @@ mod tests {
         assert_eq!(
             super::tr_engine_error("invalid parameters for `sketch.move`: point `p8` is projected and cannot move"),
             "Der Punkt `p8` ist projiziert und kann nicht verschoben werden"
+        );
+        // #35219: the refusal names the way out, and so does its translation.
+        assert_eq!(
+            super::tr_engine_error(
+                "invalid parameters for `sketch.scale`: point `p2` is projected and follows its source: change the source, or use Break Link on it first"
+            ),
+            "Der Punkt `p2` ist projiziert und folgt seiner Quelle: Ändern Sie die Quelle oder wenden Sie zuerst Verknüpfung trennen auf ihn an"
         );
         assert_eq!(super::tr_engine_error("point `origin` is fixed and cannot move"), "Der Punkt `origin` ist fest und kann nicht verschoben werden");
         assert_eq!(super::tr_engine_error("another error"), "another error");
@@ -1620,7 +1896,8 @@ mod tests {
             "Material is missing from the recognised sheet at face `F4:side` at (1.000, 2.000, 3.000). The face is not accounted for by a panel, bend, roll or sheet edge. This saved recognition keeps its previous result.",
         ] {
             let wrapped = format!("sheet.recognize: {message}; another warning");
-            assert_eq!(Locale::for_language("en").diagnostic(&wrapped), wrapped);
+            assert_eq!(Locale::for_language("en").diagnostic(&wrapped), wrapped.replace("recognise", "recognize"));
+            assert_eq!(Locale::for_language("en-GB").diagnostic(&wrapped), wrapped);
             let translated = Locale::for_language("de").diagnostic(&wrapped);
             assert_ne!(translated, wrapped);
             assert!(translated.contains("`F4:side`") && translated.contains("(1.000, 2.000, 3.000)"), "{translated}");
@@ -1659,6 +1936,23 @@ mod tests {
             // Right-to-left text comes back in display order, so only what it holds is checked.
             assert!(translated.contains("Fillet {2}") && translated.contains("`F4:side:c1#1|F4:top`"), "{language}: {translated}");
         }
+        // A T-spline's says how to pick again, in each language.
+        for reference in ["side t0's edge F1:+y|F1:+z", "the fill's rim's edge F1:+y|F1:+z", "the replaced face F1:+z"] {
+            let message = solidcraft_engine::doc::DocError::reselect(reference).in_feature("Sheet").to_string();
+            assert!(message.contains(". Tip: "), "{message}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            // Saved before there was a tip, it is read as the same message; with other words after it, not.
+            let saved = message.split_once(". Tip: ").map(|(saved, _)| saved).unwrap_or_default();
+            assert_eq!(solidcraft_engine::doc::reselect_parts(saved), Some(("Sheet", reference)));
+            assert_eq!(solidcraft_engine::doc::reselect_parts(&format!("{saved} later")), None);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                assert_eq!(locale.diagnostic(saved), locale.diagnostic(&message), "{language}");
+                let plain = tr!(locale, "diagnostic.reselect_reference", feature = "Sheet", reference = reference);
+                let translated = locale.diagnostic(&message);
+                assert!(translated.contains(reference) && translated.chars().count() > plain.chars().count() + 10, "{language}: {translated}");
+            }
+        }
     }
 
     #[test]
@@ -1693,7 +1987,8 @@ mod tests {
     #[test]
     fn stitch_open_edges_diagnostic_preserves_names_counts_and_other_warnings() {
         install();
-        for body in ["A", "Plate ` {body} {count}", "Plate` remains open (boundary edges: 2). {body}"] {
+        let names = ["A", "Plate ` {body} {count}", "Plate` remains open (boundary edges: 2). {body}", "Plate; Stitch result `Insert"];
+        for body in names {
             for (before, after) in [("", ""), ("surface.stitch: ", "; another warning")] {
                 let message = format!("{before}Stitch result `{body}` remains open (boundary edges: 14).{after}");
                 assert_eq!(Locale::for_language("en").diagnostic(&message), message);
@@ -1707,11 +2002,71 @@ mod tests {
         }
     }
 
+    /// The sentence that follows a Stitch's open edges, and stands alone in a Trim that stitches
+    /// (#24356), read in the interface's language with its count and point, and the open-edges
+    /// sentence as before.
+    #[test]
+    fn a_face_left_apart_at_a_shared_edge_is_said_in_the_interface_language() {
+        install();
+        let open = "Stitch result `A` remains open (boundary edges: 16).";
+        let at = "(0.000, 1.500, 10.000)";
+        let one = format!(
+            "1 edge lies along an edge that two other faces already share, near {at}: an edge joins only two faces, so the faces there are not all joined."
+        );
+        let several = format!(
+            "27 edges each lie along an edge that two other faces already share, the first near {at}: an edge joins only two faces, so the faces there are not all joined."
+        );
+        for (before, message, id, count) in [
+            (format!("{open} "), &one, "diagnostic.stitch_shared_edge_one", ""),
+            (format!("{open} "), &several, "diagnostic.stitch_shared_edge", "27"),
+            (String::new(), &one, "diagnostic.stitch_shared_edge_one", ""),
+        ] {
+            let text = format!("{before}{message}; another warning");
+            assert_eq!(Locale::for_language("en").diagnostic(&text), text);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                let expected = format!("{}{}; another warning", locale.diagnostic(&before), locale.format(id, &[("count", count), ("at", at)]));
+                assert_eq!(locale.diagnostic(&text), expected, "{language}");
+                assert!(!expected.contains("two") && expected.contains(at) && expected.contains(count), "{language}: {expected}");
+            }
+        }
+        // A pattern of a Stitch says it of each result left open: each is translated as it is alone,
+        // and what stands around them is kept.
+        let other = "Stitch result `B (1)` remains open (boundary edges: 9).";
+        let text = format!("a warning; {open} {one}; {other} {several}; another warning");
+        assert_eq!(Locale::for_language("en").diagnostic(&text), text);
+        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let alone = |said: String| locale.diagnostic(&said);
+            let expected = format!("a warning; {}; {}; another warning", alone(format!("{open} {one}")), alone(format!("{other} {several}")));
+            assert_eq!(locale.diagnostic(&text), expected, "{language}");
+            assert!(!expected.contains("remains open") && !expected.contains("two other faces"), "{language}: {expected}");
+        }
+        // The same where a result's name holds the words another result starts with.
+        let named = "Stitch result `Plate; Stitch result `Insert` remains open (boundary edges: 9).";
+        for (first, second) in [(named, open), (open, named)] {
+            let text = format!("a warning; {first}; {second}; another warning");
+            assert_eq!(Locale::for_language("en").diagnostic(&text), text);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                let said = |name: &str, count: &str| locale.format("diagnostic.stitch_open_edges", &[("body", name), ("count", count)]);
+                let of = |result: &str| if result == named { said("Plate; Stitch result `Insert", "9") } else { said("A", "16") };
+                assert_eq!(locale.diagnostic(&text), format!("a warning; {}; {}; another warning", of(first), of(second)), "{language}");
+            }
+        }
+    }
+
     #[test]
     fn delete_face_grown_note_is_translated_with_its_count() {
         install();
         use solidcraft_engine::kernel::Growth;
-        let growths = [(Growth::Enclosed, "enclosed"), (Growth::Emptied, "emptied"), (Growth::Stranded, "stranded"), (Growth::Lump, "lump")];
+        let growths = [
+            (Growth::Continued, "continued"),
+            (Growth::Enclosed, "enclosed"),
+            (Growth::Emptied, "emptied"),
+            (Growth::Stranded, "stranded"),
+            (Growth::Lump, "lump"),
+        ];
         for (growth, key) in growths {
             let note = |faces: Vec<usize>| solidcraft_engine::doc::GrownFaces { body: "Plate".into(), faces, growth }.notice();
             let (one, three) = (note(vec![6]), note(vec![6, 7, 8]));
@@ -1727,6 +2082,24 @@ mod tests {
                 );
                 assert_eq!(translated, expected, "{language} {key}");
                 assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
+            }
+        }
+    }
+
+    /// #42475: the note of a wall that runs out thin beside a Shell's opening keeps the place it
+    /// names and what stands round it, in every complete language.
+    #[test]
+    fn a_shells_thin_wall_note_is_translated_with_its_place() {
+        install();
+        let note = solidcraft_engine::doc::thin_wall_notice([-12.5, 0.0, 7.1234].into());
+        for (before, after) in [("", ""), ("Shell1: ", "; another warning")] {
+            let message = format!("{before}{note}{after}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["ar", "he", "ja", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                let said = locale.format("diagnostic.shell_thin_beside_round", &[("point", "[-12.500, 0.000, 7.123]")]);
+                assert_eq!(locale.diagnostic(&message), format!("{before}{said}{after}"), "{language}");
+                assert!(!said.contains("runs out thin") && said.contains("7.123"), "{language}: {said}");
             }
         }
     }
@@ -2008,6 +2381,19 @@ mod tests {
         }
     }
 
+    /// SolidCraft's materials print in English by the name its library gives them, which is the US
+    /// spelling, and as Aluminium in the UK's (#22084).
+    #[test]
+    fn a_materials_english_word_is_its_library_name() {
+        install();
+        let (english, uk) = (Locale::for_language("en"), Locale::for_language("en-GB"));
+        let read: std::collections::BTreeSet<&str> =
+            english.catalog().messages().iter().filter(|(id, _)| id.starts_with("drawing.paper.material.")).map(|(_, text)| text.as_str()).collect();
+        let library = solidcraft_engine::doc::MATERIALS.iter().map(|(name, ..)| *name).filter(|name| *name != "Default").collect();
+        assert_eq!(read, library);
+        assert_eq!(uk.catalog().messages().get("drawing.paper.material.aluminum").map(String::as_str), Some("Aluminium"));
+    }
+
     /// English first, then by id, so adding a locale edits only its own line.
     #[test]
     fn locales_are_listed_english_first_then_by_id() {
@@ -2022,7 +2408,7 @@ mod tests {
     fn english_uk_shows_uk_spelling_and_english_for_the_rest() {
         install();
         let (uk, english) = (Locale::for_language("en-GB"), Locale::for_language("en"));
-        assert_eq!(uk.name(), "English (UK)");
+        assert_eq!((Locale::for_language("en").name(), uk.name()), ("English (US)", "English (UK)"));
         assert_eq!(uk.label("Center X"), "Centre X");
         assert_eq!(uk.label("Customize Toolbar"), "Customise Toolbar");
         assert_eq!(uk.text("ui.design_properties.organization"), "Organisation");
@@ -2098,6 +2484,28 @@ mod tests {
         // Only the whole default name: names people type stay as typed.
         assert_eq!(ja.given_name("Untitled bracket"), "Untitled bracket");
         assert_eq!(ja.given_name("Boss"), "Boss");
+    }
+
+    /// The screen and a drawing's paper show a default name alike (#19884): both ask the engine's one
+    /// rule, so in every left-to-right language an untitled design reads on its drawing as on its tab,
+    /// and so does each other name. Right to left, paper keeps the catalog's reading order, which the
+    /// screen turns into display order for egui.
+    #[test]
+    fn the_screen_and_paper_show_a_default_name_alike() {
+        use solidcraft_engine::paper_words::given_name as on_paper;
+        install();
+        let names = ["Untitled", "Sketch1", "Body2", "Component3", "Untitled bracket", "untitled", "Sans titre", "Boss"];
+        let left_to_right = LOCALES.iter().filter(|catalog| !catalog.messages().values().any(|text| bidi::has_rtl(text)));
+        for catalog in left_to_right {
+            let locale = Locale::for_language(catalog.id);
+            for name in names {
+                assert_eq!(locale.given_name(name), on_paper(catalog.id, name), "{}: {name}", catalog.id);
+            }
+        }
+        assert_eq!(on_paper("fr", "Untitled"), "Sans titre");
+        let hebrew = Locale::for_language("he");
+        assert_eq!(on_paper("he", "Untitled"), hebrew.catalog().messages()["ui.untitled"], "reading order");
+        assert_eq!(hebrew.given_name("Untitled"), hebrew.text("ui.untitled"), "display order");
     }
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
     use std::collections::BTreeSet;
