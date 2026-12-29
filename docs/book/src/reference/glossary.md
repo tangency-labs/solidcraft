@@ -427,6 +427,13 @@ A file in which SolidCraft saves one design, with the `.sc` extension (`.solidcr
 - **For translators:** "file" is only for what is on disk: opening, saving, importing and
   exporting.
 
+### diametral taper
+
+The change in diameter divided by the distance along the axis of a turned part.
+A 1:10 taper changes the diameter by 1 mm and the radius by 0.5 mm over 10 mm.
+
+- **In SolidCraft:** Sketch Dimension (`sketch.dimension`) between a profile line and its axis.
+
 ### dimension
 
 A constraint that sets a size, such as a length, a distance, an angle or a radius, by its value.
@@ -468,6 +475,21 @@ corner it bites that wall only; at a sharper corner it also bites the other wall
 - **Elsewhere:** dog-bone fillet, T-bone, mortise relief.
 - **For translators:** not a fillet or a round (those add material or round an edge off); the
   relief removes material beyond the corner.
+
+### edge ring
+
+A row of a Form cage's edges in which each edge lies across a four-sided face from the next.
+
+An edge loop runs along its edges, end to end through their points; an edge ring runs across them,
+side by side, and stops at a face with another number of sides, an open border or back at its first
+edge.
+
+- **In SolidCraft:** **Select edge ring** in the Forms panel, under **More** in **Selection**
+  (`forms.prototype.edge_ring`).
+- **Don't use:** edge loop (for this row), parallel edges (exact straight edges of a body).
+- **Elsewhere:** edge ring, ring selection.
+- **For translators:** not an edge loop and not a ring-shaped body or sketch; a different word from
+  the edge loop's.
 
 ### end cap
 
@@ -578,6 +600,24 @@ Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage 
 - **Elsewhere:** extrude in a freeform or subdivision workspace.
 - **For translators:** not Extrude, and not the drag that extrudes faces or edges of a Form's cage.
 
+### Form Revolve
+
+A command that starts a Form from one profile by turning the profile about an axis in its plane.
+
+The profile is open or closed and lies on one side of the axis. Where it meets the axis the Form
+has a *pole*. The Form's cage follows the profile and the axis until it is sculpted, as a Form
+Pipe follows its path. Compare Revolve, which makes an exact solid from a profile; a Form Revolve
+makes a cage to sculpt.
+
+- **In SolidCraft:** `form.revolve` with the `axis` a Revolve takes (a sketch line, `x`, `y`, `X`,
+  `Y`, `Z`, a construction axis, `{origin, dir}` or `{edge|face: [x,y,z]}`), `angle` (positive
+  towards the sketch normal's side, as a Revolve turns), `symmetric`, `segments`, `around`,
+  `corner_angle` and `caps`; a Form's saved `pipe` record carries `generator: {revolve: …}`
+  beside its source, with the axis saved as a Revolve saves its own.
+- **Don't use:** Form lathe, Form spin, cage revolve (for this command).
+- **Elsewhere:** revolve in a freeform or subdivision workspace.
+- **For translators:** not Revolve and not Surface Revolve.
+
 ### frozen point
 
 A Form control point that edits of the Form's shape leave where it is.
@@ -638,6 +678,21 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
+
+### grow selection, shrink selection
+
+Selection steps that add or take off one layer of neighbouring points, edges or faces of a Form's
+cage.
+
+Neighbours are of one kind: points joined by an edge, edges that share a point, faces that share an
+edge no third face uses. Shrink takes off what Grow added, as far as the selection's shape allows.
+
+- **In SolidCraft:** **Grow selection** and **Shrink selection** in the Forms panel, under **More** in **Selection**
+  (`forms.prototype.grow`, `forms.prototype.shrink`).
+- **Don't use:** expand selection (Select connected), soft selection (a falloff, not a selection).
+- **Elsewhere:** grow, shrink, select more, select less.
+- **For translators:** not soft selection and not a scale of the selected geometry; only which
+  elements are selected changes. A layer, not a ring: keep the edge ring's word out of it.
 
 ### identification colour
 
@@ -1123,6 +1178,19 @@ The first instance is the original.
 - **Elsewhere:** instance, element, occurrence.
 - **For translators:** not an occurrence of a component.
 
+### Perpendicular Arc
+
+An arc of the Line tool's chain that starts at a right angle to the line before it.
+
+With **Arc start follows the pointer** on and **Draw** set to **Arc**, the pointer leaving the
+chain's last point to one side starts one, and leaving it straight ahead starts a *Tangent Arc*.
+
+- **In SolidCraft:** `direction` (`left`, `right`) in `sketch.arc.tangent`,
+  `sketch.line.segment_kind` ("Switch Line and Arc"), the `line_arc_by_direction` setting.
+- **Don't use:** normal arc, square arc (in the interface).
+- **Elsewhere:** line/arc toggle, polyline arc segment.
+- **For translators:** "perpendicular" is said of how the arc starts, not of the whole arc.
+
 ### personal sheet metal rule
 
 A sheet metal rule kept in the user's preferences instead of a design, ready to add to any design.
@@ -1151,6 +1219,21 @@ ones, `{value} PCD` unless the drawing sets its own, and is the dimension's own 
 - **Elsewhere:** bolt circle, pitch circle diameter, PCD.
 - **For translators:** "pitch" as the spacing of holes round a circle, not a thread's pitch or a
   view's tilt.
+
+### pole (of a Form Revolve)
+
+A point where the profile of a Form Revolve meets its axis.
+
+The rings of quads around the axis stop short of a pole, and a grid of quads closes the Form over
+it. The Form is round there, as on a ball, or has a sharp tip, as on a cone, when the profile
+leaves the axis at more than half the corner angle from square to it: it then turns into its
+mirror image across the axis by more than the corner angle.
+
+- **In SolidCraft:** the ends of the profile of `form.revolve` that lie on the axis; `around` is
+  raised to a multiple of 8 for a full turn with a pole.
+- **Don't use:** apex, singularity, cap (a cap closes the end of a part of a turn).
+- **Elsewhere:** pole, apex.
+- **For translators:** not a magnetic pole and not a pole of a spline's control net.
 
 ### pose (of a flexible occurrence)
 
