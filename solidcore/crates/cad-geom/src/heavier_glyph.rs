@@ -23,9 +23,13 @@ const CORNER_OFF: f64 = 0.1;
 /// The part of the move the outlines are flattened to where they are checked for crossings.
 const FLATTEN: f64 = 0.02;
 /// A glyph of more curves than this stays as it is: checking it for crossings would take long.
-const MOST_CURVES: usize = 4_000;
-/// The most loops trimmed off one contour. Letters need a handful.
-const MOST_TRIMS: usize = 200;
+const MOST_CURVES: usize = 500;
+/// How much looking for crossings one glyph may take, in chords looked at (see [`meetings`]): a worn
+/// or stencilled letter of very many small pieces stays as it is, as the letters are made again with
+/// every key pressed. Ordinary letters need a small part of it.
+const MOST_WORK: usize = 6_000;
+/// Pairs of chords compared in about the time one chord takes to be made and sorted in.
+const PAIRS_PER_CHORD: usize = 16;
 
 /// A control point of a contour, whether two of its curves meet there, and where it goes: as the end
 /// of what comes before it and as the start of what comes after.
@@ -186,8 +190,12 @@ fn chords(contour: &[Seg2], tol: f64) -> Vec<Chord> {
 }
 
 /// The pairs of chords of closed contours that meet, neighbours along one contour left out, as
-/// (contour, chord) each, the earlier chord of one contour first.
-fn meetings(contours: &[Vec<Chord>]) -> Vec<[(usize, Chord); 2]> {
+/// (contour, chord) each, the earlier chord of one contour first. What it takes comes off `work`;
+/// `None` once that is used up.
+fn meetings(contours: &[Vec<Chord>], work: &mut usize) -> Option<Vec<[(usize, Chord); 2]>> {
+    let count = contours.iter().map(Vec::len).sum();
+    *work = work.checked_sub(count)?;
+    let mut pairs = 0;
     let mut all: Vec<(usize, Chord)> = (contours.iter().enumerate())
         .flat_map(|(c, chords)| chords.iter().map(move |chord| (c, *chord)))
         .collect();
@@ -201,6 +209,10 @@ fn meetings(contours: &[Vec<Chord>]) -> Vec<[(usize, Chord); 2]> {
             .skip(n + 1)
             .take_while(|t| low(&t.1) <= a.x.max(b.x))
         {
+            pairs += 1;
+            if pairs % PAIRS_PER_CHORD == 0 {
+                *work = work.checked_sub(1)?;
+            }
             let apart = one.1.place.abs_diff(other.1.place);
             let count = contours.get(one.0).map_or(0, Vec::len);
             let neighbours = one.0 == other.0 && (apart <= 1 || apart + 1 == count);
@@ -215,7 +227,7 @@ fn meetings(contours: &[Vec<Chord>]) -> Vec<[(usize, Chord); 2]> {
             }
         }
     }
-    met
+    Some(met)
 }
 
 /// The parameters at which `s` and `t` cross, and the point, from where two of their chords do.
@@ -257,17 +269,17 @@ fn between(s: &Seg2, a: Vec2, b: Vec2) -> Seg2 {
 /// `contour`, whose sides moved `side` (1 for right, -1 for left), without the small loops left
 /// where the sides of a notch or a narrow end have moved past each other: such a loop lies in the
 /// material. `None` where a part that is not material
-/// would be cut off from the rest, unless the move `by` nearly fills it.
-fn trimmed(mut contour: Vec<Seg2>, side: f64, by: f64) -> Option<Vec<Seg2>> {
+/// would be cut off from the rest, unless the move `by` nearly fills it, or once `work` is used up.
+fn trimmed(mut contour: Vec<Seg2>, side: f64, by: f64, work: &mut usize) -> Option<Vec<Seg2>> {
     let (tol, tiny) = (by * FLATTEN, 4.0 * by * by);
-    for _ in 0..MOST_TRIMS {
+    loop {
         let pieces = chords(&contour, tol);
         let count = pieces.len();
         let span = |m: &[(usize, Chord); 2]| {
             let inner = m[1].1.place - m[0].1.place;
             inner.min(count - inner)
         };
-        let met = meetings(std::slice::from_ref(&pieces));
+        let met = meetings(std::slice::from_ref(&pieces), work)?;
         let Some([(_, first), (_, second)]) = met.iter().min_by_key(|m| (span(m), m[0].1.place))
         else {
             return Some(contour);
@@ -306,7 +318,6 @@ fn trimmed(mut contour: Vec<Seg2>, side: f64, by: f64) -> Option<Vec<Seg2>> {
         }
         contour = without_specks(&kept, tol)?;
     }
-    None
 }
 
 /// `segment`, or the line between its ends where a hollow about as round as the move has nearly
@@ -369,14 +380,15 @@ fn moved_out(loops: &[Vec<Seg2>], by: f64) -> Option<(Vec<Vec<Seg2>>, f64)> {
         })
         .collect();
     let drawn: Vec<Vec<Chord>> = loops.iter().map(|l| chords(l, by * FLATTEN)).collect();
-    let met = meetings(&drawn).len();
+    let mut work = MOST_WORK;
+    let met = meetings(&drawn, &mut work)?.len();
     [1.0, 0.5, 0.25, 0.125].into_iter().find_map(|part| {
         let mut thick = Vec::with_capacity(loops.len());
         for ((contour, side), plain) in loops.iter().zip(&outwards).zip(&drawn) {
             let mut contour = moved(contour, by * part * side)?;
             // An outline drawn over itself, as some script fonts do, keeps its own crossings.
-            if meetings(std::slice::from_ref(plain)).is_empty() {
-                contour = trimmed(contour, *side, by * part)?;
+            if meetings(std::slice::from_ref(plain), &mut work)?.is_empty() {
+                contour = trimmed(contour, *side, by * part, &mut work)?;
             }
             let round = |s: &Seg2| without_tight_turn(*s, by * part);
             thick.push(contour.iter().map(round).collect());
@@ -386,7 +398,7 @@ fn moved_out(loops: &[Vec<Seg2>], by: f64) -> Option<(Vec<Vec<Seg2>>, f64)> {
             .zip(&areas)
             .all(|(segs, was)| area(segs) * was > 0.0);
         let flat: Vec<Vec<Chord>> = thick.iter().map(|l| chords(l, by * FLATTEN)).collect();
-        (!thick.is_empty() && same_way && meetings(&flat).len() <= met)
+        (!thick.is_empty() && same_way && meetings(&flat, &mut work)?.len() <= met)
             .then_some((thick, by * part))
     })
 }
@@ -434,6 +446,7 @@ pub fn heavier_glyph(loops: &[Vec<Seg2>], by: f64, cap: f64, shift: f64) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::det::DetMath;
 
     fn polygon(points: &[(f64, f64)]) -> Vec<Seg2> {
         let points: Vec<Vec2> = points.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
@@ -604,6 +617,27 @@ mod tests {
         assert!(heavier_glyph(&[vec![]], 1.0, 10.0, 0.0).is_none());
         let broken = polygon(&[(0.0, 0.0), (f64::NAN, 0.0), (8.0, 10.0)]);
         assert!(heavier_glyph(&[broken], 1.0, 10.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn a_worn_letter_that_would_take_long_stays() {
+        // A disc with a rim of 200 teeth that all have to be trimmed, and one of 8.
+        let toothed = |teeth: u32| {
+            let points: Vec<(f64, f64)> = (0..2 * teeth)
+                .map(|i| {
+                    let turn = f64::from(i) * std::f64::consts::PI / f64::from(teeth);
+                    let (sin, cos) = turn.det_sin_cos();
+                    let r = if i % 2 == 0 { 5.0 } else { 4.6 };
+                    (r * cos, r * sin)
+                })
+                .collect();
+            polygon(&points)
+        };
+        assert!(moved_out(&[toothed(8)], 0.3).is_some());
+        assert!(moved_out(&[toothed(200)], 0.3).is_none());
+        let rim = [chords(&toothed(200), 0.01)];
+        assert!(meetings(&rim, &mut { MOST_WORK }).is_some_and(|met| met.is_empty()));
+        assert!(meetings(&rim, &mut 399).is_none());
     }
 
     #[test]

@@ -449,6 +449,11 @@ impl<'a> TextMetrics<'a> {
         if advance == 0.0 { 0.0 } else { (advance + 2.0 * self.heavier) * k }
     }
 
+    /// Whether `text` has a diameter sign the font lacks, which is drawn from the bundled symbols.
+    fn borrows_diameter(&self, text: &str) -> bool {
+        text.contains('⌀') && self.is_missing('⌀')
+    }
+
     /// The capital height text is scaled by, in font units ([`cap_height`]).
     pub(crate) fn cap(&self) -> f64 {
         self.cap
@@ -867,6 +872,9 @@ pub struct SavedTextGeometry {
     /// True when `font_data_saved` fell back to the built-in font (`data.path().is_none()`),
     /// false when the requested font's own face was used.
     pub used_builtin: bool,
+    /// Whether bold was made up for the font, or for a sign it borrows: another computer, or an
+    /// earlier version, may have set the saved outlines in a bold face or in a regular one.
+    pub heavier: bool,
 }
 
 /// [`text_geometry_styled`] for a text saved in a design: when this computer lacks its font,
@@ -926,6 +934,7 @@ pub(crate) fn saved_text_geometry_with_missing_in(
     check_text(text, at, height, angle, style)?;
     let ((data, slant), mut note) = font_data_saved(font, style.bold, style.italic)?;
     let used_builtin = data.path().is_none();
+    let heavier = data.heavier || (style.bold && TextMetrics::new(&data, style)?.borrows_diameter(text));
     let (geom, unresolved_complex, used_fallback, missing) = lay_text_with_missing_in(dirs, &data, slant, text, at, height, angle, style, path)?;
     if note.is_none() && (unresolved_complex || used_fallback) {
         note = Some(if unresolved_complex {
@@ -940,7 +949,7 @@ pub(crate) fn saved_text_geometry_with_missing_in(
             }
         });
     }
-    Ok(SavedTextGeometry { geom, note, missing, used_builtin })
+    Ok(SavedTextGeometry { geom, note, missing, used_builtin, heavier })
 }
 
 /// Formats a warning for characters missing from `font` (or [`DEFAULT_FONT_FAMILY`] when `font` is
@@ -1098,7 +1107,7 @@ pub(crate) fn lay_text_with_missing_in(
     // A diameter copied from a dimension or imported from DXF needs the same outline offline.
     // Only installed fallbacks can vary between computers and trigger a saved-font warning.
     let system_faces = other_data.len();
-    if text.contains('⌀') && metrics.is_missing('⌀') {
+    if metrics.borrows_diameter(text) {
         let mut symbols = crate::fonts::drawing_symbols();
         symbols.heavier = style.bold;
         other_data.push(symbols);
