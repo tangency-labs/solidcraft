@@ -2426,13 +2426,10 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
                 if s.doc.appearances.faces.len().saturating_add(faces.len()) >= 100_000 {
                     return Err(EngineError::Other("too many face appearances".into()));
                 }
-                let point = solidcraft_kernel::guard("face appearance", || {
-                    solidcraft_kernel::point_closest(Vec3::ZERO, &target.body, solidcraft_kernel::Members::Faces(&[index]))
-                })?;
-                let Some(point) = point else { continue };
+                let Some(point) = face_look_point(&target.body, index)? else { continue };
                 faces.push(solidcraft_doc::appearance::FaceLook {
                     body: target.definition_name().to_string(),
-                    point: point.to,
+                    point,
                     look: look.clone(),
                     name: Some(name.clone()),
                     strict_name: false,
@@ -7693,6 +7690,20 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// The point a face appearance given to a copy is saved at: the point of face `index` nearest the
+/// origin, moved clear of the face's edges. The nearest point itself is often a corner, which a
+/// pick takes for the faces beside it as well, so clearing one of them took this one's colour.
+/// `None` for a face with no exact geometry.
+fn face_look_point(body: &solidcraft_kernel::Body, index: usize) -> Result<Option<Vec3>> {
+    let near = solidcraft_kernel::guard("face appearance", || {
+        solidcraft_kernel::point_closest(Vec3::ZERO, body, solidcraft_kernel::Members::Faces(&[index]))
+    })?;
+    let Some(near) = near else { return Ok(None) };
+    // As far from the edges as a face found again is picked (`FaceHit::pick_point`).
+    let reach = 4.0 * (body.size() * 1e-3).max(1e-3);
+    Ok(Some(body.face_point_clear_of_edges(index, near.to, reach).ok().flatten().unwrap_or(near.to)))
+}
+
 /// Copies are made of what the bodies they were made from are: each takes its source's body and
 /// face appearances, unless it has its own (kept under its name from before), and what `body.mass`
 /// says of its source, as a pattern's copies do. Physical material is
@@ -7737,11 +7748,8 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
                 return Err(bad("solid.mirror", "too many face appearances"));
             }
             // The name chooses the face; the exact trimmed face supplies its saved point.
-            let point = solidcraft_kernel::guard("mirror face appearance", || {
-                solidcraft_kernel::point_closest(Vec3::ZERO, &copy.body, solidcraft_kernel::Members::Faces(&[index]))
-            })?
-            .ok_or_else(|| bad("solid.mirror", "the copied face has no exact geometry for its appearance"))?
-            .to;
+            let point =
+                face_look_point(&copy.body, index)?.ok_or_else(|| bad("solid.mirror", "the copied face has no exact geometry for its appearance"))?;
             faces.push(solidcraft_doc::appearance::FaceLook {
                 body: copy.definition_name().to_string(),
                 point,
@@ -10032,11 +10040,6 @@ fn body_with_face_at(
             if b.body.exact_bounds().is_ok_and(|bounds| out_of_pick_reach(&bounds, p, tolerance)) {
                 return None;
             }
-            // A body whose display mesh lies out of reach has no face within the tolerance: the
-            // scan of its triangles would drop it, so it is dropped without one (#28134).
-            if out_of_pick_reach(&b.mesh_bounds(), p, tolerance) {
-                return None;
-            }
             #[cfg(test)]
             body_face_at_tests::count_scan(b);
             let (d, _) = solidcraft_doc::appearance::nearest_face(b, p)?;
@@ -10046,17 +10049,14 @@ fn body_with_face_at(
         .map(|(_, b)| b)
 }
 
-/// Whether no face of a body whose display mesh has the box `bounds` is within `tolerance` of `p`.
+/// Whether no face of a body whose exact box is `bounds` is within `tolerance` of `p`.
 ///
-/// `true` when `p` lies outside the box ([`solidcraft_doc::ModelBody::mesh_bounds`]) grown by
-/// the tolerance and a margin. `false` (read every triangle) for a point, box or tolerance that
+/// `true` when `p` lies outside the box ([`solidcraft_kernel::Body::exact_bounds`]) grown by
+/// the tolerance and a margin. `false` (query the faces) for a point, box or tolerance that
 /// is not finite, an empty box and values past 1e60.
 ///
-/// The nearest point `nearest_face` measures each triangle to lies in its corners' box up to a
-/// few eps of the scale; the margin, 1e-9 of the scale and of the tolerance, dwarfs that rounding.
-///
-/// `face::face_at_state` passes a body's exact box ([`solidcraft_kernel::Body::exact_bounds`]),
-/// which holds every face, so a body skipped here has no face as near.
+/// The exact box holds every face, so a body skipped here has no face as near. The margin,
+/// 1e-9 of the scale and of the tolerance, covers rounding at the box boundary.
 pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
     const LARGEST: f64 = 1e60;
     if bounds.is_empty() || !tolerance.is_finite() || !p.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() {
