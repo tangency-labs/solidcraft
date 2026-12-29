@@ -453,3 +453,186 @@ fn another_sketch_takes_no_ids() {
     assert_eq!((wires(&first).len(), wires(&then).len()), (1, 1));
     assert_ne!(wires(&first), wires(&then));
 }
+
+/// The drawn points of the first 3D curve of sketch `id`.
+fn drawn(s: &Session, id: u64) -> Vec<Vec3> {
+    s.model.state().sketch(id).unwrap().sketch.wires[0].pts.clone()
+}
+
+/// `now` is `was`, moved by the vector given.
+fn moved_by(now: &[Vec3], was: &[Vec3]) -> Vec3 {
+    assert_eq!(now.len(), was.len());
+    let by = now[0] - was[0];
+    assert!(now.iter().zip(was).all(|(a, b)| (*a - *b).dist(by) < 1e-6), "{now:?} is not {was:?} moved");
+    by
+}
+
+/// What made a pick is deleted: the sketch says so, its saved curves stay as they were, and Undo
+/// brings the wrap back where it was. Redo loses it again.
+#[test]
+fn undo_brings_a_lost_pick_back() {
+    let on_a_post = (posts(), "A", json!({"face": [10, 0, 30]}), "the face the sketch");
+    let by_a_corner = (quarter(), "Quarter", json!({"face": [-10, 0, 20], "anchor": {"vertex": [0, 10, 40]}}), "the corner the sketch");
+    let by_an_edge = (quarter(), "Quarter", json!({"face": [-10, 0, 20], "anchor": {"edge": [0, 10, 33]}}), "the edge the sketch");
+    for (mut s, made_by, p, says) in [on_a_post, by_a_corner, by_an_edge] {
+        let w = wrapped(&mut s, p);
+        let id = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
+        let saved = |s: &Session| s.doc.sketch(id).unwrap().wires[0].pts.clone();
+        let (first, stored, kept) = (along(&s, &w, 10), saved(&s), link(&s));
+        let back = |s: &Session| {
+            assert_eq!(why(s), None);
+            assert!(along(s, &w, 10).iter().zip(&first).all(|(a, b)| a.dist(*b) < 1e-9), "{says}");
+        };
+        run(&mut s, "timeline.delete", json!({"feature": made_by}));
+        fails_saying(&s, &[says, "is gone"]);
+        assert_eq!(saved(&s), stored, "{says}: no curve moves");
+        assert_eq!((link(&s).face_name, link(&s).edge_name, link(&s).vertex_name), (kept.face_name, kept.edge_name, kept.vertex_name));
+        run(&mut s, "edit.undo", json!({}));
+        back(&s);
+        run(&mut s, "edit.redo", json!({}));
+        fails_saying(&s, &[says, "is gone"]);
+        run(&mut s, "edit.undo", json!({}));
+        back(&s);
+    }
+}
+
+/// A wrap on a copy a pattern made stays on that copy when the spacing changes, though the first body
+/// is then nearest where it was picked.
+#[test]
+fn a_wrap_follows_its_copy_in_a_pattern() {
+    let mut s = crate::session();
+    bar(&mut s);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["B"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 40, "name": "Row"}));
+    let w = wrapped(&mut s, json!({"face": [50, 0, 30]}));
+    starts_at(&s, &w, [50.0, 0.0, 20.0]);
+    edit(&mut s, "Row", json!({"spacing1": "200"}));
+    starts_at(&s, &w, [210.0, 0.0, 20.0]);
+    edit(&mut s, "Row", json!({"count1": "4"}));
+    starts_at(&s, &w, [210.0, 0.0, 20.0]);
+    suppress(&mut s, "Row", true);
+    fails_saying(&s, &["the face the sketch wrapped round", "is gone"]);
+    suppress(&mut s, "Row", false);
+    edit(&mut s, "Row", json!({"count1": "3", "spacing1": "40"}));
+    starts_at(&s, &w, [50.0, 0.0, 20.0]);
+}
+
+/// The same on a mirrored copy: the bar goes away from the plane, and its copy the other way.
+#[test]
+fn a_wrap_follows_a_mirrored_copy() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [20, 0, 0], "name": "Bar", "body_name": "B"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["B"], "plane": "YZ", "name": "Mirror"}));
+    let w = wrapped(&mut s, json!({"face": [-30, 0, 30]}));
+    starts_at(&s, &w, [-10.0, 0.0, 20.0]);
+    edit(&mut s, "Bar", json!({"base": [70, 0, 0]}));
+    starts_at(&s, &w, [-60.0, 0.0, 20.0]);
+}
+
+/// Bodies renamed: the wrap finds the face on the one and the corner on the other as before.
+#[test]
+fn renamed_bodies_keep_the_wrap() {
+    let mut s = crate::session();
+    bar(&mut s);
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 15, 0], "length": 10, "width": 10, "height": 30, "operation": "new", "name": "Post", "body_name": "P"}),
+    );
+    let w = wrapped(&mut s, json!({"face": [10, 0, 20], "anchor": {"vertex": [0, 15, 30], "body": "P"}}));
+    starts_at(&s, &w, [0.0, 10.0, 30.0]);
+    for (body, name) in [("B", "Jar"), ("P", "Mark")] {
+        run(&mut s, "body.rename", json!({"body": body, "name": name}));
+    }
+    assert_eq!(link(&s).source.bodies(), ["Jar", "Mark"]);
+    edit(&mut s, "Post", json!({"height": "25"}));
+    starts_at(&s, &w, [0.0, 10.0, 25.0]);
+}
+
+/// A plate with a hole cut by a pin that is kept, both in the component `Part`: the pin's side and the
+/// hole's wall have the same name, each on its own body. The sketch is wrapped round the pin and placed
+/// by the hole's rim, at z = 10. Gives the component and the wrapped sketch.
+fn pin_in_a_plate() -> (Session, u64, u64) {
+    let mut s = crate::session();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": part}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true}));
+    let w = wrapped(&mut s, json!({"face": [10, 0, 30], "body": "Pin", "anchor": {"edge": [0, 10, 10], "body": "Plate"}}));
+    starts_at(&s, &w, [10.0, 0.0, 10.0]);
+    let marks = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
+    (s, part, marks)
+}
+
+/// A component copied with its wrap: the copy reads the copied face, on its body, and the copied edge,
+/// on another one, and has the same curves.
+#[test]
+fn a_copied_component_wraps_round_its_own_bodies() {
+    let (mut s, part, marks) = pin_in_a_plate();
+    let old = link(&s);
+    let r = run(&mut s, "component.paste_new", json!({"component": part, "translate": [100, 0, 0]}));
+    let new = r["component"].as_u64().unwrap();
+    let copies: Vec<u64> = s.doc.features.iter().filter(|f| f.component == new).map(|f| f.id).collect();
+    let copy = *copies.iter().find(|id| s.doc.sketch(**id).is_ok_and(|sk| !sk.wires.is_empty())).unwrap();
+    assert_eq!(s.model.result(copy).unwrap().error, None);
+    let made = s.doc.sketch(copy).unwrap().links[0].clone();
+    let (was, now) = (old.source.bodies(), made.source.bodies());
+    assert_eq!((was.len(), now.len()), (2, 2), "{was:?} {now:?}");
+    assert!(now.iter().all(|body| !was.contains(body)), "{was:?} {now:?}");
+    assert!(made.face_name != old.face_name && made.edge_name != old.edge_name, "{made:?}");
+    let LinkSource::WrappedOnFace { sketch, .. } = made.source else { panic!("a wrapped sketch") };
+    assert!(copies.contains(&sketch));
+    let by = moved_by(&drawn(&s, copy), &drawn(&s, marks));
+    assert!(near(by, Vec3::ZERO) || near(by, Vec3::new(100.0, 0.0, 0.0)), "{by:?}");
+}
+
+/// Pasted in its own design a wrap still reads what the first one does, as every sketch link; pasted
+/// with all it reads in another design, it reads the copies there and follows them.
+#[test]
+fn a_pasted_wrap_finds_its_picks() {
+    let mut s = quarter();
+    let w = wrapped(&mut s, json!({"face": [-10, 0, 20], "anchor": {"vertex": [0, 10, 40]}}));
+    let pasted = |s: &mut Session, p: Value| -> Vec<u64> {
+        let r = run(s, "timeline.paste", p);
+        r["pasted"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect()
+    };
+    run(&mut s, "timeline.copy", json!({"features": ["Marks"]}));
+    let copy = pasted(&mut s, json!({}))[0];
+    edit(&mut s, "Quarter", json!({"corner": [3, 3, -5]}));
+    starts_at(&s, &w, [3.0, 91_f64.sqrt(), 40.0]);
+    assert_eq!(s.model.result(copy).unwrap().error, None);
+    let marks = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
+    assert!(near(moved_by(&drawn(&s, copy), &drawn(&s, marks)), Vec3::ZERO));
+
+    run(&mut s, "timeline.copy", json!({"features": ["Bar", "Quarter", "Flat", "Marks"]}));
+    // A design whose ids are taken, so that the copies get others.
+    let mut other = posts();
+    other.foreign_copy = s.foreign_copy.clone();
+    let copies = pasted(&mut other, json!({"from_design": true}));
+    let [_, cut, flat, copy] = copies[..] else { panic!("{copies:?}") };
+    assert_eq!(other.model.result(copy).unwrap().error, None);
+    assert!(near(moved_by(&drawn(&other, copy), &drawn(&s, marks)), Vec3::ZERO));
+    let made = other.doc.sketch(copy).unwrap().links[0].clone();
+    assert!(matches!(made.source, LinkSource::WrappedOnFace { sketch, .. } if sketch == flat));
+    run(&mut other, "timeline.edit", json!({"feature": cut, "set": {"corner": [0, 0, -5]}}));
+    assert!(near(drawn(&other, copy)[0], Vec3::new(0.0, 10.0, 40.0)), "{:?}", drawn(&other, copy)[0]);
+}
+
+/// The design written as a script and played again: the same names, choices and curves, which follow
+/// the model as the first ones do.
+#[test]
+fn a_replayed_script_keeps_the_picks() {
+    let mut s = quarter();
+    let w = wrapped(&mut s, json!({"face": [-10, 0, 20], "anchor": {"edge": [0, 10, 33]}, "angle": 20}));
+    let script = run(&mut s, "timeline.export_script", json!({}))["script"].clone();
+    let mut again = crate::session();
+    again.run_script(&script).unwrap_or_else(|e| panic!("{e}: {script:#}"));
+    assert_eq!(link(&again), link(&s));
+    for corner in [json!([3, 3, -5]), json!([0, 0, -5])] {
+        for s in [&mut s, &mut again] {
+            edit(s, "Quarter", json!({"corner": corner}));
+            assert_eq!(why(s), None);
+        }
+        assert!(along(&again, &w, 10).iter().zip(along(&s, &w, 10)).all(|(a, b)| a.dist(b) < 1e-9), "{corner}");
+    }
+}

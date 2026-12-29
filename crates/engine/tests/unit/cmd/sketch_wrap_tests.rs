@@ -206,6 +206,8 @@ fn what_cannot_be_wrapped_is_refused_and_changes_nothing() {
         (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"face": [0, 10, 20]}}), "`anchor` must be"),
         (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"edge": [0, 10, 20]}}), "no edge at (0, 10, 20)"),
         (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"vertex": [0, 10, 40]}}), "no corner at (0, 10, 40)"),
+        // The ends of the cylinder's seam are the kernel's corners, not the design's.
+        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"vertex": [10, 0, 40]}}), "corner"),
         (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"sketch": "Spots", "point": "nope"}}), "sketch point nope"),
         (json!({"source": "Flat", "face": [10, 0, 20], "anchor": [0, 0, 20]}), "is on the face's axis"),
         (json!({"source": "Flat", "face": [107, 0, 10], "anchor": [100, 0, 60]}), "is at the cone's tip or past it"),

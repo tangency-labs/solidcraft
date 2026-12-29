@@ -824,6 +824,41 @@ mod suppressed_tests;
 mod tests {
     use super::*;
 
+    /// A wrapped sketch comes after the sketch it wraps, the face's body, and what it is placed by: a
+    /// corner another feature made, or a point of another sketch.
+    #[test]
+    fn a_wrapped_sketch_comes_after_what_it_is_placed_by() {
+        use serde_json::json;
+        for (anchor, by) in [(json!({"vertex": [0, 10, 40]}), "Quarter"), (json!({"sketch": "Spot", "point": "here"}), "Spot")] {
+            let mut s = solidcraft_engine_app::session();
+            let upright = json!({"origin": [60, 0, 20], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+            for (cmd, p) in [
+                ("solid.cylinder", json!({"radius": 10, "height": 40, "name": "Bar", "body_name": "B"})),
+                (
+                    "solid.box",
+                    json!({"corner": [0, 0, -5], "length": 30, "width": 30, "height": 80, "operation": "cut", "targets": ["B"], "name": "Quarter"}),
+                ),
+                ("sketch.create", json!({"plane": "XY", "name": "Spot"})),
+                ("sketch.point", json!({"point": [-25, 0], "id": "here"})),
+                ("sketch.finish", json!({})),
+                ("sketch.create", json!({"plane": upright, "name": "Flat"})),
+                ("sketch.line", json!({"points": [[0, 0], [5, 3]]})),
+                ("sketch.finish", json!({})),
+                ("sketch.create", json!({"plane": "XY", "name": "Marks"})),
+                ("sketch.wrap_to_face", json!({"source": "Flat", "face": [-10, 0, 20], "anchor": anchor})),
+                ("sketch.finish", json!({})),
+            ] {
+                s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+            }
+            let id = |name: &str| s.doc.features.iter().find(|f| f.name == name).unwrap().id;
+            let graph = DependencyGraph::from_doc(&s.doc);
+            let before = &graph.direct_prereqs[&id("Marks")];
+            for name in ["Flat", "Bar", by] {
+                assert!(before.contains(&id(name)), "{name}: {before:?}");
+            }
+        }
+    }
+
     /// A plane that names itself, or a feature that is not in the design, is no prerequisite:
     /// the feature keeps a corridor wider than its own step and is nobody's dependent.
     #[test]

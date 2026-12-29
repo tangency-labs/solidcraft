@@ -132,6 +132,13 @@ impl<'a> FrozenFaces<'a> {
         }
     }
 
+    /// The faces for the face name and for the edge and vertex names of a sketch link to `source`. A
+    /// wrapped sketch's face and what it is placed by can be on two bodies.
+    fn linked_names(self, source: &solidcraft_sketch::LinkSource) -> (Self, Self) {
+        let solidcraft_sketch::LinkSource::WrappedOnFace { body, place, .. } = source else { return (self.linked(source), self.linked(source)) };
+        (self.on(body), place.anchor.as_deref().map_or(self, |anchor| self.linked(anchor)))
+    }
+
     fn get(&self, name: &str) -> Option<&'a Option<String>> {
         self.on.and_then(|faces| faces.get(name)).or_else(|| self.shared.get(name))
     }
@@ -887,7 +894,7 @@ impl crate::Feature {
                     }
                 }
                 for link in &mut sketch.links {
-                    let faces = frozen_faces.linked(&link.source);
+                    let (faces, edges) = frozen_faces.linked_names(&link.source);
                     remap_link(&mut link.source, ids, bodies, 0);
                     for pin in &mut link.sketch_placements {
                         if let Some(id) = ids.get(&pin.sketch) {
@@ -902,11 +909,11 @@ impl crate::Feature {
                         *n = remap_frozen_faces(n, ids, bodies, faces)?;
                     }
                     for n in link.edge_name.iter_mut().chain(&mut link.vertex_name).chain(&mut link.omit_edges) {
-                        *n = remap_frozen_faces(n, ids, bodies, faces)?;
+                        *n = remap_frozen_faces(n, ids, bodies, edges)?;
                     }
                     for n in &mut link.curve_edges {
                         if !n.is_empty() {
-                            *n = remap_frozen_faces(n, ids, bodies, faces).unwrap_or_default();
+                            *n = remap_frozen_faces(n, ids, bodies, edges).unwrap_or_default();
                         }
                     }
                 }
