@@ -1798,6 +1798,41 @@ mod tests {
         }
     }
 
+    /// #43621: a client that may only read the recovery folder lists and opens copies there but deletes
+    /// none, and is refused before anything is opened. One that may write there discards as before.
+    #[test]
+    fn discarding_a_copy_needs_a_folder_that_may_be_written() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+        let (d, ids) = copies("write-scope", 1);
+        let writable = PathScope::new([d.clone()]);
+        let read_only = writable.clone().with_read_only([d.clone()]);
+        let recover = json!({"dir": d, "id": ids[0]});
+        let mut recover_discard = recover.clone();
+        recover_discard["discard"] = json!(true);
+        let calls =
+            [("doc.recovery_discard", recover.clone()), ("doc.recovery_discard", json!({"dir": d, "all": true})), ("doc.recover", recover_discard)];
+        let mut s = Session::default();
+        let before = s.document_id.clone();
+        for (command, params) in &calls {
+            let refused = scoped(Some(read_only.clone()), || s.execute(command, params));
+            assert!(refused.is_err(), "{command} {params}");
+            assert_eq!((&s.document_id, s.doc.features.len()), (&before, 0), "{command}: nothing opened");
+            assert_eq!(left(&d), ids, "{command} {params}");
+        }
+        let listed = scoped(Some(read_only.clone()), || s.execute("doc.recovery_list", &json!({"dir": d}))).unwrap();
+        assert!(listed.to_string().contains(&ids[0]), "{listed}");
+        scoped(Some(read_only), || s.execute("doc.recover", &recover)).unwrap();
+        assert_eq!((s.doc.features.len(), left(&d)), (1, ids));
+        let _ = fs::remove_dir_all(&d);
+        for (command, _) in &calls {
+            let (d, ids) = copies("write-scope-allowed", 1);
+            let params = if *command == "doc.recover" { json!({"dir": d, "id": ids[0], "discard": true}) } else { json!({"dir": d, "id": ids[0]}) };
+            scoped(Some(PathScope::new([d.clone()])), || Session::default().execute(command, &params)).unwrap();
+            assert!(left(&d).is_empty(), "{command}");
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
     #[test]
     fn saving_drops_the_entry_and_a_clean_close_leaves_nothing() {
         let d = dir("clean");

@@ -703,7 +703,7 @@ pub fn answer(app: &mut SolveApp, action: &str, id: Option<&str>) -> Result<(), 
     if action == "discard"
         && let Some(dir) = folder(app)
     {
-        solidcraft_engine::io::vfs::check(&dir.to_string_lossy()).map_err(|e| e.to_string())?;
+        solidcraft_engine::io::vfs::check_write(&dir.to_string_lossy()).map_err(|e| e.to_string())?;
     }
     apply(app, e, action == "recover");
     Ok(())
@@ -820,8 +820,8 @@ pub(crate) fn apply(app: &mut SolveApp, entry: Entry, recover: bool) {
 /// `doc.recovery_discard` does while a batch runs in the design shown: this is no step of that batch.
 pub(crate) fn delete(app: &mut SolveApp, id: &str, dir: Option<&str>) {
     let Some(dir) = dir.map(PathBuf::from).or_else(recovery::default_dir) else { return };
-    // A client limited to its folders deletes nothing outside them.
-    if let Err(e) = solidcraft_engine::io::vfs::check(&dir.to_string_lossy()) {
+    // A client limited to its folders deletes nothing outside them, nor in one it may only read.
+    if let Err(e) = solidcraft_engine::io::vfs::check_write(&dir.to_string_lossy()) {
         app.set_status(e.to_string(), true);
         return;
     }
@@ -1862,6 +1862,28 @@ mod tests {
         delete(&mut app, "1-2-3", dir.to_str());
         let (text, _, error) = app.status.clone().unwrap();
         assert!(error && text.contains(&left.display().to_string()), "{text}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #43621: a client that may only read the recovery folder discards nothing there, neither through
+    /// `ui.recover` nor at the delete itself; the copy is still offered.
+    #[test]
+    fn a_client_that_may_only_read_the_folder_discards_no_copy() {
+        use solidcraft_engine::io::vfs::{PathScope, scoped};
+        let (mut app, dir) = app("discard-read-only", Duration::from_secs(3600));
+        let mut lost = Session::default();
+        lost.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let mut saver = Autosaver::new(&dir, Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        app.recoverable = recovery::orphans(&dir);
+        let id = app.recoverable[0].id.clone();
+        let read_only = || Some(PathScope::new([dir.clone()]).with_read_only([dir.clone()]));
+        assert!(scoped(read_only(), || answer(&mut app, "discard", None)).is_err());
+        scoped(read_only(), || delete(&mut app, &id, dir.to_str()));
+        assert_eq!((recovery::orphans(&dir).len(), app.recoverable.len()), (1, 1));
+        scoped(Some(PathScope::new([dir.clone()])), || answer(&mut app, "discard", None)).unwrap();
+        assert_eq!((recovery::orphans(&dir).len(), app.recoverable.len()), (0, 0));
         fs::remove_dir_all(dir).unwrap();
     }
 
