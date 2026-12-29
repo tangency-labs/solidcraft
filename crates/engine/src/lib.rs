@@ -4998,33 +4998,46 @@ impl Session {
 
     /// A design saved with a joint driven after a Capture Position opens with the joint and its
     /// parts where they were saved, as the open session had them (#44017). That is so only where the
-    /// timeline comes to the values the joints were captured at: one that has changed since (a
-    /// parameter in a table outside the design, say) places them itself.
+    /// timeline comes to the values the joints were captured at. One that comes to others places the
+    /// joints itself; only the values are compared, not where the timeline puts the parts.
     fn keep_uncaptured_drives_on_open(&mut self) {
         if !self.doc.has_capture_position_timeline() {
             return;
         }
-        let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-9);
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-9;
         let resolved = self.model.resolved_joints();
         let values = solidcraft_doc::joints::joint_values(&self.doc.assembly);
         let mut driven = false;
-        // Joints that stand at their captured value with an expression that isn't the captured one:
+        // Values that stand where they were captured with an expression that isn't the captured one:
         // files of older versions keep a typed value there, which holds the joint still.
         let mut stale = Vec::new();
         for j in self.doc.assembly.joints.iter().filter(|j| j.kind != solidcraft_doc::joints::JointKind::Rigid) {
-            match (&j.captured, resolved.get(&j.id)) {
-                (None, None) => {}
-                (Some(was), Some(now)) if same(was, &now.values) => {
-                    let dofs = j.kind.dofs().len();
-                    let mut value = values.get(&j.id).unwrap_or(&j.values).clone();
-                    value.resize(dofs, 0.0);
-                    if !same(&value, was) {
-                        driven = true;
-                    } else if (0..dofs).any(|i| j.exprs.value(i) != now.exprs.get(i).and_then(Option::as_deref)) {
-                        stale.push((j.id, now.exprs.clone()));
-                    }
-                }
+            let (was, now) = match (&j.captured, resolved.get(&j.id)) {
+                (Some(was), Some(now)) => (was, now),
+                (None, None) => continue,
+                // Captured by a version before the timeline had a step for it: no step places it.
+                (Some(_), None) if j.base_values.is_none() => continue,
                 _ => return,
+            };
+            let dofs = j.kind.dofs().len();
+            let sized = |values: &[f64]| {
+                let mut q = values.to_vec();
+                q.resize(dofs, 0.0);
+                q
+            };
+            let mut at = sized(was);
+            if !at.iter().zip(sized(&now.values)).all(|(a, b)| same(*a, b)) {
+                return;
+            }
+            solidcraft_doc::joints::clamp(j, &mut at);
+            let value = sized(values.get(&j.id).unwrap_or(&j.values));
+            for (i, (value, at)) in value.iter().zip(&at).enumerate() {
+                let captured = now.exprs.get(i).and_then(Option::as_deref);
+                if !same(*value, *at) {
+                    driven = true;
+                } else if j.exprs.value(i) != captured {
+                    stale.push((j.id, i, captured.map(str::to_string)));
+                }
             }
         }
         if !driven {
@@ -5033,11 +5046,9 @@ impl Session {
         let state = (self.model.resolved_occurrences().clone(), resolved.clone());
         if !stale.is_empty() {
             let doc = self.doc_mut();
-            for (id, exprs) in stale {
+            for (id, i, expr) in stale {
                 if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
-                    for i in 0..j.kind.dofs().len() {
-                        j.exprs.set_value(i, exprs.get(i).cloned().flatten());
-                    }
+                    j.exprs.set_value(i, expr);
                 }
             }
         }
