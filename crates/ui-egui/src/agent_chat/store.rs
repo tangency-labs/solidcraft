@@ -530,6 +530,7 @@ impl StoredContext {
                     sels: Vec::new(),
                     names: e.names,
                     group: e.group,
+                    cut: None,
                     attached: e.attached,
                 })
                 .collect(),
@@ -1824,6 +1825,7 @@ mod tests {
                             sels: Vec::new(),
                             names: vec!["face:1".into()],
                             group: 1,
+                            cut: None,
                             attached: true,
                         }],
                         omitted: 0,

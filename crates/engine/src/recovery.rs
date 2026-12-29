@@ -20,6 +20,43 @@ use solidcraft_io::design_lock::FileStamp;
 use crate::forms_prototype::draft::{self, Draft};
 use crate::{EngineError, Result, Session};
 
+/// The working folder of the app's Assistant: an empty folder of SolidCraft's own, so an agent's
+/// own file tools (where it has them) see nothing of the user's.
+pub fn assistant_dir() -> PathBuf {
+    data_dir().map(|d| d.join("agent-chat").join("work")).unwrap_or_else(|| solidcraft_io::vfs::temp_dir().join("solidcraft-agent-chat"))
+}
+
+/// The folders an agent was given, those the program adds itself first ([`assistant_dir`], given with
+/// every message of the Assistant, and the recovery and scratch folders, which MCP servers up to
+/// 0.75 sent along with the named ones) and those a person named second: only a named one opens the
+/// network share it is on (`vfs::PathScope::of_agent`).
+pub fn own_and_named(given: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let own: Vec<PathBuf> = std::iter::once(assistant_dir()).chain(default_dir()).collect();
+    own_apart(&own, &solidcraft_io::vfs::temp_dir(), given)
+}
+
+/// How the name of an MCP server's scratch folder starts, in the system's temporary folder.
+pub const SCRATCH_PREFIX: &str = "solidcraft-mcp-";
+
+/// Whether an MCP server makes scratch folders of this name: the prefix, its process id and a number
+/// in hexadecimal. A folder somebody else named with the prefix is theirs.
+fn is_scratch_name(name: &str) -> bool {
+    let all = |s: &str, digit: fn(char) -> bool| !s.is_empty() && s.chars().all(digit);
+    name.strip_prefix(SCRATCH_PREFIX)
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, n)| all(pid, |c| c.is_ascii_digit()) && all(n, |c| matches!(c, '0'..='9' | 'a'..='f')))
+}
+
+fn own_apart(own: &[PathBuf], temp: &Path, given: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    // A bridge sends them resolved.
+    let resolved = |p: &Path| std::fs::canonicalize(p).ok();
+    let known: Vec<PathBuf> = own.iter().filter_map(|p| resolved(p)).collect();
+    let temp = resolved(temp);
+    let scratch =
+        |p: &Path| p.file_name().is_some_and(|n| is_scratch_name(&n.to_string_lossy())) && temp.is_some() && p.parent().and_then(resolved) == temp;
+    given.into_iter().partition(|p| own.contains(p) || resolved(p).is_some_and(|r| known.contains(&r) || scratch(&r)))
+}
+
 /// The recovery folder: `SOLIDCRAFT_RECOVERY_DIR`, else the platform's per-user data folder.
 /// Spelled with long names (`vfs::long_names`): an agent's commands reach it by this path, and
 /// short (8.3) names are refused there.
@@ -107,6 +144,10 @@ pub(crate) struct Saving {
     pub(crate) disk: Option<FileStamp>,
     #[serde(default)]
     pub(crate) read_only: bool,
+    /// `read_only` is set only because the file was read-only on disk. A copy an earlier release
+    /// wrote does not say so, and its design stays read-only.
+    #[serde(default)]
+    pub(crate) read_only_on_disk: bool,
 }
 
 /// `<id>.json` as written.
@@ -338,7 +379,7 @@ pub fn restore_form_preview(doc: Document, draft: &[u8], validation: crate::kern
 pub fn attach_draft(session: &mut Session, expected: &Document, bytes: &[u8]) -> Result<()> {
     let mut expected = expected.clone();
     // Opening moves saved visibility from the document into Session.
-    expected.visibility = Default::default();
+    expected.take_visibility();
     if session.doc.as_ref() != &expected || session.active_sketch.is_some() || session.forms_prototype.is_some() {
         return Err(EngineError::Other("the recovered Form's base document changed while opening".into()));
     }
@@ -376,17 +417,65 @@ pub(crate) fn restore_draft(mut session: Session, draft: Option<&[u8]>) -> Resul
     Ok(session)
 }
 
+fn is_entry(dir: &Path, id: &str) -> bool {
+    valid_id(id) && read_entry(&file(dir, id, "json")).is_some_and(|e| e.id == id) && design_file(dir, id).is_file()
+}
+
 /// Delete an entry. Only a real one: `<id>.json` must describe entry `id` and its design must
 /// be there, so a folder and id that merely name someone's `part.sc` delete nothing.
 pub fn remove(dir: &Path, id: &str) -> Result<()> {
-    let is_entry = valid_id(id) && read_entry(&file(dir, id, "json")).is_some_and(|e| e.id == id) && design_file(dir, id).is_file();
-    if !is_entry {
+    if !is_entry(dir, id) {
         return Err(EngineError::Other(format!("no recovered design `{id}`")));
     }
     for ext in ["json", "lock", DRAWINGS_EXT].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
         let _ = fs::remove_file(file(dir, id, ext));
     }
     Ok(())
+}
+
+/// The file of the entry `id` that is still there, after [`remove`]: a locked one stays.
+pub fn left_of(dir: &Path, id: &str) -> Option<PathBuf> {
+    [design_file(dir, id), file(dir, id, "json")].into_iter().find(|path| valid_id(id) && path.is_file())
+}
+
+/// A recovery copy to delete, as it was when the design in it was opened or its deletion asked for.
+#[derive(Clone, Debug)]
+pub(crate) struct Discard {
+    dir: PathBuf,
+    id: String,
+    written: Vec<Option<(u64, std::time::SystemTime)>>,
+}
+
+impl Discard {
+    /// The entry `id` in `dir` as it is now. As in [`remove`], only a real one.
+    pub fn of(dir: &Path, id: &str) -> Result<Self> {
+        if !is_entry(dir, id) {
+            return Err(EngineError::Other(format!("no recovered design `{id}`")));
+        }
+        Ok(Self { dir: dir.to_path_buf(), id: id.to_string(), written: Self::written(dir, id) })
+    }
+
+    fn written(dir: &Path, id: &str) -> Vec<Option<(u64, std::time::SystemTime)>> {
+        let read = |path: PathBuf| fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+        vec![read(file(dir, id, "json")), read(design_file(dir, id))]
+    }
+
+    pub fn remove(&self) -> Result<()> {
+        remove(&self.dir, &self.id)
+    }
+
+    /// Delete the copy, unless it holds other work by now. Says so when it is still there after.
+    pub fn run(&self) -> Option<String> {
+        if !is_entry(&self.dir, &self.id) {
+            return None;
+        }
+        let path = design_file(&self.dir, &self.id);
+        if self.written != Self::written(&self.dir, &self.id) {
+            return Some(format!("the recovery copy {} was written again since and is kept", path.display()));
+        }
+        let _ = self.remove();
+        left_of(&self.dir, &self.id).map(|path| format!("the recovery copy {} could not be deleted", path.display()))
+    }
 }
 
 /// One run of the app, as a crash restart names it (`apps/solidcraft/src/watchdog.rs`): its
@@ -609,7 +698,7 @@ impl SavedSource {
 
 impl Saving {
     fn of(s: &Session) -> Saving {
-        Saving { disk: s.disk, read_only: s.read_only }
+        Saving { disk: s.disk, read_only: s.read_only, read_only_on_disk: s.read_only_on_disk }
     }
 }
 
@@ -741,9 +830,16 @@ impl Autosaver {
     /// Autosave now if the design has unsaved changes not written yet (and drop the entry when
     /// nothing is unsaved), waiting for the write. Returns whether it wrote.
     pub fn save(&mut self, s: &Session) -> Result<bool> {
-        self.finish(s, true)?;
+        // A write still running that fails does not stand in for this one, due now.
+        let earlier = self.finish(s, true);
         self.requested = false;
-        let Some(snapshot) = self.begin(s) else { return Ok(false) };
+        let Some(snapshot) = self.begin(s) else {
+            // Nothing more to write. A clean design needs no copy, however the last write ended.
+            if s.is_dirty() {
+                earlier?;
+            }
+            return Ok(false);
+        };
         self.write(s, snapshot)?;
         Ok(true)
     }
@@ -968,6 +1064,37 @@ mod tests {
         }
     }
 
+    /// The Assistant's working folder comes with every message of the chat, and the bridge gives it
+    /// back resolved: it is the app's own either way, and only what a person named is named.
+    #[test]
+    fn the_assistants_working_folder_is_the_apps_own() {
+        let d = dir("assistant-own");
+        let (work, jobs) = (d.join("work"), d.join("jobs"));
+        for folder in [&work, &jobs] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let resolved = fs::canonicalize(&work).unwrap();
+        let missing = d.join("not there");
+        let (own, named) = own_apart(std::slice::from_ref(&work), &d, [jobs.clone(), work.clone(), resolved.clone(), missing.clone()]);
+        assert_eq!((own, named), (vec![work.clone(), resolved], vec![jobs.clone(), missing.clone()]));
+        // One that is not there yet is told by its name, and is not any other that is missing.
+        let (own, named) = own_apart(&[d.join("later")], &d, [missing.clone(), d.join("later")]);
+        assert_eq!((own, named), (vec![d.join("later")], vec![missing]));
+        // A server's scratch folder is the program's own in the temporary folder, and only there.
+        let (scratch, elsewhere) = (d.join("solidcraft-mcp-12-a"), jobs.join("solidcraft-mcp-12-a"));
+        for folder in [&scratch, &elsewhere] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        assert_eq!(own_apart(&[], &d, [scratch.clone(), elsewhere.clone()]), (vec![scratch], vec![elsewhere]));
+        // One a person named with the same start is theirs: no server makes such a name.
+        for theirs in ["solidcraft-mcp-models", "solidcraft-mcp-12", "solidcraft-mcp-12-models", "solidcraft-mcp--a", "solidcraft-mcp-12-"] {
+            let folder = d.join(theirs);
+            fs::create_dir_all(&folder).unwrap();
+            assert_eq!(own_apart(&[], &d, [folder.clone()]), (Vec::new(), vec![folder]), "{theirs}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// New autosaves are written as `<id>.sc`.
     #[test]
     fn autosaves_are_written_as_sc() {
@@ -1037,6 +1164,37 @@ mod tests {
         recovered.execute("doc.recover", &json!({"dir": d.join("recovery").to_string_lossy(), "id": id})).unwrap();
         recovered.execute("file.save", &json!({})).unwrap();
         assert!(!recovered.is_dirty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// An autosave that failed on its worker, not collected yet when the design is saved or the
+    /// app quits, does not stand in for the write due now.
+    #[test]
+    fn a_save_after_a_failed_background_write_still_brings_the_entry_up_to_date() {
+        let failed_write = |a: &mut Autosaver, s: &Session| {
+            let (tx, done) = std::sync::mpsc::channel();
+            tx.send(Err(EngineError::Other("autosave: the drive is full".into()))).unwrap();
+            a.writing = Some(Writing { source: a.snapshot(s).source, done });
+        };
+        let d = dir("failed-write");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        assert!(a.save(&s).unwrap());
+
+        // Quitting: the design as it is now is written.
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        failed_write(&mut a, &s);
+        assert!(a.save(&s).unwrap());
+        assert_eq!(load(&d, &a.id).unwrap().0.features.len(), s.doc.features.len());
+
+        // Saved to its file: no entry is left to offer at the next launch.
+        s.execute("parameters.add", &json!({"name": "width", "expression": "1 mm"})).unwrap();
+        failed_write(&mut a, &s);
+        s.execute("file.save_as", &json!({"path": d.join("part.sc").to_string_lossy()})).unwrap();
+        assert!(!a.save(&s).unwrap());
+        assert!(!d.join(format!("{}.json", a.id)).exists(), "a saved design has no entry");
+        a.discard();
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1531,13 +1689,258 @@ mod tests {
         drop(a);
         let mut t = Session::default();
         let r = t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": id, "discard": true})).unwrap();
-        assert_eq!(r["features"], 1, "{r}");
+        assert_eq!((&r["features"], &r["document_id"]), (&json!(1), &json!(t.document_id)), "{r}");
         assert!(orphans(&d).is_empty() && !file(&d, &id, "json").exists() && !file(&d, &id, solidcraft_io::DESIGN_EXT).exists());
         let part = d.join("part.solidcraft");
         fs::write(&part, solidcraft_io::write_design(&Document::default()).unwrap()).unwrap();
         assert!(t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": "part", "discard": true})).is_err());
         assert!(part.exists());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A recovery folder with `count` copies: the first of a design with one box, the next with two.
+    fn copies(tag: &str, count: usize) -> (PathBuf, Vec<String>) {
+        let d = dir(tag);
+        let mut ids = Vec::new();
+        for n in 1..=count {
+            let mut s = Session::default();
+            for _ in 0..n {
+                s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+            }
+            let mut a = Autosaver::new(&d, Duration::from_secs(3600)).unwrap();
+            assert!(a.save(&s).unwrap());
+            ids.push(a.id.clone());
+        }
+        (d, ids)
+    }
+
+    fn left(d: &Path) -> Vec<String> {
+        let mut ids: Vec<String> = orphans(d).into_iter().map(|e| e.id).collect();
+        ids.sort();
+        ids
+    }
+
+    fn sorted(ids: &[String]) -> Vec<String> {
+        let mut ids = ids.to_vec();
+        ids.sort();
+        ids
+    }
+
+    fn hold(s: &mut Session) -> serde_json::Value {
+        s.execute("edit.checkpoint", &json!({"internal": true, "held": true})).unwrap()["checkpoint"].clone()
+    }
+
+    fn forget(s: &mut Session, id: &serde_json::Value) -> serde_json::Value {
+        s.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true})).unwrap()
+    }
+
+    fn go_back(s: &mut Session, id: &serde_json::Value) {
+        s.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).unwrap();
+    }
+
+    fn recover_discarding(s: &mut Session, d: &Path, id: &str) {
+        s.execute("doc.recover", &json!({"dir": d, "id": id, "discard": true})).unwrap();
+    }
+
+    /// #43621: in batches inside each other the copy goes with the outermost one that stands, and stays
+    /// when that goes back, however the inner one ended.
+    #[test]
+    fn a_discarded_copy_goes_only_when_the_outermost_batch_stands() {
+        for (inner_stands, outer_stands) in [(true, true), (true, false), (false, true), (false, false)] {
+            // A checkpoint a step took itself, which outlives the batch, changes nothing.
+            for own in [false, true] {
+                let (d, ids) = copies("nested", 1);
+                let mut s = Session::default();
+                let outer = hold(&mut s);
+                let inner = hold(&mut s);
+                if own {
+                    s.checkpoint();
+                }
+                recover_discarding(&mut s, &d, &ids[0]);
+                assert_eq!(left(&d), ids, "while they run");
+                if inner_stands {
+                    forget(&mut s, &inner);
+                } else {
+                    go_back(&mut s, &inner);
+                }
+                assert_eq!(left(&d), ids, "the outer one still runs");
+                if outer_stands {
+                    let reply = forget(&mut s, &outer);
+                    assert!(reply.get("recovery_kept").is_none(), "{reply}");
+                } else {
+                    go_back(&mut s, &outer);
+                }
+                let gone = inner_stands && outer_stands;
+                assert_eq!((left(&d).is_empty(), s.doc.features.len()), (gone, usize::from(gone)), "{inner_stands} {outer_stands} {own}");
+                let _ = fs::remove_dir_all(&d);
+            }
+        }
+    }
+
+    /// #43621: two copies recovered in one batch are both deleted or both kept; going back to a
+    /// checkpoint between them keeps the second only.
+    #[test]
+    fn two_copies_discarded_in_one_batch_go_or_stay_together() {
+        for how in ["stands", "goes back", "goes back between"] {
+            let (d, ids) = copies("two", 2);
+            let mut s = Session::default();
+            let held = hold(&mut s);
+            recover_discarding(&mut s, &d, &ids[0]);
+            let between = json!(s.checkpoint());
+            recover_discarding(&mut s, &d, &ids[1]);
+            assert_eq!(left(&d), sorted(&ids), "{how}");
+            match how {
+                "stands" => {
+                    forget(&mut s, &held);
+                    assert!(left(&d).is_empty());
+                }
+                "goes back" => {
+                    go_back(&mut s, &held);
+                    assert_eq!(left(&d), sorted(&ids));
+                }
+                _ => {
+                    go_back(&mut s, &between);
+                    forget(&mut s, &held);
+                    assert_eq!((left(&d), s.doc.features.len()), (vec![ids[1].clone()], 1));
+                }
+            }
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    /// #43621: work written to the same copy while the batch runs is not what was recovered: it stays,
+    /// and the reply says so with its path.
+    #[test]
+    fn a_copy_written_again_during_the_batch_stays() {
+        let (d, ids) = copies("rewritten", 1);
+        let mut s = Session::default();
+        let held = hold(&mut s);
+        recover_discarding(&mut s, &d, &ids[0]);
+        let mut newer = Session::default();
+        for _ in 0..3 {
+            newer.execute("solid.box", &json!({"length": 20, "width": 10, "height": 10, "operation": "new"})).unwrap();
+        }
+        let path = design_file(&d, &ids[0]);
+        fs::write(&path, solidcraft_io::write_design(&newer.doc).unwrap()).unwrap();
+        let kept = forget(&mut s, &held)["recovery_kept"].to_string();
+        assert!(kept.contains("written again") && kept.contains(&ids[0]), "{kept}");
+        assert_eq!(load(&d, &ids[0]).unwrap().0.features.len(), 3);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #43621: a copy that cannot be deleted when the batch stands is named with its path.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_cannot_be_deleted_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, ids) = copies("locked", 1);
+        let mut s = Session::default();
+        let held = hold(&mut s);
+        recover_discarding(&mut s, &d, &ids[0]);
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o555)).unwrap();
+        // (An administrator may delete there all the same.)
+        let refused = fs::write(d.join("probe"), "x").is_err();
+        let reply = forget(&mut s, &held);
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        let kept = reply["recovery_kept"].to_string();
+        assert_eq!(refused, kept.contains("could not be deleted") && kept.contains(&ids[0]), "{reply}");
+        assert_eq!(left(&d).len(), usize::from(refused));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #43621: going back over an unsaved design brings its own work back, still unsaved, and keeps the copy.
+    #[test]
+    fn going_back_over_an_unsaved_design_keeps_its_work_and_the_copy() {
+        let (d, ids) = copies("unsaved", 1);
+        let mut s = Session::default();
+        for _ in 0..2 {
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+        }
+        let before = (s.document_id.clone(), s.doc.features.len());
+        let held = hold(&mut s);
+        recover_discarding(&mut s, &d, &ids[0]);
+        assert_ne!(s.document_id, before.0);
+        go_back(&mut s, &held);
+        assert_eq!((s.document_id.clone(), s.doc.features.len()), before);
+        assert!(s.is_dirty());
+        assert_eq!(left(&d), ids);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #43621: an app that ends while the batch runs offers the copy again at its next start.
+    #[test]
+    fn an_app_that_ends_during_the_batch_leaves_the_copy() {
+        let (d, ids) = copies("ended", 1);
+        let mut s = Session::default();
+        hold(&mut s);
+        recover_discarding(&mut s, &d, &ids[0]);
+        drop(s);
+        assert_eq!(left(&d), ids);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #43621: `doc.recovery_discard` in a batch waits for it too, and its reply does not call the
+    /// copies deleted; on its own it deletes at once.
+    #[test]
+    fn recovery_discard_in_a_batch_waits_until_it_stands() {
+        for all in [false, true] {
+            for stands in [false, true] {
+                let (d, ids) = copies("discard-batch", 1);
+                let mut s = Session::default();
+                let held = hold(&mut s);
+                let params = if all { json!({"dir": d, "all": true}) } else { json!({"dir": d, "id": ids[0]}) };
+                let reply = s.execute("doc.recovery_discard", &params).unwrap();
+                assert_eq!((&reply["discarded"], &reply["after_batch"]), (&json!([]), &json!(ids)), "{reply}");
+                assert_eq!(left(&d), ids);
+                if stands {
+                    forget(&mut s, &held);
+                } else {
+                    go_back(&mut s, &held);
+                }
+                assert_eq!(left(&d).is_empty(), stands, "all {all}");
+                if !stands {
+                    let reply = s.execute("doc.recovery_discard", &params).unwrap();
+                    assert_eq!(reply["discarded"], json!(ids), "{reply}");
+                    assert!(reply.get("after_batch").is_none() && left(&d).is_empty(), "{reply}");
+                }
+                let _ = fs::remove_dir_all(&d);
+            }
+        }
+    }
+
+    /// #43621: a client that may only read the recovery folder lists and opens copies there but deletes
+    /// none, and is refused before anything is opened. One that may write there discards as before.
+    #[test]
+    fn discarding_a_copy_needs_a_folder_that_may_be_written() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+        let (d, ids) = copies("write-scope", 1);
+        let writable = PathScope::new([d.clone()]);
+        let read_only = writable.clone().with_read_only([d.clone()]);
+        let recover = json!({"dir": d, "id": ids[0]});
+        let mut recover_discard = recover.clone();
+        recover_discard["discard"] = json!(true);
+        let calls =
+            [("doc.recovery_discard", recover.clone()), ("doc.recovery_discard", json!({"dir": d, "all": true})), ("doc.recover", recover_discard)];
+        let mut s = Session::default();
+        let before = s.document_id.clone();
+        for (command, params) in &calls {
+            let refused = scoped(Some(read_only.clone()), || s.execute(command, params));
+            assert!(refused.is_err(), "{command} {params}");
+            assert_eq!((&s.document_id, s.doc.features.len()), (&before, 0), "{command}: nothing opened");
+            assert_eq!(left(&d), ids, "{command} {params}");
+        }
+        let listed = scoped(Some(read_only.clone()), || s.execute("doc.recovery_list", &json!({"dir": d}))).unwrap();
+        assert!(listed.to_string().contains(&ids[0]), "{listed}");
+        scoped(Some(read_only), || s.execute("doc.recover", &recover)).unwrap();
+        assert_eq!((s.doc.features.len(), left(&d)), (1, ids));
+        let _ = fs::remove_dir_all(&d);
+        for (command, _) in &calls {
+            let (d, ids) = copies("write-scope-allowed", 1);
+            let params = if *command == "doc.recover" { json!({"dir": d, "id": ids[0], "discard": true}) } else { json!({"dir": d, "id": ids[0]}) };
+            scoped(Some(PathScope::new([d.clone()])), || Session::default().execute(command, &params)).unwrap();
+            assert!(left(&d).is_empty(), "{command}");
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 
     #[test]

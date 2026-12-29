@@ -15,35 +15,38 @@ use solidcraft_doc::kernel::{StepImport, StepMetadata, StepNode};
 use solidcraft_doc::{Document, FeatureKind, IDENTITY, Mat};
 use solidcraft_kernel::api::record::Vec3;
 
+use crate::cmd::materials::{NAME_BYTES, cut_name};
 use crate::{EngineError, Result, Session};
 
 /// Most components one import makes below its own (the rest of the file stays in the parent).
-const MAX_COMPONENTS: usize = 5_000;
+pub(super) const MAX_COMPONENTS: usize = 5_000;
 /// Deepest nesting followed (below the document's placement depth limit).
 const MAX_DEPTH: usize = 32;
 
 /// A component the import makes below its own.
-struct Slot {
-    name: String,
+#[derive(Default)]
+pub(super) struct Slot {
+    pub name: String,
     /// The product metadata the file gives this slot's product.
-    metadata: StepMetadata,
+    pub metadata: StepMetadata,
 }
 
 /// A placement of a slot in another.
-struct Place {
-    slot: usize,
-    parent: Option<usize>,
-    transform: Mat,
+pub(super) struct Place {
+    pub slot: usize,
+    pub parent: Option<usize>,
+    pub transform: Mat,
     /// The occurrence's own name, from the file (a STEP usage's name or id, a glTF node's name;
     /// `None`: the component's name and a number).
-    name: Option<String>,
+    pub name: Option<String>,
 }
 
 /// How a STEP file's tree becomes components.
 #[derive(Default)]
-struct Plan {
-    slots: Vec<Slot>,
-    places: Vec<Place>,
+pub(super) struct Plan {
+    /// In the order `places` first places them, each after the slots that hold it.
+    pub slots: Vec<Slot>,
+    pub places: Vec<Place>,
     /// Body index → the slot it goes to, and the transform from that slot's frame to the import
     /// component's (where the Import feature builds it).
     bodies: Vec<(usize, usize, Mat)>,
@@ -136,7 +139,7 @@ pub(crate) fn add_step_in_component(s: &mut Session, component: u64, file: &str,
         body_index: None,
     };
     let mut body_names = Vec::new();
-    avoid_stale_body_names(s, &kind, Some(&imp), &mut body_names);
+    avoid_stale_body_names(s, &kind, Some(&imp), &[], &Default::default(), &mut body_names);
     let id = s.doc_mut().add_feature(kind, Some(feature_name))?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.component = component;
@@ -186,7 +189,7 @@ impl Plan {
 
     /// `selected`: the import reads one body occurrence of the file (`body_index`), so a root it
     /// keeps is the import's own component only when the file had no other root.
-    fn of(imp: &StepImport, selected: bool) -> Plan {
+    pub(super) fn of(imp: &StepImport, selected: bool) -> Plan {
         let mut plan = Plan::default();
         // One root product is the import's own component; several are components under it.
         // (A root whose solids all failed holds no component.)
@@ -297,6 +300,10 @@ struct Matched {
     kept: Vec<(Vec<usize>, usize, u64)>,
 }
 
+/// In a stored tree, the STEP item of a body that stands in for one of several of its part, with
+/// nothing to say for which ([`stand_ins`]). Not 0, which is an item of an import from records.
+const NO_ITEM: u64 = u64::MAX;
+
 /// The STEP item of each of `node`'s bodies, as the stored tree says (`None` for a tree saved
 /// before items were kept, or one whose lists disagree).
 fn stored_items(node: &StepNode) -> Option<&[u64]> {
@@ -352,7 +359,7 @@ fn matched_bodies(stored: &[StepNode], imp: &StepImport, stored_names: &[String]
             let now = planned(b, imp);
             // Each stored body's solid, by its STEP item.
             let solids: Vec<(usize, Option<u64>)> = match stored_items(a) {
-                Some(items) => a.bodies.iter().copied().zip(items.iter().copied().map(Some)).collect(),
+                Some(items) => a.bodies.iter().copied().zip(items.iter().map(|item| Some(*item).filter(|item| *item != NO_ITEM))).collect(),
                 None if a.bodies.len() == now.len() => a.bodies.iter().copied().zip(now.iter().map(|(_, item)| Some(*item))).collect(),
                 None => a.bodies.iter().map(|old| (*old, None)).collect(),
             };
@@ -417,7 +424,8 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         return false;
     }
     let count = imp.bodies.len();
-    let Some(matched) = matched_bodies(components, imp, &f.body_names) else { return false };
+    let Some(mut matched) = matched_bodies(components, imp, &f.body_names) else { return false };
+    let stand_ins = stand_ins(&mut matched, imp);
     let stored_count = {
         let mut all = Vec::new();
         for n in components {
@@ -446,6 +454,11 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         .collect();
     // The tree as read, with a slot after the read's bodies for each stored body it lacks.
     let mut tree = imp.tree.clone();
+    for (path, at, item) in &stand_ins {
+        if let Some(stored) = node_at(&mut tree, path).and_then(|n| n.items.get_mut(*at)) {
+            *stored = *item;
+        }
+    }
     let mut slots = matched.by_new.clone();
     for (path, old, item) in &matched.kept {
         let Some(n) = node_at(&mut tree, path) else { continue };
@@ -460,7 +473,7 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     let links = (!f.link_faces.is_empty()).then(|| by_new_index(&slots, &f.link_faces));
     let threads = (!f.link_threads.is_empty()).then(|| by_new_index(&slots, &f.link_threads));
     let unchanged = names == f.body_names
-        && links.as_ref().is_none_or(|l| *l == f.link_faces)
+        && links.as_ref().is_none_or(|l| *l == *f.link_faces)
         && threads.as_ref().is_none_or(|t| *t == f.link_threads)
         && matches!(&f.kind, FeatureKind::Import { components, skip: stored, .. } if *components == tree && *stored == skip);
     if unchanged {
@@ -468,7 +481,7 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     }
     f.body_names = names;
     if let Some(links) = links {
-        f.link_faces = links;
+        f.link_faces = links.into();
     }
     if let Some(threads) = threads {
         f.link_threads = threads;
@@ -478,6 +491,76 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         *stored = skip;
     }
     true
+}
+
+/// A stored body whose STEP item gives none now, where another shape of its part came in at the same
+/// place: that body takes its number and with it its name, and is no body beside it. Only one body
+/// for one: of several bodies of a part nothing says which is which, so the stored ones keep their
+/// numbers and names. Returns each such body's node, its place there and the item the tree names for
+/// it: the stored one, or [`NO_ITEM`]. The tree so goes on naming the design's own shape, and the
+/// design gets that back once a reader reads it.
+fn stand_ins(matched: &mut Matched, imp: &StepImport) -> Vec<(Vec<usize>, usize, u64)> {
+    let mut out = Vec::new();
+    if imp.representations.is_empty() {
+        return out;
+    }
+    // The parts that have each item in a shape that came in, and in one that did not. Parts can
+    // share an item: the one meant is the one whose other shape came in at the same place.
+    let mut shown: HashMap<(u64, bool), Vec<u64>> = HashMap::new();
+    for shape in &imp.representations {
+        for item in &shape.items {
+            shown.entry((*item, shape.used)).or_default().push(shape.definition);
+        }
+    }
+    let parts = |item: u64, used: bool| shown.get(&(item, used)).into_iter().flatten().copied();
+    let mut lost: BTreeMap<&[usize], Vec<(usize, u64)>> = BTreeMap::new();
+    for (path, old, item) in &matched.kept {
+        lost.entry(path).or_default().push((*old, *item));
+    }
+    for (path, lost) in lost {
+        let mut node = path.split_first().and_then(|(first, rest)| Some((imp.tree.get(*first)?, rest)));
+        while let Some((n, [next, rest @ ..])) = node {
+            node = n.children.get(*next).map(|n| (n, rest));
+        }
+        let Some((node, _)) = node else { continue };
+        // Each part's stored bodies that are lost here, and its bodies that came in.
+        let mut here: BTreeMap<u64, (BTreeSet<(usize, u64)>, BTreeSet<usize>)> = BTreeMap::new();
+        for (old, item) in lost {
+            for part in parts(item, false) {
+                here.entry(part).or_default().0.insert((old, item));
+            }
+        }
+        for (at, item) in node.items.iter().enumerate() {
+            for part in parts(*item, true) {
+                here.entry(part).or_default().1.insert(at);
+            }
+        }
+        let free = |at: &usize| node.bodies.get(*at).and_then(|body| matched.by_new.get(*body)).is_some_and(Option::is_none);
+        // Nothing stands in for a shape that came in with its other bodies.
+        here.retain(|_, (lost, came)| !lost.is_empty() && came.iter().all(free));
+        let one_for_one = here.values().filter(|(lost, came)| lost.len() == 1 && came.len() == 1);
+        let pairs: BTreeSet<((usize, u64), usize)> = one_for_one.filter_map(|(lost, came)| Some((*lost.first()?, *came.first()?))).collect();
+        // Two parts can share the item that is lost, or the one that came in.
+        let (mut of_lost, mut of_came) = (HashMap::<usize, usize>::new(), HashMap::<usize, usize>::new());
+        for ((old, _), at) in &pairs {
+            *of_lost.entry(*old).or_default() += 1;
+            *of_came.entry(*at).or_default() += 1;
+        }
+        let mut unsaid: BTreeSet<usize> = here.values().flat_map(|(_, came)| came).copied().collect();
+        for ((old, item), at) in &pairs {
+            if (of_lost.get(old), of_came.get(at)) == (Some(&1), Some(&1))
+                && let Some(slot) = node.bodies.get(*at).and_then(|body| matched.by_new.get_mut(*body))
+            {
+                *slot = Some(*old);
+                out.push((path.to_vec(), *at, *item));
+                unsaid.remove(at);
+            }
+        }
+        out.extend(unsaid.into_iter().map(|at| (path.to_vec(), at, NO_ITEM)));
+    }
+    let named: BTreeSet<usize> = matched.by_new.iter().flatten().copied().collect();
+    matched.kept.retain(|(_, old, _)| !named.contains(old));
+    out
 }
 
 /// The node at `path` (child indices from the roots).
@@ -518,36 +601,34 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
     #[cfg(target_arch = "wasm32")]
     let cores = 1usize;
     if targets.len() > 1 && cores > 1 && !solidcraft_doc::progress::cancelled() {
-        enum RealignPayload {
-            /// The text, and how the feature reads it (`Feature::closed_surface_models`).
-            Step(std::sync::Arc<str>, bool),
+        enum RealignPayload<'a> {
+            /// The text, and how the feature reads it ([`solidcraft_doc::Feature::step_read_mode`],
+            /// and the product tree it kept).
+            Step(std::sync::Arc<str>, solidcraft_kernel::StepReadMode, &'a [solidcraft_kernel::StepNode]),
             Records(solidcraft_doc::SharedRecords),
         }
         // Deduplicate identical STEP or records payloads so shared imports decode once across worker threads.
         let mut unique: Vec<RealignPayload> = Vec::new();
-        let mut by_key: HashMap<(u8, u64, usize), Vec<usize>> = HashMap::new();
+        let mut by_key: HashMap<(Option<solidcraft_kernel::StepReadMode>, u64, usize), Vec<usize>> = HashMap::new();
         let mut target_job: Vec<usize> = Vec::with_capacity(targets.len());
         for &idx in &targets {
-            let FeatureKind::Import { step, records, .. } = &doc.features[idx].kind else { continue };
-            let closed_surface_models = doc.features[idx].closed_surface_models;
+            let FeatureKind::Import { step, records, components, .. } = &doc.features[idx].kind else { continue };
+            let mode = doc.features[idx].step_read_mode();
             let (key, payload) = match records {
                 Some(r) => {
                     let (hash, len) = solidcraft_doc::kernel::records_digest(r).map_or((0, 0), |d| (d.hash, d.bytes));
-                    ((1u8, hash, len), RealignPayload::Records(r.clone()))
+                    ((None, hash, len), RealignPayload::Records(r.clone()))
                 }
                 None => {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     step.hash(&mut h);
-                    (
-                        (if closed_surface_models { 2u8 } else { 0u8 }, h.finish(), step.len()),
-                        RealignPayload::Step(step.clone(), closed_surface_models),
-                    )
+                    ((Some(mode), h.finish(), step.len()), RealignPayload::Step(step.clone(), mode, components))
                 }
             };
             let found = by_key.get(&key).and_then(|jobs| {
                 jobs.iter().copied().find(|&j| match (&unique[j], &payload) {
-                    (RealignPayload::Step(a, ca), RealignPayload::Step(b, cb)) => {
-                        ca == cb && (std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
+                    (RealignPayload::Step(a, ma, ta), RealignPayload::Step(b, mb, tb)) => {
+                        ma == mb && (std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()) && ta == tb
                     }
                     (RealignPayload::Records(a), RealignPayload::Records(b)) => a == b,
                     _ => false,
@@ -572,7 +653,9 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
                     return None;
                 }
                 match payload {
-                    RealignPayload::Step(step, closed) => solidcraft_doc::kernel::step_import_shared_with_workers_mode(step, inner, *closed).ok(),
+                    RealignPayload::Step(step, mode, saved) => {
+                        solidcraft_doc::kernel::step_import_of_design(step, Some(inner), None, *mode, saved).ok()
+                    }
                     RealignPayload::Records(r) => solidcraft_doc::kernel::records_import_shared_with_workers(r, inner).ok(),
                 }
             })
@@ -583,7 +666,7 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
             unique
                 .iter()
                 .map(|payload| match payload {
-                    RealignPayload::Step(step, closed) => solidcraft_doc::kernel::step_import_selection_shared_mode(step, None, *closed).ok(),
+                    RealignPayload::Step(step, mode, saved) => solidcraft_doc::kernel::step_import_of_design(step, None, None, *mode, saved).ok(),
                     RealignPayload::Records(r) => solidcraft_doc::kernel::records_import_shared(r).ok(),
                 })
                 .collect()
@@ -603,11 +686,11 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
     let mut reads = Vec::with_capacity(targets.len());
     for idx in targets {
         let f = &mut doc.features[idx];
-        let FeatureKind::Import { step, records, .. } = &f.kind else { continue };
+        let FeatureKind::Import { step, records, components, .. } = &f.kind else { continue };
         // A file that doesn't read fails the feature when it is evaluated, which reports it.
         let Ok(imp) = (match records {
             Some(r) => solidcraft_doc::kernel::records_import_shared(r),
-            None => solidcraft_doc::kernel::step_import_selection_shared_mode(step, None, f.closed_surface_models),
+            None => solidcraft_doc::kernel::step_import_of_design(step, None, None, f.step_read_mode(), components),
         }) else {
             continue;
         };
@@ -650,11 +733,12 @@ pub(crate) fn component_name(path: &str, name: Option<&str>) -> String {
 }
 
 /// The name a component made from the file at `path` takes: the file's name without its
-/// extension (`B.sc` → "B", a Creo `plate.prt.3` → "plate"), or `None` when that is empty. A component inserted from or
-/// extracted to a design file is named after the file, not the name stored inside it: a copy
-/// of `A.sc` saved as `B.sc` comes in as "B".
+/// extension (`B.sc` → "B", a Creo `plate.prt.3` → "plate", a packed `plate.step.gz` → "plate"),
+/// or `None` when that is empty. A component inserted from or extracted to a design file is named
+/// after the file, not the name stored inside it: a copy of `A.sc` saved as `B.sc` comes in as "B".
 pub(crate) fn file_stem_name(path: &std::path::Path) -> Option<String> {
-    let path = solidcraft_io::creo_unversioned(&path.to_string_lossy());
+    let path = path.to_string_lossy();
+    let path = solidcraft_io::creo_unversioned(solidcraft_io::step_package::unpacked_name(&path));
     std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().trim().to_string()).filter(|s| !s.is_empty())
 }
 
@@ -687,33 +771,12 @@ pub(crate) fn add_in_component(
     add_into_component(s, top, top_occ, kind, feature_name, body_names, hidden, layers, materials, tree, seed_metadata)
 }
 
-/// [`add_in_component`] into the component `top` that already exists (placed by `top_occ`), empty
-/// of the file's contents: a linked board read again fills the component it had.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn add_into_component(
-    s: &mut Session,
-    top: u64,
-    top_occ: Option<u64>,
-    mut kind: FeatureKind,
-    feature_name: &str,
-    mut body_names: Vec<String>,
-    hidden: &[bool],
-    layers: &[Option<String>],
-    materials: &[Option<solidcraft_kernel::FileMaterial>],
-    tree: Tree<'_>,
-    seed_metadata: bool,
-) -> Result<(u64, Placed)> {
-    let (plan, imp, prepared) = match tree {
-        Tree::Flat(prepared) => (Plan::default(), None, prepared),
-        Tree::Step(imp) => (Plan::of(imp, matches!(kind, FeatureKind::Import { body_index: Some(_), .. })), Some(imp), None),
-        // The Import feature builds every body where the file places it, in the import's frame:
-        // with nothing to move and nothing skipped, that is the flat import.
-        Tree::StepFlat(imp) => (Plan::default(), Some(imp), None),
-        Tree::Mesh(m) => (Plan::of_mesh(m).ok_or_else(|| EngineError::Other("import: the file's node tree can't be placed".into()))?, None, None),
-    };
+/// Make the components of `plan` in the component `top`, with their placements. Returns the
+/// components in the order of the plan's slots, and the occurrences made: what the import's rigid
+/// group holds.
+fn make_components(s: &mut Session, top: u64, plan: &Plan, seed_metadata: bool) -> Result<(Vec<u64>, Vec<u64>)> {
     // The components, each made at its first placement; the others are further occurrences.
     let mut comps: Vec<u64> = Vec::with_capacity(plan.slots.len());
-    // The occurrences made: what the import's rigid group holds.
     let mut made: Vec<u64> = Vec::with_capacity(plan.places.len());
     let mut names = PlacementNames::new(&s.doc.occurrences);
     let mut batch = solidcraft_doc::OccurrenceBatch::new(&s.doc);
@@ -750,6 +813,44 @@ pub(crate) fn add_into_component(
         }
         made.push(occ);
     }
+    Ok((comps, made))
+}
+
+/// Make a new component named `name` with the components of `plan` in it, held together by a rigid
+/// group: an assembly whose parts are files of their own, to be put in with [`add_into_component`].
+pub(super) fn add_components(s: &mut Session, name: &str, plan: &Plan) -> Result<Placed> {
+    let (top, occurrence) = new_component(s, name)?;
+    let (slot_components, made) = make_components(s, top, plan, false)?;
+    let rigid_group = if made.is_empty() { None } else { Some(add_to_rigid_group(s, top, made)?) };
+    let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
+    Ok(Placed { component: top, occurrence, name, components: slot_components.len(), slot_components, rigid_group })
+}
+
+/// [`add_in_component`] into the component `top` that already exists (placed by `top_occ`), empty
+/// of the file's contents: a linked board read again fills the component it had.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_into_component(
+    s: &mut Session,
+    top: u64,
+    top_occ: Option<u64>,
+    mut kind: FeatureKind,
+    feature_name: &str,
+    mut body_names: Vec<String>,
+    hidden: &[bool],
+    layers: &[Option<String>],
+    materials: &[Option<solidcraft_kernel::FileMaterial>],
+    tree: Tree<'_>,
+    seed_metadata: bool,
+) -> Result<(u64, Placed)> {
+    let (plan, imp, prepared) = match tree {
+        Tree::Flat(prepared) => (Plan::default(), None, prepared),
+        Tree::Step(imp) => (Plan::of(imp, matches!(kind, FeatureKind::Import { body_index: Some(_), .. })), Some(imp), None),
+        // The Import feature builds every body where the file places it, in the import's frame:
+        // with nothing to move and nothing skipped, that is the flat import.
+        Tree::StepFlat(imp) => (Plan::default(), Some(imp), None),
+        Tree::Mesh(m) => (Plan::of_mesh(m).ok_or_else(|| EngineError::Other("import: the file's node tree can't be placed".into()))?, None, None),
+    };
+    let (comps, made) = make_components(s, top, &plan, seed_metadata)?;
     if let FeatureKind::Import { skip, .. } = &mut kind {
         // Bodies the reader already leaves out (a FreeCAD body's hidden intermediate shapes),
         // and later instances of a part placed more than once.
@@ -757,7 +858,7 @@ pub(crate) fn add_into_component(
         skip.sort_unstable();
         skip.dedup();
     }
-    avoid_stale_body_names(s, &kind, imp, &mut body_names);
+    avoid_stale_body_names(s, &kind, imp, &[], &Default::default(), &mut body_names);
     // The bodies' names, as the feature will give them (checked once it is built).
     let names = match (&kind, imp) {
         (FeatureKind::Import { skip, .. }, Some(imp)) => solidcraft_doc::import_body_names(&s.model.state(), &body_names, imp, skip),
@@ -782,7 +883,7 @@ pub(crate) fn add_into_component(
     let earlier: Vec<(String, Option<u64>, Option<Mat>)> =
         names.iter().flatten().map(|n| (n.clone(), s.doc.body_components.get(n).copied(), s.doc.body_offsets.get(n).copied())).collect();
     put_bodies(s, &names, &moves);
-    let rigid_group = if plan.places.is_empty() { None } else { Some(add_rigid_group(s, top, made)?) };
+    let rigid_group = if plan.places.is_empty() { None } else { Some(add_to_rigid_group(s, top, made)?) };
     s.active_sketch = None;
     if let Some(prepared) = prepared {
         s.model.prime_mesh_import(id, prepared);
@@ -869,11 +970,13 @@ fn assign_materials(s: &mut Session, feature: u64, stated: &[(&str, &solidcraft_
 /// - with a name alone: the built-in or design material of that name, if there is one;
 /// - with a density alone, or a density no material may have: none (nothing names it).
 ///
-/// Names are compared without regard to ASCII case; a name is cut to 128 characters, and trimmed
-/// again after the cut, as the design trims a name it looks up ([`solidcraft_doc::Document::user_material`]).
+/// Names are compared without regard to ASCII case. A name is made one a material library can
+/// carry: a control character reads as a space, and it is cut to [`NAME_BYTES`] bytes (the stem of
+/// an ` (imported N)` copy to what leaves room for the suffix) and trimmed again after the cut, as
+/// the design trims a name it looks up ([`solidcraft_doc::Document::user_material`]).
 fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::FileMaterial) -> Option<String> {
-    let cut: String = m.name.as_deref()?.trim().chars().take(128).collect();
-    let name = cut.trim_end().to_string();
+    let clean: String = m.name.as_deref()?.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let name = cut_name(clean.trim(), NAME_BYTES).to_string();
     if name.is_empty() {
         return None;
     }
@@ -881,15 +984,14 @@ fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::File
     if !solidcraft_doc::valid_density(density) {
         return None;
     }
-    // A copy keeps the whole name, so a copy made for one name is never taken for another that
+    // A copy keeps as much of the name as fits before its suffix: all of it, unless the name is
+    // within a suffix of the limit. So a copy made for one name is not taken for another that only
     // begins the same way.
     let copy = |n: &str| {
-        n.get(..name.len())
-            .filter(|head| head.eq_ignore_ascii_case(&name))
-            .and_then(|_| n.get(name.len()..))
-            .and_then(|rest| rest.strip_prefix(" (imported "))
-            .and_then(|rest| rest.strip_suffix(')'))
-            .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+        n.rsplit_once(" (imported ").is_some_and(|(head, rest)| {
+            rest.strip_suffix(')').is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+                && head.eq_ignore_ascii_case(cut_name(&name, NAME_BYTES.saturating_sub(n.len() - head.len())))
+        })
     };
     if solidcraft_doc::material_density(&name) == Some(density) {
         return doc.material_name(&name);
@@ -903,7 +1005,12 @@ fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::File
     let new = if doc.material_name(&name).is_none() {
         name
     } else {
-        (1..=solidcraft_doc::MAX_USER_MATERIALS + 1).map(|k| format!("{name} (imported {k})")).find(|n| doc.material_name(n).is_none())?
+        (1..=solidcraft_doc::MAX_USER_MATERIALS + 1)
+            .map(|k| {
+                let suffix = format!(" (imported {k})");
+                format!("{}{suffix}", cut_name(&name, NAME_BYTES.saturating_sub(suffix.len())))
+            })
+            .find(|n| doc.material_name(n).is_none())?
     };
     doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None, origin: None });
     Some(new)
@@ -1074,6 +1181,7 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
         .chain(s.doc.body_components.keys().cloned())
         .chain(s.doc.body_offsets.keys().cloned())
         .collect();
+    let left_out = s.doc_mut().ids_for_left_out_sources(&source.features, false)?;
     let mut made = Vec::new();
     for f in &source.features {
         let mut kind = f.kind.clone();
@@ -1128,6 +1236,7 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
             nf.suppressed = f.suppressed;
             nf.edge_refs = edge_refs;
             nf.edge_names = edge_names;
+            nf.copy_places = f.copy_places_with(&sketches, &left_out);
         }
         let new_name = s.doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();
         sketches.insert(f.id, id);
@@ -1169,9 +1278,19 @@ fn slot_base_name<'a>(body_names: &'a [String], index: usize, fallback: &'a str)
 /// `body_components` or `body_offsets`. Those maps are design-wide and keyed by name, so removing
 /// or overwriting an entry would change the ownership or frame of an earlier body of that name at
 /// earlier points in the timeline. Naming the new body past those entries keeps earlier timeline
-/// states unchanged and puts the new body in this import's component and frame.
-fn avoid_stale_body_names(s: &Session, kind: &FeatureKind, imp: Option<&StepImport>, body_names: &mut Vec<String>) {
-    if s.doc.body_components.is_empty() && s.doc.body_offsets.is_empty() {
+/// states unchanged and puts the new body in this import's component and frame. `also_taken`
+/// are names of bodies added before these that the model does not have yet. `also_held` are
+/// names to number past like those with an entry: a caller that is about to write entries passes
+/// the names older bodies have without one.
+pub(crate) fn avoid_stale_body_names(
+    s: &Session,
+    kind: &FeatureKind,
+    imp: Option<&StepImport>,
+    also_taken: &[String],
+    also_held: &std::collections::HashSet<String>,
+    body_names: &mut Vec<String>,
+) {
+    if s.doc.body_components.is_empty() && s.doc.body_offsets.is_empty() && also_held.is_empty() {
         return;
     }
     let slots: Vec<(usize, String)> = match (kind, imp) {
@@ -1196,13 +1315,14 @@ fn avoid_stale_body_names(s: &Session, kind: &FeatureKind, imp: Option<&StepImpo
     // Names the evaluator sees as taken before this import (live bodies plus trailing kept names),
     // updated as each slot claims a name so later slots see the same numbering as `BodyNames`.
     let mut eval_taken: std::collections::HashSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
+    eval_taken.extend(also_taken.iter().cloned());
     if let Some(imp) = imp {
         for kept in body_names.iter().skip(imp.bodies.len()).map(|n| n.trim()).filter(|n| !n.is_empty()) {
             eval_taken.insert(kept.to_string());
         }
     }
     let mut next: HashMap<String, u64> = HashMap::new();
-    let has_owner = |name: &str| s.doc.body_components.contains_key(name) || s.doc.body_offsets.contains_key(name);
+    let has_owner = |name: &str| s.doc.body_components.contains_key(name) || s.doc.body_offsets.contains_key(name) || also_held.contains(name);
     for (k, base) in slots {
         let (natural, next_i) = if !eval_taken.contains(&base) {
             (base.clone(), None)
@@ -1233,15 +1353,35 @@ fn avoid_stale_body_names(s: &Session, kind: &FeatureKind, imp: Option<&StepImpo
     }
 }
 
-/// One rigid group holding the contents of `component` (an imported assembly's parts) where
-/// they are. Returns its id and how many occurrences it holds.
-fn add_rigid_group(s: &mut Session, component: u64, members: Vec<u64>) -> Result<(u64, usize)> {
-    let id = s.doc_mut().allocate_id()?;
-    let name = s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
-    let group = RigidGroup { id, name, component, members };
-    let members = s.doc.rigid_group_members(&group).len();
-    s.doc_mut().assembly.rigid_groups.push(group);
-    Ok((id, members))
+/// Hold `members`, contents of `component` (an imported assembly's parts), where they are: in the
+/// rigid group `component` has, or in a new one. A component has one, which `component.unlock`
+/// releases, however many files its contents came from. Returns its id and how many occurrences it
+/// holds.
+fn add_to_rigid_group(s: &mut Session, component: u64, members: Vec<u64>) -> Result<(u64, usize)> {
+    let mut group = match s.doc.rigid_group_of(component) {
+        Some(group) => group.clone(),
+        None => {
+            let id = s.doc_mut().allocate_id()?;
+            let name = s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
+            RigidGroup { id, name, component, members: Vec::new() }
+        }
+    };
+    group.members.extend(members);
+    let held = (group.id, s.doc.rigid_group_members(&group).len());
+    let groups = &mut s.doc_mut().assembly.rigid_groups;
+    match groups.iter_mut().find(|g| g.id == group.id) {
+        Some(had) => *had = group,
+        None => groups.push(group),
+    }
+    Ok(held)
+}
+
+/// Let the rigid group of `component` hold what the rigid group `from` holds, which goes. Returns
+/// what [`add_to_rigid_group`] does.
+pub(super) fn join_rigid_group(s: &mut Session, from: u64, component: u64) -> Result<(u64, usize)> {
+    let groups = &mut s.doc_mut().assembly.rigid_groups;
+    let members = groups.iter().position(|g| g.id == from).map(|at| groups.remove(at).members).unwrap_or_default();
+    add_to_rigid_group(s, component, members)
 }
 
 impl Session {
@@ -1751,7 +1891,7 @@ pub(crate) fn sync_step_structure(
             }
         }
     }
-    let kept_names: BTreeSet<&String> = built.values().chain(doc.features.iter().flat_map(|f| f.body_names.iter())).collect();
+    let kept_names: BTreeSet<&String> = built.values().chain(doc.features.iter().flat_map(|f| f.stored_body_names())).collect();
     let gone: BTreeSet<String> = old.names.iter().filter(|n| !n.is_empty() && !kept_names.contains(n) && ownable(&*doc, n)).cloned().collect();
     doc.body_components.retain(|name, _| !gone.contains(name));
     doc.forget_bodies(&gone);

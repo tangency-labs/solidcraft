@@ -450,6 +450,7 @@ impl Harness {
             || crate::open_meshing::active(&self.app)
             || self.app.stand_up_later.is_some()
             || self.app.op_check.busy()
+            || self.app.cut_check.busy()
             || crate::pattern_skip::busy(&self.app)
             // The face names the pointer's or a pick's light waits for.
             || crate::timeline::naming_at_work()
@@ -848,13 +849,11 @@ impl Harness {
                 self.call("ui.text", json!({ "text": t }))
             } else if let Some(at) = s.get("click") {
                 let [x, y] = self.reveal_dialog_handle(at)?;
-                // Hover first, as a hand does.
+                // Hover first, as a hand does. A line that came into a form meanwhile moved its buttons.
                 self.call("ui.move", json!({"x": x, "y": y}));
-                let [x, y] = if at.get("handle").and_then(Value::as_str).is_some_and(|name| name.starts_with("dialog:")) {
-                    self.reveal_dialog_handle(at).unwrap_or([x, y])
-                } else {
-                    [x, y]
-                };
+                let form = |name: &str| name.starts_with("dialog:") || name.starts_with("plugin_dialog:");
+                let [x, y] =
+                    if at.get("handle").and_then(Value::as_str).is_some_and(form) { self.reveal_dialog_handle(at).unwrap_or([x, y]) } else { [x, y] };
                 let mut p = json!({"x": x, "y": y, "double": flag("double"), "shift": flag("shift"), "ctrl": flag("ctrl"), "alt": flag("alt")});
                 if let Some(b) = s.get("button") {
                     p["button"] = b.clone();

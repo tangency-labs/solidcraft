@@ -524,7 +524,7 @@ impl Session {
         for body in &world.bodies {
             gone.remove(&body.name);
         }
-        for name in self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)) {
+        for name in self.doc.features.iter().flat_map(|f| f.stored_body_names()) {
             gone.remove(name);
         }
         self.forget_display_of(&gone);
@@ -543,7 +543,7 @@ impl Session {
         if gone.is_empty() || doc.occurrences.is_empty() {
             return out;
         }
-        let held: std::collections::HashSet<&String> = self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)).collect();
+        let held: std::collections::HashSet<&String> = self.doc.features.iter().flat_map(|f| f.stored_body_names()).collect();
         let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
         for (feature, name) in gone.iter().filter(|(_, name)| !held.contains(name)) {
             by_component.entry(doc.body_component(name, *feature)).or_default().push(name);
@@ -606,21 +606,49 @@ impl Session {
         self.remap_hidden_bodies_map(previous, state, renames);
     }
 
-    pub(crate) fn remap_control_nets(
+    pub(crate) fn remap_inspection_bodies(
         &mut self,
         previous: &solidcraft_doc::Document,
         state: &solidcraft_doc::ModelState,
         renames: &std::collections::BTreeMap<String, String>,
     ) {
-        if self.control_nets.is_empty() {
+        self.rename_comb_bodies(renames);
+        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
+        if wanted.is_empty() {
             return;
         }
-        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
         let (names, _) = self.placed_body_renames(previous, state, renames, &wanted);
+        self.rename_control_nets(&names);
+    }
+
+    fn rename_control_nets(&mut self, names: &std::collections::BTreeMap<String, String>) {
         for k in &mut self.control_nets {
             if let Some(new) = names.get(k.body.as_str()) {
                 k.body.clone_from(new);
             }
+        }
+    }
+
+    fn rename_comb_bodies(&mut self, renames: &std::collections::BTreeMap<String, String>) {
+        if renames.is_empty() {
+            return;
+        }
+        if let Some(view) = &self.comb
+            && view.picks.iter().filter_map(|p| p.body_target()).any(|target| renames.contains_key(&target.body))
+        {
+            let mut picks = view.picks.clone();
+            for target in picks.iter_mut().filter_map(|p| p.body_target_mut()) {
+                if let Some(new) = renames.get(&target.body) {
+                    target.body.clone_from(new);
+                }
+            }
+            self.comb = Some(std::sync::Arc::new(crate::CombView {
+                picks,
+                density: view.density,
+                length: view.length,
+                fixed_scale: view.fixed_scale,
+                sampled: Default::default(),
+            }));
         }
     }
 
@@ -683,6 +711,7 @@ impl Session {
         state: &solidcraft_doc::ModelState,
         renames: &std::collections::BTreeMap<String, String>,
     ) {
+        self.rename_comb_bodies(renames);
         let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
         // The bodies Unisolate will hide again follow renames too (#8120).
         let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
@@ -735,18 +764,19 @@ impl Session {
         for sel in &mut self.selection {
             let name = match sel {
                 Sel::Body { name } => name,
-                Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body,
+                Sel::Face { body, .. }
+                | Sel::Edge { body, .. }
+                | Sel::Vertex { body, .. }
+                | Sel::CutFace { body, .. }
+                | Sel::CutEdge { body, .. }
+                | Sel::CutVertex { body, .. } => body,
                 _ => continue,
             };
             if let Some(new) = names.get(name.as_str()) {
                 name.clone_from(new);
             }
         }
-        for k in &mut self.control_nets {
-            if let Some(new) = names.get(k.body.as_str()) {
-                k.body.clone_from(new);
-            }
-        }
+        self.rename_control_nets(&names);
     }
 
     /// Every body's name in the placed design, by the body and the placement that shows it.
@@ -815,6 +845,37 @@ impl Session {
         if hid || changed {
             self.refresh_display();
         }
+    }
+
+    /// The placements and browser folders hidden inside the placement `from` are hidden in its copy
+    /// placed at `to` as well (#37526). `from` hidden itself does not hide the copy. `occurrence`
+    /// names a placement in the copy (`None`: not copied); `groups`: the copy has the same browser
+    /// groups, so a hidden one is hidden there too.
+    pub(crate) fn hide_copied_placements(&mut self, (from, to): (&[u64], &[u64]), groups: bool, occurrence: impl Fn(u64) -> Option<u64>) {
+        let copied = |path: &[u64]| -> Option<Vec<u64>> {
+            let rest = path.strip_prefix(from)?.iter().map(|o| occurrence(*o)).collect::<Option<Vec<u64>>>()?;
+            Some([to, &rest].concat())
+        };
+        let v = &self.visibility;
+        let mut paths: Vec<Vec<u64>> = v.hidden_occurrences.iter().filter(|p| p.len() > from.len()).filter_map(|p| copied(p)).collect();
+        let mut folders: Vec<String> = v
+            .hidden_folders
+            .iter()
+            .filter_map(|key| {
+                let (scope, folder) = key.strip_prefix("o:")?.rsplit_once('/')?;
+                let group = folder.strip_prefix('g').is_some_and(|id| id.parse::<u64>().is_ok());
+                let path = scope.split('/').map(|id| id.parse().ok()).collect::<Option<Vec<u64>>>()?;
+                (groups || !group).then(|| copied(&path)).flatten().map(|path| format!("{}/{folder}", Self::folder_scope(&path)))
+            })
+            .collect();
+        paths.retain(|p| !v.hidden_occurrences.contains(p));
+        folders.retain(|k| !v.hidden_folders.contains(k));
+        if paths.is_empty() && folders.is_empty() {
+            return;
+        }
+        self.visibility.hidden_occurrences.extend(paths);
+        self.visibility.hidden_folders.extend(folders);
+        self.refresh_display();
     }
 
     /// The bodies' display opacity follows their names through a move of placements (`moves`: each
@@ -908,7 +969,7 @@ impl Session {
     /// subassemblies have of their parts: a previewed motion's ([`Session::pending_poses`]) in
     /// place of the design's own, in the order lookups search them, whoever listed them. What
     /// [`Self::placed_document`] has, for a lookup that needs no copy of the design.
-    fn shown_poses(&self) -> std::borrow::Cow<'_, [solidcraft_doc::joints::PlacedPose]> {
+    pub(crate) fn shown_poses(&self) -> std::borrow::Cow<'_, [solidcraft_doc::joints::PlacedPose]> {
         match &self.pending_poses {
             Some(poses) => solidcraft_doc::joints::Assembly::poses_in_order(poses),
             None => std::borrow::Cow::Borrowed(self.doc.assembly.poses.as_slice()),
@@ -1478,9 +1539,28 @@ impl Session {
         !self.visibility.hidden_joint_origins.iter().any(|hidden| hidden == name)
     }
 
-    /// Is the joint's glyph drawn: shown itself, in a shown Joints folder?
+    /// Is the joint's glyph drawn: shown itself, with the design's Joints folder shown, and the
+    /// one of the subassembly that owns it?
     pub fn joint_drawn(&self, id: u64) -> bool {
-        self.joint_visible(id) && !self.folder_hidden("c0/joints")
+        if !self.joint_visible(id) || self.folder_hidden("c0/joints") {
+            return false;
+        }
+        if !self.placed_joints_hidden() {
+            return true;
+        }
+        let owner = self.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&self.doc)).unwrap_or_default();
+        !self.folder_hidden(&Session::joints_folder(&owner))
+    }
+
+    /// The key of the Joints folder of the assembly placed at `path` (the design's own when empty).
+    pub fn joints_folder(path: &[u64]) -> String {
+        format!("{}/joints", Session::folder_scope(path))
+    }
+
+    /// Is the Joints folder of any placement hidden? While none is, no joint's owner has to be
+    /// worked out to know whether the joint is drawn.
+    pub fn placed_joints_hidden(&self) -> bool {
+        self.visibility.hidden_folders.iter().any(|key| key.starts_with("o:") && key.ends_with("/joints"))
     }
 
     /// Is a named joint origin's triad drawn: shown itself, its occurrence shown (with its
@@ -1494,11 +1574,26 @@ impl Session {
         if o.origin.occurrence == 0 {
             return true;
         }
-        let Some(occ) = self.doc.occurrences.iter().find(|x| x.id == o.origin.occurrence) else { return false };
-        // The origin's own placement, not its component's first one (copies hide separately).
+        let Some(path) = self.joint_origin_placement(name) else { return false };
+        self.occurrence_visible(&path) && !self.folder_hidden(&Session::joints_folder(&path))
+    }
+
+    /// Do the Joints folders that hold a named joint origin show: the design's, and that of the
+    /// placement it sits on?
+    pub fn joint_origin_folders_shown(&self, name: &str) -> bool {
+        !self.folder_hidden("c0/joints")
+            && !(self.placed_joints_hidden()
+                && self.joint_origin_placement(name).is_some_and(|path| self.folder_hidden(&Session::joints_folder(&path))))
+    }
+
+    /// The placement a named joint origin sits on: its own, not its component's first one (copies
+    /// hide separately). `None` for one on the design's own bodies.
+    fn joint_origin_placement(&self, name: &str) -> Option<Vec<u64>> {
+        let at = self.doc.assembly.origins.iter().find(|o| o.name == name)?.origin.occurrence;
+        let occ = self.doc.occurrences.iter().find(|x| x.id == at)?;
         let mut path = self.doc.first_path(occ.parent);
         path.push(occ.id);
-        self.occurrence_visible(&path) && !self.folder_hidden(&format!("{}/joints", Session::folder_scope(&path)))
+        Some(path)
     }
 
     /// The scope of a placement's browser folders and groups: `c0` for the design (an empty
@@ -1561,6 +1656,16 @@ impl Session {
             Some(p) if self.active_component == component => p.clone(),
             _ => self.doc.first_placed_path(component),
         }
+    }
+
+    /// Is the sketch's own eye hidden here, independent of its folders and placement?
+    /// Without a path, use the placement where the sketch itself is drawn.
+    pub fn sketch_hidden(&self, id: u64, path: Option<&[u64]>) -> bool {
+        self.visibility.hidden_sketches.contains(&id)
+            || self.visibility.hidden_sketch_copies.get(&id).is_some_and(|paths| match path {
+                Some(path) => paths.contains(path),
+                None => paths.contains(&self.feature_path(self.doc.feature(id).map_or(0, |f| f.component))),
+            })
     }
 
     /// Is the placement a sketch or construction feature is drawn at shown?
@@ -2037,7 +2142,8 @@ impl Session {
         let shown = std::mem::take(&mut self.visibility.shown_component_origins);
         let opacity = self.visibility.opacity.clone();
         let disabled = std::mem::take(&mut self.visibility.disabled_occurrences);
-        if hidden.is_empty() && shown.is_empty() && opacity.placements().next().is_none() && disabled.is_empty() {
+        let mut copies = std::mem::take(&mut self.visibility.hidden_sketch_copies);
+        if hidden.is_empty() && shown.is_empty() && opacity.placements().next().is_none() && disabled.is_empty() && copies.is_empty() {
             return;
         }
         let inactive = self.doc.inactive_pattern_occurrences();
@@ -2051,9 +2157,14 @@ impl Session {
         let hidden = hidden.into_iter().filter(&kept).collect();
         let shown = shown.into_iter().filter(&kept).collect();
         let disabled = disabled.into_iter().filter(&kept).collect();
+        copies.retain(|id, paths| {
+            paths.retain(&kept);
+            !paths.is_empty() && self.doc.feature(*id).is_some()
+        });
         let mut pruned = (*opacity).clone();
         pruned.retain_placements(kept);
         self.visibility.hidden_occurrences = hidden;
+        self.visibility.hidden_sketch_copies = copies;
         self.visibility.shown_component_origins = shown;
         self.visibility.disabled_occurrences = disabled;
         if pruned != *opacity {

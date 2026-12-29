@@ -53,7 +53,7 @@ pub(super) struct Draft {
 }
 
 /// The wrap width typed in the Wrap width field: None when it is empty (lines as long as the text),
-/// else a number of millimetres, with or without its unit, in [`WRAP_MM`]; Err for anything else,
+/// else a number of millimetres, with a decimal point or comma and with or without its unit, in [`WRAP_MM`]; Err for anything else,
 /// the unit alone (`mm`) or twice (`10mmmm`) among it: only an empty field takes the width away.
 fn wrap_mm(typed: &str) -> Result<Option<f64>, ()> {
     let typed = typed.trim();
@@ -61,7 +61,7 @@ fn wrap_mm(typed: &str) -> Result<Option<f64>, ()> {
         return Ok(None);
     }
     let number = typed.strip_suffix("mm").unwrap_or(typed).trim();
-    number.parse::<f64>().ok().filter(|width| WRAP_MM.contains(width)).map(Some).ok_or(())
+    ui_kit::parse_number(number).filter(|width| WRAP_MM.contains(width)).map(Some).ok_or(())
 }
 
 /// How finely a preview's letters are flattened, on paper.
@@ -189,7 +189,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
             Ok(_) => {
                 close_panel(app);
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, "drawing.note.edit", &error),
         }
     }
 }
@@ -224,9 +224,15 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: crate::d
             Ok(_) => {
                 close_panel(app);
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, "drawing.note.add", &error),
         }
     }
+}
+
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    vec![("wrap width", wrap_mm(typed).ok().flatten())]
 }
 
 #[cfg(test)]
@@ -240,6 +246,7 @@ mod wrap_tests {
         assert_eq!(wrap_mm("90"), Ok(Some(90.0)));
         assert_eq!(wrap_mm(" 90 mm "), Ok(Some(90.0)));
         assert_eq!(wrap_mm("90mm"), Ok(Some(90.0)));
+        assert_eq!(wrap_mm("62,5 mm"), Ok(Some(62.5)));
         // The unit alone, or twice, is a mistake, not a request to take the width away.
         assert_eq!(wrap_mm("mm"), Err(()));
         assert_eq!(wrap_mm(" mm "), Err(()));
