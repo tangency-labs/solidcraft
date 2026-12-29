@@ -1137,8 +1137,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::SketchSurface { past_edge, along, no_plane } => {
             let (was_past, was_along) = (*past_edge, *along);
             let directions = [tr!(app, "ui.project_surface_along_sketch"), tr!(app, "ui.project_surface_along_curves")];
-            // Off, with the reason, for targets the command would refuse with it.
-            let refused = crate::sketch_tools::surface_targets_refusal(crate::selection::items(&d.inputs, 1));
+            let targets = crate::selection::items(&d.inputs, 1);
+            // A plane has no edge to go past. Off, with the reason, for other targets that refuse it.
+            let to_plane = targets.iter().any(|x| matches!(x, Sel::Plane { .. }));
+            let refused = crate::sketch_tools::surface_targets_refusal(targets);
             let mut off = false;
             let mut fields = Vec::new();
             if !*no_plane {
@@ -1147,16 +1149,18 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                         .with_help(tr!(app, "ui.project_surface_direction_tip")),
                 );
             }
-            fields.push(
-                Field::toggle(
-                    "surface_past_edge",
-                    tr!(app, "ui.project_surface_past_edge"),
-                    if refused.is_some() { &mut off } else { &mut *past_edge },
-                )
-                .enabled(refused.is_none())
-                .with_help(refused.unwrap_or_else(|| tr!(app, "ui.project_surface_past_edge_tip")))
-                .target("dialog:surface_past_edge"),
-            );
+            if !to_plane {
+                fields.push(
+                    Field::toggle(
+                        "surface_past_edge",
+                        tr!(app, "ui.project_surface_past_edge"),
+                        if refused.is_some() { &mut off } else { &mut *past_edge },
+                    )
+                    .enabled(refused.is_none())
+                    .with_help(refused.unwrap_or_else(|| tr!(app, "ui.project_surface_past_edge_tip")))
+                    .target("dialog:surface_past_edge"),
+                );
+            }
             enter |= render(host, fields);
             // Both are kept for the next time, as the tool on a planar sketch keeps them.
             if was_past != *past_edge {
