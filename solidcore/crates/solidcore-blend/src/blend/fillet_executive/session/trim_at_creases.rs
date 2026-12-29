@@ -395,8 +395,17 @@ fn wall_outward_normal_at(
     point: Point3,
     tol: f64,
 ) -> Result<Option<Vec3>> {
-    if let Ok((_, out)) = crate::blend::fillet_overflow::outward_plane(k, target, w) {
-        return Ok(Some(out));
+    match crate::blend::fillet_overflow::outward_plane(k, target, w) {
+        Ok((_, out)) => return Ok(Some(out)),
+        Err(e)
+            if matches!(
+                e.blend_failure(),
+                Some(BlendFailure::CliffInputMissing {
+                    input: CliffInput::Plane,
+                    ..
+                })
+            ) => {}
+        Err(e) => return Err(e),
     }
     let Some(outer) = face::p2::outer_faceuse(target, w)? else {
         return Ok(None);
