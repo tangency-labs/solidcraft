@@ -1518,6 +1518,8 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
         (None, id) => super::library_copy::material(s, cmd, id.unwrap_or_default())?,
     };
     let doc = s.doc_mut();
+    // The bodies whose directions are for what they are made of so far.
+    let directed: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).filter(|b| doc.body_material_axes(b).is_some()).collect();
     let assigned: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
     let mut deferred_copies = Vec::new();
     for b in &bodies {
@@ -1545,9 +1547,10 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
         }
         given = MaterialAxes::of(axes);
     } else {
-        // Directions given for the material a body had say nothing about another.
+        // Directions given for the material a body had say nothing about another, and those of a
+        // material it no longer had (a configuration changed it) don't come back with it.
         for b in &bodies {
-            if doc.body_material_axes(b).is_none() {
+            if !directed.contains(b.as_str()) || doc.body_material_axes(b).is_none() {
                 doc.material_axes.remove(b);
             }
         }

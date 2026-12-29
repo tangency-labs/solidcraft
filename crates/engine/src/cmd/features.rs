@@ -2316,8 +2316,14 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let takes_look = |doc: &solidcraft_doc::Document, piece: &str| {
         !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
     };
+    // It is a piece of the same stock, lying the same way: Default has directions too.
+    let axes_of = |doc: &solidcraft_doc::Document, piece: &str, from: &str| {
+        let axes = doc.body_material_axes(from).filter(|axes| axes.material.eq_ignore_ascii_case(&doc.body_material(piece)))?;
+        (!doc.material_axes.contains_key(piece)).then(|| axes.clone())
+    };
     let needs = |piece: &str, from: &str| {
-        (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
+        axes_of(&s.doc, piece, from).is_some()
+            || (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
             || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
             || (s.doc.identification_body(piece).is_none() && s.doc.identification_body(from).is_some())
     };
@@ -2330,10 +2336,9 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
             && let Some(material) = inherited_material(doc, from)
         {
             doc.materials.insert(piece.clone(), material);
-            // It is a piece of the same stock, lying the same way.
-            if let Some(axes) = doc.body_material_axes(from).cloned() {
-                doc.material_axes.insert(piece.clone(), axes);
-            }
+        }
+        if let Some(axes) = axes_of(doc, piece, from) {
+            doc.material_axes.insert(piece.clone(), axes);
         }
         if let Some(tint) = doc.identification_body(from) {
             doc.identification.bodies.entry(piece.clone()).or_insert(tint);

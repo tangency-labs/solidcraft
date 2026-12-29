@@ -1807,6 +1807,7 @@ fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
         density_g_cm3: None,
         mass_g: None,
         sheet_metal: None,
+        material_axes: None,
     };
     let reported = MeasuredBodies {
         body_count: 1,

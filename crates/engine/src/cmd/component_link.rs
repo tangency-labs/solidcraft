@@ -3900,6 +3900,11 @@ fn linked_stem(name: &str) -> &str {
     stem
 }
 
+/// Whether two materials of the design are the same card of a linked one: its name, or copies of it.
+fn same_card(a: &str, b: &str) -> bool {
+    linked_base(linked_stem(a)).eq_ignore_ascii_case(linked_base(linked_stem(b)))
+}
+
 /// Whether this thread reads evaluations and occurrences as an update did before #27260, for the
 /// tests that compare the two. Never outside tests.
 #[cfg(test)]
@@ -4672,9 +4677,11 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
                 s.doc_mut().materials.insert(name.clone(), material.clone());
             }
             next.material_fingerprint = material_fingerprint(&s.doc, &material)?;
-            // Directions set here stay, under the name the material has now; any that came from the
-            // design follow it.
-            if let Some(axes) = s.doc.material_axes.get(name)
+            // Directions set here stay with the same card, under the name it has now. They say
+            // nothing about another one: the design's own for that, if any, are taken instead.
+            let other_card = previous.is_some_and(|previous| !same_card(previous, &material));
+            if !other_card
+                && let Some(axes) = s.doc.material_axes.get(name)
                 && axes.material != material
                 && previous.is_some_and(|previous| previous.eq_ignore_ascii_case(&axes.material))
                 && old.and_then(|old| old.material_axes.as_ref()) != Some(axes)
@@ -4683,7 +4690,7 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
                 s.doc_mut().material_axes.insert(name.clone(), axes);
             }
             next.material = material;
-            if s.doc.material_axes.get(name) == old.and_then(|old| old.material_axes.as_ref()) {
+            if other_card || s.doc.material_axes.get(name) == old.and_then(|old| old.material_axes.as_ref()) {
                 let axes = solidcraft_doc::material_axes::BodyMaterialAxes::new(&next.material, source.material_axes);
                 if s.doc.material_axes.get(name) != axes.as_ref() {
                     changed = true;

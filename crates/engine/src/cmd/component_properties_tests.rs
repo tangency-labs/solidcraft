@@ -1376,6 +1376,16 @@ fn a_material_lies_in_each_body_as_it_is_told() {
     run(&mut s, "material.assign", json!({"bodies": [b], "material": "NdFeB N42", "axes": null}));
     lies(&mut s, &b, UNSAID);
     assert!(s.doc.material_axes.is_empty());
+
+    // A configuration makes it of another material; given the first one again there, it was not
+    // kept, and has no directions.
+    run(&mut s, "material.assign", json!({"bodies": [b], "material": "NdFeB N42", "axes": {"3": [0, 0, 1]}}));
+    run(&mut s, "config.configure", json!({"materials": [b]}));
+    run(&mut s, "config.row", json!({"name": "Light", "values": {format!("material:{b}"): "Aluminum"}}));
+    run(&mut s, "config.activate", json!({"row": "Light"}));
+    lies(&mut s, &b, UNSAID);
+    run(&mut s, "material.assign", json!({"bodies": [b], "material": "NdFeB N42"}));
+    lies(&mut s, &b, UNSAID);
 }
 
 /// The directions turn with the body: moved in the timeline, placed turned, moved to another
@@ -1420,6 +1430,16 @@ fn a_materials_directions_turn_with_the_body() {
     let piece = split["created_bodies"].as_array().unwrap().iter().filter_map(Value::as_str).find(|b| *b != body).unwrap().to_string();
     lies(&mut s, &piece, placed);
     lies(&mut s, &body, placed);
+
+    // Default can have directions too, and nothing else that a piece would take.
+    let mut s = Session::default();
+    let (_, _, body) = box_at(&mut s, "Bar", 0.0);
+    run(&mut s, "material.assign", json!({"bodies": [body], "material": "Default", "axes": {"3": [1, 0, 0]}}));
+    let split = run(&mut s, "solid.split_body", json!({"body": body, "plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}}));
+    for piece in split["created_bodies"].as_array().unwrap().iter().filter_map(Value::as_str) {
+        lies(&mut s, piece, [None, None, X]);
+    }
+    lies(&mut s, &body, [None, None, X]);
 }
 
 /// A copy saved without its history makes each body where it is now: its material lies as it did.
