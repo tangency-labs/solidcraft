@@ -733,7 +733,7 @@ fn split_spans(a: &Laid, left: &Body, b: &Laid, right: &Body) -> Result<Option<[
     let axis = a.member.dir;
     let tol = left.tolerance().max(right.tolerance());
     if solidcraft_math::affine::lines_angle_deg(axis.into(), b.member.dir.into()).is_none_or(|angle| angle > 1e-7)
-        || kernel::distance_to_line(a.axis(&[None; 2])?.centre.into(), axis.into(), b.axis(&[None; 2])?.centre.into()) > tol
+        || solidcraft_geom::measure::distance_to_line(a.axis(&[None; 2])?.centre.into(), axis.into(), b.axis(&[None; 2])?.centre.into()) > tol
     {
         return Ok(None);
     }

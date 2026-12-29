@@ -1230,14 +1230,7 @@ fn a_nearly_flat_two_curve_round_opening_fills_near_its_rim() {
             b
         };
         for p in &fill.patches {
-            let s = ExactSurface::new(&Surface::RationalSpline {
-                u_knots: p.surface.knots()[0].clone(),
-                v_knots: p.surface.knots()[1].clone(),
-                homogeneous: (0..p.surface.count()[0])
-                    .map(|i| (0..p.surface.count()[1]).map(|j| p.surface.point(i, j)).map(|hp| [hp.x, hp.y, hp.z, hp.w]).collect())
-                    .collect(),
-            })
-            .unwrap();
+            let s = &p.surface;
             let ub = unique_breaks(&p.surface.knots()[0]);
             let vb = unique_breaks(&p.surface.knots()[1]);
             for wu in ub.windows(2) {
@@ -1248,7 +1241,7 @@ fn a_nearly_flat_two_curve_round_opening_fills_near_its_rim() {
                         let u = 0.5 * (u0 + u1) + 0.5 * (u1 - u0) * xu;
                         for &(xv, wv_g) in &GAUSS6 {
                             let v = 0.5 * (v0 + v1) + 0.5 * (v1 - v0) * xv;
-                            let (pt, su, sv) = s.derivs(u, v).unwrap();
+                            let (pt, su, sv) = s.derivs([u, v]).unwrap();
                             area += su.cross(sv).len() * 0.25 * (u1 - u0) * (v1 - v0) * wu_g * wv_g;
                             z_min = z_min.min(pt.z);
                             z_max = z_max.max(pt.z);

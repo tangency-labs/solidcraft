@@ -161,10 +161,10 @@ fn a_match_takes_the_sense_of_a_turned_target() {
     let (sheet, pick) = sheet_and_pick();
     let wall = cylinder_sheet(R_TARGET, SEAM_ANGLE - SPAN, SEAM_ANGLE, 9);
     let turned = crate::reverse_faces(&wall, &[]).unwrap();
-    // Which way the face shows at the seam: its surface's normal there, turned by its side.
+    // Which way the face shows at the seam: the front of the sheet there.
     let facing = |body: &Body| {
-        let side = if crate::surfaces::face_sides(body.record())[0] { 1.0 } else { -1.0 };
-        Patch::of(body.record(), 0).unwrap().normal_near(at(SEAM_ANGLE, R_TARGET, HEIGHT * 0.5)).unwrap().0 * side
+        let q = crate::query::Query::of(body);
+        q.face_normal(0, q.face_uv(0, at(SEAM_ANGLE, R_TARGET, HEIGHT * 0.5), 1e-3).unwrap()).unwrap()
     };
     for target in [&wall, &turned] {
         let made = match_surface(&sheet, &pick, target, &picks, Continuity::G1).unwrap();

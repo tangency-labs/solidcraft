@@ -38863,7 +38863,7 @@ fn replay_planned(
                             let pts = if chain {
                                 kernel::tangent_chain(&mb.body, &moved).map_err(|e| copied_edge_missing(e.into(), src, f))?
                             } else {
-                                moved
+                                moved.clone()
                             };
                             let copy = moved_blend(src, m);
                             // The blended edges begin with the picks, in order, unless one is lost.

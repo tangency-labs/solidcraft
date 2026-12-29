@@ -108,7 +108,7 @@ fn a_corner_trim_removes_the_offcut_only_after_both_halves_cut() {
     let stock = member(&box_tube(), Vec3::ZERO, Vec3::X * 400.0, 0.0, 400.0);
     for tube in [m, stock] {
         let kept = fit_end(&tube, end, toward, middle, &[&rails[0], &rails[1]], 0.0, "tube").unwrap();
-        assert!(kept.body.is_manifold_solid().unwrap());
+        assert!(kept.body.view().unwrap().is_manifold_solid());
         assert!((kept.body.exact_bounds().unwrap().max.x - 280.0).abs() < 1e-6);
         assert!(rel(volume(&kept), tube_area() * 280.0) < MEASURED);
     }

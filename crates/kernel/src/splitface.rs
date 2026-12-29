@@ -3420,6 +3420,7 @@ mod tests {
     /// and at the open end a line or (`bent`) a curve. The skin is a Boundary Surface, or a loft.
     fn skin_over_a_pocket(curve: [[f64; 2]; 4], bent: bool, loft: bool, shift: f64) -> (Body, Body) {
         use crate::{BoundaryCurve, Continuity, CurveSource, boundary_surface};
+        use solidcraft_values::{Loop2, Region2};
         let [c0, c1, c2, c3] = curve.map(|[x, y]| Vec2::new(x, y));
         let edge = Seg2::Cubic { p0: c0, p1: c1, p2: c2, p3: c3 };
         let corner = Vec2::new(9.0, -30.0);

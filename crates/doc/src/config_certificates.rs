@@ -1210,7 +1210,7 @@ mod tests {
         let span = Seg2::Conic { a: Vec2::new(10., 0.), apex: Vec2::new(10., 5.), b: Vec2::new(0., 5.), w: 0.5_f64.sqrt() };
         let trimmed = span.part(0.2, 0.7);
         assert!(matches!(trimmed, Seg2::Conic { .. }), "{trimmed:?}");
-        let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
+        let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], chords: false };
         assert_eq!(sources.find_free_form(&trimmed).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&trimmed.reversed()).as_deref(), Some("s1"));
         let Seg2::Conic { a, apex, b, w } = trimmed else { panic!("a trimmed conic remains a conic") };

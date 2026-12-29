@@ -1442,6 +1442,7 @@ fn a_volume_a_cancel_stopped_is_measured_again() {
 #[test]
 fn a_turned_far_moved_or_mirrored_copy_has_the_same_shape() {
     use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder, transform, transform_matrix};
+    use solidcraft_values::Vec3;
     let part = |hole: f64| {
         let plate = box_solid(Vec3::ZERO, Vec3::new(80.0, 50.0, 6.0)).unwrap();
         let drill = cylinder(Vec3::new(hole, 11.0, -1.0), Vec3::Z, 4.0, 8.0).unwrap();

@@ -399,6 +399,14 @@ impl<'a> Query<'a> {
         (foot.gap.mm() <= accept).then_some([foot.uv.x, foot.uv.y])
     }
 
+    /// Face `f`'s parameter box, `[[u0, u1], [v0, v1]]`, in the parameters of [`Self::face_point`];
+    /// `None` past the body's faces or where scx cannot box the face.
+    #[must_use]
+    pub fn face_domain(&self, f: usize) -> Option<[[f64; 2]; 2]> {
+        let (b, id) = self.face(f)?;
+        scx_bodyq::face_surface(b, id).ok().map(|form| FaceSurface { form }.domain())
+    }
+
     /// Face `f`'s unit normal at its parameters `uv`, out of the material.
     #[must_use]
     pub fn face_normal(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
