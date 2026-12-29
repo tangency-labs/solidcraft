@@ -369,6 +369,10 @@ pub enum BooleanFailure {
     SolidLeaks {
         /// The face, of the B-rep the operation edits.
         face: FaceId,
+        /// Whether the union, constrained to the regions a face's mated edges share, put a face
+        /// in another region than the plain search does (#42255). Where it did not, the same
+        /// union by the plain search leaks the same way.
+        by_rule: bool,
     },
     /// A stage could not continue, as the phrase says (for example "a different entity is
     /// already related to it"). The form not yet reviewed: new code builds
@@ -427,6 +431,11 @@ pub enum BooleanFailure {
         in_other: bool,
         /// Whether the merge had deleted every face of the primary B-rep.
         result_empty: bool,
+        /// The loop is closed, but round one piece of the cut only, and the finished result is
+        /// wrong at this point in model space: a separate piece was kept or dropped whole that
+        /// should not be (tangency-labs/solidcraft#39067). It has its own message. `None` for a
+        /// loop left open.
+        misplaced: Option<Point3>,
     },
     /// A shell vertex of one operand classifies to no region of the other: it lies on the
     /// other's boundary (a face, an edge or a vertex) or the classification found nothing.
@@ -479,7 +488,7 @@ impl BooleanFailure {
     #[must_use]
     pub fn entity(&self) -> Option<EntityRef> {
         match *self {
-            Self::SolidLeaks { face } => Some(EntityRef::Face(face)),
+            Self::SolidLeaks { face, .. } => Some(EntityRef::Face(face)),
             Self::StageFailed { .. }
             | Self::EntityMissing { .. }
             | Self::RelateConflict { .. }
@@ -690,6 +699,16 @@ impl core::fmt::Display for BooleanFailure {
                 f,
                 "the edges split off exceed the bound of {limit} edges on an edge list"
             ),
+            Self::LoopLeftOpenAcrossCut {
+                misplaced: Some(at),
+                ..
+            } => write!(
+                f,
+                "a separate piece of one body was put on the wrong side of the other, at \
+                 ({:.4}, {:.4}, {:.4}): the result would keep or lose it whole. Move one of the \
+                 bodies very slightly and try again",
+                at.x, at.y, at.z
+            ),
             Self::EdgeMergeOverreaches { .. } | Self::LoopLeftOpenAcrossCut { .. } => {
                 f.write_str(Self::LOOP_LEFT_OPEN)
             }
@@ -831,7 +850,7 @@ impl core::fmt::Display for BooleanFailure {
             Self::SliceNeedsSheet => {
                 f.write_str("a slice needs a sheet, and the other B-rep is not one")
             }
-            Self::SolidLeaks { face } => write!(
+            Self::SolidLeaks { face, .. } => write!(
                 f,
                 "the union deleted face {} and the solid it bounded merged into the outside",
                 face.index()

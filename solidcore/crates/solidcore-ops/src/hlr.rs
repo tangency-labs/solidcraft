@@ -261,7 +261,7 @@ fn kernel_body(b: &Brep, cancel: &dyn Fn() -> bool) -> Result<k::body::Brep, Hlr
         .map(|e| {
             Ok(k::body::Edge {
                 curve: curve(&e.curve)?,
-                nurbs: e.nurbs.as_ref().map(curve).transpose()?,
+                nurbs: e.nurbs.as_deref().map(curve).transpose()?,
                 interval: e.interval,
             })
         })
@@ -276,9 +276,9 @@ fn kernel_body(b: &Brep, cancel: &dyn Fn() -> bool) -> Result<k::body::Brep, Hlr
                 return Err(HlrError::Cancelled);
             }
             // A blend's label has no surface of its own: its face is drawn as its NURBS form.
-            let (label, form) = match (&f.surface, &f.nurbs) {
+            let (label, form) = match (&f.surface, f.nurbs.as_deref()) {
                 (Surface::Blend { .. } | Surface::Sweep { .. }, Some(net)) => (net, None),
-                (label, form) => (label, form.as_ref()),
+                (label, form) => (label, form),
             };
             Ok(k::body::Face {
                 surface: surface(label)?,
@@ -898,7 +898,7 @@ mod tests {
     #[test]
     fn a_blend_face_whose_net_its_definition_does_not_certify_is_refused() {
         let (mut rec, face) = variable_round();
-        match rec.faces[face].nurbs.as_mut().unwrap() {
+        match rec.faces[face].nurbs.as_deref_mut().unwrap() {
             Surface::Spline { points, .. } => {
                 let row = points.len() / 2;
                 let col = points[row].len() / 2;

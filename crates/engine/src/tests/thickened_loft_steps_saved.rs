@@ -1,6 +1,8 @@
 //! Steps on thickened lofts that 0.69.0 builds: a round on a rim, and Offset Surface on one face
-//! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577). And a thicken of
-//! stitched sheets that 0.70.0 built short of a wall (#37023).
+//! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577). A thicken that
+//! 0.69.0 refused, in a design it saved (#38064). And a thicken of stitched sheets that 0.70.0
+//! built short of a wall (#37023), 0.72.0 with a wall inside out (#39232), or 0.74.0 short of a
+//! floor (#41938).
 
 use super::*;
 
@@ -77,6 +79,126 @@ fn a_thicken_of_three_sheets_saved_by_0_70_0_opens_as_saved_and_undo_shows_every
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
 
+/// Sheets 41.3, 23.6, 34.9 and 17.2 long and 50 tall on one edge at right angles, stitched and
+/// thickened by -1 to one side. Stitch sews them in two pairs, and 0.70.0 saved a body with most
+/// of the walls left out, 640 mm³. Each pair's walls are inside its angle, the two lengths less
+/// the corner square, and only touch along the edge: (41.3 + 23.6 - 1 + 34.9 + 17.2 - 1) · 50 =
+/// 5750. Opened, the body is shown as saved, the rebuild says it came out differently and keeps
+/// it, and Undo shows every wall.
+#[test]
+fn a_thicken_of_four_sheets_saved_by_0_70_0_opens_as_saved_and_undo_shows_every_wall() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let mut opened = open("thicken-four-sheets-0.70.0.sc");
+    let saved = volume(&mut opened);
+    assert!(rel(saved, 640.0) < 1e-9, "{saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    let kept = volume(&mut opened);
+    assert!(rel(kept, 640.0) < 1e-9, "{kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let now = volume(&mut opened);
+    assert!(rel(now, 5750.0) < 1e-9, "{now}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
+/// Two flat sheets, 10 x 10 and 15 x 10, that face different ways across a seam left open by
+/// 0.0001 mm, thickened by 1. 0.72.0 saved `150 - 100 = 50` mm³ for the 250 the two walls hold.
+/// Opened, the body is shown as saved, the rebuild says it came out differently and keeps it, and
+/// Undo shows both walls.
+#[test]
+fn a_thicken_across_an_open_seam_saved_by_0_72_0_opens_as_saved_and_undo_shows_both_walls() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let mut opened = open("thicken-across-an-open-seam-0.72.0.sc");
+    let saved = volume(&mut opened);
+    assert!(rel(saved, 50.0) < 1e-6, "{saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    let kept = volume(&mut opened);
+    assert!(rel(kept, 50.0) < 1e-6, "{kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let now = volume(&mut opened);
+    assert!(rel(now, 250.0) < 1e-6, "{now}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
+/// Two 50 × 50 floors beside each other, a 20 high wall up from each long free edge of the second,
+/// stitched and thickened by 2 half each way (#41938). 0.74.0 saved the second floor and its walls,
+/// (50 + 2 · 20) · 50 · 2 = 9000, and left the first floor's 5000 out. Opened, the body is shown as
+/// saved, the rebuild says it came out differently and keeps it, and Undo shows both floors,
+/// 14000. The same floor with its walls, without the other one, is whole in 0.74.0: it opens and
+/// rebuilds with nothing said.
+#[test]
+fn a_thicken_saved_by_0_74_0_without_one_floor_says_so_and_a_whole_one_rebuilds() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    for (file, whole) in [("thicken-floor-left-out-0.74.0.sc", false), ("thicken-floor-two-walls-0.74.0.sc", true)] {
+        let mut opened = open(file);
+        assert!(rel(volume(&mut opened), 9000.0) < 1e-9, "{file}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(rel(volume(&mut opened), 9000.0) < 1e-9, "{file}, kept as saved");
+        if whole {
+            assert!(said.is_empty(), "{said}");
+        } else {
+            assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+            run(&mut opened, "edit.undo", json!({}));
+            let now = volume(&mut opened);
+            assert!(rel(now, 14000.0) < 1e-9, "{now}");
+        }
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    }
+}
+
+/// A loft from a circle of radius 1 to a triangle 1.5 above it, and a spline 1 long extruded by 1,
+/// thickened half each way (#41938): the whole walls, the sheet's area times the thickness, are
+/// built. The kernel reads a patch in each of them as outside, which is no reason to say that part
+/// of the sheet is missing.
+#[test]
+fn thin_walls_on_a_loft_and_on_a_spline_sheet_are_whole() {
+    let half = 0.75f64.sqrt() * 0.8;
+    let plane = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let loft = |s: &mut Session| {
+        run(s, "sketch.create", json!({"name": "S0", "plane": plane(0.0)}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1, "connect": false}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sketch.create", json!({"name": "S15", "plane": plane(1.5)}));
+        let corners = [[1.0, 0.0], [-0.5, half], [-0.5, -half]];
+        run(s, "sketch.line", json!({"points": corners, "closed": true, "infer": false}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S15"}], "body_name": "B"}));
+    };
+    let spline = |s: &mut Session| {
+        run(s, "sketch.create", json!({"name": "S0", "plane": plane(0.0)}));
+        let points = [
+            [0.0, 0.1470731854263862],
+            [0.2, -0.03928180553217192],
+            [0.4, 0.03280464770770525],
+            [0.6, -0.16312995376550263],
+            [0.8, -0.14944081172816676],
+            [1.0, -0.17131879186818288],
+        ];
+        run(s, "sketch.spline.fit_point", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "S0", "curves": ["s1"], "distance": 1, "body_name": "B"}));
+    };
+    let whole = |sheet: &dyn Fn(&mut Session), thickness: f64, within: f64| {
+        let mut s = crate::schema::tests::session_at(crate::schema::ParamCheck::Strict);
+        sheet(&mut s);
+        let area = run(&mut s, "inspect.measure", json!({}))["total"]["area_mm2"].as_f64().unwrap();
+        let wall = json!({"bodies": ["B"], "thickness": thickness, "symmetric": true, "operation": "new", "body_name": "R"});
+        run(&mut s, "surface.thicken", wall);
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(volume, area * thickness) < within, "{thickness}: {volume}, not {}", area * thickness);
+    };
+    as_the_app(|| {
+        for thickness in [0.018, 0.019, 0.02, 0.021, 0.022] {
+            whole(&loft, thickness, 1e-4);
+        }
+        // (each skin is fitted to within 1e-6, which is 0.5 % of a wall of 0.0004)
+        for thickness in [0.0002, 0.0004] {
+            whole(&spline, thickness, 5e-3);
+        }
+    });
+}
+
 /// The tube of [`split_thickened_tube`] split at z = 10, and with a 0.4 mm chamfer round one end's
 /// rim, in mm³ (0.70.0's and 0.69.0's).
 const TUBE: f64 = 61894.26972972355;
@@ -127,6 +249,30 @@ fn the_rims_of_a_split_thickened_loft_take_a_chamfer_and_a_round() {
             last_body(&mut s, "Body2", "volume_mm3", want, 13);
         }
     });
+}
+
+/// `thicken-walls-leaning-differently-refused-0.69.0.sc`, saved by 0.69.0: a block of 35 x 35 x 10
+/// from (-5, -5, 5), cut by two flat walls, lofted from z = 0 to 20 and thickened 1 outwards. The
+/// first is x = 20, the second y = 20, each to the other. The parameter `lean` then took the first
+/// wall's top from x = 20 to 22, and 0.69.0 refused the thicken and saved the block uncut (#38064).
+///
+/// At height z the leaning wall is at x = 20 + z / 10 and its offset L = sqrt(1.01) further out, the
+/// upright one's 1. The section of the thickened walls is 20 L + (20 + z / 10) + L, on average
+/// 21 L + 21 over z = 5 to 15, so 210 L + 210 is cut out of 12250. The design opens as
+/// saved, the note says that the block came out differently, and Undo shows it cut.
+#[test]
+fn a_thicken_of_walls_that_lean_differently_refused_by_0_69_0_builds_when_opened() {
+    let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+    let (whole, cut) = (12250.0, 12250.0 - 210.0 * (1.01_f64.sqrt() + 1.0));
+    let mut s = open("thicken-walls-leaning-differently-refused-0.69.0.sc");
+    assert!(rel(block(&s), whole) < 1e-9, "shown as saved: {}", block(&s));
+    assert!(s.model.results.iter().any(|r| r.error.is_some()), "0.69.0 refused the thicken");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    assert!(rel(block(&s), whole) < 1e-9, "kept as saved: {}", block(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(block(&s), cut) < 1e-9, "rebuilt: {} against {cut}", block(&s));
 }
 
 /// Offset Surface on a face of a tube split along its sides and thickened 2 mm inwards, where
@@ -218,12 +364,12 @@ fn a_loft_face_turned_by_hand_and_thickened_in_0_70_0_opens_as_saved_and_builds_
 /// A thickened loft split down the middle and one half cut by the other's mirror image, saved by
 /// 0.70.0 (#36677). The halves only touch, so the cut leaves its target as it was: the 11 faces the
 /// split gave it. 0.70.0 also left slivers beside the edge the halves share: 15 faces in the kernel,
-/// which Measure counts as 12 (0.70.0 itself counted 13). Opened, the half is shown as saved; the
-/// rebuild says that it came out differently and keeps it, and Undo shows it without the slivers,
+/// which Measure counts as 12 (0.70.0 itself counted 13). Opened, the half is shown as saved; its
+/// rebuild has the same shape without the slivers, so that is shown and nothing is said (#37506),
 /// with the volume it had: the edges fitted on its walls differ by the build that fitted them (see
 /// `last_body`), which moves 13142 mm³ by 0.00005 mm³, 4e-9 of it.
 #[test]
-fn a_half_cut_by_its_mirror_image_in_0_70_0_loses_its_slivers_after_undo() {
+fn a_half_cut_by_its_mirror_image_in_0_70_0_opens_without_its_slivers() {
     let half = |s: &mut Session| {
         let m = run(s, "inspect.measure", json!({"bodies": ["Body2"]}));
         let b = &m["bodies"][0];
@@ -234,9 +380,7 @@ fn a_half_cut_by_its_mirror_image_in_0_70_0_loses_its_slivers_after_undo() {
     let (saved, faces) = half(&mut s);
     assert_eq!(faces, 12, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Body2 came out differently") && said.contains("15 faces saved, 11 rebuilt"), "{said}");
-    assert_eq!(half(&mut s), (saved, 12), "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.is_empty(), "{said}");
     let (volume, faces) = half(&mut s);
     assert!(rel(volume, saved) < 1e-7 && faces == 11, "rebuilt: {volume} with {faces} faces, against {saved}");
 }
