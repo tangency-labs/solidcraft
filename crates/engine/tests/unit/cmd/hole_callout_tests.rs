@@ -188,9 +188,13 @@ fn a_counterbore_whose_wall_leans_out_shows_its_angle_and_its_mouth() {
 
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["CB"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}));
     assert_eq!(lines(&callout(&mut s, "CB")), ["2× ⌀6.60 THRU", "⌴ ⌀11.00 ↧ 6.80 × 2° (⌀11.47)"]);
-    // A hole drilled later into its wall is a change of the hole, as it is with a straight one.
-    run(&mut s, "solid.hole", json!({"position": [16, 30, 40], "diameter": 3, "depth": 3, "name": "Nick"}));
-    assert_eq!(callout(&mut s, "CB")["status"], "failed");
+    // Cut away around, or filled in again, it reads as a straight one does.
+    for (x, name) in [(10, "CB"), (90, "Straight")] {
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "center": [x + 6, 30, 38.5], "operation": "cut"}));
+        assert_eq!(callout(&mut s, name)["status"], "resolved", "{name} beside a pocket");
+        run(&mut s, "solid.cylinder", json!({"diameter": 14, "height": 2, "base": [x, 30, 38], "operation": "join"}));
+        assert_eq!(callout(&mut s, name)["status"], "failed", "{name} under a plug");
+    }
 }
 
 /// The flange's 6 points, 60° apart on a Ø95 circle from (47.5, 0): 47.5 · √3/2 = 41.13620667976083.

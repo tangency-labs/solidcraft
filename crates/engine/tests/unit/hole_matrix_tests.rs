@@ -1675,7 +1675,7 @@ fn face_kinds(s: &Session) -> (usize, usize, Vec<f64>) {
 /// #37694's block, 20 x 20 x 12 from the origin, with `hole` drilled down its middle.
 fn seat_block(hole: Value) -> Session {
     let mut s = crate::session();
-    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 12, "corner": [0, 0, 0], "name": "Block"})).unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 12, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
     let mut p = json!({"position": [10, 10, 12], "direction": [0, 0, -1], "diameter": 4, "name": "H"});
     if let (Some(p), Some(more)) = (p.as_object_mut(), hole.as_object()) {
         p.extend(more.clone());
@@ -1723,14 +1723,18 @@ fn a_counterbores_wall_leans_out_from_its_flat_seat() {
     assert_eq!(measure(&mut reopened).unwrap(), measure(&mut s).unwrap());
     // The angle is the hole's own: an edit clears it and undo brings it back, and its faces keep
     // the names a straight counterbore's have.
-    let names = |s: &Session| s.model.state().bodies[0].faces.iter().map(ToString::to_string).collect::<std::collections::BTreeSet<_>>();
-    let leaning = names(&s);
-    let (id, set) = edit(json!({"hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "4"}}));
+    let names = |s: &mut Session| {
+        let faces = run(s, "model.faces", json!({"body": "Block"})).unwrap();
+        faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>()
+    };
+    let leaning = names(&mut s);
+    assert!(["bore:side:0", "cbore:side:0", "cbore:base"].iter().all(|part| leaning.iter().any(|name| name.contains(part))), "{leaning:?}");
+    let (id, set) = edit(json!({"hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "4", "cb_angle": null}}));
     run(&mut s, id, set).unwrap();
     let straight = 4800.0 - cyl(2.0, 8.0) - cyl(4.0, 4.0);
     let (v, _) = measure(&mut s).unwrap();
     assert!((v - straight).abs() < 1e-6 * straight, "{v} mm³ left, want {straight}");
-    assert_eq!(names(&s), leaning);
+    assert_eq!(names(&mut s), leaning);
     run(&mut s, "edit.undo", json!({})).unwrap();
     assert!((measure(&mut s).unwrap().0 - left).abs() < 1e-6 * left);
 }
