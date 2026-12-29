@@ -632,6 +632,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// What a pick at `point` within `tolerance` of an edge means for an extrusion along
+    /// `direction` ([`crate::points::EdgeEnd`]). Name the face as [`HeldBody::ray`] does.
+    /// `None` lets the record answer. A refusal stands, as does a pick on no edge.
+    fn edge_end(&self, _point: [f64; 3], _direction: [f64; 3], _tolerance: f64) -> Option<Result<crate::points::EdgeEnd, BackendError>> {
+        None
+    }
+
     /// Where `point` is, without naming a face: in the material, outside it, or within the
     /// body's tolerance of its boundary. What a test of which side a point lies on asks
     /// (`Body::classify_point`) when [`HeldBody::classify`] gives no answer. `None`: the router

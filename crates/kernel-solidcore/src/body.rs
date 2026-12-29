@@ -5424,6 +5424,32 @@ impl Body {
         }
     }
 
+    /// An extrusion's edge pick as the kernel holding this body answers it, with the face
+    /// numbered into the body's order. Only an absent answer leaves the pick to the record.
+    pub fn held_edge_end(&self, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Option<Result<solidcraft_kernel_api::points::EdgeEnd>> {
+        use solidcraft_kernel_api::points::EdgeEnd;
+
+        let held = self.held_body()?;
+        guard("edge pick", || {
+            if !point.iter().all(|v| v.is_finite())
+                || solidcore_ops::unit_direction(direction).is_none()
+                || !(tolerance > 0.0 && tolerance < solidcore_ops::pick::MAX_TOLERANCE)
+            {
+                return Err(KernelError::Invalid("edge pick: invalid point, direction or tolerance".into()));
+            }
+            let answer = held.edge_end(point, direction, tolerance).transpose().map_err(KernelError::from)?;
+            let Some(EdgeEnd::Face(id)) = answer else { return Ok(answer) };
+            // Without topology, the id is already a record index, as for a ray.
+            // Check any supplied count without exporting a body just to count its faces.
+            let face = self
+                .held_face_index(id)
+                .filter(|&i| held.counts().is_none_or(|(faces, _)| i < faces))
+                .ok_or_else(|| KernelError::Invalid(format!("edge pick: the body has no face {id}")))?;
+            Ok(Some(EdgeEnd::Face(face)))
+        })
+        .transpose()
+    }
+
     /// The allowance of a stored pick at `point` on a body another kernel holds, from the box and
     /// tolerance its kernel gives ([`solidcore_ops::pick::stored_allowance`]); an error for a
     /// point that is not finite, as solidcore refuses one. `None` when no other kernel holds the
