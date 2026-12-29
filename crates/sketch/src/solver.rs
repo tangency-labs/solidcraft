@@ -725,15 +725,16 @@ impl State<'_> {
         let CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(nurbs), .. } = &self.sk.curves.get(f)?.kind else { return None };
         let p = self.spline_points(pts, *periodic && !*control);
         let record = self.memoized(f, |m| &mut m.records, spline_memo::record_size, || nurbs.rational_record(&p, *degree))?;
-        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = &record else { return None };
-        let mut breaks: Vec<f64> = knots.iter().copied().filter(|u| (0.0..=1.0).contains(u)).collect();
+        let scx_curve::Curve::Nurbs(curve) = &record else { return None };
+        let mut breaks: Vec<f64> = curve.knots().iter().copied().filter(|u| (0.0..=1.0).contains(u)).collect();
         breaks.dedup();
         let at = |i: usize, t: f64| {
             let (a, b) = (*breaks.get(i)?, *breaks.get(i + 1)?);
-            match solidcraft_kernel::curves::curve_at(&record, a + (b - a) * t, CurveOrder::Velocity).ok().flatten()? {
-                CurveAt::Velocity { point, first } => Some((Vec2::new(point.x, point.y), Vec2::new(first.x, first.y))),
-                _ => None,
-            }
+            // A piece's end is read from the piece's own side of the knot.
+            let side = if t < 1.0 { scx_nurbs::Approach::Above } else { scx_nurbs::Approach::Below };
+            let there = record.jet::<1>(if t < 1.0 { a + (b - a) * t } else { b }, side);
+            let (point, first) = (there.point, there.d[0]);
+            (point.is_finite() && first.is_finite()).then(|| (Vec2::new(point.x, point.y), Vec2::new(first.x, first.y)))
         };
         turning_gap(breaks.len().saturating_sub(1), &at, &|_| f64::INFINITY, other)
     }
