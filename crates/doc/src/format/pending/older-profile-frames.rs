@@ -46,6 +46,14 @@ struct Facts<'a> {
     /// A sketch's own drawing, or the id of the sketch a feature is drawn on.
     #[serde(borrow)]
     sketch: Option<&'a RawValue>,
+    /// Whether the feature has its frame, whatever it says.
+    #[serde(default, rename = "profile_frame", deserialize_with = "present")]
+    framed: bool,
+}
+
+/// `true` for a field that is there, its value unread.
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(value).map(|_| true)
 }
 
 /// The components `component` is placed in, itself first, each with its placement in the next.
@@ -99,7 +107,7 @@ pub fn text_step(text: &str, _applied: Option<&[String]>) -> crate::Result<Optio
     let mut copied = 0;
     for (part, facts) in design.features.iter().zip(&facts) {
         let Some(f) = facts else { continue };
-        if !DRAWN.contains(&f.kind.as_ref()) || part.get().contains("\"profile_frame\"") {
+        if !DRAWN.contains(&f.kind.as_ref()) || f.framed {
             continue;
         }
         let sketch = f.sketch.and_then(|s| serde_json::from_str::<u64>(s.get()).ok());
@@ -153,7 +161,7 @@ mod tests {
             {"id": 4, "type": "sketch", "component": 1, "sketch": {}},
             {"id": 5, "type": "sketch", "component": 2, "sketch": {}},
             {"id": 6, "type": "extrude", "component": 3, "sketch": 4},
-            {"id": 7, "type": "revolve", "component": 3, "sketch": 5},
+            {"id": 7, "type": "revolve", "name": "profile_frame", "component": 3, "sketch": 5},
             {"id": 8, "type": "extrude", "component": 2, "sketch": 5},
             {"id": 9, "type": "extrude", "component": 0, "sketch": 4},
             {"id": 13, "type": "surface_extrude", "component": 2, "sketch": 4, "profile_frame": at(1.0, 2.0, 3.0)},

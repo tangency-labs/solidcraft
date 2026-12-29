@@ -6681,6 +6681,60 @@ fn an_extrude_to_another_components_plane_keeps_its_length_when_it_moves() {
     assert!(rel(volume(&doc), 1200.0 * 10.0) < 1e-9, "a nearer plane: {}", volume(&doc));
 }
 
+/// #12040: the same for an end picked on a named face of the other component's body, in a design
+/// that kept no placement with the pick. The name was looked up from where the extrude's component
+/// stands now, and moved the pick off the face the end is read from. When the face moves, the
+/// block follows.
+#[test]
+fn an_extrude_to_a_named_face_of_another_component_keeps_its_length_when_it_moves() {
+    let (mut doc, sketch) = plate_doc();
+    let owner = doc.add_component(Some("Owner"), 0).unwrap();
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let post = FeatureKind::Box {
+        corner: point_expr(Vec3::new(100.0, 0.0, 0.0)),
+        length: "10".into(),
+        width: "10".into(),
+        height: "25".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let post = doc.add_feature(post, Some("Post")).unwrap();
+    doc.feature_mut(post).unwrap().component = owner;
+    let post_first = doc.features.pop().unwrap();
+    doc.features.insert(0, post_first);
+    let extrude = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Extrude { .. })).unwrap().id;
+    doc.feature_mut(sketch).unwrap().component = owner;
+    let f = doc.feature_mut(extrude).unwrap();
+    f.component = part;
+    f.profile_frame = Some(crate::IDENTITY);
+    let FeatureKind::Extrude { extent, .. } = &mut f.kind else { panic!("an extrude") };
+    extent.to = Some(crate::FacePick(Vec3::new(105.0, 5.0, 25.0)));
+    let kind = f.kind.clone();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let names = crate::face_point_names(&doc, &model.state(), &kind, part).unwrap();
+    assert!(names.iter().any(|n| !n.is_empty()), "{names:?}");
+    doc.feature_mut(extrude).unwrap().face_names = names;
+
+    let volume = |doc: &Document| {
+        let mut model = Model::new();
+        model.evaluate(doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let state = model.state();
+        assert_eq!(state.bodies.len(), 2);
+        measure(&state.bodies[1].body).unwrap().volume
+    };
+    assert!(rel(volume(&doc), 1200.0 * 25.0) < 1e-9, "{}", volume(&doc));
+    for (axis, angle) in [(Vec3::Z, 0.0), (Vec3::X, 1.0)] {
+        doc.occurrences.iter_mut().find(|o| o.component == part).unwrap().transform = rigid(Vec3::new(50.0, 20.0, 30.0), Vec3::ZERO, axis, angle);
+        assert!(rel(volume(&doc), 1200.0 * 25.0) < 1e-9, "turned by {angle}: {}", volume(&doc));
+    }
+    let FeatureKind::Box { height, .. } = &mut doc.feature_mut(post).unwrap().kind else { panic!("a box") };
+    *height = "10".into();
+    assert!(rel(volume(&doc), 1200.0 * 10.0) < 1e-9, "a lower face: {}", volume(&doc));
+}
+
 /// An extrude To Object on the construction point of another component ends where that component
 /// puts the point, not where the point's numbers fall in the extrude's own, placed component.
 #[test]

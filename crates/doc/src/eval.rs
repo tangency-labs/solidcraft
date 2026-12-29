@@ -34554,8 +34554,16 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
         FeatureKind::Hole { position, at: at @ Some(_), .. } => hole_position(vals, position, at).ok(),
         _ => None,
     };
-    let fst = face_point_state(doc, state, &f.kind, f.component)?;
-    let normal = extrude_normal(doc, state, &f.kind, f.component);
+    // An end's face is found in the frame its end is then read from (`object_state`): one found from
+    // where a moved component stands now would leave the pick beside the face (#12040).
+    let (fst, normal) = match &f.kind {
+        FeatureKind::Extrude { sketch, extent, .. } => {
+            let profile = state.sketch(sketch.0).and_then(|ss| constructor_profile_in_frame(doc, ss, f).ok());
+            (object_state(doc, state, f, &extent.picked_placements)?, profile.map(|ss| ss.plane.normal()))
+        }
+        FeatureKind::Revolve { .. } => (object_state(doc, state, f, &[])?, None),
+        _ => (face_point_state(doc, state, &f.kind, f.component)?, None),
+    };
     // An Offset Faces list that picked every piece of a split face saved the face's own name
     // (`name_whole_split_faces`): that pick stands for every piece the face has now. A list saved
     // before that (`piece_face_names`), or the plain way, keeps meaning the one piece it found.
