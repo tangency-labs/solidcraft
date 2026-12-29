@@ -182,16 +182,16 @@ fn a_pick_on_a_one_face_blend_finds_the_side_at_its_place_or_nothing() {
         for (x, y) in [(6.0, 0.0), (-6.0, 0.0), (0.0, 4.8), (0.0, -4.8)] {
             let at = Vec3::new(x, y, 25.0);
             for name in ["F3:face:0", "F3:face:7", "F3:strip:1of6"] {
-                let on = locate_face(state, name, at).unwrap_or_else(|| panic!("stitch {stitch}: {name} at {at:?}"));
+                let on = locate_face(&state, name, at).unwrap_or_else(|| panic!("stitch {stitch}: {name} at {at:?}"));
                 assert!(on.on_point && on.point.dist(at) < 1e-6, "stitch {stitch}: {:?} for {at:?}", on.point);
                 assert!(joint.body.point_lies_on_face(on.face, at, 1e-6).unwrap().is_some(), "stitch {stitch}: {at:?}");
-                assert_eq!(locate_face_on_body(state, Some(&joint.name), name, at).map(|hit| hit.face), Some(on.face));
+                assert_eq!(locate_face_on_body(&state, Some(&joint.name), name, at).map(|hit| hit.face), Some(on.face));
                 found.insert(on.face);
             }
         }
         assert_eq!(found.len(), 4, "stitch {stitch}: a side for each place");
         for at in [Vec3::new(6.0, 4.8, 25.0), Vec3::new(20.0, 0.0, 25.0)] {
-            assert!(locate_face(state, "F3:face:0", at).is_none(), "stitch {stitch}: {at:?} says no side");
+            assert!(locate_face(&state, "F3:face:0", at).is_none(), "stitch {stitch}: {at:?} says no side");
         }
         // The lower rim: a free edge of the blend alone, and the edge to Low's wall once stitched.
         let mut edges = std::collections::BTreeSet::new();
