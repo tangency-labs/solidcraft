@@ -378,6 +378,32 @@ fn tubes_in_no_plane_chain_and_mitre() {
 }
 
 #[test]
+fn tubes_in_no_plane_end_at_the_one_passing_through() {
+    let line = |id: &str, a: [f64; 3], b: [f64; 3]| (id.to_string(), Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2]));
+    let rail = line("rail", [0.0, 0.0, 0.0], [600.0, 0.0, 0.0]);
+    let post = line("post", [300.0, 0.0, 0.0], [300.0, 200.0, 0.0]);
+    // In line with the first post, or square to it: both end at the rail, the second at the first post too.
+    for other in [[300.0, -200.0, 0.0], [300.0, 0.0, 200.0]] {
+        let segs = vec![rail.clone(), post.clone(), line("other", [300.0, 0.0, 0.0], other)];
+        let planes = vec![None; segs.len()];
+        let p = plan(&segs, &planes, &in_order(&segs), &|_, _| true, &[]).unwrap();
+        assert_eq!(p.chained, [], "{other:?}");
+        assert_eq!(
+            p.fits,
+            [
+                Fit { member: 1, at_start: true, against: vec![0], gap: None, coped: None },
+                Fit { member: 2, at_start: true, against: vec![0, 1], gap: None, coped: None }
+            ],
+            "{other:?}"
+        );
+        // A corner set by hand between the two stays the corner it was.
+        let o = Override { members: vec!["post".into(), "other".into()], corner: CornerType::Butt, flip: false, gap: 0.0, coped: None };
+        let p = plan(&segs, &planes, &in_order(&segs), &|_, _| true, &[o]).unwrap();
+        assert_eq!((p.chained.len(), p.fits.len()), (1, 0), "{other:?}");
+    }
+}
+
+#[test]
 fn an_override_on_a_chained_corner_reaches_the_plan() {
     let p3 = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
     let segs =

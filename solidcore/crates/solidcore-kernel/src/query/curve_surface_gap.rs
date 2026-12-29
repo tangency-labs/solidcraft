@@ -2774,6 +2774,8 @@ enum BisectOutcome {
     BudgetStopped,
     /// Not enclosed (not due to the piece `budget`).
     Unproved,
+    /// Past `enough`, and the caller does not need the bound ([`bisect_core_with`]'s `needed`).
+    NotNeeded,
 }
 
 /// Not upstream (#19889): [`bisect`], with `ends` (where given) the end value at a parameter
@@ -2823,7 +2825,7 @@ fn bisect_with_ends(
     Ok(match outcome {
         BisectOutcome::Proved(bound) => Some(bound),
         BisectOutcome::ExceedsOver => Some(f64::INFINITY),
-        BisectOutcome::BudgetStopped | BisectOutcome::Unproved => None,
+        BisectOutcome::BudgetStopped | BisectOutcome::Unproved | BisectOutcome::NotNeeded => None,
     })
 }
 
@@ -2869,12 +2871,20 @@ fn bisect_core(
         piece,
         ends,
         None,
+        None,
     )
 }
+
+/// Not upstream: asks a caller whether it needs a bound past its `enough` ([`bisect_core_with`]).
+pub(crate) type Needed<'n> = &'n dyn Fn() -> Result<bool>;
 
 /// [`bisect_core`], with `ahead` (where given) working pieces out on worker threads before
 /// the bisection reaches them ([`Ahead`]): the bisection takes each piece's bound from there
 /// where it was worked out, and is otherwise [`bisect_core`]'s, step for step.
+///
+/// With a budget and `needed`, the bisection asks it once the largest end value is above
+/// `enough`, before it cuts the gap to the whole depth: where the caller has no use for a bound
+/// past `enough`, it stops there ([`BisectOutcome::NotNeeded`]).
 #[allow(clippy::too_many_arguments)]
 fn bisect_core_with(
     [lo, hi]: [f64; 2],
@@ -2889,6 +2899,7 @@ fn bisect_core_with(
     mut piece: impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
     mut ends: Option<&mut dyn FnMut(f64) -> Result<Option<f64>>>,
     mut ahead: Option<&mut Ahead<'_>>,
+    mut needed: Option<Needed<'_>>,
 ) -> Result<(BisectOutcome, u64)> {
     if !(lo.is_finite() && hi.is_finite() && lo < hi) || first_pieces == 0 {
         return Ok((BisectOutcome::Unproved, 0));
@@ -2951,6 +2962,13 @@ fn bisect_core_with(
                     }
                     if budget.is_some() {
                         seen = seen.max(p.ends);
+                    }
+                    if seen > enough {
+                        if let Some(needed) = needed.take() {
+                            if !needed()? {
+                                return Ok((BisectOutcome::NotNeeded, evaluated));
+                            }
+                        }
                     }
                     let (capped, out_of_pieces) = out_of(seen);
                     let proved = budget.is_some() && bound <= seen;
@@ -8964,6 +8982,7 @@ impl MovedTrimPair {
             false,
             true,
             true,
+            None,
             &self.before,
         )
     }
@@ -8998,6 +9017,7 @@ impl MovedTrimPair {
             false,
             true,
             false,
+            None,
             &self.after,
         )
     }
@@ -9187,6 +9207,7 @@ pub fn trim_image_gap_bound_within(
         false,
         false,
         false,
+        None,
     )
 }
 
@@ -9224,6 +9245,43 @@ pub(crate) fn trim_image_gap_bound_within_any(
         enough.is_finite() && enough > 0.0,
         leap,
         false,
+        None,
+    )
+}
+
+/// Not upstream: [`trim_image_gap_bound_within_any`] for a caller that may have no use for a
+/// bound past `enough`: `needed` is asked once the image is seen past it, and where it says no,
+/// the image is not bounded further (`None`). Where it says yes, the bound is the same number.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses, and those of `needed`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trim_image_gap_bound_if_needed(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    uv: &Curve,
+    range: [f64; 2],
+    floor: f64,
+    enough: f64,
+    budget: usize,
+    needed: Needed<'_>,
+) -> Result<Option<f64>> {
+    trim_gap_bound_with(
+        k,
+        surface,
+        curve,
+        uv,
+        range,
+        floor,
+        [enough, f64::INFINITY],
+        Some(budget),
+        Correspondence::Fitted,
+        enough.is_finite() && enough > 0.0,
+        false,
+        false,
+        Some(needed),
     )
 }
 
@@ -9258,6 +9316,7 @@ pub(crate) fn trim_image_gap_within(
         tol.is_finite() && tol > 0.0,
         false,
         true,
+        None,
     )?;
     Ok(bound.is_some_and(|b| b <= tol))
 }
@@ -9311,6 +9370,7 @@ pub fn trim_same_parameter_gap_bound_within(
         false,
         false,
         false,
+        None,
     )
 }
 
@@ -10119,6 +10179,7 @@ pub(crate) fn trim_image_gap_bound_for_move(
         false,
         true,
         false,
+        None,
         &pair,
     )?;
     Ok(match outcome {
@@ -10144,6 +10205,7 @@ fn trim_gap_bound_with(
     any_within_enough: bool,
     leap: bool,
     verdict: bool,
+    needed: Option<Needed<'_>>,
 ) -> Result<Option<f64>> {
     let fitted = correspondence == Correspondence::Fitted;
     if !(floor.is_finite() && floor >= 0.0) {
@@ -10194,6 +10256,7 @@ fn trim_gap_bound_with(
         leap,
         false,
         verdict,
+        needed,
         &pair,
     )?;
     let bound = match outcome {
@@ -10218,7 +10281,8 @@ fn trim_gap_bound_with(
 /// adds evaluated pieces to [`crate::kernel::WorkCounters::move_trim_bisection_pieces`], and
 /// `verdict` tells that the caller only asks whether a bound is at most `over`
 /// ([`trim_image_gap_within`]): a pair that cannot have one is then `ExceedsOver`, where the
-/// bisection may call it not enclosed.
+/// bisection may call it not enclosed. `needed` is asked before the pair is bounded past `enough`
+/// ([`bisect_core_with`]); where it says no, the pair is `Unproved`.
 #[allow(clippy::fn_params_excessive_bools)]
 fn bound_trim_pair(
     k: &Kernel,
@@ -10235,6 +10299,7 @@ fn bound_trim_pair(
     leap: bool,
     count_move_pieces: bool,
     verdict: bool,
+    needed: Option<Needed<'_>>,
     pair: &TrimPair,
 ) -> Result<TrimBoundOutcome> {
     let fitted = correspondence == Correspondence::Fitted;
@@ -10417,6 +10482,7 @@ fn bound_trim_pair(
                 leap,
                 count_move_pieces,
                 verdict,
+                needed,
                 &moved,
             )?;
             if let TrimBoundOutcome::Proved(bound) = outcome {
@@ -10521,7 +10587,8 @@ fn bound_trim_pair(
                 }
                 BisectOutcome::ExceedsOver
                 | BisectOutcome::BudgetStopped
-                | BisectOutcome::Unproved => {}
+                | BisectOutcome::Unproved
+                | BisectOutcome::NotNeeded => {}
             }
         }
     }
@@ -10616,6 +10683,7 @@ fn bound_trim_pair(
         }
     }
     let budget_stopped = Cell::new(false);
+    let not_needed = Cell::new(false);
     // (the bound of the curve data `cn` against the net `net` through the reparametrisation
     // `psi`, the curve's slack added, with the pieces closing at `enough`)
     let run = |psi: &NurbsCurve,
@@ -10685,6 +10753,7 @@ fn bound_trim_pair(
                 },
                 Some(&mut look),
                 Some(&mut ahead),
+                needed,
             )
         };
         *endpoints = cache.into_inner();
@@ -10698,6 +10767,10 @@ fn bound_trim_pair(
             BisectOutcome::ExceedsOver => return Ok(Some(f64::INFINITY)),
             BisectOutcome::BudgetStopped => {
                 budget_stopped.set(true);
+                return Ok(None);
+            }
+            BisectOutcome::NotNeeded => {
+                not_needed.set(true);
                 return Ok(None);
             }
             BisectOutcome::Unproved => return Ok(None),
@@ -10780,6 +10853,9 @@ fn bound_trim_pair(
         if collapse_unproved && first.is_none() && budget_stopped.get() {
             return Ok(None);
         }
+        if not_needed.get() {
+            return Ok(None);
+        }
         let mut cuts: Vec<f64> = Vec::new();
         if !first.is_some_and(|g| g <= enough) {
             cuts = psi
@@ -10807,6 +10883,9 @@ fn bound_trim_pair(
             }
         }
         drop(endpoints);
+        if not_needed.get() {
+            return Ok(None);
+        }
         recentred_retry(first, [enough, over], cn, net, |cn, net, enough| {
             // Translation rounds the points in the enclosure, so it gets its own cache.
             run(
@@ -10829,12 +10908,17 @@ fn bound_trim_pair(
     // the fitted `psi` only adds its own steps, each as long as the curve's speed makes it:
     // `primitive.api_primitives` gen1108, a line 5.5e8 long bounded at 1.4e-3 and 1e4 against
     // its trims, 1e-7 by samples. The identity is tried there too, the smaller bound kept.
-    if fitted && cn.p == 1 && wn.p == 1 && !bound.is_some_and(|g| g <= enough) {
+    if fitted && cn.p == 1 && wn.p == 1 && !not_needed.get() && !bound.is_some_and(|g| g <= enough)
+    {
         if let Some(identity) = hermite_psi(&[(r0, r0), (r1, r1)], range) {
             if let Some(g) = with_psi(&identity)? {
                 bound = Some(bound.map_or(g, |b| b.min(g)));
             }
         }
+    }
+    // (not kept: no bound was worked out, and another caller may need one)
+    if not_needed.get() {
+        return Ok(TrimBoundOutcome::Unproved);
     }
     // (the cutoff applies to the bound returned, the curve's slack included: a gap at most
     // `over` whose slack takes it past `over` is above it too)
