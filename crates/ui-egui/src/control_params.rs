@@ -396,9 +396,9 @@ pub(crate) struct Help {
     pub item: Option<String>,
 }
 
-/// `ui.render {path?, width?, height?, grid?, axes?, labels?, transparent?, supersample?, isolate?, hide?,
-/// opacity?}`: `grid` and `axes` as the window shows them when left out; `supersample` 1 or 2, the
-/// device's default when left out.
+/// `ui.render {path?, width?, height?, grid?, axes?, threads?, labels?, transparent?, supersample?,
+/// isolate?, hide?, opacity?, fit?}`: `grid` and `axes` as the window shows them when left out; cosmetic
+/// thread marks drawn unless `threads` is false; `supersample` 1 or 2, the device's default when left out.
 #[derive(Deserialize)]
 pub(crate) struct Render {
     pub path: Option<String>,
@@ -408,6 +408,7 @@ pub(crate) struct Render {
     pub height: f64,
     pub grid: Option<bool>,
     pub axes: Option<bool>,
+    pub threads: Option<bool>,
     pub labels: Option<RenderLabels>,
     /// Leave the background out: clear pixels around the model, as `solidcraft-cli snapshot --transparent`.
     pub transparent: Option<bool>,
@@ -416,6 +417,8 @@ pub(crate) struct Render {
     pub isolate: Option<Value>,
     pub hide: Option<Value>,
     pub opacity: Option<Value>,
+    /// Frame what this picture shows, looking the way the window does; the window's view stays.
+    pub fit: Option<bool>,
 }
 
 impl Render {
@@ -504,7 +507,8 @@ pub(crate) struct AssistantStop {
 
 /// `assistant.reset {document?, agent?}` (#24085): stop any running turn, clear the tab's
 /// conversation to a fresh zero-context session (leaving the person's unsent composer text and
-/// the design geometry untouched), and optionally switch the tab's agent profile.
+/// the design geometry untouched, except for a script or batch stopped halfway), and optionally
+/// switch the tab's agent profile.
 #[derive(Deserialize)]
 pub(crate) struct AssistantReset {
     pub document: Option<IdOrName>,

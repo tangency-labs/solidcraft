@@ -76,7 +76,6 @@ solidcraft-feature-contact = { workspace = true }
 solidcraft-feature-fabrication = { workspace = true }
 solidcraft-feature-frames = { workspace = true }
 solidcraft-feature-holes = { workspace = true }
-solidcraft-feature-shaft-spline = { workspace = true }
 solidcraft-feature-weld = { workspace = true }
 solidcraft-feature-mesh-fit = { workspace = true }
 solidcraft-feature-plastic = { workspace = true }
@@ -133,6 +132,7 @@ web-time = { workspace = true }
 [build-dependencies]
 # Packs those texts (package_inputs.rs), as ui-egui's build script packs the message catalogs.
 flate2 = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 solidcraft-weld-curved = { workspace = true }

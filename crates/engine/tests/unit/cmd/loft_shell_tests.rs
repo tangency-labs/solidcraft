@@ -59,6 +59,38 @@ fn lofts_between_a_circle_and_a_polygon_shell_to_the_volumes_of_0_69_0() {
     ]);
 }
 
+/// #13701: a 40 mm square lofted over 40 mm to a circle of radius 10, shelled to 0.5 mm with the
+/// circle open. It was refused once ("Bad CurveCusp").
+///
+/// The volume is a quadrature without the kernel. Each side of the loft is ruled from a side of
+/// the square to a rational quarter circle, and the inside of the wall is that surface moved in by
+/// 0.5 along its normals, up to the planes through the axis and the square's corners. The rulings run
+/// on past the circle, by up to 0.5 % of their length, so that the inside reaches z = 40. The hollow is the
+/// integral of its r^2 / 2 round the axis and over z from 0.5 to 40, 32076.164866 mm3 with 20, 40
+/// and 80 Gauss points each way, and the loft 35080.725116. The kernel fits the inside by splines and
+/// comes out 0.0005 mm3 above this. The bound, 0.002 mm3, is a mean of 5e-7 mm of wall over the
+/// 4340 mm2 of the four inner sides.
+///
+/// Faces: four sides outside and four inside, two floors and the rim.
+#[test]
+fn a_square_lofted_to_a_circle_shells_thin_to_its_quadrature() {
+    let mut s = crate::session();
+    sketch(&mut s, &Rectangle(20.0, 20.0), 0.0);
+    sketch(&mut s, &Circle(10.0), 40.0);
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}]}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 0, 40]], "thickness": 0.5}));
+    let said = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(said["bodies"].as_array().unwrap().len(), 1, "{said}");
+    let body = &said["bodies"][0];
+    let got = body["volume_mm3"].as_f64().unwrap();
+    let want = 35080.725116 - 32076.164866;
+    assert!((got - want).abs() < 0.002, "{got} mm³, not {want}");
+    assert_eq!(body["closed"], Value::Bool(true), "{said}");
+    assert_eq!([&body["faces"], &body["edges"], &body["vertices"]], [&json!(11), &json!(24), &json!(16)], "{said}");
+    let valid = solidcraft_kernel::validity(&s.model.state().bodies[0].body);
+    assert!(valid.ok(), "{valid:?}");
+}
+
 /// Walls 0.69.0 refused: here the halves pointing different ways are the ones that build, so
 /// what #36869 needs may not be asked of every shell.
 #[test]
@@ -91,6 +123,118 @@ fn shells_to(cases: &[(Section, Section, f64, f64, bool, f64)]) {
         let said = run(&mut s, "inspect.measure", json!({}));
         let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
         assert!((got - want).abs() < 2e-4, "case {n}: {got} mm³, not {want}");
+    }
+}
+
+/// #41868: a loft from a circle through a heptagon to a circle, open at the bottom. 0.73.0 builds these
+/// walls, with these volumes; 0.74.0 refused them all. The insides of two neighbouring sides cross in two
+/// curves that meet, and the march along one took that point for a jump onto the other (#38652): it came
+/// to it in ever smaller steps, and the many points it left there bent the curve.
+#[test]
+fn a_loft_through_a_heptagon_shells_to_the_volumes_of_0_73_0() {
+    for (wall, want) in [(0.5, 414.816_554), (0.8, 629.195_062), (0.96, 733.596_465), (1.0, 758.651_583)] {
+        let mut s = crate::session();
+        let at = |z: f64| json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+        run(&mut s, "sketch.create", at(0.0));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, -0.5], "radius": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", at(14.5));
+        let corners = [[4.5, 0.0], [2.6, 3.5], [-0.6, 4.2], [-2.9, 1.3], [-4.1, -1.9], [-0.6, -2.8], [2.4, -3.1]];
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", at(22.0));
+        run(&mut s, "sketch.circle.center", json!({"center": [-2, 0.2], "radius": 6.8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}]}));
+        run(&mut s, "solid.shell", json!({"faces": [[0.1, 0.1, 0]], "thickness": wall}));
+        let said = run(&mut s, "inspect.measure", json!({}));
+        let body = &said["bodies"][0];
+        let got = body["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 2e-4, "{wall} mm: {got} mm³, not {want}");
+        assert_eq!(body["faces"], 17, "{wall} mm");
+    }
+}
+
+/// #41868: shells 0.74.0 builds, with these volumes, that are refused where the march goes on over the
+/// points where two curves meet: it does so only in a second try, so they build as they did. At the last
+/// one 0.73.0's volumes for walls of 0.98, 1.0008 and 1.02 mm (478.220_819, 486.561_945 and 494.199_285)
+/// lie on one curve: 401.0 mm³ a millimetre between the first two and 397.8 between the others. The
+/// volumes here are 0.74.0's with "Certify geometry" on, as a test runs: with it off, as in the
+/// numbers above, 0.74.0's last volume is 0.000_025 more.
+#[test]
+fn lofts_that_shell_with_the_march_turned_aside_still_do() {
+    let cases = [
+        (
+            (json!([9.7208, 3.3628]), 149.7983),
+            (
+                264.4461,
+                json!([[78.6921, 0.9541], [42.052, 93.8702], [-38.0701, 64.8225], [-73.2376, -3.784], [-54.8056, -88.9277], [61.7562, -69.7222]]),
+            ),
+            (387.485, (json!([6.8824, -19.5486]), 126.7052)),
+            14.2458,
+            3_979_775.607_114,
+            15,
+        ),
+        (
+            (json!([19.5061, 8.4407]), 117.5552),
+            (
+                153.1984,
+                json!([
+                    [96.7346, 5.8247],
+                    [64.2872, 48.4256],
+                    [6.1178, 86.3771],
+                    [-65.8205, 60.5088],
+                    [-89.7727, -4.0286],
+                    [-53.8897, -45.8768],
+                    [-4.8876, -100.7329],
+                    [54.403, -68.7184]
+                ]),
+            ),
+            (239.259, (json!([-14.5533, 1.5096]), 85.5134)),
+            9.9427,
+            1_539_682.167_912,
+            19,
+        ),
+        (
+            (json!([0.118, -0.2086]), 7.343),
+            (
+                10.1043,
+                json!([
+                    [4.5244, -0.2372],
+                    [3.0088, 2.6991],
+                    [0.2175, 3.6704],
+                    [-2.6032, 3.6369],
+                    [-3.5881, -0.275],
+                    [-3.3396, -2.8753],
+                    [0.1976, -5.154],
+                    [3.0772, -2.6793]
+                ]),
+            ),
+            (14.689, (json!([-0.7553, -0.8775]), 5.1758)),
+            1.0008,
+            486.561_920,
+            19,
+        ),
+    ];
+    for ((low, low_radius), (middle_at, middle), (high_at, (high, high_radius)), wall, want, faces) in cases {
+        let mut s = crate::session();
+        let at = |z: f64| json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+        run(&mut s, "sketch.create", at(0.0));
+        run(&mut s, "sketch.circle.center", json!({"center": low, "radius": low_radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", at(middle_at));
+        run(&mut s, "sketch.line", json!({"points": middle, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", at(high_at));
+        run(&mut s, "sketch.circle.center", json!({"center": high, "radius": high_radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}]}));
+        run(&mut s, "solid.shell", json!({"faces": [[0.1, 0.1, 0]], "thickness": wall}));
+        let said = run(&mut s, "inspect.measure", json!({}));
+        let body = &said["bodies"][0];
+        let got = body["volume_mm3"].as_f64().unwrap();
+        assert!((got / want - 1.0).abs() < 1e-8, "{wall} mm: {got} mm³, not {want}");
+        assert_eq!(body["faces"], faces, "{wall} mm");
     }
 }
 
@@ -344,6 +488,187 @@ fn a_wall_never_follows_the_wrong_one_of_two_crossings() {
     if made.is_ok() {
         let got = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
         assert!((got - 670.3364).abs() < 0.01, "{got} mm³");
+    }
+}
+
+/// #39719: a loft through three ellipses along three rails, its first end open. The inside of
+/// the closed end cuts the wall in a ring; the wall's fitted seam curve is up to 2e-4 mm further
+/// along the seam than the wall itself, so that ring started beside the end, never closed, and the
+/// shell was refused at some walls (1.12, 1.14 and 1.28 mm) and built between them. The volumes are 0.69.0's.
+#[test]
+fn a_loft_along_rails_shells_where_its_seam_curve_runs_ahead() {
+    let mut s = crate::session();
+    let mut z = 0.0;
+    for (major, minor, rise) in [(17.232, 15.9224, 36.453), (18.051, 12.7982, 49.231), (20.643, 11.8904, 0.0)] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [1077, -650, 2500.0 + z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [major, 0], "minor_radius": minor}));
+        run(&mut s, "sketch.finish", json!({}));
+        z += rise;
+    }
+    let mut rails = Vec::new();
+    for (k, (x_dir, at)) in
+        [([1, 0, 0], [17.232, 18.051, 20.643]), ([0, 1, 0], [15.922_368, 12.798_159, 11.890_368]), ([1, 0, 0], [-17.232, -18.051, -20.643])]
+            .into_iter()
+            .enumerate()
+    {
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"plane": {"origin": [1077, -650, 2500], "x_dir": x_dir, "y_dir": [0, 0, 1]}, "name": format!("Rail{k}")}),
+        );
+        let through = [[at[0], 0.0], [at[1], 36.453], [at[2], 85.684]];
+        run(&mut s, "sketch.spline.fit_point", json!({"points": through}));
+        run(&mut s, "sketch.finish", json!({}));
+        rails.push(json!({"sketch": format!("Rail{k}"), "curves": ["s1"]}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "rails": rails}));
+    run(&mut s, "solid.shell", json!({"faces": [[1077, -650, 2500]], "thickness": 1.1, "name": "Shell"}));
+    for (wall, want) in [(1.12, 10_002.65), (1.14, 10_172.89), (1.28, 11_356.42)] {
+        run(&mut s, "timeline.edit", json!({"feature": "Shell", "set": {"thickness": wall}}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{wall}: {:?}", s.model.results);
+        let said = run(&mut s, "inspect.measure", json!({}));
+        let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 0.02, "{wall}: {got} mm³, not {want}");
+    }
+}
+
+/// #39719: the spiral pipe again, radius 5 to 12, with a 1.75 mm wall. The ring its larger end's
+/// plane cuts in the wall started 5e-4 mm beside that plane and never closed, so the wall was
+/// refused while 1.74 and 1.76 mm built. The volume is 0.69.0's.
+#[test]
+fn a_narrow_spiral_pipe_shells_where_its_end_ring_started_beside_the_plane() {
+    let mut s = crate::session();
+    let mut ends = Vec::new();
+    for k in 0..9 {
+        let angle = f64::from(20 + 40 * k).to_radians();
+        let (x, y) = (angle.det_cos(), angle.det_sin());
+        let r = 5.0 + 7.0 * f64::from(k) / 8.0;
+        let centre = [(46.0 + r) * x, (46.0 + r) * y, 0.0];
+        run(&mut s, "sketch.create", json!({"plane": {"origin": centre, "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        ends.push(centre);
+    }
+    let sections: Vec<_> = (1..=9).map(|k| json!({"sketch": format!("Sketch{k}")})).collect();
+    run(&mut s, "solid.loft", json!({"sections": sections}));
+    run(&mut s, "solid.shell", json!({"faces": [ends[0], ends[8]], "thickness": 1.75}));
+    let said = run(&mut s, "inspect.measure", json!({}));
+    let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((got - 25_797.6).abs() < 0.05, "{got} mm³");
+}
+
+/// Regression for #40033: shelling a box whose variable-radius fillet is tangent to a cylindrical
+/// hole at its lowest point used to stall inside procedural-blend spine extension because the
+/// fillet's offset is an `OffsetSurface` wrapping a `ProceduralBlend`, which bypassed the
+/// blend-as-net margin extension. With the net unwrap applied through enclosing offset surfaces,
+/// the exact 1.68 mm shell refuses cleanly at the separated corner instead of hanging, and
+/// thinner shells on the same part build valid closed solids.
+#[test]
+fn shell_on_hole_through_variable_fillet_lowest_point_finishes_cleanly() {
+    let build_part = |smooth: bool| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 25, "operation": "new", "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, 20.0, 25]], "radius": 2.5, "type": "variable", "radius2": 3.45, "start": [0, 0, 25], "mid": [[0.61331, 2.48]], "smooth": smooth, "body": "A"}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [6.170019642283769, 24.532400000000003, 16.03137168167801], "radius": 3.6900196422837697, "height": 13.968628318321988, "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}),
+        );
+        s
+    };
+
+    // Exact #40033 replay: finishes with a clear refusal instead of stalling.
+    let mut s = build_part(false);
+    let err = s.execute("solid.shell", &json!({"body": "A", "faces": [], "thickness": 1.68})).unwrap_err().to_string();
+    assert!(err.contains("no longer meet"), "unexpected refusal: {err}");
+
+    // Thinner shells on the exact same body (both piecewise-linear and smooth variable fillets)
+    // build valid closed hollow solids with physically consistent wall volumes.
+    for (smooth, thickness, want_vol) in [(false, 0.4, 3910.04), (true, 0.84, 8044.88)] {
+        let mut s = build_part(smooth);
+        run(&mut s, "solid.shell", json!({"body": "A", "faces": [], "thickness": thickness}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let vol = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((vol - want_vol).abs() < 0.05, "smooth={smooth} t={thickness}: vol={vol} vs {want_vol}");
+    }
+}
+
+/// Regression cases from PR #40352 review: shells on boxes with one or two variable/smooth
+/// fillets and a cylindrical hole that built on main/0.72.0 must continue to build with the
+/// same volume.
+#[test]
+fn variable_fillet_shells_keep_their_volumes() {
+    let cases: &[(&str, f64, Value)] = &[
+        (
+            "two smooth rounds, hole at low point, 1.148 mm",
+            7248.92,
+            json!([
+                ["solid.box", {"corner": [0, 0, 0], "length": 32.483, "width": 45.59, "height": 28.883, "operation": "new", "body_name": "P"}],
+                ["solid.fillet", {"edges": [[0, 22.795, 28.883]], "radius": 2.369, "body": "P", "type": "variable", "radius2": 1.941, "start": [0, 0, 28.883], "mid": [[0.45, 1.724]], "smooth": true}],
+                ["solid.fillet", {"edges": [[32.483, 22.795, 28.883]], "radius": 2.369, "body": "P", "type": "variable", "radius2": 1.941, "start": [32.483, 0, 28.883], "mid": [[0.45, 1.724]], "smooth": true}],
+                ["solid.cylinder", {"base": [3.513, 20.371, 15.124], "radius": 1.572, "height": 18.759, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}],
+                ["solid.shell", {"faces": [[16.2415, 0, 8.6649]], "thickness": 1.148, "body": "P"}],
+            ]),
+        ),
+        (
+            "one round, hole through it, 0.5 mm",
+            2846.37,
+            json!([
+                ["solid.box", {"corner": [0, 0, 0], "length": 44.376, "width": 36.513, "height": 20.907, "operation": "new", "body_name": "P"}],
+                ["solid.fillet", {"edges": [[0, 18.2565, 20.907]], "radius": 4.33, "body": "P", "type": "variable", "radius2": 1.24, "start": [0, 0, 20.907], "mid": [[0.45, 2.228]], "smooth": false}],
+                ["solid.cylinder", {"base": [4.0018, 17.457, 11.495], "radius": 4.603, "height": 14.412, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}],
+                ["solid.shell", {"faces": [[22.188, 0, 6.2721]], "thickness": 0.5, "body": "P"}],
+            ]),
+        ),
+        (
+            "two rounds, hole in top, open at foot, 0.5 mm",
+            2006.92,
+            json!([
+                ["solid.box", {"corner": [0, 0, 0], "length": 66.272, "width": 20.63, "height": 14.721, "operation": "new", "body_name": "P"}],
+                ["solid.fillet", {"edges": [[0, 10.315, 14.721]], "radius": 1.26, "body": "P", "type": "variable", "radius2": 1.788, "start": [0, 0, 14.721], "mid": [[0.45, 1.219]], "smooth": false}],
+                ["solid.fillet", {"edges": [[66.272, 10.315, 14.721]], "radius": 1.26, "body": "P", "type": "variable", "radius2": 1.788, "start": [66.272, 0, 14.721], "mid": [[0.45, 1.219]], "smooth": false}],
+                ["solid.cylinder", {"base": [33.136, 7.619, 4.312], "radius": 3.182, "height": 15.409, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}],
+                ["solid.shell", {"faces": [[33.136, 10.315, 0]], "thickness": 0.5, "body": "P"}],
+            ]),
+        ),
+        (
+            "two rounds, hole in top, open at foot, 0.8 mm",
+            4129.67,
+            json!([
+                ["solid.box", {"corner": [0, 0, 0], "length": 64.218, "width": 27.985, "height": 18.881, "operation": "new", "body_name": "P"}],
+                ["solid.fillet", {"edges": [[0, 13.9925, 18.881]], "radius": 2.396, "body": "P", "type": "variable", "radius2": 3.783, "start": [0, 0, 18.881], "mid": [[0.45, 2.472]], "smooth": false}],
+                ["solid.fillet", {"edges": [[64.218, 13.9925, 18.881]], "radius": 2.396, "body": "P", "type": "variable", "radius2": 3.783, "start": [64.218, 0, 18.881], "mid": [[0.45, 2.472]], "smooth": false}],
+                ["solid.cylinder", {"base": [32.109, 15.237, 10.622], "radius": 2.516, "height": 13.259, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}],
+                ["solid.shell", {"faces": [[32.109, 13.9925, 0]], "thickness": 0.8, "body": "P"}],
+            ]),
+        ),
+        (
+            "two rounds, hole at low point, 0.232 mm",
+            1958.34,
+            json!([
+                ["solid.box", {"corner": [0, 0, 0], "length": 68.385, "width": 35.607, "height": 23.383, "operation": "new", "body_name": "P"}],
+                ["solid.fillet", {"edges": [[0, 17.8035, 23.383]], "radius": 2.624, "body": "P", "type": "variable", "radius2": 3.489, "start": [0, 0, 23.383], "mid": [[0.45, 2.445]], "smooth": false}],
+                ["solid.fillet", {"edges": [[68.385, 17.8035, 23.383]], "radius": 2.624, "body": "P", "type": "variable", "radius2": 3.489, "start": [68.385, 0, 23.383], "mid": [[0.45, 2.445]], "smooth": false}],
+                ["solid.cylinder", {"base": [6.427, 13.479, 4.377], "radius": 3.803, "height": 24.006, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}],
+                ["solid.shell", {"faces": [[34.1925, 0, 7.0149]], "thickness": 0.232, "body": "P"}],
+            ]),
+        ),
+    ];
+
+    for (label, want_vol, steps) in cases {
+        let mut s = crate::session();
+        for step in steps.as_array().unwrap() {
+            let cmd = step[0].as_str().unwrap();
+            let params = &step[1];
+            s.execute(cmd, params).unwrap_or_else(|e| panic!("{label}: {cmd}: {e}"));
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let vol = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((vol - want_vol).abs() < 0.05, "{label}: vol={vol} vs {want_vol}");
     }
 }
 
