@@ -6951,8 +6951,9 @@ impl ImportHeal {
 /// removed features and never trusts an address without retaining and checking its Arc.
 #[derive(Clone, Debug, Default)]
 struct ImportDigests {
-    /// Each STEP import's text, its digest and the body occurrence it selects.
-    steps: std::collections::HashMap<u64, (Arc<str>, u64, Option<usize>)>,
+    /// Each STEP import's text, its digest, and the body occurrence it selects with how it reads
+    /// the text.
+    steps: std::collections::HashMap<u64, (Arc<str>, u64, StepRead)>,
     /// An import kept as records: its records and their digest, computed once per records.
     records: std::collections::HashMap<u64, (kernel::SharedRecords, u64)>,
     meshes: std::collections::HashMap<u64, Vec<MeshDigest>>,
@@ -6983,9 +6984,13 @@ struct LastImport {
     state: Arc<ModelState>,
 }
 
-/// What an import is read from: the digest of its text, the body it selects, and the digest of
-/// its records.
-type ImportSource = (u64, Option<usize>, Option<u64>);
+/// The body occurrence an import selects, and how it reads its text: the same text read another
+/// way gives other bodies (Update Links can change it, #33773).
+type StepRead = (Option<usize>, kernel::StepReadMode);
+
+/// What an import is read from: the digest of its text, how it is read, and the digest of its
+/// records.
+type ImportSource = (u64, StepRead, Option<u64>);
 
 impl LastImport {
     /// The bodies import `feature` had, in the file's order (without those it skips).
@@ -7185,11 +7190,12 @@ impl ImportDigests {
             match &f.kind {
                 FeatureKind::Import { step, records, body_index, .. } => {
                     let digest = known.get(f.id, step).unwrap_or_else(|| step_text_digest(step));
-                    out.steps.insert(f.id, (step.clone(), digest, *body_index));
+                    let read = (*body_index, f.step_read_mode());
+                    out.steps.insert(f.id, (step.clone(), digest, read));
                     // Kept while the heal preference is on (off, the import is its parts as read)
-                    // and the import selects the same body: a heal is of the bodies it was read as.
+                    // and the import is read the same way: a heal is of the bodies it was read as.
                     if heal
-                        && known.steps.get(&f.id).is_none_or(|(_, _, index)| index == body_index)
+                        && known.steps.get(&f.id).is_none_or(|(_, _, was)| *was == read)
                         && let Some(heals) = known.heals.get(&f.id).filter(|(of, _)| *of == digest)
                     {
                         out.heals.insert(f.id, heals.clone());
@@ -7224,8 +7230,8 @@ impl ImportDigests {
 
     /// What import `id` is read from; `None` for a feature that is no import.
     fn source(&self, id: u64) -> Option<ImportSource> {
-        let (_, digest, body_index) = self.steps.get(&id)?;
-        Some((*digest, *body_index, self.records.get(&id).map(|(_, digest)| *digest)))
+        let (_, digest, read) = self.steps.get(&id)?;
+        Some((*digest, *read, self.records.get(&id).map(|(_, digest)| *digest)))
     }
 
     /// The heals the import `id` is evaluated with, if its checks healed its parts in memory.
@@ -7466,6 +7472,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         network_face_history,
         sheet_walls,
         closed_surface_models,
+        complex_unit_factors,
         copy_places,
         kind,
     } = a;
@@ -7517,6 +7524,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *network_face_history == b.network_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *complex_unit_factors == b.complex_unit_factors
         && *copy_places == b.copy_places
         && file == file_b
         && components == components_b
@@ -21214,6 +21222,46 @@ pub struct EdgeRef {
     pub max: Vec3,
 }
 
+impl EdgeRef {
+    /// The slot of a pick of which no place is kept, in a list with one a pick.
+    pub const NONE: EdgeRef = EdgeRef { dir: Vec3::ZERO, min: Vec3::ZERO, max: Vec3::ZERO };
+
+    /// Whether a place is kept: a body with an edge has a box.
+    pub fn is_kept(&self) -> bool {
+        self.min != self.max
+    }
+}
+
+/// Where `p`, a point of a body whose box was `r`'s, is in the same place of the body's box `now`:
+/// moved and stretched with it along each axis.
+fn carried_in_box(r: &EdgeRef, now: &solidcraft_geom::Aabb3, p: Vec3) -> Vec3 {
+    let map = |v: f64, a0: f64, a1: f64, b0: f64, b1: f64| {
+        if (a1 - a0).abs() > 1e-9 { b0 + (v - a0) * (b1 - b0) / (a1 - a0) } else { v + (b0 - a0) }
+    };
+    Vec3::new(
+        map(p.x, r.min.x, r.max.x, now.min.x, now.max.x),
+        map(p.y, r.min.y, r.max.y, now.min.y, now.max.y),
+        map(p.z, r.min.z, r.max.z, now.min.z, now.max.z),
+    )
+}
+
+/// Whether edge `e` of `b` runs as the edge `r` was kept of did: the same way, for a straight one.
+/// A curved edge, then or now, has no direction to differ by.
+fn runs_as_held(b: &Body, e: usize, r: &EdgeRef) -> bool {
+    let d = b.edge_line(e).map_or(Vec3::ZERO, |line| line.direction);
+    r.dir.len() < 0.5 || d.cross(r.dir).len() < 1e-3
+}
+
+/// Whether edge `e` of `b` runs more along than across the way the edge `r` was kept of did, for a
+/// straight one, so an edge whose one end was raised still does; a curved edge runs like a curved
+/// one.
+fn runs_like(b: &Body, e: usize, r: &EdgeRef) -> bool {
+    match b.edge_line(e) {
+        Some(line) => r.dir.len() >= 0.5 && kernel::form_maths::component_along(line.direction, r.dir).abs() > std::f64::consts::FRAC_1_SQRT_2,
+        None => r.dir.len() < 0.5,
+    }
+}
+
 /// The body each edge picked at `pts` lies on (the state before a blend): the named body, else,
 /// for each point on its own, the body with an edge nearest it. A blend over the edges of
 /// several bodies remembers every edge on the body it was picked on, never on the first edge's.
@@ -21482,18 +21530,8 @@ fn resolve_edges(
             && boxes_overlap(r.min, r.max, now.min, now.max, tight)
         {
             // The same place in the body as it is now.
-            let map = |v: f64, a0: f64, a1: f64, b0: f64, b1: f64| {
-                if (a1 - a0).abs() > 1e-9 { b0 + (v - a0) * (b1 - b0) / (a1 - a0) } else { v + (b0 - a0) }
-            };
-            let q = Vec3::new(
-                map(p.x, r.min.x, r.max.x, now.min.x, now.max.x),
-                map(p.y, r.min.y, r.max.y, now.min.y, now.max.y),
-                map(p.z, r.min.z, r.max.z, now.min.z, now.max.z),
-            );
-            let fits = candidates(q, tight).into_iter().any(|e| {
-                let d = b.edge_line(e).map_or(Vec3::ZERO, |line| line.direction);
-                (r.dir.len() < 0.5 || d.cross(r.dir).len() < 1e-3) && dist(q, e) <= tight
-            });
+            let q = carried_in_box(r, &now, p);
+            let fits = candidates(q, tight).into_iter().any(|e| runs_as_held(b, e, r) && dist(q, e) <= tight);
             if fits {
                 out.push((k, q));
                 continue;
@@ -39526,12 +39564,14 @@ mod shaft_spline;
 #[path = "eval_solid_sweep.rs"]
 pub(crate) mod solid_sweep;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
+#[path = "eval_edge_picks.rs"]
+mod edge_picks;
+pub use edge_picks::{extend_picks_now, picks_to_keep};
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;
-pub use surface::extend_picks_now;
 pub use surface::refined_symmetric_uses_half_walls;
-pub use surface::{patch_names_kept, surface_edge_names};
+pub use surface::{patch_picks_kept, surface_edge_picks};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
@@ -45589,7 +45629,7 @@ fn eval_feature_kind(
                 Ok::<_, DocError>(match (records, body_index) {
                     (Some(r), None) => (kernel::records_import_shared(r)?, kernel::records_digest(r)?.sha256.clone()),
                     (None, index) => {
-                        let imp = kernel::step_import_of_design(step, None, *index, f.closed_surface_models, components)?;
+                        let imp = kernel::step_import_of_design(step, None, *index, f.step_read_mode(), components)?;
                         (imp, crate::config::payload_digest(step))
                     }
                     (Some(_), Some(_)) => {

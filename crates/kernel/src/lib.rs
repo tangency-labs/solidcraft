@@ -297,7 +297,7 @@ pub use solidcraft_kernel_api::{
     FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, PartShape, StepMetadata, StepNode,
 };
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
-pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
+pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords, StepReadMode};
 /// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{PATH_JOIN, PointPath, PointPiece};
 /// What an import made of the file's parts, over this build's check of them.
@@ -548,9 +548,9 @@ pub use measure::{
     measure_many, measure_mass, measure_mass_many, normals_past, pull_side_facts, reach_past, reaches_past_plane,
 };
 pub use picks::{
-    CylinderFace, CylinderStart, EdgeBeside, EdgeCircle, EdgeSought, EndOpening, FieldKind, PieceSides, comb_edge_near, cone_face,
+    CylinderFace, CylinderStart, EdgeBeside, EdgeCircle, EdgeSought, EndOpening, FieldKind, FlatHoleSupport, PieceSides, comb_edge_near, cone_face,
     cylinder_between_rims, cylinder_end_at, cylinder_face, cylinder_face_at, edge_beside, edge_circle, edge_closest_point, edge_distance,
-    edge_middle, edge_middle_offset, end_opening, exact_cylinder_face, face_edge_indices, material_in_ring, split_piece_sides,
+    edge_middle, edge_middle_offset, end_opening, exact_cylinder_face, face_edge_indices, flat_hole_support, material_in_ring, split_piece_sides,
 };
 pub use projection::{PlanarPiece, PlanarSpline};
 pub use rigor::with_rigor;
@@ -594,6 +594,10 @@ pub fn which(op: OpKind) -> Which {
     #[cfg(not(feature = "solidcore"))]
     return Which::Stub;
 }
+
+#[cfg(test)]
+#[cfg(feature = "backend-loopback")]
+mod handover_tests;
 
 #[cfg(all(test, feature = "solidcore"))]
 mod tests {
