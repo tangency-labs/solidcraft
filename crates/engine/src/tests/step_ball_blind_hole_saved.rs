@@ -152,6 +152,32 @@ fn remove_history_keeps_a_body_whose_step_text_reads_in_part_whole() {
     is_the_saved_ball(&mut again, &format!("opened again, saying {said}"));
 }
 
+/// Such a body copied into another design comes whole, alone and beside a box, not as the faces scx
+/// takes of its STEP text. The box comes as it is too.
+#[test]
+fn a_body_whose_step_text_reads_in_part_pastes_whole_into_another_design() {
+    let (mut source, _) = ball_alone();
+    let copied = |source: &Session, bodies: &[&str]| {
+        let bodies = bodies.iter().map(|name| (*name).to_owned()).collect();
+        let copy = crate::ForeignCopy::of(source, bodies, Vec::new()).unwrap();
+        Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Session::default() }
+    };
+    let mut target = copied(&source, &["ball"]);
+    run(&mut target, "component.paste_from_design", json!({}));
+    is_the_saved_ball(&mut target, "pasted");
+    run(&mut source, "solid.box", json!({"corner": [20, 0, 0], "length": 2, "width": 3, "height": 4, "body_name": "Box"}));
+    let mut target = copied(&source, &["Box", "ball"]);
+    run(&mut target, "component.paste_from_design", json!({}));
+    let state = target.model.state();
+    let shape = |name: &str| {
+        let body = &state.body(name).unwrap().body;
+        (body.face_count(), solidcraft_kernel::measure(body).unwrap().volume)
+    };
+    let ((ball_faces, ball), (box_faces, block)) = (shape("ball"), shape("Box"));
+    assert!(ball_faces == 4 && (ball - 0.8204).abs() < 1e-4, "the ball beside a box: {ball_faces} faces, {ball} mm3");
+    assert!(box_faces == 6 && (block - 24.0).abs() < 1e-9, "the box: {box_faces} faces, {block} mm3");
+}
+
 /// `step-elliptic-ring-seam-0.69.0.sc`, saved by SolidCraft 0.69.0, is an imported STEP file
 /// (`tests/step-regressions/elliptic_ring_seam_opposite_spline_start.step`): a ring of an elliptic
 /// tube, half-axes 1 and 0.6 mm, 3 mm from its axis, as two faces on a closed spline surface whose

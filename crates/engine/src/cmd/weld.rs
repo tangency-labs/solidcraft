@@ -1,7 +1,7 @@
 //! Welds: saved and undoable, with no timeline feature. Each weld that builds has its beads drawn,
 //! display only ([`crate::weld_beads`]): they are not bodies.
 use super::CommandSpec;
-use super::remove_history::{FrozenPayload, try_freeze_native};
+use super::remove_history::{FrozenPayload, try_freeze_native, whole_payload};
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
     WeldBodyMade, WeldCopied, WeldCopyParams, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard,
@@ -837,15 +837,21 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(WeldSuppressed { ids, suppressed: params.suppressed, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// The base feature that holds bead `bead` as it is, in its colour: its native records, else (a
-/// body the native check does not pass) its STEP text.
-fn bead_base(bead: &solidcraft_doc::ModelBody) -> Result<solidcraft_doc::FeatureKind> {
-    let (step, records): (std::sync::Arc<str>, _) = match try_freeze_native(bead) {
-        Some(FrozenPayload::Records(records)) => ("".into(), Some(records)),
-        _ => {
+/// body the native check does not pass) its STEP text where that brings it back whole
+/// ([`whole_payload`]).
+fn bead_base(s: &Session, bead: &solidcraft_doc::ModelBody) -> Result<solidcraft_doc::FeatureKind> {
+    let payload = match try_freeze_native(bead) {
+        Some(payload) => payload,
+        None => {
             let list = [solidcraft_kernel::ExportBody { name: bead.name.clone(), body: &bead.body, color: bead.body.color() }];
             let header = solidcraft_kernel::StepHeader { organization: "SolidCraft".into(), ..Default::default() };
-            (solidcraft_kernel::step_export_bodies(&list, &header)?.into(), None)
+            let step = solidcraft_kernel::step_export_bodies(&list, &header)?;
+            whole_payload(s, "weld.to_bodies", std::slice::from_ref(&bead.name), &[&bead.body], step)?
         }
+    };
+    let (step, records): (std::sync::Arc<str>, _) = match payload {
+        FrozenPayload::Records(records) => ("".into(), Some(records)),
+        FrozenPayload::Step(step) => (step, None),
     };
     Ok(solidcraft_doc::FeatureKind::Import { file: bead.name.clone(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None })
 }
@@ -1035,7 +1041,7 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             Err(why)
         } else {
             s.built_weld_beads(id).and_then(|beads| {
-                let base = |b: &solidcraft_doc::ModelBody| bead_base(b).map(|kind| (b.name.clone(), kind)).map_err(|e| e.to_string());
+                let base = |b: &solidcraft_doc::ModelBody| bead_base(s, b).map(|kind| (b.name.clone(), kind)).map_err(|e| e.to_string());
                 beads.iter().map(base).collect::<std::result::Result<Vec<_>, String>>()
             })
         };

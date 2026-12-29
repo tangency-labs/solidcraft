@@ -154,6 +154,45 @@ fn freeze_step(s: &Session, body: &ModelBody) -> Result<(Frozen, solidcraft_kern
     Ok((Frozen { payload: FrozenPayload::Step(step), faces, names, component }, read.body.clone()))
 }
 
+/// Whether `read`, the bodies a STEP text or records gave back, are `was`, one for one and in shape. That
+/// they read is not enough: of a solid with a face it does not take, scx brings in the other faces.
+/// A mesh has no shape to compare.
+fn came_back(was: &[&solidcraft_kernel::Body], read: &[solidcraft_kernel::ImportedBody]) -> bool {
+    let same = |was: &solidcraft_kernel::Body, now: &solidcraft_kernel::Body| {
+        was.is_mesh() || now.is_moved_from(was, &IDENTITY) || shape_of(was).and_then(|was| Ok(same_shape(was, shape_of(now)?))).unwrap_or(false)
+    };
+    was.len() == read.len() && was.iter().zip(read).all(|(was, now)| same(was, &now.body))
+}
+
+/// What a base feature holds `bodies` as, named `names`: `step`, their STEP text, where it brings each of
+/// them back as it is, else records that say what is wrong with them, where those do. Refused where
+/// neither does, rather than leaving out faces.
+pub(super) fn whole_payload(s: &Session, cmd: &str, names: &[String], bodies: &[&solidcraft_kernel::Body], step: String) -> Result<FrozenPayload> {
+    let read = solidcraft_kernel::step_import_shared(&step);
+    if read.as_ref().is_ok_and(|read| came_back(bodies, &read.bodies)) {
+        return Ok(FrozenPayload::Step(step.into()));
+    }
+    let as_records = || {
+        let entries: Vec<_> = names
+            .iter()
+            .zip(bodies)
+            .map(|(name, body)| solidcraft_kernel::NativeRecordBody {
+                name: name.clone(),
+                body,
+                issues: super::component_link::record_issues(&s.model, name, body, true),
+            })
+            .collect();
+        let (records, _) = solidcraft_kernel::records_from_bodies(names.first()?, &entries).ok()?;
+        let back = solidcraft_kernel::records_import(&records).ok()?;
+        came_back(bodies, &back.bodies).then_some(FrozenPayload::Records(records))
+    };
+    if let Some(records) = as_records() {
+        return Ok(records);
+    }
+    read?;
+    Err(bad(cmd, format!("{} does not come back the same from its B-rep", names.join(", "))))
+}
+
 /// The largest gap (mm) between an edge and its face that [`freeze_as_saved`] states in a record: a
 /// few times the 0.0027 mm of the worst round known (#39228), and too small to see. A body with a
 /// larger one goes the way it always has.
