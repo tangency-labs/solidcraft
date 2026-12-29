@@ -1457,6 +1457,33 @@ fn a_body_moved_to_another_part_keeps_its_dimension_and_balloon() {
     reads(&mut s, &[bracket], "out of the design again");
 }
 
+/// A body move edited to take the body to another part (#42270's review): no placement and no feature is new,
+/// and the dimension and the balloon follow all the same, back with Undo and there again with Redo.
+#[test]
+fn an_edited_body_move_takes_its_dimension_and_balloon_along() {
+    let (mut s, view, [_, bracket]) = placed();
+    let on = OnBox::new(&mut s, view, &[bracket]);
+    let [(first, _), (second, target)] = ["First", "Second"].map(|name| {
+        let made = in_the_model(&mut s, "component.create", json!({"name": name, "activate": false}));
+        (made["occurrence"].as_u64().unwrap(), made["component"].as_u64().unwrap())
+    });
+    let reads = |s: &mut Session, path: &[u64], when: &str| {
+        let read = run(s, "drawing.dimension.inspect", json!({"dimension": on.dimension}));
+        assert!(on.reads(&read), "{when}: {read}");
+        let read = run(s, INSPECT, json!({"balloon": on.balloon}));
+        assert_eq!((&read["status"], &read["record"]["edge"]["path"]), (&json!("ok"), &json!(path)), "{when}: {read}");
+    };
+    in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": "First"}));
+    reads(&mut s, &[first], "moved");
+    let feature = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::BodyTransfer { .. })).unwrap().id;
+    in_the_model(&mut s, "timeline.edit", json!({"feature": feature, "set": {"to": target}}));
+    reads(&mut s, &[second], "edited");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    reads(&mut s, &[first], "undone");
+    in_the_model(&mut s, "edit.redo", json!({}));
+    reads(&mut s, &[second], "redone");
+}
+
 /// #41888: with the part placed twice, what is on the placement that moves follows it, and what is on
 /// the other placement never reads the moved one: it is lost when its body is no longer there.
 #[test]

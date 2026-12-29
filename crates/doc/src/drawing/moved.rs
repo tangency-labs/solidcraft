@@ -173,8 +173,9 @@ impl Document {
     /// Whether `other` has a placement of this design under another parent, or another list of body
     /// moves: without either no path changes.
     fn places_otherwise(&self, other: &Document) -> bool {
-        fn moves(doc: &Document) -> impl Iterator<Item = u64> + '_ {
-            doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })).map(|f| f.id)
+        // A move can be edited to take its bodies elsewhere: its definition counts, not only that it is there.
+        fn moves(doc: &Document) -> impl Iterator<Item = (u64, &FeatureKind)> + '_ {
+            doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })).map(|f| (f.id, &f.kind))
         }
         if !moves(self).eq(moves(other)) {
             return true;
