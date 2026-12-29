@@ -3297,6 +3297,8 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
 /// edges and says so (#41793): r 10 on an 80 x 5 x 5 bar, the body a `roll_past` fillet builds.
 /// One that fits its faces (r 4), and one that ends on the far edge of the narrow face (r 6 on a
 /// bar 10 wide), have nothing to say.
+///
+/// Test change (decision 51): the warning names the edge it rolls past beside too.
 #[test]
 fn a_fillet_wider_than_both_its_faces_says_it_rolls_past_their_far_edges() {
     let fillet = |width: &str, radius: &str, overflow| {
@@ -3344,7 +3346,8 @@ fn a_fillet_wider_than_both_its_faces_says_it_rolls_past_their_far_edges() {
     };
     let (keep, roll) = (crate::FilletOverflow::KeepEdges, crate::FilletOverflow::RollPast);
     let (warning, kept) = fillet("5", "10", keep);
-    assert_eq!(warning.as_deref(), Some(crate::eval::KEEP_EDGES_ROLLED_PAST));
+    let said = format!("{} It is beside the edge at (40.000, 0.000, 5.000).", crate::eval::KEEP_EDGES_ROLLED_PAST);
+    assert_eq!(warning.as_deref(), Some(said.as_str()));
     let (rolled_warning, rolled) = fillet("5", "10", roll);
     assert_eq!(rolled_warning, None, "asked to roll past, it does as asked");
     assert!(kept.same_exact(&rolled), "the body is the `roll_past` body");
@@ -3356,6 +3359,8 @@ fn a_fillet_wider_than_both_its_faces_says_it_rolls_past_their_far_edges() {
 /// but the first are rounded on worker threads: the round keeps the far edge of each bar 10 wide,
 /// and where the last bar is narrower than the round on both faces it rolls past there and the
 /// fillet says so, once.
+///
+/// Test change (decision 51): the warning names the edge it rolls past beside too, the narrow bar's.
 #[test]
 fn a_fillet_over_several_bodies_keeps_or_rolls_past_edges_on_each() {
     // bars 80 x width x 5 beside each other, the front top edge of those `rounded` filleted
@@ -3406,7 +3411,8 @@ fn a_fillet_over_several_bodies_keeps_or_rolls_past_edges_on_each() {
         (warning, bodies)
     };
     let (keep, roll) = (crate::FilletOverflow::KeepEdges, crate::FilletOverflow::RollPast);
-    for (widths, says) in [(["10", "10", "10"], None), (["10", "10", "5"], Some(crate::eval::KEEP_EDGES_ROLLED_PAST))] {
+    let past = format!("{} It is beside the edge at (40.000, 200.000, 5.000).", crate::eval::KEEP_EDGES_ROLLED_PAST);
+    for (widths, says) in [(["10", "10", "10"], None), (["10", "10", "5"], Some(past.as_str()))] {
         let (warning, together) = fillet(&widths, &[0, 1, 2], keep);
         assert_eq!(warning.as_deref(), says, "{widths:?}");
         for i in 0..widths.len() {

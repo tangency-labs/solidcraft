@@ -65,6 +65,8 @@ crates/doc/src/project.rs::a_degree_elevated_quarter_circle_has_the_expected_are
 crates/doc/src/project.rs::a_full_rational_circle_has_an_exact_signed_area unknown main made the curve as its record and counted pcurve_spans; scx's curve here, its joints among the levels
 crates/doc/src/project.rs::curved_body_and_face_silhouette_projections_are_deterministic unknown main also asserted the body kept the record it prepared for its outline (outline_prepared)
 crates/doc/src/project.rs::included_closed_circular_edge_preserves_vertex_start_for_construction_point unknown main turned the rim circle's frame in the body's record; the same cylinder is read from STEP text here
+crates/doc/src/tests.rs::a_fillet_over_several_bodies_keeps_or_rolls_past_edges_on_each D51 the warning names the edge the round rolls past beside, too
+crates/doc/src/tests.rs::a_fillet_wider_than_both_its_faces_says_it_rolls_past_their_far_edges D51 the warning names the edge the round rolls past beside, too
 crates/doc/src/tests.rs::a_knife_chamfer_saved_before_rebuilds_by_the_ball D90+D99+PF5783 main rebuilds the saved-before chamfer by the ball (the chord between the contacts of the ball of radius d)
 crates/doc/src/tests.rs::a_result_shown_before_its_check_refuses_it_is_not_kept D11 the join was on an imported block that failed solidcore's check (an edge 2 µm off its face, the file...
 crates/doc/src/tests.rs::a_sketch_on_a_face_saved_by_a_guessed_name_stays_on_the_same_plane PF5388 the message says the name without the marks (`?`), which only the file keeps
