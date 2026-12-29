@@ -5228,7 +5228,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                         return None;
                     }
                     let stored = link_target(&resolve(s.path.as_deref(), &link.path));
-                    (same_link_target(&stored, &target)
+                    (same_link_target(s.path.as_deref(), &stored, &target)
                         && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
                             == importer.as_ref().map(|i| (&i.id, linked_options(&options))))
                     .then_some((id, stored))
@@ -8826,7 +8826,8 @@ fn relink_placement(
     // is there stays as it is. The placement comes rigid unless asked for flexible: the joints
     // and the pose it had for itself were its old design's.
     let there = s.doc.links.values().any(|other| {
-        selected_configuration(other) == configuration && same_link_target(&link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
+        selected_configuration(other) == configuration
+            && same_link_target(s.path.as_deref(), &link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
     });
     let mut insert = json!({
         "path": given, "parent": parent, "reuse": true,
@@ -16987,9 +16988,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         save_box(&dir.join("a.sc"), 5.0);
         save_box(&dir.join("b.sc"), 6.0);
-        assert!(super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("a.sc")));
-        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("b.sc")));
-        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("sub").join("a.sc")));
+        assert!(super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("a.sc")));
+        assert!(!super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("b.sc")));
+        assert!(!super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("sub").join("a.sc")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

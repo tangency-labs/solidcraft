@@ -2006,7 +2006,9 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             .doc
             .links
             .iter()
-            .filter(|(_, l)| l.configuration.is_none() && same_link_target(&link_target(&resolve(s.path.as_deref(), &l.path)), &target))
+            .filter(|(_, l)| {
+                l.configuration.is_none() && same_link_target(s.path.as_deref(), &link_target(&resolve(s.path.as_deref(), &l.path)), &target)
+            })
             .map(|(c, _)| *c)
             .collect();
         let existing = to_file.iter().copied().min_by_key(|c| kept_refusal(s, *c).is_some());
