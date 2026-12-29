@@ -16,7 +16,8 @@ use solidcraft_kernel as kernel;
 use solidcraft_sketch::Sketch;
 
 use crate::eval::{
-    DESIGN_LEN, ImportDigests, PlacementReads, Value, body_world, fingerprint, hash_feature_json, hash_placement, param_names, placement_digest,
+    DESIGN_LEN, ImportDigests, ImportHeal, PlacementReads, Value, body_world, fingerprint, hash_feature_json, hash_placement, param_names,
+    placement_digest,
 };
 use crate::*;
 
@@ -130,6 +131,8 @@ pub(crate) struct Counts {
     /// Edges whose sampled points a blend's edge picks were measured against to find their
     /// edges on the body (`resolve_edges`).
     pub pick_edge_measures: usize,
+    /// Shells whose cavity was cut out with its opened faces on the body's, not pushed out of the way.
+    pub level_shell_cuts: usize,
     /// Faces measured from a point in a kernel call of their own ([`crate::hole_reference::exact_face_distances`]).
     pub faces_alone: usize,
 }
@@ -195,6 +198,7 @@ thread_local! {
             pick_samplings: 0,
             surface_compares: 0,
             pick_edge_measures: 0,
+            level_shell_cuts: 0,
             faces_alone: 0,
         })
     };
@@ -431,6 +435,7 @@ pub(crate) fn add(delta: Counts) {
         pick_samplings,
         surface_compares,
         pick_edge_measures,
+        level_shell_cuts,
         faces_alone,
     } = delta;
     count(|c| {
@@ -492,6 +497,7 @@ pub(crate) fn add(delta: Counts) {
         c.pick_samplings += pick_samplings;
         c.surface_compares += surface_compares;
         c.pick_edge_measures += pick_edge_measures;
+        c.level_shell_cuts += level_shell_cuts;
         c.faces_alone += faces_alone;
     });
 }
@@ -870,6 +876,36 @@ fn a_shell_outward_stops_wherever_it_is_cancelled() {
     // under way in turn.
     let under_way = (1..16).filter(|part| stopped_at(enough / 16 * part).1).count();
     assert!(under_way >= 7, "only {under_way} of 15 tries stopped the Shell under way, of {enough} checks");
+}
+
+/// The long side of a sweep, opened by a Shell to both sides: the fast work refuses to push it out of
+/// the way of the cut, the proofs do it. Cut out with the side where it was, two long curved faces lay
+/// on each other, and the Shell took twice as long.
+#[test]
+fn the_long_side_of_a_sweep_is_pushed_out_of_the_way_of_a_shell() {
+    let mut doc = Document::new("opened sweep");
+    let profile = add_circle_sketch(&mut doc, 0, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 7.0, "c");
+    let mut bend = Sketch::new();
+    // (y runs down world Z in XZ)
+    let pts = [[0.0, 0.0], [2.0, -14.0], [10.0, -26.0]].map(|[x, y]| bend.add_point(Vec2::new(x, y), None).unwrap()).to_vec();
+    let spline = solidcraft_sketch::CurveKind::Spline { pts, handles: Vec::new(), degree: 3, control: false, periodic: false, nurbs: None };
+    bend.add_curve(spline, Some("p")).unwrap();
+    let path = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: bend }, None).unwrap();
+    let sweep = serde_json::json!({"type": "sweep", "sketch": profile, "profiles": {"type": "all"}, "path_sketch": path, "path": ["p"], "operation": "new_body"});
+    let sweep = doc.add_feature(serde_json::from_value(sweep).unwrap(), Some("Sweep")).unwrap();
+    doc.feature_mut(sweep).unwrap().body_names = vec!["P".into()];
+    // A point on the side, 7 mm beside the bend's middle point.
+    let shell = serde_json::json!({"type": "shell", "faces": [[2, 7, 14]], "thickness": "1.2", "direction": "both", "body": "P"});
+    let shell = doc.add_feature(serde_json::from_value(shell).unwrap(), Some("Shell")).unwrap();
+    doc.certify_geometry = false;
+    let mut model = Model::new();
+    let work = kernel::rigor::following_designs(|| counted(|| model.evaluate(&doc)));
+    assert!(model.result(shell).unwrap().error.is_none(), "{:?}", model.results);
+    // What is left of the walls: a round plate at each end.
+    let volume: f64 = model.state().bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).sum();
+    let plates = 2.0 * std::f64::consts::PI * 49.0 * 1.2;
+    assert!((volume - plates).abs() < 1e-5 * plates, "{volume}, want {plates}");
+    assert_eq!(work.level_shell_cuts, 0, "{work:?}");
 }
 
 /// Face measurements take any tolerance and stay bounded: a hostile tolerance answers as the
@@ -2241,6 +2277,139 @@ fn an_import_held_for_its_feature_is_not_read_ahead() {
     let mut fresh = Model::new();
     fresh.evaluate(&doc);
     assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+}
+
+/// A copy of `model` set up as a live preview's is: without checks.
+fn unchecked_preview(model: &Model) -> Model {
+    let mut preview = model.clone();
+    preview.set_preview(true);
+    preview.set_validation(kernel::Validation::Off);
+    preview
+}
+
+/// A live preview of a feature after imported parts in components of their own reads none of
+/// their files: the timeline takes everything before the feature as it is, and the work ahead of
+/// it must see that too. (A preview evaluates without checks, so every result was taken as made
+/// in another context, each component was evaluated again beside every preview, and its import's
+/// file was read again for nothing, #42602.)
+#[test]
+fn a_preview_after_imports_in_components_reads_no_file_ahead() {
+    let mut doc = Document::new("preview beside imported parts");
+    for (i, part) in ["A", "B"].into_iter().enumerate() {
+        let x = 40.0 * i as f64;
+        let (comp, _) = add_imported_part(&mut doc, &format!("Part{part}"), &format!("Block{part}"), x, 10.0);
+        block(&mut doc, &format!("Pad{part}"), Vec3::new(x + 15.0, 0.0, 0.0), [5.0, 5.0, 5.0]);
+        doc.features.last_mut().unwrap().component = comp;
+    }
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(initial.imports_read, 2, "{initial:?}");
+
+    for height in [3.0, 4.0, 5.0] {
+        let mut edited = doc.clone();
+        block(&mut edited, "New", Vec3::new(0.0, 30.0, 0.0), [5.0, 5.0, height]);
+        let mut preview = unchecked_preview(&model);
+        // Two cores at least, so the work ahead of the timeline runs on any machine.
+        let work = counted(|| super::parallel::with_cores(2, || preview.evaluate(&edited)));
+        assert!(preview.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(work.imports_read, 0, "height {height}: {work:?}");
+        assert_eq!(work.imports_prefetched, 0, "height {height}: {work:?}");
+        assert_eq!(preview.last_recomputed, 1, "only the new block is made");
+    }
+}
+
+/// A live preview of an edit before a repaired import shows the repaired part and doesn't read
+/// the file: the import's change was made with checks and stands for the preview. The change a
+/// preview makes never stands for a checked one, and another file is read.
+#[test]
+fn a_preview_takes_a_repaired_import_from_the_checked_design() {
+    let _on = kernel::heal_preference_for_tests(true);
+    let mut doc = Document::new("preview before a repaired import");
+    block(&mut doc, "Spacer", Vec3::new(0.0, 30.0, 0.0), [5.0, 5.0, 5.0]);
+    let (_, import) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    // The import's check repairs the part: a smaller block, to tell it from the part as read.
+    let healed = kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+    let n = healed.face_count();
+    let issue = kernel::ImportIssue {
+        kind: kernel::IssueKind::Repaired,
+        item: Some(1),
+        part: String::new(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "healed SMLib's check failures".into(),
+    };
+    let checks = kernel::ImportChecks::ended_for_tests(
+        vec![issue],
+        vec![kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() }],
+    );
+    let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
+    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 1, solids: 1, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+    assert!(model.settle_import_checks_under(true));
+    model.evaluate(&doc);
+    for report in model.results.iter().filter_map(|r| r.import_report.as_ref()) {
+        report.checks.wait();
+    }
+    let part = |m: &Model| m.state().bodies.iter().find(|b| b.name == "BlockA").unwrap().body.volume_at(1e-6).unwrap();
+    assert!((part(&model) - 27.0).abs() < 1e-6, "the design holds the repaired part");
+
+    let edit = |height: &str| {
+        let mut edited = doc.clone();
+        let FeatureKind::Box { height: h, .. } = &mut edited.features[0].kind else { panic!("another kind of feature") };
+        *h = height.into();
+        edited
+    };
+    for height in ["6", "7"] {
+        let mut preview = unchecked_preview(&model);
+        let work = counted(|| preview.evaluate(&edit(height)));
+        assert!(preview.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(work.imports_read, 0, "height {height}: {work:?}");
+        assert!((part(&preview) - 27.0).abs() < 1e-6, "the preview shows the repaired part: {}", part(&preview));
+    }
+
+    // Another file is read, by a preview too.
+    let mut other = edit("6");
+    let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0)).unwrap();
+    let FeatureKind::Import { step, .. } = &mut other.feature_mut(import).unwrap().kind else { panic!("another kind of feature") };
+    *step = kernel::step_export(&[&solid], "Other").unwrap().into();
+    let mut preview = unchecked_preview(&model);
+    let work = counted(|| preview.evaluate(&other));
+    assert_eq!(work.imports_read, 1, "{work:?}");
+    assert!((part(&preview) - 64.0).abs() < 1e-6, "{}", part(&preview));
+    // What that preview read was not checked: the design reads the file for itself.
+    let work = counted(|| model.evaluate(&other));
+    assert_eq!(work.imports_read, 1, "{work:?}");
+}
+
+/// A design opened from its saved model knows an import's repair by its digest alone. Where the
+/// import's own result is gone too, the first live preview has to read the file; the ones after
+/// it take what that one read, though each starts from the design's model, which still holds the
+/// digest.
+#[test]
+fn previews_after_a_repair_known_by_its_digest_read_the_file_once() {
+    let _on = kernel::heal_preference_for_tests(true);
+    let mut doc = Document::new("a repair known by its digest");
+    block(&mut doc, "Spacer", Vec3::new(0.0, 30.0, 0.0), [5.0, 5.0, 5.0]);
+    let (_, import) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let text = model.import_digests.steps.get(&import).unwrap().1;
+    model.import_digests.heals.insert(import, (text, ImportHeal::Digest(7)));
+    *model.cache.lock().unwrap() = EvalCache::default();
+
+    let mut read = Vec::new();
+    for height in ["6", "7", "8"] {
+        let mut edited = doc.clone();
+        let FeatureKind::Box { height: h, .. } = &mut edited.features[0].kind else { panic!("another kind of feature") };
+        *h = height.into();
+        let mut preview = unchecked_preview(&model);
+        read.push(counted(|| preview.evaluate(&edited)).imports_read);
+        assert!(preview.results.iter().all(|r| r.error.is_none()));
+    }
+    assert_eq!(read, [1, 0, 0]);
 }
 
 /// Snapshot of a model's bodies (name, cache key, owning component, quantized volume, face names)
@@ -8667,6 +8836,133 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
     });
 }
 
+/// #34565: with "Certify geometry" off, a feature whose fast build the check refuses is run once
+/// more certified, whether the check runs in line (one core), beside the features after it
+/// (several cores), beside the window after the evaluation returned
+/// (`Model::set_background_checks`), or on the build a live preview recorded (#27101). The check
+/// beside the evaluation used to end the feature with the check's error instead. Where the check
+/// refuses the certified build too, the feature fails with its error after that one run.
+///
+/// solidcore has no small part known whose fast build alone its check refuses, so the check is
+/// made to refuse every build made at a rigor (`with_checks_refused`): refusing the fast ones, a
+/// feature with no error is one whose certified build was checked.
+#[test]
+fn a_fast_build_its_check_refuses_is_run_again_certified_wherever_the_check_runs() {
+    use super::overlap::with_checks_refused;
+    use kernel::rigor::Rigor;
+    kernel::rigor::following_designs(|| {
+        let mut plain = Document::new("block");
+        plain.certify_geometry = false;
+        block(&mut plain, "Block", Vec3::ZERO, [10.0, 10.0, 10.0]);
+        let (rounded, round) = with_feature(&plain, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 5.0, 10.0]], "radius": "2"}));
+        // A feature after the round, evaluated beside its check: a 5 mm cube apart from the block.
+        let mut both = rounded.clone();
+        block(&mut both, "Cube", Vec3::new(20.0, 0.0, 0.0), [5.0, 5.0, 5.0]);
+        // The block less what an r 2 round takes off a 10 mm edge, (4 - pi) * 10, and the cube.
+        let part = 1000.0 - (4.0 - std::f64::consts::PI) * 10.0;
+        let built = |m: &Model, want: &[f64], route: &str| {
+            for r in &m.results {
+                assert_eq!(r.error, None, "{route}: {}", r.name);
+                assert!(!r.stale, "{route}: {}", r.name);
+            }
+            let mut got: Vec<f64> = m.state().bodies.iter().map(|b| kernel::measure(&b.body).unwrap().volume).collect();
+            got.sort_by(|a, b| b.total_cmp(a));
+            assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{route}: {got:?}, want {want:?}");
+        };
+        // The window's: shown before the checks end, settled, evaluated again after a refusal.
+        let settled = |m: &mut Model, doc: &Document| {
+            for _ in 0..4 {
+                if !m.settle_feature_checks(true) {
+                    return;
+                }
+                assert!(m.is_stale());
+                m.evaluate(doc);
+            }
+            panic!("a refusal is evaluated again without end");
+        };
+        let mut before = Model::new();
+        before.evaluate(&plain);
+        // (a copy with a cache of its own: no route takes another's results)
+        let start = || {
+            let mut m = before.clone();
+            m.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+            m
+        };
+
+        const FAST: &[Rigor] = &[Rigor::Fast];
+        for (cores, route) in [(1, "in line"), (4, "beside the evaluation")] {
+            let mut m = start();
+            let work = counted(|| with_checks_refused(cores, FAST, || m.evaluate(&both)));
+            built(&m, &[part, 125.0], route);
+            assert_eq!(work.blends, 2, "{route}: the fast run and the certified one");
+            assert_eq!(work.detached_checks > 0, cores > 1, "{route}");
+        }
+        let mut shown = start();
+        shown.set_background_checks(true);
+        with_checks_refused(4, FAST, || {
+            shown.evaluate(&both);
+            settled(&mut shown, &both);
+        });
+        built(&shown, &[part, 125.0], "beside the window");
+        // OK after a live preview: the preview's build is taken and checked, its refusal is run
+        // again certified.
+        let mut ok = start();
+        let preview = previewed(&ok, &rounded);
+        ok.prime_also(&preview);
+        let work = counted(|| with_checks_refused(4, FAST, || ok.evaluate(&rounded)));
+        ok.unprime();
+        built(&ok, &[part], "OK after a preview");
+        assert_eq!((work.unchecked_builds_taken, work.blends), (1, 1), "the preview's build, then the certified run");
+        // A certified preview's build is checked as any other: refused, it is run again certified.
+        const EVERY: &[Rigor] = &[Rigor::Fast, Rigor::Certified];
+        for (refused, fails) in [(FAST, false), (EVERY, true)] {
+            let mut ok = start();
+            let mut preview = ok.clone();
+            preview.set_preview_certified(true);
+            preview.set_validation(kernel::Validation::Off);
+            preview.set_records_unchecked(true);
+            preview.evaluate(&rounded);
+            ok.prime_also(&preview);
+            let work = counted(|| with_checks_refused(4, refused, || ok.evaluate(&rounded)));
+            ok.unprime();
+            let error = ok.result(round).and_then(|r| r.error.clone()).unwrap_or_default();
+            assert_eq!(error.contains("refused for a test"), fails, "a certified preview: {error}");
+            assert_eq!((work.unchecked_builds_taken, work.blends), (1, 1), "a certified preview, refused {fails}");
+        }
+
+        // Refused certified too: the check's error, after one certified run.
+        for (cores, background) in [(1, false), (4, false), (4, true)] {
+            let mut m = start();
+            m.set_background_checks(background);
+            let work = counted(|| {
+                with_checks_refused(cores, EVERY, || {
+                    m.evaluate(&rounded);
+                    settled(&mut m, &rounded);
+                })
+            });
+            let error = m.result(round).and_then(|r| r.error.clone()).unwrap_or_default();
+            assert!(error.contains("refused for a test"), "{cores} cores, background {background}: {error}");
+            assert_eq!(work.blends, 2, "{cores} cores, background {background}: the fast run and the certified one");
+        }
+        // The first refusal comes beside the window, the certified run's while the next evaluation
+        // still runs: that one is the answer. The first was put in its place and the feature run
+        // certified again, each time its check ended before the evaluation.
+        let mut m = start();
+        m.set_background_checks(true);
+        let work = counted(|| {
+            with_checks_refused(4, EVERY, || {
+                m.evaluate(&rounded);
+                m.settle_feature_checks(true);
+                m.set_background_checks(false);
+                m.evaluate(&rounded);
+            })
+        });
+        let error = m.result(round).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("refused for a test"), "refused during the next evaluation: {error}");
+        assert_eq!(work.blends, 2, "refused during the next evaluation: the fast run and the certified one");
+    });
+}
+
 /// A round the kernel refuses without naming a radius that fits does not make the document
 /// search for the largest radius that fits (#4282): the search cannot be guided then, and it
 /// blends every edge again for each of the sizes it tries. On the design of #4282 (a cube with
@@ -10903,6 +11199,30 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
         assert!(super::replaced(before, after).is_empty());
         assert_eq!(after.added_bytes(before), 0);
     }
+}
+
+#[test]
+fn frame_joint_stock_is_charged_once_and_keeps_its_naming_source_alive() {
+    let post = |height| ModelBody::new("Post".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(50.0, 50.0, height)).unwrap(), 1);
+    let source = post(500.0);
+    let mut stock = post(450.0);
+    stock.names = crate::naming::NameCell::same(&source);
+    let bytes = stock.body.retained_bytes();
+    let plain = ModelState { bodies: vec![post(400.0)], ..ModelState::default() };
+    let mut fitted = plain.clone();
+    fitted.frame_members.push(crate::frame::MemberRecord {
+        feature: 1,
+        line: "L1".into(),
+        body: "Post".into(),
+        ends: [None; 2],
+        fitted: [None, None],
+        joint_stock: Some(Arc::new(stock)),
+        built: Some(plain.bodies[0].body.clone()),
+    });
+    assert_eq!(fitted.retained_bytes(), plain.retained_bytes() + bytes);
+    assert_eq!(fitted.added_bytes(&plain), bytes);
+    assert_eq!(fitted.added_bytes(&fitted.clone()), 0);
+    assert_eq!(super::ancestry::Ancestry::default().pinned(&fitted), source.body.retained_bytes());
 }
 
 /// A Rebuild Surface's report is held by every state after it, each a copy of its own (the map
@@ -14551,6 +14871,33 @@ fn saved_body_copies_without_thread_marker_rebuild() {
     }
 }
 
+/// #41594: a Move with Copy of a body with a thread has a mark in its fingerprint, so one saved
+/// before the copy had the thread is evaluated once again; in a model without threads it keeps its
+/// key, and its saved result.
+#[test]
+fn a_saved_move_copy_of_a_threaded_body_rebuilds_once() {
+    let copied = |mut doc: Document| {
+        let kind = serde_json::json!({"type": "move", "bodies": ["Plate"], "translate": ["0", "60", "0"], "copy": true});
+        let id = doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+        let model = built(&doc);
+        assert_eq!(model.state().bodies.len(), 2);
+        let old = mirror_fingerprint_before_salt(&doc, id, &model);
+        (doc, model.result(id).unwrap().fingerprint, old, model)
+    };
+    for plate in [threaded_copy_plate(), modelled_copy_plate()] {
+        let (doc, now, old, model) = copied(plate);
+        assert_eq!(now, old ^ super::move_copy_threads_salt());
+        let mut saved = model.saved(&doc).unwrap();
+        assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the mark is kept");
+        saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+        assert!(Model::adopt(&doc, &saved).is_err(), "a copy saved without its thread is evaluated again");
+    }
+    let mut plain = Document::new("a plate without a thread");
+    block(&mut plain, "Plate", Vec3::ZERO, [30.0, 30.0, 10.0]);
+    let (_, now, old, _) = copied(plain);
+    assert_eq!(now, old);
+}
+
 /// A Mirror of the first body in the plane YZ, after a body from `make`: its id and the model.
 fn mirrored_in_yz(make: impl FnOnce(&mut Document)) -> (Document, u64, Model) {
     let mut doc = Document::new("mirror of a body");
@@ -15045,6 +15392,68 @@ fn a_refold_on_a_sheet_with_a_flat_cut_is_salted_and_a_refold_without_a_cut_is_n
     assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
     saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
     assert!(Model::adopt(&doc, &saved).is_err(), "a refold saved under the old fingerprint is evaluated again");
+}
+
+/// Only fixed unfolds whose plane has connected coplanar panels need a new cache key. The C
+/// below has lips 18 and 12 wide at y = 0, and its back at y = 24. Picking the back or omitting
+/// the fixed point retains the old key. A changed unfold key reaches the following refold through
+/// the chain, without salting that refold separately.
+#[test]
+fn only_fixed_unfolds_with_competing_coplanar_anchors_rebuild_old_caches() {
+    for (fixed, salted) in
+        [(None, false), (Some(Vec3::new(9.0, 0.0, 20.0)), true), (Some(Vec3::new(48.0, 0.0, 20.0)), true), (Some(Vec3::new(27.0, 24.0, 20.0)), false)]
+    {
+        let mut doc = Document::new("held coplanar lip");
+        let mut rule = crate::sheet::SheetRule::steel();
+        rule.thickness = "2 mm".into();
+        rule.bend_radius = "1 mm".into();
+        rule.k_factor = "0.4".into();
+        doc.sheet.rules = vec![rule];
+        let mut sketch = Sketch::new();
+        let points = [Vec2::new(18.0, 0.0), Vec2::ZERO, Vec2::new(0.0, 24.0), Vec2::new(54.0, 24.0), Vec2::new(54.0, 0.0), Vec2::new(42.0, 0.0)]
+            .map(|p| sketch.add_point(p, None).unwrap());
+        let curves = points
+            .windows(2)
+            .map(|p| {
+                let line = sketch.add_line_pts(p[0], p[1], None).unwrap();
+                sketch.curves[line].id.clone()
+            })
+            .collect();
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::SheetContour {
+                sketch: SketchId(sketch),
+                curves,
+                distance: "40 mm".into(),
+                radius: None,
+                rule: None,
+                orientation: None,
+                symmetric: false,
+                flip: false,
+                reverse: false,
+            },
+            None,
+        )
+        .unwrap();
+        let unfold = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: false, fixed: fixed.map(Position) }, None).unwrap();
+        let refold = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: true, fixed: None }, None).unwrap();
+        let model = built(&doc);
+        let old = fingerprint_before_salts(&doc, unfold, &model);
+        let now = model.result(unfold).unwrap().fingerprint;
+        let salt = super::more::unfold_held_salt();
+        assert_eq!(now, if salted { old ^ salt } else { old }, "fixed: {fixed:?}");
+        assert_eq!(model.result(refold).unwrap().fingerprint, fingerprint_before_salts(&doc, refold, &model));
+
+        let mut saved = model.saved(&doc).unwrap();
+        assert!(Model::adopt(&doc, &saved).is_ok());
+        let at = doc.features.iter().position(|f| f.id == unfold).unwrap();
+        saved.records["features"][at]["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+        // Old sheets have no held field: serde's default must still read them.
+        for sheet in saved.records["surface_sheets"].as_array_mut().unwrap() {
+            sheet.as_object_mut().unwrap().remove("held");
+        }
+        assert_eq!(Model::adopt(&doc, &saved).is_err(), salted, "fixed: {fixed:?}");
+    }
 }
 
 // Reproduce the previous hash without the tapped hole's thread marker.
@@ -17459,6 +17868,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         pattern_body_layout: None,
         member_ends: None,
         named_faces: None,
+        rib_bounds: None,
         added_threads: Arc::from([]),
         modelled_threads: None,
         clear_of: Arc::from([]),

@@ -306,6 +306,26 @@ fn a_mirrored_curved_face_keeps_its_appearance() {
     assert_eq!((colors[0].1.color, colors[0].1.opacity), ([160, 48, 208], 0.7));
 }
 
+/// The colour a mirrored copy takes is saved at a point of the painted face alone. It was saved at
+/// the face's point nearest the origin, a corner here, so clearing the colour of an unpainted face
+/// at that corner took the painted face's colour.
+#[test]
+fn a_mirrored_face_appearance_is_not_taken_by_the_faces_beside_it() {
+    let painted = |s: &Session| s.doc.appearances.faces.iter().filter(|f| f.body == "Block (2)").count();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":10,"height":30,"corner":[5,0,0],"body_name":"Block"}));
+    run(&mut s, "appearance.assign", json!({"body":"Block","faces":[[25,5,15]],"color":"#00ff00"}));
+    run(&mut s, "solid.mirror", json!({"bodies":["Block"],"plane":"YZ"}));
+    // The copy's front and bottom faces meet its painted end at the corner [-25, 0, 0].
+    for beside in [[-15, 0, 15], [-15, 5, 0]] {
+        run(&mut s, "appearance.assign", json!({"body":"Block (2)","faces":[beside]}));
+        assert_eq!(painted(&s), 1, "clearing the face at {beside:?} leaves the painted face's colour");
+    }
+    // Clearing the painted face itself still takes its colour.
+    run(&mut s, "appearance.assign", json!({"body":"Block (2)","faces":[[-25,5,15]]}));
+    assert_eq!(painted(&s), 0, "{:?}", s.doc.appearances.faces);
+}
+
 #[test]
 fn a_mirror_over_the_face_appearance_limit_leaves_the_design_unchanged() {
     let mut s = Session::default();
@@ -711,6 +731,41 @@ fn a_pasted_copy_of_a_component_with_a_top_level_circular_pattern_keeps_its_copi
     for c in [part, pasted] {
         let m = standing(&s, c);
         assert_ring(&s, c, &m, (0.0, 0.0, 40.0, 0.0), 4, &format!("component {c}"));
+    }
+}
+
+/// The same for a pattern of the pocket's picked faces (#33678): it goes into the faces' component,
+/// stands where the axis was typed, follows the component, and stays there when redefined.
+#[test]
+fn a_top_level_circular_pattern_of_faces_keeps_its_copies_when_the_component_moves() {
+    for moved_first in [false, true] {
+        let mut s = Session::default();
+        let part = part_with_pocket(&mut s, "Part");
+        at_top(&mut s);
+        if moved_first {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0], "angle": 90, "axis": [0, 0, 1]}));
+        }
+        let m = standing(&s, part);
+        // The pocket's floor and four walls, and the axis through the part, both where they show.
+        let faces: Vec<Value> = [[40.0, 0.0, 6.0], [30.0, 0.0, 8.0], [50.0, 0.0, 8.0], [40.0, -5.0, 8.0], [40.0, 5.0, 8.0]]
+            .into_iter()
+            .map(|[x, y, z]| {
+                let p = solidcraft_doc::apply_point(&m, cad_values::Vec3::new(x, y, z));
+                json!([p.x, p.y, p.z])
+            })
+            .collect();
+        let (origin, dir) = world_axis(&s, part);
+        let params = |count: u32, origin: &Value, dir: &Value, faces: &[Value]| json!({"faces": faces, "axis": {"origin": origin, "dir": dir}, "count": count});
+        let made = run(&mut s, "solid.pattern.circular", params(4, &origin, &dir, &faces));
+        assert_eq!(owner_of(&s, &made), part, "moved_first {moved_first}");
+        assert_eq!(s.active_component, 0);
+        assert_part_ring(&mut s, part, 4, "made");
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0], "angle": 30, "axis": [0, 0, 1]}));
+        assert_part_ring(&mut s, part, 4, "moved");
+        let pattern = made["feature"].as_u64().unwrap_or_default();
+        run(&mut s, "timeline.edit", json!({"feature": pattern, "set": {"pattern.count": "6"}}));
+        assert_eq!(s.doc.feature(pattern).map(|f| f.component), Some(part));
+        assert_part_ring(&mut s, part, 6, "edited, then moved");
     }
 }
 
@@ -10142,6 +10197,26 @@ fn a_remove_of_a_named_stitch_result_removes_each_sewn_copy() {
     }
 }
 
+/// #24356: a circular pattern of a Stitch of two sheets that meet at the z axis (20 high, out
+/// along (0.6, 0.8) and +x) sews three copies of the second in, along +y, -x and -y: five sheets on
+/// the axis. The pattern says what a Stitch of the five does: 5 x 3 + 1 = 16 free edges, and two
+/// edges, middle (0, 0, 10), along the one the first two share: the second pair's and the fifth's.
+#[test]
+fn a_patterned_stitch_says_where_faces_are_left_at_a_shared_edge() {
+    let mut s = Session::default();
+    for (name, x, y) in [("A", 0.6, 0.8), ("B", 1.0, 0.0)] {
+        run(&mut s, "sketch.create", json!({"name": format!("S{name}"), "plane": {"origin": [0, 0, 0], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": format!("S{name}"), "body_name": name}));
+    }
+    run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "name": "Stitch1"}));
+    let r = run(&mut s, "solid.pattern.circular", json!({"features": ["Stitch1"], "axis": "Z", "count": 4}));
+    let expected = "Stitch result `A` remains open (boundary edges: 16). 2 edges each lie along an edge that two other faces already share, the first \
+                    near (0.000, 0.000, 10.000): an edge joins only two faces, so the faces there are not all joined.";
+    assert_eq!(r["warning"], expected, "{r}");
+}
+
 /// `mirror-named-stitch-0.64.0.sc` was saved by SolidCraft 0.64.0, built from its tag, from
 /// [`block_with_a_cap`] with a cap 4 deep and the Stitch's result named `Joined`, and a mirror of
 /// `BlockBox`, `DeleteFace1` and `Stitch1` across x = 50. The copy sewed the mirrored cap into
@@ -14671,7 +14746,7 @@ mod combine_placement_reads {
                 "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
             );
             let id = s.doc_mut().new_object_id()?;
-            s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None });
+            s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None, color: None });
         }
         Ok((target, tools, done))
     }
