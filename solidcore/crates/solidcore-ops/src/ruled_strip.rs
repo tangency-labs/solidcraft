@@ -100,6 +100,36 @@ pub fn flat_strip_crosses(
     )
 }
 
+/// One strip's orientation sample at its base-edge midpoint for [`sheet_faces_inward`].
+#[derive(Clone, Debug)]
+pub struct StripOrientation {
+    /// Outward normal of the built strip face at the base-edge midpoint.
+    pub strip_normal: [f64; 3],
+    /// Tangent of the base edge along the chain at the midpoint.
+    pub edge_tangent: [f64; 3],
+    /// Each source-body face bordering the edge: `(outward_normal, face_left, is_chosen)`.
+    pub bordering: Vec<([f64; 3], bool, bool)>,
+}
+
+/// Whether a ruled sheet's strip normals point inward relative to its source body's bordering
+/// faces and should be turned over ([`kernel::sheet_faces_inward`]).
+#[must_use]
+pub fn sheet_faces_inward(samples: &[StripOrientation]) -> bool {
+    let mapped: Vec<_> = samples
+        .iter()
+        .map(|s| kernel::StripOrientation {
+            strip_normal: vec(s.strip_normal),
+            edge_tangent: vec(s.edge_tangent),
+            bordering: s
+                .bordering
+                .iter()
+                .map(|&(n, left, chosen)| (vec(n), left, chosen))
+                .collect(),
+        })
+        .collect();
+    kernel::sheet_faces_inward(&mapped)
+}
+
 /// How many times a strip up to a target is halved while it folds ([`up_to_target`]).
 pub const FOLD_HALVINGS: usize = 60;
 /// How many times the length between the last strip that folded and the first that did not is

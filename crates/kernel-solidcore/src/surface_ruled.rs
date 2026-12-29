@@ -99,6 +99,10 @@ struct Plan {
     /// The strips that fold or run into themselves ([`Rulings::note`]), of those that don't
     /// follow their rulings' ends.
     notes: Vec<RuledNote>,
+    /// Per chain strip: `(sample_point, edge_tangent, bordering_faces)` on the source body at the
+    /// strip's base-edge midpoint, passed to [`solidcore_ops::ruled_strip::sheet_faces_inward`]
+    /// so the stitched sheet keeps a consistent normal regardless of edge pick order (#43662).
+    orient_refs: Vec<(Vec3, Vec3, Vec<([f64; 3], bool, bool)>)>,
 }
 
 /// [`ruled_surface`] with the interior control points of free strips' far curves given (in chain
@@ -166,7 +170,7 @@ pub(crate) fn ruled_surface_close(body: &Body, at: &[Vec3], r: &Ruled, tol: f64)
 
 /// The ruled surface of `plan` (strips, joints and corner faces) as one surface body.
 fn built(body: &Body, r: &Ruled, plan: Plan) -> Result<Body> {
-    let Plan { chain, closed, mode, eps, strips, .. } = plan;
+    let Plan { chain, closed, mode, eps, strips, orient_refs, .. } = plan;
     let n = chain.len();
     let rec = body.record();
     // Joints at the chain's vertices: joint j is where strip j starts (and strip j - 1 ends); an
@@ -219,7 +223,36 @@ fn built(body: &Body, r: &Ruled, plan: Plan) -> Result<Body> {
             pieces.push((f, h));
         }
     }
-    sheet_of(pieces, true, &[body])
+    let sheet = sheet_of(pieces, true, &[body])?;
+    if !sheet_faces_inward(&sheet, &chain, &orient_refs) {
+        return Ok(sheet);
+    }
+    let srec = sheet.record();
+    let turn: Vec<(usize, bool)> = (0..srec.faces.len()).map(|f| (f, true)).collect();
+    let flipped = crate::surfaces::taken(&sheet, srec, &turn)?;
+    let history = sheet.history().and_then(|before| flipped.history().and_then(|after| after.clone().substituted(0, before).ok()));
+    Ok(flipped.with_checked_history(history, &record::counts(&[body])))
+}
+
+/// Whether `sheet`'s strip faces point inward relative to the source body's bordering faces
+/// (`orient_refs`, in `chain` order) and should be turned over (#43662).
+fn sheet_faces_inward(sheet: &Body, chain: &[(usize, bool)], orient_refs: &[(Vec3, Vec3, Vec<([f64; 3], bool, bool)>)]) -> bool {
+    let Some(history) = sheet.history() else { return false };
+    let srec = sheet.record();
+    let mut samples = Vec::with_capacity(chain.len());
+    for (&(edge, _), (p, edge_tangent, bordering)) in chain.iter().zip(orient_refs) {
+        let origin = [FaceOrigin::Edge { operand: 0, edge }];
+        let Some(fi) = history.faces.iter().position(|f| f.origins == origin) else { continue };
+        let Some(face) = srec.faces.get(fi) else { continue };
+        let Ok(surf) = ExactSurface::new(face.parameters()) else { continue };
+        let Some(sn) = normal_at(&surf, sheet.face_forward(fi), *p) else { continue };
+        samples.push(solidcore_ops::ruled_strip::StripOrientation {
+            strip_normal: a3(sn),
+            edge_tangent: a3(*edge_tangent),
+            bordering: bordering.clone(),
+        });
+    }
+    solidcore_ops::ruled_strip::sheet_faces_inward(&samples)
 }
 
 /// The chain picked by `at`, each edge's rulings read, and its strips with their far edges (the
@@ -332,12 +365,25 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
     // Each edge's face beside it (its surface, whether it is used along its natural normal,
     // whether it lies left of the edge: the strip's tangent direction points away from it).
     let mut sides = Vec::with_capacity(n);
+    let mut orient_refs = Vec::with_capacity(n);
     for (j, k) in chosen.iter().enumerate() {
         let (face, along) =
             k.and_then(|k| around.get(j)?.get(k).copied()).ok_or_else(|| KernelError::Invalid("a picked edge has no face beside it".into()))?;
         let surface = surfaces.get(face).and_then(Option::as_ref).ok_or_else(|| KernelError::Failed("ruled surface: a face's surface".into()))?;
         let forward = body.face_forward(face);
         sides.push((surface, forward, along == forward));
+        let mut bordering = Vec::new();
+        let (sample_p, sample_tan) = if let Some((p, der)) = bases.get(j).and_then(|b| point_tangent(b, 0.5)) {
+            for &(adj_face, adj_along) in around.get(j).into_iter().flatten() {
+                if let Some(nn) = normal(adj_face, p) {
+                    bordering.push((a3(nn), adj_along == body.face_forward(adj_face), adj_face == face));
+                }
+            }
+            (p, der)
+        } else {
+            (Vec3::ZERO, Vec3::ZERO)
+        };
+        orient_refs.push((sample_p, sample_tan, bordering));
     }
     fn rulings_on<'a>(bases: &'a [CurveN<4>], sides: &[(&'a ExactSurface, bool, bool)], field: &'a Field) -> Vec<Rulings<'a>> {
         bases.iter().zip(sides).map(|(base, &(face, forward, face_left))| Rulings { base, face, forward, face_left, field }).collect()
@@ -475,7 +521,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
         free.push(s.affine.is_none());
         strips.push(Strip::new(base, top, s, d));
     }
-    Ok(Plan { chain, closed, mode, eps, strips, free, follows, notes })
+    Ok(Plan { chain, closed, mode, eps, strips, free, follows, notes, orient_refs })
 }
 
 /// Whether the flat strip on `base` with all its rulings along `direction` lies on itself because
@@ -2425,5 +2471,77 @@ mod tests {
         assert!(ruled_surface(&b, &corner, &ruled(RuledMode::Normal, 2.0, top)).is_err());
         assert!(ruled_surface(&b, &[], &ruled(RuledMode::Normal, 2.0, top)).is_err());
         assert!(ruled_surface(&b, &[Vec3::new(500.0, 0.0, 0.0)], &ruled(RuledMode::Normal, 2.0, top)).is_err());
+    }
+
+    /// Adding or reordering edges of a Ruled Surface must keep every strip's normal on the same
+    /// outward side so downstream Offset Surface and Thicken never jump sides (#43662).
+    #[test]
+    fn adding_or_reordering_edges_keeps_strip_normal_consistent() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let b = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let e_x20 = Vec3::new(20.0, 10.0, 20.0);
+        let e_y0 = Vec3::new(10.0, 0.0, 20.0);
+        let e_y20 = Vec3::new(10.0, 20.0, 20.0);
+        let e_x0 = Vec3::new(0.0, 10.0, 20.0);
+        let r = Ruled { distance: 10.0, mode: RuledMode::Direction(Vec3::Z), flip: false, corners: RuledCorners::Mitre, face: None };
+
+        let offset_all = |s: &Body, d: f64| {
+            let faces: Vec<usize> = (0..s.face_count()).collect();
+            crate::offset_surface(s, &faces, d, 1e-4).unwrap()
+        };
+
+        // Exact cases from #43662 plus closed loops in both orders: offsetting by +2 must keep
+        // the x = 20 strip at x = 22, and thickening by +2 must grow outward to x = 22.
+        let edge_sets: [&[Vec3]; 7] =
+            [&[e_x20], &[e_x20, e_y0], &[e_y0, e_x20], &[e_x20, e_y20], &[e_y20, e_x20], &[e_y0, e_x20, e_y20, e_x0], &[e_x0, e_y20, e_x20, e_y0]];
+        for edges in edge_sets {
+            let s = ruled_surface(&b, edges, &r).unwrap();
+            let off = offset_all(&s, 2.0);
+            let off_bb = measure(&off).unwrap().bbox;
+            assert!((off_bb.max.x - 22.0).abs() < 1e-4, "offset of {edges:?}: expected max.x = 22.0, got {off_bb:?}");
+            let wall = crate::thicken(&s, 2.0, false).unwrap();
+            let wall_bb = measure(&wall).unwrap().bbox;
+            assert!((wall_bb.max.x - 22.0).abs() < 1e-4, "thicken of {edges:?}: expected max.x = 22.0, got {wall_bb:?}");
+        }
+
+        // Also check Normal, Tangent, and Angle modes on an open chain in both pick orders.
+        let top = Vec3::new(10.0, 10.0, 20.0);
+        for mode in [
+            RuledMode::Normal,
+            RuledMode::Tangent,
+            RuledMode::Angle { angle: 30f64.to_radians(), reference: None },
+            RuledMode::Angle { angle: 45f64.to_radians(), reference: None },
+        ] {
+            let rm = ruled(mode, 6.0, top);
+            let one = ruled_surface(&b, &[e_x20], &rm).unwrap();
+            let one_off = measure(&offset_all(&one, 2.0)).unwrap().bbox;
+            for pair in [[e_x20, e_y0], [e_y0, e_x20], [e_x20, e_y20], [e_y20, e_x20]] {
+                let two = ruled_surface(&b, &pair, &rm).unwrap();
+                let two_off = measure(&offset_all(&two, 2.0)).unwrap().bbox;
+                assert!(
+                    (two_off.max.x - one_off.max.x).abs() < 1e-3 && (two_off.max.z - one_off.max.z).abs() < 1e-3,
+                    "mode {mode:?}, pair {pair:?}: two_off={two_off:?} vs one_off={one_off:?}"
+                );
+            }
+        }
+
+        // Open flat sheet on XY (+Z normal) ruled along +Z: outward normal (+X on x = 20) stays
+        // consistent when adding y = 0 in either order.
+        let sheet = crate::backend::Solidcore
+            .planar_faces(&[
+                ProfileCurve::Line { start: [0.0, 0.0, 0.0], end: [20.0, 0.0, 0.0] },
+                ProfileCurve::Line { start: [20.0, 0.0, 0.0], end: [20.0, 20.0, 0.0] },
+                ProfileCurve::Line { start: [20.0, 20.0, 0.0], end: [0.0, 20.0, 0.0] },
+                ProfileCurve::Line { start: [0.0, 20.0, 0.0], end: [0.0, 0.0, 0.0] },
+            ])
+            .unwrap();
+        let sx20 = Vec3::new(20.0, 10.0, 0.0);
+        let sy0 = Vec3::new(10.0, 0.0, 0.0);
+        for edges in [&[sx20][..], &[sx20, sy0][..], &[sy0, sx20][..]] {
+            let s = ruled_surface(&sheet, edges, &r).unwrap();
+            let off_bb = measure(&offset_all(&s, 2.0)).unwrap().bbox;
+            assert!((off_bb.max.x - 22.0).abs() < 1e-4, "open sheet {edges:?}: expected max.x = 22.0, got {off_bb:?}");
+        }
     }
 }

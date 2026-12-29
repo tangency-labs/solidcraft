@@ -1,0 +1,1 @@
+make: orient a ruled surface's strip normals consistently against its source body's bordering faces so adding or reordering edges does not flip the sheet (#43662)
