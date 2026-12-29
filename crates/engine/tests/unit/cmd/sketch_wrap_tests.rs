@@ -209,8 +209,14 @@ fn what_cannot_be_wrapped_is_refused_and_changes_nothing() {
         // The ends of the cylinder's seam are the kernel's corners, not the design's.
         (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"vertex": [10, 0, 40]}}), "corner"),
         (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"sketch": "Spots", "point": "nope"}}), "sketch point nope"),
-        (json!({"source": "Flat", "face": [10, 0, 20], "anchor": [0, 0, 20]}), "is on the face's axis"),
-        (json!({"source": "Flat", "face": [107, 0, 10], "anchor": [100, 0, 60]}), "is at the cone's tip or past it"),
+        (
+            json!({"source": "Flat", "face": [10, 0, 20], "anchor": [0, 0, 20]}),
+            "the sketch point to place the sketch by is on the face's axis: pick another",
+        ),
+        (
+            json!({"source": "Flat", "face": [107, 0, 10], "anchor": [100, 0, 60]}),
+            "the sketch point to place the sketch by is on the face's axis: pick another",
+        ),
         (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"edge": [107.5, 0, 10]}}), "no edge at"),
         (json!({"source": "Flat", "face": [10, 0, 20], "anchor": {"edge": [110, 0, 0]}}), "neither round the face's axis nor along the face"),
         (json!({"source": "Flat", "face": [10, 0, 20], "link": "nope"}), "no link `nope`"),

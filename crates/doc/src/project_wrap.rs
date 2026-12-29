@@ -93,6 +93,9 @@ pub(super) enum WrapFailed {
         name: String,
         /// What to do.
         then: &'static str,
+        /// The sentence for one who is just making the wrap, where that can meet this: there is none
+        /// to edit yet, and a point given found the pick.
+        making: Option<String>,
     },
     /// Anything else, with the picks as they should be.
     Refused(DocError),
@@ -115,9 +118,11 @@ impl From<DocError> for WrapFailed {
     }
 }
 
+/// For a command, which has just picked what the wrap is made of.
 impl From<WrapFailed> for DocError {
     fn from(e: WrapFailed) -> Self {
         match e {
+            WrapFailed::Asks { making: Some(making), .. } => DocError::Invalid(making),
             WrapFailed::Asks { .. } => DocError::Invalid(e.sentence(&[])),
             WrapFailed::Refused(e) => e,
         }
@@ -129,7 +134,12 @@ const PICK_ANCHOR: &str = "edit the wrap and pick another corner, edge or sketch
 const PLACE_IT: &str = "edit the wrap and pick a corner, an edge or a sketch point to place it by";
 
 fn asks(wrong: String, name: &str, then: &'static str) -> WrapFailed {
-    WrapFailed::Asks { wrong, name: name.into(), then }
+    WrapFailed::Asks { wrong, name: name.into(), then, making: None }
+}
+
+/// The place itself does not lie on the face.
+fn misplaced(wrong: String, making: String) -> WrapFailed {
+    WrapFailed::Asks { wrong, name: String::new(), then: PLACE_IT, making: Some(making) }
 }
 
 /// A round face found on a body: all the pieces it is in, on one cylinder or cone.
@@ -354,8 +364,12 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
                     asks(wrong, "", PLACE_IT)
                 })?,
             };
-            on_side(&round.surface, height, way)
-                .ok_or_else(|| asks(format!("the sketch wrapped round `{body}` would lie level with the cone's tip or past it"), "", PLACE_IT))?
+            on_side(&round.surface, height, way).ok_or_else(|| {
+                misplaced(
+                    format!("the sketch wrapped round `{body}` would lie level with the cone's tip or past it"),
+                    "the sketch would lie level with the cone's tip or past it: pick a corner, an edge or a sketch point below the tip to place it by".into(),
+                )
+            })?
         }
     };
     let flat = FlatPlace {
@@ -745,7 +759,10 @@ fn anchor_word(place: &solidcraft_sketch::WrapPlace) -> &'static str {
 fn refused(e: WrapRefused, which: impl Fn(usize) -> String, body: &str, anchor: Option<&str>) -> WrapFailed {
     if let (None, Some(anchor), DevelopRefused::Apex | DevelopRefused::NoDirection) = (e.curve, anchor, &e.why) {
         let there = if matches!(e.why, DevelopRefused::Apex) { "at the cone's tip or past it" } else { "on the face's axis" };
-        return asks(format!("the {anchor} the sketch wrapped round `{body}` is placed by is {there}"), "", PLACE_IT);
+        return misplaced(
+            format!("the {anchor} the sketch wrapped round `{body}` is placed by is {there}"),
+            format!("the {anchor} to place the sketch by is {there}: pick another corner, edge or sketch point"),
+        );
     }
     DocError::Invalid(refusal(e, which)).into()
 }

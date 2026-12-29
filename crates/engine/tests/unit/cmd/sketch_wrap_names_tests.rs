@@ -479,7 +479,12 @@ fn undo_brings_a_lost_pick_back() {
         let w = wrapped(&mut s, p);
         let id = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
         let saved = |s: &Session| s.doc.sketch(id).unwrap().wires[0].pts.clone();
-        let (first, stored, kept) = (along(&s, &w, 10), saved(&s), link(&s));
+        // As saved: a sketch that fails is not in the model.
+        let names = |s: &Session| {
+            let link = &s.doc.sketch(id).unwrap().links[0];
+            (link.face_name.clone(), link.edge_name.clone(), link.vertex_name.clone())
+        };
+        let (first, stored, kept) = (along(&s, &w, 10), saved(&s), names(&s));
         let back = |s: &Session| {
             assert_eq!(why(s), None);
             assert!(along(s, &w, 10).iter().zip(&first).all(|(a, b)| a.dist(*b) < 1e-9), "{says}");
@@ -487,7 +492,7 @@ fn undo_brings_a_lost_pick_back() {
         run(&mut s, "timeline.delete", json!({"feature": made_by}));
         fails_saying(&s, &[says, "is gone"]);
         assert_eq!(saved(&s), stored, "{says}: no curve moves");
-        assert_eq!((link(&s).face_name, link(&s).edge_name, link(&s).vertex_name), (kept.face_name, kept.edge_name, kept.vertex_name));
+        assert_eq!(names(&s), kept);
         run(&mut s, "edit.undo", json!({}));
         back(&s);
         run(&mut s, "edit.redo", json!({}));
@@ -506,14 +511,14 @@ fn a_wrap_follows_its_copy_in_a_pattern() {
     run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["B"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 40, "name": "Row"}));
     let w = wrapped(&mut s, json!({"face": [50, 0, 30]}));
     starts_at(&s, &w, [50.0, 0.0, 20.0]);
-    edit(&mut s, "Row", json!({"spacing1": "200"}));
+    edit(&mut s, "Row", json!({"pattern.spacing1": "200"}));
     starts_at(&s, &w, [210.0, 0.0, 20.0]);
-    edit(&mut s, "Row", json!({"count1": "4"}));
+    edit(&mut s, "Row", json!({"pattern.count1": "4"}));
     starts_at(&s, &w, [210.0, 0.0, 20.0]);
     suppress(&mut s, "Row", true);
     fails_saying(&s, &["the face the sketch wrapped round", "is gone"]);
     suppress(&mut s, "Row", false);
-    edit(&mut s, "Row", json!({"count1": "3", "spacing1": "40"}));
+    edit(&mut s, "Row", json!({"pattern.count1": "3", "pattern.spacing1": "40"}));
     starts_at(&s, &w, [50.0, 0.0, 20.0]);
 }
 
@@ -587,36 +592,49 @@ fn a_copied_component_wraps_round_its_own_bodies() {
     assert!(near(by, Vec3::ZERO) || near(by, Vec3::new(100.0, 0.0, 0.0)), "{by:?}");
 }
 
-/// Pasted in its own design a wrap still reads what the first one does, as every sketch link; pasted
-/// with all it reads in another design, it reads the copies there and follows them.
+/// Pasted in its own design a wrap still reads what the first one does, as every sketch link, also when
+/// its sketch is copied with it. Into another design only sketches can be pasted, so its face is not
+/// there: it is refused, as a projection is, and nothing changes.
 #[test]
 fn a_pasted_wrap_finds_its_picks() {
     let mut s = quarter();
     let w = wrapped(&mut s, json!({"face": [-10, 0, 20], "anchor": {"vertex": [0, 10, 40]}}));
-    let pasted = |s: &mut Session, p: Value| -> Vec<u64> {
-        let r = run(s, "timeline.paste", p);
-        r["pasted"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect()
-    };
-    run(&mut s, "timeline.copy", json!({"features": ["Marks"]}));
-    let copy = pasted(&mut s, json!({}))[0];
+    let marks = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
+    let mut copies = Vec::new();
+    for features in [json!(["Marks"]), json!(["Flat", "Marks"])] {
+        run(&mut s, "timeline.copy", json!({"features": features}));
+        let r = run(&mut s, "timeline.paste", json!({}));
+        copies.push(r["pasted"].as_array().unwrap().last().unwrap()["id"].as_u64().unwrap());
+    }
     edit(&mut s, "Quarter", json!({"corner": [3, 3, -5]}));
     starts_at(&s, &w, [3.0, 91_f64.sqrt(), 40.0]);
-    assert_eq!(s.model.result(copy).unwrap().error, None);
-    let marks = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
-    assert!(near(moved_by(&drawn(&s, copy), &drawn(&s, marks)), Vec3::ZERO));
+    for copy in copies {
+        assert_eq!(s.model.result(copy).unwrap().error, None);
+        assert!(near(moved_by(&drawn(&s, copy), &drawn(&s, marks)), Vec3::ZERO));
+    }
 
-    run(&mut s, "timeline.copy", json!({"features": ["Bar", "Quarter", "Flat", "Marks"]}));
-    // A design whose ids are taken, so that the copies get others.
-    let mut other = posts();
+    // One with a bar of the same name and ids does not take it either.
+    let mut other = quarter();
     other.foreign_copy = s.foreign_copy.clone();
-    let copies = pasted(&mut other, json!({"from_design": true}));
-    let [_, cut, flat, copy] = copies[..] else { panic!("{copies:?}") };
-    assert_eq!(other.model.result(copy).unwrap().error, None);
-    assert!(near(moved_by(&drawn(&other, copy), &drawn(&s, marks)), Vec3::ZERO));
-    let made = other.doc.sketch(copy).unwrap().links[0].clone();
-    assert!(matches!(made.source, LinkSource::WrappedOnFace { sketch, .. } if sketch == flat));
-    run(&mut other, "timeline.edit", json!({"feature": cut, "set": {"corner": [0, 0, -5]}}));
-    assert!(near(drawn(&other, copy)[0], Vec3::new(0.0, 10.0, 40.0)), "{:?}", drawn(&other, copy)[0]);
+    let saved = other.doc.to_json();
+    let e = other.execute("timeline.paste", &json!({"from_design": true})).unwrap_err().to_string();
+    assert!(e.contains("external projected geometry"), "{e}");
+    assert_eq!(other.doc.to_json(), saved);
+}
+
+/// A place that came to lie on the face's axis says so of the wrap there is, and to edit it.
+#[test]
+fn a_sketch_point_moved_to_the_axis_asks_for_another() {
+    let mut s = crate::session();
+    bar(&mut s);
+    let spot = |x: i32| json!({"origin": [x, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    run(&mut s, "sketch.create", json!({"plane": spot(25), "name": "Spot"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "here"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let w = wrapped(&mut s, json!({"face": [10, 0, 20], "anchor": {"sketch": "Spot", "point": "here"}}));
+    starts_at(&s, &w, [10.0, 0.0, 15.0]);
+    run(&mut s, "sketch.redefine", json!({"sketch": "Spot", "plane": spot(0)}));
+    fails_saying(&s, &["the sketch point the sketch wrapped round `B` is placed by is on the face's axis: edit the wrap and pick a corner"]);
 }
 
 /// The design written as a script and played again: the same names, choices and curves, which follow
