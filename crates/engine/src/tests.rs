@@ -3499,6 +3499,7 @@ mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
 mod shell_off_centre_reducer;
 mod shell_one_face_round;
+mod shell_outward_void_saved;
 mod shell_post_with_a_side_boss;
 mod shell_ring_open_end_saved;
 mod shell_round_past_corner_saved;
@@ -3620,6 +3621,7 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
 }
 
+mod extend_cut_the_other_leg_off_saved;
 mod letter_raised_off_the_body_saved;
 
 /// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
@@ -9094,6 +9096,68 @@ fn a_sweep_follows_the_edge_it_was_picked_on_when_an_earlier_feature_moves_it() 
     {
         assert!((got - want).abs() < 1e-6, "{bb}");
     }
+}
+
+/// A path's saved points sent again by `timeline.edit` after the part changed size mean the edges
+/// the path is on, as `timeline.inspect` gives them back. A 100 x 60 x 20 box, the path on its back
+/// top edge picked at (70, 60, 20). With the box then 70 x 80, that point lies on the right edge:
+/// the path moved to it without a word. With the box 100 x 80, it lies on no edge: the edit was
+/// refused ("no edge near a picked point").
+#[test]
+fn path_edges_sent_again_keep_the_edges_they_were_on() {
+    let base = |cmd: &str| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": "100"}));
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": "60"}));
+        run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20, "body_name": "Block"}));
+        let mut params = json!({"path_body": "Block", "path_edges": [[70, 60, 20]]});
+        if cmd == "solid.pipe" {
+            params["diameter"] = json!(4);
+        } else {
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+            run(&mut s, "sketch.circle.center", json!({"center": ["D", 20], "radius": 2}));
+            run(&mut s, "sketch.finish", json!({}));
+            params["sketch"] = json!("Prof");
+        }
+        let id = run(&mut s, cmd, params)["feature"].as_u64().unwrap();
+        (s, id)
+    };
+    let shape = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        m["bodies"].as_array().unwrap().iter().map(|b| (b["volume_mm3"].clone(), b["bbox"].clone())).collect::<Vec<_>>()
+    };
+    let names = |s: &Session, id| s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap();
+    for cmd in ["solid.pipe", "solid.sweep", "surface.sweep"] {
+        for (width, depth) in [("70", "80"), ("100", "80")] {
+            let (mut s, id) = base(cmd);
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": depth}));
+            let (was, before) = (names(&s, id), shape(&mut s));
+            let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["path_edges"].clone();
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": sent}}));
+            assert_eq!(names(&s, id), was, "{cmd} {width} x {depth}");
+            assert_eq!(shape(&mut s), before, "{cmd} {width} x {depth}");
+            // Rolled back before the box, the same points keep the same edges.
+            run(&mut s, "timeline.rollback", json!({"position": 0}));
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": sent}}));
+            run(&mut s, "timeline.rollback", json!({}));
+            assert_eq!(names(&s, id), was, "{cmd} {width} x {depth} rolled back");
+            assert_eq!(shape(&mut s), before, "{cmd} {width} x {depth} rolled back");
+        }
+    }
+    // Rolled back, one point of two changed: the other keeps its edge's name.
+    let (mut s, id) = base("solid.pipe");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": [[70, 60, 20], [100, 30, 20]]}}));
+    let was = names(&s, id);
+    assert_eq!(was.len(), 2);
+    run(&mut s, "timeline.rollback", json!({"position": 0}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": [[70, 60, 20], [100, 20, 20]]}}));
+    assert_eq!(names(&s, id), [was[0].clone(), String::new()]);
+    // A point the edit moved is its own pick: the right edge.
+    let (mut s, id) = base("solid.pipe");
+    let was = names(&s, id);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"path_edges": [[100, 30, 20]]}}));
+    assert_ne!(names(&s, id), was);
 }
 
 /// #35212, the report: a Pipe along the rim of an Offset Surface (a 1000 mm box's +X face, offset

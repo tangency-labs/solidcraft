@@ -7260,7 +7260,8 @@ pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] =
     [PATTERN_DISTANCES[0], PATTERN_DISTANCES[1], (PatternDistance::CountTotal, "ui.pattern_count_total"), PATTERN_DISTANCES[2], PATTERN_DISTANCES[3]];
 
 /// The extra of a Pattern on Path whose copies are spread evenly over the path
-/// (`solid.pattern.path`'s `even_spacing`): set when such a pattern is edited.
+/// (`solid.pattern.path`'s `even_spacing`): set by the window's Distance Type and when such a
+/// pattern is edited.
 const EVEN_SPACING: &str = "even_spacing";
 
 /// Whether a Pattern on Path dialog's `extra` keeps the pattern evenly spaced ([`EVEN_SPACING`]).
@@ -13351,8 +13352,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let mut p = json!({"count": count});
             put_path(app, sels(d, 1), &mut p)?;
             // A saved extent stays first-to-last distance when the quantity changes. An evenly
-            // spaced pattern sends neither: its `even_spacing` goes with the other extras.
-            if !even_path_spacing(&d.extra) {
+            // spaced pattern sends neither: its `even_spacing` goes with the other extras. It
+            // measures along the path, whatever the hidden choice for a typed length is.
+            if even_path_spacing(&d.extra) {
+                p["spacing_measured"] = json!("along_path");
+            } else {
                 p[if d.extra.contains_key("distance") { "distance" } else { "spacing" }] = json!(spacing);
             }
             if *fraction {
@@ -17421,7 +17425,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     d.extra.insert("spacing_measured".into(), json!(if *straight_spacing { "straight" } else { "along_path" }));
                     if *even_spacing {
                         // Its step is worked out from the path at each rebuild: the edit keeps that.
+                        // It saves none, so Spacing starts at the dialog's own length.
                         d.extra.insert(EVEN_SPACING.into(), json!(true));
+                        if let Kind::PathPattern { spacing, .. } = &mut d.kind {
+                            *spacing = length_default(s, "20");
+                        }
                     } else if *extent {
                         d.extra.insert("distance".into(), json!(spacing));
                     }
