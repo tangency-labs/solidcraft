@@ -2135,7 +2135,8 @@ fn a_printed_length_reads_back_as_it_was_rounded() {
     near(decimal(25.44, "mm", 1), 25.4);
     near(decimal(25.44, "mm", 2), 25.44);
     near(decimal(25.44, "in", 2), 25.4);
-    near(decimal(-0.04, "mm", 1), 0.0);
+    near(decimal(-0.00004, "mm", 1), 0.0);
+    near(decimal(-0.04, "mm", 1), -0.04);
     near(length_shown_mm(25.9, "in", 3, LengthFormat::FractionalInch { denominator: 16 }, &point), 25.4);
     assert!(decimal(f64::NAN, "mm", 1).is_nan());
 }
