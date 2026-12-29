@@ -3158,6 +3158,12 @@ mod tests {
         measure(b).unwrap().area
     }
 
+    /// A Mutual Trim without Extend, and each side it took that could not be proved.
+    fn trim_telling(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep) -> Result<(Body, Body, Vec<UnprovedSide>)> {
+        let (a, b, _, unproved) = mutual_trim_noted_telling(a, b, keep_a, keep_b, false, ShortSides::Every)?;
+        Ok((a, b, unproved))
+    }
+
     /// A closed can's surface (radius 10, 20 high, 600π in area) trimmed by a solid block over
     /// z = 8 (#34048): 100π + 160π = 260π outside the block and 340π inside it, still a surface. A
     /// point to keep on the block's boundary, a block that holds the whole can and a solid to trim
@@ -4452,7 +4458,7 @@ mod tests {
             // The sheet is above the plane at x > 0, below it at x < 0.
             let on_sheet = Vec3::new(40.0 * side, 2.56 * side, 50.0);
             let on_plane = Vec3::new(30.0 * side, 0.0, 50.0);
-            let trim = || mutual_trim_telling(&sheet, &plane, TrimKeep::Side(on_sheet), TrimKeep::Side(on_plane), false);
+            let trim = || trim_telling(&sheet, &plane, TrimKeep::Side(on_sheet), TrimKeep::Side(on_plane));
             let (s, p, told) = crate::with_rigor(crate::rigor::Rigor::Fast, trim).unwrap();
             assert!(!told.is_empty() && told.iter().all(|u| !u.of_first && u.at.at.point.is_some_and(|[x, ..]| x.abs() < near)), "{told:?}");
             let e = trim().unwrap_err();
@@ -4472,7 +4478,7 @@ mod tests {
     #[test]
     fn a_part_the_next_sheet_passes_by_keeps_its_side_of_it() {
         let mutual_trim_part = |part: &Body, sheet: &Body, tool: &Body, keep: TrimKeep, keep_tool: TrimKeep| {
-            let (cut, apart, left, unproved) = mutual_trim_part_telling(part, sheet, tool, keep, keep_tool, false)?;
+            let (cut, apart, left, unproved) = mutual_trim_part_telling(part, sheet, tool, keep, keep_tool, false, ShortSides::Every)?;
             assert!(unproved.is_empty(), "{unproved:?}");
             Ok::<_, KernelError>((cut, apart, left))
         };
@@ -4572,7 +4578,7 @@ mod tests {
                     let at = [Vec3::new(flip * y * y * (y - 1.0), y, 0.25)];
                     let on_plane = [Vec3::new(0.0, y, 0.25)];
                     let want_plane = 0.8 * if y < 1.0 { 1.9 } else { 0.9 };
-                    let trim = || mutual_trim_telling(x, &plane, TrimKeep::Regions(&at), TrimKeep::Regions(&on_plane), false);
+                    let trim = || trim_telling(x, &plane, TrimKeep::Regions(&at), TrimKeep::Regions(&on_plane));
                     match trim() {
                         Ok((_, _, told)) if y > 1.0 && told.is_empty() => {}
                         Err(e) if y < 1.0 && e.location().is_some() && e.to_string().contains("could not be proved between them") => {}
@@ -5231,7 +5237,7 @@ mod tests {
         let _ = (crate::take_feature_notes(), crate::take_warning_places());
         let picks = (TrimKeep::Side(at), TrimKeep::Side(Vec3::new(10.0, 10.0, 0.00625)));
         crate::with_rigor(Fast, || {
-            let (_, _, told) = mutual_trim_telling(&flat, &slight, picks.0, picks.1, false).unwrap();
+            let (_, _, told) = trim_telling(&flat, &slight, picks.0, picks.1).unwrap();
             assert!(told.iter().any(on_the_cut));
             let e = mutual_trim(&flat, &slight, picks.0, picks.1, false).unwrap_err();
             assert!(e.to_string().contains("not proved") && e.location().is_some(), "{e}");

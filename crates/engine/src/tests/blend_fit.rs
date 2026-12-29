@@ -5954,8 +5954,8 @@ fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
 /// The volumes are integrated apart from the kernel, as for #41804's part above.
 ///
 /// Test change (decision 99): main's chamfer ends where a ball touches both faces. Here each end stands the
-/// chamfer's distance from the edge, square to it: straight along the flat and round the wall. The
-/// volumes are integrated anew, apart from the kernel, over the straight lines between the two ends.
+/// chamfer's distance from the edge along its face, in the plane square to the edge. The volumes are
+/// integrated anew, apart from the kernel, over the straight lines between the two ends.
 #[test]
 fn chamfers_beside_a_leaning_flat_that_ran_past_its_end_have_their_size() {
     // the shaft |xy| <= radius, cut by the flat y = lean z - off, turned about its axis
@@ -5978,20 +5978,20 @@ fn chamfers_beside_a_leaning_flat_that_ran_past_its_end_have_their_size() {
     };
     let report = [18.49, 19.62, 18.212_898_334_414_33, 0.020_000_002_782];
     for (part, turn, side, size, want) in [
-        (report, 0.0, 1.0, 1.0, 21_017.572_461),
-        (report, 0.0, 1.0, 1.5, 21_013.999_284),
-        (report, 0.0, 1.0, 1.8, 21_010.973_176),
-        (report, 0.0, 1.0, 1.9, 21_009.805_308),
-        (report, 0.0, 1.0, 3.513, 20_978.123_532),
-        (report, 90.0, 1.0, 1.9, 21_009.805_308),
-        ([5.0, 4.41, 4.5725, 0.02], 0.0, 1.0, 0.524, 340.122_587),
-        (report, 0.0, -1.0, 3.513, 20_978.123_532),
-        (report, 100.175_9, 1.0, 3.513, 20_978.123_532),
-        ([45.0, 66.65, 28.9235, 0.003_04], 0.0, 1.0, 16.891, 363_359.752_613),
-        ([20.0, 65.48, 15.3682, 0.315_58], 0.0, 1.0, 4.164, 52_970.697_465),
-        ([10.0, 50.0, 6.710_631, 0.152_017], 75.187_2, 1.0, 0.808, 10_631.537_138),
-        ([20.0, 100.0, 13.587_598, 0.213_886], 26.004_5, 1.0, 5.787, 72_074.029_301),
-        ([10.0, 50.0, 6.401_634, 0.149_882], 30.023_5, 1.0, 3.291, 10_132.007_553),
+        (report, 0.0, 1.0, 1.0, 21_017.572_460),
+        (report, 0.0, 1.0, 1.5, 21_013.999_274),
+        (report, 0.0, 1.0, 1.8, 21_010.973_151),
+        (report, 0.0, 1.0, 1.9, 21_009.805_274),
+        (report, 0.0, 1.0, 3.513, 20_978.122_819),
+        (report, 90.0, 1.0, 1.9, 21_009.805_274),
+        ([5.0, 4.41, 4.5725, 0.02], 0.0, 1.0, 0.524, 340.122_586),
+        (report, 0.0, -1.0, 3.513, 20_978.122_819),
+        (report, 100.175_9, 1.0, 3.513, 20_978.122_819),
+        ([45.0, 66.65, 28.9235, 0.003_04], 0.0, 1.0, 16.891, 363_359.752_056),
+        ([20.0, 65.48, 15.3682, 0.315_58], 0.0, 1.0, 4.164, 52_970.669_708),
+        ([10.0, 50.0, 6.710_631, 0.152_017], 75.187_2, 1.0, 0.808, 10_631.537_121),
+        ([20.0, 100.0, 13.587_598, 0.213_886], 26.004_5, 1.0, 5.787, 72_073.936_871),
+        ([10.0, 50.0, 6.401_634, 0.149_882], 30.023_5, 1.0, 3.291, 10_131.995_128),
     ] {
         let got = left(part, turn, side, size);
         assert!((got - want).abs() < 1e-7 * want, "{part:?} turned {turn}, side {side}, chamfer {size}: {got} against {want}");
