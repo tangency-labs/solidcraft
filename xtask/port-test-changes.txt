@@ -235,6 +235,9 @@ crates/engine/src/tests/ball_post_rim_round_saved.rs::a_rim_round_0_71_0_built_w
 crates/engine/src/tests/balls_off_their_seam_saved.rs::a_ball_with_a_hole_edge_beside_its_pole_saved_by_0_71_0_comes_out_whole unknown scx cannot read the wrong saved ball and says so; the ball is rebuilt whole at once, its volume integrated from the sizes
 crates/engine/src/tests/blend_fit.rs::a_bar_s_round_reduced_to_fit_meets_in_a_ridge_and_one_0_69_0_reduced_keeps_its_size D39+PF3326 main reduced the new bar to 4.95, half its height; on scx 5 fits, the rounds meeting in a ridge
 crates/engine/src/tests/blend_fit.rs::a_chamfer_0_69_0_refused_under_a_post_or_across_a_slot_stays_refused_when_opened D125+D154+PF7468 both rebuild: the post on its column, the edge past the slot whole, at the derived volumes
+crates/engine/src/tests/blend_fit.rs::a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size D99 the ends stand the distance from the edge along each face; volumes integrated anew apart from the kernel
+crates/engine/src/tests/blend_fit.rs::a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is D99 the ends stand the distance from the edge along each face; volumes integrated anew apart from the kernel
+crates/engine/src/tests/blend_fit.rs::a_chamfer_of_which_0_73_0_saved_only_the_chip_gets_its_body_back D99 the ends stand the distance from the edge along each face; volumes integrated anew apart from the kernel
 crates/engine/src/tests/blend_fit.rs::a_chamfer_that_would_free_a_pin_or_cut_past_a_slot_is_refused D125+D154+PF7468 both are built: the pin keeps its column (a test of its own), the chamfer stops flat where the picked edge ends
 crates/engine/src/tests/blend_fit.rs::a_huge_round_whose_corner_fails_is_reduced_to_one_that_builds PF2590 the pin could not build the corner and named no size
 crates/engine/src/tests/blend_fit.rs::a_peg_on_a_wall_a_round_takes_is_carried_on_to_the_round D187 main left the peg loose and said two pieces; scx carries its walls on to the round
@@ -247,6 +250,7 @@ crates/engine/src/tests/blend_fit.rs::an_equal_chamfer_wider_than_its_wall_is_re
 crates/engine/src/tests/blend_fit.rs::assert_shallow_boss_fillet_refusal D181 a refusal names a size that builds, not the largest that fits
 crates/engine/src/tests/blend_fit.rs::blends_crossing_each_other_build_their_ridge_and_crease D39+PF3326+PF3953 at 3 both were refused as too large, naming 2 mm
 crates/engine/src/tests/blend_fit.rs::chamfering_a_plate_and_a_hole_past_where_their_chamfers_meet_takes_the_overlap_once D26 main refused 0.8 mm as too large, naming 0.7781
+crates/engine/src/tests/blend_fit.rs::chamfers_beside_a_leaning_flat_that_ran_past_its_end_have_their_size D99 the ends stand the distance from the edge along each face; volumes integrated anew apart from the kernel
 crates/engine/src/tests/blend_fit.rs::crease_round_too_large_for_a_narrow_round_reduces_to_fit unknown the pin refused 0.5 (its rail leaves the strip) and reduced it to between 0.38 and 0.41, taking off about...
 crates/engine/src/tests/blend_fit.rs::crease_round_too_large_for_a_narrow_round_rolls_onto_the_side_wall D39+PF3745 0.5 was refused naming a fit between 0.38 and 0.4, as the pin refuses it (its rail leaves the strip)
 crates/engine/src/tests/blend_fit.rs::oversized_fillet_reports_the_fit_size_that_applies_cleanly D39 the two oversized fillets were the 14 x 6 x 10 bar's four uprights at 3.5 (fit 3) and the 80 x 15 x 20...

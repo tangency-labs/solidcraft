@@ -5859,6 +5859,10 @@ fn a_rods_round_saved_by_0_72_0_as_a_conic_opens_the_same() {
 /// The volumes are integrated apart from the kernel: at each height the
 /// ball that touches the wall and the flat from inside, of radius `d tan(a / 2)`, `a` the angle between
 /// them there, and the straight line between the two contacts. The turn changes none of them.
+///
+/// Test change (decision 99): main's chamfer ends where a ball touches both faces. Here each end stands the
+/// chamfer's distance from the edge, square to it: straight along the flat and round the wall. The
+/// volumes are integrated anew, apart from the kernel, over the straight lines between the two ends.
 #[test]
 fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
     let left = |base: [f64; 3], axis: [f64; 3], pick: [f64; 3], size: f64| {
@@ -5875,7 +5879,7 @@ fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
     let base = [5.393567464126528, -2.2651861937818207, 0.0];
     let axis = [0.9219889494457842, -0.3872161890983629, 0.07915986744794444];
     let pick = [6.3964271026652675, 7.686723640166154, 37.0];
-    for (size, want) in [(2.48, 19_091.119_146), (2.482, 19_090.698_153), (2.483, 19_090.487_553), (2.5, 19_086.896_773), (3.0, 18_972.706_951)] {
+    for (size, want) in [(2.48, 19_054.703_528), (2.482, 19_054.190_543), (2.483, 19_053.933_887), (2.5, 19_049.554_051), (3.0, 18_906.587_322)] {
         let got = left(base, axis, pick, size);
         assert!((got - want).abs() < 0.01, "the report's part, chamfer {size}: {got} against {want}");
     }
@@ -5885,7 +5889,7 @@ fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
     for turn in [70.9, 68.1, 63.8, 46.7, 28.2] {
         let (sin, cos) = f64::to_radians(turn).det_sin_cos();
         let turned = |[x, y, z]: [f64; 3]| [x * cos - y * sin, x * sin + y * cos, z];
-        for (size, want) in [(2.482, 19_294.210_490), (2.5, 19_290.404_982), (3.0, 19_176.043_287)] {
+        for (size, want) in [(2.482, 19_258.086_799), (2.5, 19_253.454_041), (3.0, 19_110.571_308)] {
             let got = left(turned([0.0, -6.0, 0.0]), turned([0.0, -1.0, 0.08]), turned([x, y, 37.0]), size);
             assert!((got - want).abs() < 0.01, "turned {turn}, chamfer {size}: {got} against {want}");
         }
@@ -5901,9 +5905,9 @@ fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
             [0.852607489, 0.522551883, -0.139737],
             [19.780188132, -2.957052155, 12.27771],
             5.2337,
-            39_059.602_482,
+            39_042.798_869,
         ),
-        (10.0, 32.724, 363.62, [0.0, -9.745637, 0.0], [0.0, -1.0, 0.044776], [3.910970185, -9.203494565, 12.10788], 2.9932, 9_992.785_474),
+        (10.0, 32.724, 363.62, [0.0, -9.745637, 0.0], [0.0, -1.0, 0.044776], [3.910970185, -9.203494565, 12.10788], 2.9932, 9_991.409_935),
     ] {
         let mut s = Session::default();
         run(
@@ -5922,6 +5926,8 @@ fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
 /// part above with a chamfer of 2.5 mm, made far too wide there: 18691.876 mm³ left instead of
 /// 19086.897. Opened, it is shown and kept as saved, the rebuild says it came out differently, and Undo
 /// shows the chamfer at its size.
+///
+/// Test change (decision 99): that is 19049.554 here, as in the test above.
 #[test]
 fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-across-a-seam-0.74.0.sc");
@@ -5937,7 +5943,7 @@ fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let rebuilt = volume(&mut s);
-    assert!((rebuilt - 19_086.896_773).abs() < 0.01, "rebuilt: {rebuilt}");
+    assert!((rebuilt - 19_049.554_051).abs() < 0.01, "rebuilt: {rebuilt}");
 }
 
 /// #41907: a chamfer between a cylinder and a flat that leans slightly. 0.73.0 left only the cut-off chip
@@ -5946,6 +5952,10 @@ fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
 /// chip (1.9 mm there still leaves it: #41907 stays open); three parts from which both took too much; and three with the cylinder's seam on
 /// the edge, the first right in 0.74.0, the others wrong in both.
 /// The volumes are integrated apart from the kernel, as for #41804's part above.
+///
+/// Test change (decision 99): main's chamfer ends where a ball touches both faces. Here each end stands the
+/// chamfer's distance from the edge, square to it: straight along the flat and round the wall. The
+/// volumes are integrated anew, apart from the kernel, over the straight lines between the two ends.
 #[test]
 fn chamfers_beside_a_leaning_flat_that_ran_past_its_end_have_their_size() {
     // the shaft |xy| <= radius, cut by the flat y = lean z - off, turned about its axis
@@ -5968,20 +5978,20 @@ fn chamfers_beside_a_leaning_flat_that_ran_past_its_end_have_their_size() {
     };
     let report = [18.49, 19.62, 18.212_898_334_414_33, 0.020_000_002_782];
     for (part, turn, side, size, want) in [
-        (report, 0.0, 1.0, 1.0, 21_017.552_910),
-        (report, 0.0, 1.0, 1.5, 21_013.894_309),
-        (report, 0.0, 1.0, 1.8, 21_010.755_229),
-        (report, 0.0, 1.0, 1.9, 21_009.535_470),
-        (report, 0.0, 1.0, 3.513, 20_975.426_463),
-        (report, 90.0, 1.0, 1.9, 21_009.535_470),
-        ([5.0, 4.41, 4.5725, 0.02], 0.0, 1.0, 0.524, 340.124_169),
-        (report, 0.0, -1.0, 3.513, 20_975.426_463),
-        (report, 100.175_9, 1.0, 3.513, 20_975.426_463),
-        ([45.0, 66.65, 28.9235, 0.003_04], 0.0, 1.0, 16.891, 364_420.221_765),
-        ([20.0, 65.48, 15.3682, 0.315_58], 0.0, 1.0, 4.164, 53_020.369_977),
-        ([10.0, 50.0, 6.710_631, 0.152_017], 75.187_2, 1.0, 0.808, 10_632.034_783),
-        ([20.0, 100.0, 13.587_598, 0.213_886], 26.004_5, 1.0, 5.787, 72_312.015_304),
-        ([10.0, 50.0, 6.401_634, 0.149_882], 30.023_5, 1.0, 3.291, 10_173.271_687),
+        (report, 0.0, 1.0, 1.0, 21_017.572_461),
+        (report, 0.0, 1.0, 1.5, 21_013.999_284),
+        (report, 0.0, 1.0, 1.8, 21_010.973_176),
+        (report, 0.0, 1.0, 1.9, 21_009.805_308),
+        (report, 0.0, 1.0, 3.513, 20_978.123_532),
+        (report, 90.0, 1.0, 1.9, 21_009.805_308),
+        ([5.0, 4.41, 4.5725, 0.02], 0.0, 1.0, 0.524, 340.122_587),
+        (report, 0.0, -1.0, 3.513, 20_978.123_532),
+        (report, 100.175_9, 1.0, 3.513, 20_978.123_532),
+        ([45.0, 66.65, 28.9235, 0.003_04], 0.0, 1.0, 16.891, 363_359.752_613),
+        ([20.0, 65.48, 15.3682, 0.315_58], 0.0, 1.0, 4.164, 52_970.697_465),
+        ([10.0, 50.0, 6.710_631, 0.152_017], 75.187_2, 1.0, 0.808, 10_631.537_138),
+        ([20.0, 100.0, 13.587_598, 0.213_886], 26.004_5, 1.0, 5.787, 72_074.029_301),
+        ([10.0, 50.0, 6.401_634, 0.149_882], 30.023_5, 1.0, 3.291, 10_132.007_553),
     ] {
         let got = left(part, turn, side, size);
         assert!((got - want).abs() < 1e-7 * want, "{part:?} turned {turn}, side {side}, chamfer {size}: {got} against {want}");
@@ -6011,6 +6021,8 @@ fn a_chamfer_between_a_side_and_a_leaning_plane_takes_off_its_prism() {
 /// #41907: `chamfer-kept-only-its-chip-0.73.0.sc` was saved by the 0.73.0 release CLI from the report's part
 /// with a chamfer of 1.9 mm: only the chip is in it. Opened, it is shown and kept as saved, the
 /// rebuild says it came out differently, and Undo shows the chamfered body.
+///
+/// Test change (decision 99): its volume is 21009.805 here, as in the test of its part above.
 #[test]
 fn a_chamfer_of_which_0_73_0_saved_only_the_chip_gets_its_body_back() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-kept-only-its-chip-0.73.0.sc");
@@ -6026,5 +6038,5 @@ fn a_chamfer_of_which_0_73_0_saved_only_the_chip_gets_its_body_back() {
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let rebuilt = volume(&mut s);
-    assert!((rebuilt - 21_009.535_470).abs() < 1e-3, "rebuilt: {rebuilt}");
+    assert!((rebuilt - 21_009.805_308).abs() < 1e-3, "rebuilt: {rebuilt}");
 }
