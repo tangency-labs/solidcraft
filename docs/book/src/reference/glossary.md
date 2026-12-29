@@ -993,6 +993,21 @@ library can't be changed.
 - **Elsewhere:** material library, material database, appearance library.
 - **For translators:** a collection of materials; not a code library or a book library.
 
+### mirror plane (of an edge)
+
+Plane that contains an edge of a surface and that the surface leaves at a right angle, so that the
+surface's mirror image in the plane carries on from the edge smoothly.
+
+A curved edge lies in one plane, which is found from it. A straight edge lies in many, so its plane
+is picked.
+
+- **In SolidCraft:** the **Mirror Plane** choice beside the continuity levels of Patch, Boundary
+  Surface and Match Surface, and the input its plane is picked in; `mirror` with `plane` in
+  `surface.patch`, `surface.boundary` and `surface.match`.
+- **Don't use:** symmetry continuity, normal to plane.
+- **Elsewhere:** symmetry plane, normal to a plane.
+- **For translators:** the same words as the plane a Mirror copies bodies in; here nothing is copied.
+
 ### modeling track
 
 The part of the 2D Timeline that lists a design's features in timeline order, with a row for each

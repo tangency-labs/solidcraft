@@ -150,6 +150,12 @@ fn ops_error(e: solidcore_ops::Error, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
     }
 }
 
+/// A plane as the kernel's curves take it: a point of it and its normal.
+pub(crate) fn curve_plane(p: Plane) -> CurvePlane {
+    let (o, n) = (p.origin, p.normal());
+    CurvePlane { origin: [o.x, o.y, o.z], normal: [n.x, n.y, n.z] }
+}
+
 /// Why the curve `l` has no mirror plane to leave square, in words.
 pub(crate) fn describe_mirror(l: &str, problem: MirrorRefusal) -> KernelError {
     // a distance to the micrometre, a shorter one as it is
@@ -455,10 +461,7 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
                 CurveSource::Mirrored { .. } => return Err(KernelError::Internal("boundary surface: a mirrored curve names none".into())),
             };
             let CurveSource::Mirrored { plane, .. } = &c.source else { return Ok((curve, start)) };
-            let plane = plane.map(|p| {
-                let (o, n) = (p.origin, p.normal());
-                CurvePlane { origin: [o.x, o.y, o.z], normal: [n.x, n.y, n.z] }
-            });
+            let plane = plane.map(curve_plane);
             Ok((OpsCurve::Mirrored { curve: Box::new(curve), plane, strength: c.strength }, start))
         };
         let (nu, starts_u): (Vec<OpsCurve>, Vec<Option<Vec3>>) = u.iter().map(&mut to_net).collect::<Result<Vec<_>>>()?.into_iter().unzip();

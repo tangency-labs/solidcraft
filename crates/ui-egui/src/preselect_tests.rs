@@ -4285,6 +4285,7 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
         order: Continuity::G3,
         turned_side: true,
         keep_other_faces: true,
+        mirror: None,
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
     let cmds = if let Kind::Surface(k) = kind {
@@ -4293,6 +4294,41 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
         panic!("expected a surface dialog")
     };
     assert_eq!(cmds[0].1, json!({"body":"Sheet", "faces":[], "target":"Target", "edges":[[5.0,0.0,0.0]], "order":"g3"}));
+}
+
+/// Match Surface's Mirror Plane (#40202) needs no target: the edges can be the surface's own, or
+/// another body's, which is then the target. The plane picked goes with it, and an edit brings the
+/// choice and the plane back.
+#[test]
+fn match_surface_takes_a_mirror_plane_in_place_of_a_target() {
+    use solidcraft_engine::doc::{IDENTITY, MirrorSide, PlaneRef};
+    let mut app = app_with(json!([{"command":"solid.box", "params":{"length":10,"width":10,"height":10,"body_name":"Target"}}]));
+    let mut d = start(&mut app, vec![Sel::Body { name: "Target".into() }], "surface.match");
+    d.inputs[2].items = vec![crate::dialogs::edge_sel(&app.session, Vec3::new(5.0, 0.0, 0.0)).unwrap()];
+    assert!(apply_commands(&app, &d).is_err(), "a level needs the target");
+    let Kind::Surface(crate::dialogs_surface::Surf::Match { mirror, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    *mirror = Some(Default::default());
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(p, json!({"body":"Target", "faces":[], "edges":[[5.0,0.0,0.0]], "order":"mirror"}));
+    d.inputs[0].items = vec![Sel::Body { name: "Sheet".into() }];
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(p, json!({"body":"Sheet", "faces":[], "target":"Target", "edges":[[5.0,0.0,0.0]], "order":"mirror"}));
+
+    let feature = FeatureKind::SurfaceMatch {
+        body: "Target".into(),
+        faces: vec![],
+        target: "Target".into(),
+        edges: vec![solidcraft_engine::doc::Position(Vec3::new(5.0, 0.0, 0.0))],
+        order: solidcraft_engine::doc::kernel::Continuity::G1,
+        turned_side: true,
+        keep_other_faces: true,
+        mirror: Some(MirrorSide { plane: Some(PlaneRef::Origin { name: "XZ".into() }) }),
+    };
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
+    assert_eq!(inputs[3].items, [Sel::Plane { name: "XZ".into(), feature: None }], "{}", inputs[3].label);
+    let Kind::Surface(k) = &kind else { panic!("{kind:?}") };
+    let cmds = crate::dialogs_surface::commands(&app, k, &inputs, &extra).unwrap();
+    assert_eq!(cmds[0].1, json!({"body":"Target", "faces":[], "edges":[[5.0,0.0,0.0]], "order":"mirror", "plane":"XZ"}));
 }
 
 /// A Fair tolerance is a length: a bare value follows the design unit on OK, like Stitch's.
@@ -4535,6 +4571,7 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
         order: Continuity::G2,
         turned_side: true,
         keep_other_faces: true,
+        mirror: None,
     };
     let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &matched, &IDENTITY, &[]).unwrap();
     assert!(matches!(inputs[0].items.as_slice(), [Sel::Face { body, .. }] if body == "Target"), "{:?}", inputs[0].items);

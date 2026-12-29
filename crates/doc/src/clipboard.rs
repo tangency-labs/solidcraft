@@ -911,6 +911,7 @@ impl crate::Feature {
                     checked_plane(plane, 0)?;
                 }
             }
+            K::SurfaceMatch { mirror: Some(crate::MirrorSide { plane: Some(plane) }), .. } => checked_plane(plane, 0)?,
             K::SurfaceNetwork { u, v, .. } => {
                 for plane in u.iter().chain(v).filter_map(|c| c.mirror.as_ref()?.plane.as_ref()) {
                     checked_plane(plane, 0)?;
@@ -1120,6 +1121,9 @@ impl crate::Feature {
                 for plane in continuity.edges.iter_mut().filter_map(|e| e.mirror.as_mut()?.plane.as_mut()) {
                     remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
+            }
+            K::SurfaceMatch { mirror: Some(crate::MirrorSide { plane: Some(plane) }), .. } => {
+                remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
             }
             K::SurfaceNetwork { u, v, .. } => {
                 for plane in u.iter_mut().chain(v).filter_map(|c| c.mirror.as_mut()?.plane.as_mut()) {

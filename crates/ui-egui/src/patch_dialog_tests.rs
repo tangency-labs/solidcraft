@@ -228,3 +228,49 @@ fn editing_a_patch_after_another_loop_was_deleted_keeps_its_loop() {
     let area = shape(&mut h).1[0].1.as_f64().unwrap();
     assert!((area - 100.0).abs() < 1e-9, "{area}");
 }
+
+/// An edge of a patch in a mirror plane (#40202): the top loop of a square tube of sheets, 10 wide,
+/// whose edge at y = 0 lies in XZ. Its row's Mirror Plane shows the input its plane is picked in;
+/// the feature keeps both, and Edit Feature brings them back and saves the patch as it was.
+#[test]
+fn a_patch_edge_in_a_mirror_plane_is_chosen_in_its_row_and_comes_back() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "S", "distance": 10, "body_name": "Tube"})).unwrap();
+    let points = [[5.0, 0.0, 10.0], [10.0, 5.0, 10.0], [5.0, 10.0, 10.0], [0.0, 5.0, 10.0]];
+    let edges: Vec<Sel> =
+        points.iter().map(|[x, y, z]| crate::dialogs::edge_sel(&h.app.session, cad_values::Vec3::new(*x, *y, *z)).unwrap()).collect();
+    h.app.start("surface.patch");
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.preview_enabled = false;
+    d.inputs[0].items = edges.clone();
+    h.frames(2);
+    let sent = |h: &Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    assert!(sent(&h).get("continuity").is_none(), "Position all round");
+    assert!(!h.app.dialog.as_ref().unwrap().inputs.iter().any(|i| i.label == "Mirror Plane"));
+
+    let click = |h: &mut Harness, handle: &str| {
+        h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+        h.frames(2);
+    };
+    let Sel::Edge { index, .. } = &edges[0] else { panic!("{:?}", edges[0]) };
+    click(&mut h, "dialog:ui.patch_edge_continuity");
+    click(&mut h, &format!("dialog:Tube · edge {index}"));
+    click(&mut h, &format!("dialog:Tube · edge {index}:Mirror Plane"));
+    let input = h.app.dialog.as_mut().unwrap().inputs.iter_mut().find(|i| i.label == "Mirror Plane").expect("the Mirror Plane input");
+    input.items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
+    h.frames(2);
+    let want = json!({"all": "g0", "edges": [{"edge": [5.0, 0.0, 10.0], "g": "mirror", "plane": "XZ"}]});
+    assert_eq!(sent(&h)["continuity"], want);
+    ok(&mut h);
+    let made = h.app.session.doc.features.last().unwrap().clone();
+    let FeatureKind::Patch { continuity, .. } = &made.kind else { panic!("{:?}", made.kind) };
+    assert!(continuity.edges.len() == 1 && continuity.edges[0].mirror.is_some(), "{continuity:?}");
+    edit(&mut h, &made.name);
+    assert_eq!(self::sent(&h)["continuity"], want);
+    ok(&mut h);
+    assert_eq!(h.app.session.doc.features.last().unwrap().kind, made.kind);
+}

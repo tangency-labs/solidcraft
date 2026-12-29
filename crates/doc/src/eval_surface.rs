@@ -1013,7 +1013,7 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side, keep_other_faces } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, mirror, turned_side, keep_other_faces } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?.body.clone();
@@ -1038,7 +1038,13 @@ pub(super) fn eval(
             // A trim at the kept side the match could not keep is named in the warning: the face
             // is rebuilt without it, as before such trims were carried (#34302). So is a face of
             // the sheet no longer joined to the rebuilt one, or crossed by it (#36287).
-            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order, *turned_side, *keep_other_faces)?;
+            let seam = match mirror {
+                Some(side) => kernel::MatchSeam::Mirror(
+                    mirror_plane(doc, vals, st, f, side).map_err(|e| DocError::Invalid(format!("the match's mirror plane: {e}")))?,
+                ),
+                None => kernel::MatchSeam::Continue(*order),
+            };
+            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), seam, *turned_side, *keep_other_faces)?;
             if let Some(lost) = lost {
                 append_warning(warning, lost);
             }

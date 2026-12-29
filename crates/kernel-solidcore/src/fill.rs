@@ -16,7 +16,6 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::flat_loop::{FlatLoop, LoopOutline, draw, holed_outlines};
-use solidcore_ops::curve_plane::CurvePlane;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::{ExactSurface, Starts};
 use solidcore_record::brep::{self as b, Curve2};
@@ -270,10 +269,7 @@ fn leaves_mirror(record: &b::Brep, chain: &[(usize, bool)], k: usize, plane: Opt
         let points = points.collect::<Option<Vec<_>>>().ok_or_else(|| KernelError::Invalid("an edge of the loop has no point there".into()))?;
         if i == k { own = points } else { others.extend(points) }
     }
-    let plane = plane.map(|p| {
-        let (o, n) = (p.origin, p.normal());
-        CurvePlane { origin: [o.x, o.y, o.z], normal: [n.x, n.y, n.z] }
-    });
+    let plane = plane.map(crate::boundary_network::curve_plane);
     let [x, y, z] = solidcore_ops::network::mirror_direction(&own, &others, plane, crate::boundary_network::FIT_TOLERANCE)
         .map_err(|why| crate::boundary_network::describe_mirror("the patch's mirrored edge", why))?;
     Ok(Vec3::new(x, y, z))
@@ -299,17 +295,25 @@ fn refuse_mirror_corners(record: &b::Brep, chain: &[(usize, bool)], beside: &[Op
         }
         let (Some(one), Some(two)) = (sides.get(before), sides.get(k)) else { continue };
         let (Some(arrive), Some(leave)) = (one.direction(1.0), two.direction(0.0)) else { continue };
-        let clash = corner_clash([(arrive, asks(before, true)?), (leave, asks(k, false)?)]).to_degrees();
-        if clash > MIRROR_CORNER_TOL_DEG {
-            let mm = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
-            let p = two.start;
-            return Err(KernelError::Invalid(format!(
-                "patch: at the corner ({:.3}, {:.3}, {:.3}) the loop does not meet the mirror plane at a right angle, but {clash:.3}° off it, so the patch can't both follow the edges there and leave the plane square: change the edge that ends there, or the face beside it",
-                mm(p.x),
-                mm(p.y),
-                mm(p.z)
-            )));
+        let clash = corner_clash([(arrive, asks(before, true)?), (leave, asks(k, false)?)]);
+        // The edge that meets a mirrored one, and all else that keeps the corner from both.
+        let [first, second] = clash.leans;
+        let edge = if mirrored(k) { first } else { 0.0 }.max(if mirrored(before) { second } else { 0.0 }).to_degrees();
+        let all = first.max(second).max(clash.apart).to_degrees();
+        if all <= MIRROR_CORNER_TOL_DEG {
+            continue;
         }
+        let mm = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
+        let at = format!("({:.3}, {:.3}, {:.3})", mm(two.start.x), mm(two.start.y), mm(two.start.z));
+        return Err(KernelError::Invalid(if edge > MIRROR_CORNER_TOL_DEG {
+            format!(
+                "patch: at the corner {at} an edge of the loop reaches the mirror plane {edge:.3}° off a right angle, so the patch can't both follow that edge and leave the plane square: change the edge there"
+            )
+        } else {
+            format!(
+                "patch: at the corner {at} the face beside an edge of the loop reaches the mirror plane {all:.3}° off a right angle, so the patch can't both be tangent to that face and leave the plane square: change the face there, or give that edge g0"
+            )
+        }));
     }
     Ok(())
 }

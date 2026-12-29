@@ -4869,6 +4869,10 @@ pub enum FeatureKind {
         edges: Vec<Position>,
         #[serde(default = "match_order")]
         order: Continuity,
+        /// The picked edges lie in a mirror plane, which the rebuilt face leaves square in place of
+        /// repeating the target's shape (#40202); `order` is then G1, and `target` may be `body`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mirror: Option<MirrorSide>,
         /// The rebuilt face takes the side of a target turned over by Reverse Normal (#42459).
         /// Designs saved before have none, and keep the side of the target's surface.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

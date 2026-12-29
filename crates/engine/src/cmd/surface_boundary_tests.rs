@@ -1604,7 +1604,8 @@ fn a_curve_off_its_mirror_plane_is_refused_with_the_distance() {
 /// of its ends to the mirror plane x = 0 (`near` at y = 0, `far` at y = 30, each through the point
 /// (x, z) given, an arc, or straight with none) and `middle` in the plane from one to the other
 /// (through (y, z) = (15, `rise`)). `Middle` stands in the plane, below its curve, so the face
-/// beside that edge runs square to what the patch is asked. The picks, `Middle`'s last.
+/// beside that edge runs square to what the patch is asked. The picks, `Middle`'s last: the region
+/// has a spline as an edge on each side of the fit point in its middle, so each of those is picked.
 fn mirrored_patch_loop(s: &mut Session, [near, far]: [Option<[f64; 2]>; 2], rise: f64) -> Vec<[f64; 3]> {
     side_of_a_mirrored_cap(s);
     let d = 10.0 * 2.0f64.sqrt();
@@ -1634,7 +1635,11 @@ fn mirrored_patch_loop(s: &mut Session, [near, far]: [Option<[f64; 2]>; 2], rise
     run(s, "sketch.finish", json!({}));
     assert!(sides.iter().all(|c| *c != top), "four curves");
     run(s, "surface.patch", json!({"sketch": "Middle", "body_name": "Middle"}));
-    picks.push([0.0, 15.0, rise]);
+    if rise == 20.0 {
+        picks.push([0.0, 15.0, rise]);
+    } else {
+        picks.extend([7.5, 22.5].map(|y| [0.0, y, 20.0 + 0.75 * (rise - 20.0)]));
+    }
     picks
 }
 
@@ -1648,17 +1653,24 @@ fn a_patch_leaves_its_mirror_plane_square_and_meets_its_image_smoothly() {
     for (rise, plane) in [(20.0, Some("YZ")), (22.0, None)] {
         let mut s = Session::default();
         let picks = mirrored_patch_loop(&mut s, [arc, arc], rise);
-        let mut mirror = json!({"edge": picks[3], "g": "mirror"});
-        if let Some(plane) = plane {
-            mirror["plane"] = json!(plane);
+        let mut continuity = vec![json!({"edge": picks[0], "g": "g1"})];
+        for pick in &picks[3..] {
+            let mut mirror = json!({"edge": pick, "g": "mirror"});
+            if let Some(plane) = plane {
+                mirror["plane"] = json!(plane);
+            }
+            continuity.push(mirror);
         }
-        let continuity = json!([{"edge": picks[0], "g": "g1"}, mirror]);
         let reply = run(&mut s, "surface.patch", json!({"edges": picks, "body": "Side", "continuity": continuity, "body_name": "Cap"}));
         assert!(reply["continuity"]["edges"][1]["mirror"].is_object(), "{reply}");
-        let (angle, jump) = mirrored_seam(&mut s, "Cap", [0.0, 15.0, rise]);
+        let (angle, jump) = mirrored_seam(&mut s, "Cap", picks[3]);
         assert!(angle < 0.01 && jump < 0.01, "rise {rise}: the halves meet at {angle}°, their curvature {jump} /mm apart");
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-        assert_eq!(seam_at(&mut reopened, "Cap", [0.0, 15.0, rise]), (angle, jump), "rise {rise}: reopened");
+        assert_eq!(seam_at(&mut reopened, "Cap", picks[3]), (angle, jump), "rise {rise}: reopened");
+        for pick in &picks[4..] {
+            let (angle, jump) = seam_at(&mut s, "Cap", *pick);
+            assert!(angle < 0.01 && jump < 0.01, "rise {rise}: the halves meet at {angle}°, their curvature {jump} /mm apart");
+        }
     }
 }
 
@@ -1680,8 +1692,15 @@ fn a_patch_that_cannot_leave_its_mirror_plane_square_names_the_corner() {
         let mut s = Session::default();
         let picks = mirrored_patch_loop(&mut s, ends, 20.0);
         let continuity = json!([{"edge": picks[3], "g": "mirror", "plane": "YZ"}]);
-        refused(&mut s, json!({"edges": picks, "body": "Side", "continuity": continuity}), &[corner, "22.500°"]);
+        refused(&mut s, json!({"edges": picks, "body": "Side", "continuity": continuity}), &[corner, "an edge", "22.500°"]);
     }
+    // The faces beside the arcs are cylinders about y, and a spline through (0, 20), (15, 22),
+    // (30, 20) with free ends starts at the slope 3·2/(2·15) = 0.2: atan 0.2 = 11.310° out of them.
+    let mut s = Session::default();
+    let picks = mirrored_patch_loop(&mut s, [arc, arc], 22.0);
+    let mirrored: Vec<Value> = picks[3..].iter().map(|p| json!({"edge": p, "g": "mirror"})).collect();
+    let continuity = json!({"all": "g1", "edges": mirrored});
+    refused(&mut s, json!({"edges": picks, "body": "Side", "continuity": continuity}), &["the face beside", "11.310°"]);
     let mut s = Session::default();
     let picks = mirrored_patch_loop(&mut s, [arc, arc], 20.0);
     let bodies = s.world_state().unwrap().bodies.len();

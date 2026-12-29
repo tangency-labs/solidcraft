@@ -1,7 +1,8 @@
 //! The curves of a Boundary Surface network as the dialog lists them (#24168). An open list of
 //! Curves or Cross curves shows one row per curve, not per pick, named as the command's messages
 //! name it (U1, U2, … and V1, V2, …). A curve on a body's edges has its own continuity and tangent
-//! strength inside its reference card. While a list is open each curve shows its name as a tag
+//! strength inside its reference card; one of a sketch chooses there whether it lies in a mirror
+//! plane (`mirror_edges`, #40202). While a list is open each curve shows its name as a tag
 //! at its middle in the view.
 //!
 //! What a curve's row sets is kept for each of its picks (its input, its body and the pick's
@@ -128,12 +129,18 @@ fn setting<'a>(settings: &'a [CurveSetting], input: usize, picks: &[&Sel]) -> Op
     picks.iter().find_map(|x| settings.iter().find(|s| s.holds(input, x)))
 }
 
+/// A typed strength as the command is sent it: none for 1.
+pub(crate) fn sent_strength(strength: &str) -> Option<String> {
+    let t = strength.trim();
+    (!is_one(t)).then(|| t.to_string())
+}
+
 /// What the command is sent for a curve on a body's edges: its continuity, and its tangent
 /// strength while it is tangent or curvature and not 1.
 pub(crate) fn sent(settings: &[CurveSetting], global: Continuity, input: usize, picks: &[&Sel]) -> (Continuity, Option<String>) {
     let own = setting(settings, input, picks);
     let g = own.and_then(|s| s.continuity).unwrap_or(global);
-    let strength = own.map(|s| s.strength.trim()).filter(|t| g != Continuity::G0 && !is_one(t)).map(str::to_string);
+    let strength = own.filter(|_| g != Continuity::G0).and_then(|s| sent_strength(&s.strength));
     (g, strength)
 }
 
@@ -177,7 +184,7 @@ pub(crate) fn input_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBod
     // the pick it was read from is taken out. Then a pick that is gone takes what was set on it
     // along.
     let s = &app.session;
-    let has_settings = matches!(&d.kind, Kind::Surface(Surf::Boundary { curves, .. }) if !curves.is_empty());
+    let has_settings = matches!(&d.kind, Kind::Surface(Surf::Boundary { curves, mirrors, .. }) if !curves.is_empty() || !mirrors.is_empty());
     let joined: Vec<(usize, Vec<Sel>)> = if has_settings {
         (0..d.inputs.len().min(2))
             .filter(|&i| lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i))
@@ -193,10 +200,13 @@ pub(crate) fn input_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBod
         Vec::new()
     };
     let inputs = &d.inputs;
-    if let Kind::Surface(Surf::Boundary { curves, .. }) = &mut d.kind {
+    if let Kind::Surface(Surf::Boundary { curves, mirrors, .. }) = &mut d.kind {
         for (i, picks) in &joined {
-            spread(curves, *i, &picks.iter().collect::<Vec<_>>());
+            let picks: Vec<&Sel> = picks.iter().collect();
+            spread(curves, *i, &picks);
+            crate::mirror_edges::spread(mirrors, *i, &picks);
         }
+        crate::mirror_edges::retain(mirrors, inputs);
         curves.retain(|s| items(inputs, s.input).iter().any(|x| s.holds(s.input, x)));
     }
     enter
@@ -228,11 +238,16 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
     let listed = curves(&d.boundary_groups, s, &d.inputs, i);
     let picks: Vec<Sel> = items(&d.inputs, i).to_vec();
     let label = d.inputs.get(i).map_or("", |inp| inp.label);
-    let Kind::Surface(Surf::Boundary { continuity: global, curves: settings, .. }) = &mut d.kind else { return false };
+    let Kind::Surface(Surf::Boundary { continuity: global, curves: settings, mirrors, .. }) = &mut d.kind else { return false };
     let orders = crate::dialogs_surface::boundary_orders();
     // The shared continuity picker's labels and hover text, as the Continuity row shows them.
     let levels = crate::dialogs_surface::levels(&orders);
-    let (labels, tip) = (levels.labels(), crate::dialogs_surface::continuity_help(levels, None));
+    // Mirror Plane comes after them (#40202). A sketch's curve has no face beside it: of the
+    // levels it takes Position alone.
+    let tip = crate::mirror_edges::help(levels, None);
+    let labels: Vec<&str> = levels.labels().iter().copied().chain([crate::mirror_edges::MIRROR_PLANE]).collect();
+    let on_sketch = [solidcraft_ui_intent::continuity::label(Continuity::G0.order()), crate::mirror_edges::MIRROR_PLANE];
+    let sketch_tip = crate::mirror_edges::help(crate::dialogs_surface::levels(&[Continuity::G0]), None);
     let (min, max) = (solidcraft_engine::kernel::MIN_TANGENT_STRENGTH, solidcraft_engine::kernel::MAX_TANGENT_STRENGTH);
     let strength_tip = tr!("ui.boundary_strength_tip", min = &min.to_string(), max = &max.to_string());
     let mut drafts: Vec<_> = listed
@@ -240,8 +255,11 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
         .map(|curve| {
             let sels: Vec<_> = curve.picks.iter().filter_map(|k| picks.get(*k)).collect();
             let own = setting(settings, i, &sels).cloned();
-            let before = own.as_ref().and_then(|own| own.continuity).unwrap_or(*global);
-            let strength = own.as_ref().map(|own| own.strength.clone()).unwrap_or_default();
+            let mirror = crate::mirror_edges::of(mirrors, i, &sels).cloned();
+            let edges = matches!(curve.chain, Chain::Edges { .. });
+            let level = if edges { own.as_ref().and_then(|own| own.continuity).unwrap_or(*global) } else { Continuity::G0 };
+            let before = if mirror.is_some() { None } else { Some(level) };
+            let strength = mirror.as_ref().map(|m| m.strength.clone()).or_else(|| own.as_ref().map(|own| own.strength.clone())).unwrap_or_default();
             let invalid = !strength.trim().is_empty() && !s.doc.eval(&strength, ValueKind::Unitless).is_ok_and(|v| (min..=max).contains(&v));
             let name = &curve.name;
             CurveDraft {
@@ -254,9 +272,15 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
                 strength_id: format!("bo_strength_{name}"),
                 strength_label: tr!("ui.boundary_curve_strength", curve = name),
                 warning: invalid.then(|| tr!("ui.boundary_strength_out_of_range", curve = name, min = &min.to_string(), max = &max.to_string())),
-                selected: orders.iter().position(|g| *g == before).unwrap_or_default(),
+                selected: match before {
+                    Some(before) => orders.iter().position(|g| *g == before).unwrap_or_default(),
+                    None if edges => orders.len(),
+                    None => 1,
+                },
                 before,
                 own,
+                mirror,
+                typed: strength.clone(),
                 strength,
                 removed: false,
                 hovered: false,
@@ -266,38 +290,32 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
         .collect();
     let mut fields = Vec::new();
     for (draft, curve) in drafts.iter_mut().zip(&listed) {
-        if matches!(curve.chain, Chain::Edges { .. }) {
-            let mut children = vec![Field::choice(&draft.continuity_id, &draft.continuity_label, &mut draft.selected, labels).with_help(&tip)];
-            if draft.before != Continuity::G0 {
-                children.push(
-                    Field::accessory(
-                        &draft.strength_id,
-                        Accessory::ValidatedExpression {
-                            label: &draft.strength_label,
-                            value: &mut draft.strength,
-                            placeholder: "1",
-                            warning: draft.warning.as_deref(),
-                            focused: &mut draft.focused,
-                        },
-                    )
-                    .with_help(&strength_tip),
-                );
-            }
-            fields.push(
-                Field::reference_card(&draft.key, &draft.summary, "surface_boundary", true, children)
-                    .with_card_hover(&mut draft.hovered)
-                    .with_card_delete(solidcraft_ui_intent::form::CardDelete {
-                        tooltip: solidcraft_ui_text::tr_label("Remove"),
-                        target: &draft.delete_target,
-                        clicked: &mut draft.removed,
-                    }),
+        let (labels, tip): (&[&str], &str) = if matches!(curve.chain, Chain::Edges { .. }) { (&labels, &tip) } else { (&on_sketch, &sketch_tip) };
+        let mut children = vec![Field::choice(&draft.continuity_id, &draft.continuity_label, &mut draft.selected, labels).with_help(tip)];
+        if draft.before != Some(Continuity::G0) {
+            children.push(
+                Field::accessory(
+                    &draft.strength_id,
+                    Accessory::ValidatedExpression {
+                        label: &draft.strength_label,
+                        value: &mut draft.strength,
+                        placeholder: "1",
+                        warning: draft.warning.as_deref(),
+                        focused: &mut draft.focused,
+                    },
+                )
+                .with_help(&strength_tip),
             );
-        } else {
-            fields.push(Field::accessory(
-                &draft.id,
-                Accessory::Removable { label: "", summary: &draft.summary, tip: "Remove", remove: &mut draft.removed },
-            ));
         }
+        fields.push(
+            Field::reference_card(&draft.key, &draft.summary, "surface_boundary", true, children)
+                .with_card_hover(&mut draft.hovered)
+                .with_card_delete(solidcraft_ui_intent::form::CardDelete {
+                    tooltip: solidcraft_ui_text::tr_label("Remove"),
+                    target: &draft.delete_target,
+                    clicked: &mut draft.removed,
+                }),
+        );
     }
     let enter = render(host, [Field::accessory(&format!("boundary_curves_{i}"), Accessory::Scroll { visible_rows: 10, children: fields })]);
     let mut hovered = None;
@@ -310,11 +328,15 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
         if draft.removed {
             remove = Some(sels.iter().map(|x| (*x).clone()).collect::<Vec<_>>());
         }
-        let g = orders.get(draft.selected).copied().unwrap_or(draft.before);
-        if matches!(curve.chain, Chain::Edges { .. })
-            && (g != draft.before || draft.own.as_ref().map_or("", |v| v.strength.as_str()) != draft.strength)
-        {
-            let continuity = if g == draft.before { draft.own.and_then(|v| v.continuity) } else { chosen(g, *global) };
+        let edges = matches!(curve.chain, Chain::Edges { .. });
+        let g = if edges { orders.get(draft.selected).copied() } else { (draft.selected == 0).then_some(Continuity::G0) };
+        if g == draft.before && draft.typed == draft.strength {
+            continue;
+        }
+        let side = g.is_none().then(|| (draft.strength.clone(), draft.mirror.map(|m| m.side).unwrap_or_default()));
+        crate::mirror_edges::set(mirrors, i, &sels, side);
+        if let (true, Some(g)) = (edges, g) {
+            let continuity = if Some(g) == draft.before { draft.own.and_then(|v| v.continuity) } else { chosen(g, *global) };
             set(settings, i, &sels, continuity, draft.strength);
         }
     }
@@ -357,8 +379,12 @@ struct CurveDraft {
     strength_label: String,
     warning: Option<String>,
     selected: usize,
-    before: Continuity,
+    /// The level its row showed; none: Mirror Plane.
+    before: Option<Continuity>,
     own: Option<CurveSetting>,
+    mirror: Option<crate::mirror_edges::Mirrored>,
+    /// The strength its row showed, before what is typed now.
+    typed: String,
     strength: String,
     removed: bool,
     hovered: bool,

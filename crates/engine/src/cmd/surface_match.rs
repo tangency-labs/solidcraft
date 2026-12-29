@@ -1,6 +1,7 @@
 //! `surface.match`: rebuild a surface body's face so that one of its boundaries takes the place of
 //! a picked edge chain of another body, repeating that body's shape along the seam up to a
-//! requested continuity, while the boundary opposite it keeps its place. The body keeps its name:
+//! requested continuity, or leaving the mirror plane those edges lie in at a right angle, while the
+//! boundary opposite it keeps its place. The body keeps its name:
 //! a match is a modify, like Trim, Extend and Fair.
 
 use serde_json::Value;
@@ -26,7 +27,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; the rebuilt face faces as the target's surface does, and where that is against the sheet the faces joined to it are turned over with it, which the warning says: an Offset or a Thicken made on one of them goes to its other side; where the match closes the sheet, all its faces face outwards instead, the rebuilt one too, and a target turned over by surface.reverse_normal is not followed: where the rebuilt face so faces the other way than the target, the warning says it; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
+            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet; with order mirror by default `body` itself); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3|mirror (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam; mirror: the edge chain lies in a mirror plane, which the rebuilt face leaves at a right angle, so that its mirror image carries on from it smoothly, whatever the target does there); plane?: XY|XZ|YZ, a construction plane, a planar face or {origin, normal} (with order mirror: the mirror plane; left out, it is found from the edges, which must then not be straight). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; the rebuilt face faces as the target's surface does, and where that is against the sheet the faces joined to it are turned over with it, which the warning says: an Offset or a Thicken made on one of them goes to its other side; where the match closes the sheet, all its faces face outwards instead, the rebuilt one too, and a target turned over by surface.reverse_normal is not followed: where the rebuilt face so faces the other way than the target, the warning says it; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
         ),
 ];
 
@@ -38,7 +39,13 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let target = str_(p, "target").ok_or_else(|| bad(cmd, "`target` is required"))?.to_string();
+    let mirror = super::surface_mirror::mirror_side(s, p, "order", "the match", cmd)?;
+    // An edge in a mirror plane needs no neighbour: it is by default the body's own.
+    let target = match (str_(p, "target"), &mirror) {
+        (Some(target), _) => target.to_string(),
+        (None, Some(_)) if p.get("target").is_none() => body.clone(),
+        _ => return Err(bad(cmd, "`target` is required")),
+    };
     if s.model.state().body(&target).is_none() {
         return Err(bad(cmd, format!("no body `{target}`")));
     }
@@ -53,6 +60,7 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`edges` must list 1 to 10000 points on the target's edge chain"));
     }
     let order = match p.get("order") {
+        _ if mirror.is_some() => Continuity::G1,
         None => Continuity::G2,
         Some(v) => crate::params::continuity(cmd, Some(v), "`order`", Construction::Match)?,
     };
@@ -75,6 +83,7 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
             target: BodyName::from(target),
             edges: edges.into_iter().map(Position).collect(),
             order,
+            mirror,
             turned_side: true,
             keep_other_faces: keep_other_faces(p, cmd)?,
         },
@@ -1157,5 +1166,115 @@ mod tests {
         let (_, said) = broken_by(true, "surface.trim", trim);
         assert!(said.contains("it is now trimmed") && said.ends_with("(trimmed)"), "{said}");
         assert!(!said.contains("Untrim") && !said.contains("reversed"), "{said}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// `Cap` (#40202): the flat sheet, 30 long along y, from (10√2, y, 10√2) to (`x`, y, 20).
+    fn flat_cap(x: f64) -> Session {
+        let d = 10.0 * 2.0f64.sqrt();
+        let mut s = Session::default();
+        // sketch x is z, sketch y is x, so the sketch's normal is +y
+        let plane = json!({"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]});
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Section"}));
+        let line = run(&mut s, "sketch.line", json!({"points": [[d, d], [20.0, x]]}))["created"]["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Section", "curves": [line], "distance": 30, "body_name": "Cap"}));
+        s
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// `Cap` and its mirror image in the plane x = 0 stitched, and `inspect.continuity` of their one
+    /// shared edge at `at`: the worst angle (degrees) and curvature jump (1/mm) of 65 samples.
+    fn mirrored_seam(s: &mut Session, at: [f64; 3]) -> (f64, f64) {
+        let image = run(s, "solid.mirror", json!({"bodies": ["Cap"], "plane": "YZ"}))["created_bodies"][0].clone();
+        run(s, "surface.stitch", json!({"bodies": ["Cap", image], "allow_open": true}));
+        let v = run(s, "inspect.continuity", json!({"body": "Cap", "edges": [at], "samples": 65}));
+        let edges = v["bodies"][0]["edges"].as_array().cloned().unwrap_or_default();
+        assert_eq!(edges.len(), 1, "one shared edge at {at:?}: {v}");
+        let of = |k: &str| edges[0][k]["value"].as_f64().unwrap_or(f64::NAN);
+        (of("normal_angle_deg"), of("curvature_jump_per_mm"))
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #40202: `order: mirror` leaves the mirror plane its edge lies in at a right angle. The flat
+    /// cap rises 20 − 10√2 over 10√2, atan(√2 − 1) = 22.5°, so it meets its image at 45°; matched,
+    /// the two meet at 0° with one curvature. The edge is the cap's own (no target), or that of a
+    /// flat sheet in the plane itself, which no other order can go on from, and to which the cap
+    /// ending at x = 1 is moved.
+    #[test]
+    fn a_match_leaves_its_mirror_plane_square() {
+        let mut s = flat_cap(0.0);
+        let (angle, _) = mirrored_seam(&mut s, [0.0, 15.0, 20.0]);
+        assert!((angle - 45.0).abs() < 0.01, "flat halves: {angle}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        let r = run(&mut s, "surface.match", json!({"body": "Cap", "edges": [[0, 15, 20]], "order": "mirror", "plane": "YZ"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let (angle, jump) = mirrored_seam(&mut s, [0.0, 15.0, 20.0]);
+        assert!(angle < 0.01 && jump < 0.01, "its own edge: {angle}°, {jump} /mm");
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let v = run(&mut cold, "inspect.continuity", json!({"body": "Cap", "edges": [[0, 15, 20]], "samples": 65}));
+        assert_eq!(v["bodies"][0]["edges"][0]["normal_angle_deg"]["value"].as_f64(), Some(angle), "reopened: {v}");
+
+        let mut s = flat_cap(1.0);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Middle"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 10], "p1": [30, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "Middle", "body_name": "Wall"}));
+        let onto = |order: &str| json!({"body": "Cap", "target": "Wall", "edges": [[0, 15, 20]], "order": order});
+        assert!(s.execute("surface.match", &onto("g1")).is_err(), "the wall lies in the plane");
+        let mut mirrored = onto("mirror");
+        mirrored["plane"] = json!({"origin": [0, 0, 0], "normal": [-1, 0, 0]});
+        run(&mut s, "surface.match", mirrored);
+        let (angle, jump) = mirrored_seam(&mut s, [0.0, 15.0, 20.0]);
+        assert!(angle < 0.01 && jump < 0.01, "the wall's edge: {angle}°, {jump} /mm");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A closed rim in the mirror plane, which the plane is found from: the cone from radius 10 at
+    /// x = 0 to radius 5 at x = 20 meets its image at 2·atan(5/20) = 28.0725°, and once matched at 0°.
+    #[test]
+    fn a_match_finds_the_mirror_plane_of_a_closed_rim() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Section"}));
+        let line = run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 5]]}))["created"]["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "Section", "curves": [line], "axis": "X", "angle": "360 deg", "body_name": "Cap"}));
+        let (angle, _) = mirrored_seam(&mut s, [0.0, 0.0, 10.0]);
+        assert!((angle - 2.0 * 0.25f64.det_atan2(1.0).to_degrees()).abs() < 0.01, "cone halves: {angle}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.match", json!({"body": "Cap", "edges": [[0, 0, 10]], "order": "mirror"}));
+        let (angle, jump) = mirrored_seam(&mut s, [0.0, 0.0, 10.0]);
+        assert!(angle < 0.01 && jump < 0.01, "{angle}°, {jump} /mm");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// What a mirrored match refuses, at every level the parameters are checked at: a straight edge
+    /// with no plane, an edge off the plane (with the distance), a plane beside another order, and a
+    /// match with no target in another order.
+    #[test]
+    fn a_match_off_its_mirror_plane_is_refused() {
+        let mut s = flat_cap(0.0);
+        let with = |more: Value| {
+            let mut p = json!({"body": "Cap", "edges": [[0, 15, 20]]});
+            for (k, v) in more.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+        for (more, says) in [
+            (json!({"order": "mirror"}), "pick the mirror plane"),
+            (json!({"order": "Mirror", "plane": {"origin": [-0.5, 0, 0], "normal": [1, 0, 0]}}), "0.500 mm off it"),
+            (json!({"order": "mirror", "plane": "nowhere"}), "nowhere"),
+            (json!({"order": "g1", "target": "Cap", "plane": "YZ"}), "`plane` goes with `order` mirror"),
+            (json!({"order": "g1"}), "`target` is required"),
+            (json!({"order": "mirror", "plane": "YZ", "target": 5}), "`target` is required"),
+        ] {
+            let before = s.doc.to_json();
+            let e = s.execute("surface.match", &with(more.clone())).unwrap_err().to_string();
+            assert!(e.contains(says), "{more}: {e}");
+            assert_eq!(s.doc.to_json(), before, "{more}: a refused match changes nothing");
+        }
     }
 }

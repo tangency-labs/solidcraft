@@ -8,6 +8,7 @@
 
 #![allow(clippy::wildcard_imports)]
 
+use solidcraft_kernel_api::op_values::MatchSeam;
 use solidcraft_kernel_api::{Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec3};
 use solidcraft_kernel_solidcore::history::History;
 use solidcraft_kernel_solidcore::*;
@@ -492,20 +493,21 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
 /// the rebuilt one (#36287), as Surface Extend sews its own under the OffsetFaces family. The
 /// warning names a trim at the kept side the match could not keep, and a face of the sheet no
 /// longer joined to the rebuilt one or crossed by it. `keep_others` off gives the rebuilt face
-/// alone, for a match saved before the others were kept.
+/// alone, for a match saved before the others were kept. `seam` is an order, or a mirror plane the
+/// seam lies in, which the face leaves square (#40202).
 #[allow(clippy::too_many_arguments)]
 pub fn match_surface(
     body: &Body,
     faces: &[Vec3],
     target: &Body,
     target_pick: &[Vec3],
-    order: Continuity,
+    seam: MatchSeam,
     turned_side: bool,
     keep_others: bool,
 ) -> Result<(Body, Option<String>)> {
     let _ = which(OpKind::OffsetFaces);
     crate::result_versions::mark_family(crate::result_versions::Family::Split);
-    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, order, turned_side, keep_others)
+    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, seam, turned_side, keep_others)
 }
 
 /// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.

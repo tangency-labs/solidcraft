@@ -488,6 +488,22 @@ pub struct Frame {
     pub bend_change: Vec3,
 }
 
+/// What the face a match rebuilds does along its seam, the target's edges it is moved to.
+#[derive(Clone, Copy, Debug)]
+pub enum MatchSeam {
+    /// It repeats the target's own face there, up to this order.
+    Continue(crate::Continuity),
+    /// The seam lies in a mirror plane, which the face leaves square, so that its mirror image
+    /// carries on from it smoothly: the plane, `None` for the one the seam lies in.
+    Mirror(Option<crate::record::Plane>),
+}
+
+impl From<crate::Continuity> for MatchSeam {
+    fn from(order: crate::Continuity) -> MatchSeam {
+        MatchSeam::Continue(order)
+    }
+}
+
 /// One boundary of a patch: the stations along it, and how much of the surface it was taken from
 /// the patch repeats there.
 #[derive(Clone, Debug)]

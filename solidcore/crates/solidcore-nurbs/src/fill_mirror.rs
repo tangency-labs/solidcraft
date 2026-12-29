@@ -34,13 +34,22 @@ pub fn square_to(toward: Vec3, tangent: Vec3) -> Option<Across> {
     })
 }
 
-/// How far (radians) the two edges that meet at a corner are from both getting what they ask there:
-/// the largest angle an edge leaves the other's tangent plane at, or the two tangent planes lie
-/// apart. `sides` are the edge before the corner and the one after, each with its unit direction
-/// there (either way) and what it asks (`None`: position only). A surface holds both edges, so its
-/// tangent plane at the corner holds both directions, and more than a rounding here leaves one of
-/// the conditions unmet.
-pub fn corner_clash(sides: [(Vec3, Option<Across>); 2]) -> f64 {
+/// How far the two edges that meet at a corner are from both getting what they ask there
+/// ([`corner_clash`]), in radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CornerClash {
+    /// How far each edge, the one before the corner and the one after, leaves the tangent plane the
+    /// other asks for.
+    pub leans: [f64; 2],
+    /// The angle between the tangent planes the two ask for.
+    pub apart: f64,
+}
+
+/// How far the two edges at a corner are from both getting what they ask there. `sides` are the
+/// edge before the corner and the one after, each with its unit direction there (either way) and
+/// what it asks (`None`: position only). A surface holds both edges, so its tangent plane at the
+/// corner holds both directions, and more than a rounding here leaves one of the conditions unmet.
+pub fn corner_clash(sides: [(Vec3, Option<Across>); 2]) -> CornerClash {
     let [(d0, a0), (d1, a1)] = sides;
     let lean =
         |d: Vec3, a: Option<Across>| a.map_or(0.0, |a| d.dot(a.normal).abs().min(1.0).det_asin());
@@ -48,7 +57,10 @@ pub fn corner_clash(sides: [(Vec3, Option<Across>); 2]) -> f64 {
         (Some(x), Some(y)) => x.normal.cross(y.normal).length().min(1.0).det_asin(),
         _ => 0.0,
     };
-    lean(d1, a0).max(lean(d0, a1)).max(apart)
+    CornerClash {
+        leans: [lean(d0, a1), lean(d1, a0)],
+        apart,
+    }
 }
 
 #[cfg(test)]
@@ -97,20 +109,28 @@ mod tests {
         let mirror = square_to(X, Y);
         let (s, c) = 10.0_f64.to_radians().det_sin_cos();
         let (s3, c3) = 30.0_f64.to_radians().det_sin_cos();
-        assert!(corner_clash([(Y, mirror), (X, None)]) < 1e-15);
-        assert!(corner_clash([(Y, mirror), (X * c3 + Y * s3, None)]) < 1e-15);
-        for sides in [
-            [(Y, mirror), (X * c + Z * s, None)],
-            [(X * c + Z * s, None), (Y, mirror)],
-        ] {
-            assert!((corner_clash(sides).to_degrees() - 10.0).abs() < 1e-9);
-        }
-        let turned = Across {
+        let near = |c: CornerClash, leans: [f64; 2], apart: f64| {
+            let off = [
+                c.leans[0] - leans[0],
+                c.leans[1] - leans[1],
+                c.apart - apart,
+            ];
+            assert!(off.iter().all(|d| d.abs() < 1e-12), "{c:?}");
+        };
+        let ten = 10.0_f64.to_radians();
+        near(corner_clash([(Y, mirror), (X, None)]), [0.0; 2], 0.0);
+        let within = X * c3 + Y * s3;
+        near(corner_clash([(Y, mirror), (within, None)]), [0.0; 2], 0.0);
+        let out = X * c + Z * s;
+        near(corner_clash([(Y, mirror), (out, None)]), [0.0, ten], 0.0);
+        near(corner_clash([(out, None), (Y, mirror)]), [ten, 0.0], 0.0);
+        // turned about x: it holds the edge along x, not the one along y
+        let turned = Some(Across {
             leave: Y,
             normal: Z * c + Y * s,
             bend: None,
             jet: None,
-        };
-        assert!((corner_clash([(Y, mirror), (X, Some(turned))]).to_degrees() - 10.0).abs() < 1e-9);
+        });
+        near(corner_clash([(Y, mirror), (X, turned)]), [ten, 0.0], ten);
     }
 }
