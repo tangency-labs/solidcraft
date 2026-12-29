@@ -845,3 +845,26 @@ fn drawn_pmi_keeps_validation_text_and_missing_links_on_their_own_callout() {
     assert_eq!(readings[1].missing, [215]);
     assert!(readings[1].texts.is_empty());
 }
+
+#[test]
+fn drawn_pmi_reads_names_and_literals_on_simple_and_complex_items() {
+    let records = "#200=(DRAUGHTING_CALLOUT((#201)) GEOMETRICAL_TOLERANCE_CALLOUT() REPRESENTATION_ITEM('Bore'));
+#201=ANNOTATION_TEXT_OCCURRENCE('Label',(#204),#202);
+#202=TEXT_LITERAL('','10',#17,'',.RIGHT.,$);
+#203=(ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE()
+      GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('Note') STYLED_ITEM((#204),#202));
+#204=PRESENTATION_STYLE_ASSIGNMENT(());
+#205=ANNOTATION_TEXT_OCCURRENCE('Free',(#204),#202);
+";
+    let file = crate::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let readings = step_read_callout_text(&file).unwrap();
+    assert_eq!(readings.len(), 3);
+    for (row, (item, name, owner)) in readings.iter().zip([(200, "Bore", 201), (203, "Note", 203), (205, "Free", 205)]) {
+        assert_eq!((row.item, row.name.as_str()), (item, name));
+        assert_eq!(row.occurrences, [owner]);
+        assert!(row.missing.is_empty());
+        assert_eq!(row.texts.len(), 1);
+        let text = &row.texts[0];
+        assert_eq!((text.owner, text.record, text.text.as_str(), text.placement), (owner, 202, "10", Some(17)));
+    }
+}

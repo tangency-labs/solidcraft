@@ -142,8 +142,11 @@ fn literal(ex: &Exchange, id: u64, out: &mut CalloutEvidence, budget: &mut Budge
     if !occurrence.records.iter().any(|r| is_occurrence(&r.name)) {
         return Ok(());
     }
+    // When REPRESENTATION_ITEM holds the name, STYLED_ITEM has just the style list
+    // and the item. Also accept the three-value form with the name inline.
     let styled = occurrence.record("STYLED_ITEM").unwrap_or(occurrence.params());
-    let Some(item) = reference(styled, 2) else { return Ok(()) };
+    let item_index = if occurrence.is_complex() && styled.len() == 2 { 1 } else { 2 };
+    let Some(item) = reference(styled, item_index) else { return Ok(()) };
     let Some(e) = ex.get(item) else {
         out.missing.push(item);
         return Ok(());
@@ -222,7 +225,7 @@ pub fn step_read_callout_text(text: &str) -> Result<Vec<CalloutEvidence>> {
     let mut readings = Vec::new();
     for (&item, parts) in &index.parts {
         let Some(e) = ex.get(item) else { continue };
-        let p = e.record("DRAUGHTING_CALLOUT").or_else(|| e.record("STYLED_ITEM")).unwrap_or(e.params());
+        let p = e.record("REPRESENTATION_ITEM").or_else(|| e.record("DRAUGHTING_CALLOUT")).or_else(|| e.record("STYLED_ITEM")).unwrap_or(e.params());
         let name = budget.copy(p.first().and_then(Param::as_str).unwrap_or_default())?;
         let mut out = CalloutEvidence { item, name, occurrences: parts.clone(), ..CalloutEvidence::default() };
         collect(&ex, &index, item, &mut out, &mut budget)?;
