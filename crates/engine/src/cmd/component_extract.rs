@@ -99,24 +99,23 @@ impl Solid {
         Ok(Solid { shape: Shape::of(b)?, body: b.clone() })
     }
 
-    /// Whether two solids are the same: they measure the same, and then their corners, edges and
-    /// faces lie in the same places, compared as an opened design's rebuild is with its saved model
-    /// ([`difference`](crate::cmd::open_saved_model::difference)). A round face's seam is an edge there, and where it lies follows from how the
+    /// Whether two solids are the same: they measure the same, and then each boundary covers the
+    /// other, compared as an opened design's rebuild is with its saved model
+    /// ([`difference`](crate::cmd::open_saved_model::difference)). Where a round face's seam lies follows from how the
     /// face was made: from the plane of the sketch, the side it was drilled from, a turn of the
-    /// component. The solid has no edge there, so two that differ are compared once more by what
-    /// their faces cover and the edges between different faces
-    /// ([`divided_otherwise`](crate::cmd::open_saved_model::divided_otherwise)). A mesh, and a solid
-    /// the kernel cannot measure, is compared by [`Shape::matches`] alone.
+    /// component. That comparison takes no notice of a seam or of how a surface is divided into
+    /// faces, so main's second one for it (`divided_otherwise`) is not needed here. Solids it
+    /// cannot decide about are not the same. A mesh, and a solid the kernel cannot measure, is
+    /// compared by [`Shape::matches`] alone.
     fn same(&self, other: &Solid) -> bool {
-        use crate::cmd::open_saved_model::{difference, divided_otherwise};
+        use crate::cmd::open_saved_model::difference;
         let by_measure = |s: &Solid| s.body.is_mesh() || matches!(s.shape, Shape::Unmeasured { .. });
         let model = |s: &Solid| ModelBody::new(String::new(), s.body.clone(), 0);
         self.shape.matches(&other.shape)
             && (by_measure(self)
                 || by_measure(other)
                 || same_record(&self.body, &other.body)
-                || difference(&model(self), Some(&model(other))).is_none()
-                || divided_otherwise(&self.body, &other.body).is_ok())
+                || difference(&model(self), Some(&model(other))).is_none())
     }
 }
 
