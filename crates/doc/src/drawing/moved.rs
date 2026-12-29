@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::Drawing;
 use crate::drawing_view::{HiddenBody, OccurrencePaths};
-use crate::{Document, FeatureKind, IDENTITY, MAX_PLACEMENT_DEPTH, Mat, mat_mul};
+use crate::{Document, FeatureKind, IDENTITY, Mat, mat_mul};
 
 /// The most placements looked through for the one that is where the reference was. With more, no reference
 /// follows: a second one in the same place could be among those not looked at.
@@ -43,30 +43,17 @@ fn moved_bodies(doc: &Document) -> HashMap<&str, (u64, u64, Mat)> {
     found
 }
 
-/// Every path to occurrence `id`; `None` when there are more than [`MAX_FOUND`].
-fn paths_to(doc: &Document, id: u64, depth: usize) -> Option<Vec<Vec<u64>>> {
-    let Some(o) = doc.occurrences.iter().find(|o| o.id == id) else { return Some(Vec::new()) };
-    let mut paths = paths_of(doc, o.parent, depth)?;
-    paths.iter_mut().for_each(|path| path.push(id));
-    Some(paths)
+/// The paths to the placements of `component` ([`Document::component_placement_paths`]); `None` when they
+/// weren't all looked at, or are more than [`MAX_FOUND`].
+fn paths_of(doc: &Document, component: u64) -> Option<Vec<Vec<u64>>> {
+    doc.component_placement_paths(component).filter(|paths| paths.len() <= MAX_FOUND)
 }
 
-/// Every path to a placement of `component`, `[]` alone for the design itself; `None` when there are more
-/// than [`MAX_FOUND`], or they go deeper than a design may.
-fn paths_of(doc: &Document, component: u64, depth: usize) -> Option<Vec<Vec<u64>>> {
-    if component == 0 {
-        return Some(vec![Vec::new()]);
-    }
-    if depth >= MAX_PLACEMENT_DEPTH {
-        return None;
-    }
-    let mut paths = Vec::new();
-    for o in doc.occurrences.iter().filter(|o| o.component == component) {
-        paths.extend(paths_to(doc, o.id, depth.saturating_add(1))?);
-        if paths.len() > MAX_FOUND {
-            return None;
-        }
-    }
+/// The paths to occurrence `id`: those of its parent, each with `id` added.
+fn paths_to(doc: &Document, id: u64) -> Option<Vec<Vec<u64>>> {
+    let parent = doc.occurrences.iter().find(|o| o.id == id)?.parent;
+    let mut paths = paths_of(doc, parent)?;
+    paths.iter_mut().for_each(|path| path.push(id));
     Some(paths)
 }
 
@@ -86,6 +73,9 @@ impl Moved<'_> {
         #[cfg(test)]
         tests::LOOKED_AT.with(|n| n.set(n.get() + 1));
         let (component, frame) = self.from.stored_path_placement(path)?;
+        // The placement the reference is on, and no other: one that is suppressed isn't among them, and a
+        // reference on it is not on the one that is left.
+        let only = |paths: Option<Vec<Vec<u64>>>| paths.is_some_and(|paths| paths == [path]);
         if let Some(body) = body.filter(|_| made_by.is_none_or(|id| self.to.feature(id).is_some())) {
             let (was, now) = (self.were.get(body).copied(), self.are.get((self.named)(body).as_str()).copied());
             // Where it was before its first move, for the design that has none of them.
@@ -94,8 +84,8 @@ impl Moved<'_> {
                 && owner == component
                 && owner != new_owner
             {
-                let once = paths_of(self.from, owner, 0).is_some_and(|paths| paths.len() == 1);
-                return self.found(paths_of(self.to, new_owner, 0)?, once, &mat_mul(&frame, &old), &new);
+                let once = only(paths_of(self.from, owner));
+                return self.found(paths_of(self.to, new_owner)?, once, &mat_mul(&frame, &old), &new);
             }
         }
         if self.to.stored_path_placement(path).is_some_and(|(c, _)| c == component) {
@@ -105,8 +95,8 @@ impl Moved<'_> {
         if self.to.occurrences.iter().find(|o| o.id == id)?.component != component {
             return None;
         }
-        let once = paths_to(self.from, id, 0).is_some_and(|paths| paths.len() == 1);
-        self.found(paths_to(self.to, id, 0)?, once, &frame, &IDENTITY)
+        let once = only(paths_to(self.from, id));
+        self.found(paths_to(self.to, id)?, once, &frame, &IDENTITY)
     }
 
     /// The one of `paths` the reference means: the only one when it had only one before (`once`), else

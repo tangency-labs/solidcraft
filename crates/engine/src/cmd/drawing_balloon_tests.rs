@@ -1623,6 +1623,28 @@ fn a_patterned_part_moved_into_a_subassembly_keeps_what_is_on_it_and_on_its_copy
     last.read_through(&mut s, &[copies[1]], "undone");
 }
 
+/// What is on a suppressed copy of a patterned part doesn't go to the one placement left when the part's body
+/// is moved to another part: it keeps its path, while what is on that placement follows.
+#[test]
+fn what_is_on_a_suppressed_copy_does_not_follow_to_another_placement() {
+    let (mut s, view, [_, bracket]) = placed();
+    let row = json!({"components": ["Bracket"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 60});
+    let made = in_the_model(&mut s, "solid.pattern.rectangular", row);
+    let copy = made["occurrences"][0].as_u64().unwrap();
+    let dimension = |s: &mut Session, path: u64, z: f64| {
+        let edge = json!({"point": [40, 0, z], "path": [path]});
+        run(s, "drawing.dimension.add", json!({"view": ids::encode(view), "kind": {"length": {"edge": edge}}}))["dimension"].clone()
+    };
+    let (seed, last) = (dimension(&mut s, bracket, 0.0), dimension(&mut s, copy, 60.0));
+    let path = |s: &mut Session, id: &Value| {
+        run(s, "drawing.dimension.inspect", json!({"dimension": id}))["record"]["kind"]["length"]["edge"]["path"].clone()
+    };
+    in_the_model(&mut s, "timeline.suppress", json!({"feature": made["feature"], "suppressed": true}));
+    let other = in_the_model(&mut s, "component.create", json!({"name": "Other", "activate": false}))["occurrence"].as_u64().unwrap();
+    in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": "Other"}));
+    assert_eq!((path(&mut s, &seed), path(&mut s, &last)), (json!([other]), json!([copy])));
+}
+
 /// #41888: a body of the design made a part (New Component from Bodies) keeps its dimension, which now
 /// names the part's placement, and so goes with the part from there.
 #[test]
