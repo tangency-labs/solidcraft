@@ -13,7 +13,7 @@
   "calls": [
     {
       "continued": true,
-      "error": "the intersection is a whole operand, but a point of the operand lies outside the other: an intersection was missed",
+      "error": "the result is the first body, but its vertex lies outside the second body: an intersection was missed",
       "inputs": [
         "b1",
         "b2"
@@ -22,10 +22,10 @@
       "params": {
         "op": "intersect"
       },
-      "refused_as": "the intersection is a whole operand"
+      "refused_as": "the result is the first body, but its vertex"
     },
     {
-      "error": "the intersection is a whole operand, but a point of the operand lies outside the other: an intersection was missed",
+      "error": "the result is the first body, but its vertex lies outside the second body: an intersection was missed",
       "inputs": [
         "b2",
         "b1"
@@ -34,14 +34,14 @@
       "params": {
         "op": "intersect"
       },
-      "refused_as": "the intersection is a whole operand"
+      "refused_as": "the result is the first body, but its vertex"
     }
   ],
   "case": "38456-ball-in-a-coil-that-touches-it-shared",
   "expected": {
     "method": "The section's circle of radius 1.6521721908887108 mm about (-8.870478707027642, 7.406703785568259) reaches as near to the axis as sqrt(8.870478707027642^2 + 7.406703785568259^2) - 1.6521721908887108 = 9.903980 mm, and the ball's radius is 9.9039985 mm. So the two share a sliver no more than 0.00002 mm deep where the coil passes the ball's widest place, and never the whole ball, 4/3 pi 9.9039985^3 = 4069.3 mm^3, nor the whole coil. Where a part of the sliver's rim is missed, the whole body that comes out has corners on the wrong side, 9.9 mm from the coil.",
     "outcome": "refused",
-    "refusal": "the intersection is a whole operand",
+    "refusal": "the result is the first body, but its vertex",
     "source": "analytic",
     "sources": [
       "tangency-labs/solidcraft#38456"
