@@ -813,7 +813,8 @@ mod tests {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let hidden = hidden_now(&app);
         for c in command_specs() {
-            let keeps = crate::workspace::destination(c).is_some() || crate::tools::Tool::for_command(c.id).is_some()
+            let keeps = crate::workspace::destination(c).is_some()
+                || crate::tools::Tool::for_command(c.id).is_some()
                 || !(needs_values(c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id));
             if keeps {
                 assert!(!hidden.contains(c.id), "{} has a ribbon place, a tool or needs no values, but search leaves it out", c.id);
