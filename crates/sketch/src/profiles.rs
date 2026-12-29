@@ -60,6 +60,15 @@ fn leave_same_way(angle: f64, dk: f64, reach: f64) -> bool {
     angle.abs() <= TANGENT_ANGLE_TOL.max(dk.abs() * reach.clamp(0.0, TANGENT_JOIN_TOL) * 0.5)
 }
 
+/// [`leave_same_way`] at a corner where a sampled curve only touches another. The corner is the end
+/// of a chord within [`NODE_TOL`] of the other curve, not the touch itself: up to as far along as the
+/// curves, bends `dk` apart, take to part by that much (twice that much where they run up to
+/// [`NODE_TOL`] into each other). There their tangents differ by `dk` times that way, and taken as a
+/// crossing they lost the regions on both sides (#43948).
+fn touch_same_way(angle: f64, dk: f64) -> bool {
+    angle.abs() <= (4.0 * NODE_TOL * dk.abs()).sqrt()
+}
+
 /// A piece's chord, the length [`leave_same_way`] gives the bend to cross back within.
 fn chord(s: &Seg2) -> f64 {
     s.start().dist(s.end())
@@ -343,6 +352,7 @@ fn settled_overlaps(
     edges: &[Edge],
     tol: f64,
     corners: Option<&[Vec2]>,
+    touched: &HashSet<usize>,
     one_course: &impl Fn(&Edge, &Edge) -> bool,
     course: &impl Fn(usize) -> Option<Seg2>,
 ) -> (Vec<Option<usize>>, Vec<Vec<usize>>) {
@@ -372,7 +382,7 @@ fn settled_overlaps(
     let regions = |twins: &[Option<usize>]| -> Vec<(Vec<usize>, f64, f64)> {
         let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
         prune_dangling_edges(n, edges, &mut alive);
-        closed_walks(n, edges, &alive, corners, course)
+        closed_walks(n, edges, &alive, corners, touched, course)
             .into_iter()
             .filter_map(|walk| {
                 let segs: Vec<Seg2> = walk.iter().filter_map(|&h| half_edge(edges, h)).map(|(seg, _, _)| seg).collect();
@@ -505,7 +515,16 @@ fn bounds_a_region(area: f64, perimeter: f64) -> bool {
 /// region it goes round (#38165). A piece runs from node to node there: it starts up to the
 /// tolerance from its node, which between two curves that far apart is enough to turn the wrong
 /// way.
-fn closed_walks(n: usize, edges: &[Edge], alive: &[bool], corners: Option<&[Vec2]>, course: &impl Fn(usize) -> Option<Seg2>) -> Vec<Vec<usize>> {
+///
+/// At the `touched` nodes a sampled curve only touches another ([`touch_same_way`]).
+fn closed_walks(
+    n: usize,
+    edges: &[Edge],
+    alive: &[bool],
+    corners: Option<&[Vec2]>,
+    touched: &HashSet<usize>,
+    course: &impl Fn(usize) -> Option<Seg2>,
+) -> Vec<Vec<usize>> {
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (ei, a) in alive.iter().enumerate() {
         if !*a {
@@ -560,7 +579,7 @@ fn closed_walks(n: usize, edges: &[Edge], alive: &[bool], corners: Option<&[Vec2
             let twin = h ^ 1;
             let kt = way(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
             let leaving = outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| way(o).map(|os| (os, o)));
-            let Some(next) = first_turn(back, kt, chord(&seg), leaving) else {
+            let Some(next) = first_turn_at(back, kt, chord(&seg), leaving, touched.contains(&to)) else {
                 ok = false;
                 break;
             };
@@ -1711,6 +1730,12 @@ fn curvature(s: &Seg2) -> f64 {
 /// picked lost every region at a corner where two arcs leave along one line. Of equal turns the
 /// first in `leaving` is taken.
 fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterator<Item = (Seg2, T)>) -> Option<T> {
+    first_turn_at(back, kt, reach, leaving, false)
+}
+
+/// [`first_turn`] at a corner where a sampled curve only touches another (`touched`) or at any other.
+fn first_turn_at<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterator<Item = (Seg2, T)>, touched: bool) -> Option<T> {
+    let same_way = |angle: f64, dk: f64, reach: f64| leave_same_way(angle, dk, reach) || (touched && touch_same_way(angle, dk));
     // (clockwise turn from the way back, curvature, chord, tag)
     let mut turns: Vec<(f64, f64, f64, T)> = Vec::new();
     for (os, o) in leaving {
@@ -1718,7 +1743,7 @@ fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterato
         let mut raw = (back - os.start_tangent().angle()).rem_euclid(TAU);
         // Leaving along the way back: just clockwise of it when it bends away to the right of
         // it, a whole turn round otherwise.
-        if leave_same_way(raw.min(TAU - raw), kt - k, reach.min(length)) {
+        if same_way(raw.min(TAU - raw), kt - k, reach.min(length)) {
             raw = if kt - k > 1e-12 { 0.0 } else { TAU };
         }
         turns.push((raw, k, length, o));
@@ -1728,7 +1753,7 @@ fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterato
     let first = turns.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
     turns
         .into_iter()
-        .filter(|t| first.is_some_and(|f| leave_same_way(t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
+        .filter(|t| first.is_some_and(|f| same_way(t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
         .min_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)))
         .map(|t| t.3)
 }
@@ -3248,6 +3273,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // whole circle at most, as two whole circles keep their crossings.
     let mut carrier: Vec<usize> = (0..shapes.len()).collect();
     let mut anchors: Vec<Vec2> = Vec::new();
+    // Where a sampled curve only touches another, at the end of a chord ([`chord_crossing_from_sampling`]).
+    let mut touches: Vec<Vec2> = Vec::new();
     if crossings {
         let mut whole: Vec<bool> = shapes.iter().map(|(_, s)| s.is_full()).collect();
         for (i, (ci, x)) in shapes.iter().enumerate() {
@@ -3299,6 +3326,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 let touch = if unsampled(gj) { sampled(i, gy) } else { None }.or_else(|| if unsampled(gi) { sampled(j, gx) } else { None });
                 let mut pts = intersections_within(gx, gy, tol);
                 if let Some(on) = touch {
+                    touches.push(on);
                     pts.retain(|p| p.dist(on) <= tol * 100.0);
                 }
                 // A tangent touch gives two nearly equal roots: one point.
@@ -3589,6 +3617,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     for e in &edges {
         *between.entry((e.u.min(e.v), e.u.max(e.v))).or_default() += 1;
     }
+    let touched: Vec<usize> = touches.iter().map(|p| node(*p, None)).collect();
     let mut short: Vec<usize> = (0..nodes.len()).collect();
     let edge_count = edges.len();
     edges.retain(|e| {
@@ -3607,6 +3636,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         e.u = find(&mut short, e.u);
         e.v = find(&mut short, e.v);
     }
+    let touched: HashSet<usize> = touched.into_iter().map(|i| find(&mut short, i)).collect();
     // A line or short arc whose ends merged into one node within `tol` is a zero-length
     // self-loop (such as a micro-step between MERGE_TOL and tol): left in the graph, its two
     // half-edges break the face walk around the enclosing loop. Longer self-loops (a full
@@ -3668,7 +3698,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                         })
                     }))
         };
-        settled_overlaps(n, &edges, tol, corners, &one_course, &course)
+        settled_overlaps(n, &edges, tol, corners, &touched, &one_course, &course)
     };
     let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
     // The curves of the pieces left out on each kept piece (a side drawn on a projected edge).
@@ -3720,7 +3750,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         let mut lobe_twins: HashSet<usize> = HashSet::new();
         let mut traced: Vec<(usize, Vec<usize>, bool)> = Vec::new();
         let joints = node_joints(n, &edges, &alive);
-        let walks = closed_walks(n, &edges, &alive, corners, &course);
+        let walks = closed_walks(n, &edges, &alive, corners, &touched, &course);
         let whole = pass == 0 && walks_every_region(n, &edges, &alive, &walks);
         let mut traces: Vec<Walk> = Vec::new();
         for mut hs in walks {
