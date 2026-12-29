@@ -115,7 +115,8 @@ pub trait CarryOnOps {
     /// The sheet of the asked body's face `c` and the faces it runs on into in its own plane
     /// ([`Raised::faces`]), whole over the feet of the pins and bosses that stand on them, as a
     /// round that covers one fills the space above it, and what stands there
-    /// ([`super::raised_ordered`]).
+    /// ([`super::raised_ordered`]). Whole too over the holes that are cut along their own way, at an
+    /// angle to the face ([`Raised::slanted`]).
     ///
     /// # Errors
     /// The application's.
@@ -302,6 +303,55 @@ fn without_plugs<O: CarryOnOps>(
         }
     }
     Ok(whole)
+}
+
+/// `keep` (what is kept of the added material: over the face of `plane`, and past the edge's line)
+/// without the holes of `raised` that run at an angle to the face, each cut along its own way. Past
+/// the edge's line too: there a hole through a leaning wall runs on over the other face. Only those
+/// whose mouth, or the foot they run through, `fill` lies over: the blend leaves the others as they
+/// are. (Where that can't be told the blend only grazes the mouth, and the cut takes nothing where
+/// it does not reach it.) `room` as [`CarriedFace`]'s prism has it.
+///
+/// # Errors
+/// The application's, at the step.
+fn without_slanted<O: CarryOnOps>(
+    ops: &O,
+    keep: O::Body,
+    fill: &O::Body,
+    raised: &Raised,
+    plane: &Plane,
+    room: &solidcore::blend::carried_face::KeepRoom,
+) -> Result<O::Body, StepFailure<O::Error>> {
+    let what = "keeping the holes that run at an angle to the face open";
+    let mut kept = keep;
+    for super::Slanted { mouth, bore } in &raised.slanted {
+        let over = ops
+            .extrude(plane, std::slice::from_ref(mouth), room.below, room.room)
+            .map_err(failed(what))?;
+        let clear = |column| matches!(ops.boolean(fill, column, CarryOnBool::Intersect), Ok(None));
+        if over.iter().all(clear) {
+            continue;
+        }
+        for solid in slanted_bore(ops, bore, &bore.outline, room.thickness).map_err(failed(what))? {
+            kept = ops
+                .boolean(&kept, &solid, CarryOnBool::Cut)
+                .map_err(failed(what))?
+                .ok_or_else(nothing(what))?;
+        }
+    }
+    Ok(kept)
+}
+
+/// The solids of `outline` (one of `bore`'s) along the way of `bore`, through everything within
+/// `room` of the face's plane.
+fn slanted_bore<O: CarryOnOps>(
+    ops: &O,
+    bore: &super::Bore,
+    outline: &Region2,
+    room: f64,
+) -> Result<Vec<O::Body>, O::Error> {
+    let [from, to] = bore.span(room);
+    ops.extrude(&bore.plane, std::slice::from_ref(outline), from, to)
 }
 
 /// Whether the material `added` to the body reaches behind `c`'s other face, where a blend adds none
@@ -913,6 +963,7 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(&prism, &beyond, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
+        let keep = without_slanted(ops, keep, &fill, &raised, &plane, &room)?;
         let joined_direct = ops
             .boolean(&fill, &keep, CarryOnBool::Intersect)
             .map_err(failed(
@@ -956,12 +1007,16 @@ pub fn carry_on<O: CarryOnOps>(
             return Err(None);
         }
         if let Some(before) = filled.borrow().as_ref() {
-            let open = if raised.open_wider.is_empty() {
+            let what = "comparing the blends of the two faces";
+            let mut open = if raised.open_wider.is_empty() {
                 Vec::new()
             } else {
                 ops.extrude(&plane, &raised.open_wider, room.below, room.room)
-                    .map_err(failed("comparing the blends of the two faces"))?
+                    .map_err(failed(what))?
             };
+            for super::Slanted { bore, .. } in &raised.slanted {
+                open.extend(slanted_bore(ops, bore, &bore.wider, room.room).map_err(failed(what))?);
+            }
             if lacks_blend_of(ops, before, &joined, &open) {
                 return Err(None);
             }

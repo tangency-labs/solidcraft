@@ -12647,10 +12647,67 @@ pub struct Raised {
     pub short: bool,
     /// Whether a round kept over the face alone would end in a ledge there.
     pub ledge: bool,
+    /// The holes that run at an angle to the face, on it or in a foot.
+    pub slanted: Vec<Slanted>,
 }
 
-/// `c` as the kernel's own, its face `face`: without the other face, which nothing read off the face
-/// itself needs.
+/// A hole that runs at an angle to a carried face (the kernel's
+/// [`solidcore::blend::carried_face::Slanted`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slanted {
+    /// Its mouth on the face, or the foot it runs through, in the frame of the face's slab.
+    pub mouth: solidcore_record::Region2,
+    /// The hole carried on along its own way.
+    pub bore: Bore,
+}
+
+/// A hole's outline square to the way it runs (the kernel's
+/// [`solidcore::blend::carried_face::Bore`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bore {
+    /// The outline's plane, through the hole's mouth; its normal runs along the hole.
+    pub plane: solidcore_record::Plane,
+    /// The outline.
+    pub outline: solidcore_record::Region2,
+    /// The outline a little wider: what is cut with it has no side on the hole's own wall.
+    pub wider: solidcore_record::Region2,
+    /// The cosine between the hole's way and the face's normal.
+    pub steep: f64,
+    /// How far the hole's mouth reaches from the plane's origin at most.
+    pub width: f64,
+}
+
+impl Bore {
+    /// Where the hole starts and ends along its way to pass through everything within `room` of the
+    /// face's plane (the kernel's [`solidcore::blend::carried_face::bore_span`]).
+    #[must_use]
+    pub fn span(&self, room: f64) -> [f64; 2] {
+        solidcore::blend::carried_face::bore_span(self.steep, self.width, room)
+    }
+}
+
+/// The kernel's `hole` for the application.
+fn slanted_record(hole: &solidcore::blend::carried_face::Slanted) -> Slanted {
+    let v = |a: Vec3| solidcore_record::Vec3::new(a.x, a.y, a.z);
+    let region = solidcore_convert::record_region2;
+    let bore = &hole.bore;
+    Slanted {
+        mouth: region(&hole.mouth),
+        bore: Bore {
+            plane: solidcore_record::Plane {
+                origin: v(bore.origin),
+                x: v(bore.x),
+                y: v(bore.y),
+            },
+            outline: region(&bore.outline),
+            wider: region(&bore.wider),
+            steep: bore.steep,
+            width: bore.width,
+        },
+    }
+}
+
+/// `c` as the kernel's own, its face `face`.
 fn kernel_carried_face(
     c: &CarriedFace,
     face: FaceId,
@@ -12668,9 +12725,9 @@ fn kernel_carried_face(
         reach: c.reach,
         contact: c.contact,
         other_side: c.other_side,
-        other: None,
-        other_turns: None,
-        turn: None,
+        other: c.other,
+        other_turns: c.other_turns,
+        turn: c.turn,
     }
 }
 
@@ -12812,6 +12869,7 @@ pub fn raised_ordered(
                 lid_depth: raised.lid_depth,
                 short: raised.short,
                 ledge: raised.ledge,
+                slanted: raised.slanted.iter().map(slanted_record).collect(),
             })
             .ok_or(Error::Exception))
     })?
