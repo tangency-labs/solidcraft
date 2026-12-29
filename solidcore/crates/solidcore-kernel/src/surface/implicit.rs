@@ -8596,14 +8596,9 @@ mod tests {
                 let got = curve_clears_cylinder(&k, &spline(r, r), &placement, 32.0, 1e-5).unwrap();
                 assert_eq!(got, clear, "gap {gap}, placement {placement:?}");
             }
-            assert!(!curve_clears_cylinder(
-                &k,
-                &spline(32.0 + 1.5e-5, 0.0),
-                &placement,
-                32.0,
-                1e-5,
-            )
-            .unwrap());
+            let dips = spline(32.0 + 1.5e-5, 0.0);
+            let got = curve_clears_cylinder(&k, &dips, &placement, 32.0, 1e-5).unwrap();
+            assert!(!got, "placement {placement:?}");
         }
     }
 
