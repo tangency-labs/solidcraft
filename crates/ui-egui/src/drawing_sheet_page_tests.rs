@@ -5644,7 +5644,9 @@ fn a_placed_symbols_scale_or_angle_that_is_no_number_is_refused_in_its_card() {
     retype(&mut h, "drawing:placed_symbol:scale", "500");
     h.step(&json!({"widget": tr!("ui.heading_ok")})).unwrap();
     h.frames(2);
-    assert!(status(&h).is_some_and(|why| why.contains("0.01 to 100")), "the engine's words: {:?}", status(&h));
+    // The status names the tool and says why in plain words, not the command's own (#40129).
+    let why = status(&h).unwrap_or_default();
+    assert!(why.contains("0.01 to 100") && !why.contains("invalid parameters"), "{why}");
     assert_eq!((placement(&h, id).angle, h.app.session.undo.len()), (0.0, steps), "nothing changed");
     assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("ui.drawing_panel.placed_symbol"), "the card stays open");
 }

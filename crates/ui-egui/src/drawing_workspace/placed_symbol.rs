@@ -120,7 +120,7 @@ fn save(app: &mut SolveApp, draft: Draft) {
             close_panel(app);
         }
         Err(error) => {
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.symbol.placed.edit", &error);
             app.drawing_workspace.placed_symbol = Some(draft);
         }
     }

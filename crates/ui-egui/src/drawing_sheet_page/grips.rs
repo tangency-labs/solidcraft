@@ -231,7 +231,7 @@ fn follow_set<S: GripSet>(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Re
         match drag.live.release() {
             Ok(params) => {
                 if let Err(error) = app.run(drag.live.command(), params) {
-                    app.set_status(error, true);
+                    crate::drawing_workspace::say_refused(app, drag.live.command(), &error);
                 }
             }
             Err(why) => app.set_status(crate::friendly_error(drag.live.command(), &why), true),
