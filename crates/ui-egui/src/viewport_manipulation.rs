@@ -116,7 +116,12 @@ fn project(proj: &Proj, op: &Operation, initial: &Candidate, zero: Option<[f64; 
             cad_geom::displacement::Turn::new(origin, *axis, sample(proj, *arc.last()?))?;
             let step = if sweep < 0.0 { -0.01 } else { 0.01 };
             let tangent = at(*angle - step).zip(arc.last()).map(|(before, end)| *end - before);
-            Some(Mark::Turn { pivot: screen(origin)?, arc, tangent, ink: ink(*axis), style: handle_style })
+            let guide = if *domain == TurnDomain::Orientation {
+                (0..=96).map(|i| at(*angle + std::f64::consts::TAU * f64::from(i) / 96.0)).collect::<Option<Vec<_>>>().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Some(Mark::Turn { pivot: screen(origin)?, arc, guide, tangent, ink: ink(*axis), style: handle_style })
         }
         _ => None,
     }
@@ -379,6 +384,11 @@ impl Index {
         let grips = if central.is_empty() { hits(false) } else { central };
         if !grips.is_empty() {
             return grips;
+        }
+        let turns: Vec<_> =
+            self.marks().filter(|(key, mark)| visible(key) && mark.hit_turn_arc(press.point, press.precision)).map(|(key, _)| key).collect();
+        if !turns.is_empty() {
+            return turns;
         }
         // A shorter stem superimposed on a longer one owns the shared
         // segment. The host chooses whether a span responds along its line.

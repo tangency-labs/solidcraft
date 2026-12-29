@@ -886,7 +886,7 @@ fn viewport_manipulation_marks_survive_a_scaled_view_without_hover() {
             ink: HandleInk::WorldX,
             style: HandleStyle::themed(&t),
         },
-        Mark::Turn { pivot: turn, arc, tangent: None, ink: HandleInk::WorldZ, style: HandleStyle::themed(&t) },
+        Mark::Turn { pivot: turn, arc, guide: Vec::new(), tangent: None, ink: HandleInk::WorldZ, style: HandleStyle::themed(&t) },
         Mark::Plane {
             pivot: pos2(464.0, 118.0),
             axes: [vec2(1.0, 0.0), vec2(0.0, -1.0)],
@@ -1018,6 +1018,7 @@ fn viewport_handle_style_draws_and_picks_all_arrowheads() {
             Mark::Turn {
                 pivot,
                 arc: vec![pivot + vec2(0.0, -40.0), pivot + vec2(29.0, -29.0), pivot + vec2(40.0, 0.0)],
+                guide: Vec::new(),
                 tangent: None,
                 ink: HandleInk::WorldZ,
                 style,
@@ -1085,7 +1086,8 @@ fn viewport_handle_style_draws_and_picks_all_arrowheads() {
             && circle.radius > tokens.space_14)));
 
     let zero_tip = pivot + vec2(40.0, 0.0);
-    let zero = Mark::Turn { pivot, arc: vec![zero_tip; 3], tangent: Some(vec2(0.0, 1.0)), ink: HandleInk::Neutral, style: default };
+    let zero =
+        Mark::Turn { pivot, arc: vec![zero_tip; 3], guide: Vec::new(), tangent: Some(vec2(0.0, 1.0)), ink: HandleInk::Neutral, style: default };
     assert_eq!(zero.grip(), Some(zero_tip));
     assert!(draw(&zero, false, None).iter().any(|s| matches!(s, Shape::Circle(c) if c.center != zero_tip && c.fill == Color32::BLACK)));
 
@@ -1113,8 +1115,8 @@ fn viewport_handle_style_rounds_caps_joins_and_short_guides() {
     let arc = vec![pivot, pos2(44.0, 47.0), pos2(50.0, 64.0)];
     let marks = [
         Mark::Span { pivot, end: pivot + vec2(2.0, 0.0), axis: vec2(1.0, 0.0), ink: HandleInk::Neutral, style },
-        Mark::Turn { pivot, arc: arc.clone(), tangent: None, ink: HandleInk::Neutral, style },
-        Mark::Turn { pivot, arc: vec![arc[2]], tangent: None, ink: HandleInk::Neutral, style },
+        Mark::Turn { pivot, arc: arc.clone(), guide: Vec::new(), tangent: None, ink: HandleInk::Neutral, style },
+        Mark::Turn { pivot, arc: vec![arc[2]], guide: Vec::new(), tangent: None, ink: HandleInk::Neutral, style },
         Mark::Plane { pivot, axes: [vec2(1.0, 0.0), vec2(0.0, 1.0)], inks: [HandleInk::Neutral; 2], style },
     ];
     let cx = context();
@@ -1207,7 +1209,7 @@ fn viewport_handle_style_layers_all_surface_casings_before_ink() {
 
 #[test]
 fn viewport_handle_style_hover_wraps_the_whole_mark_and_bounds_its_guide() {
-    use egui::{Color32, Rect, Shape, pos2, vec2};
+    use egui::{Color32, Rect, Shape, vec2};
     use manipulations::{HandleInk, HandleStyle, Mark};
 
     let cx = context();
@@ -1249,6 +1251,7 @@ fn viewport_handle_style_turn_uses_the_visible_approach_past_a_grazing_cusp() {
     let mark = Mark::Turn {
         pivot: pos2(60.0, 64.0),
         arc: vec![pos2(63.0, 64.0), pos2(88.0, 64.5), pos2(101.0, 64.9), tip],
+        guide: Vec::new(),
         tangent: Some(vec2(-0.2, 0.01)),
         ink: HandleInk::Neutral,
         style: HandleStyle::themed(&t),

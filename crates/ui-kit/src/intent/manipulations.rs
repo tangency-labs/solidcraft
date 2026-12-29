@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 pub enum Mark {
     Surface { pivot: Pos2, style: HandleStyle },
     Span { pivot: Pos2, end: Pos2, axis: Vec2, ink: HandleInk, style: HandleStyle },
-    Turn { pivot: Pos2, arc: Vec<Pos2>, tangent: Option<Vec2>, ink: HandleInk, style: HandleStyle },
+    Turn { pivot: Pos2, arc: Vec<Pos2>, guide: Vec<Pos2>, tangent: Option<Vec2>, ink: HandleInk, style: HandleStyle },
     Plane { pivot: Pos2, axes: [Vec2; 2], inks: [HandleInk; 2], style: HandleStyle },
 }
 
@@ -100,7 +100,7 @@ impl HandleStyle {
     pub fn paint_span_leader(self, p: &Painter, ends: [Pos2; 2]) {
         let t = Tokens::get();
         let ink = self.span_leader_ink(&t);
-        round_guide(p, ends, ink, self.casing(&t), t.space_3 * self.scale(), t.space_3 * self.scale());
+        round_guide(p, &ends, ink, self.casing(&t), t.space_3 * self.scale(), t.space_3 * self.scale());
     }
 
     pub fn span_leader_bounds(self, ends: [Pos2; 2]) -> Rect {
@@ -272,25 +272,25 @@ fn stroke_path(p: &Painter, points: &[Pos2], stroke: Stroke, caps: [bool; 2]) {
         }
     }
 }
-fn round_guide(p: &Painter, points: [Pos2; 2], ink: Stroke, casing: Stroke, dash: f32, gap: f32) {
+fn round_guide(p: &Painter, points: &[Pos2], ink: Stroke, casing: Stroke, dash: f32, gap: f32) {
     let border = visible_width(casing);
     let outer = Stroke::new(ink.width + 2.0 * border, casing.color);
     // Reserve room for the caps so guides still read as separate dashes.
-    let dashes = crate::dashed_line(&points, p.clip_rect(), ink, dash, gap + outer.width);
-    if border > 0.0 {
-        for shape in &dashes {
-            if let Shape::LineSegment { points, .. } = shape {
-                round_path(p, points, outer);
+    let dashes = crate::dashed_line(points, p.clip_rect(), ink, dash, gap + outer.width);
+    let draw = |stroke| {
+        for dash in &dashes {
+            match dash {
+                Shape::LineSegment { points, .. } => round_path(p, points, stroke),
+                Shape::Path(path) => round_path(p, &path.points, stroke),
+                _ => {}
             }
         }
+    };
+    if border > 0.0 {
+        draw(outer);
     }
-    for shape in dashes {
-        if let Shape::LineSegment { points, .. } = shape {
-            round_path(p, &points, ink);
-        }
-    }
+    draw(ink);
 }
-
 fn components(v: Vec2) -> [f64; 3] {
     [v.x.into(), v.y.into(), 0.0]
 }
@@ -352,6 +352,24 @@ impl Mark {
         self.hit_grip(point, precision) || self.head_bounds().any(|bounds| bounds.contains(point))
     }
 
+    /// Test the drawn Turn shaft independently of its primary grip and head.
+    pub fn hit_turn_arc(&self, point: Pos2, precision: PointerPrecision) -> bool {
+        let Self::Turn { arc, style, .. } = self else { return false };
+        let Some(grip) = self.grip() else { return false };
+        let t = Tokens::get();
+        let Some(arrow) = self.arrows(grip, HandleState::Idle, &t)[0] else { return false };
+        let reach = match precision {
+            PointerPrecision::Fine => t.space_8,
+            PointerPrecision::Coarse => t.space_12,
+        } * style.scale().max(1.0);
+        Self::turn_shaft(arc, grip, arrow, *style, &t).windows(2).any(|pair| {
+            let [from, to] = [pair[0], pair[1]];
+            let Some((length, unit)) = cad_geom::vector::length_and_unit(components(to - from)) else { return false };
+            let along = cad_geom::vector::dot(components(point - from), unit).clamp(0.0, length);
+            let projected = from + vec2(unit[0] as f32, unit[1] as f32) * along as f32;
+            separation(projected, point) <= reach
+        })
+    }
     pub fn grip_radius(&self, precision: PointerPrecision) -> f32 {
         let radius = hit_radius(precision) * self.style().scale().max(1.0);
         if let Self::Surface { style, .. } = self { radius.max(Self::surface_radius(*style, &Tokens::get())) } else { radius }
@@ -560,7 +578,7 @@ impl Mark {
                 if hover && moving.is_none() {
                     let Some(dir) = direction(*axis) else { return };
                     let range = dir * (t.space_24 * 4.5 * scale);
-                    round_guide(p, [*pivot - range, grip + range], Stroke::new(t.space_2, color), Stroke::NONE, t.space_2, t.space_4);
+                    round_guide(p, &[*pivot - range, grip + range], Stroke::new(t.space_2, color), Stroke::NONE, t.space_2, t.space_4);
                 }
                 if let Some(arrow) = a {
                     let short = Self::short_span(*pivot, *end, style, &t);
@@ -573,14 +591,18 @@ impl Mark {
                         let from = *end + clearance;
                         let to = back - clearance;
                         if cad_geom::vector::dot(components(to - from), components(dir)) > 0.0 {
-                            round_guide(p, [from, to], guide, arrow.casing, t.space_2 * scale, t.space_3 * scale);
+                            round_guide(p, &[from, to], guide, arrow.casing, t.space_2 * scale, t.space_3 * scale);
                         }
                     }
                     arrow.paint(p, &[neck, grip], (short && *end != *pivot).then_some([*pivot, *end]), color);
                 }
             }
-            Self::Turn { arc, ink, .. } => {
+            Self::Turn { arc, guide, ink, .. } => {
                 let color = style.color(*ink, state, &t);
+                if hover && moving.is_none() {
+                    let guide_ink = Stroke::new(t.space_10 * 0.13 * scale, color.gamma_multiply(0.74));
+                    round_guide(p, guide, guide_ink, Stroke::NONE, t.space_4 * scale, t.space_4 * scale);
+                }
                 if let Some(arrow) = a {
                     arrow.paint(p, &Self::turn_shaft(arc, grip, arrow, style, &t), None, color);
                 } else {

@@ -336,6 +336,39 @@ fn rest_height_moves_its_display_while_keeping_its_model_drag_axis() {
     }
 }
 #[test]
+fn rest_turn_arc_grab_preserves_the_angle_and_keeps_surface_grip_priority() {
+    use crate::viewport_manipulation::{Owner, Press};
+    use solidcraft_manipulation::Snap;
+    use solidcraft_ui_intent::{HostInstance, IntentQueue, PointerPrecision, manipulation::Candidate};
+    use solidcraft_ui_kit::manipulations::Mark;
+
+    let mut h = plate();
+    let made = h.app.run("plastic.rest", json!({"position": [40, 25, 10], "width": 6, "length": 16, "height": 2})).unwrap();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": made["name"]}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.settle();
+    let state = h.app.viewport.surface_placement.as_ref().unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let index = super::placement::State::index(state.controls(), &proj, state.view, super::placement::handle_style()).unwrap();
+    let (surface, centre) = index.marks().find(|(key, _)| key.operation.as_str() == super::POSITION).unwrap();
+    let (turn, mark) = index.marks().find(|(key, _)| key.operation.as_str() == super::ROTATE).unwrap();
+    let Mark::Turn { arc, guide, .. } = mark else { panic!("expected Turn") };
+    assert!(!guide.is_empty());
+    let press = |point| Press { view: state.view, point, precision: PointerPrecision::Fine, owner: Owner::Primary };
+    assert_eq!(index.hits(press(centre.grip().unwrap()), |_| true), vec![surface]);
+    assert!(!mark.hit_grip(arc[0], PointerPrecision::Fine));
+    assert_eq!(index.hits(press(arc[0]), |_| true), vec![turn]);
+
+    let queue = IntentQueue::new();
+    let sink = queue.sink(HostInstance::default());
+    let mut drag = index.begin(press(arc[0]), turn, 1, &sink, |_| true).unwrap();
+    let Candidate::Turn(start) = drag.update(&index, arc[0], Snap::Free).unwrap() else { panic!("expected Turn value") };
+    let Candidate::Turn(end) = drag.update(&index, arc[12], Snap::Free).unwrap() else { panic!("expected Turn value") };
+    assert!(start.abs() < 1e-6);
+    assert!((end - start).abs() > 0.2);
+    drag.cancel().unwrap();
+}
+#[test]
 fn rest_height_exact_and_drag_agree_and_cancel_rejects_late_input() {
     use solidcraft_ui_intent::{
         Act, HostInstance, Intent, NodeId, Phase, ValueData,

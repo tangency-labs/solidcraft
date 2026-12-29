@@ -619,7 +619,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         .flatten();
     if let Some(arc) = styled_arc {
         use solidcraft_ui_kit::manipulations::{HandleInk, Mark};
-        let mark = Mark::Turn { pivot: bs, arc, tangent: None, ink: HandleInk::Neutral, style: placement::handle_style() };
+        let mark = Mark::Turn { pivot: bs, arc, guide: Vec::new(), tangent: None, ink: HandleInk::Neutral, style: placement::handle_style() };
         let mut painter = painter.clone();
         painter.multiply_opacity(style.alpha);
         mark.paint(&painter, hovered, dragging.then_some(gs));
