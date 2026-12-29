@@ -24,6 +24,7 @@ pub static COMMANDS: &[CommandSpec] =
     &[CommandSpec::new("inspect.print_weight", "Estimate Print Weight", crate::checked!("inspect.print_weight", print_weight))
         .icon("measure")
         .noundo()
+        .read_only()
         .contract(&CONTRACT)
         .output(output_schema_for::<PrintWeight>)
         .params(

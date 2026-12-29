@@ -376,6 +376,8 @@ pub struct MenuState {
     /// What the Properties window measured (command, params, title) and the design it measured:
     /// the design changing measures it again.
     pub props_of: Option<crate::design_properties::Asked>,
+    /// The Properties window opens with its 3D print estimate unfolded, once it has measured.
+    pub props_unfold_print: bool,
     /// The viewport menu opened over something: it offers Select Other.
     pub over_geometry: bool,
     /// The plane under the cursor when the viewport menu opened: it offers a sketch on it.

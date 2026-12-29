@@ -275,6 +275,7 @@ pub fn close_object(app: &mut SolveApp) {
     app.menu.props_measuring = None;
     app.menu.props_follows = None;
     app.menu.props_of = None;
+    app.menu.props_unfold_print = false;
 }
 
 /// What the Properties window measured, and the design it measured.
@@ -504,6 +505,16 @@ pub fn open_selected(app: &mut SolveApp) {
         _ => ("component.properties", json!({"component": app.session.active_component})),
     };
     open_object(app, command, &params, String::new());
+}
+
+/// Estimate Print Weight (#36385): the window of the bodies or placements selected, else of the
+/// active component, with its 3D print estimate unfolded.
+pub fn open_print_estimate(app: &mut SolveApp) {
+    match selected_object(&app.session.selection) {
+        Some((command, params, fallback)) => open_object(app, command, &params, fallback),
+        None => open_selected(app),
+    }
+    app.menu.props_unfold_print = true;
 }
 
 /// A reply's 3 × 3 tensor, row by row.
@@ -786,6 +797,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         tr!(app, "ui.properties.inertia_unavailable").to_string(),
     );
     let printable = bodies.iter().any(|b| solid_figures(b).is_some());
+    let unfold_print = std::mem::take(&mut app.menu.props_unfold_print);
     let copy = shown_tensor(app, total).map(|t| tensor_text(&t));
     let copy_label = tr!(app, "ui.properties.copy_matrix").to_string();
     let copy_hint = tr!(app, "ui.properties.copy_value").to_string();
@@ -855,6 +867,10 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                 });
             }
             if printable {
+                if unfold_print {
+                    let section = ui.make_persistent_id("sc_props_print");
+                    ui.data_mut(|d| d.insert_persisted(section, true));
+                }
                 ui_kit::section(ui, "sc_props_print", tr!(app, "ui.print_weight.section"), false, |ui| {
                     copied |= show_print_weight(app, ui, &bodies, &copy_hint);
                 });
@@ -943,9 +959,10 @@ fn show_print_weight(app: &SolveApp, ui: &mut egui::Ui, bodies: &[Value], copy_h
 }
 
 /// A printed weight: filament is sold and weighed in grams, so kilograms, the usual mass unit,
-/// show as grams. Another unit is kept.
+/// show as grams, with more places for a part under a gram. Another unit is kept.
 fn print_mass(app: &SolveApp, grams: f64) -> String {
-    if app.preferences.mass_unit == "kg" { format!("{grams:.1} g") } else { crate::prefs::show_mass(app, grams) }
+    let in_grams = (app.preferences.mass_unit == "kg").then(|| crate::prefs::format_mass(grams, "g", 1).ok()).flatten();
+    in_grams.unwrap_or_else(|| crate::prefs::show_mass(app, grams))
 }
 
 /// Position and rotation of an occurrence, in its parent or in the world, and a copy of the
@@ -1063,6 +1080,29 @@ mod tests {
         h.app.menu.props = Some(("OpenTube".into(), open));
         h.frames(2);
         assert!(h.widget("3D print estimate").is_none());
+    }
+
+    /// Estimate Print Weight started from command search or a key shows its figure: the window,
+    /// unfolded, for the bodies selected or else the whole design. A tiny part still weighs something.
+    #[test]
+    fn estimate_print_weight_opens_properties_with_the_estimate_unfolded() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Cube"})).unwrap();
+        h.app.run("solid.box", json!({"length": 3, "width": 3, "height": 3, "body_name": "Dot", "operation": "new_body"})).unwrap();
+        h.frames(2);
+        h.app.start("inspect.print_weight");
+        h.frames(3);
+        // The cube's 3.88864 g, and 0.03348 g for the dot, 27 mm³ that are all wall.
+        assert!(h.widget("Estimated weight: ≈ 3.9 g").is_some());
+        // Folded by hand it stays folded while the window is open.
+        h.step(&json!({"click": {"handle": "dialog:section:3D print estimate"}})).unwrap();
+        h.frames(3);
+        assert!(h.widget("Estimated weight").is_none());
+
+        h.app.run("select.set", json!({"items": [solidcraft_engine::Sel::Body { name: "Dot".into() }]})).unwrap();
+        h.app.start("inspect.print_weight");
+        h.frames(3);
+        assert!(h.widget("Estimated weight: ≈ 0.033 g").is_some());
     }
 
     #[test]

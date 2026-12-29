@@ -4470,6 +4470,12 @@ impl SolveApp {
             design_properties::open_selected(self);
             return;
         }
+        // Started from command search or a key the user bound: the window with the estimate, as
+        // the figure alone would be thrown away (#36385).
+        if id == "inspect.print_weight" {
+            design_properties::open_print_estimate(self);
+            return;
+        }
         if id == "sketch.edit" {
             self.start_sketch_edit(opener);
             return;

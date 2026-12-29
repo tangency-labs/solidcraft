@@ -42,7 +42,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "inspect.print_weight",
-            reason: "it answers with a figure, which the Properties window shows too",
+            reason: "it opens the Properties window on its 3D print estimate",
         })
     },
 ];
