@@ -1015,7 +1015,7 @@ pub(crate) fn side_point(v: Option<&Value>, pk: &str, fk: &str) -> std::result::
 /// away from its weld.
 fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let Some((with, note)) = super::features::with_welded(s, p, "aligned") else { return align_as_given(s, p) };
-    let bodies: Vec<String> = p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let bodies = super::features::moved_body_names(s, p).unwrap_or_default();
     let target = p.get("to_face").and_then(vec3).or_else(|| p.get("to").and_then(|v| vec3(v).or_else(|| v.get("at").and_then(vec3))));
     if let Some(at) = target {
         let world = s.world_state()?;
@@ -1262,6 +1262,26 @@ pub(crate) fn take_align_picks(set: &mut Value) -> Result<[Option<AlignPick>; 2]
     Ok([side("from")?, side("to")?])
 }
 
+/// Forgets a picked point that is the one `old` stores (`timeline.inspect` prints `from` and `to`):
+/// sent back, it is the pick the side has, not a new bare point, which would face no way. That is
+/// when no pick in `set` differs, or when the side's stored way or plane comes back with the point,
+/// as in a whole printed definition with another side changed.
+pub(crate) fn keep_saved_align_points(old: &FeatureKind, before: &Value, set: &Value, picks: &mut [Option<AlignPick>; 2]) {
+    let FeatureKind::Align { from, to, .. } = old else { return };
+    let saved = |pick: &Option<AlignPick>, at: &Position| matches!(pick, Some(AlignPick::Point(v)) if matches!(side_point(Some(v), "from", "from_face"), Ok(SidePoint::Point(p)) if p.dist(at.0) < 1e-9));
+    let same = [saved(&picks[0], from), saved(&picks[1], to)];
+    let changed = picks.iter().zip(same).any(|(pick, same)| pick.is_some() && !same);
+    for ((pick, same), side) in picks.iter_mut().zip(same).zip(["from", "to"]) {
+        let way_back = ["normal", "plane"].iter().any(|k| {
+            let key = format!("{side}_{k}");
+            set.get(&key).is_some_and(|v| !v.is_null() && before.get(&key) == Some(v))
+        });
+        if same && (!changed || way_back) {
+            *pick = None;
+        }
+    }
+}
+
 /// The keys of an Align's `timeline.edit` besides its picks that decide the stored ways again.
 pub(crate) const ALIGN_WAY_KEYS: [&str; 5] = ["from_plane", "to_plane", "from_frame", "to_frame", "flip"];
 
@@ -1270,7 +1290,7 @@ pub(crate) const ALIGN_WAY_KEYS: [&str; 5] = ["from_plane", "to_plane", "from_fr
 /// out again ([`mate_ways`]), so none is left from an old pick, plane or frame. A side not picked
 /// again keeps its stored way; one that was stored as the exact opposite of the side picked again
 /// may have been taken from it, so then the new pick must face as the old one did, or both sides
-/// are asked for. `flip` with no side that faces a way is refused. An edit of an Align from an
+/// are asked for; a side `sent` as its saved point counts as given. `flip` with no side that faces a way is refused. An edit of an Align from an
 /// older design takes this build's reading of `flip` (`flip_moves_only` is cleared).
 pub(crate) fn repick_align(
     s: &Session,
@@ -1279,6 +1299,7 @@ pub(crate) fn repick_align(
     old: &FeatureKind,
     new: &mut FeatureKind,
     picks: [Option<AlignPick>; 2],
+    sent: [bool; 2],
 ) -> Result<()> {
     let cmd = "timeline.edit";
     let (
@@ -1332,13 +1353,13 @@ pub(crate) fn repick_align(
         (*at, *mine) = (Position(p), n);
         Ok(())
     };
-    let given_to = to_pick.is_some();
+    let [given_from, given_to] = sent;
     if let Some(v) = &from_pick {
         repick(v, "from", from_plane.is_some() || from_frame.is_some(), from, &mut from_way, way(was_from), way(was_to), given_to)?;
     }
     if let Some(v) = &to_pick {
         let custom = matches!(to_plane, Some(solidcraft_doc::PlaneRef::Custom { .. }));
-        repick(v, "to", (to_plane.is_some() && !custom) || to_frame.is_some(), to, &mut to_way, way(was_to), way(was_from), from_pick.is_some())?;
+        repick(v, "to", (to_plane.is_some() && !custom) || to_frame.is_some(), to, &mut to_way, way(was_to), way(was_from), given_from)?;
         let on_mesh = matches!(v, AlignPick::Face(f) if vec3(f).is_some_and(|fp| face_pick(&st, fp).is_none()));
         let face = (matches!(v, AlignPick::Face(_)) && !on_mesh).then_some(to.0).zip(to_way);
         *to_plane = face_plane(None, face);

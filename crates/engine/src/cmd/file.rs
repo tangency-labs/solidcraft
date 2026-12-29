@@ -937,14 +937,15 @@ fn add_step_bytes(
             Err(why) => not_rebuilt = Some(format!("the feature history was not rebuilt, so the file's solids were imported instead: {why}")),
         }
     }
-    let mut sf = match solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index) {
-        Ok(sf) => sf,
-        // A FreeCAD file with no solid or surface to import, only sketches (#26882).
-        Err(e) => match solidcraft_io::is_freecad_path(path).then(|| solidcraft_io::native_cad_shapeless_sketches(bytes, path)).flatten() {
-            Some(sketches) => return add_sketches_alone(s, path, name, options, sketches, bytes),
-            None => return Err(EngineError::Other(format!("{path}: {e}"))),
-        },
-    };
+    let mut sf =
+        match solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index, Default::default()) {
+            Ok(sf) => sf,
+            // A FreeCAD file with no solid or surface to import, only sketches (#26882).
+            Err(e) => match solidcraft_io::is_freecad_path(path).then(|| solidcraft_io::native_cad_shapeless_sketches(bytes, path)).flatten() {
+                Some(sketches) => return add_sketches_alone(s, path, name, options, sketches, bytes),
+                None => return Err(EngineError::Other(format!("{path}: {e}"))),
+            },
+        };
     let freecad_history = not_rebuilt.is_some();
     sf.warnings.splice(0..0, not_rebuilt);
     *file_names = super::component_link::file_names(&sf.import, options.names, options.flatten);
@@ -2317,7 +2318,8 @@ impl KicadPaths {
             .map(|extension| board.with_extension(extension).to_string_lossy().into_owned())
             .find(|path| solidcraft_io::vfs::is_file(path));
         let bytes = project.map(|project| {
-            solidcraft_io::vfs::check_design_path(&project, Some(board_path)).and_then(|()| solidcraft_io::vfs::read(&project, 16 << 20))
+            solidcraft_io::vfs::check_design_path(&project, Some(board_path))
+                .and_then(|()| solidcraft_io::vfs::optional(|| solidcraft_io::vfs::read(&project, 16 << 20)))
         });
         Self { project: bytes.and_then(std::result::Result::ok).map(|bytes| kicad_project_variables_of(&bytes)).unwrap_or_default(), ..self.clone() }
     }
@@ -2508,7 +2510,9 @@ fn kicad_configured_variables() -> Vec<(String, String)> {
         versions.push((0, 0, root));
         let mut variables: Vec<(String, String)> = Vec::new();
         for (_, _, dir) in versions {
-            let Ok(bytes) = solidcraft_io::vfs::read(&dir.join("kicad_common.json").to_string_lossy(), 16 << 20) else { continue };
+            let settings = dir.join("kicad_common.json");
+            let read = || solidcraft_io::vfs::read(&settings.to_string_lossy(), 16 << 20);
+            let Ok(bytes) = solidcraft_io::vfs::optional(read) else { continue };
             for (key, value) in kicad_variables_of(&bytes) {
                 if !variables.iter().any(|(name, _)| name.eq_ignore_ascii_case(&key)) {
                     variables.push((key, value));
@@ -2944,8 +2948,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if saved.is_none() && !rebuild {
         linked.extend(super::open_saved_model::stored_sketches_differing(&opened));
     }
-    let (reply, as_saved) = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
-    super::component_link::settle_old_links(s);
+    let (mut reply, as_saved) = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
+    if let Some(warning) = super::component_link::settle_old_links(s) {
+        match reply.get_mut("warnings").and_then(Value::as_array_mut) {
+            Some(warnings) => warnings.push(json!(warning)),
+            None => reply["warnings"] = json!([warning]),
+        }
+    }
     if let Some(keep) = keep.filter(|_| as_saved) {
         keep.write(s);
     }
@@ -3134,9 +3143,10 @@ impl KeepOpened {
     /// end: the open does not wait for it. The caller asks only when no body came out otherwise
     /// than the file has it ([`opened_design`]), or the next open would not say so. And only when
     /// the open left the design as it was read: one that changed it (a rebuild that differs from the file's stale model keeps the saved
-    /// bodies in new features, an unsaved change) is opened as before the next time.
+    /// bodies in new features, an unsaved change) is opened as before the next time. So is one
+    /// that left a step to undo (the saved bodies, where a step that failed then builds now).
     pub(super) fn write(self, s: &Session) {
-        if s.is_dirty() {
+        if s.is_dirty() || !s.undo.is_empty() {
             return;
         }
         let pending = self.pending;
@@ -7640,13 +7650,13 @@ fn export_mjcf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
 fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.save_mesh";
     let path = path_arg(p, cmd)?;
+    let stl = if bool_(p, "ascii").unwrap_or(false) { Format::STL_ASCII } else { Format::STL_BINARY };
     let format = match str_(p, "format").map(str::to_ascii_lowercase).as_deref() {
         None => match std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
             Some("3mf") => Format::THREE_MF,
-            _ => Format::STL_BINARY,
+            _ => stl,
         },
-        Some("stl") if bool_(p, "ascii").unwrap_or(false) => Format::STL_ASCII,
-        Some("stl") => Format::STL_BINARY,
+        Some("stl") => stl,
         Some("3mf") => Format::THREE_MF,
         Some("3mf-tagged") => Format::THREE_MF_TAGGED,
         Some(other) => return Err(bad(cmd, format!("unknown mesh format `{other}` (stl, 3mf, 3mf-tagged)"))),
@@ -8989,6 +8999,24 @@ Shape { geometry Box { size 2 2 2 } }",
         let reply = s.execute("file.export", &json!({"path": out})).unwrap();
         assert!(out.is_file(), "the export writes the file: {reply}");
         assert!(!reply.to_string().contains("could not be checked"), "{reply}");
+    }
+
+    /// `ascii: true` counts for every STL Save As Mesh writes, also where the format comes from
+    /// the path and not from `format`.
+    #[test]
+    fn save_mesh_writes_ascii_stl_when_the_format_comes_from_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        for name in ["part.stl", "part"] {
+            let path = dir.path().join(name);
+            let reply = s.execute("file.save_mesh", &json!({"path": path, "ascii": true})).unwrap();
+            assert_eq!(reply["format"], "StlAscii", "{name}: {reply}");
+            assert!(std::fs::read(&path).unwrap().starts_with(b"solid "), "{name} is ASCII");
+        }
+        let path = dir.path().join("part.3mf");
+        let reply = s.execute("file.save_mesh", &json!({"path": path, "ascii": true})).unwrap();
+        assert_eq!(reply["format"], "ThreeMf", "{reply}");
     }
 
     /// `solids: face` writes one named ASCII STL solid per B-rep face, named by the face's

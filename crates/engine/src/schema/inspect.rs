@@ -1503,7 +1503,7 @@ impl<'de> Deserialize<'de> for MeasureParams {
         if ["body", "bodies"].iter().all(|k| value.get(k).is_some_and(|v| !v.is_null())) {
             return Err(D::Error::custom(whole(MEASURE_BODY_AND_BODIES)));
         }
-        serde_path_to_error::deserialize(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -2118,7 +2118,8 @@ pub struct SketchInspected {
     pub constraints: Vec<SketchConstraint>,
     pub profiles: Vec<SketchProfile>,
     /// Planar closed loops the 3D sketch curves take part in, in planes of their own (#741):
-    /// each has `index`, `area_mm2`, `plane` (origin and unit normal), `centroid`, `curves`, `holes`.
+    /// each has `index`, `area_mm2`, `plane` (origin and unit normal), `centroid`, `curves`, `holes`;
+    /// then the closed loops that lie in no plane (#34059), each `index`, `planar: false`, `curves`.
     #[schemars(with = "Vec<Map<String, Value>>")]
     pub profiles_3d: Vec<Value>,
     /// Links to geometry outside the sketch (projections, intersections, includes), as saved.
