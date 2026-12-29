@@ -2199,7 +2199,9 @@ fn a_line_is_read_at_the_speed_its_direction_gives() {
     let rod = cylinder(v(1.0, 2.0, 3.0), v(1.0, 1.0, 0.5), 2.0, 5.0).unwrap();
     for (what, body, volume, area) in [("a block", block(), 400.0, 360.0), ("a cylinder", rod, 20.0 * PI, 28.0 * PI)] {
         let written = to_neutral(&body).unwrap();
-        let speeds: [(&str, fn(f64) -> f64); 3] = [("its edge's length", |length| length), ("a thousandth", |_| 0.001), ("250", |_| 250.0)];
+        // The square of the last two is not finite or nothing.
+        let speeds: [(&str, fn(f64) -> f64); 5] =
+            [("its edge's length", |length| length), ("a thousandth", |_| 0.001), ("250", |_| 250.0), ("1e200", |_| 1e200), ("1e-200", |_| 1e-200)];
         for (speed, of) in speeds {
             for (unit, mm) in [(model::LengthUnit::Millimetre, 1.0), (model::LengthUnit::Centimetre, 10.0)] {
                 let what = format!("{what} in {unit:?}, its lines at {speed}");
@@ -2227,6 +2229,62 @@ fn a_line_is_read_at_the_speed_its_direction_gives() {
                 close(&format!("{what}: volume"), mass.volume, volume, 1.0 + area);
                 close(&format!("{what}: area"), mass.area, area, 1.0 + area);
             }
+        }
+    }
+}
+
+/// The straight wire edges of [`with_wires`] by their vertices alone: a line's speed says nothing.
+#[test]
+fn a_wire_on_a_line_without_its_parameters_lies_between_its_vertices() {
+    let body = with_wires(&flat_sheet(), 0);
+    let written = to_neutral(&body).unwrap();
+    for by in [1.0, 250.0, 1e200, 1e-200] {
+        let what = format!("wires on lines at {by}");
+        let mut given = written.clone();
+        let m = &mut given.model;
+        let wires: Vec<_> = m.shells.iter().flat_map(|s| s.wire_edges.clone()).collect();
+        let mut lines = 0;
+        for edge in m.edges.iter_mut().filter(|e| wires.contains(&e.id)) {
+            let model::EdgeCarrier::Bounded { curve, .. } = &edge.carrier else { panic!("a bounded edge") };
+            let curve = curve.clone();
+            let on = m.curves.iter_mut().find(|c| c.id == curve).expect("the edge's curve");
+            let model::CurveCarrier::Line { direction, .. } = &mut on.carrier else { continue };
+            *direction = direction.map(|x| x * by);
+            edge.carrier = model::EdgeCarrier::Curve(curve);
+            lines += 1;
+        }
+        assert_eq!(lines, 2, "{what}: the one on the faces and the one after the arc");
+        let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: {e}"));
+        wires_crossed(&what, &body, &back);
+    }
+}
+
+/// A line whose ends or parameter leave the finite numbers is refused, on faces and as a wire.
+#[test]
+fn a_line_that_is_not_finite_is_refused_by_name() {
+    let written = to_neutral(&with_wires(&flat_sheet(), 0)).unwrap();
+    let wires: Vec<_> = written.model.shells.iter().flat_map(|s| s.wire_edges.clone()).collect();
+    for wire in [false, true] {
+        for (what, speed, interval) in [("ends beyond every number", 1e308, None), ("a parameter that hardly runs", 1.0, Some([0.0, 1e-310]))] {
+            let mut given = written.clone();
+            let m = &mut given.model;
+            let (edge, line) = m
+                .edges
+                .iter_mut()
+                .filter(|e| wires.contains(&e.id) == wire)
+                .find_map(|e| {
+                    let model::EdgeCarrier::Bounded { curve, .. } = &e.carrier else { return None };
+                    let line = m.curves.iter().position(|c| c.id == *curve && matches!(c.carrier, model::CurveCarrier::Line { .. }))?;
+                    Some((e, line))
+                })
+                .expect("a straight edge");
+            let model::EdgeCarrier::Bounded { interval: on, .. } = &mut edge.carrier else { panic!("a bounded edge") };
+            *on = interval.unwrap_or(*on);
+            let model::CurveCarrier::Line { direction, .. } = &mut m.curves[line].carrier else { panic!("a line") };
+            *direction = direction.map(|x| x * speed);
+            let id = edge.id.clone();
+            let e = from_neutral(&given).map(|_| ()).expect_err(what).to_string();
+            assert!(e.contains(&id) && e.contains("which is not finite"), "{what}, a wire: {wire}: {e}");
         }
     }
 }
