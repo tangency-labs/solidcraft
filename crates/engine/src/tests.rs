@@ -1482,6 +1482,24 @@ pub(crate) mod doc_copies {
     }
 }
 
+/// Counts the model states searched for the bodies a feature made ([`crate::made_in`]).
+pub(crate) mod made_bodies_read {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 /// How many exact edge lengths this thread worked out for Measure (`cmd::measure_sel::body_edge_len`).
 pub(crate) mod exact_edge_lengths {
     use std::cell::Cell;
@@ -3404,6 +3422,7 @@ mod graze_corner_intersect_saved;
 mod graze_side_saved;
 mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
+mod held_body_names;
 mod hole_across_two_breaks_saved;
 mod hole_touches_bore_saved;
 mod hollow_ball_trimmed_block_saved;
