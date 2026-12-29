@@ -8078,4 +8078,10 @@ fn the_quarter_turn_button_adds_90_degrees_to_the_angle() {
     assert_eq!(quarter_turn("269.99999 deg"), "359.99999 deg");
     assert_eq!(quarter_turn("tilt + 0.00001 deg"), "tilt + 0.00001 deg + 90 deg");
     assert_eq!(quarter_turn("2 * + 90 deg"), "2 * + 90 deg + 90 deg");
+    assert_eq!(quarter_turn("2 * + 30 deg"), "2 * + 30 deg + 90 deg");
+    let mut typed = "12.34567".to_string();
+    for _ in 0..4 {
+        typed = quarter_turn(&typed);
+    }
+    assert_eq!(typed, "12.34567 deg");
 }
