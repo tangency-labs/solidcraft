@@ -1827,6 +1827,69 @@ fn a_thin_ring_with_one_long_outer_arc_is_not_turned_over() {
     assert!(solid.turned.is_empty(), "the face keeps its side: {:?}", solid.turned);
 }
 
+/// A plane face, 100 mm square, with a slit as an inner bound: out along `curve` over `[t0, t1]` on
+/// one edge and back along the same curve on another. With `outer` false the slit is the face's
+/// only bound. Returns the assembly and the face.
+fn plane_with_a_slit(curve: &BCurve, [t0, t1]: [f64; 2], outer: bool) -> (Assembly<'static>, usize) {
+    let mut asm = Assembly::new(1e-6, None);
+    let mut loops = Vec::new();
+    if outer {
+        let corners = [[-50.0, -50.0, 0.0], [50.0, -50.0, 0.0], [50.0, 50.0, 0.0], [-50.0, 50.0, 0.0]];
+        let v = corners.map(|p| asm.add_vertex(p).unwrap());
+        let side = |k: usize| {
+            let n = (k + 1) % 4;
+            asm.add_edge(10 + k as u64, BCurve::Line { start: corners[k], end: corners[n] }, [0.0, 1.0], [v[k], v[n]]).unwrap()
+        };
+        loops.push(Bound::Edges((0..4).map(side).collect()));
+    }
+    let eval = crate::kernel::CurveEval::new(curve).unwrap();
+    let [a, b] = [t0, t1].map(|t| {
+        let p = eval.point(t).unwrap();
+        asm.add_vertex([p.x, p.y, p.z]).unwrap()
+    });
+    let (out, along) = asm.add_edge(1, curve.clone(), [t0, t1], [a, b]).unwrap();
+    let (back, along_back) = asm.add_edge(2, curve.clone(), [t0, t1], [a, b]).unwrap();
+    assert_ne!(out, back, "two edges on one curve");
+    loops.push(Bound::Edges(vec![(out, along), (back, !along_back)]));
+    let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let face = asm.add_face(1, plane, loops, Some(0), true).unwrap();
+    (asm, face as usize)
+}
+
+/// #17740: a loop is turned only where the sign of its area is proved. A slit, out along a line or
+/// an arc on one edge and back along it on another, encloses nothing: its area comes out as
+/// rounding of either sign, which says nothing of the way it runs. Whichever way the slit lies,
+/// it is kept as written: as an inner bound (one run counter-clockwise is turned round) and as a
+/// face's only bound (one run clockwise turns the face over).
+#[test]
+fn a_loop_that_encloses_nothing_is_not_turned() {
+    let mut curves = Vec::new();
+    for k in 0..16 {
+        let (sin, cos) = det::sin_cos(0.1 + 0.37 * f64::from(k));
+        let [x, y] = [3.0 + 0.7 * f64::from(k), 1.0 - 0.9 * f64::from(k)];
+        curves.push((BCurve::Line { start: [x, y, 0.0], end: [x + 11.0 * cos, y + 11.0 * sin, 0.0] }, [0.0, 1.0]));
+        let frame = Frame { origin: [x, y, 0.0], x_axis: [cos, sin, 0.0], y_axis: [-sin, cos, 0.0] };
+        curves.push((BCurve::Circle { frame, radius: 7.3 }, [0.2, 1.9]));
+    }
+    let (mut inner_turned, mut faces_turned) = (Vec::new(), Vec::new());
+    for (i, (curve, interval)) in curves.iter().enumerate() {
+        let (mut asm, face) = plane_with_a_slit(curve, *interval, true);
+        let written = asm.faces[face].loops.clone();
+        let (.., turned, _) = asm.face_pcurves(face).unwrap();
+        assert!(!turned, "slit {i}: the square runs counter-clockwise");
+        if asm.inner_loops_turned != 0 || asm.faces[face].loops != written {
+            inner_turned.push(i);
+        }
+        let (mut asm, face) = plane_with_a_slit(curve, *interval, false);
+        let written = asm.faces[face].loops.clone();
+        let (.., turned, _) = asm.face_pcurves(face).unwrap();
+        if turned || asm.faces[face].loops != written {
+            faces_turned.push(i);
+        }
+    }
+    assert_eq!((inner_turned, faces_turned), (vec![], vec![]), "slits turned as inner bounds, and as a face's only bound");
+}
+
 /// A ball of radius 10 about the origin cut flat at x = 6 (#25090), its flat face holed by a
 /// polygon of `sides` chords of the circle of radius 2 about the flat's centre: the sphere face is
 /// all of the sphere but the cap past the cut, its one loop the cut's circle run clockwise about
