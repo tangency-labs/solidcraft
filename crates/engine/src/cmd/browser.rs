@@ -4331,29 +4331,6 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
     // A piece a join split off is still its first piece's feature's body, but its name is kept on
     // the join (#30840).
     let fid = join_piece_owner(s, &st, &old).unwrap_or(maker);
-    // The pieces an operation split off it and named after it (`Body1 (1)`, numbered after its
-    // name) follow it (decision 34): each is renamed after the new name in turn, as a rename of
-    // its own, so what uses it follows too. A piece is a body a later feature made of it: none
-    // of the bodies its own feature made (a frame's members, a STEP file's solids that share a
-    // label), nor a copy (a pattern's or mirror's, named after its source) or an import's. A
-    // piece the user renamed has a name of its own and is not one of them.
-    let made_with_it = |n: &str| s.model.result(fid).is_some_and(|r| r.state.body(n).is_some());
-    let copies = |f: u64| {
-        s.doc.feature(f).is_none_or(|f| {
-            matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } | FeatureKind::Import { .. } | FeatureKind::FrameMember { .. })
-        })
-    };
-    let pieces: Vec<(String, String)> = if !move_removed {
-        // A body moved aside (a removed body giving its name up) or renamed in a batch: its
-        // pieces keep theirs.
-        Vec::new()
-    } else {
-        st.bodies
-            .iter()
-            .filter(|b| b.name != old && !made_with_it(&b.name) && !copies(b.feature))
-            .filter_map(|b| split_piece_number(&old, &b.name).map(|k| (b.name.clone(), format!("{name} ({k})"))))
-            .collect()
-    };
     let pairs = vec![(old.clone(), name.to_string())];
     let renames = BTreeMap::from([(old.clone(), name.to_string())]);
     apply_feature_body_renames(s, cmd, fid, &pairs, &renames, &st)?;
@@ -4365,37 +4342,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
         // own: the selection and the hidden and locked bodies follow it here.
         s.refresh_from(&previous, false);
     }
-    if !pieces.is_empty() {
-        // The body's own rename first, then each piece's against the model it leaves; undo and
-        // redo follow them all as one (`remember_body_rename_chain`).
-        s.refresh_from(&previous, false);
-        let mut chain = vec![(old.clone(), name.to_string())];
-        for (piece, target) in pieces {
-            let free = s.model.state().body(&target).is_none();
-            if free && s.model.state().body(&piece).is_some() {
-                let before = s.doc.clone();
-                rename_one(s, cmd, &piece, &target, false)?;
-                s.refresh_from(&before, false);
-                chain.push((piece, target));
-            }
-        }
-        // A canvas the body's rename left on its old name, on a face a piece took, follows too. That
-        // builds nothing differently: the results stand for the design it makes.
-        if s.doc.canvases_on_body(&old) {
-            s.doc_mut().rename_canvas_body_everywhere(&old, name);
-            let doc = s.doc.clone();
-            s.model.refingerprint(&doc);
-        }
-        s.remember_body_rename_chain(&previous, chain);
-    }
     Ok(BodyRenamed { body: old, name: name.to_string(), renamed: Vec::new(), param_warnings: Vec::new() })
-}
-
-/// The number `k` of a split's piece named after body `body` (`Body1 (1)` of `Body1`): `None` for
-/// any other name.
-fn split_piece_number(body: &str, name: &str) -> Option<u32> {
-    let rest = name.strip_prefix(body)?.strip_prefix(" (")?.strip_suffix(')')?;
-    (!rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit())).then(|| rest.parse().ok()).flatten()
 }
 
 /// Batch version of [`rename_one`] for `component.relink` (`names: "sync"`, `move_removed = false`)
@@ -7150,12 +7097,8 @@ mod tests {
         assert!(fresh.model.results.iter().all(|r| r.error.is_none()), "the remove also works after a full evaluation");
     }
 
-    /// #3510: each piece of a split can be renamed on its own.
-    ///
-    /// Test change (decision 34): renaming the split body renamed it alone, and the other piece
-    /// kept `Top (1)`. A piece named after its body now follows the body's rename, whichever
-    /// operation split it off: `Top` to `Upper` makes the other piece `Upper (1)`, and the move
-    /// that uses it follows. A piece the user renames (`Lower`) keeps that name.
+    /// #3510: each piece of a split is renamed on its own. Renaming the split body leaves the
+    /// other piece, and the features that use it, as they were.
     #[test]
     fn split_pieces_are_renamed_on_their_own() {
         let ok = |s: &Session| s.model.results.iter().all(|r| r.error.is_none());
@@ -7165,16 +7108,13 @@ mod tests {
         assert_eq!(names(&s), vec!["Top", "Top (1)"]);
         run(&mut s, "solid.move", json!({"bodies": ["Top (1)"], "translate": [0, 0, -5]}));
         run(&mut s, "body.rename", json!({"body": "Top", "name": "Upper"}));
-        assert_eq!(names(&s), vec!["Upper", "Upper (1)"]);
-        assert!(ok(&s), "the move follows the other piece");
-        run(&mut s, "body.rename", json!({"body": "Upper (1)", "name": "Lower"}));
+        assert_eq!(names(&s), vec!["Upper", "Top (1)"]);
+        assert!(ok(&s), "the move still finds the other piece");
+        run(&mut s, "body.rename", json!({"body": "Top (1)", "name": "Lower"}));
         assert_eq!(names(&s), vec!["Upper", "Lower"]);
         assert!(ok(&s), "the move follows the renamed piece");
-        run(&mut s, "body.rename", json!({"body": "Upper", "name": "Top"}));
-        assert_eq!(names(&s), vec!["Top", "Lower"], "a piece the user renamed keeps its name");
         run(&mut s, "edit.undo", json!({}));
-        run(&mut s, "edit.undo", json!({}));
-        assert_eq!(names(&s), vec!["Upper", "Upper (1)"]);
+        assert_eq!(names(&s), vec!["Upper", "Top (1)"]);
     }
 
     /// Renaming one half of a split leaves the other half's name, also once a later feature

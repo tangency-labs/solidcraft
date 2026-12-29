@@ -77,7 +77,6 @@ crates/engine/src/cmd/browser.rs::a_windows_refused_cut_is_tried_again_beside_th
 crates/engine/src/cmd/browser.rs::body_repair_covers_bad_gap_and_unlocks_boolean_join D11 on solidcore the part failed the check (the import said it needed repair) until Repair's bad-gap step...
 crates/engine/src/cmd/browser.rs::body_repair_partial_keeps_warning_and_needs_repair_until_resolved D11 on solidcore the part failed the check
 crates/engine/src/cmd/browser.rs::repair_part_patches_a_six_sided_hole_of_spline_edges unknown scx fills the hole with one patch where main puts one to each corner; closed, and the volume held as before
-crates/engine/src/cmd/browser.rs::split_pieces_are_renamed_on_their_own D34 renaming the split body renamed it alone, and the other piece kept Top (1)
 crates/engine/src/cmd/clearance_tests.rs::a_review_of_bodies_of_cubic_metres_opens_again unknown a save writes the kernel's stamp into the file and not into the open design
 crates/engine/src/cmd/component_clone_tests.rs::a_copied_import_that_needs_repair_is_the_same_body D153 scx models on main's block as read, so the part is one scx's check fails (a pocket beside its face, LoopNotNested)
 crates/engine/src/cmd/component_link.rs::linked_design_preserves_needs_repair_defects_on_insert_update_and_reload D11 on solidcore the part failed the check, so the link carried its needs_repair defect and warning until...
@@ -177,7 +176,6 @@ crates/engine/src/cmd/sheet_dxf_tests.rs::byte_regressions D42 these 54 outputs 
 crates/engine/src/cmd/sheet_recognize_tests.rs::a_drawn_box_names_all_its_corners_at_once unknown a ball corner is a sphere, not a torus face
 crates/engine/src/cmd/sheet_recognize_tests.rs::a_rim_a_slightly_tilted_plane_cuts_in_a_rolled_tube_keeps_its_curve unknown the summary gives the crests as arcs, which the test did not read; the rise asked for is the same
 crates/engine/src/cmd/sketch_canvas.rs::a_canvas_on_a_piece_a_join_splits_off_stays_on_it_through_a_rename_of_the_body PF2957 the piece was split off by shrinking the cylinder to d = 40, where it touched the slab along a line alone...
-crates/engine/src/cmd/sketch_canvas.rs::a_canvas_on_a_split_off_piece_stays_on_it_through_a_body_rename D34 the piece split off kept its name (Plate (1)) and only the canvas on the renamed body changed
 crates/engine/src/cmd/sketch_canvas.rs::canvases_on_a_primitive_face_stay_when_the_body_changes_beside_it unknown 6, not solidcore's 7
 crates/engine/src/cmd/sketch_import.rs::arcs_land_on_their_centre_radius_and_plane D113 an ARC from an angle to itself has no length and is left out by name, where main read a circle
 crates/engine/src/cmd/sketch_modify_tests.rs::an_outline_turning_sharply_beside_its_end_saved_built_keeps_its_body unknown the outline builds, with the volume of the closed form
@@ -229,7 +227,6 @@ crates/engine/src/tests.rs::fillet_fit_reduce_keeps_the_radius_where_it_fits D39
 crates/engine/src/tests.rs::fillet_fit_reduce_uses_the_largest_radius_that_fits D39 the edges too large were the 14 x 6 x 10 box's four uprights at 3.5, reduced to 3, the box then widened to 8
 crates/engine/src/tests.rs::fillet_fit_taper_follows_the_room_along_the_edge PF5378+PF5401 against the wall R3 was asserted refused and tapered down to 1.8 mm
 crates/engine/src/tests.rs::issue_32976_variable_fillet_on_crossing_cylinders_knife_edge unknown the picked chain is refused with scx's own reason
-crates/engine/src/tests.rs::renaming_a_split_body_evaluates_nothing D34 the split's other piece kept its name (Caisson (1))
 crates/engine/src/tests/ball_corner_delete_saved.rs::a_round_deleted_beside_a_round_by_0_70_0_rebuilds_closed D97 the message says the rebuild could not be verified; the rebuilt volume is as before
 crates/engine/src/tests/ball_post_rim_round_saved.rs::a_rim_round_0_71_0_built_whole_beside_a_post_rebuilds_and_follows_its_radius D144 the part's own five faces, without the seam's splits
 crates/engine/src/tests/balls_off_their_seam_saved.rs::a_ball_with_a_hole_edge_beside_its_pole_saved_by_0_71_0_comes_out_whole unknown scx cannot read the wrong saved ball and says so; the ball is rebuilt whole at once, its volume integrated from the sizes

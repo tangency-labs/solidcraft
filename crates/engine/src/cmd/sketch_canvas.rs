@@ -1063,11 +1063,8 @@ mod tests {
         check(&s, "Board", 14.0);
     }
 
-    /// A body cut in two keeps a canvas on each piece when the body is renamed.
-    ///
-    /// Test change (decision 34): the piece split off kept its name (`Plate (1)`) and only the
-    /// canvas on the renamed body changed. A piece named after its body now follows the body's
-    /// rename (`Board (1)`), so both canvases are on `Board` and each stays on its face.
+    /// A body cut in two keeps a canvas on each piece when the body is renamed: the piece split off
+    /// keeps its name, and its canvas stays on it.
     #[test]
     fn a_canvas_on_a_split_off_piece_stays_on_it_through_a_body_rename() {
         let mut s = Session::default();
@@ -1095,9 +1092,7 @@ mod tests {
         let on = |body: &str| {
             s.doc.canvases.iter().filter(|c| solidcraft_doc::face_anchor::plane_face_anchor(&c.plane).unwrap().target.body == body).count()
         };
-        assert_eq!((on("Board"), on("Plate")), (2, 0), "both canvases follow the body and its piece");
-        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
-        assert!(names.iter().any(|n| n == "Board (1)"), "the piece follows the rename: {names:?}");
+        assert_eq!((on("Board"), on("Plate")), (1, 1), "only the canvas on the renamed body itself changes");
         s.execute("edit.undo", &json!({})).unwrap();
         check(&s);
         s.execute("edit.redo", &json!({})).unwrap();

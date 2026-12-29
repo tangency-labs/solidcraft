@@ -21180,11 +21180,8 @@ fn a_rename_to_the_name_a_failed_feature_asks_for_builds_it_again() {
 }
 
 /// #12657: renaming a body that a split cut in two, after many features changed it, evaluates
-/// nothing, and the model is the one evaluating the renamed design gives. Undo and redo do the
-/// same.
-///
-/// Test change (decision 34): the split's other piece kept its name (`Caisson (1)`); a piece named
-/// after its body now follows the body's rename, so it is `Haut (1)`, still without evaluating.
+/// nothing: the split's other piece (`Caisson (1)`) keeps its name, which the split stores, so
+/// the model is the one evaluating the renamed design gives. Undo and redo do the same.
 #[test]
 fn renaming_a_split_body_evaluates_nothing() {
     let mut s = Session::default();
@@ -21209,7 +21206,11 @@ fn renaming_a_split_body_evaluates_nothing() {
     run(&mut s, "body.rename", json!({"body": "Caisson", "name": "Haut"}));
     assert_eq!(s.evaluations, 0, "a rename evaluates nothing");
     let after = looks(&s.model.state());
-    assert!(after.iter().any(|b| b.0 == "Haut") && after.iter().any(|b| b.0 == "Haut (1)"), "{:?}", after.iter().map(|b| &b.0).collect::<Vec<_>>());
+    assert!(
+        after.iter().any(|b| b.0 == "Haut") && after.iter().any(|b| b.0 == "Caisson (1)"),
+        "{:?}",
+        after.iter().map(|b| &b.0).collect::<Vec<_>>()
+    );
     let mut fresh = Session::new((*s.doc).clone());
     fresh.refresh();
     assert_eq!(looks(&fresh.model.state()), after, "the bodies and face names evaluating the renamed design gives");

@@ -2997,7 +2997,7 @@ fn round_to_faces(
     let (ts, tf, sides) =
         kernel::mutual_trim_telling(&sb.body, &faces.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
     let unproved = Unproved::of_two(sides, &sb.name, &solid.body.0);
-    let short = if extend { left_short(&ts.body, &sb.name, whole_solid, &solid.body.0)? } else { Vec::new() };
+    let short = if extend { left_short(&ts, &sb.name, whole_solid, &solid.body.0)? } else { Vec::new() };
     let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
     // surface narrower or wider than the faces leaves part of the longer cut edge free (the
@@ -3215,11 +3215,7 @@ fn mutual_trim(
     };
     let (first, shown) = (trimmed_as_a_surface(&a, a.traced())?, trimmed_as_a_surface(&b, shown)?);
     let (ta, tb, short, sides) = kernel::mutual_trim_noted_telling(&first.body, &shown.body, keeps, keeps_with, extend)?;
-    let feet = if extend {
-        [left_short(&ta.body, &a.name, &tb.body, other)?, left_short(&tb.body, other, &ta.body, &a.name)?]
-    } else {
-        [Vec::new(), Vec::new()]
-    };
+    let feet = if extend { [left_short(&ta, &a.name, &tb, other)?, left_short(&tb, other, &ta, &a.name)?] } else { [Vec::new(), Vec::new()] };
     for ((name, short), feet) in [a.name.as_str(), other].into_iter().zip(short).zip(feet) {
         if short && feet.is_empty() {
             append_warning(warning, format!("a side of `{name}` heads toward the other surface but can't be extended to it: it is left as it was"));

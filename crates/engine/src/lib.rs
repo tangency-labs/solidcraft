@@ -689,15 +689,6 @@ struct BodyRename {
     names_only: bool,
 }
 
-/// Several body renames one command made in turn (a body and the split pieces named after it,
-/// decision 34): the design before them and after them, and each `(old, new)` in order. Undo and
-/// redo follow them as the command did, without evaluating.
-struct BodyRenameChain {
-    before: std::sync::Weak<Document>,
-    after: std::sync::Weak<Document>,
-    pairs: Vec<(String, String)>,
-}
-
 /// A rename that kept the evaluated geometry and placement of a single body.
 #[derive(Clone)]
 pub struct BodyNameChange {
@@ -2247,7 +2238,6 @@ pub struct Session {
     /// Recent body renames: the design before and after each, and the names, so undo and redo
     /// follow them without evaluating either.
     body_renames: Vec<BodyRename>,
-    body_rename_chains: Vec<BodyRenameChain>,
     body_name_change: Option<BodyNameChange>,
     /// Bodies' contact meshes (shared with scratch copies): a joint driven again meshes no body
     /// that did not change.
@@ -3583,7 +3573,6 @@ impl Session {
             cut_faces: Default::default(),
             interference_cache: Default::default(),
             body_renames: Vec::new(),
-            body_rename_chains: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
             doc_generation: 0,
@@ -5386,9 +5375,6 @@ impl Session {
     /// a body, a feature or a parameter (or undid or redid such a rename) renames it in the model
     /// instead, which keeps every result and mesh (#3044, #611).
     fn refresh_from(&mut self, previous: &Arc<Document>, visibility_restored: bool) {
-        if self.follow_rename_chain(previous, visibility_restored) {
-            return;
-        }
         let rename = self.follow_body_rename(previous, visibility_restored);
         if !self.already_refreshed()
             && let Some((old, new, true)) = &rename
@@ -6158,71 +6144,6 @@ impl Session {
                 .map(|r| (r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect(), r.state.pattern_left_out(id).to_vec()))
                 .unwrap_or_default()
         })
-    }
-
-    /// Remember that one command renamed bodies in turn, `pairs` in order, from `previous` to the
-    /// design now, the model following each ([`BodyRenameChain`]); the model is the design's.
-    pub(crate) fn remember_body_rename_chain(&mut self, previous: &Arc<Document>, pairs: Vec<(String, String)>) {
-        self.body_rename_chains.push(BodyRenameChain { before: Arc::downgrade(previous), after: Arc::downgrade(&self.doc), pairs });
-        if self.body_rename_chains.len() > MAX_UNDO {
-            self.body_rename_chains.remove(0);
-        }
-        self.mark_refreshed_if_current();
-    }
-
-    /// The model is the design's once it has followed renames without evaluating: the refresh
-    /// after the command has nothing to do.
-    fn mark_refreshed_if_current(&mut self) {
-        if self.model.is_stale() || !self.model.fingerprinted_for(&self.doc) {
-            return;
-        }
-        let state = Arc::downgrade(&self.model.state());
-        self.refreshed_doc =
-            Some((Arc::as_ptr(&self.doc) as usize, state, self.model.validation(), solidcraft_doc::kernel::heals_tolerance_defects()));
-    }
-
-    /// Follow a [`BodyRenameChain`] from `previous` to the design now, or back (undo): each rename
-    /// in turn, without evaluating. False when there is none, or the model can't follow one.
-    fn follow_rename_chain(&mut self, previous: &Arc<Document>, visibility_restored: bool) -> bool {
-        let holds = |w: &std::sync::Weak<Document>, d: &Arc<Document>| w.upgrade().is_some_and(|x| Arc::ptr_eq(&x, d));
-        self.body_rename_chains.retain(|c| c.before.strong_count() > 0 && c.after.strong_count() > 0);
-        // The pieces first, then the body: a piece's name is worked out from the body's, so the
-        // body is renamed once its pieces have the names the design gives them.
-        let pairs: Option<Vec<(String, String)>> = self.body_rename_chains.iter().find_map(|c| {
-            if holds(&c.before, previous) && holds(&c.after, &self.doc) {
-                Some(c.pairs.iter().skip(1).chain(c.pairs.first()).cloned().collect())
-            } else if holds(&c.after, previous) && holds(&c.before, &self.doc) {
-                Some(c.pairs.iter().skip(1).chain(c.pairs.first()).map(|(old, new)| (new.clone(), old.clone())).collect())
-            } else {
-                None
-            }
-        });
-        let Some(pairs) = pairs else { return false };
-        // The command that made the chain followed it already: the model has every new name and
-        // none of the old ones.
-        let state = self.model.state();
-        if pairs.iter().all(|(old, new)| state.body(new).is_some() && state.body(old).is_none()) {
-            // Its results stand for this design: the renames build nothing differently.
-            let doc = self.doc.clone();
-            self.model.refingerprint(&doc);
-            self.revision += 1;
-            return true;
-        }
-        let doc = self.doc.clone();
-        for (old, new) in &pairs {
-            if !self.model.rename_body(&doc, old, new) {
-                return false;
-            }
-            if !visibility_restored {
-                let renames = std::collections::BTreeMap::from([(old.clone(), new.clone())]);
-                self.remap_hidden_bodies_map(previous, &self.model.state(), &renames);
-                for b in self.visibility.locked_bodies.iter_mut().filter(|b| **b == *old) {
-                    *b = new.clone();
-                }
-            }
-        }
-        self.revision += 1;
-        true
     }
 
     /// Remember explicit renames too: features that refer to the body also change their
@@ -8154,7 +8075,6 @@ impl Session {
             cut_faces: self.cut_faces.clone(),
             interference_cache: self.interference_cache.clone(),
             body_renames: self.body_renames.clone(),
-            body_rename_chains: Vec::new(),
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
             doc_generation: self.doc_generation,
@@ -8459,7 +8379,6 @@ impl Session {
             cut_faces: Default::default(),
             interference_cache: Default::default(),
             body_renames: Vec::new(),
-            body_rename_chains: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
             doc_generation: self.doc_generation,

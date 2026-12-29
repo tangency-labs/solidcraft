@@ -89,11 +89,12 @@ Each entry says:
 - **Decided:** Brett, 2026-12-12: "A" (per-edge names plus the lookup fallback, over reverting to first-edge naming).
 - **Status:** done on scx-prototype (9f1b5d9886): `name_lookup::lost_chain_blend_edge` and `lost_chain_blend_face`; test `a_round_named_after_its_chamfers_first_edge_is_found_by_its_saved_point`. hell.sc F21's picks resolve; scx then refuses the fillet (PF3165).
 
-### 34. A piece named after its body follows the body's rename, whichever operation split it off
+### 34. (Withdrawn) A piece named after its body follows the body's rename, whichever operation split it off
 - **Rule:** when an operation splits a body into pieces named after it ("Body1 (1)"), renaming the body renames those pieces to match ("Board (1)"). This holds for a cut, a split or a join alike. A piece the user has renamed keeps their name.
 - **Why:** under PF2957 ruling 3 a line-touch join no longer splits off a piece, which exposed that only join-split pieces followed the rename and cut pieces did not. One rule for all is clearer for users, and fits the "no legacy modes" principle.
 - **Decided:** by Claude for the port, 2026-12-12, as the more consistent behaviour; open to the owner's review.
-- **Status:** done on scx-prototype (6b2c5795b2): `body.rename` follows each piece through the same rename, one command that evaluates nothing (undo and redo too). Test changes: `split_pieces_are_renamed_on_their_own`, `a_canvas_on_a_split_off_piece_stays_on_it_through_a_body_rename`, `renaming_a_split_body_evaluates_nothing`.
+- **Withdrawn 2026-12-29, follows SolidCraft main:** main now keeps a split-off piece's name on the feature that split it off (#40814, #40993), so each piece is renamed on its own and what uses it finds it. Two rules side by side would have renamed pieces main's designs, scripts and tests count on. Renaming a body now leaves its pieces' names alone, as before this decision. A piece renamed under it keeps the name it got: that rename is saved in the design.
+- **Status until then:** done on scx-prototype (6b2c5795b2): `body.rename` follows each piece through the same rename, one command that evaluates nothing (undo and redo too). Test changes: `split_pieces_are_renamed_on_their_own`, `a_canvas_on_a_split_off_piece_stays_on_it_through_a_body_rename`, `renaming_a_split_body_evaluates_nothing`.
 
 ### 39. Crossing rounds in one fillet request round one after the other, larger first
 - **Rule:** where rounds in one fillet request cross, the result is the pin's body: the rounds are made one after the other, the larger first. Rounding them together (both rounds at once) is used only where no sequential body exists.
@@ -1940,3 +1941,10 @@ these ends only, where Run on was refused.
 - **Picks on such a saved blend:** a face or an edge picked on the single face is now the side, or the side's edge, at the place it was picked. Where that place lies on two sides (a corner) or on none, the feature that uses the pick says that it is lost; it never goes to another side. The sides have names of their own (`F3:strip:2of4`), so the old face's number means none of them.
 - **Decided:** this port, 2026-12-29 (APP-136).
 - **Tests:** kernel `a_blend_between_two_outlines_turns_their_corners_and_sews`, `a_corner_no_direction_leads_on_from_is_refused_at_its_place`; engine `a_stitched_blend_between_two_outlines_is_one_solid_at_every_order`, `a_one_face_blend_round_corners_saved_by_0_75_0_opens_as_saved_and_its_picks_hold`, `a_pick_on_a_one_face_blend_finds_the_side_at_its_place_or_nothing`.
+
+### 229. A side of a surface that stays short of the other surface is named (#36215, scx port)
+- **Rule:** Mutual Trim with Extend, and Surface Fillet and Surface Chamfer with Extend, name each side they leave short of the other surface, with its place: "the side of `Wall` at [5.000, 0.000, 1.000] stops short of `Floor`: it is not extended there". It is said for each side of the kept surface that heads for the other one and would come down on it, or that can't be continued.
+- **Why:** SolidCraft main extends both feet of an arch over a floor. The port extends such a surface, one face or several on one surface, at its nearest side only, and said nothing of the other foot. Extending every foot there is still to be ported.
+- **Existing designs:** the shape is the same as before; only the warning is new.
+- **Decided:** this port, 2026-12-29.
+- **Tests:** kernel `only_feet_that_would_come_down_on_the_other_surface_are_left_short`.
