@@ -37,7 +37,7 @@ const TOP: usize = 8;
 /// Most halvings of a knot span into cells.
 const HALVES: u32 = 7;
 /// A cell is small enough where its remainders are below this share of the wall's size.
-const FINE: f64 = 1e-12;
+const FINE: f64 = 1e-11;
 /// A cell's polynomials hold this share of its width past it.
 const PAST: f64 = 1e-6;
 
@@ -121,26 +121,6 @@ fn integral(a: &Row, first: Ivl) -> Row {
         None => first,
         Some(j) => nth(a, j) / iv(k as f64),
     })
-}
-
-type Rows3 = [Row; 3];
-
-fn dots(a: &Rows3, b: &Rows3, top: usize) -> Row {
-    let ([ax, ay, az], [bx, by, bz]) = (a, b);
-    plus(
-        &plus(&times(ax, bx, top), &times(ay, by, top)),
-        &times(az, bz, top),
-    )
-}
-
-fn crossed(a: &Rows3, b: &Rows3, top: usize) -> Rows3 {
-    let ([ax, ay, az], [bx, by, bz]) = (a, b);
-    let one = |p: &Row, q: &Row, r: &Row, s: &Row| minus(&times(p, q, top), &times(r, s, top));
-    [
-        one(ay, bz, az, by),
-        one(az, bx, ax, bz),
-        one(ax, by, ay, bx),
-    ]
 }
 
 /// A function on a cell: its powers at the middle, the last over the whole cell.
@@ -473,75 +453,167 @@ fn spread(row: &[Ivl], x: Ivl) -> Row {
     built(TOP, |k, _| {
         let mut sum = ZERO;
         for i in (k..row.len()).rev() {
-            let ways: f64 = (0..k).map(|j| (i - j) as f64 / (j + 1) as f64).product();
-            sum = sum * x + nth(row, i) * iv(ways.round());
+            sum = sum * x + nth(row, i) * iv(ways(i, k));
         }
         sum
     })
 }
 
-/// The functions of a cell as powers: at its middle, or over it.
+/// A function's powers at the middle of a cell, and about each of its points.
+#[derive(Clone, Copy)]
+struct Two {
+    at: Row,
+    all: Row,
+}
+
+type Twos = [Two; 3];
+
+impl Two {
+    fn by(f: impl Fn(&dyn Fn(&Two) -> Row) -> Row) -> Two {
+        Two {
+            at: f(&|t| t.at),
+            all: f(&|t| t.all),
+        }
+    }
+
+    fn plus(&self, o: &Two) -> Two {
+        Two::by(|of| plus(&of(self), &of(o)))
+    }
+
+    fn minus(&self, o: &Two) -> Two {
+        Two::by(|of| minus(&of(self), &of(o)))
+    }
+
+    fn times(&self, o: &Two, top: usize) -> Two {
+        Two::by(|of| times(&of(self), &of(o), top))
+    }
+
+    fn over(&self, o: &Two, top: usize) -> Two {
+        Two::by(|of| over(&of(self), &of(o), top))
+    }
+
+    fn rate(&self) -> Two {
+        Two::by(|of| rate(&of(self)))
+    }
+
+    /// The powers about each point no wider than those at the middle and the last one say (Taylor's
+    /// formula), or as they are: what is made of them stays narrow. `x` is the cell from its middle.
+    fn tight(self, top: usize, x: Ivl) -> Two {
+        let all = built(top, |k, _| {
+            let own = nth(&self.all, k);
+            let mut sum = own;
+            if k < top {
+                sum = nth(&self.all, top) * iv(ways(top, k));
+                for i in (k..top).rev() {
+                    sum = sum * x + nth(&self.at, i) * iv(ways(i, k));
+                }
+            }
+            // Both hold it.
+            Ivl::new(own.lo.max(sum.lo), own.hi.min(sum.hi))
+        });
+        Two { at: self.at, all }
+    }
+}
+
+/// The ways to take `k` of `n`.
+fn ways(n: usize, k: usize) -> f64 {
+    let ways: f64 = (0..k).map(|j| (n - j) as f64 / (j + 1) as f64).product();
+    ways.round()
+}
+
+fn dots(a: &Twos, b: &Twos, top: usize) -> Two {
+    let ([ax, ay, az], [bx, by, bz]) = (a, b);
+    ax.times(bx, top)
+        .plus(&ay.times(by, top))
+        .plus(&az.times(bz, top))
+}
+
+fn crossed([ax, ay, az]: &Twos, [bx, by, bz]: &Twos, top: usize) -> Twos {
+    let one = |p: &Two, q: &Two, r: &Two, s: &Two| p.times(q, top).minus(&r.times(s, top));
+    [
+        one(ay, bz, az, by),
+        one(az, bx, ax, bz),
+        one(ax, by, ay, bx),
+    ]
+}
+
+/// The functions of a cell as powers.
 struct Powers {
-    rail: Rows3,
-    ruling: Rows3,
-    side: Rows3,
-    turn: Row,
-    sin: Row,
-    cos: Row,
-    flat: [Row; 2],
-    shape: [Row; 5],
+    rail: Twos,
+    ruling: Twos,
+    side: Twos,
+    turn: Two,
+    sin: Two,
+    cos: Two,
+    flat: [Two; 2],
+    shape: [Two; 5],
 }
 
 /// They from the two rows, the rail the share `rail` of the way from the first to the second, over `x`
 /// about the middle; `None` where the wall isn't proved regular along the rail.
 fn powers([a, b]: [&Net; 2], rail: f64, x: Ivl) -> Option<Powers> {
     let points = |net: &Net| {
-        let [px, py, pz, w] = net.each_ref().map(|r| spread(r, x));
-        (nth(&w, 0).lo > 0.0).then(|| [px, py, pz].map(|r| over(&r, &w, TOP)))
+        let [px, py, pz, w] = net.each_ref().map(|r| Two {
+            at: spread(r, ZERO),
+            all: spread(r, x),
+        });
+        let one = |r: Two| r.over(&w, TOP).tight(TOP, x);
+        (nth(&w.all, 0).lo > 0.0).then(|| [px, py, pz].map(one))
     };
+    let above = |t: &Two| nth(&t.all, 0).lo > 0.0;
+    let square_root = |t: &Two, top: usize| Two::by(|of| root(&of(t), top)).tight(top, x);
     let (a, b) = (points(a)?, points(b)?);
     let ([ax, ay, az], [bx, by, bz]) = (&a, &b);
-    let chord = [minus(bx, ax), minus(by, ay), minus(bz, az)];
-    let long = dots(&chord, &chord, TOP);
-    if !(nth(&long, 0).lo > 0.0) {
+    let chord = [bx.minus(ax), by.minus(ay), bz.minus(az)];
+    let long = dots(&chord, &chord, TOP).tight(TOP, x);
+    if !above(&long) {
         return None;
     }
-    let long = root(&long, TOP);
-    let e = chord.each_ref().map(|r| over(r, &long, TOP));
-    let share = built(0, |_, _| iv(rail));
-    let [dx, dy, dz] = chord.each_ref().map(|r| times(r, &share, TOP));
-    let c = [plus(ax, &dx), plus(ay, &dy), plus(az, &dz)];
-    let (dc, de) = (c.each_ref().map(rate), e.each_ref().map(rate));
+    let long = square_root(&long, TOP);
+    let e = chord.each_ref().map(|r| r.over(&long, TOP).tight(TOP, x));
+    let part = |r: &Two| Two::by(|of| built(TOP, |k, _| nth(&of(r), k) * iv(rail)));
+    let [dx, dy, dz] = chord.each_ref().map(part);
+    let c = [ax.plus(&dx), ay.plus(&dy), az.plus(&dz)];
+    let (dc, de) = (c.each_ref().map(Two::rate), e.each_ref().map(Two::rate));
     let top = TOP - 1;
-    let alpha = dots(&dc, &e, top);
-    let [ex, ey, ez] = e.each_ref().map(|r| times(r, &alpha, top));
+    let alpha = dots(&dc, &e, top).tight(top, x);
+    let [ex, ey, ez] = e.each_ref().map(|r| r.times(&alpha, top));
     let [cx, cy, cz] = &dc;
-    let aside = [minus(cx, &ex), minus(cy, &ey), minus(cz, &ez)];
-    let beta = dots(&aside, &aside, top);
-    if !(nth(&beta, 0).lo > 0.0) {
+    let aside = [cx.minus(&ex), cy.minus(&ey), cz.minus(&ez)];
+    let beta = dots(&aside, &aside, top).tight(top, x);
+    if !above(&beta) {
         return None;
     }
-    let beta = root(&beta, top);
-    let side = aside.each_ref().map(|r| over(r, &beta, top));
+    let beta = square_root(&beta, top);
+    let side = aside.each_ref().map(|r| r.over(&beta, top).tight(top, x));
     let n = crossed(&side, &e, top);
-    let omega = dots(&de, &side, top);
-    let delta = dots(&de, &n, top);
-    let tau = dots(&side.each_ref().map(rate), &n, top - 1);
-    let turn = integral(&omega, nth(&omega, 0) * x);
-    let (s0, c0) = sin_cos_certified(nth(&turn, 0));
-    let (mut sin, mut cos) = (built(0, |_, _| s0), built(0, |_, _| c0));
-    for k in 1..=TOP {
-        let by = iv(k as f64);
-        let s = folded(&omega, &cos, 0, k - 1) / by;
-        let c = ZERO - folded(&omega, &sin, 0, k - 1) / by;
-        if let Some((a, b)) = sin.get_mut(k).zip(cos.get_mut(k)) {
-            (*a, *b) = (s, c);
+    let omega = dots(&de, &side, top).tight(top, x);
+    let delta = dots(&de, &n, top).tight(top, x);
+    let tau = dots(&side.each_ref().map(Two::rate), &n, top - 1).tight(top - 1, x);
+    // What is 0 at the middle, from its rate.
+    let from = |f: &Two| Two {
+        at: integral(&f.at, ZERO),
+        all: integral(&f.all, nth(&f.all, 0) * x),
+    };
+    let turn = from(&omega);
+    let circle = |omega: &Row, turn: &Row| {
+        let (s0, c0) = sin_cos_certified(nth(turn, 0));
+        let (mut sin, mut cos) = (built(0, |_, _| s0), built(0, |_, _| c0));
+        for k in 1..=TOP {
+            let by = iv(k as f64);
+            let s = folded(omega, &cos, 0, k - 1) / by;
+            let c = ZERO - folded(omega, &sin, 0, k - 1) / by;
+            if let Some((a, b)) = sin.get_mut(k).zip(cos.get_mut(k)) {
+                (*a, *b) = (s, c);
+            }
         }
-    }
-    let along = |f: &Row, g: &Row| times(f, g, top);
+        [sin, cos]
+    };
+    let ([s0, c0], [s1, c1]) = (circle(&omega.at, &turn.at), circle(&omega.all, &turn.all));
+    let (sin, cos) = (Two { at: s0, all: s1 }, Two { at: c0, all: c1 });
     let flat = [
-        plus(&along(&alpha, &sin), &along(&beta, &cos)),
-        minus(&along(&alpha, &cos), &along(&beta, &sin)),
+        alpha.times(&sin, top).plus(&beta.times(&cos, top)),
+        alpha.times(&cos, top).minus(&beta.times(&sin, top)),
     ];
     Some(Powers {
         rail: c,
@@ -550,7 +622,7 @@ fn powers([a, b]: [&Net; 2], rail: f64, x: Ivl) -> Option<Powers> {
         turn,
         sin,
         cos,
-        flat: flat.map(|f| integral(&f, nth(&f, 0) * x)),
+        flat: flat.map(|f| from(&f)),
         shape: [alpha, beta, omega, tau, delta],
     })
 }
@@ -564,34 +636,27 @@ fn cell(net: &Nurbs, at: (usize, Span), u: [f64; 2], rail: f64, about: Vec3) -> 
         row_at(net, ku, 0, mid, about)?,
         row_at(net, ku, 1, mid, about)?,
     ];
-    let rows = rows.each_ref();
-    let one = powers(rows, rail, ZERO)?;
-    let all = powers(rows, rail, within(half))?;
-    let of = |a: &Row, b: &Row, top: usize| Model::new(a, b, top);
-    let three = |a: &Rows3, b: &Rows3, top: usize| {
-        let ([ax, ay, az], [bx, by, bz]) = (a, b);
-        [of(ax, bx, top), of(ay, by, top), of(az, bz, top)]
-    };
-    let ([fx, fy], [gx, gy]) = (&one.flat, &all.flat);
-    let ([a0, b0, w0, t0, d0], [a1, b1, w1, t1, d1]) = (&one.shape, &all.shape);
+    let made = powers(rows.each_ref(), rail, within(half))?;
+    let of = |f: Two, top: usize| Model::new(&f.at, &f.all, top);
+    let [alpha, beta, omega, tau, delta] = made.shape;
     let top = TOP - 1;
     Some(Cell {
         span,
         mid,
         ends,
-        rail: three(&one.rail, &all.rail, TOP),
-        ruling: three(&one.ruling, &all.ruling, TOP),
-        side: three(&one.side, &all.side, top),
-        turn: of(&one.turn, &all.turn, TOP),
-        sin: of(&one.sin, &all.sin, TOP),
-        cos: of(&one.cos, &all.cos, TOP),
-        flat: [of(fx, gx, TOP), of(fy, gy, TOP)],
+        rail: made.rail.map(|f| of(f, TOP)),
+        ruling: made.ruling.map(|f| of(f, TOP)),
+        side: made.side.map(|f| of(f, top)),
+        turn: of(made.turn, TOP),
+        sin: of(made.sin, TOP),
+        cos: of(made.cos, TOP),
+        flat: made.flat.map(|f| of(f, TOP)),
         shape: [
-            of(a0, a1, top),
-            of(b0, b1, top),
-            of(w0, w1, top),
-            of(t0, t1, top - 1),
-            of(d0, d1, top),
+            of(alpha, top),
+            of(beta, top),
+            of(omega, top),
+            of(tau, top - 1),
+            of(delta, top),
         ],
         pose: Pose::HOME,
     })
@@ -621,11 +686,18 @@ pub(super) fn unroll(
     let (_, rail) = best?;
     let mut cells: Vec<Cell> = Vec::new();
     let mut pose = Pose::HOME;
+    let mut before = 0;
     for (i, span) in spans.iter().enumerate() {
         let [lo, hi] = span.u;
-        let m = 0.5 * (lo + hi);
-        let mut todo = vec![([m, hi], 1_u32), ([lo, m], 1)];
+        let mut todo = vec![([lo, hi], 0_u32)];
         while let Some((u, level)) = todo.pop() {
+            // At most twice as wide as the last one had to be.
+            if level + 1 < before {
+                let m = 0.5 * (u[0] + u[1]);
+                todo.push(([m, u[1]], level + 1));
+                todo.push(([u[0], m], level + 1));
+                continue;
+            }
             let made = cell(net, (i, *span), u, rail, about);
             let half = 0.5 * (u[1] - u[0]);
             let fine = made.as_ref().is_some_and(|c| {
@@ -642,6 +714,7 @@ pub(super) fn unroll(
                 continue;
             }
             let mut made = made?;
+            before = level;
             // From the pose at its start to that at its middle, and on to its end.
             let [a, b] = made.ends.map(iv);
             let to = |x: Ivl| Pose {
