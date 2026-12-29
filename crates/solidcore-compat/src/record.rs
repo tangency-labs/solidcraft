@@ -103,10 +103,10 @@ impl Saved {
             e.path = path.to_vec();
             Err(e)
         };
-        let unit = |c: &[f32]| c.iter().all(|x| (0.0..=1.0).contains(x));
+        let in_0_to_1 = |c: &[f32]| c.iter().all(|x| (0.0..=1.0).contains(x));
         let meta = Step::Field("metadata");
         if let Some(c) = &m.color
-            && !unit(c)
+            && !in_0_to_1(c)
         {
             return bad(&[meta, Step::Field("color")], "a colour channel is in 0 to 1");
         }
@@ -137,7 +137,7 @@ impl Saved {
         }
         if let Some(p) = &m.paint {
             let at = [meta, Step::Field("paint")];
-            if !unit(&[p.opacity]) {
+            if !in_0_to_1(&[p.opacity]) {
                 return bad(&[at[0], at[1], Step::Field("opacity")], "an opacity is in 0 to 1");
             }
             for (i, x) in p.faces.iter().enumerate() {
@@ -146,10 +146,10 @@ impl Saved {
                 if x.face as usize >= faces {
                     return bad(&with(Step::Field("face")), "a painted face is a face of the body");
                 }
-                if !unit(&x.color) {
+                if !in_0_to_1(&x.color) {
                     return bad(&with(Step::Field("color")), "a colour channel is in 0 to 1");
                 }
-                if !unit(&[x.opacity]) {
+                if !in_0_to_1(&[x.opacity]) {
                     return bad(&with(Step::Field("opacity")), "an opacity is in 0 to 1");
                 }
             }

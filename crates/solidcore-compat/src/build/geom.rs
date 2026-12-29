@@ -38,6 +38,7 @@ use scx_num::cert::Owed;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::frame::{Frame, Sense};
+use scx_num::math::Affine;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, KnotVector, NurbsCurve};
@@ -220,10 +221,9 @@ pub(crate) fn edge_curve(e: &record::Edge, allowance: f64) -> Result<EdgeCurve, 
 /// the first to the first plus the turn they make. Counter-clockwise, at most once round.
 fn turn(points: &[Point3], fr: &Frame, rx: f64, ry: f64) -> Result<Extent1d, B> {
     use core::f64::consts::{PI, TAU};
-    let (x, y) = (fr.x().as_vec(), fr.y().as_vec());
     let angle = |p: Point3| {
-        let d = p - fr.origin();
-        scx_num::fmath::atan2(d.dot(y) / ry, d.dot(x) / rx)
+        let at = fr.to_local(p);
+        scx_num::fmath::atan2(at.y / ry, at.x / rx)
     };
     let Some((&start, rest)) = points.split_first() else {
         return Err(B::FormDirection);
@@ -589,21 +589,15 @@ fn placed_quadric(f: &record::Face, r: &Placed<'_>, allowance: f64, budget: &mut
     let [k0, k1, k2, k3] = *r.matrix;
     let col = |k: [f64; 4]| Vec3::new(k[0], k[1], k[2]);
     let (c0, c1, c2, t) = (col(k0), col(k1), col(k2), col(k3));
-    let unit = |v: Vec3| (v.length() - 1.0).abs() <= RIGID;
+    let map = Affine::from_axes(c0, c1, c2, t.to_point());
     let affine = k0[3] == 0.0 && k1[3] == 0.0 && k2[3] == 0.0 && k3[3] == 1.0;
-    if !(affine
-        && unit(c0)
-        && unit(c1)
-        && unit(c2)
-        && c0.dot(c1).abs() <= RIGID
-        && c0.dot(c2).abs() <= RIGID
-        && c1.dot(c2).abs() <= RIGID
-        && t.is_finite())
-    {
+    // `is_rigid` is strict: the next number up lets in what is off by `RIGID` itself.
+    if !(affine && map.is_rigid(RIGID.next_up())) {
         return None;
     }
-    let det = c0.dot(c1.cross(c2));
-    let turn = |d: Vec3| c0 * d.x + c1 * d.y + c2 * d.z;
+    let det = c0.triple_product(c1, c2);
+    let turn = |d: Vec3| map.apply_vec(d);
+    // The shift is added last (`Affine::apply` adds it first, which can round differently).
     let place = |p: [f64; 3]| Point3::ORIGIN + turn(v3(p)) + t;
     let arr = |p: Point3| [p.x, p.y, p.z];
     let curve = match r.profile {

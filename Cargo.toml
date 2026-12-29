@@ -557,6 +557,9 @@ opt-level = 3
 opt-level = 3
 [profile.web-release.package.scx-weld]
 opt-level = 3
+# Opens old designs: as fast as when it was one of scx's crates.
+[profile.web-release.package.solidcraft-solidcore-compat]
+opt-level = 3
 [profile.web-release.package.solidcraft-kernel]
 opt-level = 3
 # The feature crates that hold geometry maths.

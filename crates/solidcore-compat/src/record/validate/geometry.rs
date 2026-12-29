@@ -293,11 +293,7 @@ fn surface(s: &Surface, d: usize, b: &mut Budget) -> R {
 /// `v` of length 1 within 1e-9: its squared length within `2e-9` of 1, the pin's rule (a
 /// record takes no roots).
 fn unit(v: [f64; 3]) -> bool {
-    (dot(v, v) - 1.0).abs() <= 2e-9
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    Vec3::new(a[0], a[1], a[2]).dot(Vec3::new(b[0], b[1], b[2]))
+    (Vec3::from_array(v).length_squared() - 1.0).abs() <= 2e-9
 }
 
 const fn sweep_refused(why: SweepWhy) -> C {
@@ -344,7 +340,7 @@ fn sweep(d: &SweepDefinition, b: &mut Budget) -> R {
         if !l.angles.windows(2).all(|w| w.first() < w.get(1)) {
             return Err(sweep_refused(W::LawAngles));
         }
-        if !(unit(l.direction) && dot(l.direction, *axis).abs() <= 1e-9) {
+        if !(unit(l.direction) && Vec3::from_array(l.direction).dot(Vec3::from_array(*axis)).abs() <= 1e-9) {
             return Err(sweep_refused(W::LawDirection));
         }
     }

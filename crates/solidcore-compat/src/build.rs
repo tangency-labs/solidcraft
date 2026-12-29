@@ -656,7 +656,7 @@ fn at_collapsed_sides(
             let (Some(&[_, from]), Some(&[to, _])) = (uv.get(k), uv.get((k + 1) % n)) else {
                 continue;
             };
-            let gap = (from.x - to.x).abs().max((from.y - to.y).abs());
+            let gap = (from - to).max_dimension();
             if n < 2 || gap <= JUMP {
                 continue;
             }

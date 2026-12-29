@@ -348,7 +348,7 @@ pub struct ExactRoundDefinition {
 }
 
 /// A unit enum spelled as bare text: `names` pairs each spelling with its variant.
-fn unit<T: Copy>(v: &Value, names: &[(&str, T)]) -> R<T> {
+fn variant_named<T: Copy>(v: &Value, names: &[(&str, T)]) -> R<T> {
     let s = text(v)?;
     names.iter().find(|(n, _)| *n == s).map_or_else(|| unknown_variant(s), |(_, t)| Ok(*t))
 }
@@ -428,7 +428,7 @@ impl RevolutionRecord {
 
 impl SupportKindRecord {
     fn read(v: &Value) -> R<Self> {
-        unit(
+        variant_named(
             v,
             &[
                 ("Free", Self::Free),
@@ -499,7 +499,7 @@ impl ChamferRecord {
             size: f.req("size", ChamferSizeRecord::read)?,
             wedge: f.req("wedge", float)?,
             kind: f
-                .opt("kind", |v| unit(v, &[("Offsets", ChamferKindRecord::Offsets), ("Setbacks", ChamferKindRecord::Setbacks)]))?
+                .opt("kind", |v| variant_named(v, &[("Offsets", ChamferKindRecord::Offsets), ("Setbacks", ChamferKindRecord::Setbacks)]))?
                 .unwrap_or_default(),
         })
     }
@@ -578,7 +578,7 @@ impl ProceduralBlendRecord {
 
 impl ExactClassRecord {
     fn read(v: &Value) -> R<Self> {
-        unit(
+        variant_named(
             v,
             &[
                 ("Line", Self::Line),
@@ -595,7 +595,7 @@ impl ExactClassRecord {
 
 impl ExactNetKindRecord {
     fn read(v: &Value) -> R<Self> {
-        unit(
+        variant_named(
             v,
             &[
                 ("Plane", Self::Plane),
