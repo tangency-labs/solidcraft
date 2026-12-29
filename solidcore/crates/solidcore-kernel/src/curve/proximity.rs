@@ -962,18 +962,22 @@ fn few_knots(curve: &Curve) -> bool {
         .is_none_or(|nurb| nurb.knots().len() <= LEAVING_KNOTS)
 }
 
-/// Whether the products of the curve's weights stay far from the smallest numbers, below which a
-/// rounding is no share of what it rounds and the bounds of a hull do not hold: of two weights of
-/// 2e-162 nothing is left. A curve without weights has no such products.
+/// Whether the products of the curve's weights with each other and with its weighted points stay far
+/// from the smallest numbers, below which a rounding is no share of what it rounds and the bounds of a
+/// hull do not hold: of two weights of 2e-162 nothing is left, nor of a point 2^-415 from the origin
+/// times weights of 2^-330 (#35649 review). A curve without weights has no such products.
 fn weights_leave_room(curve: &Curve) -> bool {
-    use crate::nurbs::math::NOW;
+    use crate::nurbs::math::{NOW, NOZ};
     let Some(Form::Spline(c, _)) = form(curve) else {
         return true;
     };
     c.gw_nurb().is_some_and(|nurb| {
-        nurb.cpts()
-            .iter()
-            .all(|q| q.w == NOW || (q.w > 1e-100 && q.w < 1e100))
+        let fits = |x: f64| x.abs() > 1e-100 && x.abs() < 1e100;
+        nurb.cpts().iter().all(|q| {
+            let at = [q.x, q.y, q.z];
+            q.w == NOW
+                || (q.w > 0.0 && fits(q.w) && at.iter().all(|&x| x == 0.0 || x == NOZ || fits(x)))
+        })
     })
 }
 
@@ -2696,6 +2700,20 @@ mod tests {
         assert_eq!(sine(1.0, 0.5), None, "one segment twice");
         assert_eq!(sine(2e-162, 0.5), None, "the same with small weights");
         assert!(sine(1.0, 0.0).is_some_and(|s| s > 0.44), "two segments");
+
+        // (#35649 review) a segment 2^-410 long, whose end falls out of the products with a weight of
+        // 2^-330 though that weight alone leaves room for its own square
+        let tiny = |w: f64| {
+            let s = det::powi(2.0, -410);
+            let end = CPoint::new(s * w, s * w / 32.0, 0.0, w);
+            let points = vec![CPoint::new(0.0, 0.0, 0.0, w), end];
+            let net = NurbCurve::new(points, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            Curve::from(BSplineCurve::from_nurb(net, 3, true))
+        };
+        let whole = ([0.0, 1.0], true);
+        let (one, other) = (tiny(1.0), tiny(det::powi(2.0, -330)));
+        let k = Kernel::default();
+        assert_eq!(one.leaving_sine(&k, whole, &other, whole).unwrap(), None);
     }
 
     /// #34749 review: one question for a leaving angle has a bounded cost. Against a line, a curve of
