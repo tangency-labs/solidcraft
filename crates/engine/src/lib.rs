@@ -1942,6 +1942,9 @@ pub struct Session {
     /// Opened read-only (`doc.open {read_only}`, the "open elsewhere" notice): saving to its own
     /// file is refused; Save As to another file is how its changes are kept.
     pub read_only: bool,
+    /// `read_only` is set only because the file was read-only on disk, not because the open asked
+    /// for it: the design can be saved again once the file can ([`Session::recheck_read_only`]).
+    pub read_only_on_disk: bool,
     /// The provenance records the open file carries; a signed save appends one to them.
     pub provenance_chain: Option<solidcraft_io::ProvenanceChain>,
     /// The last provenance verification of this design, when one was asked for.
@@ -2433,6 +2436,7 @@ struct DesignFile {
     source_path: Option<String>,
     disk: Option<solidcraft_io::design_lock::FileStamp>,
     read_only: bool,
+    read_only_on_disk: bool,
     provenance_chain: Option<solidcraft_io::ProvenanceChain>,
     provenance: Option<solidcraft_io::ProvenanceReport>,
     user_named: bool,
@@ -2492,6 +2496,7 @@ impl DesignFile {
             source_path: s.source_path.clone(),
             disk: s.disk,
             read_only: s.read_only,
+            read_only_on_disk: s.read_only_on_disk,
             provenance_chain: s.provenance_chain.clone(),
             provenance: s.provenance.clone(),
             user_named: s.user_named,
@@ -2520,6 +2525,7 @@ impl DesignFile {
         s.source_path = self.source_path;
         s.disk = self.disk;
         s.read_only = self.read_only;
+        s.read_only_on_disk = self.read_only_on_disk;
         s.provenance_chain = self.provenance_chain;
         s.provenance = self.provenance;
         s.user_named = self.user_named;
@@ -3384,9 +3390,15 @@ impl Session {
 
     /// A session on `doc` evaluated as `model`, with what it hides. A design opened from before
     /// folds kept which side stays, or before a feature found its sheet by its pick, has those
-    /// settled first ([`Self::with_sheet_choices`]).
+    /// settled first ([`Self::with_sheet_choices`]), and one from before patterns kept their copies'
+    /// places stores them, before a count changes ([`Self::keep_copy_places`]).
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
-        let (doc, model) = Self::with_sheet_choices(doc, model);
+        let (mut doc, mut model) = Self::with_sheet_choices(doc, model);
+        let places = pattern_names::places_to_keep(&doc, &model);
+        if !places.is_empty() {
+            let keep = model.pinned_prefix(&doc, &[]);
+            pattern_names::store_places(&mut doc, &mut model, places, keep);
+        }
         let document_id = solidcraft_doc::ids::new_document_id();
         let design_state = Arc::downgrade(&doc);
         let issued_ids = doc.next_id;
@@ -3447,6 +3459,7 @@ impl Session {
             checkpoint_list: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             disk: None,
             read_only: false,
+            read_only_on_disk: false,
             provenance_chain: None,
             provenance: None,
             signing_allowed: false,
@@ -7016,6 +7029,8 @@ impl Session {
                 self.refresh();
                 if finished {
                     self.settle_pattern_names();
+                } else {
+                    self.keep_copy_places();
                 }
                 self.hide_split_pieces();
                 self.background_checks = background;
@@ -8071,6 +8086,7 @@ impl Session {
             checkpoint_list: self.checkpoint_list,
             disk: self.disk,
             read_only: self.read_only,
+            read_only_on_disk: self.read_only_on_disk,
             provenance_chain: self.provenance_chain.clone(),
             provenance: self.provenance.clone(),
             signing_allowed: false,
@@ -8379,6 +8395,7 @@ impl Session {
             checkpoint_list: self.checkpoint_list,
             disk: None,
             read_only: self.read_only,
+            read_only_on_disk: self.read_only_on_disk,
             provenance_chain: None,
             provenance: None,
             signing_allowed: false,
