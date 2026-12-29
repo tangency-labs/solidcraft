@@ -47,6 +47,251 @@ use solidcore_ops::{
     EdgeOverflow, Error, FitKind, Order, SetBack, Turn, Unblendable,
 };
 
+/// A block with a square hole that widens upwards, by a chamfered rim or as a funnel, or with a
+/// square pocket whose foot is chamfered, and the middle of a sloping edge at its corner.
+fn inside_corner_end_fixture(mouth: &str) -> (Body, [f64; 3]) {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::loft;
+
+    let funnel = mouth == "funnel" || mouth == "unequal slopes";
+    let height = if funnel { 48.0 } else { 20.0 };
+    let mut body = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, height]).unwrap();
+    if funnel {
+        let top_y = if mouth == "unequal slopes" {
+            24.0
+        } else {
+            20.0
+        };
+        let rectangle = |x: f64, y: f64, z: f64| {
+            let points = [[x, y, z], [-x, y, z], [-x, -y, z], [x, -y, z], [x, y, z]];
+            points
+                .windows(2)
+                .map(|p| Curve::Line {
+                    start: p[0],
+                    end: p[1],
+                })
+                .collect()
+        };
+        let tool = loft(
+            &[rectangle(20.0, top_y, 48.0), rectangle(12.0, 12.0, 16.0)],
+            1,
+            true,
+        )
+        .unwrap();
+        body = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let tool = make_box([-12.0, -12.0, 0.0], [24.0, 24.0, 16.0]).unwrap();
+        body = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+        // At fraction t up the loft, the opening is (24 + 16t)(24 + 2bt), b = top_y-12.
+        // Integrating over 32 mm gives 32(576 + 12(16+2b) + 32b/3), plus 24²*16 below.
+        let b = top_y - 12.0;
+        let removed =
+            24.0 * 24.0 * 16.0 + 32.0 * (576.0 + 12.0 * (16.0 + 2.0 * b) + 32.0 * b / 3.0);
+        assert!((volume(&body) - (60.0 * 60.0 * height - removed)).abs() < 1e-6);
+        (body, [16.0, (12.0 + top_y) / 2.0, 32.0])
+    } else {
+        let floor = if mouth == "pocket" { 5.0 } else { 0.0 };
+        let rim = match mouth {
+            "small mouth" => 1.0,
+            "pocket" => 2.0,
+            _ => 5.0,
+        };
+        let tool = make_box([-12.0, -12.0, floor], [24.0, 24.0, height - floor]).unwrap();
+        body = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let z = if mouth == "pocket" { floor } else { height };
+        let edges = [
+            [12.0, 0.0, z],
+            [-12.0, 0.0, z],
+            [0.0, 12.0, z],
+            [0.0, -12.0, z],
+        ]
+        .map(|p| edge_at(&body, p));
+        blend(&body, Blend::Chamfer, &edges, &[rim], &[], Corners::Filled).unwrap();
+        // The open mouth removes int_0^d ((24+2t)²-24²) dt = 48d²+4d³/3.
+        // The pocket's foot fills int_0^d (24²-(24-2t)²) dt = 48d²-4d³/3.
+        let change = if mouth == "pocket" {
+            48.0 * rim * rim - 4.0 * rim * rim * rim / 3.0
+        } else {
+            -48.0 * rim * rim - 4.0 * rim * rim * rim / 3.0
+        };
+        let want = 60.0 * 60.0 * height - 24.0 * 24.0 * (height - floor) + change;
+        assert!((volume(&body) - want).abs() < 1e-6);
+        let mid = if mouth == "pocket" {
+            [12.0 - rim / 2.0, 12.0 - rim / 2.0, floor + rim / 2.0]
+        } else {
+            [12.0 + rim / 2.0, 12.0 + rim / 2.0, height - rim / 2.0]
+        };
+        (body, mid)
+    }
+}
+
+/// What the blends of an inside corner's sloping edge (size `slope`, over the height `over`) and
+/// of the upright edge below it (size `upright`, over the height `under`) add together.
+///
+/// With z from the point the two edges meet in, the walls stand at x = 12 and y = 12 below it and
+/// at x = 12 + pz and y = 12 + qz above it. Cut the corner along lines of the direction (p, q):
+/// at the parameter t of such a line from the upright wall, the sloping wall stands at t = z. An
+/// upright blend moves the one wall back to t = -u, a sloping blend the other to t = z - f, and
+/// each ends where it meets the other, at z = f - u. The area between max(0, z) and
+/// max(-u, z - f) is u `under` + f `over` - (f - u)²/2. In a pocket the walls lean inwards, min
+/// takes the place of max, and the last term is added. The lines from the wall x at the distance
+/// y from the corner fill the plane with dx dy = p dt dy, those from the wall y likewise.
+fn inside_corner_end_added(
+    [p, q]: [f64; 2],
+    [under, over]: [f64; 2],
+    [slope, upright]: [f64; 2],
+    round: bool,
+    pocket: bool,
+) -> f64 {
+    // How far along the line the blend of size r of two planes reaches from the first of them.
+    // The line leaves the planes at the rates m and n and starts `off` from the second; g is the
+    // cosine between their normals. A chamfer's plane has the sum of the two distances r sin. A
+    // round's axis lies r from both, and a point at x and y from the planes lies on the round
+    // where (r-x)² + (r-y)² - 2g(r-x)(r-y) = r² sin²: the nearer root of that square equation.
+    let reach = |[m, n]: [f64; 2], off: f64, g: f64, r: f64| {
+        let sin_sq = 1.0 - g * g;
+        if !round {
+            return ((r * sin_sq.sqrt() - off) / (m + n)).max(0.0);
+        }
+        if off >= r * (1.0 - g) {
+            return 0.0;
+        }
+        let rest = r - off;
+        let a = m * m + n * n - 2.0 * g * m * n;
+        let b = m * r + n * rest - g * (m * rest + n * r);
+        let c = r * r + rest * rest - 2.0 * g * r * rest - r * r * sin_sq;
+        c / (b + (b * b - a * c).sqrt())
+    };
+    let steps = 2000_u32;
+    let mut sum = 0.0;
+    for [a, b] in [[p, q], [q, p]] {
+        let [la, lb] = [a, b].map(|s: f64| (1.0 + s * s).sqrt());
+        let g = a * b / (la * lb);
+        let contact = if round { 1.0 - g } else { (1.0 - g * g).sqrt() };
+        // the contacts on this wall, where the integrand has its kinks
+        let ends = [lb * slope * contact, upright];
+        let bounds = [0.0, ends[0].min(ends[1]), ends[0].max(ends[1])];
+        for w in bounds.windows(2) {
+            // Simpson's rule
+            let h = (w[1] - w[0]) / f64::from(steps);
+            for i in 0..=steps {
+                let y = w[0] + h * f64::from(i);
+                let f = reach([a / la, b / lb], y / lb, g, slope);
+                let u = reach([a, b], y, 0.0, upright);
+                let weight = match i {
+                    0 => 1.0,
+                    _ if i == steps => 1.0,
+                    _ if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                let joint = if pocket { 0.5 } else { -0.5 } * (f - u) * (f - u);
+                sum += weight * h / 3.0 * a * (under * u + over * f + joint);
+            }
+        }
+    }
+    sum
+}
+
+/// tangency-labs/solidcraft#42647: a sloping inside edge carries on in an upright one, and both
+/// are blended one after the other. The second blend was refused wherever its contacts met the
+/// joint of the walls further out than the first one's. Either order gives the same part, with
+/// each blend run on to the other on both walls.
+#[test]
+fn blends_of_two_inside_edges_in_line_meet_in_either_order() {
+    all_fixes();
+    for (mouth, kind, slope, upright) in [
+        ("hole", Blend::Round, 2.0, 2.0),
+        ("hole", Blend::Round, 2.0, 1.5),
+        ("hole", Blend::Round, 2.0, 1.0),
+        ("hole", Blend::Round, 1.0, 2.0),
+        ("hole four corners", Blend::Round, 2.0, 2.0),
+        ("hole moved", Blend::Round, 2.0, 2.0),
+        ("small mouth", Blend::Round, 0.5, 0.5),
+        ("hole", Blend::Chamfer, 2.0, 2.0),
+        ("hole", Blend::Chamfer, 1.0, 2.0),
+        ("funnel", Blend::Round, 3.0, 3.0),
+        ("unequal slopes", Blend::Round, 3.0, 3.0),
+        // The slope's round R meets the joint on wall x at R(sqrt(1+q²)-pq/sqrt(1+p²)), and on
+        // wall y with p and q exchanged. With p = 1/4, q = 3/8 and R = 3 that is 2.931 and
+        // 2.829: an upright round of 2.9 is the wider one on one wall only.
+        ("unequal slopes", Blend::Round, 3.0, 2.9),
+        ("pocket", Blend::Round, 2.0, 2.0),
+    ] {
+        let (steep, heights) = match mouth {
+            "small mouth" => ([1.0, 1.0], [19.0, 1.0]),
+            "funnel" => ([0.25, 0.25], [16.0, 32.0]),
+            "unequal slopes" => ([0.25, 0.375], [16.0, 32.0]),
+            "pocket" => ([1.0, 1.0], [13.0, 2.0]),
+            _ => ([1.0, 1.0], [15.0, 5.0]),
+        };
+        let signs: &[[f64; 2]] = if mouth == "hole four corners" {
+            &[[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]]
+        } else {
+            &[[1.0, 1.0]]
+        };
+        let want: f64 = signs
+            .iter()
+            .map(|_| {
+                inside_corner_end_added(
+                    steep,
+                    heights,
+                    [slope, upright],
+                    kind == Blend::Round,
+                    mouth == "pocket",
+                )
+            })
+            .sum();
+        for order in [[0, 1], [1, 0]] {
+            let what = format!("{mouth} {kind:?} {slope} {upright} {order:?}");
+            let (body, slope_pick) = inside_corner_end_fixture(mouth);
+            let moved = mouth == "hole moved";
+            if moved {
+                use solidcore_ops::affine::{rotation, then, translation};
+                let turn = rotation([0.0; 3], [0.0, 0.0, 1.0], PI / 2.0).unwrap();
+                let shift = translation([73.0, -41.0, 29.0]).unwrap();
+                body.transform(&then(&turn, &shift).unwrap()).unwrap();
+            }
+            let before = volume(&body);
+            for i in order {
+                let [x, y, z] = [slope_pick, [12.0, 12.0, 8.0]][i];
+                let picked: Vec<_> = signs
+                    .iter()
+                    .map(|s| {
+                        let p = [s[0] * x, s[1] * y, z];
+                        let p = if moved {
+                            [73.0 - p[1], -41.0 + p[0], 29.0 + p[2]]
+                        } else {
+                            p
+                        };
+                        edge_at(&body, p)
+                    })
+                    .collect();
+                let size = [slope, upright][i];
+                blend(&body, kind, &picked, &[size], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let checked = body.check(CheckLevel::All).unwrap();
+                assert!(checked.is_valid(), "{what}: {checked}");
+            }
+            let added = volume(&body) - before;
+            assert!((added - want).abs() < 1e-5, "{what}: {added}, not {want}");
+        }
+    }
+}
+
+/// An upright round wider than the walls it stands between stays refused beside a rounded
+/// sloping edge, and leaves the part as it was.
+#[test]
+fn a_round_wider_than_its_walls_is_refused_beside_a_rounded_slope() {
+    all_fixes();
+    let (body, slope) = inside_corner_end_fixture("hole");
+    let edge = edge_at(&body, slope);
+    blend(&body, Blend::Round, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+    let before = body.to_record().unwrap().0;
+    let edge = edge_at(&body, [12.0, 12.0, 8.0]);
+    // the walls are 24 wide
+    blend(&body, Blend::Round, &[edge], &[25.0], &[], Corners::Filled).unwrap_err();
+    assert!(body.to_record().unwrap().0 == before);
+}
+
 /// A knob of radius 20 and height 15 with `count` scallops: cylinders of radius 8 centred
 /// on its side at `phase` plus whole turns of 2 pi / `count` from +Y, cut from z = 2 up,
 /// each scallop's floor edge rounded at 5.

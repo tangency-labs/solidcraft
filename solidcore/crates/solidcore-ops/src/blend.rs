@@ -148,6 +148,7 @@ mod exact_round;
 mod fill_past_flat;
 mod fill_to_mitre;
 mod flared_mouths;
+mod past_blended_corner;
 mod past_opening;
 mod past_voids;
 mod resize;
@@ -5227,6 +5228,25 @@ fn blend_impl_tried(
                 holes: Vec::new(),
                 made,
             })
+        }
+        made => made,
+    };
+    // an end on another inside corner's blend, past which the contacts run on (solidcraft#42647)
+    let made = match made {
+        Err(refused)
+            if matches!(kind, Blend::Round | Blend::Chamfer)
+                && setbacks.is_empty()
+                && !any_swept(options.turn, edge_turns) =>
+        {
+            let each: Vec<f64> = (0..edges.len())
+                .filter_map(|i| sizes.get(i).or_else(|| sizes.first()).copied())
+                .collect();
+            past_blended_corner_where_refused(body, order, kind, edges, &each, options, refused)
+                .map(|made| Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                })
         }
         made => made,
     };
@@ -15849,6 +15869,55 @@ fn cut_where_refused(
     crate::session::note_back(note);
     crate::session::code_back(code);
     Err(refused)
+}
+
+/// A round or an equal chamfer `refused` because its contacts leave the face it ends on, made by
+/// what it adds where that face is another inside corner's blend ([`past_blended_corner`]).
+///
+/// # Errors
+/// `refused`, with what was noted of it, where the blend is not of that kind; a cancel, a spent
+/// budget or a change of the body meanwhile as it comes.
+fn past_blended_corner_where_refused(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    options: BlendOptions,
+    refused: Error,
+) -> Result<Vec<usize>> {
+    if !matches!(
+        refused,
+        Error::TooLarge {
+            why: Some(RoomReason::RailLeavesFace | RoomReason::EndOverflowsSideEdge),
+            ..
+        }
+    ) {
+        return Err(refused);
+    }
+    let failed = crate::session::failed_so_far();
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    match crate::attempts::run_opt("ops.blend.past_blended_corner", || {
+        past_blended_corner::fill(
+            body,
+            order,
+            kind,
+            edges,
+            each,
+            options.contract,
+            options.judge,
+        )
+    }) {
+        Ok(Some(made)) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(None) | Err(_) => {
+            crate::session::failure_back(failed);
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+            Err(refused)
+        }
+    }
 }
 
 /// [`chamfer_sides_impl`] as the executives build it, built once more as [`or_with_swept_walls`]

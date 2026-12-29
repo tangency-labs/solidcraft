@@ -55,6 +55,7 @@ pub use solidcore_kernel::blend::ids;
 pub mod law_corners;
 pub mod open_holes;
 pub mod paired_riser;
+pub mod past_blended_corner;
 pub mod past_opening;
 pub mod pinched_wall;
 pub mod rim_cone;

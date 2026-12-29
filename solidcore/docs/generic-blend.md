@@ -1074,6 +1074,18 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   rounds of an edge between two planes only; an opening in a wall there keeps the End as it is,
   and so do flats whose line does not run up into the part (an end under an overhang,
   `a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond`,
+  `solidcore-ops/tests/blend.rs`). The channel the edge itself stands in, such as the square
+  outlet below a funnel, is no such opening.
+
+- **A concave blend's End on another inside corner's blend.** A sloping inside edge carries on in
+  an upright one, as in a square hole with a chamfered rim. With one of the two blended, the other
+  ends on that blend's face, and where its own contacts lie further out they leave that face for
+  the edges between the walls. The part there is what lies behind both corners, so the second
+  blend adds its wedge, kept to the space behind the first corner and its blend. That is the same
+  piece whichever edge is blended first. It is laid out as prisms along the two edges, bounded at
+  the other end by a flat face, and joined on (`blend/past_blended_corner.rs`). It is tried only
+  where the ordinary End is refused for want of room, for constant rounds and equal chamfers
+  between planes (`blends_of_two_inside_edges_in_line_meet_in_either_order`,
   `solidcore-ops/tests/blend.rs`).
 
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the

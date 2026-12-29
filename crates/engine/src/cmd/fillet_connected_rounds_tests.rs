@@ -31,6 +31,50 @@ fn volume(s: &mut Session) -> f64 {
     value["total"]["volume_mm3"].as_f64().unwrap()
 }
 
+/// #42647: the round of a sloping inside edge and that of the upright edge below it, in either
+/// order. The second one was refused, or in the funnel lacked the piece on the second wall.
+#[cfg(feature = "solidcore")]
+#[test]
+fn rounds_of_two_inside_edges_in_line_build_in_either_order() {
+    for funnel in [false, true] {
+        for upright_first in [false, true] {
+            let mut s = Session::default();
+            let height = if funnel { 48 } else { 20 };
+            run(&mut s, "solid.box", json!({"corner":[-30,-30,0],"length":60,"width":60,"height":height,"operation":"new","body_name":"Block"}));
+            if funnel {
+                for (z, half) in [(48, 20), (16, 12)] {
+                    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1,0]}}));
+                    run(&mut s, "sketch.line", json!({"points":[[half,half],[-half,half],[-half,-half],[half,-half]],"closed":true}));
+                    run(&mut s, "sketch.finish", json!({}));
+                }
+                run(&mut s, "solid.loft", json!({"sections":[{"sketch":"Sketch1"},{"sketch":"Sketch2"}],"operation":"cut","targets":["Block"]}));
+            }
+            let outlet = if funnel { 16 } else { 20 };
+            run(&mut s, "solid.box", json!({"corner":[-12,-12,0],"length":24,"width":24,"height":outlet,"operation":"cut","targets":["Block"]}));
+            if !funnel {
+                run(&mut s, "solid.chamfer", json!({"edges":[[12,0,20],[-12,0,20],[0,12,20],[0,-12,20]],"distance":5}));
+            }
+            // Hole: 60²*20 - 24²*20 - int_0^5 ((24+2t)²-24²) dt.
+            // Funnel: 60²*48 - 24²*16 - 32*(24²+24*16+16²/3).
+            let want = if funnel { 390400.0 / 3.0 } else { 177340.0 / 3.0 };
+            let before = volume(&mut s);
+            assert!((before - want).abs() < 1e-6);
+            let slope = if funnel { [16.0, 16.0, 32.0] } else { [14.5, 14.5, 17.5] };
+            let upright = [12.0, 12.0, 8.0];
+            let picks = if upright_first { [upright, slope] } else { [slope, upright] };
+            let size = if funnel { 3.0 } else { 2.0 };
+            for pick in picks {
+                run(&mut s, "solid.fillet", json!({"edges":[pick],"radius":size}));
+            }
+            // What the two sections (1 - pi/4)r² add, each run on to the other on both walls;
+            // integrated in `inside_corner_end_added` of `solidcore-ops/tests/blend.rs`.
+            let want = if funnel { 87.967_879 } else { 14.698_086 };
+            let added = volume(&mut s) - before;
+            assert!((added - want).abs() < 1e-5, "funnel {funnel}, upright first {upright_first}: {added}");
+        }
+    }
+}
+
 /// #36397. Only the edge common to both faces may be passed to the blend.
 #[test]
 fn between_faces_rounds_only_the_shared_edge_of_a_cube() {

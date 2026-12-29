@@ -62,6 +62,8 @@ pub struct FillToMitre {
     /// The same of the wall that runs on down to that flat, where the two flats meet past the
     /// round's contact with it.
     pub wall: Option<[Vec3; 2]>,
+    /// A point of each of the two walls the edge stands between, and that wall's outward normal.
+    pub walls: [[Vec3; 2]; 2],
 }
 
 /// One wall of the corner where the edge ends: the wall, the flat its foot runs onto, and the
@@ -534,6 +536,7 @@ fn piece(section: Section, own: Wall, other: Wall, tol: f64) -> Option<FillToMit
         inside,
         end: [over.at, over.normal],
         wall,
+        walls: [[at, own.normal], [at, other.normal]],
     })
 }
 
@@ -591,7 +594,10 @@ pub fn openings(k: &Kernel, original: &Brep) -> Result<Vec<Opening>> {
     super::fillet_executive::session::planar_openings(k, original)
 }
 
-/// Whether all of `missing` lies in one opening's continued void. Every bounding face, edge
+/// Whether all of `missing`, a part of `fill`'s piece, lies in one opening's continued void.
+/// An opening that has both of the edge's own walls among its walls is the channel the round
+/// stands in, as the outlet below a funnel is: the piece is material the round adds inside it,
+/// so that opening takes nothing from the piece and is left out. Every bounding face, edge
 /// and vertex must be certified on the void's side of every wall of that same opening. A
 /// planar face is bounded by its boundary's hull; a curved face needs a certified surface
 /// hull over its entire trim domain. Where the opening cut `missing` off the rest, the two
@@ -600,7 +606,12 @@ pub fn openings(k: &Kernel, original: &Brep) -> Result<Vec<Opening>> {
 ///
 /// # Errors
 /// The kernel's errors from topology, hulls and surface evaluation.
-pub fn in_opening(k: &Kernel, missing: &Brep, openings: &[Opening]) -> Result<bool> {
+pub fn in_opening(
+    k: &Kernel,
+    missing: &Brep,
+    openings: &[Opening],
+    fill: &FillToMitre,
+) -> Result<bool> {
     if missing.face_list().is_empty() || missing.edge_list().is_empty() {
         return Ok(false);
     }
@@ -659,6 +670,10 @@ pub fn in_opening(k: &Kernel, missing: &Brep, openings: &[Opening]) -> Result<bo
     }
     Ok(openings.iter().any(|opening| {
         opening.walls.len() >= 3
+            && !fill
+                .walls
+                .iter()
+                .all(|&wall| opening.walls.iter().any(|&w| same_plane(w, wall, contact)))
             && opening.walls.iter().all(|&[at, normal]| {
                 hull.iter().all(|&(p, error)| {
                     let scale = p.length() + at.length();
@@ -674,4 +689,14 @@ pub fn in_opening(k: &Kernel, missing: &Brep, openings: &[Opening]) -> Result<bo
                 })
             })
     }))
+}
+
+/// Whether two planes `[point, outward normal]` are one, facing the same way: neither's point is
+/// further than `tol` and the rounding of the points off the other.
+fn same_plane([a, m]: [Vec3; 2], [b, n]: [Vec3; 2], tol: f64) -> bool {
+    let least = tol + 1e-9 * (a.length() + b.length());
+    m.dot(n) > 0.0
+        && m.cross(n).length() <= CORNER * m.length() * n.length()
+        && (b - a).dot(m).abs() <= least * m.length()
+        && (b - a).dot(n).abs() <= least * n.length()
 }
