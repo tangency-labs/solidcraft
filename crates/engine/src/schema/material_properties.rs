@@ -35,7 +35,7 @@ pub struct DirectionalModulusParams {
 /// The card, checked by the handler (`admit_card`), with its messages.
 pub(super) fn card_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "A schema_version 1 or 2 engineering material card in SI units (see docs/physical-material-cards.md). Version 2 adds a basis, a direction and a test method per property, and more property kinds.",
+        "description": "A schema_version 1, 2, 3 or 4 engineering material card in SI units (see docs/physical-material-cards.md). Version 2 adds a basis, a direction and a test method per property, and more property kinds. Version 3 adds grain directions across the rolling direction, compressive yield and bearing strength, compression modulus, and a product form and thickness range per property. Version 4 adds diameter, cross-section area and temperature ranges, a casting class and location, transverse and diagonal directions, reduction of area, Poisson's ratio alone and a secondary modulus, and lets a value repeat for another thickness or test method.",
         "type": "object"
     })
 }

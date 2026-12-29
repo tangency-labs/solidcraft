@@ -94,7 +94,9 @@ pub struct PlainPoint(pub Vec2);
 
 impl<'de> Deserialize<'de> for PlainPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(PlainPoint).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(PlainPoint)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -176,7 +178,10 @@ fn snap_form(v: &Value) -> Option<bool> {
         .and_then(|t| t.strip_prefix("on:"))
         .and_then(|t| t.rsplit_once(':'))
         .is_some_and(|(_, xy)| matches!(numbers(xy)[..], [x, y] if x.is_finite() && y.is_finite()));
-    Some(vertex || edge || mid || on)
+    let sketch = text.and_then(|t| t.strip_prefix("sketch:")).and_then(|t| t.split_once(':')).is_some_and(|(id, tail)| {
+        id.parse::<u64>().is_ok() && tail.strip_prefix("p:").or_else(|| tail.strip_prefix("mid:")).is_some_and(|s| !s.is_empty())
+    });
+    Some(vertex || edge || mid || on || sketch)
 }
 
 /// `sketch.point`'s `point`: `[x, y]` (numbers, or text expressions over the design's parameters;
@@ -208,7 +213,11 @@ impl<'de> Deserialize<'de> for PointOrSnap {
             };
             return if coordinate(x) && coordinate(y) { Ok(PointOrSnap(v)) } else { Err(D::Error::custom(whole(POINT_MUST))) };
         }
-        if params::vec2(&v).is_some() { Ok(PointOrSnap(v)) } else { Err(D::Error::custom("must be a point [x, y]")) }
+        if params::vec2(&v).is_some() {
+            Ok(PointOrSnap(v))
+        } else {
+            Err(D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
+        }
     }
 }
 
@@ -416,6 +425,11 @@ pub struct PointParams {
     /// An id for the point. Default: one of the sketch's own. Ignored when `point` is a snap.
     /// The point keeps it when it lands on an existing point: it is never merged into that point.
     /// With `connect` on and a point not placed by expressions, it is made coincident with it.
+    /// An `id` that names a point already held in place (fixed, placed by expressions, or with a
+    /// Fix constraint; not the origin or a projection) puts that point at `point`, or on its
+    /// expressions, instead of drawing one: it keeps its id and its constraints. That point is
+    /// not joined to a point it lands on, whatever `connect` says, and plain numbers take its
+    /// expressions off and leave it fixed there.
     #[serde(default)]
     pub id: Option<DrawId>,
     /// Join the new point to an existing point it lands exactly on (the origin too): merged into
@@ -437,7 +451,7 @@ pub struct CircleCenterParams {
     /// The centre. A point's id or `{ref}` makes that point the centre, so the circle follows it.
     pub center: SnapPoint,
     /// The radius, in mm: a number, or an expression over the design's parameters, which makes
-    /// the radius a dimension driven by them. Wins over `diameter`. Give one of the two.
+    /// the radius a dimension driven by them. Give one of the two. Given both, they must name the same size (the diameter twice the radius, to 1e-4 of it) or the call is refused; a number beside an expression is not compared and `radius` is used.
     #[serde(default)]
     pub radius: Option<CircleRadius>,
     /// The diameter, in mm, as `radius` is given. Used when `radius` is not.
@@ -671,6 +685,20 @@ pub struct DrawResult {
     pub param_warnings: Vec<String>,
 }
 
+/// What a centre-point arc returns: also where it really ends.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CenterArcResult {
+    #[serde(flatten)]
+    pub drawn: DrawResult,
+    /// Where the arc was drawn to, [x, y] in mm: on the ray from `center` through the `end` given,
+    /// at the radius. Left out when `end` is a point of the sketch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<[f64; 2]>,
+    /// Says so when the arc doesn't end at the `end` given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// What a straight slot returns, including its construction centre and middle point.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SlotResult {
@@ -716,7 +744,7 @@ impl<'de> Deserialize<'de> for CornerPoint {
         if typed {
             return crate::cmd::point_arg_form(&v, false).map(|()| CornerPoint(v)).map_err(|why| D::Error::custom(whole(why)));
         }
-        Err(D::Error::custom("must be a point [x, y]"))
+        Err(D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -967,8 +995,7 @@ pub struct PolygonInscribedParams {
     /// design's parameters fixes the centre where they put it, so the polygon follows them. A
     /// point's id or a snap is not taken.
     pub center: CornerPoint,
-    /// The distance from the centre to each corner, in mm. Positive. Wins over `diameter`. Give
-    /// one of the two.
+    /// The distance from the centre to each corner, in mm. Positive. Give one of the two. Given both, they must name the same size (the diameter twice the radius, to 1e-4 of it) or the call is refused; a number beside an expression is not compared and `radius` is used.
     #[serde(default)]
     pub radius: Option<PlainNumber>,
     /// Twice the distance from the centre to each corner, in mm. Used when `radius` is not.
@@ -1000,7 +1027,7 @@ pub struct PolygonCircumscribedParams {
     pub center: CornerPoint,
     /// The distance from the centre to the middle of each side, in mm: a number, or an
     /// expression over the design's parameters, which makes the size a dimension driven by them
-    /// so the polygon follows them. Positive. Wins over `diameter`. Give one of the two.
+    /// so the polygon follows them. Positive. Give one of the two. Given both, they must name the same size (the diameter twice the radius, to 1e-4 of it) or the call is refused; a number beside an expression is not compared and `radius` is used.
     #[serde(default)]
     pub radius: Option<CircleRadius>,
     /// Twice the distance from the centre to the middle of each side (the width across flats), in

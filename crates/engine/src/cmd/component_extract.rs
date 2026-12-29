@@ -22,6 +22,7 @@ use std::path::Path;
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_doc::config::Column;
 use solidcraft_doc::metadata::{DESCRIPTION, FINISH, MATERIAL, PART_NUMBER, PART_NUMBER_EXPRESSION, REVISION};
 use solidcraft_doc::{DesignLink, Document, FeatureKind, Metadata, ModelBody, ModelState, PlaneRef};
 
@@ -30,7 +31,7 @@ use super::{
     same_link_target, session_bodies, stored,
 };
 use crate::params::{bad, str_};
-use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, RenamedParameter, ReplaceWithLinkResult};
+use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, MAX_REPLACE, RenamedParameter, ReplaceWithLinkResult};
 use crate::{EngineError, Result, Session};
 
 const CMD: &str = "component.extract";
@@ -97,7 +98,7 @@ fn same_record(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool
 }
 
 /// Whether two bodies are the same solid, each moved by its offset.
-fn same_shape(a: &ModelBody, a_offset: &solidcraft_doc::Mat, b: &ModelBody, b_offset: &solidcraft_doc::Mat) -> Result<bool> {
+pub(in crate::cmd) fn same_shape(a: &ModelBody, a_offset: &solidcraft_doc::Mat, b: &ModelBody, b_offset: &solidcraft_doc::Mat) -> Result<bool> {
     if a_offset == b_offset && (a.body.same(&b.body) || same_record(&a.body, &b.body)) {
         return Ok(true);
     }
@@ -202,12 +203,10 @@ fn take_part_properties(source: &Document, comp: u64, metadata: &mut Metadata) {
     }
     // A design holds no free properties of its own: they go where an imported part's are kept,
     // which a design that links or inserts this one reads.
-    if c.properties.is_empty() {
-        metadata.0.remove("step.properties");
-    } else {
-        let properties: serde_json::Map<String, Value> = c.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
-        metadata.0.insert("step.properties".to_string(), Value::Object(properties));
-    }
+    // Also when there are none: a missing mirror lets a link fall back to the first
+    // subcomponent's properties, as for an imported STEP file.
+    let properties: serde_json::Map<String, Value> = c.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+    metadata.0.insert("step.properties".to_string(), Value::Object(properties));
 }
 
 /// Remove the parameters nothing in `doc` uses any more, directly or through other parameters.
@@ -224,7 +223,23 @@ fn prune_params(doc: &mut Document) {
             }
         }
         used.extend(doc.assembly.exprs().into_iter().flat_map(|(_, _, e)| references(e)));
+        // So do a motion study's curves, where `step` and `t` are their own variables, and its
+        // parameter keys.
+        used.extend(doc.assembly.study_curve_exprs().into_iter().flat_map(references).filter(|name| name != "step" && name != "t"));
+        for key in doc.assembly.studies.iter().flat_map(|study| &study.params) {
+            used.insert(key.name.clone());
+            used.extend(match solidcraft_doc::text_params::is_built(&key.value) {
+                true => solidcraft_doc::text_params::references(&key.value),
+                false => references(&key.value),
+            });
+        }
         used.extend(doc.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| references(e)));
+        // A quantity and a built part number name parameters too.
+        for m in std::iter::once(&doc.metadata).chain(doc.components.iter().map(|c| &c.metadata)) {
+            used.extend(m.bom_quantity().into_iter().flat_map(references));
+            used.extend(m.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION).into_iter().flat_map(solidcraft_doc::text_params::references));
+        }
+        used.extend(doc.sheet.rules.iter().flat_map(|r| r.fields()).flat_map(|(f, e, _)| solidcraft_doc::sheet::rule_references(f, e)));
         used.extend(doc.params.iter().flat_map(|p| references(&p.expr)));
         used.extend(doc.text_params.iter().filter(|p| p.built).flat_map(|p| solidcraft_doc::text_params::references(&p.text)));
         let before = doc.params.len();
@@ -289,6 +304,19 @@ fn surface_agreement(old: &ModelBody, old_face: usize, new: &ModelBody, new_face
     }
 }
 
+/// Whether two round faces widen alike along their axes: two cylinders, or two cones of one half
+/// angle. [`surface_agreement`] compares axes only, so it cannot tell a countersink's cone from
+/// the bore under it. True for every pair with a face that is not round.
+fn same_taper(old: &ModelBody, old_face: usize, new: &ModelBody, new_face: usize) -> bool {
+    use solidcraft_kernel::FaceSurface;
+    match (solidcraft_kernel::face_surface(&old.body, old_face), solidcraft_kernel::face_surface(&new.body, new_face)) {
+        (Some(FaceSurface::Cone { half_angle: a, .. }), Some(FaceSurface::Cone { half_angle: b, .. })) => (a - b).abs() <= 1e-9,
+        (Some(FaceSurface::Cylinder { .. }), Some(FaceSurface::Cone { .. }))
+        | (Some(FaceSurface::Cone { .. }), Some(FaceSurface::Cylinder { .. })) => false,
+        _ => true,
+    }
+}
+
 /// Whether two faces have compatible analytic surface orientations for automatic re-binding:
 /// planar normals must agree within 60° (rejecting perpendicular/opposite faces), cylindrical or
 /// conical axes must align within 60°, and planar vs. round classes must not swap.
@@ -334,7 +362,7 @@ fn at_point_tolerance(b: &ModelBody) -> f64 {
 /// did. A face that moved (a block made 1 mm taller) is not the face, however near it is.
 fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in_place: bool) -> Option<String> {
     use solidcraft_doc::{
-        appearance::{face_index_at, faces_within, pick_tolerance},
+        appearance::{face_index_at, faces_within},
         naming,
     };
     // `new` with the bodies called `body` first, each group in its order.
@@ -345,10 +373,15 @@ fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in
     if let Some(hit) = naming::locate_face(old, name, near) {
         let old_body = old.bodies.get(hit.body);
         let ranked = old_body.is_some_and(|ob| has_a_lie(ob, hit.face));
-        // In place, the point the face named had, on its exact surface (`hit.point` is on its
-        // display mesh, off a curved face by the mesh's sag).
-        let exact = |ob: &ModelBody| ob.body.point_lies_on_face(hit.face, hit.point, pick_tolerance(ob)).ok().flatten();
-        let was = if in_place { old_body.and_then(exact).unwrap_or(hit.point) } else { hit.point };
+        // The point the face named had, on the face itself as trimmed: `hit.point` is on its display
+        // mesh, off a curved face by the mesh's sag, and off a flat one too beside a hole. For a
+        // joint on a hole's edge it can be the middle of a mesh segment, inside the hole and too
+        // far from both faces of the edge for `faces_within` to find them (#39269).
+        let exact = |ob: &ModelBody| {
+            let at = [hit.point.x, hit.point.y, hit.point.z];
+            ob.body.closest_to_point(&[hit.face], &[], at).ok().flatten().map(|c| Vec3::from(c.to))
+        };
+        let was = old_body.and_then(exact).unwrap_or(hit.point);
         return same_first(old_body.map_or("", |b| b.name.as_str())).into_iter().find_map(|b| {
             let i = face_index_at(b, hit.point)?;
             // In place, only the faces that still hold that point can be the face.
@@ -358,24 +391,28 @@ fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in
                 return holds(i).then(|| naming::face_names(b).get(i).cloned()).flatten();
             };
             let agreement = |j: usize| surface_agreement(ob, hit.face, b, j);
+            let tapers_alike = |j: usize| same_taper(ob, hit.face, b, j);
             // A face within 60° of the face named that lies just as it did, or any such face when
             // the face named has no lie to compare: no other face at the point can do better.
-            if holds(i) && compatible_face_surface(ob, hit.face, b, i) && (!ranked || agreement(i) >= 1.0 - 1e-12) {
+            if holds(i) && compatible_face_surface(ob, hit.face, b, i) && (!ranked || (agreement(i) >= 1.0 - 1e-12 && tapers_alike(i))) {
                 return naming::face_names(b).get(i).cloned();
             }
             // A point on an edge (an edge snap's) lies on both faces of the edge, and `face_index_at`
             // takes either. Of the faces at the point within 60° of the face named, the one whose
             // normal or axis agrees best is the face: the other face of the edge can be within 60°
             // too (the end of a tube mitred at 45°), and the first of them used to take the name.
-            // Faces that agree equally (a cylinder and a cone on one axis) keep the first.
+            // Of faces that agree equally (a bore and its countersink, on one axis), the first that
+            // tapers as the face named did is the face, else the one picked at the point, else the first.
             let at: Vec<usize> = match held {
                 Some(held) => held,
-                None => std::iter::once(i).chain(faces_within(b, hit.point, at_point_tolerance(b)).into_iter().filter(|&j| j != i)).collect(),
+                None => std::iter::once(i).chain(faces_within(b, was, at_point_tolerance(b)).into_iter().filter(|&j| j != i)).collect(),
             };
             let fits: Vec<(usize, f64)> =
                 at.into_iter().filter(|&j| compatible_face_surface(ob, hit.face, b, j)).map(|j| (j, agreement(j))).collect();
             let most = fits.iter().map(|&(_, a)| a).fold(f64::NEG_INFINITY, f64::max);
-            let (best, _) = fits.into_iter().find(|&(_, a)| a >= most - 1e-9)?;
+            let equal: Vec<usize> = fits.into_iter().filter(|&(_, a)| a >= most - 1e-9).map(|(j, _)| j).collect();
+            let best =
+                equal.iter().copied().find(|&j| tapers_alike(j)).or_else(|| equal.contains(&i).then_some(i)).or_else(|| equal.first().copied())?;
             naming::face_names(b).get(best).cloned()
         });
     }
@@ -490,6 +527,64 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
         }
     }
     d.named_selections = selections;
+}
+
+/// What the splits, cuts and joins of the design record of the piece of a linked body that keeps its
+/// name (`Feature::name_kept_by`) names the body's feature and its faces as the history that now builds
+/// the body does. `s` is the design before. One at a time: a later one may be on a piece of an earlier.
+fn rename_kept_pieces(next: &mut Session, s: &Session, ids: &BTreeSet<u64>) {
+    let recorded = |f: &&solidcraft_doc::Feature| !ids.contains(&f.id) && f.name_kept_by.as_ref().is_some_and(|record| !record.is_empty());
+    let features: Vec<u64> = next.doc.features.iter().filter(recorded).map(|f| f.id).collect();
+    for id in features {
+        let Some(f) = next.doc.feature(id) else { continue };
+        let Some(record) = &f.name_kept_by else { continue };
+        let split = match &f.kind {
+            FeatureKind::Split { body, .. } => Some(body.as_ref()),
+            _ => None,
+        };
+        let (was, now) = (s.model.state_before(id), next.model.state_before(id));
+        let mut moved: Vec<(u64, String)> = Vec::new();
+        for (maker, piece) in record {
+            let mut found: BTreeMap<u64, String> = BTreeMap::new();
+            for old in was.bodies.iter().filter(|b| split.map_or(b.feature == *maker, |body| b.name == body)) {
+                let Some(new) = now.body(&old.name).filter(|b| ids.contains(&b.feature)) else { continue };
+                // Of several bodies one feature made, the one that has the face tells its name.
+                match renamed_piece(&was, old, new, piece) {
+                    Some(name) => _ = found.insert(new.feature, name),
+                    None => _ = found.entry(new.feature).or_insert_with(|| piece.clone()),
+                }
+            }
+            if found.is_empty() {
+                moved.push((*maker, piece.clone()));
+            }
+            moved.extend(found);
+        }
+        if moved == *record {
+            continue;
+        }
+        if let Some(f) = next.doc_mut().feature_mut(id) {
+            f.name_kept_by = Some(moved);
+        }
+        next.refresh();
+    }
+}
+
+/// `piece`, what a record says of a piece of body `old` of `was`, with the faces of `old` it names
+/// called as they are on `new`. `None` when it names none of them.
+fn renamed_piece(was: &ModelState, old: &ModelBody, new: &ModelBody, piece: &str) -> Option<String> {
+    use solidcraft_doc::naming::{face_names, strip_piece};
+    let faces: BTreeMap<String, Option<String>> = face_names(old)
+        .iter()
+        .filter(|name| !name.is_empty() && piece.contains(strip_piece(name)))
+        .filter_map(|name| Some((name.clone(), Some(renamed(was, &[new], name, Vec3::ZERO)?))))
+        .collect();
+    // A split and a join record a face of the body, without the number of its piece.
+    if let Some(face) = faces.iter().filter(|(name, _)| strip_piece(name) == piece).find_map(|(_, now)| now.as_deref()) {
+        return Some(strip_piece(face).to_string());
+    }
+    // A cut records a face it made, which may be told from others by faces of the body.
+    let (no_ids, no_bodies) = (BTreeMap::new(), BTreeMap::new());
+    solidcraft_doc::remap_topology_faces(piece, &no_ids, &no_bodies, &faces).ok().filter(|now| now != piece)
 }
 
 /// Joints on the placements `own` name faces of features that are gone: give them the names of
@@ -769,8 +864,15 @@ fn placed_only_inside(s: &Session, comp: u64, subtree: &mut BTreeSet<u64>) {
 fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     let source = &s.doc;
     let name = source.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).ok_or_else(|| bad(cmd, "pick a component, not the design"))?;
-    if source.links.contains_key(&comp) {
-        return Err(bad(cmd, format!("{name} is linked to a design file already")));
+    if let Some(link) = source.links.get(&comp) {
+        // Replace with Link would swap a link for a link: Relink Source changes its file, for a
+        // design's link only (it refuses an imported file's).
+        let relink = if cmd == "component.replace_with_link" && link.is_design() {
+            ": to point it at another file, use Relink Source (component.relink)"
+        } else {
+            ""
+        };
+        return Err(bad(cmd, format!("{name} is linked to a design file already{relink}")));
     }
     if let Some(why) = super::kept_component_refusal(s, comp) {
         return Err(bad(cmd, why));
@@ -961,6 +1063,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let mut part = (**source).clone();
     part.name = stem.to_string();
     part.marker = None;
+    // What was asked of the Assistant about this design is not the part file's (#33142).
+    part.design_notes = Default::default();
     take_part_properties(source, comp, &mut part.metadata);
     part.features.retain(|f| sc.inside.contains(&f.id) || sc.carried.contains(&f.id));
     // A name may be used again after Remove. Follow each body from the feature that created it.
@@ -1057,8 +1161,17 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.materials.retain(|b, _| property_bodies.contains(b));
     part.collision_shapes.retain(|b, _| property_bodies.contains(b));
     part.massless_bodies.retain(|b| property_bodies.contains(b));
+    part.body_masses.retain(|b, _| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
     part.appearances.faces.retain(|f| property_bodies.contains(&f.body));
+    // The host's root colour belongs to the assembly. Only marks on objects in the new file travel with it.
+    part.identification.root = None;
+    part.identification.bodies.retain(|b, _| property_bodies.contains(b));
+    part.identification.assemblies.retain(|c, _| sc.children.contains(c) || sc.along.contains(c));
+    if !part.identification.features.is_empty() {
+        let kept: BTreeSet<_> = part.features.iter().map(|f| f.id).collect();
+        part.identification.features.retain(|id, _| kept.contains(id));
+    }
     // A later body can reuse the name and have its own look. Discard that override before
     // giving the removed body the look it inherited from the component being extracted.
     keep_component_looks(&mut part, &removed_owners, &BTreeSet::from([comp]));
@@ -1234,6 +1347,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     d.gears.retain(|c, _| !children.contains(c) && *c != comp);
     d.links.retain(|c, _| !children.contains(c));
     d.appearances.components.retain(|c, _| !children.contains(c));
+    d.identification.assemblies.retain(|c, _| !children.contains(c));
     d.canvases.retain(|c| !sc.subtree.contains(&c.component));
     d.browser_groups.retain(|g| !children.contains(&g.component) && (g.component != comp || g.folder == "bodies"));
     d.browser_order.retain(|key, _| {
@@ -1259,6 +1373,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
         view.moves.retain(|(o, _)| !inner.contains(o));
     }
     s.visibility.hidden_sketches.retain(|f| !sc.inside.contains(f));
+    s.visibility.hidden_sketch_copies.retain(|f, _| !sc.inside.contains(f));
     s.visibility.shown_sketches.retain(|f| !sc.inside.contains(f));
     s.visibility.hidden_occurrences.retain(|p| !p.iter().any(|o| inner.contains(o)));
     if !s.visibility.opacity.is_empty() {
@@ -1426,13 +1541,40 @@ impl Session {
     /// Why component `id` can't be extracted, as a sentence for a disabled menu entry's hover
     /// text (#18623), or `None` when it can: the same check as [`Session::can_extract`].
     pub fn extract_refusal(&self, id: u64) -> Option<String> {
-        let why = match scope(self, id, CMD).err()? {
-            EngineError::BadParams { msg, .. } => msg,
-            other => other.to_string(),
-        };
-        let mut chars = why.chars();
-        Some(chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or(why))
+        scope(self, id, CMD).err().map(sentence)
     }
+
+    /// Why `component.extract` would refuse component `id` once it takes the history out: a
+    /// feature that stays depends on it, or a body would change. The command's own steps and
+    /// check, run on a copy of the design, so it costs a rebuild: ask it off the window thread.
+    /// [`Session::extract_refusal`] is the cheap part.
+    pub fn extract_trial_refusal(&self, id: u64) -> Option<String> {
+        let sc = match scope(self, id, CMD) {
+            Ok(sc) => sc,
+            Err(e) => return Some(sentence(e)),
+        };
+        // Nothing can depend on the history when no feature that stays comes after its first.
+        let first = self.doc.features.iter().position(|f| sc.inside.contains(&f.id))?;
+        if self.doc.features.iter().skip(first).all(|f| sc.inside.contains(&f.id)) {
+            return None;
+        }
+        let mut trial = self.scratch();
+        // The links read their files from the design's folder.
+        trial.path = self.path.clone();
+        // Never written: the file is saved after the check.
+        let file = absolute(Path::new(&format!("{}.sc", sc.name.replace(['/', '\\'], "_"))));
+        swap_for_link(&mut trial, &sc, &file).err().map(sentence)
+    }
+}
+
+/// A refusal of [`CMD`] as a sentence for a menu entry's hover text.
+fn sentence(e: EngineError) -> String {
+    let why = match e {
+        EngineError::BadParams { msg, .. } => msg,
+        other => other.to_string(),
+    };
+    let mut chars = why.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or(why)
 }
 
 /// Why `file` can't hold a new part: it is this design's own file, or one a link here reads,
@@ -1473,8 +1615,41 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     if let Some(why) = file_in_use(s, &file) {
         return Err(bad(CMD, why));
     }
-    let stem = crate::cmd::file::import::file_stem_name(&file).unwrap_or_else(|| sc.name.clone());
-    let (mut part, notices, last) = part_design(s, &sc, &stem, CMD)?;
+    let Swapped { mut part, notices, bodies, feature: id, path, warnings } = swap_for_link(s, &sc, &file)?;
+    let copies = if find_copies { copies_of(s, comp)? } else { Vec::new() };
+    let shown = file.display().to_string();
+
+    part.path = s.path.clone();
+    part.execute("file.save", &json!({"path": shown}))?;
+    // The link keeps what the new file holds, as Insert Design's does (#9739).
+    if let Some(read) = file_sha256(&file, s.path.as_deref(), false)
+        && let Some(link) = s.doc_mut().links.get_mut(&comp)
+    {
+        link.file_sha256 = Some(read);
+    }
+    let copies = named(s, &copies);
+    reply(CMD, ExtractResult { component: comp, feature: id, path, file: shown, bodies, notices, warnings, copies, param_warnings: Vec::new() })
+}
+
+/// What [`swap_for_link`] leaves to write and to say.
+struct Swapped {
+    /// The new design, not saved yet.
+    part: Session,
+    notices: Vec<String>,
+    bodies: Vec<String>,
+    /// The Import feature that links the new design here, and the path it keeps.
+    feature: u64,
+    path: String,
+    warnings: Vec<String>,
+}
+
+/// `component.extract` up to and including its check, writing no file: the history of `sc`
+/// becomes a link to the new design at `file`, and this design has to look as it did before. The
+/// command and [`Session::extract_trial_refusal`] both ask it, so they refuse alike.
+fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
+    let comp = sc.comp;
+    let stem = crate::cmd::file::import::file_stem_name(file).unwrap_or_else(|| sc.name.clone());
+    let (mut part, notices, last) = part_design(s, sc, &stem, CMD)?;
     // The display opacity of the placements inside it goes along, from where the component was.
     let mut opacity = solidcraft_doc::display_opacity::DisplayOpacity::default();
     for entry in s.visibility.opacity.placements() {
@@ -1535,7 +1710,7 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     }
     let before = Before::take(s)?;
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
-    clear_history(s, &sc);
+    clear_history(s, sc);
     let d = s.doc_mut();
     let id = d.add_feature_in(sf.kind, Some(&stem), comp)?;
     if let Some(i) = d.feature_index(id)
@@ -1547,9 +1722,9 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
-        f.link_faces = faces;
+        f.link_faces = faces.into();
     }
-    let path = stored(s.path.as_deref(), &file);
+    let path = stored(s.path.as_deref(), file);
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
     s.refresh();
     rename_joint_faces(s, &state, id, &sc.own);
@@ -1560,31 +1735,7 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     s.refresh();
     let mut warnings = sf.warnings;
     warnings.extend(before.check(s, CMD, &sc.name, HistoryChange::Removed)?);
-    let copies = if find_copies { copies_of(s, comp)? } else { Vec::new() };
-
-    part.path = s.path.clone();
-    part.execute("file.save", &json!({"path": shown}))?;
-    // The link keeps what the new file holds, as Insert Design's does (#9739).
-    if let Some(read) = file_sha256(&file, s.path.as_deref(), false)
-        && let Some(link) = s.doc_mut().links.get_mut(&comp)
-    {
-        link.file_sha256 = Some(read);
-    }
-    let copies = named(s, &copies);
-    reply(
-        CMD,
-        ExtractResult {
-            component: comp,
-            feature: id,
-            path,
-            file: shown,
-            bodies: body_names.into_iter().collect(),
-            notices,
-            warnings,
-            copies,
-            param_warnings: Vec::new(),
-        },
-    )
+    Ok(Swapped { part, notices, bodies: body_names.into_iter().collect(), feature: id, path, warnings })
 }
 
 /// `component.copies`: the components, not linked themselves, whose own history builds the same
@@ -1614,7 +1765,8 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("component").is_some() {
         targets.push(component_key(s, p, "component", cmd)?);
     }
-    for v in p.get("components").and_then(Value::as_array).into_iter().flatten().take(1000) {
+    let listed = p.get("components").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    for v in listed.iter().take(MAX_REPLACE) {
         targets.push(component_key(s, &json!({"component": v}), "component", cmd)?);
     }
     targets.dedup();
@@ -1688,6 +1840,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         d.components.retain(|c| c.id != t);
         d.remove_configuration_components(&[t]);
         d.appearances.components.remove(&t);
+        d.identification.assemblies.remove(&t);
         // What was set on its bodies by name (materials, looks, offsets, configuration columns and
         // the like): a later body given one of those names must not take it up.
         d.forget_bodies(&sc.bodies);
@@ -1705,6 +1858,11 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(o) = inserted {
         s.doc_mut().occurrences.retain(|x| x.id != o);
         s.refresh();
+    }
+    // A longer list is read only so far: the reply says so.
+    if listed.len() > MAX_REPLACE {
+        let ignored = listed.len() - MAX_REPLACE;
+        warnings.push(format!("only the first {MAX_REPLACE} of {} `components` were read (ignored: {ignored})", listed.len()));
     }
     reply(cmd, ReplaceWithLinkResult { component: linked, name: lname, replaced, warnings, param_warnings: Vec::new() })
 }
@@ -1726,7 +1884,7 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
     if link.tree.as_ref().is_some_and(|tree| !tree.components.is_empty() || !tree.occurrences.is_empty()) {
         s.doc_mut().links.remove(&comp);
         out.notices.push(format!(
-            "{name} kept the linked design's components: they stay as ordinary components with the bodies the link read, since the design's history would add its components a second time. Open the linked design to edit the parts it places"
+            "{name} kept the linked design's components: they stay as ordinary components with the bodies the link read, since the design's history would add its components a second time. Open the linked design to edit the parts it places; any configuration table of that design also stays in its file"
         ));
         return Ok(out);
     }
@@ -1740,9 +1898,60 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
         return Err(bad(cmd, "move the timeline marker to the end before Break Link"));
     }
-    let mut stack: Vec<std::path::PathBuf> = s.path.iter().map(|own| absolute(Path::new(own))).collect();
-    match bring_history(s, comp, link, &mut stack, &mut out) {
-        Ok(next) => {
+    let mut stack: Vec<std::path::PathBuf> = s.design_path().into_iter().map(|own| absolute(Path::new(own))).collect();
+    // A suppressed link shows no bodies to hold the history against: it is brought in with the
+    // link unsuppressed, and then suppressed as the link was. Suppressing a link leaves its
+    // meshes, a feature of their own, shown: when they were, the meshes brought in stay shown.
+    let meshes_shown = link_mesh_feature(s, comp, link).and_then(|(id, _)| s.doc.feature(id)).is_some_and(|f| !f.suppressed);
+    let hidden = s.doc.feature(link.feature).is_some_and(|f| f.suppressed);
+    // A configuration that switches the link switches its feature, and the column would go with
+    // it: the features brought in suppressed would stay so in every configuration.
+    let switched = hidden && {
+        let driven = s.doc.configuration_suppression_targets();
+        let meshes = link_mesh_feature(s, comp, link).map(|(id, _)| id);
+        [Some(link.feature), meshes].into_iter().flatten().any(|id| driven.contains(&id))
+    };
+    let shown = (hidden && !switched).then(|| {
+        let mut t = s.scratch();
+        t.path = s.path.clone();
+        if let Some(f) = t.doc_mut().feature_mut(link.feature) {
+            f.suppressed = false;
+        }
+        t.refresh();
+        t
+    });
+    let brought = if switched {
+        Err("a configuration switches it on and off".to_string())
+    } else {
+        bring_history(shown.as_ref().unwrap_or(s), comp, link, &mut stack, &mut out, &mut None)
+    };
+    match brought {
+        Ok(mut next) => {
+            if shown.is_some() {
+                let added: Vec<u64> = next.doc.features.iter().map(|f| f.id).filter(|id| s.doc.feature(*id).is_none()).collect();
+                // Those the linked design had suppressed itself look like the rest afterwards.
+                let already: Vec<String> =
+                    next.doc.features.iter().filter(|f| f.suppressed && added.contains(&f.id)).map(|f| format!("`{}`", f.name)).collect();
+                if !already.is_empty() {
+                    out.notices.push(format!("{name}: already suppressed in the linked design: {}", already.join(", ")));
+                }
+                for &id in &added {
+                    if let Some(f) = next.doc_mut().feature_mut(id)
+                        && !(meshes_shown && matches!(f.kind, FeatureKind::MeshImport { .. }))
+                    {
+                        f.suppressed = true;
+                    }
+                }
+                let back = brought_back_by_a_row(&next.doc, &added);
+                if !back.is_empty() {
+                    out.notices.push(format!("{name} is suppressed: activating a configuration row can bring back {}", back.join(", ")));
+                }
+                next.refresh();
+            }
+            // Break Link selects nothing of its own (bringing the history in selects the component,
+            // as a paste does): what was picked stays, less what it removed.
+            next.selection = next.surviving_picks(&s.selection);
+            next.selection_all_bodies = s.selection_all_bodies;
             s.accept_computed(next)?;
             out.history = true;
         }
@@ -1754,6 +1963,24 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
         }
     }
     Ok(out)
+}
+
+/// The names of those of the features `ids` that are suppressed in `doc` and that activating some
+/// row of its configuration table unsuppresses.
+fn brought_back_by_a_row(doc: &Document, ids: &[u64]) -> Vec<String> {
+    let driven = doc.configuration_suppression_targets();
+    let mut left: BTreeSet<u64> = ids.iter().copied().filter(|id| driven.contains(id) && doc.feature(*id).is_some_and(|f| f.suppressed)).collect();
+    let switched = left.clone();
+    for row in &doc.configs.rows {
+        if left.is_empty() {
+            break;
+        }
+        let mut with_row = doc.clone();
+        if with_row.apply_configuration(row.name.as_str()).is_ok() {
+            left.retain(|id| with_row.feature(*id).is_none_or(|f| f.suppressed));
+        }
+    }
+    doc.features.iter().filter(|f| switched.contains(&f.id) && !left.contains(&f.id)).map(|f| format!("`{}`", f.name)).collect()
 }
 
 /// A design with every link broken: what [`unlinked`] makes.
@@ -1783,6 +2010,9 @@ pub(crate) fn unlinked(s: &Session) -> Result<Unlinked> {
     let mut t = s.scratch();
     // The links read their files from the design's folder.
     t.path = s.path.clone();
+    // The copy holds its drawings itself: saving it must not rewrite the design's drawing files
+    // to draw the package.
+    t.drawing_files.clear();
     let (mut brought_in, mut not_included, mut notices, mut warnings) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Break Link needs the whole timeline built; the marker comes back once every link is broken.
     let mut marker = t.doc.marker.filter(|m| *m < t.doc.features.len());
@@ -1826,17 +2056,19 @@ pub(crate) fn unlinked(s: &Session) -> Result<Unlinked> {
 
 /// The linked design of `comp` in `s`, opened on its own in the configuration the link selects,
 /// with its own links broken the same way (`stack`: the files being read, which a link back to
-/// one of them would loop through).
+/// one of them would loop through). `table_in` is told the file the configuration table it ends
+/// up with is from: this one, or one it links.
 fn open_linked(
     s: &Session,
     link: &DesignLink,
     stack: &mut Vec<std::path::PathBuf>,
     out: &mut BreakLinkResult,
+    table_in: &mut Option<String>,
 ) -> std::result::Result<Session, String> {
     if link.path.is_empty() {
         return Err("it was linked from a design open in the session that has no file, so there is no history to read".into());
     }
-    let file = resolve(s.path.as_deref(), &link.path);
+    let file = resolve(s.design_path(), &link.path);
     let shown = file.display().to_string();
     if stack.iter().any(|f| super::same_file(f, &file)) {
         return Err(format!("{shown} links back to a design it is linked into"));
@@ -1844,9 +2076,13 @@ fn open_linked(
     if stack.len() > MAX_LINK_DEPTH {
         return Err(format!("{shown}: links inside linked designs go more than {MAX_LINK_DEPTH} deep"));
     }
-    let bytes = super::read_linked_file(&file, s.path.as_deref(), false).map_err(|p| p.reason)?;
+    let bytes = super::read_linked_file(&file, s.design_path(), false).map_err(|p| p.reason)?;
     let (doc, saved) = super::parse_design_bytes(&super::Source::File(file.clone()), &bytes).map_err(|e| e.to_string())?;
     let mut part = Session::opened_at_validating(doc, saved.as_ref(), Some(&shown), s.validation());
+    out.notices.extend(super::super::kept_body::settle_linked(&mut part, &bytes).into_iter().map(|note| format!("{shown}: {note}")));
+    if !part.doc.configs.is_empty() {
+        *table_in = Some(shown.clone());
+    }
     if let Some(row) = link.configuration {
         if part.doc.configs.row_identity(row) != link.configuration_identity {
             let why = super::configuration_mismatch(&part.doc, row);
@@ -1866,15 +2102,19 @@ fn open_linked(
     let nested: Vec<(u64, DesignLink)> = part.doc.links.iter().map(|(c, l)| (*c, l.clone())).collect();
     for (c, inner) in nested {
         let name = part.doc.components.iter().find(|x| x.id == c).map(|x| x.name.clone()).unwrap_or_default();
-        let inner_file = resolve(part.path.as_deref(), &inner.path).display().to_string();
+        let inner_file = resolve(part.design_path(), &inner.path).display().to_string();
         if !inner.is_design() {
             part.doc_mut().links.remove(&c);
             out.notices.push(format!("{name} in {shown} was linked to {inner_file}, which has no history: it comes in as imported bodies"));
             continue;
         }
         let mut inner_out = empty_reply();
-        match bring_history(&part, c, &inner, stack, &mut inner_out) {
+        let mut inner_table = None;
+        match bring_history(&part, c, &inner, stack, &mut inner_out, &mut inner_table) {
             Ok(next) => {
+                if table_in.is_none() && !next.doc.configs.is_empty() {
+                    *table_in = inner_table;
+                }
                 part = next;
                 out.nested_links.push(inner_file);
             }
@@ -1928,8 +2168,28 @@ fn bring_history(
     link: &DesignLink,
     stack: &mut Vec<std::path::PathBuf>,
     out: &mut BreakLinkResult,
+    table_in: &mut Option<String>,
 ) -> std::result::Result<Session, String> {
-    let part = open_linked(s, link, stack, out)?;
+    let (told, nested) = (out.notices.len(), out.nested_links.len());
+    let brought = history_brought_in(s, comp, link, stack, out, table_in);
+    if brought.is_err() {
+        // What the notices say came in did not, nor did the links inside.
+        out.notices.truncate(told);
+        out.nested_links.truncate(nested);
+    }
+    brought
+}
+
+/// [`bring_history`], whose notices tell of a history that may be refused in the end.
+fn history_brought_in(
+    s: &Session,
+    comp: u64,
+    link: &DesignLink,
+    stack: &mut Vec<std::path::PathBuf>,
+    out: &mut BreakLinkResult,
+    table_in: &mut Option<String>,
+) -> std::result::Result<Session, String> {
+    let part = open_linked(s, link, stack, out, table_in)?;
     let cmd = "component.break_link";
     let text = |e: EngineError| match e {
         EngineError::BadParams { msg, .. } => msg,
@@ -1952,8 +2212,10 @@ fn bring_history(
     }
     t.refresh();
     let path = t.doc.first_path(comp);
-    let origin = crate::cmd::component_clone::Source::other_design(&part);
-    let (mut next, copy, copied) = crate::cmd::component_clone::build_into(&t, &origin, 0, comp, path).map_err(text)?;
+    let mut origin = crate::cmd::component_clone::Source::other_design(&part);
+    // The linked design's configurations come too, unless this design has its own.
+    origin.with_configs = s.doc.configs.is_empty() && !part.doc.configs.is_empty();
+    let (mut next, copy, mut copied) = crate::cmd::component_clone::build_into(&t, &origin, 0, comp, path).map_err(text)?;
     let new_ids: Vec<u64> = copy["features"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     super::move_features_to(next.doc_mut(), &new_ids, at);
     next.refresh();
@@ -1979,8 +2241,13 @@ fn bring_history(
         }
     }
     drop(state);
-    for (from, to) in renames {
+    for (from, to) in &renames {
         next.execute("body.rename", &json!({"body": from, "name": to})).map_err(text)?;
+    }
+    for body in copied.config_maps.bodies.values_mut() {
+        if let Some((_, to)) = renames.iter().find(|(from, _)| from == body) {
+            body.clone_from(to);
+        }
     }
     // This design's looks and materials of the linked bodies stay, over the design's own.
     {
@@ -1989,6 +2256,10 @@ fn bring_history(
             match s.doc.appearances.bodies.get(&old.name) {
                 Some(look) => d.appearances.bodies.insert(old.name.clone(), look.clone()),
                 None => d.appearances.bodies.remove(&old.name),
+            };
+            match s.doc.identification_body(&old.name) {
+                Some(tint) => d.identification.bodies.insert(old.name.clone(), tint),
+                None => d.identification.bodies.remove(&old.name),
             };
             match s.doc.materials.get(&old.name) {
                 Some(m) => d.materials.insert(old.name.clone(), m.clone()),
@@ -2025,7 +2296,51 @@ fn bring_history(
     rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own, false);
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &ids);
     next.refresh();
+    rename_kept_pieces(&mut next, s, &ids);
     number_the_only_part(&mut next, s, comp, &new_ids);
+    if !part.doc.configs.is_empty() {
+        // A design with no table of its own has the one of a design it links.
+        let file = table_in.clone().unwrap_or_else(|| resolve(s.design_path(), &link.path).display().to_string());
+        if let Some(why) = &copied.table_refused {
+            out.notices.push(format!("{name}: the configuration table of {file} could not be brought in with its parameters: {why}"));
+        } else if origin.with_configs {
+            let materials = next.doc.user_materials.clone();
+            match bring_configurations(&mut next, &part, &copied) {
+                Ok(left_out) => {
+                    if !left_out.is_empty() {
+                        out.notices.push(format!(
+                            "{name}: the configuration table came in without {}, which could not be carried over: {file} keeps the whole table",
+                            left_out.join(", ")
+                        ));
+                    }
+                    // The link's own values are what was built, whatever the active row says.
+                    let own: Vec<&str> = link
+                        .parameters
+                        .keys()
+                        .filter_map(|key| copied.config_maps.parameters.get(key))
+                        .filter(|here| next.doc.configs.columns.iter().any(|c| matches!(c, Column::Param(n) if n == *here)))
+                        .map(String::as_str)
+                        .collect();
+                    if !own.is_empty() {
+                        out.notices
+                            .push(format!("{name} keeps the link's own value of {}: activating a configuration row replaces it", own.join(", ")));
+                    }
+                }
+                Err(why) => {
+                    next.doc_mut().user_materials = materials;
+                    out.notices.push(format!("{name}: the configuration table of {file} could not be brought in: {why}"));
+                }
+            }
+            next.refresh();
+        } else {
+            let mut rows: Vec<&str> = part.doc.configs.rows.iter().take(MAX_NAMED_ROWS).map(|r| r.name.as_str()).collect();
+            if part.doc.configs.rows.len() > MAX_NAMED_ROWS {
+                rows.push("and more");
+            }
+            let stay = if rows.is_empty() { String::new() } else { format!(". Its rows stay in that file: {}", rows.join(", ")) };
+            out.notices.push(format!("{name}: the configuration table of {file} was not brought in, since there is a table here already{stay}"));
+        }
+    }
     out.warnings.extend(before.check(&next, cmd, &name, HistoryChange::BroughtIn).map_err(text)?);
     out.features = next.doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| f.name.clone()).collect();
     out.components = copy["components"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
@@ -2034,6 +2349,40 @@ fn bring_history(
         copied.parameters.iter().filter(|(from, to)| from != to).map(|(from, to)| RenamedParameter { from: from.clone(), to: to.clone() }).collect();
     out.notices.extend(copy["notices"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
     Ok(next)
+}
+
+/// The most rows a notice names.
+const MAX_NAMED_ROWS: usize = 20;
+
+/// Give `next`, which has no configuration table, the table of the linked design `part` whose
+/// history was copied into it as `copied` says. A material only a row names comes along, and a
+/// number typed without a unit keeps the unit it had there. Returns what was left out.
+fn bring_configurations(next: &mut Session, part: &Session, copied: &crate::cmd::component_clone::Copied) -> Result<Vec<String>> {
+    // A stand-in body to bring a row's material by, taken off again.
+    const ROW_MATERIAL: &str = "\u{0}configuration";
+    let mut source = (*part.doc).clone();
+    if source.units != next.doc.units {
+        // A feature's input reads a number or a sum (`10 / 2`) in the design's units, so its cells
+        // are written with the unit they had; a user parameter reads its cells in its own unit,
+        // which came with it.
+        let units = source.units.clone();
+        source.preserve_configuration_units(&units, &[], &|cell, values| crate::cmd::clipboard_foreign::cell_with_unit(cell, &units, values));
+    }
+    for (index, column) in part.doc.configs.columns.iter().enumerate() {
+        if !matches!(column, Column::Material(body) if copied.config_maps.bodies.contains_key(body)) {
+            continue;
+        }
+        for row in &mut source.configs.rows {
+            let Some(used) = row.cells.get(index).filter(|used| part.doc.user_material(used).is_some()).cloned() else { continue };
+            crate::cmd::component_clone::bring_materials(next, &part.doc, &[(ROW_MATERIAL.to_string(), used)])?;
+            if let Some(here) = next.doc_mut().materials.remove(ROW_MATERIAL)
+                && let Some(cell) = std::sync::Arc::make_mut(row).cells.get_mut(index)
+            {
+                *cell = here;
+            }
+        }
+    }
+    Ok(next.doc_mut().import_configuration_table(&source, &copied.config_maps, &copied.joints)?)
 }
 
 /// A linked design that is one component holding all its bodies showed here as one part, with the
@@ -2141,6 +2490,112 @@ mod tests {
         run(&mut s, "component.activate", json!({"component": 0}));
         run(&mut s, "occurrence.move", json!({"occurrence": plate_occ, "translate": [100, 0, 0]}));
         (s, plate, other)
+    }
+
+    #[test]
+    fn the_new_design_keeps_the_parameters_its_parts_quantities_and_part_numbers_name() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-parameters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "span", "expression": "500 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "code", "expression": "7 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "unused", "expression": "3 mm"}));
+        let unit = run(&mut s, "component.create", json!({"name": "Unit"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        let cable = run(&mut s, "component.create", json!({"name": "Cable", "parent": unit, "virtual": true, "bom_quantity": "2 * span + 50 mm"}))
+            ["component"]
+            .clone();
+        run(&mut s, "component.metadata.set", json!({"component": cable, "part_number_expression": "'CAB-' + number(code, 0)"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let path = dir.join("unit.solidcraft");
+        run(&mut s, "component.extract", json!({"component": unit, "path": path}));
+
+        let mut new = Session::default();
+        run(&mut new, "doc.open", json!({"path": path}));
+        let row = |new: &mut Session| run(new, "assembly.bom", json!({}))["rows"][0].clone();
+        let cable = row(&mut new);
+        assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1050.0), &json!("CAB-7")), "{cable}");
+        // They still follow the parameters there.
+        run(&mut new, "parameters.change", json!({"name": "span", "expression": "700 mm"}));
+        run(&mut new, "parameters.change", json!({"name": "code", "expression": "9 mm"}));
+        let cable = row(&mut new);
+        assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1450.0), &json!("CAB-9")), "{cable}");
+        assert!(!new.doc.params.iter().any(|p| p.name == "unused"), "a parameter nothing names still stays behind");
+    }
+
+    /// Motion study curves and parameter keys name parameters too.
+    #[test]
+    fn the_new_design_keeps_the_parameters_its_motion_study_curves_and_parameter_keys_name() {
+        let dir = folder("study-parameters");
+        let (mut s, plate, _) = assembly();
+        for (name, value) in [("lift", "2 mm"), ("sweep", "3 mm"), ("scale", "2")] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+        }
+        run(&mut s, "component.activate", json!({"component": plate}));
+        let base = s.doc.occurrences.iter().find(|o| o.parent == plate).unwrap().id;
+        let slider = run(&mut s, "component.create", json!({"name": "Slide", "parent": plate, "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "SlideBody"}));
+        let rail = run(&mut s, "joint.as_built", json!({"type": "slider", "a": base, "b": slider, "name": "Rail"}))["joint"].as_u64().unwrap();
+        run(
+            &mut s,
+            "motion.study",
+            json!({"name": "Travel", "steps": 10,
+                "keys": [{"joint": rail, "points": [[0, 0], [10, 4]], "curves": ["lift * t"]}],
+                "params": [{"step": 0, "name": "sweep", "value": "scale * 2"}]}),
+        );
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let path = dir.join("plate.solidcraft");
+        run(&mut s, "component.extract", json!({"component": plate, "path": path}));
+
+        let mut new = Session::default();
+        run(&mut new, "doc.open", json!({"path": path}));
+        let held: Vec<&str> = new.doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).collect();
+        assert_eq!(held, ["plate_h", "lift", "sweep", "scale"], "what nothing names still stays behind");
+        run(&mut new, "motion.play", json!({"study": "Travel", "step": 5}));
+        assert_eq!(new.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().values, vec![1.0]);
+    }
+
+    #[test]
+    fn extract_keeps_only_the_parts_identification_colors() {
+        let dir = folder("identification-colors");
+        let file = dir.join("plate.sc");
+        let mut s = Session::default();
+        let plate = run(&mut s, "component.create", json!({"name":"Holder"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+        let pocket = run(&mut s, "solid.hole", json!({"position":[15,15,10],"diameter":16,"depth":3}))["feature"].as_u64().unwrap();
+        let pin = run(&mut s, "component.create", json!({"name":"Pin","parent":plate}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":3,"width":3,"height":6,"corner":[50,0,0],"body_name":"PinBody"}));
+        let other = run(&mut s, "component.create", json!({"name":"Other","parent":0}))["component"].as_u64().unwrap();
+        let outside = run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[70,0,0],"body_name":"Secret"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        for mark in [
+            json!({"feature":pocket,"color":"#ff0000"}),
+            json!({"body":"Plate","color":"#808080"}),
+            json!({"component":pin,"color":"#ffaa00","uniform":true}),
+            json!({"body":"Secret","color":"#00ff00"}),
+            json!({"feature":outside["feature"],"color":"#00ff00"}),
+            json!({"component":other,"color":"#00ff00"}),
+            json!({"component":0,"color":"#0000ff"}),
+        ] {
+            run(&mut s, "appearance.identification_color", mark);
+        }
+        run(&mut s, "component.extract", json!({"component":plate,"path":file}));
+        assert_eq!(s.doc.identification_component(0).unwrap().color, [0, 0, 255]);
+        assert_eq!(s.doc.identification_body("Secret").unwrap().color, [0, 255, 0]);
+        assert_eq!(s.doc.identification.assemblies, BTreeMap::from([(other, false)]));
+
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path":file}));
+        let marks = &part.doc.identification;
+        assert!(marks.root.is_none());
+        assert_eq!(marks.assemblies, BTreeMap::from([(pin, true)]));
+        assert_eq!(marks.features, BTreeMap::from([(pocket, [255, 0, 0])]));
+        assert_eq!(marks.bodies.len(), 1);
+        assert_eq!(marks.bodies["Plate"].color, [128; 3]);
+        run(&mut part, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[70,0,0],"operation":"new","body_name":"Secret"}));
+        assert!(part.model.state().body("Secret").is_some());
+        assert!(part.doc.identification_body("Secret").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The extracted component's own placement keeps its display opacity; those of the placements
@@ -2783,6 +3238,23 @@ mod tests {
     }
 
     #[test]
+    fn break_link_keeps_the_hosts_identification_color() {
+        let dir = folder("break-color");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length":10,"width":20,"height":5,"body_name":"Plate"}));
+        run(&mut part, "appearance.identification_color", json!({"body":"Plate","color":"#ff0000"}));
+        run(&mut part, "file.save", json!({"path":file}));
+        let mut s = Session::default();
+        let link = run(&mut s, "component.insert_design", json!({"path":file}));
+        run(&mut s, "appearance.identification_color", json!({"body":"Plate","color":"#0000ff"}));
+        let result = run(&mut s, "component.break_link", json!({"component":link["component"]}));
+        assert_eq!(result["history"], true);
+        assert_eq!(s.doc.identification_body("Plate").unwrap().color, [0, 0, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn break_link_brings_the_history_in_and_keeps_one_component_for_all_placements() {
         let dir = folder("break-history");
         let file = dir.join("plate.sc");
@@ -2825,6 +3297,287 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A part whose `w` drives the width of its 10 x w x 5 box, with rows Default 20, Small (its
+    /// cell reads `narrow`, 10 mm, a parameter nothing but the table names) and Large 40 mm.
+    fn save_configured_part(path: &Path) {
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(&mut part, "parameters.add", json!({"name": "narrow", "expression": "10 mm"}));
+        run(&mut part, "solid.box", json!({"length": 10, "width": "w", "height": 5, "body_name": "Plate"}));
+        run(&mut part, "config.configure", json!({"params": ["w"]}));
+        run(&mut part, "config.row", json!({"name": "Small", "values": {"param:w": "narrow"}}));
+        run(&mut part, "config.row", json!({"name": "Large", "values": {"param:w": "40 mm"}}));
+        run(&mut part, "file.save", json!({"path": path}));
+    }
+
+    fn row_names(s: &Session) -> Vec<&str> {
+        s.doc.configs.rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    /// Insert the part's Large row into `s` and break the link, in one undo step.
+    fn break_configured_link(s: &mut Session, file: &Path) -> Value {
+        let comp = run(s, "component.insert_design", json!({"path": file, "configuration": "Large"}))["component"].as_u64().unwrap();
+        let undo = s.undo.len();
+        let out = run(s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        out
+    }
+
+    /// #36025: Break Link brought the linked design's history in and left its configurations
+    /// behind without a word.
+    #[test]
+    fn break_link_brings_the_configuration_table_in() {
+        let dir = folder("break-configurations");
+        let file = dir.join("plate.sc");
+        save_configured_part(&file);
+        let mut s = Session::default();
+        let out = break_configured_link(&mut s, &file);
+        assert_eq!(out["notices"], json!([]), "{out}");
+        assert_eq!(row_names(&s), ["Default", "Small", "Large"]);
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Large"));
+        assert_eq!(s.doc.configs.columns, [solidcraft_doc::config::Column::Param("w".into())]);
+        assert!((total_volume(&s) - 2000.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "config.activate", json!({"row": "Small"}));
+        assert!((total_volume(&s) - 500.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.configs.is_empty(), "undo takes the table back too");
+        assert_eq!(s.doc.links.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: the columns and cells follow the parameters that came in under new names.
+    #[test]
+    fn break_link_points_the_configuration_table_at_renamed_parameters() {
+        let dir = folder("break-configurations-renamed");
+        let file = dir.join("plate.sc");
+        save_configured_part(&file);
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "7 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "narrow", "expression": "3 mm"}));
+        break_configured_link(&mut s, &file);
+        assert_eq!(s.doc.configs.columns, [solidcraft_doc::config::Column::Param("w_2".into())]);
+        assert!((total_volume(&s) - 2000.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "config.activate", json!({"row": "Small"}));
+        assert!((total_volume(&s) - 500.0).abs() < 1e-6, "{}", total_volume(&s));
+        assert_eq!(s.doc.params.iter().find(|p| p.name == "w").map(|p| p.expr.as_str()), Some("7 mm"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: a design with a configuration table keeps it, and is told which rows stayed behind.
+    #[test]
+    fn break_link_into_a_design_with_configurations_names_the_rows_left_behind() {
+        let dir = folder("break-configurations-own");
+        let file = dir.join("plate.sc");
+        save_configured_part(&file);
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "d", "expression": "3 mm"}));
+        run(&mut s, "config.configure", json!({"params": ["d"]}));
+        let table = s.doc.configs.clone();
+        let out = break_configured_link(&mut s, &file);
+        assert_eq!(s.doc.configs, table);
+        let notices = out["notices"].to_string();
+        assert!(notices.contains("Default, Small, Large"), "{out}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.configs, table);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: a column with no copy here (a timeline folder's) is left out and named, and the
+    /// cells of the columns after it stay with them.
+    #[test]
+    fn break_link_names_a_configuration_column_it_cannot_bring() {
+        let dir = folder("break-configurations-left-out");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(&mut part, "solid.box", json!({"length": 10, "width": "w", "height": 5, "body_name": "Plate"}));
+        run(&mut part, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0], "name": "Extra", "body_name": "Peg"}));
+        let extras = run(&mut part, "timeline.group", json!({"name": "Extras", "features": ["Extra"]}))["group"].clone();
+        // The folder's column first, so `w` is not where it was once the folder's is gone.
+        run(&mut part, "config.configure", json!({"folders": [extras]}));
+        run(&mut part, "config.configure", json!({"params": ["w"]}));
+        run(&mut part, "config.row", json!({"name": "Small", "values": {"param:w": "10 mm"}}));
+        run(&mut part, "config.row", json!({"name": "Large", "values": {"param:w": "40 mm"}}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let out = break_configured_link(&mut s, &file);
+        assert!(out["notices"].to_string().contains("suppress_folder:Extras"), "{out}");
+        assert_eq!(s.doc.configs.columns, [solidcraft_doc::config::Column::Param("w".into())]);
+        let cells: Vec<&[String]> = s.doc.configs.rows.iter().map(|r| r.cells.as_slice()).collect();
+        assert_eq!(cells, [["20 mm"], ["10 mm"], ["40 mm"]]);
+        run(&mut s, "config.activate", json!({"row": "Small"}));
+        assert!((total_volume(&s) - 501.0).abs() < 1e-6, "{}", total_volume(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: a package has one table, the first linked design's, and names the rows of the
+    /// others. Links are broken in the order of their components' ids, the order they were
+    /// inserted in, whatever their files are called.
+    #[test]
+    fn package_takes_the_first_linked_table_and_names_the_rows_of_the_next() {
+        let dir = folder("package-configurations");
+        let (first, second) = (dir.join("zeta.sc"), dir.join("alpha.sc"));
+        save_configured_part(&first);
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+        run(&mut part, "solid.box", json!({"length": 4, "width": "w", "height": 4, "body_name": "Cube"}));
+        run(&mut part, "config.configure", json!({"params": ["w"]}));
+        run(&mut part, "config.row", json!({"name": "Wide", "values": {"param:w": "12 mm"}}));
+        run(&mut part, "file.save", json!({"path": second}));
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": first}));
+        run(&mut s, "component.insert_design", json!({"path": second, "translate": [0, 80, 0]}));
+        run(&mut s, "file.save", json!({"path": dir.join("assembly.sc")}));
+        let before = shapes(&s);
+        let package = dir.join("package.sc");
+        let out = run(&mut s, "file.package", json!({"path": package}));
+        assert_eq!(out["not_included"], json!([]), "{out}");
+        let notices: Vec<&str> = out["notices"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(notices.iter().any(|n| n.contains("alpha.sc") && n.contains("Default, Wide")), "{out}");
+        assert!(notices.iter().all(|n| !n.contains("zeta.sc")), "{out}");
+        assert!(s.doc.configs.is_empty(), "the open design is as it was");
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": package}));
+        assert_eq!(row_names(&opened), ["Default", "Small", "Large"]);
+        assert_eq!(opened.doc.configs.columns, [solidcraft_doc::config::Column::Param("w".into())]);
+        assert_eq!(shapes(&opened), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: an inch part into a design in mm. A number typed without a unit keeps its inches: a
+    /// user parameter's by the unit that came with it, a feature input's written into the cell.
+    #[test]
+    fn break_link_keeps_the_units_of_an_inch_parts_configurations() {
+        let dir = folder("break-configurations-inch");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "document.units", json!({"units": "in"}));
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "2"}));
+        run(&mut part, "solid.box", json!({"length": "1 in", "width": "w", "height": "0.5 in", "body_name": "Plate"}));
+        let inputs = part.doc.all_param_exprs();
+        let height = inputs.iter().find(|(_, e, _)| e.starts_with("0.5")).map(|(name, _, _)| name.clone()).unwrap();
+        run(&mut part, "config.configure", json!({"params": ["w", height]}));
+        let (w_key, h_key) = ("param:w".to_string(), format!("param:{height}"));
+        run(&mut part, "config.row", json!({"name": "Small", "values": {(w_key.clone()): "1", (h_key.clone()): "0.5 / 2"}}));
+        run(&mut part, "config.row", json!({"name": "Large", "values": {(w_key.clone()): "4", (h_key.clone()): "1"}}));
+        run(&mut part, "config.row", json!({"name": "Halved", "values": {(w_key): "1", (h_key): "(3) / 2"}}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        break_configured_link(&mut s, &file);
+        // 1 in long, so the volume in cubic inches is width x height.
+        let cubic_inches = |s: &Session| total_volume(s) / (25.4_f64 * 25.4 * 25.4);
+        assert!((cubic_inches(&s) - 4.0).abs() < 1e-6, "{}", cubic_inches(&s));
+        for (row, expected) in [("Small", 0.25), ("Default", 1.0), ("Halved", 1.5), ("Large", 4.0)] {
+            run(&mut s, "config.activate", json!({"row": row}));
+            assert!((cubic_inches(&s) - expected).abs() < 1e-6, "{row}: {}", cubic_inches(&s));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: a table from a design linked inside the linked one comes through, and a design
+    /// with its own table is told the file that keeps the rows.
+    #[test]
+    fn break_link_brings_a_nested_links_configurations_and_names_its_file() {
+        let dir = folder("break-configurations-nested");
+        let (inner, outer) = (dir.join("inner.sc"), dir.join("outer.sc"));
+        save_configured_part(&inner);
+        let mut middle = Session::default();
+        run(&mut middle, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [40, 0, 0], "body_name": "Cube"}));
+        run(&mut middle, "component.insert_design", json!({"path": inner}));
+        run(&mut middle, "file.save", json!({"path": outer}));
+        for own_table in [false, true] {
+            let mut s = Session::default();
+            if own_table {
+                run(&mut s, "parameters.add", json!({"name": "d", "expression": "3 mm"}));
+                run(&mut s, "config.configure", json!({"params": ["d"]}));
+            }
+            let comp = run(&mut s, "component.insert_design", json!({"path": outer}))["component"].as_u64().unwrap();
+            let out = run(&mut s, "component.break_link", json!({"component": comp}));
+            assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+            let notices: Vec<&str> = out["notices"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            if own_table {
+                assert!(notices.iter().any(|n| n.contains("inner.sc") && n.contains("Default, Small, Large")), "{out}");
+                assert!(notices.iter().all(|n| !n.contains("outer.sc")), "{out}");
+                assert_eq!(row_names(&s), ["Default"]);
+            } else {
+                assert!(notices.is_empty(), "{out}");
+                assert_eq!(row_names(&s), ["Default", "Small", "Large"]);
+                assert_eq!(s.doc.configs.columns, [solidcraft_doc::config::Column::Param("w".into())]);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: a design with room for the parameters of the history, but not for the one only the
+    /// table names too, gets the history and is told why the table stays behind.
+    #[test]
+    fn break_link_keeps_the_history_when_only_the_tables_parameters_do_not_fit() {
+        let dir = folder("break-configurations-full");
+        let file = dir.join("plate.sc");
+        save_configured_part(&file);
+        let mut room = Session::default();
+        break_configured_link(&mut room, &file);
+        let whole = room.doc.params.len();
+        let mut s = Session::default();
+        s.doc_mut().params = (0..=solidcraft_doc::MAX_PARAMS - whole)
+            .map(|i| solidcraft_doc::Param { name: format!("own_{i}"), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: false })
+            .collect();
+        let out = break_configured_link(&mut s, &file);
+        assert!(s.doc.configs.is_empty());
+        let notices = out["notices"].to_string();
+        assert!(notices.contains("plate.sc") && notices.contains("too many copied parameters"), "{out}");
+        assert_eq!(out["parameters"], json!(["w"]), "{out}");
+        assert_eq!(s.doc.params.len(), solidcraft_doc::MAX_PARAMS);
+        assert!((total_volume(&s) - 2000.0).abs() < 1e-6, "{}", total_volume(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: a history that is refused in the end, here for a sketch on a linked face, says
+    /// nothing of a configuration table, or of a link inside, that came in.
+    #[test]
+    fn a_refused_history_says_nothing_of_the_configuration_table() {
+        let dir = folder("break-configurations-refused");
+        let (file, inner) = (dir.join("plate.sc"), dir.join("peg.sc"));
+        save_part(&inner, "20 mm");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "len", "expression": "40 mm"}));
+        run(&mut part, "solid.box", json!({"length": "len", "width": 30, "height": 20, "name": "Base", "body_name": "Block"}));
+        let bases = run(&mut part, "timeline.group", json!({"name": "Bases", "features": ["Base"]}))["group"].clone();
+        run(&mut part, "config.configure", json!({"folders": [bases]}));
+        run(&mut part, "config.configure", json!({"params": ["len"]}));
+        run(&mut part, "component.insert_design", json!({"path": inner, "translate": [100, 0, 0]}));
+        run(&mut part, "file.save", json!({"path": file}));
+        for sketched in [false, true] {
+            let mut s = Session::default();
+            let comp = run(&mut s, "component.insert_design", json!({"path": file, "name": "A"}))["component"].as_u64().unwrap();
+            if sketched {
+                run(&mut s, "sketch.create", json!({"plane": {"face": [20, 15, 20]}, "name": "OnTop"}));
+            }
+            let out = run(&mut s, "component.break_link", json!({"component": comp}));
+            assert_eq!(out["history"], json!(!sketched), "{out}");
+            assert_eq!(out["notices"].to_string().contains("configuration table"), !sketched, "{out}");
+            assert_eq!(out["nested_links"].as_array().map(Vec::len), Some(usize::from(!sketched)), "{out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn break_link_of_a_design_without_configurations_makes_no_table() {
+        let dir = folder("break-no-configurations");
+        let file = dir.join("plate.sc");
+        save_part(&file, "20 mm");
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        let undo = s.undo.len();
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["notices"]), (&json!(true), &json!([])), "{out}");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        assert!(s.doc.configs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #33452: a user parameter of the linked design that only places a sketch point (no feature
     /// input and no dimension reads it) was not brought in, so the copied sketch could not place
     /// its point and the component kept bare bodies. It comes in with the history, under a new
@@ -2856,6 +3609,84 @@ mod tests {
         run(&mut s, "parameters.change", json!({"name": "gap_x_2", "expression": "10 mm"}));
         assert!((total_volume(&s) - 1000.0).abs() < 1e-6, "{}", total_volume(&s));
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The joints and motion studies a linked design brings follow its parameters, not this
+    /// design's parameters of the same names.
+    #[test]
+    fn break_link_brings_the_parameters_its_joints_and_motion_studies_follow() {
+        use solidcraft_doc::joints::Size;
+        let dir = folder("break-joint-parameters");
+        let part = dir.join("part.sc");
+        let mut p = Session::default();
+        run(&mut p, "parameters.add", json!({"name": "Gap", "expression": "10 mm"}));
+        run(&mut p, "parameters.add", json!({"name": "Reach", "expression": "4 mm"}));
+        // A name the renamed `Gap` takes, and one only a study that does not come along reads.
+        run(&mut p, "parameters.add", json!({"name": "Gap_2", "expression": "2 mm"}));
+        run(&mut p, "parameters.add", json!({"name": "Spare", "expression": "1 mm"}));
+        let fixed = run(&mut p, "component.create", json!({"name": "Support"}))["occurrence"].as_u64().unwrap();
+        run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "SupportBox"}));
+        run(&mut p, "occurrence.ground", json!({"occurrence": fixed, "grounded": true}));
+        run(&mut p, "component.activate", json!({"component": 0}));
+        let moving = run(&mut p, "component.create", json!({"name": "Slide"}))["occurrence"].as_u64().unwrap();
+        run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [0, 0, 5], "body_name": "SlideBox"}));
+        run(&mut p, "component.activate", json!({"component": 0}));
+        let rail = run(&mut p, "joint.as_built", json!({"type": "slider", "a": fixed, "b": moving, "name": "Rail"}))["joint"].as_u64().unwrap();
+        run(&mut p, "joint.edit", json!({"joint": rail, "offset": "Gap"}));
+        let mut wheel = |name: &str, x: i32| {
+            let made = run(&mut p, "component.create", json!({"name": name}))["occurrence"].as_u64().unwrap();
+            run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": "Gap_2", "corner": [x, 0, 0], "body_name": name}));
+            run(&mut p, "component.activate", json!({"component": 0}));
+            run(&mut p, "joint.as_built", json!({"type": "revolute", "a": fixed, "b": made}))["joint"].as_u64().unwrap()
+        };
+        let (driver, driven) = (wheel("Driver", 20), wheel("Driven", 40));
+        run(&mut p, "joint.gear", json!({"a": driver, "b": driven, "ra": "Gap", "rb": "Reach"}));
+        run(
+            &mut p,
+            "motion.study",
+            json!({"name": "Travel", "steps": 10, "keys": [{"joint": rail, "points": [[0, 0], [10, "Reach"]], "curves": ["Reach * t"]}],
+                "params": [{"step": 0, "name": "Gap", "value": "Reach + 6 mm"}]}),
+        );
+        run(&mut p, "motion.study", json!({"name": "Only", "steps": 2, "params": [{"step": 0, "name": "Spare", "value": "2 mm"}]}));
+        run(&mut p, "component.capture_position", json!({"joints": [{"joint": rail, "values": [10], "exprs": ["Gap"]}]}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let read = |s: &Session| {
+            let a = &s.doc.assembly;
+            let study = &a.studies[0];
+            let mut out = vec![a.joints[0].exprs.offset.clone().unwrap(), study.keys[0].exprs[1].clone().unwrap()];
+            out.extend(study.keys[0].curves.iter().flatten().cloned());
+            out.extend(study.params.iter().flat_map(|k| [k.name.clone(), k.value.clone()]));
+            for size in a.links[0].coupling.as_ref().unwrap().sizes() {
+                if let Size::Expr(e) = size {
+                    out.push(e.clone());
+                }
+            }
+            out
+        };
+        // This design has a `Gap` of its own, or none.
+        for (own, gap) in [(Some("100 mm"), "Gap_2"), (None, "Gap")] {
+            let mut s = Session::default();
+            if let Some(own) = own {
+                run(&mut s, "parameters.add", json!({"name": "Gap", "expression": own}));
+                run(&mut s, "parameters.add", json!({"name": "Reach", "expression": own}));
+            }
+            run(&mut s, "file.save", json!({"path": dir.join("host.sc")}));
+            let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+            let shown = centroids(&s);
+            let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+            assert_eq!((&r["history"], &r["warnings"]), (&json!(true), &json!([])), "{own:?}: {r}");
+            assert_eq!(centroids(&s), shown, "{own:?}");
+            let reach = gap.replace("Gap", "Reach");
+            let expected = [gap, &reach, &format!("{reach} * t"), gap, &format!("{reach} + 6 mm"), gap, &reach].map(str::to_string);
+            assert_eq!(read(&s), expected, "{own:?}");
+            let captured = s.doc.features.iter().find_map(|f| match &f.kind {
+                FeatureKind::CapturePosition { joints, .. } => joints.first().and_then(|j| j.exprs.first().cloned().flatten()),
+                _ => None,
+            });
+            assert_eq!(captured.as_deref(), Some(gap), "{own:?}");
+            assert!(s.doc.params.iter().all(|p| p.name != "Spare"), "{own:?}: {r}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2928,6 +3759,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A copy of a design ([`Session::scratch`]) has no file of its own: Break Link there finds the
+    /// linked files beside the design's own file, two inside the linked design too, and answers and
+    /// leaves the same as on the design.
+    #[test]
+    fn break_link_on_a_copy_reads_from_the_designs_folder() {
+        let dir = folder("break-copy");
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        for name in ["one", "two"] {
+            save_part(&parts.join(format!("{name}.sc")), "20 mm");
+        }
+        let (middle, asm) = (dir.join("middle.sc"), dir.join("asm.sc"));
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "Cube"}));
+        for (name, x) in [("one", 20), ("two", 100)] {
+            run(&mut s, "component.insert_design", json!({"path": parts.join(format!("{name}.sc")), "translate": [x, 0, 0]}));
+        }
+        run(&mut s, "file.save", json!({"path": middle}));
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": middle}));
+        run(&mut s, "file.save", json!({"path": asm}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": asm}));
+        let mut copy = s.scratch();
+        let break_link = |s: &mut Session| {
+            let mut out = run(s, "component.break_link", json!({"component": "middle"}));
+            out.as_object_mut().unwrap().remove("ms");
+            out
+        };
+        let (on_copy, out) = (break_link(&mut copy), break_link(&mut s));
+        assert_eq!((&out["history"], &out["path"]), (&json!(true), &json!("middle.sc")), "{out}");
+        assert_eq!(out["nested_links"].as_array().map(Vec::len), Some(2), "{out}");
+        assert_eq!(on_copy, out);
+        assert_eq!(shapes(&copy), shapes(&s));
+        assert!(copy.doc.links.is_empty() && copy.doc.features == s.doc.features);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn break_link_breaks_the_links_inside_the_linked_design_too() {
         let dir = folder("break-nested");
@@ -2949,6 +3818,34 @@ mod tests {
         assert_eq!(out["parameters"], json!(["w"]), "{out}");
         run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
         assert!((total_volume(&s) - (64.0 + 1500.0)).abs() < 1e-6, "{}", total_volume(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Break Link computed on a copy of the design, as the window computes it beside itself, finds
+    /// the linked file from the design's folder, though a copy has no file of its own, and both of
+    /// the links inside that file.
+    #[test]
+    fn break_link_computed_on_a_copy_finds_the_files_beside_the_design() {
+        let dir = folder("break-beside");
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        let mut middle = Session::default();
+        for (name, x) in [("one", 0), ("two", 100)] {
+            let part = dir.join("parts").join(format!("{name}.sc"));
+            save_part(&part, "20 mm");
+            run(&mut middle, "component.insert_design", json!({"path": part, "translate": [x, 0, 0]}));
+        }
+        run(&mut middle, "file.save", json!({"path": dir.join("middle.sc")}));
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": dir.join("middle.sc")}));
+        run(&mut s, "file.save", json!({"path": dir.join("whole.sc")}));
+        let before = shapes(&s);
+        let prepared = s.scratch().compute_commands(&[("component.break_link".into(), json!({"component": "middle"}))], None).unwrap();
+        let replies = s.accept_commands(prepared).unwrap();
+        let out = &replies[0].1;
+        assert_eq!((&out["history"], &out["warnings"], &out["path"]), (&json!(true), &json!([]), &json!("middle.sc")), "{out}");
+        assert_eq!(out["nested_links"].as_array().map(Vec::len), Some(2), "{out}");
+        assert!(s.doc.links.is_empty() && s.path.is_some());
+        assert_eq!(shapes(&s), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3004,6 +3901,172 @@ mod tests {
         // Nothing comes along for the linked design's root, whose expressions are not copied.
         assert!(s.doc.params.iter().all(|p| p.name != "code"), "{:?}", s.doc.params);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A suppressed link shows no bodies; its history still comes in, suppressed as the link was.
+    #[test]
+    fn break_link_of_a_suppressed_link_brings_the_history_in_suppressed() {
+        let dir = folder("break-suppressed");
+        let part = dir.join("part.sc");
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        run(&mut s, "file.save", json!({"path": dir.join("host.sc")}));
+        let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+        run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+        let shown = shapes(&s);
+        run(&mut s, "timeline.suppress", json!({"feature": inserted["feature"], "suppressed": true}));
+
+        let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+        assert_eq!((&r["history"], &r["warnings"]), (&json!(true), &json!([])), "{r}");
+        assert!(shapes(&s).is_empty(), "still suppressed: {:?}", shapes(&s));
+        let features: Vec<(u64, bool)> = s.doc.features.iter().map(|f| (f.id, f.suppressed)).collect();
+        assert!(!features.is_empty() && features.iter().all(|f| f.1), "{features:?}");
+
+        for (id, _) in features {
+            run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+        }
+        assert_eq!(shapes(&s), shown);
+        assert_eq!(s.doc.materials.get("Block").map(String::as_str), Some("Steel"));
+    }
+
+    /// A suppressed link to a design with configurations brings its table in as a shown one does
+    /// (#36025), and stays suppressed whichever row is active. Unsuppressed, it is the active row's:
+    /// 10 x 40 x 5 in Large and 10 x 10 x 5 in Small.
+    #[test]
+    fn break_link_of_a_suppressed_link_brings_the_configuration_table_in() {
+        let dir = folder("break-suppressed-configurations");
+        let file = dir.join("plate.sc");
+        save_configured_part(&file);
+        let mut s = Session::default();
+        let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": "Large"}));
+        run(&mut s, "timeline.suppress", json!({"feature": inserted["feature"], "suppressed": true}));
+        let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+        assert_eq!((&r["history"], &r["warnings"], &r["notices"]), (&json!(true), &json!([]), &json!([])), "{r}");
+        assert_eq!((row_names(&s), s.doc.configs.active.as_deref()), (vec!["Default", "Small", "Large"], Some("Large")));
+        let ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+        let suppress = |s: &mut Session, on: bool| {
+            for id in &ids {
+                run(s, "timeline.suppress", json!({"feature": id, "suppressed": on}));
+            }
+        };
+        for (row, volume) in [("Large", 2000.0), ("Small", 500.0)] {
+            run(&mut s, "config.activate", json!({"row": row}));
+            assert!(shapes(&s).is_empty() && s.doc.features.iter().all(|f| f.suppressed), "{row}: {:?}", shapes(&s));
+            suppress(&mut s, false);
+            assert!((total_volume(&s) - volume).abs() < 1e-6, "{row}: {}", total_volume(&s));
+            suppress(&mut s, true);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row of the linked design's table can switch one feature of a suppressed component back on
+    /// without the rest: the reply names it. A column that no row switches on is not named.
+    #[test]
+    fn break_link_of_a_suppressed_link_names_what_a_configuration_row_brings_back() {
+        for without_alone in [false, true] {
+            let dir = folder("break-suppressed-switched");
+            let file = dir.join("plate.sc");
+            let mut p = Session::default();
+            run(&mut p, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+            let peg = json!({"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0], "name": "Extra", "body_name": "Peg"});
+            let peg = run(&mut p, "solid.box", peg)["feature"].clone();
+            let column = format!("suppress:{peg}");
+            run(&mut p, "config.column", json!({"feature": peg}));
+            for (row, off) in [("With", without_alone), ("Without", true)] {
+                run(&mut p, "config.row", json!({"name": row, "values": {column.clone(): off}}));
+            }
+            run(&mut p, "file.save", json!({"path": file}));
+            let mut s = Session::default();
+            let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": "With"}));
+            run(&mut s, "timeline.suppress", json!({"feature": inserted["feature"], "suppressed": true}));
+            let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+            assert_eq!((&r["history"], &r["features"], &r["warnings"]), (&json!(true), &json!(["Box1", "Extra"]), &json!([])), "{r}");
+            assert_eq!(row_names(&s), ["With", "Without"]);
+            assert!(shapes(&s).is_empty() && s.doc.features.iter().all(|f| f.suppressed), "{:?}", shapes(&s));
+            let notices = r["notices"].to_string();
+            let named = notices.contains("plate is suppressed: activating a configuration row can bring back `Extra`\"");
+            assert_eq!((named, notices.contains("bring back")), (!without_alone, !without_alone), "{r}");
+            run(&mut s, "config.activate", json!({"row": "With"}));
+            let shown: Vec<&str> = s.doc.features.iter().filter(|f| !f.suppressed).map(|f| f.name.as_str()).collect();
+            assert_eq!(shown, if without_alone { vec![] } else { vec!["Extra"] });
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Suppressing a link leaves its meshes shown; Break Link does not hide them.
+    #[test]
+    fn break_link_of_a_suppressed_link_keeps_its_meshes_shown() {
+        let dir = folder("break-suppressed-mesh");
+        let (stl, part) = (dir.join("chip.stl"), dir.join("part.sc"));
+        let mut chip = Session::default();
+        run(&mut chip, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+        run(&mut chip, "file.export", json!({"path": stl}));
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Block"}));
+        run(&mut p, "file.insert_mesh", json!({"path": stl}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        run(&mut s, "file.save", json!({"path": dir.join("host.sc")}));
+        let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+        let names = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<BTreeSet<_>>();
+        run(&mut s, "timeline.suppress", json!({"feature": inserted["feature"], "suppressed": true}));
+        let shown = names(&s);
+        assert_eq!(shown.len(), 1, "the mesh alone stays shown: {shown:?}");
+
+        let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+        assert_eq!((&r["history"], &r["warnings"]), (&json!(true), &json!([])), "{r}");
+        assert_eq!(names(&s), shown);
+    }
+
+    /// The configuration table's column for a link is its feature's: a suppressed link that a
+    /// configuration switches keeps its bodies and the column, so the other one still shows it.
+    #[test]
+    fn break_link_of_a_link_a_configuration_leaves_out_keeps_the_configurations() {
+        let dir = folder("break-configured");
+        let part = dir.join("part.sc");
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        run(&mut s, "file.save", json!({"path": dir.join("host.sc")}));
+        let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+        let shown = shapes(&s);
+        let column = format!("suppress:{}", inserted["feature"]);
+        run(&mut s, "config.column", json!({"feature": inserted["feature"]}));
+        run(&mut s, "config.row", json!({"name": "Default", "values": {column.clone(): false}}));
+        run(&mut s, "config.row", json!({"name": "Without", "values": {column: true}}));
+        run(&mut s, "config.activate", json!({"row": "Without"}));
+        assert!(shapes(&s).is_empty(), "{:?}", shapes(&s));
+
+        let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+        assert_eq!(r["history"], json!(false), "{r}");
+        assert!(r["warnings"].to_string().contains("a configuration switches it on and off"), "{r}");
+        assert!(shapes(&s).is_empty(), "{:?}", shapes(&s));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(shapes(&s), shown);
+    }
+
+    /// Unsuppressing everything brought in would also unsuppress what the linked design had
+    /// suppressed itself, so the reply names those.
+    #[test]
+    fn break_link_of_a_suppressed_link_names_what_the_design_had_suppressed() {
+        let dir = folder("break-suppressed-notice");
+        let part = dir.join("part.sc");
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+        run(&mut p, "solid.fillet", json!({"edges": [[5, 0, 10]], "radius": 2, "name": "Round"}));
+        run(&mut p, "timeline.suppress", json!({"feature": "Round", "suppressed": true}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        run(&mut s, "file.save", json!({"path": dir.join("host.sc")}));
+        let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+        run(&mut s, "timeline.suppress", json!({"feature": inserted["feature"], "suppressed": true}));
+
+        let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+        assert_eq!(r["history"], json!(true), "{r}");
+        assert!(r["notices"].to_string().contains("already suppressed in the linked design: `Round`"), "{r}");
     }
 
     #[test]
@@ -3170,6 +4233,45 @@ mod tests {
         assert!(opened.doc.links.is_empty() && opened.doc.params.is_empty(), "no links and no history to drive");
         assert!(opened.model.results.iter().all(|r| r.error.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A package without history holds the identification colours of the bodies and components in
+    /// it only. The colour of a body that a cut used up stays out, so a new body of that name
+    /// starts without one, and the features' colours are named as left out.
+    #[test]
+    fn package_without_history_keeps_only_its_bodies_identification_colors() {
+        let dir = folder("package-identification-colors");
+        let mut s = Session::default();
+        let holder = run(&mut s, "component.create", json!({"name":"Holder"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[10,10,5],"operation":"new","body_name":"Tool"}));
+        run(&mut s, "appearance.identification_color", json!({"body":"Tool","color":"#00ff00"}));
+        let cut = run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Tool"],"operation":"cut"}))["feature"].as_u64().unwrap();
+        for mark in [
+            json!({"feature":cut,"color":"#ff0000"}),
+            json!({"body":"Plate","color":"#808080"}),
+            json!({"component":holder,"color":"#ffaa00","uniform":true}),
+            json!({"component":0,"color":"#0000ff"}),
+        ] {
+            run(&mut s, "appearance.identification_color", mark);
+        }
+        let marked = s.doc.identification.clone();
+        let package = dir.join("flat.sc");
+        let out = run(&mut s, "file.package", json!({"path": package, "keep_history": false}));
+        assert!(out["left_out"].as_array().unwrap().contains(&json!("the identification colours of 1 feature")), "{out}");
+        assert_eq!(s.doc.identification, marked, "the open design keeps its own");
+
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": package}));
+        let marks = &opened.doc.identification;
+        assert_eq!(marks.bodies.iter().map(|(body, tint)| (body.as_str(), tint.color)).collect::<Vec<_>>(), [("Plate", [128; 3])]);
+        assert!(marks.features.is_empty());
+        assert_eq!(marks.assemblies, BTreeMap::from([(holder, true)]));
+        assert_eq!(marks.root.unwrap().color, [0, 0, 255]);
+        run(&mut opened, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[70,0,0],"operation":"new","body_name":"Tool"}));
+        assert!(opened.model.state().body("Tool").is_some());
+        assert!(opened.doc.identification_body("Tool").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3659,6 +4761,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A `components` list longer than one call reads says how many entries were ignored, and
+    /// leaves what they name alone.
+    #[test]
+    fn components_past_the_limit_are_named_as_ignored() {
+        let dir = folder("replace-limit");
+        let (mut s, plate, _) = assembly();
+        let plate_occ = s.doc.occurrence_of(plate).map(|o| o.id).unwrap();
+        let copy = run(&mut s, "component.paste_new", json!({"component": plate, "occurrence": plate_occ, "translate": [0, 80, 0]}));
+        let copy = copy["component"].as_u64().unwrap();
+        run(&mut s, "component.extract", json!({"component": "Plate", "path": dir.join("plate.solidcraft")}));
+        let mut list = vec![json!(copy); 1000];
+        list.push(json!("Other"));
+        let out = run(&mut s, "component.replace_with_link", json!({"components": list, "with": plate}));
+        assert!(s.doc.components.iter().all(|c| c.id != copy) && s.doc.components.iter().any(|c| c.name == "Other"));
+        let warning = "only the first 1000 of 1001 `components` were read (ignored: 1)";
+        assert!(out["warnings"].as_array().unwrap().contains(&json!(warning)), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #20050: a linked design's mesh bodies are part of what its link brings in, so a component
     /// with only the same solids is no copy of it and can't be replaced by it.
     #[test]
@@ -3880,13 +5001,15 @@ mod tests {
         run(&mut part, "file.save", json!({"path": file}));
         let mut s = Session::default();
         let linked = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
-        run(&mut s, "component.create", json!({"name": "Copy", "grounded": false}));
+        let copy = run(&mut s, "component.create", json!({"name": "Copy", "grounded": false}))["component"].as_u64().unwrap();
+        run(&mut s, "appearance.identification_color", json!({"component": copy, "color": "#ff0000"}));
         run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Nub"}));
         run(&mut s, "body.edge_lines", json!({"body": "Nub", "show": false}));
         run(&mut s, "body.print_face", json!({"body": "Nub", "point": [5, 10, 0]}));
         run(&mut s, "component.activate", json!({"component": 0}));
         run(&mut s, "component.replace_with_link", json!({"component": "Copy", "with": linked}));
         run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [50, 0, 0], "body_name": "Nub"}));
+        assert!(!s.doc.identification.assemblies.contains_key(&copy));
         assert!(!s.doc.edgeless_bodies.contains("Nub"), "{:?}", s.doc.edgeless_bodies);
         assert!(!s.doc.print_faces.contains_key("Nub"), "{:?}", s.doc.print_faces.keys().collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
@@ -4239,6 +5362,54 @@ mod tests {
         let mut part = Session::default();
         run(&mut part, "doc.open", json!({"path": dir.join("Plate.scprt")}));
         assert!(part.doc.param("plate_h").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #33142 (review): a design's notes hold what its author asked the Assistant, so they stay with
+    /// that design: a component saved to its own file leaves them behind, and a linked or packaged
+    /// part brings none of its own along. A package of the design keeps the design's own, except one
+    /// without history, whose features they name.
+    #[test]
+    fn design_notes_do_not_pass_from_one_design_to_another() {
+        use solidcraft_doc::design_notes::DesignNote;
+        let dir = folder("design-notes");
+        let record = |s: &mut Session, request: &str| {
+            run(s, "design_notes.record", json!({"on": true}));
+            s.doc_mut().design_notes.push(DesignNote { request: request.into(), added: vec![1], ..DesignNote::default() });
+        };
+        let requests = |path: &Path| -> Vec<String> {
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            assert!(!s.doc.design_notes.entries.is_empty() || !s.doc.design_notes.record, "nor does it start recording by itself");
+            s.doc.design_notes.entries.iter().map(|e| e.request.clone()).collect()
+        };
+        let none = Vec::<String>::new();
+        let (mut s, ..) = assembly();
+        record(&mut s, "about the assembly");
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        run(&mut s, "component.save_part", json!({"component": "Plate"}));
+        assert_eq!(requests(&dir.join("Plate.scprt")), none, "the part file has none of the assembly's");
+        assert_eq!(s.doc.design_notes.entries.len(), 1, "which keeps its own");
+        let copy = dir.join("copy.sc");
+        run(&mut s, "file.save_as", json!({"path": copy}));
+        assert_eq!(requests(&copy), ["about the assembly"], "Save As is the same design");
+
+        let part = dir.join("part.sc");
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 4, "width": 4, "height": 4}));
+        record(&mut p, "about the part");
+        run(&mut p, "file.save", json!({"path": part}));
+        let mut host = Session::default();
+        run(&mut host, "component.insert_design", json!({"path": part}));
+        assert!(host.doc.design_notes.is_empty(), "a linked part's stay in its own file");
+        record(&mut host, "about the host");
+        run(&mut host, "file.save", json!({"path": dir.join("host.sc")}));
+        let (package, flat) = (dir.join("package.sc"), dir.join("flat.sc"));
+        run(&mut host, "file.package", json!({"path": package}));
+        assert_eq!(requests(&package), ["about the host"], "the package is this design, with the part's history but not its notes");
+        let out = run(&mut host, "file.package", json!({"path": flat, "keep_history": false}));
+        assert_eq!(requests(&flat), none);
+        assert!(out["left_out"].to_string().contains("saved notes"), "and it says so: {out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4623,5 +5794,114 @@ mod tests {
         let bom = run(&mut other, "assembly.bom", json!({}));
         let row = &bom["rows"][0];
         assert_eq!((&row["part_number"], &row["description"], &row["properties"]["vendor"]), (&json!("UNIT-7"), &json!(""), &json!("Acme")), "{bom}");
+    }
+
+    /// A component with no free properties of its own gives its link none: the link does not take
+    /// them from the first subcomponent of the new design.
+    #[test]
+    fn a_component_without_free_properties_links_with_none_not_its_subcomponents() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-no-properties-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        let unit = run(&mut s, "component.create", json!({"name": "Unit"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": unit}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.metadata.set", json!({"component": pin, "properties": {"vendor": "Acme"}}));
+        let path = dir.join("unit.solidcraft");
+        run(&mut s, "component.extract", json!({"component": unit, "path": path}));
+
+        let mut other = Session::default();
+        run(&mut other, "component.insert_design", json!({"path": path, "name": "Unit"}));
+        let bom = run(&mut other, "assembly.bom", json!({}));
+        let vendors: Vec<_> = bom["rows"].as_array().unwrap().iter().map(|r| r["properties"]["vendor"].clone()).collect();
+        assert!(vendors.iter().all(Value::is_null), "the Unit has no vendor, only its Pin does: {bom}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sheet metal rules stay in the extracted or saved part, so every parameter their expression
+    /// fields reference (and any parameter those expressions read) must stay too (#35428).
+    #[test]
+    fn extract_and_save_part_keep_parameters_referenced_by_sheet_metal_rules() {
+        let dir = folder("sheet-rule-params");
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "sheet_t", "expression": "2 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "base_r", "expression": "1 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "relief_d", "expression": "base_r * 2"}));
+        run(&mut s, "parameters.add", json!({"name": "bend_r", "expression": "2 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "relief_w", "expression": "1.5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "relief_h", "expression": "1 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "hem_g", "expression": "0.02 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "corner_g", "expression": "0.5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "sheet_k", "expression": "0.44", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "unfold_v", "expression": "4.5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "unused_p", "expression": "9 mm"}));
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name": "CustomSheet",
+                "thickness": "sheet_t",
+                "k_factor": "sheet_k",
+                "bend_radius": "bend_r",
+                "relief_width": "relief_w",
+                "relief_depth": "relief_h",
+                "corner_relief": "relief_d",
+                "corner_relief_shape": "round",
+                "hem_gap": "hem_g",
+                "gap": "corner_g",
+                "active": true
+            }),
+        );
+        // Outside a rule's own `thickness`, `Thickness` names that thickness rather than a design
+        // parameter; `unfold_value` is kept when `unfold_method` is `allowance` or `deduction`.
+        run(&mut s, "parameters.add", json!({"name": "Thickness", "expression": "5 mm"}));
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name": "AllowanceSheet",
+                "thickness": "3 mm",
+                "bend_radius": "2 mm",
+                "corner_relief": "Thickness * 2",
+                "unfold_method": "allowance",
+                "unfold_value": "unfold_v"
+            }),
+        );
+
+        let part_a = run(&mut s, "component.create", json!({"name": "PartA"}))["component"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BaseA"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "BaseA", "rule": "CustomSheet"}));
+
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let part_b = run(&mut s, "component.create", json!({"name": "PartB"}))["component"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BaseB"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [60, 0], "p1": [110, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "BaseB", "rule": "CustomSheet"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        let (vol, cen) = (volumes(&s), centroids(&s));
+        let extracted = dir.join("PartA.scprt");
+        run(&mut s, "component.extract", json!({"component": part_a, "path": extracted}));
+        run(&mut s, "component.save_part", json!({"component": part_b}));
+
+        assert_eq!((volumes(&s), centroids(&s)), (vol, cen));
+        for path in [extracted, dir.join("PartB.scprt")] {
+            let mut part = Session::default();
+            run(&mut part, "doc.open", json!({"path": path}));
+            for name in ["sheet_t", "base_r", "relief_d", "bend_r", "relief_w", "relief_h", "hem_g", "corner_g", "sheet_k", "unfold_v"] {
+                assert!(part.doc.param(name).is_some(), "{}: missing {name}", path.display());
+            }
+            assert!(part.doc.param("unused_p").is_none(), "{}: kept unused_p", path.display());
+            assert!(part.doc.param("Thickness").is_none(), "{}: kept unrelated Thickness", path.display());
+            assert!(part.model.results.iter().all(|r| r.error.is_none()), "{}: {:?}", path.display(), part.model.results);
+            assert_eq!(part.model.state().bodies.len(), 1, "{}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

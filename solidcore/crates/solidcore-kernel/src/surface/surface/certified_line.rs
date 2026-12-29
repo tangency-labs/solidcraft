@@ -25,7 +25,10 @@
 //!    piece of the net (a box whose enclosure is refused, weights not proved positive over
 //!    it, is halved).
 //! 1. **Excluded by distance** when its enclosure proves every point of the surface over it
-//!    farther than the tolerance from the line. The tolerance is the leaf solve's own: a
+//!    farther than the tolerance from the line, or the slope form of that enclosure does
+//!    ([`ScratchLine::farther_by_slopes`]: it proves a surface that runs along the line a
+//!    little more than the tolerance away without cutting the boxes down to that distance).
+//!    The tolerance is the leaf solve's own: a
 //!    line passing within it is a hit there (`SmSurface::LocalCurveIntersect`), so a box is
 //!    never dropped for merely missing the line. **Excluded by t** when its line parameters
 //!    (the feet of its points, widened by the tolerance) lie wholly outside the line's own
@@ -549,6 +552,7 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface::BSplineSurfaceForm;
 use crate::surface::implicit::{side_bounds, Revolution, SideBound};
 use crate::surface::surface::Surface;
+use cad_geom::disjoint::{join_least, root};
 
 const OP: &str = "surface::surface::certified_line::isolate";
 
@@ -1561,6 +1565,53 @@ impl ScratchLine {
         length_squared(&cross(self.d, r)).lo > self.tol_cross2
     }
 
+    /// Whether the points `S − P` over the box `[u, v]` are all farther than the tolerance
+    /// from the line, by the slope form of `c = D × (S − P)` about the box's middle: `s_mid`
+    /// encloses `S − P` at `(u.mid(), v.mid())`, and `s_u`, `s_v` the partials over the box.
+    ///
+    /// [`ScratchLine::farther`] reads an axis-aligned enclosure of `c`, whose width falls only
+    /// as fast as the box: where the surface runs along the line a distance `δ` away (two
+    /// copies of one body a little apart, #13766), it proves nothing until the boxes are about
+    /// `δ` across, and the boxes left to cut grow with the square of `1 / δ`. Here, by the mean
+    /// value theorem on each coordinate, every `c` over the box lies in
+    /// `c_mid + (D × s_u) Δu + (D × s_v) Δv`, with `Δu`, `Δv` the box's offsets from its
+    /// middle. Projected on the fixed direction `m = mid(c_mid)`, the one from the line to the
+    /// surface's middle point, it bounds `m · c` from below by `ℓ > 0` (or from above by `−ℓ`);
+    /// Cauchy–Schwarz then gives `|c| ≥ ℓ / |m|`, and the box is excluded when
+    /// `ℓ² > (tol |D|)² |m|²`. The bound's slack is the change of the surface's direction over
+    /// the box, which falls with the square of its size, so a box is excluded once it is
+    /// about `√δ` across. Every step is rounded outward, so a box is excluded only when every
+    /// point of the surface over it is farther than the tolerance: no root is lost, and only
+    /// boxes [`ScratchLine::farther`] would have cut further are dropped. `false` wherever
+    /// the projection or `|m|` cannot be bounded away from zero.
+    ///
+    /// Pinned by `a_surface_along_the_line_just_past_the_tolerance_is_excluded`: without it,
+    /// that line's boxes are left at the floor instead of excluded.
+    fn farther_by_slopes(&self, u: Ivl, v: Ivl, s_mid: &I3, s_u: &I3, s_v: &I3) -> bool {
+        let c_mid = cross(self.d, s_mid);
+        let m = mids(&c_mid);
+        let mm = length_squared(&m.map(Ivl::from));
+        if !(mm.lo > 0.0) || !mm.is_finite() {
+            return false;
+        }
+        let (um, vm) = (Ivl::from(u.mid()), Ivl::from(v.mid()));
+        let du = (Ivl::from(u.lo) - um).hull(Ivl::from(u.hi) - um);
+        let dv = (Ivl::from(v.lo) - vm).hull(Ivl::from(v.hi) - vm);
+        let along =
+            dot(m, &c_mid) + dot(m, &cross(self.d, s_u)) * du + dot(m, &cross(self.d, s_v)) * dv;
+        if !along.is_finite() {
+            return false;
+        }
+        let least = if along.lo > 0.0 {
+            along.lo
+        } else if along.hi < 0.0 {
+            -along.hi
+        } else {
+            return false;
+        };
+        (Ivl::from(least) * Ivl::from(least)).lo > (Ivl::from(self.tol_cross2) * mm).hi
+    }
+
     /// The line parameters of the feet of the points `r + P` widened by the tolerance:
     /// as Krawczyk's steps start from them, and rounded outward (the enclosure the
     /// verdicts read).
@@ -2086,6 +2137,7 @@ fn enclose_strip_within(
         // halved as step 4 halves, down to the floor of step 3 (across its wider side where
         // its partials cannot be enclosed)
         let halved = match enclosed(net, &line, b.u, b.v) {
+            Some(e) if line.farther_by_slopes(b.u, b.v, &e.s_mid, &e.s_u, &e.s_v) => continue,
             Some(e) => cuts(&line, b, &e.s_u, &e.s_v)
                 .filter(|c| c.cut_u || c.cut_v)
                 .map(|c| {
@@ -2173,7 +2225,7 @@ impl Exclude<'_> {
         let Some(e) = enclosed(net, line, b.u, b.v) else {
             return Cut::Kept(r);
         };
-        if line.farther(&e.r) {
+        if line.farther(&e.r) || line.farther_by_slopes(b.u, b.v, &e.s_mid, &e.s_u, &e.s_v) {
             return Cut::Excluded;
         }
         let (_, feet) = line.feet(&e.r);
@@ -2307,31 +2359,6 @@ fn meeting_pairs(rects: &[[Ivl; 2]], mut found: impl FnMut(usize, usize)) -> boo
         active.push(i);
     }
     true
-}
-
-/// The least member of `i`'s set (every member points to a smaller one or itself, so the
-/// walk ends), halving the path on the way.
-fn root_of(parent: &mut [usize], mut i: usize) -> usize {
-    while let Some(&p) = parent.get(i) {
-        if p >= i {
-            break;
-        }
-        let up = parent.get(p).copied().unwrap_or(p);
-        if let Some(slot) = parent.get_mut(i) {
-            *slot = up;
-        }
-        i = p;
-    }
-    i
-}
-
-/// Joins the sets of `i` and `j`, named by the lesser of their least members.
-fn join(parent: &mut [usize], i: usize, j: usize) {
-    let (a, b) = (root_of(parent, i), root_of(parent, j));
-    let (keep, gone) = if a <= b { (a, b) } else { (b, a) };
-    if let Some(slot) = parent.get_mut(gone) {
-        *slot = keep;
-    }
 }
 
 /// One searched leaf of a solve as the components read it (module docs, "Components").
@@ -2510,11 +2537,11 @@ pub(crate) fn drop_fenced(
         for (i, list) in near.iter().enumerate() {
             for &j in list {
                 if member(i) && member(j) {
-                    join(&mut parent, i, j);
+                    join_least(&mut parent, i, j);
                 }
             }
         }
-        let set: Vec<usize> = (0..n).map(|i| root_of(&mut parent, i)).collect();
+        let set: Vec<usize> = (0..n).map(|i| root(&mut parent, i)).collect();
         let readable = |l: usize| view.get(l).is_some_and(SearchedLeaf::reads_absence);
         // what keeps each set (conditions 2 and 3 as far as the records tell them), whether
         // it reads across a leaf's border, and the sides it must show farther (1 and 2)
@@ -2938,7 +2965,7 @@ pub(crate) fn components(
             _ => false,
         };
         if overlap {
-            join(&mut parent, i, j);
+            join_least(&mut parent, i, j);
         }
     });
     if !within {
@@ -2983,7 +3010,7 @@ pub(crate) fn components(
                 if !((direct || corner) && overlap) {
                     continue;
                 }
-                join(&mut parent, i, j);
+                join_least(&mut parent, i, j);
                 let mut mark = |k: usize| {
                     for x in [i, j] {
                         if let Some(slot) = glued.get_mut(k).and_then(|g| g.get_mut(x)) {
@@ -3007,7 +3034,7 @@ pub(crate) fn components(
         let Some(&b) = out.boxes.get(i) else {
             continue;
         };
-        let first = root_of(&mut parent, i);
+        let first = root(&mut parent, i);
         let c = if let Some(c) = named.get(first).copied().flatten() {
             c
         } else {
@@ -4495,7 +4522,7 @@ fn root_classes(boxes: &[PlacedBox]) -> Option<Vec<Vec<[Ivl; 2]>>> {
     for (i, (ui, ei)) in roots.iter().enumerate() {
         for (j, (uj, ej)) in roots.iter().enumerate().skip(i + 1) {
             if in_unique(ei, *uj) || in_unique(ej, *ui) {
-                join(&mut parent, i, j);
+                join_least(&mut parent, i, j);
             } else if !apart(ei, ej) {
                 return None;
             }
@@ -4504,7 +4531,7 @@ fn root_classes(boxes: &[PlacedBox]) -> Option<Vec<Vec<[Ivl; 2]>>> {
     let mut classes: Vec<Vec<[Ivl; 2]>> = Vec::new();
     let mut slot_of: Vec<Option<usize>> = vec![None; roots.len()];
     for (i, (unique, _)) in roots.iter().enumerate() {
-        let first = root_of(&mut parent, i);
+        let first = root(&mut parent, i);
         let k = if let Some(k) = slot_of.get(first).copied().flatten() {
             k
         } else {
@@ -6334,7 +6361,7 @@ fn visit(net: &LineNet, line: &ScratchLine, b: Scratch) -> Visit {
     };
 
     // 1. farther than the tolerance from the line everywhere, or off the line's own interval
-    if line.farther(&r) {
+    if line.farther(&r) || line.farther_by_slopes(b.u, b.v, &s_mid, &s_u, &s_v) {
         return Visit::ExcludedByDistance;
     }
     // (Krawczyk's steps start from `t`; the verdicts read its enclosure `feet`)
@@ -7295,6 +7322,42 @@ mod tests {
         assert_eq!(found.stop, Stop::Finished);
         assert!(found.roots.is_empty());
         assert_eq!(found.left, 0);
+    }
+
+    /// A surface that runs along the line a little more than the tolerance away is excluded
+    /// whole ([`ScratchLine::farther_by_slopes`], #13766): lines along generators of the unit
+    /// cylinder, 1.05, 1.2 and 2 tolerances outside it, on a knot line of its net and midway
+    /// between two, hold no root and leave no box at the floor. With the box test alone, the
+    /// boxes beside the nearest generator reach the floor before their enclosures clear the
+    /// tolerance, and are left there. A line half a tolerance outside passes within the
+    /// tolerance of the surface and keeps its boxes: the slope test never drops a box the
+    /// line passes within the tolerance of.
+    #[test]
+    fn a_surface_along_the_line_just_past_the_tolerance_is_excluded() {
+        let k = Kernel::default();
+        let s = cylinder(&k);
+        let tol = 1.0e-5;
+        let along = Vec3::new(0.0, 0.0, 3.0);
+        for gap in [1.05, 1.2, 2.0] {
+            let r = 1.0 + gap * tol;
+            let h = r * std::f64::consts::FRAC_1_SQRT_2;
+            for (x, y) in [(r, 0.0), (h, h)] {
+                let found = pass(&k, &s, Vec3::new(x, y, -1.0), along, [0.0, 1.0], tol);
+                let at = format!("gap {gap} tol at ({x}, {y})");
+                assert_eq!(found.stop, Stop::Finished, "{at}");
+                assert!(found.roots.is_empty(), "{at}: {:?}", found.roots);
+                assert_eq!(
+                    found.left, 0,
+                    "{at}: {} left of {} boxes",
+                    found.left, found.boxes
+                );
+                assert!(found.boxes < 10_000, "{at}: {} boxes", found.boxes);
+            }
+        }
+        // half a tolerance out: the line passes within the tolerance, its boxes are kept
+        let h = (1.0 + 0.5 * tol) * std::f64::consts::FRAC_1_SQRT_2;
+        let found = pass(&k, &s, Vec3::new(h, h, -1.0), along, [0.0, 1.0], tol);
+        assert!(found.left > 0, "{} boxes", found.boxes);
     }
 
     /// A line along a generator of the cylinder is left to the floor without being cut

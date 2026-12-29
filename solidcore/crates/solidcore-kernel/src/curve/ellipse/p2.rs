@@ -1601,35 +1601,37 @@ impl Ellipse {
         let in_arc = c.contained;
         angular_param = c.periodic_value;
 
-        // Get 3d tolerance [B630] (no edge)
-        let mut z_tol = 0.0;
-        if zone_tol != 0.0 {
-            z_tol = zone_tol;
-        }
-        if z_tol == 0.0 {
-            // Because sometimes an edge has 0.0 tol
-            z_tol = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
-        }
-        let approx_tol = z_tol / 100.;
-
-        // Calculate end point on Ellipse
-        let angle_rad = self.anal_domain.max() * PI / 180.0;
-        let cos_u = det::cos(angle_rad);
-        let sin_u = det::sin(angle_rad);
-        let end = self.position.origin()
-            + self.radius_x * cos_u * self.position.x_axis()
-            + self.radius_y * sin_u * self.position.y_axis();
-
         // return min seam values for closed ellipses (only when min and max actually coincide
         // in 3D, not on an open near-full arc such as [0, 359.9999] deg where the slit is
-        // wider than scaled zero, #30054)
-        let scale =
-            self.position.origin().max_dimension() + max2(self.radius_x.abs(), self.radius_y.abs());
-        if is_zero_to_tol(end.distance(point), approx_tol)
-            && are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG)
-            && same_point_angles(self, self.anal_domain.length(), 360.0, scale)
-        {
-            angular_param = self.anal_domain.min();
+        // wider than scaled zero, #30054). Test the cheap angle condition first so interior
+        // points skip the seam endpoint `cos`/`sin` and context tolerance lookup.
+        if are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG) {
+            // Get 3d tolerance [B630] (no edge)
+            let mut z_tol = 0.0;
+            if zone_tol != 0.0 {
+                z_tol = zone_tol;
+            }
+            if z_tol == 0.0 {
+                // Because sometimes an edge has 0.0 tol
+                z_tol = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
+            }
+            let approx_tol = z_tol / 100.;
+
+            // Calculate end point on Ellipse
+            let angle_rad = self.anal_domain.max() * PI / 180.0;
+            let cos_u = det::cos(angle_rad);
+            let sin_u = det::sin(angle_rad);
+            let end = self.position.origin()
+                + self.radius_x * cos_u * self.position.x_axis()
+                + self.radius_y * sin_u * self.position.y_axis();
+
+            let scale = self.position.origin().max_dimension()
+                + max2(self.radius_x.abs(), self.radius_y.abs());
+            if is_zero_to_tol(end.distance(point), approx_tol)
+                && same_point_angles(self, self.anal_domain.length(), 360.0, scale)
+            {
+                angular_param = self.anal_domain.min();
+            }
         }
 
         // when asked - classify the point
@@ -2249,6 +2251,7 @@ impl Ellipse {
             if let ([touch], [t0, t1]) = (&mut line_params[..], &intersect(0.0)?[..]) {
                 // a touch where upstream crosses twice: at a curve's end on that stretch
                 *touch = self.touch_at_an_end(
+                    k,
                     interval,
                     line,
                     other_interval,
@@ -2479,11 +2482,19 @@ impl Ellipse {
     /// that starts on the line inside the stretch then touches it at its start, not a
     /// point further along it.
     ///
+    /// The touch is a point of both curves, so a line end counts only where the arc over
+    /// `interval` passes within `near` of it. A face's circle can be cut where it crosses
+    /// the line, and the arc from that crossing then leaves the stretch at once: its end is
+    /// the one point the two share. The line's own end on the stretch (a corner of the face)
+    /// lies off that arc, and the arc's drop found no point of it there, so the touch, and
+    /// with it the arc's meeting with the line, was lost.
+    ///
     /// # Errors
     ///
-    /// The arc's evaluation.
+    /// The arc's evaluation; an unported path or a stop of the arc's point solve.
     fn touch_at_an_end(
         &self,
+        k: &Kernel,
         interval: &Extent1d,
         line: &Line,
         line_interval: &Extent1d,
@@ -2495,23 +2506,55 @@ impl Ellipse {
         let length_sq = vector.length_squared();
         let length = vector.length();
         let [lo, hi] = crossings;
+        let along = |p: Point3| (p - point).dot(vector) / length_sq;
+        // `s` lies within `near` of the parameters from `a` to `b`, along the line
+        let within = |s: f64, a: f64, b: f64| (a - s) * length <= near && (s - b) * length <= near;
+        let line_ends = [line_interval.min(), line_interval.max()].map(|t| line.evaluate_point(t));
+        let [l0, l1] = line_ends.map(along);
         let mut ends = Vec::with_capacity(4);
         for t in [interval.min(), interval.max()] {
             let p = self.base.evaluate_point(t)?;
-            let s = (p - point).dot(vector) / length_sq;
+            let s = along(p);
             if p.distance(point + s * vector) <= near {
                 ends.push(s);
             }
         }
-        for t in [line_interval.min(), line_interval.max()] {
-            ends.push((line.evaluate_point(t) - point).dot(vector) / length_sq);
+        for (q, s) in line_ends.into_iter().zip([l0, l1]) {
+            if within(s, lo, hi) && self.passes_within(k, interval, q, near)? {
+                ends.push(s);
+            }
         }
-        let on_stretch = |s: f64| (lo - s) * length <= near && (s - hi) * length <= near;
         Ok(ends
             .into_iter()
-            .filter(|&s| on_stretch(s))
+            .filter(|&s| within(s, lo, hi))
             .min_by(|a, b| (a - midpoint).abs().total_cmp(&(b - midpoint).abs()))
             .unwrap_or(midpoint))
+    }
+
+    /// Whether this ellipse over `interval` passes within `tol` of `point`, by the point
+    /// solve [`Ellipse::intersect_with_line`] drops its candidates with. A solve that fails
+    /// otherwise than by an unported path or a stop proves nothing, and reads as yes: the
+    /// caller's own drop of the point then decides, as it did.
+    ///
+    /// # Errors
+    ///
+    /// An unported path or a stop of the point solve.
+    fn passes_within(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        point: Point3,
+        tol: f64,
+    ) -> Result<bool> {
+        match ellipse_global_point_solve::<()>(k, self, interval, point, tol) {
+            Ok(found) => Ok(!found.is_empty()),
+            Err(
+                e @ (SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }),
+            ) => Err(e),
+            Err(_) => Ok(true),
+        }
     }
 
     /// Whether the point at `t` on this ellipse lies within `tol` of the ellipse point
@@ -2690,6 +2733,20 @@ pub(crate) fn set_up_polar_conversion(
     e: &mut Ellipse,
     k: &Kernel,
 ) -> Result<()> {
+    set_up_polar_conversion_to_scale(pc, e, k, 0.0)
+}
+
+/// [`set_up_polar_conversion`], a measured end and a STEP end being one point to the scaled
+/// zero of coordinates as large as `scale` where that is more than the end's own (not upstream,
+/// #32353): a surface of revolution holds its circle's ends to its sweep interval by the centre
+/// and the radius ([`same_point_angles`]), and an end nearer the origin than the centre, held
+/// more tightly here, was measured apart again from the end the surface had just taken.
+pub(crate) fn set_up_polar_conversion_to_scale(
+    pc: &mut PolarConversion,
+    e: &mut Ellipse,
+    k: &Kernel,
+    scale: f64,
+) -> Result<()> {
     charge_query(k, Some(64), OP_SET_UP)?;
     // init state
     pc.possible = false;
@@ -2853,7 +2910,12 @@ pub(crate) fn set_up_polar_conversion(
                         <= EFF_ZERO * 10.0 * (1.0 + pnt.max_dimension());
                 within_angle
                     || !whole_turn
-                        && same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
+                        && same_point_angles(
+                            e,
+                            measured_deg,
+                            step_deg,
+                            max2(pnt.max_dimension(), scale),
+                        )
             };
             if same_end(lowest_deg, anal_ivl.min(), pnt1) {
                 lowest_deg = anal_ivl.min();
@@ -3924,6 +3986,37 @@ mod tests {
         );
     }
 
+    /// A quarter circle whose start lies nearer the origin than its centre, its NURB
+    /// 1.51e-9 degrees past its STEP start (#32353): one point to the scaled zero of the centre
+    /// and the radius (388 mm: 1.56e-9 degrees), not to that of the start itself (359 mm:
+    /// 1.45e-9). The table keeps the STEP start where it is told the first scale.
+    #[test]
+    fn a_table_set_up_to_a_scale_keeps_an_end_within_it() {
+        let k = kernel();
+        let (centre, r, off) = (Vec3::new(-373.07, 25.76, 33.56), 14.21, 1.51e-9);
+        let set_up = |scale: f64| {
+            let mut arc = Ellipse::new_circle(
+                &k,
+                centre,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(off, 90.0),
+                r,
+                &EllipseOptions::default(),
+            )
+            .unwrap();
+            arc.set_step_interval(Extent1d::from_min_max(0.0, 90.0));
+            let mut table = PolarConversion::default();
+            set_up_polar_conversion_to_scale(&mut table, &mut arc, &k, scale).unwrap();
+            (arc.step_interval(), table.angles)
+        };
+        let (kept, angles) = set_up(centre.max_dimension() + r);
+        assert_eq!((kept.min(), kept.max()), (0.0, 90.0));
+        assert_eq!(angles.first().copied(), Some(0.0));
+        let (measured, _) = set_up(0.0);
+        assert!((measured.min() - off).abs() < 1e-11, "{}", measured.min());
+    }
+
     #[test]
     fn point_solve_keeps_a_nonzero_arc_parameter_domain() {
         let k = kernel();
@@ -4328,6 +4421,57 @@ mod tests {
         };
         let p = a.base().evaluate_point(sol.start.parameters[0]).unwrap();
         assert!(p.distance(x) < 1e-6, "{p:?} vs {x:?}");
+    }
+
+    /// #40411: a circle of radius 10 cut at a crossing with a line in its plane δ = 5e-6
+    /// inside it (crossings at `±s`, `s = √(20δ − δ²)`, 0.01 either side of the chord's
+    /// midpoint), and a line that ends at that midpoint. The arc from the right crossing away
+    /// from the stretch (0° to the crossing) and the line from the midpoint to x = 20 both
+    /// have an end on the stretch, the line's at its middle; the only point the two share is
+    /// the arc's end, the crossing, so they touch there. At the line's end, 0.01 from the
+    /// arc, the touch was no point of the arc, and the two met nowhere. The same mirrored:
+    /// the arc from the left crossing to 180°, and the line from x = -20 to the midpoint.
+    #[test]
+    fn an_arc_cut_at_a_crossing_touches_a_line_that_ends_on_the_stretch_at_the_crossing() {
+        let k = kernel();
+        let (c, delta) = (Vec3::new(1.0, 2.0, 3.0), 5e-6_f64);
+        let s = (2.0 * 10.0 * delta - delta * delta).sqrt();
+        let off = det::asin(s / 10.0).to_degrees();
+        let at = |x: f64| c + Vec3::new(x, 10.0 - delta, 0.0);
+        for (arc, line, x) in [
+            (
+                circle(&k, 0.0, 90.0 - off, 10.0, false),
+                Line::from_points(at(0.0), at(20.0), 3),
+                at(s),
+            ),
+            (
+                circle(&k, 90.0 + off, 180.0, 10.0, false),
+                Line::from_points(at(-20.0), at(0.0), 3),
+                at(-s),
+            ),
+        ] {
+            let r = arc
+                .intersect_with_line::<i64>(
+                    &k,
+                    &arc.base().natural_interval(),
+                    &line,
+                    &line.natural_interval(),
+                    1e-5,
+                    1e-5,
+                    None,
+                    None,
+                )
+                .expect("arc");
+            let [sol] = r.solutions.as_slice() else {
+                panic!("{x:?}: one solution expected, {}", r.solutions.len());
+            };
+            let p = arc.base().evaluate_point(sol.start.parameters[0]).unwrap();
+            let q = line.evaluate_point(sol.start.parameters[1]);
+            assert!(
+                p.distance(x) < 1e-6 && q.distance(x) < 1e-6,
+                "{p:?} {q:?} vs {x:?}"
+            );
+        }
     }
 
     #[test]

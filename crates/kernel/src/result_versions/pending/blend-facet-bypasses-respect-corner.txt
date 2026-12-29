@@ -1,0 +1,1 @@
+blend: mitre-only chamfer bypasses do not silently override ChamferCorner::Facet

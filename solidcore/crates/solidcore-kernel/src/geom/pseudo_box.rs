@@ -96,7 +96,8 @@ use crate::error::{Result, SolidError, SM_ERR};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent3d::{BoundaryType, Extent3d};
 use crate::geom::geom_utility::p1::{
-    determinant_3_vectors, intersect_three_planes, line_closest_point, solve_quadratic_eqn,
+    determinant_3_vectors, intersect_three_planes, line_closest_point, segment_point_distance,
+    solve_quadratic_eqn,
 };
 use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
 use crate::geom::tol::{are_same, is_zero, is_zero_to_tol, tol3d, ScaledZero};
@@ -542,6 +543,15 @@ impl PseudoBox {
             }
         }
 
+        // not upstream (SCX catalogue 149): on a box whose basis is not orthogonal, the
+        // nearest point of a face plane or of the line two planes share need not be on the
+        // box, so upstream's plane, edge-line and corner distances can be too small or too
+        // large (by 0.58 on a 45-degree box). There the distance is the least distance to
+        // the six parallelogram faces, which is exact for a point outside.
+        if !found.is_empty() && !self.orthogonal_basis {
+            return self.distance_to_faces(p);
+        }
+
         match found.as_slice() {
             // point inside pseudo box
             [] => 0.0,
@@ -567,6 +577,47 @@ impl PseudoBox {
             // a point should not be outside more than 3 pseudo box planes at one time
             _ => f64::from(SM_ERR),
         }
+    }
+
+    /// Not upstream: the least distance from `p` to the box's six faces, each the
+    /// parallelogram it is: the distance to its plane where the foot lies on it, else to the
+    /// nearest of its four sides.
+    fn distance_to_faces(&self, p: Point3) -> f64 {
+        let c = self.corners();
+        let (o, a, b, h) = (c[0], c[1] - c[0], c[3] - c[0], c[4] - c[0]);
+        let faces = [
+            (o, a, b),
+            (o + h, a, b),
+            (o, a, h),
+            (o + b, a, h),
+            (o, b, h),
+            (o + a, b, h),
+        ];
+        let mut best = f64::MAX;
+        for (q, u, v) in faces {
+            // the foot's coefficients in (u, v): the 2x2 normal equations
+            let d = p - q;
+            let (uu, uv, vv) = (u.dot(u), u.dot(v), v.dot(v));
+            let (du, dv) = (d.dot(u), d.dot(v));
+            let det = uu * vv - uv * uv;
+            if det > 0.0 {
+                let s = (du * vv - dv * uv) / det;
+                let t = (dv * uu - du * uv) / det;
+                if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
+                    best = best.min(p.distance(q + u * s + v * t));
+                    continue;
+                }
+            }
+            for (e0, e1) in [
+                (q, q + u),
+                (q + v, q + u + v),
+                (q, q + v),
+                (q + u, q + u + v),
+            ] {
+                best = best.min(segment_point_distance(e0, e1, p).0);
+            }
+        }
+        best
     }
 
     /// Intersects the line `p + t * v` with the box (`IntersectLine`).
@@ -1268,6 +1319,29 @@ mod tests {
         assert!(pb.are_disjoint(&pb2, None));
         pb2.add_point(Vec3::new(0.25, 0.4, 0.3));
         assert!(!pb.are_disjoint(&pb2, None));
+    }
+
+    /// SCX catalogue 149: a box on the 45-degree basis x, (x + y)/sqrt 2, z over [0,1]^3, the
+    /// parallelogram O(0,0) A(1,0) C(1+s,s) B(s,s) (s = 1/sqrt 2) times z 0..1. From
+    /// (-2, 0.72, 0.5) the nearest point is the corner line at O, sqrt(4 + 0.72^2) away
+    /// (upstream: the line at B, 0.58 more). From (1, 2, 0.5) it is the face y = s, 2 - s
+    /// away (upstream: the line at B, sqrt((1-s)^2 + (2-s)^2)). Inside, 0.
+    #[test]
+    fn skew_box_distance_is_to_the_nearest_face() {
+        let s = sqrt(0.5);
+        let mut pb = PseudoBox::new();
+        pb.set_basis(Vec3::X, Vec3::new(s, s, 0.0), Vec3::Z)
+            .unwrap();
+        pb.add_point(Vec3::ZERO);
+        pb.add_point(Vec3::new(1.0 + s, s, 1.0));
+        let near = |p: Vec3, want: f64| {
+            let got = pb.distance_to_point(p);
+            assert!((got - want).abs() < 1e-12, "{p:?}: {got} against {want}");
+        };
+        near(Vec3::new(-2.0, 0.72, 0.5), sqrt(4.0 + 0.72 * 0.72));
+        near(Vec3::new(1.0, 2.0, 0.5), 2.0 - s);
+        near(Vec3::new(1.0, 0.3, 0.5), 0.0);
+        near(Vec3::new(1.0, -0.5, 3.0), sqrt(4.25));
     }
 
     #[test]

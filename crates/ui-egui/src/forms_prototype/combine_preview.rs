@@ -324,7 +324,7 @@ pub(super) fn result(app: &SolveApp) -> Option<&Result<Preview, String>> {
 }
 
 pub(super) fn ready(app: &SolveApp) -> Option<&Preview> {
-    if extrusion::preview(app).is_some() {
+    if extrusion::preview(app).is_some() || cage::draws_cage(app) {
         return None;
     }
     if edit_face(app) && key(app).is_some() {
@@ -434,7 +434,7 @@ pub(super) fn wait_for_worker(app: &mut SolveApp) {
         super::wait_for_answer(&mut pending.done);
     }
 }
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn in_flight(app: &SolveApp) -> bool {
     app.forms_prototype.combination.pending.is_some()
 }
@@ -668,9 +668,24 @@ mod tests {
         assert!(!combined.is_empty(), "the actual combined CAD result still renders");
         assert_ne!(combined, before, "the combined result, not the tinted source surface, is drawn");
         assert!(replaced.iter().any(|name| name == "Base"), "the main view hides the body the result replaces: {replaced:?}");
+        let lit = |app: &SolveApp| crate::viewport::build_highlight(app).merged().tris;
+        let plain = lit(&app);
+        app.session.execute("inspect.zebra", &json!({})).unwrap();
+        assert_eq!(lit(&app), plain, "Zebra does not light the source surface's faces over the result");
+        app.session.execute("inspect.zebra", &json!({"clear":true})).unwrap();
+        assert!(app.session.analysis.is_none());
         app.forms_prototype.show_combination = false;
         let (restored, _) = draw(&mut app);
         assert_eq!(restored, before, "the source surface and its tints return when the combined preview is hidden");
+        // Cage only draws the cage, the box's six faces of four triangles, not the result, and
+        // Base comes back beside it. What Finish makes and its report stay.
+        app.forms_prototype.show_combination = true;
+        (app.ui.forms_cage, app.ui.forms_cage_only) = (true, true);
+        assert!(ready(&app).is_none() && matches!(result(&app), Some(Ok(_))));
+        assert_eq!(controls::commit_params(&app).unwrap()["operation"], "join");
+        let (caged, replaced) = draw(&mut app);
+        assert_eq!(caged.len(), 6 * 4 * 3 * crate::gpu::TRI_SIZE);
+        assert!(!replaced.iter().any(|name| name == "Base"), "{replaced:?}");
     }
 
     /// Edit Face in Form mode previews the Edit Face Finish adds, not the cage's subdivision

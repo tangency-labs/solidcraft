@@ -234,6 +234,7 @@ fn fit(
     } else {
         match variant {
             None if matches!(fr.variant.profile, frame::MemberProfile::Sketch { .. }) => Some("not supported yet: sketch profiles".into()),
+            None if matches!(fr.variant.profile, frame::MemberProfile::Custom { .. }) => Some("not supported yet: custom file profiles".into()),
             None => None,
             Some(want) => end_plate::misfit(want, &fr.variant),
         }
@@ -293,7 +294,7 @@ pub fn end_plate_refusals(s: &Session, feature: Option<u64>, picked: &[Value], p
 
 fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.end_plate";
-    let args: EndPlateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: EndPlateParams = crate::schema::read(cmd, p)?;
     let allowed = CONTRACT.allowed_keys();
     if let Some(key) = p.as_object().and_then(|object| object.keys().find(|key| !allowed.contains(key.as_str()))) {
         return Err(bad(cmd, format!("unknown parameter `{key}`")));
@@ -481,7 +482,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.end_plate.inspect";
-    let args: InspectParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: InspectParams = crate::schema::read(cmd, p)?;
     let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "no such feature"))?;
     let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, direction, .. } = &f.kind else {
@@ -531,6 +532,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let profile = match &variant.profile {
         frame::MemberProfile::Library { profile } => profile.resolve(|_, e, kind| s.doc.eval(e, kind)).map_err(doc_err)?.description(),
         frame::MemberProfile::Sketch { .. } => "Sketch profile".into(),
+        frame::MemberProfile::Custom { label, .. } => label.clone(),
     };
     let variant_fit = variant;
     let variant = if variant.tilt < 0.05f64.to_radians() {
@@ -656,7 +658,7 @@ fn inspect_kind(k: MatingKind) -> InspectMating {
 /// names go with it, a name the old mark made made again from the new one.
 fn split(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.end_plate.split";
-    let args: SplitParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: SplitParams = crate::schema::read(cmd, p)?;
     let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "no such feature"))?;
     let FeatureKind::FrameEndPlate { mark: was, ends, face, .. } = &f.kind else {

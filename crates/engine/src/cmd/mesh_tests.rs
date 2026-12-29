@@ -424,7 +424,7 @@ fn bad_calls_are_refused_and_change_nothing() {
         p
     };
     for (p, says) in [
-        (xy(json!({"body": "Solid"})), "select a mesh body"),
+        (xy(json!({"body": "Solid"})), "`Solid` is a solid body, not a mesh body"),
         (xy(json!({"body": "Nope"})), "no body `Nope`"),
         (json!({"plane": "XY", "spacing": 5}), "select a mesh body"),
         (json!({"body": "Mesh", "spacing": 5}), "`plane` is required"),

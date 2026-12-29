@@ -187,7 +187,8 @@ fn tool(plane: &Plane, outline: &[Region2], start: f64, end: f64, cuts: &[Cut], 
     for cut in cuts {
         let _span = solidcraft_profile::span("doc", "fit_tool_cut");
         let plane = Plane::from_normal(cut.origin, cut.normal).ok_or_else(|| DocError::Invalid("a tube's corner cut has no plane".into()))?;
-        body = kernel::half_space(&body, &plane, true)?.0.ok_or_else(|| DocError::Invalid("a tube's fitting tool was cut away completely".into()))?;
+        body =
+            kernel::half_space_part(&body, &plane, true)?.ok_or_else(|| DocError::Invalid("a tube's fitting tool was cut away completely".into()))?;
     }
     Ok(numbered_tool(body))
 }
@@ -201,7 +202,15 @@ fn tool(plane: &Plane, outline: &[Region2], start: f64, end: f64, cuts: &[Cut], 
 /// the end. The tools stand `gap` off the tubes they are made from (grown by it); nothing is kept past those tubes'
 /// own far side.
 pub fn fit_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, tools: &[&Traced], gap: f64, id: &str) -> Result<Traced> {
-    fitted(member, (end_point, toward, middle), tools, gap, id, false)?.ok_or_else(|| gone(id))
+    fitted(member, (end_point, toward, middle), tools, gap, id, (false, false))?.ok_or_else(|| gone(id))
+}
+
+/// [`fit_end`] to tubes of the member's own frame that share its point: it ends at each of them, however far its
+/// profile is offset from its line, so a piece sticking out past one goes (as a butt cuts it) and is not taken for
+/// what lies past a crossing (#41021). The piece kept is the one reaching farthest from the end, not the one holding
+/// `middle`: a tube offset past the middle leaves that one on the end's side.
+pub fn fit_corner_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, tools: &[&Traced], gap: f64, id: &str) -> Result<Traced> {
+    fitted(member, (end_point, toward, middle), tools, gap, id, (true, true))?.ok_or_else(|| gone(id))
 }
 
 /// [`fit_end`] for a piece of a line cut where tubes cross (#4003 stage 3, ruling C4): the piece kept is the one
@@ -209,7 +218,7 @@ pub fn fit_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, too
 /// piece past a crossing keeps what lies past the face of the tube it crosses, though its middle lies inside that
 /// tube; `None` when nothing of it is left (it lies wholly inside the tubes it is fitted to).
 pub fn fit_piece_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, tools: &[&Traced], gap: f64, id: &str) -> Result<Option<Traced>> {
-    fitted(member, (end_point, toward, middle), tools, gap, id, true)
+    fitted(member, (end_point, toward, middle), tools, gap, id, (true, false))
 }
 
 fn gone(id: &str) -> DocError {
@@ -217,14 +226,14 @@ fn gone(id: &str) -> DocError {
 }
 
 /// [`fit_end`], keeping the farthest piece (`far`, [`fit_piece_end`]) or the one holding `middle`, else the farthest;
-/// `None` when nothing is kept.
+/// `None` when nothing is kept. `corner`: it ends at every tool ([`fit_corner_end`]).
 fn fitted(
     member: &Traced,
     (end_point, toward, middle): (Vec3, Vec3, Vec3),
     tools: &[&Traced],
     gap: f64,
     id: &str,
-    far: bool,
+    (far, corner): (bool, bool),
 ) -> Result<Option<Traced>> {
     let toward = toward.normalized().ok_or_else(|| DocError::Invalid(format!("the member on line `{id}` has no direction")))?;
     let w = diagonal(&member.body, end_point, toward, middle);
@@ -247,11 +256,16 @@ fn fitted(
         // A tool reaches this end when its box comes within `out` of it. One farther off crosses the member
         // somewhere else (where the crossings cut it), not at this end, though it may lie inside the deeper zone
         // its crossing is cut over. Fails closed on a non-finite distance.
-        if !(end_point.dist(end_point.max(b.min).min(b.max)) <= out) {
-            continue;
-        }
+        let off = end_point.dist(end_point.max(b.min).min(b.max));
         let size = b.max - b.min;
         let depth = w + size.x.min(size.y).min(size.z);
+        if corner && off.is_finite() {
+            reach.push((tool, depth + off));
+            continue;
+        }
+        if !(off <= out) {
+            continue;
+        }
         let _span = solidcraft_profile::span("doc", "fit_gate");
         let gate = zone(end_point, toward, (w, out), depth.min(half / 2.0))?;
         if kernel::boolean(&tool.body, &gate, BoolOp::Intersect)?.is_none() {
@@ -472,7 +486,7 @@ fn crosses_short(member: &kernel::Body, tool: &kernel::Body, end: &Plane, middle
         if lump.classify_point(middle)? != PointClass::Outside {
             continue;
         }
-        let Some(before) = kernel::half_space(&lump, end, false)?.0 else { continue };
+        let Some(before) = kernel::half_space_part(&lump, end, false)? else { continue };
         let [tool_lo, tool_hi] = match met {
             Some(span) => span,
             None => {

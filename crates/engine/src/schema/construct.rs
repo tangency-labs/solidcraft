@@ -115,7 +115,8 @@ pub struct PointThreePlanesParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointCenterParams {
-    /// A circular edge, a sketch circle or arc, or a spherical or toroidal face.
+    /// A circular edge, a sketch circle or arc, a spherical or toroidal face, or a flat face whose
+    /// outer edge is one circle (the end of a cylinder).
     pub of: GeoRefParam,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
@@ -174,7 +175,7 @@ pub struct PointAverageParams {
 }
 
 /// Add a construction plane halfway between two planes: midway between parallel ones, else
-/// through the line where they meet, halving the angle between them.
+/// through the line where they meet, halving the smaller angle between them.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MidplaneParams {
@@ -182,6 +183,10 @@ pub struct MidplaneParams {
     pub a: GeoRefParam,
     /// The second plane or planar face.
     pub b: GeoRefParam,
+    /// Of planes that meet, halve the larger angle, not the smaller: the plane square to the usual
+    /// one (default false). Refused for parallel planes, which have one midplane.
+    #[serde(default)]
+    pub other_bisector: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }
@@ -238,7 +243,7 @@ pub struct PlaneTangentParams {
     pub face: GeoRefParam,
     /// Where the plane touches the face, in mm: the point of the face nearest it. Not on the
     /// axis of a round face. Default, for a face picked by a point: that point; required
-    /// otherwise.
+    /// otherwise. With `point`, it only keeps where the face was picked.
     #[serde(default)]
     pub at: Option<Point3>,
     /// A plane or planar face to line the plane up with: it touches where the face turns
@@ -250,6 +255,12 @@ pub struct PlaneTangentParams {
     /// sphere. Default: 0 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
+    /// A point to touch at, found again whenever the design changes, such as a construction
+    /// point along a path: the plane touches where it is, on the face or a face joined smoothly
+    /// to it, so it follows the point round a smooth side. A point off those faces is refused.
+    /// Not with `reference`.
+    #[serde(default)]
+    pub point: Option<GeoRefParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }

@@ -104,7 +104,7 @@ fn browser_simple_body(body: &doc::kernel::Body) -> bool {
             face.nurbs.is_none()
                 && matches!(face.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. })
                 && matches!(face.loops.as_slice(), [Loop::Edges { edges }] if edges.len() <= 8 && edges.iter().all(|edge| {
-                    matches!(&edge.pcurve, Curve2::Spline { knots, points } if knots.len() == 4 && points.len() == 2)
+                    matches!(&*edge.pcurve, Curve2::Spline { knots, points } if knots.len() == 4 && points.len() == 2)
                 }))
         })
         && record.edges.iter().all(|edge| edge.nurbs.is_none() && matches!(edge.curve, Curve::Line { .. }))
@@ -451,7 +451,7 @@ pub(super) fn wait_for_worker(app: &mut SolveApp) {
         super::wait_for_answer(&mut pending.done);
     }
 }
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn in_flight(app: &SolveApp) -> bool {
     app.forms_prototype.context.pending.is_some() || app.forms_prototype.context.ghost_job.is_some()
 }
