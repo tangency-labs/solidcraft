@@ -437,6 +437,14 @@ impl Body {
         unanswered("Body::mesh_face_centre_balls", None)
     }
 
+    /// Each face's centre on the export mesh at chord `tol`, where older builds had joint origins.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its faces.
+    pub fn saved_joint_face_centres(&self, _tol: f64) -> Result<Vec<Option<Vec3>>> {
+        refused("the centres of the faces' meshes")
+    }
+
     /// The face nearest `p` and how far it is; none (counted) in the stub build.
     #[must_use]
     pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
