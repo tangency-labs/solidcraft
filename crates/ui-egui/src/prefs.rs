@@ -2284,10 +2284,14 @@ pub(crate) fn new_drawing_template<'a>(doc: &solidcraft_engine::doc::Document, p
 pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: &Prefs, mut params: Value) -> Value {
     let Some(given) = params.as_object_mut() else { return params };
     if !given.contains_key("template") {
-        given.insert("template".into(), json!(new_drawing_template(doc, p)));
+        let template = new_drawing_template(doc, p);
+        let gost = template.starts_with("gost-");
+        given.insert("template".into(), json!(template));
         given.entry("projection").or_insert_with(|| json!(p.default_projection));
         let font = p.ui_font.trim();
-        if solidcraft_engine::sketch::check_family(font).is_ok() {
+        // A GOST drawing keeps the GOST italic face its template starts with, rather than taking
+        // the interface's font over it.
+        if !gost && solidcraft_engine::sketch::check_family(font).is_ok() {
             given.entry("font").or_insert_with(|| json!(font));
         }
     }
@@ -15436,6 +15440,12 @@ mod tests {
         app.run("drawing.create", json!({"template": "iso-a2-part"})).unwrap();
         let d = app.session.drawing("test").unwrap().clone();
         assert_eq!((d.sheets[0].sheet.size, d.projection, d.font.as_str()), (SheetSize::Standard(PaperSize::A2), Projection::Third, ""));
+        app.run("drawing.close", json!({})).unwrap();
+        // A preferred GOST template keeps its GOST italic face even when an interface font is set.
+        set(&mut app, &json!({"part_drawing_template": "gost-a3-part"})).unwrap();
+        app.run("drawing.create", json!({})).unwrap();
+        let d = app.session.drawing("test").unwrap().clone();
+        assert_eq!((d.sheets[0].sheet.size, d.font.as_str()), (SheetSize::Standard(PaperSize::A3), "GOST Common Italic"));
         app.run("drawing.close", json!({})).unwrap();
         // The design places a component now: an assembly's template.
         app.run("component.create", json!({"name": "Bracket"})).unwrap();

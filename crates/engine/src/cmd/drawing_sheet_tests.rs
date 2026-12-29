@@ -495,6 +495,93 @@ fn a_sheets_border_by_command() {
     assert_eq!((s.drawing("test").unwrap(), s.undo.len()), (&before, undo));
 }
 
+/// A GOST drawing's later sheets take Form 2a and the typed entries both forms share; editing a
+/// shared field on one sheet sends it to the other GOST sheets, while the sheet number stays each
+/// sheet's own.
+#[test]
+fn gost_later_sheets_take_form_2a_and_share_typed_fields() {
+    use solidcraft_doc::drawing::gost;
+
+    let mut s = drawing_session();
+    run(&mut s, "document.metadata.set", json!({"key": "author", "value": "Петров"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "border": "gost", "title_block": "gost-form-1"}));
+    run(
+        &mut s,
+        "drawing.sheet.set",
+        json!({"sheet": "Sheet 1", "title_block_overrides": {
+            "identification_number": "БС-01.01",
+            "title": "Деталь",
+            "material": "Сталь 20",
+            "legal_owner": "ООО Рога",
+            "change_1_number": "1",
+            "frame_first_used": "24-117",
+            "frame_original_inventory_number": "Инв-77",
+            "sheet": "9"
+        }}),
+    );
+    let read = run(&mut s, "drawing.inspect", json!({}));
+    let cells = read["sheets"][0]["title_block_cells"].as_array().unwrap();
+    let developed = cells.iter().find(|cell| cell["name"] == "developed_name").unwrap();
+    assert_eq!(developed["text"], "Петров", "the model's author fills Разраб. before a revision names a designer");
+    let frame = read["sheets"][0]["frame_cells"].as_array().unwrap();
+    let frame_text = |name: &str| frame.iter().find(|field| field["name"] == name).unwrap()["text"].clone();
+    assert_eq!(frame_text("identification_number"), "БС-01.01", "the duplicate designation repeats the title block's");
+    assert_eq!(frame_text("frame_first_used"), "24-117");
+    assert_eq!(frame_text("frame_original_inventory_number"), "Инв-77");
+    assert_eq!(frame_text("frame_reference_number"), "", "the other left fields start empty");
+    assert_eq!(frame.len(), 8);
+    let automatic = frame.iter().find(|field| field["name"] == "identification_number").unwrap()["value"].clone();
+    assert!(automatic.is_string(), "the typed designation hides the automatic drawing number");
+    run(&mut s, "drawing.sheet.add", json!({}));
+    let all = sheets(&s);
+    assert_eq!(all[1].border, Some(gost::border()));
+    assert_eq!(all[1].title_block, Some(gost::form_2a()), "the later sheet defaults to Form 2a");
+    assert_eq!(all[1].title_block_overrides.get("identification_number"), Some(&PaperText::typed("БС-01.01")));
+    assert_eq!(all[1].title_block_overrides.get("change_1_number"), Some(&PaperText::typed("1")));
+    assert_eq!(all[1].title_block_overrides.get("title"), None, "Form 2a has no name field");
+    assert_eq!(all[1].title_block_overrides.get("sheet"), None, "each sheet numbers itself");
+    assert_eq!(all[1].title_block_overrides.get("frame_first_used"), Some(&PaperText::typed("24-117")));
+    assert_eq!(all[1].title_block_overrides.get("frame_original_inventory_number"), Some(&PaperText::typed("Инв-77")));
+
+    run(
+        &mut s,
+        "drawing.sheet.set",
+        json!({"sheet": "Sheet 2", "title_block_overrides": {
+            "identification_number": "БС-01.02", "change_1_number": "2", "sheet": "7",
+            "frame_duplicate_inventory_number": "Дубль-2"
+        }}),
+    );
+    let all = sheets(&s);
+    assert_eq!(all[0].title_block_overrides.get("identification_number"), Some(&PaperText::typed("БС-01.02")));
+    assert_eq!(all[0].title_block_overrides.get("change_1_number"), Some(&PaperText::typed("2")));
+    assert_eq!(all[0].title_block_overrides.get("sheet"), Some(&PaperText::typed("9")), "the first sheet's own number is kept");
+    assert_eq!(all[1].title_block_overrides.get("sheet"), Some(&PaperText::typed("7")));
+    assert_eq!(all[0].title_block_overrides.get("frame_duplicate_inventory_number"), Some(&PaperText::typed("Дубль-2")));
+    let read = run(&mut s, "drawing.inspect", json!({}));
+    let duplicate = read["sheets"][0]["frame_cells"].as_array().unwrap().iter().find(|field| field["name"] == "identification_number").unwrap().clone();
+    assert_eq!((duplicate["text"].as_str(), duplicate["value"].clone()), (Some("БС-01.02"), automatic));
+
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block_overrides": {"identification_number": null, "sheet": null}}));
+    let all = sheets(&s);
+    assert_eq!(all[0].title_block_overrides.get("identification_number"), None, "a cleared shared field clears on the other sheet");
+    assert_eq!(all[0].title_block_overrides.get("sheet"), Some(&PaperText::typed("9")));
+    assert_eq!(all[1].title_block_overrides.get("sheet"), None);
+
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "gost-form-1"}));
+    assert_eq!(
+        sheets(&s)[1].title_block_overrides.get("title"),
+        Some(&PaperText::typed("Деталь")),
+        "a form that shows the name receives the first sheet's typed name"
+    );
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"title": "Новое имя"}}));
+    assert_eq!(sheets(&s)[1].title_block_overrides.get("title"), Some(&PaperText::typed("Новое имя")));
+
+    // An ISO sheet beside them is not given the GOST block's typed fields.
+    run(&mut s, "drawing.sheet.add", json!({"border": "iso", "title_block": "built-in"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"title": "Ещё имя"}}));
+    assert_eq!(sheets(&s)[2].title_block_overrides.get("title"), None);
+}
+
 /// A view a new block covers is listed with the ones the drawing space leaves out, and nothing
 /// moves; a block clear of every view lists none.
 #[test]

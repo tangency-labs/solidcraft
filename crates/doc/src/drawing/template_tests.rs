@@ -481,6 +481,7 @@ fn every_gost_built_in_is_a_template_on_its_frame() {
             assert!(sheet.title_block_overrides.is_empty(), "{name}");
             sheet.title_block_layout().unwrap().unwrap();
             assert_eq!((d.language.as_str(), d.name.clone()), ("ru", format!("GOST {}", size.to_uppercase())), "{name}");
+            assert_eq!(d.font, gost::FONT_FAMILY, "{name}: GOST italic lettering");
             assert_eq!((title(&name), assembly(&name)), (Some(d.name.clone()), Some(kind == "assembly")), "{name}");
             assert_eq!(d.to_json().unwrap(), made(&name).to_json().unwrap(), "{name}: the same bytes");
         }
@@ -569,6 +570,12 @@ fn gost_forms_are_cell_for_cell_its_figures() {
         let material = form.cells.iter().find(|cell| cell.name == "material").map(|cell| &cell.kind);
         let reads = matches!(material, Some(CellKind::Text(text)) if !text.content.0.is_empty());
         assert_eq!(reads, !assembly, "graph 3 reads the material on a part drawing only");
+        for name in ["title", "material", "legal_owner"] {
+            let CellKind::Text(text) = &form.cells.iter().find(|cell| cell.name == name).unwrap().kind else { panic!("{name} shows text") };
+            assert!(text.fit.wrap && text.fit.middle, "{name} is wrapped and centred up and down");
+        }
+        let CellKind::Text(mass) = &form.cells.iter().find(|cell| cell.name == "mass").unwrap().kind else { panic!("mass shows text") };
+        assert_eq!(mass.cap_mm, 3.5, "the mass value is as high as the scale beside it");
     }
     let form = gost::form_2a();
     form.validate().unwrap();
@@ -604,8 +611,9 @@ fn gost_forms_are_cell_for_cell_its_figures() {
     }
 }
 
-/// GOST 2.104's frame: 20 mm on the left for binding and 5 mm elsewhere, its line a 0.5 mm main line, with no
-/// reference fields, zone labels, size label, centring or trimming marks.
+/// GOST 2.104's frame: 20 mm on the left for binding and 5 mm elsewhere, its line a 0.5 mm main line,
+/// with its additional columns and format label, and no ISO reference fields, zone labels, centring
+/// or trimming marks.
 #[test]
 fn the_gost_frame_is_20_mm_on_the_left_and_5_elsewhere() {
     use solidcraft_kernel::api::Vec2;
@@ -614,8 +622,45 @@ fn the_gost_frame_is_20_mm_on_the_left_and_5_elsewhere() {
     let frame = profile.layout(&drawing_sheet::Sheet::standard(PaperSize::A3, Orientation::Landscape)).unwrap();
     assert_eq!((frame.drawing_border.min, frame.drawing_border.max), (Vec2::new(20.0, 5.0), Vec2::new(415.0, 292.0)));
     assert_eq!(frame.drawing_border_line_mm, 0.5);
-    assert!(frame.columns.is_empty() && frame.rows.is_empty() && frame.frame_labels().is_empty());
+    assert!(frame.columns.is_empty() && frame.rows.is_empty());
     assert!(frame.centring_marks.is_empty() && frame.trimming_marks.is_empty());
+    assert!(frame.gost_2_104);
+    let labels = frame.frame_labels();
+    assert_eq!(labels.len(), 8, "seven column captions and the format label");
+    let texts: Vec<&str> = labels.iter().map(|label| label.text.as_str()).collect();
+    assert_eq!(texts, ["Перв. примен.", "Справ. №", "Инв. № подл.", "Подп. и дата", "Взам. инв. №", "Инв. № дубл.", "Подп. и дата", "Формат A3",]);
+    for label in labels.iter().filter(|label| label.text != "Формат A3") {
+        assert_eq!(label.angle, std::f64::consts::FRAC_PI_2, "{} reads up the sheet", label.text);
+        assert!(label.at.x > 8.0 && label.at.x < 13.0, "{} sits in the 5 mm caption column", label.text);
+    }
+    let format = labels.iter().find(|label| label.text == "Формат A3").unwrap();
+    assert_eq!((format.angle, format.align), (0.0, solidcraft_geom::drawing_sheet::LabelAlign::Right));
+    assert_eq!(format.at.x, 400.0, "15 mm left of the frame's right side");
+    let fields = frame.frame_fields();
+    assert_eq!(fields.len(), 8, "the duplicate designation and seven fillable values");
+    let duplicate = &fields[0];
+    assert_eq!((duplicate.name, duplicate.angle), ("identification_number", std::f64::consts::PI));
+    assert_eq!((duplicate.rect.min, duplicate.rect.max), (Vec2::new(20.0, 278.0), Vec2::new(90.0, 292.0)));
+    assert_eq!(duplicate.cap_mm, 5.0);
+    assert_eq!(
+        fields[1..].iter().map(|field| field.name).collect::<Vec<_>>(),
+        [
+            "frame_first_used",
+            "frame_reference_number",
+            "frame_original_inventory_number",
+            "frame_original_signature_date",
+            "frame_replacement_inventory_number",
+            "frame_duplicate_inventory_number",
+            "frame_release_signature_date",
+        ]
+    );
+    for field in &fields[1..] {
+        assert_eq!(field.angle, std::f64::consts::FRAC_PI_2, "{} reads up the sheet", field.name);
+        assert!(field.rect.min.x >= 13.0 - 1e-9 && field.rect.max.x <= 20.0 + 1e-9, "{} fills the 7 mm value column", field.name);
+    }
+    let groups = frame.paper(1);
+    assert_eq!(groups.len(), 2, "the frame and its line work");
+    assert_eq!((groups[0].items.len(), groups[1].items.len()), (1, 11), "frame plus the two column groups, their dividers and the duplicate designation box");
 }
 
 /// A sheet's title block by name (`drawing.sheet.add` and `drawing.sheet.set`): the built-in, ISO 7200 and compact

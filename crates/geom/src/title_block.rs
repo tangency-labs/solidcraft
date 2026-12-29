@@ -292,7 +292,7 @@ fn most(n: u32) -> Fit {
 
 /// A title's fit: ISO 7200's 25 characters, or 30 wide ones.
 fn title_fit() -> Fit {
-    Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: false }
+    Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: false, ..Fit::default() }
 }
 
 /// The sheet's number of how many: `1/3`.

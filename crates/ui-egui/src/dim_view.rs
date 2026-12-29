@@ -214,6 +214,9 @@ pub(crate) enum SheetText {
     /// `drawing.sheet.set`'s `title_block_overrides` (nothing, or the cell's own value typed back,
     /// shows that value again).
     TitleCell { sheet: u64, cell: String },
+    /// A value field of a GOST sheet's frame (its duplicate designation or an additional column),
+    /// by the sheet and the field's name, typed through the same `title_block_overrides`.
+    FrameCell { sheet: u64, cell: String },
     /// A dimension's text: `drawing.dimension.edit`'s `override_text` (nothing, or its measured
     /// number typed back, shows the number again).
     Dimension(u64),
@@ -1608,28 +1611,33 @@ fn change_sheet_text(app: &mut SolveApp, target: SheetText, typed: &str) -> Resu
             app.run("drawing.dimension.edit", json!({"dimension": encode(id), "set": {"override_text": wanted}}))
                 .map_err(|err| shown_error("drawing.dimension.edit", &err))
         }
-        SheetText::TitleCell { sheet, cell } => {
-            // As the sheet shows the cell now, and the value a typed text hides.
-            let read = app.run("drawing.inspect", json!({}))?;
-            let shown = read["sheets"]
-                .as_array()
-                .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(encode(sheet).as_str())))
-                .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.as_str())))
-                .cloned()
-                .unwrap_or_default();
-            if shown["text"].as_str() == Some(typed) || (typed.is_empty() && shown["value"].is_null()) {
-                return Ok(read);
-            }
-            let own = typed.is_empty() || shown["value"].as_str() == Some(typed);
-            let mut texts = serde_json::Map::new();
-            texts.insert(cell, if own { serde_json::Value::Null } else { json!(typed) });
-            app.run("drawing.sheet.set", json!({"sheet": encode(sheet), "title_block_overrides": texts}))
-                .map_err(|err| shown_error("drawing.sheet.set", &err))
-        }
+        SheetText::TitleCell { sheet, cell } => change_sheet_cell_text(app, sheet, cell, "title_block_cells", typed),
+        SheetText::FrameCell { sheet, cell } => change_sheet_cell_text(app, sheet, cell, "frame_cells", typed),
         SheetText::Note(id) => {
             app.run("drawing.note.edit", json!({"note": encode(id), "set": {"content": typed}})).map_err(|err| shown_error("drawing.note.edit", &err))
         }
     }
+}
+
+/// Enter on a title block cell or a GOST frame field: the typed text becomes a sheet override,
+/// or clearing it — or typing the field's own value back — removes the override.
+fn change_sheet_cell_text(app: &mut SolveApp, sheet: u64, cell: String, cells: &str, typed: &str) -> Result<serde_json::Value, String> {
+    let encode = solidcraft_engine::doc::ids::encode;
+    let read = app.run("drawing.inspect", json!({}))?;
+    let shown = read["sheets"]
+        .as_array()
+        .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(encode(sheet).as_str())))
+        .and_then(|s| s[cells].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.as_str())))
+        .cloned()
+        .unwrap_or_default();
+    if shown["text"].as_str() == Some(typed) || (typed.is_empty() && shown["value"].is_null()) {
+        return Ok(read);
+    }
+    let own = typed.is_empty() || shown["value"].as_str() == Some(typed);
+    let mut texts = serde_json::Map::new();
+    texts.insert(cell, if own { serde_json::Value::Null } else { json!(typed) });
+    app.run("drawing.sheet.set", json!({"sheet": encode(sheet), "title_block_overrides": texts}))
+        .map_err(|err| shown_error("drawing.sheet.set", &err))
 }
 
 /// A driven dimension that nothing else fixes any more, such as one placed while a Tangent

@@ -269,6 +269,10 @@ pub struct DrawingBorderProfile {
     pub filing_margin: bool,
     /// The drawing border's line width; the centring marks are drawn in it too.
     pub drawing_border_line_mm: f64,
+    /// GOST 2.104's additional columns along the left of the drawing border and its sheet format
+    /// under the border. Off when not given.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gost_2_104: bool,
     pub grid: GridRule,
     /// Row letters skip I and O (they read as 1 and 0).
     pub skip_i_and_o: bool,
@@ -332,6 +336,8 @@ pub struct SheetLayout {
     pub label_sides: Sides,
     /// Whether the profile prints the zone labels and the sheet size ([`Self::frame_labels`]).
     pub zone_labels: bool,
+    /// Whether the frame is GOST 2.104's: its left columns and the format under the border.
+    pub gost_2_104: bool,
     /// The sheet's size as its label writes it: `A3`, `Letter`, `210 x 297 mm`.
     pub size_label: String,
     pub grid_border: Aabb2,
@@ -448,6 +454,7 @@ impl DrawingBorderProfile {
             margins: Margins { left_mm: 10.0, right_mm: 10.0, top_mm: 10.0, bottom_mm: 10.0 },
             filing_margin: false,
             drawing_border_line_mm: 0.7,
+            gost_2_104: false,
             grid: GridRule::FromCentre { field_mm: 50.0 },
             skip_i_and_o: true,
             label_sides: LabelSides::Iso,
@@ -528,6 +535,9 @@ impl DrawingBorderProfile {
         let drawing_border = Aabb2 { min: Vec2::new(m.left_mm, m.bottom_mm), max: Vec2::new(size.x - m.right_mm, size.y - m.top_mm) };
         let space = drawing_border.size();
         require(space.x >= MIN_DRAWING_SPACE_MM && space.y >= MIN_DRAWING_SPACE_MM, "the margins leave no drawing space")?;
+        // A sheet too small or with too narrow a left margin keeps the plain frame rather than
+        // refusing to lay out a drawing that was valid before the columns existed.
+        let gost_2_104 = self.gost_2_104 && m.left_mm >= GOST_COLUMNS_MM && space.y >= GOST_FRAME_GROUP_MM;
         let (across, down) = match self.grid {
             GridRule::None => (vec![], vec![]),
             GridRule::FromCentre { field_mm } => (
@@ -567,6 +577,7 @@ impl DrawingBorderProfile {
             rows,
             label_sides: self.label_sides.on(sheet),
             zone_labels: self.zone_labels,
+            gost_2_104,
             size_label: sheet.size_label(),
             zone_label_cap_mm: self.zone_label_cap_mm,
             zone_label_min_cap_mm: self.zone_label_min_cap_mm,
@@ -588,6 +599,8 @@ pub enum LabelAlign {
     Centre,
     /// `at` is the start of the text.
     Left,
+    /// `at` is the end of the text.
+    Right,
 }
 
 /// One text the frame prints: a zone's letter or number, or the sheet's size.
@@ -599,6 +612,23 @@ pub struct FrameLabel {
     pub at: Vec2,
     pub cap_mm: f64,
     pub align: LabelAlign,
+    /// How the baseline is turned, anticlockwise in radians about its cap-height centre.
+    pub angle: f64,
+}
+
+/// One value a GOST 2.104 frame fills in: the sheet designation repeated upside down inside the
+/// frame at its upper left, and the value columns beside the additional captions on its left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameField {
+    /// The name typed text over it is kept under in the sheet's overrides. The duplicate
+    /// designation shares `identification_number` with the title block's designation cell.
+    pub name: &'static str,
+    /// The caption the field belongs to, for the editor that fills it in.
+    pub caption: &'static str,
+    /// The whole field, in sheet millimetres.
+    pub rect: Aabb2,
+    pub cap_mm: f64,
+    pub angle: f64,
 }
 
 /// The cap height of a zone label (ISO 5457: at least 3.5 mm), or as high as the strip between the
@@ -631,6 +661,60 @@ const CLEAR_MM: f64 = 0.4;
 pub const MAX_FRAME_LABELS: usize = 200;
 
 impl SheetLayout {
+    /// The texts the frame prints: ISO's zone labels and size when its profile asks, and GOST
+    /// 2.104's additional-column captions and format label when that profile asks.
+    pub fn frame_labels(&self) -> Vec<FrameLabel> {
+        let mut out = self.iso_frame_labels();
+        if self.gost_2_104 {
+            self.gost_frame_labels(&mut out);
+        }
+        out
+    }
+
+    /// The fields of GOST 2.104's frame, in sheet millimetres: the duplicate designation at the
+    /// upper left inside the drawing border, turned half a turn, then the seven value cells of the
+    /// additional columns, read up the sheet like their captions.
+    pub fn frame_fields(&self) -> Vec<FrameField> {
+        let mut out = Vec::new();
+        if !self.gost_2_104 {
+            return out;
+        }
+        let d = self.drawing_border;
+        if d.size().x >= GOST_DUPLICATE_WIDTH_MM && d.size().y >= GOST_DUPLICATE_HEIGHT_MM {
+            out.push(FrameField {
+                name: "identification_number",
+                caption: "Обозначение документа",
+                rect: Aabb2 {
+                    min: Vec2::new(d.min.x, d.max.y - GOST_DUPLICATE_HEIGHT_MM),
+                    max: Vec2::new(d.min.x + GOST_DUPLICATE_WIDTH_MM, d.max.y),
+                },
+                cap_mm: GOST_DUPLICATE_CAP_MM,
+                angle: std::f64::consts::PI,
+            });
+        }
+        let value = |min: Vec2, max: Vec2, caption: &'static str, name: &'static str| FrameField {
+            name,
+            caption,
+            rect: Aabb2 { min, max },
+            cap_mm: GOST_COLUMN_CAP_MM,
+            angle: std::f64::consts::FRAC_PI_2,
+        };
+        let (x0, x1) = (d.min.x - GOST_VALUE_COLUMN_MM, d.min.x);
+        let mut y = d.max.y;
+        for &(caption, name, height) in &GOST_TOP_CELLS {
+            let low = y - height;
+            out.push(value(Vec2::new(x0, low), Vec2::new(x1, y), caption, name));
+            y = low;
+        }
+        let mut y = d.min.y;
+        for &(caption, name, height) in &GOST_BOTTOM_CELLS {
+            let high = y + height;
+            out.push(value(Vec2::new(x0, y), Vec2::new(x1, high), caption, name));
+            y = high;
+        }
+        out
+    }
+
     /// The texts the frame prints, when its profile asks ([`DrawingBorderProfile::zone_labels`]):
     /// each column's number on the top and bottom, each row's letter on the left and right, on the
     /// sides the profile labels, centred in the strip between the drawing border and the grid
@@ -638,7 +722,7 @@ impl SheetLayout {
     /// the bottom left. The strip is what the two lines' half widths leave between the borders. A text
     /// its strip has no room for, a zone shorter than its label is tall, and all the zones' labels when
     /// the sides labelled would carry more than [`MAX_FRAME_LABELS`], are left out.
-    pub fn frame_labels(&self) -> Vec<FrameLabel> {
+    fn iso_frame_labels(&self) -> Vec<FrameLabel> {
         let mut out = Vec::new();
         if !self.zone_labels {
             return out;
@@ -655,7 +739,7 @@ impl SheetLayout {
             + self.rows.len() * (usize::from(side.left) + usize::from(side.right));
         if cap_mm >= self.zone_label_min_cap_mm && count <= MAX_FRAME_LABELS {
             let mid = |a: f64, b: f64| (a + b) / 2.0;
-            let mut put = |text: &str, at: Vec2| out.push(FrameLabel { text: text.to_string(), at, cap_mm, align: LabelAlign::Centre });
+            let mut put = |text: &str, at: Vec2| out.push(FrameLabel { text: text.to_string(), at, cap_mm, align: LabelAlign::Centre, angle: 0.0 });
             for column in self.columns.iter().filter(|f| f.to_mm - f.from_mm >= cap_mm * 1.2) {
                 let x = mid(column.from_mm, column.to_mm);
                 if side.top {
@@ -681,9 +765,34 @@ impl SheetLayout {
         let room = g.min.y - edge;
         if room >= SIZE_CAP_MM + 2.0 * CLEAR_MM && !self.size_label.is_empty() {
             let at = Vec2::new(d.min.x + 2.0, room / 2.0);
-            out.push(FrameLabel { text: self.size_label.clone(), at, cap_mm: SIZE_CAP_MM, align: LabelAlign::Left });
+            out.push(FrameLabel { text: self.size_label.clone(), at, cap_mm: SIZE_CAP_MM, align: LabelAlign::Left, angle: 0.0 });
         }
         out
+    }
+
+    /// GOST 2.104's captions in the 5 mm column left of the frame, turned to read up the sheet, and
+    /// the sheet's format under the frame near its right side.
+    fn gost_frame_labels(&self, out: &mut Vec<FrameLabel>) {
+        for (cell, text) in gost_label_cells(self.drawing_border) {
+            out.push(FrameLabel {
+                text: text.to_string(),
+                at: cell.center(),
+                cap_mm: GOST_COLUMN_CAP_MM,
+                align: LabelAlign::Centre,
+                angle: std::f64::consts::FRAC_PI_2,
+            });
+        }
+        let d = self.drawing_border;
+        let room = d.min.y - self.drawing_border_line_mm / 2.0;
+        if !self.size_label.is_empty() && room >= GOST_COLUMN_CAP_MM + 2.0 * CLEAR_MM {
+            out.push(FrameLabel {
+                text: format!("Формат {}", self.size_label),
+                at: Vec2::new(d.max.x - GOST_FORMAT_INSET_MM, room / 2.0),
+                cap_mm: GOST_COLUMN_CAP_MM,
+                align: LabelAlign::Right,
+                angle: 0.0,
+            });
+        }
     }
 
     /// What the drawing border draws, as paper groups of kind `drawing_border` for `object`, in this
@@ -710,6 +819,31 @@ impl SheetLayout {
                 grid.push(line(Vec2::new(d.max.x, y), Vec2::new(g.max.x, y), GRID_LINE_MM));
             }
         }
+        if self.gost_2_104 {
+            let cells = gost_label_cells(d);
+            let (left, split) = (d.min.x - GOST_COLUMNS_MM, d.min.x - GOST_VALUE_COLUMN_MM);
+            let (top_low, top_high) = (cells[1].0.min.y, cells[0].0.max.y);
+            let (bottom_low, bottom_high) = (d.min.y, cells[cells.len() - 1].0.max.y);
+            for r in [
+                Aabb2 { min: Vec2::new(left, top_low), max: Vec2::new(d.min.x, top_high) },
+                Aabb2 { min: Vec2::new(left, bottom_low), max: Vec2::new(d.min.x, bottom_high) },
+            ] {
+                grid.push(outline(r, self.drawing_border_line_mm));
+            }
+            let cell_line = self.drawing_border_line_mm / 2.0;
+            grid.push(line(Vec2::new(split, top_low), Vec2::new(split, top_high), cell_line));
+            grid.push(line(Vec2::new(split, bottom_low), Vec2::new(split, bottom_high), cell_line));
+            grid.push(line(Vec2::new(left, cells[1].0.max.y), Vec2::new(d.min.x, cells[1].0.max.y), cell_line));
+            for cell in &cells[2..cells.len() - 1] {
+                grid.push(line(Vec2::new(left, cell.0.max.y), Vec2::new(d.min.x, cell.0.max.y), cell_line));
+            }
+            if d.size().x >= GOST_DUPLICATE_WIDTH_MM && d.size().y >= GOST_DUPLICATE_HEIGHT_MM {
+                let right = d.min.x + GOST_DUPLICATE_WIDTH_MM;
+                let low = d.max.y - GOST_DUPLICATE_HEIGHT_MM;
+                grid.push(line(Vec2::new(right, low), Vec2::new(right, d.max.y), self.drawing_border_line_mm));
+                grid.push(line(Vec2::new(d.min.x, low), Vec2::new(right, low), self.drawing_border_line_mm));
+            }
+        }
         let centring = self.centring_marks.iter().map(|&[a, b]| line(a, b, self.drawing_border_line_mm)).collect();
         let trimming = self.trimming_marks.iter().map(|&r| Item::Fill { region: Region2 { outer: rectangle(r), holes: vec![] } }).collect();
         [vec![outline(d, self.drawing_border_line_mm)], grid, centring, trimming]
@@ -718,6 +852,65 @@ impl SheetLayout {
             .map(|items| Group { object, kind: ObjectKind::DrawingBorder, items })
             .collect()
     }
+}
+
+/// GOST 2.104's additional columns, left to right: a 5 mm caption column and a 7 mm column for the
+/// entries, immediately left of the drawing border.
+const GOST_COLUMNS_MM: f64 = 12.0;
+const GOST_VALUE_COLUMN_MM: f64 = 7.0;
+/// The caption height and the height both column groups need beside the drawing border.
+const GOST_COLUMN_CAP_MM: f64 = 2.5;
+const GOST_FRAME_GROUP_MM: f64 = 265.0;
+/// Where the format label's right end sits inside the drawing border's right edge.
+const GOST_FORMAT_INSET_MM: f64 = 15.0;
+/// The duplicate designation's field at the upper left inside the drawing border: 70 mm by 14 mm,
+/// its designation set at the title block's designation height but turned upside down.
+const GOST_DUPLICATE_WIDTH_MM: f64 = 70.0;
+const GOST_DUPLICATE_HEIGHT_MM: f64 = 14.0;
+const GOST_DUPLICATE_CAP_MM: f64 = 5.0;
+/// From the top of the drawing border down: the two cells of the upper group, each with its caption,
+/// value key and height.
+const GOST_TOP_CELLS: [(&str, &str, f64); 2] =
+    [("Перв. примен.", "frame_first_used", 60.0), ("Справ. №", "frame_reference_number", 60.0)];
+/// From the bottom of the drawing border up: the five cells of the lower group.
+const GOST_BOTTOM_CELLS: [(&str, &str, f64); 5] = [
+    ("Инв. № подл.", "frame_original_inventory_number", 25.0),
+    ("Подп. и дата", "frame_original_signature_date", 35.0),
+    ("Взам. инв. №", "frame_replacement_inventory_number", 25.0),
+    ("Инв. № дубл.", "frame_duplicate_inventory_number", 25.0),
+    ("Подп. и дата", "frame_release_signature_date", 35.0),
+];
+
+/// Whether `name` is one of the seven value fields in GOST 2.104's additional columns (not the
+/// duplicate designation, which is the title block's own `identification_number`).
+pub fn is_gost_frame_field(name: &str) -> bool {
+    GOST_TOP_CELLS.iter().chain(GOST_BOTTOM_CELLS.iter()).any(|(_, key, _)| *key == name)
+}
+
+/// The names of the seven value fields in GOST 2.104's additional columns.
+pub fn gost_frame_field_names() -> impl Iterator<Item = &'static str> {
+    GOST_TOP_CELLS.iter().chain(GOST_BOTTOM_CELLS.iter()).map(|(_, key, _)| *key)
+}
+
+/// The caption cells of GOST 2.104's additional columns, their rectangles in sheet millimetres:
+/// the upper group from the top down, then the lower group from the bottom up.
+fn gost_label_cells(d: Aabb2) -> Vec<(Aabb2, &'static str)> {
+    let x0 = d.min.x - GOST_COLUMNS_MM;
+    let x1 = d.min.x - GOST_VALUE_COLUMN_MM;
+    let mut cells = Vec::with_capacity(GOST_TOP_CELLS.len() + GOST_BOTTOM_CELLS.len());
+    let mut y = d.max.y;
+    for &(text, _, height) in &GOST_TOP_CELLS {
+        let low = y - height;
+        cells.push((Aabb2 { min: Vec2::new(x0, low), max: Vec2::new(x1, y) }, text));
+        y = low;
+    }
+    let mut y = d.min.y;
+    for &(text, _, height) in &GOST_BOTTOM_CELLS {
+        let high = y + height;
+        cells.push((Aabb2 { min: Vec2::new(x0, y), max: Vec2::new(x1, high) }, text));
+        y = high;
+    }
+    cells
 }
 
 /// `r`'s outline, anticlockwise from its lower-left corner.

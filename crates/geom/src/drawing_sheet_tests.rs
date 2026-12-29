@@ -612,6 +612,7 @@ fn fields_tile_every_drawing_border_exactly() {
                     margins,
                     filing_margin,
                     drawing_border_line_mm: 0.7,
+                    gost_2_104: false,
                     grid,
                     skip_i_and_o: true,
                     label_sides: LabelSides::Fixed(Sides::ALL),

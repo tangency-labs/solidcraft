@@ -928,7 +928,7 @@ pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> 
     let (command, params) = match &target {
         SheetText::Dimension(id) => ("drawing.dimension.edit", serde_json::json!({"dimension": encode(*id), "set": {"override_text": &text}})),
         SheetText::Note(id) => ("drawing.note.edit", serde_json::json!({"note": encode(*id), "set": {"content": &text}})),
-        SheetText::TitleCell { .. } => return false,
+        SheetText::TitleCell { .. } | SheetText::FrameCell { .. } => return false,
     };
     // Check the actual, already validated receiver before committing the prior sketch. The
     // parameters describe editor entry only; opening the field never changes its text.
@@ -944,33 +944,49 @@ pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> 
     true
 }
 
-/// A double-click on a text cell of the sheet's title block edits what the cell shows, where it
-/// is, in the box a dimension's or a note's text is typed in (true: the box opened at `at`).
-/// `point` is the pointer on paper. A cell that shows a logo or the projection symbol has no text.
+/// A double-click on a text cell of the sheet's title block or a value field of a GOST frame edits
+/// what it shows, where it is, in the box a dimension's or a note's text is typed in (true: the box
+/// opened at `at`). `point` is the pointer on paper. A cell that shows a logo or the projection
+/// symbol has no text.
 pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: egui::Pos2) -> bool {
     use solidcraft_engine::doc::ids::encode;
+    use solidcraft_engine::geom::drawing_sheet::FrameField;
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return false };
-    let Some(cell) = title_cell_at(&drawing, sheet, point) else { return false };
+    let record = drawing.sheets.iter().find(|record| record.id == sheet);
+    let frame: Option<FrameField> = record
+        .and_then(|record| drawing.sheet_border_layout(record).ok().flatten())
+        .and_then(|layout| layout.frame_fields().into_iter().find(|field| field.rect.contains(point)));
+    let (name, title, target, cells) = if let Some(field) = frame {
+        (
+            field.name.to_string(),
+            field.caption.to_string(),
+            crate::dim_view::SheetText::FrameCell { sheet, cell: field.name.to_string() },
+            "frame_cells",
+        )
+    } else {
+        let Some(cell) = title_cell_at(&drawing, sheet, point) else { return false };
+        // Titled as the sheet prints the cell's label, in the drawing's language.
+        let title = cell
+            .label
+            .as_ref()
+            .map_or_else(|| cell.name.clone(), |label| solidcraft_engine::paper_words::resolve(&drawing.language, &label.text).into_owned());
+        (cell.name.clone(), title, crate::dim_view::SheetText::TitleCell { sheet, cell: cell.name.clone() }, "title_block_cells")
+    };
     let Ok(read) = app.run("drawing.inspect", serde_json::json!({})) else { return false };
     let text = read["sheets"]
         .as_array()
         .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(encode(sheet).as_str())))
-        .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.name.as_str())))
+        .and_then(|s| s[cells].as_array()?.iter().find(|c| c["name"].as_str() == Some(name.as_str())))
         .and_then(|c| c["text"].as_str().map(str::to_owned));
     let Some(text) = text.filter(|text| !text.contains('\n')) else { return false };
-    // Titled as the sheet prints the cell's label, in the drawing's language.
-    let title = cell
-        .label
-        .as_ref()
-        .map_or_else(|| cell.name.clone(), |label| solidcraft_engine::paper_words::resolve(&drawing.language, &label.text).into_owned());
     let mut overrides = serde_json::Map::new();
-    overrides.insert(cell.name.clone(), serde_json::json!(&text));
+    overrides.insert(name, serde_json::json!(&text));
     let params = serde_json::json!({"sheet": encode(sheet), "title_block_overrides": overrides});
     if app.session.open_drawing != Some(drawing.id) || !prepare_editor_with(app, "drawing.sheet.set", &params) {
         return false;
     }
     close_panel(app);
-    crate::dim_view::edit_sheet_text(crate::dim_view::SheetText::TitleCell { sheet, cell: cell.name.clone() }, &title, text, at);
+    crate::dim_view::edit_sheet_text(target, &title, text, at);
     true
 }
 
@@ -2112,6 +2128,20 @@ mod tests {
         assert!(h.app.session.active_sketch.is_none());
         assert_eq!(crate::dim_view::sheet_editing(), Some(crate::dim_view::SheetText::TitleCell { sheet, cell: name }));
         assert_eq!(h.app.session.drawing("test").unwrap().sheets[0].title_block_overrides, overrides);
+        crate::dim_view::cancel();
+        // A value cell in GOST's additional columns opens the same inline editor, under its caption.
+        h.app.run("drawing.sheet.set", json!({"sheet":"Sheet 1","border":"gost","title_block":"gost-form-1"})).unwrap();
+        let drawing = h.app.session.drawing("test").unwrap().clone();
+        let record = &drawing.sheets[0];
+        let layout = drawing.sheet_border_layout(record).unwrap().unwrap();
+        let field = layout.frame_fields().into_iter().find(|field| field.name == "frame_first_used").unwrap();
+        let gost_overrides = record.title_block_overrides.clone();
+        assert!(edit_title_cell(&mut h.app, sheet, field.rect.center(), egui::Pos2::ZERO));
+        assert_eq!(
+            crate::dim_view::sheet_editing(),
+            Some(crate::dim_view::SheetText::FrameCell { sheet, cell: "frame_first_used".into() })
+        );
+        assert_eq!(h.app.session.drawing("test").unwrap().sheets[0].title_block_overrides, gost_overrides, "opening the box types nothing");
         crate::dim_view::cancel();
     }
 

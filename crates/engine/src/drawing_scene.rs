@@ -4381,9 +4381,12 @@ fn refused_line(drawn: &Drawn, centre: Vec2) -> Option<String> {
 
 /// The text cells of sheet `sheet` of `d` as `s`'s design shows them ([`title_block_text::shown`]).
 fn cell_texts(s: &Session, d: &Drawing, sheet: u64) -> Vec<CellText> {
-    let Some(at) = d.sheets.iter().position(|x| x.id == sheet && x.title_block.is_some()) else { return Vec::new() };
+    let Some(at) = d.sheets.iter().position(|x| x.id == sheet) else { return Vec::new() };
     let state = s.model.state();
-    title_block_text::shown(s, &mut Tree::new(&s.doc, &state), d, at)
+    let mut tree = Tree::new(&s.doc, &state);
+    let mut cells = if d.sheets[at].title_block.is_some() { title_block_text::shown(s, &mut tree, d, at) } else { Vec::new() };
+    cells.extend(title_block_text::shown_frame(s, &mut tree, d, at));
+    cells
 }
 
 /// Sheet `record`'s title block text, its cells as `cells` gives them, set on paper in `lettering`'s
@@ -4403,7 +4406,7 @@ fn block_text(record: &Sheet, lettering: &Lettering, (dates, as_saved): (DateFor
     // The frame's labels go with the border, which a sheet has with no title block.
     if let Some(border) = &record.border {
         let layout = border.layout(&record.sheet).map_err(|e| bad(CMD, e.to_string()))?;
-        let laid = title_block_text::lay_frame(&layout, &fonts);
+        let laid = title_block_text::lay_frame(&layout, &fonts, cells);
         let frame = laid.set();
         (set.frame, pending) = (frame.runs, pending || laid.pending);
         set.fonts.extend(frame.fonts);

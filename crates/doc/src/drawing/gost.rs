@@ -12,13 +12,17 @@
 //! thin. The captions are typed Russian (a cell's text is the drawing's own data, not a message), set
 //! at GOST 2.304's sizes: 2.5 mm, and 1.8 mm in the change table's heading row, where a wider size
 //! leaves "Лист" and "Дата" no room. "Изм." is wider than its 7 mm column at 1.8 mm too: it is set
-//! smaller to fit, whole, and noted, until a narrow GOST lettering font comes. The graphs GOST draws
-//! outside the block (19 to 23 and 26, turned, and 31 and 32 under the frame) aren't here.
+//! smaller to fit, whole, and noted. The frame profile also draws GOST 2.104's additional columns on
+//! the left (graphs 19 to 25, turned), their value cells and graph 26, the document's designation
+//! repeated upside down at the upper left inside the frame, and the sheet's format under the frame;
+//! the "Копировал" field under the block is not drawn yet.
 
 use solidcraft_geom::cell::{Content, Fit, Format, HAlign, Part, Source};
 use solidcraft_geom::drawing_sheet::{CentringMarkStart, DrawingBorderProfile, GridRule, LabelSides, Margins};
 use solidcraft_geom::title_block::{Cell, CellKind, TextCell, TitleBlock};
 use solidcraft_kernel::api::Vec2;
+
+use super::Sheet;
 
 /// The frame's line and the blocks' outlines: GOST 2.303's thinnest main line.
 const MAIN_LINE_MM: f64 = 0.5;
@@ -47,13 +51,20 @@ const SIGNATORIES: [(&str, &str); 6] = [
 /// A row of the left part.
 const ROW_MM: f64 = 5.0;
 
-/// GOST 2.104's frame: 20 mm on the left, 5 mm elsewhere, drawn in a main line, with no reference
-/// fields, zone labels, size label, centring or trimming marks.
+/// The default lettering of GOST drawings: GOST 2.304's italic lettering. The installed GOST
+/// "Type AU" face is upright (its U is for narrow), so the installed GOST Common Italic face is
+/// chosen for the slanted lettering the standard asks for.
+pub const FONT_FAMILY: &str = "GOST Common Italic";
+
+/// GOST 2.104's frame: 20 mm on the left, 5 mm elsewhere, drawn in a main line, with its additional
+/// columns on the left and the sheet format under it. No ISO reference fields, zone labels,
+/// centring or trimming marks.
 pub fn border() -> DrawingBorderProfile {
     DrawingBorderProfile {
         margins: Margins { left_mm: 20.0, right_mm: 5.0, top_mm: 5.0, bottom_mm: 5.0 },
         filing_margin: false,
         drawing_border_line_mm: MAIN_LINE_MM,
+        gost_2_104: true,
         grid: GridRule::None,
         skip_i_and_o: true,
         label_sides: LabelSides::Iso,
@@ -64,6 +75,25 @@ pub fn border() -> DrawingBorderProfile {
         trimming_mark_mm: None,
         ..DrawingBorderProfile::iso()
     }
+}
+
+/// Whether `block` is one of GOST 2.104's built-in forms.
+pub fn is_gost_block(block: Option<&TitleBlock>) -> bool {
+    block.is_some_and(is_form_1) || block == Some(&form_2a())
+}
+
+/// Whether `block` is GOST 2.104's Form 1, a part's or an assembly's.
+pub fn is_form_1(block: &TitleBlock) -> bool {
+    *block == form_1(false) || *block == form_1(true)
+}
+
+/// The title block a sheet added after `after` takes when no block is given: GOST 2.104's Form 2a
+/// for the later sheets of a GOST drawing whose first sheet has Form 1 on the GOST frame; none to
+/// keep the inherited block.
+pub fn following_block(after: &Sheet) -> Option<TitleBlock> {
+    let first = after.title_block.as_ref()?;
+    let on_gost = after.border.as_ref().is_some_and(|profile| profile.gost_2_104);
+    (on_gost && is_form_1(first)).then(form_2a)
 }
 
 fn field(source: Source, key: &str) -> Part {
@@ -121,7 +151,8 @@ fn change_table(rows: usize, heading_top: f64) -> Vec<Cell> {
 /// (the designation, the drawing's number), 1 (the name, the component's), 3 (the material, on a part's
 /// drawing only: `assembly` leaves it empty), 4 (the letter, three cells), 5 (the mass), 6 (the scale),
 /// 7 and 8 (the sheet and the count) and 9 (the organisation). The developer's name and date and the
-/// checker's name come from the newest revision; the other entries start empty, to be typed.
+/// checker's name come from the newest revision; the developer falls back to the model's author
+/// until a revision names its designer, and the other entries start empty, to be typed.
 pub fn form_1(assembly: bool) -> TitleBlock {
     use HAlign::{Centre, Left};
     use Source::{Component, Drawing, Revision, Sheet};
@@ -140,12 +171,12 @@ pub fn form_1(assembly: bool) -> TitleBlock {
             cells.push(cell(format!("{row}_{column}"), [x0, y0, x1, y1], SMALL_MM, Left, Fit::default(), reads(row, column)));
         }
     }
-    let wrap = Fit { wrap: true, ..Fit::default() };
+    let centred = Fit { wrap: true, middle: true, ..Fit::default() };
     let material = if assembly { Vec::new() } else { vec![field(Component, "material")] };
     let mut right = vec![
         cell("identification_number".into(), [-120.0, 40.0, 0.0, 55.0], 5.0, Centre, Fit::default(), vec![field(Drawing, "number")]),
-        cell("title".into(), [-120.0, 15.0, -50.0, 40.0], 5.0, Centre, wrap, vec![field(Component, "name")]),
-        cell("material".into(), [-120.0, 0.0, -50.0, 15.0], 3.5, Centre, wrap, material),
+        cell("title".into(), [-120.0, 15.0, -50.0, 40.0], 5.0, Centre, centred, vec![field(Component, "name")]),
+        cell("material".into(), [-120.0, 0.0, -50.0, 15.0], 3.5, Centre, centred, material),
         caption("letter_heading".into(), [-50.0, 35.0, -35.0, 40.0], SMALL_MM, "Лит."),
         caption("mass_heading".into(), [-35.0, 35.0, -18.0, 40.0], SMALL_MM, "Масса"),
         caption("scale_heading".into(), [-18.0, 35.0, 0.0, 40.0], SMALL_MM, "Масштаб"),
@@ -155,8 +186,8 @@ pub fn form_1(assembly: bool) -> TitleBlock {
         right.push(caption(format!("letter_{letter}"), [x0, 20.0, x0 + 5.0, 35.0], SMALL_MM, ""));
     }
     right.extend([
-        // 2.5 mm, as a mass with its unit ("0.27 kg") is wider at 3.5 mm than the 17 mm column.
-        cell("mass".into(), [-35.0, 20.0, -18.0, 35.0], SMALL_MM, Centre, Fit::default(), vec![field(Component, "mass")]),
+        // 3.5 mm, as the scale beside it: a longer mass with its unit still shrinks to fit.
+        cell("mass".into(), [-35.0, 20.0, -18.0, 35.0], 3.5, Centre, Fit::default(), vec![field(Component, "mass")]),
         cell("scale".into(), [-18.0, 20.0, 0.0, 35.0], 3.5, Centre, Fit::default(), vec![field(Sheet, "scale")]),
         cell("sheet".into(), [-50.0, 15.0, -30.0, 20.0], SMALL_MM, Left, Fit::default(), vec![Part::Text("Лист ".into()), field(Sheet, "number")]),
         cell(
@@ -167,7 +198,7 @@ pub fn form_1(assembly: bool) -> TitleBlock {
             Fit::default(),
             vec![Part::Text("Листов ".into()), field(Sheet, "count")],
         ),
-        cell("legal_owner".into(), [-50.0, 0.0, 0.0, 15.0], 3.5, Centre, wrap, vec![field(Drawing, "organization")]),
+        cell("legal_owner".into(), [-50.0, 0.0, 0.0, 15.0], 3.5, Centre, centred, vec![field(Drawing, "organization")]),
     ]);
     cells.extend(right);
     TitleBlock { size_mm: Vec2::new(185.0, 55.0), outline_line_mm: MAIN_LINE_MM, cell_line_mm: THIN_LINE_MM, cells }

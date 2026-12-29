@@ -1466,9 +1466,11 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                     .chain(NAMED_BLOCKS.iter().map(|(name, _)| named_label(name)))
                     .chain([tr!("ui.drawing_panel.none")])
                     .collect::<Vec<_>>();
-                // Inherit shows what it inherits, when that has a name.
+                // Inherit shows what it inherits, when that has a name: a GOST drawing's later
+                // sheet takes Form 2a even though it follows Form 1.
+                let following = gost::following_block(after);
                 let inherited = match after.title_block.as_ref() {
-                    Some(block) => label_if_named(block).unwrap_or(choices[0]),
+                    Some(block) => following.as_ref().and_then(label_if_named).or_else(|| label_if_named(block)).unwrap_or(choices[0]),
                     None => tr!("ui.drawing_panel.none"),
                 };
                 let current = if form.title_block == 0 { inherited } else { choices.get(form.title_block).copied().unwrap_or(inherited) };

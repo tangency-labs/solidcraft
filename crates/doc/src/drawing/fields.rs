@@ -231,7 +231,10 @@ pub fn unknown_field(content: &Content) -> Option<String> {
 
 /// Whether `block` has a text cell `name`: what a sheet's override may name.
 pub fn overridable(block: Option<&TitleBlock>, name: &str) -> bool {
-    block.is_some_and(|block| block.cells.iter().any(|cell| cell.name == name && matches!(cell.kind, CellKind::Text(_))))
+    block.is_some_and(|block| {
+        block.cells.iter().any(|cell| cell.name == name && matches!(cell.kind, CellKind::Text(_)))
+            || (super::gost::is_gost_block(Some(block)) && solidcraft_geom::drawing_sheet::is_gost_frame_field(name))
+    })
 }
 
 /// The standard block with a text cell `name`, by the name a script asks for it with (`title_block`): the
@@ -321,6 +324,16 @@ impl Values<'_> {
         d.revisions.newest(scope)
     }
 
+    /// The author of the design or drawing: its own `author` property, else the documented
+    /// component's.
+    fn author(&self) -> Option<String> {
+        self.drawing
+            .properties
+            .text("author")
+            .or_else(|| self.component.component().and_then(|c| c.metadata.text("author")))
+            .map(str::to_string)
+    }
+
     /// The field `key` of `source`, when it has a value.
     fn field(&self, source: Source, key: &str) -> Option<String> {
         let d = self.drawing;
@@ -334,7 +347,8 @@ impl Values<'_> {
                     let c = self.component.component();
                     d.properties.part_number().or_else(|| c.and_then(|c| c.metadata.part_number())).or(c.map(|c| c.name)).map(str::to_string)
                 }
-                "organization" | "author" | "project" => {
+                "author" => self.author(),
+                "organization" | "project" => {
                     d.properties.text(key).or_else(|| self.component.component().and_then(|c| c.metadata.text(key))).map(str::to_string)
                 }
                 FILE_NAME => self.file_name.map(str::to_string),
@@ -363,6 +377,14 @@ impl Values<'_> {
             }
             // A date in the drawing's format (#22084), other fields as typed.
             Source::Revision if key == "date" => self.newest()?.field(key).map(|text| date::shown(text, d.dates).into_owned()),
+            // The developer printed in GOST's "Разраб." starts with the newest revision's
+            // designer and falls back to the model's author until a revision names one.
+            Source::Revision if key == "designer" => self
+                .newest()
+                .and_then(|row| row.field(key))
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .or_else(|| self.author()),
             Source::Revision => self.newest()?.field(key).map(str::to_string),
             Source::Component => {
                 let c = self.component.component()?;

@@ -536,7 +536,13 @@ pub fn built_in(name: &str) -> Option<Result<Drawing>> {
         Standard::Gost => {
             // GOST 2.104 5.3: on A4 the block runs along the short side, so A4 stands upright.
             let orientation = if size == PaperSize::A4 { Orientation::Portrait } else { Orientation::Landscape };
-            made(&title, "ru", drawing_sheet::Sheet::standard(size, orientation), gost::border(), gost::form_1(assembly), &[])
+            made(&title, "ru", drawing_sheet::Sheet::standard(size, orientation), gost::border(), gost::form_1(assembly), &[]).and_then(
+                |mut drawing| {
+                    drawing.font = gost::FONT_FAMILY.into();
+                    drawing.validate()?;
+                    Ok(drawing)
+                },
+            )
         }
     })
 }

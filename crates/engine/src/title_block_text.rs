@@ -24,7 +24,7 @@ use solidcraft_doc::Document;
 use solidcraft_doc::bom::{Mass, Tree, Unmade};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
-use solidcraft_geom::cell::{Content, DESCENDER_OF_CAP, HAlign, PADDING_MM, Part, Source, Warning, place_lines, right_to_left};
+use solidcraft_geom::cell::{Content, DESCENDER_OF_CAP, HAlign, PADDING_MM, Part, Source, Warning, place_lines, place_lines_middle, right_to_left};
 use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{LabelAlign, SheetLayout};
 use solidcraft_geom::paper::text::{Font, TextRun, font_in};
@@ -54,7 +54,7 @@ pub enum Note {
 /// starts, in cell order (each cell's label, then its value), and each cell's notes by its name.
 #[derive(Debug, Default)]
 pub struct Laid {
-    texts: Vec<(PaperLines, Vec2)>,
+    texts: Vec<(PaperLines, Vec2, f64)>,
     /// The date formats under its dates ([`date_hint`]), kept apart from the text they only explain.
     hints: Vec<(PaperLines, Vec2)>,
     pub notes: Vec<(String, Note)>,
@@ -94,6 +94,39 @@ pub fn shown(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -> Vec<Ce
     let mut out = Vec::new();
     shown_with(s, tree, d, at, |cell, _, _| out.push(cell));
     out
+}
+
+/// The fields of sheet `at`'s GOST frame as it shows them: the duplicate designation inside the
+/// upper left of the frame (the title block's own designation, also when typed over there), and
+/// the value cells beside the additional-column captions, empty until typed. The duplicate's
+/// `replaced` is the designation the typed text hides, as a title cell's is.
+pub fn shown_frame(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -> Vec<CellText> {
+    let Some(sheet) = d.sheets.get(at) else { return Vec::new() };
+    let Ok(Some(layout)) = d.sheet_border_layout(sheet) else { return Vec::new() };
+    let fields = layout.frame_fields();
+    if fields.is_empty() {
+        return Vec::new();
+    }
+    let mut number = || {
+        let content = Content(vec![Part::Field { source: Source::Drawing, key: "number".into(), format: Default::default() }]);
+        let values = SheetValues::new(s, tree, d, at, std::iter::once(&content));
+        values.with(MassUnit::default(), |values| values.text(&content))
+    };
+    let designation = number();
+    fields
+        .into_iter()
+        .map(|field| {
+            let automatic = if field.name == "identification_number" { designation.clone() } else { String::new() };
+            match sheet.title_block_overrides.get(field.name) {
+                Some(over) => {
+                    let text = crate::paper_words::resolve(&d.language, over);
+                    let text = if over.message().is_some() { d.decimal_marker().written_in(&text).into_owned() } else { text.into_owned() };
+                    CellText { name: field.name.to_string(), text, replaced: Some(automatic) }
+                }
+                None => CellText { name: field.name.to_string(), text: automatic, replaced: None },
+            }
+        })
+        .collect()
 }
 
 /// [`shown`], each cell given to `each` with its own content and the values its fields read, for a
@@ -404,7 +437,7 @@ pub fn lay(
         }
         for text in [label, value].into_iter().flatten() {
             match Outcome::from(text) {
-                Outcome::Set(text) => out.texts.push(text),
+                Outcome::Set((lines, at)) => out.texts.push((lines, at, 0.0)),
                 Outcome::Pending => out.pending = true,
                 Outcome::Refused(why) => notes.push(Note::Refused(why)),
             }
@@ -508,7 +541,7 @@ pub(crate) fn value_lines(
         return value_as_saved(text, value_box, fonts, value, side, &style, notes);
     }
     notes.extend(text.fit.warn_chars(value).map(Note::Fit));
-    fitted(value_box, fonts, value, text.cap_mm, text.fit.wrap, side, &style, notes)
+    fitted(value_box, fonts, value, text.cap_mm, text.fit.wrap, text.fit.middle, side, &style, notes)
 }
 
 /// `value` whole in `value_box` (#22084), as any text of a title block that is too large for its cell: in the
@@ -526,13 +559,19 @@ fn fitted(
     value: &str,
     cap_mm: f64,
     wrap: bool,
+    middle: bool,
     side: HAlign,
     style: &TextStyle,
     notes: &mut Vec<Note>,
 ) -> Result<(PaperLines, Vec2), SketchError> {
     let width = value_box.size().x;
     let place = |lines: &PaperLines, cap: f64, wrap: bool| {
-        place_lines(value_box, lines.lines.len(), cap, lines.pitch, side, wrap).map_err(|e| SketchError::Invalid(e.to_string()))
+        if middle {
+            place_lines_middle(value_box, lines.lines.len(), cap, lines.pitch, side)
+        } else {
+            place_lines(value_box, lines.lines.len(), cap, lines.pitch, side, wrap)
+        }
+        .map_err(|e| SketchError::Invalid(e.to_string()))
     };
     // As typed, on its own rows alone: none when that is too wide or too high.
     let on_its_rows = |cap: f64| -> Result<Option<(PaperLines, Vec2)>, SketchError> {
@@ -625,10 +664,10 @@ fn label_rows(
     // there only when one of the smallest letters doesn't do.
     let rows = |high: f64| Aabb2 { min: Vec2::ZERO, max: Vec2::new(width, cap_mm + high) };
     let mut said = Vec::new();
-    let mut set = (fitted(rows(0.0), fonts, text, cap_mm, true, side, &style, &mut said)?.0, 0.0);
+    let mut set = (fitted(rows(0.0), fonts, text, cap_mm, true, false, side, &style, &mut said)?.0, 0.0);
     if said.contains(&Note::Fit(Warning::TooLong)) && below > 0.0 {
         said.clear();
-        let (lines, at) = fitted(rows(below), fonts, text, cap_mm, true, side, &style, &mut said)?;
+        let (lines, at) = fitted(rows(below), fonts, text, cap_mm, true, false, side, &style, &mut said)?;
         let up = if lines.lines.len() > 1 { at.y - below } else { 0.0 };
         set = (lines, up);
     }
@@ -830,21 +869,54 @@ fn broken_to_fit(
     }
 }
 
-/// The frame's labels on `sheet` ([`SheetLayout::frame_labels`]: the zone letters and numbers and the
-/// sheet's size), each as one line in the drawing's lettering (`fonts`), centred or left on its place.
-/// A label no font can set is left off and goes unnoted: the frame's text is never a reason to refuse
-/// a sheet.
-pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts) -> Laid {
+/// The frame's labels on `sheet` ([`SheetLayout::frame_labels`]: the zone letters and numbers, the
+/// sheet's size and GOST's captions), and the values of its GOST fields from `cells`
+/// ([`shown_frame`]), each as one line in the drawing's lettering (`fonts`), centred or aligned on
+/// its place. A label no font can set is left off and goes unnoted: the frame's text is never a
+/// reason to refuse a sheet.
+pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts, cells: &[CellText]) -> Laid {
     let mut out = Laid::default();
     for label in sheet.frame_labels() {
         let align = match label.align {
             LabelAlign::Centre => TextAlign::Center,
             LabelAlign::Left => TextAlign::Left,
+            LabelAlign::Right => TextAlign::Right,
         };
         let style = TextStyle { align, ..TextStyle::default() };
-        // The anchor is the first baseline's start: the capitals are centred on the label's place.
-        let at = Vec2::new(label.at.x, label.at.y - label.cap_mm / 2.0);
-        match Outcome::from(fonts.lines(&label.text, label.cap_mm, None, &style).map(|lines| (lines, at))) {
+        // The anchor is on the first baseline: move from the capitals' centre backwards along the
+        // text's own up direction, so a turned label is centred across its column too.
+        let (sin, cos) = label.angle.sin_cos();
+        let up = Vec2::new(-sin, cos);
+        let at = label.at - up * (label.cap_mm / 2.0);
+        match Outcome::from(fonts.lines(&label.text, label.cap_mm, None, &style).map(|lines| (lines, at, label.angle))) {
+            Outcome::Set(text) => out.texts.push(text),
+            Outcome::Pending => out.pending = true,
+            Outcome::Refused(_) => {}
+        }
+    }
+    for field in sheet.frame_fields() {
+        let Some(text) = cells.iter().rev().find(|cell| cell.name == field.name).map(|cell| cell.text.as_str()).filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        let style = TextStyle { align: TextAlign::Center, ..TextStyle::default() };
+        // The field's long side runs along the baseline; a longer entry is set smaller until it
+        // stays inside the field, keeping a little room at both ends.
+        let along = field.rect.size().x * field.angle.cos().abs() + field.rect.size().y * field.angle.sin().abs();
+        let room = (along - 2.0 * PADDING_MM).max(0.0);
+        let mut cap = field.cap_mm;
+        let mut lines = fonts.lines(text, cap, None, &style);
+        if let Ok(measured) = &lines
+            && widest(measured) > room
+            && widest(measured) > 0.0
+            && room > 0.0
+        {
+            cap = (cap * room / widest(measured)).max(1.0);
+            lines = fonts.lines(text, cap, None, &style);
+        }
+        let centre = field.rect.center();
+        let (sin, cos) = field.angle.sin_cos();
+        let at = centre - Vec2::new(-sin, cos) * (cap / 2.0);
+        match Outcome::from(lines.map(|lines| (lines, at, field.angle))) {
             Outcome::Set(text) => out.texts.push(text),
             Outcome::Pending => out.pending = true,
             Outcome::Refused(_) => {}
@@ -858,7 +930,13 @@ impl Laid {
     /// so what was measured is set.
     pub fn set(&self) -> Set {
         let mut out = Set::default();
-        for (lines, at) in self.texts.iter().chain(&self.hints) {
+        for (lines, at, angle) in &self.texts {
+            if let Ok(Some((runs, fonts))) = lines.set(*at, *angle) {
+                out.runs.extend(runs);
+                out.fonts.extend(fonts);
+            }
+        }
+        for (lines, at) in &self.hints {
             if let Ok(Some((runs, fonts))) = lines.set(*at, 0.0) {
                 out.runs.extend(runs);
                 out.fonts.extend(fonts);
