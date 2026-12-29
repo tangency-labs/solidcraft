@@ -233,7 +233,8 @@ fn keep(expressions: &mut serde_json::Map<String, Value>, field: String, expr: &
 /// [`keep`] for a length read in the design's unit ([`length`]). A kept expression is worked out
 /// again with its bare numbers in mm ([`followed_weld`]), as those of older designs were, so in a
 /// design with another unit it is kept with that unit written in: `w + 1/8` as `w + 1/8 in`
-/// (#43694). One with no place for the unit (`max(w, 1)`) is refused, as it would change size later.
+/// (#43694). One with no place for the unit (`max(w, 1)`) is refused, as it would change size later;
+/// so is one that is a length now only because a part of it is 0 (`w + (n - 1) / 8` with `n` at 1).
 fn keep_length(s: &Session, cmd: &str, expressions: &mut serde_json::Map<String, Value>, field: String, expr: &solidcraft_doc::Expr) -> Result<()> {
     use solidcraft_doc::expr;
     let unit = s.doc.units.trim();
@@ -245,8 +246,22 @@ fn keep_length(s: &Session, cmd: &str, expressions: &mut serde_json::Map<String,
     let values = s.doc.evaluation_values();
     let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
     let text = super::clipboard_foreign::length_with_unit(expr.as_str(), unit, scale, &values).unwrap_or_else(|| expr.as_str().to_owned());
-    // a length whatever unit reads it, and for every value of its parameters
-    if expr::eval_with_units_given(&text, &look).is_none_or(|value| value.unitless()) {
+    // Its parameters as they are, then at three other values each: a bare number that comes to 0 reads
+    // the same in every unit, and one that needs a unit comes to something else at one of these.
+    let names: std::collections::BTreeSet<String> = expr::references(&text).into_iter().collect();
+    let moved = |(by, plus): (f64, f64)| -> std::collections::BTreeMap<&str, expr::Value> {
+        let named = names.iter().zip(1u32..).filter_map(|(name, i)| Some((name.as_str(), i, *values.get(name)?)));
+        named.map(|(name, i, value)| (name, expr::Value { v: value.v * by + plus * f64::from(i), ..value })).collect()
+    };
+    let needs_unit = |probe| {
+        let at = moved(probe);
+        let look = |name: &str| at.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+        // Values it has no result at say nothing.
+        expr::eval_with(&text, &look).is_ok() && expr::eval_with_units_given(&text, &look).is_none()
+    };
+    if expr::eval_with_units_given(&text, &look).is_none_or(|value| value.unitless())
+        || [(1.137, 0.271), (7.3, 5.1), (-2.3, -3.7)].into_iter().any(needs_unit)
+    {
         return Err(bad(cmd, format!("{field}: write the unit of each length in `{}`, as in `1 {unit}`", expr.as_str().trim())));
     }
     keep(expressions, field, &text.into());

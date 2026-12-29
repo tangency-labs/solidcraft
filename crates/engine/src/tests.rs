@@ -1516,6 +1516,30 @@ mod weld_tests {
         s.execute("weld.create", &given).unwrap();
         assert!((s.doc.welds[2].settings.size["z"] - 6.35).abs() < 1e-9);
     }
+
+    /// A formula whose bare number comes to 0 at its parameters' values now would be a length in inches
+    /// at others and in millimetres when it is worked out again (#43789's review), so it asks for the unit.
+    /// With the unit it follows, and formulas in which a bare number only scales or counts are taken.
+    #[test]
+    fn a_weld_formula_that_needs_no_unit_only_now_is_refused() {
+        let mut s = Session::default();
+        for (name, value) in [("w", "1/8 in"), ("v", "1/8 in"), ("n", "1")] {
+            s.execute("parameters.add", &json!({"name": name, "expression": value, "unit": if name == "n" { "" } else { "in" }})).unwrap();
+        }
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"w + (n - 1) / 8 * 1 in"}}));
+        s.execute("document.units", &json!({"units": "in"})).unwrap();
+        let read = |s: &Session, z: &str| crate::cmd::weld::settings_of(s, &json!({"weld_type":"fillet","size":{"z":z}}));
+        for z in ["w + (n - 1) / 8", "w + (w / v - 1)", "w + floor(n / 4) / 8", "w - (1 - n)"] {
+            let why = read(&s, z).unwrap_err().to_string();
+            assert!(why.contains(&format!("size.z: write the unit of each length in `{z}`")), "{z}: {why}");
+        }
+        for z in ["w * 2", "w + 0", "n * w", "w * n / 2", "w / v * w", "max(w, 0)", "w + (n - 1) * v", "if(n - 1, v, w)", "w + 1/8"] {
+            assert!(read(&s, z).is_ok_and(|settings| settings.expressions.contains_key("size.z")), "{z}");
+        }
+        s.execute("weld.create", &weld).unwrap();
+        s.execute("parameters.change", &json!({"name": "n", "expression": "2"})).unwrap();
+        assert!((s.doc.welds[0].settings.size["z"] - 6.35).abs() < 1e-9, "{:?}", s.doc.welds[0].settings.size);
+    }
 }
 
 // The helpers other modules' tests use: one file, also built by tests/integration.rs.
