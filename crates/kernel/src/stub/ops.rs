@@ -12,7 +12,8 @@ use solidcraft_kernel_api::op_values::{
 use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, FurtherSide, Mesh, RailFit, ShortSides, TrimKeep,
+    BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, FurtherSide, Mesh, RailFit, ShortSides, SweepOrientation,
+    TrimKeep,
 };
 
 use super::body::{Body, SplitTool, refused};
@@ -2413,6 +2414,23 @@ pub fn sweep_with(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _ctl: &S
 /// Always, in the stub build.
 pub fn sweep_sheet_points_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[Vec3], _ctl: &SweepOptions) -> Result<Body> {
     refused("sweep sheet points with")
+}
+
+/// The orientation of a sweep along `path` that keeps its profile at a fixed angle to the faces
+/// `faces` of `body`, on which the path has to lie.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_over_faces(_body: &Body, _faces: &[usize], _path: &[PathSeg], _twist: f64) -> Result<SweepOrientation> {
+    refused("sweep over faces")
+}
+
+/// `sweep_over_faces` along a path through 3D sketch curves.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_over_faces_point_path(_body: &Body, _faces: &[usize], _path: &PointPath, _twist: f64) -> Result<SweepOrientation> {
+    refused("sweep over faces point path")
 }
 
 /// `sweep_sheet_with` with each run of segments that `one_curve` says are pieces of one curve

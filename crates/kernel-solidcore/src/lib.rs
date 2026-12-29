@@ -276,6 +276,9 @@ mod surface_trim;
 mod surface_untrim;
 pub mod surfaces;
 mod sweep_api;
+mod sweep_faces;
+#[cfg(test)]
+mod sweep_faces_tests;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
@@ -976,6 +979,7 @@ pub use surfaces::{
     check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_beside_shared_edge, sewn_seams, stitch_distance,
 };
 pub use surfaces::{loft_space_paired, loft_space_shown};
+pub use sweep_faces::{PATH_ON_FACES, sweep_over_faces, sweep_over_faces_point_path};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;
