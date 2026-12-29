@@ -5630,9 +5630,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && copies_kind(doc, features, |kind| matches!(kind, FeatureKind::SheetFlange { .. }))
     {
         // Saved copies of an edge flange whose set-backs counted from the ends of the edge the copy
-        // lands on, however much shorter or longer than the copied one (#43327), rebuild once, so a
-        // design that comes out differently says so.
-        "copied-flange-ends-43327".hash(&mut h);
+        // lands on, however much shorter or longer than the copied one, or were kept at their own
+        // length on an edge that leans (#43327), rebuild once, so a design that comes out
+        // differently says so.
+        "copied-flange-ends-along-the-edge-43327".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::OffsetFace { .. }) {
         // Saved Offset Faces predating the note on a thread flank moved approximately rebuild once.
