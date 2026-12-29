@@ -5144,6 +5144,25 @@ fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warni
 mod tests {
     use super::*;
 
+    /// A Trim of a list finds a side it leaves short from both surfaces, as the first's and then as
+    /// the second's: it is told once. Another side, or the same one short for another reason, is told too.
+    #[test]
+    fn a_side_found_from_both_surfaces_is_told_once() {
+        let side = |surface, x: f64, why: &str| kernel::FurtherSide {
+            surface,
+            at: Some(Vec3::new(x, 0.0, 1.0)),
+            left_short: Some(why.into()),
+            nearest_let_go: false,
+            there: kernel::OtherThere::Uncut,
+        };
+        let sides = SeamSides::new(kernel::ShortSides::Every);
+        sides.also_told(vec![side("first", 2.0, "it bends away")]);
+        sides.also_told(vec![side("second", 2.0, "it bends away")]);
+        assert_eq!(sides.notes(), [side("first", 2.0, "it bends away").note().unwrap()]);
+        sides.also_told(vec![side("second", 3.0, "it bends away"), side("second", 2.0, "it runs into a cut")]);
+        assert_eq!(sides.notes().len(), 3, "{:?}", sides.notes());
+    }
+
     /// A Surface Fillet, extended, of a shelf z = −1 from x = −1 to 8, picked at x = 4, in a V
     /// (−3, 3), (0, −5), (20, 3) short of it at both ends (x, z along y = 2…8), by radius `r`, each
     /// blend failing with `fails` where given: what it came to, its warning, and how many times its
