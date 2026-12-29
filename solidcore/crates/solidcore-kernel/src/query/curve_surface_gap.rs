@@ -18038,8 +18038,11 @@ mod tests {
     /// and on one of their own, beside the origin and far from it, with and without a budget of
     /// pieces and a finite `over`, bounded as fitted trims and at equal parameters.
     ///
-    /// Where the pair is moved onto the grid and is past the cutoff, none of the moved pair's
-    /// pieces is made, and no more of the pair's own than before. (Far from the origin the
+    /// Where the pair is moved onto the grid and its trim is off its edge by more than the
+    /// cutoff, none of the moved pair's pieces is made, and no more of the pair's own than
+    /// before. A trim within the cutoff may still have no bound (its budget of pieces runs out,
+    /// or a piece is not enclosed): nothing shows such a pair past the cutoff, so there is
+    /// nothing to stop its bisection at. (Far from the origin the
     /// coordinates round by more than the grid's step allows, so there is no moved pair.)
     #[test]
     fn a_trims_bound_is_that_of_the_whole_bisections() {
@@ -18116,33 +18119,54 @@ mod tests {
                                     let made = k.work_counters.trim_bisection_pieces() - before;
                                     (outcome, made)
                                 };
-                                let (outcome, made) = bound(&pair);
-                                // (the pieces of the moved pair among them, bounded on its own)
-                                let moved = pair.on_grid(limits[0], off).map(|m| bound(&m).1);
-                                (outcome, made, moved)
+                                let whole = bound(&pair);
+                                // (the moved pair's among them, bounded on its own)
+                                (whole, pair.on_grid(limits[0], off).map(|m| bound(&m)))
                             };
-                            let (whole, all, all_moved) = run(true);
-                            let (got, pieces, moved) = run(false);
+                            let ((whole, all), whole_moved) = run(true);
+                            let ((got, pieces), got_moved) = run(false);
+                            // (more than the cutoff off its edge at the middle of the range, an
+                            // end of the first pieces: the trim leaves the parallel by some 4e-4
+                            // there, or runs along it, but not at the edge's speed)
+                            let fitted = correspondence == Correspondence::Fitted;
+                            let off_edge = off > 1e-6 || (!fitted && middle < 0.5);
+                            let case = format!(
+                                "at {at:?}, middle {middle}, off {off:e}, budget {budget:?}, \
+                                 limits {limits:?}, fitted {fitted}, off its edge {off_edge}: \
+                                 {got:?} in {pieces} pieces, moved {got_moved:?}; whole \
+                                 {whole:?} in {all}, moved {whole_moved:?}"
+                            );
                             assert_eq!(
                                 got.to_certificate().to_bits(),
                                 whole.to_certificate().to_bits(),
-                                "{got:?} {whole:?}: {at:?} {middle} {off:e} {budget:?} \
-                                 {limits:?} fitted {}",
-                                correspondence == Correspondence::Fitted
+                                "{case}"
                             );
-                            assert!(pieces <= all, "{pieces} pieces, {all} before");
+                            assert!(pieces <= all, "{case}");
                             if matches!(whole, TrimBoundOutcome::Proved(g) if g <= limits[0]) {
+                                assert!(!off_edge, "{case}");
                                 within += 1;
                                 continue;
                             }
                             past += 1;
-                            if let (Some(all_moved), Some(moved)) = (all_moved, moved) {
+                            assert_eq!(whole_moved.is_some(), got_moved.is_some(), "{case}");
+                            let (Some((unstopped, all_moved)), Some((_, moved))) =
+                                (whole_moved, got_moved)
+                            else {
+                                continue;
+                            };
+                            assert!(moved <= all_moved, "{case}");
+                            assert!(pieces + (all_moved - moved) <= all, "{case}");
+                            if off_edge {
                                 spared += 1;
-                                assert!(all_moved > 0);
-                                assert_eq!(moved, 0, "of {all_moved}");
+                                assert!(all_moved > 0 && moved == 0, "{case}");
+                            } else {
                                 assert!(
-                                    pieces + all_moved <= all,
-                                    "{pieces} pieces, {all} before, {all_moved} of them moved"
+                                    matches!(
+                                        unstopped,
+                                        TrimBoundOutcome::BudgetStopped
+                                            | TrimBoundOutcome::Unproved
+                                    ),
+                                    "{case}"
                                 );
                             }
                         }
@@ -18151,7 +18175,9 @@ mod tests {
             }
         }
         assert!(past > 10 && within > 10, "{past} past, {within} within");
-        assert!(spared > 10, "{spared} spared of {past}");
+        // (beside the origin: the two trims well off it, with two budgets, three limits and both
+        // correspondences, and the slower one of the others at equal parameters)
+        assert_eq!(spared, 2 * 2 * 3 * 2 + 2 * 3, "{spared} spared of {past}");
     }
 
     /// Even with `budget == None`, [`bisect`] stops immediately with `Some(INFINITY)` as soon
