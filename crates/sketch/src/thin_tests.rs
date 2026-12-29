@@ -7,7 +7,7 @@ use std::f64::consts::PI;
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
-use crate::thin_wall_regions;
+use crate::{WallCorners, WallEnds, WallProfile, WallShape, thin_wall_profile, thin_wall_regions};
 
 fn line(a: [f64; 2], b: [f64; 2]) -> Vec<Seg2> {
     vec![Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) }]
@@ -1101,5 +1101,148 @@ fn only_a_closed_chain_alone_is_told_as_a_closed_wall() {
     assert_eq!(plain.len(), marked.len());
     for (a, (b, _)) in plain.iter().zip(&marked) {
         close(a.area(), b.area());
+    }
+}
+
+/// The profile of a wall with these ends and corners.
+fn shaped(curves: &[Vec<Seg2>], inside: f64, outside: f64, ends: WallEnds, corners: WallCorners) -> WallProfile {
+    thin_wall_profile(curves, &WallShape { inside, outside, ends, corners }).unwrap_or_else(|e| panic!("wall: {e}"))
+}
+
+fn covered(wall: &WallProfile) -> f64 {
+    wall.regions.iter().map(|(r, _)| r.area()).sum()
+}
+
+/// #36496's example: a centred wall 4 wide along a line 30 long. Its round ends are half circles
+/// of radius 2 about the line's ends, so it spans 34 and covers 30 x 4 and one whole circle.
+#[test]
+fn round_ends_reach_half_the_thickness_past_an_open_wall() {
+    let l = [line([0.0, 0.0], [30.0, 0.0])];
+    let wall = shaped(&l, 2.0, 2.0, WallEnds::Round, WallCorners::Mitre);
+    assert_eq!(wall.regions.len(), 1);
+    let (region, closed) = &wall.regions[0];
+    assert!(!closed && region.holes.is_empty());
+    let b = region.outer.segs.iter().fold(solidcraft_geom::Aabb2::default(), |b, s| b.union(&s.bounds()));
+    for (got, want) in [(b.min.x, -2.0), (b.max.x, 32.0), (b.min.y, -2.0), (b.max.y, 2.0)] {
+        close(got, want);
+    }
+    let radii: Vec<f64> = region.outer.segs.iter().filter_map(|s| if let Seg2::Arc { radius, .. } = s { Some(*radius) } else { None }).collect();
+    assert_eq!((region.outer.segs.len(), radii), (4, vec![2.0, 2.0]));
+    close(covered(&wall), 120.0 + 4.0 * PI);
+    // On one side of the line only, the end is still a half circle over the whole thickness.
+    close(covered(&shaped(&l, 4.0, 0.0, WallEnds::Round, WallCorners::Mitre)), 120.0 + 4.0 * PI);
+    // A quarter circle of radius 10, 2 thick: (11^2 - 9^2) pi / 4, and a circle of radius 1.
+    let arc = [vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: PI / 2.0 }]];
+    close(covered(&shaped(&arc, 1.0, 1.0, WallEnds::Round, WallCorners::Mitre)), 11.0 * PI);
+}
+
+/// The ends and the corners are chosen apart: a wall 4 wide along an L of 30 and 20. Mitred it
+/// covers 50 x 4 (the corner's inner overlap is the mitre's square); a round corner puts a quarter
+/// circle of radius 2 in the place of the 2 x 2 square outside it; round ends add a circle.
+#[test]
+fn the_corner_of_an_open_wall_rounds_without_changing_its_ends() {
+    let l = [line([0.0, 0.0], [30.0, 0.0]), line([30.0, 20.0], [30.0, 0.0])];
+    for ends in [WallEnds::Square, WallEnds::Round] {
+        let added = if ends == WallEnds::Round { 4.0 * PI } else { 0.0 };
+        let mitred = shaped(&l, 2.0, 2.0, ends, WallCorners::Mitre);
+        let rounded = shaped(&l, 2.0, 2.0, ends, WallCorners::Round);
+        close(covered(&mitred), 200.0 + added);
+        close(covered(&rounded), 196.0 + PI + added);
+        assert_eq!((mitred.regions[0].0.outer.segs.len(), rounded.regions[0].0.outer.segs.len()), (6, 7));
+        // Both ends are the very same pieces.
+        for end in [Vec2::new(0.0, 0.0), Vec2::new(30.0, 20.0)] {
+            let at = |wall: &WallProfile| -> Vec<Seg2> {
+                let near = |s: &&Seg2| s.start().lerp(s.end(), 0.5).dist(end) < 1e-9;
+                wall.regions[0].0.outer.segs.iter().filter(near).copied().collect()
+            };
+            assert_eq!(at(&mitred).len(), 1);
+            assert_eq!(at(&mitred), at(&rounded));
+        }
+        let corner = rounded.rounds.iter().find(|r| !r.end).unwrap();
+        assert_eq!((corner.at, rounded.rounds.len()), (Vec2::new(30.0, 0.0), if ends == WallEnds::Round { 3 } else { 1 }));
+        assert!(matches!(corner.arc, Seg2::Arc { radius, .. } if radius == 2.0));
+        assert_eq!(rounded.regions[0].0.outer.segs.iter().filter(|s| rounded.round_of(s).is_some()).count(), rounded.rounds.len());
+    }
+    // The round is about the corner: where the wall's outer side lies on the curves it stays
+    // sharp (2 x 48), and on the outside alone it has the whole thickness for its radius.
+    close(covered(&shaped(&l, 2.0, 0.0, WallEnds::Square, WallCorners::Round)), 96.0);
+    close(covered(&shaped(&l, 0.0, 2.0, WallEnds::Square, WallCorners::Round)), 100.0 + PI);
+}
+
+/// A closed path has no free ends: round ones give the very wall square ones give. Its outer
+/// corners round, its inner side stays sharp; a corner turning in rounds on the inner side.
+#[test]
+fn a_closed_wall_has_corners_but_no_ends() {
+    let square = shaped(&rectangle(), 1.0, 1.0, WallEnds::Square, WallCorners::Mitre);
+    let round = shaped(&rectangle(), 1.0, 1.0, WallEnds::Round, WallCorners::Mitre);
+    assert_eq!(round.regions, square.regions);
+    assert!(round.rounds.is_empty());
+    let corners = shaped(&rectangle(), 1.0, 1.0, WallEnds::Round, WallCorners::Round);
+    assert!(corners.regions[0].1 && corners.rounds.iter().all(|r| !r.end));
+    assert_eq!((corners.regions[0].0.outer.segs.len(), corners.regions[0].0.holes[0].segs.len()), (8, 4));
+    // Each of the four 1 x 1 corner squares becomes a quarter circle.
+    close(covered(&corners), 42.0 * 22.0 - 38.0 * 18.0 - 4.0 + PI);
+    let l = polygon(&[[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [20.0, 20.0], [20.0, 40.0], [0.0, 40.0]].map(|[x, y]| Vec2::new(x, y)));
+    let [mitred, rounded] = [WallCorners::Mitre, WallCorners::Round].map(|c| shaped(&l, 1.0, 1.0, WallEnds::Square, c));
+    close(covered(&mitred) - covered(&rounded), 6.0 * (1.0 - PI / 4.0));
+    assert_eq!((rounded.regions[0].0.outer.segs.len(), rounded.regions[0].0.holes[0].segs.len()), (11, 7));
+}
+
+/// Two lines 40 long that turn back at 10 degrees, 2 thick: past the mitre limit the corner is
+/// cut off, but its round is still the arc of 170 degrees and radius 1. The two walls overlap on
+/// the inner side in a kite of area cot 5 deg.
+#[test]
+fn a_corner_too_sharp_to_mitre_still_rounds() {
+    let a = 10f64.to_radians();
+    let v = [line([40.0, 0.0], [0.0, 0.0]), line([0.0, 0.0], [40.0 * a.det_cos(), 40.0 * a.det_sin()])];
+    let wall = shaped(&v, 1.0, 1.0, WallEnds::Square, WallCorners::Round);
+    close(covered(&wall), 160.0 - 1.0 / (a / 2.0).det_tan() + (PI - a) / 2.0);
+}
+
+/// Walls that cross or meet are built as a union: their free ends and corners round too.
+#[test]
+fn walls_that_cross_or_meet_have_round_ends_and_corners() {
+    // Two lines 20 long crossing, 2 thick: 40 + 40 - 4, and four half circles of radius 1.
+    let cross = [line([-10.0, 0.0], [10.0, 0.0]), line([0.0, -10.0], [0.0, 10.0])];
+    let wall = shaped(&cross, 1.0, 1.0, WallEnds::Round, WallCorners::Mitre);
+    assert_eq!((wall.regions.len(), wall.rounds.len()), (1, 4));
+    close(covered(&wall), 76.0 + 2.0 * PI);
+    assert_eq!(wall.regions[0].0.outer.segs.iter().filter(|s| wall.round_of(s).is_some_and(|r| r.end)).count(), 4);
+    // Three lines from one point, at 0, 45 and 90 degrees: the wall turns 90 degrees on the far
+    // side. 1 thick on both sides, its 1 x 1 square there becomes a quarter circle. With 2 inside
+    // and 1 outside it is 2 x 1, one side reaching further than the other: the arc tangent to
+    // both has radius 1 and takes the same corner off it.
+    let fan = [line([0.0, 0.0], [20.0, 0.0]), line([0.0, 0.0], [15.0, 15.0]), line([0.0, 0.0], [0.0, 20.0])];
+    for (inside, outside) in [(1.0, 1.0), (2.0, 1.0)] {
+        let [mitred, rounded] = [WallCorners::Mitre, WallCorners::Round].map(|c| shaped(&fan, inside, outside, WallEnds::Square, c));
+        assert_eq!((mitred.regions.len(), rounded.regions.len()), (1, 1));
+        close(covered(&mitred) - covered(&rounded), 1.0 - PI / 4.0);
+    }
+}
+
+/// Nearly a whole circle of radius 10, 2 thick, its ends 1.5 apart: square ends leave it open,
+/// round ones of radius 1 meet, and the wall closes into a ring.
+#[test]
+fn round_ends_that_run_into_each_other_join() {
+    let gap = 2.0 * (1.5f64 / 20.0).det_asin();
+    let arc = [vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: gap / 2.0, sweep: 2.0 * PI - gap }]];
+    let holes = |ends| {
+        let wall = shaped(&arc, 1.0, 1.0, ends, WallCorners::Mitre);
+        assert_eq!(wall.regions.len(), 1);
+        wall.regions[0].0.holes.len()
+    };
+    assert_eq!((holes(WallEnds::Square), holes(WallEnds::Round)), (0, 1));
+}
+
+/// A kink so slight that its round would be under a micrometre long keeps its mitre, and no
+/// joint of a rounded wall leaves a gap in its outline.
+#[test]
+fn slight_kinks_make_no_sliver_rounds() {
+    for (turn, pieces) in [(1e-4f64, 6), (0.2, 7)] {
+        let k = [line([0.0, 0.0], [20.0, 0.0]), line([20.0, 0.0], [20.0 + 20.0 * turn.det_cos(), 20.0 * turn.det_sin()])];
+        let wall = shaped(&k, 1.0, 1.0, WallEnds::Square, WallCorners::Round);
+        assert_eq!(wall.regions[0].0.outer.segs.len(), pieces, "{turn}");
+        let regions: Vec<Region2> = wall.regions.into_iter().map(|(r, _)| r).collect();
+        assert!(widest_gap(&regions) < 1e-9);
     }
 }

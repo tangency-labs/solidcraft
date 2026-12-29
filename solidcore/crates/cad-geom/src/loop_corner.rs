@@ -241,6 +241,72 @@ pub fn opening_corner(p: Vec2, tin: Vec2, q: Vec2, tout: Vec2, d: f64, round: bo
     OpenCorner { end, start, pieces }
 }
 
+/// The semicircle on the diameter from `a` to `b`, half a turn counter-clockwise from `a`, so it
+/// bulges to the right of the way from `a` to `b`: the round end of a strip whose right side ends
+/// at `a` and whose left side ends at `b`, tangent to both where the end is square to them.
+#[must_use]
+pub fn semicircle(a: Vec2, b: Vec2) -> Seg2 {
+    let center = a.lerp(b, 0.5);
+    let from = a - center;
+    Seg2::Arc {
+        center,
+        radius: 0.5 * a.dist(b),
+        start: from.y.det_atan2(from.x),
+        sweep: std::f64::consts::PI,
+    }
+}
+
+/// Rounds the gap between a side ending at `a` with unit tangent `ta` and one starting at `b` with
+/// unit tangent `tb`, which need not lie equally far from the corner they pass: the arc tangent to
+/// both that touches the side whose end is nearer the point where they cross at that end, with a
+/// straight run from the other side's end to it. In order from `a` to `b`, runs of no length left
+/// out; where one side ends at the crossing no arc fits and the other runs straight on to it.
+/// Sides equally far from the corner get the arc about it, as [`opening_corner`] makes. `None`
+/// where the sides cross behind either end, or run parallel.
+#[must_use]
+pub fn tangent_round(a: Vec2, ta: Vec2, b: Vec2, tb: Vec2) -> Option<Vec<Seg2>> {
+    let (turn, along) = (ta.cross(tb), ta.dot(tb));
+    // (also a NaN turn)
+    if !(turn.abs() > 1e-9) {
+        return None;
+    }
+    // b - a = ta u + tb w, so the sides cross `u` past `a` and `w` before `b`.
+    let (u, w) = ((b - a).cross(tb) / turn, ta.cross(b - a) / turn);
+    let slack = 1e-12 * (1.0 + a.dist(b));
+    if !(u >= -slack && w >= -slack) {
+        return None;
+    }
+    let crossing = a + ta * u;
+    let reach = u.min(w).max(0.0);
+    let (from, to) = (crossing - ta * reach, crossing + tb * reach);
+    let mut out = Vec::with_capacity(3);
+    let mut run = |p: Vec2, q: Vec2| {
+        if p.dist(q) > 1e-9 {
+            out.push(Seg2::Line { a: p, b: q });
+        }
+    };
+    if reach <= 1e-9 {
+        run(a, crossing);
+        run(crossing, b);
+        return Some(out);
+    }
+    run(a, from);
+    // Signed: to the left of `ta` for a turn to the left. tan(angle / 2) = turn / (1 + along).
+    let radius = reach * (1.0 + along) / turn;
+    let center = from + Vec2::new(-ta.y, ta.x) * radius;
+    let start = from - center;
+    out.push(Seg2::Arc {
+        center,
+        radius: radius.abs(),
+        start: start.y.det_atan2(start.x),
+        sweep: turn.det_atan2(along),
+    });
+    if to.dist(b) > 1e-9 {
+        out.push(Seg2::Line { a: to, b });
+    }
+    Some(out)
+}
+
 /// Which way a counter-clockwise loop runs past the rounded corner at each end of its line from
 /// `a` to `b`: whether the next line past the round goes to the loop's inside of that line
 /// (square to it or at a slant), or back out. At `a`, then at `b`; `None` at an end with no
@@ -317,6 +383,51 @@ mod tests {
                 flat.start
             )
         );
+    }
+
+    /// A strip from the left, 4 wide about y = 0 and ending at x = 30: its right side ends at
+    /// (30, -2) and its left side at (30, 2). The round end is the half circle of radius 2 about
+    /// (30, 0), out to (32, 0), of area 2 pi between it and the straight end.
+    #[test]
+    fn a_strips_end_is_a_half_circle_out_past_it() {
+        let arc = semicircle(Vec2::new(30.0, -2.0), Vec2::new(30.0, 2.0));
+        let Seg2::Arc { center, radius, .. } = arc else {
+            panic!("{arc:?}")
+        };
+        assert_eq!((center, radius), (Vec2::new(30.0, 0.0), 2.0));
+        assert!(arc.start().dist(Vec2::new(30.0, -2.0)) < 1e-14);
+        assert!(arc.end().dist(Vec2::new(30.0, 2.0)) < 1e-14);
+        assert!(arc.mid().dist(Vec2::new(32.0, 0.0)) < 1e-14, "{arc:?}");
+    }
+
+    /// Two sides crossing at (0, 0) at a right angle, coming in along x and leaving along y. Ended
+    /// 3 before and 1 after it, the tangent arc has radius 1 about (-1, 1), with a run of 2 up
+    /// to it; ended 1 and 1 away it is the arc alone; a side that ends at the crossing takes the
+    /// other straight to it; and sides that cross behind an end have no round.
+    #[test]
+    fn a_round_between_uneven_sides_is_tangent_to_both() {
+        let (x, y) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0));
+        let v = Vec2::new;
+        let uneven = tangent_round(v(-3.0, 0.0), x, v(0.0, 1.0), y).unwrap();
+        let [Seg2::Line { a, b }, arc @ Seg2::Arc { center, radius, .. }] = uneven[..] else {
+            panic!("{uneven:?}")
+        };
+        assert_eq!((a, b), (v(-3.0, 0.0), v(-1.0, 0.0)));
+        assert!(center.dist(v(-1.0, 1.0)) < 1e-15 && (radius - 1.0).abs() < 1e-15);
+        assert!(arc.start().dist(v(-1.0, 0.0)) < 1e-15 && arc.end().dist(v(0.0, 1.0)) < 1e-15);
+        assert!(arc.start_tangent().dist(x) < 1e-15 && arc.end_tangent().dist(y) < 1e-15);
+        let even = tangent_round(v(-1.0, 0.0), x, v(0.0, 1.0), y).unwrap();
+        assert!(matches!(even[..], [Seg2::Arc { .. }]), "{even:?}");
+        let ended = tangent_round(v(-3.0, 0.0), x, v(0.0, 0.0), y).unwrap();
+        assert_eq!(
+            ended,
+            [Seg2::Line {
+                a: v(-3.0, 0.0),
+                b: v(0.0, 0.0)
+            }]
+        );
+        assert!(tangent_round(v(1.0, 0.0), x, v(0.0, 1.0), y).is_none());
+        assert!(tangent_round(v(-1.0, 0.0), x, v(0.0, 1.0), x).is_none());
     }
 
     /// A circle of radius 1e6 about (-1e6, 0) and one of radius 0.002 about (0, -0.001) cross
