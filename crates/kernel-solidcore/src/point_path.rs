@@ -79,9 +79,46 @@ pub fn piece_spans(piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
 /// The path as one polyline: the first piece's points, then each next piece's after its first
 /// (where the one before ended).
 pub fn point_path_points(path: &PointPath) -> Vec<Vec3> {
+    point_path_points_at_planes(path, &[])
+}
+
+/// [`point_path_points`], also inserting exact interior crossing points where curved pieces meet
+/// any plane `(origin, normal)` in `planes` (#35852).
+pub fn point_path_points_at_planes(path: &PointPath, planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+    if planes.is_empty() {
+        let mut chain: Vec<Vec3> = Vec::new();
+        for p in &path.pieces {
+            let pts = piece_points(p);
+            if chain.is_empty() {
+                chain = pts;
+            } else {
+                chain.extend(pts.into_iter().skip(1));
+            }
+        }
+        return chain;
+    }
     let mut chain: Vec<Vec3> = Vec::new();
     for p in &path.pieces {
-        let pts = piece_points(p);
+        let pts = match p {
+            PointPiece::Polyline(_) => piece_points(p),
+            PointPiece::Spans(segs) => {
+                let mut out: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
+                for s in segs {
+                    out.extend(s.points_after_start_at_planes(1e-2, planes));
+                }
+                out
+            }
+            PointPiece::Spline { .. } => match piece_spans(p) {
+                Ok(Some(spans)) if spans.iter().any(|s| planes.iter().any(|&(o, n)| !s.plane_crossings(o, n).is_empty())) => {
+                    let mut out: Vec<Vec3> = spans.first().map(PathSeg::start).into_iter().collect();
+                    for s in &spans {
+                        out.extend(s.points_after_start_with_steps_at_planes(catmull_rom::SPAN_SAMPLES, 1e-2, planes));
+                    }
+                    out
+                }
+                _ => piece_points(p),
+            },
+        };
         if chain.is_empty() {
             chain = pts;
         } else {
@@ -234,7 +271,8 @@ const MAX_SPLINE_SPANS: usize = 1 << 14;
 /// intersection curve, which the record holds only as its surfaces and a leader near it, is
 /// refused.
 pub fn edge_path(body: &Body, edge: usize) -> Result<Vec<PathSeg>> {
-    let record = crate::native::brep_record(body)?;
+    crate::native::refuse_mesh(body)?;
+    let record = body.try_record()?;
     let e = record.edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("the body has no edge {edge}")))?;
     curve_path(e.parameters(), e.interval)
 }
@@ -442,6 +480,14 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
     Ok(out)
 }
 
+/// A certified circular form for a sweep bend. Ordinary path readers retain the
+/// spline's pieces and parameterisation; only a sweep reaching the axis needs this form.
+pub(crate) fn circular_bend(seg: &PathSeg) -> Option<PathSeg> {
+    let (brep::Curve::RationalSpline { knots, homogeneous }, [t0, t1]) = record_curve(seg).ok()? else { return None };
+    let (a, center, axis, angle) = solidcore_ops::eval_curve::spline_circle(&knots, &homogeneous, t0, t1)?;
+    Some(PathSeg::Arc { a: a.into(), center: center.into(), axis: axis.into(), angle })
+}
+
 /// An edge that runs along one straight line: kernel-api's value, so every build names it.
 pub use solidcraft_kernel_api::body_values::EdgeLine;
 
@@ -533,5 +579,51 @@ pub(crate) fn record_curve(seg: &PathSeg) -> Result<(brep::Curve, [f64; 2])> {
             sketch_record_curve(plane, seg).ok_or_else(|| KernelError::Invalid("a sketch segment has numbers that are not finite".into()))
         }
         PathSeg::Arc { .. } => Err(KernelError::Invalid("an arc segment: give the arc to arc_curve, which takes its radius".into())),
+    }
+}
+
+#[cfg(test)]
+mod circle_tests {
+    use super::*;
+
+    #[test]
+    fn circular_bends_preserve_direction_but_path_readers_keep_spline_pieces() {
+        let w = cad_geom::det::sqrt(0.5);
+        let knots = vec![0., 0., 0., 1., 1., 1.];
+        let h = vec![[1., 0., 0., 1.], [w, w, 0., w], [0., 1., 0., 1.]];
+        for reverse in [false, true] {
+            let mut homogeneous = h.clone();
+            if reverse {
+                homogeneous.reverse();
+            }
+            let c = brep::Curve::RationalSpline { knots: knots.clone(), homogeneous };
+            let mut path: Vec<_> = curve_path(&c, [0., 1.]).unwrap().iter().filter_map(circular_bend).collect();
+            assert_eq!(path.len(), 1);
+            let PathSeg::Arc { a, center, axis, angle } = path.remove(0) else { panic!("circle became a spline") };
+            assert!(center.len() < 1e-12);
+            assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+            assert!((axis.z - if reverse { -1. } else { 1. }).abs() < 1e-12);
+            assert!((a - if reverse { Vec3::new(0., 1., 0.) } else { Vec3::new(1., 0., 0.) }).len() < 1e-12);
+            assert!(curve_path(&c, [0.2, 0.8]).unwrap().iter().all(|s| circular_bend(s).is_some()));
+        }
+        // A full circle retains all four joints for closed-path rotation and naming.
+        let full = vec![
+            [1., 0., 0., 1.],
+            [w, w, 0., w],
+            [0., 1., 0., 1.],
+            [-w, w, 0., w],
+            [-1., 0., 0., 1.],
+            [-w, -w, 0., w],
+            [0., -1., 0., 1.],
+            [w, -w, 0., w],
+            [1., 0., 0., 1.],
+        ];
+        let circle = brep::Curve::RationalSpline { knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.], homogeneous: full };
+        let full_path = curve_path(&circle, [0., 4.]).unwrap();
+        assert_eq!(full_path.len(), 4);
+        assert!(full_path.iter().all(|s| matches!(s, PathSeg::Bezier(_))));
+        let homogeneous = h.into_iter().map(|[x, y, z, w]| [2. * x, y, z, w]).collect();
+        let c = brep::Curve::RationalSpline { knots, homogeneous };
+        assert!(matches!(curve_path(&c, [0., 1.]).unwrap().as_slice(), [PathSeg::Bezier(_)]));
     }
 }

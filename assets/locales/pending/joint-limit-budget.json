@@ -1,0 +1,26 @@
+{
+  "en": {
+    "joint.limit_budget": "{side}: search ran out of work after checking to {value}"
+  },
+  "ar": {
+    "joint.limit_budget": "{side}: توقف البحث بعد التحقق حتى {value} لنفاد ميزانية الحساب"
+  },
+  "de": {
+    "joint.limit_budget": "{side}: Suche nach der Prüfung bis {value} abgebrochen, da das Arbeitsbudget verbraucht war"
+  },
+  "he": {
+    "joint.limit_budget": "{side}: החיפוש הגיע עד {value} ונעצר כי מוצתה מכסת החישוב"
+  },
+  "ja": {
+    "joint.limit_budget": "{side}: 計算量の上限に達したため、{value} まで確認して探索を打ち切りました"
+  },
+  "ko": {
+    "joint.limit_budget": "{side}: {value}까지 확인한 뒤 계산 한도에 도달해 검색을 중단했습니다"
+  },
+  "vi": {
+    "joint.limit_budget": "{side}: Đã dừng tìm kiếm sau khi kiểm tra đến {value} vì hết ngân sách tính toán"
+  },
+  "zh": {
+    "joint.limit_budget": "{side}：搜索达到计算上限，已检查至 {value}"
+  }
+}

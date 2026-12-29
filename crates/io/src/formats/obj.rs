@@ -38,7 +38,7 @@ struct Reader;
 
 impl FormatReader for Reader {
     fn read(&self, file: &mut SourceFile<'_>, _want: ImportTarget, options: &ReadOptions) -> Result<Imported> {
-        let (objects, warnings) = crate::obj::read_obj(file.bytes, &crate::mesh_stem(file.path))?;
+        let (objects, warnings) = crate::obj::read_obj(file.bytes, &crate::mesh_stem(file.path), &mut *file.load)?;
         crate::mesh_objects_read(objects, warnings, file.path, options.mm_per_unit, false)
     }
 }

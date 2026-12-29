@@ -83,6 +83,40 @@ fn an_unknown_change_opens_with_a_warning_and_stays_on_the_file() {
     assert_eq!(Document::from_json(&opened.to_json()).unwrap(), opened);
 }
 
+/// A file that names a change this build doesn't know, but not the one that made tangents exact,
+/// is marked as saved before that one (#39671); one that names both is not. The file is of the
+/// format that change became part of: a later one has it without naming it.
+#[test]
+fn a_file_with_an_unknown_change_still_says_its_tangents_were_estimated() {
+    let mut file = saved(&design());
+    file["format"] = json!(format_string(106));
+    for (named, estimated) in [(json!(["a-later-change"]), true), (json!(["a-later-change", crate::format::TANGENTS_EXACT]), false)] {
+        file["format_pending"] = named;
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        assert!(opened.newer_file.is_some());
+        assert_eq!(opened.tangents_estimated, estimated, "{}", file["format_pending"]);
+    }
+}
+
+/// A design of format 98 keeps its joint origins at the face centres it was saved with (#39653),
+/// also when it says it has a change this build doesn't know; saved and read again, the mark stays.
+#[test]
+fn an_unknown_change_leaves_an_older_designs_joint_origins_where_they_were() {
+    use crate::joints::{JointOrigin, NamedOrigin, Snap};
+    let mut original = design();
+    let snap = Snap::FaceCenter { pick: cad_values::Vec3::new(0.0, 0.0, 5.0), face: None, x: None, mesh_centre: false };
+    original.assembly.origins.push(NamedOrigin { name: "Seat".into(), origin: JointOrigin::new(0, snap), export_frame: false });
+    let marked = |d: &Document| matches!(d.assembly.origins[0].origin.snap, Snap::FaceCenter { mesh_centre: true, .. });
+    let mut file = saved(&original);
+    for (format, pending, want) in [(98, json!([]), true), (98, json!(["a-later-change"]), true), (FORMAT, json!(["a-later-change"]), false)] {
+        file["format"] = json!(format_string(format));
+        file["format_pending"] = pending.clone();
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        assert_eq!(marked(&opened), want, "format {format}, {pending}");
+        assert_eq!(marked(&Document::from_json(&opened.to_json()).unwrap()), want, "format {format}, {pending}, read again");
+    }
+}
+
 /// The file, with a feature of a kind this build doesn't have between the sketch and the pad.
 fn with_unknown_feature() -> Value {
     let mut file = saved(&design());
@@ -155,6 +189,41 @@ fn saving_keeps_fields_and_sections_this_version_doesnt_know() {
     let again = saved(&changed);
     assert_eq!(again["features"][2]["draft_v2"], file["features"][1]["draft_v2"]);
     assert!(crate::newer_file::not_kept(&changed).is_empty());
+}
+
+#[test]
+fn older_edits_keep_identification_on_the_same_output_without_a_finish() {
+    use crate::component_color::Tint;
+    let mut d = design();
+    let pad = d.features[1].id;
+    d.features[1].body_names = vec!["Stock".into()];
+    d.appearances.bodies.insert("Stock".into(), crate::appearance::Look::custom([30, 40, 50], 1.));
+    let grey = Tint { color: [130; 3], uniform: false };
+    d.identification.bodies.insert("Stock".into(), grey);
+    d.identification.features.insert(pad, [200, 30, 30]);
+
+    // Run the compatibility writer with exactly the fields the earlier reader understood.
+    let file = saved(&d);
+    let mut known = file.clone();
+    known.as_object_mut().unwrap().remove("identification").unwrap();
+    let mut foreign = super::NewerFile::default();
+    foreign.compare(&file, &known, "newer_file_feature", &[]);
+    for rename in [false, true] {
+        let mut old = Document::from_json(&known.to_string()).unwrap();
+        old.appearances.bodies.clear();
+        if rename {
+            old.features[1].body_names[0] = "Plate".into();
+            let other = old.add_feature(extrude(old.features[0].id), Some("Other")).unwrap();
+            old.feature_mut(other).unwrap().body_names = vec!["Stock".into()];
+        }
+        let mut edited = saved(&old);
+        assert!(edited.get("appearances").is_none());
+        assert!(foreign.restore_into(&mut edited).is_empty());
+        let reopened = Document::from_json(&edited.to_string()).unwrap();
+        assert_eq!(reopened.identification_body(if rename { "Plate" } else { "Stock" }), Some(grey));
+        assert_eq!(reopened.identification_body("Stock"), (!rename).then_some(grey));
+        assert_eq!(reopened.identification_feature(pad).unwrap().color, [200, 30, 30]);
+    }
 }
 
 #[test]
@@ -253,4 +322,59 @@ fn a_file_this_build_fully_knows_is_not_flagged_and_damage_is_still_refused() {
     let mut file = saved(&design());
     file["features"][1]["type"] = json!("gyroid_lattice");
     assert!(Document::from_json(&file.to_string()).is_err(), "of this build's own format, that is damage");
+}
+
+/// An equation's record names its curve, not an id: what a newer build wrote on one curve's
+/// record goes back to that curve's, wherever editing moves it in the list.
+#[test]
+fn an_unknown_equation_field_stays_with_its_curve_when_the_list_moves() {
+    use cad_values::Vec3;
+    use solidcraft_sketch::{EquationCurve, Sketch};
+    let equation = |z: &str| EquationCurve {
+        curve: String::new(),
+        x: Some("t".into()),
+        y: "t".into(),
+        z: Some(z.into()),
+        start: "0".into(),
+        end: "1".into(),
+        tolerance: 0.001,
+        variable_unit: Default::default(),
+        radians_trig: false,
+        units: None,
+    };
+    let at = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)];
+    // A short list is looked through and a long one is indexed: both find the curve.
+    for others in [0, 20] {
+        let mut sketch = Sketch::new();
+        let first = sketch.add_equation_wire(&at, equation("t")).unwrap();
+        let second = sketch.add_equation_wire(&at, equation("2 * t")).unwrap();
+        for _ in 0..others {
+            sketch.add_equation_wire(&at, equation("t")).unwrap();
+        }
+        let mut d = Document::new("Curves");
+        d.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Base")).unwrap();
+        let mut file = saved(&d);
+        file["format_pending"] = json!(["a-later-change"]);
+        file["features"][0]["sketch"]["equations"][0]["degrees"]["later"] = json!("in");
+        let mut opened = Document::from_json(&file.to_string()).unwrap();
+
+        let later = |opened: &Document| -> Vec<(String, Value)> {
+            let again = saved(opened);
+            again["features"][0]["sketch"]["equations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| [&first, &second].iter().any(|id| e["degrees"]["curve"] == id.as_str()) || !e["degrees"]["later"].is_null())
+                .map(|e| (e["degrees"]["curve"].as_str().unwrap().to_string(), e["degrees"]["later"].clone()))
+                .collect()
+        };
+        let FeatureKind::Sketch { sketch, .. } = &mut opened.features[0].kind else { panic!("a sketch") };
+        sketch.replace_equation_wire(&first, &at, equation("3 * t")).unwrap();
+        assert_eq!(later(&opened), [(second.clone(), Value::Null), (first.clone(), json!("in"))], "{others} other curves");
+
+        // Another curve makes the list longer; the field is still written, on the same curve.
+        let FeatureKind::Sketch { sketch, .. } = &mut opened.features[0].kind else { panic!("a sketch") };
+        sketch.add_equation_wire(&at, equation("t")).unwrap();
+        assert_eq!(later(&opened), [(second, Value::Null), (first, json!("in"))], "{others} other curves");
+    }
 }

@@ -13,7 +13,7 @@
 
 use cad_geom::interval::{next_down, next_up};
 
-use super::trim_row_gap::{bezier_chain, minus, norm_lower, norm_upper, point_of};
+use super::trim_row_gap::{bezier_chain, minus, norm_lower, norm_upper};
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
@@ -28,6 +28,12 @@ const OP: &str = "query::curve_surface_gap";
 /// composes (its work grows with the square of it).
 const COMPOSED_MAX_DEGREE: usize = 32;
 
+/// Not upstream (#36256): [`COMPOSED_MAX_DEGREE`] for `trim_same_parameter_gap_bound_near`,
+/// whose pairs are bisected at far more work where no composed bound answers: a cubic trim on a
+/// fitted surface of degree 6 by 10 composes to degree 51. No product goes past it: it is the
+/// largest degree whose binomials are all exact as an `f64` ([`BINOMIALS`]).
+pub(crate) const NEAR_MAX_DEGREE: usize = 56;
+
 /// Not upstream (#17740): the most parts [`refined_ratio_bound`] cuts one piece of the
 /// composition into for a caller that takes a bound within a floor of the gap as readily as the
 /// tightest (the B-rep query's `trim_same_parameter_gap_bound_near`, the importer's boundary
@@ -38,6 +44,29 @@ pub(crate) const NEAR_RATIO_PIECES: usize = 64;
 /// from the surface at the clamped point, as the caller reads the surface there
 /// ([`past_end_slack`]); `None` where the caller has no reading there, and no bound.
 pub(crate) type PastEnd = fn(&Nurbs, Ivl, Ivl) -> Option<f64>;
+
+/// Not upstream (#36256): a bound [`composed_gap_bound`] proves and a gap it shows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ComposedGap {
+    /// At least the largest gap over the range.
+    pub(crate) bound: f64,
+    /// At most the largest gap over the range: the largest value the ends of the refined
+    /// pieces show ([`refined_ratio_bound`]), 0 where nothing was refined.
+    pub(crate) shown: f64,
+}
+
+/// Not upstream (#17740): how far [`composed_piece_bound`] refines the ratio `G / D` of
+/// each piece ([`refined_ratio_bound`]): until the bound is at most `target`, or within `floor`
+/// of the largest gap the pieces' ends show, or after `pieces` pieces.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Refine {
+    /// The bound below which no piece is cut further.
+    pub(crate) target: f64,
+    /// How far above the largest end value a bound may stay.
+    pub(crate) floor: f64,
+    /// The most pieces one piece of the composition is cut into.
+    pub(crate) pieces: usize,
+}
 
 /// Not upstream (#22930): the third case of the B-rep query's structured bound
 /// (`query::curve_surface_gap`'s `structured_trim_gap_bound_as`), a bound at equal
@@ -83,8 +112,10 @@ pub(crate) type PastEnd = fn(&Nurbs, Ivl, Ivl) -> Option<f64>;
 /// the B-rep query adds the slack its bisection adds for the same box), so the bound holds for
 /// the point run on and for the clamped one. Further past, a trim is not bounded.
 ///
-/// With `refine` (#17740) each piece's ratio is cut down ([`refined_ratio_bound`]); `None` is
-/// the bound above bit for bit.
+/// With `refine` (#17740) each piece's ratio is cut down ([`refined_ratio_bound`]) and the
+/// largest gap the cuts show is kept beside the bound, over the whole range: past
+/// `refine.target`, a piece is cut no further than to within `refine.floor` of the largest gap
+/// it or any piece before it showed. `None` is the bound above bit for bit.
 ///
 /// `Ok(None)` (the B-rep query then bisects) for any other structure, a degree past
 /// [`COMPOSED_MAX_DEGREE`], or a bound not enclosed.
@@ -101,7 +132,7 @@ pub(crate) fn composed_gap_bound(
     range: [f64; 2],
     refine: Option<Refine>,
     past_end: PastEnd,
-) -> Result<Option<f64>> {
+) -> Result<Option<ComposedGap>> {
     let Some((chains, knots)) = composed_inputs(cn, wn, net, range, refine.is_some()) else {
         return Ok(None);
     };
@@ -125,6 +156,7 @@ pub(crate) fn composed_gap_bound(
     breaks.sort_by(f64::total_cmp);
     breaks.dedup();
     let mut worst = 0.0_f64;
+    let mut shown = 0.0_f64;
     let mut any = false;
     for ends in breaks.windows(2) {
         let &[a, b] = ends else {
@@ -137,28 +169,25 @@ pub(crate) fn composed_gap_bound(
         if let Some(token) = cancel {
             token.check(OP)?;
         }
-        let Some(bound) =
-            composed_segment_bound(net, &knots, &chains, curves, [a, b], refine, past_end)
-        else {
+        let Some(bound) = composed_segment_bound(
+            net,
+            &knots,
+            &chains,
+            curves,
+            [a, b],
+            refine,
+            &mut shown,
+            past_end,
+        ) else {
             return Ok(None);
         };
         worst = worst.max(bound);
         any = true;
     }
-    Ok((any && worst.is_finite()).then_some(worst))
-}
-
-/// Not upstream (#17740): how far [`composed_piece_bound`] refines the ratio `G / D` of
-/// each piece ([`refined_ratio_bound`]): until the bound is at most `target`, or within `floor`
-/// of the largest gap the pieces' ends show, or after `pieces` pieces.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Refine {
-    /// The bound below which no piece is cut further.
-    pub(crate) target: f64,
-    /// How far above the largest end value a bound may stay.
-    pub(crate) floor: f64,
-    /// The most pieces one piece of the composition is cut into.
-    pub(crate) pieces: usize,
+    Ok((any && worst.is_finite()).then_some(ComposedGap {
+        bound: worst,
+        shown,
+    }))
 }
 
 /// Two lists of distinct breakpoints: a curve's and a trim's, or a net's knots in `u` and `v`.
@@ -166,9 +195,12 @@ type BreakpointPair = [Vec<f64>; 2];
 
 /// The structure [`composed_gap_bound`] asks of its data: the curve's breakpoints and
 /// the trim's, sharing endpoints or both covering `[lo, hi]`, and the net's distinct knots in
-/// `u` and `v`, or `None` where it does not apply. With `any_spline` (#17740) a curve or a
+/// `u` and `v`, or `None` where it does not apply. With `any_spline` (#17740:
+/// `trim_same_parameter_gap_bound_near`, up to [`NEAR_MAX_DEGREE`]) a curve or a
 /// trim that is not a chain of Bézier segments is taken too ([`clamped`], [`bezier_segment`]
-/// works out its segments), and both must cover `[lo, hi]`.
+/// works out its segments), and both must cover `[lo, hi]`; so is a net that is not a chain of
+/// Bézier patches in `u` or `v` (#36256: a fitted spline surface, [`net_patch`] works out its
+/// patches).
 pub(crate) fn composed_inputs(
     cn: &NurbsCurve,
     wn: &NurbsCurve,
@@ -179,7 +211,12 @@ pub(crate) fn composed_inputs(
     let degree =
         wn.p.checked_mul(net.p.checked_add(net.q)?)?
             .checked_add(cn.p)?;
-    if degree > COMPOSED_MAX_DEGREE || !(lo.is_finite() && hi.is_finite() && lo < hi) {
+    let most = if any_spline {
+        NEAR_MAX_DEGREE
+    } else {
+        COMPOSED_MAX_DEGREE
+    };
+    if degree > most || !(lo.is_finite() && hi.is_finite() && lo < hi) {
         return None;
     }
     if cn.pw.len() != 4 * cn.n
@@ -189,11 +226,11 @@ pub(crate) fn composed_inputs(
         return None;
     }
     let chain =
-        |c: &NurbsCurve| bezier_chain(&c.u, c.p, c.n) || (any_spline && clamped(&c.u, c.p, c.n));
-    if !(chain(cn)
-        && chain(wn)
-        && bezier_chain(&net.u, net.p, net.nu)
-        && bezier_chain(&net.v, net.q, net.nv))
+        |u: &[f64], p: usize, n: usize| bezier_chain(u, p, n) || (any_spline && clamped(u, p, n));
+    if !(chain(&cn.u, cn.p, cn.n)
+        && chain(&wn.u, wn.p, wn.n)
+        && chain(&net.u, net.p, net.nu)
+        && chain(&net.v, net.q, net.nv))
     {
         return None;
     }
@@ -277,10 +314,25 @@ pub(crate) fn bezier_segment(c: &NurbsCurve, chain: bool, a: f64) -> Option<Vec<
     if !(p <= k && k < n && knot(k)? == a && a < b) {
         return None;
     }
-    let first = k - p;
+    let points: Vec<[Ivl; 4]> = (k - p..=k).map(point).collect::<Option<_>>()?;
     if chain {
-        return (first..=k).map(point).collect();
+        return Some(points);
     }
+    span_points(&points, u, k, [a, b])
+}
+
+/// Not upstream (#17740): [`bezier_segment`]'s blossoms: the Bézier points over the span
+/// `[a, b] = [u_k, u_(k+1)]` of the clamped knots `u`, from the span's `p + 1` points `points`
+/// (a curve's, or of a net one row's or column's: [`net_patch`]).
+fn span_points(
+    points: &[[Ivl; 4]],
+    u: &[f64],
+    k: usize,
+    [a, b]: [f64; 2],
+) -> Option<Vec<[Ivl; 4]>> {
+    let p = points.len().checked_sub(1)?;
+    let first = k.checked_sub(p)?;
+    let knot = |i: usize| u.get(i).copied();
     // (`α x + (1 - α) y`, each coordinate cut to the hull of the two)
     let blend = |x: [Ivl; 4], y: [Ivl; 4], t: Ivl| -> [Ivl; 4] {
         let rest = Ivl::from(1.0) - t;
@@ -296,7 +348,7 @@ pub(crate) fn bezier_segment(c: &NurbsCurve, chain: bool, a: f64) -> Option<Vec<
     };
     let mut segment = Vec::new();
     for m in 0..=p {
-        let mut d: Vec<[Ivl; 4]> = (first..=k).map(point).collect::<Option<_>>()?;
+        let mut d = points.to_vec();
         for r in 1..=p {
             let t = Ivl::from(if r <= p - m { a } else { b });
             for i in (r..=p).rev() {
@@ -319,6 +371,67 @@ pub(crate) fn bezier_segment(c: &NurbsCurve, chain: bool, a: f64) -> Option<Vec<
                 .all(|c| c.lo.is_finite() && c.hi.is_finite() && c.lo <= c.hi)
         })
         .then_some(segment)
+}
+
+/// Not upstream (#36256): the Bézier patch of the net `net` over the span `a` of its distinct
+/// `u` knots by the span `b` of its distinct `v` knots (`knots`), as enclosures of its
+/// homogeneous points, `(p + 1) (q + 1)` of them, `u`-major. In a direction whose span is a
+/// Bézier segment as it stands (the knots round it `p` times `a` and `p` times `b`: every span
+/// of a [`bezier_chain`]) they are the net's own points, exactly; else each row, then each
+/// column, is taken to its span's Bézier points ([`span_points`]). The surface over the patch
+/// is the tensor product of its rows' and columns' curves, so taking its rows, then the
+/// columns of what they give, gives the patch's points (Piegl and Tiller, The NURBS Book, 5.3).
+/// `None` for knots that are not clamped, or an enclosure not finite. (The patches of
+/// [`crate::surface::distance_bound::BezierPatches`] are rounded points with one error for the
+/// whole surface, which would end the exactness of an arc's stored points here.)
+pub(crate) fn net_patch(
+    net: &Nurbs,
+    [ku, kv]: &[Vec<f64>; 2],
+    a: usize,
+    b: usize,
+) -> Option<Vec<[Ivl; 4]>> {
+    // (the span's last knot index, its ends, and whether it is a Bézier segment as it stands)
+    let span = |u: &[f64], p: usize, n: usize, breaks: &[f64], j: usize| {
+        let ends = [*breaks.get(j)?, *breaks.get(j + 1)?];
+        let k = u.partition_point(|&x| x <= ends[0]).checked_sub(1)?;
+        if !(p <= k && k < n && ends[0] < ends[1]) {
+            return None;
+        }
+        let bezier = u.get(k + 1 - p..=k)?.iter().all(|&x| x == ends[0])
+            && u.get(k + 1..=k + p)?.iter().all(|&x| x == ends[1]);
+        Some((k, ends, bezier))
+    };
+    let (p, q) = (net.p, net.q);
+    let (iu, u_ends, u_bezier) = span(&net.u, p, net.nu, ku, a)?;
+    let (iv, v_ends, v_bezier) = span(&net.v, q, net.nv, kv, b)?;
+    let mut rows: Vec<Vec<[Ivl; 4]>> = Vec::new();
+    for i in iu - p..=iu {
+        let at = 4 * i.checked_mul(net.nv)?.checked_add(iv - q)?;
+        let row: Vec<[Ivl; 4]> = net
+            .pw
+            .get(at..at + 4 * (q + 1))?
+            .chunks_exact(4)
+            .map(|c| Some([*c.first()?, *c.get(1)?, *c.get(2)?, *c.get(3)?].map(Ivl::from)))
+            .collect::<Option<_>>()?;
+        rows.push(if v_bezier {
+            row
+        } else {
+            span_points(&row, &net.v, iv, v_ends)?
+        });
+    }
+    if !u_bezier {
+        for j in 0..=q {
+            let column: Vec<[Ivl; 4]> = rows
+                .iter()
+                .map(|r| r.get(j).copied())
+                .collect::<Option<_>>()?;
+            let made = span_points(&column, &net.u, iu, u_ends)?;
+            for (row, x) in rows.iter_mut().zip(made) {
+                *row.get_mut(j)? = x;
+            }
+        }
+    }
+    Some(rows.concat())
 }
 
 /// The distinct values of the (non-decreasing) knots `k`.
@@ -345,6 +458,7 @@ pub(crate) fn distinct_knots(k: &[f64]) -> Vec<f64> {
 /// of bores in a drum, whose gap is 5e-6, so each was bisected instead). At most
 /// [`COMPOSED_MAX_CUTS`] cuts per span; a piece left across a knot is scaled into its patch
 /// as before.
+#[allow(clippy::too_many_arguments)]
 fn composed_segment_bound(
     net: &Nurbs,
     knots: &[Vec<f64>; 2],
@@ -352,6 +466,7 @@ fn composed_segment_bound(
     [(cn, c_chain), (wn, w_chain)]: [(&NurbsCurve, bool); 2],
     [a, b]: [f64; 2],
     refine: Option<Refine>,
+    shown: &mut f64,
     past_end: PastEnd,
 ) -> Option<f64> {
     // (the segment of a chain on the breakpoints `breaks` that holds the span: the last one
@@ -375,7 +490,9 @@ fn composed_segment_bound(
     let cw = bezier_part(&cw, c_span, [a, b])?;
     let tw = bezier_part(&tw, w_span, [a, b])?;
     let mut cuts = COMPOSED_MAX_CUTS;
-    composed_piece_bound(&cw, tw, net, knots, reference, &mut cuts, refine, past_end)
+    composed_piece_bound(
+        &cw, tw, net, knots, reference, &mut cuts, refine, shown, past_end,
+    )
 }
 
 /// Not upstream (#24801): for [`composed_segment_bound`], the part over the parameters
@@ -421,7 +538,8 @@ const COMPOSED_CUT_PAST: f64 = 1.0e-10;
 /// [`composed_segment_bound`] on one piece of a segment: the curve's homogeneous points `cw`
 /// and the trim's `tw` (enclosures of the exact points), cut where the trim crosses a knot
 /// line of the net while `cuts` lasts, each part bounded and the larger bound kept.
-/// With `refine` the ratio `G / D` is cut down ([`refined_ratio_bound`]).
+/// With `refine` the ratio `G / D` is cut down ([`refined_ratio_bound`]), and `shown`, a lower
+/// bound on the largest gap from the pieces before, raised to what this piece shows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composed_piece_bound(
     cw: &[[Ivl; 4]],
@@ -431,6 +549,7 @@ pub(crate) fn composed_piece_bound(
     reference: [Ivl; 3],
     cuts: &mut usize,
     refine: Option<Refine>,
+    shown: &mut f64,
     past_end: PastEnd,
 ) -> Option<f64> {
     if *cuts > 0 {
@@ -439,22 +558,18 @@ pub(crate) fn composed_piece_bound(
             let (c0, c1) = split_bezier(cw, s);
             let (t0, t1) = split_bezier(&tw, s);
             // (where a part is not bounded, the piece is bounded uncut, as without the cut)
-            if let Some(b0) =
-                composed_piece_bound(&c0, t0, net, knots, reference, cuts, refine, past_end)
-            {
-                if let Some(b1) =
-                    composed_piece_bound(&c1, t1, net, knots, reference, cuts, refine, past_end)
-                {
+            if let Some(b0) = composed_piece_bound(
+                &c0, t0, net, knots, reference, cuts, refine, shown, past_end,
+            ) {
+                if let Some(b1) = composed_piece_bound(
+                    &c1, t1, net, knots, reference, cuts, refine, shown, past_end,
+                ) {
                     return Some(b0.max(b1));
                 }
             }
         }
     }
     let (p, q) = (net.p, net.q);
-    let homogeneous = |pw: &[f64], i: usize| -> Option<[f64; 4]> {
-        let s = pw.get(4 * i..4 * i + 4)?;
-        Some([*s.first()?, *s.get(1)?, *s.get(2)?, *s.get(3)?])
-    };
     let r = tw.len().checked_sub(1)?;
     let [ku, kv] = knots;
     // (#24801: taken before the points are scaled, on the hull as it stands)
@@ -488,6 +603,7 @@ pub(crate) fn composed_piece_bound(
             w,
         ]
     };
+    let patch = net_patch(net, knots, a, b)?;
     let composed = r.checked_mul(p + q)?;
     let mut h = vec![vec![Ivl::from(0.0); composed + 1]; 4];
     // The v polynomials depend only on k. Reuse exactly the same interval
@@ -503,8 +619,7 @@ pub(crate) fn composed_piece_bound(
         for (k, bv) in v_polynomials.iter().enumerate() {
             let c = cu * Ivl::from(binomial(q, k)?);
             let basis = bernstein_product(&bu, bv)?;
-            let at = (a * p + i).checked_mul(net.nv)?.checked_add(b * q + k)?;
-            let point = moved_point(homogeneous(&net.pw, at)?.map(Ivl::from));
+            let point = moved_point(*patch.get(i * (q + 1) + k)?);
             for (hd, &coord) in h.iter_mut().zip(point.iter()) {
                 let coord = coord * c;
                 for (slot, &x) in hd.iter_mut().zip(basis.iter()) {
@@ -534,9 +649,21 @@ pub(crate) fn composed_piece_bound(
     }
     let den = bernstein_product(xw, hw)?;
     let ratio = if let Some(refine) = refine {
-        // (the moves are added to the ratio's bound: its own target is what they leave)
-        let target = (Ivl::from(refine.target) - Ivl::from(moved) - Ivl::from(past)).lo;
-        refined_ratio_bound(&g, &den, Refine { target, ..refine })?
+        // (the moves are added to the ratio's bound: its own target is what they leave. The gap
+        // is at least the ratio less the moves, so the ratio may stay above what a gap shown
+        // asks of it by `floor` less the moves on both sides)
+        let slack = Ivl::from(moved) + Ivl::from(past);
+        let target = (Ivl::from(refine.target) - slack).lo;
+        let floor = (Ivl::from(refine.floor) - slack - slack).lo;
+        let mut ratio_shown = (Ivl::from(*shown) + slack).lo;
+        let refine = Refine {
+            target,
+            floor,
+            ..refine
+        };
+        let ratio = refined_ratio_bound(&g, &den, refine, &mut ratio_shown)?;
+        *shown = shown.max((Ivl::from(ratio_shown) - slack).lo);
+        ratio
     } else {
         let least = den.iter().map(|c| c.lo).fold(f64::INFINITY, f64::min);
         if !(least > 0.0 && least.is_finite()) {
@@ -556,21 +683,31 @@ pub(crate) fn composed_piece_bound(
 /// Not upstream (#17740): a bound on `max |G(σ)| / D(σ)` over `σ` in `[0, 1]`, for the
 /// polynomials `G` (three coordinates) and `D` in Bernstein form (enclosed coefficients, `D`
 /// positive), refined where [`composed_piece_bound`]'s bound `max_m |G_m| / min_m D_m` is
-/// loose. The bound of a part of `[0, 1]` is that ratio over the part's coefficients (de
-/// Casteljau at the part's middle, [`split_bezier`], each coefficient a convex combination of
-/// the ones before, enclosed); the part with the largest bound is cut in two until that bound
+/// loose. The bound of a part of `[0, 1]` is `L = max_m (|G_m| / D_m)` over the part's
+/// coefficients (de Casteljau at the part's middle, [`split_bezier`], each coefficient a convex
+/// combination of the ones before, enclosed); the part with the largest bound is cut in two
+/// until that bound
 /// is at most `refine.target`, or, once the largest value at an end of a part is past the
 /// target (the end coefficients are the polynomials' values there: `|G_0| / D_0` is the ratio
 /// at the part's start, a lower bound on its largest value), within `refine.floor` of that
-/// value, or `refine.pieces` parts are made. The answer is the largest bound of the parts, so
-/// it holds over `[0, 1]` whichever stop ends it: the Bernstein basis of each part is
-/// non-negative with sum 1 over that part, so there `|G| <= max_m |G_m|` and
-/// `D >= min_m D_m`. A coefficient's bound closes on the polynomial's range with the square of
+/// value, or `refine.pieces` parts are made. `shown` is that largest value: it starts at what
+/// the caller has seen of the ratio elsewhere on the range it bounds, and is raised to what
+/// the parts' ends show here. The answer is the largest bound of the parts, so
+/// it holds over `[0, 1]` whichever stop ends it: the Bernstein basis `B_m` of each part is
+/// non-negative over that part, so there `|G| <= Σ |G_m| B_m <= L Σ D_m B_m = L D` (#36256: a
+/// gap that stays the same while the weights change along the part, as along an arc, is met at
+/// once, where the largest `|G_m|` over the least `D_m` is above it by the weights' spread).
+/// A coefficient's bound closes on the polynomial's range with the square of
 /// the part's length, so a few cuts bring the bound to the largest gap where the bound over
 /// `[0, 1]` overshoots it many times. A part whose `D` coefficients do not all show positive
 /// is cut like any other (its bound is infinite); `None` if one is left at the end or a bound
 /// is not finite.
-pub(crate) fn refined_ratio_bound(g: &[Vec<Ivl>], den: &[Ivl], refine: Refine) -> Option<f64> {
+pub(crate) fn refined_ratio_bound(
+    g: &[Vec<Ivl>],
+    den: &[Ivl],
+    refine: Refine,
+    shown: &mut f64,
+) -> Option<f64> {
     let (gx, gy, gz) = (g.first()?, g.get(1)?, g.get(2)?);
     if !(gx.len() == den.len() && gy.len() == den.len() && gz.len() == den.len()) {
         return None;
@@ -580,20 +717,20 @@ pub(crate) fn refined_ratio_bound(g: &[Vec<Ivl>], den: &[Ivl], refine: Refine) -
         .collect::<Option<_>>()?;
     // (a part's bound, and the larger of the ratios at its two ends)
     let measure = |c: &[[Ivl; 4]]| -> Option<(f64, f64)> {
-        let least = c.iter().map(|x| x[3].lo).fold(f64::INFINITY, f64::min);
-        let mut most = 0.0_f64;
+        let mut upper = 0.0_f64;
         for x in c {
-            most = most.max(norm_upper(V3 {
+            let size = norm_upper(V3 {
                 x: x[0],
                 y: x[1],
                 z: x[2],
-            })?);
+            })?;
+            let d = x[3].lo;
+            upper = upper.max(if d > 0.0 && d.is_finite() {
+                (Ivl::from(size) / Ivl::from(d)).hi
+            } else {
+                f64::INFINITY
+            });
         }
-        let upper = if least > 0.0 && least.is_finite() {
-            (Ivl::from(most) / Ivl::from(least)).hi
-        } else {
-            f64::INFINITY
-        };
         let mut lower = 0.0_f64;
         for x in [c.first()?, c.last()?] {
             let d = x[3].hi;
@@ -608,7 +745,8 @@ pub(crate) fn refined_ratio_bound(g: &[Vec<Ivl>], den: &[Ivl], refine: Refine) -
         }
         Some((upper, lower))
     };
-    let (upper, mut lower) = measure(&first)?;
+    let (upper, lower) = measure(&first)?;
+    *shown = shown.max(lower);
     let mut parts: Vec<(Vec<[Ivl; 4]>, f64)> = vec![(first, upper)];
     loop {
         let (at, worst) = parts
@@ -618,8 +756,8 @@ pub(crate) fn refined_ratio_bound(g: &[Vec<Ivl>], den: &[Ivl], refine: Refine) -
             .fold((0, f64::NEG_INFINITY), |a, b| if b.1 > a.1 { b } else { a });
         // (within `floor` of a gap shown past the target: no cut decides more)
         let close = worst.is_finite()
-            && lower > refine.target
-            && (Ivl::from(worst) - Ivl::from(lower)).hi <= refine.floor;
+            && *shown > refine.target
+            && (Ivl::from(worst) - Ivl::from(*shown)).hi <= refine.floor;
         if worst <= refine.target || close || parts.len() >= refine.pieces {
             break;
         }
@@ -628,7 +766,7 @@ pub(crate) fn refined_ratio_bound(g: &[Vec<Ivl>], den: &[Ivl], refine: Refine) -
         let (left, right) = split_bezier(&slot.0, 0.5);
         let (left_bound, left_lower) = measure(&left)?;
         let (right_bound, right_lower) = measure(&right)?;
-        lower = lower.max(left_lower).max(right_lower);
+        *shown = shown.max(left_lower).max(right_lower);
         *slot = (left, left_bound);
         parts.push((right, right_bound));
     }
@@ -743,15 +881,20 @@ fn knot_crossing(tw: &[[Ivl; 3]], knots: &[Vec<f64>; 2]) -> Option<f64> {
 /// Not upstream: the Bézier points `pts` (homogeneous, enclosed) cut at `s` in `(0, 1)` by de
 /// Casteljau, as enclosures of the exact points of the two parts, each over `[0, 1]`: the part
 /// over `[0, s]`, then the part over `[s, 1]`. `s` is an enclosure of the exact cut parameter
-/// ([`bezier_part`]'s fractions) or that parameter itself. Each new coordinate
-/// `x0 + s (x1 - x0)` is a convex combination of the two it comes from, so its enclosure is
-/// cut to their hull: a coordinate the points share stays exact (a trim along its net's end
-/// row stays on it).
+/// ([`bezier_part`]'s fractions) or that parameter itself. Each new coordinate is a convex
+/// combination of the two it comes from, so its enclosure is cut to their hull: a coordinate the
+/// points share stays exact (a trim along its net's end row stays on it). It is the narrower of
+/// two forms of it, each an enclosure, so their common part is one too: `x0 + s (x1 - x0)`
+/// rounds the small difference of near points, but counts `x0`'s width twice, doubling it a
+/// level at a half (a piece of degree 17 or 51 comes out as wide as its points lie apart);
+/// `(1 - s) x0 + s x1` (#36256) keeps the mean of the two widths, but rounds products of the
+/// coordinates' own size.
 pub(crate) fn split_bezier<const N: usize>(
     pts: &[[Ivl; N]],
     s: impl Into<Ivl>,
 ) -> (Vec<[Ivl; N]>, Vec<[Ivl; N]>) {
     let t = s.into();
+    let rest = Ivl::from(1.0) - t;
     let mut work: Vec<[Ivl; N]> = pts.to_vec();
     let n = work.len();
     let mut left = Vec::new();
@@ -767,10 +910,10 @@ pub(crate) fn split_bezier<const N: usize>(
                         let (Some(a), Some(b)) = (a, b) else {
                             return Ivl::from(f64::NAN);
                         };
-                        let x = a + t * (b - a);
+                        let (x, y) = (a + t * (b - a), rest * a + t * b);
                         Ivl {
-                            lo: x.lo.max(a.lo.min(b.lo)),
-                            hi: x.hi.min(a.hi.max(b.hi)),
+                            lo: x.lo.max(y.lo).max(a.lo.min(b.lo)),
+                            hi: x.hi.min(y.hi).min(a.hi.max(b.hi)),
                         }
                     });
                 }
@@ -891,28 +1034,28 @@ pub(crate) fn coordinate(x: Ivl, w: Ivl) -> Ivl {
 /// over the patches bounds it across them.
 fn patch_speeds(
     net: &Nurbs,
-    [ku, kv]: &[Vec<f64>; 2],
+    knots: &[Vec<f64>; 2],
     u_reach: [usize; 2],
     v_reach: [usize; 2],
 ) -> Option<(f64, f64)> {
     let (p, q) = (net.p, net.q);
+    let [ku, kv] = knots;
     let (mut lu, mut lv) = (0.0_f64, 0.0_f64);
     for a in u_reach[0]..=u_reach[1] {
         for b in v_reach[0]..=v_reach[1] {
             let mut points: Vec<V3<Ivl>> = Vec::new();
             let (mut w_max, mut w_min) = (0.0_f64, f64::INFINITY);
-            for i in 0..=p {
-                for k in 0..=q {
-                    let at = 4 * (a * p + i).checked_mul(net.nv)?.checked_add(b * q + k)?;
-                    let s = net.pw.get(at..at + 4)?;
-                    let w = *s.get(3)?;
-                    points.push(point_of([*s.first()?, *s.get(1)?, *s.get(2)?, w])?);
-                    w_max = w_max.max(w);
-                    w_min = w_min.min(w);
+            for [x, y, z, w] in net_patch(net, knots, a, b)? {
+                w_max = w_max.max(w.hi);
+                w_min = w_min.min(w.lo);
+                if w_min.is_nan() || w_min <= 0.0 {
+                    return None;
                 }
-            }
-            if w_min.is_nan() || w_min <= 0.0 {
-                return None;
+                points.push(V3 {
+                    x: x / w,
+                    y: y / w,
+                    z: z / w,
+                });
             }
             let mut diam = 0.0_f64;
             for x in &points {
@@ -933,11 +1076,12 @@ fn patch_speeds(
     (lu.is_finite() && lv.is_finite()).then_some((lu, lv))
 }
 
-/// Pascal's triangle up to [`COMPOSED_MAX_DEGREE`] (0 past each row's end), made once. Each
+/// Pascal's triangle up to [`NEAR_MAX_DEGREE`] (0 past each row's end), made once. Each
 /// `C(n, k)` is the product `Π_{i=1..k} (n - k + i) / i` in integers: after `i` factors it is
 /// `C(n - k + i, i)`, so each division is exact, and the largest value before one,
-/// `i C(n - k + i, i)`, is at most `32 C(32, 16)`, far below `2^53` (each is exact as an `f64`).
-static BINOMIALS: std::sync::LazyLock<[[f64; COMPOSED_MAX_DEGREE + 1]; COMPOSED_MAX_DEGREE + 1]> =
+/// `i C(n - k + i, i)`, is at most `56 C(56, 28)`, far below `2^64`. The largest entry,
+/// `C(56, 28) = 7648690600760440`, is below `2^53`, so each is exact as an `f64`.
+static BINOMIALS: std::sync::LazyLock<[[f64; NEAR_MAX_DEGREE + 1]; NEAR_MAX_DEGREE + 1]> =
     std::sync::LazyLock::new(|| {
         core::array::from_fn(|n| {
             core::array::from_fn(|k| {
@@ -949,8 +1093,8 @@ static BINOMIALS: std::sync::LazyLock<[[f64; COMPOSED_MAX_DEGREE + 1]; COMPOSED_
         })
     });
 
-/// `C(n, k)`, exactly; `None` past [`COMPOSED_MAX_DEGREE`] or for `k > n`.
-fn binomial(n: usize, k: usize) -> Option<f64> {
+/// `C(n, k)`, exactly; `None` past [`NEAR_MAX_DEGREE`] or for `k > n`.
+pub(crate) fn binomial(n: usize, k: usize) -> Option<f64> {
     if k > n {
         return None;
     }
@@ -962,7 +1106,7 @@ fn binomial(n: usize, k: usize) -> Option<f64> {
 pub(crate) fn bernstein_product(x: &[Ivl], y: &[Ivl]) -> Option<Vec<Ivl>> {
     let (a, b) = (x.len().checked_sub(1)?, y.len().checked_sub(1)?);
     let degree = a.checked_add(b)?;
-    if degree > COMPOSED_MAX_DEGREE {
+    if degree > NEAR_MAX_DEGREE {
         return None;
     }
     let mut out = vec![Ivl::from(0.0); degree + 1];

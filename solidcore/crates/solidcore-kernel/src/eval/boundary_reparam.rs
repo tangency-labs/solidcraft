@@ -808,7 +808,7 @@ fn certify_rational(
         pieces: NEAR_RATIO_PIECES,
     };
     let bound = composed_gap_bound(cancel, &cn, &wn, &net, range, Some(refine), past_the_net)?;
-    Ok(bound.filter(|b| b.is_finite()))
+    Ok(bound.map(|g| g.bound).filter(|b| b.is_finite()))
 }
 
 /// The curve held as a net, past its ends, for [`composed_gap_bound`]: not read here, so a pcurve

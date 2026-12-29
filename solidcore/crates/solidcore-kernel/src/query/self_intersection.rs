@@ -16,7 +16,11 @@
 //! Deviations: bounded work ([`SelfIntersectionProbeOptions::with_max_pair_tests`] and
 //! `MAX_CANDIDATE_PAIRS`); no recursion.
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::PoisonError;
+
 use crate::curve::curve::Curve;
+use crate::geom::content::{Content, ContentId, Digest};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
@@ -27,12 +31,14 @@ use crate::math::Point3;
 use crate::nurbs::knots::Side;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv};
 use crate::query::edge as query_edge;
+use crate::query::face::bounds_memo;
 use crate::query::face::p1::linear_face_surface_box;
 use crate::surface::surface::p11::LocalSurfaceIntersectOptions;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::edge as topo_edge;
 use crate::topology::face;
 use crate::topology::face::p3::{
     face_intersect_breps_cached, FaceBreps, FaceIntersectCaches, FaceIntersectOptions,
@@ -80,6 +86,9 @@ pub struct SelfIntersectionProbeOptions {
     /// candidate pairs whose joint overlap box meets the cut region before scanning the rest of
     /// the body.
     focus_boxes: Vec<Extent3d>,
+    /// The caller's marks on the faces, each face's ascending: two faces with a mark in common
+    /// are not paired. Empty for a caller that marks none.
+    marks: BTreeMap<FaceId, Vec<u32>>,
 }
 
 impl Default for SelfIntersectionProbeOptions {
@@ -88,6 +97,7 @@ impl Default for SelfIntersectionProbeOptions {
             max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
             max_face_slot: None,
             focus_boxes: Vec::new(),
+            marks: BTreeMap::new(),
         }
     }
 }
@@ -111,6 +121,22 @@ impl SelfIntersectionProbeOptions {
     #[must_use]
     pub fn with_focus_boxes(mut self, focus_boxes: Vec<Extent3d>) -> Self {
         self.focus_boxes = focus_boxes;
+        self
+    }
+
+    /// Marks the faces: two faces with a mark in common are not paired, as two that share an edge
+    /// are not. For a B-rep made face by face from another, whose faces no longer share the
+    /// corners the faces they came from did (an offset's, marked with those corners).
+    #[must_use]
+    pub fn with_marks(mut self, marks: impl IntoIterator<Item = (FaceId, Vec<u32>)>) -> Self {
+        self.marks = marks
+            .into_iter()
+            .map(|(face, mut marks)| {
+                marks.sort_unstable();
+                marks.dedup();
+                (face, marks)
+            })
+            .collect();
         self
     }
 }
@@ -182,11 +208,95 @@ fn probe_face_box(k: &Kernel, brep: &Brep, f: FaceId) -> Result<Extent3d> {
     bounds.map_or_else(|| face_bounding_box(k, brep, f, false), Ok)
 }
 
+/// Cap on kept answers; cleared on overflow so memory stays bounded.
+const MOST_ANSWERS: usize = 1 << 12;
+
+/// What [`find_non_adjacent_crossing`] found, by everything it reads ([`answer_key`]). A refused
+/// join is tried again in several ways, and each refusal asks the same of the same bodies
+/// (tangency-labs/solidcraft#42712).
+#[derive(Debug, Default)]
+struct CrossingMemo {
+    answers: HashMap<ContentId, Option<FaceSelfIntersection>>,
+}
+
+/// `f` on the memo `k` holds, made empty where it holds none yet: the kernel's own layer cannot name
+/// it.
+fn with_memo<R>(k: &Kernel, f: impl FnOnce(&mut CrossingMemo) -> R) -> R {
+    let mut slot = k
+        .caches
+        .crossing_memo
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut fresh = CrossingMemo::default();
+    let memo = slot
+        .get_or_insert_with(|| Box::new(CrossingMemo::default()))
+        .downcast_mut::<CrossingMemo>()
+        .unwrap_or(&mut fresh);
+    f(memo)
+}
+
+/// The key of the answer for `brep` as it is now: the kernel's tolerances, context and fixes, its
+/// settings `shift` and `on` ([`Kernel::asking_of_one_body`]), `options`, and every face, edge and vertex of the
+/// body with its ID, geometry and tolerance. `None` where the memo is off or some face has no
+/// digest: nothing is kept then.
+fn answer_key(
+    k: &Kernel,
+    brep: &Brep,
+    options: &SelfIntersectionProbeOptions,
+    (shift, on): (f64, [bool; 17]),
+) -> Option<ContentId> {
+    let SelfIntersectionProbeOptions {
+        max_pair_tests,
+        max_face_slot,
+        focus_boxes,
+        marks,
+    } = options;
+    let salt = bounds_memo::salt(k, brep)?;
+    let mut d = Digest::new();
+    d.tag(0x5E1F);
+    d.hashed(&salt);
+    d.f64(shift);
+    d.hashed(&on);
+    d.bool(brep.editing_enabled());
+    d.usize(*max_pair_tests);
+    d.hashed(max_face_slot);
+    d.usize(focus_boxes.len());
+    for focus in focus_boxes {
+        focus.min().content(&mut d)?;
+        focus.max().content(&mut d)?;
+    }
+    d.hashed(marks);
+    d.usize(brep.face_list().len());
+    for &f in brep.face_list() {
+        d.hashed(&f);
+        d.hashed(&bounds_memo::face_digest(brep, f, salt)?);
+        let edges = face::p4::edges(brep, f, None, false, None).ok()?;
+        d.hashed(&edges);
+    }
+    d.usize(brep.edge_list().len());
+    for &e in brep.edge_list() {
+        d.hashed(&e);
+        d.f64(brep.edge(e).ok()?.tolerance);
+        d.hashed(&topo_edge::start_vertex(brep, e).ok()?);
+        d.hashed(&topo_edge::end_vertex(brep, e).ok()?);
+    }
+    d.usize(brep.vertex_list().len());
+    for &v in brep.vertex_list() {
+        let vertex = brep.vertex(v).ok()?;
+        d.hashed(&v);
+        vertex.point.content(&mut d)?;
+        d.f64(vertex.tolerance);
+    }
+    Some(d.finish())
+}
+
 /// Cached broad-phase data for one face.
 struct FaceEntry {
     face: FaceId,
     bbox: Extent3d,
     edges: Vec<EdgeId>,
+    /// The caller's marks ([`SelfIntersectionProbeOptions::with_marks`]).
+    marks: Vec<u32>,
 }
 
 /// Probes `brep` within `options` for two non-edge-adjacent faces that cross transversely
@@ -196,6 +306,10 @@ struct FaceEntry {
 /// face_b)` order (prioritizing pairs whose overlap meets `options.focus_boxes`), or
 /// `Ok(None)` when none is found within the budget. Never returns an error for a single pair's
 /// unsupported surface kind or failed solve: only cancellation / fuel exhaustion propagates.
+///
+/// The answer is kept for the body as it is ([`CrossingMemo`]), and leaves nothing in the records
+/// that say how an operation may be tried again ([`Kernel::asking_of_one_body`]). A stopped search
+/// has no answer, and none is kept.
 ///
 /// # Errors
 ///
@@ -208,7 +322,35 @@ pub fn find_non_adjacent_crossing(
     if options.max_pair_tests == 0 {
         return Ok(None);
     }
+    k.check_cancelled(OP)?;
+    let (asking, shift, on) = k.asking_of_one_body();
+    let key = answer_key(k, brep, options, (shift, on));
+    if let Some(answer) = key.and_then(|key| with_memo(k, |memo| memo.answers.get(&key).copied())) {
+        return Ok(answer);
+    }
+    let answer = search_non_adjacent_crossing(&asking, brep, options)?;
+    // (a step of the search can take a stop for a failure of its own)
+    let stopped = k
+        .cancel
+        .as_ref()
+        .is_some_and(crate::kernel::CancelToken::is_cancelled);
+    if let Some(key) = key.filter(|_| !stopped) {
+        with_memo(k, |memo| {
+            if memo.answers.len() >= MOST_ANSWERS {
+                memo.answers.clear();
+            }
+            memo.answers.insert(key, answer);
+        });
+    }
+    Ok(answer)
+}
 
+/// [`find_non_adjacent_crossing`], worked out.
+fn search_non_adjacent_crossing(
+    k: &Kernel,
+    brep: &mut Brep,
+    options: &SelfIntersectionProbeOptions,
+) -> Result<Option<FaceSelfIntersection>> {
     let mut face_ids: Vec<FaceId> = brep
         .face_list()
         .iter()
@@ -248,6 +390,7 @@ pub fn find_non_adjacent_crossing(
             face: f,
             bbox,
             edges,
+            marks: options.marks.get(&f).cloned().unwrap_or_default(),
         });
     }
     if entries.len() < 2 {
@@ -328,7 +471,7 @@ fn collect_candidate_pairs(
             if ei.bbox.are_disjoint(&ej.bbox, 0.0) {
                 continue;
             }
-            if shares_edge(k, &ei.edges, &ej.edges)? {
+            if shares_one(k, &ei.edges, &ej.edges)? || shares_one(k, &ei.marks, &ej.marks)? {
                 continue;
             }
             let pair = if ei.face < ej.face { (i, j) } else { (j, i) };
@@ -675,15 +818,15 @@ fn clear_of_boundary_edges(
     Ok(true)
 }
 
-/// Two-pointer check whether two sorted edge lists share any edge.
-fn shares_edge(k: &Kernel, a: &[EdgeId], b: &[EdgeId]) -> Result<bool> {
+/// Two-pointer check whether two sorted lists (edges, or marks) share any item.
+fn shares_one<T: Ord>(k: &Kernel, a: &[T], b: &[T]) -> Result<bool> {
     let (mut i, mut j) = (0usize, 0usize);
-    while let (Some(&ea), Some(&eb)) = (a.get(i), b.get(j)) {
+    while let (Some(ea), Some(eb)) = (a.get(i), b.get(j)) {
         let steps = i.wrapping_add(j);
         if steps != 0 && steps.trailing_zeros() >= 8 {
             k.check_cancelled(OP)?;
         }
-        match ea.cmp(&eb) {
+        match ea.cmp(eb) {
             core::cmp::Ordering::Equal => return Ok(true),
             core::cmp::Ordering::Less => i = i.saturating_add(1),
             core::cmp::Ordering::Greater => j = j.saturating_add(1),
@@ -785,6 +928,7 @@ mod tests {
                 face: FaceId::from_index(face),
                 bbox,
                 edges: Vec::new(),
+                marks: Vec::new(),
             })
             .collect();
         let options = SelfIntersectionProbeOptions::default()
@@ -820,10 +964,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn crossing_non_adjacent_planar_faces_are_reported_and_respect_budget_and_slot_cap() {
-        let mut k = Kernel::default();
-        let mut brep = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    /// A body of two flat faces that cross in the middle.
+    fn crossing_planes(k: &mut Kernel) -> (Brep, [FaceId; 2]) {
+        let mut brep = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
         let p1 = Plane::from_normal(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
         let p2 = Plane::from_normal(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
         let domain = Extent2d::from_bounds(-5.0, -5.0, 5.0, 5.0);
@@ -837,31 +980,28 @@ mod tests {
                 marks: &mut marks,
                 this_face: &keys,
             };
-            let f1 = create_face_from_surface(
-                &mut k,
-                &mut brep,
-                Some(Surface::from(p1)),
-                &domain,
-                &mut fenv,
-            )
-            .unwrap();
-            let f2 = create_face_from_surface(
-                &mut k,
-                &mut brep,
-                Some(Surface::from(p2)),
-                &domain,
-                &mut fenv,
-            )
-            .unwrap();
+            let f1 =
+                create_face_from_surface(k, &mut brep, Some(Surface::from(p1)), &domain, &mut fenv)
+                    .unwrap();
+            let f2 =
+                create_face_from_surface(k, &mut brep, Some(Surface::from(p2)), &domain, &mut fenv)
+                    .unwrap();
             (f1, f2)
         };
         brep.refresh_cached_topology();
+        (brep, [f1.min(f2), f1.max(f2)])
+    }
+
+    #[test]
+    fn crossing_non_adjacent_planar_faces_are_reported_and_respect_budget_and_slot_cap() {
+        let mut k = Kernel::default();
+        let (mut brep, [f1, f2]) = crossing_planes(&mut k);
 
         let hit =
             find_non_adjacent_crossing(&k, &mut brep, &SelfIntersectionProbeOptions::default())
                 .unwrap()
                 .expect("crossing faces must be detected");
-        assert_eq!((hit.face_a, hit.face_b), (f1.min(f2), f1.max(f2)));
+        assert_eq!((hit.face_a, hit.face_b), (f1, f2));
         assert!(
             hit.at.y.abs() <= 1e-5 && hit.at.z.abs() <= 1e-5,
             "{:?}",
@@ -877,11 +1017,23 @@ mod tests {
         );
 
         // Slot cap excluding f2 skips the pair.
-        let capped =
-            SelfIntersectionProbeOptions::default().with_max_face_slot(Some(f1.max(f2).index()));
+        let capped = SelfIntersectionProbeOptions::default().with_max_face_slot(Some(f2.index()));
         assert_eq!(
             find_non_adjacent_crossing(&k, &mut brep, &capped).unwrap(),
             None
+        );
+
+        // Faces with a mark in common are not paired; other marks change nothing.
+        let marked = |a: Vec<u32>, b: Vec<u32>| {
+            SelfIntersectionProbeOptions::default().with_marks([(f1, a), (f2, b)])
+        };
+        assert_eq!(
+            find_non_adjacent_crossing(&k, &mut brep, &marked(vec![7, 3], vec![5, 7])).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_non_adjacent_crossing(&k, &mut brep, &marked(vec![3], vec![5])).unwrap(),
+            Some(hit)
         );
 
         // Cancellation propagates immediately as Cancelled rather than Ok(None).
@@ -892,5 +1044,71 @@ mod tests {
             find_non_adjacent_crossing(&k, &mut brep, &SelfIntersectionProbeOptions::default())
                 .unwrap_err();
         assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
+    }
+
+    /// tangency-labs/solidcraft#42712: every try of a refused join asks this of the same bodies.
+    #[test]
+    fn an_answer_is_kept_for_exactly_that_body_and_never_from_a_stopped_search() {
+        let kept = |k: &Kernel| with_memo(k, |memo| memo.answers.len());
+        let options = SelfIntersectionProbeOptions::default();
+        let mut k = Kernel::default();
+        let (brep, faces) = crossing_planes(&mut k);
+        let copy = || brep.clone_for_trial_keeping_definitions().unwrap();
+
+        // Stopped after each number of polls until the search ends: a stop keeps nothing.
+        let mut polls = 0;
+        let first = loop {
+            k.set_cancel_token(crate::kernel::CancelToken::after_polls(polls));
+            match find_non_adjacent_crossing(&k, &mut copy(), &options) {
+                Err(e) => assert!(e.is_cancelled(), "{e}"),
+                Ok(found) if kept(&k) > 0 => break found,
+                Ok(_) => {}
+            }
+            assert_eq!(kept(&k), 0, "after {polls} polls");
+            polls += 1;
+        };
+        assert!(polls > 1);
+        k.cancel = None;
+        assert_eq!(first.unwrap().faces(), faces);
+
+        // A copy of the body has the same answer, and is not searched again.
+        let again = find_non_adjacent_crossing(&k, &mut copy(), &options).unwrap();
+        assert_eq!((again, kept(&k)), (first, 1));
+        // So has another way to read contacts: it is the operation's, not the body's.
+        k.set_contact_readings(crate::kernel::ContactReadings::default().along_all_over());
+        let again = find_non_adjacent_crossing(&k, &mut copy(), &options).unwrap();
+        assert_eq!((again, kept(&k)), (first, 1));
+
+        // A body that was changed is asked again: here its second face moved off the first.
+        let mut moved = copy();
+        let away = Plane::from_normal(Point3::new(0.0, 50.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        moved.face_mut(faces[1]).unwrap().surface = Some(Surface::from(away));
+        let moved = find_non_adjacent_crossing(&k, &mut moved, &options).unwrap();
+        assert_eq!((moved, kept(&k)), (None, 2));
+        // And so are other limits.
+        let capped = options.with_max_face_slot(Some(faces[1].index()));
+        let capped = find_non_adjacent_crossing(&k, &mut copy(), &capped).unwrap();
+        assert_eq!((capped, kept(&k)), (None, 3));
+    }
+
+    /// What is in doubt between two faces of one operand must not start another try of the
+    /// operation (tangency-labs/solidcraft#42712).
+    #[test]
+    fn a_question_about_one_body_leaves_the_operations_notes_alone() {
+        let k = Kernel::default();
+        let before = format!("{:?}", k.caches);
+        let (asking, ..) = k.asking_of_one_body();
+        let readings = asking.contact_readings();
+        readings.note(true);
+        assert!(readings.coincides_in_part());
+        readings.crossings().note();
+        readings.crossings().note_withheld(&[crate::kernel::Dip {
+            at: [0.0; 3],
+            middle: [0.0; 3],
+            tolerances: 1.0,
+        }]);
+        assert!(readings.along_in_part() && readings.others().next().is_some());
+        asking.caches.trace_ends.note_left_short();
+        assert_eq!(format!("{:?}", k.caches), before);
     }
 }

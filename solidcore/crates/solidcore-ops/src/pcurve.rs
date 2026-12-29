@@ -206,7 +206,7 @@ pub(crate) fn snap_trim_ends(record: &mut solidcore_record::brep::Brep) {
                 let Some(&[lo, hi]) = intervals.get(u.edge as usize) else {
                     continue;
                 };
-                match &mut u.pcurve {
+                match &mut *u.pcurve {
                     Curve2::Spline { knots, points } => {
                         snap_end_knots(knots, points, [lo, hi], ROUNDING);
                     }
@@ -310,6 +310,7 @@ pub struct TrimFace<'a> {
 
 /// A kernel that makes the pcurves of a face's uses that have no closed form, keeping the given
 /// ones: for each loop, every use's pcurve on its edge's interval in its curve's direction.
+/// A reader may ask for several faces' trims together, on threads its caller starts.
 pub trait Trims: Sync {
     /// The pcurves of every loop's uses.
     ///
@@ -419,7 +420,7 @@ fn sheet_trims(
                     let made = uses
                         .iter()
                         .find(|m| m.edge as usize == edge && m.forward == u.forward)
-                        .map(|m| m.pcurve.clone())
+                        .map(|m| (*m.pcurve).clone())
                         .ok_or("trim use lost")?;
                     // An edge that runs past its surface's patch is cut back to it: its pcurve is
                     // then of a part of the edge. The healed sheet's is the caller's to refuse.
@@ -463,7 +464,7 @@ fn trim_sheet(
         .iter()
         .map(|e| b::Edge {
             curve: e.curve.clone(),
-            nurbs: e.nurbs.cloned(),
+            nurbs: e.nurbs.cloned().map(Into::into),
             interval: e.interval,
             vertices: e.vertices,
             tolerance: e.tolerance,
@@ -502,7 +503,7 @@ fn trim_sheet(
             uses.push(OrientedEdge {
                 edge: u.edge,
                 forward: u.forward,
-                pcurve,
+                pcurve: pcurve.into(),
             });
         }
         loops.push(Loop::Edges { edges: uses });
@@ -536,7 +537,7 @@ fn trim_sheet(
         }],
         faces: vec![b::Face {
             surface: face.surface.clone(),
-            nurbs: face.nurbs.cloned(),
+            nurbs: face.nurbs.cloned().map(Into::into),
             domain: face.domain,
             loops,
         }],

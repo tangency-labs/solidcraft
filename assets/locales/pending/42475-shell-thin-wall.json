@@ -1,0 +1,23 @@
+{
+  "en": {
+    "diagnostic.shell_thin_beside_round": "the wall beside the round at {point} runs out thin toward the opening; direction Inside keeps it whole"
+  },
+  "de": {
+    "diagnostic.shell_thin_beside_round": "Die Wand neben der Verrundung bei {point} läuft zur Öffnung hin dünn aus; mit der Richtung „Innen“ bleibt sie vollständig"
+  },
+  "ar": {
+    "diagnostic.shell_thin_beside_round": "يترقق الجدار المجاور للتقويس عند {point} حتى ينتهي باتجاه الفتحة؛ والاتجاه «داخل» يبقيه كاملًا"
+  },
+  "he": {
+    "diagnostic.shell_thin_beside_round": "הדופן שליד עיגול הפינה ב-{point} הולכת ונעשית דקה לקראת הפתח; הכיוון \"בפנים\" שומר עליה שלמה"
+  },
+  "ja": {
+    "diagnostic.shell_thin_beside_round": "{point} のフィレットの横の壁は、開口部に向かって薄くなって消えます。方向を「内側」にすると壁全体が残ります"
+  },
+  "vi": {
+    "diagnostic.shell_thin_beside_round": "thành bên cạnh chỗ bo tròn tại {point} mỏng dần đến hết về phía lỗ mở; hướng Bên trong giữ thành nguyên vẹn"
+  },
+  "zh": {
+    "diagnostic.shell_thin_beside_round": "{point} 处圆角旁的壁朝开口方向逐渐变薄直至消失；方向选“内侧”可保持壁完整"
+  }
+}

@@ -395,16 +395,26 @@ pub(crate) struct ExactSketchCurves<'a> {
     segments: Vec<(&'a str, bool, Vec<Seg2>)>,
     /// Each free-form curve's id (ellipses, conics, splines) and its exact segments.
     free_form: Vec<(&'a str, Vec<Seg2>)>,
+    /// Whether a line merged into a segment that lies a hair off it is one of the segment's curves
+    /// ([`with_merged_lines`](Self::with_merged_lines)).
+    chords: bool,
 }
 
 impl<'a> ExactSketchCurves<'a> {
+    /// [`new`](Self::new), with the lines that lie a hair off a segment they are merged into, for
+    /// the sides of an extrusion (#35622): not in a sketch of an older design
+    /// ([`SolvedSketch::guessed_side_names`]).
+    pub(crate) fn with_merged_lines(sketch: &'a SolvedSketch) -> Self {
+        Self { chords: !sketch.guessed_side_names, ..Self::new(sketch) }
+    }
+
     /// Prepare only bounded analytic curves, once per certification pass. Point lookup
     /// and segment allocation must not be repeated for every generated face.
     pub(crate) fn new(sketch: &'a SolvedSketch) -> Self {
         let mut segments = Vec::new();
         let mut free_form = Vec::new();
         if sketch.sketch.curves.len() > 2000 {
-            return Self { segments, free_form };
+            return Self { segments, free_form, chords: false };
         }
         for (index, curve) in sketch.sketch.curves.iter().enumerate() {
             if !curve.construction
@@ -434,7 +444,7 @@ impl<'a> ExactSketchCurves<'a> {
             };
             segments.push((curve.id.as_str(), curve.link.is_some(), originals));
         }
-        Self { segments, free_form }
+        Self { segments, free_form, chords: false }
     }
 
     /// The one free-form sketch curve (an ellipse, conic or spline) a generated segment is a
@@ -541,33 +551,46 @@ impl ExactSketchCurves<'_> {
     /// were drawn over (four squares drawn edge to edge), or one a profile merged from collinear
     /// curves (the outline of several adjacent profiles extruded together), is drawn on all of
     /// them: the set is exact and fixed by the sketch, so its face is named by it (the first its
-    /// name, the others aliases) rather than not at all. Empty when it lies on none.
+    /// name, the others aliases) rather than not at all. A line merged into the segment that lies a
+    /// hair off it is one of them [where asked for](Self::with_merged_lines): the first line that
+    /// lies on it exactly is still the first, and where none does, the line at the segment's middle.
+    /// Empty when it lies on none.
     pub(crate) fn find_all_along(&self, generated: &Seg2) -> Vec<String> {
-        if let Some(id) = self.find_along(generated) {
+        // The one line that lies on the segment exactly can hold a part of it only, merged with others.
+        let one = if self.chords { self.find(generated) } else { self.find_along(generated) };
+        if let Some(id) = one {
             return vec![id];
         }
-        let runs_along = |original: &Seg2| {
+        let runs_along = |original: &Seg2, chords: bool| {
             if exact_segment_contains(original, generated) {
                 return true;
             }
             let (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) = (*original, *generated) else { return false };
             let direction = b - a;
             let scale = direction.len().max((d - c).len()).max(1.);
-            if direction.len() <= 1e-12
-                || direction.cross(c - a).abs() > 1e-10 * scale * scale
-                || direction.cross(d - a).abs() > 1e-10 * scale * scale
-            {
+            let on_line = direction.cross(c - a).abs() <= 1e-10 * scale * scale && direction.cross(d - a).abs() <= 1e-10 * scale * scale;
+            let merged = chords && cad_geom::numbered::merged_into_chord(a, b, c, d, 1e-6);
+            if direction.len() <= 1e-12 || !(on_line || merged) {
                 return false;
             }
             let (tc, td) = ((c - a).dot(direction) / direction.len2(), (d - a).dot(direction) / direction.len2());
             tc.min(td).max(0.) < tc.max(td).min(1.) - 1e-9
         };
         let pick = |linked: bool| -> Vec<String> {
-            self.segments
-                .iter()
-                .filter(|(_, l, originals)| *l == linked && originals.iter().any(runs_along))
-                .map(|(id, _, _)| (*id).to_owned())
-                .collect()
+            let on = |originals: &[Seg2], chords: bool| originals.iter().any(|original| runs_along(original, chords));
+            let mut found: Vec<_> = self.segments.iter().filter(|(_, l, originals)| *l == linked && on(originals, self.chords)).collect();
+            let first = found.iter().position(|(_, _, originals)| on(originals, false)).or_else(|| {
+                let Seg2::Line { a, b } = *generated else { return None };
+                let off = |originals: &[Seg2]| originals.iter().map(|o| o.distance_to((a + b) * 0.5)).fold(f64::INFINITY, f64::min);
+                // Of two lines that meet at the middle, the first in the sketch, not one by rounding.
+                let near = found.iter().map(|(_, _, originals)| off(originals)).fold(f64::INFINITY, f64::min) + 1e-6 * a.dist(b).max(1.);
+                found.iter().position(|(_, _, originals)| off(originals) <= near)
+            });
+            if let Some(first) = first {
+                let first = found.remove(first);
+                found.insert(0, first);
+            }
+            found.into_iter().map(|(id, _, _)| (*id).to_owned()).collect()
         };
         let drawn = pick(false);
         if drawn.is_empty() { pick(true) } else { drawn }
@@ -961,6 +984,8 @@ impl Document {
         // Bodies are named in today's form; a design saved before format 52 holds the older one.
         let name = &*crate::persistent_name::written_now(name);
         let names = crate::naming::names(body);
+        let today = names.with_same_meshes(name);
+        let name = today.as_deref().unwrap_or(name);
         // `face` is `name` itself or a piece of it (a piece of a piece, …). Compare the
         // identities in either saved spelling: 0.40 rc.3 wrote `blend:…`, now `blend(…)`.
         let piece_of = |face: &str| {
@@ -984,6 +1009,11 @@ impl Document {
                 .filter(|(_, info)| info.synonyms.iter().chain(&info.aliases).any(|other| crate::persistent_name::same_face(other, name)))
                 .map(|(index, _)| index)
                 .collect();
+        }
+        if indices.is_empty() {
+            // A rim of a converted sheet, or a face made on one, by the name builds up to 0.51.2
+            // gave it (#42684).
+            indices = (0..names.faces.len()).filter(|&i| crate::history_names::old_rim_name(&names, i).is_some_and(piece_of)).collect();
         }
         if indices.is_empty() {
             let pieces: Vec<usize> = (0..names.faces.len())
@@ -1107,6 +1137,7 @@ mod tests {
     fn solved(mut sketch: solidcraft_sketch::Sketch) -> SolvedSketch {
         let report = solidcraft_sketch::solve(&mut sketch);
         SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "sources".into(),
             plane: cad_values::Plane::XY,
@@ -1148,7 +1179,7 @@ mod tests {
         use Vec2;
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(2., 4.), p2: Vec2::new(6., -1.), p3: Vec2::new(8., 2.) };
         let trimmed = span.part(0.125, 0.875);
-        let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
+        let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], chords: false };
         assert_eq!(sources.find_free_form(&trimmed).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&trimmed.reversed()).as_deref(), Some("s1"));
         let Seg2::Cubic { p0, p1, p2, p3 } = trimmed else { panic!("a trimmed cubic remains cubic") };
@@ -1164,7 +1195,7 @@ mod tests {
         // x(t) = 3t(1-t) rounds to 0.75 at the trim. y(t) = 0.375t still separates it from t = 0.5.
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1., 0.125), p2: Vec2::new(1., 0.25), p3: Vec2::new(0., 0.375) };
         let piece = span.part(0.5 + 2_f64.det_powi(-30), 0.875);
-        let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
+        let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], chords: false };
         assert_eq!(sources.find_free_form(&piece).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&piece.reversed()).as_deref(), Some("s1"));
     }
@@ -1548,5 +1579,57 @@ mod tests {
         // output: the pick point (25, 0, 15) is about 40 units from this plane, not 5.
         let cert = doc.is_current_offset_face(body, idx, picked.origin);
         assert!(cert.is_none(), "non-offset face on same body must not get Lineage: {:?}", cert);
+    }
+
+    /// Two profiles side by side extruded together, whose bottoms are two lines the solver left
+    /// meeting about 3.8e-8 mm off straight under the line between them: the merged
+    /// outline makes them one bottom segment, which is still drawn on both lines, so the bottom
+    /// keeps its exact name `side:bottom_right` (alias `side:bottom_left`) instead of a name
+    /// guessed from its midpoint, which sits on the end of all three lines and so went to
+    /// `side:middle` or `side:bottom_right` by rounding (#35622).
+    #[test]
+    fn a_bottom_merged_from_two_lines_meeting_slightly_off_straight_keeps_its_exact_name() {
+        use crate::{PlaneRef, ProfileSel, SketchId};
+        use Vec2;
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let mut point = |x: f64, y: f64| sketch.add_point(Vec2::new(x, y), None).unwrap();
+        let (br, bm, bl) = (point(45., -43.94999999955), point(-2.8e-10, -43.949999961), point(-45., -43.9499999989));
+        let (tl, tm, tr) = (point(-45., 24.5), point(0., 24.5), point(45., 24.5));
+        for (a, b, id) in [
+            (br, bm, "bottom_right"),
+            (bl, bm, "bottom_left"),
+            (tm, bm, "middle"),
+            (br, tr, "right"),
+            (tr, tm, "top_right"),
+            (tm, tl, "top_left"),
+            (tl, bl, "left"),
+        ] {
+            sketch.add_line_pts(a, b, Some(id)).unwrap();
+        }
+        let mut doc = Document::new("kinked bottom");
+        let sk = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Sketch1")).unwrap();
+        doc.add_feature(
+            FeatureKind::Extrude {
+                sketch: SketchId(sk),
+                profiles: ProfileSel::All,
+                extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                target_features: Vec::new(),
+                thin: None,
+            },
+            Some("Extrude1"),
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let st = model.state();
+        assert_eq!(st.bodies.len(), 1);
+        let b = &st.bodies[0];
+        let bottom = b.body.face_at_point(Vec3::new(20., -43.95, 5.)).unwrap().expect("a face at the bottom");
+        let names = crate::naming::face_names(b);
+        assert!(names[bottom].ends_with(":side:bottom_right"), "{}", names[bottom]);
+        assert!(crate::naming::face_name_exact(b, bottom), "{} is guessed from geometry", names[bottom]);
     }
 }

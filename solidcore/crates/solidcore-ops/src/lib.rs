@@ -25,10 +25,8 @@
 //! The families: [`measure`] (mass properties, area, box, point class, gap samples, the picks'
 //! distances and normals), [`contact`] (whether bodies meet, their boundary distance),
 //! [`pick`] (the edge or vertex nearest a point), [`boolean`], [`stitch`], [`prism`] (planar
-//! region booleans and extrusion, prism sections),
-//! [`cell_grid`] (the cells of a grid over a profile), [`profile`] (line families clipped to a
-//! region), [`lines`] (where two lines come closest, where a line crosses a plane),
-//! [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
+//! region booleans and extrusion, prism sections), [`profile`] (line families clipped to a
+//! region), [`lines`] (where two lines come closest, where a line crosses a plane).
 //!
 //! Operations change the body they are given, as the kernel does. An application that keeps
 //! its input copies it first ([`Body::copy`]).
@@ -39,6 +37,7 @@
 pub mod affine;
 pub mod axial_section;
 pub mod bead;
+pub mod beside;
 pub mod blend;
 pub mod blend_definition;
 pub mod blend_surface;
@@ -115,8 +114,10 @@ pub mod measure;
 pub mod mesh_edit;
 pub mod mesh_fit;
 pub mod mid_joint;
+pub mod mid_outline;
 pub mod mid_sheet;
 pub mod morph;
+pub mod narrow_sides;
 pub mod net_sheet;
 pub mod network;
 pub mod offset;
@@ -142,6 +143,8 @@ pub use solidcore::attempts;
 pub use solidcore::eval::ray_spline;
 #[doc(hidden)]
 pub use solidcore::eval::ray_tensor;
+/// A display mesh thinned face by face within a bounded error.
+pub use solidcore::feature_simplify;
 /// The controls of a cage made symmetric, on the record's points.
 pub use solidcore::form_symmetry;
 pub mod record_check;
@@ -187,6 +190,7 @@ pub use blend::band_room;
 pub use blend::blend;
 pub use blend::blend_ordered;
 pub use blend::blend_ordered_with_turns;
+pub use blend::blend_over_holes;
 pub use blend::blend_with;
 pub use blend::blend_with_turns;
 pub use blend::candidate_under;
@@ -197,6 +201,7 @@ pub use blend::carry_on;
 pub use blend::carry_on_loop;
 pub use blend::chamfer_first_faces_ordered;
 pub use blend::chamfer_first_faces_steady_ordered;
+pub use blend::chamfer_reaches;
 pub use blend::chamfer_sides;
 pub use blend::chamfer_sides_facing;
 pub use blend::chamfer_sides_facing_each;
@@ -205,6 +210,7 @@ pub use blend::chamfer_sides_ordered;
 pub use blend::chamfer_sides_ordered_with;
 pub use blend::chamfer_sides_with;
 pub use blend::chamfer_size_estimate;
+pub use blend::chamfers_cut_past;
 pub use blend::edge_faces_along;
 pub use blend::edge_faces_along_ordered;
 pub use blend::edge_rides_left;
@@ -212,9 +218,11 @@ pub use blend::edges_kept;
 pub use blend::edges_share_wedge;
 pub use blend::fill_past_rim;
 pub use blend::fill_past_rim_ordered;
+pub use blend::fillet_measured_chain_from;
 pub use blend::fillet_variable;
 pub use blend::fillet_variable_chain_from;
 pub use blend::fillet_variable_chain_from_section;
+pub use blend::fillet_variable_chains_from;
 pub use blend::fillet_variable_from;
 pub use blend::fillet_variable_from_section;
 pub use blend::fillet_variable_from_with;
@@ -222,18 +230,26 @@ pub use blend::fillet_variable_ordered;
 pub use blend::fillet_variable_ordered_with;
 pub use blend::fillet_variable_with;
 pub use blend::fit_step;
+pub use blend::flares_run_on;
+pub use blend::hold_line_radii;
 pub use blend::largest_that_fits;
 pub use blend::largest_that_fits_near;
+pub use blend::lost_beside;
+pub use blend::may_have_cones;
 pub use blend::plane_face_survives;
 pub use blend::raised_ordered;
 pub use blend::rolled_off_other_face;
+pub use blend::rounds_rolled_past;
 pub use blend::run_on_turns_ordered;
 pub use blend::square_wall_refusals;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
-pub use blend::with_estimated_sizes;
+pub use blend::tangent_chains_with;
+pub use blend::then_at_end_rims;
+pub use blend::with_bores_unread;
 pub use blend::with_searched_sizes;
 pub use blend::with_voids_kept;
+pub use blend::BandFeatureKind;
 pub use blend::BandRoom;
 pub use blend::Blend;
 pub use blend::BlendOptions;
@@ -254,6 +270,9 @@ pub use blend::FitRefusal;
 pub use blend::FitSearch;
 pub use blend::Hole;
 pub use blend::HoleEdge;
+pub use blend::Lids;
+pub use blend::OverHoles;
+pub use blend::PastTurn;
 pub use blend::Raised;
 pub use blend::RimBound;
 pub use blend::Room;
@@ -264,6 +283,9 @@ pub use blend::StepFailure;
 pub use blend::Turn;
 pub use blend::FIT_CANDIDATES;
 pub use blend::{chamfers_as_before, ChamfersAsBeforeScope};
+pub use blend::{estimated_sizes, with_estimated_sizes};
+pub use blend::{no_other_run_ons, NoOtherRunOnsScope};
+pub use blend::{open_holes_ordered, OpenHole};
 pub use blend::{rim_chamfer_scales, with_rim_chamfers, RimChamfers};
 pub use body::backward_sheet_faces;
 pub use body::make_box;
@@ -284,6 +306,7 @@ pub use check::CheckReport;
 pub use contact::bodies_touch_along_line;
 pub use contact::flush_contact_points;
 pub use contact::Gap;
+pub use contact::TouchingFace;
 pub use error::EdgeCloses;
 pub use error::Error;
 pub use error::ErrorClass;
@@ -292,6 +315,7 @@ pub use error::FitKind;
 pub use error::OffsetRefusal;
 pub use error::OpenLoop;
 pub use error::RecordEntity;
+pub use error::RefusedAt;
 pub use error::Result;
 pub use error::RoomReason;
 pub use error::SolidTest;
@@ -307,6 +331,7 @@ pub use measure::point_displacement;
 pub use measure::point_distance;
 pub use measure::points_meet;
 pub use measure::unit_direction;
+pub use measure::BodyQueries;
 pub use measure::ClassifiedPoint;
 pub use measure::Distance;
 pub use measure::EdgeCurve;
