@@ -2796,6 +2796,54 @@ mod tests {
         }
     }
 
+    /// Which faces an edge separates is the body's topology, so the seams are the same on a body
+    /// without display triangles. A box's front face and a cylinder's wall are each named as a
+    /// blend between the bottom and the top: two seams, at height 0 and at the full height. The
+    /// box's two side edges are ends of the blend, and the wall's own seam bounds one face.
+    #[test]
+    fn blend_seams_do_not_need_the_display_mesh() {
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap();
+        let round = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4., 9.).unwrap();
+        let cases = [
+            (block, 6, 1., [Vec3::new(2., 0., 0.5), Vec3::new(2., 1., 0.), Vec3::new(2., 1., 1.)]),
+            (round, 3, 9., [Vec3::new(4., 0., 4.5), Vec3::new(1., 0., 0.), Vec3::new(1., 0., 9.)]),
+        ];
+        for (body, faces, height, points) in cases {
+            assert_eq!(body.face_count(), faces);
+            let [blend, bottom, top] = points.map(|p| body.face_at_point(p).unwrap().unwrap());
+            let mut names: Vec<String> = (0..faces).map(|f| format!("F2:side:l{f}")).collect();
+            names[blend] = "F5:blend(F2:bottom|F2:top)".into();
+            names[bottom] = "F2:bottom".into();
+            names[top] = "F2:top".into();
+            let mut body = ModelBody::new("Part".into(), body, 1);
+            body.names = NameCell::known(Arc::new(names));
+            let bare = body.clone().with_reference_mesh_for_test(Mesh::default());
+            for (what, body) in [("with triangles", &body), ("without triangles", &bare)] {
+                let seams = blend_seams(body);
+                assert!(seams.iter().all(|s| s.kind == BlendSeamKind::Contact && !s.corner), "{what}: {seams:?}");
+                let mut heights: Vec<f64> = seams
+                    .iter()
+                    .map(|s| {
+                        let curve = body.body.edge_curve(s.edge).unwrap();
+                        let [t0, t1] = curve.interval();
+                        let middle = curve.point(0.5 * (t0 + t1)).unwrap();
+                        assert!(body.body.point_lies_on_face(blend, middle, 1e-8).unwrap().is_some(), "{what}: {middle:?} is off the blend");
+                        middle.z
+                    })
+                    .collect();
+                heights.sort_by(f64::total_cmp);
+                assert_eq!(heights.len(), 2, "{what}: the blend's seams with the bottom and the top");
+                assert!(heights[0].abs() < 1e-8 && (heights[1] - height).abs() < 1e-8, "{what}: {heights:?}");
+            }
+        }
+        // A mesh body has no edges, whatever its one face is called.
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = solidcraft_kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]).unwrap();
+        let mut mesh = ModelBody::new("Scan".into(), mesh, 1);
+        mesh.names = NameCell::known(Arc::new(vec!["F5:blend(F2:bottom|F2:top)".into()]));
+        assert_eq!(blend_seams(&mesh), []);
+    }
+
     /// The `:blend` mark is the outer face's role. A name that holds a blend inside it (an inner
     /// face naming a blend) is not a blend face, and the edge it holds is not one it replaced.
     #[test]
