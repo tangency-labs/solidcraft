@@ -6848,6 +6848,7 @@ version = "0.77.0"
 dependencies = [
  "serde",
  "serde_json",
+ "solidcraft-format",
  "zip",
 ]
 

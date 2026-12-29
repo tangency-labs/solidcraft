@@ -19,10 +19,9 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use serde::Deserialize;
+use solidcraft_format::zip_list;
 
 mod model;
-#[path = "../../format/src/zip_list.rs"]
-mod zip_list;
 
 pub use model::{Grab, Matrices, Model, Orbit, Pan, Vertex, model};
 

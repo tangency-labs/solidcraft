@@ -1,7 +1,6 @@
 //! Checks a ZIP's list of entries (its central directory) from the records at the end of the file,
 //! before the `zip` crate reads the list. The container reader uses it, and so does
-//! `solidcraft-design-preview`, which includes this file: it is loaded by file managers and does
-//! without the rest of this crate.
+//! `solidcraft-design-preview`, so that a preview is read from the same files as a design.
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -21,9 +20,9 @@ const DAMAGED: &str = "damaged ZIP directory";
 const MAX_ENTRIES: usize = 65_534;
 
 /// How many entries the ZIP in `source` lists, at most `max_entries` and never more than
-/// [`MAX_ENTRIES`]. `Ok` means that `zip`, told that nothing is in front of the ZIP, reads this
+/// 65,534. `Ok` means that `zip`, told that nothing is in front of the ZIP, reads this
 /// list and no other one.
-pub(crate) fn listed<R: Read + Seek>(source: &mut R, max_entries: usize) -> Result<usize, String> {
+pub fn listed<R: Read + Seek>(source: &mut R, max_entries: usize) -> Result<usize, String> {
     let length = source.seek(SeekFrom::End(0)).map_err(text)?;
     let tail_start = length.saturating_sub(TAIL);
     let tail = bytes(source, tail_start, length - tail_start)?;
