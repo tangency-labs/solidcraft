@@ -1349,6 +1349,17 @@ fn move_sketches(s: &mut Session, p: &Value) -> Result<Value> {
     reply(MoveSketchesResult { sketches: ids, component: to, param_warnings: Vec::new() })
 }
 
+/// A copy a component pattern places beside its seed, as a refusal to move it on its own: the
+/// pattern would put it straight back. A copy a joint holds is the joint solve's to place.
+fn placed_by_pattern(s: &Session, id: u64, cmd: &str) -> Result<()> {
+    let Some(&seed) = s.doc.pattern_occurrence_seeds().get(&id).filter(|seed| **seed != id) else { return Ok(()) };
+    if s.doc.assembly.joints.iter().any(|j| j.uses_any_occurrence(&std::collections::BTreeSet::from([id]))) {
+        return Ok(());
+    }
+    let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
+    Err(bad(cmd, format!("{} is a copy a pattern places: move {} instead, or edit the pattern", name(id), name(seed))))
+}
+
 /// `occurrence.copy`: one more occurrence of a component, sharing its contents, placed from the
 /// occurrence given or the component's first: at that one's transform, a pending move included,
 /// or with `in_place` where it is in the world.
@@ -1558,6 +1569,7 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("{} is held in {name} by a rigid group: move {name}, or Unlock Contents (component.unlock) first", o.name)));
     }
     mirror::placed_by_mirror(s, id, cmd)?;
+    placed_by_pattern(s, id, cmd)?;
     if p.get("until_contact").is_some_and(|u| !u.is_null()) {
         return move_until_contact(s, p, id, cmd);
     }

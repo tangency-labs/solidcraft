@@ -429,6 +429,42 @@ fn asking_whether_bodies_are_shown_builds_nothing_while_no_body_is_hidden() {
     assert!(!s.body_visible(&name(&s, &[second])), "a hidden copy is still hidden");
 }
 
+/// A component pattern puts its copies back where it places them, so a move of one is refused
+/// rather than reported as made; its seed still moves, and the copies with it.
+#[test]
+fn a_pattern_copy_is_not_moved_on_its_own() {
+    let mut s = Session::default();
+    let (_, seed) = created(&mut s, "Pin");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}));
+    let copy = s.doc.occurrences.iter().find(|o| o.id != seed).unwrap().id;
+    let at = |s: &Session, id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform[3]).unwrap();
+    for capture in [true, false] {
+        let params = json!({"occurrence": copy, "translate": [0, 5, 0], "capture": capture});
+        let why = s.execute("occurrence.move", &params).unwrap_err().to_string();
+        assert!(why.contains("is a copy a pattern places: move Pin:1 instead"), "{why}");
+        assert_eq!(at(&s, copy)[1], 0.0);
+    }
+    for (cmd, params) in [
+        ("occurrence.drag", json!({"occurrence": copy, "at": [30, 0, 0], "point": [30, 5, 0]})),
+        ("occurrence.align", json!({"occurrences": [copy], "from": [30, 0, 0], "to": [30, 5, 0]})),
+    ] {
+        let why = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(why.contains("is a copy a pattern places: move Pin:1 instead"), "{cmd}: {why}");
+        assert_eq!(at(&s, copy)[1], 0.0);
+    }
+    // Chosen together with its seed, a copy goes where the seed takes it.
+    run(&mut s, "occurrence.align", json!({"occurrences": [seed, copy], "from": [0, 0, 0], "to": [0, 0, 7]}));
+    assert_eq!((at(&s, seed)[2], at(&s, copy)[2]), (7.0, 7.0));
+    run(&mut s, "occurrence.move", json!({"occurrence": seed, "translate": [0, 5, 0]}));
+    assert_eq!((at(&s, copy)[0], at(&s, copy)[1]), (30.0, 5.0));
+    // A placement the pattern didn't make still moves.
+    run(&mut s, "occurrence.copy", json!({"component": "Pin", "translate": [0, 50, 0]}));
+    let own = s.doc.occurrences.iter().map(|o| o.id).max().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": own, "translate": [0, 5, 0]}));
+}
+
 /// A copy of a placement is marked as its source is: a body hidden, locked or drawn see-through
 /// under the source is so under the copy (#25107 did the hide only).
 #[test]
