@@ -5714,7 +5714,7 @@ pub(crate) fn reaches(region: &Region2, band: &LapBand) -> Vec<(f64, f64)> {
 /// Why nothing bends on the sheet's edge at `p` (the body's coordinates) where the sheet closes a
 /// corner: the edge is there to see, but the wall beside it takes the room (#24682).
 pub(crate) fn no_room_in_corner(p: Vec3) -> DocError {
-    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
+    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first, or pick another edge of this wall, such as its top";
     DocError::Invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) {why}", p.x, p.y, p.z))
 }
 

@@ -4956,7 +4956,7 @@ fn a_flange_on_a_wall_that_closes_a_corner_says_why_it_is_refused() {
         run(&mut s, "sheet.flange", json!({"edges": [[100, 40, 2.5]], "height": 40, "start_setback": set_back}));
         s
     };
-    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
+    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first, or pick another edge of this wall, such as its top";
     let mut s = walls(0.0);
     let before = volume(&mut s);
     let body = s.model.state().surface_sheets[0].body.to_string();
@@ -4984,7 +4984,7 @@ fn a_flange_on_a_wall_that_closes_a_corner_says_why_it_is_refused() {
 /// the same there as an edge flange, with the body named and without.
 #[test]
 fn the_edge_under_a_wall_past_its_bends_end_in_a_closed_corner_says_why_it_is_refused() {
-    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
+    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first, or pick another edge of this wall, such as its top";
     let mid = 4.0 - (2.0 - 2f64.sqrt()) / 2.0;
     for beside in [30.0, 60.0] {
         let mut s = Session::default();
