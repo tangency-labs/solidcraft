@@ -9397,6 +9397,104 @@ fn a_mirrored_ellipse_follows_the_minor_radius_of_its_source() {
     assert!(centre(&copy).dist(Vec2::new(-20.0, 10.0)) < 1e-6, "still mirrored: {:?}", centre(&copy));
 }
 
+#[test]
+fn dragging_a_mirrored_conic_reshapes_both_sides_alike() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    let source = sketch(&s).curves[0].id.clone();
+    let copy = run(&mut s, "sketch.mirror", json!({"entities": [source.clone()], "line": "ax"}))["curves"][0].as_str().unwrap().to_string();
+    let rho = |s: &Session, id: &str| match sketch(s).curves[sketch(s).curve_index(id).unwrap()].kind {
+        CurveKind::Conic { rho, .. } => rho,
+        _ => panic!("{id} is not a conic"),
+    };
+    // At x = 20 the curve's middle is at height 20 * rho.
+    for (grabbed, x, to) in [(&source, 20.0, 14.0), (&copy, -20.0, 6.0)] {
+        let from = 20.0 * rho(&s, grabbed);
+        run(&mut s, "sketch.drag", json!({"entity": grabbed, "from": [x, from], "to": [x, to]}));
+        assert!((rho(&s, grabbed) - to / 20.0).abs() < 1e-6, "{grabbed}: {}", rho(&s, grabbed));
+        assert!((rho(&s, &source) - rho(&s, &copy)).abs() < 1e-9, "mirrored: {} {}", rho(&s, &source), rho(&s, &copy));
+    }
+}
+
+/// The copy of a conic that is fixed or projected keeps its shape too: a drag moves neither.
+#[test]
+fn dragging_the_copy_of_a_locked_conic_reshapes_neither() {
+    let conic = json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false});
+    let mut fixed = new_sketch();
+    run(&mut fixed, "sketch.conic", conic.clone());
+    let source = sketch(&fixed).curves[0].id.clone();
+    run(&mut fixed, "sketch.constraint.fix", json!({"entity": source, "fixed": true}));
+    let mut projected = new_sketch();
+    run(&mut projected, "sketch.conic", conic);
+    let source = sketch(&projected).curves[0].id.clone();
+    run(&mut projected, "sketch.finish", json!({}));
+    run(&mut projected, "sketch.create", json!({"plane": "XY", "offset": 5}));
+    run(&mut projected, "sketch.project", json!({"refs": [{"sketch": 1, "curve": source}]}));
+    for (case, mut s) in [("fixed", fixed), ("projected", projected)] {
+        run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+        let source = sketch(&s).curves[0].id.clone();
+        let copy = run(&mut s, "sketch.mirror", json!({"entities": [source], "line": "ax"}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.drag", json!({"entity": copy, "from": [-20, 10], "to": [-20, 6]}));
+        for id in [&source, &copy] {
+            let CurveKind::Conic { rho, .. } = sketch(&s).curves[sketch(&s).curve_index(id).unwrap()].kind else {
+                panic!("{case}: {id} is not a conic")
+            };
+            assert!((rho - 0.5).abs() < 1e-9, "{case}: {id} has {rho}");
+        }
+    }
+}
+
+/// Drags the middle of a conic (chord on y = 0, apex at height 20) from `rho` `from` to `to`.
+fn drag_rho(s: &mut Session, id: &str, x: f64, from: f64, to: f64) {
+    run(s, "sketch.drag", json!({"entity": id, "from": [x, 20.0 * from], "to": [x, 20.0 * to]}));
+}
+
+fn rhos(s: &Session, ids: &[&str]) -> Vec<f64> {
+    let sk = sketch(s);
+    let rho = |id: &&str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+        CurveKind::Conic { rho, .. } => (rho * 1e6).round() / 1e6,
+        _ => panic!("{id} is not a conic"),
+    };
+    ids.iter().map(rho).collect()
+}
+
+/// Two conics on the same points are no images of each other, whatever else is mirrored.
+#[test]
+fn dragging_one_of_two_conics_on_the_same_points_leaves_the_other() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false}));
+    let sk = sketch(&s);
+    let CurveKind::Conic { a, b, apex, .. } = sk.curves[0].kind else { panic!("a conic") };
+    let id = |p: usize| sk.points[p].id.clone();
+    run(&mut s, "sketch.conic", json!({"start": id(a), "apex": id(apex), "end": id(b), "rho": 0.3, "connect": false}));
+    let ids: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 20], "radius": 3}));
+    let circle = sketch(&s).curves.last().unwrap().id.clone();
+    run(&mut s, "sketch.mirror", json!({"entities": [circle], "line": "ax"}));
+    drag_rho(&mut s, &ids[0], 20.0, 0.5, 0.7);
+    assert_eq!(rhos(&s, &[&ids[0], &ids[1]]), [0.7, 0.3]);
+}
+
+/// A pattern's copy has its seed's shape, so neither it nor its mirror image is reshaped alone.
+#[test]
+fn dragging_a_patterned_conic_keeps_its_mirror_image_alike() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false}));
+    let seed = sketch(&s).curves[0].id.clone();
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 2, "spacing": 40}));
+    let copy = sketch(&s).patterns[0].instances[0].curves[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    let image = run(&mut s, "sketch.mirror", json!({"entities": [copy], "line": "ax"}))["curves"][0].as_str().unwrap().to_string();
+    drag_rho(&mut s, &copy, 60.0, 0.5, 0.7);
+    let first = rhos(&s, &[&seed, &copy, &image]);
+    let at = first[2];
+    drag_rho(&mut s, &image, -60.0, at, 0.3);
+    assert_eq!(first, [0.5; 3]);
+    assert_eq!(rhos(&s, &[&seed, &copy, &image]), [0.5; 3]);
+}
+
 /// #24228: a curve listed twice is mirrored once, and each copy is tied to its own source. The
 /// copies came one per curve but were paired with the list by position, so with `e1` twice the
 /// circle's copy was made equal to the ellipse.
@@ -13348,6 +13446,45 @@ fn features_follow_pieces_of_reversed_free_form_closed_and_path_trimmed_curves()
         assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{name}: {report}");
         let now = size(&s);
         assert!((now - whole * share).abs() < 0.01 * whole, "{name}: {now} of {whole}");
+    }
+}
+
+/// One Trim stroke cuts a spline where another line crosses it and then takes away both pieces.
+/// Each feature that lists the spline says it is missing, as after Delete: Surface Trim and Surface
+/// Loft used every other curve of the sketch instead (#42923), and a wall lost a stretch, without
+/// a message.
+#[test]
+fn a_curve_one_trim_stroke_takes_away_whole_is_missing_for_its_features() {
+    let trim = json!({"body": "Sheet", "curves": {"sketch": "Curve", "curves": ["s1"]}, "keep": [5, 10, 0]});
+    let loft = json!({"sections": [{"sketch": "Curve", "curves": ["s1"]}, {"sketch": "Top", "curves": ["t"]}], "body_name": "Skin"});
+    let wall = json!({"sketch": "Curve", "curves": ["s1", "next"], "distance": 5, "body_name": "Wall"});
+    for (feature, params) in [("surface.trim", trim), ("surface.loft", loft), ("surface.extrude", wall)] {
+        let error = |command: &str, args: Value| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Up"}));
+            run(&mut s, "sketch.create", json!({"plane": "Up", "name": "Top"}));
+            run(&mut s, "sketch.line", json!({"points": [[30, -5], [30, 25]], "ids": ["t"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+            let made = run(&mut s, "sketch.spline.fit_point", json!({"points": [[30, -5], [30, 5], [30, 15], [30, 25]]}));
+            assert_eq!(made["curves"], json!(["s1"]), "{made}");
+            run(&mut s, "sketch.line", json!({"points": [[24, -5], [34, 25]], "ids": ["cutter"]}));
+            run(&mut s, "sketch.line", json!({"points": [[30, 25], [30, 35]], "ids": ["next"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, feature, params.clone());
+            run(&mut s, "sketch.edit", json!({"sketch": "Curve"}));
+            run(&mut s, command, args);
+            run(&mut s, "sketch.finish", json!({}));
+            let report = run(&mut s, "document.inspect", json!({"measure": false}));
+            report["timeline"].as_array().unwrap().last().unwrap()["error"].as_str().unwrap_or_default().to_string()
+        };
+        let trimmed = error("sketch.trim.path", json!({"points": [[29, 0], [35, 0], [35, 30], [29, 30], [29, 20], [31, 20]]}));
+        assert!(trimmed.contains("unknown curve `s1`"), "{feature}: `{trimmed}`");
+        assert_eq!(trimmed, error("sketch.delete", json!({"entities": ["s1"]})), "{feature}");
     }
 }
 
