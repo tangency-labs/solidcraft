@@ -565,6 +565,7 @@ pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
 mod ui_kit_guard_tests;
 pub(crate) mod undo_merge;
+mod undo_message;
 pub mod update;
 #[cfg(feature = "usage-stats")]
 pub mod usage_stats;
@@ -2732,6 +2733,7 @@ impl SolveApp {
         }
         let params = if matches!(id, "render.start" | "render.preflight") { render_workspace::light::filter_request(self, params)? } else { params };
         let selected_before = self.session.selection.clone();
+        let before_undo = undo_message::Before::command(self, id);
         // File commands may also arrive through shortcuts, scripts, or the control
         // channel. Protect every open tab here, including after asynchronous pickers.
         let removes_open_file = matches!(id, "file.move" | "file.trash")
@@ -2771,7 +2773,11 @@ impl SolveApp {
             }
             reply
         });
-        self.after_command(id, &params, revision, selected_before, r)
+        let done = self.after_command(id, &params, revision, selected_before, r);
+        if let (Some(before), Ok(reply)) = (before_undo, &done) {
+            before.say(self, reply);
+        }
+        done
     }
 
     /// Commit already prepared rendering through the same window post-hooks,

@@ -1,0 +1,254 @@
+{
+  "ar": {
+    "ui.redo_done": "تمت الإعادة: {action}",
+    "ui.redo_done_sketch": "تمت الإعادة: {action} ({sketch})",
+    "ui.undo_done": "تم التراجع: {action}",
+    "ui.undo_done_sketch": "تم التراجع: {action} ({sketch})"
+  },
+  "bg": {
+    "ui.redo_done": "Повторено: {action}",
+    "ui.redo_done_sketch": "Повторено: {action} ({sketch})",
+    "ui.undo_done": "Отменено: {action}",
+    "ui.undo_done_sketch": "Отменено: {action} ({sketch})"
+  },
+  "bs": {
+    "ui.redo_done": "Ponovljeno: {action}",
+    "ui.redo_done_sketch": "Ponovljeno: {action} ({sketch})",
+    "ui.undo_done": "Poništeno: {action}",
+    "ui.undo_done_sketch": "Poništeno: {action} ({sketch})"
+  },
+  "ca": {
+    "ui.redo_done": "Refet: {action}",
+    "ui.redo_done_sketch": "Refet: {action} ({sketch})",
+    "ui.undo_done": "Desfet: {action}",
+    "ui.undo_done_sketch": "Desfet: {action} ({sketch})"
+  },
+  "cs": {
+    "ui.redo_done": "Znovu provedeno: {action}",
+    "ui.redo_done_sketch": "Znovu provedeno: {action} ({sketch})",
+    "ui.undo_done": "Vráceno: {action}",
+    "ui.undo_done_sketch": "Vráceno: {action} ({sketch})"
+  },
+  "da": {
+    "ui.redo_done": "Gentaget: {action}",
+    "ui.redo_done_sketch": "Gentaget: {action} ({sketch})",
+    "ui.undo_done": "Fortrudt: {action}",
+    "ui.undo_done_sketch": "Fortrudt: {action} ({sketch})"
+  },
+  "de": {
+    "ui.redo_done": "Wiederholt: {action}",
+    "ui.redo_done_sketch": "Wiederholt: {action} ({sketch})",
+    "ui.undo_done": "Rückgängig: {action}",
+    "ui.undo_done_sketch": "Rückgängig: {action} ({sketch})"
+  },
+  "el": {
+    "ui.redo_done": "Ακυρώθηκε η αναίρεση: {action}",
+    "ui.redo_done_sketch": "Ακυρώθηκε η αναίρεση: {action} ({sketch})",
+    "ui.undo_done": "Αναιρέθηκε: {action}",
+    "ui.undo_done_sketch": "Αναιρέθηκε: {action} ({sketch})"
+  },
+  "en": {
+    "ui.redo_done": "Redone: {action}",
+    "ui.redo_done_sketch": "Redone: {action} ({sketch})",
+    "ui.undo_done": "Undone: {action}",
+    "ui.undo_done_sketch": "Undone: {action} ({sketch})"
+  },
+  "es": {
+    "ui.redo_done": "Rehecho: {action}",
+    "ui.redo_done_sketch": "Rehecho: {action} ({sketch})",
+    "ui.undo_done": "Deshecho: {action}",
+    "ui.undo_done_sketch": "Deshecho: {action} ({sketch})"
+  },
+  "eu": {
+    "ui.redo_done": "Berreginda: {action}",
+    "ui.redo_done_sketch": "Berreginda: {action} ({sketch})",
+    "ui.undo_done": "Deseginda: {action}",
+    "ui.undo_done_sketch": "Deseginda: {action} ({sketch})"
+  },
+  "fa": {
+    "ui.redo_done": "ازنو انجام شد: {action}",
+    "ui.redo_done_sketch": "ازنو انجام شد: {action} ({sketch})",
+    "ui.undo_done": "واگردانی شد: {action}",
+    "ui.undo_done_sketch": "واگردانی شد: {action} ({sketch})"
+  },
+  "fi": {
+    "ui.redo_done": "Tehty uudelleen: {action}",
+    "ui.redo_done_sketch": "Tehty uudelleen: {action} ({sketch})",
+    "ui.undo_done": "Kumottu: {action}",
+    "ui.undo_done_sketch": "Kumottu: {action} ({sketch})"
+  },
+  "fr": {
+    "ui.redo_done": "Rétabli : {action}",
+    "ui.redo_done_sketch": "Rétabli : {action} ({sketch})",
+    "ui.undo_done": "Annulé : {action}",
+    "ui.undo_done_sketch": "Annulé : {action} ({sketch})"
+  },
+  "gl": {
+    "ui.redo_done": "Refeito: {action}",
+    "ui.redo_done_sketch": "Refeito: {action} ({sketch})",
+    "ui.undo_done": "Desfeito: {action}",
+    "ui.undo_done_sketch": "Desfeito: {action} ({sketch})"
+  },
+  "he": {
+    "ui.redo_done": "בוצע מחדש: {action}",
+    "ui.redo_done_sketch": "בוצע מחדש: {action} ({sketch})",
+    "ui.undo_done": "בוטל: {action}",
+    "ui.undo_done_sketch": "בוטל: {action} ({sketch})"
+  },
+  "hi": {
+    "ui.redo_done": "फिर से किया गया: {action}",
+    "ui.redo_done_sketch": "फिर से किया गया: {action} ({sketch})",
+    "ui.undo_done": "पूर्ववत किया गया: {action}",
+    "ui.undo_done_sketch": "पूर्ववत किया गया: {action} ({sketch})"
+  },
+  "hr": {
+    "ui.redo_done": "Ponovljeno: {action}",
+    "ui.redo_done_sketch": "Ponovljeno: {action} ({sketch})",
+    "ui.undo_done": "Poništeno: {action}",
+    "ui.undo_done_sketch": "Poništeno: {action} ({sketch})"
+  },
+  "hu": {
+    "ui.redo_done": "Ismét végrehajtva: {action}",
+    "ui.redo_done_sketch": "Ismét végrehajtva: {action} ({sketch})",
+    "ui.undo_done": "Visszavonva: {action}",
+    "ui.undo_done_sketch": "Visszavonva: {action} ({sketch})"
+  },
+  "id": {
+    "ui.redo_done": "Diulangi: {action}",
+    "ui.redo_done_sketch": "Diulangi: {action} ({sketch})",
+    "ui.undo_done": "Diurungkan: {action}",
+    "ui.undo_done_sketch": "Diurungkan: {action} ({sketch})"
+  },
+  "it": {
+    "ui.redo_done": "Ripetuto: {action}",
+    "ui.redo_done_sketch": "Ripetuto: {action} ({sketch})",
+    "ui.undo_done": "Annullato: {action}",
+    "ui.undo_done_sketch": "Annullato: {action} ({sketch})"
+  },
+  "ja": {
+    "ui.redo_done": "やり直しました: {action}",
+    "ui.redo_done_sketch": "やり直しました: {action}（{sketch}）",
+    "ui.undo_done": "元に戻しました: {action}",
+    "ui.undo_done_sketch": "元に戻しました: {action}（{sketch}）"
+  },
+  "ka": {
+    "ui.redo_done": "ხელახლა შესრულებულია: {action}",
+    "ui.redo_done_sketch": "ხელახლა შესრულებულია: {action} ({sketch})",
+    "ui.undo_done": "დაბრუნებულია: {action}",
+    "ui.undo_done_sketch": "დაბრუნებულია: {action} ({sketch})"
+  },
+  "ko": {
+    "ui.redo_done": "다시 실행됨: {action}",
+    "ui.redo_done_sketch": "다시 실행됨: {action} ({sketch})",
+    "ui.undo_done": "실행 취소됨: {action}",
+    "ui.undo_done_sketch": "실행 취소됨: {action} ({sketch})"
+  },
+  "lo": {
+    "ui.redo_done": "ເຮັດຄືນແລ້ວ: {action}",
+    "ui.redo_done_sketch": "ເຮັດຄືນແລ້ວ: {action} ({sketch})",
+    "ui.undo_done": "ຍົກເລີກແລ້ວ: {action}",
+    "ui.undo_done_sketch": "ຍົກເລີກແລ້ວ: {action} ({sketch})"
+  },
+  "lv": {
+    "ui.redo_done": "Atkārtots: {action}",
+    "ui.redo_done_sketch": "Atkārtots: {action} ({sketch})",
+    "ui.undo_done": "Atsaukts: {action}",
+    "ui.undo_done_sketch": "Atsaukts: {action} ({sketch})"
+  },
+  "ms": {
+    "ui.redo_done": "Dibuat semula: {action}",
+    "ui.redo_done_sketch": "Dibuat semula: {action} ({sketch})",
+    "ui.undo_done": "Dibuat asal: {action}",
+    "ui.undo_done_sketch": "Dibuat asal: {action} ({sketch})"
+  },
+  "nb": {
+    "ui.redo_done": "Gjort om: {action}",
+    "ui.redo_done_sketch": "Gjort om: {action} ({sketch})",
+    "ui.undo_done": "Angret: {action}",
+    "ui.undo_done_sketch": "Angret: {action} ({sketch})"
+  },
+  "nl": {
+    "ui.redo_done": "Opnieuw uitgevoerd: {action}",
+    "ui.redo_done_sketch": "Opnieuw uitgevoerd: {action} ({sketch})",
+    "ui.undo_done": "Ongedaan gemaakt: {action}",
+    "ui.undo_done_sketch": "Ongedaan gemaakt: {action} ({sketch})"
+  },
+  "pl": {
+    "ui.redo_done": "Ponowiono: {action}",
+    "ui.redo_done_sketch": "Ponowiono: {action} ({sketch})",
+    "ui.undo_done": "Cofnięto: {action}",
+    "ui.undo_done_sketch": "Cofnięto: {action} ({sketch})"
+  },
+  "pt-BR": {
+    "ui.redo_done": "Refeito: {action}",
+    "ui.redo_done_sketch": "Refeito: {action} ({sketch})",
+    "ui.undo_done": "Desfeito: {action}",
+    "ui.undo_done_sketch": "Desfeito: {action} ({sketch})"
+  },
+  "pt-PT": {
+    "ui.redo_done": "Refeito: {action}",
+    "ui.redo_done_sketch": "Refeito: {action} ({sketch})",
+    "ui.undo_done": "Anulado: {action}",
+    "ui.undo_done_sketch": "Anulado: {action} ({sketch})"
+  },
+  "ro": {
+    "ui.redo_done": "Refăcut: {action}",
+    "ui.redo_done_sketch": "Refăcut: {action} ({sketch})",
+    "ui.undo_done": "Anulat: {action}",
+    "ui.undo_done_sketch": "Anulat: {action} ({sketch})"
+  },
+  "ru": {
+    "ui.redo_done": "Повторено: {action}",
+    "ui.redo_done_sketch": "Повторено: {action} ({sketch})",
+    "ui.undo_done": "Отменено: {action}",
+    "ui.undo_done_sketch": "Отменено: {action} ({sketch})"
+  },
+  "sk": {
+    "ui.redo_done": "Vykonané znova: {action}",
+    "ui.redo_done_sketch": "Vykonané znova: {action} ({sketch})",
+    "ui.undo_done": "Vrátené späť: {action}",
+    "ui.undo_done_sketch": "Vrátené späť: {action} ({sketch})"
+  },
+  "sr": {
+    "ui.redo_done": "Поновљено: {action}",
+    "ui.redo_done_sketch": "Поновљено: {action} ({sketch})",
+    "ui.undo_done": "Поништено: {action}",
+    "ui.undo_done_sketch": "Поништено: {action} ({sketch})"
+  },
+  "sv": {
+    "ui.redo_done": "Gjort om: {action}",
+    "ui.redo_done_sketch": "Gjort om: {action} ({sketch})",
+    "ui.undo_done": "Ångrat: {action}",
+    "ui.undo_done_sketch": "Ångrat: {action} ({sketch})"
+  },
+  "tr": {
+    "ui.redo_done": "Yinelendi: {action}",
+    "ui.redo_done_sketch": "Yinelendi: {action} ({sketch})",
+    "ui.undo_done": "Geri alındı: {action}",
+    "ui.undo_done_sketch": "Geri alındı: {action} ({sketch})"
+  },
+  "uk": {
+    "ui.redo_done": "Повторено: {action}",
+    "ui.redo_done_sketch": "Повторено: {action} ({sketch})",
+    "ui.undo_done": "Скасовано: {action}",
+    "ui.undo_done_sketch": "Скасовано: {action} ({sketch})"
+  },
+  "vi": {
+    "ui.redo_done": "Đã làm lại: {action}",
+    "ui.redo_done_sketch": "Đã làm lại: {action} ({sketch})",
+    "ui.undo_done": "Đã hoàn tác: {action}",
+    "ui.undo_done_sketch": "Đã hoàn tác: {action} ({sketch})"
+  },
+  "zh": {
+    "ui.redo_done": "已重做：{action}",
+    "ui.redo_done_sketch": "已重做：{action}（{sketch}）",
+    "ui.undo_done": "已撤销：{action}",
+    "ui.undo_done_sketch": "已撤销：{action}（{sketch}）"
+  },
+  "zh-TW": {
+    "ui.redo_done": "已重做：{action}",
+    "ui.redo_done_sketch": "已重做：{action}（{sketch}）",
+    "ui.undo_done": "已復原：{action}",
+    "ui.undo_done_sketch": "已復原：{action}（{sketch}）"
+  }
+}

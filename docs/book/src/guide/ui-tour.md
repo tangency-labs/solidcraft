@@ -85,7 +85,9 @@ files.
 
 ## A few more things worth knowing
 
-- **Undo** is in the title bar, next to the File menu.
+- **Undo** is in the title bar, next to the File menu. After each Undo and Redo, a short message in
+  the view names the step. If the step changed one sketch, it names that too, so you can tell what
+  changed when the sketch is hidden.
 - **Command search**: press **S** anywhere and type part of a command's name, such as "fillet",
   then press Enter. It is often quicker than finding the button.
 - **To pick something hidden behind something else**, hold the left button still for half a
