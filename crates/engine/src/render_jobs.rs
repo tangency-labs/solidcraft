@@ -887,13 +887,42 @@ mod displayed_result_tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn native_batch_saved_settings_oversized_second_shot_retires_plan_and_keeps_first_result() {
-        use crate::render_preparation::batch;
+        check_limited_native_batch(false);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_batch_outputs_count_repeated_names_and_retain_first_result_on_later_host_limit() {
+        check_limited_native_batch(true);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_for_batch_release(handle: &JobHandle) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !handle.work_released() {
+            assert!(std::time::Instant::now() < deadline, "batch work did not retire");
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn limited_batch_host(first_step: Option<std::sync::mpsc::SyncSender<()>>) -> solidcraft_render::job::ImageHost {
         use solidcraft_render::{EXPERIMENTAL_WAVEFRONT_V2_ID, ExecutorId, ProductScene, RenderFeature, RenderMode, job};
-        use std::time::{Duration, Instant};
 
         // Protocol fixture only. Exercise the real saved-job lowering and host
         // limits with a tiny CPU-encoded result and no graphics device.
-        struct Limited;
+        struct Limited(std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>);
+        struct Pending(job::CancelToken, Option<std::sync::mpsc::SyncSender<()>>);
+        impl job::ImageWork for Pending {
+            fn step(&mut self, _: usize) -> job::Result<job::TaskPoll> {
+                self.0.check()?;
+                if let Some(ready) = self.1.take() {
+                    ready.send(()).unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                Ok(job::TaskPoll::Pending(job::Progress { phase: Phase::Running, done: 0, total: 1 }))
+            }
+        }
         impl job::ImageExecutor for Limited {
             fn descriptor(&self) -> job::Result<ExecutorDescriptor> {
                 let mut descriptor = CpuHost::cooperative().descriptor()?;
@@ -914,17 +943,32 @@ mod displayed_result_tests {
                 cancel: job::CancelToken,
             ) -> job::Result<Box<dyn job::ImageWork>> {
                 assert_eq!((request.width, request.height), (8, 8));
+                if let Some(ready) = self.0.lock().unwrap().take() {
+                    return Ok(Box::new(Pending(cancel, Some(ready))));
+                }
                 Ok(Box::new(job::PngTask::new(&request, [20, 40, 60, 255].repeat(64), cancel)?))
             }
         }
 
+        job::ImageHost::with_executor(Arc::new(Limited(std::sync::Mutex::new(first_step)))).unwrap()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_limited_native_batch(outputs: bool) {
+        use crate::render_preparation::batch;
+        use solidcraft_render::job;
+        use std::time::Duration;
+
         let mut s = crate::Session::default();
         s.set_render_job_host(Some(CpuHost::cooperative())).unwrap();
         s.execute("solid.box", &json!({"length":10,"width":20,"height":3})).unwrap();
-        let host = job::ImageHost::with_executor(Arc::new(Limited)).unwrap();
+        let host = limited_batch_host(None);
         s.register_render_job_host(host.clone()).unwrap();
         let limit = host.descriptor().unwrap().limits.max_dimension;
         for (name, width) in [("A", 8), ("B", limit + 1)] {
+            if outputs && name == "B" {
+                continue;
+            }
             s.execute(
                 "render.settings.set",
                 &json!({"name":name,"set":{"mode":"final","width":width,"height":8,
@@ -934,15 +978,22 @@ mod displayed_result_tests {
         }
         let doc = s.doc.clone();
         let history = (s.revision, s.undo.len(), s.redo.len(), s.is_dirty());
-        let (plan, first) = first_native_plan(&mut s, json!({"saved_settings":true}));
+        let input = if outputs {
+            for invalid in [json!(null), json!([]), json!(vec![json!({}); 9])] {
+                let mut params = Some(json!({"outputs":invalid}));
+                assert!(batch::claim(&mut s, &mut params, &mut None, job::CancelToken::default()).is_err());
+                assert!(params.is_some());
+                s.render_batch_ready().unwrap();
+            }
+            json!({"outputs":[{"shot":"A","width":8,"height":8},{"shot":"A","width":limit+1,"height":8}]})
+        } else {
+            json!({"saved_settings":true})
+        };
+        let (plan, first) = first_native_plan(&mut s, input);
         let handle = s.render_job_handle(first).unwrap();
         let timeout = Duration::from_secs(30);
         assert_eq!(handle.wait_timeout(timeout).unwrap().progress.phase, Phase::Completed);
-        let deadline = Instant::now() + timeout;
-        while !handle.work_released() {
-            assert!(Instant::now() < deadline, "first shot did not retire");
-            std::thread::yield_now();
-        }
+        wait_for_batch_release(&handle);
         let png = handle.frame().unwrap().unwrap().png().to_vec();
         let bytes = plan.retained_bytes();
         let held = host.admitted_bytes();
@@ -966,6 +1017,120 @@ mod displayed_result_tests {
         assert!(Arc::ptr_eq(&doc, &s.doc));
         assert_eq!(history, (s.revision, s.undo.len(), s.redo.len(), s.is_dirty()));
         s.render_batch_ready().unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_batch_outputs_retry_after_missing_host_and_running_cancel_keeps_eight_distinct_jobs() {
+        use crate::render_preparation::batch;
+        use std::time::Duration;
+
+        let mut s = crate::Session::default();
+        s.set_render_job_host(Some(CpuHost::cooperative())).unwrap();
+        s.execute("solid.box", &json!({"length":10,"width":20,"height":3})).unwrap();
+        let setup = json!({"mode":"final","width":16,"height":16,"job":{"method":"gpu_path","options":{"samples":1,"max_depth":2}}});
+        s.execute("render.settings.set", &json!({"name":"A","set":setup})).unwrap();
+        let snapshot = s.doc.clone();
+        let revision = s.revision;
+        let history = (s.undo.len(), s.redo.len(), s.is_dirty());
+        let row = json!({"shot":"A","width":8,"height":8});
+        let input = json!({"outputs":vec![row;8]});
+        let claim = |s: &mut crate::Session| batch::claim(s, &mut Some(input.clone()), &mut None, Default::default()).unwrap();
+
+        // A CPU host cannot silently replace the requested final executor.
+        let preflight = json!({"setup":"A","experimental_executor":"wavefront_v2"});
+        let error = s.execute("render.preflight", &preflight).unwrap_err().to_string();
+        assert!(error.contains("experimental Wavefront V2 image executor is not installed"), "{error}");
+        native_batch_roundtrip(claim(&mut s), |out| {
+            let error = batch::finish_retained(&mut s, out).unwrap_err().to_string();
+            assert!(error.contains("experimental Wavefront V2 image executor is not installed"), "{error}");
+            assert!(batch::take_plan(out).is_err());
+        });
+        s.render_batch_ready().unwrap();
+        assert!(s.render_queue_state().job.is_none());
+        assert_eq!(s.render_queue_state().waiting, 0);
+        let (ready, begun) = std::sync::mpsc::sync_channel(1);
+        let host = limited_batch_host(Some(ready));
+        s.register_render_job_host(host.clone()).unwrap();
+        let timeout = Duration::from_secs(30);
+        let start = |s: &mut crate::Session| {
+            native_batch_roundtrip(claim(s), |out| {
+                assert_eq!(batch::finish_retained(s, out).unwrap(), json!({"queued":8}));
+                batch::take_plan(out).unwrap().unwrap()
+            })
+        };
+        let cancelled = start(&mut s);
+        begun.recv_timeout(timeout).unwrap();
+        let first = s.render_queue_state().job.unwrap();
+        assert_eq!(first.serial, 1);
+        let handle = s.render_job_handle(first).unwrap();
+        assert_eq!(s.render_queue_state().waiting, 7);
+        assert!(!handle.work_released());
+        s.execute("render.cancel", &json!({"job":first})).unwrap();
+        assert_eq!(handle.wait_timeout(timeout).unwrap().progress.phase, Phase::Cancelled);
+        wait_for_batch_release(&handle);
+        assert!(handle.frame().unwrap().is_none());
+        assert!(s.render_retained_results().unwrap().is_empty());
+        assert_eq!((s.render_queue_state().waiting, s.render_queue_state().job), (0, None));
+        let held = host.admitted_bytes();
+        let bytes = cancelled.retained_bytes();
+        assert!(bytes > 0 && held >= bytes);
+        std::thread::spawn(move || batch::retire_plan(cancelled)).join().unwrap();
+        assert_eq!(host.admitted_bytes(), held - bytes);
+        drop(handle);
+        assert!(Arc::ptr_eq(&snapshot, &s.doc));
+        assert_eq!(s.revision, revision);
+        assert_eq!((s.undo.len(), s.redo.len(), s.is_dirty()), history);
+
+        let mut plan = Some(start(&mut s));
+        assert!(s.render_queue_state().error.is_none());
+        let mut ids = Vec::new();
+        for index in 0..8 {
+            if index > 0 {
+                let next = batch::claim_next(&mut s, &mut plan, Default::default()).unwrap().unwrap();
+                plan = native_batch_roundtrip(next, |out| {
+                    batch::finish_retained(&mut s, out).unwrap();
+                    batch::take_plan(out).unwrap()
+                });
+            }
+            let queue = s.render_queue_state();
+            let id = queue.job.unwrap();
+            assert_eq!(id.session, first.session);
+            assert_eq!(id.serial, first.serial + 1 + index as u64);
+            assert_ne!(id.generation, first.generation);
+            assert_eq!(queue.shot.as_deref(), Some("A"));
+            assert_eq!(queue.waiting, 7 - index);
+            ids.push(id);
+            let handle = s.render_job_handle(id).unwrap();
+            let status = handle.wait_timeout(timeout).unwrap();
+            assert_eq!(status.progress.phase, Phase::Completed);
+            wait_for_batch_release(&handle);
+            assert_eq!(status.request.camera, snapshot.render.setups["A"].camera);
+            assert_eq!(status.scene_generation, s.revision);
+            if index == 0 {
+                assert_eq!(s.revision, revision);
+                // Between claims, editing a saved shot changes the live revision,
+                // but the remaining rows still use their original camera.
+                let camera = solidcraft_viewport::Camera { yaw: 2.0, ..Default::default() };
+                s.execute("render.settings.set", &json!({"name":"A","set":{"camera":camera}})).unwrap();
+                assert_ne!(s.revision, revision);
+                assert_ne!(s.doc.render.setups["A"].camera, status.request.camera);
+            }
+        }
+        assert!(plan.is_none());
+        s.advance_render_batch().unwrap();
+        s.render_batch_ready().unwrap();
+        let results = s.render_retained_results().unwrap();
+        assert_eq!(results.iter().map(|r| r.frame.job).collect::<Vec<_>>(), ids);
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(result.shot.as_deref(), Some("A"));
+            assert_eq!(result.stale, index == 0);
+            assert_eq!(result.frame.scene_generation, if index == 0 { revision } else { s.revision });
+        }
+        assert!(host.admitted_bytes() > 0, "the completed PNGs are still owned by the session");
+        drop(s);
+        assert!(host.close(timeout));
+        assert_eq!(host.admitted_bytes(), 0);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
