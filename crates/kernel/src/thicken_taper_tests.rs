@@ -209,7 +209,7 @@ fn a_taper_that_leaves_a_face_out_is_refused_and_a_whole_one_is_not() {
             let case = format!("{thin} at the thin end, side {side}, symmetric {symmetric}");
             let [from, to] = [thin * side, (thin + 2.0) * side];
             let ramp = super::ThicknessRamp::new(start, from, end, to).unwrap();
-            let checked = |wall: Body| crate::surfaces::with_every_face(&sheet, &|at| ramp.at(at), symmetric, wall);
+            let checked = |wall: Body| crate::surfaces::with_every_face(&sheet, &|_, at| ramp.at(at), symmetric, wall);
             let whole = thicken_tapered(&sheet, start, from, end, to, symmetric).unwrap_or_else(|e| panic!("{case}: {e}"));
             let volume = measure(&checked(whole).unwrap_or_else(|e| panic!("{case}: {e}"))).unwrap().volume;
             assert!(rel(volume, on_both) < 1e-9, "{case}: {volume}");

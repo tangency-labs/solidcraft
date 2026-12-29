@@ -469,7 +469,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("move")
         .contract(&TRANSFORM_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("face: [x,y,z] or name from model.faces; body?; translate?: [dx,dy,dz]; axis?: X|Y|Z|[x,y,z]; origin?: [x,y,z]; angle?: expr", feature_common_doc!())),
+        .params(concat!("face: [x,y,z] or name from model.faces; body?; translate?: [dx,dy,dz]; axis?: X|Y|Z|[x,y,z]; origin?: [x,y,z]; angle?: expr; at_plate?: cut_in|stop (where the turn takes the top of a block below the face of the plate it stands on: cut_in, the default, goes on into the plate; stop ends at the plate, which stays whole)", feature_common_doc!())),
     CommandSpec::new("solid.thread", "Thread", crate::checked!("solid.thread", thread)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("thread")
@@ -11969,7 +11969,14 @@ fn transform_face(s: &mut Session, p: &Value) -> Result<Value> {
     let _local = crate::frames::local_geometry();
     let face = FacePick(super::face::face_ref(s, pick, Some(&owner.name), cmd)?);
     let body = BodyName(owner.definition_name().to_owned());
-    add_feature_local(s, p, FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle })
+    // What a tilt below the plate a block stands on does (behaviour decision 248).
+    let at_plate = match str_(p, "at_plate").map(str::to_ascii_lowercase).as_deref() {
+        None => solidcraft_doc::FaceAtPlate::NEW,
+        Some("cut_in") => solidcraft_doc::FaceAtPlate::CutIn,
+        Some("stop") => solidcraft_doc::FaceAtPlate::Stop,
+        Some(o) => return Err(bad(cmd, format!("unknown at_plate `{o}` (cut_in or stop)"))),
+    };
+    add_feature_local(s, p, FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle, at_plate })
 }
 
 #[cfg(test)]

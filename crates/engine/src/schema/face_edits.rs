@@ -10,7 +10,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::Deserialize;
 
 use super::motion::require;
-use super::types::{AngleExpr, AxisDir, FaceRef, FaceRefs, FeatureCommon, LengthExpr, PointExpr3, feature_common, present};
+use super::types::{AngleExpr, AtPlateParam, AxisDir, FaceRef, FaceRefs, FeatureCommon, LengthExpr, PointExpr3, feature_common, present};
 
 fn faces_required(schema: &mut Schema) {
     require(schema, "faces");
@@ -91,6 +91,8 @@ pub struct TransformFaceFields {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "AngleExpr")]
     pub angle: Option<AngleExpr>,
+    #[serde(default)]
+    pub at_plate: Option<AtPlateParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

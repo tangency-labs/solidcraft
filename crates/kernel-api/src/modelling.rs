@@ -140,6 +140,27 @@ impl RoundEnd {
     pub const UNSAID: RoundEnd = RoundEnd::FollowUnlessLevel;
 }
 
+/// What the flat top of a block standing on a plate does where Transform Face tilts it below the
+/// plate's face (scx PF11756). A move without a turn is no tilt, and the choice has no say in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AtPlate {
+    /// It goes on into the plate, and out of its other side if it reaches that.
+    CutIn,
+    /// It ends at the plate's face, and the plate stays whole.
+    Stop,
+    /// As every tilt was built before the choice: it cuts in, but stops where the axis is on or over
+    /// the top and only a corner of the block's foot goes below the plate. Nobody chooses it; it is
+    /// [`AtPlate::UNSAID`].
+    #[default]
+    AsBefore,
+}
+
+impl AtPlate {
+    /// What a tilt does where nobody chose: one of a design saved before the choice, or one a feature
+    /// other than Transform Face makes.
+    pub const UNSAID: AtPlate = AtPlate::AsBefore;
+}
+
 /// How a blend ends at the end of a picked edge past which the part goes on (scx PF9234).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EndStyle {

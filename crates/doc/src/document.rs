@@ -2793,6 +2793,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Angle")]
         angle: Option<Expr>,
+        /// What the top of a block standing on a plate does where the turn takes it below the plate's
+        /// face (scx PF11756, behaviour decision 248): `cut_in`, what a new Transform Face gets, or
+        /// `stop`. One saved without it reads as [`FaceAtPlate::Unsaid`], keeps its shape and is saved
+        /// without it again (`format/pending/transform-face-at-plate.rs`).
+        #[serde(default = "FaceAtPlate::missing", skip_serializing_if = "FaceAtPlate::is_unsaid")]
+        at_plate: FaceAtPlate,
     },
     /// Remove faces (at the given points) and heal the gap from the neighbouring planes, as when
     /// a fillet, chamfer, hole or boss is taken off. A picked face brings the rest of its surface
@@ -4371,6 +4377,11 @@ pub enum FeatureKind {
         distances_saved_with: Option<crate::SavedWith>,
         #[serde(default)]
         symmetric: bool,
+        /// A closed sheet grows to its outside for a positive thickness, whichever way its faces look
+        /// (scx PF11450, behaviour decision 249). Set in a Thicken made now. One saved without it goes
+        /// on growing the way the faces look (`format/pending/thicken-closed-sheet-outside.rs`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        closed_outside: bool,
         /// Construction chosen at authoring, in source body order. A true slot
         /// builds two half walls. Older documents did not record that choice.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5525,6 +5536,54 @@ impl FilletOverflow {
         match self {
             FilletOverflow::KeepEdges => solidcraft_kernel::FilletOverflow::KeepEdges,
             FilletOverflow::RollPast => solidcraft_kernel::FilletOverflow::RollPast,
+        }
+    }
+}
+
+/// What the flat top of a block standing on a plate does where Transform Face tilts it below the
+/// plate's face (scx PF11756, behaviour decision 248).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceAtPlate {
+    /// It goes on into the plate. What a new Transform Face gets.
+    CutIn,
+    /// It ends at the plate's face, and the plate stays whole.
+    Stop,
+    /// Nobody chose: a step saved before the choice existed. It is built as every build before it
+    /// built its tilt ([`solidcraft_kernel::AtPlate::UNSAID`]), and is never written.
+    #[serde(skip_deserializing)]
+    Unsaid,
+}
+
+impl FaceAtPlate {
+    /// What a new Transform Face gets.
+    pub const NEW: FaceAtPlate = FaceAtPlate::CutIn;
+
+    /// What a step saved without the field reads as, for serde.
+    pub fn missing() -> Self {
+        FaceAtPlate::Unsaid
+    }
+
+    /// Whether nobody chose, so a design doesn't write the field.
+    pub fn is_unsaid(&self) -> bool {
+        *self == FaceAtPlate::Unsaid
+    }
+
+    /// The word `at_plate` takes in `solid.transform_face` and a design saves; `None` where nobody chose.
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            FaceAtPlate::CutIn => Some("cut_in"),
+            FaceAtPlate::Stop => Some("stop"),
+            FaceAtPlate::Unsaid => None,
+        }
+    }
+
+    /// The kernel's choice.
+    pub fn kernel(self) -> solidcraft_kernel::AtPlate {
+        match self {
+            FaceAtPlate::CutIn => solidcraft_kernel::AtPlate::CutIn,
+            FaceAtPlate::Stop => solidcraft_kernel::AtPlate::Stop,
+            FaceAtPlate::Unsaid => solidcraft_kernel::AtPlate::UNSAID,
         }
     }
 }

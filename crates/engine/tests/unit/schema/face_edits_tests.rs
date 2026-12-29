@@ -160,7 +160,7 @@ const TRANSFORM_FACE: &str = "solid.transform_face";
 fn transform_face_schema_and_reply_cover_each_input_form() {
     assert_keys(
         input_schema_for::<TransformFaceParams>(),
-        &["angle", "axis", "body", "body_name", "body_names", "face", "name", "origin", "participants", "translate"],
+        &["angle", "at_plate", "axis", "body", "body_name", "body_names", "face", "name", "origin", "participants", "translate"],
     );
     let schema = input_schema_for::<TransformFaceParams>();
     let output = output_schema_for::<FeatureResult>();

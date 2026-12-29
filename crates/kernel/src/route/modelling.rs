@@ -634,6 +634,12 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     checked("thicken", held_one(body, OpKind::Thicken, |k, o| k.thicken(o.h, thickness, symmetric)))
 }
 
+/// [`thicken`] to the side `side` says, for a step saved before a closed sheet's thickness went by its
+/// inside and outside (scx PF11450, behaviour decision 249).
+pub fn thicken_to(body: &Body, thickness: f64, symmetric: bool, side: crate::ThickenSide) -> Result<Body> {
+    checked("thicken", crate::surfaces::thicken_to(body, thickness, symmetric, side))
+}
+
 /// The faces nearest `at` moved `distance` along their normals.
 pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     if held_by_scx(b) {
@@ -672,9 +678,16 @@ pub fn offset_faces_said(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
 /// it. The neighbouring faces extend or trim to meet it.
 pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
     if held_by_scx(b) {
-        return checked("transform face", crate::offset_backend::transform_face(b, at, translate, origin, axis, angle));
+        return transform_face_at(b, at, translate, origin, axis, angle, crate::AtPlate::UNSAID);
     }
     checked("transform face", held_one(b, OpKind::TransformFace, |k, o| k.transform_face(o.h, at, translate, origin, axis, angle)))
+}
+
+/// [`transform_face`] with what a block's top does where it is tilted below the face of the plate
+/// the block stands on (scx PF11756, behaviour decision 248).
+pub fn transform_face_at(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64, at_plate: crate::AtPlate) -> Result<Body> {
+    let turn = crate::offset_backend::FaceTurn { translate, origin, axis, angle, at_plate };
+    checked("transform face", crate::offset_backend::transform_face(b, at, turn))
 }
 
 /// Tilt the faces near `faces` by `angle` about their line on the neutral plane, so that they

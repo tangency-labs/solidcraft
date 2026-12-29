@@ -13806,6 +13806,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let mut p = transform_face::motion(s, translate, *axis, custom_axis, angle, pivot)?;
             p["face"] = pt(at);
             p["body"] = json!(body);
+            if let Some(word) = d.extra.get(transform_face::AT_PLATE) {
+                p[transform_face::AT_PLATE] = word.clone();
+            }
             ("solid.transform_face", p)
         }
         Kind::Thread { designation, length, suggested, options, .. } => {

@@ -6155,6 +6155,26 @@ fn keep_one_plane(before: &FeatureKind, after: &mut FeatureKind, params: &Value)
     }
 }
 
+/// A Transform Face keeps what its tilt does at the plate a block stands on (`at_plate`, behaviour
+/// decision 248) whatever a redefine changes, unless its `params` say it: one saved before the choice
+/// stays without one, and keeps its shape.
+fn keep_at_plate(before: &FeatureKind, after: &mut FeatureKind, params: &Value) {
+    if params.get("at_plate").is_some_and(|v| !v.is_null()) {
+        return;
+    }
+    if let (FeatureKind::TransformFace { at_plate: held, .. }, FeatureKind::TransformFace { at_plate, .. }) = (before, after) {
+        *at_plate = *held;
+    }
+}
+
+/// A Thicken keeps which side of a closed sheet it grows to (`closed_outside`, behaviour decision 249)
+/// whatever a redefine changes: the steps after it were made on that side.
+fn keep_closed_outside(before: &FeatureKind, after: &mut FeatureKind) {
+    if let (FeatureKind::Thicken { closed_outside: held, .. }, FeatureKind::Thicken { closed_outside, .. }) = (before, after) {
+        *closed_outside = *held;
+    }
+}
+
 /// A fillet keeps how its rounds end on a curved face (`curved_end`, behaviour decision 182) whatever
 /// a redefine changes, unless its `params` say it: one saved before the choice stays without one, and
 /// keeps its shape.
@@ -7570,6 +7590,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_loft_marks(&old.kind, &mut new.kind, &params);
     keep_one_plane(&old.kind, &mut new.kind, &params);
     keep_curved_end(&old.kind, &mut new.kind, &params);
+    keep_at_plate(&old.kind, &mut new.kind, &params);
+    keep_closed_outside(&old.kind, &mut new.kind);
     keep_keeps_alone(&old.kind, &mut new.kind, &params);
     keep_blend_ends(&old, &mut new, &params);
     keep_rebuild_directions(&old.kind, &mut new.kind);

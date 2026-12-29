@@ -98,6 +98,11 @@ fn faces_facing_apart(body: &scx_brep::Brep) -> Option<(FaceId, FaceId)> {
 /// two faces.
 pub(crate) fn one_side_to_thicken(body: &dyn HeldBody) -> Result<(), BackendError> {
     let b = ours(body)?;
+    // A closed sheet that records its inside has a side to grow to however its faces look (scx PF11450).
+    let sides = crate::offset_backend::closed_sides(&b.as_body()).map_err(|e| BackendError::Failed(e.to_string()))?;
+    if sides.iter().all(Option::is_some) {
+        return Ok(());
+    }
     let Some((x, y)) = faces_facing_apart(&b.body) else { return Ok(()) };
     let index = |f: FaceId| b.ids().face_index(f).map_or_else(|| format!("{f:?}"), |i| i.to_string());
     let (x, y) = if b.ids().face_index(x) <= b.ids().face_index(y) { (index(x), index(y)) } else { (index(y), index(x)) };
@@ -134,6 +139,9 @@ pub(crate) fn thicken(_k: &ScxKernel, body: &dyn HeldBody, thickness: f64, symme
             }
             // A step off the sheet small against its curvature, large against the resolution.
             let step = (sc.size() * 1e-3).max(1e-3) * thickness.signum() / len;
+            // A closed sheet that records its inside grows outward, whichever way its faces look.
+            let looks_in = matches!(crate::offset_backend::closed_sides(sc).map(|sides| sides.first().copied()), Ok(Some(Some((_, true)))));
+            let step = if looks_in { -step } else { step };
             let p = [at.x + n.x * step, at.y + n.y * step, at.z + n.z * step];
             Thicken::Toward { point: point(p), thickness: Length::from_mm(thickness.abs()) }
         };

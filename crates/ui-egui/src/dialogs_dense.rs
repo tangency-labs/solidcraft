@@ -1325,6 +1325,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         if selected == 2 && !sels(d, 0).is_empty() {
             picks_range(host, d, &app.session, 1..2, PickLayout::Inline);
         }
+        transform_face::at_plate_row(host, &app.session, d);
     } else if matches!(d.kind, Kind::ShaftSpline(_)) {
         // The face a part's teeth start from shows once the part's round face is picked (#17693).
         for rows in crate::dialogs_shaft_spline::shown_picks(&d.inputs) {

@@ -93,3 +93,5 @@ D224 grown_outward round_end
 D225 chamfer_longer chamfer_past chamfer_larger another_size
 D228 ruled_strip strip_fold folds_over runs_into_itself
 D246 identical_copies replace_with_link extract_to_file no_copy
+D248 at_the_plate at_plate below_the_plate saved_tilt
+D249 closed_sheet reverse_normal thicken_side

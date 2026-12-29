@@ -1131,6 +1131,14 @@ keyword_param!(
     "How a round ends where the curved face under its end stops at the wall, such as a block's edge over the log the block stands on: tangent (the default for a new fillet) ends it on that face's tangent plane, straight on from the face; follow ends it on the face carried on under the round, and is refused where the face can't be (fillets were built so before the option, and a fillet in a design saved without it rebuilds so). A face that is there under the whole round ends it either way. Matching ignores case."
 );
 keyword_param!(
+    /// `solid.transform_face`'s `at_plate`.
+    AtPlateParam,
+    "at_plate",
+    &["cut_in", "stop"],
+    "cut_in or stop",
+    "What the flat top of a block standing on a plate does where the turn takes it below the plate's face: cut_in (the default for a new step) goes on into the plate; stop ends at the plate's face, and the plate stays whole. A move without a turn is not affected. A step in a design saved without it rebuilds as it was. Matching ignores case."
+);
+keyword_param!(
     /// How `solid.fillet` and `solid.chamfer` end at the ends of their edges (`ends`, `end_styles`).
     BlendEndParam,
     "ends",

@@ -1825,6 +1825,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         places_on,
         distances_saved_with: None,
         symmetric,
+        closed_outside: true,
         form_half_walls,
         form_planar_walls,
         operation,
