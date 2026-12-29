@@ -1445,6 +1445,11 @@ impl Body {
         refused("Body::point_inside_face")
     }
 
+    /// A point inside each of `faces`: none in the stub build.
+    pub fn points_inside_faces(&self, faces: &[usize]) -> Vec<Option<Vec3>> {
+        unanswered("Body::points_inside_faces", vec![None; faces.len()])
+    }
+
     /// The polylines of face `face`'s edges: none in the stub build.
     #[must_use]
     pub fn face_edge_polylines(&self, _face: usize) -> Vec<Vec<Vec3>> {

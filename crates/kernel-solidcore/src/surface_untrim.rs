@@ -116,16 +116,25 @@ fn failed(what: &str, e: impl crate::Cause) -> KernelError {
 
 /// A point inside face `face` of `body`: computed directly from SMLib's exact face internal point.
 pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
+    let point = points_in_faces(body, &[face])?.pop().flatten();
+    point.ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))
+}
+
+/// [`face_point`] for each of `faces`, `None` for one that has none: SMLib's body is made once for
+/// them all, and only their points are worked out.
+pub(crate) fn points_in_faces(body: &Body, faces: &[usize]) -> Result<Vec<Option<Vec3>>> {
     let (sb, ob) = smlib_body_ordered(body)?;
-    let smlib_face = match &ob {
-        Some(order) if !order.faces.is_empty() => order.faces.iter().position(|&f| f == face).unwrap_or(face),
-        _ => face,
-    };
-    let p = sb
-        .face_point(smlib_face)
-        .map_err(|e| failed("face_point", e))?
-        .ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
-    Ok(Vec3::new(p[0], p[1], p[2]))
+    faces
+        .iter()
+        .map(|&face| {
+            let smlib_face = match &ob {
+                Some(order) if !order.faces.is_empty() => order.faces.iter().position(|&f| f == face).unwrap_or(face),
+                _ => face,
+            };
+            let p = sb.face_point(smlib_face).map_err(|e| failed("face_point", e))?;
+            Ok(p.map(|p| Vec3::new(p[0], p[1], p[2])))
+        })
+        .collect()
 }
 
 /// A point inside each face of `body`, in face order ([`face_point`] for every face, with SMLib's
@@ -174,6 +183,18 @@ mod tests {
         let outer = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 20.0), Vec2::new(0.0, 20.0)]);
         let holes = [10.0, 20.0, 30.0].iter().map(|x| Loop2::circle(Vec2::new(*x, 10.0), 2.0).reversed()).collect();
         extrude(&Plane::XY, &[Region2 { outer, holes }], 0.0, 2.0).unwrap().pop().unwrap()
+    }
+
+    /// The points asked for together are the ones each face gives alone, in the order asked, and a
+    /// face the body does not have takes no other's point.
+    #[test]
+    fn points_in_several_faces_are_the_ones_each_gives_alone() {
+        let b = plate();
+        let faces: Vec<usize> = (0..b.face_count()).rev().collect();
+        let alone: Vec<Option<Vec3>> = faces.iter().map(|&f| b.point_inside_face(f).ok()).collect();
+        assert!(alone.iter().all(Option::is_some));
+        assert_eq!(b.points_inside_faces(&faces), alone);
+        assert_eq!(b.points_inside_faces(&[1, 999, 0]), [alone[faces.len() - 2], None, alone[faces.len() - 1]]);
     }
 
     fn face_at(b: &Body, p: Vec3) -> usize {

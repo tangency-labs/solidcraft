@@ -3264,6 +3264,16 @@ impl Body {
         crate::surface_untrim::face_point(self, face)
     }
 
+    /// [`Body::point_inside_face`] for each of `faces`, with the body handed over once for them
+    /// all; `None` for a face the kernel can't place a point in.
+    pub fn points_inside_faces(&self, faces: &[usize]) -> Vec<Option<Vec3>> {
+        if self.mesh.is_some() {
+            return faces.iter().map(|&face| self.point_inside_face(face).ok()).collect();
+        }
+        // One face the kernel refuses must not take the others' points.
+        crate::surface_untrim::points_in_faces(self, faces).unwrap_or_else(|_| faces.iter().map(|&face| self.point_inside_face(face).ok()).collect())
+    }
+
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.
     pub fn with_cylinder_certificate(mut self, producer: u64) -> Result<Self> {
         if producer == 0 {

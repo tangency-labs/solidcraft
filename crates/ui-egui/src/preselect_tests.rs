@@ -7333,15 +7333,39 @@ fn delete_face_takes_tangent_walls_in_one_click_and_stays_open_for_the_next() {
     h.step(&json!({"click": {"handle": "dialog:Tangent Chain"}})).unwrap();
 
     h.frames_after_preview(2);
+    let applied: Vec<usize> = picks(&h).iter().filter_map(|x| if let Sel::Face { index, .. } = x { Some(*index) } else { None }).collect();
+    // Folded while it computes, the window is not drawn when the faces are deleted, nor for the
+    // next pick.
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
     h.step(&json!({"widget": "Apply"})).unwrap();
-    h.frames_after_preview(2);
+    assert!(h.app.applying.is_some(), "the dialog is computing");
+    h.app.dialog.as_mut().unwrap().collapsed = true;
+    finish.send(()).unwrap();
+    for _ in 0..2000 {
+        if h.app.applying.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.frames(1);
+    }
+    h.app.apply_gate = None;
+    h.app.apply_off_thread = None;
     assert!(picks(&h).is_empty(), "open for the next pocket: {:?}", h.app.dialog.as_ref().unwrap().error);
     assert!((volume(&h) - whole).abs() > 100.0, "the second pocket is still there");
 
-    let second = wall(&h, 50.0);
+    // A wall that now has the number of one just deleted, still the next pick.
+    let ends = [(50.0, 20.0), (70.0, 20.0), (60.0, 10.0), (60.0, 30.0)];
+    let second = ends
+        .iter()
+        .filter_map(|&(x, y)| crate::dialogs::face_sel(&h.app.session, Vec3::new(x, y, 5.0)))
+        .find(|x| matches!(x, Sel::Face { index, .. } if applied.contains(index)))
+        .expect("a wall of the second pocket with a number of the first's");
     h.app.dialog.as_mut().unwrap().pick(&h.app.session, second);
+    h.app.dialog.as_mut().unwrap().collapsed = false;
     h.frames_after_preview(2);
-    assert_eq!(picks(&h).len(), 8, "the switch stayed on");
+    assert_eq!(picks(&h).len(), 8, "the pick counts, and the switch stayed on");
     h.step(&json!({"key": "Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
     assert!((volume(&h) - whole).abs() < 1e-6, "the plate is whole again");

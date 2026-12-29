@@ -1071,7 +1071,9 @@ impl ModelBody {
     /// kernel cannot walk the chain.
     pub fn face_chain(&self, face: usize, at: Vec3) -> Vec<(usize, Vec3)> {
         let chain = kernel::tangent_face_chain_of_faces(&self.body, &[face], solidcraft_geom::TANGENT_CHAIN).unwrap_or_default();
-        let rest = chain.into_iter().filter(|&f| f != face).filter_map(|f| Some((f, self.body.point_inside_face(f).ok()?)));
+        let others: Vec<usize> = chain.into_iter().filter(|&f| f != face).collect();
+        let points = if others.is_empty() { Vec::new() } else { self.body.points_inside_faces(&others) };
+        let rest = others.into_iter().zip(points).filter_map(|(f, p)| Some((f, p?)));
         std::iter::once((face, at)).chain(rest).collect()
     }
 

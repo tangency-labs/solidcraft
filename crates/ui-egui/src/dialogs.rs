@@ -9614,6 +9614,10 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         }
         for input in &mut d.inputs {
             input.items.clear();
+            // Nor may its chains: faces and edges are numbered anew, and a next pick with the
+            // number of one listed before would be taken for that one and dropped (#36916).
+            input.chain_seeds.clear();
+            input.chain_written.clear();
         }
         // The edges picked for the feature just applied belong to it: a Tangent Chain toggle must
         // not bring them back into the next one.
