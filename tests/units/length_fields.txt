@@ -1644,6 +1644,8 @@ solid.split_face .plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.split_face .plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.split_face .tool<ToolFace>.point Point3
 solid.sweep .face Point3
+solid.sweep .orientation<SweepOrientation>.faces.faces[] Point3
+solid.sweep .orientation<SweepOrientation>.faces[] Point3
 solid.sweep .path_edges<PathEdgePoints>[] Point3
 solid.sweep .profiles<Profiles>[].point Point2
 solid.tab_slot .bit_diameter LengthExpr
@@ -1805,6 +1807,8 @@ surface.ruled .edges<RuledEdges>[] Point3
 surface.ruled .face Point3
 surface.ruled .far<RuledFar>[][] Point3
 surface.stitch .tolerance LengthExpr
+surface.sweep .orientation<SweepOrientation>.faces.faces[] Point3
+surface.sweep .orientation<SweepOrientation>.faces[] Point3
 surface.sweep .path_edges<PathEdgePoints>[] Point3
 surface.sweep .profiles<Profiles>[].point Point2
 surface.thicken .thickness LengthExpr
