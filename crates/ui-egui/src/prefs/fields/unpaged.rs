@@ -187,6 +187,11 @@ macro_rules! unpaged_preferences {
             /// the arc's centre. Off (the default): the tool is as it always was, its point snaps on the curve and
             /// shows only the pointer's coordinates.
             sketch_arc_tangent_snap: bool = false;
+            /// The open sketch's degrees of freedom, in the Sketch Palette, the status bar and the Sketch
+            /// Report, leave out those that move construction geometry only (#28954). Set in the Sketch
+            /// Palette and kept for the next sketch; no Preferences page shows or resets it. Off (the
+            /// default): they count everything the constraints leave free.
+            sketch_dof_without_construction: bool = false;
             /// A new sketch starts with its Sketch Grid off (#28838): the choice made last in an open sketch,
             /// in the Sketch Palette or with the Display menu's Grid. Each sketch saves its own option, so one
             /// that is already there keeps it; no Preferences page shows or resets this. Off (the default): a

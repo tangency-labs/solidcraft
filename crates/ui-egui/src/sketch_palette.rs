@@ -487,14 +487,17 @@ fn section_alias(name: &str, title: &str) {
 /// Count the sketch's independent input coordinates and radii before constraints. The solver
 /// stores remaining DOF but no total: fixed/projected inputs are constants, not free variables.
 /// Arc endpoints already supply their radii through coordinates, as in the solver's layout.
-fn unconstrained_total(sketch: &solidcraft_engine::sketch::Sketch) -> usize {
-    let coordinates = sketch.points.iter().filter(|p| !p.fixed && p.link.is_none()).count().saturating_mul(2);
+/// `left_out`: construction geometry that isn't counted ([`crate::sketch_freedom::left_out`]).
+fn unconstrained_total(sketch: &solidcraft_engine::sketch::Sketch, left_out: &solidcraft_engine::sketch::ConstructionParts) -> usize {
+    let coordinates = sketch.points.iter().enumerate().filter(|(i, p)| !p.fixed && p.link.is_none() && !left_out.point(*i)).count().saturating_mul(2);
     let radii = sketch
         .curves
         .iter()
-        .filter(|c| {
+        .enumerate()
+        .filter(|(i, c)| {
             !c.fixed
                 && c.link.is_none()
+                && !left_out.curve(*i)
                 && matches!(c.kind, solidcraft_engine::sketch::CurveKind::Circle { .. } | solidcraft_engine::sketch::CurveKind::Ellipse { .. })
         })
         .count();
@@ -544,6 +547,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     let world = crate::open_meshing::session_world(&app.session);
     let sketch = world.sketch(active)?;
     let solved = sketch.report.shown_ok();
+    let remaining = crate::sketch_freedom::shown(app, &world, active).unwrap_or_else(|| sketch.report.shown_dof());
     // A default name such as `Sketch1` reads as the browser shows it (`Esquisse1` in French); a
     // name the user gave stays as typed.
     let title = if sketch.name.trim().is_empty() || sketch.name.len() > 256 {
@@ -554,7 +558,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     Some(crate::panel_runtime::PanelPresentation {
         title,
         icon: "sketch".into(),
-        status: Some(constraint_status(sketch.report.shown_dof(), solved, has_geometry(&sketch.sketch))),
+        status: Some(constraint_status(remaining, solved, has_geometry(&sketch.sketch))),
         attention: !solved,
         actions: Vec::new(),
         menu_heading: None,
@@ -632,9 +636,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         let Some(ss) = st.sketch(active) else { return };
         (
             ss.sketch.view.clone(),
-            ss.report.shown_dof(),
+            crate::sketch_freedom::shown(app, &st, active).unwrap_or_else(|| ss.report.shown_dof()),
             ss.report.shown_ok(),
-            unconstrained_total(&ss.sketch),
+            unconstrained_total(&ss.sketch, &crate::sketch_freedom::left_out(app, &ss.sketch)),
             has_geometry(&ss.sketch),
             ss.ends.open.len(),
             ss.ends.untied.len(),
@@ -680,6 +684,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
     let picks_inside = app.preferences.sketch_picks_inside_only;
     let mut picks_inside_clicked = false;
+    // Leave construction geometry out of the degrees of freedom (#28954): kept for the next sketch.
+    let without_construction = crate::sketch_freedom::without_construction(app);
+    let mut without_construction_clicked = false;
     let open_view = app.ui.sketch_open_view;
     let mut chosen_open_view = None;
     let mut linetype = None;
@@ -997,6 +1004,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 picks_inside,
                 tr!("ui.palette_picks_inside_sketch_tip"),
             );
+            without_construction_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "dof_without_construction",
+                tr!("ui.palette_dof_without_construction"),
+                without_construction,
+                tr!("ui.palette_dof_without_construction_tip"),
+            );
             for &(key, label) in TOGGLES {
                 if !["show_constraints", "show_dimensions", "show_points", "snap"].contains(&key)
                     && crate::ui_kit::checkbox_row(ui, key, option_label(label), shown(key))
@@ -1181,6 +1195,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if picks_inside_clicked {
         app.preferences.sketch_picks_inside_only = !picks_inside;
+    }
+    if without_construction_clicked {
+        app.preferences.sketch_dof_without_construction = !without_construction;
     }
     if listed_clicked {
         app.preferences.shortcut_starts_listed_tool = !listed;
@@ -1490,7 +1507,7 @@ mod tests {
         h.settle();
         let state = h.app.session.world_state().unwrap();
         let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-        assert_eq!(unconstrained_total(&sketch.sketch), 3);
+        assert_eq!(unconstrained_total(&sketch.sketch, &Default::default()), 3);
         assert_eq!(sketch.report.dof, 3);
         assert_eq!(crate::scenario::count_of("sketch_palette:constrained_fraction"), Some(0.0));
         assert_eq!(constrained_fraction(2, 14, true), 1.0 - 2.0 / 14.0);

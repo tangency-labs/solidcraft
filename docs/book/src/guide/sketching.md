@@ -888,6 +888,12 @@ shows the remaining degrees of freedom. A constraint or dimension that would ove
 sketch is refused rather than applied. Drag a point to move it; the solver keeps every
 constraint while you drag.
 
+A loose construction line counts too, although the shape itself may be fully placed. Turn on
+**More › Ignore loose construction** in the Sketch Palette to count only what can still
+move the drawing. The palette, the status bar and the Sketch Report then leave out what is free in
+construction geometry alone; a construction line that carries part of the drawing still counts.
+The option is off until you turn it on, and it is kept for the next sketch.
+
 A sketch's constraints can still come to conflict through a change elsewhere: a parameter, or an
 earlier sketch that projected geometry follows. While they do, the curves and points a failing
 constraint holds, and that constraint's glyph or dimension, are drawn in the conflict colour (red;

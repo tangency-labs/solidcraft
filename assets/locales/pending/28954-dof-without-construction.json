@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.palette_dof_without_construction": "Ignore loose construction",
+    "ui.palette_dof_without_construction_tip": "The degrees of freedom here, in the status bar and in the Sketch Report count only what can still move the drawing. The loose end of a construction line no longer counts."
+  },
+  "ar": {
+    "ui.palette_dof_without_construction": "تجاهل الخطوط المساعدة الحرة",
+    "ui.palette_dof_without_construction_tip": "لا تحسب درجات الحرية هنا وفي شريط الحالة وفي تقرير الرسم إلا ما لا يزال بإمكانه تحريك الرسم. ولا يُحسب الطرف الحر لخط مساعد."
+  },
+  "he": {
+    "ui.palette_dof_without_construction": "התעלמות מקווי עזר חופשיים",
+    "ui.palette_dof_without_construction_tip": "דרגות החופש כאן, בשורת המצב ובדוח הסקיצה סופרות רק את מה שעדיין יכול להזיז את השרטוט. קצה חופשי של קו עזר אינו נספר."
+  },
+  "ja": {
+    "ui.palette_dof_without_construction": "未固定の補助線を無視",
+    "ui.palette_dof_without_construction_tip": "ここ、ステータスバー、スケッチ レポートの自由度は、図形をまだ動かせるものだけを数えます。補助線の固定されていない端は数えません。"
+  },
+  "vi": {
+    "ui.palette_dof_without_construction": "Bỏ qua đường dựng còn tự do",
+    "ui.palette_dof_without_construction_tip": "Số bậc tự do ở đây, trên thanh trạng thái và trong Báo cáo phác thảo chỉ tính những gì còn có thể làm hình vẽ di chuyển. Đầu tự do của một đường dựng không được tính."
+  },
+  "zh": {
+    "ui.palette_dof_without_construction": "忽略未约束的构造线",
+    "ui.palette_dof_without_construction_tip": "此处、状态栏和草图报告中的自由度只计算仍能使图形移动的部分。构造线的自由端不计入。"
+  },
+  "de": {
+    "ui.palette_dof_without_construction": "Lose Konstruktion ignorieren",
+    "ui.palette_dof_without_construction_tip": "Die Freiheitsgrade hier, in der Statusleiste und im Skizzenbericht zählen nur, was die Zeichnung noch bewegen kann. Das lose Ende einer Konstruktionslinie zählt nicht mit."
+  },
+  "ko": {
+    "ui.palette_dof_without_construction": "고정되지 않은 보조선 무시",
+    "ui.palette_dof_without_construction_tip": "여기와 상태 표시줄, 스케치 보고서의 자유도는 아직 도형을 움직일 수 있는 것만 셉니다. 보조선의 고정되지 않은 끝은 세지 않습니다."
+  }
+}

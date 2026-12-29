@@ -6,6 +6,8 @@
 //! button) opens it; `engine.execute` still only returns the JSON.
 //! The report follows edits while it is open.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use solidcraft_engine::Sel;
@@ -66,6 +68,23 @@ fn loose_entries(v: &Value, list: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// What the window leaves out of the count and the list with the sketch panel's option on
+/// (#28954): the freedoms to show instead, and the construction curves and the points only they
+/// use, by id. None while the option is off. Copy JSON keeps the whole report.
+fn without_construction(app: &SolveApp, sketch: Option<u64>) -> Option<(usize, HashSet<String>)> {
+    if !crate::sketch_freedom::without_construction(app) {
+        return None;
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    let id = sketch?;
+    let dof = crate::sketch_freedom::shown(app, &world, id)?;
+    let sk = &world.sketch(id)?.sketch;
+    let parts = sk.construction_parts();
+    let curves = sk.curves.iter().enumerate().filter(|(i, _)| parts.curve(*i)).map(|(_, c)| c.id.clone());
+    let points = sk.points.iter().enumerate().filter(|(i, _)| parts.point(*i)).map(|(_, p)| p.id.clone());
+    Some((dof, curves.chain(points).collect()))
+}
+
 /// The selection a row of the list stands for.
 fn row_sel(list: &str, id: &str) -> Sel {
     if list == "points" { Sel::SketchPoint { id: id.to_string() } } else { Sel::SketchCurve { id: id.to_string(), sketch: None } }
@@ -113,6 +132,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         r.result = read(app, r.sketch);
     }
     let selected = app.session.selection.clone();
+    let left_out = without_construction(app, r.sketch);
     let mut clicked = None;
     let title = solidcraft_ui_text::tr_label("Sketch Report");
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_sketch_report"), "inspect", title)
@@ -126,7 +146,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 let name = v["name"].as_str().unwrap_or_default();
                 ui_kit::row(ui, solidcraft_ui_text::tr_label("Sketch"), |ui| ui_kit::text(ui, name, ui_kit::Text::Cell));
                 ui_kit::row(ui, solidcraft_ui_text::tr_label("Status"), |ui| ui_kit::text(ui, &status(v), ui_kit::Text::Cell));
-                let dof = v["dof"].as_u64().map(|d| d.to_string()).unwrap_or_else(|| v["dof"].to_string());
+                let dof = left_out.as_ref().map(|(dof, _)| *dof as u64).or_else(|| v["dof"].as_u64());
+                let dof = dof.map(|d| d.to_string()).unwrap_or_else(|| v["dof"].to_string());
                 ui_kit::row(ui, solidcraft_ui_text::tr_label("Degrees of freedom"), |ui| ui_kit::text(ui, &dof, ui_kit::Text::Cell));
                 let construction = v["curves"].as_array().map_or(0, |a| a.iter().filter(|c| c["construction"].as_bool() == Some(true)).count());
                 let curves =
@@ -135,7 +156,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 for (label, list) in [("Points", "points"), ("Constraints", "constraints"), ("Profiles", "profiles")] {
                     ui_kit::row(ui, solidcraft_ui_text::tr_label(label), |ui| ui_kit::text(ui, &count(v, list).to_string(), ui_kit::Text::Cell));
                 }
-                let (curves, points) = (loose_entries(v, "curves"), loose_entries(v, "points"));
+                let listed = |list| {
+                    let mut entries = loose_entries(v, list);
+                    entries.retain(|(id, _)| left_out.as_ref().is_none_or(|(_, ids)| !ids.contains(id)));
+                    entries
+                };
+                let (curves, points) = (listed("curves"), listed("points"));
                 if curves.is_empty() && points.is_empty() {
                     ui_kit::text(ui, solidcraft_ui_text::tr_label("Everything is fully constrained."), ui_kit::Text::Note("all_constrained"));
                 } else {

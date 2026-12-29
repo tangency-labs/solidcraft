@@ -18,6 +18,7 @@
 
 pub mod cancel;
 mod construct;
+mod construction_freedom;
 mod curves;
 mod decompose;
 mod dims;
@@ -62,6 +63,8 @@ mod wire_fillet;
 mod wire_modify;
 mod wire_solve;
 
+pub use construction_freedom::ConstructionParts;
+pub use construction_freedom::drawing_dof;
 pub use curves::MAX_SPLINE_POINTS;
 pub use curves::ToleranceFit;
 pub use curves::arc_middle;
