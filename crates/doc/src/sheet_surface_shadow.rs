@@ -1810,7 +1810,7 @@ pub(crate) mod tests {
         use solidcraft_geom::prelude::*;
         use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
         use solidcraft_kernel::api::query::{AxialExtent, OutlineStretch, QueryRefused};
-        use solidcraft_kernel::api::record::brep::{Brep, Shell, Surface};
+        use solidcraft_kernel::api::record::brep::{Brep, Curve, Shell, Surface};
         use solidcraft_kernel::api::topology::TopoLoop;
         use solidcraft_kernel::api::{
             BackendError, BackendId, EdgeExact, Exported, HeldBody, HeldCurve, HeldCurveKind, HeldQueries, HeldSurface, HeldTopology,
@@ -1886,6 +1886,9 @@ pub(crate) mod tests {
         pub(crate) struct Gives {
             /// Points along its edges.
             pub points: bool,
+            /// Its queries. Without them the record answers those, and the kernel's circles run by their
+            /// angle, a parameter of its own, not by the record's.
+            pub queries: bool,
             /// Where its vertices are.
             pub vertices: bool,
             /// Its record.
@@ -1893,7 +1896,7 @@ pub(crate) mod tests {
         }
 
         impl Gives {
-            pub(crate) const ALL: Gives = Gives { points: true, vertices: true, record: true };
+            pub(crate) const ALL: Gives = Gives { points: true, queries: true, vertices: true, record: true };
         }
 
         /// `b` held by [`Held`]: the router asks its queries, not its record.
@@ -1926,7 +1929,7 @@ pub(crate) mod tests {
                 Some(self.record.tolerance)
             }
             fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
-                Some(Ok(Box::new(Asked(Query::new(&self.record), self.gives.points))))
+                self.gives.queries.then(|| Ok(Box::new(Asked(Query::new(&self.record), self.gives.points)) as Box<dyn HeldQueries + '_>))
             }
             // With the edges' curves, what the body's size is measured from.
             fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
@@ -1953,7 +1956,12 @@ pub(crate) mod tests {
             fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
                 let e = ix(edge)?;
                 let of = self.record.edges.get(e)?;
-                let exact = EdgeExact { curve: of.curve.clone(), form: of.nurbs.as_deref().cloned(), interval: of.interval };
+                let exact = match solidcraft_kernel::curves::edge_curve_interval(of) {
+                    Some(interval) if !self.gives.queries && matches!(of.curve, Curve::Circle { .. }) => {
+                        EdgeExact { curve: of.curve.clone(), form: None, interval }
+                    }
+                    _ => EdgeExact { curve: of.curve.clone(), form: of.nurbs.as_deref().cloned(), interval: of.interval },
+                };
                 let kind = match self.body.edge_curve(e)?.kind() {
                     EdgeCurveKind::Line => HeldCurveKind::Line,
                     EdgeCurveKind::Polyline => HeldCurveKind::Polyline,
