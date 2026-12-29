@@ -1334,7 +1334,15 @@ fn plan_swallowed(
             .filter(|&&(a, c, _)| a == i || c == i)
             .map(|&(_, _, f)| f)
             .collect();
-        if !band_on_its_faces(k, b, w, p.reach, tolerance, &skip)? {
+        if !band_on_its_faces_impl(
+            k,
+            b,
+            w,
+            p.reach,
+            tolerance,
+            &skip,
+            kind == RunOutKind::Chamfer && !strips.is_empty(),
+        )? {
             return Ok(None);
         }
         for v in w.vertices {
@@ -5790,6 +5798,20 @@ fn band_on_its_faces(
     tolerance: f64,
     skip: &[FaceId],
 ) -> Result<bool> {
+    band_on_its_faces_impl(k, b, w, reach, tolerance, skip, false)
+}
+
+/// [`band_on_its_faces`], optionally allowing a chamfer beside a swallowed strip to run past a
+/// narrow convex side face onto a flat face beyond it ([`chamfer_lands_past_convex_side`]).
+fn band_on_its_faces_impl(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+    skip: &[FaceId],
+    allow_past_convex_chamfer: bool,
+) -> Result<bool> {
     // an edge another edge goes on from tangentially (the section of an earlier round running
     // out along a face of it) is not one a narrow round or cove cuts across: the prism would
     // cross that round in a crease, so it is the executives' to settle or refuse
@@ -5807,11 +5829,13 @@ fn band_on_its_faces(
     }
     let length = (w.end - w.start).length();
     let inset = reach.min(length * 0.5);
-    for (&face, &into) in w.faces.iter().zip(&w.into) {
+    let [f0, f1] = w.faces;
+    let [i0, i1] = w.into;
+    for (face, into, other_into) in [(f0, i0, i1), (f1, i1, i0)] {
         if skip.contains(&face) {
             continue;
         }
-        if !holds_contact_line(
+        if holds_contact_line(
             k,
             b,
             w,
@@ -5821,10 +5845,112 @@ fn band_on_its_faces(
             reach,
             tolerance,
         )? {
-            return Ok(false);
+            continue;
         }
+        if allow_past_convex_chamfer
+            && chamfer_lands_past_convex_side(
+                k,
+                b,
+                w,
+                (face, into, other_into),
+                reach,
+                inset,
+                length,
+                tolerance,
+            )?
+        {
+            continue;
+        }
+        return Ok(false);
     }
     Ok(true)
+}
+
+/// Whether `w`'s symmetric chamfer of distance `reach` crosses a narrow flat face `face` (into it
+/// along `into`, with `other_into` into `w`'s other face) over a straight parallel convex far edge
+/// (and, if needed, further such narrow convex faces) and lands cleanly on a flat face beyond it
+/// within the chamfer hypotenuse.
+///
+/// Never crosses a concave far edge (which would groove into a wall) or a face with inner loops.
+#[allow(clippy::too_many_arguments)]
+fn chamfer_lands_past_convex_side(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    (face, into, other_into): (FaceId, Vec3, Vec3),
+    reach: f64,
+    inset: f64,
+    length: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    const MAX_CONVEX_STEPS: usize = 8;
+    let e1 = into;
+    let e2 = w.along.cross(e1);
+    let to_2d = |v: Vec3| Vec2::new(v.dot(e1), v.dot(e2));
+    let p_side = Vec2::new(reach, 0.0);
+    let p_other = to_2d(other_into) * reach;
+    let ab = p_side - p_other;
+    let bis = to_2d(into + other_into);
+    let bis_len = det::hypot(bis.x, bis.y);
+    if !(bis_len > 1e-9 && bis_len.is_finite()) {
+        return Ok(false);
+    }
+    let bis = bis * (1.0 / bis_len);
+    let hyp_offset = p_side.x * bis.x + p_side.y * bis.y;
+    let p0 = w.start + w.along * inset;
+    let p1 = w.start + w.along * (length - inset);
+    let cross2 = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
+
+    let mut curr_w = *w;
+    let mut curr_face = face;
+    let mut curr_into = into;
+    let mut visited = Vec::with_capacity(MAX_CONVEX_STEPS);
+
+    for _ in 0..MAX_CONVEX_STEPS {
+        visited.push(curr_face);
+        if face_get_boundary_loops(b, curr_face)?.edge_counts.len() != 1 {
+            return Ok(false);
+        }
+        let Some((far, _width)) = far_side(k, b, &curr_w, curr_face, curr_into, tolerance)? else {
+            return Ok(false);
+        };
+        if far.concave {
+            return Ok(false);
+        }
+        let (beyond, beyond_into) = match far.faces {
+            [f, g] if f == curr_face => (g, far.into[1]),
+            [g, f] if f == curr_face => (g, far.into[0]),
+            _ => return Ok(false),
+        };
+        if visited.contains(&beyond) || w.faces.contains(&beyond) {
+            return Ok(false);
+        }
+        let e = to_2d(far.start - w.start);
+        if e.x * bis.x + e.y * bis.y >= hyp_offset - tolerance {
+            return Ok(false);
+        }
+        let dir = to_2d(beyond_into);
+        let denom = cross2(dir, ab);
+        if denom.abs() <= 1e-9 * reach {
+            return Ok(false);
+        }
+        let ae = p_other - e;
+        let s = cross2(ae, ab) / denom;
+        let t = cross2(ae, dir) / denom;
+        if !(s > tolerance && t > tolerance / reach && t < 1.0 - tolerance / reach) {
+            return Ok(false);
+        }
+        let u0 = (p0 - far.start).dot(far.along);
+        let u1 = (p1 - far.start).dot(far.along);
+        let along = [u0.min(u1), u0.max(u1)];
+        if holds_contact_line(k, b, &far, beyond, beyond_into, along, s, tolerance)? {
+            return Ok(true);
+        }
+        curr_w = far;
+        curr_face = beyond;
+        curr_into = beyond_into;
+    }
+    Ok(false)
 }
 
 /// Whether the planar `face` of `w` holds the whole contact line `reach` in from the edge along
