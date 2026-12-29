@@ -576,6 +576,54 @@ fn a_dimensions_first_end_is_at_the_point_given_first() {
     assert_eq!(first_tip([80, 0, 0], [0, 0, 0]), (second, first));
 }
 
+/// A radius is jogged when it is added so or by an edit (#33719): its line then starts near the arc. It
+/// is saved, one undo step takes it away, making it a diameter does too, and nothing but a radius takes it.
+#[test]
+fn a_radius_is_jogged_when_asked() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.fillet", json!({"edges": [[80, 20, 30]], "radius": 28, "body": "Box"}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    let arc = json!({"body": "Box", "index": round_index(&s, [52.0, 0.0, 2.0], 28.0)});
+    let plain = add(&mut s, view, json!({"radial": {"edge": arc}}));
+    assert!(plain["record"].get("jogged").is_none(), "{plain}");
+    let id = plain["dimension"].clone();
+    // The straight line starts at the centre, the jogged one 18.5 mm in from the arc and 5 mm aside.
+    let start = |reply: &Value| {
+        let at = |v: &Value| Vec2::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap());
+        at(&reply["layout"]["dimension_lines"][0][0]).dist(at(&reply["layout"]["arrows"][0]["tip"]))
+    };
+    assert!((start(&plain) - 28.0).abs() < 1e-9, "{plain}");
+    let steps = s.undo.len();
+    assert_eq!(edit(&mut s, &id, json!({"jogged": true}))["changed"], json!(["jogged"]));
+    assert_eq!(s.undo.len(), steps + 1);
+    let jogged = run(&mut s, INSPECT, json!({"dimension": id}));
+    reads(&jogged, 28.0, "R28.00");
+    assert_eq!(jogged["record"]["jogged"], json!(true), "{jogged}");
+    assert!((start(&jogged) - 18.5_f64.hypot(5.0)).abs() < 1e-9, "{jogged}");
+    let saved = s.drawing("test").unwrap().to_json().unwrap();
+    assert_eq!(&Drawing::from_json(&saved).unwrap(), s.drawing("test").unwrap().as_ref());
+    assert_eq!(edit(&mut s, &id, json!({"diameter": true}))["changed"], json!(["jogged", "diameter"]));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": id})), plain);
+
+    let p = json!({"view": ids::encode(view), "kind": {"radial": {"edge": arc}}, "jogged": true});
+    assert_eq!(run(&mut s, ADD, p)["record"]["jogged"], json!(true));
+    let long = add(&mut s, view, json!({"length": {"edge": [40, 0, 0]}}))["dimension"].clone();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for (command, p) in [
+        (EDIT, json!({"dimension": long, "set": {"jogged": true}})),
+        (EDIT, json!({"dimension": id, "set": {"jogged": true, "diameter": true}})),
+        (ADD, json!({"view": ids::encode(view), "kind": {"radial": {"edge": arc, "diameter": true}}, "jogged": true})),
+    ] {
+        let e = s.execute(command, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+        assert!(e.contains("`jogged` is a radius's"), "{p}: {e}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
 /// A radial dimension on a hole through the box is a diameter by default (its rim is two halves,
 /// each half a turn), and on a fillet's quarter arc a radius; as asked, the hole reads its radius,
 /// and an edit turns one into the other and back. It takes no direction, reading or side.

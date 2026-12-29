@@ -210,6 +210,46 @@ pub fn gapped_cross(
     ))
 }
 
+/// A radius's line that starts near the circle, not at its `centre`: from its start, parallel to the
+/// radius `out` (from the centre to the circle) and `across` to its left, to its first bend, then onto
+/// the radius at its second bend, then to the circle. `[last, jog, first]` is how far along the radius
+/// each part runs, the last being the one at the circle. `None` when they reach the centre, so the
+/// whole radius is as short, or a value isn't finite or a length is negative.
+#[must_use]
+pub fn jogged_radius(
+    centre: Vec2,
+    out: Vec2,
+    across: f64,
+    [last, jog, first]: [f64; 3],
+) -> Option<[Vec2; 4]> {
+    let lengths = [last, jog, first];
+    if !(centre.is_finite() && out.is_finite() && across.is_finite())
+        || !lengths.iter().all(|l| l.is_finite() && *l >= 0.0)
+        || last + jog + first >= out.len()
+    {
+        return None;
+    }
+    let along = out.normalized()?;
+    let aside = along.perp() * across;
+    let end = centre + out;
+    let back = end - along * last;
+    let bend = back - along * jog + aside;
+    Some([bend - along * first, bend, back, end])
+}
+
+/// The unit way out of a circle's centre whose parallel, `across` to its left, runs through the point
+/// at `to` from the centre: where a radius jogged by `across` points when its first part runs through
+/// that point ([`jogged_radius`]). `None` for a point no farther from the centre than `across`.
+#[must_use]
+pub fn radius_beside(to: Vec2, across: f64) -> Option<Vec2> {
+    let far = to.len();
+    if !(to.is_finite() && across.is_finite() && far > across.abs()) {
+        return None;
+    }
+    let (along, aside) = (to * (1.0 / far), across / far);
+    (along * (1.0 - aside * aside).sqrt() - along.perp() * aside).normalized()
+}
+
 /// The way a centre mark's +x arm points once the mark is turned to lie along the straight edge
 /// from `ends[0]` to `ends[1]`: the edge's own way or a quarter turn of it, whichever lies nearest
 /// the plane's +x (from -45 degrees up to, but not including, 45 degrees), as a unit vector. An
@@ -729,6 +769,46 @@ mod tests {
             spread_three(&points, f64::NAN).is_some(),
             "a NaN tolerance never calls points a line"
         );
+    }
+
+    /// A jogged radius ends on the circle, along it, and its first part runs beside it; a radius no
+    /// longer than its parts, or a value that isn't finite, has none.
+    #[test]
+    fn a_jogged_radius_starts_near_its_circle() {
+        let centre = Vec2::new(10.0, 5.0);
+        let line = jogged_radius(centre, Vec2::new(0.0, 120.0), 5.0, [8.0, 2.5, 8.0]).unwrap();
+        let expected = [(5.0, 106.5), (5.0, 114.5), (10.0, 117.0), (10.0, 125.0)];
+        for (p, (x, y)) in line.into_iter().zip(expected) {
+            assert!(p.dist(Vec2::new(x, y)) < 1e-12, "{line:?}");
+        }
+        let short = |out, across, last| jogged_radius(centre, out, across, [last, 2.5, 8.0]);
+        assert!(short(Vec2::new(18.5, 0.0), 5.0, 8.0).is_none());
+        assert!(short(Vec2::new(18.6, 0.0), 5.0, 8.0).is_some());
+        assert!(short(Vec2::new(f64::NAN, 0.0), 5.0, 8.0).is_none());
+        assert!(short(Vec2::new(50.0, 0.0), f64::INFINITY, 8.0).is_none());
+        assert!(short(Vec2::new(50.0, 0.0), 5.0, -1.0).is_none());
+    }
+
+    /// The first part of a radius jogged either way runs through the point it is asked for.
+    #[test]
+    fn a_radius_beside_a_point_jogs_onto_it() {
+        let centre = Vec2::new(-3.0, 4.0);
+        for to in [
+            Vec2::new(60.0, 0.0),
+            Vec2::new(-20.0, 35.0),
+            Vec2::new(0.0, -5.5),
+        ] {
+            for across in [5.0, -5.0] {
+                let way = radius_beside(to, across).unwrap();
+                assert!((way.len() - 1.0).abs() < 1e-12);
+                let [start, bend, ..] =
+                    jogged_radius(centre, way * 120.0, across, [8.0, 2.5, 8.0]).unwrap();
+                let along = (bend - start).normalized().unwrap();
+                assert!(off_line(start, along, centre + to).abs() < 1e-9);
+            }
+        }
+        assert!(radius_beside(Vec2::new(3.0, 4.0), 5.0).is_none());
+        assert!(radius_beside(Vec2::new(f64::NAN, 4.0), 5.0).is_none());
     }
 
     /// The radial line runs through the point along the radius, `half` each way, and its angle is

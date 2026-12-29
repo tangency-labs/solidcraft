@@ -909,6 +909,8 @@ pub(super) struct DimensionEdit {
     /// Its second unit (#22084): 0 the drawing's, 1 none, else one of [`second_unit_names`] two past
     /// its place.
     second: usize,
+    /// Whether a radius's line is jogged and starts near the arc (#33719).
+    jogged: bool,
 }
 
 /// A dimension's own second unit as the editor lists it ([`DimensionEdit::second`]).
@@ -1077,6 +1079,11 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
+    // Only a radius can be jogged.
+    let jogged = app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
+        let item = drawing.dimension(selected)?;
+        item.kind.is_plain_radius().then_some(item.jogged)
+    });
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
         dimension: selected,
         offset: format!("{offset} mm"),
@@ -1087,6 +1094,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         tolerance: tolerance.clone(),
         ends,
         second,
+        jogged: jogged.unwrap_or(false),
     });
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui.add_enabled_ui(false, |ui| {
@@ -1121,6 +1129,9 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         for ((label, id), picked) in rows.into_iter().zip(&mut edit.ends).take(ends_shown) {
             *picked = (*picked).min(ends_labels.len() - 1);
             ui_kit::choice_row(ui, label, id, picked, &ends_labels);
+        }
+        if jogged.is_some() {
+            ui_kit::checkbox(ui, tr!("ui.drawing_panel.jogged"), &mut edit.jogged).backing_on_hover_text(tr!("ui.drawing_panel.jogged_hint"));
         }
         let mut typed = true;
         if single {
@@ -1216,6 +1227,9 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             let style = picked.checked_sub(1).and_then(|at| EndStyle::ALL.get(at));
             set.insert(key.into(), style.map_or(Value::Null, |style| json!(style.name())));
         }
+    }
+    if jogged.is_some_and(|now| now != edit.jogged) {
+        set.insert("jogged".into(), json!(edit.jogged));
     }
     if (!apply && !ok) || set.is_empty() {
         app.drawing_workspace.dimension_edit = Some(edit);

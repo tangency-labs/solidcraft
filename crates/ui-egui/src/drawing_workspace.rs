@@ -2040,6 +2040,40 @@ mod tests {
         }
     }
 
+    /// #33719: a radius's panel has Jogged leader, which Apply sets; a length's doesn't.
+    #[test]
+    fn a_radius_is_jogged_in_its_panel() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.cylinder", json!({"radius": 30, "height": 5})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let view = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1"})).unwrap()["view"].clone();
+        let kinds = [json!({"radial": {"edge": [30, 0, 5], "diameter": false}}), json!({"radial": {"edge": [30, 0, 5], "diameter": true}})];
+        let ids = kinds.map(|kind| {
+            let id = h.app.run("drawing.dimension.add", json!({"view": view, "kind": kind})).unwrap()["dimension"].clone();
+            solidcraft_engine::doc::ids::decode(id.as_str().unwrap()).unwrap()
+        });
+        let label = tr!("ui.drawing_panel.jogged");
+        let mut open = |id| {
+            h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
+            h.frames(4);
+            h.widget(label)
+        };
+        assert!(open(ids[1]).is_none(), "a diameter has no jogged leader");
+        let at = open(ids[0]).expect("a radius has it");
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(2);
+        let apply = h.widget(tr!("ui.apply")).expect("the panel has Apply");
+        h.step(&json!({"click": apply})).unwrap();
+        h.frames(2);
+        let jogged = |h: &Harness| h.app.session.drawing("test").unwrap().dimensions.iter().map(|d| d.jogged).collect::<Vec<_>>();
+        assert_eq!(jogged(&h), [true, false]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(jogged(&h), [false, false]);
+    }
+
     #[test]
     fn a_refused_inline_editor_keeps_the_previous_sketch_open() {
         use serde_json::json;

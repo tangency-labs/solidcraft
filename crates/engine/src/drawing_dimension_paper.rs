@@ -8,10 +8,11 @@
 //! ordinate set has no dimension lines: [`ordinate`] lays out its leaders and numbers itself, clear of
 //! what its view draws ([`ViewShape`]).
 
-use cad_geom::circle_points;
+use cad_geom::circle_points::{self, jogged_radius, off_line, radius_beside};
 use cad_geom::det::DetMath;
 use cad_geom::in_line::in_line_reach;
 use cad_geom::sketch;
+use cad_geom::vec_geom::polyline_outside_rect;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
@@ -495,6 +496,9 @@ pub(crate) fn laid_out(
             let swapped = piece.swapped;
             let half = piece.text.half;
             let mut layout = dim_layout_sized(&piece.frame, piece.at, &sizes, half, piece.reach);
+            if dimension.jogged && dimension.kind.is_plain_radius() {
+                jog(piece.frame, &mut layout, half);
+            }
             drawn.text(piece.text, layout.text, layout.text_dir);
             if matches!(dimension.kind, DimensionKind::Torus { .. }) && layout.extensions != 0 {
                 round_stroke = point_at_round(piece.frame, &mut layout, half, line_mm, &drawn);
@@ -1596,6 +1600,47 @@ fn radial(centre: Vec2, arc: [Vec2; 3], diameter: bool, offset: f64, place: &Tex
         swapped: false,
         text,
     })
+}
+
+/// A jogged radius's line on paper, in millimetres (#33719): how far in from the arc its jog starts, how
+/// far along the line the jog runs and how far across, and how much line there is before it.
+const JOG_FROM_ARC_MM: f64 = 8.0;
+const JOG_ALONG_MM: f64 = 2.5;
+const JOG_ACROSS_MM: f64 = 5.0;
+const JOG_START_MM: f64 = 8.0;
+
+/// Jogs a radius's line (#33719): from near the arc, parallel to its radius, then across to the radius
+/// and on to the arc, so it doesn't run to a centre far away. Its text stays where it is: past the arc,
+/// on the radius; inside with room for the jog, on the part before it, the arrow then a little to the
+/// side; else on the last part, the jog past the text. The jogged side is away from the arc's middle.
+/// A line no longer than the jogged one stays as it is.
+fn jog(frame: DimFrame, layout: &mut DimLayout, half: Vec2) {
+    let DimFrame::Radial { center, radius, diameter: false, arc } = frame else { return };
+    let [(tip, dir)] = layout.arrows.as_mut_slice() else { return };
+    let to_text = layout.text - center;
+    let mid = arc.map(|(start, sweep)| Seg2::Arc { center, radius, start, sweep }.mid());
+    let across = if mid.is_some_and(|mid| off_line(center, *dir, mid) > SAME_POINT_MM) { -JOG_ACROSS_MM } else { JOG_ACROSS_MM };
+    // The text's box is within this of its centre, whichever way the line runs.
+    let clear = half.len() + GAP_MM;
+    let inside = radius - to_text.len();
+    let jogged = |dir: Vec2, from_arc: f64| jogged_radius(center, dir * radius, across, [from_arc, JOG_ALONG_MM, JOG_START_MM]);
+    let rect = text_box(layout.text, layout.text_dir, half);
+    let lines = if inside > clear + JOG_FROM_ARC_MM + JOG_ALONG_MM {
+        let Some(way) = radius_beside(to_text, across) else { return };
+        let Some([_, bend, back, end]) = jogged(way, JOG_FROM_ARC_MM) else { return };
+        (*tip, *dir) = (end, way);
+        polyline_outside_rect(&[layout.text, bend, back, end], rect, GAP_MM)
+    } else if inside > 0.0 {
+        let Some(line) = jogged(*dir, JOG_FROM_ARC_MM.max(inside + clear)) else { return };
+        polyline_outside_rect(&line, rect, GAP_MM)
+    } else {
+        // The straight line runs on past the arc to the text: so does this one.
+        let Some([start, bend, back, end]) = jogged(*dir, JOG_FROM_ARC_MM) else { return };
+        let end = layout.lines.last().and_then(|line| line.last()).copied().unwrap_or(end);
+        vec![vec![start, bend, back, end]]
+    };
+    layout.lines.truncate(layout.extensions);
+    layout.lines.extend(lines);
 }
 
 /// Point at the round itself, never at an extension of its circle (#33836). Keep a hit at an

@@ -871,6 +871,11 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "EndStyleParam")]
     pub second_end: Option<EndStyleParam>,
+    /// Whether a radius's line is jogged and starts near the arc, not at its centre, for a large arc.
+    /// A radius of 18.5 mm or less on paper keeps its straight line. Never a diameter's; default false.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub jogged: Option<bool>,
     /// Where its text's centre goes, in paper mm from the sheet's lower-left corner, as edit's drag
     /// takes it: it sets `offset_mm` and `text`, so the Dimension tool places a new one where the
     /// pointer is. For `cylinder`, `faces` and `silhouettes` dimensions, a drag can refuse a line
@@ -1012,6 +1017,10 @@ pub struct DimensionSet {
     /// How its dimension lines end at the other end, or `null` to end them there as its sheet's do.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub second_end: Option<Option<EndStyleParam>>,
+    /// Whether a radius's line is jogged and starts near the arc, as add takes it.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub jogged: Option<bool>,
     /// A linear, length, chain or set dimension's.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]

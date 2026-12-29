@@ -101,6 +101,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             alternate_unit: None,
             first_end: None,
             second_end: None,
+            jogged: false,
             extension_from_point: false,
         })]);
     }
@@ -286,6 +287,26 @@ fn end_styles_save_by_name_and_older_drawings_keep_filled_arrows() {
     assert!(unknown.contains("arrow"), "{unknown}");
     let unknown = refused(&d, |v| dim(v, &ids::encode(linear))["second_end"] = json!(3));
     assert_ne!(unknown, "read");
+}
+
+/// Only a jogged radius saves `jogged` (#33719); it is read back, and any other dimension's is refused.
+#[test]
+fn only_a_radius_is_saved_jogged() {
+    let (d, [linear, length, _]) = measured();
+    assert!(!d.to_json().unwrap().contains("\"jogged\""));
+    let why = refused(&d, |v| dim(v, &ids::encode(linear))["jogged"] = json!(true));
+    assert!(why.contains("only a radius has a jogged line"), "{why}");
+    let radius = |diameter: bool| {
+        let mut v = file(&d);
+        let one = dim(&mut v, &ids::encode(length));
+        one["kind"] = json!({"radial": {"edge": one["kind"]["length"]["edge"], "diameter": diameter}});
+        one["jogged"] = json!(true);
+        Drawing::from_json(&v.to_string())
+    };
+    let jogged = radius(false).unwrap();
+    assert!(jogged.dimension(length).unwrap().jogged);
+    assert_eq!(Drawing::from_json(&jogged.to_json().unwrap()).unwrap(), jogged);
+    assert!(radius(true).is_err());
 }
 
 /// A dimension placed now saves no `extension_from_point` mark, so its extension lines start past a
@@ -514,6 +535,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         alternate_unit: None,
         first_end: None,
         second_end: None,
+        jogged: false,
         extension_from_point: false,
     })]);
     d.validate().unwrap();
@@ -562,6 +584,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         alternate_unit: None,
         first_end: None,
         second_end: None,
+        jogged: false,
         extension_from_point: false,
     })]);
     d.validate().unwrap();
@@ -626,6 +649,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         alternate_unit: None,
         first_end: None,
         second_end: None,
+        jogged: false,
         extension_from_point: false,
     };
     d.add_dimensions([Arc::new(dimension)]);
@@ -693,6 +717,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         alternate_unit: None,
         first_end: None,
         second_end: None,
+        jogged: false,
         extension_from_point: false,
     };
     d.add_dimensions([Arc::new(dimension)]);
@@ -751,6 +776,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             alternate_unit: None,
             first_end: None,
             second_end: None,
+            jogged: false,
             extension_from_point: false,
         })]);
         d.validate().unwrap();
@@ -912,6 +938,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         alternate_unit: None,
         first_end: None,
         second_end: None,
+        jogged: false,
         extension_from_point: false,
     })]);
     d.validate().unwrap();
@@ -1887,6 +1914,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         text_height: None,
         first_end: None,
         second_end: None,
+        jogged: false,
         extension_from_point: false,
         length_format: None,
         alternate_unit: None,
@@ -2223,6 +2251,7 @@ fn a_pitch_dimension_saves_its_circle_by_id_and_whether_it_is_a_diameter() {
         alternate_unit: None,
         first_end: None,
         second_end: None,
+        jogged: false,
         extension_from_point: false,
     })]);
     d.validate().unwrap();
@@ -2320,6 +2349,7 @@ fn a_centres_dimension_saves_its_ends_by_id_and_refuses_a_slanted_line() {
         alternate_unit: None,
         first_end: None,
         second_end: None,
+        jogged: false,
         extension_from_point: false,
     })]);
     d.validate().unwrap();
@@ -2392,6 +2422,7 @@ fn a_chain_saves_a_centre_point_by_id_and_a_linear_corner_refuses_one() {
         alternate_unit: None,
         first_end: None,
         second_end: None,
+        jogged: false,
         extension_from_point: false,
     };
     d.add_dimensions([Arc::new(record)]);
@@ -2448,6 +2479,7 @@ fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
         alternate_unit: None,
         first_end: None,
         second_end: None,
+        jogged: false,
         extension_from_point: false,
     })]);
     d.validate().unwrap();

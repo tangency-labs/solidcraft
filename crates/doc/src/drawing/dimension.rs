@@ -435,6 +435,10 @@ pub struct Dimension {
     /// dimension saved before then, so an older drawing draws as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extension_from_point: bool,
+    /// Its line is jogged and starts near the arc, not at a centre far away (#33719): only a
+    /// radius's ([`DimensionKind::is_plain_radius`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub jogged: bool,
 }
 
 impl Dimension {
@@ -844,6 +848,16 @@ impl DimensionKind {
         }
     }
 
+    /// Whether it is a circle's, an arc's or a cut-out's radius: what can have a jogged line.
+    pub fn is_plain_radius(&self) -> bool {
+        matches!(
+            self,
+            DimensionKind::Radial { diameter: false, .. }
+                | DimensionKind::Pitch { diameter: false, .. }
+                | DimensionKind::FlatRadial { diameter: false, .. }
+        )
+    }
+
     /// Whether it reads an angle, as its label says: between two lines, or a cone's.
     pub fn is_angle(&self) -> bool {
         label_of(self) == Some(LabelKind::Angle)
@@ -951,6 +965,7 @@ impl Drawing {
     fn check_dimension(&self, d: &Dimension) -> Result<()> {
         let on = || format!("it is on view {}, which the drawing doesn't have", ids::encode(d.view));
         require(self.view(d.view).is_some(), on)?;
+        require(!d.jogged || d.kind.is_plain_radius(), || "only a radius has a jogged line".into())?;
         match &d.kind {
             DimensionKind::Linear { a, b, direction, reading } => {
                 check_dimension_point(a, *direction)?;

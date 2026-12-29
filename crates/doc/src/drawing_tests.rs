@@ -128,6 +128,7 @@ pub(crate) fn plate() -> Drawing {
             alternate_unit: None,
             first_end: None,
             second_end: None,
+            jogged: false,
             extension_from_point: false,
         })]);
     }
