@@ -7630,12 +7630,10 @@ mod tests {
             let bbox = run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
             (0..3).map(|k| bbox["max"][k].as_f64().unwrap() - bbox["min"][k].as_f64().unwrap()).collect()
         };
+        // As the model has it. The position stored with the sketch was worked out in mm when the point was typed.
         let point = |s: &Session| -> f64 {
-            let sketch = s.doc.features.iter().find_map(|f| match &f.kind {
-                solidcraft_doc::FeatureKind::Sketch { sketch, .. } => Some(sketch.points.iter().map(|p| p.pos.x).fold(0.0, f64::max)),
-                _ => None,
-            });
-            sketch.unwrap()
+            let state = s.model.state();
+            state.sketch(s.doc.features[0].id).unwrap().sketch.points.iter().map(|p| p.pos.x).fold(0.0, f64::max)
         };
         let mut s = Session::default();
         run(&mut s, "document.units", json!({"units": "in"}));
