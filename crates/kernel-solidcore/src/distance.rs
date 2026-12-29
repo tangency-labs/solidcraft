@@ -918,6 +918,13 @@ pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Resu
 /// `Some(false)` when real interior overlap is proved, and `None` for mesh bodies, conversion
 /// errors, or undecided geometry.
 pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
+    interiors_disjoint_within(a, b, None).unwrap_or_default()
+}
+
+/// [`interiors_disjoint`] with at most `polls` of the kernel's work, no limit when `None`. The outer
+/// `None` says that ran out before the answer; `Some(None)` is a pair left undecided. A kernel that
+/// holds both bodies answers without a limit.
+fn interiors_disjoint_within(a: &Body, b: &Body, polls: Option<usize>) -> Option<Option<bool>> {
     // Two bodies one other kernel holds: its answer, when it gives one, so no record is made.
     if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
         && ha.backend() == hb.backend()
@@ -927,13 +934,20 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
                 None
             })
     {
-        return given;
+        return Some(given);
     }
-    let (Some(form_a), Some(form_b)) = (exact_body(a).ok()?, exact_body(b).ok()?) else {
-        return None;
+    let (Ok(Some(form_a)), Ok(Some(form_b))) = (exact_body(a), exact_body(b)) else {
+        return Some(None);
     };
     let ((ops_a, _), (ops_b, _)) = (&*form_a, &*form_b);
-    ops_a.interiors_disjoint(ops_b).ok().flatten()
+    let answer = match polls {
+        None => ops_a.interiors_disjoint(ops_b),
+        Some(mut polls) => ops_a.interiors_disjoint_within(ops_b, &mut polls),
+    };
+    match answer {
+        Err(solidcore_ops::Error::OutOfFuel { .. }) => None,
+        answer => Some(answer.ok().flatten()),
+    }
 }
 
 /// The first two of `bodies` (their positions, the lower first) that are solids sharing material.
@@ -1127,19 +1141,28 @@ fn deepest(shared: &Body, solid: &Body) -> Result<f64> {
         .ok_or_else(|| KernelError::Failed("a face of the shared part gave no point, or a point no distance".into()))
 }
 
+/// The kernel polls the certificate may take before the boolean is asked. Blocks that touch are settled
+/// in under 256 and a flat lid of 40 sides in under 512, several times sooner than by the boolean; rods
+/// a few millimetres apart whose boxes touch in under 640, no sooner. Round walls that all but touch,
+/// and bodies with many faces, can take millions, many seconds, and may be left open even so (#42836).
+const FIRST_LOOK_POLLS: usize = 768;
+
 /// Whether two solids share material when sewn at `tol` ([`first_overlap`]).
 fn share_material(a: &Body, b: &Body, tol: f64) -> Result<bool> {
-    let disjoint = interiors_disjoint(a, b);
-    if disjoint == Some(true) {
+    let first_look = interiors_disjoint_within(a, b, Some(FIRST_LOOK_POLLS));
+    if first_look == Some(Some(true)) {
         return Ok(false);
     }
+    // Where the first look ran out, the whole certificate is asked only about an overlap found, or
+    // where neither order below gives an answer.
+    let disjoint = || first_look.unwrap_or_else(|| interiors_disjoint(a, b));
     // The certificate leaves most curved overlaps open: the part the two share decides. The boolean
     // can fail or misread a pair in one order of the two only (#31908), so the other is tried too.
     for (first, second) in [(a, b), (b, a)] {
         let shared = crate::validating(crate::Validation::EachStep, || crate::boolean(first, second, crate::BoolOp::Intersect)).0;
         match shared.and_then(|part| part.map(|p| crate::measure_mass(&p).map(|m| (m, p))).transpose()) {
             Ok(Some((part, body))) if !only_touch(&part, &body, (a, b), tol)? => match misread(&part, &body, a, b) {
-                None => return Ok(true),
+                None => return Ok(disjoint() != Some(true)),
                 Some(why) => log::debug!("overlap: {why}"),
             },
             Ok(_) => return Ok(false),
@@ -1147,7 +1170,7 @@ fn share_material(a: &Body, b: &Body, tol: f64) -> Result<bool> {
             Err(e) => log::debug!("overlap: the part two solids share could not be made: {e}"),
         }
     }
-    Ok(disjoint == Some(false))
+    Ok(disjoint() == Some(false))
 }
 
 /// Why `shared`, measured as `part`, can't be what `a` and `b` share, or can't be checked. One as

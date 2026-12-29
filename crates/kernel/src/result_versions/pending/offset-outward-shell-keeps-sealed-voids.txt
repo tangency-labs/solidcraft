@@ -1,0 +1,1 @@
+offset: outward shells of solids with existing sealed voids keep each void hollow by growing its walls inward instead of filling it solid (#33622)
