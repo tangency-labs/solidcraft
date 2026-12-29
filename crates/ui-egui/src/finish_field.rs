@@ -17,7 +17,8 @@ pub const MAX_OWN_CHARS: usize = 128;
 
 /// Whether the user's own list can hold `finish`: one line of text, with no space around it.
 pub fn keeps(finish: &str) -> bool {
-    !finish.is_empty() && finish == finish.trim() && finish.chars().count() <= MAX_OWN_CHARS && !finish.chars().any(char::is_control)
+    let breaks_line = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    !finish.is_empty() && finish == finish.trim() && finish.chars().count() <= MAX_OWN_CHARS && !finish.chars().any(breaks_line)
 }
 
 /// A saved list as this version keeps it: an entry it can't hold, or has already, is left out.
@@ -97,17 +98,19 @@ fn own_rows(ui: &mut egui::Ui, value: &mut String, own: &mut Vec<String>) {
     let t = Tokens::get();
     let gap = ui.spacing().item_spacing.x;
     let buttons = 2.0 * (t.form_close_size - t.space_4) + t.form_close_size + 3.0 * gap;
-    let widest = own.iter().map(|f| ui.painter().layout_no_wrap(f.clone(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x);
+    // A right-to-left finish is drawn in display order, as `common` is; a pick stores it as typed.
+    let shown: Vec<String> = own.iter().map(|f| solidcraft_ui_text::bidi::visual(f).into_owned()).collect();
+    let widest = shown.iter().map(|f| ui.painter().layout_no_wrap(f.clone(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x);
     // Wide enough to read every finish, up to a width that still fits beside the window.
     let text = widest.fold(0.0, f32::max).min(t.control_height * 10.0) + 2.0 * ui.spacing().button_padding.x;
     let width = ui.available_width().max(text + buttons);
     let (mut swap, mut remove) = (None, None);
-    for (i, finish) in own.iter().enumerate() {
+    for (i, (finish, shown)) in own.iter().zip(&shown).enumerate() {
         ui.horizontal(|ui| {
             let option = ui
                 .allocate_ui_with_layout(egui::vec2(width - buttons, ui_kit::row_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    ui_kit::list_picker(ui, &format!("finish_own_{i}"), finish, value == finish)
+                    ui_kit::list_picker(ui, &format!("finish_own_{i}"), shown, value == finish)
                 })
                 .inner;
             crate::scenario::publish_handle(&format!("dialog:Finish:{finish}"), option.rect.center());
@@ -166,7 +169,7 @@ mod tests {
         for good in ["BRUT", "PEINT. RAL9001", "Zinc, épaisseur 8 µm", &"a".repeat(MAX_OWN_CHARS)] {
             assert!(keeps(good), "{good}");
         }
-        for bad in ["", " ", " BRUT", "BRUT ", "two\nlines", "tab\there", &"a".repeat(MAX_OWN_CHARS + 1)] {
+        for bad in ["", " ", " BRUT", "BRUT ", "two\nlines", "two\u{2028}lines", "two\u{2029}lines", "tab\there", &"a".repeat(MAX_OWN_CHARS + 1)] {
             assert!(!keeps(bad), "{bad:?}");
         }
         let saved = ["ZINGAGE", "", "BRUT", "ZINGAGE", " x"].map(String::from).to_vec();

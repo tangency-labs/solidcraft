@@ -1676,6 +1676,17 @@ mod tests {
         h.step(&json!({"widget": "OK"})).unwrap();
         assert_eq!(h.app.session.doc.metadata.text("finish"), Some("ZINGAGE"));
         assert_eq!(h.app.session.undo.len(), 1, "the list itself is the user's, not the design's");
+
+        // A right-to-left finish is listed in display order, like the common ones, and stored as typed.
+        let hebrew = "ציפוי אבץ כחול";
+        h.app.preferences.own_finishes.push(hebrew.into());
+        h.step(&json!({"start": "document.metadata"})).unwrap();
+        h.frames(2);
+        open_list(&mut h);
+        assert!(h.widget(&solidcraft_ui_text::bidi::visual(hebrew)).is_some());
+        click(&mut h, &format!("dialog:Finish:{hebrew}"));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.text("finish"), Some(hebrew));
     }
 
     /// #12218: an inertia cell reads as its entry and value; a row whose label does not name each
