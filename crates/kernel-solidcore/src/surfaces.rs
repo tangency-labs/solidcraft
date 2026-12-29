@@ -3097,11 +3097,11 @@ fn closes_on_itself(r: &Brep, picked: &[usize]) -> bool {
 /// face's own tolerance is still a point.
 fn has_a_short_edge(r: &Brep, tol: f64) -> bool {
     let end = |v: u32| r.vertices.get(v as usize).map(|v| Vec3::from(v.point));
-    r.edges.iter().any(|e| {
+    let ends = r.edges.iter().filter_map(|e| {
         let [a, b] = e.vertices;
-        let apart = end(a).zip(end(b)).map(|(a, b)| a.dist(b));
-        a != b && apart.is_some_and(|d| d > r.tolerance && d <= tol)
-    })
+        Some([end(a)?, end(b)?])
+    });
+    cad_geom::close_points::joined_within(ends, r.tolerance, tol)
 }
 
 /// [`offset_faces`] after the stitch of all the moved faces failed on `e`: the picked faces in
