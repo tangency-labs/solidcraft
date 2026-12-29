@@ -73,6 +73,33 @@ fn a_hole_drilled_through_a_folded_sheet_is_a_cut_out_of_its_flat() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
+/// #41841: on a long sheet the hem gap is smaller than the tolerance for matching faces.
+/// The other layer across the gap must not become the floor of a pocket.
+#[test]
+fn drilling_through_a_narrow_hem_removes_only_two_discs() {
+    for flip in [false, true] {
+        let mut s = Session::default();
+        rule(&mut s, "Test", 2.5, 0.44, 2.5, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1800, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
+        run(&mut s, "sheet.hem", json!({"edges": [[900, 0, 2.5]], "length": 10, "gap": "0.0001 mm", "flip": flip}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.cylinder", json!({"base": [900, 5, -20], "axis": [0, 0, 1], "height": 40, "radius": 2, "operation": "cut"}));
+        let want = before - 2.0 * PI * 2.0 * 2.0 * 2.5;
+        let after = volume(&mut s);
+        assert!((after - want).abs() < 1e-6, "flip {flip}: {after} vs {want}");
+        assert!(pockets(&mut s).is_empty(), "flip {flip}");
+        let circles = flat_circles(&mut s);
+        assert!(circles.len() == 2 && circles.iter().all(|(r, _)| (r - 2.0).abs() < 1e-9), "flip {flip}: {circles:?}");
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        let refolded = volume(&mut s);
+        assert!((refolded - want).abs() < 1e-6, "flip {flip}, refolded: {refolded} vs {want}");
+    }
+}
+
 /// #32780: a base, a leg bent up from it, and on the leg an end flange folded back over the base
 /// and a side flange whose top end stands 1 mm into the end flange's thickness. The end flange's
 /// faces show that end unevenly, before any cut. A hole 2 mm deep in the base under the end
