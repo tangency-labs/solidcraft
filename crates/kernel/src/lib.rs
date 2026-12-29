@@ -133,7 +133,7 @@ pub use stub::validation::{
 };
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, cut_to_next,
+    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, cut_mesh, cut_to_next,
     draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space,
     half_space_body_sized, half_space_part, inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_blend_strips, loft_regions_shaped,
     loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected,
@@ -295,6 +295,8 @@ pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 pub use solidcraft_kernel_api::{
     FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, PartShape, StepMetadata, StepNode,
 };
+/// A mesh cut's sides, contours and what stays open, as values, in every build.
+pub use solidcraft_kernel_api::{MeshCut, MeshCutKeep, MeshCutOpen, MeshCutRim};
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
 pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords, StepReadMode};
 /// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.

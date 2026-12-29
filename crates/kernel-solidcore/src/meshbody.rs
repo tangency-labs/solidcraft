@@ -10,6 +10,7 @@ use solidcraft_geom::Mesh;
 
 use crate::body::{Body, FaceInfo};
 use crate::{KernelError, Result};
+use solidcraft_kernel_api::{MeshCut, MeshCutKeep, MeshCutOpen, MeshCutRim};
 
 /// Most triangles in one mesh body: kernel-api's, so every build names it.
 pub use solidcraft_kernel_api::op_values::MAX_TRIANGLES;
@@ -166,6 +167,74 @@ pub fn reduce_mesh_with_cleanup(body: &Body, target: usize) -> Result<(Body, usi
         },
     };
     Ok((Body::of_mesh(mesh).with_color(body.color()), reduction.reduced_triangles, reduction.removed_degenerate_triangles))
+}
+
+/// Cut a mesh body with the plane through `origin` across `normal`: its own triangles, in its own
+/// coordinates. Triangles the plane does not cross stay as they are, colour and shading normals
+/// are kept, and with `cap` the loops of the cut are filled, holes left open. A contour that can't
+/// be filled stays open and says why; the mesh's old openings are never filled.
+///
+/// # Errors
+/// The body is no mesh, the plane does not cut it, a triangle in the cut can't be cut cleanly, a
+/// result would pass the triangle limit, no memory is left, or the work was stopped.
+pub fn cut_mesh(body: &Body, origin: Vec3, normal: Vec3, keep: MeshCutKeep, cap: bool) -> Result<MeshCut<Body>> {
+    use solidcore_ops::mesh_cut::{Keep, Piece, Source, cap::Uncapped};
+    let (positions, triangles) = body.triangle_mesh().ok_or_else(|| KernelError::Invalid("select a mesh body".into()))?;
+    let points: Vec<[f64; 3]> = positions.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let normals: Vec<[[f64; 3]; 3]> = body.triangle_corner_normals().unwrap_or_default().iter().map(|t| t.map(|n| [n.x, n.y, n.z])).collect();
+    let source = Source { positions: &points, triangles, normals: &normals };
+    let keep = match keep {
+        MeshCutKeep::Positive => Keep::Positive,
+        MeshCutKeep::Negative => Keep::Negative,
+        MeshCutKeep::Both => Keep::Both,
+    };
+    let fill = |loops: &[Vec<[f64; 2]>]| solidcore_tess::triangulate_planar(loops).ok();
+    let run = || solidcore_ops::cut_mesh(source, [origin, normal].map(|v| [v.x, v.y, v.z]), keep, MAX_TRIANGLES, cap.then_some(fill));
+    let (cut, capped) = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, run),
+        None => run(),
+    }
+    .map_err(|e| match e {
+        solidcore_ops::Error::Refused { reason, .. } => KernelError::Invalid(format!("the mesh was not cut: {reason}")),
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("mesh cut: {m}")),
+        e => KernelError::Failed(format!("the mesh was not cut: {e}")),
+    })?;
+    let mut rims: Vec<MeshCutRim> = cut
+        .rims
+        .into_iter()
+        .map(|rim| MeshCutRim { points: rim.points.into_iter().map(Vec3::from).collect(), closed: rim.closed, open: None })
+        .collect();
+    for &(rim, why) in &capped.open {
+        if let Some(rim) = rims.get_mut(rim) {
+            rim.open = Some(match why {
+                Uncapped::Open => MeshCutOpen::Chain,
+                Uncapped::Branch => MeshCutOpen::Branch,
+                Uncapped::Winding => MeshCutOpen::Winding,
+                Uncapped::Unclear => MeshCutOpen::Unclear,
+            });
+        }
+    }
+    let made = |piece: Piece| -> Result<Body> {
+        // The triangles keep the winding they have: only whether they close is read.
+        let mut turned = false;
+        let closed = solidcore_ops::faceted_exchange::winding::orient_like_source(&mut piece.triangles.clone(), |_| turned = true)
+            .map_err(|e| KernelError::Invalid(e.to_string()))?;
+        Ok(Body::of_mesh(TriMesh {
+            positions: piece.positions.into_iter().map(Vec3::from).collect(),
+            triangles: piece.triangles,
+            corner_normals: piece.normals.into_iter().map(|t| t.map(Vec3::from)).collect(),
+            // The cut numbers the vertices anew: a marked diagonal no longer names one of its sides.
+            fan_diagonals: Vec::new(),
+            closed: closed && !turned,
+        })
+        .with_color(body.color()))
+    };
+    Ok(MeshCut {
+        positive: cut.positive.map(made).transpose()?,
+        negative: cut.negative.map(made).transpose()?,
+        rims,
+        cap_triangles: capped.triangles,
+    })
 }
 
 /// A mesh with optional independent, finite nonzero shading normals per triangle corner.
@@ -491,5 +560,90 @@ impl Body {
         }
         let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
         Ok(cad_geom::mesh_facet::distance(&mesh, face, at))
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    /// A 40 x 24 x 10 plate with a square 6 x 6 hole through it, wound outward. Without `top` its
+    /// upper face is missing, as on an open scan.
+    fn plate(top: bool) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+        let ring = |a: f64, b: f64, c: f64, d: f64, z: f64| [[a, b], [c, b], [c, d], [a, d]].map(|[x, y]| Vec3::new(x, y, z));
+        let points =
+            [ring(0.0, 0.0, 40.0, 24.0, 0.0), ring(9.0, 9.0, 15.0, 15.0, 0.0), ring(0.0, 0.0, 40.0, 24.0, 10.0), ring(9.0, 9.0, 15.0, 15.0, 10.0)]
+                .concat();
+        let mut triangles = Vec::new();
+        for i in 0..4_u32 {
+            let j = (i + 1) % 4;
+            let mut quad = |a, b, c, d| triangles.extend([[a, b, c], [a, c, d]]);
+            // The outer side, the hole's side facing its axis, and the lower and upper faces.
+            quad(i, j, 8 + j, 8 + i);
+            quad(4 + j, 4 + i, 12 + i, 12 + j);
+            quad(j, i, 4 + i, 4 + j);
+            if top {
+                quad(8 + i, 8 + j, 12 + j, 12 + i);
+            }
+        }
+        (points, triangles)
+    }
+
+    /// The enclosed volume: the sum of the signed tetrahedra to the origin.
+    fn volume(body: &Body) -> f64 {
+        let (points, triangles) = body.triangle_mesh().unwrap();
+        triangles.iter().map(|t| t.map(|i| points[i as usize])).map(|[a, b, c]| a.dot(b.cross(c)) / 6.0).sum()
+    }
+
+    #[test]
+    fn a_cut_mesh_gives_two_closed_halves_and_leaves_the_source() {
+        let (points, triangles) = plate(true);
+        let source = mesh_body(&points, &triangles).unwrap().with_color(Some([0.25, 0.5, 0.75]));
+        let cut = cut_mesh(&source, Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 1.0), MeshCutKeep::Both, true).unwrap();
+        // An outer loop and the hole's: eight corners and a corner on each of the eight side
+        // diagonals. A face with one hole takes as many triangles as it has corners.
+        assert_eq!(cut.rims.iter().map(|r| (r.points.len(), r.closed, r.open)).collect::<Vec<_>>(), [(8, true, None); 2]);
+        assert_eq!(cut.cap_triangles, 16);
+        for half in [cut.positive.unwrap(), cut.negative.unwrap()] {
+            assert!(half.is_closed_mesh());
+            assert_eq!(half.color(), Some([0.25, 0.5, 0.75]));
+            // (40 x 24 - 6 x 6) x 5, by hand.
+            assert!((volume(&half) - 4620.0).abs() < 1e-9, "{}", volume(&half));
+        }
+        assert_eq!(source.triangle_mesh().unwrap(), (points.as_slice(), triangles.as_slice()));
+
+        let open = cut_mesh(&source, Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 1.0), MeshCutKeep::Negative, false).unwrap();
+        assert!(open.positive.is_none() && open.cap_triangles == 0);
+        assert!(!open.negative.unwrap().is_closed_mesh());
+    }
+
+    #[test]
+    fn a_cut_keeps_corner_normals_and_an_old_opening() {
+        let (points, triangles) = plate(false);
+        // Shading that is not the facets' own, so that made up normals would show.
+        let shade = Vec3::new(0.6, 0.0, 0.8);
+        let source = mesh_body_with_normals(&points, &triangles, &vec![[shade; 3]; triangles.len()]).unwrap();
+        let cut = cut_mesh(&source, Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 1.0), MeshCutKeep::Both, true).unwrap();
+        let (upper, lower) = (cut.positive.unwrap(), cut.negative.unwrap());
+        assert!(!upper.is_closed_mesh(), "the plate's missing upper face is not filled");
+        assert!(lower.is_closed_mesh());
+        let normals = lower.triangle_corner_normals().unwrap();
+        let (kept, cap) = normals.split_at(normals.len() - cut.cap_triangles);
+        assert!(kept.iter().flatten().all(|n| n.dist(shade) < 1e-12));
+        assert!(cap.iter().flatten().all(|n| n.dist(Vec3::new(0.0, 0.0, 1.0)) < 1e-12), "a cap is flat");
+    }
+
+    #[test]
+    fn a_miss_and_a_stopped_cut_are_refused() {
+        let (points, triangles) = plate(true);
+        let source = mesh_body(&points, &triangles).unwrap();
+        let at = |z: f64| cut_mesh(&source, Vec3::new(0.0, 0.0, z), Vec3::new(0.0, 0.0, 1.0), MeshCutKeep::Both, true);
+        for z in [-1.0, 10.0, 11.0, f64::NAN] {
+            assert!(matches!(at(z), Err(KernelError::Invalid(_))), "{z}");
+        }
+        let stop = crate::Stop::new();
+        stop.stop();
+        assert!(matches!(stop.within(|| at(5.0)), Err(KernelError::Failed(why)) if why.to_lowercase().contains("cancel")));
+        assert!(at(5.0).is_ok());
     }
 }
