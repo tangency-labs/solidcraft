@@ -855,15 +855,34 @@ fn a_curvature_round_past_the_flat_beside_a_leaning_wall_is_not_cut_off() {
     }
 }
 
-/// #38792: a pin or a block stands on the wall, in the way of a blend of 5.75 along its foot that rolls
-/// on over the rim of a strip longer than the wall. A chamfer takes away what stands out of it, so it
-/// isn't built between the wall's ends (a pin 20 high was gone, with no message), and neither is a
-/// round. A pin 1 high lies wholly under the blend and goes under it: the blend adds its section less
-/// the pin.
+/// #38792, #38756: a pin or a block stands on the wall, in the way of a blend of 5.75 along its foot
+/// that rolls on over the rim of a strip longer than the wall. A chamfer takes away what stands out of
+/// it, so it isn't built between the wall's ends over a tall one (a pin 20 high was gone, with no
+/// message). A round is built round it and keeps it whole. A pin 1 high lies wholly under the chamfer,
+/// and partly under the round. What is built adds its section less what of the pin lay in it before.
 #[test]
-fn a_blend_past_the_flat_takes_no_tall_pin_away() {
+fn a_round_past_the_flat_keeps_the_pins_in_its_way_and_a_chamfer_takes_no_tall_one_away() {
     fixes();
     let (w, r1, r) = (8.0, 3.0, 5.75);
+    // The round's ball touches the wall and the rim's round, whose axis is 3 under the strip and
+    // `w - r1` from the wall: its centre is `c` up the wall, and between the foot and there the
+    // round stands `r - sqrt(r^2 - (y - c)^2)` off the wall at `y`.
+    let c = det::sqrt((r + r1) * (r + r1) - (r - (w - r1)) * (r - (w - r1))) - r1;
+    // What of a pin `height` high lies in the round: the lesser of the two over its foot, a circle
+    // of radius `half` or a square 2 `half` wide about y = 3, by the midpoint rule in `t` for
+    // y = 3 + half sin t.
+    let in_the_round = |half: f64, square: bool, height: f64| {
+        let n = 4000;
+        let step = PI / f64::from(n);
+        let slices = (0..n).map(|k| {
+            let t = (f64::from(k) + 0.5) * step - PI / 2.0;
+            let y = 3.0 + half * det::sin(t);
+            let off = r - det::sqrt(r * r - (y - c) * (y - c));
+            let wide = 2.0 * half * if square { 1.0 } else { det::cos(t) };
+            off.min(height) * wide * half * det::cos(t) * step
+        });
+        slices.sum::<f64>()
+    };
     let foot = [0.0, 0.0, LENGTH / 2.0];
     let pin = |radius: f64, height: f64| {
         let plane = Plane {
@@ -878,16 +897,32 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
         extrude_planar_regions(&plane, &[circle], -1.0, height).unwrap()
     };
     let block = || make_box([-1.0, 2.0, 4.0], [21.0, 2.0, 2.0]).unwrap();
-    for (what, stands, buried) in [
-        ("a pin", pin(1.0, 20.0), None),
-        ("a thin pin", pin(0.3, 20.0), None),
-        ("a block", block(), None),
-        ("a low pin", pin(1.0, 1.0), Some(PI)),
+    // each with what of it lies in the chamfer, for the one that is built, and in the round
+    for (what, stands, in_chamfer, in_round) in [
+        (
+            "a pin",
+            pin(1.0, 20.0),
+            None,
+            in_the_round(1.0, false, 20.0),
+        ),
+        (
+            "a thin pin",
+            pin(0.3, 20.0),
+            None,
+            in_the_round(0.3, false, 20.0),
+        ),
+        ("a block", block(), None, in_the_round(1.0, true, 20.0)),
+        (
+            "a low pin",
+            pin(1.0, 1.0),
+            Some(PI),
+            in_the_round(1.0, false, 1.0),
+        ),
     ] {
         let b = longer_strip(w, r1, [3.0, 3.0]);
         let b = boolean(b, stands, BooleanOp::Union).unwrap().unwrap();
         let before = b.volume(1e-9).unwrap();
-        for kind in [Blend::Chamfer, Blend::Round] {
+        for (kind, buried) in [(Blend::Chamfer, in_chamfer), (Blend::Round, Some(in_round))] {
             let build = |b: &Body| {
                 let b = b.copy()?;
                 let e = edge_at(&b, foot);
@@ -900,6 +935,8 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
                 buried,
             ) {
                 (Ok(Some(made)), Some(buried)) => {
+                    let report = made.body.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{kind:?} over {what}: {report}");
                     let added = made.body.volume(1e-9).unwrap() - before;
                     let expected = LENGTH * blend_added_area(kind, 5.0, r1, r) - buried;
                     assert!(
@@ -912,7 +949,7 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
                     panic!("{kind:?}: built over {what}, adding {added}");
                 }
                 (_, None) => {}
-                (_, Some(_)) => assert_eq!(kind, Blend::Round, "refused over {what}"),
+                (_, Some(_)) => panic!("{kind:?}: refused over {what}"),
             }
         }
     }
