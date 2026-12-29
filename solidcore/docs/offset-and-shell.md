@@ -455,8 +455,23 @@ radius, so once it is negative at the sunk root it is negative at every radius o
 (`section_order.rs`, `Band::closed_at_inner_land`). The mitred cavity is then the inset of the
 rod's core, the cylinder of the root radius between the same caps, and the offset is made from that
 core; the shell's outer operand keeps the thread. The scope is a rod of one single-start thread on
-a coordinate direction that runs from one flat cap to the other. A thread on part of a rod or on a
-larger body, or a wall that leaves some of the ridge, takes the ordinary offset.
+a coordinate direction that runs from one flat cap to the other.
+
+A thread that stands on a flat face of a larger body, or whose free end has a chamfer, is taken off
+the same way (`screw_reach/thread_off.rs`): the body is closed over its foot, the core is put there,
+cut by the chamfer where that reaches into the root, and the offset is made from the result. That
+nothing of the ridge is left is read off its width there. With `g` the width at the root's radius
+and `m1`, `m2` the slopes at which its two flanks close in outwards, a wall `t` leaves nothing once
+`g < t (sqrt(1 + m1^2) - m1 + sqrt(1 + m2^2) - m2)`, for an axis in any direction and for a wall
+that nearly fills the root. A thread that ends in a shank or lines a hole, or a wall that leaves some
+of the ridge, takes the ordinary offset.
+
+A round pocket that breaks out through the rim of a curved face, such as a notch down the side of a
+dome, can break through further on in the inset than on the body: the inset then has edges the body
+has not. Where the offset is refused for that, the shell fills the pocket, hollows what is left, and
+cuts the pocket, grown by the wall, out of that hollow (`broken_pocket.rs`). The filled body less
+the pocket must have the body's volume again, and no wall of the result may be thinner than asked;
+otherwise the refusal stands.
 
 The rod may hold other faces, such as a socket, slots or a bore in an end. None of them may lie
 beside a flank, and each must lie inside the root land's cylinder, which is proved on the face's
@@ -781,6 +796,18 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
   along the normal). If all or none are cavity, every region is kept. This is a local test, not
   S4's winding number.
+- **A wall carried on past its floor** (`crossing_loops.rs`, `extend_walls_across`). Two pockets
+  with floors at different heights overlap, and a corner c of the deeper one stands on the higher
+  one's floor just short of that pocket's wall W. The insets of the two walls at c meet at a mitre,
+  which moves out by more than the wall t, and can pass W's inset W'. The floor's inset is
+  then cut there, and W' runs on below it as a strip, to cut the corner off. The strip was t wide,
+  so with the deeper floor more than about t lower the cavity stayed open below its end and the
+  shell was refused. It is now as wide as the corner needs: down to where the insets of the
+  corner's two walls meet that of the face their edge ends on (`reach/deep_corner.rs`, solved
+  from the input's planes; only planes are read). The piece cut off lies beyond W', which is
+  farther than t from the deeper pocket too, c being on W's open side, so no wall comes out
+  thinner than t (`a_deeper_pockets_corner_that_passes_the_wall_beside_it_is_cut_off_to_its_floor`,
+  `solidcore-ops/tests/shell_slots_meet.rs`).
 - **A corner of four faces** opens in the offset into two corners and an edge between them
   (`corner_split` for four planes with their edges all convex, `curved_corner_split` where a face
   is curved, `step_gaps.rs`). Which two faces that edge joins, the offsets decide: each end is

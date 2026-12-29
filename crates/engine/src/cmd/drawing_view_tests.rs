@@ -4760,7 +4760,7 @@ fn drawn_lines(s: &Session, id: u64) -> (ShownSet, Extents, crate::drawing_view:
         tangent_edges: false,
         chord_mm: CHORD_MM,
     };
-    let lines = crate::drawing_view::lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
+    let lines = crate::drawing_view::lines(s, &set, &frame, &request, &PreparedBodies::default(), "test").unwrap();
     (set.into_owned(), extents, lines)
 }
 
@@ -8230,6 +8230,22 @@ fn a_detail_view_and_a_turned_view_are_kept_apart() {
     let why = edit_refused(&mut s, detail, json!({"rotation": 30}));
     assert!(why.contains("not supported yet: a turned detail view"), "{why}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A detail of a pictorial view is refused as a detail, not as a projected view, and names what works:
+/// a detail of a base view that looks the same way.
+#[test]
+fn a_detail_of_a_pictorial_view_is_refused_in_its_own_words() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let (_, iso) = create(&mut s, PROJECTED, json!({"parent": ids::encode(front), "side": "above_right"}));
+    let detail = |parent: u64| json!({"parent": ids::encode(parent), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}}, "place": {"at": [60.0, 60.0]}});
+    let why = create_refused(&mut s, "drawing.view.detail", detail(iso));
+    assert!(why.contains("a detail view of a pictorial view; one of a base view that looks the same way works"), "{why}");
+    assert!(!why.contains("projected"), "{why}");
+    let (_, base) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "view": "iso", "position_mm": [200, 60]}));
+    assert_eq!(inspect_view(&mut s, base)["direction"], inspect_view(&mut s, iso)["direction"]);
+    create(&mut s, "drawing.view.detail", detail(base));
 }
 
 /// A direction, an up or an origin of a view, or a detail view's region, with a number past what a

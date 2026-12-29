@@ -97,7 +97,7 @@
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::length_bound::Span;
-use crate::error::Result;
+use crate::error::{ignored, Result};
 use crate::geom::certified::{next_down, next_up};
 use crate::geom::context::ProofWork;
 use crate::geom::extent1d::Extent1d;
@@ -225,16 +225,6 @@ fn native_piece_box(curve: &Curve, domain: &Extent1d) -> Option<Extent3d> {
     bounds.is_defined().then_some(bounds)
 }
 
-/// A failed evaluation proves nothing (`None`); a cancellation and an unported callee are
-/// passed on.
-fn soft<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
-
 /// The foot of `p` on `curve` over `interval`: its parameter, clamped to the interval, and the
 /// drop's distance. Where to look, never part of a proof (the drop snaps a foot to an end of
 /// the interval only within the scaled zero). `None` where the drop finds none.
@@ -246,7 +236,7 @@ pub(crate) fn foot_on(
 ) -> Result<Option<(f64, f64)>> {
     let zero = EFF_ZERO * (1.0 + p.x.abs().max(p.y.abs()).max(p.z.abs()));
     let dropped =
-        soft(curve.drop_point(k, interval, p, None, zero, None, SolverOperation::Minimize))?;
+        ignored(curve.drop_point(k, interval, p, None, zero, None, SolverOperation::Minimize))?;
     Ok(dropped
         .filter(|d| d.success && d.parameter.is_finite())
         .map(|d| {
@@ -596,7 +586,7 @@ impl Form<'_> {
                                 return Ok(None);
                             }
                             let mid = 0.5 * (a + b);
-                            let Some(span) = soft(Span::of_searchable(c, knots, mid))? else {
+                            let Some(span) = ignored(Span::of_searchable(c, knots, mid))? else {
                                 return Ok(None);
                             };
                             return Ok(span.hull_with(a, b, tube_from_hull).flatten());
@@ -620,7 +610,7 @@ impl Form<'_> {
                     charge_optional(work, Some(1))?;
                     let hull = if y > x {
                         charge_span_hull(c, work)?;
-                        soft(Span::of(c, 0.5 * (x + y)))?.and_then(|span| span.hull(x, y))
+                        ignored(Span::of(c, 0.5 * (x + y)))?.and_then(|span| span.hull(x, y))
                     } else {
                         // a piece of no length: its point as evaluated
                         if let Some(work) = work {
@@ -705,7 +695,7 @@ impl<'c> PieceBallPrep<'c> {
                 bounds: (a < b).then_some((a, b)),
             }))),
             Form::Spline(c, _) => {
-                let Some(cuts) = soft(spline_breaks_observed(c, a, b, None))? else {
+                let Some(cuts) = ignored(spline_breaks_observed(c, a, b, None))? else {
                     return Ok(None);
                 };
                 let mut intervals = Vec::new();
@@ -760,7 +750,7 @@ impl<'c> PieceBallPrep<'c> {
         }
         match &mut self.0 {
             PieceBallPrepInner::Line { line, .. } => {
-                let Some(tube) = soft(Form::Line(line).tube(x, y))?.flatten() else {
+                let Some(tube) = ignored(Form::Line(line).tube(x, y))?.flatten() else {
                     return Ok(None);
                 };
                 Ok(ball_from_tube(tube))
@@ -773,7 +763,7 @@ impl<'c> PieceBallPrep<'c> {
             } => {
                 if x >= y {
                     let Some(tube) =
-                        soft(Form::Spline(curve, OnceCell::new()).tube(x, y))?.flatten()
+                        ignored(Form::Spline(curve, OnceCell::new()).tube(x, y))?.flatten()
                     else {
                         return Ok(None);
                     };
@@ -791,7 +781,7 @@ impl<'c> PieceBallPrep<'c> {
                             *state = SpanState::Invalid;
                             return Ok(None);
                         }
-                        if let Some(span) = soft(Span::of(curve, 0.5 * (span_a + span_b)))? {
+                        if let Some(span) = ignored(Span::of(curve, 0.5 * (span_a + span_b)))? {
                             let idx = loaded.len();
                             loaded.push(span);
                             *state = SpanState::Ready(idx);
@@ -912,7 +902,7 @@ fn control_pieces(
             let cuts = match knots {
                 Some(knots) => breaks_between(knots, a, b, within.map(|_| MAX_PIECES)),
                 None if within.is_some() => None,
-                None => soft(spline_breaks(c, a, b))?,
+                None => ignored(spline_breaks(c, a, b))?,
             };
             let Some(cuts) = cuts else {
                 return Ok(None);
@@ -933,7 +923,7 @@ fn control_pieces(
                     Some(knots) => Span::of_searchable(c, knots, mid),
                     None => Span::of(c, mid),
                 };
-                let Some(hull) = soft(span)?.and_then(|span| span.hull(x, y)) else {
+                let Some(hull) = ignored(span)?.and_then(|span| span.hull(x, y)) else {
                     return Ok(None);
                 };
                 pieces.push(hull);
@@ -1246,7 +1236,7 @@ impl Curve {
         let Some(form) = form(self) else {
             return Ok(None);
         };
-        soft(form.breaks(a, b))
+        ignored(form.breaks(a, b))
     }
 
     /// A ball that holds the piece of this curve over `[a, b]`: the middle of the piece's
@@ -1264,7 +1254,7 @@ impl Curve {
         let Some(form) = form(self) else {
             return Ok(None);
         };
-        let Some(tube) = soft(form.tube(a, b))?.flatten() else {
+        let Some(tube) = ignored(form.tube(a, b))?.flatten() else {
             return Ok(None);
         };
         Ok(ball_from_tube(tube))
@@ -1285,7 +1275,7 @@ impl Curve {
         let Some(form) = form(self) else {
             return Ok(None);
         };
-        Ok(soft(form.tube(a, b))?
+        Ok(ignored(form.tube(a, b))?
             .flatten()
             .filter(|t| t.rho.is_finite())
             .map(|t| ([t.a, t.b], t.rho)))
@@ -1415,8 +1405,8 @@ impl Curve {
     /// periodic seam).
     fn has_open_domain(&self, k: &Kernel, dom: Extent1d, tol: f64) -> Result<bool> {
         let (Some(p0), Some(p1)) = (
-            soft(self.evaluate_point(k, dom.min()))?,
-            soft(self.evaluate_point(k, dom.max()))?,
+            ignored(self.evaluate_point(k, dom.min()))?,
+            ignored(self.evaluate_point(k, dom.max()))?,
         ) else {
             return Ok(false);
         };
@@ -1501,7 +1491,7 @@ impl Curve {
         let domains = [dom_self, edge.natural_interval()];
         // the window's first half width on each curve: a few tolerances of length
         let deriv = |c: &Self, at: f64, dom: Extent1d| -> Result<Option<(Vec3, f64)>> {
-            Ok(soft(c.evaluate(k, at, 1, at < dom.max(), false))?
+            Ok(ignored(c.evaluate(k, at, 1, at < dom.max(), false))?
                 .and_then(|d| d.get(1).copied())
                 .and_then(|v| {
                     let len = v.length();
@@ -1873,7 +1863,7 @@ impl Curve {
         }
         // the first window's half width on each curve: a few tolerances of length
         let speed = |c: &Self, at: f64| -> Result<Option<f64>> {
-            Ok(soft(c.evaluate(k, at, 1, true, false))?
+            Ok(ignored(c.evaluate(k, at, 1, true, false))?
                 .and_then(|d| d.get(1).map(|v| v.length()))
                 .filter(|v| v.is_finite() && *v > 0.0))
         };
@@ -1898,7 +1888,7 @@ impl Curve {
                     ((at + h).min(domain.max()), domain.max()),
                 ] {
                     let at_end = (to - bound).abs() <= 0.0;
-                    if at_end && soft(curve.is_closed(k, &domain, tolerance))? != Some(false) {
+                    if at_end && ignored(curve.is_closed(k, &domain, tolerance))? != Some(false) {
                         return Ok(None);
                     }
                     if (to - at).abs() <= 0.0 {
@@ -2035,7 +2025,7 @@ impl Curve {
             return Ok(None);
         }
         let domain = self.natural_interval();
-        let Some(speed) = soft(self.evaluate(k, s, 1, true, false))?
+        let Some(speed) = ignored(self.evaluate(k, s, 1, true, false))?
             .and_then(|d| d.get(1).map(|v| v.length()))
             .filter(|v| v.is_finite() && *v > 0.0)
         else {
@@ -2148,14 +2138,14 @@ impl Curve {
         } else {
             None
         };
-        let Some(mut cuts) = soft(mine.breaks_observed(a, b, work))? else {
+        let Some(mut cuts) = ignored(mine.breaks_observed(a, b, work))? else {
             return Ok(false);
         };
         // the other curve closed within the radius: this one is cut where its seam drops
         // (module docs, "A seam")
-        let closed = soft(other.is_closed(k, other_interval, radius))?.unwrap_or(false);
+        let closed = ignored(other.is_closed(k, other_interval, radius))?.unwrap_or(false);
         if closed {
-            if let Some(seam) = soft(other.evaluate_point(k, lo))? {
+            if let Some(seam) = ignored(other.evaluate_point(k, lo))? {
                 if let Some((t, _)) = foot_on(k, self, interval, seam)? {
                     charge_optional(work, u64::try_from(cuts.len()).ok())?;
                     if a < t && t < b && !cuts.contains(&t) {
@@ -2219,7 +2209,7 @@ impl Curve {
             if tried > MAX_PIECES {
                 return Ok(false);
             }
-            let Some(piece) = soft(mine.tube_observed(x, y, work))?.flatten() else {
+            let Some(piece) = ignored(mine.tube_observed(x, y, work))?.flatten() else {
                 return Ok(false);
             };
             // in a ball: the tube's segment is no farther from the centre than its ends
@@ -2253,7 +2243,7 @@ impl Curve {
                             );
                         k.check_cancelled(OP)?;
                         charge_optional(Some(work), Some(0))?;
-                        if let Some(Some(bound)) = soft(certified)? {
+                        if let Some(Some(bound)) = ignored(certified)? {
                             if bound <= radius {
                                 return Ok(Some(bound));
                             }
@@ -2261,7 +2251,7 @@ impl Curve {
                     }
                 }
                 // Ineligible, unproved or loose certificates retain the old tube proof.
-                Ok(soft(theirs.tube_observed(u, v, work))?
+                Ok(ignored(theirs.tube_observed(u, v, work))?
                     .flatten()
                     .map(|facing| {
                         let reach = segment_distance(piece.a, facing.a, facing.b)
@@ -2422,7 +2412,7 @@ impl Curve {
                         if a.cpts().len().saturating_add(b.cpts().len()) <= SPLINE_POINTS =>
                     {
                         // a bound that can't be formed proves nothing; a stop is passed on
-                        soft(certified_hausdorff_with_poll(
+                        ignored(certified_hausdorff_with_poll(
                             a,
                             [mine.min(), mine.max()],
                             b,
@@ -2560,7 +2550,7 @@ impl Curve {
         radius: f64,
     ) -> Result<Option<bool>> {
         let middle = 0.5 * (mine.min() + mine.max());
-        let Some(at_middle) = soft(self.evaluate(k, middle, 1, false, false))? else {
+        let Some(at_middle) = ignored(self.evaluate(k, middle, 1, false, false))? else {
             return Ok(None);
         };
         let &[p, dp, ..] = at_middle.as_slice() else {
@@ -2575,7 +2565,7 @@ impl Curve {
         if d > radius {
             return Ok(None);
         }
-        let Some(at_foot) = soft(other.evaluate(k, s, 1, false, false))? else {
+        let Some(at_foot) = ignored(other.evaluate(k, s, 1, false, false))? else {
             return Ok(None);
         };
         let &[_, dq, ..] = at_foot.as_slice() else {
