@@ -1,1 +1,0 @@
-exchange: a STEP cone face whose semi-angle is a rounding error from zero reads as the cylinder it is, within the file's tolerance over its whole boundary, where it was refused before; flat_cone also takes each boundary curve's support bound, so a face it took as a plane from sampled points alone can now stay a cone (#33823)

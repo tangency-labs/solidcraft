@@ -346,6 +346,67 @@ pub fn between_a_bore_and_a_ball(b: &Brep, edges: &[EdgeId]) -> Result<bool> {
     Ok((c0 && s1) || (s0 && c1))
 }
 
+/// About where the largest equal chamfer lies of a rim between a ball of radius `ball` and a bore
+/// of radius `bore` whose axis runs `off` from the ball's centre (solidcraft#38239); `None` where the
+/// bore is not wholly inside the ball's outline, and so has no rim round it.
+///
+/// Where the bore runs nearest to the outline, `off + bore` from the centre, the rim is sharpest: with
+/// `q = (off + bore) / ball`, its faces meet there at the angle `w` whose cosine is `q`. A chamfer of
+/// `d` along both faces from it has the ball of radius `r = d tan(w / 2)` touching them at its feet,
+/// whose centre lies `r` inside the ball's face and `r` outside the bore's. The two offsets part where
+/// `off + bore + r = ball - r`, and with `tan(w / 2) = sqrt((1 - q) / (1 + q))` that is
+/// `d = ball sqrt(1 - q^2) / 2`: a quarter of the wall left between the bore's two rims there.
+///
+/// An estimate, for where a search for the largest size starts
+/// ([`crate::blend::fit_search::largest_that_fits_near`]): the chamfer's section turns along the rim,
+/// so sizes a few thousandths under it may not build. It refuses nothing.
+#[must_use]
+pub fn rim_chamfer_estimate(ball: f64, bore: f64, off: f64) -> Option<f64> {
+    let reach = off + bore;
+    let inside = bore > 0.0 && off >= 0.0 && reach < ball && ball.is_finite();
+    inside.then(|| 0.5 * det::sqrt((ball - reach) * (ball + reach)))
+}
+
+/// [`rim_chamfer_estimate`] of `edges`, the least of theirs; `None` where one of them is not between a
+/// cylinder and a sphere it runs through. A read of the faces' surfaces alone. (A cylinder standing on
+/// a ball, the material inside it, is not told from a bore: the estimate then says nothing.)
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+pub fn rim_chamfer_estimate_of(b: &Brep, edges: &[EdgeId]) -> Result<Option<f64>> {
+    let mut least: Option<f64> = None;
+    for &e in edges {
+        let (mut ball, mut bore) = (None, None);
+        for f in faces_of(b, e)? {
+            match crate::topology::face::p2::surface(b, f)?
+                .and_then(AnalyticSupport::of)
+                .map(|a| a.implicit())
+            {
+                Some(Implicit::Sphere { centre, radius }) => ball = Some((centre, radius.abs())),
+                Some(Implicit::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle: 0.0,
+                }) => bore = Some((origin, axis, radius.abs())),
+                _ => {}
+            }
+        }
+        let (Some((centre, ball)), Some((origin, axis, bore))) = (ball, bore) else {
+            return Ok(None);
+        };
+        let Ok(axis) = axis.unitize() else {
+            return Ok(None);
+        };
+        let off = (centre - origin).cross(axis).length();
+        let Some(here) = rim_chamfer_estimate(ball, bore, off) else {
+            return Ok(None);
+        };
+        least = Some(least.map_or(here, |l| l.min(here)));
+    }
+    Ok(least)
+}
+
 /// The cone of the chamfer of `edges` of `sizes`, or `None` where the construction does not
 /// apply (the module's note).
 ///
@@ -576,6 +637,20 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// solidcraft#38239's ball of radius 25 with a bore of radius 15, its axis 8 or 9 from the centre:
+    /// the bore's rims are `2 sqrt(625 - 23^2) = 2 sqrt 96` and `2 sqrt(625 - 24^2) = 14` apart where
+    /// they are nearest, so the estimates are `sqrt 96 / 2` and 3.5. A bore that reaches the outline
+    /// has none.
+    #[test]
+    fn the_rim_chamfer_s_estimate_is_a_quarter_of_the_wall_between_the_rims() {
+        let at = |off: f64| rim_chamfer_estimate(25.0, 15.0, off);
+        assert!((at(8.0).unwrap() - 0.5 * det::sqrt(96.0)).abs() < 1e-12);
+        assert!((at(9.0).unwrap() - 3.5).abs() < 1e-12);
+        assert_eq!(at(10.0), None);
+        assert_eq!(at(12.0), None);
+        assert_eq!(at(f64::NAN), None);
+    }
 
     /// brep-bench `chamfer/bored-ball-rim-chamfered-through-its-bore`: a ball of radius 5 bored
     /// 2 through, its upper rim chamfered `2 sqrt 21` down the bore and 1 on the ball. The

@@ -19,10 +19,14 @@
 //! profile curves (`p3::skin_sources`), building the same skin.
 //! Closed nonplanar wires are skinned as composite curves. Only the end caps
 //! require planar wires; an interpolated interior wire need not lie in a plane.
+//! Not upstream (tangency-labs/solidcraft#41951): a section between the ends that is flat by
+//! the wire test but off the plane the face builder gives it is skinned as a wire too
+//! (`has_section_off_its_face_plane`); upstream refuses the skin there.
 //! Not upstream (tangency-labs/solidcore#3676): a capped skin's walls that lie on one line
 //! (between two sections' segments on that line) are deleted before the stitch, which glues the
 //! caps' edges there (`drop_walls_on_a_line`); [`points_on_a_line`], its test, is public for
-//! the sheet loft's check of a strip with no area.
+//! the sheet loft's check of a strip with no area. A skin without caps never makes such a wall
+//! (tangency-labs/solidcraft#32998).
 
 use super::PrimitiveCreationAccess;
 use crate::curve::composite_curve::CompositeCurve;
@@ -41,6 +45,7 @@ use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::topology_sweep::access::FaceRef;
+use crate::topology::trimming_tools::order_curves_into_loops;
 use crate::topology::{BrepId, FaceId};
 
 const OP: &str = "primitive::primitive_creation::p2::skin";
@@ -77,6 +82,27 @@ const NO_END_CURVES: &str = "no side face's u domain reaches the skin's u bounds
      bounds are the least and greatest of those same domains (only a non-finite domain \
      misses them)";
 
+/// The curves of the profile of `count` curves from `start` on, and the index past them.
+fn profile_curves(
+    curves: &[Option<Curve>],
+    start: usize,
+    count: usize,
+) -> Result<(Vec<Curve>, usize)> {
+    let end = start
+        .checked_add(count)
+        .ok_or_else(|| SolidError::invalid_input(OP, "too many profile curves"))?;
+    let profile = curves
+        .get(start..end)
+        .ok_or_else(|| SolidError::invalid_input(OP, "more profile curves than curves"))?
+        .iter()
+        .map(|c| {
+            c.clone()
+                .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoCurveGiven))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((profile, end))
+}
+
 /// Whether the skin needs wire profiles rather than planar faces. Planarity is
 /// checked on the joined B-spline's control hull, not a display polyline.
 fn has_nonplanar_wire(
@@ -87,21 +113,12 @@ fn has_nonplanar_wire(
 ) -> Result<bool> {
     let mut start = 0usize;
     for &count in counts {
-        let end = start
-            .checked_add(count)
-            .ok_or_else(|| SolidError::invalid_input(OP, "too many profile curves"))?;
-        let profile = curves
-            .get(start..end)
-            .ok_or_else(|| SolidError::invalid_input(OP, "more profile curves than curves"))?
-            .iter()
-            .map(|c| {
-                c.clone()
-                    .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoCurveGiven))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let (profile, end) = profile_curves(curves, start, count)?;
         let built = CompositeCurve::build_composites_from_curves(k, profile, tol, 0.0)?;
         for mut composite in built.composites {
-            // The same plane tolerance as order_curves_into_loops uses.
+            // The same plane tolerance as order_curves_into_loops uses, but not the same
+            // measure: half the hull's thickness about a plane through three of its points
+            // (see has_section_off_its_face_plane).
             if composite.is_closed()
                 && !composite
                     .make_composite_nurb()?
@@ -114,6 +131,48 @@ fn has_nonplanar_wire(
         start = end;
     }
     Ok(false)
+}
+
+/// Whether the face builder would refuse a section only because it is off its plane, so the
+/// skin needs wire profiles though [`has_nonplanar_wire`] calls every section flat.
+///
+/// That test bounds half the thickness of a section's control hull; the face builder
+/// ([`order_curves_into_loops`]) bounds the farthest control point from the loop's mean plane
+/// by the same length. A section with one corner out of the plane of the others can pass the
+/// first and fail the second. This asks the face builder's own test, with its tolerance `tol`
+/// (the scratch B-rep's), before any face is made.
+///
+/// `false` keeps the planar way wherever the wire way would not serve: a section that is open,
+/// has several loops or has no plane at all, and a section that must be flat (the first, whose
+/// refusal makes the skin an open one, and the last when it gets a cap).
+///
+/// # Errors
+///
+/// A cancelled or unported loop ordering; [`profile_curves`]'.
+fn has_section_off_its_face_plane(
+    k: &crate::kernel::Kernel,
+    counts: &[usize],
+    curves: &[Option<Curve>],
+    tol: f64,
+    cap_ends: bool,
+) -> Result<bool> {
+    let mut start = 0usize;
+    let mut off_plane = false;
+    for (ii, &count) in counts.iter().enumerate() {
+        let (profile, end) = profile_curves(curves, start, count)?;
+        start = end;
+        let loops = match order_curves_into_loops(k, &profile, tol) {
+            Ok(loops) => loops,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let must_be_flat = ii == 0 || (cap_ends && ii + 1 == counts.len());
+        if !loops.closed || loops.loop_counts.len() != 1 || (must_be_flat && !loops.on_plane) {
+            return Ok(false);
+        }
+        off_plane |= !loops.on_plane;
+    }
+    Ok(off_plane)
 }
 
 impl PrimitiveCreation {
@@ -210,8 +269,9 @@ impl PrimitiveCreation {
     /// # Errors
     ///
     /// Those of [`PrimitiveCreation::create_skin_primitive`]; for a [`SkinEnd::Square`] end,
-    /// `InvalidInput` for profiles that are not closed planar loops and for an end with no
-    /// side to leave to ([`crate::sweep::skin_ends::end_tangents_of`]). `starts` says where each
+    /// `InvalidInput` for an end section or its neighbour that does not span a unique plane
+    /// (non-planar curves or straight lines) and for an end with no side to leave to
+    /// ([`crate::sweep::skin_ends::end_tangents_of`]). `starts` says where each
     /// closed profile starts ([`SkinStarts`]; with `starts.matched` each is kept as given,
     /// [`PrimitiveCreation::create_skin_from_faces_traced`]).
     #[allow(clippy::too_many_arguments)] // upstream's arguments, the ends and the trace
@@ -358,7 +418,10 @@ fn skin_with_scratch(
         }
     }
 
-    let wire_profiles = has_nonplanar_wire(a.kernel(brep)?, curves_in_each_profile, curves, tol)?;
+    let face_tol = a.brep(scratch)?.tolerance();
+    let k = a.kernel(brep)?;
+    let wire_profiles = has_nonplanar_wire(k, curves_in_each_profile, curves, tol)?
+        || has_section_off_its_face_plane(k, curves_in_each_profile, curves, face_tol, cap_ends)?;
 
     // profiles are boundaries of planar faces - they must be closed
     let mut open_profiles = false;
@@ -521,6 +584,8 @@ fn skin_with_scratch(
         degree,
         ends,
         starts,
+        // (the caps are built on the end curves of every wall, one on a line included)
+        !cap_ends,
         side_faces,
         trace.as_deref_mut(),
     )?;
@@ -692,7 +757,7 @@ fn drop_walls_on_a_line(
 /// Whether every control point of a B-spline surface with positive weights lies within `d` of the
 /// line through its first point and the point farthest from it (of a net within `d` of one point,
 /// that point), each distance with its rounding ([`ROUNDING`]) added. Any other surface: no.
-fn net_on_a_line(surface: &Surface, d: f64) -> bool {
+pub(crate) fn net_on_a_line(surface: &Surface, d: f64) -> bool {
     let SurfaceKind::BSpline(spline) = surface.kind() else {
         return false;
     };

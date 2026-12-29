@@ -12,8 +12,8 @@ type P3 = [f64; 3];
 const ALIKE: f64 = 1e-6;
 
 /// `bead` with what runs inside `part` cut away, a body each side; none where it lies wholly inside.
-/// `parts`: all of them, for the roots.
-pub(super) fn without(bead: Body, part: &Body, parts: &[(&str, &Body)]) -> Vec<Body> {
+/// `parts`: all of them, for the roots. And whether anything was cut.
+pub(super) fn without(bead: Body, part: &Body, parts: &[(&str, &Body)]) -> (Vec<Body>, bool) {
     // (one body of several pieces, a bead each on crossing webs: the kernel refuses to cut it at a
     // wall one piece runs through and another lies along, B18-7)
     let (mut left, mut cut) = (Vec::new(), false);
@@ -26,7 +26,7 @@ pub(super) fn without(bead: Body, part: &Body, parts: &[(&str, &Body)]) -> Vec<B
             None => left.push(piece),
         }
     }
-    if cut { rooted(&bead, left, part, parts) } else { vec![bead] }
+    if cut { (rooted(&bead, left, part, parts), true) } else { (vec![bead], false) }
 }
 
 /// What is left of `bead` outside `part`; `None` where it stays whole.

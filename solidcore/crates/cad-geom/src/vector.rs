@@ -505,6 +505,22 @@ pub fn narrowest_span(points: &[[f64; 3]], axis: [f64; 3]) -> Option<[f64; 2]> {
     best
 }
 
+/// The mean of `points`; the origin where there are none.
+pub fn mean_point(points: impl IntoIterator<Item = [f64; 3]>) -> [f64; 3] {
+    let (mut sum, mut count) = ([0.0; 3], 0.0);
+    for p in points {
+        for (total, x) in sum.iter_mut().zip(p) {
+            *total += x;
+        }
+        count += 1.0;
+    }
+    if count > 0.0 {
+        sum.map(|total| total / count)
+    } else {
+        sum
+    }
+}
+
 #[cfg(test)]
 mod select_tests {
     use super::{Reach, arc_reach_along, direction_between, narrowest_span, reach_along};

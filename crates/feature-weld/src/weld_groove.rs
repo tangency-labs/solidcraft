@@ -1847,16 +1847,21 @@ fn build(
     // butt plates too far apart at the root to be a groove weld (a plate moved 1 m away): past
     // W30's butt gap band; under it the gap is kept as modelled and filled (the plates' own gap,
     // not one asked)
+    // the walls' root opening past what a groove weld can bridge: twice the thinner plate, at
+    // most 20 mm, as (opening, limit); refused in the middle, told at a lofted groove's ends
+    // below (#35749)
+    let past_cap = |left: &[Seg2], right: &[Seg2]| -> Option<(f64, f64)> {
+        let (lf, ll, rf, rl) = (left.first()?, left.last()?, right.first()?, right.last()?);
+        let opening = span(ends(ll).1, ends(rl).1)?;
+        let thinner = (ends(lf).0.y - ends(ll).1.y).abs().min((ends(rf).0.y - ends(rl).1.y).abs());
+        let limit = crate::weld_tolerance::butt_gap_past(thinner);
+        (opening > limit + tol).then_some((opening, limit))
+    };
     if butt
         && !joint.through
-        && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (walls[0].first(), walls[0].last(), walls[1].first(), walls[1].last())
-        && let Some(opening) = span(ends(ll).1, ends(rl).1)
+        && let Some((opening, limit)) = past_cap(&walls[0], &walls[1])
     {
-        let thinner = (ends(lf).0 - ends(ll).1).y.abs().min((ends(rf).0 - ends(rl).1).y.abs());
-        let limit = crate::weld_tolerance::butt_gap_past(thinner);
-        if opening > limit + tol {
-            return Err(GrooveRefusal::RootOpeningPastLimit { opening, limit });
-        }
+        return Err(GrooveRefusal::RootOpeningPastLimit { opening, limit });
     }
     let crossed = butt && !joint.through && left_wall.last().zip(right_wall.last()).is_some_and(|(l, r)| ends(l).1.x - ends(r).1.x > zone);
     let fill = fill_from_root([left_wall, right_wall], depth_normal, options, joint.lowest).map_err(|refused| match refused {
@@ -1910,6 +1915,17 @@ fn build(
                     level_ends(&mut walls, tol);
                 }
                 let [l, r] = walls;
+                // the loft runs between the two ends: an end opening past the cap still builds, as
+                // a saved design did, and says so (#35749)
+                if butt && let Some((opening, limit)) = past_cap(&l, &r) {
+                    own.push(WeldNote {
+                        text: format!(
+                            "an end section opens {opening:.2} mm at the root, past the {limit:.2} mm a groove weld can bridge \
+                             (AWS D1.1:2025 7.21.4.2: twice the thinner plate, at most 20 mm)"
+                        ),
+                        warning: true,
+                    });
+                }
                 let [x, y, z] = end.at(Vec2::new(0.0, 0.0), u);
                 sections.push((Plane { origin: Vec3::new(x, y, z), ..frame }, fill_from_root([&l, &r], depth_normal, options, joint.lowest)?.region));
             }
