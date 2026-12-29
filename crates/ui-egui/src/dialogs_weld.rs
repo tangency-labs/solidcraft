@@ -495,7 +495,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.why = None;
             state.notes = built.notes.iter().map(|n| worded(n)).collect();
             state.panel.path_length = built.path_length;
-            state.panel.no_path = !built.beads.is_empty() && built.path_length.is_none();
+            state.panel.no_path = built.notices.contains(&solidcraft_engine::doc::weld_build::WeldNotice::NoPath);
             state.panel.path_run = built.path_run;
             state.panel.path_course = built.path_course;
             state.panel.section_runs = built.sections;
