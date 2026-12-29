@@ -584,6 +584,14 @@ fn size_ok(x: f64) -> bool {
     x.is_finite() && x > 0.0 && x <= MAX_SIZE
 }
 
+/// Whether an index of `edges` is there more than once.
+fn index_repeated(edges: &[usize]) -> bool {
+    edges
+        .iter()
+        .enumerate()
+        .any(|(i, e)| edges.iter().take(i).any(|x| x == e))
+}
+
 /// The entity of `list` that record index `i` names, each once in `out`. The kernel's own
 /// order until the record's canonical order (the conversion's `Order`) takes its place.
 pub(crate) fn each_once<T: Copy + PartialEq>(list: &[T], indices: &[usize]) -> Result<Vec<T>> {
@@ -4984,16 +4992,72 @@ fn blend_impl_tried(
             Ok(None)
         }
     };
+    // (not upstream, solidcraft#40536) mitred equal chamfers, one of them wider than a side beside
+    // its edge that the next side turns from only slightly: the executives roll it over the crease
+    // as a round and build another flat than the one asked for, or refuse it, so the chamfers are
+    // cut as their half-spaces first
+    let past_slight_turn = || {
+        if kind != Blend::Chamfer
+            || edges.len() < 2
+            || corners != Corners::Filled
+            || !setbacks.is_empty()
+            || !edge_turns.is_empty()
+            || options.chamfer_corner != ChamferCorner::Mitre
+            || any_swept(options.turn, edge_turns)
+            || (sizes.len() != 1 && sizes.len() != edges.len())
+            || !sizes.iter().all(|&s| size_ok(s))
+            || index_repeated(edges)
+        {
+            // (what is no valid argument the ordinary way refuses)
+            return Ok(None);
+        }
+        let each: Vec<f64> = (0..edges.len())
+            .filter_map(|i| sizes.get(i).or_else(|| sizes.first()).copied())
+            .collect();
+        let note = crate::session::note();
+        let code = crate::session::code_now();
+        match crate::attempts::run_opt("ops.blend.chamfer_cut_past_slight_turn", || {
+            blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+                RunOutPlan::ChamferCutPastSides { slight: true },
+            )
+        }) {
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                Err(e)
+            }
+            Ok(Some(made)) => Ok(Some(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            })),
+            Ok(None) | Err(_) => {
+                crate::session::note_back(note);
+                crate::session::code_back(code);
+                Ok(None)
+            }
+        }
+    };
     let turns = TurnsNoted::from_here();
-    let made = or_size_carried_past(|| match over() {
-        Ok(Some(made)) => Ok(made),
-        Err(e) => Err(e),
-        Ok(None) => held_or_one_offset(
-            body,
-            !options.square_wall_runs,
-            || build(body, order, sizes),
-            || round_the_rim(body, order, sizes),
-        ),
+    let made = or_size_carried_past(|| {
+        if let Some(made) = past_slight_turn()? {
+            return Ok(made);
+        }
+        match over() {
+            Ok(Some(made)) => Ok(made),
+            Err(e) => Err(e),
+            Ok(None) => held_or_one_offset(
+                body,
+                !options.square_wall_runs,
+                || build(body, order, sizes),
+                || round_the_rim(body, order, sizes),
+            ),
+        }
     });
     // (not upstream) an equal chamfer refused by all of that: the half-space it takes
     let made = match made {
@@ -6693,12 +6757,8 @@ fn blend_routes(
     let one_size = sizes.len() == 1;
     // an index repeated is refused here, before any early construction (the threaded rim's
     // cone, the turns) that does not go through `each_once`
-    let repeated = edges
-        .iter()
-        .enumerate()
-        .any(|(i, e)| edges.iter().take(i).any(|x| x == e));
     if edges.is_empty()
-        || repeated
+        || index_repeated(edges)
         || !(one_size || sizes.len() == edges.len())
         || !(edge_turns.is_empty() || edge_turns.len() == edges.len())
         || !sizes.iter().all(|&s| size_ok(s))
@@ -13281,10 +13341,10 @@ fn planned_run_out(
     which: RunOutPlan,
 ) -> Result<Option<PlannedRunOut>> {
     use solidcore::blend::run_out::{
-        beside_outline, plan, plan_chamfer_cut, plan_chamfer_fill_to_square_ends,
-        plan_chamfer_through_walls, plan_past_narrow_ends, plan_past_narrow_side,
-        plan_past_overlapping_strips, plan_past_swallowed_chain, plan_past_swallowed_strip,
-        plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
+        beside_outline, plan, plan_chamfer_cut, plan_chamfer_cut_past_sides,
+        plan_chamfer_fill_to_square_ends, plan_chamfer_through_walls, plan_past_narrow_ends,
+        plan_past_narrow_side, plan_past_overlapping_strips, plan_past_swallowed_chain,
+        plan_past_swallowed_strip, plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
     };
     let Some(kind) = run_out_kind(kind) else {
         return Ok(None);
@@ -13334,6 +13394,15 @@ fn planned_run_out(
                     separation = checks;
                     runs
                 }),
+                RunOutKind::Round => None,
+            },
+            RunOutPlan::ChamferCutPastSides { slight } => match kind {
+                RunOutKind::Chamfer => plan_chamfer_cut_past_sides(k, b, &picked, each, slight)?
+                    .map(|p| {
+                        let (runs, checks) = p.into_parts();
+                        separation = checks;
+                        runs
+                    }),
                 RunOutKind::Round => None,
             },
             RunOutPlan::ChamferThroughWalls => match kind {
@@ -14181,6 +14250,13 @@ enum RunOutPlan {
     ChamferCut {
         /// Chamfers that meet at a vertex are cut too, together.
         meeting: bool,
+    },
+    /// As [`RunOutPlan::ChamferCut`], for chamfers that meet at a vertex, one or more of them wider
+    /// than a side beside its edge ([`solidcore::blend::run_out::plan_chamfer_cut_past_sides`]).
+    ChamferCutPastSides {
+        /// Before the executives, where the next side turns so little that they would roll the
+        /// chamfer over the edge between as over a smooth one; else after they refused.
+        slight: bool,
     },
     /// In place of [`RunOutPlan::ChamferCut`]: equal chamfers whose plane breaks through a wall into
     /// the open air behind it, cut between the planes square to their edges' ends
@@ -15537,7 +15613,7 @@ fn cut_where_refused(
         }
     ) && !past_voids::voids_kept();
     // no part whose chamfer breaks through a wall is convex round it, as the plane's cut asks
-    let ways = if through_a_wall {
+    let mut ways = if through_a_wall {
         vec![(
             "ops.blend.chamfer_through_walls",
             RunOutPlan::ChamferThroughWalls,
@@ -15548,6 +15624,12 @@ fn cut_where_refused(
             ("ops.blend.chamfer_fill", RunOutPlan::ChamferFill),
         ]
     };
+    if meeting && edges.len() > 1 {
+        ways.push((
+            "ops.blend.chamfer_cut_past_sides",
+            RunOutPlan::ChamferCutPastSides { slight: false },
+        ));
+    }
     let note = crate::session::note();
     let code = crate::session::code_now();
     for (name, which) in ways {
