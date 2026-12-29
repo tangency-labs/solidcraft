@@ -2430,6 +2430,56 @@ fn import_snapshot(model: &Model) -> (Vec<(String, u64, u64, i64, Vec<String>)>,
     (bodies, st.threads.clone())
 }
 
+/// `file.insert_step` writes the names an import's bodies took into the import once it was read, so
+/// the design's names stay as they are. The import's kept change is then found under its new
+/// definition: a later insert reads only its own file, and deleting a part reads none, also where a
+/// body's name was numbered after the deleted part's. (After a STEP file of 115 small bodies, each
+/// later insert read that file again: 120 inserts took 373 s in place of 1 s, #27421.)
+#[test]
+fn an_import_whose_names_were_written_after_its_read_is_not_read_again() {
+    // As the engine does after a command: the names the bodies took go into the design.
+    let pin = |doc: &mut Document, model: &mut Model| {
+        for r in &model.results {
+            let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == r.id).map(|b| b.name.clone()).collect();
+            doc.feature_mut(r.id).unwrap().body_names = made;
+        }
+        model.refingerprint(doc);
+    };
+    let mut doc = Document::new("inserts one after the other");
+    let mut model = Model::new();
+    let mut parts = Vec::new();
+    for (i, part) in ["PartA", "PartB", "PartC", "PartD"].into_iter().enumerate() {
+        let (comp, id) = add_imported_part(&mut doc, part, "Block", 20.0 * i as f64, 10.0);
+        parts.push((comp, id));
+        // Two cores at least, so the work ahead of the timeline runs on any machine.
+        let work = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(work.imports_read, 1, "{part}: only its own file is read: {work:?}");
+        assert_eq!(work.imports_prefetched, 0, "{part}: and no other is read ahead for nothing: {work:?}");
+        pin(&mut doc, &mut model);
+        let name = model.state().bodies.last().unwrap().name.clone();
+        doc.body_components.insert(name.as_str().into(), comp);
+    }
+    let names: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Block", "Block (2)", "Block (3)", "Block (4)"]);
+
+    doc.remove_component_tree(parts[0].0).unwrap();
+    let work = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!((work.imports_read, work.imports_prefetched), (0, 0), "the others replay: {work:?}");
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+
+    // A body the design names anew is read again under that name, never given its old one.
+    doc.feature_mut(parts[2].1).unwrap().body_names = vec!["Plate".into()];
+    model.evaluate(&doc);
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+    assert!(model.state().bodies.iter().any(|b| b.name == "Plate"));
+}
+
 /// Deleting an early independent Import component must not re-evaluate later independent Import
 /// components — both in-session and on the first edit after opening a saved design — while
 /// preserving carried face names and linked cosmetic threads. A saved import whose bodies carry a
@@ -15482,6 +15532,61 @@ fn a_refold_on_a_sheet_with_a_flat_cut_is_salted_and_a_refold_without_a_cut_is_n
     assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
     saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
     assert!(Model::adopt(&doc, &saved).is_err(), "a refold saved under the old fingerprint is evaluated again");
+}
+
+/// #42981. The same R42.5 roll fits in all four cases. Only the zero-depth cases used to
+/// skip checking the radius, so only those need to recheck a previously successful result.
+#[test]
+fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
+    for (side, recheck) in [(Some("center"), false), (Some("side2"), false), (None, true), (Some("side1"), true)] {
+        let mut doc = Document::new("saved roll");
+        let sketch = add_arc_rail_sketch(&mut doc, 0, "a1");
+        let roll = FeatureKind::SheetContour {
+            sketch: SketchId(sketch),
+            curves: vec!["a1".into()],
+            distance: "30".into(),
+            radius: None,
+            rule: None,
+            orientation: side.map(str::to_owned),
+            symmetric: false,
+            flip: true,
+            reverse: false,
+        };
+        let id = doc.add_feature(roll, None).unwrap();
+        let model = built(&doc);
+        assert_eq!(model.state().surface_sheets.len(), 1);
+        let mut saved = model.saved(&doc).unwrap().up_to_first_changed(&doc).unwrap();
+        assert_eq!(Model::adopt(&doc, &saved).unwrap().last_recomputed, 0);
+
+        // Reproduce the pre-#42981 fingerprint for this roll with a literal distance, the
+        // default rule and no construction geometry. The chain also hashes the sheet settings.
+        let f = doc.feature(id).unwrap();
+        let before = model.result(sketch).unwrap();
+        assert!(param_names(f).is_empty() && doc.sheet.is_empty());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        before.fingerprint.hash(&mut h);
+        false.hash(&mut h); // not rolled back
+        doc.evaluation_values().get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
+        hash_feature_json(f, &ImportDigests::default(), &mut h);
+        "sheet-equal-halves-31750".hash(&mut h);
+        "sheet-cut-on-face-34075".hash(&mut h);
+        "sheet-cut-under-bend-20684".hash(&mut h);
+        "sheet-contour-chain-as-drawn".hash(&mut h);
+        "sheet-relief-along-a-slant".hash(&mut h);
+        "sheet-pieces-apart".hash(&mut h);
+        "det-maths-28481".hash(&mut h);
+        let placed = placement_digest(&doc, f, Some(&before.state), &super::FeatureComponents::new(&doc));
+        let mut chain = std::collections::hash_map::DefaultHasher::new();
+        (h.finish() ^ placed).hash(&mut chain);
+        serde_json::to_string(&doc.sheet).unwrap().hash(&mut chain);
+        let old = chain.finish();
+        assert_eq!(model.result(id).unwrap().fingerprint != old, recheck, "{side:?}");
+        let record = &mut saved.records["features"][1];
+        assert_eq!(record["id"], id);
+        assert!(record["state"].is_number(), "the family tags kept the roll");
+        record["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+        assert_eq!(Model::adopt(&doc, &saved).is_err(), recheck, "{side:?}");
+    }
 }
 
 /// Only fixed unfolds whose plane has connected coplanar panels need a new cache key. The C

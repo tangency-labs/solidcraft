@@ -135,7 +135,7 @@ use crate::body::{
 use crate::error::{reads_alike, status};
 use crate::session::{answer, measure_body, measure_body_taken, read_body, read_held, with_body};
 use crate::tangent::Chain;
-use crate::{Error, FitKind, RefusedAt, Result, RoomReason, Unblendable};
+use crate::{Error, FitKind, RefusedAt, Result, RoomReason, Unblendable, UncertifiedWhy};
 
 mod apex_cone;
 mod attempt_features;
@@ -760,6 +760,15 @@ pub enum Refusal {
     },
     /// [`Error::NoRoom`]: larger than its faces allow, unsized.
     NoRoom,
+    /// [`Error::SetbackUncertified`]: a corner no setback is certified to build.
+    SetbackUncertified {
+        /// The corner's vertex index; `None` where the vertex is no longer the body's.
+        vertex: Option<usize>,
+        /// The corner's point, where the kernel's session notes it.
+        at: Option<[f64; 3]>,
+        /// Which test ruled the setbacks out.
+        why: UncertifiedWhy,
+    },
     /// [`Error::NoRoomBecause`]: larger than its faces allow, unsized, with the kernel's reason
     /// and its statement of it, and where it was refused.
     NoRoomBecause {
@@ -817,6 +826,9 @@ impl From<Refusal> for Error {
                 rails_cross,
             },
             Refusal::NoRoom => Error::NoRoom,
+            Refusal::SetbackUncertified { vertex, at, why } => {
+                Error::SetbackUncertified { vertex, at, why }
+            }
             Refusal::NoRoomBecause {
                 kind,
                 why,
@@ -913,8 +925,10 @@ impl SessionRefusal {
 ///   distance ([`FilletSession::chamfer_fit`]), or an unsized refusal (below) where it
 ///   cannot be read so.
 /// - Otherwise, a vertex no corner kind handles (noted by the corners step, `call.corner`, or
-///   by the failing step) is [`Error::CornerUnsupported`]; any other blend too large is
-///   [`Error::NoRoomBecause`] where the kernel gives its reason (with a round's note of it in
+///   by the failing step) is [`Error::CornerUnsupported`]; a corner no setback is certified to
+///   build (the kernel's `BlendRefusal::SetbackUncertified` or `SetbackUncertifiedWithinRails`)
+///   is [`Error::SetbackUncertified`] with its vertex, its point and the cause; any other blend
+///   too large is [`Error::NoRoomBecause`] where the kernel gives its reason (with a round's note of it in
 ///   the kernel's words, unless the size the session noted is not a number, and the edge the
 ///   session noted the refusal on, a point on the limiting face, else the point it noted, where
 ///   it notes them), else [`Error::NoRoom`] (solidcraft#32866).
@@ -1007,13 +1021,21 @@ fn session_refusal_in(
             });
         }
     }
+    let uncertified = uncertified_corner(names, &e);
+    let at = info.location.map(|p| [p.x, p.y, p.z]);
     match (
         blend_failure_unsized(info, e, call.corner)?,
+        uncertified,
         reason.and_then(room_reason),
     ) {
+        // the corner and the cause, which the kernel types
+        (Refusal::NoRoom, Some((vertex, why)), _) => Ok(SessionRefusal {
+            refusal: Refusal::SetbackUncertified { vertex, at, why },
+            edge: None,
+        }),
         // the kernel's reason, worded for what the blend's size measures, and where the
         // session noted the refusal (nothing where it noted none, `no_room_without_site`)
-        (Refusal::NoRoom, Some(why)) => {
+        (Refusal::NoRoom, None, Some(why)) => {
             let site = s.error_site();
             let noted_at = site.at.map(|p| [p.x, p.y, p.z]);
             Ok(SessionRefusal {
@@ -1040,11 +1062,39 @@ fn session_refusal_in(
                 edge: site.edge.map(solidcore::error::TargetEdge::id),
             })
         }
-        (refusal, _) => Ok(SessionRefusal {
+        (refusal, ..) => Ok(SessionRefusal {
             refusal,
             edge: None,
         }),
     }
+}
+
+/// The kernel's typed refusal of a corner no setback is certified to build: its vertex by its
+/// place in `names` (`None` for one the lists do not hold) and the cause. `None` for any other
+/// failure, and for a cause ops has no name for yet.
+fn uncertified_corner(names: Names<'_>, e: &SolidError) -> Option<(Option<usize>, UncertifiedWhy)> {
+    use solidcore::blend::blend_refusal::SetbackUncertifiedWhy;
+    let SolidError::BlendRefused { refusal, .. } = e else {
+        return None;
+    };
+    let (vertex, why) = match *refusal {
+        BlendRefusal::SetbackUncertified { vertex, why } => {
+            let why = match why {
+                SetbackUncertifiedWhy::ConcaveFill => UncertifiedWhy::ConcaveFill,
+                SetbackUncertifiedWhy::ConvexFill => UncertifiedWhy::ConvexFill,
+                SetbackUncertifiedWhy::PastRoom => UncertifiedWhy::PastRoom,
+                SetbackUncertifiedWhy::PieceHoldsEdge => UncertifiedWhy::PieceHoldsEdge,
+                SetbackUncertifiedWhy::SpringLeaves => UncertifiedWhy::SpringLeaves,
+                _ => return None,
+            };
+            (vertex, why)
+        }
+        BlendRefusal::SetbackUncertifiedWithinRails { vertex, reach } => {
+            (vertex, UncertifiedWhy::RailsReach { reach })
+        }
+        _ => return None,
+    };
+    Some((names.vertex(vertex), why))
 }
 
 /// A failure of the session as the operation's: the kernel's refusal of an edge, or of a
@@ -1079,7 +1129,8 @@ fn blend_failure(
 /// Not upstream (#16404): a failure that gives no other reason (an unsupported corner or step,
 /// a step of the executive failing, a bare status) where the corners step found a face beside a blended edge closing to a point
 /// is that face: no blend of any size fits there. A refusal that names its own reason (a blend
-/// too large, no room, a setback too short, or the picked chain's Mixed corner) keeps it.
+/// too large, no room, a setback too short, a corner no setback builds, or the picked chain's
+/// Mixed corner) keeps it.
 fn narrowed(s: &FilletSession<'_>, error: Error) -> Error {
     // The picked chain's zero-width cusp (#22151) takes precedence over a face
     // narrowing noted at another endpoint (#16404). Keep its reason and location;
@@ -4471,7 +4522,8 @@ const NO_COMMENT: &str = "<no comment>";
 /// one per edge, a size or setback not finite, positive and at most [`MAX_SIZE`];
 /// [`Error::Unsupported`] for setbacks on a chamfer; [`Error::SetbackTooLong`] for a setback that
 /// does not fit its corner's edges (the kernel's, naming the largest that does);
-/// [`Error::NoRoom`] for a blend larger than its faces allow; [`Error::TooLarge`] with the
+/// [`Error::SetbackUncertified`] for a corner that no setback is certified to build, with the
+/// cause; [`Error::NoRoom`] for a blend larger than its faces allow otherwise; [`Error::TooLarge`] with the
 /// largest size that builds, where the kernel finds it (a chamfer's as its distance);
 /// [`Error::CornerRefused`] for a setback at a vertex the kernel does not set back (its index
 /// among `setbacks`);
@@ -6277,12 +6329,7 @@ fn note_turns_ended(refused: Option<TurnRefused>) {
             note,
             failed,
         })),
-        Some(
-            turn @ TurnRefused {
-                refusal: Error::NoRoom,
-                ..
-            },
-        ) => TurnsEnded::ForWantOfRoom(Box::new(turn)),
+        Some(turn) if turn.refusal.is_no_room() => TurnsEnded::ForWantOfRoom(Box::new(turn)),
         _ => TurnsEnded::Otherwise,
     };
     TURNS_ENDED.with(|c| {
@@ -9558,9 +9605,8 @@ fn rims_before_feet(
 /// `body` takes the result only if nothing has opened it to change since the turns' copy was
 /// taken ([`Body::take_from_unchanged`]). `None`, `body` untouched, where no vertex is planned.
 /// `Some(Err)`, `body` untouched, where one is and the turns build in neither order: the
-/// refusal of a side that is too large alone ([`Error::TooLarge`], else [`Error::NoRoomBecause`],
-/// else [`Error::NoRoom`]), else [`Error::CornerUnsupported`] naming the first planned vertex
-/// and why.
+/// refusal of a side that is too large alone ([`Error::TooLarge`], else [`Error::is_no_room`]'s),
+/// else [`Error::CornerUnsupported`] naming the first planned vertex and why.
 ///
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel; the kernel's errors from the
@@ -9641,9 +9687,10 @@ fn pinched_wall_in_turns(
     // are too (they are that side's and more): that refusal, of the two sides' the one naming
     // the smaller size (one that names none only where neither names one), so a caller that
     // reduces the size to fit has a size to look under. Else a side's unsized refusal, the
-    // first that gives its reason where one does.
+    // first that names its corner or gives its reason where one does.
     let mut too_large: Option<(f64, Error)> = None;
-    let mut no_room: Option<Error> = None;
+    // (with what the kernel noted of it)
+    let mut no_room: Option<(Error, crate::session::Note)> = None;
     for turn in [0, 1] {
         let mine: Vec<usize> = (0..edges.len())
             .filter(|&i| turn_of.get(i).copied().flatten() == Some(turn))
@@ -9681,13 +9728,9 @@ fn pinched_wall_in_turns(
                     too_large = Some((named, e));
                 }
             }
-            Err(e @ Error::NoRoomBecause { .. }) => {
-                if !matches!(no_room, Some(Error::NoRoomBecause { .. })) {
-                    no_room = Some(e);
-                }
-            }
-            Err(Error::NoRoom) => {
-                no_room.get_or_insert(Error::NoRoom);
+            // (the copy keeps the body's order, so a vertex it names is the body's)
+            Err(e) if e.is_no_room() => {
+                no_room = Some(clearer_no_room(no_room, (e, crate::session::note())));
             }
             Ok(_) | Err(_) => {}
         }
@@ -9695,7 +9738,8 @@ fn pinched_wall_in_turns(
     if let Some((_, refused)) = too_large {
         return Ok(Some(Err(refused)));
     }
-    if let Some(refused) = no_room {
+    if let Some((refused, note)) = no_room {
+        crate::session::note_back(note);
         return Ok(Some(Err(refused)));
     }
     let why = if run_on {
@@ -9711,6 +9755,17 @@ fn pinched_wall_in_turns(
         why: Some(why.into()),
         at: Some([first.at.x, first.at.y, first.at.z]),
     })))
+}
+
+/// The refusal without room ([`Error::is_no_room`]) to answer with, of the one `kept` so far and
+/// the `next`, each with what goes with it: the first, but one that names its corner and the cause,
+/// or gives its reason, goes before a bare [`Error::NoRoom`].
+fn clearer_no_room<T>(kept: Option<(Error, T)>, next: (Error, T)) -> (Error, T) {
+    match kept {
+        None | Some((Error::NoRoom, _)) if next.0 != Error::NoRoom => next,
+        Some(kept) => kept,
+        None => next,
+    }
 }
 
 /// Each of `edges`' place in `body`'s native edge list (a copy keeps it): the edges at those

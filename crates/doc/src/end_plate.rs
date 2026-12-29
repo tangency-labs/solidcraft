@@ -794,10 +794,35 @@ fn cut_back(st: &ModelState, fr: &EndFrame, depth: f64) -> Result<(usize, ModelB
     Ok((i, mb.remade(crate::lineage::Traced::step(cut, &[&mb.traced(), &tool]))))
 }
 
-/// The lowest mark `EP-n` no Endplate Connector of `doc` has.
+/// The lowest mark `EP-n` no Endplate Connector of `doc` has, and no body is called after: with a body
+/// `EP-2.3` about, the third plate of a type `EP-2` would have no name of its own.
 pub fn next_mark(doc: &Document) -> String {
-    let taken = |m: &str| doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::FrameEndPlate { mark, .. } if mark == m));
-    (1u64..).map(|n| format!("EP-{n}")).find(|m| !taken(m)).unwrap_or_default()
+    next_mark_beside(doc, &[])
+}
+
+/// [`next_mark`] for one of the connectors `ids`, whose own plates' names don't count.
+fn next_mark_beside(doc: &Document, ids: &[u64]) -> String {
+    let mut taken: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for f in &doc.features {
+        let mut names: Vec<&String> = f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).collect();
+        match &f.kind {
+            FeatureKind::FrameEndPlate { mark, .. } => {
+                taken.insert(mark);
+            }
+            FeatureKind::FrameMember { names: members, .. } => names.extend(members.values()),
+            _ => {}
+        }
+        if !ids.contains(&f.id) {
+            taken.extend(names.into_iter().filter_map(|name| mark_of_plate(name)));
+        }
+    }
+    (1u64..).map(|n| format!("EP-{n}")).find(|m| !taken.contains(m.as_str())).unwrap_or_default()
+}
+
+/// The mark in the name of an end's plate or face plate, `EP-1` in `EP-1.3` and `EP-1.3 FP`.
+fn mark_of_plate(name: &str) -> Option<&str> {
+    let (mark, number) = name.strip_suffix(" FP").unwrap_or(name).rsplit_once('.')?;
+    (!number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())).then_some(mark)
 }
 
 /// Each Endplate Connector of `ids` (copies just pasted or cloned) whose mark another one has
@@ -809,7 +834,7 @@ pub fn fresh_marks(doc: &mut Document, ids: &[u64]) {
         if !shared {
             continue;
         }
-        let fresh = next_mark(doc);
+        let fresh = next_mark_beside(doc, ids);
         if let Some(FeatureKind::FrameEndPlate { mark, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) {
             *mark = fresh;
         }
@@ -1815,6 +1840,12 @@ pub(crate) mod tests {
         };
         assert_eq!([mark(first), mark(copies[0]), mark(copies[1])], ["EP-1", "EP-2", "EP-3"]);
         assert_eq!(next_mark(&doc), "EP-4");
+        // A body called as a plate of a type would be keeps its name: the type gets another mark.
+        let other = doc.add_feature(FeatureKind::Remove { bodies: vec!["T".into()], body_features: vec![] }, None).unwrap();
+        for (name, next) in [("EP-4.7", "EP-5"), ("EP-4.7 FP", "EP-5"), ("EP-4", "EP-4"), ("EP-4.7 (2)", "EP-4"), ("EP-5.1", "EP-4")] {
+            doc.feature_mut(other).unwrap().body_names = vec![name.to_string()];
+            assert_eq!(next_mark(&doc), next, "{name}");
+        }
     }
 
     #[test]
