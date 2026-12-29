@@ -94,7 +94,8 @@ ALSO_RIGHT = {
     "every-chamfer-pocket-rim-5-5-past-the-floor": 21000 - 50 * 5.5**2 - 4 / 3 * 5.5**3 + 50 * 0.5**2 + 4 / 3 * 0.5**3,
 }
 # Of these, the ones the owner has ruled on, for the case's own volume: a chamfer deeper than a pocket cuts on as a groove.
-RULED = {"every-chamfer-pocket-rim-5-5-past-the-floor"}
+# And the refusals he has ruled: a round in an inside corner that is too big for its faces.
+RULED = {"every-chamfer-pocket-rim-5-5-past-the-floor", "every-l-bracket-inside-bend-r36-refused"}
 # Cases whose volume needs a setting that they leave to the default, which the builds may choose differently: said to both.
 STATED = {
     "3435-fillet-larger-than-top-ring": {"overflow": "roll_past"},
@@ -233,7 +234,7 @@ def graded(r, name):
     m = r.get("measured") or {}
     said = r.get("refused_with") or (r.get("error") or "" if v == REFUSED else "")
     step = re.match(r"step (\d+) ", said)
-    return {"verdict": v, "why": why, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "other_rule": along, "against_ruling": along and name in RULED,
+    return {"verdict": v, "why": why, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "other_rule": along, "against_ruling": name in RULED and (along or v == BUILT),
             "refuses": bool(r.get("refused_with")), "step": int(step[1]) if step else None, "unsupported": "not supported yet" in said or "unported" in said,
             "mesh": r.get("mesh"), "kernel": r.get("kernel"), "fallbacks": r.get("fallbacks") or {}, "raw": r}
 
@@ -524,7 +525,7 @@ def report(rows, names):
             if k == "slower":
                 what = f"{a['seconds']:.2f} s, now {b['seconds']:.2f} s"
             elif k == AGAINST_RULING:
-                what = f"volume {short(b['volume_mm3'])}, by the ruling {short(r['worked_out_mm3'])}"
+                what = "built, by the ruling refused" if b["verdict"] == BUILT else f"volume {short(b['volume_mm3'])}, by the ruling {short(r['worked_out_mm3'])}"
             elif k == DIFFERS:
                 what = f"{b['moved']}, expected volume {short(r['worked_out_mm3'])}"
             else:

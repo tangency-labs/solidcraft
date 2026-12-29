@@ -132,6 +132,13 @@ class Grading(unittest.TestCase):
         self.assertEqual(compare.finding(groove, groove), "as good")
         self.assertEqual(compare.finding(groove, answer(19000.0)), "wrong shape")
 
+        def built(name):
+            return compare.graded({"status": "fail", "error": "succeeded where the case expects a refusal", "seconds": 0.1}, name)
+
+        refused = compare.graded({"status": "pass", "refused_with": "step 3 (solid.fillet): too large", "seconds": 0.1}, "every-l-bracket-inside-bend-r36-refused")
+        self.assertEqual(compare.finding(refused, built("every-l-bracket-inside-bend-r36-refused")), compare.AGAINST_RULING)
+        self.assertEqual(compare.finding(refused, built("another")), compare.BUILT)
+
     def test_a_point_where_the_skin_meets_itself_is_no_wrong_shape(self):
         def seen(got):
             return compare.verdict({"status": "fail", "checks": [{"check": "scx_check", "got": got, "want": "ok", "ok": False}]})[0]
