@@ -17,6 +17,17 @@ fn run(h: &mut Harness, command: &str, p: Value) -> Value {
     h.app.run(command, p).unwrap_or_else(|e| panic!("{command}: {e}"))
 }
 
+/// Settles the window and its live preview, which [`Harness::settle`] doesn't wait for.
+fn settle(h: &mut Harness) {
+    let began = std::time::Instant::now();
+    h.settle();
+    while h.app.preview.busy {
+        assert!(began.elapsed().as_secs() < 120, "the preview doesn't end");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        h.settle();
+    }
+}
+
 /// A cylinder `Bar` of radius 10 from z = 0 to 40, the finished XY sketch `Flat` holding a rectangle
 /// `wide` across and a line above it, and the sketch `Marks` being edited.
 fn bar(wide: f64) -> Harness {
@@ -70,17 +81,17 @@ fn sent(h: &Harness) -> Result<Value, String> {
 fn filled(wide: f64) -> Harness {
     let mut h = bar(wide);
     h.app.start(COMMAND);
-    h.settle();
+    settle(&mut h);
     let (curve, face) = (drawn(&h, 0), on_bar(&h, Vec3::new(10.0, 0.0, 20.0)));
     pick(&mut h, CURVES, vec![curve]);
     pick(&mut h, FACE, vec![face]);
-    h.settle();
+    settle(&mut h);
     h
 }
 
 fn press(h: &mut Harness, handle: &str) {
     h.step(&json!({"click": {"handle": handle}})).unwrap();
-    h.settle();
+    settle(h);
 }
 
 /// The wraps of the sketch being edited, as stored.
@@ -98,7 +109,7 @@ fn wraps(h: &Harness) -> Vec<(String, Vec<String>, WrapPlace)> {
 fn the_window_sends_what_is_picked_and_ok_makes_the_wrap() {
     let mut h = bar(12.0);
     h.app.start(COMMAND);
-    h.settle();
+    settle(&mut h);
     assert_eq!(*opts(&mut h), WrapOpts::default());
     assert_eq!(sent(&h).unwrap_err(), tr!("ui.wrap_pick_curves"));
     let curve = drawn(&h, 0);
@@ -126,7 +137,7 @@ fn the_window_sends_what_is_picked_and_ok_makes_the_wrap() {
     pick(&mut h, CURVES, vec![line]);
     want["curves"] = json!([id]);
     assert_eq!(sent(&h).unwrap(), want);
-    h.settle();
+    settle(&mut h);
     assert!(h.app.dialog.as_ref().unwrap().inputs[0].multi, "any number of curves");
 
     press(&mut h, "dialog:ok");
@@ -141,11 +152,11 @@ fn the_window_sends_what_is_picked_and_ok_makes_the_wrap() {
 fn the_window_names_both_sketches() {
     let mut h = bar(12.0);
     h.app.start(COMMAND);
-    h.settle();
+    settle(&mut h);
     assert!(h.widget(&tr!("ui.wrap_into", into = "Marks")).is_some());
     let curve = drawn(&h, 0);
     pick(&mut h, CURVES, vec![curve]);
-    h.settle();
+    settle(&mut h);
     assert!(h.widget(&tr!("ui.wrap_from_into", from = "Flat", into = "Marks")).is_some());
 }
 
@@ -156,7 +167,7 @@ fn a_wrong_face_is_refused_and_cancel_leaves_nothing() {
     let before = h.app.session.doc.to_json();
     let top = on_bar(&h, Vec3::new(3.0, 0.0, 40.0));
     pick(&mut h, FACE, vec![top]);
-    h.settle();
+    settle(&mut h);
     assert!(h.app.preview.error.as_deref().is_some_and(|e| e.contains("the face is flat")), "{:?}", h.app.preview.error);
     let wrapped = tr!("ui.wrap_from_into", from = "Flat", into = "Marks");
     assert!(h.widget(&wrapped).is_none(), "nothing is wrapped while it is refused");
@@ -165,7 +176,7 @@ fn a_wrong_face_is_refused_and_cancel_leaves_nothing() {
     assert_eq!(h.app.session.doc.to_json(), before);
     let side = on_bar(&h, Vec3::new(10.0, 0.0, 20.0));
     pick(&mut h, FACE, vec![side]);
-    h.settle();
+    settle(&mut h);
     assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
     assert!(h.widget(&wrapped).is_some());
     press(&mut h, "dialog:cancel");
@@ -210,7 +221,7 @@ fn the_window_says_that_the_curves_run_past_the_face() {
     let at = |h: &mut Harness, z: f64| {
         let face = on_bar(h, Vec3::new(10.0, 0.0, z));
         pick(h, FACE, vec![face]);
-        h.settle();
+        settle(h);
     };
     at(&mut h, 38.0);
     assert!(h.app.preview.wrap_past_face, "{:?}", h.app.preview.error);
@@ -237,10 +248,10 @@ fn edit_changes_the_wrap_in_place_and_keeps_its_turn() {
     let mut h = bar(12.0);
     let p = json!({"source": "Flat", "face": [10, 0, 20], "anchor": [0, 10, 12.3], "from": [1.1, 2.2], "angle": 33.3000000001});
     let link = run(&mut h, COMMAND, p)["link"].as_str().unwrap().to_string();
-    h.settle();
+    settle(&mut h);
     let stored = wraps(&h).remove(0).2;
     assert!(edit(&mut h.app, &link));
-    h.settle();
+    settle(&mut h);
     assert_eq!((opts(&mut h).picked_only, opts(&mut h).flip), (0, false));
     assert!(h.app.dialog.as_ref().unwrap().inputs.iter().all(|i| i.items.len() == 1), "every pick is shown");
     assert!(h.widget(&tr!("ui.wrap_turned", angle = "33.3000000001")).is_some());
@@ -257,11 +268,11 @@ fn edit_changes_the_wrap_in_place_and_keeps_its_turn() {
     // A wrap that isn't turned says nothing of it, and a new window has forgotten the old wrap.
     run(&mut h, COMMAND, json!({"source": "Flat", "face": [10, 0, 20], "link": link}));
     assert!(edit(&mut h.app, &link));
-    h.settle();
+    settle(&mut h);
     assert!(h.widget(&tr!("ui.wrap_turned", angle = "0")).is_none());
     press(&mut h, "dialog:cancel");
     h.app.start(COMMAND);
-    h.settle();
+    settle(&mut h);
     assert_eq!(opts(&mut h).edited, None);
 }
 
@@ -278,13 +289,13 @@ fn edit_finds_the_picks_of_a_wrap_in_a_moved_component() {
     run(&mut h, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
     run(&mut h, "component.capture_position", json!({}));
     run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
-    h.settle();
+    settle(&mut h);
     let link = run(&mut h, COMMAND, json!({"source": "Flat", "face": [110, 0, 20], "anchor": [100, 10, 12]}))["link"].as_str().unwrap().to_string();
-    h.settle();
+    settle(&mut h);
     let stored = wraps(&h).remove(0).2;
     assert!((stored.anchor - Vec3::new(0.0, 10.0, 12.0)).len() < 1e-9, "in the component's frame: {:?}", stored.anchor);
     assert!(edit(&mut h.app, &link));
-    h.settle();
+    settle(&mut h);
     assert!(h.app.dialog.as_ref().unwrap().inputs.iter().all(|i| i.items.len() == 1), "every pick is shown");
     let p = sent(&h).unwrap();
     let sent_at = |key: &str| {
