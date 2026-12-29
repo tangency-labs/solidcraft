@@ -2076,8 +2076,10 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 /// (#21552); the faces the feature made are named after the feature itself, so they stay where
 /// they are. A feature saved before then (`Feature::least_face_piece_order`), or one that split
 /// a body it made itself, orders its pieces by their least face name alone, as builds before
-/// then did. One saved while bodies past [`crate::naming::MAX_DEPTH`] features had their faces
-/// numbered (`Feature::numbered_piece_order`) reads those numbers here.
+/// then did; a pasted copy of one reads the names with its original's feature numbers
+/// (`Feature::least_face_ids`), and so orders its pieces as the original does. One saved while
+/// bodies past [`crate::naming::MAX_DEPTH`] features had their faces numbered
+/// (`Feature::numbered_piece_order`) reads those numbers here.
 ///
 /// A cut made since #29302 (`Feature::name_kept_by`) that first splits one body puts its largest
 /// piece first, then the piece its record names, so the name stays on the main part; one that
@@ -2127,6 +2129,7 @@ pub(crate) fn order_lumps(
     if record.is_some() {
         gather_separated(bodies, origin.feature.id, &mut families);
     }
+    let as_original: std::collections::BTreeMap<u64, u64> = origin.feature.least_face_ids.iter().copied().collect();
     let mut prepared: Vec<Prepared> = Vec::new();
     for members in families.into_iter().filter(|m| m.len() > 1) {
         let feature = members.first().and_then(|i| bodies.get(*i)).map(|b| b.feature);
@@ -2141,7 +2144,7 @@ pub(crate) fn order_lumps(
         // The faces the body had before the feature, by stem (`None`: order by the least face
         // name alone).
         let had = if origin.feature.least_face_piece_order { None } else { faces_before(bodies, &members, origin) };
-        let key = |b: &crate::ModelBody| piece_key(b, origin, had.as_ref());
+        let key = |b: &crate::ModelBody| piece_key(b, origin, had.as_ref(), &as_original);
         let keys: Option<Vec<(PieceKey, usize)>> = members.iter().map(|i| bodies.get(*i).and_then(key).map(|k| (k, *i))).collect();
         let Some(mut keys) = keys else { continue };
         keys.sort();
@@ -2651,10 +2654,24 @@ type PieceKey = (bool, Option<String>, String);
 
 /// The [`PieceKey`] of piece `b`, its faces named as `origin` names them; `had` holds the stems
 /// of the face names of the body it was split from, as it was before the feature
-/// ([`faces_before`]). `None` for a piece without faces.
-fn piece_key(b: &crate::ModelBody, origin: &Arc<crate::naming::NamingOrigin>, had: Option<&std::collections::BTreeSet<String>>) -> Option<PieceKey> {
+/// ([`faces_before`]). `None` for a piece without faces. Without `had`, a feature number of
+/// `as_original` is read as the one it is paired with: a copy's names are read as its
+/// original's (`Feature::least_face_ids`).
+fn piece_key(
+    b: &crate::ModelBody,
+    origin: &Arc<crate::naming::NamingOrigin>,
+    had: Option<&std::collections::BTreeSet<String>>,
+    as_original: &std::collections::BTreeMap<u64, u64>,
+) -> Option<PieceKey> {
     let names = named_faces(b, origin);
-    let Some(had) = had else { return names.iter().min().cloned().map(|least| (false, None, least)) };
+    let Some(had) = had else {
+        let least = if as_original.is_empty() {
+            names.iter().min().cloned()
+        } else {
+            names.iter().map(|n| crate::clipboard::remap_topology(n, as_original, &std::collections::BTreeMap::new())).min()
+        };
+        return least.map(|least| (false, None, least));
+    };
     // A piece of a face the body had keeps that face's name as its stem (`F1:+y#[…]`).
     let mut least: Option<&String> = None;
     let mut made: Option<&String> = None;

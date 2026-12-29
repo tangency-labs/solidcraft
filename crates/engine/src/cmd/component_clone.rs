@@ -1630,6 +1630,9 @@ fn build_to(
             };
             record.iter().flat_map(copied).collect()
         });
+        // A feature pasted from an older design reads the numbers of the features pasted with it
+        // as their originals' (`Feature::least_face_ids`): its copy reads their copies' numbers so.
+        f.least_face_ids = old.least_face_ids.iter().filter_map(|(copy, original)| Some((*features.get(copy)?, *original))).collect();
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
             // names of the bodies, so that it builds the names the copied features after it use.
