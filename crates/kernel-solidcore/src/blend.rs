@@ -811,10 +811,8 @@ fn concave_overflow_round(
 /// [`concave_overflow_round`] of a round of `radius`, which rolls on over the end of a face lower than
 /// it ([`solidcore_ops::blend_over_holes`]).
 fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    crate::validation::validating(crate::Validation::EachStep, || {
-        carried_on_round(body, pick, radius, (true, PastTurn::SameSection, Beside::Read), blend)
-    })
-    .0
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, radius, (true, PastTurn::Round, Beside::Read), blend))
+        .0
 }
 
 /// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
@@ -8847,6 +8845,59 @@ mod tests {
                 });
                 assert!((after - before).abs() < 1e-4, "{name}, in the wall {in_wall}: {after} against {before}");
             }
+        }
+    }
+
+    /// tangency-labs/solidcraft#43654: a rib 10 mm high stands on a block's side 1 mm beside a
+    /// slot. A 2.5 mm fillet at the rib's foot is wider than that 1 mm strip: when the slot is
+    /// higher than the rib (10.01 mm), SMLib rests the round on the slot's edge (6.0220 mm³).
+    /// When the slot ends lower than the rib (9.99 mm or 9.0 mm), the kernel refuses the fillet
+    /// because the contact leaves the face partway, and carrying the face on must not fill the
+    /// slot and leave a vertical ridge along it without a message. A round that fits the 1 mm
+    /// strip (0.9 mm) and a chamfer (which is legitimately clipped flat at the slot wall) still
+    /// build.
+    #[test]
+    fn a_foot_round_beside_a_lower_slot_never_leaves_a_ridge_over_the_slot() {
+        let make = |slot_top: f64| {
+            let block = crate::box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 0.0, 20.0)).unwrap();
+            let slot = crate::box_solid(Vec3::new(4.0, -5.0, -1.0), Vec3::new(8.0, 1.0, slot_top)).unwrap();
+            let block = crate::ops::boolean(&block, &slot, crate::BoolOp::Cut).unwrap().unwrap();
+            let rib = crate::box_solid(Vec3::new(-3.0, -1.0, 0.0), Vec3::new(3.0, 5.0, 10.0)).unwrap();
+            crate::ops::boolean(&block, &rib, crate::BoolOp::Union).unwrap().unwrap()
+        };
+        let pick = Vec3::new(3.0, 0.0, 5.0);
+
+        // Slot higher than the rib: rests on the slot's edge (exact volume 6.0220 mm³).
+        let higher = make(10.01);
+        let v0 = crate::measure(&higher).unwrap().volume;
+        let (built, gone) = fillet_removing(&higher, &[pick], 2.5, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty());
+        let added = crate::measure(&built).unwrap().volume - v0;
+        assert!((added - 6.022025).abs() < 1e-4, "slot_top=10.01 added {added}");
+
+        // Slot lower than the rib (9.99, 9.0, 5.0 mm): must refuse with TooLarge instead of
+        // silently carrying the face across the slot and leaving a 0.5 mm ridge.
+        for slot_top in [9.99, 9.0, 5.0] {
+            let body = make(slot_top);
+            let err = fillet_removing(&body, &[pick], 2.5, FilletTurn::Mitre)
+                .expect_err(&format!("slot_top={slot_top}: round must not leave a ridge over the slot"));
+            assert!(matches!(err, KernelError::TooLarge(_)), "slot_top={slot_top}: expected TooLarge refusal, got {err:?}");
+            // Curvature (G2) round also refuses instead of leaving a ridge.
+            let g2 = fillet_g2(&body, &[pick], 2.5);
+            assert!(g2.is_err(), "slot_top={slot_top}: G2 round must not leave a ridge");
+            // A round that fits the 1 mm strip still builds cleanly.
+            let (fits, _) = fillet_removing(&body, &[pick], 0.9, FilletTurn::Mitre).unwrap();
+            assert!(fits.validity().is_empty(), "slot_top={slot_top}: r=0.9 invalid");
+            // A chamfer clipped flat at the slot wall still builds cleanly.
+            let ch = chamfer_carrying_face(&body, &[pick], 2.5).unwrap();
+            assert!(ch.validity().is_empty(), "slot_top={slot_top}: chamfer invalid");
+        }
+
+        // Larger radius (2.8, 3.0 mm) beside the 10.01 mm slot where the kernel refuses: must
+        // also refuse instead of silently leaving a ridge.
+        for r in [2.8, 3.0] {
+            let err = fillet_removing(&higher, &[pick], r, FilletTurn::Mitre).expect_err(&format!("slot_top=10.01 r={r}: must not leave a ridge"));
+            assert!(matches!(err, KernelError::TooLarge(_)), "slot_top=10.01 r={r}: expected TooLarge, got {err:?}");
         }
     }
 }

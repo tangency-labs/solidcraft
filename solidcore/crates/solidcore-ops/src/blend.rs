@@ -12737,6 +12737,11 @@ pub struct CarriedFace {
     /// into a face that turns back behind its plane: how far from the edge's line, and from where
     /// to where along the edge, as far as the slab lies beside it.
     pub turn: Option<[f64; 3]>,
+    /// Where the face (or a coplanar piece it runs on into) has a sharp convex outer edge running
+    /// along the picked one, dropping behind its plane, closer than `contact[1]`: how far from the
+    /// edge's line, and from where to where along the edge, as far as the slab lies beside it
+    /// (solidcraft#43654).
+    pub sharp_drop: Option<[f64; 3]>,
 }
 
 impl CarriedFace {
@@ -12841,6 +12846,26 @@ impl CarriedFace {
             )
         })
     }
+
+    /// The space past a sharp convex outer edge along the picked one ([`CarriedFace::sharp_drop`])
+    /// where a rolling round cut off at the face's outline leaves a ridge along it
+    /// ([`solidcore::blend::carried_face::ledge_at_turn`], solidcraft#43654).
+    #[must_use]
+    pub fn ledge_at_sharp_drop(
+        &self,
+        room: f64,
+    ) -> Option<solidcore::blend::carried_face::BehindOther> {
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        self.sharp_drop.map(|drop| {
+            solidcore::blend::carried_face::ledge_at_turn(
+                v(self.along),
+                v(self.across),
+                self.other_side,
+                drop,
+                room,
+            )
+        })
+    }
 }
 
 /// The flat faces of `body`'s edge at index `edge` that a round of radius `radius` can be
@@ -12930,6 +12955,7 @@ fn carried_face_indices(
             other: c.other,
             other_turns: c.other_turns,
             turn: c.turn,
+            sharp_drop: c.sharp_drop,
         });
     }
     Ok(Ok(out))
@@ -12995,6 +13021,7 @@ fn kernel_carried_face(
         other: None,
         other_turns: None,
         turn: None,
+        sharp_drop: None,
     }
 }
 

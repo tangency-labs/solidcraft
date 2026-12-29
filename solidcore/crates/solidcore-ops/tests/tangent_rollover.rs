@@ -499,7 +499,8 @@ impl CarryOnOps for Steps {
 /// Whether a blend of `kind` keeps its section where its contact passes the strip's flat.
 fn section(kind: Blend) -> PastTurn {
     match kind {
-        Blend::Round | Blend::Chamfer => PastTurn::SameSection,
+        Blend::Chamfer => PastTurn::SameSection,
+        Blend::Round => PastTurn::Round,
         Blend::Curvature | Blend::Chord => PastTurn::OtherSection,
     }
 }

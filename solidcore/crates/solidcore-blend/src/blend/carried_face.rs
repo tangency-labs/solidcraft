@@ -102,6 +102,12 @@ pub struct CarriedFace {
     /// where to where along the picked edge, from `origin`, as far as the slab lies beside it. A blend
     /// that touches further off rolls on over that face, not over the slab.
     pub turn: Option<[f64; 3]>,
+    /// Where the carried face (or a coplanar piece it runs on into) has a sharp convex outer edge
+    /// running along the picked one, dropping behind its plane, closer than `contact[1]`: how far
+    /// from the edge's line, and from where to where along the picked edge, from `origin`, as far
+    /// as the slab lies beside it. A rolling round cut off at such an edge leaves a ridge along it
+    /// instead of resting on the edge (solidcraft#43654).
+    pub sharp_drop: Option<[f64; 3]>,
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
@@ -609,6 +615,111 @@ fn ends_in_turn(
     Ok(turn)
 }
 
+/// Where `c.face` (or a coplanar piece it runs on into, [`run_on_in_plane`]) has a sharp convex
+/// outer edge running along `e` (within ~14° of `c.along`), dropping behind `c.face`'s plane
+/// (`normal`), strictly on the `off` side (`d_min > tol`) and closer than `c.contact[1]`
+/// (`d_max < level`): `[d_max, from, to]` for the nearest such edge, merging collinear pieces at
+/// the same distance within `tol` (solidcraft#43654).
+fn sharp_drop(
+    k: &Kernel,
+    b: &mut Brep,
+    c: &CarriedFace,
+    e: EdgeId,
+    normal: Vec3,
+    beside: impl Fn(f64) -> [f64; 2],
+    tol: f64,
+) -> Result<Option<[f64; 3]>> {
+    let level = c.contact[1];
+    if !(level.is_finite() && level > tol) {
+        return Ok(None);
+    }
+    let off = c.across * -c.other_side;
+    let pieces = run_on_in_plane(k, b, c)?;
+    let mut best: Option<[f64; 3]> = None;
+    for &piece in &pieces {
+        let loops = face_get_boundary_loops(b, piece)?;
+        let Some(&outer_len) = loops.edge_counts.first() else {
+            continue;
+        };
+        let outer = loops.edges.get(..outer_len).unwrap_or(&loops.edges);
+        for &shared in outer {
+            if shared == e {
+                continue;
+            }
+            let middle = b.edge(shared)?.interval.evaluate(0.5);
+            let mut drops = false;
+            for u in edge::edgeuses(b, shared, None, None)? {
+                let Ok((next, turned)) = outward(k, b, u, middle) else {
+                    continue;
+                };
+                if pieces.contains(&next) || turned.dot(normal) >= 1.0 - SMOOTH {
+                    continue;
+                }
+                match is_concave_edge(k, b, shared) {
+                    Ok(false) => {}
+                    Err(err) if err.is_cancelled() => return Err(err),
+                    Ok(true) | Err(_) => continue,
+                }
+                let mut back = 0.0_f64;
+                for rim in face_p4::edges(b, next, None, false, None)? {
+                    let pts = match points_along(k, b, rim, c.origin) {
+                        Ok(pts) => pts,
+                        Err(err) if err.is_cancelled() => return Err(err),
+                        Err(_) => continue,
+                    };
+                    for p in pts {
+                        back = back.max(-p.dot(normal));
+                    }
+                }
+                if back > tol {
+                    drops = true;
+                    break;
+                }
+            }
+            if !drops {
+                continue;
+            }
+            let starts = match points_along(k, b, shared, c.origin) {
+                Ok(pts) => pts,
+                Err(err) if err.is_cancelled() => return Err(err),
+                Err(_) => continue,
+            };
+            if starts.is_empty() {
+                continue;
+            }
+            let (mut d_min, mut d_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut a_min, mut a_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in &starts {
+                let d = p.dot(off);
+                let a = p.dot(c.along);
+                d_min = d_min.min(d);
+                d_max = d_max.max(d);
+                a_min = a_min.min(a);
+                a_max = a_max.max(a);
+            }
+            let a_span = a_max - a_min;
+            let d_span = d_max - d_min;
+            if !(d_min > tol && d_max < level && a_span > tol && d_span <= 0.25 * a_span) {
+                continue;
+            }
+            let [low, high] = beside(d_max);
+            let (start, end) = (a_min.max(low), a_max.min(high));
+            if end - start <= tol {
+                continue;
+            }
+            best = Some(match best {
+                None => [d_max, start, end],
+                Some([bd, bf, bt]) if (d_max - bd).abs() <= tol => {
+                    [bd.min(d_max), bf.min(start), bt.max(end)]
+                }
+                Some([bd, _, _]) if d_max < bd => [d_max, start, end],
+                Some(prev) => prev,
+            });
+        }
+    }
+    Ok(best)
+}
+
 /// The flat faces of the straight concave edge `e` that a round of radius `radius` can be
 /// carried on past, each with its slab: the face of the edge's blend edge use first. None
 /// where the construction does not apply: an edge that is not a straight line between two
@@ -721,7 +832,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         };
         let dirs = ([along, off], beside);
         let turn = ends_in_turn(k, b, face, &neighbours, origin, dirs, size * TURN)?;
-        out.push(CarriedFace {
+        let mut carried = CarriedFace {
             face,
             origin,
             along,
@@ -736,7 +847,10 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
             turn,
-        });
+            sharp_drop: None,
+        };
+        carried.sharp_drop = sharp_drop(k, b, &carried, e, normal, beside, size * TURN)?;
+        out.push(carried);
     }
     Ok(out)
 }
@@ -2261,6 +2375,7 @@ mod tests {
             other: None,
             other_turns: None,
             turn: None,
+            sharp_drop: None,
         };
         let whole = [(0.0, 0.0), (32.0, 0.0), (32.0, 6.0), (0.0, 6.0)];
         let notched = [
