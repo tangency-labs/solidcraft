@@ -1837,7 +1837,7 @@ fn rib_and_web_send_the_new_body_option() {
 /// and a web that joins, neither offer nor send the choice, whatever was chosen before.
 #[test]
 fn a_separate_web_offers_a_body_for_each_group_of_walls() {
-    let offered = |d: &mut Dialog| crate::tool_definitions::fields(d).unwrap().iter().any(|f| f.id == "body_per_group");
+    let offered = |d: &mut Dialog| tool_definitions::fields(d).unwrap().iter().any(|f| f.id == "body_per_group");
     for (command, separate, shown) in [("solid.web", true, true), ("solid.web", false, false), ("solid.rib", true, false)] {
         let mut h = fixture();
         let mut d = representative(&h, command);
