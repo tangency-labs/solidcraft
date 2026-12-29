@@ -23723,15 +23723,12 @@ mod tests {
         assert_eq!(more, slots + 4 * 20, "more placements take four palette slots each, none per face");
     }
 
-    /// A part with a face in a colour of its own, placed many times, is drawn as instances too:
-    /// one shared mesh per look (its faces in that look), each with every placement in that
-    /// look's colour. Before, each placement's moved triangles were built where it stood (a large
-    /// assembly placed a hundred times kept gigabytes of them for its few faces in their own
-    /// colours).
+    /// Placements of one part, some with their edges in the shared layer and some without, are drawn
+    /// in a group of each kind, whichever comes first, over one set of triangles (#35177).
     #[test]
     fn placements_that_bring_shared_edges_are_drawn_apart_from_those_that_do_not() {
         let mut h = crate::scenario::Harness::new();
-        h.call("solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.app.viewport.gpu =
             Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: true, edges: true });
         let mesh = h.app.session.world_state().unwrap().bodies[0].mesh();
@@ -23748,6 +23745,11 @@ mod tests {
         }
     }
 
+    /// A part with a face in a colour of its own, placed many times, is drawn as instances too:
+    /// one shared mesh per look (its faces in that look), each with every placement in that
+    /// look's colour. Before, each placement's moved triangles were built where it stood (a large
+    /// assembly placed a hundred times kept gigabytes of them for its few faces in their own
+    /// colours).
     #[test]
     fn placements_of_a_part_with_a_face_in_its_own_colour_are_instances_of_each_look() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
