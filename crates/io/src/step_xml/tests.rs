@@ -382,6 +382,35 @@ fn one_document_is_one_shape_in_its_newest_version() {
     assert_eq!(of(&["d-1"]), (list(&["new.jt"]), vec![list(&["new.stp"])], None), "given by its version");
     assert_eq!(of(&["d-0"]), (list(&["old.stp"]), vec![], None), "an older one that is asked for");
     assert_eq!(of(&["d", "e"]), (list(&["new.jt", "new.stp", "more.stp"]), vec![], Some(1)));
+    assert_eq!(of(&["d-1", "e-0"]), (list(&["new.jt", "new.stp", "more.stp"]), vec![], None));
+}
+
+/// The top and the pin each get both shapes. The pin's first mandatory assignment counts even
+/// after an informative one, and its second adds no shape. Both placements still count.
+#[test]
+fn a_document_version_counts_once_per_view() {
+    let uses = usage("left", &matrix(NO_TURN, "0 0 0")) + &usage("right", &matrix(NO_TURN, "80 0 0"));
+    let top = part("top", &(conforms("d-0") + &uses));
+    let assigned = |id: &str, role: &str| {
+        format!(
+            r#"<DocumentAssignment uid="{id}"><AssignedDocument uidRef="d-0"/><Role><ClassString>{role}</ClassString></Role></DocumentAssignment>"#
+        )
+    };
+    let view = assigned("note", "informative") + &assigned("first", "mandatory") + &assigned("again", "mandatory");
+    let pin = part("pin", &(view + &occurrence("left") + &occurrence("right")));
+    let doc = document("d", &[&[&["a.stp"], &["b.stp"]]]);
+    let read = read_ok(&file(&[MM, &top, &pin, &doc, &stored("a.stp"), &stored("b.stp")].concat()));
+    assert_eq!(read.skipped.get("DocumentAssignment"), Some(&1));
+    let s = &read.structure;
+    assert_eq!(s.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a.stp", "b.stp"]);
+    assert_eq!(s.parts.len(), 2);
+    for part in &s.parts {
+        assert_eq!(part.geometry, [0]);
+        assert_eq!(part.alternatives, [vec![1]]);
+    }
+    let children = &s.parts[0].children;
+    assert_eq!(children.iter().map(|u| (u.part, u.name.as_deref())).collect::<Vec<_>>(), [(1, Some("left")), (1, Some("right"))]);
+    assert_ne!(children[0].placement, children[1].placement);
 }
 
 /// Another shape of a part keeps its files together: those of a model split into two, those of one
