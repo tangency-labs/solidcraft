@@ -1924,4 +1924,4 @@ these ends only, where Run on was refused.
 - **The warning** that the blend lies off its edges comes only where it lies further off than the model resolves.
 - **Existing designs:** a saved blend opens as saved; one that was a single face round corners says that it came out differently, and Undo shows the rebuilt one.
 - **Decided:** this port, 2026-12-29 (APP-136).
-- **Tests:** kernel `a_blend_between_two_outlines_turns_their_corners_and_sews`, `a_corner_no_direction_leads_on_from_is_refused_at_its_place`; engine `a_stitched_blend_between_two_outlines_is_one_solid_at_every_order`.
+- **Tests:** kernel `a_blend_between_two_outlines_turns_their_corners_and_sews`, `a_corner_no_direction_leads_on_from_is_refused_at_its_place`; engine `a_stitched_blend_between_two_outlines_is_one_solid_at_every_order`, `a_one_face_blend_round_corners_saved_by_0_75_0_opens_as_saved_and_its_picks_hold`.

@@ -128,6 +128,38 @@ fn a_stitched_blend_between_two_outlines_is_one_solid_at_every_order() {
     }
 }
 
+/// APP-136: `blend-surface-round-corners-0.75.0.sc`, saved by SolidCraft 0.75.0, holds the same two blocks and
+/// an unstitched G0 blend between their outlines (Joint), then one face, 1305.2790 mm² with its bulges
+/// beside the corners. Two later steps pick that face at (6, 0, 25), the middle of the side towards +x: a
+/// colour, and an offset by 0.2 (Grown, 1343.1795 mm²).
+///
+/// Opened, both are shown and kept as saved, and the rebuild says that they came out differently. Undo shows
+/// them rebuilt: Joint is the four flat sides of the frustum, two of 9.6 sqrt(30² + 4²) and two of
+/// 12 sqrt(30² + 3.2²), and both picks hold to the side they point at, so Grown is that side alone, a
+/// flat face moved along its normal, and it alone is red.
+#[test]
+fn a_one_face_blend_round_corners_saved_by_0_75_0_opens_as_saved_and_its_picks_hold() {
+    let (side, front) = (9.6 * 916f64.sqrt(), 12.0 * 910.24f64.sqrt());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/blend-surface-round-corners-0.75.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let areas = |s: &mut Session, when: &str, want: [f64; 2]| {
+        let got = [area_of(s, "Joint"), area_of(s, "Grown")];
+        assert!((got[0] - want[0]).abs() < 1e-3 && (got[1] - want[1]).abs() < 1e-3, "{when}: {got:?} against {want:?}");
+        assert_eq!(painted(s, "Joint"), vec![[0xcc, 0x33, 0x00]], "{when}: one red face");
+    };
+    let saved = [1305.2790, 1343.1795];
+    areas(&mut opened, "shown as saved", saved);
+    let said = opened.settle_recheck(true);
+    for body in ["Joint", "Grown"] {
+        assert!(said.iter().any(|line| line.starts_with(&format!("{body} came out differently"))), "{body}: {said:?}");
+    }
+    assert_eq!(said.len(), 2, "nothing about the blocks: {said:?}");
+    areas(&mut opened, "kept as saved", saved);
+    run(&mut opened, "edit.undo", json!({}));
+    areas(&mut opened, "rebuilt", [2.0 * (side + front), side]);
+}
+
 /// #38505: `coaxial-rims-blend-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --allow-errors --save`), holds two upright cylinders on the z axis, Low of radius 4 from z = 0 and
 /// High of radius 18 and height 10 from z = 15, and a stitched G0 Blend Surface (Joint) from Low's top
