@@ -960,6 +960,28 @@ fn goes_out(e: &solidcore::SolidError) -> bool {
     e.is_cancelled() || e.is_defect()
 }
 
+/// The failure `e` that [`goes_out`], a fault of the kernel as the broken invariant it is, in the words
+/// of the step that met it: a typed failure of the topology came out as a bare status, and the adapter
+/// took it for a heal that could not run (#39522 review).
+fn as_it_goes_out(e: solidcore::SolidError) -> solidcore::SolidError {
+    use solidcore::error::topology::TopologyFailure;
+    if e.is_cancelled()
+        || !e.is_defect()
+        || matches!(e, solidcore::SolidError::PortInvariant { .. })
+    {
+        return e;
+    }
+    let reason =
+        std::iter::successors(Some(&e), |e| e.cause()).find_map(|e| match e.topology_failure() {
+            Some(TopologyFailure::Defect { why }) => Some(*why),
+            _ => None,
+        });
+    solidcore::SolidError::PortInvariant {
+        operation: e.operation(),
+        reason: reason.unwrap_or("the heal of a curve's cusps met a defect of the kernel"),
+    }
+}
+
 /// [`heal_curve_cusps`], with the body's check and the proof of what its result must be worked
 /// out beside the heal's own edit, as [`heal_tolerance_defects_beside`] works them out.
 ///
@@ -1026,7 +1048,7 @@ pub fn heal_curve_cusps_beside(
                 kernel_heal_curve_cusps(k, b, scope.env)
             }) {
                 Ok(h) => h,
-                Err(e) if goes_out(&e) => return Err(e),
+                Err(e) if goes_out(&e) => return Err(as_it_goes_out(e)),
                 Err(e) => return Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
             };
             Ok(Ok(Ok((
@@ -1630,11 +1652,24 @@ mod tests {
     /// reaches the caller, and as a defect; a refusal of the body does not.
     #[test]
     fn a_defect_of_the_cusp_heals_edit_goes_out() {
+        use solidcore::error::topology::TopologyFailure;
         use solidcore::SolidError;
         let (operation, reason) = ("test", "a trim lost its edge");
         let defect = SolidError::PortInvariant { operation, reason };
         assert!(super::goes_out(&defect));
         assert!(crate::error::status(defect).is_own_defect());
+        // and so does a typed failure of the topology that is the kernel's own, also as a cause
+        let why = "a loop lost its edge";
+        let typed = SolidError::topology("test", TopologyFailure::Defect { why });
+        let caused = SolidError::failed_after("test", "the edit failed", typed.clone());
+        for defect in [typed, caused] {
+            assert!(super::goes_out(&defect));
+            let said = crate::error::status(super::as_it_goes_out(defect));
+            assert!(
+                said.is_own_defect() && said.to_string().contains(why),
+                "{said}"
+            );
+        }
         assert!(super::goes_out(&SolidError::cancelled("test")));
         assert!(!super::goes_out(&SolidError::InvalidInput {
             operation,

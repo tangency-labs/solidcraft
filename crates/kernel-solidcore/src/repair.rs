@@ -2134,6 +2134,16 @@ mod tests {
         assert!(rep_2d.closed && rep_2d.modelling);
         assert_eq!(crate::validation::failing_check(&healed_2d).unwrap(), crate::validation::Checked::Passed);
 
+        // Two of its faces built fast: the healed body keeps the mark on the same two (#40645 review).
+        let marked = bad_2d.with_unchecked_faces(vec![0, 3]);
+        let (healed, _) = crate::tolerance_heal::heal_curve_cusps(&marked).unwrap().expect("the cusp is healed");
+        assert_eq!(healed.unchecked_faces().len(), 2);
+        let middle = |b: &Body, f: usize| b.face_centroid(f).unwrap().expect("a face with an area").1;
+        for (&now, was) in healed.unchecked_faces().iter().zip([0, 3]) {
+            let (now, was) = (middle(&healed, now), middle(&marked, was));
+            assert!(now.distance(was) < 0.01, "{now:?} against {was:?}");
+        }
+
         // 3D curve cusp (#14) healed cleanly through `repair`.
         let mut rec_3d = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap().record().clone();
         rec_3d.tolerance = 1e-4;
