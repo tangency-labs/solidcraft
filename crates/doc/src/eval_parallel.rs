@@ -47,6 +47,11 @@ impl PreparedImports {
     pub(super) fn get(&self, feature: u64) -> Option<&PreparedImport> {
         self.by_feature.get(&feature)
     }
+
+    /// The reads, by import feature.
+    pub(super) fn into_reads(self) -> impl Iterator<Item = (u64, Arc<kernel::StepImport>)> {
+        self.by_feature.into_iter().map(|(feature, (read, _))| (feature, read))
+    }
 }
 
 /// A pre-evaluated feature change from an independent component chain, ready to be spliced into
@@ -66,6 +71,16 @@ pub(super) struct PrefetchedComponents {
 impl PrefetchedComponents {
     pub(super) fn get(&self, feature: u64, relative_key: u64) -> Option<&PrefetchedChange> {
         self.by_key.get(&(feature, relative_key))
+    }
+
+    /// Puts the changes in `cache`, where the timeline puts each one it takes: the evaluation that
+    /// follows one stopped before it reached them finds them there.
+    pub(super) fn keep(self, cache: &Mutex<EvalCache>) {
+        let Ok(mut m) = cache.lock() else { return };
+        for ((_, relative_key), PrefetchedChange { cached, .. }) in self.by_key {
+            let (bytes, ms, display) = (cached.state.retained_bytes(), cached.ms, cached.state.display_units());
+            m.changes.put_with_display(relative_key, cached, bytes, ms, &display);
+        }
     }
 }
 
@@ -1076,6 +1091,34 @@ mod tests {
         assert!(parallel.results.iter().all(|r| r.error.is_none()), "{:?}", parallel.results.iter().find(|r| r.error.is_some()));
         assert_eq!(parallel.state().surface_sheets.len(), 1, "the bracket is sheet metal");
         assert_eq!(eval_snapshot(&parallel), eval_snapshot(&sequential));
+    }
+
+    /// An evaluation that stops at a healed import (#43802) keeps what was worked out ahead for the
+    /// components after it: the evaluation it then owes works out none of it again, and the model
+    /// is the same as the sequential evaluation's.
+    #[test]
+    fn components_worked_out_ahead_are_kept_when_a_heal_stops_the_evaluation() {
+        let _on = kernel::heal_preference_for_tests(true);
+        let (mut doc, mut model, import) = cost_tests::healed_before_the_second_feature(1);
+        for k in 0..2 {
+            let comp = doc.add_component(Some(&format!("Part{k}")), 0).unwrap();
+            drilled_block(&mut doc, comp, 100.0 + k as f64 * 40.0, k);
+        }
+        let rigor = kernel::rigor::for_design(doc.certify_geometry);
+        let worked_out = |model: &mut Model, healed: &[u64]| {
+            let from = PREFETCHED.with(std::cell::Cell::get);
+            let stopped = with_cores(4, || kernel::with_rigor(rigor, || model.evaluate_at(&doc, rigor, healed)));
+            (stopped, PREFETCHED.with(std::cell::Cell::get) - from)
+        };
+        assert_eq!(worked_out(&mut model, &[]), (Some(import), 7), "it stops at the import, the sketches and each part's block and hole ready");
+        assert_eq!(worked_out(&mut model, &[import]), (None, 0), "the next one ends, and takes them");
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+
+        let mut sequential = Model::new();
+        sequential.take_import_heals(&model);
+        without_parallel(|| sequential.evaluate(&doc));
+        let ((results, bodies, threads, _), (seq_results, seq_bodies, seq_threads, _)) = (eval_snapshot(&model), eval_snapshot(&sequential));
+        assert_eq!((results, bodies, threads), (seq_results, seq_bodies, seq_threads));
     }
 
     /// A design of more than [`crate::naming::MAX_DEPTH`] features (#29805) still has its

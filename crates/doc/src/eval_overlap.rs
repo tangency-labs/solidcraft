@@ -527,6 +527,18 @@ impl Checks {
         (checks, end)
     }
 
+    /// The features after `index` are evaluated again, on other bodies: their checks are dropped
+    /// unjoined, with the cache entries held for them, as those after a refusal are. They are
+    /// stopped too, unless a check up to `index` still runs, which shares their token.
+    pub fn drop_after(&mut self, index: usize) {
+        if self.running.front().is_some_and(|r| r.index > index) {
+            self.cancel.refused();
+        }
+        self.running.retain(|r| r.index <= index);
+        self.held.retain(|(i, _)| *i <= index);
+        self.waiting.take_if(|r| r.index > index);
+    }
+
     /// Feature `index`'s check refused its bodies: it ends with `failure` when evaluated again.
     pub fn refuse(&mut self, index: usize, failure: Failure) {
         self.refused.insert(index, failure);
@@ -1196,6 +1208,39 @@ mod tests {
         assert!(c.settle(true, false, &cache, &kept).is_none());
         assert_eq!(cache.lock().unwrap().len(), 1);
         assert!(!c.cancel.cancelled(), "a refusal does not cancel the batch");
+    }
+
+    /// The features after an import whose parts were healed meanwhile are evaluated again
+    /// ([`Checks::drop_after`]): their checks are stopped and dropped with what was held for them,
+    /// and nothing is refused or cancelled. A check of a feature up to the import stays.
+    #[test]
+    fn the_checks_after_a_healed_import_are_stopped_and_dropped() {
+        let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+        let body = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), body, 1)], ..ModelState::default() };
+        let _scope = super::super::EvalValidationGuard::new(kernel::Validation::EachFeature);
+        let mut c = checks();
+        // Feature 1's check, with the import at 0.
+        let detached = c.detach(&ModelState::default(), &after).unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (found, seen) = std::sync::mpsc::channel();
+        let check = move || {
+            let _ = wait.recv();
+            let r = super::super::run_kept(detached, Vec::new(), &Threads::new(0));
+            let _ = found.send(r.clone());
+            r
+        };
+        assert!(c.start(1, 101, 11, saved(), failure(), check).is_ok());
+        c.store(1, entry(11), &cache, &kept);
+        c.drop_after(1);
+        assert!(c.running(), "the check of a feature that stands stays");
+        c.drop_after(0);
+        assert!(!c.running());
+        let _ = go.send(());
+        let stopped = seen.recv().unwrap();
+        assert!(stopped.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "{stopped:?}");
+        assert!(c.settle(true, false, &cache, &kept).is_none(), "neither refused nor cancelled");
+        assert!(cache.lock().unwrap().is_empty(), "what was held for the dropped check is not stored");
     }
 
     /// A check detached under the evaluation's own token (`progress::watch`) still stops when the

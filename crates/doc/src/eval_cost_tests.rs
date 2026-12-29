@@ -8076,6 +8076,94 @@ fn an_imports_healed_parts_come_from_the_read_it_made() {
     assert!(!model.holds_import_read(import), "let go once its check is settled");
 }
 
+/// A design of `parts` imports and three features after them, and a model of its first import
+/// alone, whose checks then ended with a healed first part the model has not taken yet: an
+/// evaluation of the whole design reuses that import and finds the heal before the second
+/// feature, as when the checks end while the features after an import are evaluated.
+pub(super) fn healed_before_the_second_feature(parts: usize) -> (Document, Model, u64) {
+    let mut doc = placed_imports(parts);
+    for k in 0..3 {
+        doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(10.0, 1.0 + f64::from(k))), None).unwrap();
+    }
+    let mut first = doc.clone();
+    first.features.truncate(1);
+    let mut model = Model::new();
+    model.evaluate(&first);
+    let import = doc.features[0].id;
+    let healed = kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+    let n = healed.face_count();
+    let checks = kernel::ImportChecks::ended_for_tests(
+        Vec::new(),
+        vec![kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() }],
+    );
+    let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
+    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+    (doc, model, import)
+}
+
+/// #43802: when an import's checks heal a part while the features after it are evaluated, those
+/// features are built once, on the healed part. They used to be built on the part as read to the
+/// last one, all of it stale, and then again by the evaluation that brought the heal in.
+#[test]
+fn the_features_after_an_import_healed_meanwhile_are_built_once() {
+    // the heal preference held on for the whole test, on its thread
+    let _on = kernel::heal_preference_for_tests(true);
+    let (doc, mut model, import) = healed_before_the_second_feature(1);
+    let built = |m: &Model| m.cache.lock().unwrap().built;
+    let before = built(&model);
+    model.evaluate(&doc);
+    assert_eq!(built(&model) - before, 4, "the import on its healed part, and each feature after it once");
+    assert_eq!(model.results.len(), doc.features.len());
+    assert!(model.results.iter().all(|r| r.error.is_none() && !r.stale));
+    assert!(!model.settle_import_checks(), "no evaluation is owed");
+    let mut volumes: Vec<f64> = model.state().bodies.iter().map(|b| b.body.volume_at(1e-6).unwrap().round()).collect();
+    volumes.sort_by(f64::total_cmp);
+    assert_eq!(volumes, [27.0, 125.0], "the healed part replaces the file's");
+
+    // The model is the one an evaluation with the heal known from the start gives.
+    let mut known = Model::new();
+    known.take_import_heals(&model);
+    known.evaluate(&doc);
+    let fingerprints = |m: &Model| m.results.iter().map(|r| r.fingerprint).collect::<Vec<_>>();
+    assert_eq!(fingerprints(&model), fingerprints(&known));
+    assert!(model.result(import).is_some_and(|r| r.error.is_none()));
+}
+
+/// An evaluation that stops at a healed import keeps the files it read ahead for the imports
+/// after it, for the evaluation it then owes: they are not read a second time.
+#[test]
+fn imports_read_ahead_are_kept_when_a_heal_stops_the_evaluation() {
+    let _on = kernel::heal_preference_for_tests(true);
+    let (doc, mut model, import) = healed_before_the_second_feature(3);
+    let rigor = kernel::rigor::for_design(doc.certify_geometry);
+    let stopped =
+        |model: &mut Model, healed: &[u64]| super::parallel::with_cores(4, || kernel::with_rigor(rigor, || model.evaluate_at(&doc, rigor, healed)));
+    assert_eq!(stopped(&mut model, &[]), Some(import), "it stops at the healed import");
+    let held = |m: &Model| doc.features[1..3].iter().map(|f| m.holds_import_read(f.id)).collect::<Vec<_>>();
+    assert_eq!(held(&model), [true, true], "the reads of the imports after it are kept");
+    assert_eq!(stopped(&mut model, &[import]), None, "the next one ends");
+    assert_eq!(model.results.len(), doc.features.len());
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+}
+
+/// Only an evaluation that goes on and takes heals stops at a healed import: a cancelled one ends
+/// without owing another, and one with the heal preference off goes through to the last feature.
+#[test]
+fn a_healed_import_stops_neither_a_cancelled_evaluation_nor_one_that_takes_no_heals() {
+    for (heals, cancelled) in [(true, true), (false, false)] {
+        let _preference = kernel::heal_preference_for_tests(heals);
+        let (doc, mut model, _) = healed_before_the_second_feature(1);
+        let rigor = kernel::rigor::for_design(doc.certify_geometry);
+        let progress = Arc::new(crate::progress::Progress::default());
+        if cancelled {
+            progress.cancel();
+        }
+        let stopped = crate::progress::watch(progress, || kernel::with_rigor(rigor, || model.evaluate_at(&doc, rigor, &[])));
+        assert_eq!(stopped, None, "heals {heals}, cancelled {cancelled}");
+        assert_eq!(model.results.len(), doc.features.len(), "heals {heals}, cancelled {cancelled}");
+    }
+}
+
 /// #17708 review: when the checks of the import's read end with the heals the model already has
 /// (a file read again, whose checks heal it again), the import is not news: the window is told
 /// of the heal once, and nothing goes stale.

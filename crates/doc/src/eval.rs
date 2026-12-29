@@ -6710,6 +6710,17 @@ impl ImportDigests {
         self.heals.get(&id).map(|(_, heals)| heals.digest())
     }
 
+    /// Whether the checks of import `r`'s parts ended with heals this model does not have yet, which
+    /// [`Model::settle_import_checks`] takes.
+    fn owes_heals(&self, r: &FeatureResult) -> bool {
+        r.import_report.as_ref().is_some_and(|report| {
+            let run = &report.checks;
+            !(run.is_empty() || report.checking() || run.stopped())
+                && self.steps.contains_key(&r.id)
+                && run.heals().is_some_and(|heals| self.heal_digest(r.id) != Some(heals.digest()))
+        })
+    }
+
     /// Whether `id` only carries a heal digest restored from a saved model cache (no bodies in memory).
     fn has_digest_only_heal(&self, id: u64) -> bool {
         self.heals.get(&id).is_some_and(|(_, heals)| matches!(heals, ImportHeal::Digest(_)))
@@ -13493,7 +13504,13 @@ impl Model {
     /// as the application's policy reads it: [`kernel::rigor::for_design`]).
     pub fn evaluate(&mut self, doc: &Document) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
-        kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+        // The imports whose parts were healed while the features after them were evaluated.
+        let mut healed = Vec::new();
+        kernel::with_rigor(rigor, || {
+            while let Some(import) = self.evaluate_at(doc, rigor, &healed) {
+                healed.push(import);
+            }
+        });
         // An import with no result now (its evaluation was stopped or failed, or it is suppressed)
         // keeps what it had for the next one.
         let results = &self.results;
@@ -13518,10 +13535,13 @@ impl Model {
     }
 
     /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at.
-    fn evaluate_at(&mut self, doc: &Document, rigor: kernel::rigor::Rigor) {
+    /// `Some` of an import, not one of `healed`, whose checks healed parts before the last feature
+    /// ([`ImportDigests::owes_heals`]): the evaluation stopped there and took them, and the import
+    /// and what follows it are to be evaluated on the healed parts, by another call.
+    fn evaluate_at(&mut self, doc: &Document, rigor: kernel::rigor::Rigor, healed: &[u64]) -> Option<u64> {
         // A model that only shows another build's state is replaced, never evaluated.
         if self.shown_only {
-            return;
+            return None;
         }
         // Results are reused and cached as the imports were read, whatever was repaired after.
         self.repaired_imports.restore(&mut self.results);
@@ -13717,6 +13737,10 @@ impl Model {
         // A feature index whose check was stopped: the results from there on must be checked
         // again, as a refusal's are (without a refusal to carry).
         let mut cancelled_from: Option<usize> = None;
+        // The imports evaluated so far whose parts are, or were, checked beside the features after
+        // them, by index; and the one whose checks ended with heals before the last feature.
+        let mut checked_imports: Vec<usize> = Vec::new();
+        let mut healed_now: Option<u64> = None;
         // The forms let go below while a feature's check still ran beside the features after it.
         // A step's check makes its body's SMLib form when its thread gets to it
         // ([`kernel::detach_kept`]): when that is after the feature after it let the form go, the
@@ -13753,6 +13777,17 @@ impl Model {
                 }
             }
             for (i, f) in doc.features.iter().enumerate().skip(start) {
+                // What is built after an import whose parts turned out to need a heal is built
+                // again on the healed parts: from here on it would only be thrown away. A stopped
+                // evaluation begins no other.
+                if heal
+                    && !watched.cancelled()
+                    && let Some(at) = healed_import(&out, &mut checked_imports, &self.import_digests, healed)
+                {
+                    checks.drop_after(at);
+                    healed_now = out.get(at).map(|r| r.id);
+                    break 'pass;
+                }
                 if let Some(outcome) = checks.settle(false, hold_refusal, &self.cache, &self.kept) {
                     match outcome {
                         overlap::Settlement::Refused(refused) => {
@@ -14887,7 +14922,7 @@ impl Model {
             }
         }
         self.feature_checks = checks.running().then(|| overlap::Pending::new(checks));
-        let eligible = !has_capture && out.iter().all(|r| !r.skipped && !r.stale && !r.unkept && r.error.is_none());
+        let eligible = healed_now.is_none() && !has_capture && out.iter().all(|r| !r.skipped && !r.stale && !r.unkept && r.error.is_none());
         self.placement_local = eligible && {
             // What each feature changed of the bodies is kept from the last evaluation for the
             // features it took from its cache (#33257).
@@ -14928,7 +14963,16 @@ impl Model {
         for (feature, read) in reads.finish() {
             self.held_reads.hold(feature, read);
         }
-        self.held_reads.keep_current(&self.results);
+        if healed_now.is_some() {
+            // The files read ahead for imports not reached yet: the evaluation owed takes them.
+            for (feature, read) in prepared_imports.into_reads() {
+                self.held_reads.hold(feature, read);
+            }
+            // So are the changes worked out ahead for the components not reached yet.
+            prefetched.keep(&self.cache);
+        } else {
+            self.held_reads.keep_current(&self.results);
+        }
         // A cached import's result is as its check left it, not as the import first showed.
         self.settle_import_checks();
         self.leave_out_repaired_imports(doc);
@@ -14944,6 +14988,7 @@ impl Model {
         self.last_restored = restored;
         self.resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&state)).unwrap_or_default();
         self.resolved_joints = resolved_joints;
+        healed_now
     }
 
     /// Post-marker occurrence transforms from the last `evaluate` when `CapturePosition` or
@@ -14956,6 +15001,21 @@ impl Model {
     pub fn resolved_joints(&self) -> &BTreeMap<u64, crate::CapturedJoint> {
         &self.resolved_joints
     }
+}
+
+/// The first import of `out`, not one of `healed`, that owes heals
+/// ([`ImportDigests::owes_heals`]). `checked` holds the imports with checks by index, the last
+/// result's added here, so that a feature does not ask every result before it.
+fn healed_import(out: &[FeatureResult], checked: &mut Vec<usize>, digests: &ImportDigests, healed: &[u64]) -> Option<usize> {
+    // A refused check took the pass back: the results from there on are gone.
+    checked.retain(|&at| at < out.len());
+    if let Some((r, before)) = out.split_last()
+        && r.import_report.as_ref().is_some_and(|report| !report.checks.is_empty())
+        && checked.last() != Some(&before.len())
+    {
+        checked.push(before.len());
+    }
+    checked.iter().copied().find(|&at| out.get(at).is_some_and(|r| !healed.contains(&r.id) && digests.owes_heals(r)))
 }
 
 fn bodies_changed(a: &ModelState, b: &ModelState) -> bool {
