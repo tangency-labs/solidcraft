@@ -231,7 +231,7 @@ fn a_pick_saved_span_by_span_keeps_its_exact_meaning() {
     if let Some(f) = s.doc_mut().feature_mut(id)
         && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
     {
-        *profiles = ProfileSel::Curves { loops: vec![spans_saved], sides: Vec::new() };
+        *profiles = ProfileSel::Curves { loops: vec![spans_saved], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
     }
     s.refresh();
     assert_eq!(last_error(&s), None, "as saved, the spans still name the region");
@@ -268,7 +268,7 @@ fn a_span_pick_saved_with_a_hairline_spline_span_falls_back_without_it() {
         if let Some(f) = s.doc_mut().feature_mut(id)
             && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
         {
-            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
         }
         s.refresh();
     };
@@ -597,7 +597,12 @@ fn a_profiles_list_can_mix_an_index_with_curves_and_points() {
     let mut s = two_squares();
     let first = solidcraft_doc::profile_selection_indices(
         s.model.state().sketch(s.doc.features.last().map(|f| f.id).unwrap_or(0)).unwrap(),
-        &ProfileSel::Curves { loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]], sides: Vec::new() },
+        &ProfileSel::Curves {
+            loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]],
+            sides: Vec::new(),
+            holes: Vec::new(),
+            beside: Vec::new(),
+        },
     )
     .unwrap()[0];
     run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [first, {"point": [25, 5]}], "distance": 5}));
@@ -616,13 +621,17 @@ fn a_mixed_profiles_list_with_a_point_outside_every_region_is_refused() {
 }
 
 /// A mixed list builds what the list of the same regions in one form builds, and each of its
-/// entries is saved as that entry is saved alone in a list of its form.
+/// entries is saved as that entry is saved alone in a list of its form, but for the outlines beside
+/// it: the other square is beside an entry alone, and picked too in the mixed list (#41528).
 #[test]
 fn a_mixed_profiles_list_is_saved_as_the_list_of_one_form() {
     let alone = |profiles: Value| {
         let mut s = two_squares();
         run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": profiles, "distance": 5}));
-        extrude_kind(&s)
+        let mut kind = extrude_kind(&s);
+        let ProfileSel::Curves { beside, .. } = &mut kind else { panic!("{kind:?}") };
+        assert_eq!(std::mem::take(beside).len(), 1);
+        kind
     };
     let mut t = two_squares();
     run(&mut t, "solid.extrude", json!({"sketch": "Pair", "profiles": [["b4", "b1", "b2", "b3"], {"point": [5, 5]}], "distance": 5}));

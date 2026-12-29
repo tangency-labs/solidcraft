@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 mod blend;
+#[cfg(test)]
+mod cage_check_tests;
 mod extrude;
 #[cfg(test)]
 mod freeze_tests;
@@ -17,6 +19,7 @@ mod interpolate_tests;
 mod pipe;
 mod pull;
 mod refined_weld;
+mod revolve;
 mod weld_references;
 
 const CREATE: TypedContract<params::Create> = TypedContract::new();
@@ -53,6 +56,7 @@ const MATCH: TypedContract<params::Match> = TypedContract::new();
 const SURFACE: TypedContract<params::Surface> = TypedContract::new();
 const PIPE: TypedContract<params::Pipe> = TypedContract::new();
 const EXTRUDE: TypedContract<params::Extrude> = TypedContract::new();
+const REVOLVE: TypedContract<params::Revolve> = TypedContract::new();
 const BLEND_IMPORT: TypedContract<params::BlendImport> = TypedContract::new();
 const BLEND_EXPORT: TypedContract<params::BlendExport> = TypedContract::new();
 
@@ -79,6 +83,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.extrude","Form Extrude",crate::checked!("form.extrude",extrude::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&EXTRUDE).output(output_schema_for::<params::Reply>)
         .params("sketch and optional curves, or body and optional edges: one closed, flat profile of at most 128 curves that does not cross itself; distance?: mm along the normal of the profile's plane, either way (20); symmetric?: false; segments?: 3..256 around the profile (16); layers?: 1..64 along the distance (2), at most 1875 cage faces in all; corner_angle?: degrees, 1..180 (30), a sharper turn of the profile stays a sharp edge; caps?: true, close both ends. regenerate?: false, required to replace a sculpted cage."),
+    CommandSpec::new("form.revolve","Form Revolve",crate::checked!("form.revolve",revolve::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
+        .noundo().doc_only().contract(&REVOLVE).output(output_schema_for::<params::Reply>)
+        .params("sketch and optional curves, or body and optional edges: one open or closed profile of at most 128 curves in one half-plane beside the axis; axis: as solid.revolve takes it, a line of the profile's sketch (a construction line too), {sketch, curve}, x|y, X|Y|Z, a construction axis, {origin?, dir} or {edge|face: [x,y,z]}, in the sketch plane of a sketched profile, kept by the open Form when left out; angle?: degrees, 0.001..360 either way (360), positive towards the sketch normal's side as solid.revolve turns, right-handed about the axis for a profile of edges or 3D curves; symmetric?: false; segments?: 1..256 along the profile (16); around?: 1..256 around the axis (16), where the profile meets the axis raised to the next multiple of 8 for a full turn, and of 2 for each started quarter of a partial one, at most 1875 cage faces in all; corner_angle?: degrees, 1..180 (30), a sharper turn of the profile stays a sharp edge and a profile that leaves the axis at more makes a pointed tip; caps?: true, close a partial turn of a closed profile. regenerate?: false, required to replace a sculpted cage."),
     CommandSpec::new("form.surface","Form Surface",crate::checked!("form.surface",surface)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&SURFACE).output(output_schema_for::<params::Reply>)
         .params("body, face: existing CAD source; segments?: [U,V] (2,2); continuity?:0|1. Edit interior guide points while retaining the source rim; Finish replaces that face in its solid. A retained-repair tool preview requires reattach:{swap,reverse_u,reverse_v} and unchanged guide counts."),
@@ -87,10 +94,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("body and exactly one of face or closed edges; edge: a free Form boundary edge; order?:0,1,2. Match exact CAD support with persistent references. Tolerances: position_mm?.001, tangent_deg?.1, curvature_relative?.01; tolerance?: fitted CAD mm (.01)."),
     CommandSpec::new("form.prototype.unweld","Unweld Form",crate::checked!("form.prototype.unweld",unweld)).icon("edit")
         .noundo().doc_only().contract(&UNWELD).output(output_schema_for::<params::Reply>)
-        .params("edges: one separating interior seam; separate?: true; name?. Refined Unweld retains both source hierarchies and requires separate Forms. Base cages may stay in one disjoint Form. Finish publishes both pieces; Cancel restores the source."),
+        .params("edges: one separating interior seam; separate?: true; name?. Refined Unweld retains both source hierarchies and requires separate Forms. Base cages may stay in one disjoint Form. With symmetry on, two separate Forms that each still have it keep it; any other cut turns it off and replies symmetry_off: true. Finish publishes both pieces; Cancel restores the source."),
     CommandSpec::new("form.prototype.weld","Weld Forms",crate::checked!("form.prototype.weld",weld)).icon("edit")
         .noundo().doc_only().contract(&WELD).output(output_schema_for::<params::Reply>)
-        .params("other: {kind:draft,part} or {kind:feature,feature}; first_edge,second_edge. Identify equal free openings, opposite winding, midpoint controls, maximum sharpness. The second object is consumed only on Finish; Cancel and undo restore it."),
+        .params("other: {kind:draft,part} or {kind:feature,feature}; first_edge?, second_edge?: one free edge of each of two equal openings; within?: mm, instead of the edges. Openings: identify equal free openings, opposite winding, midpoint controls, maximum sharpness. Within: every rim point of the other Form at most that far from a rim point of this Form joins it, chains of such points as one, at their centroid; refused when nothing is that close, when two points of one face would join or one would land where another point of one of its faces lies, or when the result is not a valid cage. The reply's weld: {points, into} tells what joined. Symmetry stays on when the joined cage has it; otherwise it goes off and the reply has symmetry_off: true. The second object is consumed only on Finish; Cancel and undo restore it."),
     CommandSpec::new("form.refined_weld", "Weld Refined Forms", crate::checked!("form.refined_weld",refined_weld::author)).icon("edit")
         .doc_only().contract(&REFINED_WELD).output(output_schema_for::<crate::schema::features::FeatureResult>)
         .params("features: two saved independent Form feature IDs; edges?: one directed free logical edge per Form, omit to align the only two openings; name?. Adds one qualified seam retaining both editable sources."),
@@ -131,7 +138,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("face: active logical ID; axis?: 0 (split U) or 1 (split V). Insert a local dyadic seam without changing the limit surface."),
     CommandSpec::new("form.prototype.insert_points", "Insert Form Points", crate::checked!("form.prototype.insert_points", insert_points)).icon("edit")
         .noundo().doc_only().contract(&INSERT_POINTS).output(output_schema_for::<params::Reply>)
-        .params("points: [{edge:[a,b],fraction:0..1}], ordered chain on opposite logical face sides. Fractions start at the lower vertex ID on exact fitted CAD source curves, not arc length. tolerance?: active/saved Finish tolerance (0.01 mm). One undoable topology edit."),
+        .params("points: [{edge:[a,b],fraction:0..1}], ordered chain on opposite logical face sides. Fractions start at the lower vertex ID on exact fitted CAD source curves, not arc length. tolerance?: active/saved Finish tolerance (0.01 mm). With mirror symmetry the mirrored chain is inserted too; where both chains cut one edge the point goes midway between the two positions, on an edge across the mirror plane to its middle. One undoable topology edit."),
     CommandSpec::new("form.prototype.extrude_drag", "Extrude Form by Dragging", crate::checked!("form.prototype.extrude_drag", extrude_drag)).icon("edit")
         .noundo().doc_only().contract(&EXTRUDE_DRAG).output(output_schema_for::<params::Reply>)
         .params("faces? or boundary edges?; displacement:[x,y,z] mm; checkpoint?:true; surface?:false. Surface mode targets the original evaluated cap points plus displacement; the default moves raw cap controls. Later gesture frames use false and displacement from the original source. One undo step."),
@@ -164,12 +171,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("dimensions?: [x,y,z] mm; segments?: [x,y,z]; radii?: [major,minor] or [outer,inner]; path?: [[x,y,z]] mm. Dimension changes preserve sculpted controls and target exact local CAD extents; tolerance?: fitting/qualification mm (Finish tolerance by default). Topology changes currently require an unedited primitive."),
     CommandSpec::new("form.prototype.topology", "Edit Form Topology", crate::checked!("form.prototype.topology", topology)).icon("edit")
         .noundo().doc_only().contract(&TOPOLOGY).output(output_schema_for::<params::Reply>)
-        .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|add_face|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices on a base cage without local refinement or dissolved seams: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. Add Face takes vertices only: 3 or 4 existing points in order around the new face, on a base cage. The face must share an edge with the Form and runs the way its neighbours do; it may not have its points on one line, give an edge a third face, lie on or fold back over an existing face, or touch the Form only at a point. With symmetry its mirror image or turned copies are added too. Bridge takes free edges of two openings, or one vertex on each, segments?: 1..64 rows of faces (1), offset?: whole points by which the pairing is turned (0) and blend?: 0..1, how far the rings between the rows follow the faces' direction at both openings (1; 0 is straight); the openings may differ in point count when both counts are even or both odd. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Atomic validated topology edit."),
+        .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|add_face|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. On a refined Form without dissolved seams it takes only seams that refinement or Insert Edge added inside a face, not edges of the base cage or between extruded faces; the merged faces must make one rectangle, the surface keeps its shape, and a selected point must be left a corner of no face. Add Face takes vertices only: 3 or 4 existing points in order around the new face, on a base cage. The face must share an edge with the Form and runs the way its neighbours do; it may not have its points on one line, give an edge a third face, lie on or fold back over an existing face, or touch the Form only at a point. With symmetry its mirror image or turned copies are added too. Bridge takes free edges of two openings, or one vertex on each, segments?: 1..64 rows of faces (1), offset?: whole points by which the pairing is turned (0) and blend?: 0..1, how far the rings between the rows follow the faces' direction at both openings (1; 0 is straight); the openings may differ in point count when both counts are even or both odd. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Weld joins the picked vertices into one; with within?: mm on a base cage it joins every two points on open rims at most that far apart instead (only the picked vertices when there are any), chains of such points as one, at their centroid, never a point inside the surface nor two points of one face; refused when nothing is that close, when a point would land where another point of one of its faces lies, or when the result is not a valid cage, and the reply's weld: {points, into} tells what joined. Weld with within needs symmetry off. With symmetry on, bridge and weld (points of a base cage) take the copies of their picks along: two boundaries on one side of the mirror plane are bridged with their mirror images, a boundary and its mirror image point to partner, and two boundaries that are their own copies with the shortest symmetric bridge; the copies get the rings at the mirrored or turned places, and an offset that leaves a bridge between boundaries that are their own or each other's copies without the symmetry is refused with the offsets that keep it; welded points that meet their own copies become one point on the plane or axis. Picks on both sides of the mirror plane that are not partners are refused. Atomic validated topology edit."),
     CommandSpec::new("form.prototype.commit","Finish Form",crate::checked!("form.prototype.commit",commit)).icon("finish").contract(&COMMIT).output(output_schema_for::<Value>)
         .params("tolerance?: mm (default: the staged Finish tolerance, else the saved one, else 0.05 mm as the app uses); operation?: new|join|cut|intersect|new_component; new_component?: true makes the Form in its own component, false takes an edited one out of it; component_name?; targets?: body names; name?. Uses staged Finish options when omitted. Fit and sew CAD patches and save the editable Form feature."),
     CommandSpec::new("form.prototype.validate", "Check Form CAD", crate::checked!("form.prototype.validate", validate)).icon("inspect")
         .noundo().contract(&VALIDATE).output(output_schema_for::<params::ValidationReply>)
         .params("tolerance?: active/saved Finish tolerance, 0.05 mm by default (the app's Forms CAD tolerance). Read-only checks of the active fitted Form before Finish booleans; staged Forms are counted but not checked. Reports sampled-fit metrics, conversion stage, shape kind, and separate record/SMLib passed, failed, not-supported or not-run coverage. Does not change Finish acceptance policy."),
+    CommandSpec::new("form.prototype.cage_check", "Check Form Cage", crate::checked!("form.prototype.cage_check", cage_check)).icon("inspect")
+        .noundo().read_only().doc_only().contract(&EMPTY).output(output_schema_for::<params::CageCheckReply>)
+        .params("No parameters. Changes nothing. Where the active Form's cage is irregular, which is where its surface tends to ripple, for the whole Form (both sides of a mirror): star_points (point IDs where, in the cage the subdivision runs on, other than four edges meet, or more than three on an open rim, with valence and rim; one inside a dissolved region is listed though no face names it), n_gons (faces with other than four sides; a refined Form, or one with a dissolved edge, has none), t_points (points on the side of a refined Form's face where an edge of a finer neighbour ends), free_edges ([a,b], edges of one face) and open_rims (how many rims they make). The IDs are the ones the selection and the other Form commands take."),
     CommandSpec::new("form.prototype.finish_options","Form Finish Options",crate::checked!("form.prototype.finish_options",finish_options)).icon("edit")
         .noundo().doc_only().contract(&FINISH_OPTIONS).output(output_schema_for::<params::FinishOptions>)
         .params("tolerance?: CAD fitting expression in mm; operation?: new|join|cut|intersect|new_component; result?: solid|surface, what Finish makes. Stages output settings in the active Form without committing it."),
@@ -287,8 +297,9 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; _] = [
+    let operations: &[Preview] = &[
         ("extrude", args.extrude.is_some(), extrude::create),
+        ("revolve", args.revolve.is_some(), revolve::create),
         ("pipe", args.pipe.is_some(), pipe::create),
         ("surface", args.surface.is_some(), if repairing_surface { surface_repair } else { surface }),
         ("matching", args.matching.is_some(), if repairing_match { matching_repair } else { matching }),
@@ -302,7 +313,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         ("unweld", args.unweld.is_some(), unweld),
         ("weld", args.weld.is_some(), weld),
     ];
-    let mut chosen = operations.into_iter().filter(|(_, present, _)| *present);
+    let mut chosen = operations.iter().copied().filter(|(_, present, _)| *present);
     let Some((key, _, handler)) = chosen.next() else {
         return Err(EngineError::Other("preview exactly one Form operation".into()));
     };
@@ -318,12 +329,14 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut next = scratch.forms_prototype.take().ok_or_else(|| EngineError::Other("tool preview did not produce a Form".into()))?;
     next.tool_original = Some(source);
     next.revision = revision.wrapping_add(1);
+    next.symmetry_off = told["symmetry_off"] == true;
     let mut reply = next.inspect();
-    // What Pull found (points that stay, the offset kept or not) is part of its preview too, and
-    // so is what Interpolate did.
-    for key in ["pull", "interpolate"] {
-        if let Some(report) = told.get(key) {
-            reply[key] = report.clone();
+    // What Pull found (points that stay, the offset kept or not) is part of its preview too, and so
+    // are what Interpolate did, what a Weld within a distance joins and that Weld or Unweld turned
+    // symmetry off.
+    for key in ["pull", "interpolate", "weld", "symmetry_off"] {
+        if let Some(value) = told.get(key) {
+            reply[key] = value.clone();
         }
     }
     s.forms_prototype = Some(next);
@@ -362,7 +375,12 @@ fn tool_apply(s: &mut Session, _: &Value) -> Result<Value> {
     }
     f.repair = None;
     f.repair_context = None;
-    Ok(f.inspect())
+    let symmetry_off = std::mem::take(&mut f.symmetry_off);
+    let mut reply = f.inspect();
+    if symmetry_off {
+        reply["symmetry_off"] = json!(true);
+    }
+    Ok(reply)
 }
 fn tool_cancel(s: &mut Session, _: &Value) -> Result<Value> {
     let f = raw_form(s)?;
@@ -830,6 +848,30 @@ fn validate(s: &mut Session, p: &Value) -> Result<Value> {
     let args: params::Validate = parse(p)?;
     Ok(json!(crate::forms_prototype::validation::Input::capture(s)?.check(&args)?))
 }
+/// Where the active Form's cage is irregular: star points and n-gons of the cage the subdivision
+/// runs on, T-points and free edges of the logical cage the user selects on (a point's edges for
+/// a T-point counted before dissolved seams or a boundary collapse merged faces). Changes nothing.
+fn cage_check(s: &mut Session, p: &Value) -> Result<Value> {
+    let _: params::Empty = parse(p)?;
+    let form = raw_form(s)?;
+    let failed = |e: solidcraft_feature_forms::SubdivisionError| EngineError::Other(format!("cage check: {e}"));
+    let layout = form.hierarchy.as_ref().map(|h| h.layout()).transpose().map_err(failed)?;
+    let unmerged = form.hierarchy.as_ref().map(|h| h.unmerged_faces()).transpose().map_err(failed)?.flatten();
+    let found =
+        solidcraft_feature_forms::cage_check::check(&form.cage, &form.logical, layout.as_ref().map(|l| l.owners.as_slice()), unmerged.as_deref())
+            .map_err(failed)?;
+    Ok(json!(params::CageCheckReply {
+        star_points: found
+            .star_points
+            .into_iter()
+            .map(|star| params::CageStarPoint { vertex: star.vertex, valence: star.valence, rim: star.rim })
+            .collect(),
+        n_gons: found.n_gons.into_iter().map(|n| params::CageNGon { face: n.face, sides: n.sides }).collect(),
+        t_points: found.t_points,
+        free_edges: found.free_edges,
+        open_rims: found.open_rims,
+    }))
+}
 
 fn finish_options(s: &mut Session, p: &Value) -> Result<Value> {
     let update = crate::forms_prototype::checked_finish_options(parse(p)?)?;
@@ -978,7 +1020,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
             profile.transform_picks(&inverse);
         }
         if let Some(pipe) = &mut definition.pipe {
-            pipe.source.transform_picks(&inverse);
+            pipe.transform_picks(&inverse);
         }
     }
     let previous = form.editing_feature.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
@@ -1013,6 +1055,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         }
     }
     let parts = form.parts.clone();
+    let author = form.authoring_component;
     let imported_name = form.imported.as_ref().map(|i| i.object.clone());
     let consumed = form.consumed.clone();
     for (&id, saved) in &consumed {
@@ -1070,7 +1113,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         {
             named["name"] = json!(imported_name);
         }
-        super::features::add_feature(s, &named, kind)?
+        pipe::add_feature(s, &named, kind, author)?
     };
     let mut made = Vec::new();
     for part in parts.values() {
@@ -1080,7 +1123,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
             operation: crate::doc::Operation::NewBody,
             targets: Vec::new(),
         };
-        let child = super::features::add_feature(s, &json!({"name":part.name}), kind)?;
+        let child = pipe::add_feature(s, &json!({"name":part.name}), kind, author)?;
         made.push(child.get("feature").cloned().ok_or_else(|| EngineError::Other("new Form did not return its identity".into()))?);
     }
     if !made.is_empty() {
@@ -1128,6 +1171,14 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(form.inspect());
     }
     let hierarchy = s.forms_prototype.as_ref().and_then(|form| form.hierarchy.as_ref());
+    if args.within.is_some() {
+        if args.tool != "weld" {
+            return Err(crate::params::bad("form.prototype.topology", "`within` is the Weld distance; only the weld tool takes it"));
+        }
+        if hierarchy.is_some() {
+            return Err(EngineError::Other("Weld within a distance requires a base cage without local refinement".into()));
+        }
+    }
     let deleting_cap = hierarchy.filter(|_| args.tool == "delete_faces").and_then(|h| args.faces.iter().copied().find(|&id| h.is_quad_cap_face(id)));
     let refined_erase = args.tool == "erase_and_fill" && hierarchy.is_some();
     let refined_collapse = args.tool == "weld" && hierarchy.is_some();
@@ -1145,15 +1196,14 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("Form Surface keeps its fixed source boundary and guide grid".into()));
     }
     if args.tool == "delete_edges" {
-        if form.hierarchy.is_some() {
-            return Err(EngineError::Other("Delete Edges requires a base cage without local refinement or dissolved seams".into()));
-        }
         if !args.faces.is_empty() {
             return Err(EngineError::Other("Delete Edges takes edges and points; delete faces with Delete Faces".into()));
         }
         // The edges between the picked points go too. They are taken before mirroring, so a loop and
-        // its mirror image stay apart even where they are neighbours.
-        args.edges = form.cage.with_edges_between(&args.edges, &args.vertices).map_err(|e| EngineError::Other(e.to_string()))?;
+        // its mirror image stay apart even where they are neighbours. On a refined Form they are the
+        // visible edges, not those of the finest cage.
+        let cage = if form.hierarchy.is_some() { &form.logical } else { &form.cage };
+        args.edges = cage.with_edges_between(&args.edges, &args.vertices);
     }
     if args.tool == "add_face" {
         if form.hierarchy.is_some() {
@@ -1226,6 +1276,28 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(form.inspect());
     }
+    // Bridge and Weld mirror their picks themselves: what is joined depends on where the picks lie.
+    // So Bridge runs here, ahead of the tools that get their picks mirrored, with symmetry or without.
+    if args.tool == "bridge" {
+        use solidcraft_feature_forms::topology_tools::{BridgeOptions, MAX_BRIDGE_SEGMENTS};
+        if !(1..=MAX_BRIDGE_SEGMENTS).contains(&args.segments) {
+            return Err(crate::params::bad(
+                "form.prototype.topology",
+                format!("`segments` must be a whole number from 1 to {MAX_BRIDGE_SEGMENTS}, not {}", args.segments),
+            ));
+        }
+        if !(0.0..=1.0).contains(&args.blend) {
+            return Err(crate::params::bad("form.prototype.topology", format!("`blend` must be a number from 0 to 1, not {}", args.blend)));
+        }
+        form.bridge_boundaries(&args.edges, &args.vertices, BridgeOptions { segments: args.segments, offset: args.offset, blend: args.blend })?;
+        return Ok(form.inspect());
+    }
+    // Weld within a distance has no symmetric version: it goes on to the refusal below.
+    if let Some(symmetry) = form.symmetry.as_ref().filter(|_| args.tool == "weld" && args.within.is_none()) {
+        let (cage, map) = form.cage.weld_symmetric_with_map(&args.vertices, symmetry).map_err(|e| EngineError::Other(e.to_string()))?;
+        form.replace_cage(cage, Some(&map))?;
+        return Ok(form.inspect());
+    }
     if form.symmetry.is_some()
         && !matches!(
             args.tool.as_str(),
@@ -1270,6 +1342,10 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         edit_with_derived_fit(form, derived_edit_tolerance, |form| form.delete_logical_faces(&args.faces))?;
         return Ok(form.inspect());
     }
+    if args.tool == "delete_edges" && form.hierarchy.is_some() {
+        edit_with_derived_fit(form, derived_edit_tolerance, |form| form.delete_logical_edges(&args.edges, &args.vertices))?;
+        return Ok(form.inspect());
+    }
     if args.tool == "dissolve" {
         edit_with_derived_fit(form, derived_edit_tolerance, |form| form.dissolve_logical_edges(&args.edges))?;
         return Ok(form.inspect());
@@ -1285,19 +1361,10 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         form.restore_logical_holes(&args.edges, &args.vertices, single, tolerance)?;
         return Ok(form.inspect());
     }
-    if args.tool == "bridge" {
-        use solidcraft_feature_forms::topology_tools::{BridgeOptions, MAX_BRIDGE_SEGMENTS};
-        if !(1..=MAX_BRIDGE_SEGMENTS).contains(&args.segments) {
-            return Err(crate::params::bad(
-                "form.prototype.topology",
-                format!("`segments` must be a whole number from 1 to {MAX_BRIDGE_SEGMENTS}, not {}", args.segments),
-            ));
-        }
-        if !(0.0..=1.0).contains(&args.blend) {
-            return Err(crate::params::bad("form.prototype.topology", format!("`blend` must be a number from 0 to 1, not {}", args.blend)));
-        }
-        form.bridge_boundaries(&args.edges, &args.vertices, BridgeOptions { segments: args.segments, offset: args.offset, blend: args.blend })?;
-        return Ok(form.inspect());
+    if let Some(distance) = args.within {
+        let (cage, map, count) = form.cage.weld_within_with_map(&args.vertices, distance).map_err(|e| EngineError::Other(e.to_string()))?;
+        form.replace_cage(cage, Some(&map))?;
+        return Ok(welded(form.inspect(), count));
     }
     let c = &form.cage;
     let d = form.local_vector(solidcraft_kernel::api::Vec3::new(args.displacement[0], args.displacement[1], args.displacement[2]));
@@ -1332,7 +1399,16 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         "erase_and_fill" => c.erase_and_fill_with_map(&args.faces).map(renumbered),
         "weld" => c.weld_with_map(&args.vertices).map(renumbered),
         "unweld" => c.unweld_with_map(&args.faces).map(renumbered),
-        "thicken" => c.thicken(args.distance, args.sharp).map(unchanged),
+        // The copy is solved for: back on its partners' images, so that symmetry is found again.
+        "thicken" => c
+            .thicken(args.distance, args.sharp)
+            .and_then(|mut thick| {
+                if let Some(symmetry) = &form.symmetry {
+                    symmetry.align_copy(&mut thick, c.points.len())?;
+                }
+                Ok(thick)
+            })
+            .map(unchanged),
         "subdivide" => c.refined(1).map(unchanged),
         "crease" => c.with_creases(&args.edges, &args.vertices, args.distance).map(unchanged),
         "uncrease" => c.with_creases(&args.edges, &args.vertices, 0.0).map(unchanged),
@@ -1491,14 +1567,15 @@ fn edit_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value> {
     let mut definition = definition.as_ref().clone();
     let mut pipe_segments = Vec::new();
     if let Some(pipe) = &definition.pipe {
-        let (state, _) = pipe::state(s, feature.component, Some(feature.id))?;
+        let (state, _, unframed) = pipe::state(s, feature.component, Some(feature.id))?;
+        let model = crate::doc::forms::SourceModel::new(&s.doc, feature.component, &state, &unframed);
         if pipe.follow_path {
-            let built = pipe.rebuild(&state)?;
+            let built = pipe.rebuild(&model)?;
             definition.cage = built.cage;
             pipe_segments = built.segments;
         } else {
             // Source annotations are optional for a retained sculpted cage.
-            pipe_segments = pipe.rebuild(&state).map(|built| built.segments).unwrap_or_default();
+            pipe_segments = pipe.rebuild(&model).map(|built| built.segments).unwrap_or_default();
         }
     }
     let saved = definition.clone();
@@ -1537,7 +1614,7 @@ fn edit_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value> {
         profile.transform_picks(&frame);
     }
     if let Some(pipe) = &mut definition.pipe {
-        pipe.source.transform_picks(&frame);
+        pipe.transform_picks(&frame);
     }
     let mut form = crate::forms_prototype::Form::from_definition(definition, levels, Some(feature.id))?;
     form.repair = repair_error.clone();
@@ -1596,6 +1673,14 @@ fn standalone(s: &Session) -> Result<()> {
     }
     Ok(())
 }
+/// The reply of Weld and Unweld: the Form, and that symmetry was on (`symmetric`) and is now off.
+fn told_symmetry(f: &crate::forms_prototype::Form, symmetric: bool) -> Value {
+    let mut reply = f.inspect();
+    if symmetric && f.symmetry.is_none() {
+        reply["symmetry_off"] = json!(true);
+    }
+    reply
+}
 fn unweld(s: &mut Session, p: &Value) -> Result<Value> {
     keeps_net(s)?;
     standalone(s)?;
@@ -1606,8 +1691,9 @@ fn unweld(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let tolerance = if current.hierarchy.is_some() { active_tolerance(s, None)? } else { 0.01 };
     let f = form(s)?;
+    let symmetric = f.symmetry.is_some();
     f.unweld_parts(&args.edges, args.separate, args.name.as_deref().unwrap_or("Unwelded Form"), tolerance)?;
-    Ok(f.inspect())
+    Ok(told_symmetry(f, symmetric))
 }
 fn weld(s: &mut Session, p: &Value) -> Result<Value> {
     keeps_net(s)?;
@@ -1636,7 +1722,20 @@ fn weld(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let f = form(s)?;
-    f.weld_definition(&other, args.first_edge, args.second_edge)?;
+    let symmetric = f.symmetry.is_some();
+    let count = match (args.within, args.first_edge, args.second_edge) {
+        (None, Some(first), Some(second)) => {
+            f.weld_definition(&other, first, second)?;
+            None
+        }
+        (Some(distance), None, None) => Some(f.weld_definition_within(&other, distance)?),
+        _ => {
+            return Err(crate::params::bad(
+                "form.prototype.weld",
+                "give first_edge and second_edge to join two openings, or within to join rim points by distance",
+            ));
+        }
+    };
     match args.other {
         params::FormObject::Draft { part } => {
             f.parts.remove(&part);
@@ -1646,7 +1745,16 @@ fn weld(s: &mut Session, p: &Value) -> Result<Value> {
             f.consumed.insert(feature, saved);
         }
     }
-    Ok(f.inspect())
+    let reply = told_symmetry(f, symmetric);
+    Ok(match count {
+        Some(count) => welded(reply, count),
+        None => reply,
+    })
+}
+/// The Form's reply with what a Weld within a distance joined.
+fn welded(mut reply: Value, count: solidcraft_feature_forms::topology_tools::WeldCount) -> Value {
+    reply["weld"] = json!(params::WeldReply { points: count.points, into: count.into });
+    reply
 }
 fn detach_surface(s: &mut Session, p: &Value) -> Result<Value> {
     keeps_net(s)?;
@@ -4426,6 +4534,377 @@ mod tests {
         s.execute("form.prototype.close", &json!({})).unwrap();
         assert_eq!(serde_json::to_value(s.doc.as_ref()).unwrap(), document);
     }
+    /// The Form's points, sorted, to compare cages numbered differently.
+    fn sorted_points(cage: &solidcraft_feature_forms::Cage) -> Vec<[f64; 3]> {
+        let mut points: Vec<_> = cage.points.iter().map(|&p| <[f64; 3]>::from(p)).collect();
+        points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        points
+    }
+    /// A 10 mm box of one segment (8 points, 6 faces), cut around its first face and kept in one
+    /// Form: the top face and the open box, 12 points, their two rims at the same places.
+    fn cut_box() -> (Session, crate::doc::forms::Definition) {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        let original = s.forms_prototype.as_ref().unwrap().definition();
+        s.execute("form.prototype.unweld", &json!({"edges":seam(&original.cage),"separate":false})).unwrap();
+        let cut = &s.forms_prototype.as_ref().unwrap().cage;
+        assert_eq!((cut.points.len(), cut.faces.len(), cut.boundary_loops().unwrap().len()), (12, 6, 2));
+        (s, original)
+    }
+    #[test]
+    fn weld_within_a_distance_joins_rim_points_in_one_undo_step_and_previews_its_count() {
+        let (mut s, original) = cut_box();
+        let cut = s.forms_prototype.as_ref().unwrap().definition();
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let weld = json!({"tool":"weld","within":0.01});
+        // The preview tells what it joins; Cancel leaves the Form as it was.
+        s.execute("form.prototype.tool.begin", &json!({})).unwrap();
+        let preview = s.execute("form.prototype.tool.preview", &json!({"topology":weld})).unwrap();
+        assert_eq!(preview["weld"], json!({"points":8,"into":4}));
+        s.execute("form.prototype.tool.cancel", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), cut);
+        let reply = s.execute("form.prototype.topology", &weld).unwrap();
+        assert_eq!(reply["weld"], json!({"points":8,"into":4}));
+        let f = s.forms_prototype.as_ref().unwrap();
+        let welded = f.definition();
+        assert_eq!((welded.cage.points.len(), welded.cage.faces.len()), (8, 6));
+        assert!(welded.cage.boundary_loops().unwrap().is_empty());
+        assert_eq!(sorted_points(&welded.cage), sorted_points(&original.cage));
+        assert_eq!(f.inspect()["undo"], undo + 1);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), cut);
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), welded);
+    }
+    #[test]
+    fn weld_within_a_distance_refuses_without_changing_the_form() {
+        let (mut s, _) = cut_box();
+        // The top face lifted 1 mm off the open box.
+        let cut = s.forms_prototype.as_ref().unwrap().cage.clone();
+        let alone = |v: &usize| cut.faces.iter().filter(|g| g.contains(v)).count() == 1;
+        let top = cut.faces.iter().find(|f| f.iter().all(alone)).unwrap().clone();
+        let lifted: Vec<_> = top.iter().map(|&v| [cut.points[v].x, cut.points[v].y, cut.points[v].z + 1.0]).collect();
+        s.execute("form.prototype.set_vertices", &json!({"vertices":top,"positions":lifted})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().inspect();
+        let refused = |s: &mut Session, p: Value| {
+            let error = s.execute("form.prototype.topology", &p).unwrap_err().to_string();
+            assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), source, "{error}");
+            error
+        };
+        // Nothing within 0.5 mm.
+        let error = refused(&mut s, json!({"tool":"weld","within":0.5}));
+        assert!(error.ends_with("no two points on open rims, other than points of one face, lie within 0.5 mm of each other"), "{error}");
+        // Within 15 mm each top corner also reaches the open box's points beside its partner
+        // (sqrt(10^2 + 1^2) = 10.05 mm) and across from it (sqrt(10^2 + 10^2 + 1^2) = 14.18 mm), so
+        // corners of one face would join each other.
+        let error = refused(&mut s, json!({"tool":"weld","within":15.0}));
+        assert!(
+            error.contains("welding within 15 mm would join points ") && error.ends_with(", which lie on one face; set a smaller distance"),
+            "{error}"
+        );
+        // One pair alone would leave the two pieces touching at a single point.
+        let partner = |v: usize| (0..cut.points.len()).find(|&w| w != v && cut.points[w] == cut.points[v]).unwrap();
+        let error = refused(&mut s, json!({"tool":"weld","within":1.0,"vertices":[top[0], partner(top[0])]}));
+        assert!(error.contains("welding the points within 1 mm would not leave a valid cage (unused or nonmanifold vertex)"), "{error}");
+        let error = refused(&mut s, json!({"tool":"crease","within":1.0,"edges":[[top[0], top[1]]],"distance":2.0}));
+        assert!(error.contains("`within` is the Weld distance; only the weld tool takes it"), "{error}");
+        // All four pairs at 1 mm join midway.
+        let reply = s.execute("form.prototype.topology", &json!({"tool":"weld","within":1.0})).unwrap();
+        assert_eq!(reply["weld"], json!({"points":8,"into":4}));
+        let welded = &s.forms_prototype.as_ref().unwrap().cage;
+        assert!(top.iter().all(|&v| welded.points.contains(&(cut.points[v] + solidcraft_kernel::api::Vec3::Z * 0.5))));
+        // A refined Form keeps its own Weld, Collapse.
+        let mut refined = Session::default();
+        refined.execute("form.prototype.create", &json!({"primitive":"plane","size":8,"spans":1,"levels":2})).unwrap();
+        refined.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,1]})).unwrap();
+        let error = refined.execute("form.prototype.topology", &json!({"tool":"weld","within":1.0})).unwrap_err().to_string();
+        assert!(error.contains("Weld within a distance requires a base cage without local refinement"), "{error}");
+    }
+    #[test]
+    fn weld_of_another_form_within_a_distance_consumes_it_in_one_undo_step() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        let original = s.forms_prototype.as_ref().unwrap().definition();
+        s.execute("form.prototype.unweld", &json!({"edges":seam(&original.cage)})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        let part = *f.parts.keys().next().unwrap();
+        let (half, undo) = (f.definition(), f.inspect()["undo"].as_u64().unwrap());
+        let other = json!({"kind":"draft","part":part});
+        for p in [json!({"other":other}), json!({"other":other,"within":0.01,"first_edge":opening(&half.cage),"second_edge":[0, 1]})] {
+            let error = s.execute("form.prototype.weld", &p).unwrap_err().to_string();
+            assert!(error.contains("give first_edge and second_edge to join two openings, or within to join rim points by distance"), "{error}");
+        }
+        let reply = s.execute("form.prototype.weld", &json!({"other":other,"within":0.01})).unwrap();
+        assert_eq!(reply["weld"], json!({"points":8,"into":4}));
+        let f = s.forms_prototype.as_ref().unwrap();
+        let joined = f.definition();
+        assert_eq!((joined.cage.points.len(), joined.cage.faces.len(), f.parts.len()), (8, 6, 0));
+        assert_eq!(sorted_points(&joined.cage), sorted_points(&original.cage));
+        assert_eq!(f.inspect()["undo"], undo + 1);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.definition(), f.parts.len()), (half, 1));
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), joined);
+    }
+    #[test]
+    fn weld_of_another_form_within_a_distance_carries_frozen_points_to_their_new_numbers() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"plane","dimensions":[20,10,1],"segments":[2,1,1],"levels":0})).unwrap();
+        let plane = s.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!((plane.cage.points.len(), plane.cage.faces.len()), (6, 2));
+        // Face 1 detached within this Form: it gets its own copies of the two middle points, so
+        // two points of this Form lie at the middle of its lower rim.
+        s.execute("form.prototype.topology", &json!({"tool":"unweld","faces":[1]})).unwrap();
+        let cut = s.forms_prototype.as_ref().unwrap().cage.clone();
+        assert_eq!(cut.points.len(), 8);
+        let (low, high) = cut.points.iter().fold((f64::MAX, f64::MIN), |(l, h), p| (l.min(p.y), h.max(p.y)));
+        let right = cut.points.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        // The upper right corner, far from the weld, frozen.
+        let corner = (0..cut.points.len()).find(|&v| cut.points[v].x == right && cut.points[v].y == high).unwrap();
+        s.execute("form.prototype.freeze", &json!({"vertices":[corner]})).unwrap();
+        // The other Form: the plane moved down by its height, its upper rim on this Form's lower one.
+        let mut other = plane.clone();
+        other.cage.points.iter_mut().for_each(|p| p.y -= high - low);
+        let f = s.forms_prototype.as_mut().unwrap();
+        f.parts.insert(77, crate::forms_prototype::Part { name: "Other".into(), definition: std::sync::Arc::new(other), levels: None });
+        let reply = s.execute("form.prototype.weld", &json!({"other":{"kind":"draft","part":77},"within":0.01})).unwrap();
+        // Its three upper rim points join the four lower rim points of this Form: 7 into 3; the
+        // middle one joins both middle points of this Form, so one point of this Form drops out.
+        assert_eq!(reply["weld"], json!({"points":7,"into":3}));
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(f.cage.points.len(), 10);
+        // The frozen corner did not move; it keeps its place under its new number, one lower when
+        // the dropped middle copy came before it.
+        let moved = (0..f.cage.points.len()).find(|&v| f.cage.points[v] == cut.points[corner]).unwrap();
+        assert_eq!(f.frozen, std::collections::BTreeSet::from([moved]));
+    }
+    #[test]
+    fn weld_of_another_form_within_a_distance_refuses_to_change_a_matched_opening() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"corner":[-2,-3,-1],"length":4,"width":6,"height":1,"body_name":"Support","operation":"new"})).unwrap();
+        let body = s.model.state().body("Support").unwrap().body.clone();
+        let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|plane| plane.normal().z > 0.99)).unwrap();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[4,6,1],"segments":[2,2,1],"levels":1})).unwrap();
+        let edge = opening(&s.forms_prototype.as_ref().unwrap().cage);
+        s.execute("form.prototype.match", &json!({"body":"Support","face":top,"edge":edge,"order":0,"tolerance":0.01})).unwrap();
+        // The matched plate of 2 x 2 quads made an L of three by taking out the quad at its
+        // (2, 3) corner: the L's rim has eight points as the plate's had, and the match holds
+        // it by an edge on the side away from the notch.
+        let f = s.forms_prototype.as_mut().unwrap();
+        let plate = f.cage.clone();
+        let corner = plate.points.iter().position(|p| (p.x - 2.0).abs() < 1e-9 && (p.y - 3.0).abs() < 1e-9).unwrap();
+        let notch = plate.faces.iter().position(|face| face.contains(&corner)).unwrap();
+        f.cage = plate.delete_faces(&[notch]).unwrap();
+        let ring = f.cage.boundary_loops().unwrap().remove(0);
+        assert_eq!((f.cage.points.len(), ring.len()), (8, 8));
+        let away = |v: usize| f.cage.points[v].x < -1.0;
+        let held = (0..8).map(|n| [ring[n], ring[(n + 1) % 8]]).find(|&[a, b]| away(a) && away(b)).unwrap();
+        f.matching.as_mut().unwrap().config.edge = held;
+        // The other Form is the quad that fills the notch: three of its corners join the L's,
+        // which keep their numbers, and the rim again has eight points, one of them new.
+        let filler = solidcraft_feature_forms::Cage {
+            points: plate.faces[notch].iter().map(|&v| plate.points[v]).collect(),
+            faces: vec![vec![0, 1, 2, 3]],
+            ..Default::default()
+        };
+        let other = crate::doc::forms::Definition { cage: filler, matching: None, ..f.definition() };
+        f.parts.insert(78, crate::forms_prototype::Part { name: "Filler".into(), definition: std::sync::Arc::new(other), levels: None });
+        let before = f.cage.clone();
+        let error = s.execute("form.prototype.weld", &json!({"other":{"kind":"draft","part":78},"within":0.01})).unwrap_err().to_string();
+        assert!(error.contains("changing a matched opening's topology requires matching the new opening again"), "{error}");
+        assert_eq!(s.forms_prototype.as_ref().unwrap().cage.points, before.points);
+    }
+    /// A 40 mm box of 2 x 2 x 2 segments, mirrored about YZ: 26 points and 24 faces. The ring of 8
+    /// edges at z = 0 crosses the mirror plane, so each part beside it is mirrored about YZ itself,
+    /// with 12 faces and 9 + 8 = 17 points. The ring at x = 0 lies in the mirror plane: neither part
+    /// beside it is mirrored. Another Form continues the mirror when its points and its faces do.
+    /// Where the result is not mirrored, Weld and Unweld still go through, turn symmetry off and
+    /// reply so; they once turned it off without a word.
+    #[test]
+    fn weld_and_unweld_keep_symmetry_or_turn_it_off_and_say_so() {
+        use solidcraft_kernel::api::Vec3;
+        let ring = |s: &Session, axis: usize| -> Vec<[usize; 2]> {
+            let cage = &s.forms_prototype.as_ref().unwrap().cage;
+            cage.edges().unwrap().into_iter().filter(|e| e.iter().all(|&v| <[f64; 3]>::from(cage.points[v])[axis] == 0.0)).collect()
+        };
+        let mirrored = |definition: &crate::doc::forms::Definition| {
+            let symmetry = definition.symmetry.as_ref().expect("symmetry stays on");
+            assert_eq!(symmetry.own_plane(), Some(0));
+            symmetry.validate_reflection(&definition.cage).unwrap();
+            for (i, &j) in symmetry.partners.iter().enumerate() {
+                let p = definition.cage.points[i];
+                assert!(definition.cage.points[j].dist(Vec3::new(-p.x, p.y, p.z)) < 1e-9);
+            }
+        };
+        let sorted = |cage: &solidcraft_feature_forms::Cage| {
+            let mut points: Vec<_> = cage.points.iter().map(|&p| <[f64; 3]>::from(p)).collect();
+            points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            points
+        };
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[2,2,2],"levels":0})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!((source.cage.points.len(), source.cage.faces.len()), (26, 24));
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let (across, along) = (ring(&s, 2), ring(&s, 0));
+        assert_eq!((across.len(), along.len()), (8, 8));
+        // `call` goes through in a copy of `s` with symmetry off in every Form it leaves, which have
+        // `points` points and `faces` faces. The reply says so, and one Undo brings back what was there.
+        let turned_off = |s: &Session, id: &str, call: Value, points: &[usize], faces: usize| {
+            let mut s = s.scratch();
+            let f = s.forms_prototype.as_ref().unwrap();
+            let (before, parts, undo) = (f.definition(), f.parts.clone(), f.inspect()["undo"].as_u64().unwrap());
+            assert!(before.symmetry.is_some());
+            let reply = s.execute(id, &call).unwrap();
+            assert_eq!((&reply["symmetry_off"], &reply["symmetry"], reply["undo"].as_u64()), (&json!(true), &Value::Null, Some(undo + 1)), "{call}");
+            let f = s.forms_prototype.as_ref().unwrap();
+            let left: Vec<_> = std::iter::once(f.definition()).chain(f.parts.values().map(|part| part.definition.as_ref().clone())).collect();
+            assert_eq!(left.iter().map(|d| d.cage.points.len()).collect::<Vec<_>>(), points, "{call}");
+            assert!(left.iter().all(|d| d.symmetry.is_none() && d.cage.faces.len() == faces), "{call}");
+            let undone = s.execute("form.prototype.undo", &json!({})).unwrap();
+            assert!(undone["symmetry_off"].is_null());
+            let f = s.forms_prototype.as_ref().unwrap();
+            assert_eq!((f.definition(), &f.parts), (before, &parts), "{call}");
+        };
+        // Along the mirror plane, and both parts kept in one Form with their seam points in the same
+        // places: 17 + 17 points and 12 + 12 faces.
+        turned_off(&s, "form.prototype.unweld", json!({"edges":along}), &[17, 17], 12);
+        turned_off(&s, "form.prototype.unweld", json!({"edges":across,"separate":false}), &[34], 24);
+        // The corner at y = 20 drawn onto the one at y = -20, in the upper or the lower part: that
+        // part's points are no longer told apart by position. Symmetry goes off in both parts.
+        for z in [20.0, -20.0] {
+            let mut s = s.scratch();
+            let corner = source.cage.points.iter().position(|&p| p == Vec3::new(20.0, 20.0, z)).unwrap();
+            s.execute("form.prototype.set_vertices", &json!({"vertices":[corner],"positions":[[20.0, -20.0, z]]})).unwrap();
+            let f = s.forms_prototype.as_ref().unwrap();
+            let parts = f.cage.split_seam(&across).unwrap();
+            let found = parts.map(|part| f.symmetry.as_ref().unwrap().rederive(&part).is_ok());
+            assert_ne!(found[0], found[1]);
+            turned_off(&s, "form.prototype.unweld", json!({"edges":across}), &[17, 17], 12);
+        }
+        // With symmetry off before, there is nothing to say.
+        let mut plain = s.scratch();
+        plain.execute("form.prototype.symmetry", &json!({"axis":null})).unwrap();
+        assert!(plain.execute("form.prototype.unweld", &json!({"edges":along})).unwrap()["symmetry_off"].is_null());
+        // The tool's preview says it as the command does, and the applied tool is one Undo step.
+        let mut tool = s.scratch();
+        tool.execute("form.prototype.tool.begin", &json!({})).unwrap();
+        for (edges, off) in [(&along, json!(true)), (&across, Value::Null), (&along, json!(true))] {
+            assert_eq!(tool.execute("form.prototype.tool.preview", &json!({"unweld":{"edges":edges}})).unwrap()["symmetry_off"], off);
+        }
+        assert_eq!(tool.execute("form.prototype.tool.apply", &json!({})).unwrap()["symmetry_off"], true);
+        let f = tool.forms_prototype.as_ref().unwrap();
+        assert!(f.symmetry.is_none() && !f.symmetry_off, "said once");
+        tool.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(tool.forms_prototype.as_ref().unwrap().definition(), source);
+        // The same box repeated four times around Z: the ring at z = 0 turns onto itself, the one at
+        // x = 0 onto the one at y = 0.
+        let mut round = plain.scratch();
+        round.execute("form.prototype.undo", &json!({})).unwrap();
+        round.execute("form.prototype.make_circular", &json!({"axis":2,"sectors":4})).unwrap();
+        turned_off(&round, "form.prototype.unweld", json!({"edges":along}), &[17, 17], 12);
+        assert!(round.execute("form.prototype.unweld", &json!({"edges":across})).unwrap()["symmetry_off"].is_null());
+        let f = round.forms_prototype.as_ref().unwrap();
+        let turns = |symmetry: &Option<solidcraft_feature_forms::symmetry::Symmetry>| symmetry.as_ref().unwrap().circular.unwrap().sectors;
+        assert_eq!((turns(&f.symmetry), turns(&f.parts.values().next().unwrap().definition.symmetry)), (4, 4));
+
+        let reply = s.execute("form.prototype.unweld", &json!({"edges":across})).unwrap();
+        assert!(reply["symmetry_off"].is_null());
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(f.inspect()["undo"], undo + 1);
+        let part = *f.parts.keys().next().unwrap();
+        let (half, other) = (f.definition(), f.parts[&part].definition.as_ref().clone());
+        for definition in [&half, &other] {
+            assert_eq!((definition.cage.points.len(), definition.cage.faces.len()), (17, 12));
+            mirrored(definition);
+        }
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), source);
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), half);
+        // Both halves are saved mirrored and open again mirrored.
+        let mut finished = s.scratch();
+        let reply = finished.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap();
+        let saved = solidcraft_io::write_design(finished.doc.as_ref()).unwrap();
+        let mut reopened = Session::new(solidcraft_io::read_design(&saved).unwrap());
+        let [own, donor] = [&reply["feature"], &reply["parts"][0]].map(|id| id.as_u64().unwrap());
+        for (feature, expected) in [(own, &half), (donor, &other)] {
+            reopened.execute("form.edit", &json!({"feature":feature})).unwrap();
+            assert_eq!(&reopened.forms_prototype.as_ref().unwrap().definition(), expected);
+            reopened.execute("form.prototype.close", &json!({})).unwrap();
+        }
+        // The other half with a corner pulled 3 mm along X no longer continues the mirror. Welded, it
+        // is the box of 26 points and 24 faces.
+        let (first, second) = (opening(&half.cage), opening(&other.cage));
+        // From a saved Form: one Undo also gives that Form back.
+        reopened.execute("form.edit", &json!({"feature":donor})).unwrap();
+        reopened.execute("form.prototype.symmetry", &json!({"axis":null})).unwrap();
+        let corner = other.cage.points.iter().position(|p| p.x == 20.0 && p.z.abs() == 20.0).unwrap();
+        let p = other.cage.points[corner];
+        reopened.execute("form.prototype.set_vertices", &json!({"vertices":[corner],"positions":[[p.x + 3.0, p.y, p.z]]})).unwrap();
+        reopened.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap();
+        reopened.execute("form.edit", &json!({"feature":own})).unwrap();
+        let weld = json!({"other":{"kind":"feature","feature":donor},"first_edge":first,"second_edge":second});
+        let reply = reopened.execute("form.prototype.weld", &weld).unwrap();
+        assert_eq!((&reply["symmetry_off"], &reply["consumed_features"]), (&json!(true), &json!([donor])));
+        let undone = reopened.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(undone["consumed_features"], json!([]));
+        assert_eq!(reopened.forms_prototype.as_ref().unwrap().definition(), half);
+        let weld = json!({"other":{"kind":"draft","part":part},"first_edge":first,"second_edge":second});
+        let weld_turns_off = |s: &Session, other: &crate::doc::forms::Definition| {
+            let mut s = s.scratch();
+            s.forms_prototype.as_mut().unwrap().parts.get_mut(&part).unwrap().definition = std::sync::Arc::new(other.clone());
+            turned_off(&s, "form.prototype.weld", weld.clone(), &[26], 24);
+        };
+        let mut pulled = other.clone();
+        let corner = pulled.cage.points.iter().position(|p| p.x != 0.0 && p.z.abs() == 20.0).unwrap();
+        pulled.cage.points[corner].x += 3.0;
+        pulled.symmetry = None;
+        weld_turns_off(&s, &pulled);
+        // The other half with its two cap faces at y > 0 laid out anew. They are a field of six
+        // points across the mirror plane, cut along the plane. Cut from a corner beside the plane to
+        // the far corner on the other side instead, it is two faces of four points still, and that
+        // diagonal is not its own mirror image. Every point keeps its partner; the faces do not match.
+        let mut split = other.clone();
+        split.symmetry = None;
+        let at = |v: usize, x: f64, y: f64| other.cage.points[v].z.abs() == 20.0 && other.cage.points[v].x == x && other.cage.points[v].y == y;
+        let cap = |x: f64| other.cage.faces.iter().position(|face| [[0.0, 0.0], [x, 20.0]].iter().all(|&[x, y]| face.iter().any(|&v| at(v, x, y))));
+        let (right, left) = (cap(20.0).unwrap(), cap(-20.0).unwrap());
+        // Each face from the end of the edge the two share: [near, r1, r2, far] and [far, l1, l2, near].
+        let from_shared = |face: usize, beside: usize| -> [usize; 4] {
+            let (quad, shared) = (&other.cage.faces[face], &other.cage.faces[beside]);
+            let first = (0..4).find(|&i| shared.contains(&quad[i]) && !shared.contains(&quad[(i + 1) % 4])).unwrap();
+            std::array::from_fn(|i| quad[(first + i) % 4])
+        };
+        let ([near, r1, r2, far], [far_again, l1, l2, near_again]) = (from_shared(right, left), from_shared(left, right));
+        assert_eq!((near, far), (near_again, far_again));
+        split.cage.faces[right] = vec![r1, r2, far, l1];
+        split.cage.faces[left] = vec![l1, l2, near, r1];
+        split.cage.validate().unwrap();
+        assert_eq!((split.cage.points.len(), split.cage.faces.len()), (17, 12));
+        assert_eq!(half.symmetry.as_ref().unwrap().rederive(&split.cage).unwrap().partners, other.symmetry.as_ref().unwrap().partners);
+        weld_turns_off(&s, &split);
+        // Welded back, the box is whole and mirrored again.
+        let reply = s.execute("form.prototype.weld", &weld).unwrap();
+        assert!(reply["symmetry_off"].is_null());
+        let f = s.forms_prototype.as_ref().unwrap();
+        let joined = f.definition();
+        assert_eq!((joined.cage.points.len(), joined.cage.faces.len(), f.parts.len()), (26, 24, 0));
+        assert_eq!(sorted(&joined.cage), sorted(&source.cage));
+        mirrored(&joined);
+        assert_eq!(f.inspect()["undo"], undo + 2);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), half);
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), joined);
+        // A drag on the welded box still carries the partner.
+        let corner = joined.cage.points.iter().position(|&p| p == Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[corner],"positions":[[25.0, 21.0, 22.0]]})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(f.cage.points[f.symmetry.as_ref().unwrap().partners[corner]], Vec3::new(-25.0, 21.0, 22.0));
+    }
     fn refined_weld_fixture(offset: f64) -> (Session, [u64; 2]) {
         use crate::doc::forms::{Definition, Placement};
         use solidcraft_feature_forms::{Cage, hierarchy::Hierarchy, primitives::Parameters};
@@ -4614,6 +5093,28 @@ mod tests {
         assert_eq!(s.doc.to_json(), welded);
         // The source still finishes as it was opened.
         s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert_eq!(s.doc.to_json(), welded);
+    }
+
+    #[test]
+    fn form_revolve_refuses_to_replace_the_source_of_a_refined_weld_before_it_edits() {
+        let (mut s, [a, b]) = refined_weld_fixture(0.0);
+        // A profile before both Forms on the timeline, where the edited Form may follow it:
+        // a rectangle beside the world Y axis.
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Profile"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0":[10,0],"p1":[40,30]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("timeline.reorder", &json!({"feature":sketch,"position":0})).unwrap();
+        s.execute("form.refined_weld", &json!({"features":[a,b]})).unwrap();
+        let welded = s.doc.to_json();
+        s.execute("form.edit", &json!({"feature":a})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        for request in [json!({"sketch":sketch,"axis":"Y"}), json!({})] {
+            let error = s.execute("form.revolve", &request).unwrap_err().to_string();
+            assert!(error.contains("remove the refined Weld before replacing its Form source"), "{request}: {error}");
+            let form = s.forms_prototype.as_ref().unwrap();
+            assert_eq!((form.definition(), form.editing_feature, form.inspect()["undo"].as_u64()), (source.clone(), Some(a), Some(0)));
+        }
         assert_eq!(s.doc.to_json(), welded);
     }
 
@@ -5112,6 +5613,75 @@ mod tests {
         s.execute("form.prototype.undo", &json!({})).unwrap();
         assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), original);
         assert!(s.doc.features.is_empty());
+    }
+    /// A mirrored sheet symmetric only to rounding, 6 x 4 faces 2 mm wide with each coordinate up
+    /// to 5e-7 mm off: Thicken solves for the copy, which can land farther from its partner's
+    /// image than symmetry tolerates; the Form takes it with its symmetry kept.
+    #[test]
+    fn thickening_a_sheet_symmetric_to_rounding_keeps_its_symmetry() {
+        let mut seed = 7_u64;
+        let mut jitter = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 11) as f64 / (1_u64 << 53) as f64 - 0.5) * 1e-6
+        };
+        for case in 0..40 {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[12,8,1],"segments":[6,4,1],"levels":1})).unwrap();
+            s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+            let form = s.forms_prototype.as_mut().unwrap();
+            let mut cage = form.cage.clone();
+            for p in &mut cage.points {
+                let z = if case % 2 == 0 { 0.02 * (p.x * p.x + p.y * p.y) } else { 0.8 * (1.5 * p.x).det_cos() * (1.25 * p.y).det_cos() };
+                *p = solidcraft_kernel::api::Vec3::new(p.x + jitter(), p.y + jitter(), z + jitter());
+            }
+            form.replace_cage(cage, None).unwrap();
+            s.execute("form.prototype.topology", &json!({"tool":"thicken","distance":2.0,"sharp":true}))
+                .unwrap_or_else(|error| panic!("case {case}: {error}"));
+            let f = s.forms_prototype.as_ref().unwrap();
+            assert_eq!(f.cage.points.len(), 70);
+            f.symmetry.as_ref().unwrap().validate_reflection(&f.cage).unwrap();
+        }
+    }
+    /// A wavy sheet of 4 x 2 faces, 54 x 35 mm, thickened by -1 mm (#40710). At point 4 its rim
+    /// bends by 22°, and that point is a corner of both skins: a crease ends there and the rim is
+    /// sharp, by Sharp rims or by its own creases, or the point is sharp itself. Left smooth, the
+    /// wall's edge there bowed along itself until the walls beside it folded and Finish refused
+    /// them. That edge is now as sharp as the corner, and the body closes.
+    #[test]
+    fn a_thickened_sheet_with_a_crease_to_its_rim_finishes() {
+        let positions = [
+            [-27.3454, -18.0461, 0.6843],
+            [-12.9397, -17.3319, 4.4173],
+            [-13.0516, -0.1371, -4.9088],
+            [-26.9521, -0.2922, -0.7605],
+            [-0.1731, -17.3149, -2.2211],
+            [0.3246, 0.4046, 2.4683],
+            [13.5414, -18.2668, -3.6445],
+            [13.6234, 0.2969, 4.0501],
+            [26.5529, -17.0196, 3.4891],
+            [27.2308, 0.4121, -3.8774],
+            [-13.0243, 18.1248, 4.4173],
+            [-26.4899, 17.4612, 0.6843],
+            [-0.486, 18.087, -2.2211],
+            [13.4973, 17.3993, -3.6445],
+            [26.9207, 17.2215, 3.4891],
+        ];
+        for (mut crease, sharp) in [
+            (json!({"edges": [[4, 5]]}), true),
+            (json!({"edges": [[4, 5], [1, 4], [4, 6]]}), false),
+            (json!({"vertices": [4]}), true),
+            (json!({"vertices": [4]}), false),
+        ] {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[53.63,35.26,1],"segments":[4,2,1],"levels":1})).unwrap();
+            s.execute("form.prototype.set_vertices", &json!({"vertices":(0..15).collect::<Vec<_>>(),"positions":positions})).unwrap();
+            crease["tool"] = json!("crease");
+            crease["distance"] = json!(10);
+            s.execute("form.prototype.topology", &crease).unwrap();
+            s.execute("form.prototype.topology", &json!({"tool":"thicken","distance":-1,"sharp":sharp})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+            assert_eq!(s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["closed"], true, "{crease}");
+        }
     }
     #[test]
     fn computed_form_actions_adopt_the_edit_and_cannot_overwrite_a_newer_form() {
@@ -6573,6 +7143,599 @@ mod tests {
         assert_eq!(f.cage.faces.len(), 6);
         f.symmetry.as_ref().unwrap().validate_reflection(&f.cage).unwrap();
     }
+    /// The faces whose points all lie where `on` says.
+    fn faces_where(s: &Session, on: impl Fn(solidcraft_kernel::api::Vec3) -> bool) -> Vec<usize> {
+        let cage = &s.forms_prototype.as_ref().unwrap().cage;
+        (0..cage.faces.len()).filter(|&id| cage.faces[id].iter().all(|&v| on(cage.points[v]))).collect()
+    }
+    fn point_at(s: &Session, x: f64, y: f64, z: f64) -> usize {
+        let cage = &s.forms_prototype.as_ref().unwrap().cage;
+        let at = solidcraft_kernel::api::Vec3::new(x, y, z);
+        cage.points.iter().position(|p| p.dist(at) < 1e-9).unwrap_or_else(|| panic!("no point at {x}, {y}, {z}"))
+    }
+    /// Symmetry is on, and every point's partner lies where the symmetry puts it, to 1e-9 mm.
+    fn assert_symmetric(s: &Session) {
+        let f = s.forms_prototype.as_ref().unwrap();
+        let symmetry = f.symmetry.as_ref().expect("symmetry stays on");
+        symmetry.validate_reflection(&f.cage).unwrap();
+        for (i, &j) in symmetry.partners.iter().enumerate() {
+            assert!(symmetry.reflect(f.cage.points[i]).dist(f.cage.points[j]) < 1e-9, "points {i} and {j}");
+        }
+    }
+    /// Undo gives back `before`, Redo the Form as it is. The unfinished Form comes back from its
+    /// recovery draft, and the finished one from a saved design, as the same Form with its symmetry.
+    fn assert_one_step_and_saved(s: &mut Session, before: &crate::doc::forms::Definition, undo: u64) {
+        let after = s.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect()["undo"], undo + 1);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(&s.forms_prototype.as_ref().unwrap().definition(), before);
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), after);
+        let recovered = crate::recovery::restore_bytes(&crate::recovery::capture_bytes(s).unwrap(), None).unwrap();
+        assert_eq!(recovered.forms_prototype.as_ref().unwrap().definition(), after);
+        assert_symmetric(&recovered);
+        let mut finished = s.scratch();
+        let feature = finished.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        assert!(finished.model.result(feature).unwrap().error.is_none());
+        let saved = solidcraft_io::write_design(finished.doc.as_ref()).unwrap();
+        let mut reopened = Session::new(solidcraft_io::read_design(&saved).unwrap());
+        reopened.execute("form.edit", &json!({"feature":feature})).unwrap();
+        assert_eq!(reopened.forms_prototype.as_ref().unwrap().definition(), after);
+        assert_symmetric(&reopened);
+    }
+    /// A 60 x 20 x 30 mm box of 6 x 1 x 3 segments with symmetry about `axis`: 56 points, 54 faces.
+    /// Each opening is the face at x..x + 10 in the middle row (z = -5..5) of the front (y = -10) or
+    /// the back (y = 10), taken out with the symmetry on. No such face touches an edge of the box.
+    fn box_with_openings(axis: usize, openings: &[(f64, f64)]) -> Session {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[60,20,30],"segments":[6,1,3],"levels":0})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":axis})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().cage.points.len(), 56);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().cage.faces.len(), 54);
+        for &(x, y) in openings {
+            let faces = faces_where(&s, |p| (p.y - y).abs() < 1e-9 && (x - 1e-9..=x + 10.0 + 1e-9).contains(&p.x) && p.z.abs() < 5.0 + 1e-9);
+            assert_eq!(faces.len(), 1);
+            s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":faces})).unwrap();
+        }
+        s
+    }
+    /// The edges that run straight through the box from front to back at these x and z = -5 or 5.
+    fn through(s: &Session, xs: &[f64]) -> bool {
+        let edges: std::collections::BTreeSet<_> = s.forms_prototype.as_ref().unwrap().cage.edges().unwrap().into_iter().collect();
+        xs.iter().all(|&x| {
+            [-5.0, 5.0].iter().all(|&z| {
+                let (front, back) = (point_at(s, x, -10.0, z), point_at(s, x, 10.0, z));
+                edges.contains(&[front.min(back), front.max(back)])
+            })
+        })
+    }
+    /// Mirror about YZ. Taking out the front and the back face at x = 10..20 takes out their images
+    /// at x = -20..-10 too: four openings of four edges, 50 faces. Bridge between the right two
+    /// builds the tunnel of four faces through the box, and its image on the left: 58 faces, the 56
+    /// points as they were, and no opening left. From the front right to the back left the tunnel
+    /// and its image would pass through the mirror plane in the same place: refused.
+    #[test]
+    fn bridge_with_symmetry_bridges_the_mirrored_boundaries_too() {
+        let mut s = box_with_openings(0, &[(10.0, -10.0), (10.0, 10.0)]);
+        let holes = s.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!((holes.cage.faces.len(), holes.cage.boundary_loops().unwrap().len()), (50, 4));
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let across = [point_at(&s, 10.0, -10.0, -5.0), point_at(&s, -20.0, 10.0, 5.0)];
+        let refusal = s.execute("form.prototype.topology", &json!({"tool":"bridge","vertices":across})).unwrap_err().to_string();
+        assert!(refusal.contains("with mirror symmetry, Bridge takes two boundaries on one side of the mirror plane"), "{refusal}");
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.definition(), f.inspect()["undo"].as_u64()), (holes.clone(), Some(undo)));
+        let picks = [point_at(&s, 10.0, -10.0, -5.0), point_at(&s, 20.0, 10.0, 5.0)];
+        s.execute("form.prototype.topology", &json!({"tool":"bridge","vertices":picks})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (56, 58));
+        assert_eq!(f.cage.points, holes.cage.points);
+        assert!(f.cage.boundary_loops().unwrap().is_empty());
+        assert!(through(&s, &[10.0, 20.0, -10.0, -20.0]));
+        assert_symmetric(&s);
+        let bridged = f.definition();
+        assert_one_step_and_saved(&mut s, &holes, undo);
+        // The same boundaries picked by an edge each, on the left side: the same Form.
+        let mut by_edges = s.scratch();
+        by_edges.execute("form.prototype.undo", &json!({})).unwrap();
+        let edges =
+            [[point_at(&s, -10.0, -10.0, -5.0), point_at(&s, -20.0, -10.0, -5.0)], [point_at(&s, -10.0, 10.0, 5.0), point_at(&s, -20.0, 10.0, 5.0)]];
+        by_edges.execute("form.prototype.topology", &json!({"tool":"bridge","edges":edges})).unwrap();
+        let other = by_edges.forms_prototype.as_ref().unwrap().definition();
+        let cycles = |cage: &solidcraft_feature_forms::Cage| {
+            let turned = |face: &Vec<usize>| {
+                let first = face.iter().enumerate().min_by_key(|(_, v)| **v).unwrap().0;
+                face[first..].iter().chain(&face[..first]).copied().collect::<Vec<_>>()
+            };
+            cage.faces.iter().map(turned).collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!((&other.cage.points, cycles(&other.cage)), (&bridged.cage.points, cycles(&bridged.cage)));
+    }
+    /// Bridge on a refined Form builds on its cage with the detail made part of it, and finds the
+    /// partners in that cage. The box has 56 points, 54 faces and so 108 edges; with a top face
+    /// refined, and with it its image, every face counts as four: 218 points and 216 faces. Taking
+    /// out the front and the back face at x = 10..20, and their images, takes 16 of those faces and
+    /// the four points in their middles, and leaves four openings of eight edges: 214 points and
+    /// 200 faces, numbered anew. The two tunnels take eight faces each: 216 faces on a Form without
+    /// local refinement.
+    #[test]
+    fn bridge_with_symmetry_on_a_refined_form_bridges_the_mirrored_boundaries_too() {
+        let mut s = box_with_openings(0, &[]);
+        let top = faces_where(&s, |p| (p.z - 15.0).abs() < 1e-9 && p.x > 10.0 - 1e-9 && p.x < 20.0 + 1e-9);
+        assert_eq!(top.len(), 1);
+        s.execute("form.prototype.topology", &json!({"tool":"subdivide","faces":top})).unwrap();
+        for front in [true, false] {
+            let f = s.forms_prototype.as_ref().unwrap();
+            let there = |v: &usize| {
+                let p = f.logical.points[*v];
+                p.y.abs() > 8.0 && (p.y < 0.0) == front && (p.x - 15.0).abs() < 6.5 && p.z.abs() < 6.5
+            };
+            let faces: Vec<_> =
+                (0..f.logical.faces.len()).filter(|&id| !f.logical.faces[id].is_empty() && f.logical.faces[id].iter().all(there)).collect();
+            assert_eq!(faces.len(), 1);
+            s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":faces})).unwrap();
+        }
+        let refined = s.forms_prototype.as_ref().unwrap().definition();
+        let (material, numbers) = refined.hierarchy.as_ref().expect("a refined Form").materialize().unwrap();
+        assert_eq!((material.points.len(), material.faces.len()), (214, 200));
+        let rims = material.boundary_loops().unwrap();
+        assert_eq!(rims.iter().map(Vec::len).collect::<Vec<_>>(), [8; 4]);
+        // A point of the front and of the back opening on the right, by its number on the Form.
+        let pick = |front: bool| {
+            let there = |v: &usize| material.points[*v].x > 0.0 && (material.points[*v].y < 0.0) == front;
+            let rim = rims.iter().find(|rim| rim.iter().all(there)).expect("an opening on the right");
+            *numbers.iter().find(|(_, new)| **new == rim[0]).expect("a point of the Form").0
+        };
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"bridge","vertices":[pick(true), pick(false)]})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert!(f.hierarchy.is_none());
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (214, 216));
+        assert!(f.cage.boundary_loops().unwrap().is_empty());
+        assert_symmetric(&s);
+        assert_eq!(f.inspect()["undo"], undo + 1);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), refined);
+    }
+    /// Mirror about XZ. Taking out the front face at x = 10..20 takes out its image at the back:
+    /// two openings, 52 faces. Bridge between a boundary and its mirror image joins every point to
+    /// its partner: four faces through the box, 56 faces, no opening left.
+    #[test]
+    fn bridge_across_the_mirror_plane_joins_each_point_to_its_partner() {
+        let mut s = box_with_openings(1, &[(10.0, -10.0)]);
+        let holes = s.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!((holes.cage.faces.len(), holes.cage.boundary_loops().unwrap().len()), (52, 2));
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        // Picked at opposite corners: the nearest pairing is not asked.
+        let picks = [point_at(&s, 10.0, -10.0, -5.0), point_at(&s, 20.0, 10.0, 5.0)];
+        s.execute("form.prototype.topology", &json!({"tool":"bridge","vertices":picks})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (56, 56));
+        assert_eq!(f.cage.points, holes.cage.points);
+        assert!(f.cage.boundary_loops().unwrap().is_empty());
+        assert!(through(&s, &[10.0, 20.0]));
+        let partners = &f.symmetry.as_ref().unwrap().partners;
+        assert_eq!(partners[point_at(&s, 10.0, -10.0, -5.0)], point_at(&s, 10.0, 10.0, -5.0));
+        assert_symmetric(&s);
+        assert_one_step_and_saved(&mut s, &holes, undo);
+    }
+    /// Mirror about YZ. The front faces at x = -10..0 and 0..10 are each other's images: taken out,
+    /// they leave one opening of six edges across the mirror plane, and so do the two at the back,
+    /// 50 faces. The bridge between them is its own image: six faces, 56 in all. An opening that is
+    /// its own image cannot go to one that is not, whose image would need the same boundary.
+    #[test]
+    fn bridge_between_boundaries_across_the_mirror_plane_is_its_own_image() {
+        let mut s = box_with_openings(0, &[(0.0, -10.0), (0.0, 10.0)]);
+        let holes = s.forms_prototype.as_ref().unwrap().definition();
+        let rims = holes.cage.boundary_loops().unwrap();
+        assert_eq!((holes.cage.faces.len(), rims.len(), rims[0].len(), rims[1].len()), (50, 2, 6, 6));
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let picks = [point_at(&s, 10.0, -10.0, -5.0), point_at(&s, -10.0, 10.0, 5.0)];
+        s.execute("form.prototype.topology", &json!({"tool":"bridge","vertices":picks})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (56, 56));
+        assert!(f.cage.boundary_loops().unwrap().is_empty());
+        assert!(through(&s, &[-10.0, 0.0, 10.0]));
+        assert_symmetric(&s);
+        assert_one_step_and_saved(&mut s, &holes, undo);
+
+        // Mirror about XY. The back opening in the middle row is its own image; the front one in
+        // the top row is not, and its image is the one in the bottom row.
+        let mut mixed = box_with_openings(2, &[(10.0, 10.0)]);
+        let top = faces_where(&mixed, |p| (p.y + 10.0).abs() < 1e-9 && (10.0 - 1e-9..=20.0 + 1e-9).contains(&p.x) && p.z > 5.0 - 1e-9);
+        assert_eq!(top.len(), 1);
+        mixed.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":top})).unwrap();
+        let before = mixed.forms_prototype.as_ref().unwrap().definition();
+        let rims = before.cage.boundary_loops().unwrap();
+        assert_eq!((before.cage.faces.len(), rims.iter().map(Vec::len).collect::<Vec<_>>()), (51, vec![4; 3]));
+        let inspect = mixed.forms_prototype.as_ref().unwrap().inspect();
+        let picks = [point_at(&mixed, 10.0, 10.0, 5.0), point_at(&mixed, 10.0, -10.0, 15.0)];
+        let refusal = mixed.execute("form.prototype.topology", &json!({"tool":"bridge","vertices":picks})).unwrap_err().to_string();
+        assert!(refusal.contains("with mirror symmetry, Bridge takes two boundaries on one side of the mirror plane"), "{refusal}");
+        assert_eq!(mixed.forms_prototype.as_ref().unwrap().definition(), before);
+        assert_eq!(mixed.forms_prototype.as_ref().unwrap().inspect(), inspect);
+    }
+    /// A 60 x 60 x 20 mm box of 6 x 6 x 1 segments that repeats four times about Z: 98 points, 96
+    /// faces. The top face at x and y = 10..20 and the bottom face below it go in all four sectors,
+    /// which leaves 88 faces and eight openings. Bridge in one sector builds its tunnel of four
+    /// faces in every sector: 104 faces.
+    #[test]
+    fn bridge_with_circular_symmetry_bridges_every_sector() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[60,60,20],"segments":[6,6,1],"levels":0})).unwrap();
+        s.execute("form.prototype.make_circular", &json!({"sectors":4,"axis":2})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().cage.points.len(), 98);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().cage.faces.len(), 96);
+        for z in [10.0, -10.0] {
+            let faces = faces_where(&s, |p| (p.z - z).abs() < 1e-9 && p.x > 9.0 && p.x < 21.0 && p.y > 9.0 && p.y < 21.0);
+            assert_eq!(faces.len(), 1);
+            s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":faces})).unwrap();
+        }
+        let holes = s.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!((holes.cage.faces.len(), holes.cage.boundary_loops().unwrap().len()), (88, 8));
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let picks = [point_at(&s, 10.0, 10.0, 10.0), point_at(&s, 20.0, 20.0, -10.0)];
+        s.execute("form.prototype.topology", &json!({"tool":"bridge","vertices":picks})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (98, 104));
+        assert!(f.cage.boundary_loops().unwrap().is_empty());
+        assert!(f.symmetry.as_ref().unwrap().circular.is_some());
+        let edges: std::collections::BTreeSet<_> = f.cage.edges().unwrap().into_iter().collect();
+        for [x, y] in [[10.0, 10.0], [10.0, 20.0], [20.0, 10.0], [20.0, 20.0]] {
+            for [x, y] in [[x, y], [-x, y], [-x, -y], [x, -y]] {
+                let (top, bottom) = (point_at(&s, x, y, 10.0), point_at(&s, x, y, -10.0));
+                assert!(edges.contains(&[top.min(bottom), top.max(bottom)]), "{x}, {y}");
+            }
+        }
+        assert_symmetric(&s);
+        assert_one_step_and_saved(&mut s, &holes, undo);
+    }
+    /// Bridge's fields with symmetry on. Mirror about YZ, the front and the back opening at
+    /// x = 10..20 and their images, as above. Two rows of faces at blend 0 put a ring of four points
+    /// into the right tunnel, midway on the straight lines from front to back, and its mirror image
+    /// into the left one: 64 points, 50 + 16 faces. A twist of 1 joins each front point to the
+    /// next back point around the opening, so the ring lies in the middles of the sides of the
+    /// 10 x 10 mm tunnel. At blend 1 each line leaves the front wall the way the wall's two shared
+    /// edges reach its point, diagonally into the opening, and arrives at the back the same way, both
+    /// tangents as long as the 20 mm between the walls: its middle lies a quarter of that, 5 mm,
+    /// along the diagonal, which is 5 / sqrt(2) in x and in z towards the middle of the tunnel.
+    ///
+    /// Two openings of six edges across the mirror plane: the ring of two rows has two of its six
+    /// points in the plane. A twist of 1 would join a point in the plane to one beside it; of the
+    /// six twists only none and half a turn, 3 points, keep the symmetry.
+    ///
+    /// Four sectors about Z, as above: the ring of one sector's tunnel is built in all four, 16
+    /// points at z = 0 and 4 x 8 faces.
+    #[test]
+    fn bridge_with_symmetry_takes_segments_twist_and_blend() {
+        let bridge = |s: &mut Session, picks: [usize; 2], fields: Value| {
+            let mut request = json!({"tool":"bridge","vertices":picks});
+            request.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            s.execute("form.prototype.topology", &request)
+        };
+        let mut s = box_with_openings(0, &[(10.0, -10.0), (10.0, 10.0)]);
+        let holes = s.forms_prototype.as_ref().unwrap().definition();
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let picks = [point_at(&s, 10.0, -10.0, -5.0), point_at(&s, 20.0, 10.0, 5.0)];
+        let (mut twisted, mut curved) = (s.scratch(), s.scratch());
+        bridge(&mut s, picks, json!({"segments":2,"blend":0})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (64, 66));
+        assert_eq!(f.cage.points[..56], holes.cage.points[..]);
+        assert!(f.cage.boundary_loops().unwrap().is_empty());
+        let partners = &f.symmetry.as_ref().unwrap().partners;
+        let edges: std::collections::BTreeSet<_> = f.cage.edges().unwrap().into_iter().collect();
+        for (x, z) in [(10.0, -5.0), (20.0, -5.0), (20.0, 5.0), (10.0, 5.0)] {
+            let (right, left) = (point_at(&s, x, 0.0, z), point_at(&s, -x, 0.0, z));
+            assert!(right >= 56 && left >= 56, "{x}, {z}");
+            assert_eq!(partners[right], left, "{x}, {z}");
+            for (ring, x) in [(right, x), (left, -x)] {
+                for wall in [point_at(&s, x, -10.0, z), point_at(&s, x, 10.0, z)] {
+                    assert!(edges.contains(&[wall.min(ring), wall.max(ring)]), "{x}, {z}");
+                }
+            }
+        }
+        assert_symmetric(&s);
+        assert_one_step_and_saved(&mut s, &holes, undo);
+
+        bridge(&mut twisted, picks, json!({"segments":2,"offset":1,"blend":0})).unwrap();
+        assert_eq!(twisted.forms_prototype.as_ref().unwrap().cage.points.len(), 64);
+        for (x, z) in [(15.0, -5.0), (20.0, 0.0), (15.0, 5.0), (10.0, 0.0)] {
+            assert!(point_at(&twisted, x, 0.0, z) >= 56 && point_at(&twisted, -x, 0.0, z) >= 56, "{x}, {z}");
+        }
+        assert_symmetric(&twisted);
+        bridge(&mut curved, picks, json!({"segments":2})).unwrap();
+        let d = 5.0 / 2.0_f64.sqrt();
+        for (x, z) in [(10.0 + d, -5.0 + d), (20.0 - d, -5.0 + d), (20.0 - d, 5.0 - d), (10.0 + d, 5.0 - d)] {
+            assert!(point_at(&curved, x, 0.0, z) >= 56 && point_at(&curved, -x, 0.0, z) >= 56, "{x}, {z}");
+        }
+        assert_symmetric(&curved);
+
+        let mut own = box_with_openings(0, &[(0.0, -10.0), (0.0, 10.0)]);
+        let before = own.forms_prototype.as_ref().unwrap().definition();
+        let inspect = own.forms_prototype.as_ref().unwrap().inspect();
+        let picks = [point_at(&own, 10.0, -10.0, -5.0), point_at(&own, -10.0, 10.0, 5.0)];
+        let refusal = bridge(&mut own, picks, json!({"segments":2,"offset":1})).unwrap_err().to_string();
+        assert!(refusal.contains("a twist of 1 leaves no bridge between these two boundaries that has the Form's symmetry"), "{refusal}");
+        assert!(refusal.contains("of the twists up to a whole turn of 6 points these keep it: 0, 3"), "{refusal}");
+        assert_eq!(own.forms_prototype.as_ref().unwrap().definition(), before);
+        assert_eq!(own.forms_prototype.as_ref().unwrap().inspect(), inspect);
+        bridge(&mut own, picks, json!({"segments":2,"blend":0})).unwrap();
+        let f = own.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (62, 62));
+        assert!(f.cage.boundary_loops().unwrap().is_empty());
+        let partners = &f.symmetry.as_ref().unwrap().partners;
+        for z in [-5.0, 5.0] {
+            let middle = point_at(&own, 0.0, 0.0, z);
+            assert_eq!((f.cage.points[middle].x, partners[middle]), (0.0, middle));
+            assert_eq!(partners[point_at(&own, 10.0, 0.0, z)], point_at(&own, -10.0, 0.0, z));
+        }
+        assert_symmetric(&own);
+        assert_one_step_and_saved(&mut own, &before, inspect["undo"].as_u64().unwrap());
+
+        let mut round = Session::default();
+        round.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[60,60,20],"segments":[6,6,1],"levels":0})).unwrap();
+        round.execute("form.prototype.make_circular", &json!({"sectors":4,"axis":2})).unwrap();
+        for z in [10.0, -10.0] {
+            let faces = faces_where(&round, |p| (p.z - z).abs() < 1e-9 && p.x > 9.0 && p.x < 21.0 && p.y > 9.0 && p.y < 21.0);
+            round.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":faces})).unwrap();
+        }
+        let picks = [point_at(&round, 10.0, 10.0, 10.0), point_at(&round, 20.0, 20.0, -10.0)];
+        bridge(&mut round, picks, json!({"segments":2,"blend":0})).unwrap();
+        let f = round.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (98 + 16, 88 + 32));
+        assert!(f.cage.boundary_loops().unwrap().is_empty());
+        for [x, y] in [[10.0, 10.0], [10.0, 20.0], [20.0, 10.0], [20.0, 20.0]] {
+            for [x, y] in [[x, y], [-y, x], [-x, -y], [y, -x]] {
+                assert!(point_at(&round, x, y, 0.0) >= 98, "{x}, {y}");
+            }
+        }
+        assert_symmetric(&round);
+    }
+    /// A 40 x 20 x 20 mm box of 4 x 1 x 1 segments mirrored about YZ: 20 points, 18 faces. Weld of
+    /// the top front points at x = 10 and x = 20 puts them at x = 15 and their partners at x = -15,
+    /// which leaves 18 points. Weld of the point on the plane with the one at x = 15 takes the
+    /// partner at x = -15 along and leaves one point on the plane: 16 points.
+    #[test]
+    fn weld_with_symmetry_welds_the_partners_too() {
+        use solidcraft_kernel::api::Vec3;
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,20,20],"segments":[4,1,1],"levels":0})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!((source.cage.points.len(), source.cage.faces.len()), (20, 18));
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        // A point right of the plane with one left of it that is not its partner.
+        let across = [point_at(&s, 10.0, -10.0, 10.0), point_at(&s, -20.0, -10.0, 10.0)];
+        let refusal = s.execute("form.prototype.topology", &json!({"tool":"weld","vertices":across})).unwrap_err().to_string();
+        assert!(refusal.contains("with mirror symmetry, Collapse points takes points on one side of the plane"), "{refusal}");
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.definition(), f.inspect()["undo"].as_u64()), (source.clone(), Some(undo)));
+        let picks = [point_at(&s, 10.0, -10.0, 10.0), point_at(&s, 20.0, -10.0, 10.0)];
+        s.execute("form.prototype.topology", &json!({"tool":"weld","vertices":picks})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (18, 18));
+        let top_front = |s: &Session| {
+            let cage = &s.forms_prototype.as_ref().unwrap().cage;
+            let mut xs: Vec<_> = cage.points.iter().filter(|p| (p.y + 10.0).abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9).map(|p| p.x).collect();
+            xs.sort_by(f64::total_cmp);
+            xs
+        };
+        let xs = top_front(&s);
+        assert!(xs.len() == 3 && xs.iter().zip([-15.0, 0.0, 15.0]).all(|(x, expected)| (x - expected).abs() < 1e-9), "{xs:?}");
+        assert_eq!(f.symmetry.as_ref().unwrap().partners[point_at(&s, 15.0, -10.0, 10.0)], point_at(&s, -15.0, -10.0, 10.0));
+        assert_symmetric(&s);
+        let welded = f.definition();
+        assert_eq!(f.inspect()["undo"], undo + 1);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), source);
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), welded);
+        // Onto the mirror plane.
+        let picks = [point_at(&s, 0.0, -10.0, 10.0), point_at(&s, 15.0, -10.0, 10.0)];
+        s.execute("form.prototype.topology", &json!({"tool":"weld","vertices":picks})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (16, 18));
+        let xs = top_front(&s);
+        assert!(xs.len() == 1 && xs[0].abs() < 1e-9, "{xs:?}");
+        let on_plane = point_at(&s, 0.0, -10.0, 10.0);
+        assert_eq!(f.symmetry.as_ref().unwrap().partners[on_plane], on_plane);
+        assert_symmetric(&s);
+        assert_eq!(f.inspect()["undo"], undo + 2);
+        // A later drag carries the partner, and the welded point stays on the plane.
+        let corner = point_at(&s, 20.0, 10.0, 10.0);
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[corner, on_plane],"positions":[[22.0, 11.0, 12.0], [3.0, -12.0, 13.0]]}))
+            .unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(f.cage.points[f.symmetry.as_ref().unwrap().partners[corner]], Vec3::new(-22.0, 11.0, 12.0));
+        assert_eq!(f.cage.points[on_plane], Vec3::new(0.0, -12.0, 13.0));
+        // Saved in the draft and read again: the same Form, symmetry included.
+        let after = f.definition();
+        let recovery = crate::recovery::capture_bytes(&s).unwrap();
+        let restored: crate::doc::forms::Definition = serde_json::from_value(serde_json::to_value(&after).unwrap()).unwrap();
+        assert_eq!(restored, after);
+        crate::forms_prototype::Form::from_definition(restored, 0, None).unwrap();
+        assert!(!recovery.is_empty());
+        // A frozen point is not welded away, and the refusal changes nothing.
+        let frozen = point_at(&s, 20.0, -10.0, -10.0);
+        s.execute("form.prototype.freeze", &json!({"vertices":[frozen]})).unwrap();
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        let picks = [frozen, point_at(&s, 10.0, -10.0, -10.0)];
+        let refusal = s.execute("form.prototype.topology", &json!({"tool":"weld","vertices":picks})).unwrap_err().to_string();
+        assert!(refusal.contains("frozen"), "{refusal}");
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
+    }
+    /// A 60 x 20 x 20 mm box of 3 x 1 x 1 segments mirrored about YZ: 16 points, 14 faces. The top
+    /// edge along Y at `x`.
+    fn top_edge(s: &Session, x: f64) -> [usize; 2] {
+        [point_at(s, x, -10.0, 10.0), point_at(s, x, 10.0, 10.0)]
+    }
+    fn mirrored_box() -> Session {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[60,20,20],"segments":[3,1,1],"levels":0})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        let cage = &s.forms_prototype.as_ref().unwrap().cage;
+        assert_eq!((cage.points.len(), cage.faces.len()), (16, 14));
+        s
+    }
+    /// The surface points of the seams Insert Point made across the logical faces between these edges.
+    fn seam_points(s: &Session, source: &crate::doc::forms::Definition, sides: &[[[usize; 2]; 2]]) -> Vec<solidcraft_kernel::api::Vec3> {
+        let before = solidcraft_feature_forms::hierarchy::Hierarchy::new(source.cage.clone()).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        let mut points = Vec::new();
+        for [first, second] in sides {
+            let (parent, axis) = before.insert_target(*first, *second).unwrap();
+            points.extend(f.hierarchy.as_ref().unwrap().seam_endpoints(parent, axis).unwrap().map(|id| f.surface.vertices[id]));
+        }
+        points
+    }
+    fn leaves(s: &Session) -> usize {
+        s.forms_prototype.as_ref().unwrap().hierarchy.as_ref().unwrap().leaves.iter().filter(|leaf| leaf.active).count()
+    }
+    /// A chain across the top face right of the mirror plane, from the edge at x = 30 (30 % along
+    /// it) to the edge at x = 10 (65 %), splits that face and, with symmetry on, its image on the
+    /// left: 16 leaves of 14. The new points lie on the fitted edge curves where asked, and their
+    /// partners at the mirror images of those places.
+    #[test]
+    fn insert_points_with_symmetry_inserts_the_mirrored_chain_too() {
+        use solidcraft_kernel::api::Vec3;
+        let mut s = mirrored_box();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let (outer, inner) = (top_edge(&s, 30.0), top_edge(&s, 10.0));
+        let curves = crate::doc::forms::edge_curves(&source, 0.01, &[outer, inner]).unwrap();
+        let targets = [curves[0].at(0.3).unwrap(), curves[1].at(0.65).unwrap()];
+        assert!((targets[0].x - 30.0).abs() < 10.0 && (targets[1].x - 10.0).abs() < 10.0 && targets[0].y != targets[1].y);
+        let on_left = [[top_edge(&s, -30.0), top_edge(&s, -10.0)]];
+        s.execute("form.prototype.insert_points", &json!({"points":[{"edge":outer,"fraction":0.3},{"edge":inner,"fraction":0.65}]})).unwrap();
+        assert_eq!(leaves(&s), 16);
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (58, 56));
+        let right = seam_points(&s, &source, &[[outer, inner]]);
+        let left = seam_points(&s, &source, &on_left);
+        for target in targets {
+            assert!(right.iter().any(|p| p.dist(target) < 1e-8), "{target:?} is not among {right:?}");
+            assert!(left.iter().any(|p| p.dist(Vec3::new(-target.x, target.y, target.z)) < 1e-8), "the image of {target:?} is not among {left:?}");
+        }
+        assert_symmetric(&s);
+        assert_one_step_and_saved(&mut s, &source, undo);
+        // The chain picked on the left gives the mirrored Form: the same points, partner for partner.
+        let partners = source.symmetry.as_ref().unwrap().partners.clone();
+        let image = |edge: [usize; 2], fraction: f64| {
+            let low = edge[0].min(edge[1]);
+            let other = edge.map(|v| partners[v]);
+            json!({"edge":other,"fraction":if partners[low] == other[0].min(other[1]) { fraction } else { 1.0 - fraction }})
+        };
+        let mut other = mirrored_box();
+        other.execute("form.prototype.insert_points", &json!({"points":[image(outer, 0.3), image(inner, 0.65)]})).unwrap();
+        let (a, b) = (s.forms_prototype.as_ref().unwrap(), other.forms_prototype.as_ref().unwrap());
+        assert_eq!(a.cage.points.len(), b.cage.points.len());
+        let mut far: f64 = 0.0;
+        for p in &a.surface.vertices {
+            far = far.max(b.surface.vertices.iter().map(|q| q.dist(*p)).fold(f64::INFINITY, f64::min));
+        }
+        assert!(far < 1e-8, "{far}");
+    }
+    /// Chains that meet their own mirror image. Across the top middle face, between its two edges
+    /// that cross the mirror plane, the points go to the middle of those edges whatever is asked,
+    /// and the one new seam lies in the plane: 15 leaves. Between its two edges beside the plane,
+    /// asked at 30 % on the left and at the image of 50 % on the right, both points go to 40 % and
+    /// its image. A chain from the right face on across the middle face is inserted with its image,
+    /// and the two share the seam across the middle face: 17 leaves.
+    #[test]
+    fn insert_points_that_meet_their_mirror_image_are_settled_between_the_two() {
+        use solidcraft_kernel::api::Vec3;
+        let s = mirrored_box();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        let partners = source.symmetry.as_ref().unwrap().partners.clone();
+        // A request on an edge as its mirror image asks for it: from the lower point of that edge.
+        let image = |edge: [usize; 2], fraction: f64| {
+            let low = edge[0].min(edge[1]);
+            let other = edge.map(|v| partners[v]);
+            if partners[low] == other[0].min(other[1]) { fraction } else { 1.0 - fraction }
+        };
+        let insert = |points: Value| {
+            let mut s = mirrored_box();
+            s.execute("form.prototype.insert_points", &json!({"points":points})).unwrap();
+            assert_symmetric(&s);
+            s
+        };
+        let same = |a: &Session, b: &Session| {
+            let (a, b) = (a.forms_prototype.as_ref().unwrap(), b.forms_prototype.as_ref().unwrap());
+            assert_eq!((a.cage.faces.clone(), a.cage.points.len()), (b.cage.faces.clone(), b.cage.points.len()));
+            for (p, q) in a.cage.points.iter().zip(&b.cage.points) {
+                assert!(p.dist(*q) < 1e-9, "{p:?} {q:?}");
+            }
+        };
+        // In the plane.
+        let (front, back) =
+            ([point_at(&s, -10.0, -10.0, 10.0), point_at(&s, 10.0, -10.0, 10.0)], [point_at(&s, -10.0, 10.0, 10.0), point_at(&s, 10.0, 10.0, 10.0)]);
+        let asked = insert(json!([{"edge":front,"fraction":0.3},{"edge":back,"fraction":0.65}]));
+        assert_eq!(leaves(&asked), 15);
+        let seam = seam_points(&asked, &source, &[[front, back]]);
+        assert!(seam.iter().all(|p| p.x.abs() < 1e-9) && (seam[0].y - seam[1].y).abs() > 10.0, "{seam:?}");
+        same(&asked, &insert(json!([{"edge":front,"fraction":0.5},{"edge":back,"fraction":0.5}])));
+        // Across the plane.
+        let (left, right) = (top_edge(&s, -10.0), top_edge(&s, 10.0));
+        let asked = insert(json!([{"edge":left,"fraction":0.3},{"edge":right,"fraction":image(left, 0.5)}]));
+        assert_eq!(leaves(&asked), 15);
+        let seam = seam_points(&asked, &source, &[[left, right]]);
+        assert!((seam[0].x + seam[1].x).abs() < 1e-9 && (seam[0].y - seam[1].y).abs() < 1e-9 && seam[0].x.abs() > 5.0, "{seam:?}");
+        // Midway between 30 % and 50 % of the left edge: at 40 % of its fitted curve, and at the image of that place.
+        let target = crate::doc::forms::edge_curves(&source, 0.01, &[left]).unwrap()[0].at(0.4).unwrap();
+        for target in [target, Vec3::new(-target.x, target.y, target.z)] {
+            assert!(seam.iter().any(|p| p.dist(target) < 1e-8), "{target:?} is not among {seam:?}");
+        }
+        same(&asked, &insert(json!([{"edge":left,"fraction":0.4},{"edge":right,"fraction":image(left, 0.4)}])));
+        // Places outside an edge are refused as without symmetry, before a pair is settled: the ends of
+        // the two edges would settle to their middle, 1.5 with a mirrored 0.2 to 0.85.
+        for (asked, mirrored) in [(0.0, 1.0), (1.0, 0.5), (1.5, 0.2), (-0.1, 0.5)] {
+            let mut outside = mirrored_box();
+            let points = json!([{"edge":left,"fraction":asked},{"edge":right,"fraction":image(left, mirrored)}]);
+            let refused = outside.execute("form.prototype.insert_points", &json!({"points":points})).unwrap_err().to_string();
+            assert!(refused.contains("inside their edges"), "{asked}: {refused}");
+            same(&outside, &mirrored_box());
+        }
+        // From the right face on across the middle face.
+        let outer = top_edge(&s, 30.0);
+        let asked = insert(json!([{"edge":outer,"fraction":0.3},{"edge":right,"fraction":image(left, 0.5)},{"edge":left,"fraction":0.3}]));
+        assert_eq!(leaves(&asked), 17);
+        let settled = json!([{"edge":outer,"fraction":0.3},{"edge":right,"fraction":image(left, 0.4)},{"edge":left,"fraction":0.4}]);
+        same(&asked, &insert(settled));
+        // An edge that lies in the mirror plane keeps its request. A 40 x 20 x 20 mm box of 4 x 1 x 1
+        // segments (18 faces) has the top edge at x = 0 in the plane. A chain over it, from the edge
+        // at x = 10 to the one at x = -10, is its own mirror image and splits two faces.
+        let mut long = Session::default();
+        long.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,20,20],"segments":[4,1,1],"levels":0})).unwrap();
+        long.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        let before = long.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!(before.cage.faces.len(), 18);
+        let (left, middle, right) = (top_edge(&long, -10.0), top_edge(&long, 0.0), top_edge(&long, 10.0));
+        let mirror = before.symmetry.as_ref().unwrap().partners.clone();
+        assert_eq!(middle.map(|v| mirror[v]), middle);
+        let image_of_left = left.map(|v| mirror[v]);
+        let on_right = if mirror[left[0].min(left[1])] == image_of_left[0].min(image_of_left[1]) { 0.3 } else { 0.7 };
+        let chain = json!({"points":[{"edge":right,"fraction":on_right},{"edge":middle,"fraction":0.6},{"edge":left,"fraction":0.3}]});
+        long.execute("form.prototype.insert_points", &chain).unwrap();
+        assert_symmetric(&long);
+        assert_eq!(leaves(&long), 20);
+        let curves = crate::doc::forms::edge_curves(&before, 0.01, &[middle, left]).unwrap();
+        let (on_plane, beside) = (curves[0].at(0.6).unwrap(), curves[1].at(0.3).unwrap());
+        assert!(on_plane.x.abs() < 1e-9 && (beside.x + 10.0).abs() < 5.0);
+        let seam = seam_points(&long, &before, &[[right, middle], [middle, left]]);
+        for target in [on_plane, beside, Vec3::new(-beside.x, beside.y, beside.z)] {
+            assert!(seam.iter().any(|p| p.dist(target) < 1e-8), "{target:?} is not among {seam:?}");
+        }
+        // Circular symmetry has one chain per sector, which Insert Point does not insert.
+        let mut circular = Session::default();
+        circular.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[2,2,2],"levels":0})).unwrap();
+        circular.execute("form.prototype.make_circular", &json!({"sectors":4,"axis":2})).unwrap();
+        let before = circular.forms_prototype.as_ref().unwrap().inspect();
+        let (records, _, _) = insert_records(circular.forms_prototype.as_ref().unwrap(), 0);
+        let refusal = circular.execute("form.prototype.insert_points", &records).unwrap_err().to_string();
+        assert!(refusal.contains("Insert Point supports mirror symmetry only"), "{refusal}");
+        assert_eq!(circular.forms_prototype.as_ref().unwrap().inspect(), before);
+    }
     #[test]
     fn delete_edges_refusals_leave_the_form_history_and_recovery_unchanged() {
         let mut refused = Vec::new();
@@ -6597,9 +7760,187 @@ mod tests {
         let mut refined = Session::default();
         refined.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,20,20],"segments":[4,1,1],"levels":0})).unwrap();
         refined.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
-        check(&mut refined, json!({"tool":"delete_edges","edges":loop10}));
-        let base = "Delete Edges requires a base cage without local refinement or dissolved seams";
-        assert_eq!(refused, ["Delete Edges takes edges and points; delete faces with Delete Faces", base, base]);
+        check(&mut refined, json!({"tool":"delete_edges","edges":[loop10[0]]}));
+        // On the refined middle face of a plane: the middle point alone keeps its four edges; two seams at a
+        // right angle would join three quarters, three seams would leave the fourth inside; an edge on a side
+        // of the base face, and one on the plane's rim, have no face of the same base face beyond them.
+        let (mut plane, middle, [bottom, right, top, left]) = refined_middle();
+        let f = plane.forms_prototype.as_ref().unwrap();
+        let quarter = f.logical.faces.iter().find(|face| face.contains(&middle) && face.contains(&bottom) && face.contains(&left)).unwrap();
+        let corner = *quarter.iter().find(|v| ![middle, bottom, left].contains(v)).unwrap();
+        let rim = [0, 1];
+        assert_eq!(f.logical.faces.iter().filter(|face| face.contains(&0) && face.contains(&1)).count(), 1);
+        check(&mut plane, json!({"tool":"delete_edges","vertices":[middle]}));
+        check(&mut plane, json!({"tool":"delete_edges","edges":[[middle,bottom],[middle,right]]}));
+        check(&mut plane, json!({"tool":"delete_edges","edges":[[middle,bottom],[middle,right],[top,middle]]}));
+        check(&mut plane, json!({"tool":"delete_edges","edges":[[corner,left]]}));
+        check(&mut plane, json!({"tool":"delete_edges","edges":[rim]}));
+        // A quarter extruded: its walls each have their own chart, so the edge between two walls is refused
+        // like an edge of the base cage.
+        let mut extruded = plane.scratch();
+        let quarter = extruded
+            .forms_prototype
+            .as_ref()
+            .unwrap()
+            .logical
+            .faces
+            .iter()
+            .position(|face| face.contains(&middle) && face.contains(&bottom) && face.contains(&left))
+            .unwrap();
+        extruded.execute("form.prototype.topology", &json!({"tool":"extrude_faces","faces":[quarter],"displacement":[0,0,3]})).unwrap();
+        let f = extruded.forms_prototype.as_ref().unwrap();
+        let leaves = &f.hierarchy.as_ref().unwrap().leaves;
+        // The four walls come last; the first one shares an edge with two of the others.
+        let wall = |id: usize| f.logical.faces[id].iter().copied().collect::<std::collections::BTreeSet<_>>();
+        let first = wall(leaves.len() - 4);
+        let wall_edge: Vec<usize> = (leaves.len() - 3..leaves.len())
+            .map(|id| first.intersection(&wall(id)).copied().collect::<Vec<_>>())
+            .find(|shared| shared.len() == 2)
+            .unwrap();
+        check(&mut extruded, json!({"tool":"delete_edges","edges":[wall_edge]}));
+        // A quad cap keeps its rim by the faces beside it.
+        let mut capped = Session::default();
+        capped
+            .execute("form.prototype.create", &json!({"primitive":"face","dimensions":[8,8,1],"segments":[4,4,1],"levels":0,"result":"solid"}))
+            .unwrap();
+        let opening: [usize; 2] = capped.forms_prototype.as_ref().unwrap().logical.faces[10][..2].try_into().unwrap();
+        capped.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[10]})).unwrap();
+        capped.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
+        capped.execute("form.prototype.topology", &json!({"tool":"fill_hole","edges":[opening],"fill_mode":"new_cap","tolerance":0.05})).unwrap();
+        let f = capped.forms_prototype.as_ref().unwrap();
+        let cap = &f.logical.faces[f.hierarchy.as_ref().unwrap().quad_cap_face().unwrap()];
+        let first_rim = cap.iter().zip(cap.iter().cycle().skip(1)).map(|(&a, &b)| (a.min(b), a.max(b))).min().unwrap();
+        check(&mut capped, json!({"tool":"delete_edges","edges":[opening]}));
+        let seam = [middle.min(left), middle.max(left)];
+        let side = [corner.min(left), corner.max(left)];
+        let wall = [wall_edge[0].min(wall_edge[1]), wall_edge[0].max(wall_edge[1])];
+        let not_one_face = |a: usize, b: usize| {
+            format!(
+                "the faces beside edge {a}-{b} are not parts of one face; on a refined Form Delete Edges takes out only seams that refinement or Insert Edge added inside a face, not edges of the base cage or between extruded faces"
+            )
+        };
+        // The Form's own refusals carry the prefix of the subdivision errors, as on a base cage.
+        let refused: Vec<_> = refused.iter().map(|e| e.strip_prefix("subdivision: ").unwrap_or(e).to_owned()).collect();
+        assert_eq!(
+            refused,
+            [
+                "Delete Edges takes edges and points; delete faces with Delete Faces".to_owned(),
+                "Delete Edges needs a Form without dissolved seams".to_owned(),
+                not_one_face(loop10[0][0].min(loop10[0][1]), loop10[0][0].max(loop10[0][1])),
+                format!("point {middle} would keep 4 of its edges; on a refined Form a point goes only when no face keeps it as a corner"),
+                "the faces joined across these edges would not make one four-sided face; delete other edges, or fewer".to_owned(),
+                format!("edge {}-{} would be left inside the merged face; delete it as well, or fewer edges", seam[0], seam[1]),
+                not_one_face(side[0], side[1]),
+                "edge 0-1 is on the Form's open boundary and has no second face to merge with; delete its face with Delete Faces".to_owned(),
+                not_one_face(wall[0], wall[1]),
+                format!("edge {}-{} is on the rim of a cap; delete the cap with Delete Faces first", first_rim.0, first_rim.1),
+            ]
+        );
+    }
+
+    /// A 3 x 3 plane whose middle face is refined into four: the session, the point where the four
+    /// faces meet, and the points halfway along the middle face's sides, at the bottom, right, top and left.
+    fn refined_middle() -> (Session, usize, [usize; 4]) {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[9,9,1],"segments":[3,3,1],"levels":0})).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[4],"counts":[2,2]})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        let h = f.hierarchy.as_ref().unwrap();
+        let ([bottom, top], [left, right]) = (h.seam_endpoints(4, 0).unwrap(), h.seam_endpoints(4, 1).unwrap());
+        // The quarter at the bottom left and the one at the top right have only the middle point in common.
+        let quarter = |a: usize, b: usize| f.logical.faces.iter().find(|face| face.contains(&a) && face.contains(&b)).unwrap();
+        let (low, high) = (quarter(bottom, left), quarter(top, right));
+        let middle = *low.iter().find(|v| high.contains(v)).unwrap();
+        (s, middle, [bottom, right, top, left])
+    }
+    /// The visible faces of the active Form, each as its set of points.
+    fn visible_faces(s: &Session) -> std::collections::BTreeSet<std::collections::BTreeSet<usize>> {
+        s.forms_prototype.as_ref().unwrap().logical.faces.iter().filter(|face| !face.is_empty()).map(|face| face.iter().copied().collect()).collect()
+    }
+    #[test]
+    fn refined_delete_edges_and_points_merge_faces_back_keep_the_surface_and_survive_fill_finish_and_reopen() {
+        let (mut s, middle, [bottom, right, top, left]) = refined_middle();
+        let plain = {
+            let mut plain = Session::default();
+            plain.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[9,9,1],"segments":[3,3,1],"levels":0})).unwrap();
+            visible_faces(&plain)
+        };
+        // The middle point is lifted: deleting the seams through it must not move the surface.
+        let lifted = s.forms_prototype.as_ref().unwrap().cage.points[middle] + solidcraft_kernel::api::Vec3::new(0.0, 0.0, 1.0);
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[middle],"positions":[[lifted.x,lifted.y,lifted.z]]})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        assert_eq!(visible_faces(&s).len(), 12);
+        // One seam: the two quarters beside it make the bottom half. Its end on the side goes; the middle
+        // point stays, where the two quarters above meet the half.
+        s.execute("form.prototype.topology", &json!({"tool":"delete_edges","edges":[[bottom,middle]]})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(f.cage, source.cage, "the surface keeps its shape");
+        let h = f.hierarchy.as_ref().unwrap();
+        assert!(!h.controls.contains_key(&bottom) && h.controls.contains_key(&middle));
+        let faces = visible_faces(&s);
+        assert_eq!(faces.len(), 11);
+        let half = faces.iter().find(|face| face.contains(&left) && face.contains(&right)).unwrap();
+        assert_eq!(half.len(), 5, "four corners, and the middle point on the top side");
+        assert!(half.contains(&middle) && !half.contains(&bottom));
+        assert_eq!(f.inspect()["undo"], undo + 1);
+        let once = f.definition();
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), source);
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), once);
+        // Delete Points on the middle and top points takes the seam between them: both quarters above
+        // merge, and both points go.
+        s.execute("form.prototype.topology", &json!({"tool":"delete_edges","vertices":[middle,top]})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        let h = f.hierarchy.as_ref().unwrap();
+        assert!(!h.controls.contains_key(&middle) && !h.controls.contains_key(&top));
+        assert_eq!(visible_faces(&s).len(), 10);
+        assert_eq!(f.cage, source.cage);
+        // The seam across, now one edge from the left to the right, gives back the plane's middle face.
+        s.execute("form.prototype.topology", &json!({"tool":"delete_edges","edges":[[left,right]]})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(visible_faces(&s), plain);
+        assert_eq!(f.cage, source.cage);
+        assert_eq!(f.inspect()["undo"], undo + 3);
+        let after = f.definition();
+        let merged = after.hierarchy.as_ref().unwrap().leaves.len() - 1;
+        // Refining the merged face the same way again gives the lifted middle point back where it is.
+        let mut again = s.scratch();
+        again.execute("form.prototype.refine", &json!({"faces":[merged],"counts":[2,2]})).unwrap();
+        let f = again.forms_prototype.as_ref().unwrap();
+        assert!(f.hierarchy.as_ref().unwrap().controls.contains_key(&middle));
+        assert_eq!(f.cage, source.cage);
+        assert_eq!(f.cage.points[middle], lifted);
+        assert_eq!(visible_faces(&again).len(), 12);
+        // The merged face deleted and filled again: refined Fill Hole finds it in the retained history.
+        let ring = s.forms_prototype.as_ref().unwrap().logical.faces[merged].clone();
+        assert_eq!(ring.len(), 4);
+        s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[merged]})).unwrap();
+        assert_eq!(visible_faces(&s).len(), 8);
+        s.execute("form.prototype.topology", &json!({"tool":"fill_hole","edges":[[ring[0],ring[1]]]})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), after);
+        let id = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id).unwrap().error);
+        let reopened = solidcraft_io::read_design(&solidcraft_io::write_design(s.doc.as_ref()).unwrap()).unwrap();
+        let mut s = Session::new(reopened);
+        s.execute("form.edit", &json!({"feature":id})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), after);
+        assert_eq!(visible_faces(&s), plain);
+    }
+    #[test]
+    fn refined_delete_edges_takes_the_mirrored_seam_too() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[20,10,1],"segments":[2,1,1],"levels":0})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        let plain = visible_faces(&s);
+        s.execute("form.prototype.insert_edge", &json!({"face":0,"axis":0})).unwrap();
+        assert_eq!(visible_faces(&s).len(), 4, "the mirrored face takes the seam too");
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        let seam = source.hierarchy.as_ref().unwrap().seam_endpoints(0, 0).unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"delete_edges","edges":[seam]})).unwrap();
+        assert_eq!(visible_faces(&s), plain);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().cage, source.cage);
     }
 
     /// The faces of the active Form as point positions, each turned to start at its smallest point, then sorted.
@@ -6619,7 +7960,7 @@ mod tests {
         cycles
     }
     /// The point of the active Form's cage at `(x, y)`, to within a nanometre (a third of 30 mm is not exact).
-    fn point_at(s: &Session, x: f64, y: f64) -> usize {
+    fn point_at_xy(s: &Session, x: f64, y: f64) -> usize {
         s.forms_prototype.as_ref().unwrap().cage.points.iter().position(|p| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9).unwrap()
     }
     #[test]
@@ -6631,13 +7972,13 @@ mod tests {
         // Face 4 is the middle face of the left rim; Delete Faces takes its mirror image, face 7, too.
         s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[4]})).unwrap();
         assert_eq!(s.forms_prototype.as_ref().unwrap().cage.faces.len(), 10);
-        let corner = point_at(&s, -20.0, -5.0);
-        let partner = point_at(&s, 20.0, -5.0);
+        let corner = point_at_xy(&s, -20.0, -5.0);
+        let partner = point_at_xy(&s, 20.0, -5.0);
         s.execute("form.prototype.freeze", &json!({"vertices":[corner]})).unwrap();
         let notched = s.forms_prototype.as_ref().unwrap().definition();
         assert_eq!(notched.frozen, [corner, partner].into_iter().collect());
         let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
-        let picks = [corner, point_at(&s, -10.0, -5.0), point_at(&s, -10.0, 5.0), point_at(&s, -20.0, 5.0)];
+        let picks = [corner, point_at_xy(&s, -10.0, -5.0), point_at_xy(&s, -10.0, 5.0), point_at_xy(&s, -20.0, 5.0)];
         s.execute("form.prototype.tool.begin", &json!({})).unwrap();
         s.execute("form.prototype.tool.preview", &json!({"topology":{"tool":"add_face","vertices":picks}})).unwrap();
         assert_eq!(face_cycles(&s), full, "the preview shows both faces");
@@ -6667,7 +8008,7 @@ mod tests {
         let mut s = Session::default();
         s.execute("form.prototype.create", &json!({"primitive":"plane","dimensions":[30,30,1],"segments":[3,3,1],"levels":0})).unwrap();
         s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[4]})).unwrap();
-        let gap = [point_at(&s, -5.0, -5.0), point_at(&s, 5.0, -5.0), point_at(&s, 5.0, 5.0), point_at(&s, -5.0, 5.0)];
+        let gap = [point_at_xy(&s, -5.0, -5.0), point_at_xy(&s, 5.0, -5.0), point_at_xy(&s, 5.0, 5.0), point_at_xy(&s, -5.0, 5.0)];
         check(&mut s, json!({"tool":"add_face","vertices":gap,"edges":[[gap[0],gap[1]]]}));
         check(&mut s, json!({"tool":"add_face","vertices":gap,"faces":[0]}));
         check(&mut s, json!({"tool":"add_face","vertices":&gap[..2]}));
@@ -6870,15 +8211,19 @@ mod tests {
     }
 
     #[test]
-    fn insert_point_on_a_symmetric_form_says_where_symmetry_is_turned_off() {
+    fn insert_point_on_a_circular_form_says_where_symmetry_is_turned_off() {
         let mut s = Session::default();
-        s.execute("form.prototype.create", &json!({})).unwrap();
-        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[2,2,2],"levels":0})).unwrap();
+        s.execute("form.prototype.make_circular", &json!({"sectors":4,"axis":2})).unwrap();
         let before = s.forms_prototype.as_ref().unwrap().inspect();
-        let points = json!({"points":[{"edge":[0,1],"fraction":0.5},{"edge":[2,3],"fraction":0.5}]});
+        let (points, _, _) = insert_records(s.forms_prototype.as_ref().unwrap(), 0);
         let refusal = s.execute("form.prototype.insert_points", &points).unwrap_err().to_string();
+        assert!(refusal.contains("circular symmetry off"), "{refusal}");
         assert!(refusal.contains("Symmetry and pivot") && refusal.contains("axis null"), "{refusal}");
         assert!(!refusal.contains("2..32"), "the number of points is fine: {refusal}");
+        // Said first, also for a chain the count check would refuse.
+        let refusal = s.execute("form.prototype.insert_points", &json!({"points":[]})).unwrap_err().to_string();
+        assert!(refusal.contains("circular symmetry off"), "{refusal}");
         assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
         s.execute("form.prototype.symmetry", &json!({"axis":null})).unwrap();
         s.execute("form.prototype.insert_points", &points).unwrap();
@@ -9412,5 +10757,58 @@ mod tests {
         assert!(!state.bodies[0].body.is_surface());
         let Some(crate::doc::FeatureKind::Form { definition, .. }) = s.doc.feature(form).map(|f| &f.kind) else { panic!("Form") };
         assert!((definition.cage.points[0] - moved).len() < 1e-9, "the Form keeps the edited cage");
+    }
+
+    /// A saved and reopened Form can still be edited under later features: a hole through its own
+    /// faces and a fillet on the hole's rim follow the changed cage. Where the hole misses the
+    /// changed Form, the fillet's error names the lost edge; with the cage back, both build again.
+    #[test]
+    fn a_reopened_form_edited_under_a_hole_and_a_fillet_keeps_both_or_names_the_lost_edge() {
+        let volume = |s: &Session| {
+            assert_eq!(s.model.state().bodies.len(), 1);
+            crate::kernel::measure(&s.model.state().bodies[0].body).unwrap().volume
+        };
+        // A box Form 40 x 40 mm and this high, centred on the origin, with a hole along Z clear of
+        // its seams and the hole's upper rim filleted.
+        let build = |height: f64| {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,height],"segments":[2,2,2]})).unwrap();
+            let form = s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap()["feature"].as_u64().unwrap();
+            s.execute("solid.hole", &json!({"position":[6,4,60],"direction":[0,0,-1],"depth":200,"diameter":6})).unwrap();
+            let edges = s.execute("model.edges", &json!({"body":s.model.state().bodies[0].name})).unwrap()["edges"].as_array().unwrap().clone();
+            let rims: Vec<_> =
+                edges.iter().filter(|e| e["name"].as_str().unwrap().contains(":bore:") && e["mid"][2].as_f64().unwrap() > 0.0).collect();
+            assert_eq!(rims.len(), 1, "the bore's upper rim: {edges:?}");
+            let drilled = volume(&s);
+            s.execute("solid.fillet", &json!({"edges":[rims[0]["mid"]],"radius":1})).unwrap();
+            assert!(volume(&s) < drilled, "the fillet rounds the rim");
+            (s, form, rims[0]["name"].as_str().unwrap().to_owned())
+        };
+        let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+        let (first, form, rim) = build(20.0);
+        let before = volume(&first);
+        let mut s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design(first.doc.as_ref()).unwrap()).unwrap());
+        assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+        let edit = |s: &mut Session, change: &dyn Fn([f64; 3]) -> [f64; 3]| {
+            s.execute("form.edit", &json!({"feature":form})).unwrap();
+            let moved: Vec<_> = s.forms_prototype.as_ref().unwrap().control_positions().iter().map(|p| change([p.x, p.y, p.z])).collect();
+            s.execute("form.prototype.set_vertices", &json!({"vertices":(0..moved.len()).collect::<Vec<_>>(),"positions":moved})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        };
+        // Half as high again: the same part as one drawn 30 mm high from the start.
+        edit(&mut s, &|[x, y, z]| [x, y, 1.5 * z]);
+        assert!(errors(&s).is_empty(), "the hole and the fillet build on the edited Form: {:?}", errors(&s));
+        let (after, drawn) = (volume(&s), volume(&build(30.0).0));
+        assert!((after - drawn).abs() < 1e-6 * drawn, "{after} {drawn}");
+        // Back to 20 mm high and out from under the hole: it cuts nothing, and the fillet's edge is gone.
+        edit(&mut s, &|[x, y, z]| [x + 100.0, y, z / 1.5]);
+        let lost = errors(&s);
+        assert_eq!(lost.iter().map(|e| crate::doc::reselect_parts(e)).collect::<Vec<_>>(), [Some(("Fillet1", rim.as_str()))]);
+        let warnings: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+        assert!(warnings.iter().any(|w| w.starts_with("the hole removes no material")), "{warnings:?}");
+        // And back.
+        edit(&mut s, &|[x, y, z]| [x - 100.0, y, z]);
+        assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+        assert!((volume(&s) - before).abs() < 1e-6 * before, "{} {before}", volume(&s));
     }
 }
