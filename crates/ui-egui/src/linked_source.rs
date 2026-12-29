@@ -146,6 +146,12 @@ pub(crate) fn start_with(app: &mut SolveApp, component: u64, occurrence: Option<
 
 /// Ask where the component's design goes, then move its history there and link it.
 pub(crate) fn extract(app: &mut SolveApp, component: u64) {
+    extract_with(app, component, false);
+}
+
+/// [`extract`]; `keep` keeps the component's subcomponents here, inside the linked component (a
+/// linked subassembly).
+pub(crate) fn extract_with(app: &mut SolveApp, component: u64, keep: bool) {
     if app.file_picker_busy() || app.file_load_holds() {
         return;
     }
@@ -161,7 +167,11 @@ pub(crate) fn extract(app: &mut SolveApp, component: u64) {
         if std::path::Path::new(&path).extension().is_none() {
             path = format!("{path}.{ext}");
         }
-        if let Ok(result) = app.run("component.extract", json!({"component": component, "path": path})) {
+        let mut params = json!({"component": component, "path": path});
+        for (option, on) in insert_design_options(keep, false) {
+            params[option] = json!(on);
+        }
+        if let Ok(result) = app.run("component.extract", params) {
             report(app, &result, "ui.extract_done");
             let copies: Vec<(u64, String)> = result["copies"]
                 .as_array()
@@ -1058,6 +1068,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(folder);
     }
 
+    /// #37056: A is a 40 x 40 x 10 box from z = 30, and B is extruded from a 10 x 10 rectangle
+    /// on XY up to A's underside, so B reads A's history. Extract to File on A is off, saying
+    /// what the command says, once the check beside the window has answered. With B a box of a
+    /// given height instead, it stays on.
+    #[test]
+    fn extract_menu_is_off_when_a_later_feature_depends_on_the_component() {
+        for (extent, why) in [(json!({"to": [0, 0, 30]}), Some("Extrude2 depends on the history of A")), (json!({"distance": 30}), None)] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+            app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            app.run("sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            app.run("solid.extrude", json!({"distance": 10, "start_offset": 30, "operation": "new"})).unwrap();
+            app.run("component.activate", json!({"component": 0})).unwrap();
+            app.run("component.create", json!({"name": "B"})).unwrap();
+            app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            app.run("sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [5, 5]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            let mut extrude = extent;
+            extrude["operation"] = json!("new");
+            app.run("solid.extrude", extrude).unwrap();
+            let before = app.session.revision;
+            let target = Target::Component { id: a };
+            let find = |app: &SolveApp| context_menu::entries(app, &target).into_iter().find(|i| i.id == "ui.extractComponent").unwrap();
+            // Building the entry runs no full check: it is on until the menu's own has answered.
+            assert!(find(&app).enabled);
+            app.menu.target = target.clone();
+            app.viewport.context_menu = Some(egui::Pos2::ZERO);
+            let ctx = egui::Context::default();
+            context_menu::refresh_extract_trial(&mut app, &ctx);
+            while app.menu.extract_trial.busy() {
+                std::thread::yield_now();
+                context_menu::refresh_extract_trial(&mut app, &ctx);
+            }
+            let item = find(&app);
+            assert_eq!(item.enabled, why.is_none());
+            assert_eq!(item.tip.as_deref(), why);
+            // Asking changes nothing.
+            assert_eq!(app.session.revision, before);
+            assert!(!app.session.doc.links.contains_key(&a));
+        }
+    }
+
     #[test]
     fn extract_offers_to_link_identical_copies() {
         let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-extract-copies-ui-{}", std::process::id()));
@@ -1086,6 +1139,38 @@ mod tests {
         assert!(link_copies(&mut app, true));
         assert!(app.session.doc.components.iter().all(|c| c.id != copy));
         assert_eq!(app.session.doc.occurrences.iter().find(|o| o.id == copy_occurrence).map(|o| o.component), Some(component));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #30404: a component with a component inside it can also be extracted with that one kept in
+    /// this design. One without components has no such entry.
+    #[test]
+    fn extract_menu_offers_to_keep_the_components_of_a_component_that_has_some() {
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-extract-keep-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let outer = app.run("component.create", json!({"name": "Bracket"})).unwrap()["component"].as_u64().unwrap();
+        app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let find =
+            |app: &SolveApp, id: u64| context_menu::entries(app, &Target::Component { id }).into_iter().find(|i| i.id == "ui.extractComponentKeep");
+        assert!(find(&app, outer).is_none(), "no components inside it");
+        let inner = app.run("component.create", json!({"name": "Pin", "parent": outer})).unwrap()["component"].as_u64().unwrap();
+        app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        app.run("component.activate", json!({"component": 0})).unwrap();
+        assert!(find(&app, inner).is_none());
+        let item = find(&app, outer).unwrap();
+        assert!(item.enabled, "{:?}", item.tip);
+        let chosen = folder.join("bracket.sc").to_string_lossy().into_owned();
+        app.services.pick_save = Some(Box::new(move |_, _| {
+            let result = Some(chosen.clone());
+            Box::pin(async move { result })
+        }));
+        context_menu::run_item(&mut app, &item, egui::Pos2::ZERO);
+        crate::file_picker::tick(&mut app, &egui::Context::default());
+        assert!(app.session.doc.links[&outer].tree.as_ref().is_some_and(|tree| tree.components.len() == 1));
+        assert!(app.session.doc.components.iter().any(|c| c.name == "Pin" && app.session.doc.component_within(c.id, outer)));
+        assert!(app.status.as_ref().is_some_and(|(s, _, error)| s.contains("its own design") && !error), "{:?}", app.status);
+        assert!(find(&app, outer).is_none(), "linked already");
         let _ = std::fs::remove_dir_all(folder);
     }
 

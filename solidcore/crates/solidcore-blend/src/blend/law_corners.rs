@@ -20,6 +20,7 @@
 //! | [`has_built_law_corners`]    | `SmFilletSolver::HasBuiltLawCorners` (58d03ef)           |
 //! | [`sphere_zone`]              | `sm_SphereZone` (`SmFilletExecutive.cpp`)                |
 //! | [`curve_between`]            | `sm_CurveBetween` (`SmFilletExecutive.cpp`)              |
+//! | [`arc_between`]              | not the fork's (tangency-labs/solidcraft#29648)          |
 //!
 //! What is in: 6eecf04's trace (the law's
 //! corners, [`FilletLaw::corner_parameters`](crate::blend::fillet_standard_solver::p1::FilletLaw::corner_parameters),
@@ -35,7 +36,8 @@
 //! `SmBrep::SubdivideFaceAtDiscontinuities` and `ReplaceCurve`) and, where a corner dips or
 //! peaks, builds the round there as the union of its balls (`BuildLawCorners`, 7babe17
 //! with 62fcc82 and 58d03ef): each side its piece, the zone at a dip, the crossing at a
-//! peak (the live session's `law_corners`).
+//! peak (the live session's `law_corners`). A round past its faces is built there before it is
+//! trimmed at its creases (not the fork's, tangency-labs/solidcraft#29652).
 //!
 //! Not the fork's (#430): where each piece passes a variable round's definition gate, the
 //! pieces are rounds by their definitions, the law trimmed to each piece
@@ -50,21 +52,29 @@
 //! in length. [`sphere_zone`] takes the corner ball's centre and radius, which the fork's
 //! `sm_SphereZone` does not, and returns the zone as a [`BallPatch`] that keeps the
 //! sphere, where the fork returns a bare `SmBSplineSurface`; the net is the fork's bit for
-//! bit. The pieces are surfaces, each a round by its definition where it is one (not the
-//! fork's, whose pieces are skins, `SmBSplineSurface`; #430), so the fork's per-piece `SER`
-//! on a failed cast has no counterpart. No loop depends on input beyond the pieces and
-//! knots given.
+//! bit, but for weights outside a B-spline surface's range (#24765). The pieces are
+//! surfaces, each a round by its definition where it is one (not the fork's, whose pieces
+//! are skins, `SmBSplineSurface`; #430), so the fork's per-piece `SER` on a failed cast has
+//! no counterpart. No loop depends on input beyond the pieces and knots given.
 
+use crate::blend::fillet_corner::p3::join_with_gap;
+use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::Curve;
 use crate::error::blend::trace::defect;
 use crate::error::blend::{SolverFailure, TraceFailure};
 use crate::error::{Result, SolidError};
+use crate::eval::vec::VecExt;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::{BSplineCurve, KnotType};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData};
+use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
 use crate::surface::ball_patch::BallPatch;
+use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 
 const OP_CLASSIFY: &str = "blend::law_corners::LawCornerPieces::classify";
@@ -270,12 +280,30 @@ pub fn find_law_corner_pieces(
     kept: &mut [LawCornerPieces],
     surface: &Surface,
 ) -> Result<Option<usize>> {
+    let found = law_corner_pieces_joined_in(k, kept, surface)?;
+    if let Some(pieces) = found.and_then(|i| kept.get_mut(i)) {
+        pieces.taken = true;
+    }
+    Ok(found)
+}
+
+/// The match of [`find_law_corner_pieces`], the pieces left unmarked (not the fork's,
+/// tangency-labs/solidcraft#29652): which of `kept`, not matched yet, `surface` is joined from.
+///
+/// # Errors
+///
+/// Those of `GetKnots` and `GetDegree`.
+pub fn law_corner_pieces_joined_in(
+    k: &Kernel,
+    kept: &[LawCornerPieces],
+    surface: &Surface,
+) -> Result<Option<usize>> {
     let u_knots = net_joints(k, surface)?;
     // the fork's virtual `GetNaturalUVDomain()`: for a fillet's B-spline surface, its own
     // domain
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let tol = 1.0e-9 * (1.0 + domain.min().x.abs() + domain.max().x.abs());
-    for (i, pieces) in kept.iter_mut().enumerate() {
+    for (i, pieces) in kept.iter().enumerate() {
         if pieces.taken || pieces.joined_ends.len() < 2 {
             continue;
         }
@@ -287,7 +315,6 @@ pub fn find_law_corner_pieces(
             .take(corners)
             .all(|&end| u_knots.iter().any(|&knot| (knot - end).abs() <= tol));
         if same {
-            pieces.taken = true;
             return Ok(Some(i));
         }
     }
@@ -340,9 +367,11 @@ pub fn has_built_law_corners(kept: &[LawCornerPieces]) -> bool {
 ///
 /// # Errors
 ///
-/// `SM_ERR` where `one` and `two` coincide, an arc point inverts onto `Q`, the wedge is a
-/// half turn or more, or a weight is not positive; those of `CreateCanonical` and
-/// [`BallPatch::create`] (a centre not finite or a radius not positive).
+/// `SM_ERR` where a point is not finite (an invalid-input cause), `one` and `two` coincide,
+/// an arc point is at either pole (it inverts onto `Q`, or it is `one` and has no image),
+/// the wedge is a half turn or more, or a weight is not positive; those of
+/// `CreateCanonical` and [`BallPatch::create`] (a centre not finite or a radius not
+/// positive).
 pub fn sphere_zone(
     centre: Point3,
     radius: f64,
@@ -352,6 +381,14 @@ pub fn sphere_zone(
     on_second: Point3,
 ) -> Result<BallPatch> {
     let k2 = (two - one).dot(two - one);
+    // A NaN passes every `<=` refusal below and builds a NaN net, so a point that is not
+    // finite is refused here. `k2` finite means `one` and `two` are.
+    if !(k2.is_finite() && on_first.is_finite() && on_second.is_finite()) {
+        return Err(SolidError::blend_trace(
+            OP_ZONE,
+            TraceFailure::ZonePointNotFinite,
+        ));
+    }
     if k2 <= EFF_ZERO {
         return Err(SolidError::blend_trace(
             OP_ZONE,
@@ -360,13 +397,18 @@ pub fn sphere_zone(
             },
         ));
     }
+    // `None` for a point at `one`, the pole of the inversion: `|x - one|` is 0 (or so
+    // small that `k2` over its square overflows) and the point has no image.
     let invert = |x: Point3| {
         let d = x - one;
-        one + d * (k2 / d.dot(d))
+        let image = one + d * (k2 / d.dot(d));
+        image.is_finite().then_some(image)
     };
-    let q = invert(two);
-    let mut first = invert(on_first) - q;
-    let mut second = invert(on_second) - q;
+    let foot_at_pole = || SolidError::blend_trace(OP_ZONE, TraceFailure::ZoneFootAtPole);
+    // `two` is more than the effective zero from `one`, so its image is finite
+    let q = invert(two).ok_or_else(foot_at_pole)?;
+    let mut first = invert(on_first).ok_or_else(foot_at_pole)? - q;
+    let mut second = invert(on_second).ok_or_else(foot_at_pole)? - q;
     if first.length() <= EFF_ZERO || second.length() <= EFF_ZERO {
         return Err(SolidError::blend_trace(
             OP_ZONE,
@@ -392,12 +434,30 @@ pub fn sphere_zone(
     let d = [first, (first + second) / (1.0 + cos), second];
     let w = [1.0, (0.5 * (1.0 + cos)).sqrt(), 1.0];
     let qo = q - one;
+    // each row's weights, with `t` run `per` times faster
+    let rows = |per: f64| {
+        let rows = d.iter().zip(&w).map(move |(&di, &wi)| {
+            let dh = di * wi;
+            [wi * qo.dot(qo) / (per * per), qo.dot(dh) / per, wi]
+        });
+        rows.zip(d.iter().zip(&w))
+    };
+    // Not the fork's (#24765): the weights of a row go as the square, the first power and the
+    // zeroth power of the distance between the poles, so a ball of more than about 7 mm (or
+    // less than about 0.02 mm) has one a B-spline surface does not take. Running `t` as many
+    // times faster as the poles are far apart leaves only the angles in them. It moves no
+    // point of the net, so the zone is the same surface. Only where it is needed: the other
+    // zones keep the fork's net to the bit.
+    let taken = |weight: &f64| (WEIGHT_MIN..=WEIGHT_MAX).contains(weight);
+    let per = if rows(1.0).all(|(row, _)| row.iter().all(taken)) {
+        1.0
+    } else {
+        qo.length()
+    };
     let mut points = Vec::with_capacity(9);
     let mut weights = Vec::with_capacity(9);
-    for (&di, &wi) in d.iter().zip(&w) {
-        let dh = di * wi;
-        let den = [wi * qo.dot(qo), qo.dot(dh), wi];
-        let num = [qo * wi, dh * 0.5, Vec3::new(0.0, 0.0, 0.0)];
+    for (den, (&di, &wi)) in rows(per) {
+        let num = [qo * (wi / (per * per)), di * wi * (0.5 / per), Vec3::ZERO];
         for (&den_j, &num_j) in den.iter().zip(&num) {
             if den_j <= EFF_ZERO {
                 return Err(SolidError::blend_trace(
@@ -426,7 +486,10 @@ pub fn sphere_zone(
 }
 
 /// `sm_CurveBetween` (7babe17): a copy of `curve` running from `from` to `to` (reversed
-/// if it runs the other way), `None` when its ends are not those points within `tol`.
+/// if it runs the other way), trimming a longer crossing to those points.
+/// Returns `None` when either point is off the curve by more than `tol`, and for a closed
+/// curve unless the points are one, at its start ([`arc_between`] for two points). Under
+/// [`with_traced_crossings_only`] a longer crossing is not trimmed: it is `None`, and counted.
 ///
 /// # Errors
 ///
@@ -443,20 +506,252 @@ pub fn curve_between(
     let end = curve.evaluate_point(k, ivl.max())?;
     let forward = start.closer_than(tol, from) && end.closer_than(tol, to);
     let backward = start.closer_than(tol, to) && end.closer_than(tol, from);
-    if !forward && !backward {
+    let mut copy = curve.copy(k)?;
+    let reverse = if forward || backward {
+        !forward
+    } else if start.closer_than(tol, end) {
+        // a closed crossing runs between the points both ways round: `arc_between` says which
+        return Ok(None);
+    } else if traced_crossings_only() {
+        note_left_to_wider_search();
+        return Ok(None);
+    } else {
+        // SSI ends at the pieces' domain boundaries, which need not be the
+        // topological rail points. Invert those points on the crossing itself;
+        // never replace the crossing by a chord or move a rail to fit it.
+        let (Some(a), Some(b)) = (
+            parameter_on(k, curve, from, tol)?,
+            parameter_on(k, curve, to, tol)?,
+        ) else {
+            return Ok(None);
+        };
+        if a == b {
+            return Ok(None);
+        }
+        let mut part = Extent1d::from_min_max(a.min(b), a.max(b));
+        copy.trim(k, &mut part, TrimMode::Notify)?;
+        b < a
+    };
+    running(k, copy, reverse, from, to, tol)
+}
+
+/// The arc of the closed curve `closed` from `from` to `to` that is the corner's: of the
+/// two, the one whose middle is nearer the corner ball's sphere. A peak's sides cross
+/// beside the ball between the rail points; the other way round leads away from it.
+/// The arc over the curve's own start is joined there into one curve.
+///
+/// Returns `None` for a curve that is not closed, for rail points within `tol` of each
+/// other or farther than `tol` from the curve, and where the two middles' distances from
+/// the sphere differ by no more than `2 * tol`: each middle is known within `tol`, so
+/// such a difference does not order them.
+///
+/// # Errors
+///
+/// Those of the evaluations, the point solves, `Copy`, `Trim`, `JoinWith` and
+/// `ReverseParameterization`.
+pub fn arc_between(
+    k: &Kernel,
+    closed: &Curve,
+    from: Point3,
+    to: Point3,
+    corner: &LawCorner,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    let ivl = closed.natural_interval();
+    let seam = closed.evaluate_point(k, ivl.min())?;
+    if !seam.closer_than(tol, closed.evaluate_point(k, ivl.max())?) || from.closer_than(tol, to) {
         return Ok(None);
     }
-    let mut copy = curve.copy(k)?;
-    if !forward {
-        let natural = copy.natural_interval();
-        copy.reverse_parameterization(k, &natural)?;
+    let (Some(a), Some(b)) = (
+        parameter_on(k, closed, from, tol)?,
+        parameter_on(k, closed, to, tol)?,
+    ) else {
+        return Ok(None);
+    };
+    if a == b {
+        return Ok(None);
     }
-    Ok(Some(copy))
+    let (lo, hi) = (a.min(b), a.max(b));
+
+    // each arc's middle: between the two parameters, and half the rest of the way past `hi`
+    let mut beyond = hi + 0.5 * (ivl.length() - (hi - lo));
+    if beyond > ivl.max() {
+        beyond -= ivl.length();
+    }
+    let gap = |t: f64| -> Result<f64> {
+        let p = closed.evaluate_point(k, t)?;
+        Ok(((p - corner.centre).length() - corner.radius).abs())
+    };
+    let (direct, wrapped) = (gap(0.5 * (lo + hi))?, gap(beyond)?);
+    let over_seam = if wrapped - direct > 2.0 * tol {
+        false
+    } else if direct - wrapped > 2.0 * tol {
+        true
+    } else {
+        return Ok(None);
+    };
+
+    let piece = |start: f64, end: f64| -> Result<Curve> {
+        let mut out = closed.copy(k)?;
+        let mut part = Extent1d::from_min_max(start, end);
+        out.trim(k, &mut part, TrimMode::Notify)?;
+        Ok(out)
+    };
+    let arc = if over_seam {
+        // a rail point at the curve's start leaves nothing to join on that side of it
+        let at_seam =
+            |t: f64| -> Result<bool> { Ok(closed.evaluate_point(k, t)?.closer_than(tol, seam)) };
+        match (at_seam(hi)?, at_seam(lo)?) {
+            (false, false) => {
+                let mut upper = piece(hi, ivl.max())?;
+                let mut lower = piece(ivl.min(), lo)?;
+                join_with_gap(k, &mut upper, true, &mut lower, false, Some(tol))?;
+                upper
+            }
+            (false, true) => piece(hi, ivl.max())?,
+            (true, false) => piece(ivl.min(), lo)?,
+            (true, true) => return Ok(None),
+        }
+    } else {
+        piece(lo, hi)?
+    };
+    // the direct arc runs from `lo` to `hi`, the one over the start from `hi` to `lo`
+    running(k, arc, over_seam != (b < a), from, to, tol)
+}
+
+/// The parameter of `point` on `curve`, `None` where it is farther than `tol` from it.
+fn parameter_on(k: &Kernel, curve: &Curve, point: Point3, tol: f64) -> Result<Option<f64>> {
+    let solutions = curve.global_point_solve(
+        k,
+        &curve.natural_interval(),
+        SolverOperation::Minimize,
+        point,
+        tol,
+        SolutionRequested::Single,
+        &GlobalPointSolveOptions::<NoObject>::default(),
+    )?;
+    let Some(solution) = solutions.as_slice().first() else {
+        return Ok(None);
+    };
+    let t = solution.start.param(0)?;
+    Ok(curve
+        .evaluate_point(k, t)?
+        .closer_than(tol, point)
+        .then_some(t))
+}
+
+/// `curve`, reversed where `reverse`, if it then runs from `from` to `to` within `tol`.
+fn running(
+    k: &Kernel,
+    mut curve: Curve,
+    reverse: bool,
+    from: Point3,
+    to: Point3,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    if reverse {
+        let natural = curve.natural_interval();
+        curve.reverse_parameterization(k, &natural)?;
+    }
+    // trimming can move a parameter onto a knot beside it
+    let natural = curve.natural_interval();
+    let start = curve.evaluate_point(k, natural.min())?;
+    let end = curve.evaluate_point(k, natural.max())?;
+    Ok((start.closer_than(tol, from) && end.closer_than(tol, to)).then_some(curve))
+}
+
+// solidcore keeps its state in the `Kernel` (solidcore/AGENTS.md). These cross a retry that
+// solidcore-ops makes as a second call, which may run on another kernel, so they are kept per
+// thread, as `fillet_standard_solver::touch_circle` keeps its own for the same kind of retry. Only
+// `with_corners_after_the_trim` and `with_traced_crossings_only` set the switches, and they put them
+// back on return and on a panic; the counts only grow and are read as differences.
+std::thread_local! {
+    /// [`with_corners_after_the_trim`] is running on this thread.
+    static AFTER_THE_TRIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many times this thread built rounds at their corners before a trim
+    /// ([`rounds_built_before_the_trim`]).
+    static BEFORE_THE_TRIM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`with_traced_crossings_only`] is running on this thread.
+    static TRACED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many corners this thread refused, or took at another edge, for that switch
+    /// ([`corners_left_to_wider_search`]).
+    static LEFT_TO_WIDER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has built rounds past their faces exactly at their law's corners
+/// before the trim at the creases: a count that only grows. A caller whose blend failed with the
+/// count moved may try it again with the corners built after the trim
+/// ([`with_corners_after_the_trim`]).
+#[must_use]
+pub fn rounds_built_before_the_trim() -> u64 {
+    BEFORE_THE_TRIM.with(std::cell::Cell::get)
+}
+
+/// Count one such build ([`rounds_built_before_the_trim`]).
+pub(crate) fn note_built_before_the_trim() {
+    BEFORE_THE_TRIM.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// `f`, with the rounds past their faces it makes on this thread trimmed at their creases first
+/// and built at their law's corners after, as the rounds on their faces are, and as all were
+/// before tangency-labs/solidcraft#38014.
+pub fn with_corners_after_the_trim<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the setting before back when dropped: on return and on a panic out of `f` alike.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            AFTER_THE_TRIM.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(AFTER_THE_TRIM.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_corners_after_the_trim`] is running on this thread.
+pub(crate) fn corners_after_the_trim() -> bool {
+    AFTER_THE_TRIM.with(std::cell::Cell::get)
+}
+
+/// How many law corners this thread has left to the wider search under
+/// [`with_traced_crossings_only`]: a count that only grows. A caller whose blend failed there with
+/// the count moved may try it again without the switch.
+#[must_use]
+pub fn corners_left_to_wider_search() -> u64 {
+    LEFT_TO_WIDER.with(std::cell::Cell::get)
+}
+
+/// Count one such corner ([`corners_left_to_wider_search`]).
+pub(crate) fn note_left_to_wider_search() {
+    LEFT_TO_WIDER.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// `f`, with the peaks of its rounds' laws on this thread built only where a traced crossing of
+/// the sides starts and ends at the rail points of the first edge they share, as all were before
+/// tangency-labs/solidcraft#36858: no longer crossing trimmed to them, no arc of a closed one, no
+/// end section for one that is not traced, and no other shared edge.
+pub fn with_traced_crossings_only<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the setting before back when dropped: on return and on a panic out of `f` alike.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            TRACED_ONLY.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(TRACED_ONLY.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_traced_crossings_only`] is running on this thread.
+pub(crate) fn traced_crossings_only() -> bool {
+    TRACED_ONLY.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     /// #13790: a sphere zone whose two centers coincide is refused with a typed blend
     /// failure that keeps the `SM_ERR` status of the bare `Upstream` it replaced.
@@ -470,5 +765,104 @@ mod tests {
         );
         assert_eq!(error.sm_status(), Some(crate::error::SM_ERR));
         assert_eq!(error.upstream_status(), Some(crate::error::SM_ERR));
+    }
+
+    /// #24765: a zone is the corner ball's sphere between its two circles at any size. Its
+    /// weights went as the square of the distance between its poles, so past 10 mm between them
+    /// (a ball of about 7 mm on a square edge) or under 0.03 mm a B-spline surface did not
+    /// take them. The same corner at sizes either side of both limits: every point of the
+    /// surface is on the ball, and u turns from one circle to the other as it does at size 1.
+    #[test]
+    fn a_zone_is_made_at_any_size() {
+        // the middles of the two touch circles, `turn` radians either side of the plane that
+        // halves the edge x of the box corner y = z = 20, on the ball of 2 about (0, 18, 18)
+        let turn = 0.082_f64;
+        let across = 2.0 * det::cos(turn) * 0.5_f64.sqrt();
+        let at = |x: f64| Vec3::new(x, across, across);
+        let centre = Vec3::new(0.0, 18.0, 18.0);
+        let (one, two) = (Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 2.0, 0.0));
+        let (first, second) = (at(-2.0 * det::sin(turn)), at(2.0 * det::sin(turn)));
+        let k = Kernel::default();
+        let zone = |size: f64| {
+            let on = |p: Vec3| Point3::ZERO + (centre + p) * size;
+            let c = Point3::ZERO + centre * size;
+            let zone = sphere_zone(c, 2.0 * size, on(one), on(two), on(first), on(second));
+            (c, Surface::from(zone.unwrap()))
+        };
+        let (_, unit) = zone(1.0);
+        for size in [1e-3, 0.01, 1.0, 3.5, 3.6, 28.0, 1e3] {
+            let (c, zone) = zone(size);
+            for (u, v) in [(0.0, 0.5), (0.3, 0.2), (0.5, 0.5), (0.8, 0.9), (1.0, 0.4)] {
+                let p = zone.evaluate_point(&k, Point2::new(u, v)).unwrap();
+                let off = (p - c).length() - 2.0 * size;
+                assert!(
+                    off.abs() <= 1e-12 * size.max(1.0) * 20.0,
+                    "{size} {u} {v}: {off}"
+                );
+            }
+            // u is the turn from one circle to the other at any size
+            for u in [0.0, 0.3, 1.0] {
+                let normal = |s: &Surface, size: f64| {
+                    let p = s.evaluate_point(&k, Point2::new(u, 0.5)).unwrap();
+                    let d = (p - Point3::ZERO) / size - centre - one;
+                    let n = d.cross(two - one);
+                    n / n.length()
+                };
+                let apart = (normal(&zone, size) - normal(&unit, 1.0)).length();
+                assert!(apart < 1e-9, "{size} {u}: {apart}");
+            }
+        }
+    }
+
+    /// #35660: a foot at either pole of the zone is refused with `ZoneFootAtPole`. A foot
+    /// at `one`, the pole of the inversion, has no image: its inversion divided by zero and
+    /// the NaN passed every `<=` refusal, failing later as a bad net. A point that is not
+    /// finite is refused with `ZonePointNotFinite`, of the invalid-input class, before any
+    /// refusal it would slip past.
+    #[test]
+    fn a_zone_refuses_a_foot_at_either_pole_and_points_not_finite() {
+        // the dip corner of `solidcore/tests/wr685_law_corners.rs`, whose zone builds: the
+        // ball's centre, its two rail points and the middles of the two touch arcs
+        let centre = Point3::new(10.0, 18.0, 18.0);
+        let (one, two) = (Point3::new(10.0, 18.0, 20.0), Point3::new(10.0, 20.0, 18.0));
+        let first = Point3::new(
+            9.836_214_625_857_186,
+            19.409_463_435_357_033,
+            19.409_463_435_357_033,
+        );
+        let second = Point3::new(
+            10.163_785_374_142_813,
+            19.409_463_435_357_033,
+            19.409_463_435_357_033,
+        );
+        let zone = |on_first, on_second| sphere_zone(centre, 2.0, one, two, on_first, on_second);
+        assert!(zone(first, second).is_ok());
+
+        let foot_at_pole = SolidError::blend_trace(OP_ZONE, TraceFailure::ZoneFootAtPole);
+        for (on_first, on_second) in [(one, second), (first, one), (two, second), (first, two)] {
+            assert_eq!(
+                zone(on_first, on_second).unwrap_err(),
+                foot_at_pole,
+                "{on_first:?} {on_second:?}"
+            );
+        }
+
+        let nan = Point3::new(f64::NAN, 0.0, 0.0);
+        let not_finite = SolidError::blend_trace(OP_ZONE, TraceFailure::ZonePointNotFinite);
+        assert_eq!(not_finite.kind(), crate::error::ErrorKind::InvalidInput);
+        for points in [
+            [nan, two, first, second],
+            [one, nan, first, second],
+            [one, two, nan, second],
+            [one, two, first, nan],
+            [Point3::new(f64::INFINITY, 0.0, 0.0), two, first, second],
+        ] {
+            let [one, two, on_first, on_second] = points;
+            assert_eq!(
+                sphere_zone(centre, 2.0, one, two, on_first, on_second).unwrap_err(),
+                not_finite,
+                "{points:?}"
+            );
+        }
     }
 }

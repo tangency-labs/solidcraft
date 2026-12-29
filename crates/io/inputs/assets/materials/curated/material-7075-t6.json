@@ -1,0 +1,175 @@
+{
+  "id": "material-7075-t6",
+  "look": "appearance-aluminum-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "7075-T6",
+    "family": "metal",
+    "description": "Kaiser Aluminum typical values for rod and bar, tempers T6 and T651; the sheet is linked from Kaiser's \"Product Information\" page (https://www.kaiseraluminum.com/customers/product-information/). The designations are Kaiser's extruded (ASTM B221, AMS-QQ-A-200/11, AMS 4154, 4166, 4167, 4168, 4169) and cold finished (ASTM B211, AMS-QQ-A-225/9, AMS 4187, 4122, 4123, 4124) specifications. Kaiser is the one source.\nConstellium Extrusions Děčín prints EN minimums for extruded bars (T6, T6510, T6511), 25≤D≤125 mm: Rm 560, Rp 0.2 500, A 7. They are named here, not on the card.\nNo allowed page gave a Poisson's ratio for this alloy, so the modulus is a tensile modulus with its printed label.",
+    "designations": [
+      "Alloy 7075",
+      "ASTM B221",
+      "AMS-QQ-A-200/11",
+      "AMS 4154",
+      "AMS 4166",
+      "AMS 4167",
+      "AMS 4168",
+      "AMS 4169",
+      "ASTM B211",
+      "AMS-QQ-A-225/9",
+      "AMS 4187",
+      "AMS 4122",
+      "AMS 4123",
+      "AMS 4124"
+    ],
+    "sources": [
+      {
+        "id": "NEW-A2",
+        "title": "Kaiser Aluminum, \"Rod & Bar Alloy 7075\", KA-RBH-7075-8.10",
+        "kind": "public_reference",
+        "license": "Facts cited from Kaiser Aluminum's public page; the page is not copied or redistributed.",
+        "reference": "https://online.kaiseraluminum.com/depot/PublicProductInformation/Document/1028/Kaiser_Aluminum_7075_Rod_and_Bar.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 572000000
+        },
+        "source_id": "NEW-A2",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"TYPICAL MECHANICAL PROPERTIES\"; T6, T651; rod and bar; .500” Dia. Specimen, Ultimate"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 503000000
+        },
+        "source_id": "NEW-A2",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "kind \"Yield\" (no offset printed); T6, T651; .500” Dia. Specimen"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.11
+        },
+        "source_id": "NEW-A2",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Elongation/4D\"; T6, T651; .500” Dia. Specimen"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 150
+        },
+        "source_id": "NEW-A2",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "T6, T651; scale printed \"Brinell 500 kg 10 mm\"",
+          "method": "Brinell 500 kg 10 mm"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 71000000000
+        },
+        "source_id": "NEW-A2",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Modulus of Elasticity\"; same in the O, T6 and T73 rows"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2800
+        },
+        "source_id": "NEW-A2",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Nominal Density (68 ºF / 20 ºC)\""
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 960
+        },
+        "source_id": "NEW-A2",
+        "conditions": {
+          "temperature_k": 373.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Specific Heat (212 ºF / 100 ºC)\""
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000234,
+            0.0000234,
+            0.0000234
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-A2",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "linear, 20 ºC - 100 ºC"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            130,
+            130,
+            130
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-A2",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "T6, T651; 68 ºF / 20 ºC"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

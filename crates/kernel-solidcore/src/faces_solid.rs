@@ -5,6 +5,7 @@
 
 use solidcore_step::geom::{BSplineCurve, Curve, CurveForm, KnotSpec, Logical, Placement, Surface};
 use solidcore_step::p21::Param;
+use solidcore_step::topology::MAX_FACES;
 use solidcore_step::write::{GeomWriter, Writer};
 use solidcraft_kernel_api::faces::{self, Frame};
 
@@ -15,9 +16,10 @@ use crate::{KernelError, Result};
 ///
 /// # Errors
 /// A solid that names an edge or vertex it does not have, has a coordinate that is not finite, does
-/// not close, is too large for the round trip ([`fits_the_reader`]), that the STEP import does
+/// not close, is too large for the round trip ([`few_enough`], [`fits_the_reader`]), that the STEP import does
 /// not accept as one body, or that SMLib's check fails beyond its warnings ([`usable`]).
 pub fn solid_from_faces(solid: &faces::Solid) -> Result<Body> {
+    few_enough(solid.faces.len())?;
     let step = crate::guard("building a solid from its faces", || step_text(solid))?;
     fits_the_reader(step.len(), crate::step_max_bytes())?;
     let read = crate::step_in::step_import(&step)?;
@@ -45,6 +47,18 @@ fn usable(body: Body) -> Result<Body> {
         Err(stopped) if crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(stopped),
         _ => Ok(body),
     }
+}
+
+/// The most faces the STEP reader takes in one solid ([`MAX_FACES`]). More are refused here, before
+/// they are written out and read back, naming the limit and the way round (#36314): the reader left
+/// the whole shell out, and the refusal then spoke of a STEP import with no bodies.
+fn few_enough(faces: usize) -> Result<()> {
+    if faces <= MAX_FACES {
+        return Ok(());
+    }
+    Err(KernelError::Failed(format!(
+        "the reconstructed solid has too many faces to build ({faces} faces, at most {MAX_FACES}): reduce the mesh first (Reduce Mesh), then convert it"
+    )))
 }
 
 /// The faces written out (`bytes` of STEP text) must fit what the STEP reader takes now, `limit`

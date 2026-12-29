@@ -8,6 +8,7 @@
 //! over [`CurveEvaluate`]).
 
 mod bspline_part;
+pub(crate) mod closest_pair;
 pub mod p1;
 pub mod p2;
 pub mod p3;

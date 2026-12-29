@@ -165,6 +165,39 @@ fn body_missed_by_the_tool() {
     assert!(rel(volume(&back), 1000.0) < 1e-9 && rel(volume(&front), 1000.0) < 1e-9);
 }
 
+/// tangency-labs/solidcraft#40732: a cavity the tool passes by stays in the part whose material
+/// is round it, and the other part has no trace of it. The cube has a ball of radius 1 in its
+/// middle, inside the tool, and a box of 1 x 1 x 2 in a corner, outside it.
+#[test]
+fn body_with_cavities_the_tool_passes_by() {
+    use crate::boolean::{boolean, BooleanOp};
+    let (b, _) = cube();
+    let ball = crate::make_sphere([5.0; 3], 1.0).unwrap();
+    let hollow = boolean(b, ball, BooleanOp::Subtract).unwrap().unwrap();
+    let corner = make_box([1.0, 1.0, 4.0], [1.0, 1.0, 2.0]).unwrap();
+    let hollow = boolean(hollow, corner, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let before = hollow.counts().unwrap();
+    let pi = std::f64::consts::PI;
+    let (core, ball) = (90.0 * pi, 4.0 / 3.0 * pi);
+    let (back, front) = split_body(&hollow, &cylinder_3()).unwrap().unwrap();
+    valid("back", &back);
+    valid("front", &front);
+    assert!(rel(volume(&back), core - ball) < 1e-9, "{}", volume(&back));
+    assert!(
+        rel(volume(&front), 1000.0 - core - 2.0) < 1e-9,
+        "{}",
+        volume(&front)
+    );
+    // the core's side and two ends with the ball's face; the cube's six faces, the hole's side
+    // and the box's six
+    assert_eq!(back.counts().unwrap()[0], 4);
+    assert_eq!(front.counts().unwrap()[0], 13);
+    // the body itself is as it was
+    assert_eq!(hollow.counts().unwrap(), before);
+}
+
 #[test]
 fn bad_asks_are_refused() {
     let (b, o) = cube();
@@ -229,6 +262,27 @@ fn bad_asks_are_refused() {
     );
 }
 
+#[test]
+fn a_contact_search_refuses_a_plane_that_is_none() {
+    let (b, _) = cube();
+    for (origin, normal) in [
+        ([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [f64::INFINITY, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+    ] {
+        let refused = touch_on_plane(&b, origin, normal).err();
+        assert!(
+            matches!(refused, Some(Error::Refused { reason, .. }) if !reason.is_empty()),
+            "{origin:?} {normal:?}: {refused:?}"
+        );
+    }
+    // a box touches itself nowhere
+    assert_eq!(
+        touch_on_plane(&b, [5.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        Ok(None)
+    );
+}
+
 /// A sheet is no solid to split in two.
 #[test]
 fn a_sheet_is_not_split_into_two_bodies() {
@@ -250,6 +304,53 @@ fn body_by_a_tool_ending_inside_is_refused() {
     assert!(split_body(&b, &ends_inside).unwrap().is_none());
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
     assert!(rel(volume(&b), 1000.0) < 1e-12);
+}
+
+/// A closed B-spline tube, radius 3 about the vertical through (5, 5) (its circle nine
+/// rational points, weights 1 and √½), from z = −2 to 12, as a face tool against the cube: its
+/// ends are outside the cube, and the only sides of its box that meet the cube's inside are
+/// u = 0 and u = 1, its seam, the line through (8, 5), where the surface closes on itself.
+/// Nothing is there to continue, so the tool is as it is, not continued past no side (which
+/// the adapter would refuse for a round as not continued past its own edges).
+#[test]
+fn a_tube_meeting_the_body_only_along_its_seam_is_as_it_is() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let ring = [
+        (3.0, 0.0, 1.0),
+        (3.0, 3.0, h),
+        (0.0, 3.0, 1.0),
+        (-3.0, 3.0, h),
+        (-3.0, 0.0, 1.0),
+        (-3.0, -3.0, h),
+        (0.0, -3.0, 1.0),
+        (3.0, -3.0, h),
+        (3.0, 0.0, 1.0),
+    ];
+    // column i of the net is the ring's point i, at z = -2 and 12, weighted
+    let homogeneous = ring
+        .iter()
+        .map(|&(x, y, w)| {
+            [-2.0, 12.0]
+                .iter()
+                .map(|&z| [(5.0 + x) * w, (5.0 + y) * w, z * w, w])
+                .collect()
+        })
+        .collect();
+    let tube = Tool {
+        surface: RecordSurface::RationalSpline {
+            u_knots: vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous,
+        },
+        domain: [[0.0, 1.0], [0.0, 1.0]],
+    };
+    let (b, o) = cube();
+    assert_eq!(
+        face_tool(&tube, &b, &o, &[], true, None).unwrap(),
+        Reached::AsItIs
+    );
 }
 
 /// A tool that ends in a face of the body cuts it through all the same: the plane x = 3 with
@@ -1161,4 +1262,352 @@ fn a_faceted_body_cut_on_its_flat_top_splits() {
     // the cap's 6: 20 edges.
     assert_eq!(below.counts().unwrap(), [14, 27, 15]);
     assert_eq!(above.counts().unwrap(), [10, 20, 12]);
+}
+
+/// tangency-labs/solidcraft#35235: a cylinder exactly tangent to a box's top face cuts the box
+/// all the way through into one closed solid below and two closed wedges above that kiss along
+/// the tangent line (y = 0, z = 7). `split_body` and `split_body_by_sheet` must keep the cut
+/// regardless of the cylinder's parametric seam angle, and each separated lump must be a valid
+/// manifold solid matching the closed-form volumes; a cylinder that only kisses the top face from
+/// the outside still returns `None`.
+#[test]
+fn a_cylinder_tangent_to_a_box_top_splits_it_into_closed_solids() {
+    rig_fixes();
+    let body = make_box([0.0, -30.0, 0.0], [700.0, 60.0, 7.0]).unwrap();
+    let r = 250.0_f64;
+    let half_w = 30.0_f64;
+    let wedge_want = 700.0
+        * (r * half_w
+            - 0.5 * (half_w * (r * r - half_w * half_w).sqrt() + r * r * (half_w / r).asin()));
+    let back_want = 294_000.0 - 2.0 * wedge_want;
+    let front_want = 2.0 * wedge_want;
+
+    let check_tangent = |label: &str, back: &Body, front: &Body| {
+        valid(&format!("{label} back"), back);
+        valid(&format!("{label} front"), front);
+        assert!(back.is_manifold_solid().unwrap(), "{label} back manifold");
+        assert_eq!(back.solid_count().unwrap(), 1, "{label} back solids");
+        assert!(
+            rel(volume(back), back_want) < 1e-9,
+            "{label} back vol {} vs {back_want}",
+            volume(back)
+        );
+        assert_eq!(front.solid_count().unwrap(), 2, "{label} front solids");
+        assert!(
+            rel(volume(front), front_want) < 1e-9,
+            "{label} front vol {} vs {front_want}",
+            volume(front)
+        );
+        let (rec, _) = front.to_record().unwrap();
+        let regs = rec.material_regions();
+        assert_eq!(regs.len(), 2, "{label} front material regions");
+        for (i, &reg) in regs.iter().enumerate() {
+            let part = rec.part(&[reg]).unwrap();
+            let (lump, _) = Body::from_record(&part.brep, true).unwrap();
+            valid(&format!("{label} lump {i}"), &lump);
+            assert!(
+                lump.is_manifold_solid().unwrap(),
+                "{label} lump {i} manifold"
+            );
+            assert_eq!(lump.counts().unwrap(), [5, 9, 6], "{label} lump {i} counts");
+            assert!(
+                rel(volume(&lump), wedge_want) < 1e-9,
+                "{label} lump {i} vol {} vs {wedge_want}",
+                volume(&lump)
+            );
+        }
+    };
+
+    for (seam_deg, u_axis, v_axis) in [
+        (0, Y, Z),
+        (90, Z, [0.0, -1.0, 0.0]),
+        (180, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]),
+        (270, [0.0, 0.0, -1.0], Y),
+    ] {
+        let tool = cylinder(
+            [0.0, 0.0, -243.0],
+            u_axis,
+            v_axis,
+            r,
+            [0.0, 360.0],
+            [-10.0, 710.0],
+        );
+        let (back, front) = split_body(&body, &tool)
+            .unwrap()
+            .unwrap_or_else(|| panic!("split_body seam={seam_deg}: tangent cylinder must split"));
+        check_tangent(&format!("split_body seam={seam_deg}"), &back, &front);
+
+        // Also exercise `split_body_by_sheet` (the path Split Body uses for a sketch circle).
+        let sheet = run_on("tangent_sheet", &[("brep", &body)], |k| {
+            let tol = body.lock().tolerance();
+            let t = made(k, &tool)?;
+            Ok(sheet_on(k, t.surface, tol)?.0)
+        })
+        .map(Body::new)
+        .unwrap();
+        let (s_back, s_front) = split_body_by_sheet(&body, &sheet, &sheet.own_order(), 0)
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!("split_body_by_sheet seam={seam_deg}: tangent cylinder must split")
+            });
+        check_tangent(
+            &format!("split_body_by_sheet seam={seam_deg}"),
+            &s_back,
+            &s_front,
+        );
+    }
+
+    // A cylinder tangent to the top face from the outside does not cut the box.
+    let outside_kiss = cylinder([0.0, 0.0, 257.0], Y, Z, r, [0.0, 360.0], [-10.0, 710.0]);
+    assert!(
+        split_body(&body, &outside_kiss).unwrap().is_none(),
+        "an exterior tangent cylinder must not split the box"
+    );
+}
+
+/// A 40 x 30 x 20 block whose four corners are cubic splines 2 wide and 1.2 deep (each with
+/// its handles 0.6 of the way to the corner), placed ten metres from the origin along each
+/// axis and turned, then written to the record and read back as the app hands a body over.
+/// Split at half height, both halves are valid and each holds half the block. The check held
+/// the stored point of each spline wall's plane to 1e-12 mm (`SmSurfOfExtrusion` test #9),
+/// less than coordinates of 10,000 can carry, so halves were invalid and Split Body refused.
+#[test]
+fn a_block_with_spline_corners_splits_far_from_the_origin() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    let (w, h, high, rx, ry) = (40.0, 30.0, 20.0, 2.0, 1.2);
+    // each corner takes off 97/500 of its rx by ry box: the area between the cubic and the
+    // corner, the integral of x dy along the curve in closed form
+    let half = (w * h - 4.0 * 97.0 / 500.0 * rx * ry) * high / 2.0;
+    let o = [1e4, -1e4, 1e4];
+    let k = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+    for turn in [0.3, 0.7, 1.1, 1.5, 1.9, 2.3, 2.7, 3.1] {
+        // the frame turned by `turn` about k (Rodrigues)
+        let (c, s) = (f64::cos(turn), f64::sin(turn));
+        let rot = |v: [f64; 3]| -> [f64; 3] {
+            let kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+            let kxv = [
+                k[1] * v[2] - k[2] * v[1],
+                k[2] * v[0] - k[0] * v[2],
+                k[0] * v[1] - k[1] * v[0],
+            ];
+            std::array::from_fn(|i| v[i] * c + kxv[i] * s + k[i] * kv * (1.0 - c))
+        };
+        let (x, y, z) = (rot(X), rot(Y), rot(Z));
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| o[i] + p[0] * x[i] + p[1] * y[i] + p[2] * z[i])
+        };
+        let p = |u: f64, v: f64| at([u, v, 0.0]);
+        let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+        let toward = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * 0.6)
+        };
+        let corner = |a: [f64; 3], tip: [f64; 3], b: [f64; 3]| Curve::Nurbs {
+            degree: 3,
+            points: [a, toward(a, tip), toward(b, tip), b]
+                .iter()
+                .map(|q| [q[0], q[1], q[2], 1.0])
+                .collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let profile = [
+            line(p(rx, 0.0), p(w - rx, 0.0)),
+            corner(p(w - rx, 0.0), p(w, 0.0), p(w, ry)),
+            line(p(w, ry), p(w, h - ry)),
+            corner(p(w, h - ry), p(w, h), p(w - rx, h)),
+            line(p(w - rx, h), p(rx, h)),
+            corner(p(rx, h), p(0.0, h), p(0.0, h - ry)),
+            line(p(0.0, h - ry), p(0.0, ry)),
+            corner(p(0.0, ry), p(0.0, 0.0), p(rx, 0.0)),
+        ];
+        let made = extrude(&profile, z, high, 0.0, DraftCorner::Curvature, true).unwrap();
+        let (record, _) = made.to_record().unwrap();
+        let (b, _) = Body::from_record(&record, false).unwrap();
+        let tool = plane(
+            at([0.0, 0.0, high / 2.0]),
+            x,
+            y,
+            [-100.0, 100.0],
+            [-100.0, 100.0],
+        );
+        let (back, front) = split_body(&b, &tool)
+            .unwrap()
+            .expect("the plane cuts the block");
+        valid(&format!("back, turned {turn}"), &back);
+        valid(&format!("front, turned {turn}"), &front);
+        for part in [&back, &front] {
+            assert!(
+                rel(volume(part), half) < 1e-9,
+                "turned {turn}: {}",
+                volume(part)
+            );
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#40941: the side of a post r 20 x 40 with a bar r 5 along x at
+/// mid-height joined to it, or a hole of that size through it, split by a level plane. Where the
+/// plane only touches the bar's or the hole's rim (z = 25 above it, 15 below) the side parts into
+/// two as it does a hair higher or lower. The body's area stays.
+#[test]
+fn a_posts_side_splits_where_the_plane_touches_the_rim_of_a_bar_or_a_hole() {
+    rig_fixes();
+    let mut wrong = Vec::new();
+    let angles = [0.0_f64, 0.6131, std::f64::consts::FRAC_PI_2, 2.5];
+    let mut rows = Vec::new();
+    for hole in [false, true] {
+        for z in [15.0, 25.0] {
+            for seam in angles {
+                rows.extend(angles.map(|turned| (hole, z, seam, turned, 1.0, 0.0)));
+            }
+            // far from the origin, larger and smaller
+            for (scale, far) in [(1.0, 1000.0), (10.0, 0.0), (0.1, 0.0)] {
+                rows.push((hole, z, 0.6131, 0.6131, scale, far));
+            }
+        }
+    }
+    for (hole, z, seam, turned, scale, far) in rows {
+        let row = format!("hole {hole} z {z} seam {seam} turned {turned} x{scale} at {far}");
+        match post_side_split(hole, [20.0, 5.0], 0.0, z, [seam, turned], scale, far) {
+            Ok((1, rel)) if rel < 1e-9 => {}
+            other => wrong.push(format!("{row}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Splits the side of a post of radius `radii[0]` and height 40, its axis at (`far`, `far`),
+/// with a bar of radius `radii[1]` along x at (`y`, 20) joined to it, or a hole there, by the
+/// plane at height `z`: the faces gained and the area's relative change, or the refusal. The
+/// seams lie at `seams` from y (the bar's) and from x (the post's); all is `scale` times as large.
+fn post_side_split(
+    hole: bool,
+    radii: [f64; 2],
+    y: f64,
+    z: f64,
+    seams: [f64; 2],
+    scale: f64,
+    far: f64,
+) -> std::result::Result<(usize, f64), String> {
+    let post = crate::make_cylinder([0.0; 3], radii[0] * scale, 40.0 * scale).unwrap();
+    let (s, c) = seams[1].sin_cos();
+    let at = far * scale;
+    let turn = [
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [at, at, 0.0, 1.0],
+    ];
+    post.transform(&turn).unwrap();
+    let reach = 1.5 * radii[0];
+    let (from, length) = if hole {
+        (-reach, 2.0 * reach)
+    } else {
+        (0.0, reach)
+    };
+    let bar = crate::make_cylinder([0.0; 3], radii[1] * scale, length * scale).unwrap();
+    let (s, c) = seams[0].sin_cos();
+    let along_x = [
+        [0.0, c, s, 0.0],
+        [0.0, -s, c, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [at + from * scale, at + y * scale, 20.0 * scale, 1.0],
+    ];
+    bar.transform(&along_x).unwrap();
+    let op = if hole {
+        crate::BooleanOp::Subtract
+    } else {
+        crate::BooleanOp::Union
+    };
+    let b = crate::boolean::boolean(post, bar, op)
+        .map_err(|e| format!("part: {e}"))?
+        .ok_or("no part")?;
+    let o = kernel_order(&b);
+    let faces = o.faces.len();
+    let whole = area(&b);
+    let reach = [-2.0 * radii[0] * scale, 2.0 * radii[0] * scale];
+    let level = |z: f64| plane([at, at, z * scale], X, Y, reach, reach);
+    // the side is the one face a plane near the foot parts
+    let side = (0..faces)
+        .find(|&f| {
+            matches!(split_faces(&b, &o, &[f], &[level(2.0)]),
+                Ok(Some((r, _))) if kernel_order(&r).faces.len() > faces)
+        })
+        .ok_or("no side")?;
+    let (r, _) = split_faces(&b, &o, &[side], &[level(z)])
+        .map_err(|e| e.to_string())?
+        .ok_or("not cut")?;
+    let report = r.check(crate::CheckLevel::All).unwrap();
+    if !report.is_valid() {
+        return Err(report.text);
+    }
+    Ok((kernel_order(&r).faces.len() - faces, rel(area(&r), whole)))
+}
+
+/// A cubic spline sheet over `[0, 1]^2`, its rows of control points at (x, z), straight along y
+/// from 0 to 10, the first row's inner points `waver` to both sides along x.
+fn cubic_sheet(rows: [[f64; 2]; 4], waver: f64) -> Tool {
+    let bezier = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let mut points: Vec<Vec<[f64; 3]>> = rows
+        .iter()
+        .map(|[x, z]| {
+            (0..4)
+                .map(|j| [*x, f64::from(j) * 10.0 / 3.0, *z])
+                .collect()
+        })
+        .collect();
+    points[0][1][0] += waver;
+    points[0][2][0] -= waver;
+    Tool {
+        surface: RecordSurface::Spline {
+            u_knots: bezier.clone(),
+            v_knots: bezier,
+            points,
+        },
+        domain: [[0.0, 1.0]; 2],
+    }
+}
+
+/// A sheet from one edge of the cube to the edge across from it, a fit's error off the first,
+/// is put on it; over a part of its box it is left alone, as what came back would cover it all
+/// (solidcraft#41734).
+#[test]
+fn a_tool_is_fitted_over_its_whole_box_only() {
+    let (c, _) = cube();
+    let mut tool = cubic_sheet([[0.0, 10.0], [3.0, 7.0], [6.0, 4.0], [10.0, 0.0]], 1e-3);
+    let made = fitted_tool(&tool, &c, 5e-3).unwrap().expect("a hair off");
+    let RecordSurface::Spline { points, .. } = &made.surface else {
+        panic!("a spline")
+    };
+    let side: Vec<_> = points[0].iter().collect();
+    assert!(
+        side.iter()
+            .all(|p| p[0].abs() < 1e-6 && (p[2] - 10.0).abs() < 1e-6),
+        "{side:?}"
+    );
+    for part in [[[0.25, 0.75], [0.0, 1.0]], [[0.0, 1.0], [0.0, 0.5]]] {
+        tool.domain = part;
+        assert!(fitted_tool(&tool, &c, 5e-3).unwrap().is_none(), "{part:?}");
+    }
+}
+
+/// A sheet that starts at a sharp edge and first runs a hair out of it is past both walls there:
+/// put behind one it is past the other again, so it is left alone (solidcraft#41734). At one
+/// wall only it is kept behind it.
+#[test]
+fn a_tool_past_both_walls_of_a_sharp_edge_is_not_fitted() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let tip = [[0.0, 0.0, 0.0], [20.0, 0.0, 3.5], [20.0, 0.0, -3.5]];
+    let lines: Vec<Curve> = (0..3)
+        .map(|i| Curve::Line {
+            start: tip[i],
+            end: tip[(i + 1) % 3],
+        })
+        .collect();
+    let up = [0.0, 1.0, 0.0];
+    let wedge = extrude(&lines, up, 10.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let out = cubic_sheet([[0.0, 0.0], [-1e-3, 0.0], [5.0, 0.0], [12.0, 0.0]], 0.0);
+    assert!(fitted_tool(&out, &wedge, 1e-3).unwrap().is_none());
+    let one = cubic_sheet([[0.0, 0.0], [1e-3, 4e-4], [5.0, 0.0], [12.0, 0.0]], 0.0);
+    assert!(fitted_tool(&one, &wedge, 1e-3).unwrap().is_some());
 }

@@ -221,9 +221,9 @@ fn text_is_its_outlines_filled_black_nonzero() {
 #[test]
 fn symbols_and_a_right_to_left_line_are_written() {
     use solidcraft_sketch::{TextStyle, paper_text};
-    for line in ["Ø12 ±0.1 30°", "קו 12"] {
+    for line in ["⌀12 ±0.1 30°", "קו 12"] {
         let (runs, fonts) = paper_text(line, None, "", p(20.0, 30.0), 3.5, 0.0, &TextStyle::default()).unwrap().unwrap();
-        let loops: usize = runs.iter().map(|r| r.outlines(&fonts[0]).count()).sum();
+        let loops: usize = runs.iter().map(|r| r.outlines(fonts.iter().find(|f| f.id == r.font).unwrap()).count()).sum();
         let count = runs.len();
         let scene = Scene { fonts, ..sheet(runs.into_iter().map(Item::Text).collect()) };
         let (text, _) = svg(&scene);
@@ -621,6 +621,7 @@ fn weld_identification_keeps_the_shared_svg_dash_pattern() {
     // as much longer, so the pattern written is [2.2, 0.8] from 0.6.
     assert!(text.contains("stroke-dasharray=\"2.2 0.8\""), "{text}");
     assert!(text.contains("stroke-dashoffset=\"0.6\""), "{text}");
-    // (0.6 of the 1 mm lettering over the reference line, the foot of a sheet 297 high)
+    // The line stands IDENTIFICATION_GAP (0.6) lettering heights (1 mm) off the reference line
+    // (727f85f7415b: close beside it), so on the 297 mm sheet at 297 - 0.6 = 296.4.
     assert!(text.contains("M0 296.4L7 296.4"), "{text}");
 }
