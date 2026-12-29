@@ -15909,3 +15909,142 @@ fn repainting_the_other_side_of_a_seam_replaces_the_whole_quarters_colour() {
     let quarter = std::f64::consts::PI * 3.0 * 11.5;
     assert!((painted - quarter).abs() < 1e-3, "expected full painted quarter {quarter:.6} mm^2, got {painted:.6} mm^2");
 }
+
+/// The design file `bytes` with the list of its saved model changed.
+fn with_manifest(bytes: &[u8], change: impl Fn(&mut Value)) -> Vec<u8> {
+    let mut from = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut to = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..from.len() {
+        let mut entry = from.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+            change(&mut manifest);
+            data = serde_json::to_vec(&manifest).unwrap();
+        }
+        let options = zip::write::SimpleFileOptions::default().compression_method(entry.compression());
+        to.start_file(name, options).unwrap();
+        std::io::Write::write_all(&mut to, &data).unwrap();
+    }
+    to.finish().unwrap().into_inner()
+}
+
+/// Every mix of what a saved model's version is named by: a wall along a direction of its own, a drafted
+/// wall, a wall as a body of its own, and a thickness that varies. Each is a design with a feature for each
+/// thing it has (and a plain wall), written to a file and read back.
+///
+/// By hand, over a 40 x 40 x 5 plate and from a sketch 10 above it, 20 long and 2 thick: a plain or separate
+/// wall is `20 * 2 * 10 = 400`, a drafted one `20 * 10 * (2 + 10 tan 2°)`, one along (0, 3, -4) `20 * 2 * 12.5
+/// = 500`, and a 20 x 20 sheet rising from 1 to 3 is 800.
+#[test]
+fn every_mix_a_saved_model_is_named_by_is_written_and_read_back() {
+    let mut names = Vec::new();
+    for mix in 0..16_u8 {
+        let [leans, drafted, apart, varies] = [8, 4, 2, 1].map(|bit| mix & bit != 0);
+        let what = format!("leans {leans}, drafted {drafted}, apart {apart}, varies {varies}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":10,"name":"R"}));
+        for (id, y) in [("plain", 4), ("drafted", 11), ("apart", 18), ("leans", 25)] {
+            run(&mut s, "sketch.line", json!({"points":[[10,y],[30,y]],"ids":[id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let wall = |curve: &str| json!({"sketch":"R","curves":[curve],"direction":"normal","thickness":2});
+        run(&mut s, "solid.rib", wall("plain"));
+        let mut base = 8000.0 + 400.0;
+        let mut others = Vec::new();
+        if drafted {
+            let mut p = wall("drafted");
+            p["draft"] = json!("2 deg");
+            run(&mut s, "solid.rib", p);
+            base += 200.0 * (2.0 + 10.0 * 2.0_f64.to_radians().det_tan());
+        }
+        if leans {
+            let mut p = wall("leans");
+            p["direction"] = json!("custom");
+            p["growth"] = json!([0, 3, -4]);
+            run(&mut s, "solid.rib", p);
+            base += 500.0;
+        }
+        if apart {
+            let mut p = wall("apart");
+            p["operation"] = json!("new");
+            p["body_name"] = json!("Apart");
+            run(&mut s, "solid.rib", p);
+            others.push(("Apart", 400.0));
+        }
+        if varies {
+            run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0":[100,0],"p1":[120,20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch":"S","body_name":"Sheet"}));
+            let sizes = json!({"sizes":[{"at":[100,0,0],"size":1},{"at":[120,0,0],"size":3}]});
+            run(&mut s, "surface.thicken", json!({"bodies":["Sheet"],"thickness":sizes,"body_name":"Wedge"}));
+            others.push(("Wedge", 800.0));
+        }
+        // the design's bodies, their volumes as by hand and what else a file must give back of them
+        let state = |s: &Session, when: &str| -> Vec<(String, usize, usize, f64)> {
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}, {when}: {:?}", s.model.results);
+            for (name, volume) in std::iter::once(("Base", base)).chain(others.iter().copied()) {
+                let got = body_volume(s, name);
+                assert!(rel(got, volume) < 1e-7, "{what}, {when}, {name}: {got} for {volume}");
+            }
+            let bodies = &s.model.state().bodies;
+            bodies.iter().map(|b| (b.name.clone(), b.body.face_count(), b.body.edge_count(), body_volume(s, &b.name))).collect()
+        };
+        let made = state(&s, "as made");
+
+        let saved = s.model.saved(&s.doc).unwrap();
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+        let name = manifest["format"].as_str().unwrap().to_string();
+
+        // read back from the file: the design, and the model kept with it, as another build takes it
+        let kept = solidcraft_io::read_design_with_model(&bytes).unwrap().1;
+        assert!(kept.is_some_and(|kept| solidcraft_doc::Model::adopt(&s.doc, &kept).is_ok()), "{what}: {name}, by the same build");
+        let elsewhere = with_manifest(&bytes, |m| m["evaluation"] = json!("another build"));
+        let (doc, model) = solidcraft_io::read_design_with_stale_model(&elsewhere).unwrap_or_else(|| panic!("{what}: {name} isn't read back"));
+        assert_eq!(doc.to_json(), s.doc.to_json(), "{what}");
+        // (a file doesn't keep how long each feature took)
+        let mut records = saved.records.clone();
+        for f in records["features"].as_array_mut().unwrap() {
+            f["ms"] = json!(0.0);
+        }
+        assert_eq!(model.records, records, "{what}");
+        let taken = solidcraft_doc::Model::adopt_from_another_build(&doc, &model).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let read = Session { doc: std::sync::Arc::new(doc), model: taken, ..Session::default() };
+        assert_eq!(state(&read, "read back"), made, "{what}");
+        // and by the command, from a file on the disk, where it is rebuilt and compared
+        let dir = std::env::temp_dir().join(format!("solidcraft-mix-{}-{mix}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mix.sc");
+        std::fs::write(&path, &elsewhere).unwrap();
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let said = opened.settle_recheck(true).join(" ");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!said.contains("came out differently"), "{what}: {said}");
+        let mut again = state(&opened, "opened");
+        for (now, was) in again.iter_mut().zip(&made) {
+            assert!(rel(now.3, was.3) < 1e-12, "{what}: {now:?} for {was:?}");
+            now.3 = was.3;
+        }
+        assert_eq!(again, made, "{what}");
+        names.push((name, bytes));
+    }
+    // a file that has a mix under another mix's name isn't read
+    for (k, (name, bytes)) in names.iter().enumerate() {
+        for (l, (other, _)) in names.iter().enumerate() {
+            assert_eq!(k == l, name == other, "{name} and {other}");
+            let renamed = with_manifest(bytes, |m| {
+                m["evaluation"] = json!("another build");
+                m["format"] = json!(other);
+            });
+            assert_eq!(solidcraft_io::read_design_with_stale_model(&renamed).is_some(), k == l, "{name} under the name {other}");
+        }
+    }
+    assert_eq!(names.len(), 16);
+}
