@@ -72,7 +72,11 @@ pub struct BlendQuadric {
     /// read at, and its radius there (below 0 past the apex, for an offset). A cone of half-angle
     /// `a` has its apex `r / tan a` from where it is `r` wide: 2.3e10 mm for a rod of radius 25
     /// leaning 1.1e-9, whose coordinates hold 4e-6 mm at best. Where the cone is read near a
-    /// station, it is read from here. `None` for the other kinds and a cone given by its apex.
+    /// station, it is read from here. `None` for the other kinds and for a cone read from its apex:
+    /// one given by it, and every cone of a real taper ([`narrow_or_far`]), whose rounds keep the
+    /// last digits they had. Read from its level such a wall differs in the last digits only, but the
+    /// curve two of its rounds meet in is traced with other stations, and what builds on that curve
+    /// can change with them.
     pub level: Option<(Point3, f64)>,
 }
 
@@ -256,9 +260,12 @@ fn quadric_of_surface(k: &Kernel, surface: &Surface, uv: Point2, tol: f64) -> Re
             q.point = c.origin + z * (-r0 / tan_b);
             q.dir = if tan_b > 0.0 { z } else { -z };
             q.angle = det::atan(tan_b.abs());
-            // from the cone's own frame, not back from the apex
+            // from the cone's own frame, not back from an apex too far to be read from
             let up = (p - c.origin).dot(z);
-            q.level = Some((c.origin + z * up, (r0 + tan_b * up).abs()));
+            let wide = (r0 + tan_b * up).abs();
+            if narrow_or_far(wide, q.angle, tol) {
+                q.level = Some((c.origin + z * up, wide));
+            }
         }
         // the nappe the surface point is on
         if q.kind == QuadricKind::Cone && (p - q.point).dot(q.dir) < 0.0 {
@@ -874,6 +881,15 @@ pub fn lines_meet(p0: Point3, d0: Vec3, p1: Point3, d1: Vec3, tol: f64) -> Optio
 /// Not in the fork (solidcraft#39425): the sine two directions meant to be one can be read apart by,
 /// a few units in the last place of their components.
 const SAME_DIRECTION: f64 = 8.0 * f64::EPSILON;
+
+/// Not in the fork (solidcraft#39425): whether a cone of half-angle `angle`, `wide` in radius where
+/// it is read, is not judged from its apex ([`coaxial_reach`]): over its diameter its wall leans by
+/// no more than `tol`, or the apex is so far off that `tol` over the way there is less than two
+/// directions meant to be one can be read apart by.
+fn narrow_or_far(wide: f64, angle: f64, tol: f64) -> bool {
+    let sin = det::sin(angle);
+    2.0 * wide * sin <= tol || wide * SAME_DIRECTION >= tol * sin
+}
 
 /// Not in the fork (solidcraft#39425): the reach [`coaxial`] decides the axis of a round between
 /// `a` and `b` over, a ball of radius `ball` rolling at `at`: how far `at` lies from the quadrics'

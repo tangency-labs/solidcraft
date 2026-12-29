@@ -11,10 +11,12 @@ use serde_json::{Value, json};
 use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
-use super::component_link::{ComponentRef, component_key, require};
+use super::component_link::{ComponentList, ComponentRef, component_key, require};
 use super::edit::FailingFeature;
-use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, StringList, not_blank_pattern, present};
-use crate::cmd::{MirrorAs, mirror_as_form, mirror_symmetry_form};
+use super::types::{
+    AngleExpr, Direction3, IdOrName, LengthExpr, Move3, PatternAxis, Point3, PointExpr3, StringList, not_blank_pattern, picked_at, present,
+};
+use crate::cmd::{AboutForm, MirrorAs, about_form, mirror_as_form, mirror_symmetry_form};
 use crate::params;
 
 /// Edit a linked component's design in place. In the app window: open the design it links in a
@@ -576,6 +578,12 @@ fn component_required(schema: &mut Schema) {
     require(schema, "component");
 }
 
+/// `component` or `components`, not both.
+fn component_or_components(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["component"]}, {"required": ["components"]}]));
+    schema.insert("not".into(), json!({"required": ["component", "components"]}));
+}
+
 /// Make a new component, in the active component unless `parent` says another, and make it the
 /// active one unless `activate` is false. The design's first part is grounded; the others are
 /// not. Bodies are not moved here (`component.move_bodies`, `component.from_bodies`).
@@ -762,7 +770,7 @@ pub struct ActivateParams(pub ActivateKeys);
 impl<'de> Deserialize<'de> for ActivateParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
-        let keys: ActivateKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        let keys: ActivateKeys = super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))?;
         if keys.path.is_some() && keys.occurrence.is_none() {
             return Err(D::Error::custom(whole("`occurrence` must be an id or name")));
         }
@@ -825,7 +833,7 @@ impl<'de> Deserialize<'de> for ListParams {
         {
             keys.remove("bodies");
         }
-        serde_path_to_error::deserialize(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -963,11 +971,63 @@ pub struct ListResult {
     pub param_warnings: Vec<String>,
 }
 
-/// `about`, a point in mm or `null`, with the handler's message for anything else.
-fn about<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Point3>, D::Error> {
-    match Value::deserialize(d)? {
-        Value::Null => Ok(None),
-        v => params::vec3(&v).map(|p| Some(Point3(p))).ok_or_else(|| D::Error::custom(whole("`about` must be a point [x, y, z] in mm"))),
+/// `about` as `cmd::component::inertia_about` reads it, with its message for anything else.
+fn about<'de, D: Deserializer<'de>>(d: D) -> Result<Option<About>, D::Error> {
+    About::deserialize(d).map(|about| Some(about).filter(|about| !about.0.is_null()))
+}
+
+/// What the properties commands take the moment of inertia about: a point, `{point: …}` or
+/// `{axis: …}`. Kept as given, for the handler: whether a pick finds an edge, face or vertex, or
+/// a name a construction axis or point, needs the design.
+#[derive(Clone, Debug, PartialEq)]
+pub struct About(pub Value);
+
+impl<'de> Deserialize<'de> for About {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if let Some(AboutForm::Axis(axis)) = about_form(&v).map_err(|why| D::Error::custom(whole(why)))? {
+            PatternAxis::deserialize(axis).map_err(D::Error::custom)?;
+        }
+        Ok(About(v))
+    }
+}
+
+impl JsonSchema for About {
+    fn schema_name() -> Cow<'static, str> {
+        "InertiaAboutParam".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<Point3>();
+        let axis = generator.subschema_for::<PatternAxis>();
+        json_schema!({
+            "description": "A point in mm, {\"point\": …} or {\"axis\": …}. A picked vertex, edge or face is a point on it in world mm; `body` beside it, the body's name as the view shows it (\"Block (Block:2)\"), says which placement of a part is meant.",
+            "anyOf": [
+                point,
+                {"type": "object", "properties": {"axis": axis}, "required": ["axis"], "additionalProperties": false},
+                {
+                    "type": "object",
+                    "properties": {
+                        "point": {
+                            "description": "A vertex ({\"vertex\": [x, y, z]}, or as saved), a construction point ({\"construct_point\": name}, its name, or as saved), a component origin's point, or a point in mm.",
+                            "anyOf": [
+                                point,
+                                {"type": "string"},
+                                picked_at("vertex", &point),
+                                picked_at("point", &point),
+                                {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "not": {"required": ["type"]}},
+                                {
+                                    "type": "object",
+                                    "properties": {"type": {"enum": ["point", "origin", "vertex", "construct_point", "datum"]}},
+                                    "required": ["type"]
+                                }
+                            ]
+                        }
+                    },
+                    "required": ["point"],
+                    "additionalProperties": false
+                }
+            ]
+        })
     }
 }
 
@@ -986,10 +1046,10 @@ pub struct PropertiesParams {
     #[serde(default, deserialize_with = "descendants_flag", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub descendants: Option<bool>,
-    /// A point in mm, also given the total inertia about it (`total.inertia_about`).
+    /// A point or an axis to give the total moment of inertia about too (`total.inertia_about`).
     #[serde(default, deserialize_with = "about", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<Point3>")]
-    pub about: Option<Point3>,
+    #[schemars(with = "Option<About>")]
+    pub about: Option<About>,
 }
 
 /// A body's box, in world coordinates (mm).
@@ -1026,14 +1086,36 @@ pub struct BodyProperties {
     pub bbox: BoundingBox,
 }
 
-/// The inertia about the point `about` asked for.
+/// The line `about` named, in world coordinates.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct InertiaAbout {
-    /// The point, in mm.
+pub struct AboutAxis {
+    /// A point on it, in mm.
     #[schemars(with = "[f64; 3]")]
-    pub point: Vec3,
-    /// The total inertia tensor about it (g·mm²); null when it is not known.
-    pub inertia_g_mm2: Option<[[f64; 3]; 3]>,
+    pub origin: Vec3,
+    /// A unit vector along it.
+    #[schemars(with = "[f64; 3]")]
+    pub direction: Vec3,
+}
+
+/// The inertia about the point or the axis `about` asked for.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum InertiaAbout {
+    Point {
+        /// The point, in mm.
+        #[schemars(with = "[f64; 3]")]
+        point: Vec3,
+        /// The total inertia tensor about it, in world axes (g·mm²); null when it is not known.
+        inertia_g_mm2: Option<[[f64; 3]; 3]>,
+    },
+    Axis {
+        axis: AboutAxis,
+        /// The total moment of inertia about it (g·mm²), the same whichever way it points; null
+        /// when it is not known.
+        moment_g_mm2: Option<f64>,
+        /// How far from it the whole mass would sit for the same moment: √(moment / mass), in mm.
+        radius_of_gyration_mm: Option<f64>,
+    },
 }
 
 /// The totals of a physical-properties measurement, over the closed bodies unless said.
@@ -1073,7 +1155,7 @@ pub struct TotalProperties {
     pub faces: usize,
     pub edges: usize,
     pub vertices: usize,
-    /// With `about`: the inertia about that point.
+    /// With `about`: the inertia about that point or axis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inertia_about: Option<InertiaAbout>,
 }
@@ -1193,23 +1275,29 @@ pub struct RenameResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Delete a component with its subcomponents, placements and features. Refused for the design
-/// itself, and for a tree that supplies a body transfer recorded outside it. Features outside it
-/// that fail without it stay and are named in `failing`.
+/// Delete a component, or several together, with their subcomponents, placements and features, as
+/// one undo step. Refused for the design itself, and for a tree that supplies a body transfer
+/// recorded outside it. Features outside them that fail without them stay and are named in
+/// `failing`.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = component_required)]
+#[schemars(deny_unknown_fields, transform = component_or_components)]
 pub struct DeleteParams {
-    // Optional in the type and required in the schema (`component_required`).
-    /// The component, by id or name.
+    // Both optional in the type, one required in the schema (`component_or_components`).
+    /// One component, by id or name. Not with `components`.
     #[serde(default, deserialize_with = "component", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ComponentRef")]
     pub component: Option<ComponentRef>,
+    /// Several components, by id or name, deleted together: the design is computed once after the
+    /// last, where a call for each computes it every time. Not with `component`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentList")]
+    pub components: Option<ComponentList>,
 }
 
 /// What `component.delete` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DeleteResult {
-    /// The components removed, by id: it and everything inside it.
+    /// The components removed, by id: those asked for and everything inside them.
     pub deleted: Vec<u64>,
     /// The features that were inside them, by id.
     pub features: Vec<u64>,
@@ -1365,13 +1453,13 @@ fn only(value: &Value, keys: &[&str]) -> Value {
 /// handler reads them in, so the first refusal is the handler's), then from all of it.
 fn staged<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<K, E> {
     read_stages::<K, E>(value, stages)?;
-    serde_path_to_error::deserialize(value).map_err(|e| E::custom(located(&e)))
+    super::path_de::deserialize_value(value).map_err(|e| E::custom(located(&e)))
 }
 
 /// What [`staged`] reads first: just the keys of each of `stages` in turn, for the first refusal.
 fn read_stages<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<(), E> {
     for stage in stages {
-        serde_path_to_error::deserialize::<_, K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
+        super::path_de::deserialize_value::<K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
     }
     Ok(())
 }
@@ -1810,6 +1898,13 @@ pub struct CapturePositionResult {
     /// The timeline feature created, when at least one move or joint was captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature: Option<u64>,
+    /// The occurrences whose move was not kept, by name: the joints put them back where they hold
+    /// them. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverted: Vec<String>,
+    /// With `reverted`: what to change instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1953,9 +2048,32 @@ pub struct CopyResult {
     pub occurrence: u64,
     /// The component it places, by id.
     pub component: u64,
+    /// When a Combine had used up a body of the part, tools not kept: the new placement places a
+    /// copy of the part of its own instead (then `occurrence` and `component` are the copy's), and
+    /// why. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub independent: Vec<IndependentPlacement>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A part placed again after a Combine used up one of its bodies, tools not kept. Placed again,
+/// the part would lose that body at every placement, and the Combine refuses that. So the new
+/// placements place a copy of the part of its own, made as Paste New makes it: the part as it is
+/// shown, without that body, unlinked from it. The Combine keeps the placement it used.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IndependentPlacement {
+    /// The part placed again.
+    pub part: String,
+    /// The copy of its own that the new placements place, unlinked from `part`.
+    pub copy: String,
+    /// The copy, by component id.
+    pub component: u64,
+    /// The Combine that used up a body of `part`.
+    pub combine: String,
+    /// The body it used up.
+    pub body: String,
 }
 
 /// Paste New: an independent copy of a component, with its nested components, features, bodies,
@@ -2234,7 +2352,8 @@ pub struct MoveResult {
     /// `transform` is where it is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reverted: bool,
-    /// With `reverted`: the joint that holds it and what to change instead.
+    /// With `reverted`, or for a pending move that the joints will not keep: the joint that holds the
+    /// occurrence and what to change instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     /// When `angle` or `to.angle` was a plain number: that it was read as radians, the turn in
@@ -2406,10 +2525,10 @@ pub struct OccurrencePropertiesParams {
     #[serde(default, deserialize_with = "descendants_flag", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub descendants: Option<bool>,
-    /// A point in mm, also given the total inertia about it (`total.inertia_about`).
+    /// A point or an axis to give the total moment of inertia about too (`total.inertia_about`).
     #[serde(default, deserialize_with = "about", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<Point3>")]
-    pub about: Option<Point3>,
+    #[schemars(with = "Option<About>")]
+    pub about: Option<About>,
     /// Other placements measured together with this one (at most 256), each as occurrence ids
     /// from the top of the design: `bodies` and `total` then cover them all, and `placements`
     /// has a row for each. A placement inside another of them is refused.
@@ -2685,6 +2804,11 @@ pub struct MirrorComponentsResult {
     pub occurrences: Vec<u64>,
     /// Each one with what it mirrors and how.
     pub mirrored: Vec<MirroredOccurrence>,
+    /// Each part a Combine had used up a body of, tools not kept: its new placements place a copy
+    /// of it of its own instead, as `occurrence.copy` does (`mirrored` names that copy's). Left out
+    /// when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub independent: Vec<IndependentPlacement>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2820,8 +2944,17 @@ pub struct BodyMassParams {
     pub component: Option<IdOrName>,
     /// `false` leaves the bodies out of the mass: they add no mass, centre of mass or inertia to
     /// physical properties, the bill of materials' weight or a physics export, and are still
-    /// drawn and exported as geometry. `true` counts them again.
-    pub include: bool,
+    /// drawn and exported as geometry. `true` counts them again. Give this, `mass` or both.
+    #[serde(default)]
+    pub include: Option<bool>,
+    /// The mass the body weighs, in kg, in place of its volume times its material's density, in
+    /// physical properties, the bill of materials, the joint tools and every export: its centre
+    /// of mass stays its shape's and its inertia scales with the mass; it keeps its material and
+    /// look. One `body` only; `null` takes the given mass off (any bodies), so it weighs what its
+    /// material says again. Above 0, at most 1e9. A body of a linked design has the mass given in
+    /// that design until this command sets the body here.
+    #[serde(default)]
+    pub mass: Option<f64>,
 }
 
 /// What `body.mass` returns.
@@ -2831,6 +2964,9 @@ pub struct BodyMassResult {
     pub bodies: Vec<String>,
     /// Whether they now add their mass.
     pub include: bool,
+    /// The mass the body is now given, in kg; left out when it weighs what its material says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass: Option<f64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

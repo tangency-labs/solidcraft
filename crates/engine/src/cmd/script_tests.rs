@@ -467,6 +467,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
     run(&mut s, "weld.create", weld);
     run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}));
     run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
+    run(&mut s, "material.contact", json!({"material": "Steel", "static_friction": 0.8, "dynamic_friction": 0.6}));
     run(&mut s, "body.edge_lines", json!({"body": "Body1", "show": false}));
     let mut camera = solidcraft_viewport::Camera::default();
     camera.set_view(solidcraft_viewport::StandardView::Right);
@@ -505,6 +506,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
         "named selections",
         "spur gear settings (gear.edit)",
         "collision shapes",
+        "material contact properties (material.contact)",
         "edge display of bodies (body.edge_lines, body.triangle_edges)",
         "construction plane sizes",
         "the design's Front and Top",
@@ -537,6 +539,7 @@ fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
     for (command, params, what) in [
         ("appearance.identification_color", json!({"body": "Block", "color": "#ff0000"}), "identification colours"),
         ("body.mass", json!({"body": "Block", "include": false}), "bodies excluded from mass"),
+        ("body.mass", json!({"body": "Block", "mass": 0.25}), "masses given to bodies"),
         ("component.physical_override", json!({"component": "Arm", "mass": 2.5}), "component mass overrides"),
         ("joint.dynamics", json!({"joint": "Pivot", "index": 1, "damping": 0.5}), "joint dynamics"),
         ("occurrence.bom_type", json!({"occurrence": "Arm:1", "bom_type": "reference"}), "BOM types of placed parts"),
@@ -1232,6 +1235,32 @@ fn a_joint_made_as_an_assembly_constraint_is_refused() {
     );
     let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
     assert!(e.contains("assembly constraint"), "{e}");
+}
+
+#[test]
+fn a_flat_fastener_seat_replays_with_the_wall_and_chamfer_walk() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true, "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "body_name": "Plate", "name": "Blank"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 6.6}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[23.3, 15, 20]], "distance": 1, "name": "Mouth"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.3, 15, 18]}));
+    let exported = script(&mut s);
+    let seat = exported["commands"].as_array().unwrap().iter().find(|c| c["command"] == "joint.create").unwrap();
+    assert_eq!(seat["params"]["a"]["past_chamfer"], true, "{seat}");
+    assert!(seat["params"]["a"]["circle"].is_string(), "the wall's name survives replay: {seat}");
+    let mut t = replay(&exported);
+    let host = t.doc.assembly.joints[0].a.clone();
+    assert!(matches!(host.snap, solidcraft_doc::joints::Snap::CircleCenter { past_chamfer: true, .. }));
+    let frame = t.doc.origin_world(&t.model.state(), &host).unwrap();
+    // The flat support is the plate's z=20 top; the 1 mm chamfer's foot is z=19.
+    assert!((frame[3][2] - 20.0).abs() < 1e-6);
+    run(&mut t, "timeline.suppress", json!({"feature": "Mouth", "suppressed": true}));
+    run(&mut t, "timeline.edit", json!({"feature": "Blank", "set": {"height": "28 mm"}}));
+    let frame = t.doc.origin_world(&t.model.state(), &host).unwrap();
+    // With no chamfer, the same bore opens directly on the new z=28 top face.
+    assert!((frame[3][2] - 28.0).abs() < 1e-6);
 }
 
 /// A standard part replays through parts.insert at its own ids: the library
