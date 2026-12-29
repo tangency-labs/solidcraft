@@ -87,15 +87,12 @@ pub fn offset_face_along(
         },
         None => None,
     };
-    let moved = match exact {
+    let moved = if let Some(net) = exact {
         // the analytic kind where the net has it at the same parameters
-        Some(net) => {
-            BSplineSurface::from_gw_nurb(&net).copy_and_add_analytics_within(kernel, tol)?
-        }
-        None => {
-            let net = certified_offset_along(kernel, &base, law, tol)?;
-            Surface::from(BSplineSurface::from_gw_nurb(&net.surface))
-        }
+        BSplineSurface::from_gw_nurb(&net).copy_and_add_analytics_within(kernel, tol)?
+    } else {
+        let net = certified_offset_along(kernel, &base, law, tol)?;
+        Surface::from(BSplineSurface::from_gw_nurb(&net.surface))
     };
     on_surface(kernel, original, face, moved, &domain)
 }
@@ -107,7 +104,7 @@ fn base_over(kernel: &Kernel, surface: &Surface, uv_box: [f64; 4]) -> Result<Nur
     let base = form
         .as_ref()
         .and_then(|f| f.gw_nurb())
-        .ok_or_else(|| SolidError::Unsupported {
+        .ok_or(SolidError::Unsupported {
             operation: OP,
             reason: "a surface with no NURBS form",
         })?;

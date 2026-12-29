@@ -11,7 +11,7 @@
 //! - [`Body::marks_along`]: where a view shows the distances;
 //! - [`Body::first_face_crossing_itself`]: a face of the result that passes through itself.
 
-use solidcore::offset::construction::distance_along::faces_reach_along;
+use solidcore::offset::construction::distance_along::{faces_reach_along, unit_direction};
 use solidcore::offset::offset_executive::varying;
 use solidcore::query::self_intersection::find_face_self_crossing;
 use solidcore::Vec3;
@@ -164,7 +164,7 @@ impl Body {
             .iter()
             .map(|&f| order::face(order, f))
             .collect::<Result<Vec<_>>>()?;
-        let Ok(direction) = Vec3::from(direction).unitize() else {
+        let Some(direction) = unit_direction(direction.into()) else {
             return Err(Error::Argument);
         };
         if ids.is_empty() {
@@ -238,6 +238,7 @@ impl Body {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // the tests' closed forms, not ops computing geometry
 mod tests {
     use core::f64::consts::PI;
 
@@ -322,7 +323,7 @@ mod tests {
                         // the blossoms of x^2 and y^2 at the control points
                         let xx = if i == 2 { 900.0 } else { 0.0 };
                         let yy = if j == 2 { 400.0 } else { 0.0 };
-                        [x, y, xx / 60.0 - x * y / 50.0 + yy / 80.0].into()
+                        [x, y, xx / 60.0 - x * y / 50.0 + yy / 80.0]
                     })
                     .collect()
             })
@@ -377,7 +378,10 @@ mod tests {
                 at: Some([x, y, z]),
             }) => {
                 assert!((r - 10.0).abs() < 1e-6, "{r}");
-                assert!((x.hypot(y) - 10.0).abs() < 1e-6 && z > 15.0, "{x} {y} {z}");
+                assert!(
+                    (solidcore::math::det::hypot(x, y) - 10.0).abs() < 1e-6 && z > 15.0,
+                    "{x} {y} {z}"
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -402,7 +406,7 @@ mod tests {
         let mirrored = half.iter().rev().map(|[x, y]| [-x, *y]);
         let outline = half.iter().copied().chain([[0.0, 26.0]]).chain(mirrored);
         let points = outline
-            .map(|[x, y]| vec![[x, y, 0.0].into(), [x, y, 20.0].into()])
+            .map(|[x, y]| vec![[x, y, 0.0], [x, y, 20.0]])
             .collect();
         let ends = |end: f64| [end; 4];
         let inner = (1..12).map(|i| f64::from(i) / 12.0);
@@ -452,10 +456,7 @@ mod tests {
                 "{a:?} {b:?}"
             );
         };
-        let side = face_of_area(
-            &make_cylinder([0.0; 3], 10.0, 30.0).unwrap(),
-            600.0 * PI,
-        );
+        let side = face_of_area(&make_cylinder([0.0; 3], 10.0, 30.0).unwrap(), 600.0 * PI);
         let order = side.to_record().unwrap().1;
         let at = [[0.0, 2.0], [0.25, 3.0], [1.0, 5.0]];
         let along = course(&at, [0.0; 3], [0.0, 0.0, 30.0]);

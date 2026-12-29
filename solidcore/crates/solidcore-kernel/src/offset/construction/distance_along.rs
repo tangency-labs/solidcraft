@@ -323,6 +323,12 @@ impl DistanceAlong {
     }
 }
 
+/// `direction` at unit length; `None` for one that is not finite or has no length.
+#[must_use]
+pub fn unit_direction(direction: Vec3) -> Option<Vec3> {
+    direction.unitize().ok()
+}
+
 /// How far the faces `faces` of `b` reach along `direction`, a unit vector: the least and the
 /// largest `x . direction` over them, from the faces' tight boxes
 /// ([`crate::query::face::p3::calculate_tight_bounding_box`]) on a copy turned so that
@@ -352,43 +358,40 @@ pub fn faces_reach_along(
     let along = [x, y, z]
         .iter()
         .position(|&a| direction == a || direction == a * -1.0);
-    let [lo, hi] = match along {
-        Some(axis) => {
-            let e = reach(k, &mut copy)?;
-            let (min, max) = match axis {
-                0 => (e.min.x, e.max.x),
-                1 => (e.min.y, e.max.y),
-                _ => (e.min.z, e.max.z),
-            };
-            if direction.x + direction.y + direction.z > 0.0 {
-                [min, max]
-            } else {
-                [-max, -min]
-            }
+    let [lo, hi] = if let Some(axis) = along {
+        let e = reach(k, &mut copy)?;
+        let (min, max) = match axis {
+            0 => (e.min.x, e.max.x),
+            1 => (e.min.y, e.max.y),
+            _ => (e.min.z, e.max.z),
+        };
+        if direction.x + direction.y + direction.z > 0.0 {
+            [min, max]
+        } else {
+            [-max, -min]
         }
-        None => {
-            // the coordinate axis farthest from the direction gives the turn's other two axes
-            let size = [direction.x.abs(), direction.y.abs(), direction.z.abs()];
-            let least = if size[0] <= size[1] && size[0] <= size[2] {
-                x
-            } else if size[1] <= size[2] {
-                y
-            } else {
-                z
-            };
-            let a = least.cross(direction).unitize()?;
-            let c = direction.cross(a);
-            // rows: the images of x, y and z
-            let turn = [
-                [a.x, c.x, direction.x, 0.0],
-                [a.y, c.y, direction.y, 0.0],
-                [a.z, c.z, direction.z, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ];
-            crate::topology::brep::mirror::transform_matrix(k, &mut copy, &turn, true)?;
-            let e = reach(k, &mut copy)?;
-            [e.min.z, e.max.z]
-        }
+    } else {
+        // the coordinate axis farthest from the direction gives the turn's other two axes
+        let size = [direction.x.abs(), direction.y.abs(), direction.z.abs()];
+        let least = if size[0] <= size[1] && size[0] <= size[2] {
+            x
+        } else if size[1] <= size[2] {
+            y
+        } else {
+            z
+        };
+        let a = least.cross(direction).unitize()?;
+        let c = direction.cross(a);
+        // rows: the images of x, y and z
+        let turn = [
+            [a.x, c.x, direction.x, 0.0],
+            [a.y, c.y, direction.y, 0.0],
+            [a.z, c.z, direction.z, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        crate::topology::brep::mirror::transform_matrix(k, &mut copy, &turn, true)?;
+        let e = reach(k, &mut copy)?;
+        [e.min.z, e.max.z]
     };
     if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
         return Err(SolidError::invalid_input(

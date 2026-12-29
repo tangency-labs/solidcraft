@@ -28,7 +28,7 @@ use super::{
 };
 use crate::error::Result;
 use crate::kernel::Kernel;
-use crate::math::Vec3;
+use crate::math::{det, Vec3};
 use crate::nurbs::math::{gamma, CPoint};
 use crate::nurbs::srf_basic::Surface as Nurb;
 use crate::surface::implicit::Implicit;
@@ -664,7 +664,7 @@ pub fn exact_offset_along(
             let Some(rows_along_v) = rows_of_circles(s, origin, axis)? else {
                 return Ok(None);
             };
-            let cos = 1.0 / tan_angle.hypot(1.0);
+            let cos = 1.0 / det::hypot(tan_angle, 1.0);
             let (radial, axial) = (outward * cos, -outward * cos * tan_angle);
             let (rows, across) = if rows_along_v {
                 (s.m(), s.n())
@@ -882,7 +882,10 @@ mod tests {
         for i in 0..=20 {
             let u = f64::from(i) / 20.0;
             let (p, q) = (point(&base, u, 0.3), point(&net, u, 0.3));
-            assert!((q.x.hypot(q.y) - (11.0 + 0.2 * p.x)).abs() <= 1e-3, "{u}");
+            assert!(
+                (det::hypot(q.x, q.y) - (11.0 + 0.2 * p.x)).abs() <= 1e-3,
+                "{u}"
+            );
             assert!((q.z - p.z).abs() <= 1e-3, "{u}");
         }
     }
@@ -921,7 +924,7 @@ mod tests {
             panic!("{folds:?}");
         };
         assert!((largest - 10.0).abs() < 1e-9, "{largest}");
-        assert!((x.hypot(y) - 10.0).abs() < 1e-9);
+        assert!((det::hypot(x, y) - 10.0).abs() < 1e-9);
         assert!(z > 20.0 * 8.0 / 13.0, "{z}");
     }
 
@@ -954,7 +957,7 @@ mod tests {
             panic!("{falls:?}");
         };
         assert!(x.abs() < 2.0, "{x}");
-        let radius = 10.0 * (1.0 + x * x / 100.0).powi(3).sqrt();
+        let radius = 10.0 * det::powf(1.0 + x * x / 100.0, 1.5);
         assert!((largest - radius).abs() < 1e-9, "{largest} {radius}");
         // the other side has no bend: any distance is regular there
         let out = certify_regular_along(&k, &s, &law(11.0, -10.0).reversed(), None, None).unwrap();
@@ -1004,7 +1007,7 @@ mod tests {
             for j in 0..=10 {
                 let p = point(&net, f64::from(i) / 10.0, f64::from(j) / 10.0);
                 assert!(
-                    (p.x.hypot(p.y) - (12.0 + 0.15 * p.z)).abs() < 1e-12,
+                    (det::hypot(p.x, p.y) - (12.0 + 0.15 * p.z)).abs() < 1e-12,
                     "{p:?}"
                 );
             }

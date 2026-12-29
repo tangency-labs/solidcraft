@@ -543,9 +543,9 @@ fn stretches(k: &Kernel, surface: &Surface, domain: &Extent2d) -> Result<[Vec<f6
         let mut from = 0;
         for to in 1..last {
             let turned = (0..TURN_STATIONS).any(|across| {
-                let of = |i: usize| match along_u {
-                    true => normal(i, across),
-                    false => normal(across, i),
+                let of = |i: usize| {
+                    let (iu, iv) = if along_u { (i, across) } else { (across, i) };
+                    normal(iu, iv)
                 };
                 matches!((of(from), of(to + 1)), (Some(a), Some(b)) if a.dot(b) < STRETCH_TURN_COS)
             });
