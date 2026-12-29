@@ -115,6 +115,79 @@ pub enum PathSpan {
     Bezier(SpaceBezier),
 }
 
+/// Whether `rail` runs beside `path` at one distance all along it, within `tol`, from either of its
+/// ends: segment for segment a parallel line, or an arc about the same axis turning by the same
+/// angle, each starting and ending square across from the path's. A section carried along the path
+/// square to it then keeps its place against the rail. The rail's first and last lines may run on
+/// past the path's ends. `false` for free-form segments.
+#[must_use]
+pub fn runs_beside(path: &[PathSpan], rail: &[PathSpan], tol: f64) -> bool {
+    let turned: Vec<PathSpan> = rail.iter().rev().map(PathSpan::reversed).collect();
+    runs_beside_from(path, rail, tol) || runs_beside_from(path, &turned, tol)
+}
+
+fn runs_beside_from(path: &[PathSpan], rail: &[PathSpan], tol: f64) -> bool {
+    let last = path.len().saturating_sub(1);
+    let joined = |r: &[PathSpan]| match r {
+        [one, next] => len3(next.start() - one.end()) <= tol,
+        _ => false,
+    };
+    // (written so that a NaN is no match)
+    let beside = |i: usize, p: &PathSpan, q: &PathSpan| -> Option<bool> {
+        let plain = |s: &PathSpan| match *s {
+            PathSpan::Curve { plane, seg } => PathSpan::of_sketch(&plane, &seg),
+            other => other,
+        };
+        let (p, q) = (plain(p), plain(q));
+        let (t0, t1) = p.tangents()?;
+        let (from, to) = (q.start() - p.start(), q.end() - p.end());
+        let (behind, past) = (
+            crate::vector::dot(from.into(), t0.into()),
+            crate::vector::dot(to.into(), t1.into()),
+        );
+        Some(match (p, q) {
+            (PathSpan::Line { .. }, PathSpan::Line { .. }) => {
+                let starts = behind.abs() <= tol || (i == 0 && behind < 0.0);
+                let ends = past.abs() <= tol || (i == last && past > 0.0);
+                starts && ends && len3((from - t0 * behind) - (to - t1 * past)) <= tol
+            }
+            (
+                PathSpan::Arc {
+                    center,
+                    axis,
+                    angle,
+                    ..
+                },
+                PathSpan::Arc {
+                    center: other,
+                    axis: about,
+                    angle: turn,
+                    a,
+                },
+            ) => {
+                let (k, about) = (unit3(axis)?, unit3(about)?);
+                let same_way = crate::vector::dot(k.into(), about.into());
+                let turn = if same_way < 0.0 { -turn } else { turn };
+                let radius = len3(cross3(k, a - center));
+                len3(cross3(k, about)) * radius <= tol
+                    && len3(cross3(k, other - center)) <= tol
+                    && (turn - angle).abs() * radius <= tol
+                    && behind.abs() <= tol
+                    && past.abs() <= tol
+            }
+            _ => false,
+        })
+    };
+    !path.is_empty()
+        && path.len() == rail.len()
+        && rail.windows(2).all(joined)
+        && path
+            .iter()
+            .zip(rail)
+            .enumerate()
+            .all(|(i, (p, q))| beside(i, p, q) == Some(true))
+}
+
 /// `p` turned by `angle` about the unit axis `k` through `center` (right hand).
 #[must_use]
 pub fn rotate_about(p: Vec3, center: Vec3, k: Vec3, angle: f64) -> Vec3 {
@@ -1346,6 +1419,64 @@ mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// Along x to (40, 0), a quarter turn of radius 20 about (40, 20) and on along y to (60, 40): the
+    /// outline 8 inside it, a radius of 12, runs beside it from either end, and so does one 3 above.
+    /// Its first line may start before the path. A turn of radius 13 about the same centre doesn't
+    /// meet the lines, a last line that stops 1 short ends too early, and a rail that leaves the path
+    /// by 0.1 over a line, or comes in more pieces, is not beside it.
+    #[test]
+    fn an_outline_inside_a_path_runs_beside_it() {
+        let outline = |inside: f64, up: f64, before: f64, end: f64, out: f64| {
+            let p = |x: f64, y: f64| Vec3::new(x, y, up);
+            let bend = p(40.0, inside);
+            vec![
+                PathSpan::Line {
+                    a: p(-before, inside + out),
+                    b: bend,
+                },
+                PathSpan::Arc {
+                    a: bend,
+                    center: p(40.0, 20.0),
+                    axis: Vec3::new(0.0, 0.0, 1.0),
+                    angle: std::f64::consts::FRAC_PI_2,
+                },
+                PathSpan::Line {
+                    a: p(60.0 - inside, 20.0),
+                    b: p(60.0 - inside, end),
+                },
+            ]
+        };
+        let path = outline(0.0, 0.0, 0.0, 40.0, 0.0);
+        let back = |rail: &[PathSpan]| -> Vec<PathSpan> {
+            rail.iter().rev().map(PathSpan::reversed).collect()
+        };
+        for rail in [
+            outline(8.0, 0.0, 0.0, 40.0, 0.0),
+            outline(8.0, 3.0, 5.0, 40.0, 0.0),
+            outline(-8.0, 0.0, 0.0, 41.0, 0.0),
+        ] {
+            assert!(runs_beside(&path, &rail, 1e-6), "{rail:?}");
+            assert!(runs_beside(&path, &back(&rail), 1e-6), "{rail:?}");
+            assert!(runs_beside(&back(&path), &rail, 1e-6), "{rail:?}");
+        }
+        let mut tight = outline(8.0, 0.0, 0.0, 40.0, 0.0);
+        if let Some(PathSpan::Arc { a, .. }) = tight.get_mut(1) {
+            a.y -= 1.0;
+        }
+        let whole = outline(8.0, 0.0, 0.0, 40.0, 0.0);
+        for rail in [
+            tight,
+            outline(8.0, 0.0, 0.0, 39.0, 0.0),
+            outline(8.0, 0.0, 0.0, 40.0, 0.1),
+            outline(f64::NAN, 0.0, 0.0, 40.0, 0.0),
+            whole.get(..2).unwrap().to_vec(),
+            Vec::new(),
+        ] {
+            assert!(!runs_beside(&path, &rail, 1e-6), "{rail:?}");
+        }
+        assert!(!runs_beside(&[], &[], 1e-6));
+    }
 
     /// A path leaving a right-angle corner along x, the mitre plane halving the corner (normal
     /// (1, 1, 0)/√2): a point `s` along it is `s/√2` beyond the plane, so it is first 1 beyond

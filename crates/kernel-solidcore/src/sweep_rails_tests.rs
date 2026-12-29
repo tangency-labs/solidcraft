@@ -218,3 +218,39 @@ fn rails_the_sweep_cannot_follow_are_refused() {
     let bent = vec![Vec3::ZERO, Vec3::new(0.0, 0.0, 20.0), Vec3::new(20.0, 0.0, 20.0)];
     refuse(railed(vec![vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 30.0)]], RailFit::Scale), &bent, "the guide rails have to turn with it");
 }
+
+/// A rail given from its far end is the same rail (#12106): beside a path of two lines and a
+/// quarter turn (40 along X, radius 20, 20 along Y), the outline 8 inside it, run either way,
+/// keeps a right triangle 8 across and 6 tall. Its volume is Pappus': the area, 24, times the way
+/// its middle goes, a third of the 8 inside the path: 60 on the lines, (20 - 8/3)π/2 round the turn.
+#[test]
+fn a_rail_picked_from_its_far_end_is_the_same_rail() {
+    let (bend, end) = (Vec3::new(40.0, 0.0, 0.0), Vec3::new(60.0, 20.0, 0.0));
+    let path = [
+        PathSeg::Line { a: Vec3::ZERO, b: bend },
+        PathSeg::Arc { a: bend, center: Vec3::new(40.0, 20.0, 0.0), axis: Vec3::Z, angle: PI / 2.0 },
+        PathSeg::Line { a: end, b: Vec3::new(60.0, 40.0, 0.0) },
+    ];
+    let turn = (0..=180).map(|i| {
+        let a = PI / 2.0 * f64::from(i) / 180.0;
+        Vec3::new(40.0 + 12.0 * a.det_sin(), 20.0 - 12.0 * a.det_cos(), 0.0)
+    });
+    let rail: Vec<Vec3> = std::iter::once(Vec3::new(0.0, 8.0, 0.0)).chain(turn).chain([Vec3::new(52.0, 40.0, 0.0)]).collect();
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+    let wedge = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(8.0, 0.0), Vec2::new(0.0, 6.0)]), holes: Vec::new() };
+    let mut back = rail.clone();
+    back.reverse();
+    let volume = 24.0 * (60.0 + (20.0 - 8.0 / 3.0) * PI / 2.0);
+    let [given, turned] = [rail, back.clone()].map(|rail| {
+        let b = sweep_with(&plane, &wedge, &path, &railed(vec![rail], RailFit::Scale)).unwrap();
+        measure(&b).unwrap().volume
+    });
+    assert!(close(given, volume, 1e-3), "{given} vs {volume}");
+    assert!((given - turned).abs() < 1e-9 * volume, "{given} vs {turned}");
+
+    // One that also stops short, where the turn ends, is refused for that, as it runs from the
+    // path's start: 40 and the turn, 10π, of the path's 60 + 10π.
+    let short: Vec<Vec3> = back.iter().skip(1).copied().collect();
+    let said = sweep_with(&plane, &wedge, &path, &railed(vec![short], RailFit::Scale)).unwrap_err().to_string();
+    assert!(said.contains("the path's plane 78.1% of the way along it"), "{said}");
+}
