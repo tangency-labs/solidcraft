@@ -213,20 +213,19 @@ pub fn sphere_seam_turns_off_corners(
         for &e in &edges {
             let (start, end) = edge::start_end_vertices(b, e)?;
             for v in [start, end].into_iter().flatten() {
-                match angle_about(&position, vertex::point(b, v)?) {
-                    Some(a) => windows.push((a, 0.0)),
+                if let Some(a) = angle_about(&position, vertex::point(b, v)?) {
+                    windows.push((a, 0.0));
+                } else {
                     // a vertex is listed once for each of the chain's edges that ends there
-                    None => {
-                        patch_on_axis |= chain_vertices.iter().filter(|&&c| c == v).count() >= 3;
-                        if chain.contains(&e) {
-                            // A corner at this arc's other end still needs the seam turned
-                            // away: another of the chain's edges meets the arc there.
-                            let far = if start == Some(v) { end } else { start };
-                            let far_corner = far.is_some_and(|far| {
-                                chain_vertices.iter().filter(|&&c| c == far).count() >= 2
-                            });
-                            pole_edges.push((v, e, far_corner));
-                        }
+                    patch_on_axis |= chain_vertices.iter().filter(|&&c| c == v).count() >= 3;
+                    if chain.contains(&e) {
+                        // A corner at this arc's other end still needs the seam turned
+                        // away: another of the chain's edges meets the arc there.
+                        let far = if start == Some(v) { end } else { start };
+                        let far_corner = far.is_some_and(|far| {
+                            chain_vertices.iter().filter(|&&c| c == far).count() >= 2
+                        });
+                        pole_edges.push((v, e, far_corner));
                     }
                 }
             }
