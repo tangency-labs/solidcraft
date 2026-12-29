@@ -9,6 +9,8 @@
 //! - twisted a quarter turn and scaled, the end cap's corners are the start's turned and scaled;
 //! - opposite axial twists give mirrored valid tools and cylinder cuts of equal volumes,
 //!   including a profile whose outer arc lies on the cylinder;
+//! - round grooves of opposite twist that cross on a tube cut it alike wherever they are turned
+//!   to, also where a groove's seam runs along the edge it cuts (#15636);
 //! - one straight rail diverging from the path scales it as end scale `(d_0 + s L) / d_0`;
 //! - a path with a corner and a closed path are refused, named; so are a twist and end scale
 //!   past SolidCraft's limits, which live here, not in the kernel.
@@ -28,7 +30,7 @@ mod solidcraft_fixes;
 
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::sweep::controlled::{sweep_controlled, ControlledSweep, Piece, SweptFaces};
-use solidcore_ops::sweep::Curve;
+use solidcore_ops::sweep::{sweep_stations, Affine, Curve, Ends};
 use solidcore_ops::{
     make_box, make_cylinder, make_sphere, session, Body, BooleanOp, CheckLevel, Error,
 };
@@ -612,4 +614,74 @@ fn solidcraft_s_limits_refuse_here() {
         });
     }
     assert_eq!(MAX_TWIST.to_bits(), (8.0 * PI).to_bits(), "four turns");
+}
+
+/// Turned by `angle` about the z axis and moved `z` along it.
+fn turned(angle: f64, z: f64) -> [[f64; 4]; 4] {
+    let (s, c) = det::sin_cos(angle);
+    [
+        [c, -s, 0.0, 0.0],
+        [s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, z],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// A round groove of radius 1.25 down the outside of a tube of radius 10 and length 30, twisted
+/// by `degrees` on the way, as copy `copy` of 11 round the axis. Its circle is drawn as the two
+/// arcs SolidCraft splits it into, so its wall closes up to rounding only.
+fn groove(degrees: i32, copy: i32) -> Body {
+    let arc = |start: f64, end: f64| Curve::Arc {
+        center: [-10.0, 0.0, 30.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.25,
+        start,
+        end,
+    };
+    let first = 1.508_255_564_998_405_3;
+    let split = 4.774_929_742_181_181;
+    let stations: Vec<_> = (0..=30)
+        .map(|i| {
+            let [x, y, ..] = turned(f64::from(degrees * i).to_radians() / 30.0, 0.0);
+            Affine {
+                m: [[x[0], y[0], 0.0], [x[1], y[1], 0.0], [0.0, 0.0, 1.0]],
+                t: [0.0, 0.0, -f64::from(i)],
+            }
+        })
+        .collect();
+    let profile = [arc(split, first + TAU), arc(first, split)];
+    let tool = sweep_stations(&profile, &stations, Ends::Capped).unwrap();
+    tool.transform(&turned(TAU * f64::from(copy) / 11.0, 0.0))
+        .unwrap();
+    tool
+}
+
+/// Two neighbouring grooves of one twist, then the same two of the other, which cross them.
+/// Turning all four about the tube's axis changes nothing but the last digits, so the volume is
+/// that of the first place. At the sixth of 11 places the seam of a groove runs along the edge it
+/// cuts into the tube, and the cut was refused: "Face Near missing Seam" (#15636).
+#[test]
+fn crossing_grooves_cut_a_tube_alike_at_every_place_round_it() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let cut = |body: Body, tool: Body| {
+        boolean(body, tool, BooleanOp::Subtract)
+            .unwrap()
+            .expect("the cut leaves the tube")
+    };
+    let volume = |copy: i32| {
+        let mut body = cut(
+            make_cylinder([0.0; 3], 10.0, 30.0).unwrap(),
+            make_cylinder([0.0, 0.0, -1.0], 7.5, 32.0).unwrap(),
+        );
+        for (degrees, copy) in [(-30, copy), (-30, copy + 1), (30, copy), (30, copy + 1)] {
+            body = cut(body, groove(degrees, copy));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{degrees}, {copy}: {}", report.text);
+        }
+        body.volume(1e-6).unwrap()
+    };
+    let first = volume(0);
+    let sixth = volume(5);
+    assert!((sixth - first).abs() < 1e-5 * first, "{sixth} not {first}");
 }

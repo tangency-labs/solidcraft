@@ -1,0 +1,1 @@
+boolean: a cut whose new edge runs along the seam of a wall that closes up to rounding (a circle swept as two arcs) moves the seam off the edge instead of being refused or built a second way (#15636)
