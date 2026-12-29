@@ -74,6 +74,9 @@ mod body_gizmo;
 #[path = "navigator_controls.rs"]
 mod navigator_controls;
 
+#[path = "sketch_endpoint.rs"]
+pub(crate) mod sketch_endpoint;
+
 #[path = "viewport_drag_layer.rs"]
 mod drag_layer;
 
@@ -719,6 +722,7 @@ pub struct ViewportState {
     /// A sketch point or curve being dragged (its id, the undo history when the drag began: the
     /// whole drag is one undo step, and for a curve where it was last under the cursor).
     pub point_drag: Option<(String, crate::undo_merge::GestureStart, Option<Vec2>, Vec2, bool)>,
+    endpoint_drag: Option<sketch_endpoint::Drag>,
     /// Checkpoint and source for a cancellable whole-text drag.
     pub(crate) text_drag: Option<(u64, String)>,
     /// A part that joints place, being dragged.
@@ -8194,6 +8198,7 @@ pub(crate) fn leave_drags(app: &mut SolveApp) {
         crate::drag_snap::reset_drag();
         let _ = app.session.execute("sketch.drag_end", &json!({}));
         start.fold(&mut app.session.undo);
+        sketch_endpoint::end(app, false);
         crate::sketch_text_move::end_drag(app);
     }
 }
@@ -8578,7 +8583,24 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     }
     // The nearest sketch or construction point: a woken point further off yields to it.
     let point_near = best.v.iter().map(|x| x.0.0).fold(f32::INFINITY, f32::min);
+    let after_midpoints = hits.len();
     hits.extend(best.hits());
+    // A short line's MID target can cover both ends. Give the nearer end priority,
+    // but keep MID first on a tie or over its helper point. Select Other keeps both.
+    if let Some(Hit::SketchMidpoint { sketch, id: line, at: mid }) = hits.first()
+        && let Some(Hit::SketchPoint { sketch: owner, id, at }) = hits.get(after_midpoints)
+        && sketch == owner
+        && let Some(ss) = st.sketch(*sketch)
+        && !ss.sketch.view.hide_points
+        && let Some(middle) = proj.to_screen(ss.plane.to_world(*mid))
+        && let Some(end) = proj.to_screen(ss.plane.to_world(*at))
+        && end.distance_sq(pos) < middle.distance_sq(pos)
+        && let Some(curve) = ss.sketch.curve_index(line).and_then(|i| ss.sketch.curves.get(i))
+        && let Some((a, b)) = curve.kind.ends()
+        && [a, b].iter().any(|&i| ss.sketch.points.get(i).is_some_and(|p| p.id == *id && !(ss.sketch.view.hide_projected && p.link.is_some())))
+    {
+        hits[..=after_midpoints].rotate_right(1);
+    }
     // Where a woken point no nearer than these points goes: after them, so one the input takes
     // wins and one it doesn't still leaves the woken point to pick.
     let after_points = hits.len();
@@ -15406,7 +15428,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             .then(|| ui.input(|i| i.pointer.press_origin()))
             .flatten()
             .filter(|a| !crate::sketch_text_handles::drag_start(app, &proj, *a) && !crate::sketch3d::drag_start(app, &proj, *a))
-            .map(|a| (a, pick(app, &proj, a).into_iter().next()));
+            .map(|a| (a, pick(app, &proj, a).into_iter().find(|hit| crate::pick_policy::idle_takes(app, hit))));
         // A drag from a tangent handle a selected spline only shows stores its handles first,
         // in the drag's undo step (#6502).
         let undo_before = grabbed.is_some().then(|| crate::undo_merge::GestureStart::of(&app.session.undo));
@@ -15508,6 +15530,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             }
+            app.viewport.endpoint_drag = sketch_endpoint::begin(app, ui.ctx().viewport_id());
         }
         if let Some((id, start, grab, offset, mirrored)) = app.viewport.point_drag.clone()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
@@ -15516,11 +15539,15 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             q = if mirrored { offset - q } else { q + offset };
             let from = grab.map_or(q, |point| if mirrored { offset - point } else { point + offset });
             let with = dragged_with(app, &id);
+            let endpoint = app.viewport.endpoint_drag.as_ref();
+            if let Some(drag) = endpoint {
+                q = drag.target(app, q);
+            }
             let q_raw = q;
             // Snap the dragged point (or the line's ends / curve tangency) near the cursor.
             // Over a panel the geometry under the pointer is hidden: nothing snaps there, and no
             // snap found earlier is kept for the release.
-            let (snap, snap_mm_px) = if hover.is_none() {
+            let (snap, snap_mm_px) = if hover.is_none() || endpoint.is_some_and(sketch_endpoint::Drag::typing) {
                 crate::drag_snap::clear();
                 (None, 0.0)
             } else {
@@ -15543,6 +15570,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             };
             if let Some(s) = &snap {
                 q += s.offset;
+                if let Some(drag) = endpoint {
+                    q = drag.target(app, q);
+                }
             }
             // Each frame re-solves the sketch only (`live`); the model follows when the drag ends.
             let run_drag = |app: &mut SolveApp, drag_from: Vec2, target: Vec2| -> Vec2 {
@@ -15605,6 +15635,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             crate::drag_snap::reset_drag();
             app.viewport.point_drag = None;
+            sketch_endpoint::end(app, false);
             crate::sketch_text_move::end_drag(app);
             crate::dim_view::drag_end();
             crate::sketch3d::drag_end();
@@ -15774,6 +15805,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // drag continues afterwards.
     if app.viewport.point_drag.is_some() && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         app.viewport.point_drag = None;
+        sketch_endpoint::end(app, false);
         crate::drag_snap::reset_drag();
         let _ = app.session.execute("sketch.drag_end", &json!({}));
         crate::sketch_text_move::end_drag(app);
@@ -16059,6 +16091,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::drag_extrude::tick(app);
     crate::drag_extrude::show(app, &painter);
     points_2d(app, &painter, &proj, navigating);
+    if !navigating && !held && !canvas_dragging {
+        sketch_endpoint::show(app, &painter, &proj);
+    }
     if let Some((plane, sketch)) = crate::sketch_attachment_ui::lost_guide(app)
         && let Some((low, high)) = sketch.bounds()
         && let Some(at) = proj.to_screen(plane.to_world(cad_values::Vec2::new((low.x + high.x) * 0.5, high.y)))
@@ -16577,19 +16612,25 @@ fn dragged_with(app: &SolveApp, id: &str) -> Vec<String> {
         return Vec::new();
     }
     let rest: Vec<String> = selected().filter(|s| *s != id).map(str::to_owned).collect();
-    // A curve's own points, selected with it by a window, are not a group: a circle grabbed on
-    // its edge still takes its radius from the drag.
+    // A window can select a curve and its own points together. Grabbing a circle's edge still
+    // changes its radius, and grabbing either end of a line still edits that end alone.
+    let Some(curve) = app.session.selection.iter().find_map(|item| match item {
+        Sel::SketchCurve { id, .. } => Some(id.as_str()),
+        _ => None,
+    }) else {
+        return rest;
+    };
     let st = crate::open_meshing::session_world(&app.session);
-    let own: Vec<&str> = crate::sketch_view::active_sketch(app)
-        .and_then(|s| st.sketch(s))
-        .and_then(|ss| {
-            let sk = &ss.sketch;
-            let c = sk.curves.get(sk.curve_index(id)?)?;
-            Some(c.kind.point_ids().into_iter().filter_map(|p| sk.points.get(p).map(|p| p.id.as_str())).collect())
-        })
-        .unwrap_or_default();
-    if rest.iter().all(|r| own.contains(&r.as_str())) {
-        return Vec::new();
+    if let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|s| st.sketch(s)) {
+        let sk = &ss.sketch;
+        if let Some(c) = sk.curve_index(curve).and_then(|i| sk.curves.get(i))
+            && (curve == id || matches!(c.kind, CurveKind::Line { .. }))
+        {
+            let own: Vec<&str> = c.kind.point_ids().into_iter().filter_map(|p| sk.points.get(p).map(|p| p.id.as_str())).collect();
+            if selected().all(|s| s == curve || own.contains(&s)) {
+                return Vec::new();
+            }
+        }
     }
     rest
 }
@@ -21229,6 +21270,31 @@ mod tests {
             }
         }
         assert!(faces > 0, "no pick took the bead's face");
+    }
+
+    #[test]
+    fn a_window_selected_line_keeps_both_ends_individually_draggable() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[10, 10], [40, 20], [50, 35]]})).unwrap();
+        let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+        // The shared endpoint may have the preceding line's point id.
+        let start = sk.point_by_ref("l2.start").unwrap().id.clone();
+        let end = sk.point_by_ref("l2.end").unwrap().id.clone();
+        let other = sk.point_by_ref("l1.start").unwrap().id.clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let point = |id: &str| Sel::SketchPoint { id: id.to_owned() };
+        let line = |id: &str| Sel::SketchCurve { id: id.to_owned(), sketch: None };
+        app.session.selection = vec![point(&start), line("l2"), point(&end)];
+        for id in [start.as_str(), end.as_str(), "l2"] {
+            assert!(dragged_with(&app, id).is_empty(), "dragging {id}");
+        }
+        app.session.selection.push(point(&other));
+        assert_eq!(dragged_with(&app, &start), ["l2", end.as_str(), other.as_str()]);
+        app.session.selection = vec![line("l2"), point(&start), line("l1")];
+        assert_eq!(dragged_with(&app, &start), ["l2", "l1"]);
+        app.session.selection = vec![point(&start), point(&end)];
+        assert_eq!(dragged_with(&app, &start), [end]);
     }
 
     #[test]

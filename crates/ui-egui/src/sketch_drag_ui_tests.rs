@@ -156,6 +156,151 @@ fn steps(a: egui::Pos2, b: egui::Pos2, n: usize) -> Vec<egui::Pos2> {
     (1..=n).map(|k| a + (b - a) * (k as f32 / n as f32)).collect()
 }
 
+/// Both ends of this line lie inside the eight-point pick radius of its midpoint.
+fn short_line() -> (Harness, egui::Pos2, egui::Pos2) {
+    let mut h = Harness::new();
+    run(&mut h, "sketch.create", json!({"plane": "XY"}));
+    run(&mut h, "sketch.line", json!({"points": [[30, 30], [42, 30]], "infer": false}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    let distance = f64::from(h.app.viewport.rect.unwrap().height()) / 0.8;
+    h.call("ui.camera", json!({"target": [36, 30, 0], "distance": distance}));
+    h.settle();
+    let a = screen(&mut h, 30.0, 30.0);
+    let b = screen(&mut h, 42.0, 30.0);
+    assert!((8.0..16.0).contains(&a.distance(b)));
+    (h, a, b)
+}
+
+#[test]
+fn a_short_line_drags_by_either_end_or_the_midpoint_that_lights_up() {
+    use crate::viewport::Hit;
+    for (fraction, start_moves, end_moves) in [(0.1, true, false), (0.5, true, true), (0.9, false, true)] {
+        let (mut h, a, b) = short_line();
+        h.app.session.selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }];
+        let press = a.lerp(b, fraction);
+        let to = press + egui::vec2(24.0, -32.0);
+        h.app.synthetic.push(egui::Event::PointerMoved(press));
+        play(&mut h);
+        if start_moves && end_moves {
+            assert!(matches!(h.app.viewport.hover, Some(Hit::SketchMidpoint { .. })));
+        } else {
+            assert!(matches!(h.app.viewport.hover, Some(Hit::SketchPoint { .. })));
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            let hits = crate::viewport::pick_all(&h.app, &proj, press);
+            assert!(matches!(hits.first(), Some(Hit::SketchPoint { .. })));
+            assert!(hits.iter().any(|hit| matches!(hit, Hit::SketchMidpoint { .. })), "Select Other still offers MID");
+        }
+        let undo = h.app.session.undo.len();
+        press_and_move(&mut h, &[press, to]);
+        release(&mut h, to);
+        for (id, x, moves) in [("l1.start", 30.0, start_moves), ("l1.end", 42.0, end_moves)] {
+            let moved = point(&h, id).dist(Vec2::new(x, 30.0));
+            assert!(if moves { moved > 10.0 } else { moved < 1e-6 }, "grab at {fraction} moved {id} by {moved}");
+        }
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+    }
+}
+
+#[test]
+fn a_drag_on_a_short_line_respects_the_sketch_pick_filters() {
+    for (off, expected) in [("sketch_points", Some("l1")), ("sketch_curves", Some("l1.end")), ("sketch", None)] {
+        let (mut h, _, press) = short_line();
+        h.app.ui.pick_off.push(off.into());
+        let to = press + egui::vec2(24.0, -32.0);
+        press_and_move(&mut h, &[press, to]);
+        assert_eq!(h.app.viewport.point_drag.as_ref().map(|(id, ..)| id.as_str()), expected, "{off} disabled");
+        release(&mut h, to);
+    }
+}
+
+fn drag_line_end(points: [[i32; 2]; 2], infer: bool) -> (Harness, egui::Pos2, usize) {
+    let mut h = Harness::new();
+    run(&mut h, "sketch.create", json!({"plane":"XY"}));
+    run(&mut h, "sketch.line", json!({"points":points,"infer":infer}));
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.camera", json!({"target":[30,20,0],"distance":125}));
+    h.settle();
+    let undo = h.app.session.undo.len();
+    let tip = screen(&mut h, f64::from(points[1][0]), f64::from(points[1][1]));
+    let moved = screen(&mut h, 49.0, 23.0);
+    press_and_move(&mut h, &[tip, moved]);
+    assert!(h.app.viewport.point_drag.is_some());
+    (h, moved, undo)
+}
+
+#[test]
+fn line_endpoint_length_tracks_the_pointer_until_an_angle_is_typed() {
+    let (mut h, _, undo) = drag_line_end([[15, 12], [45, 29]], false);
+    let base = Vec2::new(15.0, 12.0);
+    h.step(&json!({"text":"40"})).unwrap();
+    let next = screen(&mut h, 15.0, 40.0);
+    h.app.synthetic.push(egui::Event::PointerMoved(next));
+    play(&mut h);
+    assert!(point(&h, "l1.end").dist(Vec2::new(15.0, 52.0)) < 1e-4);
+    h.step(&json!({"key":"Tab"})).unwrap();
+    h.step(&json!({"text":"-30"})).unwrap();
+    let expected = base + Vec2::new(20.0 * 3.0_f64.sqrt(), -20.0);
+    assert!(point(&h, "l1.end").dist(expected) < 1e-6);
+    release(&mut h, next);
+    assert!(point(&h, "l1.start").dist(base) < 1e-6);
+    assert!(point(&h, "l1.end").dist(expected) < 1e-6);
+    assert!(h.app.session.doc.sketch(1).unwrap().constraints.is_empty());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    run(&mut h, "edit.undo", json!({}));
+    assert!(point(&h, "l1.end").dist(Vec2::new(45.0, 29.0)) < 1e-6);
+}
+
+#[test]
+fn an_angle_alone_keeps_the_length_free_and_escape_restores_the_drag() {
+    let (mut h, _, undo) = drag_line_end([[15, 12], [45, 29]], false);
+    h.step(&json!({"key":"Tab"})).unwrap();
+    h.step(&json!({"text":"90"})).unwrap();
+    let next = screen(&mut h, 35.0, 12.0);
+    h.app.synthetic.push(egui::Event::PointerMoved(next));
+    play(&mut h);
+    assert!(point(&h, "l1.end").dist(Vec2::new(15.0, 32.0)) < 1e-4);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    release(&mut h, next);
+    assert!(point(&h, "l1.end").dist(Vec2::new(45.0, 29.0)) < 1e-6);
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+#[test]
+fn stretching_an_aligned_line_leaves_its_far_end_and_constraint_in_place() {
+    for (tip, expected) in [([45, 12], Vec2::new(55.0, 12.0)), ([15, 29], Vec2::new(15.0, 52.0))] {
+        let (mut h, moved, undo) = drag_line_end([[15, 12], tip], true);
+        assert!(point(&h, "l1.start").dist(Vec2::new(15.0, 12.0)) < 1e-6);
+        h.step(&json!({"text":"40"})).unwrap();
+        // Trying the fixed angle must neither break alignment nor make the length 4030.
+        h.step(&json!({"key":"Tab"})).unwrap();
+        h.step(&json!({"text":"30"})).unwrap();
+        release(&mut h, moved);
+        assert!(point(&h, "l1.start").dist(Vec2::new(15.0, 12.0)) < 1e-6);
+        assert!(point(&h, "l1.end").dist(expected) < 1e-6);
+        assert_eq!(h.app.session.doc.sketch(1).unwrap().constraints.len(), 1);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+    }
+}
+
+#[test]
+fn an_invalid_endpoint_length_leaves_the_original_line() {
+    let (mut h, moved, undo) = drag_line_end([[15, 12], [45, 29]], false);
+    h.step(&json!({"text":"0"})).unwrap();
+    release(&mut h, moved);
+    assert!(point(&h, "l1.end").dist(Vec2::new(45.0, 29.0)) < 1e-6);
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+#[test]
+fn pasting_an_endpoint_distance_keeps_the_unit_and_fraction() {
+    let (mut h, moved, _) = drag_line_end([[15, 12], [45, 29]], false);
+    h.app.synthetic.push(egui::Event::Paste("(1/2) * 1 in".into()));
+    play(&mut h);
+    release(&mut h, moved);
+    assert!((point(&h, "l1.end").dist(point(&h, "l1.start")) - 12.7).abs() < 1e-6);
+}
+
 fn four_bar() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;

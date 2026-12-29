@@ -1173,6 +1173,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let _ = app.session.execute("sketch.drag_end", &serde_json::json!({}));
             crate::sketch_text_move::end_drag(app);
         }
+        crate::viewport::sketch_endpoint::end(app, false);
         app.viewport.point_drag = None;
         app.viewport.boxsel = None;
         app.viewport.axis_drag = None;

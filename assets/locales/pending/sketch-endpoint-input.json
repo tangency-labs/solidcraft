@@ -1,0 +1,54 @@
+{
+  "en": {
+    "sketch.endpoint.refused": "The line could not reach those values. Check the numbers and sketch constraints.",
+    "sketch.endpoint.tab": "Tab to switch"
+  },
+  "ar": {
+    "sketch.endpoint.refused": "تعذر ضبط الخط على هذه القيم. تحقق من الأرقام وقيود الرسم.",
+    "sketch.endpoint.tab": "Tab للتبديل"
+  },
+  "de": {
+    "sketch.endpoint.refused": "Die Linie konnte diese Werte nicht erreichen. Zahlen und Skizzenabhängigkeiten prüfen.",
+    "sketch.endpoint.tab": "Tab zum Wechseln"
+  },
+  "es": {
+    "sketch.endpoint.refused": "La línea no pudo alcanzar estos valores. Comprueba los números y las restricciones del boceto.",
+    "sketch.endpoint.tab": "Tab para cambiar"
+  },
+  "fr": {
+    "sketch.endpoint.refused": "La ligne ne peut pas atteindre ces valeurs. Vérifiez les nombres et les contraintes de l’esquisse.",
+    "sketch.endpoint.tab": "Tab pour changer"
+  },
+  "he": {
+    "sketch.endpoint.refused": "לא ניתן להתאים את הקו לערכים אלה. יש לבדוק את המספרים ואת אילוצי הסקיצה.",
+    "sketch.endpoint.tab": "Tab להחלפה"
+  },
+  "it": {
+    "sketch.endpoint.refused": "La linea non può raggiungere questi valori. Controlla i numeri e i vincoli dello schizzo.",
+    "sketch.endpoint.tab": "Tab per cambiare"
+  },
+  "ja": {
+    "sketch.endpoint.refused": "指定した値に線を合わせられません。数値とスケッチの拘束を確認してください。",
+    "sketch.endpoint.tab": "Tab で切り替え"
+  },
+  "ko": {
+    "sketch.endpoint.refused": "선을 지정한 값으로 설정할 수 없습니다. 숫자와 스케치 구속조건을 확인하세요.",
+    "sketch.endpoint.tab": "Tab으로 전환"
+  },
+  "pt-BR": {
+    "sketch.endpoint.refused": "A linha não pôde atingir esses valores. Confira os números e as restrições do esboço.",
+    "sketch.endpoint.tab": "Tab para alternar"
+  },
+  "vi": {
+    "sketch.endpoint.refused": "Không thể chỉnh đoạn thẳng theo các giá trị này. Hãy kiểm tra các số và ràng buộc phác thảo.",
+    "sketch.endpoint.tab": "Tab để chuyển"
+  },
+  "zh": {
+    "sketch.endpoint.refused": "线段无法达到这些数值。请检查数值和草图约束。",
+    "sketch.endpoint.tab": "按 Tab 切换"
+  },
+  "zh-TW": {
+    "sketch.endpoint.refused": "線段無法達到這些數值。請檢查數值與草圖約束。",
+    "sketch.endpoint.tab": "按 Tab 切換"
+  }
+}

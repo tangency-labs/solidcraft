@@ -3708,7 +3708,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         app.viewport.key_hold = None;
         return;
     }
-    if crate::view_window_drag::keyboard_active(app, ctx) {
+    if crate::view_window_drag::keyboard_active(app, ctx) || crate::viewport::sketch_endpoint::keys(app, ctx) {
         return;
     }
     if app.sketch_notices.focus_shortcut(ctx, app.session.uid, app.view_windows.current_window()) {

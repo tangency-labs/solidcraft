@@ -1369,6 +1369,13 @@ fn rectangle_input_positions(anchors: &[Pos2], sizes: &[egui::Vec2], view: Optio
         .collect()
 }
 
+/// An existing line's drag readout uses the same clearance from the line,
+/// panels and pointer as the two placement fields when creating a line.
+pub(crate) fn endpoint_readout(app: &SolveApp, segment: [Pos2; 2], size: egui::Vec2, pointer: Option<Pos2>) -> Option<Pos2> {
+    let view = app.viewport.layout.as_ref().map(|l| Room::new(l.drawable, l.usable.as_ref()));
+    line_inputs_off_pointer(segment, &[size], view, Tokens::get().space_12, pointer).first().copied()
+}
+
 /// Where the Line tool's measured Length and Angle fields go: [`line_input_positions`], with the
 /// fields also kept off `pointer`. While the pointer rests on a field the tool has no hover and
 /// the preview stays at the last point, so a field left there would take the click meant for the
