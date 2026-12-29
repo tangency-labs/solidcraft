@@ -16,7 +16,9 @@
 //!
 //! Which face at a corner folds into which is read from the corner's convex and concave edges
 //! ([`faces_across`]). Two leaning steps that meet at a point can have the same corner as a fold.
-//! There the caller's own move stands unless it fits neither reading.
+//! There the caller's own move stands unless it fits neither reading. Where the caller's own move
+//! fails, nothing tells which reading is right: the strip is taken only if every reading gives the
+//! same one, else the move is left to fail as it does without this.
 //!
 //! The strip goes round what goes on through it: holes in a wall moved out, posts on one moved in. A
 //! rib or a post on a wall moved out is only passed, also one that reaches the wall's edge. A wall
@@ -44,7 +46,9 @@ use crate::geom::attribute::{ids, Attribute, Behavior};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::mass::integrator::properties::{brep_area, brep_volume_default};
+use crate::mass::integrator::properties::{
+    brep_area, brep_mass_properties_default, brep_volume_default,
+};
 use crate::math::det;
 use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::copy_local_sweep_attributes;
@@ -142,8 +146,8 @@ struct Strip {
 
 /// What [`strip_to`] finds.
 enum Tried {
-    /// The solid to cut off or to add, and the volume it takes away or adds.
-    Made(Box<Brep>, f64),
+    /// The solid to cut off or to add, and what it takes away or adds, with its volume.
+    Made(Box<Brep>, Box<Brep>, f64),
     /// Something is in the strip's way, or a face it would have to end at does not go that far: no
     /// strip is made that way.
     Blocked,
@@ -294,7 +298,9 @@ fn strip_move(
     let Some(mut across) = faces_across(k, b, f)? else {
         return Ok(None);
     };
-    let Tried::Made(piece, taken) = strip_to(k, b, f, &wall, &outlines, &across, distance)? else {
+    let Tried::Made(piece, mut strip, taken) =
+        strip_to(k, b, f, &wall, &outlines, &across, distance)?
+    else {
         return Ok(None);
     };
     let before = brep_volume_default(k, &mut b.clone_standing_for_self()?, VOLUME_ACCURACY)?;
@@ -334,24 +340,31 @@ fn strip_move(
             let area = brep_area(k, &mut moved.clone_standing_for_self()?, VOLUME_ACCURACY)?;
             doubtful = Some((moved, area, b.clone_standing_for_self()?));
         }
-        // every other way to read those corners: one with something in the strip's way is none,
-        // one whose outline is not found says nothing
-        for way in 1..1_usize << two_ways.len() {
-            let turn_over = |across: &mut Vec<Across>| {
-                for (bit, &i) in two_ways.iter().enumerate() {
-                    if let Some(a) = across.get_mut(i).filter(|_| way >> bit & 1 == 1) {
-                        std::mem::swap(&mut a.with, &mut a.or_with);
-                    }
+    }
+    // every other way to read those corners: one with something in the strip's way is none, one
+    // whose outline is not found says nothing
+    for way in 1..1_usize << two_ways.len() {
+        let turn_over = |across: &mut Vec<Across>| {
+            for (bit, &i) in two_ways.iter().enumerate() {
+                if let Some(a) = across.get_mut(i).filter(|_| way >> bit & 1 == 1) {
+                    std::mem::swap(&mut a.with, &mut a.or_with);
                 }
-            };
-            turn_over(&mut across);
-            let other = strip_to(k, b, f, &wall, &outlines, &across, distance)?;
-            turn_over(&mut across);
-            match other {
-                Tried::Blocked => {}
-                Tried::Made(_, taken) if !same(made, after(taken)) => {}
-                Tried::Made(..) | Tried::Unknown => return Ok(None),
             }
+        };
+        turn_over(&mut across);
+        let other = strip_to(k, b, f, &wall, &outlines, &across, distance)?;
+        turn_over(&mut across);
+        match (other, made) {
+            (Tried::Blocked, _) => {}
+            // the caller's own move tells: it is not this reading's either
+            (Tried::Made(_, _, taken), Some(made)) if !same(made, after(taken)) => {}
+            // with no move to tell, the reading must not matter
+            (Tried::Made(_, mut other, volume), None) => {
+                if !is_the_same_strip(k, (&mut *strip, taken), (&mut *other, volume))? {
+                    return Ok(None);
+                }
+            }
+            (Tried::Made(..) | Tried::Unknown, _) => return Ok(None),
         }
     }
     let want = after(taken);
@@ -383,6 +396,33 @@ fn strip_move(
         (Err(_), Some((moved, ..))) => Ok(Some(Found::Caller(Box::new(moved)))),
         (Err(e), None) => Err(e),
     }
+}
+
+/// Whether two strips, each with its volume, are one: as large, and with the same centre. The volume
+/// alone does not tell: on a part with a symmetry two readings can take as much in different places.
+///
+/// Both are held to [`VOLUME_NOISE`], the least that the accuracy they are read to can tell apart: the
+/// volume as a part of the strip's own, not of the body's, and the centre as a part of how far the
+/// strip reaches from it. Two that are one but read further apart than that leave the move as it is
+/// without the strip.
+fn is_the_same_strip(
+    k: &Kernel,
+    (one, volume): (&mut Brep, f64),
+    (other, others): (&mut Brep, f64),
+) -> Result<bool> {
+    if (volume - others).abs() > VOLUME_NOISE * volume.abs() {
+        return Ok(false);
+    }
+    let centre = |b: &mut Brep| -> Result<Point3> {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        Ok(brep_mass_properties_default(k, b, VOLUME_ACCURACY, 1.0, origin)?.centroid)
+    };
+    let (at, others) = (centre(one)?, centre(other)?);
+    let mut reach = 0.0_f64;
+    for &v in one.vertex_list() {
+        reach = reach.max((vertex::point(one, v)? - at).length());
+    }
+    Ok((at - others).length() <= VOLUME_NOISE * reach)
 }
 
 /// Whether every corner of `moved` is one of the bodies `b` and `other`.
@@ -435,8 +475,8 @@ fn strip_to(
                     let Strip {
                         piece, mut taken, ..
                     } = found;
-                    let taken = brep_volume_default(k, &mut taken, VOLUME_ACCURACY)?;
-                    return Ok(Tried::Made(Box::new(piece), taken));
+                    let volume = brep_volume_default(k, &mut taken, VOLUME_ACCURACY)?;
+                    return Ok(Tried::Made(Box::new(piece), Box::new(taken), volume));
                 }
                 _ => return Ok(Tried::Blocked),
             }
