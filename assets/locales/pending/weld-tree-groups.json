@@ -16,5 +16,8 @@
   },
   "zh": {
     "ui.weld.group_by_kind": "按类型和尺寸分组"
+  },
+  "de": {
+    "ui.weld.group_by_kind": "Nach Typ und Größe gruppieren"
   }
 }
