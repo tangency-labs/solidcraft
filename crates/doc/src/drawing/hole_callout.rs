@@ -1600,7 +1600,6 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
             holes.entry((point.to_string(), copy.to_string())).or_default().push((i, surface, part));
         }
         let bores: BTreeSet<usize> = holes.values().flatten().map(|(i, _, _)| *i).collect();
-        let record = b.body.try_record().map_err(|e| e.to_string())?;
         for ((_, copy), faces) in holes {
             let mut cylinders: Vec<(usize, Vec3, Vec3, f64)> = faces
                 .iter()
@@ -1630,7 +1629,7 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
                     }
                 }
             }
-            let extent = |faces: &[usize]| bore_copies::extent(record, faces, on.into(), dir.into());
+            let extent = |faces: &[usize]| bore_copies::extent(&b.body, faces, on.into(), dir.into());
             for (w, faces) in walls.iter_mut().zip(&pieces) {
                 w.span = extent(faces).map(|e| e.span);
             }
@@ -1700,13 +1699,20 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
             };
             let mut read = Vec::with_capacity(faces.len());
             for (i, surface, part) in &faces {
-                let loops = bore_copies::face_loops(record, *i, &group).ok_or("a face of a bore could not be read")?;
+                let loops = bore_copies::face_loops(&b.body, *i, &group).ok_or("a face of a bore could not be read")?;
                 read.push(HoleFace { part: *part, shape: shape_of(surface, on, dir, start), loops });
             }
             out.push(Seen { on, dir, walls, reach, faces: read, copy: !copy.is_empty() });
         }
     }
     Ok(out)
+}
+
+/// The faces that share an edge with face `face` of `body`, each once, in face order.
+fn faces_beside(body: &solidcraft_kernel::Body, face: usize) -> BTreeSet<usize> {
+    let topology = body.topology();
+    let edges = topology.face_edge_loops(face).unwrap_or_default().into_iter().flatten();
+    edges.filter_map(|(edge, _)| topology.edge_uses(edge as usize)).flatten().map(|u| u.face as usize).filter(|f| *f != face).collect()
 }
 
 /// The level on the axis through `on` along `dir` where the hole of the body `b` whose faces are
@@ -1727,7 +1733,7 @@ fn start_level(
 ) -> std::result::Result<f64, String> {
     let mut start_t: Option<f64> = None;
     for g in group {
-        for n in solidcraft_kernel::face_neighbours(&b.body, *g).into_iter().filter(|n| !bores.contains(n)) {
+        for n in faces_beside(&b.body, *g).into_iter().filter(|n| !bores.contains(n)) {
             let surface =
                 solidcraft_kernel::face_surface(&b.body, n).ok_or("the face a hole starts on lies on no plane, cylinder, sphere or cone")?;
             let levels = solidcraft_kernel::meeting_levels_on_axis(&surface, on, dir).ok_or("a bore's direction is degenerate")?;
