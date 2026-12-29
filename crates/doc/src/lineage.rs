@@ -1682,8 +1682,9 @@ impl crate::ModelBody {
         remade.support_frame = self.support_frame.clone();
         // A surface stays a surface through a change to its shape (#21969). One read from a file
         // that closes on itself is a surface by its record alone, which holds nothing inside, and
-        // the change may rebuild it around material (#40402).
-        remade.sheet = self.sheet || self.is_closed_sheet();
+        // the change may rebuild it around material (#40402). A body nothing has made yet is a step
+        // of a solid, and asking it would make it (#17793).
+        remade.sheet = self.sheet || (self.body.is_made() && self.is_closed_sheet());
         remade
     }
 
