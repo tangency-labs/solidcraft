@@ -470,7 +470,7 @@ fn section(frame: &Frame, plane: &OutwardPlane, (axis_point, axis, radius): ([f6
 /// on one side.
 fn crossing(frame: &Frame, plane: &OutwardPlane, edge: &SharedEdge) -> Result<Option<Vec2>> {
     let [a, b] = edge.ends.map(p3);
-    let off = |p| (p - p3(plane.point)).dot(v3(plane.outward));
+    let off = |q: scx_num::vector3d::Point3| (q - p3(plane.point)).dot(v3(plane.outward));
     let (from, to) = (off(a), off(b));
     if !(from.is_finite() && to.is_finite()) {
         return Err(bad(OUTLINE, "an edge's ends must be finite"));
