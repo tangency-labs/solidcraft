@@ -129,6 +129,7 @@ pub(super) fn eval(
     match &f.kind {
         FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, spatial_loops, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
+            let mut tangent_corners = 0;
             if let Some(sk) = sketch {
                 let ss = super::require_sketch(doc, st, sk.0, "sketch")?;
                 // An empty index list means the caller asked only for 3D loops (#741).
@@ -182,6 +183,8 @@ pub(super) fn eval(
                     let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
                     Ok(kernel::patch_edges_across(&bodies, &edges, &spec)?)
                 })?;
+                tangent_corners = report.tangent_corners;
+                say_tangent_corners(tangent_corners, warning);
                 note_past_loop(warning, "patch", &report);
                 made.push(patch);
             }
@@ -190,7 +193,9 @@ pub(super) fn eval(
             }
             for (k, b) in made.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                st.bodies.push(ModelBody::traced_new(name, numbered(b), f.id));
+                let mut body = ModelBody::traced_new(name, numbered(b), f.id);
+                body.tangent_corners = tangent_corners;
+                st.bodies.push(body);
             }
             Ok(())
         }
@@ -3276,8 +3281,27 @@ fn round_to_faces(
             sheet.body, solid.body
         ))
     };
+    /// Largest gap (mm) between a solid's face and a surface that `extend` may still bridge across
+    /// the solid's copied face (rounded dimensions and imported geometry), provided the round
+    /// itself lands on the solid's real face.
+    const MAX_SOLID_FACE_GAP_MM: f64 = 0.01;
+    let short_refusal = |gap: f64| {
+        let shown = if gap >= 0.001 { (gap * 1000.0).round() / 1000.0 } else { gap };
+        DocError::Invalid(format!(
+            "Surface Fillet and Chamfer: the face of `{}` ends {} mm before it reaches `{}`: a solid's face can't be extended to meet a \
+             surface. Close the gap between them first.",
+            solid.body,
+            super::show_mm(shown + 0.0),
+            sheet.body
+        ))
+    };
+    let max_gap = if extend { MAX_SOLID_FACE_GAP_MM } else { 0.0 };
     let keeps = [kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0)];
-    let (ts, tf, further) = kernel::mutual_trim_noted(&sb.body, &faces.body, keeps[0], keeps[1], extend, sides.take)?;
+    let (ts, tf, further, extended_second) =
+        match kernel::mutual_trim_extending_first(&sb.body, &faces.body, keeps[0], keeps[1], extend, max_gap, sides.take)? {
+            kernel::SecondTrim::Trimmed { a, b, further, extended_second } => (a, b, further, extended_second),
+            kernel::SecondTrim::Short { gap } => return Err(short_refusal(gap)),
+        };
     let left_short = further.iter().filter(|side| side.there == kernel::OtherThere::Cut).find_map(kernel::FurtherSide::note);
     sides.told(further);
     if let Some(why) = left_short.filter(|_| faces.body.face_count() > 1) {
@@ -3304,6 +3328,11 @@ fn round_to_faces(
         Err(e) if whole || stopped(&e) || !does_not_fit(&e) => return Err(e),
         Err(_) => return Err(refused(", and its round can't end partway along the seam there")),
     };
+    if let Some(gap) = extended_second
+        && !kernel::rounded_parts_land_on_faces(&rounded.body, sheet.point.0, solid.point.0, &tf.body, &faces.body)?
+    {
+        return Err(short_refusal(gap));
+    }
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
     let piece = rounded.then(piece);
     if trim == FilletTrim::None {
@@ -3966,6 +3995,20 @@ fn all_joined(trimmed: &[Traced]) -> Result<bool> {
         }
     }
     Ok(reached.iter().all(|r| *r))
+}
+
+/// Adds to `warning` that a patch is only tangent near `corners` of its corners where curvature
+/// was asked ([`kernel::PatchReport::tangent_corners`]): never silent.
+fn say_tangent_corners(corners: usize, warning: &mut Option<String>) {
+    if corners > 0 {
+        let plural = if corners == 1 { "corner" } else { "corners" };
+        append_warning(
+            warning,
+            format!(
+                "Curvature (G2) can't be met at {corners} {plural} where an edge asked only for position (G0) curves differently from the face beside it; the patch is tangent (G1) there."
+            ),
+        );
+    }
 }
 
 /// Builds a new sheet from the model its picks were made in: with `shown_pick`, the bodies where
