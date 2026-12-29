@@ -180,8 +180,10 @@ pub(super) fn features_kept_in_fills() -> bool {
 /// along a face anywhere round the rim, taken at an enclosed upper bound of the wedge between
 /// the faces, so no station of an edge so enclosed is narrower; on an edge that cannot be
 /// enclosed it is the least at points along it. It reads the faces as flat across the edge, so
-/// it is approximate where a face bends there. So also a chamfer an application noted
-/// ([`note_narrow_rim_chamfer`]).
+/// it is approximate where a face bends there. A chamfer that rolls across a smooth edge
+/// also notes the least distance between its trimmed rails and its original edge, rather
+/// than inferring its width from the original faces' wedge. So also a chamfer an application
+/// noted ([`note_narrow_rim_chamfer`]).
 #[must_use]
 pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
     NARROW_RIM_CHAMFER.with(std::cell::Cell::take)
@@ -4170,7 +4172,8 @@ impl<'target> FilletSession<'target> {
             .executive
             .create_fillet_brep(k, &mut self.objects, error_info);
         self.objects.band_cut_cache = None;
-        res
+        res?;
+        self.note_rolled_chamfer_widths(k)
     }
 
     /// `GetPreviewFilletSurfaces`: `CreateFilletCorners` (its default null error info),

@@ -1669,6 +1669,22 @@ pub fn extended_to_meet(
     refused("mutual trim")
 }
 
+/// The further ends of a surface that would come down on another.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn further_ends(_sheet: &Body, _drawn: &Body, _other: &Body) -> Result<Vec<Body>> {
+    refused("mutual trim")
+}
+
+/// What the cuts kept of two surfaces, extended at the ends short of each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn kept_ends_to_meet(_a: [&Body; 3], _b: [&Body; 3]) -> Result<([Option<(Body, bool)>; 2], Vec<FurtherSide>)> {
+    refused("mutual trim")
+}
+
 /// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
 /// never asked in the stub build.
 ///
@@ -1988,12 +2004,17 @@ pub fn meeting_edges(
 }
 
 /// A ruled surface along the picked edges, with the interior control points of free strips' far
-/// curves given.
+/// curves given, with what the caller may want to say about the strips.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn ruled_surface_with(_body: &Body, _at: &[Vec3], _r: &solidcraft_kernel_api::op_values::Ruled, _handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
-    refused("ruled surface with")
+pub fn ruled_surface_noted(
+    _body: &Body,
+    _at: &[Vec3],
+    _r: &solidcraft_kernel_api::op_values::Ruled,
+    _handles: &[Option<Vec<Vec3>>],
+) -> Result<(Body, Vec<crate::RuledNote>)> {
+    refused("ruled surface")
 }
 
 /// How far an extension goes, over the stub's body.
