@@ -697,6 +697,7 @@ pub fn read(s: &str) -> Result<Document> {
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         mark_followed_edges(&mut d, header.version, header.applied.as_deref());
+        keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -717,6 +718,7 @@ pub fn read(s: &str) -> Result<Document> {
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
     mark_followed_edges(&mut d, version, applied.as_deref());
+    keep_numbered_pieces(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1226,6 +1228,19 @@ fn keep_mesh_parts_apart(d: &mut Document, version: u32, applied: Option<&[Strin
         if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, parts_apart, .. } = &mut f.kind {
             *parts_apart = true;
         }
+    }
+}
+
+/// The change since which a body past [`crate::naming::MAX_DEPTH`] features is named from its history.
+const NAMED_PAST_LIMIT: &str = "names-past-400-features";
+
+/// Mark the features of `d`, just read from a design from before then, that can be past the limit
+/// (each feature adds one to the depth at most): the pieces they split a body into keep the names
+/// they were saved with ([`crate::Feature::numbered_piece_order`]).
+fn keep_numbered_pieces(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, NAMED_PAST_LIMIT) {
+        let past = d.features.iter_mut().skip(crate::naming::MAX_DEPTH - 1);
+        past.filter(|f| !matches!(f.kind, crate::FeatureKind::Sketch { .. })).for_each(|f| f.numbered_piece_order = true);
     }
 }
 

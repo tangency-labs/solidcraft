@@ -4109,6 +4109,43 @@ fn auto_lines_up_a_3d_chain_in_its_plane() {
     );
 }
 
+/// The 40 × 40 × 3 tube with corner Auto on a 3D sketch of a rail along X, (0, 0, 0)…(600, 0, 0), then a post from the
+/// rail's middle to `first` and one to `second`; `extra` goes into the command too.
+fn posts_on_a_3d_rail(first: [f64; 3], second: [f64; 3], extra: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "Rail"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [600, 0, 0]]}));
+    for end in [first, second] {
+        run(&mut s, "sketch.line3d", json!({"points": [[300, 0, 0], end]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let mut p = json!({"sketch": "Rail", "profile": tube(), "corner": "auto"});
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        p[k] = v.clone();
+    }
+    run(&mut s, "frame.member", p);
+    s
+}
+
+#[test]
+fn auto_ends_two_posts_of_a_3d_sketch_at_the_rail_between_them() {
+    // The rail runs through, A·600; each post is 200 long from the rail's line and starts at its face, 20 off: A·180.
+    let (rail, post) = (([0.0, -20.0, -20.0], [600.0, 20.0, 20.0], tube_area() * 600.0), tube_area() * 180.0);
+    let up = ([280.0, 20.0, -20.0], [320.0, 200.0, 20.0], post);
+    let mut s = posts_on_a_3d_rail([300.0, 200.0, 0.0], [300.0, -200.0, 0.0], json!({}));
+    assert_boxes(&sorted_boxes(&mut s), &[rail, ([280.0, -200.0, -20.0], [320.0, -20.0, 20.0], post), up]);
+    // The second post square to the first: their tubes only meet along the rail's edge.
+    let mut s = posts_on_a_3d_rail([300.0, 200.0, 0.0], [300.0, 0.0, 200.0], json!({}));
+    assert_boxes(&sorted_boxes(&mut s), &[rail, ([280.0, -20.0, 20.0], [320.0, 20.0, 200.0], post), up]);
+    // A weld gap of 2 holds each off the rail's face: A·178.
+    let mut s = posts_on_a_3d_rail([300.0, 200.0, 0.0], [300.0, -200.0, 0.0], json!({"gap": 2}));
+    let post = tube_area() * 178.0;
+    assert_boxes(
+        &sorted_boxes(&mut s),
+        &[rail, ([280.0, -200.0, -20.0], [320.0, -22.0, 20.0], post), ([280.0, 22.0, -20.0], [320.0, 200.0, 20.0], post)],
+    );
+}
+
 #[test]
 fn an_end_cap_sits_on_a_tube_auto_runs_against_its_line() {
     // The bottom, drawn (600, 0) → (0, 0), runs through and lies inside the rectangle, y 0…40, z 0…40; its ends are
@@ -14002,6 +14039,150 @@ fn end_plate_on_both_tube_ends_defaults_to_section_plus_twenty() {
     assert_eq!(*direction, solidcraft_doc::end_cap::Direction::Inward);
 }
 
+/// Paste every feature of `s` moved by 500 along y: each
+/// body is where the original's is, 500 further, and the paste reports no error.
+fn paste_all_beside(s: &mut Session) {
+    let before = bodies(s);
+    let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    run(s, "timeline.copy", json!({"features": features}));
+    let pasted = run(s, "timeline.paste", json!({"translate": [0, 500, 0]}));
+    assert!(pasted["errors"].as_array().unwrap().is_empty(), "{pasted}");
+    let after = bodies(s);
+    assert_eq!(after.len(), 2 * before.len(), "{after:?}");
+    for b in &before {
+        let shifted = |p: [f64; 3]| [p[0], p[1] + 500.0, p[2]];
+        assert!(
+            after.iter().any(|c| c.0 != b.0 && rel(c.1, b.1) < 1e-9 && near3(c.2, shifted(b.2)) && near3(c.3, shifted(b.3))),
+            "no copy of {b:?} in {after:?}"
+        );
+    }
+}
+
+/// A frame part pasted with the members it is on goes on the pasted members (#43329).
+#[test]
+fn a_pasted_end_plate_cap_and_mounting_plate_go_on_the_pasted_member() {
+    let top = |s: &Session| face_pick(s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    for direction in ["inward", "outward"] {
+        let mut s = capped_post(tube());
+        let faces = json!([top(&s)]);
+        run(&mut s, "frame.end_plate", json!({"faces": faces, "direction": direction}));
+        paste_all_beside(&mut s);
+        let mut s = capped_post(tube());
+        let faces = json!([top(&s)]);
+        run(&mut s, "frame.end_cap", json!({"faces": faces, "thickness": 6, "direction": direction}));
+        paste_all_beside(&mut s);
+    }
+    let mut s = plate_post();
+    let p = rectangular_plate(&s, true);
+    run(&mut s, "frame.plate", p);
+    paste_all_beside(&mut s);
+}
+
+#[test]
+fn a_pasted_gusset_goes_between_the_pasted_supports() {
+    let mut s = gusset_joint();
+    let p = gusset_args(&s);
+    run(&mut s, "frame.gusset", p);
+    paste_all_beside(&mut s);
+}
+
+/// A mirror across a face, and a plane offset from one, pasted with the body go by the pasted
+/// body's face: the mirrored half and the stud on the plane move with it.
+#[test]
+fn a_pasted_mirror_and_plane_on_a_face_follow_the_pasted_body() {
+    let boxed = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        s
+    };
+    // Moved across the mirror plane too, or the copy's plane could be the original's unseen.
+    let shift = [300.0, 500.0, 200.0];
+    let paste = |mut s: Session| {
+        let before = bodies(&mut s);
+        let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+        run(&mut s, "timeline.copy", json!({"features": features}));
+        let pasted = run(&mut s, "timeline.paste", json!({"translate": shift}));
+        assert!(pasted["errors"].as_array().unwrap().is_empty(), "{pasted}");
+        let after = bodies(&mut s);
+        assert_eq!(after.len(), 2 * before.len(), "{after:?}");
+        for b in &before {
+            let moved = |p: [f64; 3]| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]];
+            assert!(after.iter().any(|c| near3(c.2, moved(b.2)) && near3(c.3, moved(b.3))), "no copy of {b:?} in {after:?}");
+        }
+    };
+    let mut s = boxed();
+    let side = face_pick(&s, "Block", [40.0, 15.0, 5.0], [1.0, 0.0, 0.0]);
+    run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": side}));
+    paste(s);
+    let mut s = boxed();
+    let top = face_pick(&s, "Block", [20.0, 15.0, 10.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "construct.plane.offset", json!({"base": top, "offset": 20, "name": "Above"}));
+    run(&mut s, "sketch.create", json!({"plane": "Above"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new", "body_name": "Stud"}));
+    paste(s);
+}
+
+/// A mirror across a face, and a plane on one, pasted with the body but without the feature that made
+/// the face stay on the original's face: the paste is not refused.
+#[test]
+fn a_mirror_and_plane_pasted_without_the_feature_that_made_their_face_stay() {
+    for command in ["solid.mirror", "construct.plane.offset"] {
+        let mut s = Session::default();
+        let block = run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        let boss = run(&mut s, "solid.cylinder", json!({"base": [20, 15, 10], "radius": 4, "height": 6, "operation": "join"}));
+        let top = face_pick(&s, "Block", [20.0, 15.0, 16.0], [0.0, 0.0, 1.0]);
+        let p = match command {
+            "solid.mirror" => json!({"bodies": ["Block"], "plane": top}),
+            _ => json!({"base": top, "offset": 20}),
+        };
+        let on_face = run(&mut s, command, p)["feature"].as_u64().unwrap();
+        let plane = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
+            solidcraft_doc::FeatureKind::Mirror { plane, .. } | solidcraft_doc::FeatureKind::ConstructionPlane { plane } => plane.clone(),
+            kind => panic!("{kind:?}"),
+        };
+        let kept = plane(&s, on_face);
+        assert_eq!(crate::cmd::sketch::face::anchor(&kept).unwrap().target.origin_feature, boss["feature"].as_u64().unwrap(), "{command}");
+        run(&mut s, "timeline.copy", json!({"features": [block["feature"], on_face]}));
+        let pasted = run(&mut s, "timeline.paste", json!({}));
+        assert!(pasted["errors"].as_array().unwrap().is_empty(), "{command}: {pasted}");
+        assert_eq!(plane(&s, s.doc.features.last().unwrap().id), kept, "{command}");
+    }
+}
+
+/// Pasted without its member and moved, an end plate would lie on the original's: it is refused, as
+/// a trim to a face left behind is. Pasted in place, it stays on that member.
+#[test]
+fn a_moved_end_plate_pasted_without_its_member_is_refused() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [top], "direction": "outward"}))["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.copy", json!({"features": [id]}));
+    let before = s.doc.to_json();
+    let refused = s.execute("timeline.paste", &json!({"translate": [0, 500, 0]})).unwrap_err().to_string();
+    assert!(refused.contains("external exact face attachment"), "{refused}");
+    assert_eq!(s.doc.to_json(), before);
+    let pasted = run(&mut s, "timeline.paste", json!({}));
+    assert!(pasted["errors"].as_array().unwrap().is_empty(), "{pasted}");
+}
+
+/// A pasted end plate names the pasted member, not the original's.
+#[test]
+fn a_pasted_end_plate_names_its_own_member() {
+    let mut s = capped_post(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top], "direction": "outward"}));
+    let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    run(&mut s, "timeline.copy", json!({"features": features}));
+    run(&mut s, "timeline.paste", json!({"translate": [0, 500, 0]}));
+    let f = s.doc.features.last().unwrap();
+    let solidcraft_doc::FeatureKind::FrameEndPlate { ends, .. } = &f.kind else { panic!("{}", f.name) };
+    let anchor = crate::cmd::sketch::face::anchor(&ends[0].plane).unwrap();
+    assert!(!features.contains(&anchor.target.origin_feature) && !features.contains(&ends[0].member.feature.0), "{anchor:?}");
+    assert_ne!(anchor.target.body, "Post");
+}
+
 #[test]
 fn ends_of_another_profile_are_left_out_with_the_reason() {
     let mut s = two_posts(json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7}));
@@ -14851,6 +15032,68 @@ fn end_plate_split_moves_ends_and_renames_in_one_undo() {
     run(&mut s, "solid.move", json!({"bodies": ["EP-1.3"], "translate": [0, 0, 10], "name": "Lift"}));
     let r = run(&mut s, "frame.end_plate.split", json!({"feature": "Plates", "ends": [3]}));
     assert_eq!(r["would_fail"], json!(["Lift"]), "{r}");
+}
+
+/// #43213: what is set on a plate goes with it to the new type, on its face plate and on a plate with a name of its
+/// own too: material, colour, a painted face, a mass given by hand, hidden, selected and a named selection of a
+/// face. The plate that stays keeps its own. One undo step takes it all back.
+#[test]
+fn end_plate_split_carries_what_is_set_on_the_plates() {
+    let mut s = two_posts(tube());
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let top2 = face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let p =
+        json!({"faces": [top, bottom, top2], "name": "Plates", "plate": end_plate_80(12.0), "face_plate": end_plate_80(8.0), "direction": "outward"});
+    run(&mut s, "frame.end_plate", p);
+    run(&mut s, "body.rename", json!({"body": "EP-1.2", "name": "Brace plate"}));
+    for (body, material) in [("EP-1.1", "Aluminum"), ("Brace plate", "Brass"), ("EP-1.3", "Steel"), ("EP-1.3 FP", "Copper")] {
+        run(&mut s, "material.assign", json!({"bodies": [body], "material": material}));
+    }
+    run(&mut s, "appearance.assign", json!({"bodies": ["EP-1.3"], "color": "#112233"}));
+    // The outer side of the third end's plate: 12 above the post, under its face plate; and the second end's.
+    let side = face_pick(&s, "EP-1.3", [240.0, 0.0, 306.0], [1.0, 0.0, 0.0]);
+    let own = face_pick(&s, "Brace plate", [40.0, 0.0, -6.0], [1.0, 0.0, 0.0]);
+    run(&mut s, "appearance.assign", json!({"faces": [side["face"]], "color": "#ff0000"}));
+    run(&mut s, "body.mass", json!({"body": "EP-1.3 FP", "mass": 2.5}));
+    let item = |pick: &Value| json!({"type": "face", "body": pick["body"], "index": pick["index"], "point": pick["face"]});
+    run(&mut s, "named_selection.save", json!({"name": "Sides", "items": [item(&side), item(&own), {"type": "body", "name": "EP-1.3"}]}));
+    run(&mut s, "browser.visibility", json!({"items": ["EP-1.3"], "visible": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "EP-1.3"}, {"type": "body", "name": "EP-1.1"}]}));
+
+    let check = |s: &mut Session, plate: &str, when: &str| {
+        let fp = format!("{plate} FP");
+        for (body, material) in [("EP-1.1", "Aluminum"), ("Brace plate", "Brass"), (plate, "Steel"), (fp.as_str(), "Copper")] {
+            assert!(s.model.state().body(body).is_some(), "{when}: {body}");
+            assert_eq!(s.doc.body_material(body), material, "{when}: {body}");
+        }
+        assert_eq!(s.doc.appearances.bodies.keys().collect::<Vec<_>>(), [plate], "{when}");
+        assert_eq!(s.doc.body_masses.keys().collect::<Vec<_>>(), [&fp], "{when}");
+        assert_eq!(s.visibility.hidden_bodies, [plate], "{when}");
+        let state = s.model.state();
+        let painted = s.doc.face_colors(state.body(plate).unwrap());
+        assert_eq!(painted.iter().map(|(_, look)| look.hex()).collect::<Vec<_>>(), ["#ff0000"], "{when}");
+        let applied = run(s, "named_selection.apply", json!({"selection": "Sides"}));
+        assert_eq!((applied["selected"].as_u64(), applied["skipped"].as_u64()), (Some(3), Some(0)), "{when}: {applied}");
+    };
+    check(&mut s, "EP-1.3", "before");
+    run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "EP-1.3"}, {"type": "body", "name": "EP-1.1"}]}));
+    let undo = s.undo.len();
+    let r = run(&mut s, "frame.end_plate.split", json!({"feature": "Plates", "ends": [2, 3]}));
+    assert_eq!((&r["mark"], &r["would_fail"]), (&json!("EP-2"), &json!([])), "{r}");
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    assert_eq!(s.selection.iter().filter_map(crate::Sel::body_name).collect::<Vec<_>>(), ["EP-2.3", "EP-1.1"]);
+    check(&mut s, "EP-2.3", "split");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plates.sc");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    check(&mut opened, "EP-2.3", "opened");
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, "EP-1.3", "undone");
+    run(&mut s, "edit.redo", json!({}));
+    check(&mut s, "EP-2.3", "redone");
 }
 
 #[test]

@@ -9177,7 +9177,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // `file.export` writes every format, so the command's name does not say this is IGES.
     let label = if d.editing.is_some() || matches!(d.kind, Kind::IgesExport { .. }) { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
-    let host = ToolHost::new(panel, header, actions, drag_key, moved, docked);
+    let host = ToolHost::new(panel, header, actions, drag_key, moved, docked).session("tool", d.opened);
     let window = host.panel.window(ctx);
     let mut painted = false;
     let mut resize = crate::card_resize::Resize::None;
@@ -9235,6 +9235,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 });
                 crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
             };
+            let before = crate::tool_form::adapter::pending(ctx, d.opened).then(|| crate::dialog_drag_undo::Values::of(&d));
             let (closed, action) = if weld {
                 let dialog = std::cell::RefCell::new(&mut d);
                 host.with_diagram(
@@ -9249,6 +9250,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             } else {
                 host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
             };
+            if let Some(before) = before {
+                let (phase, previewing) = crate::tool_form::adapter::edit_state(ctx, "tool");
+                d.drag_undo.intent(before, phase, previewing);
+            }
             // the pinned symbol's Reset position button (W17); a click on the drawing itself opens
             // the symbol editor through the panel
             if symbol_clicked {
@@ -12288,7 +12293,7 @@ fn path_sels(
     }
 }
 
-/// The path of `f`, a Sweep, Surface Sweep or Pipe along the edges of `body`, as the Path input's
+/// The path of `f`, a Sweep, Surface Sweep, Pipe or Pattern on Path along the edges of `body`, as the Path input's
 /// picks: each edge where its stored name finds it now, else at its saved point (#35212).
 pub(crate) fn edge_path_sels(s: &Session, f: &solidcraft_engine::doc::Feature, body: &solidcraft_engine::doc::BodyName) -> Vec<Sel> {
     let points = solidcraft_engine::doc::edge_path_points(&s.doc, &s.model.state(), f);
@@ -17418,7 +17423,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         fraction: start_fraction.is_some(),
                     };
                     if let Some(inp) = d.inputs.get_mut(1) {
-                        inp.items = path_sels(s, path_sketch, path, path_body, path_edges);
+                        // As a Pipe's: the edges the feature's stored names find (#35212).
+                        inp.items = match path_body {
+                            Some(body) => edge_path_sels(s, &f, body),
+                            None => path_sels(s, path_sketch, path, path_body, path_edges),
+                        };
                     }
                     d.extra.insert("flip".into(), json!(flip));
                     d.extra.insert("orientation".into(), json!(if *orient { "path" } else { "identical" }));
