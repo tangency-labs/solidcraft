@@ -67,6 +67,8 @@
 //! two curves' way, and the boolean kept the wrong end of the rod. [`cut_at_near_nodes`] cuts
 //! every curve that passes a near node there, runs both pieces into it by the same span, and
 //! keeps one of two pieces that are one branch: what the surfaces are given when they touch.
+//! A trace beside a further near pass may also have stopped there in the open, over a part of a
+//! branch that another curve covers whole; that curve goes too ([`spurs`]).
 //!
 //! Upstream: none.
 
@@ -1308,8 +1310,8 @@ fn replace_end(
     Ok(true)
 }
 
-/// Whether curve `i` is a spur of the node `at`: a second, short trace of a branch whose curve
-/// (one of `moved`) now ends on the node. It runs from the node to a free end, where no other
+/// Whether curve `i` is a spur of `at`, a node or another point where curves end: a second, shorter
+/// trace of a branch whose curve (one of `moved`) ends there too. It runs from the node to a free end, where no other
 /// curve ends and neither surface has a side, and all along it the surfaces lie within `tol_3d`
 /// of each other from it across to the nearest point of the moved curves: within the trace's
 /// tolerance it is that branch. That point must have left the node with it: where it is the node
@@ -1711,6 +1713,7 @@ fn cut_at_near_nodes(
     let reach = node_reach(tol_3d, size);
     // from the last parameter down: a cut curve keeps its leading part
     passes.sort_by(|a, b| b.t.total_cmp(&a.t));
+    let mut cut_any = false;
     while let Some(at) = passes.first().map(|pass| pass.node.p) {
         let (beside, rest): (Vec<_>, Vec<_>) = passes
             .into_iter()
@@ -1845,8 +1848,76 @@ fn cut_at_near_nodes(
         drop_items(uv2_curves, &twice);
         drop_items(curve_types, &twice);
         drop_items(deviations, &twice);
+        cut_any = true;
+    }
+    if cut_any {
+        let spurs = spurs(
+            k,
+            [srf1, srf2],
+            tol_3d,
+            &uv_domains,
+            [curves_3d, uv1_curves, uv2_curves],
+            curve_types,
+        )?;
+        drop_items(curves_3d, &spurs);
+        drop_items(uv1_curves, &spurs);
+        drop_items(uv2_curves, &spurs);
+        drop_items(curve_types, &spurs);
+        drop_items(deviations, &spurs);
     }
     Ok(())
+}
+
+/// The crossing curves that are spurs ([`is_spur`]) of the point one of their ends shares with
+/// other crossing curves: a trace that turned off beside a further near pass can stop there in the
+/// open, over a part of a branch another curve covers whole. An edge of it would have a loose end.
+///
+/// # Errors
+///
+/// A cancellation.
+fn spurs(
+    k: &Kernel,
+    srfs: [&Surface; 2],
+    tol_3d: f64,
+    uv_domains: &[Extent2d; 2],
+    arrays: [&[Curve]; 3],
+    curve_types: &[TsectCurveType],
+) -> Result<Vec<usize>> {
+    let crossing = |i: usize| curve_types.get(i).is_some_and(|t| is_crossing(*t));
+    let ends = crossing_ends(k, arrays[0], crossing)?;
+    let mut caches = DropPointCaches::default();
+    let mut gone: Vec<usize> = Vec::new();
+    for end in &ends {
+        if gone.contains(&end.curve) {
+            continue;
+        }
+        let mut others: Vec<usize> = ends
+            .iter()
+            .filter(|o| {
+                o.curve != end.curve
+                    && !gone.contains(&o.curve)
+                    && o.point.distance(end.point) <= tol_3d
+            })
+            .map(|o| o.curve)
+            .collect();
+        others.dedup();
+        if !others.is_empty()
+            && is_spur(
+                k,
+                srfs,
+                tol_3d,
+                uv_domains,
+                end.point,
+                end.curve,
+                &others,
+                arrays,
+                &mut caches,
+            )?
+        {
+            gone.push(end.curve);
+        }
+    }
+    Ok(gone)
 }
 
 /// Cuts the curve `pass` names there, in the 3D and the two UV `arrays`: it keeps the leading

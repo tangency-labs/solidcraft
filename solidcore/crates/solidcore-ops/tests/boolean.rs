@@ -26322,6 +26322,99 @@ fn a_rod_whose_wall_passes_a_hair_beside_a_ball_meets_it_in_one_piece() {
     }
 }
 
+/// Two rods of nearly one radius whose walls pass within the tolerance on one side and a hair
+/// further apart on the other: 4.3e-6 and 8e-5 (the join of tangency-labs/solidcraft#39943, at 16.6
+/// degrees), and 2.5e-6 and 4.3e-5 (at 39 degrees). A trace can turn off beside the second spot and
+/// stop there in the open. With the crossing cut at the first spot, such a trace was left as an edge
+/// with a loose end over a part of another curve, and pairs that build without the cut were
+/// refused. Where the rods' seams run decides which curve is traced so.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms, not ops computing geometry
+fn rods_of_nearly_one_radius_combine_past_a_trace_that_stops_in_the_open() {
+    struct Rod {
+        foot: [f64; 3],
+        axis: [f64; 3],
+        /// Where its seam's angle is counted from.
+        from: [f64; 3],
+        radius: f64,
+        height: f64,
+    }
+    all_fixes();
+    let rod = |r: &Rod, seam: f64| {
+        let rim = Curve::Arc {
+            center: r.foot,
+            axis: r.axis,
+            reference: r.from,
+            radius: r.radius,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(&[rim], r.axis, r.height, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let lean = [0.286_542_059_953_468_15, 0.0, 0.958_067_663_517_365];
+    let issue = [
+        Rod {
+            foot: [0.0, 0.0, -10.552],
+            axis: [0.0, 0.0, 1.0],
+            from: [1.0, 0.0, 0.0],
+            radius: 2.638,
+            height: 21.104,
+        },
+        Rod {
+            foot: [
+                -3.023_591_816_628_995_7,
+                -4.277_080_436_412_776e-5,
+                -10.109_529_985_435_236,
+            ],
+            axis: lean,
+            from: [lean[2], 0.0, -lean[0]],
+            radius: 2.637_961_502_071_782,
+            height: 21.104,
+        },
+    ];
+    let (sin, cos) = 0.686_642_896_891_830_9_f64.sin_cos();
+    let (half_a, half_b) = (30.976_732_264_424_662, 35.155_814_192_939_545);
+    let wider = [
+        Rod {
+            foot: [-half_a, 0.0, 0.0],
+            axis: [1.0, 0.0, 0.0],
+            from: [0.0, 1.0, 0.0],
+            radius: 8.288_916_360_460_46,
+            height: 2.0 * half_a,
+        },
+        Rod {
+            foot: [-half_b * cos, -half_b * sin, -2.030_397_317_054_301_7e-5],
+            axis: [cos, sin, 0.0],
+            from: [-sin, cos, 0.0],
+            radius: 8.288_939_195_857_177,
+            height: 2.0 * half_b,
+        },
+    ];
+    // what is in both: the issue's figure, and the rods' sections integrated over the height
+    let (issue, wider) = ((issue, 299.954_549_84), (wider, 4_791.181_158_9));
+    for (([a, b], common), seams) in [
+        (&issue, [0.6131, 0.6131]),
+        (&issue, [0.6131, 0.6131 - 0.5 * PI]),
+        (&issue, [0.6131, 0.6131 + 0.5 * PI]),
+        (&wider, [1.172_742_277_466_861_2, 2.376_781_020_376_969]),
+    ] {
+        let whole = |r: &Rod| PI * r.radius * r.radius * r.height;
+        for (op, want) in [
+            (BooleanOp::Union, whole(a) + whole(b) - common),
+            (BooleanOp::Intersect, *common),
+            (BooleanOp::Subtract, whole(a) - common),
+        ] {
+            let on = format!("{op:?}, radius {}, seams at {seams:?}", a.radius);
+            let made = boolean(rod(a, seams[0]), rod(b, seams[1]), op);
+            let made = made.unwrap_or_else(|e| panic!("{on}: {e}")).unwrap();
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{on}: {}", report.text);
+            let got = made.volume(1e-8).unwrap();
+            assert!((got - want).abs() < 1e-5 * want, "{on}: {got}, not {want}");
+        }
+    }
+}
+
 /// Pressing the sliver of a face between a round wall and a box's side that stands a few
 /// nanometres inside it (tangency-labs/solidcraft#41702). The box's side meets the round wall at the
 /// corner where the wall is steepest, so the corner stands `gap` off the side's own line, and the
