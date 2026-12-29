@@ -13,7 +13,7 @@
 //!    replaces the sharp vertex on `A` with the circular arc edge of radius `R`, tangent to both
 //!    edges of the pair; building the remaining edges together with that arc edge in pass 2
 //!    produces the exact ring torus of major radius `R - r` and minor radius `r` when `R > r`,
-//!    or the exact rational biquadratic [`crate::blend::blend_corner::tight_corner`] patch when
+//!    or the exact [`crate::blend::blend_corner::tight_corner`] patch when
 //!    `R < r` (across acute, right, and obtuse wedge angles alike). An equal-radius triple
 //!    stays on the single-pass `Ball` unless it closes the other end of one convex upright
 //!    between complete rims (`opposite_ball`) or overflows a short edge. Three distinct
@@ -246,7 +246,7 @@ fn clamp_unit(x: f64) -> f64 {
 /// normals agree, so a smaller ball rolling along the intersection closes up there.
 /// This builds the corner without needing a setback beyond the rail crossing, which
 /// a neighbouring mitre can cut off. The tight corner between planes uses its
-/// biquadratic patch instead: its flanks must be cylinders.
+/// own patch instead: its flanks must be cylinders.
 ///
 /// The single pass builds these selections with a setback corner wherever the
 /// setback has room, so the caller asks this plan only after the single pass and
