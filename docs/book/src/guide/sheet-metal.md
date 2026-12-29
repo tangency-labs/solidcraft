@@ -250,6 +250,13 @@ against the bend's end. A relief that can't be
 cut (a width under 0.01 mm, or a slot that would cut the base apart) is left out, and the
 flange feature reports a warning saying where.
 
+A flange can be high enough to reach another part of the same sheet: `inside`, on the end of a
+contour flange's wall, it reaches the lip that hangs from the web. It is then notched round the
+lip and the lip's bend, with the gap it keeps from the web, and goes only as far as it still hangs
+from its own bend. If nothing of it would be left past the bend, the flange is refused, naming the
+wall in the way. Where the flange can't be notched exactly (it leans, or the notch would cut into
+its bend) it is built as drawn, and the feature reports a warning naming the wall it runs through.
+
 An edge flange can also stand short of its edge's ends, or run past them. `start_setback` and
 `end_setback` (Start Set-back and End Set-back under Advanced in the Flange dialog) stop the
 flange, its bend with it, that far short of each end of its edge. The base keeps its edge
