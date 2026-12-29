@@ -3332,7 +3332,7 @@
   "help.surface.offset": "Creates a copy of faces at a distance along their normals, as a new surface body. Use it for skins, clearances or the other side of a wall.",
   "help.surface.offset_curve": "Adds a 3D curve to the active sketch at a distance from an edge of a face, or from a curve lying on it, measured along the face. Use it for trim lines at a fixed setback from an edge.",
   "help.surface.patch": "Fills a sketch region or a closed loop of edges with a face, flat or smoothly curved. Use it to close holes in a surface body.",
-  "help.surface.reverse_normal": "Turns faces of a surface body over, so their outside faces the other way. Use it before thickening or stitching when the faces point inward.",
+  "help.surface.reverse_normal": "Turns faces of a surface body over, so their outside faces the other way. Use it before stitching, or before thickening an open surface, when the faces point inward. On a closed surface the sign of the thickness chooses the side.",
   "help.surface.revolve": "Turns sketch curves or profiles about an axis into a surface, without caps. Use it for round shells such as lampshades, bowls and nozzles.",
   "help.surface.ruled": "Creates a strip of straight lines out from a chain of edges, along the face's normal, tangent or at an angle. Use it for draft walls, run-offs and parting surfaces.",
   "help.surface.stitch": "Sews surface bodies together along their shared edges, into a solid when they close. Use it to turn a set of surfaces into one body.",

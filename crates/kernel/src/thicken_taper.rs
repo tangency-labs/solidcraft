@@ -34,6 +34,17 @@ const NO_THICKNESS: f64 = 1e-9;
 /// are not all on one plane; the constant slab's and the cut's refusals; [`KernelError::Failed`]
 /// where part of the sheet would be missing from the wall, as [`crate::thicken`] has it.
 pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64, symmetric: bool) -> Result<Body> {
+    thicken_tapered_to(body, [(from, from_thickness), (to, to_thickness)], symmetric, crate::ThickenSide::Outside)
+}
+
+/// [`thicken_tapered`] with the thickness at each of two points, and the side a closed sheet grows to
+/// where the two are the same thickness ([`crate::thicken_to`]).
+pub fn thicken_tapered_to(
+    body: &Body,
+    [(from, from_thickness), (to, to_thickness)]: [(Vec3, f64); 2],
+    symmetric: bool,
+    side: crate::ThickenSide,
+) -> Result<Body> {
     body.require_brep("thicken")?;
     let ramp = ThicknessRamp::new(from, from_thickness, to, to_thickness)
         .ok_or_else(|| KernelError::Invalid("Thicken: a thickness that varies needs two different points and finite thicknesses".into()))?;
@@ -53,7 +64,7 @@ pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, t
     // The thickness of largest magnitude on the sheet, with its sign.
     let largest = if low > 0.0 { high } else { low };
     if (high - low).abs() <= NO_THICKNESS {
-        return crate::thicken(body, largest, symmetric);
+        return crate::thicken_to(body, largest, symmetric, side);
     }
     let plane = flat_sheet_plane(body)?;
     let n = plane.normal();
@@ -75,7 +86,7 @@ pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, t
         made = cut_back(body, &made, &skin, keep_positive, &skin_origins(faces, front))?;
     }
     // The slab has every face of the sheet ([`crate::thicken`]); so must what the cuts leave of it.
-    crate::surfaces::with_every_face(body, &|at| ramp.at(at), symmetric, made)
+    crate::surfaces::with_every_face(body, &|_, at| ramp.at(at), symmetric, made)
 }
 
 /// The plane of the open sheet `body` when every face lies on one plane (that of face 0, facing

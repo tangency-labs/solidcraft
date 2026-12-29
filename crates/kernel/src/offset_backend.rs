@@ -841,27 +841,38 @@ pub(crate) fn one_meant(op: &str, body: &Body, faces: &[usize], at: &[Vec3], mad
     Err(KernelError::Invalid(format!("{op}: two faces of the body lie on each other at the picked point; pick the face where no other lies on it")))
 }
 
+/// The motion of [`transform_face`]: a turn of `angle` radians about `axis` through `origin`, then
+/// `translate`, and what a tilt below the plate a block stands on does.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FaceTurn {
+    pub translate: Vec3,
+    pub origin: Vec3,
+    pub axis: Vec3,
+    pub angle: f64,
+    pub at_plate: crate::AtPlate,
+}
+
 /// Move or turn the one face under `at` (not widened): the turn about `origin`/`axis` by
 /// `angle`, then the move by `translate`.
-pub(crate) fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
+pub(crate) fn transform_face(b: &Body, at: Vec3, by: FaceTurn) -> Result<Body> {
     const NAME: &str = "transform face";
     let _span = solidcraft_profile::span("kernel", "transform_face");
     b.require_brep(NAME)?;
     let chosen = b.face_within(at, exact_pick_reach(b))?.ok_or_else(|| KernelError::Invalid(format!("no face at {at}")))?;
-    let made = match transform_numbered(b, chosen, translate, origin, axis, angle) {
+    let made = match transform_numbered(b, chosen, by) {
         // Neighbours in several pieces on one surface can't follow a move that uses up a wall
         // between them, though the whole faces can (#41723): the body is healed first, as for
         // Offset Face. What moves without it is as it was, and the first refusal stands where the
         // healed body is no other or is refused too.
         Err(refusal) => {
-            let whole = if crate::blend::cancelled() { None } else { transform_healed(b, at, chosen, translate, origin, axis, angle)? };
+            let whole = if crate::blend::cancelled() { None } else { transform_healed(b, at, chosen, by)? };
             whole.ok_or(refusal)?
         }
         Ok(made) => made,
     };
-    if angle == 0.0 {
+    if by.angle == 0.0 {
         // Moved the same way, a face that lies on this one goes into its own solid where this goes out.
-        one_meant(NAME, b, &[chosen], &[at], &made, |second| transform_numbered(b, second, translate, origin, axis, angle))?;
+        one_meant(NAME, b, &[chosen], &[at], &made, |second| transform_numbered(b, second, by))?;
     }
     Ok(made)
 }
@@ -872,7 +883,7 @@ pub(crate) fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, 
 ///
 /// # Errors
 /// The healing's; stopped work.
-fn transform_healed(b: &Body, at: Vec3, chosen: usize, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Option<Body>> {
+fn transform_healed(b: &Body, at: Vec3, chosen: usize, by: FaceTurn) -> Result<Option<Body>> {
     use crate::history::FaceOrigin;
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
     if healed.face_count() == b.face_count() {
@@ -886,7 +897,7 @@ fn transform_healed(b: &Body, at: Vec3, chosen: usize, translate: Vec3, origin: 
     if !alone {
         return Ok(None);
     }
-    match transform_numbered(&healed, face, translate, origin, axis, angle) {
+    match transform_numbered(&healed, face, by) {
         Ok(moved) => Ok(Some(crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]))),
         Err(e) if crate::blend::cancelled() => Err(e),
         Err(_) => Ok(None),
@@ -894,8 +905,9 @@ fn transform_healed(b: &Body, at: Vec3, chosen: usize, translate: Vec3, origin: 
 }
 
 /// [`transform_face`] of the face numbered `chosen` in `b`'s face order.
-fn transform_numbered(b: &Body, chosen: usize, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
+fn transform_numbered(b: &Body, chosen: usize, by: FaceTurn) -> Result<Body> {
     const NAME: &str = "transform face";
+    let FaceTurn { translate, origin, axis, angle, at_plate } = by;
     let face = b.face_id(chosen)?;
     let turn = angle != 0.0;
     let shift = translate.x != 0.0 || translate.y != 0.0 || translate.z != 0.0;
@@ -903,7 +915,20 @@ fn transform_numbered(b: &Body, chosen: usize, translate: Vec3, origin: Vec3, ax
         return Ok(b.unchanged_step());
     }
     let brep = b.scx()?;
-    let refused = |e: scx_local::LocalError| leaves_no_solid(NAME, &e).unwrap_or_else(|| KernelError::Failed(format!("{NAME}: {e}")));
+    let refused = |e: scx_local::LocalError| {
+        use scx_local::{LocalError, MoveUnsupported};
+        if let LocalError::Unsupported(scx_local::LocalCause::Move(MoveUnsupported::StopAtPlate { .. })) = &e {
+            return KernelError::Invalid(format!(
+                "{NAME}: not supported yet: stopping this tilt at the plate the block stands on. Choose Cut In instead"
+            ));
+        }
+        leaves_no_solid(NAME, &e).unwrap_or_else(|| KernelError::Failed(format!("{NAME}: {e}")))
+    };
+    let at_plate = match at_plate {
+        crate::AtPlate::CutIn => scx_local::AtPlate::CutIn,
+        crate::AtPlate::Stop => scx_local::AtPlate::Stop,
+        crate::AtPlate::AsBefore => scx_local::AtPlate::AsBefore,
+    };
     let axis = || vector([axis.x, axis.y, axis.z]).normalized().ok_or_else(|| KernelError::Invalid(format!("{NAME}: a zero axis")));
     let (at, by) = (point([origin.x, origin.y, origin.z]), vector([translate.x, translate.y, translate.z]));
     // A turn and a shift are one rigid motion, the turn first: one rebuild, with no body between that may refuse.
@@ -912,7 +937,7 @@ fn transform_numbered(b: &Body, chosen: usize, translate: Vec3, origin: Vec3, ax
         (true, false) => scx_local::Motion::Rotate { point: at, axis: axis()?, angle },
         (false, _) => scx_local::Motion::Translate(by),
     };
-    let done = with_cx(|cx| scx_local::move_faces(brep, &[face], motion, cx).map_err(refused))?;
+    let done = with_cx(|cx| scx_local::move_faces_with(brep, &[face], motion, at_plate, cx).map_err(refused))?;
     // A motion that leaves the face where it was (a plane slid along itself, a face turned
     // about its own axis) changes nothing: the body as it was, with identity history.
     if done.changes.is_empty() {
@@ -922,9 +947,27 @@ fn transform_numbered(b: &Body, chosen: usize, translate: Vec3, origin: Vec3, ax
     Ok(result("face move", b, done, |_| false)?.with_split_lines(b.split_lines().cloned()).inherit_regularization_protection(b))
 }
 
-/// [`crate::thicken`] on scx: the sheet `b` grown by `thickness` along its natural normal
+/// For each face of `b`, where it lies between the outside and an empty space the sheet encloses (a
+/// closed sheet whose record tells the two apart): that space, and whether the face looks into it.
+/// `None` for a face of an open sheet, of a solid, and of a closed sheet that records no inside.
+pub(crate) fn closed_sides(b: &Body) -> Result<Vec<Option<(scx_brep::RegionId, bool)>>> {
+    use scx_brep::FaceSide;
+    let brep = b.scx()?;
+    let of = |f: FaceId| {
+        let f = brep.face(f)?;
+        let [front, back] = [FaceSide::Front, FaceSide::Back].map(|side| f.shell(side).region());
+        match [front.is_outside(), back.is_outside()] {
+            [true, false] if !back.is_solid() => Some((back.id(), false)),
+            [false, true] if !front.is_solid() => Some((front.id(), true)),
+            _ => None,
+        }
+    };
+    (0..b.face_count()).map(|i| b.face_id(i).map(of)).collect()
+}
+
+/// [`crate::thicken_to`] on scx: the sheet `b` grown by `thickness` along its natural normal
 /// (negative: against it), or half each way when `symmetric`.
-pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool, side: crate::ThickenSide) -> Result<Body> {
     if !(thickness.is_finite() && thickness.abs() > 1e-9) {
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
     }
@@ -933,6 +976,11 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     if thickness.abs() > 1e6 {
         return Err(KernelError::Invalid("thicken: the thickness must be at most 1000000 mm either way".into()));
     }
+    // scx takes Out of a closed sheet that records its inside as its outside (D196). A step from before
+    // that grew such a sheet the way its faces look.
+    let turned =
+        side == crate::ThickenSide::AsFacesLook && b.scx()?.regions().len() == 2 && closed_sides(b)?.iter().all(|f| matches!(f, Some((_, true))));
+    let thickness = if turned { -thickness } else { thickness };
     let how = if symmetric {
         let half = Length::from_mm(thickness.abs() / 2.0);
         Thicken::Both { out: half, inside: half }
@@ -1219,9 +1267,14 @@ fn fitting_degrees(radians: f64) -> String {
 /// kernel's failure. A drafted wall's net is typed since PF2645: refused where the wall's shape
 /// allows none, unsupported where it was not made within its budget or aim.
 fn draft_refused(b: &Body, e: scx_local::LocalError) -> KernelError {
-    use scx_local::{DraftRefusal, DraftUnsupported, LocalCause, LocalError, LocalRefusal, ReplaceRefusal};
+    use scx_local::{DraftRefusal, DraftUnsupported, LocalCause, LocalError, LocalRefusal, MoveUnsupported, ReplaceRefusal};
     let face = |f: scx_brep::FaceId| face_named(Some(b), f);
     match e {
+        // (a draft has no choice to cut in, so scx's words, which offer it, are not for it)
+        LocalError::Unsupported(LocalCause::Move(MoveUnsupported::StopAtPlate { face: f })) => KernelError::Invalid(format!(
+            "draft: not supported yet: {} would tilt below the face its block stands on; use a smaller draft angle",
+            face(f)
+        )),
         LocalError::Refused(LocalRefusal::Replace(ReplaceRefusal::ConePastApex { .. })) => {
             KernelError::Invalid(format!("draft: a drafted cone would close within the face: {}", e))
         }

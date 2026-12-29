@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.transform_face.at_plate": "At the Plate",
+    "ui.transform_face.at_plate_cut_in": "Cut In",
+    "ui.transform_face.at_plate_stop": "Stop",
+    "ui.transform_face.at_plate_as_before": "As Before",
+    "ui.transform_face.at_plate_tip": "Where the turn takes the top of a block below the face of the plate it stands on.\nCut In: the slope goes on into the plate.\nStop: the slope ends at the plate, which stays whole."
+  },
+  "de": {
+    "ui.transform_face.at_plate": "An der Platte",
+    "ui.transform_face.at_plate_cut_in": "Einschneiden",
+    "ui.transform_face.at_plate_stop": "Anhalten",
+    "ui.transform_face.at_plate_as_before": "Wie bisher",
+    "ui.transform_face.at_plate_tip": "Wenn die Drehung die Oberseite eines Blocks unter die Fläche der Platte bringt, auf der er steht.\nEinschneiden: Die Schräge läuft in die Platte weiter.\nAnhalten: Die Schräge endet an der Platte, die ganz bleibt."
+  },
+  "ar": {
+    "ui.transform_face.at_plate": "عند اللوح",
+    "ui.transform_face.at_plate_cut_in": "قطع في اللوح",
+    "ui.transform_face.at_plate_stop": "توقف",
+    "ui.transform_face.at_plate_as_before": "كما كان",
+    "ui.transform_face.at_plate_tip": "عندما ينزل الدوران بأعلى كتلة إلى ما تحت وجه اللوح الذي تقف عليه.\nقطع في اللوح: يستمر الميل داخل اللوح.\nتوقف: ينتهي الميل عند اللوح ويبقى اللوح كاملًا."
+  },
+  "he": {
+    "ui.transform_face.at_plate": "בלוח",
+    "ui.transform_face.at_plate_cut_in": "חיתוך פנימה",
+    "ui.transform_face.at_plate_stop": "עצירה",
+    "ui.transform_face.at_plate_as_before": "כמו קודם",
+    "ui.transform_face.at_plate_tip": "כשהסיבוב מוריד את החלק העליון של גוש אל מתחת לפאת הלוח שעליו הוא עומד.\nחיתוך פנימה: השיפוע ממשיך לתוך הלוח.\nעצירה: השיפוע מסתיים בלוח, והלוח נשאר שלם."
+  },
+  "ja": {
+    "ui.transform_face.at_plate": "プレートでの動作",
+    "ui.transform_face.at_plate_cut_in": "切り込む",
+    "ui.transform_face.at_plate_stop": "止める",
+    "ui.transform_face.at_plate_as_before": "以前のまま",
+    "ui.transform_face.at_plate_tip": "回転によって、ブロックの上面が、ブロックの立つプレートの面より下になる場合です。\n切り込む：傾斜はプレートの中まで続きます。\n止める：傾斜はプレートで終わり、プレートはそのまま残ります。"
+  },
+  "ko": {
+    "ui.transform_face.at_plate": "판에서",
+    "ui.transform_face.at_plate_cut_in": "파고들기",
+    "ui.transform_face.at_plate_stop": "멈춤",
+    "ui.transform_face.at_plate_as_before": "이전과 같음",
+    "ui.transform_face.at_plate_tip": "회전으로 블록의 윗면이 블록이 서 있는 판의 면보다 아래로 내려가는 경우입니다.\n파고들기: 경사가 판 안으로 이어집니다.\n멈춤: 경사가 판에서 끝나고 판은 그대로 남습니다."
+  },
+  "vi": {
+    "ui.transform_face.at_plate": "Tại tấm đế",
+    "ui.transform_face.at_plate_cut_in": "Cắt vào",
+    "ui.transform_face.at_plate_stop": "Dừng lại",
+    "ui.transform_face.at_plate_as_before": "Như trước",
+    "ui.transform_face.at_plate_tip": "Khi phép xoay đưa mặt trên của một khối xuống dưới mặt của tấm mà khối đứng trên đó.\nCắt vào: mặt nghiêng tiếp tục đi vào tấm.\nDừng lại: mặt nghiêng kết thúc tại tấm, và tấm vẫn nguyên vẹn."
+  },
+  "zh": {
+    "ui.transform_face.at_plate": "到达底板时",
+    "ui.transform_face.at_plate_cut_in": "切入",
+    "ui.transform_face.at_plate_stop": "停止",
+    "ui.transform_face.at_plate_as_before": "与之前相同",
+    "ui.transform_face.at_plate_tip": "当旋转使凸块的顶面低于它所在底板的面时。\n切入：斜面继续进入底板。\n停止：斜面止于底板，底板保持完整。"
+  }
+}

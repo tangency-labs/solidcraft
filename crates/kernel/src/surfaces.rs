@@ -1946,8 +1946,38 @@ fn within_widest_gap(report: &scx_stitch::StitchReport) -> Result<()> {
 /// A wall that leaves a part of the sheet out is refused ([`with_every_face`]). A failure of the
 /// kernel's says what else to try ([`with_ways_out`]).
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
-    let wall = thicken_as_built(body, thickness, symmetric).map_err(|refused| with_ways_out(body, symmetric, refused))?;
-    if body.is_surface() { with_every_face(body, &|_| thickness, symmetric, wall) } else { Ok(wall) }
+    thicken_to(body, thickness, symmetric, ThickenSide::Outside)
+}
+
+/// Which side of a closed sheet that records its inside a positive thickness goes to. Any other sheet
+/// grows along its faces' normals either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThickenSide {
+    /// Its outside, whichever way its faces look (scx PF11450, behaviour decision 249).
+    #[default]
+    Outside,
+    /// The way its faces look, where they all look one way: a step saved before the rule above.
+    AsFacesLook,
+}
+
+/// [`thicken`] to the side `side` says.
+pub(crate) fn thicken_to(body: &Body, thickness: f64, symmetric: bool, side: ThickenSide) -> Result<Body> {
+    let wall = thicken_as_built(body, thickness, symmetric, side).map_err(|refused| with_ways_out(body, symmetric, refused))?;
+    if !body.is_surface() {
+        return Ok(wall);
+    }
+    let ways = growth(body, side)?;
+    with_every_face(body, &|face, _| thickness * ways.get(face).copied().unwrap_or(1.0), symmetric, wall)
+}
+
+/// For each face of `body`, 1 where a positive thickness grows its wall along the face's normal, -1 where
+/// it grows against it: a face of a closed sheet that looks into it, thickened outward.
+fn growth(body: &Body, side: ThickenSide) -> Result<Vec<f64>> {
+    let sides = crate::offset_backend::closed_sides(body)?;
+    // (faces that look different ways never had one side: such a sheet grows outward, saved or not)
+    let looks_out: BTreeSet<_> = sides.iter().flatten().filter(|(_, looks_in)| !looks_in).map(|(inside, _)| *inside).collect();
+    let against = |(inside, looks_in)| looks_in && (side == ThickenSide::Outside || looks_out.contains(&inside));
+    Ok(sides.into_iter().map(|f| if f.is_some_and(against) { -1.0 } else { 1.0 }).collect())
 }
 
 /// `refused`, the kernel's failure to thicken the sheet `body`, with what else to try where it has
@@ -1971,13 +2001,13 @@ fn with_ways_out(body: &Body, symmetric: bool, refused: KernelError) -> KernelEr
     crate::failure::and_said(refused, &format!("{ONE_BY_ONE}{other_side}"))
 }
 
-/// `wall`, thickened from `sheet` by `thickness` at each point (half each way where `symmetric`), or its refusal
+/// `wall`, thickened from `sheet` by `thickness` at each face and point of it (half each way where `symmetric`), or its refusal
 /// where part of the sheet is left out of it (main's #41938: a floor beside one with walls went
 /// missing from a valid solid). To one side the sheet is the wall's own skin, half each way it runs
 /// through the middle, so no point of it is ever outside a whole wall. One that reads as outside is
 /// no proof: the part is missing only where the wall's skins aren't on both sides of it either. A
 /// wall that can't be asked passes: nothing shows it is wrong.
-pub(crate) fn with_every_face(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, symmetric: bool, wall: Body) -> Result<Body> {
+pub(crate) fn with_every_face(sheet: &Body, thickness: &dyn Fn(usize, Vec3) -> f64, symmetric: bool, wall: Body) -> Result<Body> {
     match missing_part(sheet, thickness, symmetric, &wall) {
         Ok(None) => Ok(wall),
         Ok(Some(at)) => {
@@ -1997,7 +2027,7 @@ pub(crate) fn with_every_face(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, sym
 
 /// A point of `sheet` whose part of it `wall` leaves out, as [`with_every_face`] asks for it: of the
 /// point inside each face and the middles of its larger triangles, moved onto the face.
-fn missing_part(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, symmetric: bool, wall: &Body) -> Result<Option<Vec3>> {
+fn missing_part(sheet: &Body, thickness: &dyn Fn(usize, Vec3) -> f64, symmetric: bool, wall: &Body) -> Result<Option<Vec3>> {
     /// How many triangles' middles of each face are asked for.
     const ASKED_A_FACE: usize = 8;
     let tolerance = crate::display_tolerance(sheet.size());
@@ -2024,7 +2054,7 @@ fn missing_part(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, symmetric: bool, 
     for ((face, at), _) in asked.into_iter().zip(classes).filter(|(_, class)| *class == crate::PointClass::Outside) {
         // (no normal at a pole or an apex: the face's other points say)
         let Some(normal) = sheet.face_normal_at(face, at)? else { continue };
-        let thickness = thickness(at);
+        let thickness = thickness(face, at);
         let skins = parts.map(|part| {
             let p = at + normal * (part * thickness);
             [p.x, p.y, p.z]
@@ -2038,7 +2068,7 @@ fn missing_part(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, symmetric: bool, 
 }
 
 /// [`thicken`] without the look at what it left out.
-fn thicken_as_built(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+fn thicken_as_built(body: &Body, thickness: f64, symmetric: bool, side: ThickenSide) -> Result<Body> {
     body.require_brep("thicken")?;
     if thickness.is_finite() && thickness.abs() > 1e6 {
         return Err(invalid("thicken: the thickness must be at most 1000000 mm either way"));
@@ -2050,7 +2080,7 @@ fn thicken_as_built(body: &Body, thickness: f64, symmetric: bool) -> Result<Body
         if sheets.count > 1 && crate::scx::many_faces::first(body.scx()?).is_none() {
             // Named by this body's faces, not by a sheet's own.
             crate::scx::ops::offset::one_side_to_thicken(body.held_body().ok_or_else(|| invalid("a mesh body has no B-rep"))?)?;
-            let walls = thicken_sheet_by_sheet(body, &sheets, thickness, symmetric)?;
+            let walls = thicken_sheet_by_sheet(body, &sheets, thickness, symmetric, side)?;
             // Only a centred wall can recover a mitre across an open seam. Keep
             // walls that stayed apart sheet by sheet.
             if !symmetric || walls.material_region_count() >= sheets.count {
@@ -2077,7 +2107,7 @@ fn thicken_as_built(body: &Body, thickness: f64, symmetric: bool) -> Result<Body
             };
         }
     }
-    thicken_whole(body, thickness, symmetric)
+    thicken_whole(body, thickness, symmetric, side)
 }
 
 /// Where sheets of one body meet at an angle without touching ([`open_corner`]).
@@ -2156,9 +2186,9 @@ fn joined_across(body: &Body, sheets: &Pieces, gap: f64) -> Result<Option<Body>>
 }
 
 /// Every sheet of `body` thickened together by scx.
-fn thicken_whole(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+fn thicken_whole(body: &Body, thickness: f64, symmetric: bool, side: ThickenSide) -> Result<Body> {
     crate::scx::ops::offset::one_side_to_thicken(body.held_body().ok_or_else(|| invalid("a mesh body has no B-rep"))?)?;
-    Ok(crate::offset_backend::thicken(body, thickness, symmetric)?.with_kernel_history(&[body]))
+    Ok(crate::offset_backend::thicken(body, thickness, symmetric, side)?.with_kernel_history(&[body]))
 }
 
 /// `wall`, thickened from `sheet`, with each of its walls recorded as made in place of every open edge
@@ -2192,10 +2222,10 @@ pub(crate) fn naming_every_edge(sheet: &Body, wall: Body) -> Result<Body> {
 /// stitched across it first ([`joined_across`]): scx thickens one sheet at a time.
 fn mitred_walls(body: &Body, sheets: &Pieces, gap: Option<f64>, thickness: f64, walls: &Body) -> Result<Option<Body>> {
     let whole = match gap {
-        None => thicken_whole(body, thickness, true)?,
+        None => thicken_whole(body, thickness, true, ThickenSide::Outside)?,
         Some(gap) => {
             let Some(joined) = joined_across(body, sheets, gap)? else { return Ok(None) };
-            let whole = thicken_whole(&joined, thickness, true)?;
+            let whole = thicken_whole(&joined, thickness, true, ThickenSide::Outside)?;
             // The wall's history over `body`, through the sheets joined.
             let history = whole.history().cloned().zip(joined.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
             whole.with_checked_history(history, &[(body.face_count(), body.edge_count())])
@@ -2233,13 +2263,13 @@ fn sheet_groups(sheets: &Pieces) -> Result<Vec<Vec<(usize, bool)>>> {
 /// A sheet continues across an edge shared by two faces. Stitch can put several sheets in
 /// one shell at a shared vertex. Thickening them together can turn one wall inside out, so
 /// thicken each sheet on its own and unite the walls where they overlap.
-fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool) -> Result<Body> {
+fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool, side: ThickenSide) -> Result<Body> {
     let groups = sheet_groups(sheets)?;
     let over_body = [(body.face_count(), body.edge_count())];
     let mut made: Option<Body> = None;
     for picked in &groups {
         let part = taken(body, picked)?;
-        let wall = thicken_whole(&part, thickness, symmetric)?;
+        let wall = thicken_whole(&part, thickness, symmetric, side)?;
         // The wall's history over `body`, through the sheet taken from it.
         let history = wall.history().cloned().zip(part.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
         let wall = wall.with_checked_history(history, &over_body);
@@ -4712,6 +4742,30 @@ mod tests {
         let down = measure(&thicken(&turned, 2.0, false).unwrap()).unwrap().bbox;
         assert!((up.min.z - down.min.z - 2.0).abs() < 1e-9 && (up.max.z - down.max.z - 2.0).abs() < 1e-9, "{up:?} vs {down:?}");
         assert!(reverse_faces(&box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap(), &[]).is_err());
+    }
+
+    /// scx PF11450 (D196, behaviour decision 249): the faces of a 10 mm cube, holding nothing, grow by 1 to
+    /// their outside, 12^3 - 10^3, whichever way they look, one of them turned over too; a step from before
+    /// goes the way they look: turned over, inward, 10^3 - 8^3. Half each way is the same for all.
+    #[test]
+    fn a_closed_sheet_that_records_its_inside_grows_outward() {
+        let cube = as_surface(&box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap()).unwrap();
+        let over = reverse_faces(&cube, &[]).unwrap();
+        let mixed = reverse_faces(&cube, &[Vec3::new(5.0, 5.0, 10.0)]).unwrap();
+        let grown = |b: &Body, t: f64, symmetric: bool, side: ThickenSide| measure(&thicken_to(b, t, symmetric, side).unwrap()).unwrap().volume;
+        let (out, inward) = (1728.0 - 1000.0, 1000.0 - 512.0);
+        for (name, sheet, before) in
+            [("as made", &cube, [out, inward]), ("turned over", &over, [inward, out]), ("one face over", &mixed, [out, inward])]
+        {
+            for (side, want) in [(ThickenSide::Outside, [out, inward]), (ThickenSide::AsFacesLook, before)] {
+                for (t, want) in [(1.0, want[0]), (-1.0, want[1])] {
+                    let v = grown(sheet, t, false, side);
+                    assert!((v - want).abs() < 1e-6, "{name}, {side:?}, {t}: {v} not {want}");
+                }
+                let v = grown(sheet, 2.0, true, side);
+                assert!((v - (1728.0 - 512.0)).abs() < 1e-6, "{name}, {side:?}, each way: {v}");
+            }
+        }
     }
 
     /// Two squares side by side, at x 0..10 and 10..20 on z = 0, sewn into one sheet. With the

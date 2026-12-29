@@ -35817,6 +35817,7 @@ struct FaceMotion {
     origin: Vec3,
     axis: Vec3,
     angle: f64,
+    at_plate: crate::FaceAtPlate,
 }
 
 impl FaceMotion {
@@ -35827,6 +35828,7 @@ impl FaceMotion {
         axis: Vec3,
         origin: Option<&crate::PointExpr>,
         angle: Option<&expr::Expr>,
+        at_plate: crate::FaceAtPlate,
     ) -> Result<Self> {
         let [x, y, z] = translate;
         Ok(Self {
@@ -35835,6 +35837,7 @@ impl FaceMotion {
             origin: origin.map(|p| point(vals, p)).transpose()?.unwrap_or(at),
             axis,
             angle: angle.map(|a| val(vals, a, Kind::Angle)).transpose()?.unwrap_or(0.0),
+            at_plate,
         })
     }
 
@@ -35846,6 +35849,7 @@ impl FaceMotion {
             axis: crate::apply_vector(m, self.axis),
             // A rotation axis is axial: reflecting a turn reverses its sense about the copied direction.
             angle: if crate::assembly::linear_determinant(m) < 0.0 { -self.angle } else { self.angle },
+            at_plate: self.at_plate,
         }
     }
 
@@ -35853,7 +35857,7 @@ impl FaceMotion {
     fn apply(self, by: MovedBy<'_>, owner: &mut ModelBody, before: Option<&ModelBody>) -> Result<()> {
         let motion = (self.translate, self.origin, self.axis, self.angle);
         refuse_round_left_on_edge(by, before.unwrap_or(owner), before.map(|_| owner.traced()).as_ref(), &[self.at], Some(motion))?;
-        let result = kernel::transform_face(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle)?;
+        let result = kernel::transform_face_at(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle, self.at_plate.kernel())?;
         if !result.same_shape(&owner.body) {
             *owner = owner.remade(Traced::step(result, &[&owner.traced()]));
         }
@@ -38936,7 +38940,7 @@ fn replay_planned(
             }
             continue;
         }
-        if let FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle } = &src.kind {
+        if let FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle, at_plate } = &src.kind {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
@@ -38948,7 +38952,7 @@ fn replay_planned(
                     _ => face.0,
                 },
             };
-            let motion = FaceMotion::resolve(vals, at, translate, rotate_axis.0, origin.as_ref(), angle.as_ref())?;
+            let motion = FaceMotion::resolve(vals, at, translate, rotate_axis.0, origin.as_ref(), angle.as_ref(), *at_plate)?;
             let (seed, owner) =
                 st.bodies.iter().enumerate().find(|(_, b)| b.name == *body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let frame = body_in(doc, own, owner);
@@ -46087,9 +46091,9 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle } => {
+        FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle, at_plate } => {
             let owner = st.bodies.iter_mut().find(|b| b.name == *body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-            FaceMotion::resolve(vals, face.0, translate, rotate_axis.0, origin.as_ref(), angle.as_ref())?.apply(
+            FaceMotion::resolve(vals, face.0, translate, rotate_axis.0, origin.as_ref(), angle.as_ref(), *at_plate)?.apply(
                 MovedBy { doc, f, history },
                 owner,
                 None,
@@ -50833,6 +50837,7 @@ mod named_face_lookup_tests {
                     rotate_axis: Vec3::Z.into(),
                     origin: None,
                     angle: None,
+                    at_plate: crate::FaceAtPlate::NEW,
                 },
                 None,
             )

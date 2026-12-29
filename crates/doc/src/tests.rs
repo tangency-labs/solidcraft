@@ -7374,6 +7374,7 @@ fn transform_face_mirror_replays_the_resolved_pick_and_reflects_the_pivot_and_tu
                 rotate_axis: Vec3::Y.into(),
                 origin: Some(point_expr(Vec3::new(5.0, 0.0, 0.0))),
                 angle: Some("45 deg".into()),
+                at_plate: crate::FaceAtPlate::NEW,
             },
             None,
         )

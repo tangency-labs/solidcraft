@@ -1217,6 +1217,90 @@ fn transform_face_ok_creates_one_feature_and_edit_redefines_the_same_face_and_mo
     assert!((volume(&h) - 1400.0).abs() < 1e-6);
 }
 
+/// Decision 248: the row for the plate shows once the face turns. A new step sends nothing and cuts in; the
+/// choice made is sent, and an edit sends the step's own. One saved before the choice shows As Before and
+/// sends nothing until one of the two is picked.
+#[test]
+fn transform_face_offers_what_a_tilt_does_at_the_plate() {
+    const ROW: &str = "ui.transform_face.at_plate";
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    let shown = || crate::scenario::handle_at(&format!("dialog:{ROW}")).is_some();
+    let pick = |h: &mut crate::scenario::Harness, option: &str| {
+        h.step(&json!({"click":{"handle":format!("dialog:{ROW}")}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:{ROW}:{ROW}_{option}")}})).unwrap();
+        h.frames(2);
+    };
+    let sent = |h: &crate::scenario::Harness| {
+        let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+        p.get("params").unwrap_or(&p).get("at_plate").cloned()
+    };
+    let pick_top = face(&h.app, Vec3::new(5.0, 5.0, 10.0));
+    h.app.session.selection = vec![pick_top];
+    h.app.start("solid.transform_face");
+    h.frames(3);
+    assert!(!shown(), "a move without a turn is no tilt");
+    let Kind::TransformFace { angle, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("expected face form") };
+    *angle = "8 deg".into();
+    h.frames(3);
+    assert!(shown());
+    assert_eq!(sent(&h), None);
+    pick(&mut h, "stop");
+    assert_eq!(sent(&h), Some(json!("stop")));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let saved = |h: &crate::scenario::Harness| match &h.app.session.doc.feature(id).unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::TransformFace { at_plate, .. } => at_plate.word(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(saved(&h), Some("stop"));
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert_eq!(sent(&h), Some(json!("stop")));
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    h.frames(2);
+
+    // as a design saved before the choice reads
+    let solidcraft_engine::doc::FeatureKind::TransformFace { at_plate, .. } = &mut h.app.session.doc_mut().features.last_mut().unwrap().kind else {
+        panic!("the step")
+    };
+    *at_plate = solidcraft_engine::doc::FaceAtPlate::missing();
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert_eq!(sent(&h), None);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(saved(&h), None, "OK alone chooses nothing");
+    h.app.edit_feature(id);
+    h.frames(4);
+    let as_before = |h: &mut crate::scenario::Harness| {
+        h.step(&json!({"click":{"handle":format!("dialog:{ROW}")}})).unwrap();
+        h.frames(2);
+        let listed = crate::scenario::handle_at(&format!("dialog:{ROW}:{ROW}_as_before")).is_some();
+        h.step(&json!({"click":{"handle":format!("dialog:{ROW}")}})).unwrap();
+        h.frames(2);
+        listed
+    };
+    assert!(as_before(&mut h), "shown as what the step has");
+    pick(&mut h, "cut_in");
+    assert_eq!(sent(&h), Some(json!("cut_in")));
+    assert!(!as_before(&mut h), "gone once one of the two is picked");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(saved(&h), Some("cut_in"));
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert!(!as_before(&mut h), "and not offered to a step that has a choice");
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    h.frames(2);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(saved(&h), None, "Undo brings the step back as it was");
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert!(as_before(&mut h));
+}
+
 #[test]
 fn saved_feature_pattern_vectors_are_visible_clearable_and_replaceable() {
     let mut h = crate::scenario::Harness::new();

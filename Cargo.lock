@@ -6063,7 +6063,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scx-algo"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-base",
  "scx-num",
@@ -6071,11 +6071,11 @@ dependencies = [
 
 [[package]]
 name = "scx-base"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "scx-blend"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6099,7 +6099,7 @@ dependencies = [
 
 [[package]]
 name = "scx-bodyq"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6116,7 +6116,7 @@ dependencies = [
 
 [[package]]
 name = "scx-boolean"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6135,7 +6135,7 @@ dependencies = [
 
 [[package]]
 name = "scx-brep"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-base",
  "scx-curve",
@@ -6147,7 +6147,7 @@ dependencies = [
 
 [[package]]
 name = "scx-cadir"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-base",
  "scx-brep",
@@ -6165,11 +6165,11 @@ dependencies = [
 
 [[package]]
 name = "scx-cadir-model"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "scx-check"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6187,7 +6187,7 @@ dependencies = [
 
 [[package]]
 name = "scx-curve"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6197,7 +6197,7 @@ dependencies = [
 
 [[package]]
 name = "scx-deform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -6210,7 +6210,7 @@ dependencies = [
 
 [[package]]
 name = "scx-drawing"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-num",
  "scx-planar",
@@ -6219,7 +6219,7 @@ dependencies = [
 
 [[package]]
 name = "scx-dxf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-num",
  "scx-nurbs",
@@ -6228,7 +6228,7 @@ dependencies = [
 
 [[package]]
 name = "scx-epoch"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-base",
  "scx-record",
@@ -6236,7 +6236,7 @@ dependencies = [
 
 [[package]]
 name = "scx-forms"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-curve",
  "scx-forms-model",
@@ -6248,14 +6248,14 @@ dependencies = [
 
 [[package]]
 name = "scx-forms-model"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-num",
 ]
 
 [[package]]
 name = "scx-frames"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-boolean",
  "scx-brep",
@@ -6267,7 +6267,7 @@ dependencies = [
 
 [[package]]
 name = "scx-hlr"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -6283,7 +6283,7 @@ dependencies = [
 
 [[package]]
 name = "scx-iges"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-base",
  "scx-brep",
@@ -6294,7 +6294,7 @@ dependencies = [
 
 [[package]]
 name = "scx-interchange"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6303,7 +6303,7 @@ dependencies = [
 
 [[package]]
 name = "scx-local"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6324,7 +6324,7 @@ dependencies = [
 
 [[package]]
 name = "scx-make"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6345,7 +6345,7 @@ dependencies = [
 
 [[package]]
 name = "scx-mass"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-brep",
  "scx-curve",
@@ -6358,7 +6358,7 @@ dependencies = [
 
 [[package]]
 name = "scx-mesh"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6374,14 +6374,14 @@ dependencies = [
 
 [[package]]
 name = "scx-num"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-base",
 ]
 
 [[package]]
 name = "scx-nurbs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-base",
  "scx-num",
@@ -6389,7 +6389,7 @@ dependencies = [
 
 [[package]]
 name = "scx-nurbs-surface"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6399,7 +6399,7 @@ dependencies = [
 
 [[package]]
 name = "scx-offset"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6423,7 +6423,7 @@ dependencies = [
 
 [[package]]
 name = "scx-p21"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-base",
  "scx-num",
@@ -6431,7 +6431,7 @@ dependencies = [
 
 [[package]]
 name = "scx-paths"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -6451,7 +6451,7 @@ dependencies = [
 
 [[package]]
 name = "scx-planar"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6463,7 +6463,7 @@ dependencies = [
 
 [[package]]
 name = "scx-prismatic"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -6479,14 +6479,14 @@ dependencies = [
 
 [[package]]
 name = "scx-profile"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-num",
 ]
 
 [[package]]
 name = "scx-record"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-brep",
  "scx-curve",
@@ -6498,7 +6498,7 @@ dependencies = [
 
 [[package]]
 name = "scx-repair"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6516,7 +6516,7 @@ dependencies = [
 
 [[package]]
 name = "scx-sheetmetal"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -6533,7 +6533,7 @@ dependencies = [
 
 [[package]]
 name = "scx-sketch"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-base",
  "scx-num",
@@ -6542,7 +6542,7 @@ dependencies = [
 
 [[package]]
 name = "scx-ssi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6555,7 +6555,7 @@ dependencies = [
 
 [[package]]
 name = "scx-step"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6580,7 +6580,7 @@ dependencies = [
 
 [[package]]
 name = "scx-stitch"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6596,7 +6596,7 @@ dependencies = [
 
 [[package]]
 name = "scx-surface"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6608,7 +6608,7 @@ dependencies = [
 
 [[package]]
 name = "scx-surfacing"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -6628,7 +6628,7 @@ dependencies = [
 
 [[package]]
 name = "scx-taper"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-boolean",
  "scx-brep",
@@ -6644,7 +6644,7 @@ dependencies = [
 
 [[package]]
 name = "scx-tess"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6659,7 +6659,7 @@ dependencies = [
 
 [[package]]
 name = "scx-tess-model"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-interchange",
  "scx-num",
@@ -6670,14 +6670,14 @@ dependencies = [
 
 [[package]]
 name = "scx-threads"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-num",
 ]
 
 [[package]]
 name = "scx-weld"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "scx-algo",
  "scx-bodyq",

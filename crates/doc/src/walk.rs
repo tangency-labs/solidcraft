@@ -160,6 +160,7 @@ impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::CornerStyle {}
 impl Walk for crate::document::FilletTurn {}
 impl Walk for crate::document::FilletOverflow {}
+impl Walk for crate::document::FaceAtPlate {}
 impl Walk for crate::document::FilletEnd {}
 impl Walk for crate::blend_ends::BlendEnd {}
 impl Walk for crate::SavedRadii {}

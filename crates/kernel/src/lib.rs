@@ -781,9 +781,11 @@ pub use route::sweep_with;
 pub use route::swept_volume;
 pub use route::tessellate;
 pub use route::thicken;
+pub use route::thicken_to;
 pub use route::threads;
 pub use route::torus;
 pub use route::transform_face;
+pub use route::transform_face_at;
 pub use route::wedge;
 pub use route::which;
 pub use scx_bodyq::AxisSpan;
@@ -1036,7 +1038,7 @@ pub fn offset_cause(e: &KernelError) -> Option<OffsetCause> {
 /// What a constant round bigger than a face beside its edge does at that face's far edge
 /// (#30466): kernel-api's value, the Fillet feature's setting.
 pub use solidcraft_kernel_api::modelling::{
-    BuiltEnds, ChamferCorner, ChamfersMeet, EndRule, EndRules, EndStyle, FilletOverflow, OfferedEnd, RoundEnd,
+    AtPlate, BuiltEnds, ChamferCorner, ChamfersMeet, EndRule, EndRules, EndStyle, FilletOverflow, OfferedEnd, RoundEnd,
 };
 /// How rounds close where they meet at a vertex, for the whole blend and per corner.
 pub use solidcraft_kernel_api::modelling::{CornerStyle, CornerStyles};
@@ -1300,8 +1302,8 @@ pub use surfaces::sweep_sheet_points;
 pub use surfaces::sweep_sheet_points_with;
 pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
-pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
+pub use surfaces::{ThickenSide, thicken_opposite_sides};
 pub use surfaces::{check_round_picks, face_pieces, faces_crossed_from, rounded_parts};
 pub use surfaces::{loft_sheet_relimited, stitch_as_surface, stitch_order, stitch_ranked, unstitch_edges};
 pub use surfaces::{sewn_along_whole_edges, sewn_meet, sewn_seams};
@@ -1310,7 +1312,7 @@ pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
 pub use sweep_path::sweep_path;
 pub use sweep_path::sweep_path_with;
-pub use thicken_taper::thicken_tapered;
+pub use thicken_taper::{thicken_tapered, thicken_tapered_to};
 pub use tolerance_heal::CurveCuspHeal;
 pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;

@@ -226,6 +226,17 @@ fn patched(body: &Body, edges: &[usize], continuity: scx_repair::Continuity, poi
                 *slot = slot.max(m.curvature);
             }
         }
+        if let Some(iso) = &hole.iso {
+            let all = iso.normal_deviation_all.to_degrees();
+            report.normal_deviation_all_deg = report.normal_deviation_all_deg.max(all);
+            // Nothing beside a G0 patch asks its normal, so this is the patch's own fold (scx PF11841).
+            if continuity == scx_repair::Continuity::G0 && all > PATCH_ANGLE_TOL_DEG {
+                crate::validation::notice_once(
+                    format!("the patch has a crease of up to {:.1}° between its own faces, near the corners of the loop", all.max(0.1)),
+                    Vec::new(),
+                );
+            }
+        }
         for j in &hole.jumps {
             let jump = match *j {
                 scx_make::CurvatureJump::Within { jump, .. } => jump,

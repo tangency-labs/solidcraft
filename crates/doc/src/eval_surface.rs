@@ -290,6 +290,7 @@ pub(super) fn eval(
             places_on: _,
             distances_saved_with: _,
             symmetric,
+            closed_outside,
             form_half_walls,
             form_planar_walls,
             operation,
@@ -297,6 +298,8 @@ pub(super) fn eval(
             target_features,
         } => {
             let t = val(vals, thickness, Kind::Length)?;
+            // A step from before a closed sheet had an outside keeps the side it had.
+            let side = if *closed_outside { kernel::ThickenSide::Outside } else { kernel::ThickenSide::AsFacesLook };
             // A thickness that varies across the sheet (#34045): `t` at `from`, the next one at `to`.
             let varying = match varying {
                 Some(places) => {
@@ -369,7 +372,7 @@ pub(super) fn eval(
                     if form.is_some() {
                         return Err(DocError::Invalid("not supported yet: a thickness that varies across a Form surface; give one thickness".into()));
                     }
-                    Traced::step(kernel::thicken_tapered(&source.body, from, t, to, next, *symmetric)?, &[&source])
+                    Traced::step(kernel::thicken_tapered_to(&source.body, [(from, t), (to, next)], *symmetric, side)?, &[&source])
                 } else if planar {
                     if halves || form.is_none() {
                         return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
@@ -389,7 +392,7 @@ pub(super) fn eval(
                         (b, note)
                     };
                     let source = b.traced();
-                    let thickened = kernel::thicken(&source.body, t, *symmetric).map_err(|e| kernel::failure::and_said(e, &note))?;
+                    let thickened = kernel::thicken_to(&source.body, t, *symmetric, side).map_err(|e| kernel::failure::and_said(e, &note))?;
                     if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
                         if !*symmetric || form_half_walls.is_some() {
                             return Err(original);

@@ -17,6 +17,36 @@ fn input() -> SelInput {
 
 pub(super) const PICK_ON_FACE: &str = "ui.transform_face.pick_on_face";
 
+/// The dialog's choice of what a tilt does at the plate a block stands on, in its `extra`, sent under this
+/// name to `solid.transform_face` (behaviour decision 248).
+pub(super) const AT_PLATE: &str = "at_plate";
+const AT_PLATES: [(&str, &str); 2] = [("ui.transform_face.at_plate_cut_in", "cut_in"), ("ui.transform_face.at_plate_stop", "stop")];
+
+/// The row of that choice, shown once the face turns: a straight move is no tilt. A new step cuts in. One
+/// saved before the choice shows a third entry, As Before, and sends nothing until one of the two is picked.
+pub(super) fn at_plate_row(host: &mut impl super::tool_body::ToolBody, s: &Session, d: &mut Dialog) {
+    let Kind::TransformFace { angle, .. } = &d.kind else { return };
+    if !s.doc.eval(angle, ValueKind::Angle).is_ok_and(|turn| turn != 0.0) {
+        return;
+    }
+    let word = d.extra.get(AT_PLATE).and_then(Value::as_str);
+    let was = match AT_PLATES.iter().position(|(_, choice)| Some(*choice) == word) {
+        Some(row) => row,
+        None if d.editing.is_some() => AT_PLATES.len(),
+        None => 0,
+    };
+    let mut labels: Vec<_> = AT_PLATES.iter().map(|(label, _)| *label).collect();
+    if was == AT_PLATES.len() {
+        labels.push("ui.transform_face.at_plate_as_before");
+    }
+    let mut chosen = was;
+    let row = crate::tool_form::Field::choice("transform_face_at_plate", "ui.transform_face.at_plate", &mut chosen, &labels);
+    super::tool_body::render(host, [row.with_help(tr!("ui.transform_face.at_plate_tip"))]);
+    if let Some((_, choice)) = AT_PLATES.get(chosen).filter(|_| chosen != was) {
+        d.extra.insert(AT_PLATE.into(), json!(choice));
+    }
+}
+
 /// Only the one-shot picker adds a second input. Its point never becomes a feature reference.
 pub(crate) fn pivot_input(d: &Dialog) -> Option<&SelInput> {
     if matches!(d.kind, Kind::TransformFace { .. }) { d.inputs.get(1) } else { None }
@@ -272,7 +302,7 @@ pub(crate) fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag, grid_ctx: sol
 /// Show all four through that same body's placement, including any body offset. A missing or
 /// split named face leaves the picker empty for repair instead of attaching to a nearby face.
 pub(super) fn reopen(s: &Session, feature: &Feature) -> Option<Dialog> {
-    let FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle } = &feature.kind else { return None };
+    let FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle, at_plate } = &feature.kind else { return None };
     let local = s.model.state();
     let owner = local.body(body)?;
     let placed = s.placed_document();
@@ -309,5 +339,9 @@ pub(super) fn reopen(s: &Session, feature: &Feature) -> Option<Dialog> {
         explicit_pivot: origin.is_some(),
         origin: origin.map_or_else(|| std::array::from_fn(|_| length_default(s, "0")), |o| o.map(|e| shown_expr(&e, ValueKind::Length))),
     };
-    Some(Dialog::new(kind, vec![input]))
+    let mut d = Dialog::new(kind, vec![input]);
+    if let Some(word) = at_plate.word() {
+        d.extra.insert(AT_PLATE.into(), json!(word));
+    }
+    Some(d)
 }

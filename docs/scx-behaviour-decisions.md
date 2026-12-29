@@ -2028,3 +2028,31 @@ these ends only, where Run on was refused.
 - **Known gap:** for a linked design whose part lies directly in the design, not in a component, there is no other way to bring the history in: its bodies paste without one. A choice to bring it in all the same, with a warning, is to come if this turns up in real designs.
 - **Decided:** the port coordinator, 2026-12-29.
 - **Tests:** engine `a_copy_that_could_not_be_compared_is_said`, `a_beam_with_its_holes_elsewhere_is_no_copy`, `solids_that_measure_the_same_are_compared_by_their_faces`.
+
+### 248. A tilted face that goes below its plate cuts in or stops there, as the step says
+- **What it is about:** Transform Face (Move Face) turns the top of a block that stands on a plate, so far that part of the top would lie below the plate.
+- **SolidCraft's main:** the slope cuts into the plate.
+- **Before (the port, up to scx 0.3.0):** scx chose by itself. Tilted about its own edge the top cut into the plate; tilted about a line askew to its sides it stopped at the plate. Nothing said which.
+- **Now** (scx 0.4.0, PF11756, scx's D199): the step has a choice, At the Plate, shown when the face turns.
+
+| choice | what is built |
+|---|---|
+| Cut In (new steps) | the slope goes on into the plate |
+| Stop | the plate stays whole, the slope ends where it meets it; refused by name where scx can't build that |
+
+- **Example:** a plate 40 x 40 x 5 with a block 10 x 10 x 10 on it, its top tilted by 50° about one of its edges: 8404.12 mm³ cut in, 8419.55 mm³ stopped.
+- **Existing designs:** a step saved without the choice is built as before and says when it cuts into the plate. The window shows As Before as its present state. Once Cut In or Stop is picked, As Before is gone from the list; Undo brings it back. Editing other values of the step leaves the choice open.
+- **Draft** has no choice: it stops at the plate, or is refused and asks for a smaller angle, as before.
+- **Not covered:** Replace Face turns a face by the same means and is built as before.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** engine `a_tilt_below_the_plate_cuts_in_or_stops_as_asked`, `a_saved_tilt_without_a_choice_keeps_its_shape_until_one_is_picked`; window `transform_face_offers_what_a_tilt_does_at_the_plate`.
+
+### 249. A closed surface thickens to its outside, whichever way its faces look
+- **SolidCraft's main, and the port up to scx 0.3.0:** Thicken grows a surface body to the side its faces look to. After Reverse Normal on a whole closed surface a positive thickness went inward.
+- **Now** (scx 0.4.0, PF11450, scx's D196): on a closed surface, one that shuts off a space, a positive thickness goes outward and a negative one inward.
+- **For users:** on a closed surface Reverse Normal no longer changes the side a new Thicken goes to. The sign of the thickness does. On an open surface nothing changes: Reverse Normal still turns the side over.
+- **Also new:** a closed surface with some of its faces turned over is thickened too.
+- **Example:** a closed tube of radius 5 bent round a circle of radius 40, thickened by 2: the wall lies between the radii 5 and 7. Turned over before, it lay between 3 and 5.
+- **Existing designs:** a saved Thicken keeps the side it had, through edits too. New ones are saved with the new rule.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** engine `a_closed_sheet_thickens_outward_and_a_saved_one_keeps_its_side`; kernel `a_closed_sheet_that_records_its_inside_grows_outward`.
