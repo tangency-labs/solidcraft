@@ -145,8 +145,9 @@ impl ModelBody {
     pub fn drawn_from(self, old: &ModelBody, transform: &crate::Mat) -> Self {
         if old.mesh.get().is_some()
             && let Some(placed) = PlacedMesh::new(old, transform)
+            && let Ok(mesh) = placed.mesh()
         {
-            let _ = self.mesh.set(placed.mesh());
+            let _ = self.mesh.ready.set(mesh);
         }
         self
     }
