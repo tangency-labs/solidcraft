@@ -182,6 +182,13 @@ fn blend_words(b: Option<&Body>, face: FaceId, why: &OffsetUnsupported) -> (Stri
         OffsetUnsupported::Blend { why: BlendWhy::Unread, .. } => {
             (format!("{} is a round that can't follow this change: make this edit first, then the round", face_named(b, face)), face)
         }
+        OffsetUnsupported::Blend { why: BlendWhy::FoldsBack, .. } => (
+            format!(
+                "{} would end on a flat along the edge of the face it stands on, and that face would fold back on itself: make this edit first, then the round",
+                face_named(b, face)
+            ),
+            face,
+        ),
         why => (why.to_string(), face),
     }
 }
@@ -1163,6 +1170,14 @@ fn topology_words(b: Option<&Body>, cause: scx_offset::TopologyCause) -> (String
     use scx_offset::TopologyCause as T;
     let said = match cause {
         T::Gap(gap) => gap_words(b, gap),
+        T::ThreadFlanksMeet { faces: [f, g] } => Some((
+            format!(
+                "{} and {}, two flanks of a thread, would meet, or leave less between them than can be told apart",
+                face_named(b, f),
+                face_named(b, g)
+            ),
+            Site { face: b.and_then(|b| b.face_index(f)), body: b.cloned(), ..Default::default() }.into(),
+        )),
         T::LoopCrossesItself { face } => Some((format!("the outline of {} would cross itself", face_named(b, face)), Placed::default())),
         _ => None,
     };

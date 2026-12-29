@@ -1914,7 +1914,8 @@ these ends only, where Run on was refused.
 - **What decides it:** only scx's note that it built another size (`NotHonoured::ChamferOnStraightSection`), never the distance beside the face: an equal chamfer of 9.3 on a round side of 9.193 runs on through the next flat at the size asked, and is built.
 - **Compared with solidcore:** distances are measured round the face here (decision 99), so the limit is 11.279 mm, not the straight 10.955.
 - **Existing designs:** one saved with such a chamfer opens as saved, and says why the chamfer is refused now.
-- **Later:** scx is to build the size asked, cut through the next flat; then it is no longer refused.
+- **Since scx 0.2.0 (c40):** scx builds a chamfer by two distances at the size asked where it runs past the round face, cut on through the next flat, so it is built and no longer refused; one saved too large opens as saved and says that it came out differently. The refusal is left for a chamfer whose line misses the other face, as a shallow angle on a ball's side.
+- **Unlike main:** such a chamfer builds here, where main refuses it.
 - **Decided:** this port, 2026-12-29 (APP-134), as SolidCraft's main does.
 - **Tests:** engine `a_chamfer_longer_than_its_round_face_is_never_built_at_another_size`, `an_equal_chamfer_a_little_longer_than_its_round_face_is_built_at_the_size_asked`, `a_chamfer_past_its_round_face_saved_too_large_opens_as_saved_and_says_so`; kernel `a_chamfer_built_on_its_straight_section_is_refused_with_the_sizes_built_and_asked`.
 
