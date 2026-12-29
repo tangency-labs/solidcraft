@@ -2756,8 +2756,8 @@ fn intersect3(a: I3, b: I3) -> I3 {
 type LineRoot = ([f64; 3], [[f64; 3]; 3]);
 
 /// Newton root and inverse Jacobian for `G(a, b) − mx0 − τ mu = 0`, warm-started from
-/// `guess` (falling back to the grid when Newton fails, and with `near` when it leads nowhere, on
-/// an open net, or jumps to a far branch).
+/// `guess` (falling back to the grid when Newton fails, and with `near` when it leads nowhere on
+/// an open net; to the point of the net nearest the line's foot when it jumps to a far branch).
 fn solve_line_root(
     net: &Net,
     mx0: Vec3,
@@ -2821,10 +2821,11 @@ fn solve_line_root(
     }
     // Jumping between distant pieces in `interval_maximum`'s heap can carry a start from the
     // opposite side of a closed net's loop, or from the other end of an open net's edge, and
-    // converge to a far crossing (on an open net, one of its extension). When `|tau|` jumps far
-    // past the carried root's, also try Newton from the nearest point on the net and keep the
-    // nearer crossing.
-    if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried.filter(|_| near), root) {
+    // converge to a far crossing (on an open net, one of its extension, or, where it turns round as
+    // half the wall of a cup does, one at its other end), whether or not the edge is followed. When
+    // `|tau|` jumps far past the carried root's, also try Newton from the nearest point on the net
+    // and keep the nearer crossing.
+    if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried, root) {
         if tau_r.abs() > tau_g.abs() * 2.0 + 1e-3 {
             let near_uv = if net.offset.is_some() {
                 net.foot(mx0, None)?.map(|[a, b]| (a, b))
@@ -2991,7 +2992,7 @@ fn line_meets_near(
 ) -> Result<Option<Ivl>> {
     let (x0, u) = line;
     let (mx0, mu) = mid;
-    let Some((root, c)) = solve_line_root(net, mx0, mu, guess, net.is_closed())? else {
+    let Some((root, c)) = solve_line_root(net, mx0, mu, guess, false)? else {
         return Ok(None);
     };
     let value = |y: [Ivl; 3]| -> Result<Option<[Ivl; 3]>> {
