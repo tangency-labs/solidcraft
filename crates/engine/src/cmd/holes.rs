@@ -9,7 +9,8 @@
 //! share an axis and meet end to end (a counterbore and the hole under it) are one hole, an end
 //! is open or closed by classifying points along the axis just past it (material within a
 //! radius or so means a floor, flat, rounded or pointed; a drill point's cone closes it too), a
-//! countersink is a coaxial cone found on the body's faces, and the host face's normal is the
+//! countersink is a coaxial cone found on the body's faces, a counterbore whose wall leans out is
+//! one that stands on a flat floor round the hole, and the host face's normal is the
 //! plane face the hole starts on. Dot products, offsets from a line, cone radii and the angle
 //! between directions come from the kernel ([`solidcraft_kernel::affine`] and the measure
 //! helpers `angle_between_deg`, `distance_to_line`, `cone_radius`); what stays here is
@@ -74,7 +75,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.holes", "Inspe
     .params(
         "body?: name (default every solid body); within?: {min:[x,y,z], max:[x,y,z]} (world mm, as inspect.measure: only the holes whose entry point lies in the box, its boundary included; groups and quantity count those only; outside_within says how many were left out); angle_tolerance_deg?: degrees (default 0.001: a hole whose axis leans more than this from its face's normal is off_normal) \
          → holes: [{body, center (the entry point), axis (unit, into the material), diameter, depth (from the entry, counterbore and countersink included, a drill point's cone not), through, \
-         thread?: {designation, hand, class?, modeled} (from a tapped hole or a modeled thread), thread_depth? (mm of the hole's depth the thread covers: a `thread_depth` past the wall counts as the whole wall), clearance?: {size, fit} (the bolt a clearance hole was made for), allowance? (mm, the print allowance its diameter has), counterbore?: {diameter, depth}, countersink?: {diameter, angle_deg}, \
+         thread?: {designation, hand, class?, modeled} (from a tapped hole or a modeled thread), thread_depth? (mm of the hole's depth the thread covers: a `thread_depth` past the wall counts as the whole wall), clearance?: {size, fit} (the bolt a clearance hole was made for), allowance? (mm, the print allowance its diameter has), counterbore?: {diameter, depth, angle_deg? and mouth_diameter? (of a wall that leans out from the axis: diameter is then at the floor)}, countersink?: {diameter, angle_deg}, \
          stages?: [{kind: cylinder|cone, from, to (depths from the entry), diameter (at from), end_diameter? and angle_deg? (a cone's)}] (the whole profile, only when diameter, counterbore and countersink don't describe all of it), \
          source_feature?: {id, name} (the feature the hole's wall traces to), normal_deviation_deg? (axis against the inward normal of the planar face it starts on), off_normal}]; \
          groups: [{diameter, depth, through, thread?, thread_depth?, counterbore?, countersink?, stages?, quantity, holes: [indices into holes]}] (identical specifications and profiles, for a hole table); \
@@ -368,7 +369,8 @@ fn body_holes<'a>(
         return Err(format!("more than {MAX_BORES} bores"));
     }
     let mut faces = BodyFaces { thread_seats: seats, ..BodyFaces::of(&b.body) };
-    let runs: Vec<Run> = coaxial_groups(&bores).iter().filter_map(|members| Run::of(&bores, members)).collect();
+    let runs: Vec<Run> =
+        coaxial_groups(&bores).iter().filter_map(|members| Run::of(&bores, members)).map(|run| run.with_leaning_walls(b, &faces)).collect();
     let classes = EndClasses::of(&b.body, &faces, &runs);
     let mut open: Vec<_> = runs
         .iter()
@@ -630,6 +632,45 @@ struct Segment {
     bore: usize,
 }
 
+/// A counterbore at one end of a hole whose wall leans out from the axis (#37694): a cone that
+/// stands on the flat floor round the bore. Its radii at the floor and at the mouth, its depth and
+/// the angle between its wall and the axis, in radians.
+struct LeaningWall {
+    seat: f64,
+    mouth: f64,
+    depth: f64,
+    angle: f64,
+}
+
+/// The counterbore with a leaning wall that a bore of `radius` opens into at `end`, `out` the way
+/// out of the material: a coaxial cone, wider than the bore where it meets the floor's level,
+/// whose narrow rim lies on a flat face there that reaches round the bore.
+fn leaning_wall_at(b: &ModelBody, faces: &BodyFaces, end: Vec3, out: Vec3, radius: f64) -> Option<LeaningWall> {
+    let mut found = None;
+    for c in &faces.cones {
+        if cosine(c.axis, out).abs() < PARALLEL || off_line(end, out, c.apex) > COAXIAL_MM {
+            continue;
+        }
+        let below = along(c.apex, out, end);
+        let seat = solidcraft_kernel::cone_radius(below, c.half);
+        if below <= 0.0 || seat <= radius * (1.0 + WIDER) {
+            continue;
+        }
+        let Some((wall, _)) = solidcraft_kernel::cone_face(&b.body, c.face).filter(|(wall, _)| wall.internal) else { continue };
+        // Its narrow rim at the floor, from its apex, which is behind the floor.
+        if (wall.start - below).abs() > COAXIAL_MM {
+            continue;
+        }
+        let beside = end + out.any_perp() * ((radius + seat) * 0.5);
+        let floor = b.body.face_and_dist_at(beside, ON_FACE_MM).map(|(_, face)| face);
+        if faces.planes.iter().any(|p| Some(p.face) == floor && cosine(p.normal, out) > PARALLEL) {
+            found = Some(LeaningWall { seat, mouth: wall.radius, depth: wall.end - wall.start, angle: c.half });
+            break;
+        }
+    }
+    found.filter(|w| w.depth > COAXIAL_MM && w.mouth > w.seat)
+}
+
 /// The bores of one hole laid along its axis from the first one's entry: their runs, the
 /// narrowest, and the hole's two ends with the wall's radius at each.
 struct Run<'a> {
@@ -641,6 +682,8 @@ struct Run<'a> {
     hi: f64,
     r_lo: f64,
     r_hi: f64,
+    /// The counterbores with a leaning wall at the low and the high end ([`Run::with_leaning_walls`]).
+    leaning: [Option<LeaningWall>; 2],
 }
 
 impl<'a> Run<'a> {
@@ -664,7 +707,21 @@ impl<'a> Run<'a> {
             segments.iter().filter(|s| ((if low_end { s.lo } else { s.hi }) - end).abs() <= COAXIAL_MM).map(|s| s.d * 0.5).fold(0.0, f64::max)
         };
         let (r_lo, r_hi) = (radius_at(lo, true), radius_at(hi, false));
-        Some(Run { first, narrowest, crest, segments, lo, hi, r_lo, r_hi })
+        Some(Run { first, narrowest, crest, segments, lo, hi, r_lo, r_hi, leaning: [None, None] })
+    }
+
+    /// The hole with the counterbores whose walls lean out, which are no bores: each end that
+    /// opens into one is at its mouth instead, as wide as it.
+    fn with_leaning_walls(mut self, b: &ModelBody, faces: &BodyFaces) -> Self {
+        let [lo, hi] = self.ends().map(|(end, out, radius)| leaning_wall_at(b, faces, end, out, radius));
+        if let Some(w) = &lo {
+            (self.lo, self.r_lo) = (self.lo - w.depth, w.mouth);
+        }
+        if let Some(w) = &hi {
+            (self.hi, self.r_hi) = (self.hi + w.depth, w.mouth);
+        }
+        self.leaning = [lo, hi];
+        self
     }
 
     /// The low and the high end: where each is, the way out of the material there and the
@@ -759,8 +816,8 @@ impl Profile {
     /// The profile of a hole entered at `entry` going `into` the material, from its walls' runs
     /// `[from, to, diameter]`. Pieces of one wall join. The kernel runs a wall on through a cone
     /// that opens out of its end, so each step's ends are looked at for one and the cone's
-    /// length is taken off the step.
-    fn of(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, mut runs: Vec<[f64; 3]>) -> Self {
+    /// length is taken off the step. `tapers`: the walls of the counterbores that lean out.
+    fn of(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, mut runs: Vec<[f64; 3]>, mut tapers: Vec<Taper>) -> Self {
         runs.sort_by(|a, c| a[0].total_cmp(&c[0]).then(a[2].total_cmp(&c[2])).then(a[1].total_cmp(&c[1])));
         let mut steps: Vec<Step> = Vec::new();
         for [from, to, d] in runs {
@@ -772,7 +829,6 @@ impl Profile {
                 None => steps.push(Step { from, to, d }),
             }
         }
-        let mut tapers: Vec<Taper> = Vec::new();
         for s in &mut steps {
             let [from, to] = [(s.from, into, 1.0), (s.to, -into, -1.0)].map(|(end, way, sign)| {
                 let Some((wide, angle)) = countersink_at(b, faces, entry + into * end, way, s.d * 0.5, true) else { return end };
@@ -802,7 +858,10 @@ impl Profile {
         };
         let cones = match self.tapers.as_slice() {
             [] => true,
-            [only] => countersink.is_some_and(|c| (only.wide - c.diameter).abs() <= COAXIAL_MM && (only.angle - c.angle_deg).abs() <= 1e-3),
+            [only] => {
+                countersink.is_some_and(|c| (only.wide - c.diameter).abs() <= COAXIAL_MM && (only.angle - c.angle_deg).abs() <= 1e-3)
+                    || counterbore.is_some_and(|c| c.angle_deg.is_some() && only.wide_at.abs() <= COAXIAL_MM)
+            }
             _ => false,
         };
         walls && cones
@@ -878,7 +937,20 @@ fn one_hole(
     let run = |s: &Segment| if from_hi { [hi - s.hi, hi - s.lo] } else { [s.lo - lo, s.hi - lo] };
     let wider = |s: &&Segment| s.d > dmin * (1.0 + WIDER) + 1e-6;
     let bored = segments.iter().filter(wider).filter(|s| run(s)[0].abs() <= COAXIAL_MM).max_by(|a, c| a.d.total_cmp(&c.d));
-    let counterbore = bored.map(|s| Counterbore { diameter: round(s.d), depth: round(run(s)[1]) });
+    // At the entry and at the far end, a counterbore whose wall leans out.
+    let [lean, far_lean] = {
+        let [low, high] = &laid.leaning;
+        if from_hi { [high.as_ref(), low.as_ref()] } else { [low.as_ref(), high.as_ref()] }
+    };
+    let counterbore = match lean {
+        Some(w) => Some(Counterbore {
+            diameter: round(w.seat * 2.0),
+            depth: round(w.depth),
+            angle_deg: Some(round(w.angle.to_degrees())),
+            mouth_diameter: Some(round(w.mouth * 2.0)),
+        }),
+        None => bored.map(|s| Counterbore { diameter: round(s.d), depth: round(run(s)[1]), angle_deg: None, mouth_diameter: None }),
+    };
     // A countersink with head clearance opens out of the floor of its pocket, which reads as a
     // counterbore as wide as the countersink's rim: it is looked for at the floors of the wider
     // parts of the hole too, the nearest the entry first, starting right at that floor.
@@ -887,6 +959,11 @@ fn one_hole(
     let countersink = countersink_at(b, faces, entry, into, entry_r, false)
         .or_else(|| floors.iter().find_map(|&floor| countersink_at(b, faces, entry + into * floor, into, dmin * 0.5, true)))
         .map(|(diameter, angle)| Countersink { diameter: round(diameter), angle_deg: round(angle) });
+    let tapers = [lean.map(|w| (w, 0.0, w.depth)), far_lean.map(|w| (w, hi - lo, hi - lo - w.depth))]
+        .into_iter()
+        .flatten()
+        .map(|(w, wide_at, narrow_at)| Taper { wide_at, narrow_at, wide: w.mouth * 2.0, narrow: w.seat * 2.0, angle: w.angle.to_degrees() * 2.0 })
+        .collect();
     // The face the hole starts on reaches out to the widest part at the entry.
     let widest = [entry_r, countersink.as_ref().map_or(0.0, |c| c.diameter * 0.5), counterbore.as_ref().map_or(0.0, |c| c.diameter * 0.5)]
         .into_iter()
@@ -904,6 +981,7 @@ fn one_hole(
                 [from, to, s.d]
             })
             .collect(),
+        tapers,
     );
     let stages = if profile.described(dmin, counterbore.as_ref(), countersink.as_ref()) { Vec::new() } else { profile.stages() };
     let source = wall.and_then(|face| source_of(doc, b, face, sources));

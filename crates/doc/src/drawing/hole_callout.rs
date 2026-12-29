@@ -198,13 +198,35 @@ pub enum Form {
         tip_angle: f64,
     },
     Counterbore {
+        /// At its floor, the seat's.
         diameter: f64,
         depth: f64,
+        /// How far its wall leans out from the hole's axis (#37694), 0 for a straight one.
+        #[serde(skip_serializing_if = "is_straight")]
+        angle: f64,
     },
     Countersink {
         diameter: f64,
         angle: f64,
     },
+}
+
+fn is_straight(angle: &f64) -> bool {
+    *angle == 0.0
+}
+
+impl Form {
+    /// The recess's diameter at the face the hole starts on: a countersink's, and a counterbore's
+    /// with the room its wall leans out by. `None` for a hole without a recess.
+    pub fn mouth(&self) -> Option<f64> {
+        match *self {
+            Form::Simple | Form::Drilled { .. } => None,
+            Form::Counterbore { diameter, depth, angle } if angle > 0.0 => {
+                Some(2.0 * cad_geom::axis_geom::leaning_wall_radius(diameter / 2.0, depth, angle))
+            }
+            Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => Some(diameter),
+        }
+    }
 }
 
 /// How a callout's text is written: the drawing's length unit and content language.
@@ -554,8 +576,9 @@ fn measure(
     let (form, head_clearance) = match hole {
         HoleKind::Simple => (Form::Simple, 0.0),
         HoleKind::Drilled { tip_angle } => (Form::Drilled { tip_angle: angle(tip_angle, "tip angle")? }, 0.0),
-        HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: _, bridge: _ } => {
-            (Form::Counterbore { diameter: length(cb_diameter, "counterbore diameter")?, depth: length(cb_depth, "counterbore depth")? }, 0.0)
+        HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: _, bridge: _, cb_angle } => {
+            let (diameter, depth) = (length(cb_diameter, "counterbore diameter")?, length(cb_depth, "counterbore depth")?);
+            (Form::Counterbore { diameter, depth, angle: crate::eval::counterbore_angle(vals, cb_angle.as_ref())? }, 0.0)
         }
         HoleKind::Countersink { cs_diameter, cs_angle, tip_angle: _, head_clearance } => {
             let hc = match head_clearance {
@@ -670,11 +693,7 @@ fn measure(
     // meets the start face first among the bodies with the hole's faces (a split hole is in two),
     // as far down as it did just after the hole. It starts twice the rim's radius up, above a
     // start face curved round the hole (a hole in a cylinder).
-    let rim = match form {
-        Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
-        Form::Simple | Form::Drilled { .. } => 0.0,
-    }
-    .max(r);
+    let rim = form.mouth().map_or(0.0, |d| d / 2.0).max(r);
     let rim = rim + 1e-3 * (1.0 + rim);
     let start_hit = |st: &ModelState, from: Vec3, along: Vec3| {
         first_face(st, &bore, &[], from, along).filter(|(_, name)| !start_face.is_empty() && *name == start_face).map(|(hit, _)| hit)
@@ -718,11 +737,7 @@ fn measure(
     let mouth = start + direction * below;
     // The hole's space reaches `wide` from its line (the counterbore's or countersink's rim, a
     // slice across the mouth), less a hair: material farther off is none of it.
-    let wide = match form {
-        Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
-        Form::Simple | Form::Drilled { .. } => 0.0,
-    }
-    .max(r);
+    let wide = form.mouth().map_or(0.0, |d| d / 2.0).max(r);
     // The reach is the rim plus twice the hair the point tests use (`below`), so a box that
     // touches the space anywhere is always measured; a wider reach only measures more.
     let may_add = may_add(start, direction, wide + 2e-3 * (1.0 + wide));
@@ -968,11 +983,7 @@ fn common(bodies: &[&crate::ModelBody], tools: &[solidcraft_kernel::Body]) -> (f
 /// start across the mouth, drawn a hair (`e`) inside the hole's faces so that its own walls and
 /// floor are not in it. Empty when the hole is too small to draw one.
 fn hole_space(at: Vec3, dir: Vec3, r: f64, form: &Form, run: f64) -> (Vec<solidcraft_kernel::Body>, f64) {
-    let wide = match form {
-        Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
-        Form::Simple | Form::Drilled { .. } => 0.0,
-    }
-    .max(r);
+    let wide = form.mouth().map_or(0.0, |d| d / 2.0).max(r);
     let e = 1e-3 * (1.0 + wide);
     let top = e;
     if !(wide.is_finite() && run.is_finite() && run > 4.0 * e && r > 2.0 * e) {
@@ -982,11 +993,16 @@ fn hole_space(at: Vec3, dir: Vec3, r: f64, form: &Form, run: f64) -> (Vec<solidc
     let mut pts: Vec<[f64; 2]> = vec![[0.0, top]];
     match form {
         Form::Simple | Form::Drilled { .. } => pts.push([r - e, top]),
-        Form::Counterbore { diameter, depth: cb } => {
+        Form::Counterbore { diameter, depth: cb, .. } => {
             if !(*cb > 2.0 * e && *cb < run) {
                 return (Vec::new(), e);
             }
-            pts.extend([[diameter / 2.0 - e, top], [diameter / 2.0 - e, e - cb], [r - e, e - cb]]);
+            pts.push([wide - e, top]);
+            // A wall that leans out does so from the start down.
+            if wide > diameter / 2.0 {
+                pts.push([wide - e, 0.0]);
+            }
+            pts.extend([[diameter / 2.0 - e, e - cb], [r - e, e - cb]]);
         }
         Form::Countersink { diameter, angle } => {
             let sink = ((diameter / 2.0 - r).max(0.0)) / (angle / 2.0).det_tan();
@@ -1634,7 +1650,12 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
             for (w, faces) in walls.iter_mut().zip(&pieces) {
                 w.span = extent(faces).map(|e| e.span);
             }
-            let cones: Vec<usize> = faces.iter().filter(|(_, _, p)| *p == Part::Countersink).map(|(i, _, _)| *i).collect();
+            // A counterbore whose wall leans out (#37694) has a cone too, as wide as its mouth.
+            let cones: Vec<usize> = faces
+                .iter()
+                .filter(|(_, s, p)| *p == Part::Countersink || (*p == Part::Counterbore && matches!(s, FaceSurface::Cone { .. })))
+                .map(|(i, _, _)| *i)
+                .collect();
             if let Some(e) = extent(&cones) {
                 walls.push(Wall { radius: e.reach, span: Some(e.span) });
             }
@@ -2262,7 +2283,15 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     };
     match c.form {
         Form::Simple | Form::Drilled { .. } => {}
-        Form::Counterbore { diameter, depth } => lines.push(format!("⌴ {DIAMETER_SIGN}{} ↧ {}", len(diameter)?, len(depth)?)),
+        Form::Counterbore { diameter, depth, angle } => {
+            let mut line = format!("⌴ {DIAMETER_SIGN}{} ↧ {}", len(diameter)?, len(depth)?);
+            // A wall that leans out: its angle from the axis and, in brackets as a reference
+            // dimension, the mouth it opens to, which says that the angle is one side's.
+            if let Some(mouth) = c.form.mouth().filter(|_| angle > 0.0) {
+                line.push_str(&format!(" × {}° ({DIAMETER_SIGN}{})", style.marker.written(&degrees(angle)?), len(mouth)?));
+            }
+            lines.push(line);
+        }
         Form::Countersink { diameter, angle } => {
             lines.push(format!("⌵ {DIAMETER_SIGN}{} × {}°", len(diameter)?, style.marker.written(&degrees(angle)?)))
         }
@@ -2369,7 +2398,7 @@ mod tests {
     #[test]
     fn text_can_put_the_count_after_the_first_line() {
         let after = TextStyle { count: CountPlace::After, ..style("mm", 1, "en") };
-        let cb = callout(2, Extent::Through, Form::Counterbore { diameter: 11.0, depth: 6.8 });
+        let cb = callout(2, Extent::Through, Form::Counterbore { diameter: 11.0, depth: 6.8, angle: 0.0 });
         assert_eq!(text(&cb, &after).unwrap(), ["⌀6.6 THRU (x2)", "⌴ ⌀11.0 ↧ 6.8"]);
         let one = callout(1, Extent::Through, Form::Simple);
         assert_eq!(text(&one, &after).unwrap(), ["⌀6.6 THRU"]);
@@ -2378,7 +2407,7 @@ mod tests {
     #[test]
     fn text_has_the_count_the_size_the_extent_and_the_top_form() {
         let en = style("mm", 1, "en");
-        let cb = callout(2, Extent::Through, Form::Counterbore { diameter: 11.0, depth: 6.8 });
+        let cb = callout(2, Extent::Through, Form::Counterbore { diameter: 11.0, depth: 6.8, angle: 0.0 });
         assert_eq!(text(&cb, &en).unwrap(), ["2× ⌀6.6 THRU", "⌴ ⌀11.0 ↧ 6.8"]);
         let cs = callout(1, Extent::Blind { depth: 12.0 }, Form::Countersink { diameter: 12.0, angle: 90f64.to_radians() });
         assert_eq!(text(&cs, &en).unwrap(), ["⌀6.6 ↧ 12.0", "⌵ ⌀12.0 × 90°"]);
@@ -2408,7 +2437,7 @@ mod tests {
         // 4 included), and no blind depth is shown anywhere.
         c.thread_depth = Some(14.0);
         c.extent = Extent::Through;
-        c.form = Form::Counterbore { diameter: 14.0, depth: 4.0 };
+        c.form = Form::Counterbore { diameter: 14.0, depth: 4.0, angle: 0.0 };
         assert_eq!(text(&c, &style("mm", 2, "de")).unwrap(), ["2× M8 ↧ 14.00", "⌀6.75 DURCH", "⌴ ⌀14.00 ↧ 4.00"]);
     }
 
@@ -2486,7 +2515,7 @@ mod tests {
     #[test]
     fn a_comma_drawings_callout_writes_its_numbers_with_a_comma() {
         let comma = |units: &str, decimals: u8| TextStyle { marker: DecimalMarker::Comma, ..style(units, decimals, "de") };
-        let mut c = callout(2, Extent::Blind { depth: 15.0 }, Form::Counterbore { diameter: 11.0, depth: 6.8 });
+        let mut c = callout(2, Extent::Blind { depth: 15.0 }, Form::Counterbore { diameter: 11.0, depth: 6.8, angle: 0.0 });
         c.thread = Some("M6x0.75".into());
         c.thread_depth = Some(10.0);
         assert_eq!(text(&c, &comma("mm", 2)).unwrap(), ["2× M6x0,75 ↧ 10,00", "⌀6,60 ↧ 15,00", "⌴ ⌀11,00 ↧ 6,80"]);
