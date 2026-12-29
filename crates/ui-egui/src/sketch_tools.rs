@@ -87,7 +87,8 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "sketch.constrainer", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.constraint.polygon", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.centerline", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
-    ToolModifiers { tool: "sketch.project_to_surface", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
+    // Shift or Ctrl adds a face to those projected onto, as it adds to the selection (#41886).
+    ToolModifiers { tool: "sketch.project_to_surface", scopes: &[Scope::Selection], bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.intersection_curve", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.spun_profile", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
 ];
@@ -97,6 +98,9 @@ thread_local! {
     static SHIFT: Cell<bool> = const { Cell::new(false) };
     /// Extend's two-curve chord (`ModAction::ExtendPair`) held this frame.
     static EXTEND_PAIR: Cell<bool> = const { Cell::new(false) };
+    /// A key that adds to the selection (`ModAction::SelectAdd` or `SelectToggle`) held this frame,
+    /// for Project to Surface's faces (#41886).
+    static ADD_FACE: Cell<bool> = const { Cell::new(false) };
     /// Glyphs drawn this frame (constraint id, screen centre) and the selected one.
     static GLYPHS: RefCell<Vec<(String, Pos2)>> = const { RefCell::new(Vec::new()) };
     /// The side of the glyphs drawn this frame (screen pixels), for [`glyph_at`] (#10794).
@@ -2602,15 +2606,20 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
 /// curve under the cursor comes before the face, unless the right-click that once had to come
 /// between the curves and the face was given: then the face comes first, so a face can be
 /// clicked where a curve of another sketch lies over it. A face clicked before any curve says
-/// what to click first. A projection that is
+/// what to click first. With Shift or Ctrl held, a face is only picked (or dropped again), and
+/// the next click on a face without them projects onto it and the picked ones in one step, so
+/// curves can run over several faces (#41886). A projection that is
 /// refused keeps the curves, so another face can be tried; one that left curves out (they miss
-/// the face) says which.
+/// the faces) says which.
 fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
     let cmd = "sketch.project_to_surface";
     let staged = tool.picks.last().is_some_and(|x| x == "|");
-    let refs: Vec<Value> = hits.iter().filter_map(|h| model_ref(app, h)).collect();
-    let face = refs.iter().find(|r| r.get("face").is_some());
-    if let Some(r) = refs.iter().find(|r| r.get("curve").is_some()).filter(|_| !(staged && face.is_some())) {
+    let face = hits.iter().find_map(|h| match h {
+        Hit::Face { body, index, point } => Some(json!({"face": [point.x, point.y, point.z], "body": body, "index": index})),
+        _ => None,
+    });
+    let curve = hits.iter().filter_map(|h| model_ref(app, h)).find(|r| r.get("curve").is_some());
+    if let Some(r) = curve.filter(|_| !(staged && face.is_some())) {
         tool.picks.retain(|x| x != "|");
         let key = r.to_string();
         if let Some(i) = tool.picks.iter().position(|x| *x == key) {
@@ -2621,14 +2630,43 @@ fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
         app.set_tool_hint(project_to_surface_hint(app, tool));
         return;
     }
-    let Some(r) = face else { return };
-    tool.picks.retain(|x| x != "|");
-    if tool.picks.is_empty() {
+    let Some(clicked) = face else { return };
+    if !tool.picks.iter().any(|x| x != "|") {
+        tool.picks.clear();
         app.set_status(tr!(app, "sketch.hint.project_to_surface.curves_first").to_string(), true);
         return;
     }
-    let curves: Vec<Value> = tool.picks.iter().filter_map(|x| serde_json::from_str(x).ok()).collect();
-    let mut params = json!({"curves": curves, "face": r["face"], "body": r["body"]});
+    let is_clicked = |pick: &Value| pick["body"] == clicked["body"] && pick["index"] == clicked["index"];
+    let already = tool.picks.iter().position(|x| serde_json::from_str(x).is_ok_and(|pick: Value| pick.get("face").is_some() && is_clicked(&pick)));
+    if ADD_FACE.with(Cell::get) {
+        // After a right-click the faces still come first, for the next one.
+        match already {
+            Some(i) => {
+                tool.picks.remove(i);
+            }
+            None => tool.picks.insert(tool.picks.iter().position(|x| x == "|").unwrap_or(tool.picks.len()), clicked.to_string()),
+        }
+        app.set_tool_hint(project_to_surface_hint(app, tool));
+        return;
+    }
+    tool.picks.retain(|x| x != "|");
+    let (mut faces, curves): (Vec<Value>, Vec<Value>) =
+        tool.picks.iter().filter_map(|x| serde_json::from_str(x).ok()).partition(|x: &Value| x.get("face").is_some());
+    if curves.is_empty() {
+        app.set_status(tr!(app, "sketch.hint.project_to_surface.curves_first").to_string(), true);
+        return;
+    }
+    if already.is_none() {
+        faces.push(clicked);
+    }
+    let several = faces.len() > 1;
+    let mut params = match faces.as_slice() {
+        [one] => json!({"curves": curves, "face": one["face"], "body": one["body"]}),
+        _ => {
+            let faces: Vec<Value> = faces.iter().map(|f| json!({"face": f["face"], "body": f["body"]})).collect();
+            json!({"curves": curves, "faces": faces})
+        }
+    };
     if surface_along_curves() {
         params["direction"] = json!("curve");
     }
@@ -2652,28 +2690,52 @@ fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
             } else if left_out.is_empty() {
                 app.set_tool_hint(project_to_surface_hint(app, tool));
             } else {
-                let landed = v.get("links").and_then(Value::as_array).map_or(0, Vec::len).to_string();
+                let landed = curves.len().saturating_sub(left_out.len()).to_string();
                 let count = left_out.len().to_string();
-                let curves = left_out.join(", ");
+                let names = left_out.join(", ");
+                let text = if several {
+                    tr!(app, "sketch.hint.project_to_surface.left_out_faces", landed = &landed, count = &count, curves = &names).to_string()
+                } else {
+                    tr!(app, "sketch.hint.project_to_surface.left_out", landed = &landed, count = &count, curves = &names).to_string()
+                };
                 // Curve ids are names, so the text is shown as built.
-                app.set_localized_status(
-                    tr!(app, "sketch.hint.project_to_surface.left_out", landed = &landed, count = &count, curves = &curves).to_string(),
-                    true,
-                );
+                app.set_localized_status(text, true);
             }
         }
         Err(e) => app.set_status(e, true),
     }
 }
 
-/// What Project to Surface asks for next: curves, or with curves picked, the face (or more).
+/// What Project to Surface asks for next: curves; with curves picked, the face (or more, and that
+/// Shift picks several faces); with faces picked too, the last face.
 fn project_to_surface_hint(app: &SolveApp, tool: &Tool) -> String {
-    if tool.picks.is_empty() {
+    let faces = tool.picks.iter().filter(|x| face_pick(x).is_some()).count();
+    let count = tool.picks.iter().filter(|x| *x != "|").count() - faces;
+    if count == 0 && faces == 0 {
         tr!(app, "sketch.hint.project_to_surface").to_string()
+    } else if faces == 0 {
+        let count = count.to_string();
+        let face = tr!(app, "sketch.hint.project_to_surface.face", count = &count).to_string();
+        format!("{face}. {}", tr!(app, "sketch.hint.project_to_surface.add_faces"))
     } else {
-        let count = tool.picks.len().to_string();
-        tr!(app, "sketch.hint.project_to_surface.face", count = &count).to_string()
+        tr!(app, "sketch.hint.project_to_surface.last_face", count = &count.to_string(), faces = &faces.to_string()).to_string()
     }
+}
+
+/// A face Project to Surface has picked, from its entry in [`Tool::picks`].
+fn face_pick(pick: &str) -> Option<solidcraft_engine::Sel> {
+    // Most picks are ids or curves: only a face's entry has a face in it.
+    let v: Value = pick.contains("\"face\"").then(|| serde_json::from_str(pick).ok()).flatten()?;
+    let at: Vec<f64> = v.get("face")?.as_array()?.iter().filter_map(Value::as_f64).collect();
+    let [x, y, z] = at.as_slice() else { return None };
+    let index = usize::try_from(v.get("index")?.as_u64()?).ok()?;
+    Some(solidcraft_engine::Sel::Face { body: v.get("body")?.as_str()?.to_string(), index, point: cad_values::Vec3::new(*x, *y, *z) })
+}
+
+/// The faces the running tool has picked to project onto, lit as selected faces are (#41886).
+pub(crate) fn highlighted(app: &SolveApp) -> Vec<solidcraft_engine::Sel> {
+    let Some(tool) = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface") else { return Vec::new() };
+    tool.picks.iter().filter_map(|x| face_pick(x)).collect()
 }
 
 /// Put down the next point of a point tool, or confirm an extra tool's value box with Enter.
@@ -2986,6 +3048,12 @@ pub fn finish(app: &mut SolveApp, tool: &mut Tool) -> bool {
         Mode::Steps if tool.cmd == "sketch.intersection_curve" && !tool.picks.is_empty() => {
             tool.picks.clear();
             app.set_tool_hint(crate::tools::hint(tool.cmd));
+            true
+        }
+        // Project to Surface with faces picked: they are dropped, the curves stay (#41886).
+        Mode::Steps if tool.cmd == "sketch.project_to_surface" && tool.picks.iter().any(|x| face_pick(x).is_some()) => {
+            tool.picks.retain(|x| face_pick(x).is_none());
+            app.set_tool_hint(project_to_surface_hint(app, tool));
             true
         }
         Mode::Steps if !tool.picks.is_empty() && tool.picks.last().is_some_and(|x| x != "|") => {
@@ -4248,6 +4316,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     SHIFT.with(|c| c.set(iso.contains(ModAction::IsoCurveAlternate)));
     let pair = crate::tool_modifiers::resolve(&[], crate::tool_modifiers::descriptor("sketch.extend"), held, Trigger::Press);
     EXTEND_PAIR.with(|c| c.set(pair.contains(ModAction::ExtendPair)));
+    let faces = crate::tool_modifiers::resolve(&[], crate::tool_modifiers::descriptor("sketch.project_to_surface"), held, Trigger::Press);
+    ADD_FACE.with(|c| c.set(faces.contains(ModAction::SelectAdd) || faces.contains(ModAction::SelectToggle)));
     glyphs(
         app,
         painter,
@@ -5088,5 +5158,60 @@ mod project_surface_tests {
         let (said, _, _) = h.app.status.clone().unwrap();
         assert!(said.contains("l1") && said.contains("l3") && !said.contains("l0"), "{said}");
         assert!(h.app.tool.as_ref().unwrap().picks.is_empty(), "the picks start over");
+    }
+
+    /// Project to Surface onto several faces (#41886): Shift+click picks a face, lit as a selected
+    /// one, and again drops it; Esc drops the faces and keeps the curves; a click on the last face
+    /// projects onto all of them in one step. A line over a step's two tops lands on both.
+    #[test]
+    fn shift_click_picks_several_faces_to_project_onto() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0]})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 40, "height": 20, "corner": [-20, -20, 0], "operation": "join"})).unwrap();
+        let src = h.app.run("sketch.create", json!({"plane": "XY", "offset": 50})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[-15, 0], [15, 0]], "ids": ["l"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 60})).unwrap();
+        super::set_surface_along_curves(false);
+        h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+        h.settle();
+        h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": "l"}).to_string());
+        let picked = |h: &crate::scenario::Harness| h.app.tool.as_ref().unwrap().picks.len();
+        let lit = |h: &crate::scenario::Harness| h.app.highlighted().iter().filter(|x| matches!(x, solidcraft_engine::Sel::Face { .. })).count();
+        let levels = |h: &crate::scenario::Harness| -> Vec<f64> {
+            let state = crate::open_meshing::session_world(&h.app.session);
+            let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            sketch.wires.iter().map(|w| w.pts[0].z.round()).collect()
+        };
+        let (high, low) = (json!([-10, 10, 20]), json!([10, 10, 10]));
+
+        h.step(&json!({"click": {"world": high}, "shift": true})).unwrap();
+        h.settle();
+        assert_eq!((picked(&h), lit(&h)), (2, 1), "the face is picked and lit");
+        h.step(&json!({"click": {"world": high}, "shift": true})).unwrap();
+        h.settle();
+        assert_eq!((picked(&h), lit(&h)), (1, 0), "again: dropped");
+        h.step(&json!({"click": {"world": high}, "shift": true})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        assert_eq!((picked(&h), lit(&h)), (1, 0), "Esc drops the faces, not the curve");
+        assert!(levels(&h).is_empty());
+
+        h.step(&json!({"click": {"world": high}, "shift": true})).unwrap();
+        h.step(&json!({"click": {"world": low}})).unwrap();
+        h.settle();
+        assert_eq!(levels(&h), [20.0, 10.0], "a piece on each top");
+        assert_eq!((picked(&h), lit(&h)), (0, 0), "the picks start over");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(levels(&h).is_empty(), "one step to undo");
+
+        // All faces picked with Shift: a click on one of them projects onto them once each.
+        h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": "l"}).to_string());
+        for face in [&high, &low] {
+            h.step(&json!({"click": {"world": face}, "shift": true})).unwrap();
+        }
+        h.step(&json!({"click": {"world": low}})).unwrap();
+        h.settle();
+        assert_eq!(levels(&h), [20.0, 10.0]);
     }
 }

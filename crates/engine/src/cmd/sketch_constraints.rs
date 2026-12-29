@@ -498,7 +498,12 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.active_sketch = None;
     s.sketching_view = None;
-    if let Some(sketch) = id {
+    // As Finish Sketch: a sketch opened with a temporary rollback puts the later features back. The steps
+    // of its edit stay, as this command is a step of its own: Undo opens the sketch again (#43337).
+    if let Some(marker) = s.sketch_entry.take().filter(|entry| Some(entry.sketch) == id).and_then(|entry| entry.restore_marker) {
+        super::sketch::restore_history_marker(s, marker);
+        s.selection.clear();
+    } else if let Some(sketch) = id {
         super::sketch::qualify_selected_sketch_points(s, sketch);
     }
     s.revision += 1;

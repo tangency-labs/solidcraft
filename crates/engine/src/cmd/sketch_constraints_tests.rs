@@ -3899,6 +3899,55 @@ fn a_turned_group_keeps_its_directions_on_the_axis_and_an_open_group_copies() {
     assert!(directions.iter().all(|id| b.held.contains(id)), "held again on closing: {:?}", b.held);
 }
 
+/// Finish with AutoConstrain puts the history back that Edit Sketch rolled to its sketch, as Finish Sketch does
+/// (#43337): with the sketch changed or not, at the end or where the marker stood before. Undo opens the sketch
+/// again as it was, and Redo finishes it again.
+#[test]
+fn finish_with_auto_constrain_brings_the_later_features_back() {
+    // Each body and the x it starts at.
+    let bodies = |s: &Session| -> Vec<(String, f64)> {
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), b.body.exact_bounds().unwrap().min.x.round())).collect()
+    };
+    let rows = |want: &[(&str, f64)]| -> Vec<(String, f64)> { want.iter().map(|(name, x)| (name.to_string(), *x)).collect() };
+    // The sketch, its disc, `Foot` and `Last`: rolled back before `Last`, the marker is at 3.
+    for (marker, change) in [(None, true), (None, false), (Some(3), true)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [30, 6], "radius": 4, "id": "r"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Round", "distance": 5, "operation": "new", "body_name": "Disc"}));
+        for (name, x) in [("Foot", 100), ("Last", 200)] {
+            run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": name}));
+        }
+        if let Some(position) = marker {
+            run(&mut s, "timeline.rollback", json!({"position": position}));
+        }
+        let all = |disc: f64| rows(&[("Disc", disc), ("Foot", 100.0), ("Last", 200.0)][..if marker.is_some() { 2 } else { 3 }]);
+        assert_eq!(bodies(&s), all(26.0));
+
+        run(&mut s, "sketch.edit", json!({"sketch": "Round"}));
+        let rolled = s.doc.marker;
+        assert_eq!((rolled, bodies(&s).len()), (Some(1), 0));
+        let disc = if change { 36.0 } else { 26.0 };
+        if change {
+            run(&mut s, "sketch.move_point", json!({"point": "r.center", "to": [40, 6]}));
+        }
+        run(&mut s, "sketch.finish_auto_constrain", json!({}));
+        let finished = |s: &Session, when: &str| {
+            assert_eq!((s.active_sketch, s.doc.marker, s.sketch_restore_marker()), (None, marker, None), "{marker:?}, {change}, {when}");
+            assert_eq!(bodies(s), all(disc), "{marker:?}, {change}, {when}");
+        };
+        finished(&s, "finished");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.active_sketch.is_some() && s.doc.marker == rolled && s.sketch_restore_marker() == Some(marker), "{marker:?}, {change}");
+        run(&mut s, "edit.redo", json!({}));
+        finished(&s, "redone");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "sketch.finish", json!({}));
+        finished(&s, "undone, then finished");
+    }
+}
+
 /// Every way of leaving a sketch closes its open group: Finish with AutoConstrain, a redo of a
 /// step undone while the sketch was edited after it was finished, and a sheet sketch's Finish.
 /// A drawing's sketch saved with a group open opens with it closed.

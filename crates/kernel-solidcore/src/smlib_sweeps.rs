@@ -1203,7 +1203,9 @@ mod imp {
     }
 
     /// The curves another kernel turns for [`revolve`] (arcs not joined), with the axis through
-    /// `origin` along the unit axis and the angle (0 < angle <= 2π) it turns them by.
+    /// `origin` along the unit axis and the angle (0 < angle <= 2π) it turns them by. A closed run
+    /// that turns back at its own start is broken half-way round, as an extrusion's is
+    /// ([`broken_at_seams`]).
     pub(crate) fn revolution_curves(
         plane: &Plane,
         pieces: &[Piece],
@@ -1214,7 +1216,7 @@ mod imp {
         let k = axis.normalized().ok_or_else(|| KernelError::Invalid("revolve axis".into()))?;
         let (k, turn) = if angle < 0.0 { (-k, -angle) } else { (k, angle) };
         let turn = turn.min(std::f64::consts::TAU);
-        Ok((curves(plane, pieces)?, p(origin), p(k), turn))
+        Ok((curves(plane, &broken_at_seams(plane, pieces)?)?, p(origin), p(k), turn))
     }
 
     /// `body`, a revolution of `pieces` by `turn` about the unit axis `k` through `origin`, with

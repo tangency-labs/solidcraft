@@ -1321,7 +1321,7 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
         }
         OffsetDistance { ref output, reverse, .. } => {
             let index = s.sk.offsets.iter().position(|o| o.owns_output(output))?;
-            let d = s.sk.driven_offset(index)?.distance(&|p| s.p(p), &|c| s.round(c))?;
+            let d = s.sk.offset_as_solved(index)?.distance(&|p| s.p(p), &|c| s.round(c))?;
             if reverse { -d } else { d }
         }
         PatternSpacing { ref pattern, second, .. } => s.sk.measured_spacing(pattern, second, &|i| s.p(i), &|l| s.line(l))?,
