@@ -39,7 +39,7 @@
 
 use super::cancel::privately;
 use super::clip::{edge_hull, face_hull, projection};
-use super::closing_strips::Splits;
+use super::closing_strips::{keeps_wall, Splits};
 use super::consumed::{plane, Plane};
 use super::isolated;
 use super::p2::ShellOptions;
@@ -419,10 +419,10 @@ fn put_back(
         return Ok(None);
     };
     let mut apart = source.clone_standing_for_self_keeping_definitions()?;
-    let mut made = as_it_came(k, |k| {
+    let (mut made, passed_a_foot) = as_it_came(k, |k| {
         let triangles = recharted_shell_triangles;
         let whole = Splits::default();
-        isolated::private_cavity(
+        isolated::cavity_as_made(
             k, &mut apart, options, open, triangles, &whole, gaps, &mut false,
         )
     })?;
@@ -449,5 +449,13 @@ fn put_back(
         };
         made = cut;
     }
-    Ok(wall_kept(k, source, &made, open, wall)?.then_some(made))
+    if !wall_kept(k, source, &made, open, wall)? {
+        return Ok(None);
+    }
+    // the wall a foot left out has to keep is asked of the cavity with its bores put back: it lacked
+    // the wall round them until now (#35649 review)
+    if passed_a_foot && !keeps_wall(k, &mut apart, &mut made, open, wall)? {
+        return Ok(None);
+    }
+    Ok(Some(made))
 }

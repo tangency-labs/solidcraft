@@ -65,7 +65,47 @@ pub(super) fn private_cavity(
     loop_gaps: LoopGaps,
     grown: &mut bool,
 ) -> Result<Brep> {
+    let (mut cavity, passed_a_foot) = cavity_as_made(
+        kernel,
+        source,
+        options,
+        open,
+        recharted_shell_triangles,
+        splits,
+        loop_gaps,
+        grown,
+    )?;
     let wall = -options.offset.distance;
+    // (not upstream, solidcraft#34749 review) with a strip left out, the cavity has to keep the wall
+    // from it and from every face that stays; and so with a foot in parts left out, which is found
+    // passed at points of its edges only (#40645 review)
+    if (!splits.closed.is_empty() || passed_a_foot)
+        && !super::closing_strips::keeps_wall(kernel, source, &mut cavity, open, wall)?
+    {
+        let near = OffsetFailure::LoopGapUncertified { face: None };
+        return Err(Failure::new(super::closing_strips::OP, near).into_error());
+    }
+    Ok(cavity)
+}
+
+/// [`private_cavity`] without its check of the wall, and whether a round's foot in parts was left out of
+/// it, which its caller then checks: walls put back later are missing from it still
+/// ([`super::lost_bores`], #35649 review).
+///
+/// # Errors
+///
+/// Those of the offset.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cavity_as_made(
+    kernel: &mut Kernel,
+    source: &mut Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+    recharted_shell_triangles: bool,
+    splits: &super::closing_strips::Splits,
+    loop_gaps: LoopGaps,
+    grown: &mut bool,
+) -> Result<(Brep, bool)> {
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
         .into_iter()
         .map(|entity| (entity, source.owner_identity(entity)))
@@ -121,18 +161,9 @@ pub(super) fn private_cavity(
     })();
     source.set_key(saved_key);
     let mut cavity = outcome?;
-    // (not upstream, solidcraft#34749 review) with a strip left out, the cavity has to keep the wall
-    // from it and from every face that stays; and so with a foot in parts left out, which is found
-    // passed at points of its edges only (#40645 review)
-    if (!splits.closed.is_empty() || passed_a_foot)
-        && !super::closing_strips::keeps_wall(kernel, source, &mut cavity, open, wall)?
-    {
-        let near = OffsetFailure::LoopGapUncertified { face: None };
-        return Err(Failure::new(super::closing_strips::OP, near).into_error());
-    }
     attributes::write_back_attributes(&mut cavity, &attributes::result_key, &store)?;
     attributes::record_result_owners(&mut cavity, &attributes::result_key)?;
-    Ok(cavity)
+    Ok((cavity, passed_a_foot))
 }
 
 /// Registers the finished private `cavity` in `caller`'s reserved result namespace: its

@@ -515,7 +515,9 @@ pub(super) fn certified_reach(
                 distance: Some(reach),
                 ..
             }) if reach > 0.0 && reach < tried => tried = reach,
-            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Err(e) if e.is_unported_or_cancelled() || e.is_out_of_fuel() || e.is_defect() => {
+                return Err(e)
+            }
             _ => tried *= 0.5,
         }
     }

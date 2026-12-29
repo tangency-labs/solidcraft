@@ -7175,6 +7175,8 @@ fn run_shell_offset(
         ) {
             Ok(made) if brep_is_manifold_solid(&made)? => return Ok(made),
             Err(e) if ends_the_tries(&e) => return Err(e),
+            // no other way of making an operand answers a merge that would overreach
+            Err(e) if e.is_edge_merge_overreach() => return Err(refused),
             _ => {}
         }
     }

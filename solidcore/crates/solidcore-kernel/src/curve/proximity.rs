@@ -2802,13 +2802,16 @@ mod tests {
     #[test]
     fn a_leaving_angle_is_not_read_from_lengths_whose_squares_are_nothing() {
         use crate::nurbs::crv_basic::Curve as NurbCurve;
-        use crate::nurbs::math::CPoint;
+        use crate::nurbs::math::{CPoint, NOW};
         let k = Kernel::default();
         for s in [0_u64, 300, 530].map(|e| f64::from_bits((1023 - e) << 52)) {
             let of = |points: &[[f64; 2]], knots: Vec<f64>| {
-                let points = points.iter().map(|&[x, y]| CPoint::new(x, y, 0.0, 1.0));
+                let points = points.iter().map(|&[x, y]| CPoint::new(x, y, 0.0, NOW));
                 let net = NurbCurve::new(points.collect(), points_degree(&knots), knots).unwrap();
-                Curve::from(BSplineCurve::from_nurb(net, 3, false))
+                let curve = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+                // (without weights, so that nothing but the length itself declines)
+                assert!(weights_leave_room(&curve));
+                curve
             };
             let arch = [[0.0, 0.0], [s, s / 1024.0], [2.0 * s, 0.0]];
             let arch = of(&arch, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);

@@ -4332,6 +4332,26 @@ fn a_stop_while_naming_a_reach_is_the_operations() {
         assert!(e.is_cancelled(), "{e:?}");
         assert_eq!(tries, [0.5, 0.3]);
     }
+    // a fault of the kernel is no refusal of a distance either: a shorter one is not tried after it
+    let why = crate::error::TopologyFailure::Defect {
+        why: "a loop lost its edge",
+    };
+    for fault in [
+        SolidError::topology("extend", why),
+        SolidError::unported("a_call", "not ported"),
+    ] {
+        let mut tries = 0;
+        let named = certified_reach(1.0, None, |_| {
+            tries += 1;
+            if tries == 1 {
+                Err(fault.clone())
+            } else {
+                Ok(true)
+            }
+        });
+        assert_eq!(named, Err(fault));
+        assert_eq!(tries, 1);
+    }
     let named = certified_reach(1.0, None, |tried| {
         if tried > 0.4 {
             Err(refused())
