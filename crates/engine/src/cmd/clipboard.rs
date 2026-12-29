@@ -63,6 +63,51 @@ pub(crate) fn component_path_form(v: &Value) -> Option<Vec<u64>> {
     v.as_array().filter(|a| a.len() <= 64).and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
 }
 
+/// What `timeline.copy` kept of the features it copied, for a paste that computes beside the window
+/// while something else is copied (#43814).
+#[derive(Clone, Default)]
+pub struct CopiedFeatures {
+    features: Vec<solidcraft_doc::Feature>,
+    profiles: BTreeMap<u64, CopiedProfile>,
+    ups: BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
+    picks: BTreeMap<u64, BTreeMap<String, MadeIn>>,
+    splits: BTreeMap<u64, Vec<(String, String)>>,
+    names: BTreeMap<u64, std::collections::BTreeSet<String>>,
+    splits_own: std::collections::BTreeSet<u64>,
+    doc: Option<std::sync::Arc<solidcraft_doc::Document>>,
+}
+
+impl Session {
+    /// The features copied last.
+    pub fn copied_features(&self) -> CopiedFeatures {
+        CopiedFeatures {
+            features: self.clipboard.clone(),
+            profiles: self.copied_profiles.clone(),
+            ups: self.clipboard_ups.clone(),
+            picks: self.clipboard_picks.clone(),
+            splits: self.clipboard_splits.clone(),
+            names: self.clipboard_names.clone(),
+            splits_own: self.clipboard_splits_own.clone(),
+            doc: self.clipboard_doc.clone(),
+        }
+    }
+
+    /// Make `copied` what `timeline.paste` pastes; what it was before comes back.
+    pub fn replace_copied_features(&mut self, copied: CopiedFeatures) -> CopiedFeatures {
+        let CopiedFeatures { features, profiles, ups, picks, splits, names, splits_own, doc } = copied;
+        CopiedFeatures {
+            features: std::mem::replace(&mut self.clipboard, features),
+            profiles: std::mem::replace(&mut self.copied_profiles, profiles),
+            ups: std::mem::replace(&mut self.clipboard_ups, ups),
+            picks: std::mem::replace(&mut self.clipboard_picks, picks),
+            splits: std::mem::replace(&mut self.clipboard_splits, splits),
+            names: std::mem::replace(&mut self.clipboard_names, names),
+            splits_own: std::mem::replace(&mut self.clipboard_splits_own, splits_own),
+            doc: std::mem::replace(&mut self.clipboard_doc, doc),
+        }
+    }
+}
+
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.copy";
     let keys = copy_keys(p)?;
