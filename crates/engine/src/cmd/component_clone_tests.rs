@@ -1624,7 +1624,45 @@ fn paste_new_copies_a_mirror_or_pattern_of_a_body_of_a_component_inside() {
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
         near(volume(&mut s, new), 30000.0);
         near(volume(&mut s, sub), 24000.0);
+        // Mirrored across the copy's own side, now at x = 50.
+        if let Some(mirror) = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, FeatureKind::Mirror { .. })) {
+            let state = s.model.state();
+            let bounds = state.bodies.iter().find(|b| b.feature == mirror.id).unwrap().mesh().bounds();
+            near(bounds.min.x, 50.0);
+            near(bounds.max.x, 100.0);
+        }
     }
+}
+
+/// A Mirror across a face of `Jig`, a box outside the component (#44259). Paste New builds the copy and
+/// says it still uses that face, as for a sketch on one. Into another design it is refused by the jig's
+/// name, also where a box of that name was made the same way: the copy would follow that one.
+#[test]
+fn a_copied_mirror_across_a_face_outside_its_component_reports_it() {
+    let jig = |s: &mut Session| run(s, "solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"body_name":"Jig"}));
+    let mut s = Session::default();
+    jig(&mut s);
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":10,"width":10,"height":10,"body_name":"Block"}));
+    run(&mut s, "solid.mirror", json!({"bodies":["Block"],"plane":{"face":[20,5,5]}}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let occ = s.doc.occurrence_of(part).unwrap().id;
+
+    let mut target =
+        Session { foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occ]]).unwrap())), ..Session::default() };
+    jig(&mut target);
+    let before = target.doc.to_json();
+    let error = target.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("exact face attachment to Jig"), "{error}");
+    assert_eq!(target.doc.to_json(), before);
+
+    let copied = copy(&mut s, part);
+    assert!(
+        copied["notices"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("retains external exact face attachment to Jig")),
+        "{copied}"
+    );
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    near(volume(&mut s, copied["component"].as_u64().unwrap()), 2000.0);
 }
 
 /// A Form Revolve of a cube's upright edge about another of its upright edges, in the cube's

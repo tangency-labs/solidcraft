@@ -3636,6 +3636,21 @@ mod tests {
         s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum()
     }
 
+    /// Where each body starts and ends along Y, in order, to a millionth of a millimetre.
+    fn y_spans(s: &Session) -> Vec<[f64; 2]> {
+        let state = s.world_state().unwrap();
+        let mut spans: Vec<[f64; 2]> = state
+            .bodies
+            .iter()
+            .map(|b| {
+                let bounds = b.body.exact_bounds().unwrap();
+                [bounds.min.y, bounds.max.y].map(|y| (y * 1e6).round() / 1e6)
+            })
+            .collect();
+        spans.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        spans
+    }
+
     #[test]
     fn break_link_keeps_the_hosts_identification_color() {
         let dir = folder("break-color");
@@ -3720,6 +3735,7 @@ mod tests {
         run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
         assert!((total_volume(&s) - 3000.0).abs() < 1e-6, "{}", total_volume(&s));
+        assert_eq!(y_spans(&s), [[0.0, 30.0], [30.0, 60.0]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3750,6 +3766,7 @@ mod tests {
         run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
         assert!((total_volume(&s) - 4000.0).abs() < 1e-6, "{}", total_volume(&s));
+        assert_eq!(y_spans(&s), [[0.0, 10.0], [0.0, 30.0], [30.0, 60.0], [50.0, 60.0]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

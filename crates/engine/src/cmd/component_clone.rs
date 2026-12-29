@@ -2277,9 +2277,10 @@ fn build_to(
             }
         }
         let (sketch_plane, attached): (_, Vec<&solidcraft_doc::PlaneRef>) = match &feature.kind {
-            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => {
-                (Some(plane), Vec::new())
-            }
+            FeatureKind::Sketch { plane, .. }
+            | FeatureKind::ConstructionPlane { plane }
+            | FeatureKind::Mirror { plane, .. }
+            | FeatureKind::FramePlate { plane, .. } => (Some(plane), Vec::new()),
             FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. } => {
                 (Some(plane), Vec::new())
             }
@@ -2762,7 +2763,8 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
 /// A Mirror or Pattern copies each body where the placement it was picked at shows it: the copied
 /// feature names the same placement inside the copy (`copied`), and so do a pattern's left-out
 /// copies, which name their body by it. A body that isn't copied (not in `bodies`) stays at its
-/// placement, and so does a body picked at a placement outside the copy: evaluation refuses it by name.
+/// placement. So does a body picked at a placement outside the copy, which then no longer shows it: the
+/// copied feature says so when it is built.
 fn picked_placements_into_copy(
     kind: &mut FeatureKind,
     old: &FeatureKind,
