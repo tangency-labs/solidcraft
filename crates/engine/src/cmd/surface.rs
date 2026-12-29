@@ -5563,13 +5563,109 @@ mod tests {
         assert!((area(&s, "S") - 150.0).abs() < 1e-9);
     }
 
+    /// #39121: with `extend`, Surface Fillet and Surface Chamfer between a surface and a solid
+    /// refuse when the solid's face stops short of the surface by more than 0.01 mm (3 mm, 0.5 mm,
+    /// or 0.015 mm, in either pick order, for any trim mode), or when a small gap (0.01 mm) leaves
+    /// the round missing the solid's real face, naming the gap and telling the user to close it.
+    /// Tiny gaps at most 0.01 mm where the round lands on the real face still build, as do
+    /// touching controls (`z0 = 0`, including when only the sheet stops short of the solid).
+    #[test]
+    fn surface_fillet_and_chamfer_refuse_extend_when_solid_face_ends_short_of_surface() {
+        let setup = |z0: f64, sheet_x1: f64| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, -10, z0], "length": 10, "width": 20, "height": 7, "name": "S", "body_name": "S"}));
+            sheet(&mut s, "XY", "A", [-10.0, -10.0], [sheet_x1, 10.0]);
+            s
+        };
+        for (gap, shown) in [(3.0, "3 mm"), (0.5, "0.5 mm"), (0.015, "0.015 mm")] {
+            let mut s = setup(gap, 10.0);
+            let before = s.doc.features.len();
+            let a_pick = json!({"body": "A", "point": [-5, 0, 0]});
+            let s_pick = json!({"body": "S", "point": [0, 0, gap + 3.0]});
+            for (cmd, params) in [
+                ("surface.fillet", json!({"a": a_pick, "b": s_pick, "radius": 1, "extend": true})),
+                ("surface.fillet", json!({"a": s_pick, "b": a_pick, "radius": 1, "extend": true})),
+                ("surface.fillet", json!({"a": a_pick, "b": s_pick, "radius": 1, "extend": false})),
+                ("surface.chamfer", json!({"a": a_pick, "b": s_pick, "distance": 1, "extend": true})),
+                ("surface.chamfer", json!({"a": s_pick, "b": a_pick, "distance": 1, "extend": true, "trim": "none"})),
+            ] {
+                let e = s.execute(cmd, &params).expect_err(&format!("gap={gap} {cmd} {params}")).to_string();
+                assert!(
+                    e.contains("`S`")
+                        && e.contains("`A`")
+                        && e.contains(&format!("ends {shown} before it reaches"))
+                        && e.contains("Close the gap between them first."),
+                    "gap={gap} {cmd}: {e}"
+                );
+            }
+            assert_eq!(s.doc.features.len(), before);
+            assert!((area(&s, "A") - 400.0).abs() < 1e-9);
+            assert!((volume(&s, "S") - 1400.0).abs() < 1e-9);
+        }
+        // Hairline gap (0.01 mm) builds with `extend: true` when the round lands on the real face
+        // (for both fillet and chamfer, and even when the sheet is short too).
+        let want_fillet = 180.0 + 10.0 * std::f64::consts::PI;
+        let want_chamfer = 180.0 + 20.0 * std::f64::consts::SQRT_2;
+        for sheet_x1 in [10.0, -3.0] {
+            let mut s = setup(0.01, sheet_x1);
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "A", "point": [-5, 0, 0]}, "b": {"body": "S", "point": [0, 0, 3.01]}, "radius": 1, "extend": true}),
+            );
+            assert!((area(&s, "A") - want_fillet).abs() < 1e-3, "gap=0.01 x1={sheet_x1}: {} vs {want_fillet}", area(&s, "A"));
+            assert!((volume(&s, "S") - 1400.0).abs() < 1e-9);
+        }
+        {
+            let mut s = setup(0.01, 10.0);
+            run(
+                &mut s,
+                "surface.chamfer",
+                json!({"a": {"body": "A", "point": [-5, 0, 0]}, "b": {"body": "S", "point": [0, 0, 3.01]}, "distance": 1, "extend": true}),
+            );
+            assert!((area(&s, "A") - want_chamfer).abs() < 1e-3, "gap=0.01 chamfer: {} vs {want_chamfer}", area(&s, "A"));
+        }
+        // At 0.01 mm, `extend: false` stays refused, and a round smaller than the gap (0.005 mm)
+        // is refused because it misses the solid's real face.
+        {
+            let mut s = setup(0.01, 10.0);
+            let a_pick = json!({"body": "A", "point": [-5, 0, 0]});
+            let s_pick = json!({"body": "S", "point": [0, 0, 3.01]});
+            for (cmd, params) in [
+                ("surface.fillet", json!({"a": a_pick, "b": s_pick, "radius": 1, "extend": false})),
+                ("surface.fillet", json!({"a": a_pick, "b": s_pick, "radius": 0.005, "extend": true})),
+                ("surface.chamfer", json!({"a": a_pick, "b": s_pick, "distance": 0.005, "extend": true})),
+            ] {
+                let e = s.execute(cmd, &params).expect_err(&format!("gap=0.01 {cmd} {params}")).to_string();
+                assert!(
+                    e.contains("`S`")
+                        && e.contains("`A`")
+                        && e.contains("ends 0.01 mm before it reaches")
+                        && e.contains("Close the gap between them first."),
+                    "gap=0.01 {cmd}: {e}"
+                );
+            }
+        }
+        // Control 1: box starts on the sheet (z = 0); Control 2: sheet stops short (x1 = -3) of a box at z = 0.
+        for sheet_x1 in [10.0, -3.0] {
+            let mut s = setup(0.0, sheet_x1);
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "A", "point": [-5, 0, 0]}, "b": {"body": "S", "point": [0, 0, 3]}, "radius": 1, "extend": true}),
+            );
+            assert!((area(&s, "A") - want_fillet).abs() < 1e-3, "x1={sheet_x1}: {} vs {want_fillet}", area(&s, "A"));
+            assert!((volume(&s, "S") - 1400.0).abs() < 1e-9);
+        }
+    }
+
     /// `surface-fillet-wall-on-larger-floor-0.69.0.sc`: the design of
     /// `surface_fillet_rounds_a_wall_ending_inside_a_larger_floor` (the floor's x extent set by
     /// the parameters `floor_x0` = -5 and `floor_x1` = 30), saved by SolidCraft 0.69.0, whose
     /// Surface Fillet failed there: the wall (20 x 10 = 200) and the floor (35 x 35 = 1225) as
     /// they were. It opens showing what it saved, and the rebuild beside the window, where the
-    /// fillet builds, says that the wall came out differently; Undo shows the rebuilt wall, one
-    /// body of 3 faces, 160 + 1010 + 20 pi, the floor sewn into it.
+    /// fillet builds, says so and shows the rebuilt wall, one body of 3 faces, 160 + 1010 + 20 pi, the
+    /// floor sewn into it; Undo shows the two as saved.
     #[test]
     fn a_surface_fillet_saved_failing_by_0_69_on_a_larger_floor_builds_when_opened() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-wall-on-larger-floor-0.69.0.sc");
@@ -5577,9 +5673,9 @@ mod tests {
         run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
         one_surface(&s, "wall", 1, 200.0, "shown as saved");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("wall came out differently") && said.contains("1 faces saved, 3 rebuilt"), "{said}");
-        one_surface(&s, "wall", 1, 200.0, "kept as saved");
-        run(&mut s, "edit.undo", json!({}));
+        crate::tests::rebuilt_then_undone(&mut s, &said, "wall");
+        one_surface(&s, "wall", 1, 200.0, "Undo: as saved");
+        run(&mut s, "edit.redo", json!({}));
         one_surface(&s, "wall", 3, 160.0 + 1010.0 + 20.0 * std::f64::consts::PI, "rebuilt");
         assert!(s.world_state().unwrap().body("floor").is_none(), "{said}");
     }
@@ -5589,8 +5685,8 @@ mod tests {
     /// narrowed (s0 = 2) and saved by SolidCraft 0.69.0, whose Surface Fillet refused it before any
     /// blend (the sheet y 2..10, z -5..10: 120). The rebuilt sheet keeps 8 x 8 above a round 8 long.
     /// It opens showing what it saved, and the rebuild beside the
-    /// window, where the fillet builds, says that the sheet came out differently; Undo shows it
-    /// rebuilt, the sheet and one round.
+    /// window, where the fillet builds, says so and shows it rebuilt, the sheet and one round; Undo
+    /// shows it as saved.
     #[test]
     fn a_surface_fillet_saved_failing_by_0_69_on_a_narrow_sheet_builds_when_opened() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-narrow-sheet-on-a-box-0.69.0.sc");
@@ -5600,8 +5696,8 @@ mod tests {
         let (faces, shown) = sheet(&s);
         assert!(faces == 1 && (shown - 120.0).abs() < 1e-6, "shown as saved: {faces} faces, {shown}");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("S came out differently") && said.contains("1 faces saved, 2 rebuilt"), "{said}");
-        run(&mut s, "edit.undo", json!({}));
+        crate::tests::rebuilt_then_undone(&mut s, &said, "S");
+        run(&mut s, "edit.redo", json!({}));
         let (faces, rebuilt) = sheet(&s);
         let want = 64.0 + 8.0 * std::f64::consts::PI;
         assert!(faces == 2 && (rebuilt - want).abs() < 1e-3, "rebuilt: {faces} faces, {rebuilt} vs {want}");
@@ -5848,8 +5944,8 @@ mod tests {
     /// the parameter `s0`: made on one half of the top (s0 = 5), then run across both (s0 = 0) and
     /// saved by SolidCraft 0.69.0, whose Surface Fillet failed there (the sheet y 0..10, z -5..10:
     /// 150). It opens showing what it saved, and the rebuild beside the
-    /// window, where the fillet builds, says that the sheet came out differently; Undo shows it
-    /// rebuilt, the sheet and one round.
+    /// window, where the fillet builds, says so and shows it rebuilt, the sheet and one round; Undo
+    /// shows it as saved.
     #[test]
     fn a_surface_fillet_saved_failing_by_0_69_across_a_split_top_builds_when_opened() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-across-a-split-top-0.69.0.sc");
@@ -5859,8 +5955,8 @@ mod tests {
         let (faces, shown) = sheet(&s);
         assert!(faces == 1 && (shown - 150.0).abs() < 1e-6, "shown as saved: {faces} faces, {shown}");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("S came out differently") && said.contains("1 faces saved, 2 rebuilt"), "{said}");
-        run(&mut s, "edit.undo", json!({}));
+        crate::tests::rebuilt_then_undone(&mut s, &said, "S");
+        run(&mut s, "edit.redo", json!({}));
         let (faces, rebuilt) = sheet(&s);
         let want = 80.0 + 10.0 * std::f64::consts::PI;
         assert!(faces == 2 && (rebuilt - want).abs() < 1e-3, "rebuilt: {faces} faces, {rebuilt} vs {want}");
@@ -13027,8 +13123,7 @@ mod tests {
     /// high with its top extended 5, then `H` made 20 and a trim at z = 15 put before the
     /// extension: "not supported yet: ... a trimmed edge"). A failed feature's saved result has
     /// no tag, so the rebuild tries it again; it extends the trimmed top now (π · 10 · 20 = 200π),
-    /// and the body that came out differently is kept as saved (π · 10 · 15 = 150π) and said, as
-    /// for any result another build made.
+    /// which is shown and said, and Undo shows the body as saved (π · 10 · 15 = 150π).
     #[test]
     fn a_trimmed_extension_0_62_0_refused_is_tried_again_when_opened() {
         let pi = std::f64::consts::PI;
@@ -13039,8 +13134,8 @@ mod tests {
         let said = s.settle_recheck(true).join(" ");
         assert!(said.contains("Half"), "{said}");
         assert_eq!(error(&s), None, "extended by this build");
-        assert!(s.doc.find_feature("Half Saved Model").is_some(), "{said}");
-        assert!((area(&s, "Half") - 150.0 * pi).abs() < 150.0 * pi * 1e-6, "kept as saved: {}", area(&s, "Half"));
+        crate::tests::rebuilt_then_undone(&mut s, &said, "Half");
+        assert!((area(&s, "Half") - 150.0 * pi).abs() < 150.0 * pi * 1e-6, "Undo: as saved: {}", area(&s, "Half"));
     }
 
     /// `surface-extend-tangent-0.58.0.sc`: the quarter cylinder of
@@ -21538,8 +21633,8 @@ mod tests {
     /// `TrimBySolid`, the sheet trimmed by `Tool`, keeping (5, 5, 10), which 0.69.0 refused ("a
     /// whole-sheet trim takes two surface bodies"). It opens as saved, the sheet uncut (40 × 40 =
     /// 1600). A failure is saved without a result tag, so the rebuild tries it again and the trim
-    /// builds; the sheet came out differently, so it is kept as saved and said, as for any result
-    /// another build made, and Undo shows the sheet cut to the cube's inside, 20 × 20 = 400.
+    /// builds: the sheet is shown cut to the cube's inside, 20 × 20 = 400, the note names the trim, and
+    /// Undo shows it as saved.
     #[test]
     fn a_trim_by_a_solid_saved_failing_by_0_69_0_is_tried_again_when_opened() {
         let mut s = opened_0_62_0("trim-by-solid-body-0.69.0.sc");
@@ -21548,11 +21643,11 @@ mod tests {
         assert!(error(&s).is_some_and(|e| e.contains("two surface bodies")), "{:?}", error(&s));
         assert!((area(&s, "Sheet") - 1600.0).abs() < 1e-6, "as saved: {}", area(&s, "Sheet"));
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("Sheet came out differently"), "{said}");
         assert_eq!(error(&s), None, "the trim builds: {said}");
+        crate::tests::rebuilt_then_undone(&mut s, &said, "Sheet");
         assert!(s.doc.find_feature("Sheet Saved Model").is_some(), "{said}");
         assert!((area(&s, "Sheet") - 1600.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Sheet"));
-        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
         assert!((area(&s, "Sheet") - 400.0).abs() < 1e-6, "rebuilt: {}", area(&s, "Sheet"));
     }
 
