@@ -426,6 +426,61 @@ fn an_edit_faces_displacements_turn_with_its_frame() {
     assert!(pick.iter().zip([6.0, 3.0, 9.0]).all(|(g, w)| (g - w).abs() < 1e-12), "the pick moves with the frame: {pick:?}");
 }
 
+/// The directions a knot edit's face ran in are vectors in its body's frame: moved into a turned
+/// frame, they turn with it as the pick moves, and the frame's shift does not move them.
+#[test]
+fn a_knot_edits_directions_turn_with_its_frame() {
+    let made_on = serde_json::json!({"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "same_sense": true,
+        "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]}, "runs": {"u": [2.0, 0.0, 0.0], "v": [0.0, 0.0, 3.0]},
+        "own": {"at": [1.0, 2.0, 3.0], "u": [2.0, 0.0, 0.0], "v": [0.0, 0.0, 3.0]}, "turned_over": true});
+    let insert = serde_json::json!({"type": "surface_insert_knot", "body": "B", "face": [1.0, 2.0, 3.0], "direction": "u", "value": 0.5,
+        "made_on": made_on.clone()});
+    let remove = serde_json::json!({"type": "surface_remove_knots", "body": "B", "face": [1.0, 2.0, 3.0],
+        "knots": [{"direction": "u", "value": 0.5}], "made_on": made_on, "tolerance": "0.1"});
+    // A quarter turn about Z (x to y), shifted by (5, 6, 7).
+    let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    for v in [insert, remove] {
+        let mut kind: FeatureKind = serde_json::from_value(v).unwrap();
+        kind.transform_geometry(&quarter);
+        let saved = serde_json::to_value(&kind).unwrap();
+        let read = |v: &serde_json::Value| v.as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect::<Vec<_>>();
+        for runs in ["runs", "own"] {
+            assert_eq!(read(&saved["made_on"][runs]["u"]), [0.0, 2.0, 0.0], "{saved}");
+            assert_eq!(read(&saved["made_on"][runs]["v"]), [0.0, 0.0, 3.0], "{saved}");
+        }
+        assert_eq!(read(&saved["made_on"]["own"]["at"]), [3.0, 7.0, 10.0], "{saved}");
+        assert_eq!(read(&saved["face"]), [3.0, 7.0, 10.0], "{saved}");
+    }
+}
+
+/// All that a knot edit keeps is in its body's frame: moved into another component, it goes where the
+/// body goes, whatever the feature's own frame does, and is left as it is where the body stays.
+#[test]
+fn a_knot_edits_picks_and_directions_go_with_its_body() {
+    let made_on = serde_json::json!({"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "same_sense": true,
+        "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]}, "runs": {"u": [2.0, 0.0, 0.0], "v": [0.0, 0.0, 3.0]},
+        "own": {"at": [1.0, 2.0, 3.0], "u": [2.0, 0.0, 0.0], "v": [0.0, 0.0, 3.0]}, "turned_over": false});
+    let insert = serde_json::json!({"type": "surface_insert_knot", "body": "B", "face": [1.0, 2.0, 3.0], "direction": "u", "value": 0.5,
+        "made_on": made_on.clone()});
+    let remove = serde_json::json!({"type": "surface_remove_knots", "body": "B", "face": [1.0, 2.0, 3.0],
+        "knots": [{"direction": "u", "value": 0.5}], "made_on": made_on, "tolerance": "0.1"});
+    // A quarter turn about Z (x to y), shifted by (5, 6, 7).
+    let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    for v in [insert, remove] {
+        let was: FeatureKind = serde_json::from_value(v).unwrap();
+        assert!(was.keeps_picks_on_bodies());
+        assert_eq!(was.bodies_picked_on(), ["B"]);
+        let mut stays = was.clone();
+        stays.transform_geometry_with_bodies(&quarter, &|_| None);
+        assert_eq!(stays, was);
+        let mut goes = was.clone();
+        goes.transform_geometry_with_bodies(&crate::IDENTITY, &|body| (body == "B").then_some(quarter));
+        let mut turned = was;
+        turned.transform_geometry(&quarter);
+        assert_eq!(goes, turned);
+    }
+}
+
 /// A Morph's projection direction is a direction of the model: moved into a turned frame (a
 /// component placed turned, or made while one is active), it turns with the bodies it projects,
 /// and the frame's shift does not move it. A mirror reverses it across the mirror plane.

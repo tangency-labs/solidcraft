@@ -1,0 +1,1 @@
+offset: Edit Face and Rebuild Surface keep the edges of the faces they change exactly on the sides of the faces' boxes, where they could end up to 1e-10 off in the parameters, so those faces still read as untrimmed (#26034)

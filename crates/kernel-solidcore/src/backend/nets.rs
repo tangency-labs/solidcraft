@@ -6,16 +6,16 @@
 use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
 use solidcore_ops::net_sheet::{NetSheet as OpsNetSheet, NetSheetRefusal as OpsSheetRefusal, Side as OpsSide};
 use solidcore_ops::surface_cvs::{
-    ConvertRefusal, CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild,
+    ConvertRefusal, CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceMake, FaceNet as OpsNet,
     Falloff as OpsFalloff, FieldLock as OpsLock, FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip,
-    NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, OffsetField, RemovedKnot as OpsRemoved, Shape as OpsFalloffShape,
-    convert_faces_unchecked, edit_faces, face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves,
-    field_plus as ops_field_plus, offset_field, soft_points,
+    KnotTimes as OpsKnot, Make, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, OffsetField, RemovedKnot as OpsRemoved,
+    Shape as OpsFalloffShape, convert_faces_unchecked, edit_faces_with, face_edit_net, face_net_check, face_surface_net,
+    field_face as ops_field_face, field_of_moves, field_plus as ops_field_plus, offset_field, soft_points,
 };
 use solidcraft_kernel_api::nets::{
     BoxSide, Continuity, ConvertRefused, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceConverted, FaceEdit, FaceEdited, FaceField, Falloff,
-    FalloffShape, FieldLock, FieldLocks, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetCrease, NetDirection, NetEdit,
-    NetEditRefused, NetEdited, NetInput, NetShape, NetSheet, NetSheetRefused, PointMove, RemovedKnot, RunGap, WeightedMove,
+    FalloffShape, FieldLock, FieldLocks, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, KnotTimes, NearPair, NetCheck, NetCrease, NetDirection,
+    NetEdit, NetEditRefused, NetEdited, NetInput, NetShape, NetSheet, NetSheetRefused, PointMove, RemovedKnot, RunGap, WeightedMove,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -59,7 +59,7 @@ fn face_net(read: OpsNet) -> FaceNet {
 /// solidcore's crease run as the interface's.
 fn crease(r: OpsRun) -> CreaseRun {
     CreaseRun {
-        direction: if r.direction == Direction::V { NetDirection::V } else { NetDirection::U },
+        direction: knot_along(r.direction),
         lines: r.lines,
         run: r.run,
         gaps: r.gaps.into_iter().map(|g| RunGap { index: g.index, position: g.position, gap: g.gap }).collect(),
@@ -151,11 +151,25 @@ fn edit_refused(r: EditRefusal) -> NetEditRefused {
             NetEditRefused::ContinuityLost { edge, before: order(before), after: after.map(order), angle_before_deg, angle_after_deg }
         }
         EditRefusal::TooManySamples { samples, max } => NetEditRefused::TooManySamples { samples, max },
+        EditRefusal::RationalKnots { face } => NetEditRefused::Rational { face },
+        EditRefusal::NoneRemovable { face, net } => NetEditRefused::NoneRemovable { face, net: shape(net) },
+        EditRefusal::KnotOutside { face, knot, ends } => {
+            NetEditRefused::KnotOutside { face, along: knot_along(knot.direction), value: knot.value, ends }
+        }
+        EditRefusal::NotAKnot { face, knot, nearest } => {
+            NetEditRefused::NotAKnot { face, along: knot_along(knot.direction), value: knot.value, nearest }
+        }
         EditRefusal::Argument(why) => NetEditRefused::Argument(why),
         // stopped work (cancelled, out of fuel) is passed on as stopped, not as a failure
         EditRefusal::Failed(e) if crate::body::ops_stopped(&e) => NetEditRefused::Stopped(e.to_string()),
         EditRefusal::Failed(e) => NetEditRefused::Failed(e.to_string()),
     }
+}
+
+/// The knot vector a knot is in: one of the two (a knot asked for in both at once is refused before
+/// any is looked up).
+fn knot_along(direction: Direction) -> NetDirection {
+    if direction == Direction::V { NetDirection::V } else { NetDirection::U }
 }
 
 /// solidcore's net shape as the interface's.
@@ -235,23 +249,38 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
     if body.is_mesh() {
         return Err(NetEditRefused::Net { face: edits.first().map_or(0, |e| e.face), why: NetRefused::NoRecord });
     }
+    // the interface's knots as solidcore's
+    let knots = |k: &[KnotTimes]| -> Vec<OpsKnot> {
+        k.iter()
+            .map(|k| OpsKnot {
+                direction: match k.along {
+                    NetDirection::U => Direction::U,
+                    NetDirection::V => Direction::V,
+                },
+                value: k.value,
+                times: k.times,
+            })
+            .collect()
+    };
     let mut asked = Vec::with_capacity(edits.len());
     for e in edits {
-        match e.edit {
-            NetEdit::Rebuild { degree, spans } => asked.push(FaceRebuild { face: e.face, degree, spans }),
+        let make = match &e.edit {
+            NetEdit::Rebuild { degree, spans } => Make::Refit { degree: *degree, spans: *spans },
+            NetEdit::InsertKnots { knots: k } => Make::InsertKnots(knots(k)),
+            NetEdit::RemoveKnots { knots: k } => Make::RemoveKnots(k.as_deref().map(knots)),
             _ => return Err(NetEditRefused::Unsupported),
-        }
+        };
+        asked.push(FaceMake { face: e.face, make });
     }
     let ops_limits = limits(l);
     // under the job's stop token, so a cancelled build stops the edit at the kernel's next check
-    let made = crate::guard("net edit", || Ok(crate::watch::under_stop(|| edit_faces(body.record(), &asked, &ops_limits))))
+    let made = crate::guard("net edit", || Ok(crate::watch::under_stop(|| edit_faces_with(body.record(), &asked, &ops_limits))))
         .map_err(|e| NetEditRefused::Failed(e.to_string()))?;
     let (record, report) = made.map_err(edit_refused)?;
     let failed = |e: crate::KernelError| match e {
         crate::KernelError::Stopped(words) => NetEditRefused::Stopped(words),
         e => NetEditRefused::Failed(e.to_string()),
     };
-    let result = taken_back(body, &record, l.keep_directions, "net edit: SMLib")?;
     let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
     // the edited faces, and every face whose pcurves the edit made again: each face using an
     // edge that moved
@@ -268,8 +297,35 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
             f.change = crate::history::Change::Modified;
         }
     }
-    let result = result.with_history(history, &[body]).map_err(failed)?;
+    // A knot edit names its knots by u and v, so its record is the body's own as it is: every
+    // face keeps its (u, v) and its side.
+    let by_knots = asked.iter().all(|a| !matches!(a.make, Make::Refit { .. }));
+    let result = if by_knots {
+        in_place(body, record, history).map_err(failed)?
+    } else {
+        taken_back(body, &record, l.keep_directions, "net edit: SMLib")?.with_history(history, &[body]).map_err(failed)?
+    };
     Ok((result, edited(report)))
+}
+
+/// `body` with its record replaced by `record`, an edit of it that keeps every face, edge and
+/// vertex in its place: the record taken as the body's own as it is, not read back through SMLib,
+/// so each face keeps its surface's (u, v), its label and its side in its shell. The body's own
+/// state carries over as the faces do (the numbering is the identity): its colour, paint, face
+/// sources, split lines and regularization protection, and its unchecked blend faces.
+fn in_place(body: &Body, record: solidcore_record::brep::Brep, history: crate::history::History) -> crate::Result<Body> {
+    let result = Body::from_record(record)?;
+    if result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
+        return Err(crate::KernelError::Failed("the edited body's faces or edges are not the input's".into()));
+    }
+    Ok(result
+        .with_history(history, &[body])?
+        .with_unchecked_faces(body.unchecked_faces())
+        .with_color(body.color())
+        .with_paint(body.paint().cloned())
+        .with_face_sources(body.face_sources().map(|s| std::sync::Arc::new(s.to_vec())))
+        .inherit_split_lines(&[body])
+        .inherit_regularization_protection(body))
 }
 
 /// solidcore's refusal of a conversion as the interface's.
@@ -287,12 +343,11 @@ fn convert_refused(r: ConvertRefusal) -> ConvertRefused {
 }
 
 /// The faces `faces` of `body` on their exact NURBS forms (`surface_cvs::convert_faces`), the
-/// record it makes taken as the body as it is: not read back through the kernel, whose reading
-/// would give a rational extruded circle its cylinder's label again. The faces, edges and
-/// vertices are the input's, each in its place, so the history is the identity, the converted
-/// faces Modified. The body's own state carries over as the faces do (the numbering is the
-/// identity): its colour, paint, face sources, split lines and regularization protection, and its
-/// unchecked blend faces (the conversion reads them as built, and refuses a blend face itself).
+/// record it makes taken as the body as it is ([`in_place`]): not read back through the kernel,
+/// whose reading would give a rational extruded circle its cylinder's label again. The faces,
+/// edges and vertices are the input's, each in its place, so the history is the identity, the
+/// converted faces Modified. The conversion reads the body's unchecked blend faces as built, and
+/// refuses a blend face itself.
 fn convert_body(body: &Body, faces: &[usize]) -> Result<(Body, Vec<FaceConverted>), ConvertRefused> {
     if body.is_mesh() {
         return Err(ConvertRefused::NoRecord);
@@ -305,25 +360,13 @@ fn convert_body(body: &Body, faces: &[usize]) -> Result<(Body, Vec<FaceConverted
         crate::KernelError::Stopped(words) => ConvertRefused::Stopped(words),
         e => ConvertRefused::Failed(e.to_string()),
     };
-    let result = Body::from_record(record).map_err(failed)?;
-    if result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
-        return Err(ConvertRefused::Failed("the converted body's faces or edges are not the input's".into()));
-    }
     let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
     for r in report.iter().filter(|r| r.was != r.now) {
         if let Some(f) = history.faces.get_mut(r.face) {
             f.change = crate::history::Change::Modified;
         }
     }
-    let result = result
-        .with_history(history, &[body])
-        .map_err(failed)?
-        .with_unchecked_faces(unchecked)
-        .with_color(body.color())
-        .with_paint(body.paint().cloned())
-        .with_face_sources(body.face_sources().map(|s| std::sync::Arc::new(s.to_vec())))
-        .inherit_split_lines(&[body])
-        .inherit_regularization_protection(body);
+    let result = in_place(body, record, history).map_err(failed)?;
     let report = report.into_iter().map(|r| FaceConverted { face: r.face, was: r.was, now: r.now }).collect();
     Ok((result, report))
 }

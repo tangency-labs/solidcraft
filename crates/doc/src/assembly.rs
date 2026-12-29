@@ -872,6 +872,8 @@ impl FeatureKind {
                 | FeatureKind::SurfaceOffset { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceRuled { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
+                | FeatureKind::SurfaceInsertKnot { .. }
+                | FeatureKind::SurfaceRemoveKnots { .. }
                 | FeatureKind::Thicken { varying: Some(_), .. }
         )
     }
@@ -886,7 +888,9 @@ impl FeatureKind {
             FeatureKind::SurfaceExtend { body, up_to: Some(crate::ExtendTo::Face(face)), .. } => vec![body.as_ref(), face.body.as_ref()],
             FeatureKind::SurfaceExtend { body, .. }
             | FeatureKind::SurfaceOffset { body: Some(body), .. }
-            | FeatureKind::SurfaceRuled { body, .. } => {
+            | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::SurfaceInsertKnot { body, .. }
+            | FeatureKind::SurfaceRemoveKnots { body, .. } => {
                 vec![body.as_ref()]
             }
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
@@ -929,10 +933,17 @@ impl FeatureKind {
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
-    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`). So are the
-    /// places of a Thicken's varying thickness (#34045), all on one sheet; a Thicken has no other
-    /// point.
+    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`). All that a knot
+    /// edit keeps, its pick and the directions u and v ran in there (`made_on`), is in its body's frame.
+    /// So are the places of a Thicken's varying thickness (#34045), all on one sheet; a Thicken has no
+    /// other point.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        if let FeatureKind::SurfaceInsertKnot { body, .. } | FeatureKind::SurfaceRemoveKnots { body, .. } = self {
+            if let Some(d) = moved(body) {
+                self.transform_geometry(&d);
+            }
+            return;
+        }
         if crate::pick_distances::move_places(self, moved) {
             return;
         }
@@ -1025,6 +1036,26 @@ impl FeatureKind {
             for v in &mut field.vectors {
                 let turned = apply_vector(m, Vec3::new(v[0], v[1], v[2]));
                 *v = [turned.x, turned.y, turned.z];
+            }
+        }
+        // The directions a knot edit's face ran in are vectors in its body's frame too.
+        let made_on = match self {
+            FeatureKind::SurfaceInsertKnot { made_on, .. } => Some(made_on),
+            FeatureKind::SurfaceRemoveKnots { made_on, .. } => made_on.as_mut(),
+            _ => None,
+        };
+        if let Some(on) = made_on {
+            if let Some(runs) = on.runs.as_mut() {
+                for along in [&mut runs.u, &mut runs.v] {
+                    *along = apply_vector(m, *along);
+                }
+            }
+            // and so are those from before the body's Moves, which move into the frame with it
+            if let Some(own) = on.own.as_mut() {
+                own.at = apply_point(m, own.at);
+                for along in [&mut own.u, &mut own.v] {
+                    *along = apply_vector(m, *along);
+                }
             }
         }
         // A box has no axis to turn: its own rotation carries the turn of the frame it moves

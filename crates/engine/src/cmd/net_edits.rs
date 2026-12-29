@@ -1,9 +1,11 @@
 //! Control-net features: Rebuild Surface (`surface.rebuild`), the B-spline faces of one body
-//! refitted to a degree and a number of spans along u and v (`kernel::nets::edit_nets`); Convert to
-//! NURBS (`surface.convert_to_nurbs`), picked faces of one body put on their exact NURBS forms
-//! (`kernel::nets::convert_to_nurbs`), the body keeping its name, its faces, edges and their names
-//! in both; and Surface from Net (`surface.from_net`), a new sheet of one face on a B-spline
-//! surface given as data (`kernel::nets::sheet_from_net`). Each is one feature and one undo step.
+//! refitted to a degree and a number of spans along u and v, Insert Knot (`surface.insert_knot`)
+//! and Remove Knots (`surface.remove_knots`), knots put into or taken out of one face's net (each
+//! `kernel::nets::edit_nets`), and Convert to NURBS (`surface.convert_to_nurbs`), picked faces of
+//! one body put on their exact NURBS forms (`kernel::nets::convert_to_nurbs`), the body keeping its
+//! name, its faces, edges and their names in all; and Surface from Net (`surface.from_net`), a new
+//! sheet of one face on a B-spline surface given as data (`kernel::nets::sheet_from_net`). Each is
+//! one feature and one undo step.
 //!
 //! Surface from Net takes `model.control_net`'s reply as it prints (`net`), so a face's net read
 //! out can be given back. The handler reads and cross-checks the net and keeps it as given: the
@@ -23,7 +25,7 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcraft_doc::{BodyName, FacePick, FeatureKind, NetContinuity, NetCounts, NetData, NetKnots};
+use solidcraft_doc::{BodyName, FacePick, FeatureKind, KnotDirection, NetContinuity, NetCounts, NetData, NetKnot, NetKnots, NetMadeOn};
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
@@ -32,14 +34,26 @@ use crate::kernel::nets::NetShape;
 use crate::params::{bad, expr, expr_problem};
 use crate::schema::control_net::{NetFrame, NetSurface, Uv, body_name};
 use crate::schema::net_edits::{
-    BODY, CONTINUITY, ConvertParams, ConvertResult, ConvertedFace, DEGREE, FACES, FromNetParams, FromNetResult, MAX_DEGREE, MAX_POINTS,
-    NetCreaseReply, RebuildContinuity, RebuildFace, RebuildParams, RebuildResult, RebuiltEdge, RebuiltFace, RebuiltNet, SPANS, TOLERANCE, counts_fit,
-    given_net, net_continuity, net_counts, rebuild_faces, tolerance_in_range,
+    BODY, CONTINUITY, ConvertParams, ConvertResult, ConvertedFace, DEGREE, DIRECTION, FACE, FACES, FromNetParams, FromNetResult, InsertKnotParams,
+    KNOTS, KnotAlong, MAX_DEGREE, MAX_POINTS, NetCreaseReply, RebuildContinuity, RebuildFace, RebuildParams, RebuildResult, RebuiltEdge, RebuiltFace,
+    RebuiltNet, RemoveKnotsParams, SPANS, TIMES, TOLERANCE, VALUE, counts_fit, given_net, knot_along, knot_times, knot_value, net_continuity,
+    net_counts, net_knots, rebuild_face, rebuild_faces, tolerance_in_range,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const REBUILD_CONTRACT: TypedContract<RebuildParams> = TypedContract::new();
+const INSERT_KNOT_CONTRACT: TypedContract<InsertKnotParams> = TypedContract::new();
+const REMOVE_KNOTS_CONTRACT: TypedContract<RemoveKnotsParams> = TypedContract::new();
+
+/// The reply's tail every knot edit gives, as `surface.rebuild` words it.
+macro_rules! edit_reply_words {
+    () => {
+        "→ the feature's result, plus body, tolerance_mm, faces [{face, face_name, before {degree {u,v}, count {u,v}, spans {u,v}}, \
+         after {…}, bound_mm, area_mm2_before, area_mm2_after}] and edges [{edge, kind: free|seam|inner|followed|held, moved_at_most_mm, \
+         angle_after_deg}]"
+    };
+}
 const CONVERT_CONTRACT: TypedContract<ConvertParams> = TypedContract::new();
 const FROM_NET_CONTRACT: TypedContract<FromNetParams> = TypedContract::new();
 
@@ -83,9 +97,44 @@ pub static COMMANDS: &[CommandSpec] = &[
          cannot certify the refit within the tolerance (code past_tolerance), a neighbour that is not rebuilt \
          cannot keep the edge (held_edge), the face is trimmed or no spline (trimmed, not_spline). A face on \
          a rational surface (a revolve, an imported NURBS) is refitted to a non-rational net. → the feature's result, plus body, tolerance_mm, faces [{face, face_name, before {degree {u,v}, \
-         count {u,v}}, after {…}, bound_mm, area_mm2_before, area_mm2_after}] and edges [{edge, kind: \
+         count {u,v}, spans {u,v}}, after {…}, bound_mm, area_mm2_before, area_mm2_after}] and edges [{edge, kind: \
          free|seam|inner|followed|held, moved_at_most_mm, angle_after_deg (largest normal angle after across its two \
          uses, a closed face's seam included; null for a free edge)}]",
+        )),
+    CommandSpec::new("surface.insert_knot", "Insert Knot", crate::checked!("surface.insert_knot", insert_knot_edit))
+        .begins_edit()
+        .icon("surface_fair")
+        .contract(&INSERT_KNOT_CONTRACT)
+        .output(output_schema_for::<RebuildResult>)
+        .params(concat!(
+            "face: [x,y,z] a point on the face | {\"name\": face name}; body?: name; direction: u | v (the knot vector, as \
+             model.control_net reads its knots); value: a number on the face's own parameters, strictly inside its knots; \
+             times?: 1…16 (default 1; the knot's multiplicity after at most the degree that way)",
+            feature_common_doc!(),
+            ". Inserts the knot \
+             into the untrimmed B-spline face's net (Boehm's insertion): the same surface on more control points, so the \
+             face moves by rounding only (bound_mm, certified within the body's tolerance) and every edge is held. Refused \
+             for a value at or past the ends (knot_outside, with the ends), past the degree (argument), a rational face (rational: \
+             surface.rebuild refits it first), trimmed or no spline. ",
+            edit_reply_words!()
+        )),
+    CommandSpec::new("surface.remove_knots", "Remove Knots", crate::checked!("surface.remove_knots", remove_knots_edit))
+        .begins_edit()
+        .icon("surface_fair")
+        .contract(&REMOVE_KNOTS_CONTRACT)
+        .output(output_schema_for::<RebuildResult>)
+        .params(concat!(
+            "face: [x,y,z] a point on the face | {\"name\": face name}; body?: name; tolerance: a length, a bare number in \
+             the design's unit (0 < t <= 100 mm); knots?: [{direction: u | v, value, times?: 1…16}] (1…64; absent: every \
+             knot removable within the tolerance, the removable_knots inspect.control_net_check reports); continuity?: \
+             keep (default) | g0",
+            feature_common_doc!(),
+            ". Removes knots from the untrimmed B-spline face's net, keeping the body's faces and \
+             edges. With no knots given and none removable the body is left as it is, with a warning. Refused where the kernel \
+             cannot certify the face within the tolerance (past_tolerance, with the bound it reached), a knot named is not \
+             one of the face's (not_a_knot, with the nearest; knot_outside, with the ends), a neighbour cannot keep the edge \
+             (held_edge) or the face is rational (rational: surface.rebuild refits it first). ",
+            edit_reply_words!()
         )),
     CommandSpec::new("surface.convert_to_nurbs", "Convert to NURBS", crate::checked!("surface.convert_to_nurbs", convert))
         .begins_edit()
@@ -118,9 +167,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         )),
 ];
 
-/// A net's degree and count for the reply.
-fn net(shape: NetShape) -> RebuiltNet {
-    RebuiltNet { degree: Uv::from(shape.degree), count: Uv::from(shape.count) }
+/// The net `shape` for the reply, its spans read from `body`, whose face `face` is on it.
+fn net(shape: NetShape, body: &solidcraft_kernel::Body, face: usize) -> RebuiltNet {
+    let read = crate::kernel::nets::face_net(body, face, crate::kernel::nets::MAX_NET_POINTS);
+    RebuiltNet { degree: Uv::from(shape.degree), count: Uv::from(shape.count), spans: read.ok().map(|n| Uv::from(n.spans())) }
 }
 
 /// The body with a face at `at` among `bodies`, decided on their exact faces, never their
@@ -280,6 +330,49 @@ fn picked_on_one_body(s: &Session, cmd: &str, body: Option<&str>, faces: &[Rebui
     Ok((model_name, picks))
 }
 
+/// The reply of a net edit added as feature `out`: each edited face's nets, bound and areas, and
+/// each edge's kind, read back from the evaluated state (`mb`: the body before). One kept in its
+/// failed state ([`Session::set_keep_failed_features`]) says why in `error` and edited none.
+fn edit_reply(s: &mut Session, cmd: &str, mut out: Value, model_name: String, mb: &solidcraft_doc::ModelBody, tolerance_mm: f64) -> Result<Value> {
+    let report = if out.get("error").is_some_and(|why| !why.is_null()) {
+        crate::kernel::nets::NetEdited { faces: Vec::new(), edges: Vec::new() }
+    } else {
+        out.get("feature")
+            .and_then(Value::as_u64)
+            .and_then(|id| s.model.result(id).and_then(|res| res.state.net_edit_report(id)).cloned())
+            .ok_or_else(|| bad(cmd, "the edit made no report"))?
+    };
+    let after = s.model.state();
+    let rebuilt = after.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}` after the edit")))?;
+    let names = solidcraft_doc::naming::face_names(rebuilt);
+    let faces = report
+        .faces
+        .iter()
+        .map(|e| RebuiltFace {
+            face: e.face,
+            face_name: names.get(e.face).filter(|n| !n.is_empty()).cloned(),
+            before: net(e.before, &mb.body, e.face),
+            after: net(e.after, &rebuilt.body, e.face),
+            bound_mm: e.bound,
+            area_mm2_before: super::measure_exact::face_area(&mb.body, e.face),
+            area_mm2_after: super::measure_exact::face_area(&rebuilt.body, e.face),
+        })
+        .collect::<Vec<_>>();
+    let edges = report
+        .edges
+        .iter()
+        .map(|e| RebuiltEdge { edge: e.edge, kind: e.kind.code().to_owned(), moved_at_most_mm: e.moved_at_most, angle_after_deg: e.angle_after_deg })
+        .collect::<Vec<_>>();
+    let json = |v: serde_json::Result<Value>| v.map_err(|e| EngineError::Other(e.to_string()));
+    if let Some(o) = out.as_object_mut() {
+        o.insert("body".into(), Value::String(model_name));
+        o.insert("tolerance_mm".into(), json(serde_json::to_value(tolerance_mm))?);
+        o.insert("faces".into(), json(serde_json::to_value(faces))?);
+        o.insert("edges".into(), json(serde_json::to_value(edges))?);
+    }
+    Ok(out)
+}
+
 /// `surface.rebuild`: the picked faces of one body rebuilt to `degree` and `spans` within
 /// `tolerance`.
 fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
@@ -329,40 +422,113 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The feature's own evaluation is the one edit: its report is read back from the evaluated
     // state, and a refusal is the feature's error.
-    let mut out = add_feature(s, p, kind)?;
-    let id = out.get("feature").and_then(Value::as_u64);
-    let report = id
-        .and_then(|id| s.model.result(id).and_then(|res| res.state.net_edit_report(id)).cloned())
-        .ok_or_else(|| bad(cmd, "the rebuild made no report"))?;
-    let after = s.model.state();
-    let rebuilt = after.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}` after the rebuild")))?;
-    let names = solidcraft_doc::naming::face_names(rebuilt);
-    let faces = report
-        .faces
-        .iter()
-        .map(|e| RebuiltFace {
-            face: e.face,
-            face_name: names.get(e.face).filter(|n| !n.is_empty()).cloned(),
-            before: net(e.before),
-            after: net(e.after),
-            bound_mm: e.bound,
-            area_mm2_before: super::measure_exact::face_area(&mb.body, e.face),
-            area_mm2_after: super::measure_exact::face_area(&rebuilt.body, e.face),
-        })
-        .collect::<Vec<_>>();
-    let edges = report
-        .edges
-        .iter()
-        .map(|e| RebuiltEdge { edge: e.edge, kind: e.kind.code().to_owned(), moved_at_most_mm: e.moved_at_most, angle_after_deg: e.angle_after_deg })
-        .collect::<Vec<_>>();
-    let json = |v: serde_json::Result<Value>| v.map_err(|e| EngineError::Other(e.to_string()));
-    if let Some(o) = out.as_object_mut() {
-        o.insert("body".into(), Value::String(model_name));
-        o.insert("tolerance_mm".into(), json(serde_json::to_value(tolerance_mm))?);
-        o.insert("faces".into(), json(serde_json::to_value(faces))?);
-        o.insert("edges".into(), json(serde_json::to_value(edges))?);
+    let out = add_feature(s, p, kind)?;
+    edit_reply(s, cmd, out, model_name, &mb, tolerance_mm)
+}
+
+/// The design's knot vector for the command's.
+fn knot_direction(along: KnotAlong) -> KnotDirection {
+    match along {
+        KnotAlong::U => KnotDirection::U,
+        KnotAlong::V => KnotDirection::V,
     }
-    Ok(out)
+}
+
+/// The face a knot edit picks (`face`, narrowed by `body`), found as Rebuild Surface finds its
+/// faces: the body's model name and the pick in that body's frame.
+fn knot_face(s: &mut Session, cmd: &str, p: &Value) -> Result<(String, FacePick)> {
+    let body = body_name(p.get("body")).ok_or_else(|| bad(cmd, BODY))?;
+    let face = p.get("face").and_then(rebuild_face).ok_or_else(|| bad(cmd, FACE))?;
+    let (model_name, picks) = picked_on_one_body(s, cmd, body, std::slice::from_ref(&face), "edit")?;
+    let at = picks.first().copied().ok_or_else(|| bad(cmd, FACE))?;
+    Ok((model_name, FacePick(at)))
+}
+
+/// A knot edit added as one feature, and its reply. The feature as it will be evaluated (its pick
+/// in the active component's frame, its bare lengths in the design's unit) has its pick checked
+/// on one face of the body and a removal's tolerance in range before it runs; an insertion is
+/// held to the body's own tolerance. A refusal is the feature's error and adds nothing. The net
+/// the knots were read on is kept with the feature (`made_on`), so a later evaluation finds their
+/// direction where an edit upstream swapped the face's u and v.
+fn add_knot_edit(s: &mut Session, cmd: &str, p: &Value, model_name: String, mut kind: FeatureKind) -> Result<Value> {
+    let mut probe = kind.clone();
+    super::component::to_active_frame(s, &mut probe);
+    in_design_units(s, &mut probe);
+    let (face, written) = match &probe {
+        FeatureKind::SurfaceInsertKnot { face, .. } => (face.0, None),
+        FeatureKind::SurfaceRemoveKnots { face, tolerance, .. } => (face.0, Some(tolerance.clone())),
+        _ => return Err(bad(cmd, "the knot edit was not made")),
+    };
+    let before = s.model.state();
+    let mb = before.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
+    let fi = solidcraft_doc::appearance::one_face_at(&mb, face)
+        .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, face, &held)))?;
+    // A face with no net of its own is refused by the feature, in the kernel's words.
+    if let Ok(net) = crate::kernel::nets::face_net(&mb.body, fi, usize::MAX) {
+        match &mut kind {
+            FeatureKind::SurfaceInsertKnot { made_on, .. } => *made_on = NetMadeOn::of(&s.doc, &before, &mb, fi, face, &net),
+            FeatureKind::SurfaceRemoveKnots { knots, made_on, .. } if !knots.is_empty() => {
+                *made_on = Some(NetMadeOn::of(&s.doc, &before, &mb, fi, face, &net))
+            }
+            _ => {}
+        }
+    }
+    let tolerance_mm = match written {
+        Some(t) => {
+            let mm = built_length(s, t.as_str()).map_err(|err| bad(cmd, format!("tolerance: {err}")))?;
+            if !tolerance_in_range(mm) {
+                return Err(bad(cmd, TOLERANCE));
+            }
+            mm
+        }
+        None => mb.body.tolerance(),
+    };
+    let out = add_feature(s, p, kind)?;
+    edit_reply(s, cmd, out, model_name, &mb, tolerance_mm)
+}
+
+/// `surface.insert_knot`: a knot inserted into one face's net.
+fn insert_knot_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "surface.insert_knot";
+    // Every parameter is read, and refused with its own message, before the model is.
+    let direction = knot_along(p.get("direction")).ok_or_else(|| bad(cmd, DIRECTION))?;
+    let value = knot_value(p.get("value")).ok_or_else(|| bad(cmd, VALUE))?;
+    let times = knot_times(p.get("times")).ok_or_else(|| bad(cmd, TIMES))?;
+    let (model_name, face) = knot_face(s, cmd, p)?;
+    let kind = FeatureKind::SurfaceInsertKnot {
+        body: BodyName::from(model_name.clone()),
+        face,
+        direction: knot_direction(direction),
+        value,
+        times,
+        // read by `add_knot_edit`, as a removal's
+        made_on: NetMadeOn::default(),
+    };
+    add_knot_edit(s, cmd, p, model_name, kind)
+}
+
+/// `surface.remove_knots`: knots removed from one face's net within a tolerance.
+fn remove_knots_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "surface.remove_knots";
+    let knots = net_knots(p.get("knots")).ok_or_else(|| bad(cmd, KNOTS))?;
+    let continuity = net_continuity(p.get("continuity")).ok_or_else(|| bad(cmd, CONTINUITY))?;
+    let tolerance = match p.get("tolerance") {
+        None | Some(Value::Null) => return Err(bad(cmd, TOLERANCE)),
+        given => expr(p, "tolerance").ok_or_else(|| bad(cmd, format!("`tolerance` {}", expr_problem(given))))?,
+    };
+    let (model_name, face) = knot_face(s, cmd, p)?;
+    let kind = FeatureKind::SurfaceRemoveKnots {
+        body: BodyName::from(model_name.clone()),
+        face,
+        knots: knots.into_iter().map(|(along, value, times)| NetKnot { direction: knot_direction(along), value, times }).collect(),
+        made_on: None,
+        tolerance,
+        continuity: match continuity {
+            RebuildContinuity::Keep => NetContinuity::Keep,
+            RebuildContinuity::G0 => NetContinuity::G0,
+        },
+    };
+    add_knot_edit(s, cmd, p, model_name, kind)
 }
 
 /// What a face whose control net read gave `read` is on: `spline` or `rational_spline`, or the
