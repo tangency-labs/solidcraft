@@ -1,0 +1,1 @@
+offset: Transform Face on a flat face moved straight out takes a cut fillet in its corner along also beside a leaning cut or a chamfer on the flat's outer edge, where it stayed in a pit as deep as the move (#41375)

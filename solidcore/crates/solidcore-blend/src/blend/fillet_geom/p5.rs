@@ -194,10 +194,16 @@ const OP_INT_FILLET: &str = "blend::fillet_geom::p5::FilletBrep::calc_fillet_int
 const OP_CROSS: &str = "blend::fillet_geom::p5::FilletBrep::calc_cross_section";
 const OP_SIDE: &str = "blend::fillet_geom::p5::FilletBrep::calc_fillet_int_side_face";
 
-/// The parameters inside a cross section's interval at which its UV line on the other round of
-/// a pair is evaluated against the section ([`FilletBrep::section_trim_on_other_round`]): its
-/// interval in this many equal steps.
-const SLIP_SAMPLES: u32 = 16;
+/// The bounds, in the round's tolerance, a cross section's trim on the other round of a pair is
+/// proved within, the narrowest first ([`FilletBrep::section_trim_on_other_round`]): doubled up
+/// to the tolerance its ends are dropped with. The first [`SECTION_STATED`] are within the
+/// tolerance the edge's record states; a trim proved only within a later one may stand farther
+/// from its edge than the edge states, up to 50 times the round's tolerance.
+const SECTION_BOUNDS: [f64; 7] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 50.0];
+
+/// How many of [`SECTION_BOUNDS`] are within what the record of an edge states, twice its
+/// tolerance (`record_check` in solidcore-ops, which this crate cannot name).
+const SECTION_STATED: usize = 2;
 
 /// `SER(SM_ERR)` at a step that fails through the kernel's fault: a
 /// [`BlendFailure::Defect`] whose reason `why` (one of the named `const`s at the end of the
@@ -2048,21 +2054,36 @@ impl FilletBrep {
     /// only where their sections are built alike: beside a round kept as its definition (its
     /// section an arc in one rational span), a round built exactly (an arc in two) puts the
     /// line's points up to 0.15 mm from the edge's at the same parameter, though both lie on the
-    /// same arc, and the face is cut where the trim runs (its mesh left the face out). So the
-    /// line is evaluated on the round at [`SLIP_SAMPLES`] parameters inside the edge's interval:
-    /// one farther than the drop's own tolerance (`50 tol`, as [`super::p4::create_uv_curve`]
-    /// drops the ends) from the edge's point shows the line slipping along the section, and the
-    /// trim is then the edge lifted onto the round at its own parameters ([`lifted_trim`], as for
-    /// a section running across a round, #23151), proved within `tol`, else within `50 tol`. A
-    /// line that does not slip at any of them is kept, as before, and so is one no lifted trim
-    /// is proved for (a point of the section with no foot on the round: never refused here).
-    /// Bounded: the samples and [`lifted_trim`]'s own bound.
+    /// same arc, and the face is cut where the trim runs (its mesh left the face out).
+    ///
+    /// So a trim is proved against the edge at the edge's own parameters, over the whole
+    /// interval: a record whose trim stands farther from its edge than the edge states is
+    /// refused when it is read. It states the intersection tolerance, `2 tol` (two rounds within
+    /// `tol` each of the one ball the corner turns stand up to that apart, so a section lifted
+    /// from the first can have no trim on the second within `tol`). Within that, the narrower
+    /// bound first, the trim is
+    /// - the line, where it is proved ([`proved_trim_gap`]), else
+    /// - the line run at the edge's pace ([`paced_trim`]): the face is still cut where the line
+    ///   runs, along a side of the round's domain when it does. An edge lifted freely onto the
+    ///   round wanders off that side by its distance from the round, and leaves a sliver.
+    ///
+    /// Elsewhere the trim may stand farther from the edge than the edge states. It is the edge
+    /// lifted onto the round ([`lifted_trim`], as for a section running across a round, #23151),
+    /// or one of those two again, at the first of [`SECTION_BOUNDS`] one is proved within: up to
+    /// 50 `tol`. As a last resort, where none is proved at any (a point of the section with no
+    /// foot on the round), it is the line with nothing proved about its distance: the rounds of
+    /// a roll-over that replaces the section later pass through here, so it is not refused. No
+    /// tolerance is raised for either, so whether the finished edge agrees with its trim is for
+    /// the check of the body's record to say.
+    /// Bounded: the bounds, each with the two trims' own.
     ///
     /// # Errors
     ///
-    /// Those of the evaluations, the drops, the fit and the enclosure.
+    /// Those of the evaluations, the drops, the fits and the enclosures.
     ///
     /// [`lifted_trim`]: crate::blend::blend_corner::proved_trim::lifted_trim
+    /// [`paced_trim`]: crate::blend::blend_corner::proved_trim::paced_trim
+    /// [`proved_trim_gap`]: crate::blend::blend_corner::proved_trim::proved_trim_gap
     fn section_trim_on_other_round(
         &self,
         k: &Kernel,
@@ -2071,36 +2092,35 @@ impl FilletBrep {
         line: Curve,
         tol: f64,
     ) -> Result<Curve> {
-        use crate::blend::blend_corner::proved_trim::lifted_trim;
+        use crate::blend::blend_corner::proved_trim::{lifted_trim, paced_trim, proved_trim_gap};
         let section = self
             .brep()
             .edge(e)?
             .curve
             .clone()
             .ok_or_else(|| broken_link(OP_CROSS, SECTION_NO_CURVE))?;
-        let reach = 50.0 * tol;
         let ivl = section.natural_interval();
-        let mut slips = false;
-        for i in 1..SLIP_SAMPLES {
-            let t = ivl.min() + (ivl.max() - ivl.min()) * (f64::from(i) / f64::from(SLIP_SAMPLES));
-            let uv = line.evaluate_point(k, t)?;
-            let on_round = surface2.evaluate_point(k, Point2::new(uv.x, uv.y))?;
-            // (NaN compares false: a point that does not evaluate is not a slip shown)
-            if on_round.distance(section.evaluate_point(k, t)?) > reach {
-                slips = true;
-                break;
+        let on_line = |within: f64| -> Result<Option<Curve>> {
+            if proved_trim_gap(k, surface2, &line, &section, ivl, within)?.is_some() {
+                return Ok(Some(line.clone()));
+            }
+            paced_trim(k, surface2, &line, &section, within)
+        };
+        for times in SECTION_BOUNDS.into_iter().take(SECTION_STATED) {
+            if let Some(trim) = on_line(times * tol)? {
+                return Ok(trim);
             }
         }
-        if !slips {
-            return Ok(line);
-        }
-        for within in [tol, reach] {
-            if let Some(lifted) = lifted_trim(k, surface2, &section, within)? {
+        for (nth, times) in SECTION_BOUNDS.into_iter().enumerate() {
+            if let Some(lifted) = lifted_trim(k, surface2, &section, times * tol)? {
                 return Ok(lifted);
             }
+            if nth >= SECTION_STATED {
+                if let Some(trim) = on_line(times * tol)? {
+                    return Ok(trim);
+                }
+            }
         }
-        // a section whose points have no foot on the round (along a side of its domain) keeps
-        // the line, as before
         Ok(line)
     }
 

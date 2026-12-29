@@ -40,6 +40,12 @@ pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity
     solidcraft_kernel_solidcore::closed_loft(sections, orders, crown, samples)
 }
 
+/// [`solidcraft_kernel_solidcore::loft_blend_strips`], marking the Loft operation's family used.
+pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_blend_strips(strips, orders, crown, samples)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_regions_shaped`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
@@ -178,11 +184,11 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     solidcraft_kernel_solidcore::patch_region(plane, region)
 }
 
-/// [`solidcraft_kernel_solidcore::ruled_surface_with`], marking the Loft operation's family used.
+/// [`solidcraft_kernel_solidcore::ruled_surface_noted`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
-pub fn ruled_surface_with(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
+pub fn ruled_surface_noted(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<(Body, Vec<crate::RuledNote>)> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::ruled_surface_with(body, at, r, handles)
+    solidcraft_kernel_solidcore::ruled_surface_noted(body, at, r, handles)
 }
 
 /// [`solidcraft_kernel_solidcore::sew_touching_traced`], marking the Loft operation's family used.
