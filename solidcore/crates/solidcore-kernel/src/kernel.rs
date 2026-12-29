@@ -283,11 +283,13 @@ enum Note {
     /// The section of a wall turned off level was taken as the wall's own curve
     /// ([`ContactReadings::tracing_turned_walls`]).
     WallsOwnCurve = 1 << 25,
+    /// A piece of a thin band was read by its proof ([`ContactReadings::by_sectors`]).
+    BandPiece = 1 << 26,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -314,6 +316,7 @@ impl Note {
         Self::ThinStrip,
         Self::LineBeside,
         Self::WallsOwnCurve,
+        Self::BandPiece,
     ];
 }
 
@@ -525,6 +528,8 @@ pub struct ContactReadings {
     drops_lines_beside: bool,
     /// ([`Self::tracing_turned_walls`])
     traces_turned_walls: bool,
+    /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
+    by_sectors: bool,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -974,6 +979,36 @@ impl ContactReadings {
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     pub(crate) fn note_pair_turned(&self) {
         self.keep(Note::PairTurned);
+    }
+
+    /// These readings, with the pieces of a thin band between two walls left to the radial sectors
+    /// at their edges (not upstream, tangency-labs/solidcraft#31836), and none given yet. Without
+    /// this they are read by their proof (`boolean::band_pieces`), which can meet other faces that
+    /// the sectors read another way.
+    #[must_use]
+    pub fn by_sectors(self) -> Self {
+        Self {
+            by_sectors: true,
+            given: Arc::default(),
+            ..self
+        }
+    }
+
+    /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
+    pub(crate) const fn reads_by_sectors(&self) -> bool {
+        self.by_sectors
+    }
+
+    /// Notes that a piece of a thin band was read by its proof.
+    pub(crate) fn note_band_piece(&self) {
+        self.keep(Note::BandPiece);
+    }
+
+    /// Whether some piece of a thin band was read by its proof, so an operation that failed with
+    /// these may succeed with [`Self::by_sectors`].
+    #[must_use]
+    pub fn proved_a_band_piece(&self) -> bool {
+        self.has(Note::BandPiece)
     }
 
     /// Keeps `note`.
@@ -2043,6 +2078,7 @@ pub struct WorkCounters {
     heal_candidate_checks: Cell<u64>,
     trim_pole_cut_plans: Cell<u64>,
     inner_shell_ray_solves: Cell<u64>,
+    reach_net_sections: Cell<u64>,
     cap_enclosure_collapsed: Cell<u64>,
     cap_enclosure_proved_crossing: Cell<u64>,
     cap_enclosure_undecided: Cell<u64>,
@@ -2937,6 +2973,14 @@ impl WorkCounters {
         self.inner_shell_ray_solves.get()
     }
 
+    /// Edge pieces a local operation's reach proof bounded where a quadric meets a net
+    /// (`offset_executive::reach::quadric_net_piece`): each one a section proof against the
+    /// net, so a test can check how finely such an edge was halved (#34959). Not the fork's.
+    #[must_use]
+    pub fn reach_net_sections(&self) -> u64 {
+        self.reach_net_sections.get()
+    }
+
     /// Crossing curves collapsed to a touch by the proved `#2412` cap enclosure
     /// (`topology::face::cap_enclosure`).
     #[must_use]
@@ -3069,6 +3113,7 @@ impl WorkCounters {
         self.heal_candidate_checks.set(0);
         self.trim_pole_cut_plans.set(0);
         self.inner_shell_ray_solves.set(0);
+        self.reach_net_sections.set(0);
         self.cap_enclosure_collapsed.set(0);
         self.cap_enclosure_proved_crossing.set(0);
         self.cap_enclosure_undecided.set(0);
@@ -3542,6 +3587,12 @@ impl WorkCounters {
             .set(self.inner_shell_ray_solves.get().saturating_add(1));
     }
 
+    /// Counts one edge piece of a local operation's reach proved where a quadric meets a net.
+    pub fn add_reach_net_section(&self) {
+        self.reach_net_sections
+            .set(self.reach_net_sections.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -3678,6 +3729,7 @@ impl WorkCounters {
             heal_candidate_checks,
             trim_pole_cut_plans,
             inner_shell_ray_solves,
+            reach_net_sections,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
             cap_enclosure_undecided,
@@ -3791,6 +3843,7 @@ impl WorkCounters {
             heal_candidate_checks,
             trim_pole_cut_plans,
             inner_shell_ray_solves,
+            reach_net_sections,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
             cap_enclosure_undecided,

@@ -1655,6 +1655,25 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
     refused("mutual trim")
 }
 
+/// Result of [`mutual_trim_extending_first`].
+pub type SecondTrim = solidcraft_kernel_api::op_values::SecondTrim<Body>;
+
+/// As [`mutual_trim_noted`], except `b` is extended only within `max_second_gap`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_extending_first(
+    _a: &Body,
+    _b: &Body,
+    _keep_a: TrimKeep,
+    _keep_b: TrimKeep,
+    _extend_a: bool,
+    _max_second_gap: f64,
+    _sides: ShortSides,
+) -> Result<SecondTrim> {
+    refused("mutual trim")
+}
+
 /// [`mutual_trim`] with a surface that stops short extended at `sides`, and what came of its
 /// further sides.
 ///
@@ -1930,6 +1949,14 @@ pub fn patch_region(_plane: &Plane, _region: &Region2) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<(Body, Vec<Body>)> {
+    refused("rounded parts")
+}
+
+/// Whether the rounds of `rounded` land on `real_faces`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn rounded_parts_land_on_faces(_rounded: &Body, _a: Vec3, _b: Vec3, _extended_faces: &Body, _real_faces: &Body) -> Result<bool> {
     refused("rounded parts")
 }
 

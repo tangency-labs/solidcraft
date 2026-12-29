@@ -1089,7 +1089,8 @@ fn pieces_with_voids(body: &Body) -> Result<Vec<Body>> {
     solids.sort_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
     let mut groups: Vec<Vec<usize>> = solids.iter().map(|&(k, _)| vec![k]).collect();
     for (k, (_, void)) in voids {
-        let points: Vec<Vec3> = void.area_samples(void.size().max(1e-6) / 4.0, 64)?.points.iter().map(|p| Vec3::from(p.point)).collect();
+        let samples = void.area_samples(void.size().max(1e-6) / 4.0, 64, solidcraft_kernel_api::AreaPart::ALL)?;
+        let points: Vec<Vec3> = samples.points.iter().map(|p| Vec3::from(p.point)).collect();
         let mut around = None;
         for (group, (_, (_, solid))) in groups.iter_mut().zip(&solids) {
             if surrounds(solid, void, &points)? {
@@ -1178,7 +1179,7 @@ fn only_touch(part: &crate::MassMeasure, shared: &Body, (a, b): (&Body, &Body), 
 /// point or a point no distance.
 fn deepest(shared: &Body, solid: &Body) -> Result<f64> {
     let mut points: Vec<[f64; 3]> = shared.record().vertices.iter().map(|v| Vec3::from(v.point).into()).collect();
-    let samples = shared.area_samples(shared.size().max(1e-6) / 8.0, 64)?;
+    let samples = shared.area_samples(shared.size().max(1e-6) / 8.0, 64, solidcraft_kernel_api::AreaPart::ALL)?;
     points.extend(samples.points.iter().map(|p| p.point));
     let faces: Vec<usize> = (0..solid.face_count()).collect();
     let found: Option<Vec<f64>> = solid.closest_to_points(&faces, &points)?.into_iter().map(|c| c.map(|c| c.distance)).collect();
