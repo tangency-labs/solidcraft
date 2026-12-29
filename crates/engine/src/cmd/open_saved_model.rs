@@ -1597,6 +1597,9 @@ impl NowBuilt {
         let failed: BTreeSet<u64> = failed_steps(saved)
             .filter(|id| s.model.result(*id).is_some_and(|r| !r.skipped) && s.doc.feature(*id).is_some_and(|f| !f.suppressed))
             .filter(|id| !reached(&s.doc, &s.model, *id).iter().any(linked))
+            // A step that works on a body the saved model lacks, a piece an earlier step makes in this
+            // build only, is left as on `main`: that piece's own body is kept as saved, or follows its link.
+            .filter(|id| !works_on_unsaved(&s.doc, &s.model, *id, &saved_before(saved, *id, saved_state)))
             .collect();
         if failed.is_empty() {
             return NowBuilt::default();
@@ -1654,6 +1657,25 @@ impl NowBuilt {
             listed(&shown)
         )
     }
+}
+
+/// The last state `saved` keeps from before its step `feature`: `last`, its final state, where it
+/// keeps none of them (a thinned file).
+fn saved_before(saved: &SavedModel, feature: u64, last: &ModelState) -> Arc<ModelState> {
+    let records = saved.records.get("features").and_then(serde_json::Value::as_array);
+    let at = records.and_then(|steps| steps.iter().position(|f| f.get("id").and_then(serde_json::Value::as_u64) == Some(feature)));
+    let states = saved.states_after().unwrap_or_default();
+    at.and_then(|at| states.get(..at)?.iter().rev().find_map(Clone::clone)).unwrap_or_else(|| Arc::new(last.clone()))
+}
+
+/// Whether the step `feature` of `doc` changes or uses up, in the rebuild `model`, a body that the
+/// saved state `saved` from before it does not have, as a Combine with a split piece only this
+/// build makes.
+fn works_on_unsaved(doc: &Document, model: &solidcraft_doc::Model, feature: u64, saved: &ModelState) -> bool {
+    let (Some(f), Some(step)) = (doc.feature(feature), model.result(feature)) else { return false };
+    let before = model.state_before(feature);
+    let changed = changed_between(&before, &step.state);
+    works_on(&f.kind, &before).into_iter().chain(changed).any(|name| before.body(&name).is_some() && saved.body(&name).is_none())
 }
 
 /// `a`, `a and b`, `a, b and c`.
