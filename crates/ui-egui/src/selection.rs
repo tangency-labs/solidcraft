@@ -132,16 +132,39 @@ pub const SNAP_POINTS: Accept = 65536;
 pub const OCCURRENCES: Accept = 131072;
 /// Sampled points of a visible point cloud (#8933).
 pub const CLOUD_POINTS: Accept = 262144;
+/// The place on a sketch curve where it is clicked, picked as a point of no body (#37017).
+pub const CURVE_PLACES: Accept = 524288;
+/// Cut faces of the section on show, their edges and corners (#6620): not a body's own, so only
+/// what measures takes them.
+pub const CUT_FACES: Accept = 1_048_576;
+/// An edge and a corner of a cut face, each a kind of its own for the selection filter, which
+/// leaves them out with the model's edges and vertices. An input takes them with [`CUT_FACES`].
+pub const CUT_EDGES: Accept = 4_194_304;
+pub const CUT_VERTICES: Accept = 8_388_608;
 /// What a 3D axis input takes (Revolve, Circular Pattern, Plane at Angle, Move's Rotate): an
 /// origin or construction axis, a straight sketch line, and an edge or face of the model that
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
 /// only those, `Dialog::candidate_on`).
 pub const AXIS_PICKS: Accept = AXES | EDGES | FACES;
 
+/// What a pick field is for. The purpose decides the field's filter, its hint, what it draws in
+/// the view and how its chips read, so every field of one purpose behaves the same (#39314).
+/// Never guess it from [`SelInput::accept`]: ask the purpose ([`SelInput::is_axis`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Purpose {
+    /// No shared purpose: the field goes by the kinds it accepts alone.
+    #[default]
+    Other,
+    /// One axis in space ([`SelInput::axis`]).
+    Axis,
+}
+
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelInput {
     pub label: &'static str,
+    /// What the pick is for. Set by the purpose's constructor, with the kinds it takes.
+    pub purpose: Purpose,
     pub accept: Accept,
     /// Many items (clicks toggle them), or one (a click replaces it).
     pub multi: bool,
@@ -195,6 +218,7 @@ impl SelInput {
     pub fn new(label: &'static str, accept: Accept, multi: bool) -> SelInput {
         SelInput {
             label,
+            purpose: Purpose::Other,
             accept,
             multi,
             places: false,
@@ -210,6 +234,18 @@ impl SelInput {
             follows_control: false,
             vertices_only: false,
         }
+    }
+
+    /// A field for one axis: it takes [`AXIS_PICKS`], an edge or face only where that has an axis
+    /// (`dialogs::takes_as_axis`), says so in its hint, draws the axis a round pick stands for and
+    /// names it on the chip.
+    pub fn axis(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
+    }
+
+    /// Is this a field for an axis ([`SelInput::axis`])?
+    pub fn is_axis(&self) -> bool {
+        self.purpose == Purpose::Axis
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
@@ -314,6 +350,7 @@ impl SelInput {
             Hit::SketchCurve { sketch, id, straight: true, .. } if a & AXES != 0 && a & CURVES == 0 => Some(curve_pick(id, *sketch, active)),
             Hit::SketchCurve { sketch, id, .. } if a & SKETCH_LINES != 0 => Some(Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() }),
             Hit::SketchCurve { sketch, id, .. } if a & CURVES != 0 => Some(curve_pick(id, *sketch, active)),
+            Hit::SketchCurve { point, .. } if a & CURVE_PLACES != 0 => Some(Sel::Vertex { body: String::new(), point: *point }),
             Hit::SketchPoint { sketch, id, .. } if a & EXTERNAL_POINTS != 0 => Some(Sel::ExternalSketchPoint { sketch: *sketch, id: id.clone() }),
             Hit::SketchPoint { id, .. } if a & SKETCH_POINTS != 0 => Some(Sel::SketchPoint { id: id.clone() }),
             Hit::SketchPoint { sketch, id, .. } if a & POINTS != 0 => Some(Sel::SketchPoint { id: format!("{sketch}:{id}") }),
@@ -328,6 +365,7 @@ impl SelInput {
             Hit::PointCloudPoint { cloud, index, point, .. } if a & CLOUD_POINTS != 0 => {
                 Some(Sel::PointCloudPoint { cloud: *cloud, index: *index, point: *point })
             }
+            Hit::CutFace { .. } | Hit::CutEdge { .. } | Hit::CutVertex { .. } if a & CUT_FACES != 0 => crate::viewport::hit_sel(h),
             _ => None,
         }
     }
@@ -715,6 +753,10 @@ mod shared_geometry_baseline_tests {
             EXTERNAL_POINTS,
             CONSTRUCTION_POINTS,
             SNAP_POINTS,
+            CURVE_PLACES,
+            CUT_FACES,
+            CUT_EDGES,
+            CUT_VERTICES,
         ];
         assert!(bits.iter().all(|b| b.count_ones() == 1));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones() as usize, bits.len());
