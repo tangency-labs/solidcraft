@@ -45,13 +45,17 @@ use solidcore::offset::offset_executive::by_shell::{
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
-use solidcore::offset::offset_executive::p1::certified_offset_surface_with_joints;
+use solidcore::offset::offset_executive::p1::{
+    certified_offset_surface_with_joints, seam_passes_on_net, seamed_implicit_offset_faces,
+};
 use solidcore::offset::offset_executive::p2::{
     cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
-    offset_leaves_out_a_face, shell_brep_simple, OffsetOptions, ShellOptions,
+    offset_leaves_out_a_face, seamed_faces_onto_nets_simple, shell_brep_simple, OffsetOptions,
+    ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
+use solidcore::offset::offset_executive::written_net;
 use solidcore::offset::offset_faces::{
     may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
     slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
@@ -101,7 +105,8 @@ fn ring_failed(e: Error) -> Option<Error> {
 /// for the call's failure detail ([`crate::session::keep_words`]) where that is a bare status.
 fn status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Error {
     match typed(&e, index) {
-        Some(r) => crate::session::noted(&e, r),
+        // (a refusal told as the defect its retry met is noted as that defect, #40645 review)
+        Some(r) => crate::session::noted(defect_of_its_retry(&e).unwrap_or(&e), r),
         None => match e {
             SolidError::ExtendRefused {
                 refusal, distance, ..
@@ -300,6 +305,12 @@ pub fn diagnostic(e: &SolidError) -> Diagnostic {
     Diagnostic { refusal, detail }
 }
 
+/// The defect of the kernel that a retry beside the refusal `e` met, `None` where there is none.
+fn defect_of_its_retry(e: &SolidError) -> Option<&SolidError> {
+    let (_, fault) = e.failure()?.retry.as_ref()?;
+    fault.is_defect().then_some(fault)
+}
+
 /// The offset refusal a kernel error is, the one routing [`status`] and [`refusal`] share: a
 /// refusal the kernel gives a reason for by that reason ([`offset_refused`]), its entity through
 /// `index`; one without by its kind ([`by_kind`]); `None` for any other error. A refusal whose retry
@@ -307,8 +318,7 @@ pub fn diagnostic(e: &SolidError) -> Diagnostic {
 /// caller went on to look for a thinner wall that builds (#39522 review). Pinned by
 /// `a_defect_met_in_a_retry_is_told_as_a_defect`.
 fn typed(e: &SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Option<Error> {
-    let retry = e.failure().and_then(|f| f.retry.as_ref());
-    if let Some((_, fault)) = retry.filter(|(_, fault)| fault.is_defect()) {
+    if let Some(fault) = defect_of_its_retry(e) {
         return Some(Error::OffsetRefused {
             face: None,
             why: OffsetRefusal::Phrase {
@@ -821,8 +831,12 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// by that check alone, so a caller under [`Contract::Closed`] asks for it itself. A
 /// refused shell of a body with a curved wall at a corner of four faces is made once more by the
 /// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused
-/// too, the first refusal is the answer. A try that was cancelled, ran out of fuel or failed inside the kernel
-/// ([`Error::Internal`]) ends them all and is the answer itself.
+/// too, and a march along a crossing curve turned aside where two branches meet, the shell is made
+/// once more by the usual rules with the marches going on there
+/// ([`crate::session::stepping_over_meetings`], solidcraft#41868). Where that is refused as well,
+/// the first refusal is the answer.
+/// A try that was cancelled, ran out of fuel or failed inside the kernel ([`Error::Internal`]) ends
+/// them all and is the answer itself.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -841,10 +855,17 @@ pub fn shell_with(
 
 /// The shell `by` makes by the rules it is given: the usual ones, then those for a closing hair and
 /// for touching walls where they apply ([`shell_with`]), and only after all of them the same once
-/// more as traced, where an edge or a corner came from the rules of solidcraft#34749 (#40645 review).
+/// more as traced, where an edge or a corner came from the rules of solidcraft#34749 (#40645 review);
+/// last, over the points where two branches of a crossing curve meet (solidcraft#41868).
 /// Pinned by `a_shell_is_made_as_traced_after_every_other_rule`.
 pub(crate) fn by_every_rule(by: impl Fn(ShellRules) -> Result<()>) -> Result<()> {
-    crate::session::settling_offset_edges(|| by_each_rule(&by), is_the_answer)
+    let traced = || crate::session::settling_offset_edges(|| by_each_rule(&by), is_the_answer);
+    let (first, turned_aside) = crate::session::noting_meetings(traced);
+    if !turned_aside {
+        return first;
+    }
+    let over = || crate::session::stepping_over_meetings(|| by(ShellRules::Usual));
+    crate::session::settling_by(first, over, is_the_answer)
 }
 
 /// [`by_every_rule`], with the edges and corners read one way.
@@ -2608,11 +2629,74 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
                         reason: "the grown body does not contain the body it was grown from",
                     }));
                 }
+                // (the nets are made at the tolerances the faces state once a runaway offset
+                // fit has raised the body's, as [`replace_closed`] states them)
+                solidcore::topology::face::p3::raise_faces_to_body_tolerance(&mut made)?;
+                if let Err(e) = seams_onto_written_nets(k, &mut made) {
+                    return Ok(Err(status(e, &|_| None)));
+                }
                 replace_closed(k, b, made, Expect::SOLID)
             }
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
+}
+
+/// The faces of the grown body `made` that hold an implicit offset and have a seam edge, each
+/// given the net SolidCraft's writer of its flat arrays writes for it
+/// ([`written_net::written_face_surface`]) as a plain net, and its seam edge put on that net's
+/// seam. Such a face's seam edge was lifted from the exact offset, so it lies within the face's
+/// tolerance of the written net but not on the net's seam, and the check of the body read back
+/// from those arrays refuses a vertex an edge leaves beside the seam (`SmFace` test #36, "Face
+/// Near missing Seam"). A face with no seam edge has no such edge: it stays the implicit offset,
+/// written as before. So does a face whose seam edge would get a curve on the net that the
+/// body's check refuses ([`seam_passes_on_net`], asked of each face before anything is changed).
+/// `Body::to_record` writes the faces changed here as the plain nets they
+/// now are, without the offset as their definition. `made`'s faces must state the tolerances
+/// that writer states ([`solidcore::topology::face::p3::raise_faces_to_body_tolerance`]).
+///
+/// # Errors
+/// The kernel's: a net that cannot be made within the face's tolerance (the flat arrays could
+/// not be written either), and those of the swap and of the seam's curve.
+fn seams_onto_written_nets(k: &mut Kernel, made: &mut Brep) -> solidcore::Result<()> {
+    let seamed = seamed_implicit_offset_faces(made)?;
+    if seamed.is_empty() {
+        return Ok(());
+    }
+    let record =
+        written_net::record_tolerance(made, written_net::max_zone_tol(made).map_err(|(_, e)| e)?);
+    let mut nets = Vec::with_capacity(seamed.len());
+    for f in seamed {
+        // (a face of `seamed` has a surface, an implicit offset; one without would have no
+        // net, the defect below)
+        let net = match made.face(f)?.surface.as_ref() {
+            Some(surface) => written_net::written_face_surface(k, made, f, surface, record)
+                .map_err(|(_, e)| e)?,
+            None => None,
+        };
+        let mut net = net.ok_or_else(|| {
+            solidcore::error::Failure::new(
+                "offset_solid",
+                OffsetFailure::Defect {
+                    why: "the fit of a face's offset surface gave no surface",
+                },
+            )
+            .into_error()
+        })?;
+        if !seam_passes_on_net(k, made, f, &net)? {
+            continue;
+        }
+        // The flat arrays hold the net alone, so the body read back from them has no
+        // definition on this face. Kept here, `Body::to_record` would write the face with the
+        // offset as its definition, which is no plain net to Edit Face
+        // (`surface_cvs::untrimmed_face` refuses it).
+        net.clear_definition();
+        nets.push((f, net));
+    }
+    if nets.is_empty() {
+        return Ok(());
+    }
+    seamed_faces_onto_nets_simple(k, made, nets)
 }
 
 /// Where each vertex of `b` lies.

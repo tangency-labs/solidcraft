@@ -2170,7 +2170,10 @@ pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
 }
 
 /// Sew for the explicit Sew command, using its requested gap limit in both sewing passes. A gap
-/// wider than a body may have is refused ([`within_widest_gap`]).
+/// wider than a body may have is refused ([`within_widest_gap`]). With no limit requested (`tol`
+/// not positive) it joins as [`stitch`] does: the working tolerance is this adapter's own choice,
+/// not a gap the user asked to keep open, so edges that meet within their own stated tolerances (a
+/// tangent Boundary Surface's fitted side on the wall it follows) join.
 pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, Sew::Requested, false, None)
 }
@@ -2291,6 +2294,14 @@ fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, 
 }
 
 fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank: Option<&[usize]>) -> Result<Body> {
+    let command = matches!(sew, Sew::Requested | Sew::RequestedSheets);
+    // Only a limit someone gave is a hard one (#38961).
+    let given = tol.is_finite() && tol > 0.0;
+    let sew = match sew {
+        Sew::Requested if !given => Sew::Construction,
+        Sew::RequestedSheets if !given => Sew::Sheets,
+        sew => sew,
+    };
     let (c, offsets, tol) = joined_for_stitch(bodies, tol)?;
     // Each face of the joined record by its body's rank.
     let rank: Option<Vec<usize>> = rank.map(|rank| {
@@ -2312,7 +2323,7 @@ fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank:
         let (body, h) = imp::stitched(&c.brep, &c.unchecked, tol, sew, rank.as_deref())?;
         (kept(body)?, h)
     };
-    if matches!(sew, Sew::Requested | Sew::RequestedSheets) {
+    if command {
         within_widest_gap(body.record())?;
     }
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));

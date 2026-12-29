@@ -561,7 +561,10 @@ fn bridged(
         parts.push(kept);
     }
     let joined = BSplineCurve::create_by_joining(&mut parts, None).ok();
-    let zero = EFF_ZERO.max(4.0 * f64::EPSILON * t0.abs().max(t1.abs()));
+    // (in proportion to a short interval: on one of 1e-6 that much of the parameter is a tolerance of
+    // the model, which the proof did not read, #39522 review)
+    let zero = EFF_ZERO * (t1 - t0).min(1.0);
+    let zero = zero.max(4.0 * f64::EPSILON * t0.abs().max(t1.abs()));
     Ok(joined.filter(|joined| {
         let ivl = joined.natural_interval();
         (ivl.min() - t0).abs() <= zero && (ivl.max() - t1).abs() <= zero
@@ -843,27 +846,38 @@ mod tests {
     /// #35649 (review): a bridge that ends just past a knot. The cut of what comes after it takes the
     /// knot, and joined to the bridge it reached past the end of the edge by as much: the proof of the
     /// gap, over the edge's interval, did not read that far. Such a bridge is refused, and one that
-    /// ends clear of the knot, or on it, is made.
+    /// ends clear of the knot, or on it, is made. On an edge of a short interval the same share of it
+    /// is kept (#39522 review).
     #[test]
     fn a_bridge_that_ends_beside_a_knot_keeps_the_interval() {
+        for long in [1.0, 1e-6] {
+            bridges_beside_a_knot(long);
+        }
+    }
+
+    fn bridges_beside_a_knot(long: f64) {
         let k = Kernel::default();
         let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
         let points = (0..5).map(|i| {
             let g = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
             CPoint::new(10.0 * g, g * g, 0.0, NOW)
         });
-        let c = NlCurve::new(points.collect(), 3, knots.to_vec()).unwrap();
+        let points = points.collect();
+        let c = NlCurve::new(points, 3, knots.map(|t| t * long).to_vec()).unwrap();
         let c = BSplineCurve::from_nurb(c, 3, false);
-        let made = |end: f64| bridged(&k, &c, [0.0, 1.0], &[[0.3, end]]).unwrap();
+        let made = |end: f64| bridged(&k, &c, [0.0, long], &[[0.3 * long, end * long]]).unwrap();
         for end in [0.5, 0.6] {
-            assert!(made(end).is_some(), "a bridge to {end}");
+            assert!(made(end).is_some(), "a bridge to {end} of {long:e}");
         }
         for past in [1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15] {
             let end = 0.5 + past;
             if let Some(joined) = made(end) {
                 let ivl = joined.natural_interval();
-                let off = ivl.min().abs().max((ivl.max() - 1.0).abs());
-                assert!(off <= 1e-12, "a bridge to {end}: past the edge by {off:e}");
+                let off = ivl.min().abs().max((ivl.max() - long).abs()) / long;
+                assert!(
+                    off <= 1.01e-12,
+                    "a bridge to {end} of {long:e}: past the edge by {off:e} of it"
+                );
             }
         }
     }

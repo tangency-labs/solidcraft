@@ -33,8 +33,8 @@ pub(crate) use assert_valid::{assert_test_face34, edge_ends, edges_read_in_radia
 pub use assert_valid::{
     assert_valid, assert_valid_scoped, check_brep, check_brep_full, check_brep_local,
     check_brep_scoped, check_brep_with_keys, check_brep_with_keys_scoped, curve_assert_valid,
-    validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass, ToleranceGaps,
-    ValidityScope,
+    edge_curve_assert_valid, validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass,
+    ToleranceGaps, ValidityScope,
 };
 pub use pointers::validate_geometry;
 pub use pointers::{

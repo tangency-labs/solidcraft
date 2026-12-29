@@ -210,6 +210,8 @@ pub(super) struct Part {
     pub(super) leaves: Vec<Rc<Leaf>>,
     /// The least rectangle that holds theirs.
     pub(super) uv: [f64; 4],
+    /// The same of the parameters they stand for ([`Piece::around`]).
+    stands_for: [f64; 4],
     pub(super) around: Box3,
     /// Three directions square to each other, along `u`, across it and up, and how far the pieces
     /// reach along each.
@@ -240,11 +242,8 @@ impl Part {
     }
 
     /// The least rectangle that holds the parameters its pieces stand for ([`Piece::around`]).
-    pub(super) fn around(&self) -> [f64; 4] {
-        let all = self.leaves.iter().map(|l| l.piece.around());
-        all.fold(self.uv, |[a, b, c, d], [e, f, g, h]| {
-            [a.min(e), b.max(f), c.min(g), d.max(h)]
-        })
+    pub(super) const fn around(&self) -> [f64; 4] {
+        self.stands_for
     }
 
     /// The part of `leaves`; `None` for none. Its only error is a cancellation.
@@ -255,6 +254,7 @@ impl Part {
         let Some(uv) = leaves.iter().map(|l| l.piece.uv).reduce(hull) else {
             return Ok(None);
         };
+        let stands_for = leaves.iter().map(|l| l.piece.around()).fold(uv, hull);
         let mut around = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for leaf in &leaves {
             k.check_cancelled(super::clearance::OP)?;
@@ -300,6 +300,7 @@ impl Part {
         Ok(Some(Rc::new(Self {
             leaves,
             uv,
+            stands_for,
             around,
             frame,
             size,
