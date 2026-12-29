@@ -148,7 +148,8 @@ fn turned_by(m: u32, n: vec3<f32>) -> vec3<f32> {
 
 // The palette's PBR materials (`Material` in view.rs): for palette row r, texel row 4r holds each
 // entry's linear base colour and a PBR flag, row 4r + 1 its metallic fraction, roughness and IOR,
-// row 4r + 2 a point on its turn axis (w 1 when it has one) and row 4r + 3 the axis's direction.
+// row 4r + 2 a point on its turn axis (w 1 when it has one) and row 4r + 3 the axis's direction
+// (w a cone's half-angle about it, 0 for none).
 @group(0) @binding(2) var pbr_materials: texture_2d<f32>;
 
 /// Where palette entry `i`'s first material texel is.
@@ -157,7 +158,8 @@ fn material_at(i: u32) -> vec2<u32> {
 }
 
 /// Palette entry `i`'s hatch word (`hatch`, under 256) with the entry's PBR finish packed above
-/// it: metallic in bits 8-15, roughness in 16-23, bit 24 set when the entry has one. An entry
+/// it: metallic in bits 8-15, roughness in 16-23, bit 24 set when the entry has one (bit 25 is
+/// `OUTLINE_FREE`). An entry
 /// past the material texture has none (a load out of range is not defined).
 fn finish_h(i: u32, hatch: u32) -> u32 {
     let at = material_at(i);
@@ -178,6 +180,25 @@ fn turn_of(i: u32) -> Turn {
     let at = material_at(i);
     if (at.y + 3u >= textureDimensions(pbr_materials).y) { return Turn(vec4<f32>(0.0), vec3<f32>(0.0)); }
     return Turn(textureLoad(pbr_materials, at + vec2<u32>(0u, 2u), 0), textureLoad(pbr_materials, at + vec2<u32>(0u, 3u), 0).xyz);
+}
+
+/// In a vertex's finish word (`TOut.h`): its face lies on a cone that nowhere turns away from the
+/// eye, so no outline is drawn on it.
+const OUTLINE_FREE: u32 = 0x2000000u;
+
+/// `OUTLINE_FREE` for palette entry `i` (moved by `m`) when it lies on a cone seen from nearer its
+/// axis than its side is, from either end: all of the cone's side then faces the eye, or all of it
+/// faces away. The outline's guess from one pixel (`solid_shaded`) can't know that: behind a blunt
+/// tip the lean changes fast, then levels out before the side turns away.
+fn outline_free(i: u32, m: u32) -> u32 {
+    let at = material_at(i);
+    if (at.y + 3u >= textureDimensions(pbr_materials).y) { return 0u; }
+    let cone = textureLoad(pbr_materials, at + vec2<u32>(0u, 3u), 0);
+    let a = turned_by(m, cone.xyz);
+    let len2 = dot(a, a);
+    if (cone.w <= 0.0 || len2 < 1e-12) { return 0u; }
+    let along = abs(dot(a, normalize(u.back.xyz))) / sqrt(len2);
+    return select(0u, OUTLINE_FREE, along > cos(cone.w));
 }
 
 /// A palette entry's colour bytes as byte/255 (the old Unorm8x4 conversion, bit for bit).
@@ -243,7 +264,7 @@ fn tri_vertex(local: vec3<f32>, n: vec3<f32>, c: u32) -> TOut {
     o.pos = face_pushed(u.vp * vec4<f32>(p, 1.0));
     o.n = turned_by(m, n);
     o.c = unpack_color(e.x);
-    o.h = finish_h(c, e.y & 255u);
+    o.h = finish_h(c, e.y & 255u) | outline_free(c, m);
     o.wp = p;
     let t = turn_of(c);
     o.turn_at = vec4<f32>(placed_by(m, t.at.xyz), t.at.w);
@@ -644,7 +665,7 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     }
     // Silhouettes (styles with edges): where a curved surface turns away from the eye, a line
     // about 1.5 px wide, on the visible surface only (depth-correct).
-    if (u.screen.w > 0.5 && length(i.n) > 0.5 && fw > 1e-6) {
+    if (u.screen.w > 0.5 && length(i.n) > 0.5 && fw > 1e-6 && (i.h & OUTLINE_FREE) == 0u) {
         let a = 1.0 - smoothstep(fw * 0.8, fw * 2.0, abs(ndv));
         return vec4<f32>(mix(c.rgb, out_color(vec4<f32>(0.07, 0.08, 0.10, 1.0)).rgb, a * select(1.0, STUDIO_SILHOUETTE, in_studio())), c.a);
     }
@@ -1318,7 +1339,7 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
 /// light and, by Lagarde's approximation, the specular (Filament). Khronos PBR Neutral, then
 /// encoded as `lit_color` does.
 fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32> {
-    let pbr = (i.h >> 24u) != 0u;
+    let pbr = (i.h & 0x1000000u) != 0u;
     // Metal reflects by its colour and scatters nothing, so a dark one would lose what little light
     // it has: the darker the colour, the more it is paint.
     let own = srgb_decode(base.rgb);
@@ -1406,7 +1427,7 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
     if (finish && finishes()) {
         // A face with a finish is shaded with it; a face without one keeps the plain shading
         // where only the faces with a finish are finished (a headless picture).
-        if (!only_finished() || (i.h >> 24u) != 0u) {
+        if (!only_finished() || (i.h & 0x1000000u) != 0u) {
             return finished(i, n, visibility, base);
         }
     }

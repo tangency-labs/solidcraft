@@ -5256,6 +5256,12 @@ fn body_scene(
                 let mut look_of: Vec<u32> = Vec::new();
                 let mut looks: Vec<(crate::gpu::PaletteIndex, crate::gpu::InstanceLook)> = Vec::new();
                 let mut look_keys: Vec<([u8; 4], crate::gpu::TriClass, crate::gpu::Material)> = Vec::new();
+                // An instance's faces share one entry, and have no cone: its outlines are guessed.
+                let cones: std::collections::HashMap<u32, solidcraft_viewport::Cone> = if instances.candidates.contains_key(&b.name) {
+                    Default::default()
+                } else {
+                    solidcraft_engine::view::face_cones(&b.body).into_iter().collect()
+                };
                 for f in 0..faces {
                     let look = face_looks.get(&f);
                     let color = look.map_or(base, look_color);
@@ -5278,6 +5284,8 @@ fn body_scene(
                         material.turn = turn.map(|t| [t.at.to_f32(), t.along.to_f32()]);
                         material.sphere = turn.is_some_and(|t| t.sphere);
                     }
+                    let cone = u32::try_from(f).ok().and_then(|f| cones.get(&f));
+                    material.cone = cone.map(|c| (c.along.to_f32(), c.half_angle as f32));
                     arena.set_material(slot, material);
                     face_colors.push(slot);
                     face_classes.push(class);
@@ -5571,6 +5579,7 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
         two_sided: false,
         turn: None,
         sphere: false,
+        cone: None,
     })
 }
 

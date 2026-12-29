@@ -136,6 +136,10 @@ pub struct Material {
     pub turn: Option<[[f32; 3]; 2]>,
     /// The face is a sphere about `turn`'s point: its grooves are rings of latitude about the axis.
     pub sphere: bool,
+    /// The cone the face lies on: its axis's direction (either way) in the scene's frame and the
+    /// angle between axis and side in radians. Its outline is drawn only where the cone turns
+    /// away from the eye. Kept without a finish too (`pbr` false). `None`: the shader guesses.
+    pub cone: Option<([f32; 3], f32)>,
 }
 
 /// Texel rows a palette row of materials takes in the material texture ([`Material::texels`]).
@@ -154,13 +158,17 @@ impl Material {
             two_sided: false,
             turn: None,
             sphere: false,
+            cone: None,
         }
     }
 
     /// Its texels in the material texture: base and flag, the optical parameters, then the turn
-    /// axis's point (w 1 when there is one) and direction.
+    /// axis's point (w 1 when there is one) and direction, which is a cone's axis too (w its
+    /// half-angle, 0 for no cone).
     fn texels(&self) -> [[f32; 4]; MATERIAL_TEXEL_ROWS as usize] {
-        let [at, along] = self.turn.unwrap_or_default();
+        let (axis, half_angle) = self.cone.unwrap_or_default();
+        // A cone's face is turned about the cone's axis: one direction serves both.
+        let [at, along] = self.turn.unwrap_or([[0.0; 3], axis]);
         [
             [self.base[0], self.base[1], self.base[2], if self.pbr { 1.0 } else { 0.0 }],
             [self.metallic, self.roughness, self.ior, if self.two_sided { 1.0 } else { 0.0 }],
@@ -174,7 +182,7 @@ impl Material {
                     (true, true) => 2.0,
                 },
             ],
-            [along[0], along[1], along[2], 0.0],
+            [along[0], along[1], along[2], half_angle],
         ]
     }
 }
@@ -9437,6 +9445,7 @@ mod glass_tests {
             two_sided: false,
             turn: None,
             sphere: false,
+            cone: None,
         };
         let scene = |m: Material| GpuScene {
             palette: Arc::new(Palette::with_stable(vec![[180, 120, 70, 255]]).with_materials(vec![m])),

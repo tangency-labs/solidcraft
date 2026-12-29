@@ -301,12 +301,12 @@ impl PaletteArena {
         }
     }
 
-    /// Set a slot's PBR finish (`Material::default()`: none). The list grows only for a real
-    /// finish, so a design without one keeps it empty.
+    /// Set a slot's PBR finish and cone (`Material::default()`: none). The list grows only for a
+    /// real one, so a design without any keeps it empty.
     pub fn set_material(&mut self, slot: PaletteIndex, m: Material) {
         let at = slot.0 as usize;
         if at >= self.materials.len() {
-            if !m.pbr || at >= self.entries.len() {
+            if (!m.pbr && m.cone.is_none()) || at >= self.entries.len() {
                 return;
             }
             self.materials.resize(at + 1, Material::default());

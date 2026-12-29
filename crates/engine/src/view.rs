@@ -11,7 +11,7 @@ use solidcraft_color::{AnalysisColors, KernelKindColors};
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
 use solidcraft_viewport::surface::{OpaqueSurface, is_brushed};
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh, Turn};
+use solidcraft_viewport::{AnalysisMode, Camera, Cone, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh, Turn};
 
 /// The grid's spacing and reach for a view, shared with the other apps that draw a grid.
 pub use solidcraft_viewport::grid::{GridLadder, grid_ext, grid_step};
@@ -1493,6 +1493,21 @@ pub fn face_turn(body: &solidcraft_kernel::Body, face: usize) -> Option<Turn> {
     Some(Turn { at, along: *along, sphere: false })
 }
 
+/// The cones faces of `body` lie on, by face, for their outlines: a cone seen from nearer its axis
+/// than its side is nowhere turns away from the eye, so it has none there (#1468).
+pub fn face_cones(body: &solidcraft_kernel::Body) -> Vec<(u32, Cone)> {
+    use solidcraft_kernel::{FaceKind, FaceSurface, face_kinds, face_surface};
+    // The kinds are the body's own labels, read at once: only the cones' surfaces are asked for.
+    let kinds = face_kinds(body).into_iter().enumerate();
+    kinds
+        .filter(|(_, kind)| *kind == FaceKind::Cone)
+        .filter_map(|(f, _)| {
+            let FaceSurface::Cone { axis, half_angle, .. } = face_surface(body, f)? else { return None };
+            Some((u32::try_from(f).ok()?, Cone { along: *axis, half_angle }))
+        })
+        .collect()
+}
+
 /// The turn axes of a body's brushed faces, for a body with finish `finish` and faces with looks
 /// of their own `face_colors`.
 fn brushed_turns(
@@ -1759,6 +1774,7 @@ fn build_scene(
             face_colors,
             finish,
             turns,
+            cones: face_cones(&body.body),
             opacity,
             shown,
             closed: body.is_closed(),
@@ -2753,6 +2769,32 @@ mod tests {
             assert!(!t.sphere && (t.at.x - 60.0).abs() < 1e-9 && t.at.y.abs() < 1e-9 && t.along.z.abs() > 1.0 - 1e-9, "{t:?}");
         }
         assert!(cube.is_empty(), "a box has no turned face: {cube:?}");
+    }
+
+    /// #1468: a picture's conical faces carry their cones, with a finish or without, moved with
+    /// their body; no other face does.
+    #[test]
+    fn a_pictures_conical_faces_have_their_cones() {
+        let mut s = Session::default();
+        s.execute(
+            "solid.cone",
+            &json!({"base": [60, 0, 0], "axis": [1, 0, 0], "diameter": 60, "top_diameter": 0, "height": 30, "body_name": "Tip", "operation": "new"}),
+        )
+        .unwrap();
+        s.execute("solid.cylinder", &json!({"diameter": 20, "height": 5, "body_name": "Disc", "operation": "new"})).unwrap();
+        s.execute("solid.sphere", &json!({"diameter": 20, "center": [0, 60, 0], "body_name": "Ball", "operation": "new"})).unwrap();
+        for finish in [false, true] {
+            if finish {
+                s.execute("appearance.assign", &json!({"bodies": ["Tip"], "appearance": "Steel - Satin PBR"})).unwrap();
+            }
+            let cam = home_camera(&s).unwrap();
+            let cones: Vec<_> = scene(&s, &cam).unwrap().meshes.iter().map(|m| m.cones.clone()).collect();
+            let [tip, disc, ball] = cones.try_into().unwrap();
+            assert!(disc.is_empty() && ball.is_empty(), "{disc:?} {ball:?}");
+            let [(_, cone)] = tip[..] else { panic!("one conical face: {tip:?}") };
+            assert!(cone.along.x.abs() > 1.0 - 1e-9, "{cone:?}");
+            assert!((cone.half_angle - std::f64::consts::FRAC_PI_4).abs() < 1e-9, "{cone:?}");
+        }
     }
 
     /// The CPU rasterizer (the last tier of headless pictures, `SOLIDCRAFT_GPU=cpu` or no adapter
