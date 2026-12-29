@@ -12,12 +12,19 @@
 
 use std::collections::BTreeSet;
 
-use super::{consumed, level, neighbours, Level, TANGENCY_TOL_DEG};
+use super::{
+    consumed, face_across, face_edges, level, neighbours, outward_normal, Level, TANGENCY_TOL_DEG,
+};
 use crate::error::Result;
+use crate::geom::content::ContentId;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::topology::{vertex, Brep, FaceId};
+use crate::surface::implicit::Implicit;
+use crate::surface::recognise::analytic_of;
+use crate::surface::surface::p8::balls_agree;
+use crate::topology::brep::seam_turn;
+use crate::topology::{edge, Brep, FaceId};
 
 /// A round's cylinder: a point of its axis, its unit axis, its radius, and 1 where it bulges out of
 /// the body or -1 where it is hollow.
@@ -109,7 +116,7 @@ fn past_walls(
 }
 
 /// Whether a piece of `round` with the faces `beside` it runs into a flat face level with `own`, and
-/// into another at an angle to it: a round no hole has cut through there.
+/// into another at an angle to it: a round from side to side, though a cut may end it above or below.
 fn is_whole(
     b: &Brep,
     beside: &[FaceId],
@@ -224,53 +231,166 @@ pub(super) fn any_split_round(k: &Kernel, b: &Brep, moved: &[FaceId], tol: f64) 
     Ok(false)
 }
 
-/// How far face `f` reaches along `round`'s axis, by its vertices; `None` where it has none.
-fn along(b: &Brep, f: FaceId, round: &Round) -> Result<Option<(f64, f64)>> {
+/// How far face `f` reaches along `round`'s axis at most, by the control points of its edges, which
+/// enclose them; `None` where they cannot tell.
+fn along(k: &Kernel, b: &Brep, f: FaceId, round: &Round) -> Result<Option<(f64, f64)>> {
     let mut reach: Option<(f64, f64)> = None;
-    for v in crate::topology::face::p4::vertices(b, f, None, false, None)? {
-        let h = (vertex::point(b, v)? - round.origin).dot(round.axis);
-        reach = Some(reach.map_or((h, h), |(low, high)| (low.min(h), high.max(h))));
+    for e in face_edges(b, f)? {
+        let Some(points) = seam_turn::control_points(k, b, e)? else {
+            return Ok(None);
+        };
+        for p in points {
+            let h = (p - round.origin).dot(round.axis);
+            reach = Some(reach.map_or((h, h), |(low, high)| (low.min(h), high.max(h))));
+        }
     }
     Ok(reach)
 }
 
-/// Whether a round beside the flat face `moved` would stay behind in part where the face takes its
-/// rounds along: a slot, a slit or a notch has cut it right through ([`split_round`]), or a face on
-/// the same cylinder that does not touch `moved` lies beside one that does, at the same height
-/// along their axis. A face further along the axis stays rightly: the round of a side set back
+/// What a curved face lies on, to tell the pieces of one round from another.
+enum Shape {
+    /// The cylinder of a round.
+    Round(Round),
+    /// The ball of a corner patch: its centre and radius.
+    Ball(Vec3, f64),
+    /// The torus of a corner patch or of a round about a boss: its centre, its axis, and the
+    /// radii of its ring and its tube.
+    Ring(Vec3, Vec3, f64, f64),
+    /// Any other surface (a round of a varying radius), told by its content: a cut leaves the
+    /// pieces on one surface.
+    Other(ContentId),
+}
+
+impl Shape {
+    /// The shape of face `f`, read off its surface also where that is stored as a spline or as a
+    /// surface of revolution; `None` for a flat face, and where it cannot be told.
+    fn of(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<Option<Self>> {
+        if consumed::plane(b, f)?.is_some() {
+            return Ok(None);
+        }
+        if let Some(round) = Round::of(k, b, f)? {
+            return Ok(Some(Self::Round(round)));
+        }
+        let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+            return Ok(None);
+        };
+        let other = surface.content_id().map(Self::Other);
+        Ok(match analytic_of(k, surface, tol)?.map(|s| s.implicit) {
+            Some(Implicit::Plane { .. }) => None,
+            Some(Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle: 0.0,
+            }) => {
+                let Some((at, normal)) = outward_normal(k, b, f)? else {
+                    return Ok(other);
+                };
+                let off = at - origin;
+                Some(Self::Round(Round {
+                    origin,
+                    axis,
+                    radius,
+                    sign: normal.dot(off - axis * axis.dot(off)).signum(),
+                }))
+            }
+            Some(Implicit::Sphere { centre, radius }) => Some(Self::Ball(centre, radius)),
+            Some(Implicit::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            }) => Some(Self::Ring(centre, axis, major, minor)),
+            Some(Implicit::Cone { .. }) | None => other,
+        })
+    }
+
+    fn is(&self, other: &Self, tol: f64) -> bool {
+        match (self, other) {
+            (Self::Round(a), Self::Round(c)) => a.is(c, tol),
+            (&Self::Ball(a, r), &Self::Ball(c, s)) => balls_agree((a, r), (c, s), tol),
+            (&Self::Ring(a, n, r, s), &Self::Ring(c, m, t, u)) => {
+                (a - c).length() <= tol
+                    && n.cross(m).length() <= angle()
+                    && (r - t).abs() <= tol
+                    && (s - u).abs() <= tol
+            }
+            (Self::Other(a), Self::Other(c)) => a == c,
+            _ => false,
+        }
+    }
+}
+
+/// The faces that meet `f` smoothly.
+fn smooth_neighbours(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<BTreeSet<FaceId>> {
+    let mut found = BTreeSet::new();
+    for e in face_edges(b, f)? {
+        if let Some(g) = face_across(b, e, f)? {
+            if !found.contains(&g) && edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)? {
+                found.insert(g);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a round beside the flat face `moved`, or a corner patch at its end, would stay behind in
+/// part where the face takes its rounds along: a slot, a slit or a notch has cut it right through
+/// ([`split_round`]), or another face lies on the same surface and is none of those that follow.
+/// A face on a round's cylinder further along its axis stays rightly: the round of a side set back
 /// behind a groove, or of another boss in line.
 ///
 /// # Errors
 ///
 /// Those of the topology queries and of the evaluation.
-pub(super) fn leaves_a_round(k: &Kernel, b: &Brep, moved: FaceId, tol: f64) -> Result<bool> {
+pub(super) fn leaves_a_round(k: &Kernel, b: &mut Brep, moved: FaceId, tol: f64) -> Result<bool> {
     let Some(own) = consumed::plane(b, moved)? else {
         return Ok(false);
     };
     let own_neighbours = neighbours(b, moved)?;
-    let faces = crate::topology::brep::p1::faces(b, None)?;
+    // what follows: the rounds beside the face, each with how far it reaches along its axis, and
+    // the patches beside the face itself or at the end of one of those rounds
+    let mut rounds = Vec::new();
+    let mut ends = smooth_neighbours(k, b, moved)?;
     for &f in &own_neighbours {
-        let Some(round) = Round::of(k, b, f)? else {
-            continue;
-        };
-        if !round.touches(own, tol) {
-            continue;
+        if let Some(Shape::Round(round)) = Shape::of(k, b, f, tol)? {
+            if round.touches(own, tol) {
+                ends.extend(smooth_neighbours(k, b, f)?);
+                rounds.push((along(k, b, f, &round)?, round));
+            }
         }
-        let reach = along(b, f, &round)?;
-        for &g in &faces {
-            if g == f
-                || own_neighbours.contains(&g)
-                || !Round::of(k, b, g)?.is_some_and(|r| r.is(&round, tol))
-            {
+    }
+    let mut patches = Vec::new();
+    for &g in &ends {
+        // (a cylinder that is none of the face's rounds is a round of its neighbour's)
+        match Shape::of(k, b, g, tol)? {
+            None | Some(Shape::Round(_)) => {}
+            Some(patch) => patches.push(patch),
+        }
+    }
+    if !(rounds.is_empty() && patches.is_empty()) {
+        for g in crate::topology::brep::p1::faces(b, None)? {
+            let Some(shape) = Shape::of(k, b, g, tol)? else {
+                continue;
+            };
+            let Shape::Round(other) = shape else {
+                if !ends.contains(&g) && patches.iter().any(|p| p.is(&shape, tol)) {
+                    return Ok(true);
+                }
+                continue;
+            };
+            if own_neighbours.contains(&g) {
                 continue;
             }
-            // (where one of the two has no vertex to tell by, they count as side by side)
-            let apart = match (reach, along(b, g, &round)?) {
-                (Some(a), Some(c)) => a.1.min(c.1) - a.0.max(c.0) <= tol,
-                _ => false,
-            };
-            if !apart {
-                return Ok(true);
+            for (reach, round) in rounds.iter().filter(|(_, r)| r.is(&other, tol)) {
+                // (where the reach of one of the two is not known, they count as side by side)
+                let apart = match (*reach, along(k, b, g, round)?) {
+                    (Some(a), Some(c)) => a.1.min(c.1) - a.0.max(c.0) <= tol,
+                    _ => false,
+                };
+                if !apart {
+                    return Ok(true);
+                }
             }
         }
     }

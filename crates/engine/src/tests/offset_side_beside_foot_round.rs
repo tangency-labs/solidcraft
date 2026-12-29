@@ -1258,17 +1258,39 @@ fn a_corner_whole_at_one_end_and_cut_through_at_the_other_is_not_left_behind() {
 /// beside the rest of the round a slot has parted from the side above. The whole piece does not
 /// speak for that rest, so the side takes all of its corner along or stays: V = V0 + d A, with A the
 /// section of what the side ends. Without the top rounds only Offset Face is asked: Transform Face
-/// moves such a side by itself. A side that a groove ends moves, whatever its neighbour behind the
-/// groove does. The block is 42 x 44 x 30 with upright rounds of 8, and top rounds
-/// of 4 in the parts that say so, the slit 4 deep and 2 high, the slot above it to y = 4.
+/// moves such a side by itself. The same goes for the patch where a corner meets the top rounds, and
+/// for the end of a pin that a groove round it parts from the corner. A side that a groove ends
+/// moves, and the side set back behind the groove stays with its round. One move is left out, as main builds it wrong too:
+/// the tab's side moved in goes without its round. The block is 42 x 44 x 30 with upright rounds of
+/// 8, and top rounds of 4 (or 2) in the parts that say so, the slit 4 deep and 2 high, the slot above it to
+/// y = 4.
 #[test]
 fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
     let under_rim = 4.0 - (15f64.sqrt() / 2.0 + 8.0 * 0.25f64.asin());
     let rims = 2.0 * (4.0 - PI) * 4.0;
     let slit = ([21.0, -1.0, 9.0], [22.0, 5.0, 2.0]);
     let slot = |y: f64| ([21.0, y, 9.0], [22.0, 4.0 - y, 22.0]);
+    // a slit from `low` to `high` and a slot above it, both within the height of the top round, and
+    // what they take of the section: the area under an arc of 4 from 0 to t is g(t)
+    let g = |t: f64| t / 2.0 * (16.0 - t * t).sqrt() + 8.0 * (t / 4.0).asin();
+    let g_2 = |t: f64| t / 2.0 * (4.0 - t * t).sqrt() + 2.0 * (t / 2.0).asin();
+    let in_rim = |low: f64, high: f64| vec![([21.0, -1.0, low], [22.0, 5.0, high - low]), ([21.0, 3.0, low], [22.0, 1.0, 31.0 - low])];
+    let taken = |low: f64, high: f64| g(high - 26.0) - g(low - 26.0) + g(1.0) - (high - 26.0);
     // (the name, whether the top is rounded, the cuts, a point of the side, the section it ends)
     let parts = [
+        ("patch, slit at 26.5", true, in_rim(26.5, 27.0), [42.0, 22.0, 15.0], 1320.0 - rims - taken(26.5, 27.0)),
+        ("patch, slit at 27", true, in_rim(27.0, 28.0), [42.0, 22.0, 15.0], 1320.0 - rims - taken(27.0, 28.0)),
+        // the same with a top round of 2
+        (
+            "patch of 2",
+            true,
+            vec![([21.0, -1.0, 28.5], [22.0, 5.0, 0.5]), ([21.0, 1.0, 28.5], [22.0, 1.0, 2.5])],
+            [42.0, 22.0, 15.0],
+            1320.0 - rims / 4.0 - (2.0 * g_2(1.0) - g_2(0.5)),
+        ),
+        // a groove round a pin along the side's normal, 6 deep, the pin's end a piece of the corner
+        ("pin of 1", true, vec![], [42.0, 22.0, 15.0], 1320.0 - rims - PI * 3.0),
+        ("pin of 2.5", true, vec![], [42.0, 22.0, 15.0], 1320.0 - rims - PI * 2.75),
         ("slot from 3", false, vec![slit, slot(3.0)], [42.0, 22.0, 15.0], 1320.0 - 8.0 - 19.0),
         ("slot from 1", false, vec![slit, slot(1.0)], [42.0, 22.0, 15.0], 1320.0 - 8.0 - 57.0),
         ("rounded top", true, vec![slit, slot(3.0)], [42.0, 22.0, 15.0], 1320.0 - rims - 8.0 - (19.0 - under_rim)),
@@ -1302,7 +1324,7 @@ fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 42, "width": 44, "height": 30, "body_name": "P"}));
         run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8, "edges": [[42, 0, 15], [42, 44, 15], [0, 0, 15], [0, 44, 15]]}));
         if rim {
-            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 4, "edges": [[21, 0, 30]]}));
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": if name == "patch of 2" { 2 } else { 4 }, "edges": [[21, 0, 30]]}));
         }
         if name == "tab" {
             for (corner, length, width) in [([-1.0, -1.0, 11.0], 27.0, 46.0), ([25.0, -1.0, 11.0], 18.0, 9.0)] {
@@ -1314,6 +1336,15 @@ fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
             }
             let end = json!({"radius": 8, "height": 19, "base": [34, 8, 11], "axis": [0, 0, 1], "operation": "join", "targets": ["P"]});
             run(&mut s, "solid.cylinder", end);
+        }
+        if let Some((inner, outer)) = [("pin of 1", (1.0, 2.0)), ("pin of 2.5", (2.5, 3.0))].into_iter().find_map(|(n, r)| (n == name).then_some(r)) {
+            run(&mut s, "solid.cylinder", json!({"radius": outer, "height": 7, "base": [36, 4, 15], "axis": [1, 0, 0], "body_name": "T"}));
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": inner, "height": 9, "base": [35, 4, 15], "axis": [1, 0, 0], "operation": "cut", "targets": ["T"]}),
+            );
+            run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
         }
         for (corner, [length, width, height]) in cuts {
             run(
