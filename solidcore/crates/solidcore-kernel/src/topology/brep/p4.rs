@@ -2473,7 +2473,7 @@ pub fn stitch_faces_with_callback<'a, C: StitchCallback>(
 
 /// [`stitch_faces_with_callback`] with the stitch's word on its faces
 /// ([`crate::heal::stitch::p1::Stitch::outside`]).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn stitch_faces_configured<'a, C: StitchCallback>(
     k: &mut Kernel,
     b: &mut Brep,
