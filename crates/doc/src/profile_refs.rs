@@ -768,14 +768,16 @@ fn is_analytic_loop(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bo
     !curves.is_empty() && curves.iter().all(|id| is_analytic(sketch, id))
 }
 
-/// [`is_analytic_loop`] of the curves of the loop that the sketch still has: a deleted one has no
-/// pieces left to count, and its kind can't be told any more. At least one must be left.
+/// [`is_analytic_loop`] of a loop that may have lost curves: those the sketch still has are analytic,
+/// at least one of them, and a deleted one is listed once. The kind of a deleted curve can't be told
+/// any more, and one listed twice may have been a spline, whose repeats name exact spans.
 fn is_analytic_but_for_deleted(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bool {
     let mut left = false;
+    let mut deleted = BTreeSet::new();
     curves.iter().all(|id| {
         let analytic = is_analytic(sketch, id);
         left |= analytic;
-        analytic || !sketch.curves.iter().any(|curve| curve.id == *id)
+        analytic || (!sketch.curves.iter().any(|curve| curve.id == *id) && deleted.insert(id))
     }) && left
 }
 
@@ -809,8 +811,8 @@ fn quoted(ids: &[String]) -> String {
 ///
 /// Analytic loops (lines, arcs and circles only) may list a curve more than once, as the pieces a
 /// circle was cut into when the loop was saved; the repeats are one curve here, since a sketch
-/// edit changes how many pieces a curve has but not the region it bounds. A deleted curve doesn't
-/// change that ([`is_analytic_but_for_deleted`]). The outputs of an
+/// edit changes how many pieces a curve has but not the region it bounds. A deleted curve listed
+/// once doesn't change that ([`is_analytic_but_for_deleted`]). The outputs of an
 /// analytic offset (`sketch.offsets`) in a loop of lines, arcs and circles take step 1 only: their
 /// loop closes on its own or the pick is lost, a partial match by identifiers never stands for it.
 /// Loops with free-form offset outputs, loops with a free curve (a spline, an ellipse, a conic)
@@ -1109,7 +1111,7 @@ fn selection_indices_in(
                     // multiplicity must not silently turn into a whole-source certificate on
                     // resize. Lines, arcs and circles are exempt: how many pieces such a curve is
                     // cut into changes with every line drawn across it (#9368). So is a loop of them
-                    // that lost a curve: the others find it as if each was listed once (#8734).
+                    // that lost a curve listed once: the others find it as if each was (#8734).
                     if repeated
                         && !is_analytic_but_for_deleted(&ss.sketch, curves)
                         && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
@@ -2947,7 +2949,7 @@ mod tests {
         let square = ss.profiles.iter().position(|profile| profile.outer_curves.iter().any(|id| id == "c")).unwrap();
         assert_eq!(ss.profiles[square].outer_curves.iter().filter(|id| *id == "a").count(), 3, "{:?}", ss.profiles[square].outer_curves);
         // `old` was deleted and `b` drawn in its place; each piece of `a` is listed, or `a` once.
-        for curves in [&["a", "old", "c", "d", "a", "a"][..], &["a", "old", "c", "d"], &["a", "old", "old", "c", "d", "a", "a"]] {
+        for curves in [&["a", "old", "c", "d", "a", "a"][..], &["a", "old", "c", "d"]] {
             let pick = pick(curves);
             assert!(profile_selection_indices(&ss, &pick).is_err(), "a command's pick stays exact: {curves:?}");
             let (indices, notes) = profile_selection_indices_lenient(&ss, &pick).unwrap();
@@ -2959,6 +2961,10 @@ mod tests {
                 ],
                 "{curves:?}"
             );
+        }
+        // A deleted curve listed twice may have been a spline, whose repeats name exact spans: lost.
+        for curves in [&["a", "old", "old", "c", "d"][..], &["a", "old", "old", "c", "d", "a", "a"]] {
+            assert!(profile_selection_indices_lenient(&ss, &pick(curves)).is_err(), "{curves:?}");
         }
         // Fewer than half of its curves left: still lost.
         let lost = pick(&["a", "a", "a", "x", "y"]);
