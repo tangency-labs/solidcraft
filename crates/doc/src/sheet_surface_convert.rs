@@ -2266,7 +2266,7 @@ fn read_surfaces(
         // lies `d` from the plate's other side without being a wall.
         let across_wall = |g: usize| -> Option<usize> {
             const AT: [f64; 3] = [0.5, 0.25, 0.75];
-            let [[u0, u1], [v0, v1]] = q.record().faces.get(g)?.domain;
+            let [[u0, u1], [v0, v1]] = b.face_domain(g)?;
             AT.iter().flat_map(|a| AT.iter().map(move |b| [u0 + a * (u1 - u0), v0 + b * (v1 - v0)])).find_map(|uv| {
                 let p = q.face_point(g, uv).filter(|p| q.face_contains(g, *p, tol * 10.0))?;
                 let n = q.face_normal(g, uv)?;
@@ -2340,7 +2340,7 @@ fn read_surfaces(
         // Whether another face lies about the sheet's thickness behind face `g`, facing back.
         let walled = |g: usize| -> bool {
             const AT: [f64; 3] = [0.5, 0.25, 0.75];
-            let Some([[u0, u1], [v0, v1]]) = q.record().faces.get(g).map(|f| f.domain) else { return false };
+            let Some([[u0, u1], [v0, v1]]) = b.face_domain(g) else { return false };
             AT.iter().flat_map(|a| AT.iter().map(move |b| [u0 + a * (u1 - u0), v0 + b * (v1 - v0)])).any(|uv| {
                 let (Some(p), Some(n)) = (q.face_point(g, uv).filter(|p| q.face_contains(g, *p, tol * 10.0)), q.face_normal(g, uv)) else {
                     return false;
