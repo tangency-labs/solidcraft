@@ -2308,12 +2308,13 @@ fn clear_rails_entering_face_past_ends(
         return Ok(());
     }
     // the reach is twice what a side edge comes back past an end, and the radius more
-    // (`trace_reach`'s `oblique_end_reach`). Of a side edge square to the round's, rounding alone
-    // makes it lean back by some 1e-16 of its length, as on a face an earlier round has cut. The
-    // rail then runs on past no side edge, and the face it meets further on is another part of it:
-    // past the end of a slot, half a radius on (tangency-labs/solidcraft#43680)
+    // (`trace_reach`'s `oblique_end_reach`). Rounding alone can make a side edge square to the
+    // round's lean back by 1e-16 to 1e-13, as on a face an earlier round has cut. The rail then
+    // runs on past no side edge, and the face it meets further on is another part of it: past the
+    // end of a slot, half a radius on (tangency-labs/solidcraft#43680). A reach below the radius
+    // is not from there and is probed
     let radius = inputs.offsets.iter().fold(0.0, |r: f64, o| r.max(o.abs()));
-    if 0.5 * (reach_along - radius) <= tolerance {
+    if reach_along >= radius && 0.5 * (reach_along - radius) <= tolerance {
         return Ok(());
     }
     let p0 = curve.evaluate_point(k, ivl.min())?;
