@@ -561,6 +561,7 @@ impl Weld {
                 closed: false,
                 width_mm: d,
                 pattern: Some(Dashes { lengths_mm: vec![dash, gap], phase_mm: phase }),
+                layer: None,
             });
         }
         let position = |side| -> (f64, f64) {
@@ -735,7 +736,7 @@ fn line(x1: f64, y1: f64, x2: f64, y2: f64) -> Seg2 {
 }
 
 fn stroke(items: &mut Vec<Item>, path: Vec<Seg2>, closed: bool, width_mm: f64) {
-    items.push(Item::Stroke { path, closed, width_mm, pattern: None });
+    items.push(Item::Stroke { path, closed, width_mm, pattern: None, layer: None });
 }
 
 fn mark_contour(contour: Contour) -> crate::symbol_mark::WeldContour {

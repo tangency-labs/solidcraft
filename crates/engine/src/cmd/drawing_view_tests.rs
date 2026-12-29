@@ -5539,6 +5539,7 @@ fn bend_lines_are_long_dashes_with_one_and_two_dots_in_every_group() {
             closed: false,
             width_mm: d,
             pattern: Some(Dashes { lengths_mm: bend_dashes_mm(up, group), phase_mm: 0.0 }),
+            layer: None,
         });
         // Chain lines, so the page and the files colour them as centre lines (#18989).
         for item in &items {

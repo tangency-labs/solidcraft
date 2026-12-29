@@ -65,6 +65,13 @@ pub struct DrawingCreateParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
     pub line_weights: Option<Value>,
+    /// Colours by layer (`visible`, `hidden`, `tangent`, `centre`, `dimension`, `section_line`,
+    /// `hatching`, `section_outline`, `sketch`, `thread`, `reference`, `notes`, `text`, `symbol`,
+    /// `sketch_fill`, `title_block`, `table`): each `[r, g, b]` as sRGB bytes, or `null` for the colour
+    /// the layer has without one.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Value")]
+    pub line_colours: Option<Value>,
     /// Whether its views draw tangent edges unless a view chooses: hide or show (the template's when
     /// not given; hide for the built-ins).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -167,6 +174,13 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
     pub line_weights: Option<Value>,
+    /// Colours by layer (`visible`, `hidden`, `tangent`, `centre`, `dimension`, `section_line`,
+    /// `hatching`, `section_outline`, `sketch`, `thread`, `reference`, `notes`, `text`, `symbol`,
+    /// `sketch_fill`, `title_block`, `table`): each `[r, g, b]` as sRGB bytes, or `null` for the colour
+    /// the layer has without one.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Value")]
+    pub line_colours: Option<Value>,
     /// Whether its views draw tangent edges unless a view chooses: hide or show.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TangentEdgesParam")]

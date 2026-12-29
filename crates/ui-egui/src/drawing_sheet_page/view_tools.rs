@@ -702,8 +702,8 @@ impl Canvas<'_> {
                     }
                 }
                 if let Some(snap) = &state.snap {
-                    let (_, paper, [ink, ..]) = super::sheet_colours(app);
-                    snap.paint(self.painter, self.at, paper, ink);
+                    let (_, paper, inks) = super::sheet_colours(app);
+                    snap.paint(self.painter, self.at, paper, inks.kinds[0]);
                 }
                 if self.response.drag_stopped() || !ui.input(|input| input.pointer.primary_down()) {
                     // This frame's sheet left the dimensions laid out alone out: they show where the

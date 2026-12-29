@@ -13,7 +13,7 @@ use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_doc::Mat;
 use solidcraft_doc::drawing::thread_lines::ThreadStroke;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::line::{LineGroup, LineKind, Pen, Pens};
+use solidcraft_geom::paper::line::{Layer, LineGroup, LineKind, Pen, Pens};
 use solidcraft_geom::paper::{Dashes, Grid, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, MAX_SIDE_MM, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
@@ -472,11 +472,14 @@ pub fn paper_lines(lines: &Lines, object: u64, pens: impl Into<Pens>) -> (Group,
     let visible_mm = pens.width_mm(Pen::Visible);
     let tangent_mm = pens.width_mm(Pen::Tangent);
     let is_tangent = |line: &ViewLine| matches!(line.source, Source::Edge { tangent: true, .. });
+    // A reference part's visible lines are a layer of their own; its hidden ones are hidden lines.
+    let seen_reference = |reference: bool, visibility: Visibility| (reference && visibility == Visibility::Visible).then_some(Layer::Reference);
     let strokes = |reference: bool, visibility: Visibility, width_mm: f64| {
         let pieces = lines.lines.iter().enumerate().filter(move |(_, line)| line.reference == reference);
         pieces.flat_map(move |(at, line)| {
             // A model's visible tangent edge is on its own layer; every other line keeps the width given.
-            let width_mm = if !reference && visibility == Visibility::Visible && is_tangent(line) { tangent_mm } else { width_mm };
+            let on_tangent = !reference && visibility == Visibility::Visible && is_tangent(line);
+            let width_mm = if on_tangent { tangent_mm } else { width_mm };
             let mut phase = cad_geom::path::DashPhase::default();
             line.pieces.iter().filter_map(move |piece| {
                 if piece.visibility != visibility {
@@ -484,6 +487,9 @@ pub fn paper_lines(lines: &Lines, object: u64, pens: impl Into<Pens>) -> (Group,
                     return None;
                 }
                 let mut item = drawn(piece, width_mm)?;
+                if let Item::Stroke { layer, .. } = &mut item {
+                    *layer = if on_tangent { Some(Layer::Pen(Pen::Tangent)) } else { seen_reference(reference, visibility) };
+                }
                 // A source can retain adjacent hidden pieces after tiny visibility islands are
                 // absorbed. Keep their dashes continuous while retaining each stroke's owner.
                 if let Item::Stroke { path, closed, pattern: Some(pattern), .. } = &mut item {
@@ -514,7 +520,12 @@ pub fn paper_lines(lines: &Lines, object: u64, pens: impl Into<Pens>) -> (Group,
         let pieces = lines.threads.iter().filter(move |t| t.reference == reference).flat_map(|t| &t.pieces);
         pieces.filter(move |p| p.visibility == visibility).filter_map(move |p| {
             let width_mm = if p.stroke == ThreadStroke::Limit { width_mm } else { thin_mm.min(width_mm) };
-            Some((drawn(&Piece { visibility, path: vec![p.seg], accuracy: CurveAccuracy::Analytic }, width_mm)?, None))
+            let mut item = drawn(&Piece { visibility, path: vec![p.seg], accuracy: CurveAccuracy::Analytic }, width_mm)?;
+            if let Item::Stroke { layer, .. } = &mut item {
+                let root = p.stroke != ThreadStroke::Limit && visibility == Visibility::Visible;
+                *layer = seen_reference(reference, visibility).or(root.then_some(Layer::Thread));
+            }
+            Some((item, None))
         })
     };
     let painted = |reference: bool, visibility: Visibility, width_mm: f64| {
@@ -580,7 +591,13 @@ pub fn phantom_items(lines: &Lines, pens: impl Into<Pens>) -> Vec<Item> {
     let pens = pens.into();
     let pieces = lines.lines.iter().flat_map(|line| &line.pieces).filter(|piece| piece.visibility == Visibility::Visible);
     let width_mm = pens.width_mm(Pen::Centre);
-    pieces.filter_map(|piece| stroke(piece, width_mm, Some(chain_dashes_mm(2, pens.group)))).collect()
+    let mut items: Vec<Item> = pieces.filter_map(|piece| stroke(piece, width_mm, Some(chain_dashes_mm(2, pens.group)))).collect();
+    for item in &mut items {
+        if let Item::Stroke { layer, .. } = item {
+            *layer = Some(Layer::Reference);
+        }
+    }
+    items
 }
 
 /// `piece` as one stroke `width_mm` wide, dashed `dashes` from its start: closed when it ends where
@@ -594,7 +611,7 @@ fn stroke(piece: &Piece, width_mm: f64, dashes: Option<Vec<f64>>) -> Option<Item
     // One straight line never closes on itself, however short.
     let closed = ends_meet && !matches!(path.as_slice(), [Seg2::Line { .. }]);
     let pattern = dashes.map(|lengths_mm| Dashes { lengths_mm, phase_mm: 0.0 });
-    (!path.is_empty()).then_some(Item::Stroke { path, closed, width_mm, pattern })
+    (!path.is_empty()).then_some(Item::Stroke { path, closed, width_mm, pattern, layer: None })
 }
 
 /// `seg`, or nothing where it has no length to draw: a line whose ends are one point. An arc too
@@ -997,7 +1014,7 @@ mod tests {
             .items
             .iter()
             .filter_map(|i| match i {
-                Item::Stroke { path, closed, width_mm, pattern } => Some((path.len(), *closed, *width_mm, pattern.as_ref())),
+                Item::Stroke { path, closed, width_mm, pattern, .. } => Some((path.len(), *closed, *width_mm, pattern.as_ref())),
                 Item::Fill { .. } | Item::Text(_) | Item::Picture(_) => None,
             })
             .collect();
@@ -1456,7 +1473,7 @@ mod tests {
                     let off = ((dashes.phase_mm + drawn / 2.0).rem_euclid(period) - long / 2.0).abs();
                     assert!(off.min(period - off) < 1e-9, "{case}");
                     let path = vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(100.0, 0.0) }];
-                    let stroke = Item::Stroke { path, closed: false, width_mm: LineKind::Thin.width_mm(group), pattern: Some(dashes) };
+                    let stroke = Item::Stroke { path, closed: false, width_mm: LineKind::Thin.width_mm(group), pattern: Some(dashes), layer: None };
                     let group = Group { object: 1, kind: ObjectKind::View, items: vec![stroke] };
                     solidcraft_geom::paper::Scene::new(Vec2::new(420.0, 297.0), vec![group]).validate().unwrap_or_else(|e| panic!("{case}: {e}"));
                 }

@@ -1136,6 +1136,54 @@ fn a_template_carries_its_line_weights() {
     assert!((made["line_weights"]["sketch"].as_f64().unwrap() - 0.254).abs() < 1e-12);
 }
 
+/// `drawing.set` lays a drawing's layer colours over the ones it has (#33220), one undo step; the
+/// design and a template keep them, and a file with its lines by kind draws in them. A file in black
+/// stays the same.
+#[test]
+fn line_colours_are_set_by_layer_saved_and_exported() {
+    let folder = Folder::new("drawing-line-colours");
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part"}));
+    let view =
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 150]}))["view"].clone();
+    run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"length": {"edge": [20, 0, 10]}}}));
+    let svg =
+        |s: &mut Session, lines: &str| run(s, "drawing.export", json!({"sheet": "Sheet 1", "lines": lines}))["svg"].as_str().unwrap().to_string();
+    let (black, kinds) = (svg(&mut s, "black"), svg(&mut s, "kinds"));
+    let steps = s.undo.len();
+    let set = run(&mut s, "drawing.set", json!({"line_colours": {"visible": [200, 0, 0], "dimension": [0, 0, 200], "title_block": [0, 200, 0]}}));
+    assert_eq!((s.undo.len(), &set["line_colours"]["visible"]), (steps + 1, &json!([200, 0, 0])));
+    let own = svg(&mut s, "kinds");
+    for colour in ["#C80000", "#0000C8", "#00C800"] {
+        assert!(own.contains(colour) && !kinds.contains(colour), "{colour}");
+    }
+    assert!(svg(&mut s, "black") == black, "a file in black has none of them");
+
+    run(&mut s, "file.save", json!({"path": folder.path("plate.solidcraft")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("plate.solidcraft")}));
+    assert_eq!(opened.doc.drawings[0].line_colours, s.doc.drawings[0].line_colours);
+    run(&mut s, "drawing.template.save", json!({"path": folder.path("shop.scdwgt")}));
+    let made =
+        run(&mut design(), "drawing.create", json!({"template": folder.path("shop.scdwgt"), "line_colours": {"visible": null, "text": [1, 2, 3]}}));
+    assert_eq!(made["line_colours"], json!({"dimension": [0, 0, 200], "text": [1, 2, 3], "title_block": [0, 200, 0]}));
+
+    run(&mut s, "drawing.set", json!({"line_colours": {"visible": null}}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["line_colours"], json!({"dimension": [0, 0, 200], "title_block": [0, 200, 0]}));
+    run(&mut s, "drawing.set", json!({"line_colours": null}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["line_colours"], json!({}));
+    assert!(svg(&mut s, "kinds") == kinds, "and back as it was");
+    for (bad, why) in [
+        (json!({"border": [0, 0, 0]}), "`border` is not a layer"),
+        (json!({"visible": [0, 0, 256]}), "must be [r, g, b]"),
+        (json!({"visible": "red"}), "must be [r, g, b]"),
+        (json!("red"), "must be an object of layers"),
+    ] {
+        let refusal = refused(&mut s, "drawing.set", json!({"line_colours": bad}));
+        assert!(refusal.contains(why), "{bad}: {refusal}");
+    }
+}
+
 /// Picking ANSI B paper does not change the template's line group. An explicit group still wins.
 #[test]
 fn ansi_paper_keeps_the_template_line_group() {

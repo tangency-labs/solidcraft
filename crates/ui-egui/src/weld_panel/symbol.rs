@@ -237,7 +237,13 @@ fn add_arrow(drawing: &mut weld::Drawing, h: f64, width: f64) {
     let base = Vec2::new(tip.x - along.x * 1.1 * h, tip.y - along.y * 1.1 * h);
     let left = Vec2::new(base.x + side.x * 0.3 * h, base.y + side.y * 0.3 * h);
     let right = Vec2::new(base.x - side.x * 0.3 * h, base.y - side.y * 0.3 * h);
-    drawing.items.push(Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: base }], closed: false, width_mm: width, pattern: None });
+    drawing.items.push(Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: base }],
+        closed: false,
+        width_mm: width,
+        pattern: None,
+        layer: None,
+    });
     drawing.items.push(Item::Fill {
         region: Region2 {
             outer: Loop2 { segs: vec![Seg2::Line { a: tip, b: left }, Seg2::Line { a: left, b: right }, Seg2::Line { a: right, b: tip }] },

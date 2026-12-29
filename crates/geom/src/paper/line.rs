@@ -8,6 +8,8 @@
 //!   leader, a reference part's edge, hatching) are narrow. A hidden line is dashed, 12 line widths
 //!   on and 3 off.
 
+use std::collections::BTreeMap;
+
 /// A line group, named by its wide line's width, and saved by it as text: `"0.25"` to `"2"`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum LineGroup {
@@ -280,6 +282,152 @@ impl LineWeights {
     }
 }
 
+/// The layers of a drawing, whose colours it sets (#33220): the layers of lines, and what else a sheet
+/// draws. Saved and asked for by [`Layer::name`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "&'static str")]
+pub enum Layer {
+    /// A layer of lines, with its arrowheads and other fills.
+    Pen(Pen),
+    /// The thin lines of threads, where they are seen.
+    Thread,
+    /// The visible lines of reference parts, and of parts shown in another position.
+    Reference,
+    /// Notes, balloons and revision tags, with their leaders.
+    Notes,
+    /// The words of dimensions, notes, balloons, symbols and view labels.
+    Text,
+    /// Weld symbols, feature control frames, datum features and placed symbols.
+    Symbol,
+    /// The solid fills and hatches of a sheet's sketches.
+    SketchFill,
+    /// The borders and the title block, with their words.
+    TitleBlock,
+    /// Parts lists and revision tables, with their words.
+    Table,
+}
+
+impl Layer {
+    /// Every layer, in the order a drawing lists them.
+    pub const ALL: [Layer; 17] = [
+        Layer::Pen(Pen::Visible),
+        Layer::Pen(Pen::Hidden),
+        Layer::Pen(Pen::Tangent),
+        Layer::Thread,
+        Layer::Reference,
+        Layer::Pen(Pen::Centre),
+        Layer::Pen(Pen::SectionLine),
+        Layer::Pen(Pen::Hatching),
+        Layer::Pen(Pen::SectionOutline),
+        Layer::Pen(Pen::Dimension),
+        Layer::Notes,
+        Layer::Text,
+        Layer::Symbol,
+        Layer::Pen(Pen::Sketch),
+        Layer::SketchFill,
+        Layer::TitleBlock,
+        Layer::Table,
+    ];
+
+    /// The name it is saved and asked for by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Layer::Pen(pen) => pen.name(),
+            Layer::Thread => "thread",
+            Layer::Reference => "reference",
+            Layer::Notes => "notes",
+            Layer::Text => "text",
+            Layer::Symbol => "symbol",
+            Layer::SketchFill => "sketch_fill",
+            Layer::TitleBlock => "title_block",
+            Layer::Table => "table",
+        }
+    }
+
+    /// The layer named `name`.
+    pub fn named(name: &str) -> Option<Layer> {
+        Layer::ALL.into_iter().find(|layer| layer.name() == name)
+    }
+
+    /// Its place in [`Layer::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Layer::Pen(Pen::Visible) => 0,
+            Layer::Pen(Pen::Hidden) => 1,
+            Layer::Pen(Pen::Tangent) => 2,
+            Layer::Thread => 3,
+            Layer::Reference => 4,
+            Layer::Pen(Pen::Centre) => 5,
+            Layer::Pen(Pen::SectionLine) => 6,
+            Layer::Pen(Pen::Hatching) => 7,
+            Layer::Pen(Pen::SectionOutline) => 8,
+            Layer::Pen(Pen::Dimension) => 9,
+            Layer::Notes => 10,
+            Layer::Text => 11,
+            Layer::Symbol => 12,
+            Layer::Pen(Pen::Sketch) => 13,
+            Layer::SketchFill => 14,
+            Layer::TitleBlock => 15,
+            Layer::Table => 16,
+        }
+    }
+}
+
+impl TryFrom<String> for Layer {
+    type Error = String;
+    fn try_from(name: String) -> Result<Layer, String> {
+        Layer::named(&name).ok_or_else(|| format!("`{name}` is not a layer"))
+    }
+}
+
+impl From<Layer> for &'static str {
+    fn from(layer: Layer) -> &'static str {
+        layer.name()
+    }
+}
+
+/// The colours a drawing sets, by layer (#33220), as opaque sRGB bytes. A layer with none keeps the
+/// colour it has without them. Saved as an object of the layers set: `{"dimension": [0, 0, 255]}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "BTreeMap<String, [u8; 3]>", into = "BTreeMap<String, [u8; 3]>")]
+pub struct LayerColours([Option<[u8; 3]>; 17]);
+
+impl LayerColours {
+    /// Whether it sets no layer's colour.
+    pub fn is_empty(&self) -> bool {
+        *self == LayerColours::default()
+    }
+
+    /// The colour it sets for `layer`, if any.
+    pub fn get(&self, layer: Layer) -> Option<[u8; 3]> {
+        self.0.get(layer.index()).copied().flatten()
+    }
+
+    /// Sets (or, with none, clears) `layer`'s colour.
+    pub fn set(&mut self, layer: Layer, colour: Option<[u8; 3]>) {
+        if let Some(slot) = self.0.get_mut(layer.index()) {
+            *slot = colour;
+        }
+    }
+}
+
+impl TryFrom<BTreeMap<String, [u8; 3]>> for LayerColours {
+    type Error = String;
+    fn try_from(saved: BTreeMap<String, [u8; 3]>) -> Result<LayerColours, String> {
+        let mut out = LayerColours::default();
+        for (name, colour) in saved {
+            out.set(Layer::named(&name).ok_or_else(|| format!("`{name}` is not a layer"))?, Some(colour));
+        }
+        Ok(out)
+    }
+}
+
+impl From<LayerColours> for BTreeMap<String, [u8; 3]> {
+    fn from(colours: LayerColours) -> Self {
+        Layer::ALL.into_iter().filter_map(|layer| Some((layer.name().to_string(), colours.get(layer)?))).collect()
+    }
+}
+
 /// What a line is drawn with: its line group, which gives every dash pattern and each layer's
 /// width, and the weights that set some layers' widths instead.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -319,6 +467,14 @@ pub enum LineChoice {
 }
 
 impl LineChoice {
+    /// The layer it names, whose colour it is drawn in too; none for a width of its own.
+    pub const fn pen(self) -> Option<Pen> {
+        match self {
+            LineChoice::Pen(pen) => Some(pen),
+            LineChoice::Width(_) => None,
+        }
+    }
+
     /// Its width with `pens`.
     pub fn width_mm(self, pens: &Pens) -> f64 {
         match self {

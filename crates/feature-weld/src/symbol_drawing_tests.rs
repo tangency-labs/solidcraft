@@ -482,6 +482,7 @@ fn elementary_shapes_have_analytic_coordinates_and_keep_the_vertical_leg_left() 
             closed: true,
             width_mm: 0.35,
             pattern: None,
+            layer: None,
         }]
     );
     items.clear();
@@ -489,7 +490,13 @@ fn elementary_shapes_have_analytic_coordinates_and_keep_the_vertical_leg_left() 
     elementary(&mut items, Kind::SingleVButt, 10.0, 0.0, h, top, 0.35);
     assert_eq!(
         items,
-        vec![Item::Stroke { path: vec![line(10.0, top, 11.75, 0.0), line(11.75, 0.0, 13.5, top)], closed: false, width_mm: 0.35, pattern: None }]
+        vec![Item::Stroke {
+            path: vec![line(10.0, top, 11.75, 0.0), line(11.75, 0.0, 13.5, top)],
+            closed: false,
+            width_mm: 0.35,
+            pattern: None,
+            layer: None
+        }]
     );
     items.clear();
     elementary(&mut items, Kind::SquareButt, 10.0, 0.0, h / 2.0, h, 0.35);

@@ -387,7 +387,7 @@ fn characteristic_geometry_contains_exact_circles_and_cross_lines() {
     let layout = position().layout(Style { text_height_mm: 5.0 }, diagnostic_number).unwrap();
     let center = Vec2::new(5.0, 5.0);
     assert!(layout.items.iter().any(|item| match item {
-        Item::Stroke { path, closed: true, width_mm, pattern: None } =>
+        Item::Stroke { path, closed: true, width_mm, pattern: None, .. } =>
             *width_mm == 0.5
                 && path.iter().any(|seg| matches!(seg,
             Seg2::Arc { center: c, radius, sweep, .. } if *c == center && *radius == 2.0 && *sweep == std::f64::consts::TAU)),
@@ -407,7 +407,7 @@ fn iso_diameter_grid_has_a_six_d_circle_and_three_by_nine_d_diagonal() {
     // (14,5), radius 3d, diagonal endpoints differ by 3d in x and 9d in y.
     let layout = position().layout(Style { text_height_mm: 5.0 }, diagnostic_number).unwrap();
     assert!(layout.items.iter().any(|item| matches!(item,
-        Item::Stroke { path, closed: true, width_mm, pattern: None } if *width_mm == 0.5 && path.iter().any(|seg|
+        Item::Stroke { path, closed: true, width_mm, pattern: None, .. } if *width_mm == 0.5 && path.iter().any(|seg|
             matches!(seg, Seg2::Arc { center, radius, sweep, .. }
                 if *center == Vec2::new(14.0, 5.0) && *radius == 1.5 && *sweep == std::f64::consts::TAU)))));
     let ends = [Vec2::new(13.25, 2.75), Vec2::new(14.75, 7.25)];

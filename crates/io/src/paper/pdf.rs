@@ -58,7 +58,7 @@ use solidcraft_geom::prelude::*;
 use self::text::{PageFonts, RunText, TextBook};
 use super::flatten::{seg, vec};
 use super::png::{BAND_BYTES, PICTURE_DPI, ask};
-use super::{Lines, TEN_NANOMETRES, line_role, push_mm};
+use super::{Lines, MarkInk, TEN_NANOMETRES, WhiteInks, push_mm};
 use crate::{IoError, MAX_DRAWING_BYTES, Result};
 
 mod text;
@@ -477,12 +477,12 @@ fn content_with_limit_and_layers<'a>(groups: impl IntoIterator<Item = &'a GridGr
 }
 
 /// The content of a page's painted groups ([`painted`]), in paint order, each kind of line in its
-/// colour from `lines` ([`super::LineRole::colour`]) or all black, and the pictures it draws from
+/// colour from `lines` ([`WhiteInks::colour`]) or all black, and the pictures it draws from
 /// `pictures`, numbered from `refs`. Without `pictures` a picture is passed over.
 fn page_content<'a>(
     groups: impl IntoIterator<Item = &'a GridGroup>,
     layers: Option<&[Layer]>,
-    lines: Option<[[u8; 3]; 4]>,
+    lines: Option<WhiteInks>,
     pictures: Option<(&dyn Pictures, f64)>,
     runs: Option<&BTreeMap<(usize, usize), RunText>>,
     refs: &mut Refs,
@@ -506,9 +506,9 @@ fn page_content<'a>(
             }
         }
         for item in &group.items {
-            let colour = lines.map_or(BLACK, |lines| line_role(group.kind, item.into()).colour(BLACK, lines));
+            let colour = lines.and_then(|lines| lines.colour(MarkInk::on_grid(group.kind, item))).unwrap_or(BLACK);
             match item {
-                GridItem::Stroke { width, path, dashes } => {
+                GridItem::Stroke { width, path, dashes, .. } => {
                     w.colour(colour, Paint::Stroke)?;
                     if w.width != Some(*width) {
                         w.number(*width)?;

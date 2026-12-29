@@ -6,10 +6,12 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::{Drawing, Updates};
-use solidcraft_engine::geom::paper::line::{LineGroup, LineWeights, Pen, Pens};
+use solidcraft_engine::geom::paper::line::{Layer, LineGroup, LineWeights, Pen, Pens};
 use solidcraft_engine::geom::{cell::Projection, date::DateFormat};
+use solidcraft_engine::io::paper::MarkInk;
 
 use crate::SolveApp;
+use crate::drawing_sheet_page::{SheetInks, sheet_colours};
 use crate::ui_kit;
 
 /// The command every row runs, and the id the menus and `ui.start` open the window by.
@@ -27,6 +29,9 @@ pub(crate) struct Settings {
     /// The text typed in each line weight's field, in [`Pen::ALL`]'s order, and the weights it was
     /// filled from: filled again when the drawing's weights change (a change here, an undo, a redo).
     weights: ([String; 9], Option<LineWeights>),
+    /// The colour being picked for a layer, not yet saved: a drag in the picker is one undo step, run
+    /// when the button is let go.
+    colour: Option<(Layer, [u8; 3])>,
     /// The engine's note on why the drawing's text is set in the built-in font, with the font it
     /// was made for: made again only when the drawing's font changes (a pick, an undo, a redo).
     font_note: Option<(String, Note)>,
@@ -106,7 +111,7 @@ pub(crate) fn available(app: &SolveApp) -> bool {
 /// The window for the drawing open now; none without one.
 pub(super) fn open(app: &SolveApp) -> Option<Settings> {
     let drawing = app.session.drawing(COMMAND).ok().filter(|_| super::active(app))?;
-    Some(Settings { owner: (app.session.uid, drawing.id), font_filter: String::new(), weights: Default::default(), font_note: None })
+    Some(Settings { owner: (app.session.uid, drawing.id), font_filter: String::new(), weights: Default::default(), colour: None, font_note: None })
 }
 
 /// Draw the window when it is open, and run the change a row asked for. Called once per frame.
@@ -117,11 +122,12 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let note = settings.note(ctx, &drawing.font);
+    let inks = sheet_colours(app).2;
     let mut change = None;
     let closed = ui_kit::Window::new(egui::Id::unique("sc_drawing_settings"), "settings", tr!("cmd.drawing_set")).show_body(ctx, |ui| {
         change = rows(ui, &drawing, &mut settings.font_filter, note.as_deref());
-        if let Some(weights) = weight_rows(ui, &drawing, &mut settings.weights) {
-            change = Some(("line_weights", weights));
+        if let Some(asked) = layer_rows(ui, &drawing, &inks, &mut settings) {
+            change = Some(asked);
         }
     });
     if let Some((key, value)) = change {
@@ -154,18 +160,6 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     if let Some(projection) = segments(ui, tr!("ui.drawing_settings.projection"), "projection", drawing.projection, &projections) {
         change = Some(("projection", json!(projection)));
     }
-
-    let label = tr!("ui.drawing_settings.line_group");
-    let saved = serde_json::to_value(drawing.line_group).ok();
-    let selected = LineGroup::NAMES.iter().position(|name| saved.as_ref().and_then(Value::as_str) == Some(*name));
-    let current = selected.and_then(|index| LineGroup::NAMES.get(index)).map(|name| format!("{name} mm")).unwrap_or_default();
-    let options = || LineGroup::NAMES.iter().map(|name| (name.to_string(), format!("{name} mm"))).collect::<Vec<_>>();
-    if let Some(index) = pick(ui, label, "drawing_settings_line_group", &current, options, selected)
-        && let Some(name) = LineGroup::NAMES.get(index)
-    {
-        change = Some(("line_group", json!(name)));
-    }
-    help(ui, label, "ui.drawing_settings.line_group_help");
 
     if let Some(font) = font_row(ui, drawing, font_filter, note) {
         change = Some(("font", json!(font)));
@@ -216,39 +210,106 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     change
 }
 
-/// The line weights' rows (#25625): one field per layer, its weight in millimetres, or empty for the
-/// line group's width, which its hint shows. Enter in a field sets that layer alone: the
-/// `line_weights` value `drawing.set` takes, `null` for an emptied field. A field that can't be read
-/// is sent as typed, so the engine's refusal says why on the status line.
-fn weight_rows(ui: &mut egui::Ui, drawing: &Drawing, typed: &mut ([String; 9], Option<LineWeights>)) -> Option<Value> {
+/// The lines' section: the line group, then each layer of lines with its colour (#33220) beside the
+/// weight that goes over the group's (#25625). A layer with no weight of
+/// its own yet has a colour alone. The key and value `drawing.set` takes for the one changed.
+fn layer_rows(ui: &mut egui::Ui, drawing: &Drawing, inks: &SheetInks, settings: &mut Settings) -> Option<(&'static str, Value)> {
+    let Settings { weights: (texts, filled), colour: picking, .. } = settings;
     // Only a field whose saved weight changed is refilled, so text typed in another and not yet
     // entered stays. A saved weight fills its field in full (`0.3556 mm`, not rounded), so entering
     // it unchanged saves the same width.
-    if typed.1 != Some(drawing.line_weights) {
-        for (text, pen) in typed.0.iter_mut().zip(Pen::ALL) {
+    if *filled != Some(drawing.line_weights) {
+        for (text, pen) in texts.iter_mut().zip(Pen::ALL) {
             let saved = drawing.line_weights.get(pen);
-            if typed.1.is_none_or(|was| was.get(pen) != saved) {
+            if filled.is_none_or(|was| was.get(pen) != saved) {
                 *text = saved.map(|weight| format!("{} mm", weight.get())).unwrap_or_default();
             }
         }
-        typed.1 = Some(drawing.line_weights);
+        *filled = Some(drawing.line_weights);
     }
     ui.separator();
-    ui_kit::text(ui, tr!("ui.drawing_settings.line_weights"), ui_kit::Text::Note("drawing_settings_line_weights"));
+    ui_kit::text(ui, tr!("ui.drawing_settings.layers"), ui_kit::Text::Note("drawing_settings_layers"));
+    let mut change = line_group_row(ui, drawing);
     let group = Pens::from(drawing.line_group);
-    let mut change = None;
-    for (text, pen) in typed.0.iter_mut().zip(Pen::ALL) {
-        let label = solidcraft_ui_text::tr_by_id(layer_label(pen));
-        let width = format!("{} mm", trimmed(group.width_mm(pen)));
-        let hint = tr!("ui.drawing_settings.line_weight_hint", width = width.as_str());
-        let entered = ui_kit::row(ui, label, |ui| ui_kit::hint_field(ui, text, &hint));
-        if entered {
-            let value = if text.trim().is_empty() { Value::Null } else { json!(text.trim()) };
-            change = Some(json!({ pen.name(): value }));
-        }
+    for layer in Layer::ALL {
+        let label = solidcraft_ui_text::tr_by_id(layer_label(layer));
+        ui_kit::row(ui, label, |ui| {
+            // The weight, then the colour and its reset at the row's end, so each stands in a column.
+            let t = solidcraft_theme::Tokens::get();
+            let colours = 2.0 * (ui_kit::row_height() + ui.spacing().item_spacing.x) + t.space_6;
+            let field = (ui.available_width() - colours).max(0.0);
+            if let Layer::Pen(pen) = layer
+                && let Some(at) = Pen::ALL.iter().position(|of| *of == pen)
+                && let Some(text) = texts.get_mut(at)
+                && let Some(weight) = layer_weight(ui, text, group.width_mm(pen), field)
+            {
+                change = Some(("line_weights", json!({ pen.name(): weight })));
+            }
+            if !matches!(layer, Layer::Pen(_)) {
+                ui.add_space(field + ui.spacing().item_spacing.x);
+            }
+            if let Some(colour) = layer_colour(ui, drawing, inks, layer, picking) {
+                change = Some(("line_colours", json!({ layer.name(): colour })));
+            }
+        });
     }
-    help(ui, tr!("ui.drawing_settings.line_weights"), "ui.drawing_settings.line_weights_help");
+    help(ui, tr!("ui.drawing_settings.layers"), "ui.drawing_settings.line_weights_help");
+    help(ui, tr!("ui.drawing_settings.layers"), "ui.drawing_settings.line_colours_help");
     change
+}
+
+/// The line group's row: the widths every layer without a weight of its own draws at. The group picked,
+/// when it isn't the drawing's already.
+fn line_group_row(ui: &mut egui::Ui, drawing: &Drawing) -> Option<(&'static str, Value)> {
+    let label = tr!("ui.drawing_settings.line_group");
+    let saved = serde_json::to_value(drawing.line_group).ok();
+    let selected = LineGroup::NAMES.iter().position(|name| saved.as_ref().and_then(Value::as_str) == Some(*name));
+    let current = selected.and_then(|index| LineGroup::NAMES.get(index)).map(|name| format!("{name} mm")).unwrap_or_default();
+    let options = || LineGroup::NAMES.iter().map(|name| (name.to_string(), format!("{name} mm"))).collect::<Vec<_>>();
+    let picked = pick(ui, label, "drawing_settings_line_group", &current, options, selected);
+    help(ui, label, "ui.drawing_settings.line_group_help");
+    picked.and_then(|index| LineGroup::NAMES.get(index)).map(|name| ("line_group", json!(name)))
+}
+
+/// A layer's weight in millimetres, or empty for the line group's `width`, which its hint shows. Enter
+/// sets it: the value `drawing.set` takes, `null` for an emptied field. A field that can't be read is
+/// sent as typed, so the engine's refusal says why on the status line.
+fn layer_weight(ui: &mut egui::Ui, text: &mut String, width: f64, field: f32) -> Option<Value> {
+    let width = format!("{} mm", trimmed(width));
+    let hint = tr!("ui.drawing_settings.line_weight_hint", width = width.as_str());
+    let entered = ui.allocate_ui(egui::vec2(field, ui_kit::row_height()), |ui| ui_kit::hint_field(ui, text, &hint)).inner;
+    entered.then(|| if text.trim().is_empty() { Value::Null } else { json!(text.trim()) })
+}
+
+/// A layer's colour, the one it has now when the drawing sets none, and a button that goes back to
+/// that. What was picked, once the pointer is up: `null` for the button. Their handles are
+/// `dialog:color:{label}` and `drawing:drawing_settings:colour:{layer}:reset`.
+fn layer_colour(
+    ui: &mut egui::Ui,
+    drawing: &Drawing,
+    inks: &SheetInks,
+    layer: Layer,
+    picking: &mut Option<(Layer, [u8; 3])>,
+) -> Option<Option<[u8; 3]>> {
+    let saved = drawing.line_colours.get(layer);
+    let picked = picking.filter(|(of, _)| *of == layer).map(|(_, rgb)| rgb);
+    let now = inks.of(MarkInk::from(layer));
+    let mut rgb = picked.or(saved).unwrap_or([now.r(), now.g(), now.b()]);
+    if ui_kit::color_field(ui, &mut rgb).changed() {
+        *picking = Some((layer, rgb));
+    }
+    let (_, rect) = ui.allocate_space(egui::Vec2::splat(ui_kit::row_height()));
+    let reset = ui.add_enabled_ui(saved.is_some(), |ui| ui_kit::icon_button_at(ui, rect, "undo", tr!("ui.drawing_settings.colour_reset"))).inner;
+    crate::scenario::publish_target(&format!("drawing:drawing_settings:colour:{}:reset", layer.name()), reset.rect);
+    if reset.clicked() {
+        *picking = None;
+        return Some(None);
+    }
+    if ui.input(|input| input.pointer.any_down()) {
+        return None;
+    }
+    let (_, rgb) = picking.take_if(|(of, _)| *of == layer)?;
+    (saved != Some(rgb)).then_some(Some(rgb))
 }
 
 /// A width in millimetres as short as it reads, for a hint: `0.5`, `0.35`, `0.13`.
@@ -258,17 +319,25 @@ fn trimmed(mm: f64) -> String {
 }
 
 /// The message id of a layer's label in the window.
-fn layer_label(pen: Pen) -> &'static str {
-    match pen {
-        Pen::Visible => "ui.drawing_settings.layer_visible",
-        Pen::Hidden => "ui.drawing_settings.layer_hidden",
-        Pen::Tangent => "ui.drawing_settings.layer_tangent",
-        Pen::Centre => "ui.drawing_settings.layer_centre",
-        Pen::Dimension => "ui.drawing_settings.layer_dimension",
-        Pen::SectionLine => "ui.drawing_settings.layer_section_line",
-        Pen::Hatching => "ui.drawing_settings.layer_hatching",
-        Pen::SectionOutline => "ui.drawing_settings.layer_section_outline",
-        Pen::Sketch => "ui.drawing_settings.layer_sketch",
+fn layer_label(layer: Layer) -> &'static str {
+    match layer {
+        Layer::Pen(Pen::Visible) => "ui.drawing_settings.layer_visible",
+        Layer::Pen(Pen::Hidden) => "ui.drawing_settings.layer_hidden",
+        Layer::Pen(Pen::Tangent) => "ui.drawing_settings.layer_tangent",
+        Layer::Pen(Pen::Centre) => "ui.drawing_settings.layer_centre",
+        Layer::Pen(Pen::Dimension) => "ui.drawing_settings.layer_dimensions",
+        Layer::Pen(Pen::SectionLine) => "ui.drawing_settings.layer_section_line",
+        Layer::Pen(Pen::Hatching) => "ui.drawing_settings.layer_hatching",
+        Layer::Pen(Pen::SectionOutline) => "ui.drawing_settings.layer_section_outline",
+        Layer::Pen(Pen::Sketch) => "ui.drawing_settings.layer_sketch",
+        Layer::Text => "ui.drawing_settings.layer_text",
+        Layer::Thread => "ui.drawing_settings.layer_thread",
+        Layer::Reference => "ui.drawing_settings.layer_reference",
+        Layer::Notes => "ui.drawing_settings.layer_notes",
+        Layer::Symbol => "ui.drawing_settings.layer_symbol",
+        Layer::SketchFill => "ui.drawing_settings.layer_sketch_fill",
+        Layer::TitleBlock => "ui.drawing_settings.layer_title_block",
+        Layer::Table => "ui.drawing_settings.layer_table",
     }
 }
 

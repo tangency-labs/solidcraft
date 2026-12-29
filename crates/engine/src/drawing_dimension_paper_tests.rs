@@ -1407,7 +1407,7 @@ fn an_ordinate_leader_on_a_turned_view_starts_past_its_outline() {
     let turned = |p: [f64; 2]| Vec2::new(-p[1], p[0]);
     let corners = [[0.0, 0.0], [60.0, 0.0], [60.0, 20.0], [0.0, 20.0]].map(turned);
     let side = |i: usize| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] };
-    let stroke = |path: Vec<Seg2>, pattern| Item::Stroke { path, closed: false, width_mm: 0.5, pattern };
+    let stroke = |path: Vec<Seg2>, pattern| Item::Stroke { path, closed: false, width_mm: 0.5, pattern, layer: None };
     let hidden = Some(solidcraft_geom::paper::Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 });
     let outline = Group {
         object: 8,
@@ -1464,6 +1464,7 @@ fn a_flat_dimension_to_a_bend_line_starts_past_the_flats_outline() {
             closed: false,
             width_mm: 0.5,
             pattern: None,
+            layer: None,
         }],
     };
     let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[], centre_strokes: &[] };
@@ -1523,6 +1524,7 @@ fn an_ordinate_set_on_a_view_turned_45_degrees_stands_10_past_its_outline() {
             closed: false,
             width_mm: 0.5,
             pattern: None,
+            layer: None,
         }],
     };
     let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[], centre_strokes: &[] };
@@ -2575,7 +2577,7 @@ fn centres_extension_lines_start_past_the_marks_arms() {
 
 /// The view's lines as one stroke of `seg`, `width_mm` wide, dashed by `pattern` when it has one.
 fn one_stroke(seg: Seg2, width_mm: f64, pattern: Option<solidcraft_geom::paper::Dashes>) -> Group {
-    Group { object: 8, kind: ObjectKind::View, items: vec![Item::Stroke { path: vec![seg], closed: false, width_mm, pattern }] }
+    Group { object: 8, kind: ObjectKind::View, items: vec![Item::Stroke { path: vec![seg], closed: false, width_mm, pattern, layer: None }] }
 }
 
 /// Each extension line's start in `on`'s layout, lowest first.

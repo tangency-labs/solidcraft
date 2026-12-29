@@ -186,13 +186,13 @@ pub fn flat_group(flat: &Flat, frame: &ViewFrame, object: u64, pens: impl Into<P
     let loops = flat.loops.iter().map(|segs| (segs, Pen::Visible)).chain(pockets).filter_map(|(segs, pen)| {
         let path: Vec<Seg2> = segs.iter().map(|seg| frame.seg_to_paper(seg)).filter_map(drawable).collect();
         let pattern = pen.kind().dashes_mm(group).map(|d| Dashes { lengths_mm: d.to_vec(), phase_mm: 0.0 });
-        (!path.is_empty()).then_some(Item::Stroke { path, closed: true, width_mm: pens.width_mm(pen), pattern })
+        (!path.is_empty()).then_some(Item::Stroke { path, closed: true, width_mm: pens.width_mm(pen), pattern, layer: None })
     });
     let map = frame.paper_map();
     let bends = flat.bends.iter().filter_map(|&(a, b, up, _)| {
         let path = vec![drawable(Seg2::Line { a: map.apply(a), b: map.apply(b) })?];
         let pattern = Some(chain_line(bend_dots(up), group, path.iter().map(Seg2::length).sum()));
-        Some(Item::Stroke { path, closed: false, width_mm: bend_mm, pattern })
+        Some(Item::Stroke { path, closed: false, width_mm: bend_mm, pattern, layer: None })
     });
     Group { object, kind: ObjectKind::View, items: loops.chain(bends).collect() }
 }
@@ -255,7 +255,7 @@ pub(crate) fn hole_items(holes: &[(Vec2, f64)], of: &FlatOf, rotation: f64, fram
     let width_mm = pens.into().width_mm(Pen::Visible);
     let circle = |&(center, radius): &(Vec2, f64)| {
         let path = circle_segs(turn.apply(center), radius, &turn).iter().map(|seg| frame.seg_to_paper(seg)).collect();
-        Item::Stroke { path, closed: true, width_mm, pattern: None }
+        Item::Stroke { path, closed: true, width_mm, pattern: None, layer: None }
     };
     holes.iter().map(circle).collect()
 }

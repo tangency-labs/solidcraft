@@ -566,7 +566,7 @@ pub(crate) fn laid_out(
     items.extend(marks);
     for corners in &frames {
         let path = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect();
-        items.push(Item::Stroke { path, closed: true, width_mm: line_mm, pattern: None });
+        items.push(Item::Stroke { path, closed: true, width_mm: line_mm, pattern: None, layer: None });
     }
     items.extend(texts.into_iter().map(|mut item| {
         if let Item::Text(run) = &mut item {
@@ -1910,7 +1910,7 @@ fn stop_at_base(line: &mut Vec<Vec2>, tip: Vec2, dir: Vec2, back: f64) {
 fn stroke(line: &[Vec2], width_mm: f64) -> Option<Item> {
     let pieces = line.iter().zip(line.iter().skip(1)).filter(|(a, b)| a != b);
     let path: Vec<Seg2> = pieces.map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect();
-    (!path.is_empty()).then_some(Item::Stroke { path, closed: false, width_mm, pattern: None })
+    (!path.is_empty()).then_some(Item::Stroke { path, closed: false, width_mm, pattern: None, layer: None })
 }
 
 #[cfg(test)]

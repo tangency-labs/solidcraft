@@ -336,7 +336,7 @@ fn stroke_editor() -> (Session, u64, u64) {
 }
 
 fn stroke_path(item: &Item) -> (&[Seg2], bool, f64) {
-    let Item::Stroke { path, closed, width_mm, pattern: None } = item else { panic!("not a stroke: {item:?}") };
+    let Item::Stroke { path, closed, width_mm, pattern: None, .. } = item else { panic!("not a stroke: {item:?}") };
     (path, *closed, *width_mm)
 }
 
@@ -1228,7 +1228,7 @@ fn a_moved_group_leaves_out_a_piece_the_shift_makes_one_point() {
     let (a, b, c) = (Vec2::new(10.0, -7.5), Vec2::new(10.0 + 1e-14, -7.5), Vec2::new(0.0, 0.0));
     let line = |a, b| Seg2::Line { a, b };
     let triangle = vec![line(c, a), line(a, b), line(b, c)];
-    let stroke = |path: Vec<Seg2>, closed| Item::Stroke { path, closed, width_mm: 0.5, pattern: None };
+    let stroke = |path: Vec<Seg2>, closed| Item::Stroke { path, closed, width_mm: 0.5, pattern: None, layer: None };
     let fill = Item::Fill { region: Region2 { outer: Loop2 { segs: triangle.clone() }, holes: Vec::new() } };
     let items = vec![stroke(triangle.clone(), true), stroke(vec![line(a, b)], false), fill];
     let group = Group { object: 7, kind: ObjectKind::View, items };
@@ -1252,13 +1252,19 @@ fn a_moved_group_leaves_out_a_curve_of_any_kind_the_shift_makes_one_point() {
     let far = Seg2::Line { a, b: Vec2::new(99_990.0, -7.5) };
     let refused = Seg2::Line { a, b: Vec2::new(f64::NAN, -7.5) };
     for seg in gone {
-        let group =
-            Group { object: 7, kind: ObjectKind::View, items: vec![Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None }] };
+        let group = Group {
+            object: 7,
+            kind: ObjectKind::View,
+            items: vec![Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None, layer: None }],
+        };
         assert_eq!(moved(&group, by).items, [], "{seg:?}");
     }
     for seg in [far, refused] {
-        let group =
-            Group { object: 7, kind: ObjectKind::View, items: vec![Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None }] };
+        let group = Group {
+            object: 7,
+            kind: ObjectKind::View,
+            items: vec![Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None, layer: None }],
+        };
         assert_eq!(moved(&group, by).items.len(), 1, "{seg:?}");
     }
 }
@@ -1276,9 +1282,9 @@ fn a_moved_group_of_good_pieces_is_every_point_moved() {
     for group in groups {
         let segs = |path: &[Seg2]| path.iter().map(|seg| seg.mapped(|p| p + by, ArcMap::turn(0.0, false))).collect::<Vec<_>>();
         let every_point = group.items.iter().map(|item| match item {
-            Item::Stroke { path, closed, width_mm, pattern } => {
+            Item::Stroke { path, closed, width_mm, pattern, layer } => {
                 strokes += 1;
-                Item::Stroke { path: segs(path), closed: *closed, width_mm: *width_mm, pattern: pattern.clone() }
+                Item::Stroke { path: segs(path), closed: *closed, width_mm: *width_mm, pattern: pattern.clone(), layer: *layer }
             }
             Item::Fill { region } => Item::Fill {
                 region: Region2 {
@@ -1309,7 +1315,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let (s, ..) = front_and_top();
     let record = s.drawing("test").unwrap().sheets[0].clone();
     let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
-    let stroke = |seg| Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None };
+    let stroke = |seg| Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None, layer: None };
     let items = vec![stroke(line([0.0, 0.0], [10.0, 0.0])), stroke(line([0.0, 0.0], [99_990.0, 0.0]))];
     let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
     let owners = Owners {
@@ -3156,7 +3162,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
     // One stroke of `n` pieces: n + 2 records with its group.
     let lines = |n: usize| {
         let path = (0..n).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
-        let items = vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }];
+        let items = vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None, layer: None }];
         Drawn {
             tessellation_failure: None,
             hatches: Vec::new(),
@@ -3814,7 +3820,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
     let serial = cache.serial;
     let entry = cache.views.get_mut(&view).unwrap();
     let path = (0..MAX_RECORDS).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
-    let items = vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }];
+    let items = vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None, layer: None }];
     let group = Group { object: view, kind: ObjectKind::View, items };
     entry.serial = serial;
     std::mem::replace(
@@ -4214,7 +4220,8 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
     };
     let mut assembly =
         assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
-    let stroke = |to: Vec2| Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: to }], closed: false, width_mm: 0.25, pattern: None };
+    let stroke =
+        |to: Vec2| Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: to }], closed: false, width_mm: 0.25, pattern: None, layer: None };
     let dimension = |id, items| DrawnDimension {
         dimension: id,
         view: front,
@@ -4269,7 +4276,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         fonts: Vec::new(),
         holes: Holes::default(),
     };
-    let stroke = |path| Item::Stroke { path, closed: true, width_mm: 0.5, pattern: None };
+    let stroke = |path| Item::Stroke { path, closed: true, width_mm: 0.5, pattern: None, layer: None };
     let circles = (0..HOLES).map(|i| stroke(vec![Seg2::Arc { center: centre(i), radius: 0.5, start: 0.0, sweep: std::f64::consts::TAU }])).collect();
     let ellipses = (0..HOLES)
         .map(|i| {
@@ -4400,7 +4407,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
     let text = |id, text: &str, more: usize| {
         let style = solidcraft_sketch::TextStyle::default();
         let (runs, fonts) = solidcraft_sketch::paper_text(text, None, "", Vec2::ZERO, 3.5, 0.0, &style).unwrap().unwrap();
-        let line = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.25, pattern: None };
+        let line = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.25, pattern: None, layer: None };
         let items = runs.into_iter().map(Item::Text).chain(std::iter::repeat_n(line, more)).collect();
         DrawnDimension {
             dimension: id,
@@ -4708,7 +4715,7 @@ fn a_views_dimensions_swap_with_its_lines() {
 /// the band or a line's end, the one painted last when two are as near, and a picture passed over.
 #[test]
 fn a_point_finds_the_nearest_stroke_within_the_band() {
-    let stroke = |seg: Seg2| Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None };
+    let stroke = |seg: Seg2| Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None, layer: None };
     let circle = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU };
     let line = Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) };
     let picture =
@@ -4730,7 +4737,7 @@ fn a_point_finds_the_nearest_stroke_within_the_band() {
 /// the same index and must give exactly the result of the original scan.
 #[test]
 fn indexed_line_picks_match_a_scan_and_skip_distant_strokes() {
-    let stroke = |path| Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None };
+    let stroke = |path| Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None, layer: None };
     let vertical = |x| stroke(vec![Seg2::Line { a: Vec2::new(x, -2.0), b: Vec2::new(x, 2.0) }]);
     let mut items: Vec<_> = (0..1024).map(|i| vertical(f64::from(1023 - 2 * i))).collect();
     items.push(vertical(0.0));
@@ -4761,9 +4768,14 @@ fn indexed_line_picks_match_a_scan_and_skip_distant_strokes() {
 
 #[test]
 fn indexed_line_picks_filter_each_run_and_include_the_last_partial_run() {
-    let stroke =
-        |x| Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(x, -1.0), b: Vec2::new(x, 1.0) }], closed: false, width_mm: 0.5, pattern: None };
-    let mut items = vec![Item::Stroke { path: Vec::new(), closed: false, width_mm: 0.5, pattern: None }; 32_769];
+    let stroke = |x| Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::new(x, -1.0), b: Vec2::new(x, 1.0) }],
+        closed: false,
+        width_mm: 0.5,
+        pattern: None,
+        layer: None,
+    };
+    let mut items = vec![Item::Stroke { path: Vec::new(), closed: false, width_mm: 0.5, pattern: None, layer: None }; 32_769];
     let mut sources = vec![None; items.len()];
     // The first two strokes share one box. Only the second can be picked.
     items[0] = stroke(0.0);
@@ -6095,7 +6107,7 @@ fn long_single_line_notes_are_drawn_in_full() {
 #[test]
 fn only_an_empty_group_that_says_why_is_left_blank() {
     let empty = Group { object: 1, kind: ObjectKind::Note, items: Vec::new() };
-    let line = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.25, pattern: None };
+    let line = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.25, pattern: None, layer: None };
     let drawing = Group { items: vec![line], ..empty.clone() };
     assert!(left_blank(&empty, Some("a text on paper is at most 4096 characters")));
     assert!(!left_blank(&empty, None));
@@ -7493,7 +7505,7 @@ fn centre_annotations_respect_the_cumulative_paper_budget() {
     let d = s.drawing("test").unwrap().clone();
     let record = sheet_of(&d, sheet).unwrap();
     let mut assembly = assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
-    let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.18, pattern: None };
+    let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.18, pattern: None, layer: None };
     // Group records are one plus two per stroke. Leave three or four records for the line.
     let count = (MAX_RECORDS - assembly.records - 4) / 2;
     let filler = Group { object: front, kind: ObjectKind::View, items: vec![stroke.clone(); count] };
@@ -9109,6 +9121,7 @@ fn a_views_sketch_whose_view_isnt_drawn_says_so_and_the_sheets_own_still_draws()
             closed: false,
             width_mm: 0.5,
             pattern: None,
+            layer: None,
         }],
     };
     let sketches = [
@@ -9148,7 +9161,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         fonts: Vec::new(),
         holes: Holes::default(),
     };
-    let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.5, pattern: None };
+    let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.5, pattern: None, layer: None };
     let style = solidcraft_sketch::TextStyle::default();
     let (runs, _) = solidcraft_sketch::paper_text("A", None, "", Vec2::ZERO, 3.5, 0.0, &style).unwrap().unwrap();
     let sketch = |id, items| DrawnSketch {
@@ -9336,6 +9349,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
             closed: false,
             width_mm: 0.5,
             pattern: None,
+            layer: None,
         }],
     };
     // This assembly has no frame text (`assemble_with_sketches` gives it none): the border's lines alone.
@@ -11783,7 +11797,7 @@ fn chain_of(cut: &Group) -> (&Vec<Seg2>, &Dashes) {
     cut.items
         .iter()
         .find_map(|i| match i {
-            Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern) } if *width_mm == thin => Some((path, pattern)),
+            Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern), .. } if *width_mm == thin => Some((path, pattern)),
             _ => None,
         })
         .expect("the cutting line, a chain line as wide as a thin line")
@@ -11797,7 +11811,7 @@ fn wide_pieces_of(cut: &Group) -> Vec<Vec<(Vec2, Vec2)>> {
     cut.items
         .iter()
         .filter_map(|i| match i {
-            Item::Stroke { path, closed: false, width_mm, pattern: None } if *width_mm == wide => {
+            Item::Stroke { path, closed: false, width_mm, pattern: None, .. } if *width_mm == wide => {
                 Some(path.iter().map(|seg| (round(seg.start()), round(seg.end()))).collect())
             }
             _ => None,
@@ -12042,7 +12056,9 @@ fn a_shaded_detail_view_draws_its_picture_cut_to_its_region() {
         let at: Vec<usize> = ours
             .iter()
             .enumerate()
-            .filter(|(_, item)| matches!(item, Item::Stroke { path, closed: true, width_mm, pattern: None } if *width_mm == thin && on_window(path)))
+            .filter(
+                |(_, item)| matches!(item, Item::Stroke { path, closed: true, width_mm, pattern: None, .. } if *width_mm == thin && on_window(path)),
+            )
             .map(|(at, _)| at)
             .collect();
         assert!(at.iter().all(|at| picture.is_some_and(|p| p < *at)), "over its picture: {ours:?}");
@@ -12767,8 +12783,8 @@ fn simplify_view_group_compacts_dense_polylines_within_chord() {
         object: 42,
         kind: ObjectKind::View,
         items: vec![
-            Item::Stroke { path: arc_path, closed: false, width_mm: 0.5, pattern: None },
-            Item::Stroke { path: collinear_path, closed: false, width_mm: 0.5, pattern: None },
+            Item::Stroke { path: arc_path, closed: false, width_mm: 0.5, pattern: None, layer: None },
+            Item::Stroke { path: collinear_path, closed: false, width_mm: 0.5, pattern: None, layer: None },
         ],
     };
     assert_eq!(group.records(), 1 + 2 + 720 + 32);
@@ -12802,7 +12818,7 @@ fn simplify_view_group_keeps_the_turn_of_a_line_shorter_than_the_chord() {
     let (a, b) = (Vec2::new(148.486, 110.567), Vec2::new(148.491, 110.566));
     assert!(a.dist(b) < CHORD_MM);
     let there_and_back = vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: a }];
-    let stroke = Item::Stroke { path: there_and_back, closed: true, width_mm: 0.5, pattern: None };
+    let stroke = Item::Stroke { path: there_and_back, closed: true, width_mm: 0.5, pattern: None, layer: None };
     let group = Group { object: 42, kind: ObjectKind::View, items: vec![stroke] };
     let compact = simplify_view_group(&group, CHORD_MM);
     assert_eq!(compact, group);
@@ -12820,7 +12836,11 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
     let make_view = |id: u64, segs: usize| {
         let path: Vec<Seg2> =
             (0..segs).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
-        let group = Group { object: id, kind: ObjectKind::View, items: vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }] };
+        let group = Group {
+            object: id,
+            kind: ObjectKind::View,
+            items: vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None, layer: None }],
+        };
         Drawn {
             group: Some(Arc::new(group)),
             status: Status::Drawn,
@@ -12906,7 +12926,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
         fonts: Vec::new(),
         holes,
     };
-    let stroke = |path, closed| Item::Stroke { path, closed, width_mm: 0.5, pattern: None };
+    let stroke = |path, closed| Item::Stroke { path, closed, width_mm: 0.5, pattern: None, layer: None };
     let line = |i: usize| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) };
     let at = |i: usize| Vec2::new((i % 100) as f64, (i / 100) as f64);
     let half = |i: usize, start: f64| Seg2::Arc { center: at(i), radius: 0.25, start, sweep: std::f64::consts::PI };
@@ -13275,7 +13295,13 @@ fn broken_rail_arc_strokes_keep_their_closed_flag_width_and_source_index() {
     let mut items: Vec<_> = corners
         .iter()
         .zip(corners.iter().cycle().skip(1))
-        .map(|(&a, &b)| Item::Stroke { path: vec![frame.seg_to_paper(&Seg2::Line { a, b })], closed: false, width_mm: 0.5, pattern: None })
+        .map(|(&a, &b)| Item::Stroke {
+            path: vec![frame.seg_to_paper(&Seg2::Line { a, b })],
+            closed: false,
+            width_mm: 0.5,
+            pattern: None,
+            layer: None,
+        })
         .collect();
     for x in [15.0, 50.0, 85.0] {
         items.push(Item::Stroke {
@@ -13283,6 +13309,7 @@ fn broken_rail_arc_strokes_keep_their_closed_flag_width_and_source_index() {
             closed: true,
             width_mm: 0.35,
             pattern: None,
+            layer: None,
         });
     }
     let group = Group { object: 1, kind: ObjectKind::View, items };
@@ -13293,7 +13320,7 @@ fn broken_rail_arc_strokes_keep_their_closed_flag_width_and_source_index() {
         .iter()
         .zip(&sources)
         .filter_map(|(item, owner)| match item {
-            Item::Stroke { path, closed, width_mm, pattern: None } if matches!(path.as_slice(), [Seg2::Arc { .. }]) => {
+            Item::Stroke { path, closed, width_mm, pattern: None, .. } if matches!(path.as_slice(), [Seg2::Arc { .. }]) => {
                 Some((*closed, *width_mm, *owner))
             }
             _ => None,
@@ -13958,12 +13985,13 @@ fn hole_grid_lines_follow_the_drawing_and_leave_a_square_to_its_bolt_circle() {
 #[test]
 fn a_radial_piece_keeps_its_hole_when_a_gap_takes_another_holes_line() {
     let centre = Vec2::new(100.0, 100.0);
-    let line = |a: Vec2, b: Vec2| Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: 0.25, pattern: None };
+    let line = |a: Vec2, b: Vec2| Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: 0.25, pattern: None, layer: None };
     let half = |start: f64| Item::Stroke {
         path: vec![Seg2::Arc { center: centre, radius: 30.0, start, sweep: std::f64::consts::PI }],
         closed: false,
         width_mm: 0.25,
         pattern: None,
+        layer: None,
     };
     let round = |item: &Item| matches!(item, Item::Stroke { path, .. } if path.iter().all(|seg| matches!(seg, Seg2::Arc { .. })));
     let ways = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-1.0, 0.0)];

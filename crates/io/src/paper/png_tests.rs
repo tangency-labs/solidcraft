@@ -47,7 +47,7 @@ fn small() -> Scene {
     scene(
         p(20.0, 10.0),
         vec![
-            Item::Stroke { path: vec![line(p(2.0, 5.0), p(18.0, 5.0))], closed: false, width_mm: 1.0, pattern: None },
+            Item::Stroke { path: vec![line(p(2.0, 5.0), p(18.0, 5.0))], closed: false, width_mm: 1.0, pattern: None, layer: None },
             Item::Fill { region: Region2 { outer: rectangle(p(2.0, 1.0), p(8.0, 4.0)), holes: vec![rectangle(p(4.0, 2.0), p(6.0, 3.0))] } },
         ],
     )
@@ -171,8 +171,10 @@ fn each_colour_has_its_type_ink_and_paper() {
 #[test]
 fn a_hairline_stays_a_pixel_wide_in_black_and_white() {
     // 50.25 rows from the top: between the centres of rows 49 and 50.
-    let hair =
-        scene(p(20.0, 10.0), vec![Item::Stroke { path: vec![line(p(2.0, 4.975), p(18.0, 4.975))], closed: false, width_mm: 0.01, pattern: None }]);
+    let hair = scene(
+        p(20.0, 10.0),
+        vec![Item::Stroke { path: vec![line(p(2.0, 4.975), p(18.0, 4.975))], closed: false, width_mm: 0.01, pattern: None, layer: None }],
+    );
     let column = |colour| {
         let image = image(&hair, PngOptions { dpi: 254.0, colour });
         (40..60).map(|y| image.at(100, y)[0]).collect::<Vec<u8>>()
@@ -194,7 +196,7 @@ fn a_hairline_stays_a_pixel_wide_in_black_and_white() {
 #[test]
 fn a_closed_outline_joins_at_its_start() {
     let square = rectangle(p(2.0, 2.0), p(8.0, 8.0)).segs;
-    let outline = scene(p(10.0, 10.0), vec![Item::Stroke { path: square, closed: true, width_mm: 1.0, pattern: None }]);
+    let outline = scene(p(10.0, 10.0), vec![Item::Stroke { path: square, closed: true, width_mm: 1.0, pattern: None, layer: None }]);
     let image = image(&outline, AT_254);
     // A quarter of a millimetre outside each corner on both axes (0.35 mm from it), inside the 1 mm
     // line's round corner.
@@ -210,7 +212,13 @@ fn a_large_circle_is_round_to_the_pixel() {
     let c = p(50.0, 50.0);
     let circle = scene(
         p(100.0, 100.0),
-        vec![Item::Stroke { path: vec![Seg2::Arc { center: c, radius: 40.0, start: 0.0, sweep: TAU }], closed: true, width_mm: 0.5, pattern: None }],
+        vec![Item::Stroke {
+            path: vec![Seg2::Arc { center: c, radius: 40.0, start: 0.0, sweep: TAU }],
+            closed: true,
+            width_mm: 0.5,
+            pattern: None,
+            layer: None,
+        }],
     );
     let image = image(&circle, PngOptions { dpi: 600.0, colour: PngColour::Grey });
     let per_mm = 600.0 / 25.4;
@@ -235,6 +243,7 @@ fn bands_change_nothing_and_the_bytes_repeat() {
         closed: false,
         width_mm: 0.35,
         pattern: None,
+        layer: None,
     });
     items.insert(0, picture(1, p(1.0, 1.0), p(3.0, 2.0), 1.0));
     items.push(picture(2, p(12.0, 5.0), p(16.0, 9.0), 0.7));
@@ -327,6 +336,7 @@ fn what_cannot_be_drawn_is_refused() {
             closed: false,
             width_mm: 0.35,
             pattern: None,
+            layer: None,
         }],
     );
     // An ellipse draws, as cubics (A3b).
@@ -466,7 +476,7 @@ fn above_1200_dpi_a_coarser_pictures_pixels_are_copied() {
 fn black_and_white_dithers_pictures_and_keeps_lines_solid() {
     // 16 × 16 pixels at 254 dpi, from column 8 and row 8.
     let grey = picture(3, p(0.8, 7.6), p(2.4, 9.2), 1.0);
-    let line = Item::Stroke { path: vec![line(p(0.0, 8.0), p(20.0, 8.0))], closed: false, width_mm: 0.2, pattern: None };
+    let line = Item::Stroke { path: vec![line(p(0.0, 8.0), p(20.0, 8.0))], closed: false, width_mm: 0.2, pattern: None, layer: None };
     let sheet = scene(p(20.0, 10.0), vec![grey, line]);
     let options = PngOptions { dpi: 254.0, colour: PngColour::BlackWhite };
     let prepared = sheet.prepare().unwrap();
@@ -539,8 +549,10 @@ fn svg_dashes(dash: f64, gap: f64, offset: f64, length: f64) -> Vec<(f64, f64)> 
 fn a_dashed_line_has_the_svgs_dashes_to_the_pixel() {
     for (phase_mm, count) in [(0.0, 19), (0.5, 20), (4.5, 19)] {
         let pattern = Some(Dashes { lengths_mm: vec![4.2, 1.05], phase_mm });
-        let sheet =
-            scene(p(110.0, 20.0), vec![Item::Stroke { path: vec![line(p(5.0, 10.0), p(105.0, 10.0))], closed: false, width_mm: 1.0, pattern }]);
+        let sheet = scene(
+            p(110.0, 20.0),
+            vec![Item::Stroke { path: vec![line(p(5.0, 10.0), p(105.0, 10.0))], closed: false, width_mm: 1.0, pattern, layer: None }],
+        );
         let (text, _) = crate::paper::paper_svg(&sheet.prepare().unwrap(), &NoPictures, 300.0).unwrap();
         let text = String::from_utf8(text).unwrap();
         let number = |name: &str| text.split(&format!("{name}=\"")).nth(1).map(|t| t.split('"').next().unwrap().to_string());
@@ -573,6 +585,7 @@ fn a_black_and_white_pixel_floor_keeps_the_hidden_lines_paper_gaps() {
             closed: false,
             width_mm: 0.25,
             pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 0.0 }),
+            layer: None,
         }],
     );
     for dpi in [30.48, 254.0] {
@@ -598,7 +611,7 @@ fn a_black_and_white_pixel_floor_keeps_the_hidden_lines_paper_gaps() {
 fn a_closed_strokes_dashes_run_round_its_corners() {
     let pattern = Some(Dashes { lengths_mm: vec![6.0, 2.0], phase_mm: 0.0 });
     let square = rectangle(p(5.0, 5.0), p(15.0, 15.0)).segs;
-    let sheet = scene(p(20.0, 20.0), vec![Item::Stroke { path: square, closed: true, width_mm: 0.5, pattern }]);
+    let sheet = scene(p(20.0, 20.0), vec![Item::Stroke { path: square, closed: true, width_mm: 0.5, pattern, layer: None }]);
     let image = image(&sheet, AT_254);
     // Pixel centres at (x, y) mm from the lower-left corner.
     let dark = |x: f64, y: f64| image.at((x * 10.0) as usize, ((20.0 - y) * 10.0) as usize)[0] < 128;
@@ -855,7 +868,13 @@ fn one_prepared_scene_keeps_paper_lengths_and_fixed_pens_in_svg_and_png() {
         [0.5, 1.0, 2.0]
             .into_iter()
             .zip([15.0, 40.0, 65.0])
-            .map(|(scale, y)| Item::Stroke { path: vec![line(p(10.0, y), p(10.0 + 40.0 * scale, y))], closed: false, width_mm: 0.4, pattern: None })
+            .map(|(scale, y)| Item::Stroke {
+                path: vec![line(p(10.0, y), p(10.0 + 40.0 * scale, y))],
+                closed: false,
+                width_mm: 0.4,
+                pattern: None,
+                layer: None,
+            })
             .collect(),
     );
     let prepared = sheet.prepare().unwrap();
@@ -898,8 +917,10 @@ fn one_prepared_scene_keeps_paper_lengths_and_fixed_pens_in_svg_and_png() {
 /// SVG's y flip and PNG's top-origin rows agree on a sheet 100.8 pixels high at 254 dpi.
 #[test]
 fn svg_and_png_share_the_paper_origin_on_a_fractional_pixel_sheet() {
-    let sheet =
-        scene(p(40.0, 10.08), vec![Item::Stroke { path: vec![line(p(15.0, 2.08), p(15.0, 8.08))], closed: false, width_mm: 0.4, pattern: None }]);
+    let sheet = scene(
+        p(40.0, 10.08),
+        vec![Item::Stroke { path: vec![line(p(15.0, 2.08), p(15.0, 8.08))], closed: false, width_mm: 0.4, pattern: None, layer: None }],
+    );
     let prepared = sheet.prepare().unwrap();
     let (svg, _) = crate::paper::paper_svg(&prepared, &NoPictures, 300.0).unwrap();
     let xml = std::str::from_utf8(&svg).unwrap();

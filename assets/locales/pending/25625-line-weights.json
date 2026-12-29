@@ -2,7 +2,6 @@
   "en": {
     "cmd.drawing_sketch_line_weight": "Sketch Line Weight",
     "ui.drawing_settings.layer_centre": "Centre lines",
-    "ui.drawing_settings.layer_dimension": "Dimensions and notes",
     "ui.drawing_settings.layer_hatching": "Hatching",
     "ui.drawing_settings.layer_hidden": "Hidden edges",
     "ui.drawing_settings.layer_section_line": "Section lines",
@@ -11,13 +10,11 @@
     "ui.drawing_settings.layer_tangent": "Tangent edges",
     "ui.drawing_settings.layer_visible": "Visible edges",
     "ui.drawing_settings.line_weight_hint": "{width} (line group)",
-    "ui.drawing_settings.line_weights": "Line weights",
     "ui.drawing_settings.line_weights_help": "A width for each kind of line, in mm or inches (0.014 in), drawn on the sheet and in every export. Leave one empty to use the line group's. Cut outlines draw only with a width of their own. A template keeps them."
   },
   "de": {
     "cmd.drawing_sketch_line_weight": "Linienstärke der Skizze",
     "ui.drawing_settings.layer_centre": "Mittellinien",
-    "ui.drawing_settings.layer_dimension": "Maße und Notizen",
     "ui.drawing_settings.layer_hatching": "Schraffur",
     "ui.drawing_settings.layer_hidden": "Verdeckte Kanten",
     "ui.drawing_settings.layer_section_line": "Schnittlinien",
@@ -26,13 +23,11 @@
     "ui.drawing_settings.layer_tangent": "Tangentiale Kanten",
     "ui.drawing_settings.layer_visible": "Sichtbare Kanten",
     "ui.drawing_settings.line_weight_hint": "{width} (Liniengruppe)",
-    "ui.drawing_settings.line_weights": "Linienstärken",
     "ui.drawing_settings.line_weights_help": "Eine Breite für jede Linienart, in mm oder Zoll (0.014 in), auf dem Blatt und in jedem Export. Leer lassen, um die der Liniengruppe zu verwenden. Schnittkonturen werden nur mit eigener Breite gezeichnet. Eine Vorlage behält sie."
   },
   "ar": {
     "cmd.drawing_sketch_line_weight": "سُمك خطوط الرسم",
     "ui.drawing_settings.layer_centre": "خطوط المحاور",
-    "ui.drawing_settings.layer_dimension": "الأبعاد والملاحظات",
     "ui.drawing_settings.layer_hatching": "التهشير",
     "ui.drawing_settings.layer_hidden": "الحواف المخفية",
     "ui.drawing_settings.layer_section_line": "خطوط المقطع",
@@ -41,13 +36,11 @@
     "ui.drawing_settings.layer_tangent": "الحواف المماسية",
     "ui.drawing_settings.layer_visible": "الحواف المرئية",
     "ui.drawing_settings.line_weight_hint": "{width} (مجموعة الخطوط)",
-    "ui.drawing_settings.line_weights": "سُمك الخطوط",
     "ui.drawing_settings.line_weights_help": "عرض لكل نوع من الخطوط، بالمليمتر أو بالبوصة (0.014 in)، يُرسم على الورقة وفي كل تصدير. اتركه فارغًا لاستخدام عرض مجموعة الخطوط. لا تُرسم حدود القطع إلا بعرض خاص بها. يحتفظ القالب بها."
   },
   "he": {
     "cmd.drawing_sketch_line_weight": "עובי קווי סקיצה",
     "ui.drawing_settings.layer_centre": "קווי מרכז",
-    "ui.drawing_settings.layer_dimension": "מידות והערות",
     "ui.drawing_settings.layer_hatching": "קווקוו",
     "ui.drawing_settings.layer_hidden": "מקצועות נסתרים",
     "ui.drawing_settings.layer_section_line": "קווי חתך",
@@ -56,13 +49,11 @@
     "ui.drawing_settings.layer_tangent": "קצוות משיקים",
     "ui.drawing_settings.layer_visible": "קצוות גלויים",
     "ui.drawing_settings.line_weight_hint": "{width} (קבוצת קווים)",
-    "ui.drawing_settings.line_weights": "עובי קווים",
     "ui.drawing_settings.line_weights_help": "עובי לכל סוג קו, במ\"מ או באינצ'ים (0.014 in), בגיליון ובכל ייצוא. השאירו ריק כדי להשתמש בעובי של קבוצת הקווים. מתארי חתך מצוירים רק עם עובי משלהם. תבנית שומרת אותם."
   },
   "ja": {
     "cmd.drawing_sketch_line_weight": "スケッチの線の太さ",
     "ui.drawing_settings.layer_centre": "中心線",
-    "ui.drawing_settings.layer_dimension": "寸法と注記",
     "ui.drawing_settings.layer_hatching": "ハッチング",
     "ui.drawing_settings.layer_hidden": "隠線",
     "ui.drawing_settings.layer_section_line": "切断線",
@@ -71,13 +62,11 @@
     "ui.drawing_settings.layer_tangent": "接線エッジ",
     "ui.drawing_settings.layer_visible": "可視エッジ",
     "ui.drawing_settings.line_weight_hint": "{width}（線グループ）",
-    "ui.drawing_settings.line_weights": "線の太さ",
     "ui.drawing_settings.line_weights_help": "線の種類ごとの太さを mm またはインチ（0.014 in）で指定します。シートとすべてのエクスポートに反映されます。空欄にすると線グループの太さを使います。切断面の輪郭は独自の太さがあるときだけ描かれます。テンプレートに保存されます。"
   },
   "ko": {
     "cmd.drawing_sketch_line_weight": "스케치 선 굵기",
     "ui.drawing_settings.layer_centre": "중심선",
-    "ui.drawing_settings.layer_dimension": "치수와 주석",
     "ui.drawing_settings.layer_hatching": "해칭",
     "ui.drawing_settings.layer_hidden": "숨겨진 모서리",
     "ui.drawing_settings.layer_section_line": "단면선",
@@ -86,13 +75,11 @@
     "ui.drawing_settings.layer_tangent": "접선 모서리",
     "ui.drawing_settings.layer_visible": "보이는 모서리",
     "ui.drawing_settings.line_weight_hint": "{width} (선 그룹)",
-    "ui.drawing_settings.line_weights": "선 굵기",
     "ui.drawing_settings.line_weights_help": "선 종류마다 굵기를 mm 또는 인치(0.014 in)로 정합니다. 시트와 모든 내보내기에 적용됩니다. 비워 두면 선 그룹의 굵기를 씁니다. 절단면 윤곽은 자체 굵기가 있을 때만 그립니다. 템플릿에 저장됩니다."
   },
   "vi": {
     "cmd.drawing_sketch_line_weight": "Độ dày nét phác thảo",
     "ui.drawing_settings.layer_centre": "Nét tâm",
-    "ui.drawing_settings.layer_dimension": "Kích thước và ghi chú",
     "ui.drawing_settings.layer_hatching": "Gạch mặt cắt",
     "ui.drawing_settings.layer_hidden": "Nét khuất",
     "ui.drawing_settings.layer_section_line": "Nét cắt",
@@ -101,13 +88,11 @@
     "ui.drawing_settings.layer_tangent": "Cạnh tiếp tuyến",
     "ui.drawing_settings.layer_visible": "Cạnh thấy",
     "ui.drawing_settings.line_weight_hint": "{width} (nhóm nét)",
-    "ui.drawing_settings.line_weights": "Độ dày nét",
     "ui.drawing_settings.line_weights_help": "Độ dày cho từng loại nét, theo mm hoặc inch (0.014 in), áp dụng trên tờ và mọi bản xuất. Để trống để dùng độ dày của nhóm nét. Đường bao mặt cắt chỉ được vẽ khi có độ dày riêng. Mẫu sẽ giữ lại các giá trị này."
   },
   "zh": {
     "cmd.drawing_sketch_line_weight": "草图线宽",
     "ui.drawing_settings.layer_centre": "中心线",
-    "ui.drawing_settings.layer_dimension": "尺寸和注释",
     "ui.drawing_settings.layer_hatching": "剖面线",
     "ui.drawing_settings.layer_hidden": "隐藏线",
     "ui.drawing_settings.layer_section_line": "剖切线",
@@ -116,7 +101,6 @@
     "ui.drawing_settings.layer_tangent": "相切边",
     "ui.drawing_settings.layer_visible": "可见边",
     "ui.drawing_settings.line_weight_hint": "{width}（线宽组）",
-    "ui.drawing_settings.line_weights": "线宽",
     "ui.drawing_settings.line_weights_help": "为每种线指定宽度，单位为 mm 或英寸（0.014 in），用于图纸和所有导出。留空则使用线宽组的宽度。剖切面轮廓只有设置了自己的宽度时才会绘制。模板会保存这些设置。"
   }
 }

@@ -15,7 +15,7 @@ fn line(a: Vec2, b: Vec2) -> Seg2 {
 }
 
 fn stroke(path: Vec<Seg2>, closed: bool, width_mm: f64) -> Item {
-    Item::Stroke { path, closed, width_mm, pattern: None }
+    Item::Stroke { path, closed, width_mm, pattern: None, layer: None }
 }
 
 fn fill(outer: Loop2, holes: Vec<Loop2>) -> Item {
@@ -373,7 +373,7 @@ fn a_scene_on_the_grid_keeps_y_up_and_leaves_the_closing_line_to_the_writer() {
     assert_eq!(on.size, g(420, 297));
     let group = &on.groups[0];
     assert_eq!((group.object, group.kind, group.items.len()), (1, ObjectKind::DrawingBorder, 3));
-    let GridItem::Stroke { width, path, dashes: None } = &group.items[0] else { panic!("{:?}", group.items[0]) };
+    let GridItem::Stroke { width, path, dashes: None, .. } = &group.items[0] else { panic!("{:?}", group.items[0]) };
     assert_eq!(*width, 700_000);
     let lines = |points: &[GridPoint]| points.iter().map(|&to| Piece::Line { to }).collect::<Vec<_>>();
     assert_eq!(*path, GridPath { start: g(20, 10), pieces: lines(&[g(410, 10), g(410, 287), g(20, 287)]), closed: true });
@@ -629,7 +629,7 @@ fn a_pictures_own_clip_is_read_written_and_checked() {
 }
 
 fn dashed(path: Vec<Seg2>, closed: bool, lengths_mm: &[f64], phase_mm: f64) -> Scene {
-    sheet(vec![Item::Stroke { path, closed, width_mm: 0.35, pattern: Some(Dashes { lengths_mm: lengths_mm.to_vec(), phase_mm }) }])
+    sheet(vec![Item::Stroke { path, closed, width_mm: 0.35, pattern: Some(Dashes { lengths_mm: lengths_mm.to_vec(), phase_mm }), layer: None }])
 }
 
 /// A pattern has 2 to 12 lengths, an even count, each above 0 and at most 1000 mm; its phase is

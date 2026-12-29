@@ -105,7 +105,7 @@ fn a_chain_line_crosses_on_a_long_dash() {
     assert_eq!(past, Dashes { lengths_mm: quarter, phase_mm: 0.0 });
     let path = vec![Seg2::Line { a: Vec2::new(10.0, 10.0), b: Vec2::new(110.0, 10.0) }];
     for (width_mm, pattern) in [(0.25, past), (0.5, half), (0.25, chain(0.25, 50.0))] {
-        let items = vec![Item::Stroke { path: path.clone(), closed: false, width_mm, pattern: Some(pattern) }];
+        let items = vec![Item::Stroke { path: path.clone(), closed: false, width_mm, pattern: Some(pattern), layer: None }];
         Scene::new(Vec2::new(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items }]).validate().unwrap();
     }
 }

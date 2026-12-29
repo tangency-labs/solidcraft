@@ -16,7 +16,7 @@ fn scene(size: Vec2, items: Vec<Item>) -> Scene {
 }
 
 fn stroke(path: Vec<Seg2>, closed: bool, width_mm: f64, pattern: Option<Dashes>) -> Item {
-    Item::Stroke { path, closed, width_mm, pattern }
+    Item::Stroke { path, closed, width_mm, pattern, layer: None }
 }
 
 fn pdf(scene: &Scene, options: &PdfOptions) -> Vec<u8> {
@@ -364,6 +364,68 @@ fn strokes_and_fills_are_painted_as_the_other_writers_paint_them() {
     assert_eq!(set, [("w", &[0.35][..]), ("d", &[3.85, 1.4, 0.325][..]), ("w", &[0.7][..]), ("d", &[0.0][..])], "{content}");
     let paints: Vec<&str> = ops.iter().map(|(op, _)| op.as_str()).filter(|op| ["S", "s", "f*", "h"].contains(op)).collect();
     assert_eq!(paints, ["S", "S", "S", "S", "s", "h", "h", "f*"], "{content}");
+}
+
+/// A drawing's own layer colours (#33220) go over the kinds' in a PDF, an SVG and a PNG: by the layer a
+/// stroke names, else by its kind. A layer without one keeps its kind's colour, and with no colours
+/// every file is the one the kinds alone write.
+#[test]
+fn a_layers_own_colour_goes_over_its_kinds() {
+    use crate::paper::{NoPictures, PngColour, PngOptions, paper_png_with, paper_svg_on};
+    use solidcraft_geom::paper::line::{Layer, LayerColours, Pen};
+    let line = |y: f64, pattern: Option<Dashes>, layer: Option<Layer>| Item::Stroke {
+        path: vec![Seg2::Line { a: p(10.0, y), b: p(100.0, y) }],
+        closed: false,
+        width_mm: 0.35,
+        pattern,
+        layer,
+    };
+    let dashed = Some(Dashes { lengths_mm: vec![4.2, 1.05], phase_mm: 0.0 });
+    let groups = vec![
+        Group {
+            object: 1,
+            kind: ObjectKind::View,
+            items: vec![line(10.0, None, None), line(20.0, dashed, None), line(30.0, None, Some(Layer::Pen(Pen::Hatching)))],
+        },
+        Group { object: 2, kind: ObjectKind::Dimension, items: vec![line(40.0, None, None)] },
+        Group { object: 3, kind: ObjectKind::DrawingBorder, items: vec![line(50.0, None, None)] },
+    ];
+    let sheet = Scene::new(p(210.0, 297.0), groups).prepare().unwrap();
+    let mut own = LayerColours::default();
+    let kinds = Lines::Kinds(SheetLines::LIGHT);
+    let svg = |lines| String::from_utf8(paper_svg_on(&sheet, None, lines, &NoPictures, 300.0).unwrap().0).unwrap();
+    let pdf = |lines| paper_pdf_pages_with(std::slice::from_ref(&sheet), &NONE, lines, None).unwrap().0;
+    let png = |lines| {
+        let mut out = Vec::new();
+        paper_png_with(&sheet, PngOptions { dpi: 60.0, colour: PngColour::Rgb }, lines, &NoPictures, &mut out).unwrap();
+        out
+    };
+    let none = Lines::Layers(SheetLines::LIGHT, own);
+    assert!(svg(none) == svg(kinds) && pdf(none) == pdf(kinds) && png(none) == png(kinds), "no colours, the same files");
+
+    let set = [
+        (Layer::Pen(Pen::Visible), [200, 0, 0]),
+        (Layer::Pen(Pen::Hatching), [0, 200, 0]),
+        (Layer::Pen(Pen::Dimension), [0, 0, 200]),
+        (Layer::TitleBlock, [200, 0, 200]),
+    ];
+    for (layer, rgb) in set {
+        own.set(layer, Some(rgb));
+    }
+    let layers = Lines::Layers(SheetLines::LIGHT, own);
+    let written = svg(layers);
+    let hex = |[r, g, b]: [u8; 3]| format!("#{r:02X}{g:02X}{b:02X}");
+    for (layer, rgb) in set {
+        assert_eq!(written.matches(&hex(rgb)).count(), 1, "{layer:?}: {written}");
+    }
+    assert_eq!(written.matches(&hex(SheetLines::LIGHT.hidden)).count(), 1, "the hidden line keeps its kind's: {written}");
+    let stroked: Vec<_> = ops(&content(&pdf(layers))).into_iter().filter(|(op, _)| op == "RG").map(|(_, n)| n).collect();
+    let want = [[200, 0, 0], SheetLines::LIGHT.hidden, [0, 200, 0], [0, 0, 200], [200, 0, 200]];
+    assert_eq!(stroked.len(), want.len(), "{stroked:?}");
+    for (n, rgb) in stroked.iter().zip(want) {
+        assert!(n.iter().zip(rgb).all(|(a, b)| (a - f64::from(b) / 255.0).abs() < 1e-3), "{n:?} is not {rgb:?}");
+    }
+    assert!(png(layers) != png(kinds));
 }
 
 /// Each kind of line is stroked in its colour on white paper, and back in black after it (#18989);

@@ -791,6 +791,7 @@ fn circle_group(id: u64, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], overs
         closed: false,
         width_mm: d,
         pattern: Some(chain(radius * std::f64::consts::PI, line_group, iso)),
+        layer: None,
     });
     let items = round.into_iter().chain(lines.into_iter().map(|line| stroke(line, pens, iso))).collect();
     Ok(Group { object: id, kind: ObjectKind::CentreLine, items })
@@ -807,7 +808,7 @@ pub(super) fn bolt_circle_group(id: u64, centre: Vec2, radius: f64, line_group: 
     if centre.is_finite() && radius.is_finite() && radius > 0.0 {
         for start in [0.0, PI] {
             let arc = solidcraft_kernel::api::record::Seg2::Arc { center: centre, radius, start, sweep: PI };
-            items.push(Item::Stroke { path: vec![arc], closed: false, width_mm: d, pattern: Some(chain(radius * PI, line_group, iso)) });
+            items.push(Item::Stroke { path: vec![arc], closed: false, width_mm: d, pattern: Some(chain(radius * PI, line_group, iso)), layer: None });
         }
     }
     Group { object: id, kind: ObjectKind::CentreMark, items }
@@ -817,7 +818,7 @@ pub(super) fn stroke(line: cad_values::Seg2, pens: Pens, iso: bool) -> Item {
     let (a, b) = (line.start(), line.end());
     let length = solidcraft_feature_drawing::ops::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
     let (d, line_group) = (pens.width_mm(Pen::Centre), pens.group);
-    Item::Stroke { path: vec![line], closed: false, width_mm: d, pattern: Some(chain(length, line_group, iso)) }
+    Item::Stroke { path: vec![line], closed: false, width_mm: d, pattern: Some(chain(length, line_group, iso)), layer: None }
 }
 
 /// The chain line's dashes, with a long dash centred on the path's midpoint.
@@ -836,14 +837,14 @@ pub(super) fn cut_gaps(mut group: Group, gaps: &mut drawing_centre_mark::GapCutt
     let mut items = Vec::new();
     for item in group.items {
         match item {
-            Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern) } if path.len() == 1 => {
+            Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern), layer } if path.len() == 1 => {
                 let pieces = match path.first().copied() {
                     Some(solidcraft_kernel::api::record::Seg2::Line { a, b }) => gaps.cut(a, b).map_err(|e| e.to_string())?,
                     Some(solidcraft_kernel::api::record::Seg2::Arc { center, radius, start, sweep }) => {
                         gaps.cut_arc(center, radius, start, sweep).map_err(|e| e.to_string())?
                     }
                     _ => {
-                        items.push(Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern) });
+                        items.push(Item::Stroke { path, closed: false, width_mm, pattern: Some(pattern), layer });
                         continue;
                     }
                 };
@@ -854,6 +855,7 @@ pub(super) fn cut_gaps(mut group: Group, gaps: &mut drawing_centre_mark::GapCutt
                         closed: false,
                         width_mm,
                         pattern: Some(Dashes { lengths_mm: pattern.lengths_mm.clone(), phase_mm: (pattern.phase_mm + from).rem_euclid(period) }),
+                        layer,
                     });
                 }
             }

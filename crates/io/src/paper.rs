@@ -4,6 +4,7 @@
 use std::fmt::Write;
 
 pub use solidcraft_color::SheetLines;
+use solidcraft_geom::paper::line::{Layer, LayerColours, Pen};
 use solidcraft_geom::paper::{Grid, GridItem, Item, ObjectKind};
 
 use crate::{IoError, Result};
@@ -157,12 +158,117 @@ pub fn line_role(kind: ObjectKind, shape: Shape) -> LineRole {
     }
 }
 
+/// The layer of a `shape` in a group of `kind`, whose colour a drawing may set (#33220): the one its
+/// stroke is `on`, else what the kind and the dashes say. None for what no layer holds: pictures
+/// and an export's stamp. Every kind is named, as in
+/// [`line_role`].
+pub fn layer(kind: ObjectKind, shape: Shape, on: Option<Layer>) -> Option<Layer> {
+    if on.is_some() {
+        return on;
+    }
+    let dashed = |lengths| if dashed_role(lengths) == LineRole::Hidden { Pen::Hidden } else { Pen::Centre };
+    let pen = match (kind, shape) {
+        (_, Shape::Picture) => return None,
+        (ObjectKind::SheetImage | ObjectKind::Provenance, _) => return None,
+        (ObjectKind::DrawingBorder | ObjectKind::SheetBorder | ObjectKind::TitleBlock, _) => return Some(Layer::TitleBlock),
+        (ObjectKind::PartsList | ObjectKind::RevisionTable, _) => return Some(Layer::Table),
+        (ObjectKind::Fill, _) => return Some(Layer::SketchFill),
+        (_, Shape::Text) => return Some(Layer::Text),
+        (ObjectKind::View, Shape::Stroke { dashes }) => dashes.map_or(Pen::Visible, dashed),
+        // A cut face too thin to hatch, painted solid.
+        (ObjectKind::View, Shape::Fill) => Pen::Hatching,
+        (ObjectKind::Dimension, _) => Pen::Dimension,
+        (ObjectKind::Note | ObjectKind::Balloon | ObjectKind::RevisionTag, _) => return Some(Layer::Notes),
+        (ObjectKind::FeatureFrame | ObjectKind::DatumFeature | ObjectKind::WeldAnnotation | ObjectKind::PlacedSymbol, _) => {
+            return Some(Layer::Symbol);
+        }
+        (ObjectKind::CentreMark | ObjectKind::CentreLine, _) => Pen::Centre,
+        // A cutting line is a chain line with arrowheads; a detail's outline is solid.
+        (ObjectKind::ViewLabel, Shape::Stroke { dashes: None }) => Pen::Dimension,
+        (ObjectKind::ViewLabel, _) => Pen::SectionLine,
+        (ObjectKind::Sketch, Shape::Stroke { dashes: Some(lengths) }) => dashed(lengths),
+        (ObjectKind::Sketch, _) => Pen::Sketch,
+    };
+    Some(Layer::Pen(pen))
+}
+
+/// What a mark is coloured by: its layer, for the drawing's own colour, and its role, for the colour it
+/// has without one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkInk {
+    pub role: LineRole,
+    pub layer: Option<Layer>,
+}
+
+impl From<Layer> for MarkInk {
+    /// What a layer's own marks are coloured by, for a sample of its colour.
+    fn from(layer: Layer) -> MarkInk {
+        let role = match layer {
+            Layer::Pen(Pen::Hidden) => LineRole::Hidden,
+            Layer::Pen(Pen::Centre) => LineRole::Centre,
+            Layer::Pen(Pen::Dimension) | Layer::Notes => LineRole::Line,
+            Layer::Pen(Pen::Visible | Pen::Tangent | Pen::SectionLine | Pen::Hatching | Pen::SectionOutline | Pen::Sketch)
+            | Layer::Thread
+            | Layer::Reference
+            | Layer::SketchFill
+            | Layer::TitleBlock
+            | Layer::Table => LineRole::Ink,
+            // Its weld symbols and frames; a placed symbol is ink.
+            Layer::Symbol => LineRole::Line,
+            Layer::Text => LineRole::Text,
+        };
+        MarkInk { role, layer: Some(layer) }
+    }
+}
+
+impl MarkInk {
+    /// A mark of `shape` in a group of `kind`, `on` the layer its stroke names, when it names one. A sketch's
+    /// line put on another layer has that layer's role too, so it looks as that layer's lines do.
+    pub fn new(kind: ObjectKind, shape: Shape, on: Option<Layer>) -> MarkInk {
+        let role = match (kind, on) {
+            (ObjectKind::Sketch, Some(Layer::Pen(Pen::Hidden))) => LineRole::Hidden,
+            (ObjectKind::Sketch, Some(Layer::Pen(Pen::Centre))) => LineRole::Centre,
+            (ObjectKind::Sketch, Some(Layer::Pen(Pen::Dimension))) => LineRole::Line,
+            _ => line_role(kind, shape),
+        };
+        MarkInk { role, layer: layer(kind, shape, on) }
+    }
+
+    /// `item`'s in a group of `kind`.
+    pub fn of(kind: ObjectKind, item: &Item) -> MarkInk {
+        let on = if let Item::Stroke { layer, .. } = item { *layer } else { None };
+        MarkInk::new(kind, item.into(), on)
+    }
+
+    /// `item`'s in a group of `kind`, on the grid.
+    fn on_grid(kind: ObjectKind, item: &GridItem) -> MarkInk {
+        let on = if let GridItem::Stroke { layer, .. } = item { *layer } else { None };
+        MarkInk::new(kind, item.into(), on)
+    }
+}
+
+/// The colours a writer draws in on white paper: `None` stands for the ink.
+#[derive(Clone, Copy, Debug)]
+struct WhiteInks {
+    lines: SheetLines,
+    own: LayerColours,
+}
+
+impl WhiteInks {
+    /// The colour of `ink`, the drawing's own for its layer over its role's; none for the sheet's ink.
+    fn colour(&self, ink: MarkInk) -> Option<[u8; 3]> {
+        ink.layer.and_then(|layer| self.own.get(layer)).or_else(|| ink.role.colour(None, self.lines.all().map(Some)))
+    }
+}
+
 /// How a sheet file colours its lines on white paper. On a blue paper, and in a grey or black and
 /// white PNG, every mark is the one ink either way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lines {
     /// Each kind of line in its colour in this set: [`SheetLines::LIGHT`], or a person's own.
     Kinds(SheetLines),
+    /// As `Kinds`, with the colours the drawing sets for its layers over them (#33220).
+    Layers(SheetLines, LayerColours),
     /// Every mark in black.
     Black,
 }
@@ -176,9 +282,10 @@ impl Default for Lines {
 
 impl Lines {
     /// The colours a writer draws each kind of line in on white paper, or `None` for one ink.
-    fn on_white(self) -> Option<[[u8; 3]; 4]> {
+    fn on_white(self) -> Option<WhiteInks> {
         match self {
-            Lines::Kinds(set) => Some(set.all()),
+            Lines::Kinds(lines) => Some(WhiteInks { lines, own: LayerColours::default() }),
+            Lines::Layers(lines, own) => Some(WhiteInks { lines, own }),
             Lines::Black => None,
         }
     }

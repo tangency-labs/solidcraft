@@ -255,6 +255,10 @@ pub enum Item {
         width_mm: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pattern: Option<Dashes>,
+        /// The layer whose colour it takes (#33220), where its group's kind and its dashes don't
+        /// say: a tangent edge or a hatch line in a view, or a sketch's line put on another layer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<line::Layer>,
     },
     /// A region painted solid.
     Fill { region: Region2 },
@@ -523,7 +527,7 @@ impl Scene {
         require([x, y].into_iter().all(|side| side > 0.0 && side <= MAX_SIDE_MM), "each side of the sheet is above 0 and at most 5000 mm")?;
         for item in self.groups.iter().flat_map(|g| &g.items) {
             match item {
-                Item::Stroke { path, closed, width_mm, pattern } => {
+                Item::Stroke { path, closed, width_mm, pattern, .. } => {
                     require(*width_mm > 0.0 && *width_mm <= MAX_LINE_MM, "a line is above 0 and at most 10 mm wide")?;
                     check_path(path, *closed)?;
                     if let Some(dashes) = pattern {

@@ -67,7 +67,7 @@ use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::paper::annotate::EndStyle;
-use solidcraft_geom::paper::line::{LineGroup, LineWeights, Pens};
+use solidcraft_geom::paper::line::{LayerColours, LineGroup, LineWeights, Pens};
 use solidcraft_geom::revision::{RevisionRecord, Tag};
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
 
@@ -235,6 +235,11 @@ pub struct Drawing {
     /// them into every drawing made from it.
     #[serde(default, skip_serializing_if = "LineWeights::is_empty")]
     pub line_weights: LineWeights,
+    /// The colours it sets by layer (#33220), over a person's own and SolidCraft's, on the sheet page
+    /// and in a file that shows its kinds of line in colour. Saved only when it sets one, so a template
+    /// carries them into every drawing made from it.
+    #[serde(default, skip_serializing_if = "LayerColours::is_empty")]
+    pub line_colours: LayerColours,
     /// The height of a dimension's capitals on paper, in millimetres, unless the dimension sets its
     /// own ([`dimension::Dimension::text_height`]); a note's height is its own ([`note::Note::cap_mm`]).
     /// Always written, so a later default can't change an old drawing.
@@ -367,6 +372,7 @@ const RECORD_FIELDS: &[&str] = &[
     "font",
     "line_group",
     "line_weights",
+    "line_colours",
     "text_height",
     "tangent_edges",
     "centre_style",
@@ -711,6 +717,7 @@ impl Drawing {
             font: String::new(),
             line_group: LineGroup::DEFAULT,
             line_weights: LineWeights::default(),
+            line_colours: LayerColours::default(),
             text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
             centre_style: None,
@@ -1694,6 +1701,8 @@ struct DrawingWire<'a> {
     line_group: LineGroup,
     #[serde(default)]
     line_weights: LineWeights,
+    #[serde(default)]
+    line_colours: LayerColours,
     #[serde(default = "default_text_mm")]
     text_height: f64,
     #[serde(default)]
@@ -1781,6 +1790,7 @@ impl DrawingWire<'_> {
             font: self.font,
             line_group: self.line_group,
             line_weights: self.line_weights,
+            line_colours: self.line_colours,
             text_height: self.text_height,
             tangent_edges: self.tangent_edges,
             centre_style: self.centre_style,

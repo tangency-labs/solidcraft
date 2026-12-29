@@ -43,7 +43,7 @@ fn hidden_dashes_are_12_and_3_line_widths_in_any_group() {
 fn every_kind_is_a_stroke_the_scene_takes() {
     let path = vec![Seg2::Line { a: Vec2::new(10.0, 10.0), b: Vec2::new(1180.0, 830.0) }];
     for group in GROUPS {
-        let items = KINDS.map(|kind| Item::Stroke { path: path.clone(), closed: false, width_mm: kind.width_mm(group), pattern: None });
+        let items = KINDS.map(|kind| Item::Stroke { path: path.clone(), closed: false, width_mm: kind.width_mm(group), pattern: None, layer: None });
         let scene = Scene::new(Vec2::new(1189.0, 841.0), vec![Group { object: 1, kind: ObjectKind::View, items: items.to_vec() }]);
         scene.validate().unwrap_or_else(|e| panic!("{group:?}: {e}"));
     }
@@ -130,4 +130,26 @@ fn a_lines_choice_is_a_layer_or_a_width() {
     assert_eq!(serde_json::to_value(LineChoice::parse("section_line").unwrap()).unwrap(), serde_json::json!("section_line"));
     assert_eq!(serde_json::to_value(LineChoice::parse("0.25 mm").unwrap()).unwrap(), serde_json::json!(0.25));
     assert_eq!(serde_json::from_value::<LineChoice>(serde_json::json!(0.25)).unwrap(), LineChoice::Width(Weight::mm(0.25).unwrap()));
+}
+
+/// Colours are saved by layer name, only the layers set (#33220); a name that is no layer and a value
+/// that is no colour are refused, and a colour taken off leaves nothing behind.
+#[test]
+fn layer_colours_are_saved_by_name() {
+    let mut colours = LayerColours::default();
+    assert!(colours.is_empty() && serde_json::to_value(colours).unwrap() == serde_json::json!({}));
+    for (i, layer) in Layer::ALL.into_iter().enumerate() {
+        assert_eq!((layer.index(), Layer::named(layer.name())), (i, Some(layer)));
+        colours.set(layer, Some([i as u8, 2, 3]));
+    }
+    let saved = serde_json::to_value(colours).unwrap();
+    assert_eq!((&saved["visible"], &saved["title_block"]), (&serde_json::json!([0, 2, 3]), &serde_json::json!([15, 2, 3])));
+    assert_eq!(serde_json::from_value::<LayerColours>(saved).unwrap(), colours);
+    for layer in Layer::ALL {
+        colours.set(layer, None);
+    }
+    assert_eq!(colours, LayerColours::default());
+    for bad in [serde_json::json!({"border": [0, 0, 0]}), serde_json::json!({"text": [0, 0, 256]}), serde_json::json!({"text": "red"})] {
+        assert!(serde_json::from_value::<LayerColours>(bad.clone()).is_err(), "{bad}");
+    }
 }

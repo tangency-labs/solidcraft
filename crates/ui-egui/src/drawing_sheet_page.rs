@@ -46,12 +46,13 @@ use cad_values::{Loop2, Region2, Seg2, Vec2};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::drawing_scene::{self, SheetObject, SheetPicture, Status};
+use solidcraft_engine::geom::paper::line::{Layer, LayerColours};
 use solidcraft_engine::geom::paper::text::TextRun;
 use solidcraft_engine::geom::paper::{Clip, Dashes, Group, Item, ObjectKind, Prepared, Scene};
 use solidcraft_engine::geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::geom::{Aabb2, Region2Geom, Seg2Geom};
-use solidcraft_engine::io::paper::{LineRole, SheetLines, line_role};
+use solidcraft_engine::io::paper::{MarkInk, SheetLines};
 use solidcraft_engine::schema::drawing_export::LineColours;
 use solidcraft_viewport::Camera;
 
@@ -250,16 +251,57 @@ pub fn stage_and_paper(paper: Color32, backdrop: Color32) -> (Color32, Color32) 
     }
 }
 
-/// The stage and paper the page draws on, now, and the colours it draws each kind of line in: ink,
-/// hidden, centre, line and text ([`Marks::paint`]).
-pub fn sheet_colours(app: &SolveApp) -> (Color32, Color32, [Color32; 5]) {
+/// The colours the page draws its marks in ([`Marks::paint`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SheetInks {
+    /// The sheet's ink, then each kind of line's: hidden, centre, line and text.
+    pub kinds: [Color32; 5],
+    /// The colours the drawing sets for its layers (#33220), over those of the kinds.
+    own: LayerColours,
+}
+
+impl From<[Color32; 5]> for SheetInks {
+    fn from(kinds: [Color32; 5]) -> Self {
+        SheetInks { kinds, own: LayerColours::default() }
+    }
+}
+
+impl SheetInks {
+    /// The colour of a mark: the drawing's own for its layer, else its role's.
+    pub fn of(&self, mark: MarkInk) -> Color32 {
+        let [ink, hidden, centre, line, text] = self.kinds;
+        let own = mark.layer.and_then(|layer| self.own.get(layer));
+        own.map_or_else(|| mark.role.colour(ink, [hidden, centre, line, text]), crate::theme::model_color)
+    }
+}
+
+/// `own` as shown on `paper`: a colour too close to a dark paper to be seen is left out, so its layer
+/// keeps the kind's colour there. A black line chosen for print still shows on the dark sheet.
+fn seen_on(own: LayerColours, paper: Color32) -> LayerColours {
+    let mut seen = own;
+    if lightness(paper) < 0.5 {
+        for layer in Layer::ALL {
+            let hidden = own.get(layer).is_some_and(|rgb| (lightness(crate::theme::model_color(rgb)) - lightness(paper)).abs() < 2.0 * STAND_OFF);
+            if hidden {
+                seen.set(layer, None);
+            }
+        }
+    }
+    seen
+}
+
+/// The stage and paper the page draws on, now, and the colours it draws its marks in. A sheet of one
+/// ink shows no other colour, the drawing's own included.
+pub fn sheet_colours(app: &SolveApp) -> (Color32, Color32, SheetInks) {
     let t = Tokens::get();
     let dark = solidcraft_theme::is_dark();
     let colour = SheetColour::parse(&app.preferences.drawing_sheet_colour).unwrap_or(SheetColour::White);
     let (paper, ink) = colour.paper(&t, dark);
     let (stage, paper) = stage_and_paper(paper, t.viewport_top);
-    let [hidden, centre, line, text] = line_colours(&app.preferences, &t, colour, dark).unwrap_or([ink; 4]);
-    (stage, paper, [ink, hidden, centre, line, text])
+    let kinds = line_colours(&app.preferences, &t, colour, dark);
+    let [hidden, centre, line, text] = kinds.unwrap_or([ink; 4]);
+    let own = app.session.drawing("drawing.inspect").ok().filter(|_| kinds.is_some()).map(|d| seen_on(d.line_colours, paper));
+    (stage, paper, SheetInks { kinds: [ink, hidden, centre, line, text], own: own.unwrap_or_default() })
 }
 
 /// The colours you chose for each kind of line (Preferences › Design › Drawings), as exports and
@@ -1140,8 +1182,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         "sheet_colour": app.preferences.drawing_sheet_colour,
         "stage": hex(stage),
         "paper": hex(paper),
-        "ink": hex(colours[0]),
-        "lines": colours[1..].iter().copied().map(hex).collect::<Vec<_>>(),
+        "ink": hex(colours.kinds[0]),
+        "lines": colours.kinds[1..].iter().copied().map(hex).collect::<Vec<_>>(),
         "generation": view.generation,
         "views": states,
         "waiting_views": undrawn.iter().copied().map(encode).collect::<Vec<_>>(),
@@ -1524,7 +1566,7 @@ struct InkKey {
     /// The objects whose marks are left out ([`Marks::paint_with`]).
     except: Vec<u64>,
     scale: u64,
-    colours: [Color32; 5],
+    colours: SheetInks,
     ppp: u32,
     options: egui::epaint::TessellationOptions,
     tessellated: bool,
@@ -1546,7 +1588,7 @@ const PHASE_STEPS: f32 = 1024.0;
 impl InkKey {
     /// The key of the marks `only` picks less those of `except`, painted by `painter` at `at`'s scale
     /// in `colours`, kept as `kept_as` says.
-    fn new(painter: &egui::Painter, at: &OnScreen, colours: [Color32; 5], ppp: f32, only: Option<Only<'_>>, except: &[u64], kept_as: KeptAs) -> Self {
+    fn new(painter: &egui::Painter, at: &OnScreen, colours: SheetInks, ppp: f32, only: Option<Only<'_>>, except: &[u64], kept_as: KeptAs) -> Self {
         InkKey {
             only: only.map(|only| (only.owners.to_vec(), only.labels.to_vec())),
             except: except.to_vec(),
@@ -1763,22 +1805,21 @@ struct GroupMarks {
     /// A detail view's callout belongs to its parent and stays put when the detail moves.
     callout: bool,
     marks: Vec<Mark>,
-    /// What each mark draws, by index, for its colour (#18989).
-    roles: Vec<LineRole>,
+    /// What each mark is coloured by, by index (#18989, #33220).
+    inks: Vec<MarkInk>,
     /// Reused marks still take the same share of the sheet's point budget.
     points: usize,
 }
 
 impl GroupMarks {
-    /// Each mark with its colour of `colours` (ink, hidden, centre, line, text), by its role (#18989).
-    fn inked(&self, colours: [Color32; 5]) -> impl Iterator<Item = (&Mark, Color32)> {
+    /// Each mark with its colour of `colours`, by its layer and role (#18989, #33220).
+    fn inked(&self, colours: SheetInks) -> impl Iterator<Item = (&Mark, Color32)> {
         self.marks.iter().enumerate().map(move |(index, mark)| (mark, self.ink_of(index, colours)))
     }
 
-    /// The colour of mark `index` of `colours`, by its role.
-    fn ink_of(&self, index: usize, colours: [Color32; 5]) -> Color32 {
-        let [base, hidden, centre, line, text] = colours;
-        self.roles.get(index).map_or(base, |role| role.colour(base, [hidden, centre, line, text]))
+    /// The colour of mark `index` of `colours`.
+    fn ink_of(&self, index: usize, colours: SheetInks) -> Color32 {
+        self.inks.get(index).map_or(colours.kinds[0], |mark| colours.of(*mark))
     }
 }
 
@@ -1964,10 +2005,10 @@ impl Marks {
         self.groups.iter().flat_map(|group| &group.marks)
     }
 
-    /// Every mark, each in its role's colour of `colours` (ink, hidden, centre, line, text):
+    /// Every mark, each in its colour of `colours`:
     /// tessellated once for where the sheet is on screen, then the same meshes each frame until it
     /// moves, zooms or changes ([`Marks::ink`]).
-    fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, colours: [Color32; 5], ppp: f32, pictures: &PictureTextures) {
+    fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, colours: impl Into<SheetInks>, ppp: f32, pictures: &PictureTextures) {
         self.paint_with(painter, at, visible, colours, ppp, pictures, &[], None);
     }
 
@@ -1981,12 +2022,13 @@ impl Marks {
         painter: &egui::Painter,
         at: &OnScreen,
         visible: Aabb2,
-        colours: [Color32; 5],
+        colours: impl Into<SheetInks>,
         ppp: f32,
         pictures: &PictureTextures,
         except: &[u64],
         gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
     ) {
+        let colours = colours.into();
         let Some(mut kept) = (!self.pictured(None)).then(|| self.ink.lock().ok()).flatten() else {
             // Every other object's marks, `except` tested on each group: a drag's few live dimensions cost
             // a comparison or two a group, not a scan of every other owner. No objects, so no view gets a
@@ -2173,7 +2215,7 @@ impl Marks {
         painter: &egui::Painter,
         at: &OnScreen,
         visible: Aabb2,
-        colours: [Color32; 5],
+        colours: SheetInks,
         ppp: f32,
         only: Option<Only<'_>>,
         except: &[u64],
@@ -2234,7 +2276,7 @@ impl Marks {
         ink: &mut KeptInk,
         area: Rect,
         clip: Rect,
-        colours: [Color32; 5],
+        colours: SheetInks,
         ppp: f32,
         options: egui::epaint::TessellationOptions,
     ) -> Vec<MadeRun> {
@@ -2284,7 +2326,7 @@ impl Marks {
         painter: &egui::Painter,
         clip: Rect,
         by: egui::Vec2,
-        colours: [Color32; 5],
+        colours: SheetInks,
         ppp: f32,
         options: egui::epaint::TessellationOptions,
         gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
@@ -2426,7 +2468,7 @@ impl Marks {
         marks: &[(usize, usize)],
         at: &OnScreen,
         visible: Aabb2,
-        colours: [Color32; 5],
+        colours: SheetInks,
         hair: f32,
         dash_budget: &mut usize,
     ) -> (Vec<egui::Shape>, egui::Mesh) {
@@ -2446,11 +2488,12 @@ impl Marks {
         &self,
         at: &OnScreen,
         visible: Aabb2,
-        colours: [Color32; 5],
+        colours: impl Into<SheetInks>,
         ppp: f32,
         only: Option<Only<'_>>,
         skip_callouts: bool,
     ) -> Vec<egui::Shape> {
+        let colours = colours.into();
         let marks: Vec<(usize, usize)> =
             self.picked(only, skip_callouts).flat_map(|(g, group)| (0..group.marks.len()).map(move |index| (g, index))).collect();
         let mut dash_budget = MAX_POINTS;
@@ -2487,9 +2530,9 @@ impl Marks {
         };
         // A hover that came and went shows the highlight kept before it again.
         if let Ok(mut before) = self.lit_before.lock() {
-            reuse_kept(&mut kept, &mut before, &InkKey::new(painter, at, [accent; 5], ppp, Some(only), &[], KeptAs::Shapes));
+            reuse_kept(&mut kept, &mut before, &InkKey::new(painter, at, [accent; 5].into(), ppp, Some(only), &[], KeptAs::Shapes));
         }
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], false, KeptAs::Shapes, None);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5].into(), ppp, Some(only), &[], false, KeptAs::Shapes, None);
         drop(kept);
         self.paint_boxes(painter, at, objects, only, accent);
     }
@@ -2551,8 +2594,9 @@ impl Marks {
         gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
     ) {
         let only = Only { owners, labels };
-        let paint =
-            |kept: &mut Option<KeptInk>| self.paint_kept(kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], true, KeptAs::Picture, gpu);
+        let paint = |kept: &mut Option<KeptInk>| {
+            self.paint_kept(kept, painter, at, visible, [accent; 5].into(), ppp, Some(only), &[], true, KeptAs::Picture, gpu)
+        };
         // Pictures are painted from their textures in their place among the marks, as the sheet's are.
         let kept = !self.pictured(Some(only))
             && match slot.checked_sub(1) {
@@ -2580,7 +2624,7 @@ impl Marks {
             more.truncate(groups.saturating_sub(1));
         }
     }
-    /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`
+    /// Every mark, or with `only` the marks of those objects, each in its colour of `colours`
     /// ([`Marks::paint`]).
     #[allow(clippy::too_many_arguments)]
     fn paint_some(
@@ -2588,13 +2632,14 @@ impl Marks {
         painter: &egui::Painter,
         at: &OnScreen,
         visible: Aabb2,
-        colours: [Color32; 5],
+        colours: impl Into<SheetInks>,
         ppp: f32,
         pictures: &PictureTextures,
         objects: &[SheetObject],
         only: Option<Only<'_>>,
         skip_callouts: bool,
     ) {
+        let colours = colours.into();
         self.paint_some_except(painter, at, visible, colours, ppp, pictures, objects, only, skip_callouts, &[]);
     }
 
@@ -2605,7 +2650,7 @@ impl Marks {
         painter: &egui::Painter,
         at: &OnScreen,
         visible: Aabb2,
-        colours: [Color32; 5],
+        colours: SheetInks,
         ppp: f32,
         pictures: &PictureTextures,
         objects: &[SheetObject],
@@ -2670,7 +2715,7 @@ impl Marks {
         flush(&mut shapes, &mut mesh);
         painter.extend(shapes);
         if let Some(only) = only {
-            self.paint_boxes(painter, at, objects, only, colours[0]);
+            self.paint_boxes(painter, at, objects, only, colours.kinds[0]);
         }
     }
 
@@ -3156,15 +3201,15 @@ fn mark_group(
 ) -> Result<GroupMarks, Fault> {
     let before = *budget;
     let mut marks = Vec::new();
-    let mut roles = Vec::new();
+    let mut inks = Vec::new();
     // A detail view's callout on its parent is the one label group that strokes an outline.
     let callout = group.kind == ObjectKind::ViewLabel && group.items.iter().any(|item| matches!(item, Item::Stroke { .. }));
     if !detail && group.kind == ObjectKind::Fill {
-        return Ok(GroupMarks { owner: group.object, kind: group.kind, callout, marks, roles: Vec::new(), points: 0 });
+        return Ok(GroupMarks { owner: group.object, kind: group.kind, callout, marks, inks: Vec::new(), points: 0 });
     }
     for item in &group.items {
         match item {
-            Item::Stroke { path, closed, width_mm, pattern } => {
+            Item::Stroke { path, closed, width_mm, pattern, .. } => {
                 let points = flatten(path, tol, budget)?;
                 match pattern {
                     Some(dashes) => {
@@ -3219,9 +3264,9 @@ fn mark_group(
                 marks.push(Mark::Picture { source: picture.source, rect: picture.rect, opacity: picture.opacity, clip, within });
             }
         }
-        roles.resize(marks.len(), line_role(group.kind, item.into()));
+        inks.resize(marks.len(), MarkInk::of(group.kind, item));
     }
-    Ok(GroupMarks { owner: group.object, kind: group.kind, callout, marks, roles, points: before - *budget })
+    Ok(GroupMarks { owner: group.object, kind: group.kind, callout, marks, inks, points: before - *budget })
 }
 
 fn bounds_of(points: &[Vec2]) -> Aabb2 {

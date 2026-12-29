@@ -134,7 +134,7 @@ struct Pen {
 
 impl Pen {
     fn stroke(&mut self, path: Vec<Seg2>, closed: bool) {
-        self.items.push(Item::Stroke { path, closed, width_mm: self.h / 10.0, pattern: None });
+        self.items.push(Item::Stroke { path, closed, width_mm: self.h / 10.0, pattern: None, layer: None });
     }
 
     fn line(&mut self, a: Vec2, b: Vec2) {

@@ -60,7 +60,7 @@ pub fn datum_triangle(at: Vec2, from: Vec2, size_mm: f64, width_mm: f64) -> Opti
     let triangle = Item::Fill { region: Region2 { outer: Loop2::polygon(&[at - across, apex, at + across]), holes: Vec::new() } };
     let mut items = vec![triangle];
     if room - height > 1e-9 {
-        items.push(Item::Stroke { path: vec![Seg2::Line { a: apex, b: from }], closed: false, width_mm, pattern: None });
+        items.push(Item::Stroke { path: vec![Seg2::Line { a: apex, b: from }], closed: false, width_mm, pattern: None, layer: None });
     }
     Some(items)
 }

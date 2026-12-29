@@ -213,10 +213,11 @@ pub enum ExportLines {
 }
 
 impl ExportLines {
-    /// The writers' lines: each kind in SolidCraft's colour or the one `chosen` for it, or black.
-    pub fn with(self, chosen: LineColours) -> solidcraft_io::paper::Lines {
+    /// The writers' lines: each kind in SolidCraft's colour or the one `chosen` for it, under the colours
+    /// the drawing sets for its layers (`own`), or black.
+    pub fn with(self, chosen: LineColours, own: solidcraft_geom::paper::line::LayerColours) -> solidcraft_io::paper::Lines {
         match self {
-            ExportLines::Kinds => solidcraft_io::paper::Lines::Kinds(solidcraft_io::paper::SheetLines::LIGHT.with(chosen.all())),
+            ExportLines::Kinds => solidcraft_io::paper::Lines::Layers(solidcraft_io::paper::SheetLines::LIGHT.with(chosen.all()), own),
             ExportLines::Black => solidcraft_io::paper::Lines::Black,
         }
     }

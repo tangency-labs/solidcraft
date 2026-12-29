@@ -11,7 +11,7 @@ use cad_values::{Seg2, Vec2};
 use solidcraft_doc::drawing::SolvedSheetSketch;
 use solidcraft_doc::ids;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::line::{LineGroup, LineKind, Pens};
+use solidcraft_geom::paper::line::{Layer, LineGroup, LineKind, Pen, Pens};
 use solidcraft_geom::paper::{Group, Item, MAX_LINE_MM, MAX_RECORDS, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{EPS, Similarity2};
@@ -38,16 +38,17 @@ pub(super) fn styled_group(solved: &SolvedSheetSketch, width_mm: f64, group_styl
 
 /// [`paper_group`] with each curve's width from `width_of`, given the curve's id, a centerline's too.
 pub fn paper_group_by_curve(solved: &SolvedSheetSketch, width_of: impl Fn(&str) -> f64) -> Result<Group> {
-    styled_group_by_curve(solved, LineKind::Visible.width_mm(LineGroup::DEFAULT), |id| Some(width_of(id)), LineGroup::DEFAULT, true)
+    styled_group_by_curve(solved, LineKind::Visible.width_mm(LineGroup::DEFAULT), |id| Some((width_of(id), None)), LineGroup::DEFAULT, true)
 }
 
-/// [`styled_group`] with a curve's own width from `own_of`, given its id (#25625): none draws an
+/// [`styled_group`] with a curve's own width from `own_of`, given its id (#25625), and the layer that
+/// gave it, whose colour it takes too (#33220): none draws an
 /// ordinary curve `width_mm` wide and a centerline as its style's; one of its own draws either at
 /// that width, a centerline keeping its chain.
 pub(super) fn styled_group_by_curve(
     solved: &SolvedSheetSketch,
     width_mm: f64,
-    own_of: impl Fn(&str) -> Option<f64>,
+    own_of: impl Fn(&str) -> Option<(f64, Option<Pen>)>,
     group_style: impl Into<Pens>,
     iso: bool,
 ) -> Result<Group> {
@@ -86,7 +87,8 @@ pub(super) fn styled_group_by_curve(
             CurveKind::Arc { .. } | CurveKind::Conic { .. } => same_ends(),
         };
         let own = own_of(&curve.id);
-        let width_mm = own.unwrap_or(width_mm);
+        let width_mm = own.map_or(width_mm, |(own, _)| own);
+        let layer = own.and_then(|(_, pen)| pen).map(Layer::Pen);
         if !width_mm.is_finite() || width_mm <= 0.0 || width_mm > MAX_LINE_MM {
             return Err(error(solved, Some(&curve.id), "paper line width must be finite, above zero and at most 10 mm"));
         }
@@ -95,12 +97,12 @@ pub(super) fn styled_group_by_curve(
                 return Err(error(solved, Some(&curve.id), "a centerline must have one straight segment"));
             };
             let mut stroke = super::marks::stroke(*line, group_style, iso);
-            if let (Some(own), Item::Stroke { width_mm, .. }) = (own, &mut stroke) {
-                *width_mm = own;
+            if let (Some((own, own_pen)), Item::Stroke { width_mm, layer, .. }) = (own, &mut stroke) {
+                (*width_mm, *layer) = (own, own_pen.map(Layer::Pen));
             }
             stroke
         } else {
-            Item::Stroke { path, closed, width_mm, pattern: None }
+            Item::Stroke { path, closed, width_mm, pattern: None, layer }
         };
         // Validate each curve separately so range, degeneracy and continuity errors name its
         // local identity. Moving its checked items out avoids cloning its exact geometry.
@@ -127,7 +129,7 @@ pub fn through(group: &Group, frame: &ViewFrame, rotation: f64) -> std::result::
     let turned = Similarity2::new(map.scale(), map.angle() + rotation.to_radians(), map.apply(Vec2::ZERO))
         .ok_or_else(|| "a view's turn is a finite number of degrees".to_string())?;
     let item = |item: &Item| match item {
-        Item::Stroke { path, closed, width_mm, pattern } => {
+        Item::Stroke { path, closed, width_mm, pattern, layer } => {
             let path: Vec<_> = path.iter().map(|seg| seg.similar(&turned)).collect();
             // The one patterned sketch stroke is a centerline. Keep its long dash centered
             // on the projected length, without scaling the physical dash or gap lengths.
@@ -138,7 +140,7 @@ pub fn through(group: &Group, frame: &ViewFrame, rotation: f64) -> std::result::
                 }
                 _ => pattern.clone(),
             };
-            Ok(Item::Stroke { path, closed: *closed, width_mm: *width_mm, pattern })
+            Ok(Item::Stroke { path, closed: *closed, width_mm: *width_mm, pattern, layer: *layer })
         }
         Item::Fill { .. } | Item::Text(_) | Item::Picture(_) => Err("not supported yet: a fill, text or picture in a view's sketch".to_string()),
     };

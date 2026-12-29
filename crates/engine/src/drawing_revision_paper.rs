@@ -27,7 +27,7 @@ pub fn tag_group(tag: &Tag, shows: &str, line_mm: f64, lettering: &PaperFonts) -
     let (height, base) = (side * root3 * 0.5, at.y - side / (2.0 * root3));
     let corners = [Vec2::new(at.x, base + height), Vec2::new(at.x - side * 0.5, base), Vec2::new(at.x + side * 0.5, base)];
     let outline = (0..3).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 3] }).collect();
-    let items = vec![Item::Stroke { path: outline, closed: true, width_mm: line_mm, pattern: None }];
+    let items = vec![Item::Stroke { path: outline, closed: true, width_mm: line_mm, pattern: None, layer: None }];
     let group = Group { object: tag.id, kind: ObjectKind::RevisionTag, items };
     let measured = Text::set(Some(shows), TEXT_MM, lettering, &TextStyle::default());
     let mut on = OnPaper { group, fonts: Vec::new(), why: measured.why, pending: measured.pending, layout: Layout::default() };

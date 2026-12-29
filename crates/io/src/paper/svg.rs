@@ -32,7 +32,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{Clip, FillRule, GridDashes, GridItem, GridPath, GridPoint, GridReport, Picture, Pictures, Piece, Prepared};
 
 use super::png::{PICTURE_DPI, picture_png};
-use super::{LineRole, Lines, NANOMETRES, PaperColour, line_role};
+use super::{Lines, MarkInk, NANOMETRES, PaperColour};
 use crate::{IoError, MAX_DRAWING_BYTES, Result};
 
 /// What writing a scene did that the scene didn't say: the grid's report.
@@ -58,8 +58,8 @@ pub fn paper_svg_on(
     }
     let on = scene.on_grid(NANOMETRES.grid()?).map_err(|e| IoError::Invalid(e.to_string()))?;
     let ink = paper.map_or_else(|| "#000".to_string(), |_| hex(PaperColour::INK));
-    // Each role's colour, the ink's as `None` so the root's stroke and fill stand for it.
-    let colours: Option<[String; 4]> = lines.on_white().filter(|_| paper.is_none()).map(|all| all.map(hex));
+    // The ink's colour is `None`, so the root's stroke and fill stand for it.
+    let colours = lines.on_white().filter(|_| paper.is_none());
     let mut w = Writer { out: String::new(), height: on.size.y, clips: 0, ink: ink.clone() };
     let (width, height) = (number(on.size.x), number(on.size.y));
     w.out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -75,12 +75,10 @@ pub fn paper_svg_on(
         let kind = serde_json::to_value(group.kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         let _ = writeln!(w.out, "<g data-object=\"{}\" data-kind=\"{kind}\">", group.object);
         for item in &group.items {
-            let colour = colours.as_ref().and_then(|c| match line_role(group.kind, item.into()) {
-                LineRole::Ink => None,
-                role => Some(role.colour("", c.each_ref().map(String::as_str))),
-            });
+            let colour = colours.and_then(|c| c.colour(MarkInk::on_grid(group.kind, item))).map(hex);
+            let colour = colour.as_deref();
             match item {
-                GridItem::Stroke { width, path, dashes } => {
+                GridItem::Stroke { width, path, dashes, .. } => {
                     w.out.push_str("<path ");
                     if let Some(colour) = colour {
                         let _ = write!(w.out, "stroke=\"{colour}\" ");

@@ -242,8 +242,14 @@ pub(super) fn clipped_in(group: &Group, clip: &Clip, mut budget: Option<&mut Bud
     let mut items = Vec::new();
     for item in &group.items {
         match item {
-            Item::Stroke { path, closed, width_mm, pattern } => {
-                items.extend(stroke(clip, path, *closed, *width_mm, pattern.as_ref(), budget.as_deref_mut())?);
+            Item::Stroke { path, closed, width_mm, pattern, layer } => {
+                let mut cut = stroke(clip, path, *closed, *width_mm, pattern.as_ref(), budget.as_deref_mut())?;
+                for item in &mut cut {
+                    if let Item::Stroke { layer: kept, .. } = item {
+                        *kept = *layer;
+                    }
+                }
+                items.append(&mut cut);
             }
             Item::Fill { region } => {
                 if inside(clip, region)? {
@@ -361,7 +367,7 @@ fn stroke(clip: &Clip, path: &[Seg2], closed: bool, width_mm: f64, pattern: Opti
     };
     if whole {
         charge(budget, 1usize.saturating_add(path.len()))?;
-        return Ok(vec![Item::Stroke { path: path.to_vec(), closed, width_mm, pattern: dashes(0.0) }]);
+        return Ok(vec![Item::Stroke { path: path.to_vec(), closed, width_mm, pattern: dashes(0.0), layer: None }]);
     }
     // Across the seam: the run that reached the end, then the one that started at the start, where
     // they meet.
@@ -379,7 +385,7 @@ fn stroke(clip: &Clip, path: &[Seg2], closed: bool, width_mm: f64, pattern: Opti
         }
     }
     charge(budget, records)?;
-    Ok(runs.into_iter().map(|run| Item::Stroke { path: run.path, closed: false, width_mm, pattern: dashes(run.from_mm) }).collect())
+    Ok(runs.into_iter().map(|run| Item::Stroke { path: run.path, closed: false, width_mm, pattern: dashes(run.from_mm), layer: None }).collect())
 }
 
 #[cfg(test)]

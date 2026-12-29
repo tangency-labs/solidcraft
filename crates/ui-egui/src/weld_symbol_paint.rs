@@ -236,7 +236,7 @@ fn shapes(painter: &Painter, drawing: &weld::Drawing, color: Color32, family: &F
     let mut shapes = Vec::new();
     for item in &drawing.items {
         match item {
-            Item::Stroke { path, closed: is_loop, width_mm, pattern } => {
+            Item::Stroke { path, closed: is_loop, width_mm, pattern, .. } => {
                 let mut points = points(path);
                 let stroke = Stroke::new(*width_mm as f32, color);
                 if let Some(pattern) = pattern {

@@ -424,6 +424,7 @@ impl Indication {
             closed: false,
             width_mm: width,
             pattern: None,
+            layer: None,
         }];
         let mut line = |a, b| strokes.push(stroke(Seg2::Line { a, b }, width, false));
         if self.kind == SymbolKind::RemovalRequired {
@@ -463,7 +464,7 @@ impl Indication {
 }
 
 fn stroke(seg: Seg2, width_mm: f64, closed: bool) -> Item {
-    Item::Stroke { path: vec![seg], width_mm, closed, pattern: None }
+    Item::Stroke { path: vec![seg], width_mm, closed, pattern: None, layer: None }
 }
 
 fn circle(center: Vec2, radius: f64, width: f64) -> Item {

@@ -21,7 +21,7 @@ fn line(a: Vec2, b: Vec2) -> Seg2 {
 }
 
 fn stroke(path: Vec<Seg2>, closed: bool, width_mm: f64) -> Item {
-    Item::Stroke { path, closed, width_mm, pattern: None }
+    Item::Stroke { path, closed, width_mm, pattern: None, layer: None }
 }
 
 /// Anticlockwise from `min`.
@@ -568,7 +568,7 @@ fn what_cannot_be_embedded_is_refused() {
 fn a_dashed_stroke_has_its_dasharray_and_offset() {
     let path = |phase_mm| {
         let pattern = Some(Dashes { lengths_mm: vec![4.2, 1.05], phase_mm });
-        let scene = sheet(vec![Item::Stroke { path: vec![line(p(5.0, 10.0), p(105.0, 10.0))], closed: false, width_mm: 1.0, pattern }]);
+        let scene = sheet(vec![Item::Stroke { path: vec![line(p(5.0, 10.0), p(105.0, 10.0))], closed: false, width_mm: 1.0, pattern, layer: None }]);
         let (text, _) = svg(&scene);
         text.lines().find(|l| l.starts_with("<path")).unwrap().to_string()
     };
@@ -582,7 +582,7 @@ fn a_dashed_stroke_has_its_dasharray_and_offset() {
 #[test]
 fn a_dot_is_a_dash_one_nanometre_long() {
     let pattern = Some(Dashes { lengths_mm: vec![12.0, 1.5, 0.5, 1.5], phase_mm: 0.0 });
-    let scene = sheet(vec![Item::Stroke { path: vec![line(p(5.0, 10.0), p(105.0, 10.0))], closed: false, width_mm: 0.5, pattern }]);
+    let scene = sheet(vec![Item::Stroke { path: vec![line(p(5.0, 10.0), p(105.0, 10.0))], closed: false, width_mm: 0.5, pattern, layer: None }]);
     let (text, _) = svg(&scene);
     let path = text.lines().find(|l| l.starts_with("<path")).unwrap();
     assert_eq!(path, "<path stroke-width=\"0.5\" stroke-dasharray=\"11.5 2 0.000001 2\" stroke-dashoffset=\"15.25\" d=\"M5 287L105 287\"/>");
