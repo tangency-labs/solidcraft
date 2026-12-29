@@ -182,9 +182,9 @@ fn drawn_depth(measured: f64, face: Vec3, floor: Vec3, z: Vec3, drawn: Option<&D
 
 /// The planar faces of `b` parallel to a panel whose frame is `frame` (its material toward
 /// `z`, `t` deep), within its region `own` (or, unfolded, the whole flat's regions), together with
-/// any conical countersinks square to the panel opening from either face. A face within `level`
-/// of one of the panel's faces is that face, no floor. A floor the extrude `drawn` made is as deep
-/// as it ran (see [`drawn_depth`]).
+/// any conical countersinks square to the panel opening from either face. A plane matches a panel
+/// face within `level` if their outward normals agree. A floor the extrude `drawn` made is as
+/// deep as it ran (see [`drawn_depth`]).
 #[allow(clippy::too_many_arguments)]
 fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f64, level: f64, drawn: Option<&Drawn>) -> Result<OnPanel> {
     struct ConeGroup {
@@ -219,7 +219,12 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 }
                 let Some((plane, face_out)) = crate::sheet_surface_convert::planar_face(b, q, f, tol) else { continue };
                 let depth = (plane.origin - frame.shift).dot(frame.z);
-                if !(depth > -level && depth < t + level) {
+                // Allow rounding only on the side the normal points out of. A pocket floor
+                // must stop short of the opposite face, even when the next layer of a hem
+                // lies within `level` across the gap (#41841).
+                let toward = face_out.dot(frame.z) > 0.0;
+                let in_panel = if toward { depth > 0.0 && depth < t + level } else { depth > -level && depth < t };
+                if !in_panel {
                     continue;
                 }
                 // The panel's chart, at the face's depth.
@@ -236,7 +241,6 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 if mine.is_empty() {
                     continue;
                 }
-                let toward = face_out.dot(frame.z) > 0.0;
                 if depth.abs() <= level && !toward {
                     out.near.extend(mine);
                 } else if (depth - t).abs() <= level && toward {
@@ -2193,7 +2197,7 @@ pub(crate) fn cut(
     named: Option<&CutSketch>,
 ) -> std::result::Result<(SurfaceSheet, Body, Vec<(f64, f64)>), String> {
     let walls = made(was, now, tolerance(was));
-    let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was))?;
+    let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was), None)?;
     if let Some(named) = named {
         name_cuts(sk, &mut out, named)?;
     }
@@ -2314,10 +2318,11 @@ fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shad
 /// body's two faces of a panel end apart at its outline (as a bent part drawn with sharp
 /// corners has them), that is how it was drawn, not a cut. A face of `body` that Recognize read
 /// as a panel's, within ten of its tolerances (a step of the sheet's side that small), is that
-/// panel's face, no recess.
-pub(crate) fn engraved(sk: &SurfaceSheet, built: &Body, body: &Body) -> Result<(SurfaceSheet, Body)> {
+/// panel's face, no recess. Where the sheet has its panels a hair off the faces they were, `drawn`
+/// says where the body has them.
+pub(crate) fn engraved(sk: &SurfaceSheet, built: &Body, body: &Body, drawn: Option<&[Rigid3]>) -> Result<(SurfaceSheet, Body)> {
     let level = (body.size() * 1e-6).max(1e-6) * 10.0;
-    let (mut out, _) = onto_panels(sk, built, body, None, None, level).map_err(DocError::Invalid)?;
+    let (mut out, _) = onto_panels(sk, built, body, None, None, level, drawn).map_err(DocError::Invalid)?;
     if out.recesses.is_empty() && out.countersinks.is_empty() && out.sheet == sk.sheet {
         return Ok((out, built.clone()));
     }
@@ -3010,7 +3015,8 @@ fn took(bend: &str) -> String {
 /// [`lying`]). Reading a converted body's engravings (no `walls`), a panel's walls must be
 /// square, away from its outline. The
 /// extrude `drawn` that made the cut gives the floors it made their depths. A face of `now` within
-/// `level` of a panel's face is that face (see [`on_panel`]).
+/// `level` of a panel's face is that face (see [`on_panel`]). `now` has each panel where `at` says,
+/// or where the sheet has it.
 fn onto_panels(
     sk: &SurfaceSheet,
     was: &Body,
@@ -3018,6 +3024,7 @@ fn onto_panels(
     walls: Option<&[usize]>,
     drawn: Option<&Drawn>,
     level: f64,
+    at: Option<&[Rigid3]>,
 ) -> std::result::Result<(SurfaceSheet, Read), String> {
     let strict = walls.is_some();
     let dev = sk.develop().map_err(|e| e.to_string())?;
@@ -3308,8 +3315,10 @@ fn onto_panels(
         // surfaces too: a wall that leans is not square to the panel, whatever its faces show,
         // except a conical countersink opening square from either face, which the panel keeps.
         let (bands, bored) = lying(now, &qb, frame, t, &here, &panel.name, tol)?;
-        let read = |b: &Body, q: &Query| on_panel(b, q, frame, t, std::slice::from_ref(&sight), tol, level, drawn).map_err(|e| e.to_string());
-        let (before, after) = (read(was, &qa)?, read(now, &qb)?);
+        let read = |b: &Body, q: &Query, frame: &Rigid3| {
+            on_panel(b, q, frame, t, std::slice::from_ref(&sight), tol, level, drawn).map_err(|e| e.to_string())
+        };
+        let (before, after) = (read(was, &qa, frame)?, read(now, &qb, at.and_then(|a| a.get(p)).unwrap_or(frame))?);
         // A panel the cut left as it was, none of its walls here and each of its faces showing
         // what it showed before, stays as it is (#32780): whatever its faces show unevenly was
         // there before the cut (the end of a flange beside it standing in its slab, say), and is
