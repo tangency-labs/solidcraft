@@ -505,6 +505,11 @@ impl Document {
                     geometry(b, depth + 1, targets);
                     geometry(c, depth + 1, targets);
                 }
+                PlaneRef::FacePairs { a, b, c, d } => {
+                    for g in [a, b, c, d] {
+                        geometry(g, depth + 1, targets);
+                    }
+                }
                 PlaneRef::Tangent { face, .. } => geometry(face, depth + 1, targets),
                 PlaneRef::AlongPath { path, .. } => geometry(path, depth + 1, targets),
                 PlaneRef::Perpendicular { plane, line } => {
@@ -1911,6 +1916,11 @@ fn collect_plane_anchors<'a>(p: &'a PlaneRef, depth: usize, out: &mut Vec<&'a Fa
             collect_geo_anchors(b, depth + 1, out);
             collect_geo_anchors(c, depth + 1, out);
         }
+        PlaneRef::FacePairs { a, b, c, d } => {
+            for g in [a, b, c, d] {
+                collect_geo_anchors(g, depth + 1, out);
+            }
+        }
         PlaneRef::Tangent { face, reference, .. } => {
             collect_geo_anchors(face, depth + 1, out);
             if let Some(reference) = reference {
@@ -1968,6 +1978,11 @@ fn collect_plane_anchors_mut<'a>(p: &'a mut PlaneRef, depth: usize, out: &mut Ve
             collect_geo_anchors_mut(a, depth + 1, out);
             collect_geo_anchors_mut(b, depth + 1, out);
             collect_geo_anchors_mut(c, depth + 1, out);
+        }
+        PlaneRef::FacePairs { a, b, c, d } => {
+            for g in [a, b, c, d] {
+                collect_geo_anchors_mut(g, depth + 1, out);
+            }
         }
         PlaneRef::Tangent { face, reference, .. } => {
             collect_geo_anchors_mut(face, depth + 1, out);

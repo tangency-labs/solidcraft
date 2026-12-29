@@ -11513,6 +11513,11 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
             geo_datum_paths(b, out);
             geo_datum_paths(c, out);
         }
+        PlaneRef::FacePairs { a, b, c, d } => {
+            for g in [a, b, c, d] {
+                geo_datum_paths(g, out);
+            }
+        }
         PlaneRef::Tangent { face, reference, point, .. } => {
             geo_datum_paths(face, out);
             for r in [reference, point].into_iter().flatten() {
@@ -11567,6 +11572,11 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
             geo_construction_owners(doc, comp, a, out);
             geo_construction_owners(doc, comp, b, out);
             geo_construction_owners(doc, comp, c, out);
+        }
+        PlaneRef::FacePairs { a, b, c, d } => {
+            for g in [a, b, c, d] {
+                geo_construction_owners(doc, comp, g, out);
+            }
         }
         PlaneRef::Tangent { face, reference, point, .. } => {
             geo_construction_owners(doc, comp, face, out);
@@ -46427,6 +46437,7 @@ fn plane_reads_geometry(plane: &PlaneRef) -> bool {
         PlaneRef::ThroughPoint { .. }
         | PlaneRef::Midplane { .. }
         | PlaneRef::TwoEdges { .. }
+        | PlaneRef::FacePairs { .. }
         | PlaneRef::AxisPoint { .. }
         | PlaneRef::ThreePoints { .. }
         | PlaneRef::Tangent { .. }

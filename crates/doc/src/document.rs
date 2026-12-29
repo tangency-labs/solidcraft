@@ -218,6 +218,10 @@ pub enum PlaneRef {
     },
     /// Through two straight edges (lines) that lie in one plane.
     TwoEdges { a: Box<GeoRef>, b: Box<GeoRef> },
+    /// Through the line where the planes (or planar faces) `a` and `b` meet and the line where `c`
+    /// and `d` meet: a mitre plane across two walls, with no axis made for either line (#10114).
+    /// The two lines lie in one plane: parallel, or meeting at a point.
+    FacePairs { a: Box<GeoRef>, b: Box<GeoRef>, c: Box<GeoRef>, d: Box<GeoRef> },
     /// Through a line (axis) and a point not on that line.
     AxisPoint { axis: Box<GeoRef>, point: Box<GeoRef> },
     /// Through three points.
@@ -12308,6 +12312,7 @@ impl Document {
             }
             PlaneRef::Midplane { .. }
             | PlaneRef::TwoEdges { .. }
+            | PlaneRef::FacePairs { .. }
             | PlaneRef::AxisPoint { .. }
             | PlaneRef::ThreePoints { .. }
             | PlaneRef::Tangent { .. }

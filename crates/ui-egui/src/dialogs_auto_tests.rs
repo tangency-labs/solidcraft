@@ -157,6 +157,86 @@ fn a_method_that_cannot_hold_the_picks_leaves_them_with_the_tool() {
     assert_eq!(d.inputs[1].items, vec![hinge], "the line came back from the tool");
 }
 
+/// #10114: four side faces of a box, picked one by one, choose Plane Through Two Face Pairs; two
+/// parallel ones picked after each other go in different pairs. Selected before the tool they
+/// choose it as well.
+#[test]
+fn four_picked_faces_choose_the_plane_through_two_face_pairs() {
+    let (mut h, [left, right, front, back, _]) = box_faces();
+    h.app.start("construct.plane");
+    h.frames(2);
+    let mut d = h.app.dialog.take().expect("the Plane window opens empty");
+    for (pick, method) in
+        [(&left, "construct.plane.offset"), (&right, "construct.plane.midplane"), (&front, "construct.plane"), (&back, "construct.plane.face_pairs")]
+    {
+        pick_in(&h, &mut d, pick);
+        assert_eq!(d.command(), Some(method), "after {pick:?}");
+    }
+    assert_eq!(d.items().len(), 4, "every row holds a face: {:?}", d.inputs);
+    let cmds = apply_commands(&h.app, &d).expect("four faces build it");
+    for (command, params) in cmds {
+        h.app.run(&command, params).unwrap();
+    }
+    let (_, _, plane) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().expect("the plane");
+    for corner in [Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)] {
+        assert!((corner - plane.origin).dot(plane.normal()).abs() < 1e-6, "{corner:?} on {plane:?}");
+    }
+
+    h.app.session.selection = vec![left, front, right, back];
+    let d = Dialog::for_command(&h.app, "construct.plane").unwrap();
+    assert_eq!(d.command(), Some("construct.plane.face_pairs"));
+}
+
+/// Picks that no method takes four of are held three at a time, as before a method took four: the
+/// newest where they are clicked, the first of a selection. A method asked for in the Type row
+/// that takes four keeps them all.
+#[test]
+fn a_fourth_pick_that_fits_nothing_takes_the_oldest_ones_place() {
+    let (mut h, [left, right, front, back, top]) = box_faces();
+    let corner = |x: f64, y: f64| Sel::Vertex { body: "Box".into(), point: Vec3::new(x, y, 20.0) };
+    let corners = [corner(0.0, 0.0), corner(40.0, 0.0), corner(40.0, 30.0), corner(0.0, 30.0)];
+    for tool in ["construct.plane", "construct.point"] {
+        h.app.session.selection.clear();
+        let mut d = Dialog::for_command(&h.app, tool).unwrap();
+        for pick in &corners {
+            pick_in(&h, &mut d, pick);
+        }
+        assert_eq!(d.items(), corners[1..], "{tool}: the newest three");
+        h.app.session.selection = corners.to_vec();
+        assert_eq!(Dialog::for_command(&h.app, tool).unwrap().items(), corners[..3], "{tool}: the first three");
+    }
+    h.app.session.selection.clear();
+    let mut d = Dialog::for_command(&h.app, "construct.plane").unwrap();
+    set_method(&h.app, &mut d, "construct.plane.face_pairs");
+    for pick in [&left, &front, &right, &back, &top] {
+        pick_in(&h, &mut d, pick);
+    }
+    assert_eq!(d.command(), Some("construct.plane.face_pairs"));
+    assert_eq!(d.items().len(), 4, "{:?}", d.inputs);
+    assert!(!d.items().contains(&left) && d.items().contains(&top), "the fifth takes the oldest one's place: {:?}", d.inputs);
+}
+
+/// A 40 x 30 x 20 box, and its left, right, front, back and top faces.
+fn box_faces() -> (crate::scenario::Harness, [Sel; 5]) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+    let body = h.app.session.model.state().bodies[0].body.clone();
+    let faces = body.faces(0.01).unwrap();
+    let picks = [-Vec3::X, Vec3::X, -Vec3::Y, Vec3::Y, Vec3::Z].map(|out| {
+        let face = faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(out) > 0.99)).unwrap();
+        Sel::Face { body: "Box".into(), index: face.index, point: face.centroid }
+    });
+    (h, picks)
+}
+
+fn pick_in(h: &crate::scenario::Harness, d: &mut Dialog, pick: &Sel) {
+    if let Some(a) = &mut d.auto {
+        a.toggle(pick.clone());
+    }
+    sync(&h.app, d);
+}
+
 #[test]
 fn the_point_window_builds_a_point_from_two_crossing_construction_axes() {
     let mut h = crate::scenario::Harness::new();

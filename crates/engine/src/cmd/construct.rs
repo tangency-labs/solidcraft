@@ -16,9 +16,9 @@ use super::features::{add_feature, check_expr, plane_param, sketch_id};
 use crate::params::{bad, opt_vec3, req_expr, str_, vec3};
 use crate::schema::construct::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams,
-    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
-    PointTwoEdgesParams, PointVertexParams,
+    PlaneAlongPathParams, PlaneAxisPointParams, PlaneFacePairsParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams,
+    PlaneThreePointsParams, PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams,
+    PointThreePlanesParams, PointTwoEdgesParams, PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -41,6 +41,7 @@ const POINT_ALONG_PATH_CONTRACT: TypedContract<PointAlongPathParams> = TypedCont
 const POINT_AVERAGE_CONTRACT: TypedContract<PointAverageParams> = TypedContract::new();
 const PLANE_MIDPLANE_CONTRACT: TypedContract<MidplaneParams> = TypedContract::new();
 const PLANE_TWO_EDGES_CONTRACT: TypedContract<PlaneTwoEdgesParams> = TypedContract::new();
+const PLANE_FACE_PAIRS_CONTRACT: TypedContract<PlaneFacePairsParams> = TypedContract::new();
 const PLANE_AXIS_POINT_CONTRACT: TypedContract<PlaneAxisPointParams> = TypedContract::new();
 const PLANE_THREE_POINTS_CONTRACT: TypedContract<PlaneThreePointsParams> = TypedContract::new();
 const PLANE_TANGENT_CONTRACT: TypedContract<PlaneTangentParams> = TypedContract::new();
@@ -133,6 +134,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_TWO_EDGES_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("a, b: straight edge or line refs in one plane; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+    CommandSpec::new("construct.plane.face_pairs", "Plane Through Two Face Pairs", crate::checked!("construct.plane.face_pairs", plane_face_pairs)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("plane_face_pairs")
+        .contract(&PLANE_FACE_PAIRS_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params("a, b: the first pair, c, d: the second pair, each plane or planar face refs that meet in a line. The plane goes through both lines (a mitre plane across two walls), which must lie in one plane; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.axis_point", "Plane Through Axis And Point", crate::checked!("construct.plane.axis_point", plane_axis_point)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_axis_point")
@@ -660,6 +667,10 @@ fn plane_edges(s: &mut Session, p: &Value) -> Result<Value> {
     plane_of_picks(s, p, "construct.plane.two_edges")
 }
 
+fn plane_face_pairs(s: &mut Session, p: &Value) -> Result<Value> {
+    plane_of_picks(s, p, "construct.plane.face_pairs")
+}
+
 fn plane_axis_point(s: &mut Session, p: &Value) -> Result<Value> {
     plane_of_picks(s, p, "construct.plane.axis_point")
 }
@@ -685,6 +696,7 @@ pub(crate) fn picked_plane_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
     let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st).map(Box::new);
     Ok(Some(match cmd {
         "construct.plane.two_edges" => PlaneRef::TwoEdges { a: pick("a")?, b: pick("b")? },
+        "construct.plane.face_pairs" => PlaneRef::FacePairs { a: pick("a")?, b: pick("b")?, c: pick("c")?, d: pick("d")? },
         "construct.plane.axis_point" => PlaneRef::AxisPoint { axis: pick("axis")?, point: pick("point")? },
         "construct.plane.three_points" => PlaneRef::ThreePoints { a: pick("a")?, b: pick("b")?, c: pick("c")? },
         "construct.plane.perpendicular" => PlaneRef::Perpendicular { plane: pick("plane")?, line: pick("line")? },
@@ -699,6 +711,7 @@ pub(crate) fn picked_plane_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
 pub fn picked_plane_refs(plane: &PlaneRef) -> Option<(&'static str, Vec<(&'static str, &GeoRef)>)> {
     Some(match plane {
         PlaneRef::TwoEdges { a, b } => ("construct.plane.two_edges", vec![("a", &**a), ("b", &**b)]),
+        PlaneRef::FacePairs { a, b, c, d } => ("construct.plane.face_pairs", vec![("a", &**a), ("b", &**b), ("c", &**c), ("d", &**d)]),
         PlaneRef::AxisPoint { axis, point } => ("construct.plane.axis_point", vec![("axis", &**axis), ("point", &**point)]),
         PlaneRef::ThreePoints { a, b, c } => ("construct.plane.three_points", vec![("a", &**a), ("b", &**b), ("c", &**c)]),
         PlaneRef::Perpendicular { plane, line } => ("construct.plane.perpendicular", vec![("plane", &**plane), ("line", &**line)]),

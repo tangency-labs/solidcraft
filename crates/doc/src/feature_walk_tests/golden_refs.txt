@@ -123,6 +123,7 @@ parting_draft
 construction_plane
   remap_refs: plane.base.base.feature
 construction_plane_square_to_line
+construction_plane_face_pairs
 split
   remap_refs: plane.base.base.feature, tool_body_features[0]
   remap_bodies: body, tool.body

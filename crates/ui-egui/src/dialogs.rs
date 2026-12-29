@@ -6485,6 +6485,7 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
         command:
             "construct.plane.axis_point"
             | "construct.plane.two_edges"
+            | "construct.plane.face_pairs"
             | "construct.plane.three_points"
             | "construct.plane.perpendicular"
             | "construct.plane.square_to_line"
@@ -15335,7 +15336,7 @@ fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::E
 ///
 /// An input that takes any number of picks fills a list parameter: everything picked goes into
 /// it, in the order it was picked. Only the average of points does, and its order means nothing.
-fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&'static str, Accept, &'static str, bool)])> {
+pub(crate) fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&'static str, Accept, &'static str, bool)])> {
     const PLANE: Accept = PLANES | PLANAR_FACES;
     const POINT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS | selection::CLOUD_POINTS;
     const LINE: Accept = EDGES | AXES;
@@ -15379,6 +15380,16 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
         "construct.plane.two_edges" => {
             ("construct.plane.two_edges", "PLANE THROUGH TWO EDGES", &[("First edge", LINE, "a", false), ("Second edge", LINE, "b", false)])
         }
+        "construct.plane.face_pairs" => (
+            "construct.plane.face_pairs",
+            "cmd.construct.plane.face_pairs",
+            &[
+                ("First face of pair 1", PLANE, "a", false),
+                ("Second face of pair 1", PLANE, "b", false),
+                ("First face of pair 2", PLANE, "c", false),
+                ("Second face of pair 2", PLANE, "d", false),
+            ],
+        ),
         "construct.plane.three_points" => (
             "construct.plane.three_points",
             "PLANE THROUGH THREE POINTS",
@@ -17736,7 +17747,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         FeatureKind::ConstructionPlane {
-            plane: PlaneRef::AxisPoint { .. } | PlaneRef::TwoEdges { .. } | PlaneRef::ThreePoints { .. } | PlaneRef::Perpendicular { .. },
+            plane:
+                PlaneRef::AxisPoint { .. }
+                | PlaneRef::TwoEdges { .. }
+                | PlaneRef::FacePairs { .. }
+                | PlaneRef::ThreePoints { .. }
+                | PlaneRef::Perpendicular { .. },
         } => {
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
@@ -20746,6 +20762,7 @@ mod construct_ask_tests {
         "construct.point.average",
         "construct.plane.axis_point",
         "construct.plane.two_edges",
+        "construct.plane.face_pairs",
         "construct.plane.three_points",
         "construct.plane.tangent",
         "construct.plane.perpendicular",

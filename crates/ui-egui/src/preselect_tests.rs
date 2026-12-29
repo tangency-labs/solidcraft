@@ -8052,6 +8052,10 @@ fn plane_through_axis_and_point_edit_in_a_moved_component_keeps_its_fixed_point(
 fn every_plane_made_of_picks_reopens_its_form_and_ok_keeps_its_references() {
     let cases = [
         ("construct.plane.two_edges", json!({"a": {"edge": [20, 0, 0]}, "b": {"edge": [20, 30, 20]}})),
+        (
+            "construct.plane.face_pairs",
+            json!({"a": {"face": [0, 15, 10]}, "b": {"plane": "XZ"}, "c": {"face": [40, 15, 10]}, "d": {"face": [20, 30, 10]}}),
+        ),
         ("construct.plane.three_points", json!({"a": {"vertex": [0, 0, 20]}, "b": {"vertex": [40, 0, 20]}, "c": {"point": [0, 30, 0]}})),
         (
             "construct.plane.three_points",

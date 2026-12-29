@@ -14,7 +14,7 @@ use crate::{Result, Session};
 
 const CONTRACT: TypedContract<ConstructAutoParams> = TypedContract::new();
 
-const PARAMS: &str = "refs: 1-3 refs in any order; with?: {the method's other parameters: offset, angle, t, name…}. Builds with the first of the family's CONSTRUCT commands that takes the refs in its reference parameters (and every key of `with`). Returns method: the command used";
+const PARAMS: &str = "refs: 1-4 refs in any order; with?: {the method's other parameters: offset, angle, t, name…}. Builds with the first of the family's CONSTRUCT commands that takes the refs in its reference parameters (and every key of `with`). Returns method: the command used";
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("construct.plane", "Plane", crate::checked!("construct.plane", plane))

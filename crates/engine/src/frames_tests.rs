@@ -1079,6 +1079,11 @@ fn an_edited_construction_feature_keeps_its_pick_names_with_the_marker_before_th
             json!({"a": {"edge": [30, 20, 0]}, "b": {"edge": [30, 50, 10]}}),
             json!({"a": {"edge": [30, 20, 10]}, "b": {"edge": [30, 50, 0]}}),
         ),
+        (
+            "construct.plane.face_pairs",
+            json!({"a": {"face": [10, 35, 5]}, "b": {"face": [30, 20, 5]}, "c": {"face": [50, 35, 5]}, "d": {"face": [30, 50, 5]}}),
+            json!({"a": {"face": [50, 35, 5]}, "b": {"face": [30, 20, 5]}, "c": {"face": [10, 35, 5]}, "d": {"face": [30, 50, 5]}}),
+        ),
     ];
     for (command, made, edited) in edits {
         for owner in ["root", "Other", "Part"] {

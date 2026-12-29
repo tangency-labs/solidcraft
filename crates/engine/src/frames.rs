@@ -122,8 +122,13 @@ const BOX_EDIT: &str = "solid.box (edit)";
 
 /// The construction planes made of picks alone (`cmd::picked_plane`): their references are
 /// parsed and mapped as a whole, saved forms included, rather than key by key (#12022).
-const PICKED_PLANES: [&str; 4] =
-    ["construct.plane.axis_point", "construct.plane.two_edges", "construct.plane.three_points", "construct.plane.perpendicular"];
+const PICKED_PLANES: [&str; 5] = [
+    "construct.plane.axis_point",
+    "construct.plane.two_edges",
+    "construct.plane.face_pairs",
+    "construct.plane.three_points",
+    "construct.plane.perpendicular",
+];
 
 /// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
 /// Feature of an axis maps its references as a whole, as the picked planes do (#28024).

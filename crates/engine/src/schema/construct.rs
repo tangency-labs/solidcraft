@@ -204,6 +204,24 @@ pub struct PlaneTwoEdgesParams {
     pub common: PlaneCommon,
 }
 
+/// Add a construction plane through the two lines where two pairs of planes meet: a mitre plane
+/// across two walls, with no construction axis made for either line.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PlaneFacePairsParams {
+    /// The first plane or planar face of the first pair.
+    pub a: GeoRefParam,
+    /// The second plane or planar face of the first pair, not parallel to `a`.
+    pub b: GeoRefParam,
+    /// The first plane or planar face of the second pair.
+    pub c: GeoRefParam,
+    /// The second plane or planar face of the second pair, not parallel to `c`. The line where `c`
+    /// and `d` meet lies in one plane with the line where `a` and `b` meet, but is not that line.
+    pub d: GeoRefParam,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: PlaneCommon,
+}
+
 /// Add a construction plane containing an axis and a point off that axis.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -337,8 +355,8 @@ pub struct PlaneSquareToLineParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConstructAutoParams {
-    /// What to build it from, one to three references in any order.
-    #[schemars(length(min = 1, max = 3))]
+    /// What to build it from, one to four references in any order.
+    #[schemars(length(min = 1, max = 4))]
     pub refs: Vec<GeoRefParam>,
     /// The method's other parameters (`offset`, `angle`, `t`, `name`…): only a method that takes
     /// them all is used.

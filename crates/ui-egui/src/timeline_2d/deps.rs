@@ -663,6 +663,11 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
             collect_geo_prereqs(a, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(b, prereqs, name_to_id, body_producers);
         }
+        PlaneRef::FacePairs { a, b, c, d } => {
+            for g in [a, b, c, d] {
+                collect_geo_prereqs(g, prereqs, name_to_id, body_producers);
+            }
+        }
         PlaneRef::ThreePoints { a, b, c } => {
             collect_geo_prereqs(a, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(b, prereqs, name_to_id, body_producers);

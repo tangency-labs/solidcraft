@@ -121,6 +121,11 @@ impl Document {
                     geometry(b, depth + 1, targets);
                     geometry(c, depth + 1, targets);
                 }
+                PlaneRef::FacePairs { a, b, c, d } => {
+                    for g in [a, b, c, d] {
+                        geometry(g, depth + 1, targets);
+                    }
+                }
                 PlaneRef::Tangent { face, .. } => geometry(face, depth + 1, targets),
                 PlaneRef::AlongPath { path, .. } => geometry(path, depth + 1, targets),
                 PlaneRef::Perpendicular { plane, line } => {

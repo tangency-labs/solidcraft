@@ -1363,6 +1363,11 @@ fn checked_plane(p: &PlaneRef, depth: usize) -> crate::Result<()> {
             checked_geo(b, depth + 1)?;
             checked_geo(c, depth + 1)?;
         }
+        PlaneRef::FacePairs { a, b, c, d } => {
+            for g in [a, b, c, d] {
+                checked_geo(g, depth + 1)?;
+            }
+        }
         PlaneRef::Tangent { face, reference, point, .. } => {
             checked_geo(face, depth + 1)?;
             for r in [reference, point].into_iter().flatten() {

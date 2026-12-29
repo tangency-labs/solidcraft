@@ -3,9 +3,9 @@ use solidcraft_derive::json;
 
 use super::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneTangentParams, PlaneThreePointsParams, PlaneTwoEdgesParams,
-    PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams, PointTwoEdgesParams,
-    PointVertexParams,
+    PlaneAlongPathParams, PlaneAxisPointParams, PlaneFacePairsParams, PlanePerpendicularParams, PlaneTangentParams, PlaneThreePointsParams,
+    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
+    PointTwoEdgesParams, PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -28,6 +28,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MidplaneParams>(), &["a", "b", "name", "other_bisector", "participants", "reverse"]);
     assert_keys(input_schema_for::<PlaneAxisPointParams>(), &["axis", "name", "participants", "point", "reverse"]);
     assert_keys(input_schema_for::<PlaneTwoEdgesParams>(), &["a", "b", "name", "participants", "reverse"]);
+    assert_keys(input_schema_for::<PlaneFacePairsParams>(), &["a", "b", "c", "d", "name", "participants", "reverse"]);
     assert_keys(input_schema_for::<PlaneThreePointsParams>(), &["a", "b", "c", "name", "participants", "reverse"]);
     assert_keys(input_schema_for::<PlaneTangentParams>(), &["angle", "at", "face", "name", "participants", "point", "reference", "reverse"]);
     assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["chain", "name", "orientation", "participants", "path", "reverse", "t"]);
@@ -94,6 +95,10 @@ fn construction_features_reply_with_feature_result() {
         run("construct.plane.midplane", json!({"a": "XY", "b": {"face": [5, 5, 10]}, "name": "Middle"})),
         run("construct.plane.axis_point", json!({"axis":{"axis":"Z"},"point":{"point":[10,20,30]}})),
         run("construct.plane.two_edges", json!({"a": {"edge": [5, 0, 0]}, "b": {"edge": [0, 5, 0]}})),
+        run(
+            "construct.plane.face_pairs",
+            json!({"a": {"face": [0, 5, 5]}, "b": {"plane": "XZ"}, "c": {"face": [10, 5, 5]}, "d": {"face": [5, 10, 5]}}),
+        ),
         run("construct.plane.three_points", json!({"a": {"point": [0, 0, 0]}, "b": {"vertex": [10, 0, 0]}, "c": {"sketch": sketch, "point": point}})),
         run("construct.plane.tangent", json!({"face": {"face": [35, 0, 5]}})),
         run("construct.plane.tangent", json!({"face": {"face": [30, 5, 5]}, "at": [30, 6, 5], "participants": ["Body1"]})),
