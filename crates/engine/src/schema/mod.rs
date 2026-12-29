@@ -235,6 +235,7 @@ pub mod socket_reach;
 pub mod solid_sweep;
 pub mod split;
 pub mod split_files;
+pub mod standards;
 pub mod surface;
 pub mod surface_analysis;
 pub mod surface_blend;

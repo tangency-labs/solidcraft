@@ -777,8 +777,8 @@ fn card_and_column_keep_body_eyes_menus_and_group_drops() {
 
 /// A second click on a Document Settings entry closes the window it opened, the way that
 /// window's own × does, and a third opens it again (#4150): the Units menu, Preferences (a change
-/// made there is put back), Parameters (a value typed but not applied is dropped) and Design
-/// Properties (nothing typed there is saved).
+/// made there is put back), Parameters (a value typed but not applied is dropped), Design
+/// Properties (nothing typed there is saved) and Standards.
 #[test]
 fn a_second_click_on_a_document_settings_entry_closes_its_window() {
     for mode in [LayoutMode::Floating, LayoutMode::Docked] {
@@ -840,6 +840,14 @@ fn a_second_click_on_a_document_settings_entry_closes_its_window() {
         assert_eq!(h.app.session.doc.metadata.project(), None, "{mode:?}: and saves nothing typed there");
         h.step(&row("Design Properties")).unwrap();
         assert!(h.app.design_properties.is_some(), "{mode:?}: a third opens it again");
+        h.app.design_properties = None;
+
+        h.step(&row("Standards")).unwrap();
+        h.frames(2);
+        assert!(h.app.standards_window.is_some(), "{mode:?}: the first click opens Standards");
+        h.step(&row("Standards")).unwrap();
+        h.frames(2);
+        assert!(h.app.standards_window.is_none(), "{mode:?}: the second click closes it");
     }
 }
 
