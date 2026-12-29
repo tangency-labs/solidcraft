@@ -3309,26 +3309,46 @@ fn spun_profile_of_a_tilted_toothed_wheel_stays_inside_its_outer_radius() {
     let radius = 26.0 * cos + 13.0 * sin;
     let origin = Vec2::new(3.0, -2.0);
     let across = Vec2::new(cos, sin);
+    let along = Vec2::new(sin, -cos);
     let mut measured = 0.0_f64;
     let mut circles = 0;
+    let mut heights = Vec::new();
     for curve in sketch.sketch.link_curves(&link.id) {
-        let distance = |p: Vec2| (p - origin).dot(across).abs();
-        let upper = match sketch.sketch.shape(curve).unwrap() {
-            Shape::Line { a, b } => distance(a).max(distance(b)),
+        let points = match sketch.sketch.shape(curve).unwrap() {
+            Shape::Line { a, b } => vec![a, b],
             shape @ Shape::Round { c, r, start, sweep } => {
                 circles += usize::from(sweep >= std::f64::consts::TAU - 1e-12);
-                let mut max = distance(shape.point(0.0)).max(distance(shape.point(sweep)));
-                for dir in [across, -across] {
+                let mut points = vec![shape.point(0.0), shape.point(sweep)];
+                for dir in [across, -across, along, -along] {
                     if (dir.angle() - start).rem_euclid(std::f64::consts::TAU) <= sweep {
-                        max = max.max(distance(c + dir * r));
+                        points.push(c + dir * r);
                     }
                 }
-                max
+                points
             }
         };
-        measured = measured.max(upper);
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in points {
+            let p = p - origin;
+            measured = measured.max(p.dot(across).abs());
+            let h = p.dot(along);
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+        heights.push([lo, hi]);
     }
     assert!(circles == 0 && (measured - radius).abs() < 0.15, "{circles} circles, radius {measured} vs {radius}");
+    // The X tips on the bottom and top rims also attain the minimum and maximum height.
+    let first = -26.0 * sin - 2.0 * cos;
+    let last = 20.0 * sin + 13.0 * cos;
+    heights.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert!((heights.first().unwrap()[0] - first).abs() < 0.15);
+    let mut covered = first;
+    for [lo, hi] in heights {
+        assert!(lo - covered < 0.15, "missing profile between {covered} and {lo}");
+        covered = covered.max(hi);
+    }
+    assert!((covered - last).abs() < 0.15, "last height {covered} vs {last}");
 }
 
 #[test]
