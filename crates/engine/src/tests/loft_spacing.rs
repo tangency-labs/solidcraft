@@ -272,9 +272,6 @@ fn a_railed_loft_saved_by_0_71_0_says_it_came_out_differently() {
 /// A point at the distance `r` from the axis sweeps a triangle of area `r²/2`, so the volume is
 /// the section's first moment about the axis: `48 (40 − 3)` for the block and
 /// `8π (40 + 16/(3π))` for the half disc.
-///
-/// Test change (decision 97): the saved loft's walls cross, so the message says too that its shape could not
-/// be verified, and "Undo shows the rebuild." where main says "Undo shows the rebuilt one".
 #[test]
 fn a_quarter_turn_loft_saved_by_0_75_0_is_said_and_made_again() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-quarter-turn-half-disc-0.75.0.sc");
@@ -283,7 +280,7 @@ fn a_quarter_turn_loft_saved_by_0_75_0_is_said_and_made_again() {
     let saved = volume(&mut opened);
     assert!((saved - 931.8711).abs() < 1e-3, "as 0.75.0 saved it: {saved}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Elbow came out differently") && said.contains("Undo shows the rebuild."), "{said}");
+    assert!(said.contains("Elbow came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as 0.75.0 saved it");
     run(&mut opened, "edit.undo", json!({}));
     let expected = 48.0 * 37.0 + 8.0 * PI * 40.0 + 128.0 / 3.0;

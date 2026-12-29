@@ -1947,7 +1947,7 @@ these ends only, where Run on was refused.
 
 ### 228. A ruled strip that folds over itself or runs into itself is refused (#40871, #41196)
 - **SolidCraft's main:** since 0.77.0 it builds such a strip and warns. The warning names the point where the edge bends tightest and the widest strip that fits there, or the edge whose strip runs into itself.
-- **The port:** refuses it and says why. Where it runs into itself, the refusal names the place. For a fold it doesn't name the place or the widest strip that fits yet: scx's refusal doesn't carry them. Both are asked for.
+- **The port:** refuses it and says why. Where it runs into itself, the refusal names the place. For a fold it doesn't name the place or the widest strip that fits yet: scx's refusal doesn't carry them (row PF11819).
 - **Why this is better for the user:** a sheet that lies on itself is not the asked width all along, and it is no sheet to go on with: a Thicken, a Stitch or an Offset of it fails or gives a wrong body later, away from the cause.
 - **Not refused:** a strip that fits. Up to the edge's least radius on the inside of a bend, and at any width on the outside, it builds as in main.
 - **Decided:** the port coordinator, 2026-12-29.

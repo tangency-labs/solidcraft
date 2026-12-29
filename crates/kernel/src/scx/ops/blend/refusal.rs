@@ -99,12 +99,11 @@ fn sort(what: &str, scale: bool, e: &InsertError) -> Refusal {
     sort_on(None, what, scale, e)
 }
 
-/// A size (mm) scx names, as it is told: down to its first four digits, as the sizes SolidCraft's main
-/// names lie (its search tries no others), and never up: a size above the limit is refused when it
-/// is typed. The refusal keeps the size itself beside its words.
+/// A size (mm) scx names, as it is told: down to the six decimals shown, never up: a size above the
+/// limit is refused when it is typed, and the Fillet dialog's button reads it back off the words. The
+/// refusal keeps the size itself beside its words.
 fn readable(limit: f64) -> f64 {
-    let step = scx_blend::fit_search::fit_step(limit).max(1e-6);
-    let down = (limit / step * (1.0 + 1e-12)).floor() * step;
+    let down = (limit * 1e6 * (1.0 + 1e-12)).floor() / 1e6;
     if down.is_finite() && down > 0.0 { down } else { limit }
 }
 
@@ -602,12 +601,18 @@ mod tests {
         }
     }
 
-    /// The size told is rounded down, never up, to four digits; the refusal keeps scx's own.
+    /// The size told is rounded down, never up, to six decimals; the refusal keeps scx's own.
     #[test]
     fn the_size_a_blend_builds_at_is_told_rounded_down() {
-        for (limit, told) in
-            [(2.960499, "2.96"), (6.388525, "6.388"), (3.0, "3"), (2.9999, "2.999"), (0.3, "0.3"), (11.996, "11.99"), (123.96, "123.9")]
-        {
+        for (limit, told) in [
+            (2.9604993, "2.960499"),
+            (10.0 / 3.0, "3.333333"),
+            (20.0 / 3.0, "6.666666"),
+            (3.0, "3"),
+            (2.9999999, "2.999999"),
+            (0.3, "0.3"),
+            (123.96, "123.96"),
+        ] {
             let e = InsertError::TooLarge { edge: an_edge(), fits: limit, site: None };
             let Refusal::TooLarge { why, largest } = sort("fillet", false, &e) else { panic!() };
             assert!(why.ends_with(&format!("it builds at a radius of {told} mm")), "{limit}: {why}");
