@@ -4878,6 +4878,41 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
     assert!((got - want).abs() < 5e-5, "volume {got}, want {want} (notch {notch}, cross {cross}, holes {holes})");
 }
 
+/// #43257: two walls stitched at a corner of 0.15 to 0.3 degrees, their tops sloping down to it, thickened
+/// half to each side. 0.75.0 built them. Then two halves joined with rims almost on each other were taken as
+/// built and refused by the last check ("Face has partially Coincident Edges"). What one side gains at the
+/// corner the other loses, so the wall holds the sheet's area by the thickness.
+#[test]
+fn walls_with_sloping_tops_at_a_gentle_corner_thicken_half_each_way() {
+    for (degrees, first, second, height, slope, thickness) in
+        [(0.2, 56.23, 52.28, 17.95, 0.1547, 0.72), (0.15, 35.52, 50.4, 23.5, 0.1, 1.37), (0.3, 57.86, 29.7, 17.52, 0.1, 0.41)]
+    {
+        let (sin, cos) = f64::to_radians(degrees).det_sin_cos();
+        let end = [first + second * cos, second * sin];
+        let mut s = crate::session();
+        for (name, points, normal, inside) in [
+            ("A", json!([[0, 0], [first, 0]]), json!([slope, 0, 1]), json!([first / 2.0, 0, 1])),
+            ("B", json!([[first, 0], end]), json!([-slope * cos, -slope * sin, 1]), json!([(first + end[0]) / 2.0, end[1] / 2.0, 1])),
+        ] {
+            for (command, params) in [
+                ("sketch.create", json!({"plane": "XY", "name": name})),
+                ("sketch.line", json!({"points": points})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": name, "curves": ["l1"], "distance": 3.0 * height, "body_name": name})),
+                ("surface.trim", json!({"body": name, "plane": {"origin": [first, 0, height], "normal": normal}, "keep": [inside]})),
+            ] {
+                s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+            }
+        }
+        s.execute("surface.stitch", &json!({"bodies": ["A", "B"], "allow_open": true, "body_name": "Z"})).unwrap();
+        s.execute("surface.thicken", &json!({"bodies": ["Z"], "thickness": thickness, "symmetric": true, "body_name": "T"}))
+            .unwrap_or_else(|e| panic!("{degrees} degrees: {e}"));
+        let want = thickness * (height * (first + second) + 0.5 * slope * (first * first + second * second));
+        let got = volume(&s, "T");
+        assert!((got - want).abs() < 1e-7 * want, "{degrees} degrees: {got}, not {want}");
+    }
+}
+
 /// Dynamic feature-body selection on `solid.combine`: selecting a `Pattern` feature in
 /// `tool_features` automatically catches new bodies when the pattern count grows, drops them
 /// cleanly when the count shrinks (down to 1), and skips the feature with a warning when
