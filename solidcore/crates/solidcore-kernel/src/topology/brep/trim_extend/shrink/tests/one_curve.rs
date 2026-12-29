@@ -105,6 +105,7 @@ fn left_of(k: &mut Kernel, outline: &[Curve], at: [f64; 2], d: f64) -> f64 {
 /// whole: [`a_curve_with_all_its_pieces_picked_moves_whole`]):
 /// - the ellipse in its quarters;
 /// - a circle in three arcs, the third a twentieth of a degree long;
+/// - a circle in two halves;
 /// - a closed cubic spline in its spans, which bend alike where they join;
 /// - a closed spline of degree 2, whose bend jumps there.
 #[test]
@@ -123,11 +124,16 @@ fn one_piece_of_a_curve_is_refused() {
         arc(0.0, 0.0, 10.0, 200.0, 359.95),
         arc(0.0, 0.0, 10.0, 359.95, 360.0),
     ];
+    let halves = vec![
+        arc(0.0, 0.0, 10.0, 0.0, 180.0),
+        arc(0.0, 0.0, 10.0, 180.0, 360.0),
+    ];
     for (outline, by) in [
         (quarters(20.0, 12.0), vec![1e-3, 1.0, 8.0, 30.0]),
         (quarters(0.2, 0.12), vec![0.01]),
         (quarters(2000.0, 1200.0), vec![100.0]),
         (arcs, vec![1.0, 12.0]),
+        (halves, vec![1.0, 12.0]),
         (spans(&polygon, 3), vec![1.0]),
         (spans(&polygon, 2), vec![1.0]),
     ] {
