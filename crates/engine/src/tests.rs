@@ -1429,6 +1429,93 @@ mod weld_tests {
         assert!(butt.root_gap.is_some_and(|g| (g - 2.54).abs() < 1e-9) && (butt.size["h"] - 1.0).abs() < 1e-9, "{:?} {:?}", butt.root_gap, butt.size);
         assert!((settings(&s, json!({"weld_type":"fillet"})).size["a"] - 3.0).abs() < 1e-9);
     }
+
+    /// #43694: a number with no unit in a formula is in the design's unit too, in every length of a
+    /// weld and in its symbol; a unit typed wins, and spans' `_mm` keys stay mm. A thousands separator
+    /// is refused as before. In millimetres nothing changes.
+    #[test]
+    fn a_weld_size_typed_as_a_formula_is_read_in_the_design_unit() {
+        use solidcraft_feature_weld::symbol_drawing::Size;
+
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "w", "expression": "1/8 in"})).unwrap();
+        let settings = |s: &Session, p: Value| crate::cmd::weld::settings_of(s, &p);
+        let leg = |s: &Session, z: &str| settings(s, json!({"weld_type":"fillet","size":{"z":z}})).unwrap().size["z"];
+        let is = |mm: f64, expected: f64| assert!((mm - expected).abs() < 1e-9, "{mm} is not {expected}");
+        for (typed, mm) in [("1/4", 0.25), ("w + 1/8", 3.3), ("1/4 in", 6.35), ("6 mm + 1/8", 6.125)] {
+            is(leg(&s, typed), mm);
+        }
+        let kept = settings(&s, json!({"weld_type":"fillet","size":{"z":"w + 1/8"}})).unwrap().expressions;
+        assert_eq!(kept["size.z"], "w + 1/8", "kept as typed");
+        s.doc_mut().units = "in".into();
+        for (typed, mm) in [("0.25", 6.35), ("1/4", 6.35), ("w + 1/8", 6.35), ("w * 2", 6.35), ("1/4 in", 6.35), ("6 mm + 1/8", 9.175)] {
+            is(leg(&s, typed), mm);
+        }
+        let butt = json!({"weld_type":"butt","root_gap":"1/10","pass_height":"1/8","extent":["1/2","1 + 1"]});
+        let butt = settings(&s, butt).unwrap();
+        for (mm, inches) in [(butt.root_gap, 0.1), (butt.pass_height, 0.125)] {
+            is(mm.unwrap(), inches * 25.4);
+        }
+        let [start, length] = butt.extent.unwrap();
+        is(start, 12.7);
+        is(length, 50.8);
+        let row =
+            settings(&s, json!({"weld_type":"fillet","size":{"a":"1/5"},"spans":{"count":2,"length_mm":"40 + 10","pitch_mm":"200/2"}})).unwrap();
+        let spans = row.spans.clone().unwrap();
+        assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (2, 50.0, 100.0), "their keys say mm");
+        let size = row.symbol().unwrap().arrow_side.unwrap().size;
+        assert!(matches!(size, Some(Size::Throat(a)) if (a - 5.08).abs() < 1e-9), "{size:?}");
+        assert!(settings(&s, json!({"weld_type":"fillet","size":{"z":"1 000"}})).is_err());
+    }
+
+    /// #43694: a weld in an inch design that keeps a formula follows its parameter at the size it was
+    /// made with, also saved and opened, and when the design's unit changes. A weld an older release
+    /// saved keeps the size it was built with. A formula with no place for its unit is refused.
+    #[test]
+    fn a_weld_that_keeps_a_formula_keeps_the_unit_it_was_typed_in() {
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "w", "expression": "1/8 in"})).unwrap();
+        let [first, second, third] =
+            [(0, "w + 1/8"), (1, "w"), (2, "max(w, 1/8)")].map(|(n, z)| crate::tests::tee_weld(&mut s, n, json!({"size":{"z":z}})));
+        s.execute("document.units", &json!({"units": "in"})).unwrap();
+        for weld in [first, second] {
+            s.execute("weld.create", &weld).unwrap();
+        }
+        let legs = |s: &Session| -> Vec<f64> { s.doc.welds.iter().map(|w| w.settings.size["z"]).collect() };
+        let are = |s: &Session, expected: [f64; 2]| {
+            let legs = legs(s);
+            assert!(legs.iter().zip(expected).all(|(mm, expected)| (mm - expected).abs() < 1e-9), "{legs:?} are not {expected:?}");
+        };
+        are(&s, [6.35, 3.175]);
+        let kept = |s: &Session, n: usize| s.doc.welds[n].settings.expressions["size.z"].clone();
+        assert_eq!((kept(&s, 0), kept(&s, 1)), ("w + 1/8 in".to_owned(), "w".to_owned()));
+        s.execute("parameters.change", &json!({"name": "w", "expression": "1/4 in"})).unwrap();
+        are(&s, [9.525, 6.35]);
+        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
+        assert_eq!(back.welds, s.doc.welds);
+        s.execute("document.units", &json!({"units": "mm"})).unwrap();
+        s.execute("parameters.change", &json!({"name": "w", "expression": "1/8 in"})).unwrap();
+        are(&s, [6.35, 3.175]);
+
+        // what 0.76.0 saved for `w + 1/8`: 0.125 is mm there
+        s.execute("document.units", &json!({"units": "in"})).unwrap();
+        let saved = &mut s.doc_mut().welds[0].settings;
+        saved.expressions.insert("size.z".into(), "w + 1/8".into());
+        saved.size.insert("z".into(), 3.3);
+        s.follow_weld_expressions();
+        are(&s, [3.3, 3.175]);
+        s.execute("parameters.change", &json!({"name": "w", "expression": "1/4 in"})).unwrap();
+        are(&s, [6.475, 6.35]);
+
+        let before = s.doc.welds.clone();
+        let why = s.execute("weld.create", &third).unwrap_err().to_string();
+        assert!(why.contains("size.z: write the unit of each length in `max(w, 1/8)`"), "{why}");
+        assert_eq!(s.doc.welds, before);
+        let mut given = third;
+        given["size"]["z"] = json!("max(w, 1/8 in)");
+        s.execute("weld.create", &given).unwrap();
+        assert!((s.doc.welds[2].settings.size["z"] - 6.35).abs() < 1e-9);
+    }
 }
 
 // The helpers other modules' tests use: one file, also built by tests/integration.rs.

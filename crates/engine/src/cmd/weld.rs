@@ -36,7 +36,7 @@ const SYMBOL_VISIBILITY: TypedContract<WeldSymbolVisibilityParams> = TypedContra
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.create", "Weld", crate::checked!("weld.create", create)).begins_edit()
         .at("WELDMENTS", "CREATE").icon("weld").contract(&CREATE).output(output_schema_for::<WeldCreated>)
-        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; replace?: weld id an edit replaces; size?: type-specific {a,z,z1,z2,h,h2,s,d,w,t,l,e: length expr, a bare number in the design's unit; n: positive integer}; face2?: a fillet's second half's face (flat|convex|concave) with different_halves; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; treatment?: {preheat?, pwht?: text, low_hydrogen?: bool}; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; pass_height?: length, each layer no taller; passes_vertical?: bool, layers side by side; add_fillet?: bool; ends?, last_end?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: settings symbol; symbol_look?: the 3D symbol's look, as weld.symbol.look's look → id, number"),
+        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; replace?: weld id an edit replaces; size?: type-specific {a,z,z1,z2,h,h2,s,d,w,t,l,e: length expr, a number with no unit in the design's unit, in a formula too (`1/4`, `w + 1/8`); n: positive integer}; face2?: a fillet's second half's face (flat|convex|concave) with different_halves; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; treatment?: {preheat?, pwht?: text, low_hydrogen?: bool}; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; pass_height?: length, each layer no taller; passes_vertical?: bool, layers side by side; add_fillet?: bool; ends?, last_end?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: settings symbol; symbol_look?: the 3D symbol's look, as weld.symbol.look's look → id, number"),
     CommandSpec::new("weld.copy", "Copy Weld", crate::checked!("weld.copy", copy))
         .icon("weld").contract(&COPY).output(output_schema_for::<WeldCopied>)
         .params("id: the weld to copy; parts?: {old part name: new part name}, a part not named stays; offset?: [x,y,z] mm, the copy moved; mirror?: {point: [x,y,z], normal: [x,y,z]}, the copy mirrored about that plane (offset or mirror, or neither with parts: in place on other parts) → id, number. Each pick is found again where its point lands on its part; one undo step"),
@@ -230,6 +230,29 @@ fn keep(expressions: &mut serde_json::Map<String, Value>, field: String, expr: &
     }
 }
 
+/// [`keep`] for a length read in the design's unit ([`length`]). A kept expression is worked out
+/// again with its bare numbers in mm ([`followed_weld`]), as those of older designs were, so in a
+/// design with another unit it is kept with that unit written in: `w + 1/8` as `w + 1/8 in`
+/// (#43694). One with no place for the unit (`max(w, 1)`) is refused, as it would change size later.
+fn keep_length(s: &Session, cmd: &str, expressions: &mut serde_json::Map<String, Value>, field: String, expr: &solidcraft_doc::Expr) -> Result<()> {
+    use solidcraft_doc::expr;
+    let unit = s.doc.units.trim();
+    let scale = expr::unit_info(unit).filter(|(kind, _)| *kind == Kind::Length).map_or(1.0, |(_, scale)| scale);
+    if scale == 1.0 || expr::references(expr.as_str()).is_empty() {
+        keep(expressions, field, expr);
+        return Ok(());
+    }
+    let values = s.doc.evaluation_values();
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+    let text = super::clipboard_foreign::length_with_unit(expr.as_str(), unit, scale, &values).unwrap_or_else(|| expr.as_str().to_owned());
+    // a length whatever unit reads it, and for every value of its parameters
+    if expr::eval_with_units_given(&text, &look).is_none_or(|value| value.unitless()) {
+        return Err(bad(cmd, format!("{field}: write the unit of each length in `{}`, as in `1 {unit}`", expr.as_str().trim())));
+    }
+    keep(expressions, field, &text.into());
+    Ok(())
+}
+
 /// The sizes of the weld `raw` (weld.create's parameters, or its `other_side`) evaluated, and its
 /// face: omitted sizes are just its type's basic fields, never the fillet default.
 /// `expressions` keeps those that name a parameter, each under `prefix` and `size.<key>`.
@@ -273,13 +296,16 @@ fn sized(
         let mut evaluated = serde_json::Map::new();
         for key in values.keys() {
             let expr = req_expr(cmd, size, key)?;
+            let field = format!("{prefix}size.{key}");
             let value = if key == "n" {
+                keep(expressions, field, &expr);
                 super::features::typed_value(&s.doc, &expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?
             } else {
-                length(s, cmd, &expr)?
+                let value = length(s, cmd, &expr)?;
+                keep_length(s, cmd, expressions, field, &expr)?;
+                value
             };
             evaluated.insert(key.clone(), serde_json::json!(value));
-            keep(expressions, format!("{prefix}size.{key}"), &expr);
         }
         raw.insert("size".into(), Value::Object(evaluated));
     }
@@ -638,14 +664,15 @@ fn exact_coordinates(cmd: &str, item: &mut Value) -> Result<()> {
     }
     Ok(())
 }
-/// The weld settings `p` describes (weld.create's parameters), its expressions evaluated and
-/// validated, and the symbol it gives or its settings build.
 /// `expr` as a length in millimetres, a bare number in the design's unit (an inch design's in
-/// inches), as the rest of the app reads it (item 18, ruling of 18 Dec).
+/// inches), as the rest of the app reads it (item 18, ruling of 18 Dec), in a formula too:
+/// `1/4` and `w + 1/8` as a feature's size reads them (#43694).
 fn length(s: &Session, cmd: &str, expr: &str) -> Result<f64> {
-    super::features::typed_value(&s.doc, &s.doc.with_design_unit(expr, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))
+    super::features::built_length(s, &s.doc.with_design_unit(expr, Kind::Length)).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// The weld settings `p` describes (weld.create's parameters), its expressions evaluated and
+/// validated, and the symbol it gives or its settings build.
 fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> {
     let mut raw = p.as_object().cloned().ok_or_else(|| bad(cmd, "parameters must be an object"))?;
     let symbol = raw
@@ -739,14 +766,14 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         let expr = req_expr(cmd, p, "overlap")?;
         let value = length(s, cmd, &expr)?;
         raw.insert("overlap".into(), serde_json::json!(value));
-        keep(&mut expressions, "overlap".into(), &expr);
+        keep_length(s, cmd, &mut expressions, "overlap".into(), &expr)?;
     }
     for key in ["root_gap", "root_face", "root_radius", "pass_height"] {
         if raw.contains_key(key) {
             let expr = req_expr(cmd, p, key)?;
             let value = length(s, cmd, &expr)?;
             raw.insert(key.into(), serde_json::json!(value));
-            keep(&mut expressions, key.into(), &expr);
+            keep_length(s, cmd, &mut expressions, key.into(), &expr)?;
         }
     }
     if !expressions.is_empty() {
