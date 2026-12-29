@@ -315,7 +315,8 @@ Tests run beside each other on a busy machine, so a test must not depend on wall
 runs Clippy, the test build and tests for those and their dependents. The
 [package selector](scripts/ci/affected.py) and [CI workflow](.github/workflows/ci.yml) define
 which changes require native checks; documentation, packaging, other-workflow and bot-script-only
-changes run the repository checks only, on pull requests and on `main`. Workspace-wide changes,
+changes run the repository checks only, on pull requests and on `main`, unless a crate reads the
+changed file (`DOC_READERS` in the selector): then its tests run too. Workspace-wide changes,
 merge-queue groups, nightly runs and Run workflow select the full workspace. A push to `main`
 reuses a successful merge-queue run for the same commit, and runs only the repository checks
 when no code changed since the last push to `main` that passed; otherwise it runs the full

@@ -6,7 +6,7 @@
 # select the packages that read them. Changes to the lockfile, root manifest,
 # toolchain/cargo/nextest config, this workflow, scripts/ or any file no package owns select the
 # whole workspace, as do pushes to main that change code, the nightly run and Run workflow.
-# Documentation, packaging, the other workflows and the GitHub bots' scripts select nothing:
+# Documentation and packaging no crate reads, the other workflows and the bots' scripts select nothing:
 # no native job runs for them, on pull requests or on main.
 # Tests are built and run in one job on a big runner, slowest first, starting beside the repository
 # checks (no archive to upload and download). The GPU path tracer's tests run one at a time
@@ -306,8 +306,8 @@ jobs:
           release_pr=
           release_batch=
           # Whether the NUL-separated paths in $1 reach any code: scripts/ci/affected.py selects
-          # something or the whole workspace. Documentation, packaging, other workflows and the bots'
-          # scripts select nothing. Pull requests and pushes to main share it.
+          # something or the whole workspace. Documentation and packaging no crate reads, other
+          # workflows and the bots' scripts select nothing. Pull requests and pushes to main share it.
           select_packages() {
             python3 -I scripts/ci/affected.py --paths "$1" > "$RUNNER_TEMP/ci-affected"
             cat "$RUNNER_TEMP/ci-affected"
@@ -366,17 +366,19 @@ jobs:
             if grep -qz '^solidcore/' "$1"; then solidcore=true; fi
           }
           # Whether the NUL-separated paths in $1 reach the Python client (python): the package and
-          # its tests, its generator and wheel builder, its packaging, the MCP server it mirrors, and
-          # the command schemas its bindings are generated from. Pull requests and merge groups
-          # share it; no other pull request runs the client's tests (the release job runs them too).
+          # its tests, its generator and wheel builder, its packaging, the MCP server it mirrors, the
+          # CLI that serves it (`solidcraft-cli mcp`), and the command schemas its bindings are
+          # generated from. Pull requests and merge groups share it; no other pull request runs the
+          # client's tests (the release job runs them too).
           python_paths() {
-            if grep -qzE '^(python/|xtask/src/python\.rs$|packaging/python/|crates/mcp/|crates/engine/src/schema/)' "$1"; then python=true; fi
+            if grep -qzE '^(python/|xtask/src/python\.rs$|packaging/python/|crates/mcp/|apps/solidcraft-cli/|crates/engine/src/schema/)' "$1"; then python=true; fi
           }
           # Whether they reach the TypeScript client (typescript): the package and its tests, its
-          # generator (which shares the Python generator's CLI helpers), its CI script, and the
-          # command schemas its bindings are generated from.
+          # generator (which shares the Python generator's CLI helpers), its CI script, the MCP
+          # server it talks to, the CLI that serves it, and the command schemas its bindings are
+          # generated from.
           typescript_paths() {
-            if grep -qzE '^(typescript/|xtask/src/(typescript|python)\.rs$|scripts/ci/typescript-client\.sh$|crates/engine/src/schema/)' "$1"; then typescript=true; fi
+            if grep -qzE '^(typescript/|xtask/src/(typescript|python)\.rs$|scripts/ci/typescript-client\.sh$|crates/mcp/|apps/solidcraft-cli/|crates/engine/src/schema/)' "$1"; then typescript=true; fi
           }
           # For a merge group: whether the NUL-separated paths in $1 reach the naming corpus test
           # through its largest set of designs, the example designs, or change the test itself
@@ -952,6 +954,10 @@ jobs:
         run: |
           cargo xtask skills
           cargo test -p xtask skills --locked
+      # Its tests read every page of docs/book, which select no package (scripts/ci/affected.py).
+      - name: Book pages show pictures the book makes
+        run: |
+          cargo test -p xtask book:: --locked
       - name: Design format pending changes
         run: bash scripts/test-format-pending.sh
       - name: Kernel result pending changes

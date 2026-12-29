@@ -20,9 +20,10 @@ A changed file maps to the package whose directory holds it. The packages that d
 packages that read it, a vendored crates.io patch (vendor/, see VENDOR_USES) to the packages
 that use it, and a root file or folder a crate embeds to that crate. A change in a crate of the
 vendored kernel (`solidcore/crates/`) maps to the packages that use that crate, directly or
-through other solidcore crates (see SOLIDCORE below). Anything that can change every package
+through other solidcore crates (see SOLIDCORE below), and a documentation or packaging file that a
+crate reads to the packages that read it (see DOC_READERS). Anything that can change every package
 (solidcore's workspace manifest, a vendored tree no mapping names), or that no package owns,
-selects the full workspace. Documentation,
+selects the full workspace. All other documentation and
 packaging, the other workflows and the GitHub bots' scripts are ignored: when only those change,
 nothing is selected and full is false, which CI reads as "no code changed" (on pull requests and
 on pushes to main alike).
@@ -47,9 +48,25 @@ FULL_FILES = ("Cargo.toml", "Cargo.lock", ".github/workflows/ci.yml", ".github/w
 # Changes here affect no code: documentation, packaging, the other workflows and GitHub settings,
 # and the GitHub bots' scripts (tested in the repository checks). Root *.md files too, unless
 # embedded (below). The TypeScript client (typescript/) is no Rust package: Select checks'
-# `typescript` runs its own tests for it.
+# `typescript` runs its own tests for it. The files of DOC_READERS are the exceptions.
 IGNORED_PREFIXES = ("docs/", "packaging/", ".github/", "scripts/claim/", "scripts/triage/", "typescript/")
 IGNORED_FILES = ("vendor/README.md",)
+# Files (or, ending in "/", folders) under docs/ and packaging/ that a crate embeds or its tests read,
+# and those packages (#39370). test_affected.py fails when a crate reads one this table lacks. What
+# xtask's tests read there (the book, the viewport inventory) is not here: the repository checks run
+# those tests for every pull request and batch.
+DOC_READERS = {
+    "docs/3d-mouse.md": ("solidcraft",),
+    "docs/book/src/guide/parameters.md": ("solidcraft-engine",),
+    "docs/formats/dxf-profiles.md": ("solidcraft-io",),
+    "docs/formats/samples/pmi-block.step": ("solidcraft-engine", "solidcraft-kernel-solidcore"),
+    "docs/mcp.md": ("solidcraft-mcp",),
+    "docs/plugin-examples/": ("solidcraft-engine", "solidcraft-ui-egui"),
+    "packaging/linux/AppRun": ("solidcraft-engine",),
+    "packaging/linux/policies/": ("solidcraft-ui-egui",),
+    "packaging/macos/policies/": ("solidcraft-ui-egui",),
+    "packaging/windows/policies/": ("solidcraft-ui-egui",),
+}
 # Root files that a crate embeds (include_str!), so they are not ignorable documentation.
 EMBEDDED = {
     "ATTRIBUTION.md": "solidcraft-ui-egui",
@@ -62,6 +79,8 @@ EMBEDDED = {
 # server's tests read the in-app agent skills; xtask checks the dev skills and their link.
 EMBEDDED_PREFIXES = {
     "assets/locales/": ("solidcraft-ui-egui", "xtask"),
+    # The first match counts: the sheet metal crate embeds this one page, the UI's tests read it there.
+    "skills/solidcraft-sheetmetal/reference.md": ("solidcraft-feature-sheet-metal",),
     "skills/": ("solidcraft-mcp",),
     ".agents/skills/": ("xtask",),
     ".claude/skills": ("xtask",),
@@ -253,6 +272,11 @@ def solidcore_owners(meta, paths):
     return full, hit
 
 
+def doc_readers(path):
+    """The packages that read a file under docs/ or packaging/ (DOC_READERS); empty for most."""
+    return {n for p, names in DOC_READERS.items() if path == p or (p.endswith("/") and path.startswith(p)) for n in names}
+
+
 def owners(meta, paths):
     """Return (full, set of the package names the paths themselves change), without the
     packages that depend on those. The set holds the owners of the other paths when full too:
@@ -275,6 +299,10 @@ def owners(meta, paths):
     for path in paths:
         if path in FULL_FILES or path.startswith("rust-toolchain"):
             full = True
+            continue
+        readers = doc_readers(path)
+        if readers:
+            hit.update(readers)
             continue
         if path in IGNORED_FILES or path.startswith(IGNORED_PREFIXES):
             continue
