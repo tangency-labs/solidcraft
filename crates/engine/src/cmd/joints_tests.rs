@@ -10063,3 +10063,47 @@ fn a_joint_on_an_edge_of_an_imported_body_sits_on_that_body() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A planar joint between two faces that look the same way needs B turned over. Joints made
+/// before may not allow that: the conflict says that Flip is what makes the joints fit, and with
+/// Flip on they do (#15317). A conflict that Flip does not solve names no Flip.
+#[test]
+fn a_conflict_that_flip_would_solve_says_so() {
+    let mut s = Session::default();
+    for (name, x, grounded) in [("A", 0, true), ("B", 20, false)] {
+        run(&mut s, "component.create", json!({"name": name, "parent": "root", "grounded": grounded}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    // The first joint pulls B onto A: from then on B's faces are where A's are.
+    let planar = |face: [f64; 3], b_at: f64, flip: bool| {
+        let b = [face[0] + b_at, face[1], face[2]];
+        json!({"type": "planar", "flip": flip, "a": {"occurrence": "A:1", "face": face}, "b": {"occurrence": "B:1", "face": b}})
+    };
+    // Tops level, backs level: B can only slide along x.
+    for (face, b_at) in [([5.0, 5.0, 10.0], 20.0), ([5.0, 10.0, 5.0], 0.0)] {
+        let r = run(&mut s, "joint.create", planar(face, b_at, true));
+        assert_eq!(r["conflicts"], json!([]), "{r}");
+    }
+    let r = run(&mut s, "joint.create", planar([10.0, 5.0, 5.0], 0.0, false));
+    let conflicts = r["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert!(conflicts[0]["why"].as_str().unwrap().contains("180.000°"), "{r}");
+    for key in ["why", "message"] {
+        let text = conflicts[0][key].as_str().unwrap();
+        assert!(text.ends_with("the joints fit with this joint's Flip turned on"), "{key}: {text}");
+    }
+    // The Browser's mark says it too, whose placement-only solve names no loop.
+    run(&mut s, "component.create", json!({"name": "C", "parent": "root"}));
+    let marked: Vec<&String> = s.joint_issues().conflicts.values().collect();
+    assert!(matches!(marked[..], [why] if why.ends_with("this joint's Flip turned on")), "{marked:?}");
+    let r = run(&mut s, "joint.edit", json!({"joint": r["joint"], "flip": true}));
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+
+    // A left face against a right one, 3 further on: as far off with Flip either way.
+    let left = json!({"type": "planar", "flip": true, "offset": 3, "a": {"occurrence": "A:1", "face": [0, 5, 5]}, "b": {"occurrence": "B:1", "face": [0, 5, 5]}});
+    let r = run(&mut s, "joint.create", left);
+    let conflicts = r["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert!(!conflicts[0]["why"].as_str().unwrap().contains("Flip"), "{r}");
+}

@@ -4925,14 +4925,27 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
     let _scope = KEEP_FAILURES.get().then(|| FailureScope(FAILURE_SCOPE.replace(Some(lookup_digest(doc)))));
     // A design with flexible occurrences of linked subassemblies is solved with their own copies
     // of their parts as occurrences ([`placed`]); any other design as it is.
-    match placed::expand(doc, st) {
+    let mut sol = match placed::expand(doc, st) {
         Some(expanded) => {
             // It is solved with copies as occurrences: which of the design's own stay is not told for it.
             let _kept = KeptStillScope::new(Some(BTreeSet::new()));
             expanded.fold(doc, solve_as_given(doc, &expanded.assembly, st, held, analysis, expanded.start()))
         }
         None => placed::kept_dof(doc, solve_as_given(doc, &doc.assembly, st, held, analysis, Start::default()), None),
+    };
+    // A placement alone is asked for in every drag, and shows no why.
+    if analysis != Analysis::Placement
+        && held.is_empty()
+        && let Some(hint) = flip_that_fits(doc, st, &sol)
+    {
+        for (_, _, why) in &mut sol.conflicts {
+            why.push_str(&hint);
+        }
+        for detail in &mut sol.conflict_details {
+            detail.message.push_str(&hint);
+        }
     }
+    sol
 }
 
 /// [`solve_holding_with_analysis`] for the joints and motion links of `asm`, as it has them:
@@ -4954,6 +4967,25 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
         collapsed.fold(&mut sol, analysis);
     }
     sol
+}
+
+/// Where turning over the Flip of the one joint in conflict makes all joints fit, what to add to
+/// its why. Two faces that look the same way are mated by turning one part over, which the joints
+/// made before may not allow, and the gap the solver left then names an angle and not Flip
+/// (#15317). The joints are solved again with that Flip the other way, so it is said only where
+/// it is so, and only for `sol`, a solve of `doc` with nothing held.
+pub fn flip_that_fits(doc: &Document, st: &ModelState, sol: &Solution) -> Option<String> {
+    let [(id, _, why)] = sol.conflicts.as_slice() else { return None };
+    // The why may name Flip already: a revolute joint's hint ([`unclosable_hint`]), or this one.
+    if !sol.errors.is_empty() || why.contains("Flip") {
+        return None;
+    }
+    let mut turned = doc.active_assembly().into_owned();
+    let joint = turned.assembly.joints.iter_mut().find(|j| j.id == *id)?;
+    joint.flip = !joint.flip;
+    let to = if joint.flip { "on" } else { "off" };
+    let fits = solve_holding_with_analysis(&turned, st, &Held::new(), Analysis::Placement);
+    (fits.conflicts.is_empty() && fits.errors.is_empty()).then(|| format!("; the joints fit with this joint's Flip turned {to}"))
 }
 
 /// What [`build`] laid out that the solve on it reads and does not change.
