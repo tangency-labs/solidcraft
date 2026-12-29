@@ -66,7 +66,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 fn stdout_of(output: Output) -> Vec<u8> {
@@ -168,6 +168,78 @@ fn json_out_needs_a_file_and_fails_when_it_cannot_write() {
         assert!(output.stdout.is_empty(), "{cmd}");
         assert!(!missing.exists(), "{cmd}");
     }
+}
+
+/// A report that cannot be written in full (a full disk) leaves the file that was there whole:
+/// it is written beside it and moved into place, not truncated first. The size limit of
+/// `ulimit -f` stands in for the full disk; the signal it raises is ignored so the write fails
+/// with an error.
+#[cfg(unix)]
+#[test]
+fn a_json_out_that_cannot_be_written_in_full_leaves_the_old_file_whole() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    let out = dir.0.join("measure.json");
+    std::fs::write(&out, "previous report\n").unwrap();
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 0; exec \"$0\" eval \"$1\" --json-out \"$2\"")
+        .arg(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        .arg(&script)
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "previous report\n", "the old file was damaged");
+    let mut names: Vec<_> = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["box.json", "measure.json"], "a partial file was left beside it");
+}
+
+/// A device named as the report is written to, not replaced by a file of its name.
+#[cfg(unix)]
+#[test]
+fn json_out_to_a_stream_writes_to_it() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    let printed = stdout_of(cli().arg("eval").arg(&script).arg("--json-out").arg("/dev/stdout").output().unwrap());
+    let measure: Value = serde_json::from_slice(&printed).unwrap();
+    assert_eq!(measure["body_count"], 1);
+}
+
+/// A link to a stream is followed as before, even where the stream was redirected to a file in a
+/// folder nothing new can be made in.
+#[cfg(unix)]
+#[test]
+fn json_out_to_a_link_to_stdout_writes_to_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Scratch::new();
+    let script = dir.script();
+    let (alias, held) = (dir.0.join("alias"), dir.0.join("held"));
+    std::os::unix::fs::symlink("/dev/stdout", &alias).unwrap();
+    std::fs::create_dir(&held).unwrap();
+    let redirected = std::fs::File::create(held.join("out.json")).unwrap();
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let status = cli().arg("eval").arg(&script).arg("--json-out").arg(&alias).stdout(redirected).status().unwrap();
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(status.success(), "a link to stdout was not written through");
+    let measure: Value = serde_json::from_slice(&std::fs::read(held.join("out.json")).unwrap()).unwrap();
+    assert_eq!(measure["body_count"], 1);
+}
+
+/// A report its owner may not write is refused, though others may write it.
+#[cfg(unix)]
+#[test]
+fn json_out_does_not_replace_a_file_the_caller_cannot_write() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Scratch::new();
+    let script = dir.script();
+    let out = dir.0.join("measure.json");
+    std::fs::write(&out, "previous report\n").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o464)).unwrap();
+    let output = cli().arg("eval").arg(&script).arg("--json-out").arg(&out).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "previous report\n");
 }
 
 #[test]

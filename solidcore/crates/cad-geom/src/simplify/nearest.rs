@@ -1,6 +1,8 @@
 //! How far a point lies from a triangle mesh: a box hierarchy over the triangles and the closest
 //! point of a triangle. A display level's error says how coarse it is drawn. [`MeshDistance`]
 //! serves previews and native mesh bodies whose triangles are their geometry.
+//!
+//! [`closest_on_triangle`] is plain maths on three points, and any application may call it.
 
 use std::cmp::Ordering;
 
@@ -247,8 +249,21 @@ fn finite(b: &Aabb3) -> bool {
 }
 
 /// The point of triangle `abc` nearest `p` (Ericson, Real-Time Collision Detection, 5.1.5).
-pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
+/// Two corners at one point leave a segment, and the answer is the nearest point of that segment.
+///
+/// Ericson takes the areas `va`, `vb` and `vc` as differences such as `d1 * d4 - d3 * d2`. On a
+/// thin triangle those cancel and the point slides along it, so they are taken here as the triple
+/// products they equal (Lagrange's identity), each with an edge in it: two vectors to a far `p`
+/// are nearly parallel, and their cross product cancels. Where the triangle is so thin that its
+/// normal is itself rounding, no area can be trusted, so the nearest point of the edges is
+/// measured too: every candidate lies on the triangle, and the closest is the answer.
+///
+/// A `p` on the triangle is its own nearest point, bit for bit wherever its height over the plane
+/// comes out as 0: a pick on a face has distance 0 to it, and rounding does not hand the pick to
+/// another face that passes through the same point.
+pub fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let (ab, ac, bc) = (b - a, c - a, c - b);
+    let ap = p - a;
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0.0 && d2 <= 0.0 {
         return a;
@@ -258,33 +273,66 @@ pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     if d3 >= 0.0 && d4 <= d3 {
         return b;
     }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let den = d1 - d3;
-        return if den > 0.0 { a + ab * (d1 / den) } else { a };
+    let n = ab.cross(ac);
+    let vc = n.dot(ab.cross(ap));
+    let (height, n2) = (n.dot(ap), n.len2());
+    // Within a millionth of the triangle's size of its plane, dropping `p` onto the plane moves it
+    // least. Not where the triangle is so thin that `n` is only rounding.
+    if height * height <= 1e-12 * n2 * ab.len2().max(ac.len2())
+        && n2 > 1e-18 * ab.len2() * ac.len2()
+        && vc >= 0.0
+        && n.dot(ap.cross(ac)) >= 0.0
+        && n.dot(bc.cross(bp)) >= 0.0
+    {
+        return p - n * (height / n2);
+    }
+    // `d1 - d3` is the squared length of `ab`: where a and b are one point, edge `ac` answers.
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 && d1 > d3 {
+        return a + ab * (d1 / (d1 - d3));
     }
     let cp = p - c;
     let (d5, d6) = (ab.dot(cp), ac.dot(cp));
     if d6 >= 0.0 && d5 <= d6 {
         return c;
     }
-    let vb = d5 * d2 - d1 * d6;
+    let vb = n.dot(ap.cross(ac));
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let den = d2 - d6;
         return if den > 0.0 { a + ac * (d2 / den) } else { a };
     }
-    let va = d3 * d6 - d5 * d4;
+    let va = n.dot(bc.cross(bp));
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let den = (d4 - d3) + (d5 - d6);
         return if den > 0.0 {
-            b + (c - b) * ((d4 - d3) / den)
+            b + bc * ((d4 - d3) / den)
         } else {
             b
         };
     }
+    let on_edge = |from: Vec3, to: Vec3| {
+        let along = to - from;
+        let len2 = along.len2();
+        if len2 > 0.0 {
+            from + along * ((p - from).dot(along) / len2).clamp(0.0, 1.0)
+        } else {
+            from
+        }
+    };
+    let mut best = on_edge(a, b);
+    let mut try_point = |q: Vec3| {
+        // Whether `q` is closer, as the difference of the two squared distances in factors: far
+        // from the triangle the squares themselves round to one number.
+        if (q - best).dot((q - p) + (best - p)) < 0.0 {
+            best = q;
+        }
+    };
+    try_point(on_edge(b, c));
+    try_point(on_edge(c, a));
+    // A negative area is rounding: weights of zero or more keep the point on the triangle.
+    let (va, vb, vc) = (va.max(0.0), vb.max(0.0), vc.max(0.0));
     let den = va + vb + vc;
-    if den.abs() < 1e-300 {
-        return a;
+    if den > 0.0 {
+        try_point(a + ab * (vb / den) + ac * (vc / den));
     }
-    a + ab * (vb / den) + ac * (vc / den)
+    best
 }

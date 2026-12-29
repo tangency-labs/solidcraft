@@ -1533,6 +1533,173 @@ impl SurfaceIntersector<'_> {
         Ok(!pieces.is_empty())
     }
 
+    /// Not upstream (#39719): the traced points `pnts` with the end of an open ring moved onto
+    /// the intersection where that closes it; every other trace is left as it is.
+    ///
+    /// A start point is found on a side's iso curve and read on the surface at the curve's
+    /// parameter. The iso curve of an offset surface is fitted: it follows the side within its
+    /// tolerance, but its point at a parameter can be further along the side than the surface's
+    /// (2.1e-4 on the inner wall of a shelled loft, at a tolerance of 2.5e-6). The start point is
+    /// then no point of the intersection, and a ring traced from it ends beside it, on the
+    /// intersection, so it is open. An end whose surface points are further apart than
+    /// `this_approx_tol_3d` is replaced by the point where the surfaces meet along its side
+    /// ([`Self::seed_on_surfaces`]) when that is within the tolerance of the other end and the
+    /// span it then ends keeps the trace's accuracy.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] and a cancellation.
+    pub(super) fn close_ring_at_its_side(
+        &self,
+        k: &Kernel,
+        mut pnts: Vec<TsectPnt>,
+    ) -> Result<Vec<TsectPnt>> {
+        let tol = self.this_approx_tol_3d;
+        let uv_tol = self.trace_uv_tolerances();
+        let n = pnts.len();
+        if n < 4 {
+            return Ok(pnts);
+        }
+        for (end, beside, far) in [(0, 1, n - 1), (n - 1, n - 2, 0)] {
+            let (Some(seed), Some(next), Some(other)) =
+                (pnts.get(end), pnts.get(beside), pnts.get(far))
+            else {
+                break;
+            };
+            let gap = |p: &TsectPnt| {
+                p.srf_pos(SrfIndex::First)
+                    .distance(p.srf_pos(SrfIndex::Second))
+            };
+            if gap(seed) <= tol
+                || gap(other) > tol
+                || seed.crv_pos().distance(other.crv_pos()) <= tol
+            {
+                continue;
+            }
+            let mut ring = None;
+            for (s, tol_uv) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(uv_tol) {
+                let (uv, domain) = (seed.uv_pos(s), self.domain(s));
+                let on =
+                    |x: f64, lo: f64, hi: f64| (x - lo).abs() <= tol_uv || (x - hi).abs() <= tol_uv;
+                let sides = [
+                    on(uv.x, domain.min().x, domain.max().x),
+                    on(uv.y, domain.min().y, domain.max().y),
+                ];
+                for (l_coord, _) in sides.into_iter().enumerate().filter(|(_, on)| *on) {
+                    let Some((_, mut at)) = self.seed_on_surfaces(k, s, l_coord, seed)? else {
+                        continue;
+                    };
+                    if ring.is_some() || at.crv_pos().distance(other.crv_pos()) > tol {
+                        continue;
+                    }
+                    if at.crv_deriv().dot(seed.crv_deriv()) < 0.0 {
+                        at.curve_pv[1] = -at.curve_pv[1];
+                        for uv in &mut at.uv_curve_pv {
+                            uv[1] = -uv[1];
+                        }
+                    }
+                    at.curve_parameter = seed.curve_parameter;
+                    let (a, b) = if end == 0 { (&at, next) } else { (next, &at) };
+                    let keeps = match self.span_keeps_accuracy(k, a, b) {
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        keeps => keeps.unwrap_or(false),
+                    };
+                    if keeps {
+                        ring = Some(at);
+                    }
+                }
+            }
+            if let (Some(at), Some(slot)) = (ring, pnts.get_mut(end)) {
+                *slot = at;
+                break;
+            }
+        }
+        Ok(pnts)
+    }
+
+    /// The UV points and values of the start point `seed`, moved along the side of `this`
+    /// surface's domain it is on to where the two surfaces meet; `None` when that is not found.
+    /// `l_coord` is the fixed coordinate of that side (0 for u, 1 for v). A seed within
+    /// `this_approx_tol_3d` of both surfaces stays.
+    ///
+    /// Newton's method on `S(t) = Q(u, v)`, `S` the side and `Q` the other surface. Its answer
+    /// is taken when the two points agree to rounding, inside both domains, and lie nearer to
+    /// the seed's point on the other surface than the seed's own point on the side did.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] and a cancellation.
+    fn seed_on_surfaces(
+        &self,
+        k: &Kernel,
+        this: SrfIndex,
+        l_coord: usize,
+        seed: &TsectPnt,
+    ) -> Result<Option<([Point2; 2], TsectPnt)>> {
+        const STEPS: usize = 8;
+        let other = if this == SrfIndex::First {
+            SrfIndex::Second
+        } else {
+            SrfIndex::First
+        };
+        let apart = |p: &TsectPnt| p.srf_pos(this).distance(p.srf_pos(other));
+        let gap = apart(seed);
+        // (a NaN gap is no seed to move)
+        if !(gap > self.this_approx_tol_3d && gap.is_finite()) {
+            return Ok(None);
+        }
+        let near = seed.srf_pos(other);
+        let rounding = EFF_ZERO * (1.0 + near.max_dimension());
+        let uv_tol = self.trace_uv_tolerances();
+        let mut now = seed.clone();
+        for _ in 0..STEPS {
+            let along = if l_coord == 0 {
+                now.srf_dv(this)
+            } else {
+                now.srf_du(this)
+            };
+            let (du, dv) = (now.srf_du(other), now.srf_dv(other));
+            let normal = du.cross(dv);
+            let r = now.srf_pos(other) - now.srf_pos(this);
+            let step = r.dot(normal) / along.dot(normal);
+            let rest = along * step - r;
+            let size = normal.length_squared();
+            let moved = Vec2::new(
+                rest.cross(dv).dot(normal) / size,
+                du.cross(rest).dot(normal) / size,
+            );
+            // a side that runs along the other surface, or a singular point
+            if !(step.is_finite() && moved.x.is_finite() && moved.y.is_finite()) {
+                return Ok(None);
+            }
+            let mut uvs = [Point2::new(0.0, 0.0); 2];
+            let on = now.uv_pos(this);
+            *at_mut(&mut uvs, this) = if l_coord == 0 {
+                Point2::new(on.x, on.y + step)
+            } else {
+                Point2::new(on.x + step, on.y)
+            };
+            *at_mut(&mut uvs, other) = now.uv_pos(other) + moved;
+            for ((uv, domain), tol) in uvs.iter_mut().zip(self.uv_domains).zip(uv_tol) {
+                if !domain.contains_point(*uv, tol) {
+                    return Ok(None);
+                }
+                *uv = domain.clamp_point(*uv);
+            }
+            let mut next = TsectPnt::zeroed();
+            next.point_type = IntersectionPointType::Unknown;
+            if ignored(self.compute_point_values(k, uvs, &mut next, None, None))?.is_none() {
+                return Ok(None);
+            }
+            if apart(&next) <= rounding {
+                let nearer = next.srf_pos(this).distance(near) < gap;
+                return Ok(nearer.then_some((uvs, next)));
+            }
+            now = next;
+        }
+        Ok(None)
+    }
+
     /// The tail of a boundary point solution (single value or small range): the
     /// degenerate classification and the start point lists.
     #[allow(clippy::too_many_arguments)]
@@ -2125,7 +2292,8 @@ impl SurfaceIntersector<'_> {
             ));
         }
         self.knot_departure = None;
-        let prev_tsp = self.point(prev)?.clone();
+        self.start_past_line = None;
+        let mut prev_tsp = self.point(prev)?.clone();
         self.point(next)?;
         let s0 = SrfIndex::First;
         let s1 = SrfIndex::Second;
@@ -2335,6 +2503,7 @@ impl SurfaceIntersector<'_> {
             eval_sides = came_sides;
             res.clipped = true;
         } else if let Some((arriving, mut departing)) = smooth_knot {
+            self.start_past_line = None;
             res.clipped = true;
             let knot_deviation = arriving.deviation;
             let mut step = self.check_next_span(k, prev, next, &prev_tsp, arriving, res)?;
@@ -2345,6 +2514,10 @@ impl SurfaceIntersector<'_> {
                 self.knot_departure = Some((next, departing));
             }
             return Ok(step);
+        }
+
+        if let Some(on_line) = self.start_past_line.take() {
+            self.start_as_past_the_line(k, prev, &mut prev_tsp, on_line, next_uvs)?;
         }
 
         // set NextTSP values given its surface UV values (a next point: with the
@@ -2377,6 +2550,41 @@ impl SurfaceIntersector<'_> {
         }
 
         self.check_next_span(k, prev, next, &prev_tsp, next_tsp, res)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40680): gives the start `prev` of a trace the
+    /// derivatives the curve has at `on_line`, just past a `C0` knot line within the tolerance of
+    /// it, which the first step to `next_uvs` runs over ([`Self::cross_knot_line`]). The surface's
+    /// speed jumps on the line, and with its own from before it the whole first span bends its UV
+    /// curve from the one to the other, which the check of the curve refuses as a cusp. The point
+    /// itself stays where it is. Only a trace's first point: one after a span ends that span too.
+    fn start_as_past_the_line(
+        &mut self,
+        k: &Kernel,
+        prev: TsectId,
+        prev_tsp: &mut TsectPnt,
+        on_line: [Point2; 2],
+        next_uvs: [Point2; 2],
+    ) -> Result<()> {
+        if self.curve_points.len() > 1 {
+            return Ok(());
+        }
+        let lines = self.trace_knot_lines(k)?;
+        // the sides of the line the step goes to
+        let sides = Self::arriving_sides(&lines, next_uvs, on_line);
+        let mut past = prev_tsp.clone();
+        past.point_type = IntersectionPointType::Unknown;
+        let placed =
+            self.compute_point_values_on(k, on_line, &mut past, Some(prev_tsp), None, sides);
+        if ignored(placed)?.is_none() || past.point_type != IntersectionPointType::Crossing {
+            return Ok(());
+        }
+        for s in [SrfIndex::First, SrfIndex::Second] {
+            *prev_tsp.uv_deriv_mut(s) = past.uv_deriv(s);
+        }
+        *prev_tsp.crv_deriv_mut() = past.crv_deriv();
+        *self.point_mut(prev)? = prev_tsp.clone();
+        Ok(())
     }
 
     /// Where a crossing step traverses a smooth C0 line, solve on the line itself. The
@@ -3339,7 +3547,9 @@ impl SurfaceIntersector<'_> {
     ///
     /// Where `prev_tsp` is on no line of either surface, every line within the tolerance of it is
     /// passed over: it is where a trace starts, a touch just beside a line, and a corner there
-    /// would leave the same span too short for an edge.
+    /// would leave the same span too short for an edge. The first such crossing is kept in
+    /// `start_past_line`, for the trace to start with the speed it has past the line
+    /// ([`Self::start_as_past_the_line`]).
     fn cross_knot_line(
         &mut self,
         k: &Kernel,
@@ -3420,6 +3630,9 @@ impl SurfaceIntersector<'_> {
                                 break;
                             }
                         }
+                    }
+                    if passed_over && prev_on_none && self.start_past_line.is_none() {
+                        self.start_past_line = Some(on_uvs);
                     }
                     if !passed_over
                         && line.jumps_at(k, self.surface(srf), on_uv)?
@@ -4722,9 +4935,6 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
 
     // Check whether the point is inside of the domain of the surfaces.
     let next_tsp = v.intersector().point(next)?.clone();
-    let prev_tsp = prev1
-        .map(|p| v.intersector().point(p).cloned())
-        .transpose()?;
     let mut on_boundary = false;
     for s in [SrfIndex::First, SrfIndex::Second] {
         // let tol scale to surface domain size
@@ -4733,47 +4943,17 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         let tol = EFF_ZERO * (1.0 + size) * 100.0;
         let ang_tol = EFF_ZERO_SQRT * (1.0 + size) * 10.0;
 
-        // check NextTSP to see if it is crossing a boundary; Not upstream (#36044): when
-        // the previous point was already on the same boundary side and this step heads
-        // strictly inward (`bi_norm * d > ang_tol`), keep tracing only if `next` either
-        // moved strictly inward past rounding (`bi_norm * delta > step_eps`) or departed
-        // from a boundary-tangent previous point (`bi_norm * prev_d <= ang_tol`, where the
-        // first step may remain clamped on the boundary while turning inward). Steps
-        // arriving from the interior, across a periodic seam (`prev_bn != bi_norm`), or
-        // staying pinned at the boundary despite an already-inward previous tangent still
-        // stop as upstream.
+        // check NextTSP to see if its crossing a boundary
         let (on, bi_norm) = domain.is_point_on_boundary(next_tsp.uv_pos(s), tol);
-        if on {
-            let d = next_tsp.uv_deriv(s);
-            let step_eps = EFF_ZERO * (1.0 + size);
-            let (prev_bn, prev_d, step) = match prev_tsp.as_ref() {
-                Some(p) => {
-                    let (prev_on, pbn) = domain.is_point_on_boundary(p.uv_pos(s), tol);
-                    (
-                        if prev_on { pbn } else { Vec2::ZERO },
-                        p.uv_deriv(s),
-                        next_tsp.uv_pos(s) - p.uv_pos(s),
-                    )
-                }
-                None => (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO),
-            };
-            let crossing_side = |bn: f64, pbn: f64, pderiv: f64, delta: f64, deriv: f64| -> bool {
-                if bn == 0.0 || deriv.abs() <= ang_tol {
-                    return false;
-                }
-                let entering_from_same_side = pbn == bn
-                    && bn * deriv > ang_tol
-                    && (bn * delta > step_eps || (bn * delta >= 0.0 && bn * pderiv <= ang_tol));
-                !entering_from_same_side
-            };
-            if crossing_side(bi_norm.x, prev_bn.x, prev_d.x, step.x, d.x)
-                || crossing_side(bi_norm.y, prev_bn.y, prev_d.y, step.y, d.y)
-            {
-                on_boundary = true;
-            }
+        let d = next_tsp.uv_deriv(s);
+        if on
+            && ((bi_norm.x != 0.0 && d.x.abs() > ang_tol)
+                || (bi_norm.y != 0.0 && d.y.abs() > ang_tol))
+        {
+            on_boundary = true;
         }
 
-        // done when point is on and crossing any boundary
+        // done when point is on and heading out of any boundary
         if on_boundary {
             break;
         }
@@ -5293,6 +5473,182 @@ mod tests {
         p
     }
 
+    /// #39719: a ring round a unit cylinder, cut by the plane `z = 1/2`, whose first point was
+    /// read on the cylinder's seam 40 tolerances beside the plane, closes at the seam: only that
+    /// point moves, whichever end of the trace it is. The same trace stopped half way round is no
+    /// ring, and keeps its start, and so does a ring that closes already.
+    #[test]
+    fn an_open_ring_traced_from_beside_the_other_surface_closes() {
+        use crate::surface::cone::Cone;
+
+        let k = &Kernel::default();
+        let (o, x, y) = (Vec3::ZERO, Vec3::X, Vec3::Y);
+        let mut round =
+            Cone::new_cylinder_bounded(o, x, y, 1.0, 0.0, 360.0, 1.0, false, false, true);
+        round.make_nurb(k).expect("net");
+        let round = Surface::from(round);
+        let turn = round.natural_uv_domain_with_nurb(k).expect("domain");
+        let corner = Vec3::new(-2.0, -2.0, 0.5);
+        let wide = Extent2d::from_bounds(0.0, 0.0, 4.0, 4.0);
+        let flat = Surface::from(Plane::new(corner, x, y, Point2::new(1.0, 1.0), &wide));
+        let mut si =
+            SurfaceIntersector::new(k, &round, &turn, &flat, &wide, false).expect("intersector");
+        let tol = 1e-5;
+        si.this_approx_tol_3d = tol;
+        let ring = |past: f64| {
+            let mut pnts: Vec<TsectPnt> = Vec::new();
+            let mut before: Option<(Vec3, f64)> = None;
+            for i in 0..=64 {
+                let on = turn.evaluate(f64::from(i) / 64.0, 0.5);
+                let at = round.evaluate_point(k, on).expect("point");
+                let on = turn.evaluate(f64::from(i) / 64.0, if i == 0 { 0.5 + past } else { 0.5 });
+                let mut p = TsectPnt::zeroed();
+                p.point_type = IntersectionPointType::Unknown;
+                let uvs = [on, Point2::new(at.x + 2.0, at.y + 2.0)];
+                si.compute_point_values(k, uvs, &mut p, pnts.last(), None)
+                    .expect("values");
+                // the arc from the point before, by its chord on the unit circle
+                p.curve_parameter = match before {
+                    Some((q, t)) => {
+                        let c = at.distance(q);
+                        t + c + c * c * c / 24.0
+                    }
+                    None => 0.0,
+                };
+                before = Some((at, p.curve_parameter));
+                pnts.push(p);
+            }
+            pnts
+        };
+        let apart = |p: &[TsectPnt]| p[0].crv_pos().distance(p[p.len() - 1].crv_pos());
+        let bits = |p: &[TsectPnt]| p.iter().map(|p| p.crv_pos().to_array()).collect::<Vec<_>>();
+        let open = ring(40.0 * tol);
+        assert!(apart(&open) > 10.0 * tol, "{}", apart(&open));
+        let closed = si.close_ring_at_its_side(k, open.clone()).expect("ring");
+        assert!(apart(&closed) < 1e-11, "{}", apart(&closed));
+        assert_eq!(bits(&closed)[1..], bits(&open)[1..], "only the start moves");
+        assert!(closed[0].crv_deriv().dot(open[0].crv_deriv()) > 0.99);
+        // the same with the bad point last
+        let mut back = open.clone();
+        back.reverse();
+        let length = back[0].curve_parameter;
+        for p in &mut back {
+            p.curve_parameter = length - p.curve_parameter;
+            p.curve_pv[1] = -p.curve_pv[1];
+            for uv in &mut p.uv_curve_pv {
+                uv[1] = -uv[1];
+            }
+        }
+        let closed = si.close_ring_at_its_side(k, back.clone()).expect("back");
+        assert!(apart(&closed) < 1e-11, "{}", apart(&closed));
+        assert_eq!(bits(&closed)[..64], bits(&back)[..64], "only the end moves");
+        for kept in [open[..33].to_vec(), ring(0.0), ring(0.1 * tol)] {
+            let same = si.close_ring_at_its_side(k, kept.clone()).expect("kept");
+            assert_eq!(bits(&same), bits(&kept));
+        }
+    }
+
+    /// #39719: a start point read on a surface further along its side than the side meets the
+    /// other surface is moved back to where it does, and stays on its side. The sheet's side
+    /// `u = 1` rises as `y = 0.6 v + 0.4 v²` and meets the plane `y = 1/2` once. A start point
+    /// within the tolerance stays, and so does one whose side meets the other surface only
+    /// outside the domain.
+    #[test]
+    fn a_start_point_past_the_other_surface_is_moved_along_its_side_onto_it() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = &Kernel::default();
+        let row = |x: f64| {
+            [[0.0, 0.0], [0.3, 0.8], [1.0, 1.0]]
+                .map(|[y, z]| CPoint::new(x, y, z, NOW))
+                .to_vec()
+        };
+        let sheet = |swap: bool| {
+            let (net, degrees, u, v) = if swap {
+                let (a, b) = (row(0.0), row(1.0));
+                let net = a.into_iter().zip(b).map(|(a, b)| vec![a, b]).collect();
+                (
+                    net,
+                    (2, 1),
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 1.0, 1.0],
+                )
+            } else {
+                let net = vec![row(0.0), row(1.0)];
+                (
+                    net,
+                    (1, 2),
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                )
+            };
+            let net = NurbSurface::new(net, degrees.0, degrees.1, u, v).expect("sheet");
+            Surface::from(BSplineSurface::from_nurb(net, false))
+        };
+        let at_y = |y: f64| plane([0.0, y, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let tol = 1e-5;
+        // 0.4 v² + 0.6 v = 1/2, and the sheet's height there
+        let v = (1.16_f64.sqrt() - 0.6) / 0.8;
+        let height = |v: f64| 1.6 * v * (1.0 - v) + v * v;
+        for (swap, first) in [(false, true), (true, true), (false, false)] {
+            let (s, p) = (sheet(swap), at_y(0.5));
+            let on_side = |v: f64| {
+                if swap {
+                    Point2::new(v, 1.0)
+                } else {
+                    Point2::new(1.0, v)
+                }
+            };
+            let (a, b, this) = if first {
+                (&s, &p, SrfIndex::First)
+            } else {
+                (&p, &s, SrfIndex::Second)
+            };
+            let mut si = intersector(k, a, b);
+            si.this_approx_tol_3d = tol;
+            let seed = |past: f64| {
+                let pair = [on_side(v + past), Point2::new(1.0, height(v))];
+                let uvs = if first { pair } else { [pair[1], pair[0]] };
+                let mut seed = TsectPnt::zeroed();
+                seed.point_type = IntersectionPointType::Unknown;
+                si.compute_point_values(k, uvs, &mut seed, None, None)
+                    .expect("seed");
+                seed
+            };
+            let l_coord = usize::from(swap);
+            for past in [40.0 * tol, -40.0 * tol] {
+                let far = seed(past);
+                let (uvs, moved) = si
+                    .seed_on_surfaces(k, this, l_coord, &far)
+                    .expect("solve")
+                    .expect("moved");
+                let gap = moved
+                    .srf_pos(SrfIndex::First)
+                    .distance(moved.srf_pos(SrfIndex::Second));
+                assert!(gap < 1e-11, "{gap}");
+                let on = *at(&uvs, this);
+                assert!((on - on_side(v)).length() < 1e-11, "{on:?} against {v}");
+                assert_eq!(if swap { on.y } else { on.x }, 1.0, "left its side");
+                assert_eq!(moved.point_type, IntersectionPointType::Crossing);
+            }
+            let near = seed(0.1 * tol);
+            let left = si.seed_on_surfaces(k, this, l_coord, &near).expect("near");
+            assert!(left.is_none(), "within the tolerance");
+        }
+        // past the side's end at y = 1
+        let (s, p) = (sheet(false), at_y(1.001));
+        let mut si = intersector(k, &s, &p);
+        si.this_approx_tol_3d = tol;
+        let uvs = [Point2::new(1.0, 1.0), Point2::new(1.0, 1.0)];
+        let mut seed = TsectPnt::zeroed();
+        seed.point_type = IntersectionPointType::Unknown;
+        si.compute_point_values(k, uvs, &mut seed, None, None)
+            .expect("seed");
+        let left = si.seed_on_surfaces(k, SrfIndex::First, 0, &seed);
+        assert!(left.expect("past the end").is_none());
+    }
+
     #[test]
     fn zeroed_point() {
         let p = TsectPnt::zeroed();
@@ -5693,62 +6049,41 @@ mod tests {
         assert!(si.start_points().is_empty());
     }
 
-    /// Issue #36044: a trace step still within boundary tolerance of a domain side it is
-    /// strictly entering (`bi_norm * d > ang_tol`, such as the first step leaving a grazing
-    /// boundary start) must keep tracing rather than stopping as if leaving the domain.
+    /// A step that still lies on a side of the domain and crosses it ends the trace, also where the
+    /// trace starts along the side and bends in from it (tangency-labs/solidcraft#36044, open again
+    /// with #40985 taken out).
     #[test]
-    fn test_point_on_boundary_entering_domain_is_not_done() {
+    fn a_step_on_a_side_that_crosses_it_is_done() {
         let k = &Kernel::default();
         let (a, b) = two_planes();
-        let mut si = intersector(k, &a, &b);
-        let p0 = si.alloc_point(crossing(&si, 0.0, 0.0));
-        si.add_point_to_curve(p0).expect("curve");
-        // Still within boundary tolerance of u = 0.0 (bi_norm.x = +1), heading strictly
-        // inward (`d.x = +1 > ang_tol`) after stepping inward past `EFF_ZERO`.
-        let next = si.alloc_point(crossing(&si, 1.0e-10, 1.0e-10));
-        assert_eq!(si.test_point(k, next).expect("test"), Some(false));
-
-        // Staying pinned at `delta = 0.0` when `prev` already pointed strictly inward
-        // (`pderiv.x = +1 > ang_tol`) means refinement clamped an exterior root to the
-        // boundary and must stop.
-        let mut pinned = crossing(&si, 0.0, 1.0e-4);
-        pinned.uv_pos_mut(SrfIndex::First).x = 0.0;
-        let next_pinned = si.alloc_point(pinned);
-        assert_eq!(si.test_point(k, next_pinned).expect("test"), Some(true));
-
-        // When `prev` was tangent to the boundary (`pderiv.x = 0.0 <= ang_tol`), a first
-        // grazing step still clamped at `delta = 0.0` whose tangent turns strictly inward
-        // must keep tracing.
-        let mut si_grazing = intersector(k, &a, &b);
-        let mut p0_tan = crossing(&si_grazing, 0.0, 0.0);
-        p0_tan.uv_deriv_mut(SrfIndex::First).x = 0.0;
-        p0_tan.uv_deriv_mut(SrfIndex::Second).x = 0.0;
-        let p0_tan_id = si_grazing.alloc_point(p0_tan);
-        si_grazing.add_point_to_curve(p0_tan_id).expect("curve");
-        let mut at_boundary = crossing(&si_grazing, 0.0, 1.0e-4);
-        at_boundary.uv_pos_mut(SrfIndex::First).x = 0.0;
-        let next_zero_delta = si_grazing.alloc_point(at_boundary);
-        assert_eq!(
-            si_grazing.test_point(k, next_zero_delta).expect("test"),
-            Some(false)
-        );
-
-        // Flipping the tangent so it leaves u = 0.0 (`bi_norm.x * d.x = -1 < -ang_tol`)
-        // must still stop on the boundary.
-        let mut leaving = crossing(&si, 1.0e-10, 1.0e-10);
-        *leaving.uv_deriv_mut(SrfIndex::First) = -leaving.uv_deriv(SrfIndex::First);
-        let next_out = si.alloc_point(leaving);
-        assert_eq!(si.test_point(k, next_out).expect("test"), Some(true));
-
-        // Arriving at u = 0.0 with an inward tangent from the opposite boundary (like a
-        // periodic seam wrap from u = 1.0 to u = 0.0) or from the interior must still stop.
-        for prev_u in [1.0, 0.5] {
-            let mut si_wrap = intersector(k, &a, &b);
-            let prev = si_wrap.alloc_point(crossing(&si_wrap, prev_u, 0.0));
-            si_wrap.add_point_to_curve(prev).expect("curve");
-            let wrapped = si_wrap.alloc_point(crossing(&si_wrap, 1.0e-10, 1.0e-10));
-            assert_eq!(si_wrap.test_point(k, wrapped).expect("test"), Some(true));
-        }
+        // `u` and its derivative at the first point of the trace and at the step's end
+        let done = |from: (f64, f64), to: (f64, f64)| {
+            let mut si = intersector(k, &a, &b);
+            let point = |si: &_, (u, du): (f64, f64), at: f64| {
+                let mut p = crossing(si, u, at);
+                p.uv_pos_mut(SrfIndex::First).x = u;
+                p.uv_deriv_mut(SrfIndex::First).x = du;
+                p.uv_pos_mut(SrfIndex::Second).x = 0.5;
+                p
+            };
+            let first = point(&si, from, 0.25);
+            let first = si.alloc_point(first);
+            si.add_point_to_curve(first).expect("curve");
+            let next = point(&si, to, 0.2501);
+            let next = si.alloc_point(next);
+            si.test_point(k, next).expect("test")
+        };
+        // along the side, then in, with the point still on it
+        assert_eq!(done((0.0, 0.0), (0.0, 1.0)), Some(true));
+        assert_eq!(done((1.0, 0.0), (1.0, -1.0)), Some(true));
+        // the tangent pointed in already
+        assert_eq!(done((0.0, 1.0), (0.0, 1.0)), Some(true));
+        // moved off the side, within the tolerance of it
+        assert_eq!(done((0.0, 0.0), (1.0e-10, 1.0)), Some(true));
+        // out over the side, from the inside to it, and over a seam
+        assert_eq!(done((0.0, 0.0), (0.0, -1.0)), Some(true));
+        assert_eq!(done((0.5, 1.0), (1.0, 1.0)), Some(true));
+        assert_eq!(done((1.0, 0.0), (0.0, 1.0)), Some(true));
     }
 
     #[test]

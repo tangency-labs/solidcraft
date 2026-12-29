@@ -1,6 +1,6 @@
 //! Sketch dimensions drawn as dimensions: extension lines from the measured geometry, a
 //! dimension line (or arc) with arrowheads, and the value centred on it; radius and diameter
-//! leaders with R / Ø, angles as an arc between the two lines, arc lengths with the arc mark,
+//! leaders with R / ⌀, angles as an arc between the two lines, arc lengths with the arc mark,
 //! driven (reference) dimensions in parentheses in a muted colour. The geometry comes from
 //! `solidcraft_sketch::dim_layout`.
 //!
@@ -24,6 +24,7 @@ use cad_values::Vec2;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_engine::sketch::{
     ConstraintKind, DimFrame, LinearAxis, chain_centres, default_text, default_text_offset, dim_frame_at, dim_layout_reaching, dim_reach,
 };
@@ -869,7 +870,7 @@ pub(crate) fn toggle_radial_placement(app: &mut SolveApp) -> bool {
     true
 }
 
-/// Unmistakable `"R"` or `"Ø"` indicator for the editor when editing or placing a radial or
+/// Unmistakable `"R"` or `"⌀"` indicator for the editor when editing or placing a radial or
 /// linear-diameter dimension; `None` for lengths, angles, or ellipse half-axes.
 pub(super) fn radial_prefix(app: &SolveApp, e: &Edit) -> Option<&'static str> {
     if e.sheet.is_some() {
@@ -881,7 +882,7 @@ pub(super) fn radial_prefix(app: &SolveApp, e: &Edit) -> Option<&'static str> {
         })?;
         match c.kind {
             ConstraintKind::Radius { .. } if !matches!(shown_frame(half_axes, sk, &c.kind, None), Some(DimFrame::HalfAxis { .. })) => Some("R"),
-            ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => Some("Ø"),
+            ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => Some(DIAMETER_SIGN),
             _ => None,
         }
     };
@@ -1490,10 +1491,7 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
 
 /// The label of the closed group of the active sketch that holds the dimension `id`, if any.
 fn holding_group(app: &SolveApp, id: &str) -> Option<String> {
-    app.session
-        .active_sketch
-        .and_then(|s| app.session.doc.sketch(s).ok())
-        .and_then(|sk| sk.groups.iter().find(|b| b.held.iter().any(|h| h == id)).map(crate::sketch_group_tree::label))
+    app.session.active_sketch.and_then(|s| app.session.doc.sketch(s).ok()).and_then(|sk| sk.holding_group(id).map(crate::sketch_group_tree::label))
 }
 
 /// Whether a closed group holds the dimension `id`: it changes only with Edit Group Contents.
@@ -1810,8 +1808,8 @@ pub(crate) enum Dragged {
     /// A sketch dimension, by its constraint id: `sketch.dimension_text`.
     Sketch(String),
     /// Anything placed on a drawing's sheet, by its id: a view, a dimension's text, a note, a balloon,
-    /// a GD&T frame or datum feature, a table, a revision tag, an image. Each moves its own place by
-    /// the pointer's way, all by one `drawing.object.move`.
+    /// a GD&T frame or datum feature, a weld symbol, a table, a revision tag, an image. Each moves its
+    /// own place by the pointer's way, all by one `drawing.object.move`.
     Drawing(u64),
     /// A drawing view's label, by its view's id: `drawing.object.move` with `labels`.
     Label(u64),
@@ -2514,7 +2512,7 @@ pub fn frame_label(frame: &DimFrame, k: &ConstraintKind, expr: Option<&str>, dri
     label_marked(k, !matches!(frame, DimFrame::HalfAxis { .. }), expr, driven, units, decimals, angle_decimals)
 }
 
-/// The text shown for a dimension: the value (R / Ø for radius and diameter, degrees for
+/// The text shown for a dimension: the value (R / ⌀ for radius and diameter, degrees for
 /// angles), "fx: value" when an expression drives it, in parentheses when driven.
 pub fn label(k: &ConstraintKind, expr: Option<&str>, driven: bool, units: &str, decimals: u8, angle_decimals: u8) -> String {
     label_marked(k, true, expr, driven, units, decimals, angle_decimals)
@@ -2539,7 +2537,7 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
     };
     let num = match k {
         ConstraintKind::Radius { .. } if radius_mark => format!("R{num}"),
-        ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => format!("Ø{num}"),
+        ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => format!("{DIAMETER_SIGN}{num}"),
         _ => num,
     };
     let plain = expr.is_none_or(|e| {
@@ -3597,7 +3595,7 @@ fn pad_shown() -> bool {
 /// keyboard. The key tapped, and whether a press landed on the pad (the field keeps the keyboard).
 fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id) -> (Option<crate::ui_kit::PadKey>, bool) {
     use crate::input_sources::Source;
-    let by_hand = matches!(app.pointers.latest(), Some((Source::Touch | Source::Pen, _)));
+    let by_hand = app.preferences.number_pad && matches!(app.pointers.latest(), Some((Source::Touch | Source::Pen, _)));
     // A sheet's text is words, not a value.
     if e.sheet.is_some() || !by_hand || PAD_OFF.get() == e.opened {
         PAD_AT.set(None);
@@ -3858,7 +3856,8 @@ fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, S
             // A tool that stays on asks for its next picks again, as the other sketch tools
             // do once they finish; the confirmation alone read as the tool having ended,
             // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
-            if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+            // With tool hints turned off only the confirmation is shown (#27902).
+            if app.preferences.sketch_tool_hints && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
                 app.set_tool_hint(solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &status)]));
             } else {
                 app.set_status(status, false);
@@ -4821,6 +4820,40 @@ mod tests {
         cancel();
     }
 
+    /// With the number pad turned off in Preferences, a device the system takes for a pen brings
+    /// no pad up under the dimension box, and a typed value applies as with a mouse (#33837).
+    #[test]
+    fn with_the_pad_turned_off_a_pen_brings_none_up_under_a_dimension() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"number_pad": false}));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[40,10]],"infer":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"sketch":[25,10]}})).unwrap();
+        assert!(editing(), "{:?}", h.app.status);
+        let mut pen = PointerFrame::default();
+        pen.push(PointerEvent::new(Source::Pen, 1, Phase::Move, egui::pos2(4.0, 4.0), 0.0));
+        h.frame_with_input(vec![], pen);
+        h.frames(2);
+        assert!(editing() && !pad_shown(), "off: no pad");
+        h.call("ui.prefs", json!({"number_pad": true}));
+        h.frames(2);
+        assert!(pad_shown(), "on again: the pad");
+        h.call("ui.prefs", json!({"number_pad": false}));
+        h.frames(2);
+        assert!(editing() && !pad_shown());
+        h.step(&json!({"text":"42"})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(!editing(), "{:?}", h.app.status);
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
+        assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("42"));
+        cancel();
+    }
+
     #[test]
     fn placement_previews_radial_and_angular_dimensions_and_invalidates_on_document_change() {
         cancel();
@@ -5263,7 +5296,7 @@ mod tests {
         assert_eq!(frame_label(&half_axis, &minor, None, false, "mm", 2, 1), "8.00 mm");
         assert_eq!(frame_label(&half_axis, &minor, Some("width / 2"), true, "mm", 2, 1), "(fx: 8.00 mm)");
         let diameter = ConstraintKind::Diameter { c: 0, value: 0.001 * 25.4 };
-        assert_eq!(label(&diameter, None, false, "in", 2, 1), "Ø0.001 in");
+        assert_eq!(label(&diameter, None, false, "in", 2, 1), "⌀0.001 in");
         assert_eq!(crate::prefs::length_number(25.4 * (1.0 + 1e-12), "in", 2), "1.000");
         assert_eq!(crate::prefs::length_number(25.4, "in", 5), "1.00000");
         assert_eq!(crate::prefs::length_number(25.4, "cm", 2), "2.54");
@@ -5307,7 +5340,7 @@ mod tests {
         assert_eq!(label(&ConstraintKind::Length { l: 0, value: 25.5 }, Some("25,5 mm"), false, "mm", 2, 1), "25.50 mm");
         assert_eq!(label(&k, None, true, "mm", 2, 1), "(25.00 mm)");
         assert_eq!(label(&ConstraintKind::Radius { c: 0, value: 5.0 }, Some("5 mm"), false, "mm", 2, 1), "R5.00 mm");
-        assert_eq!(label(&ConstraintKind::Diameter { c: 0, value: 10.0 }, Some("10"), false, "mm", 2, 1), "Ø10.00 mm");
+        assert_eq!(label(&ConstraintKind::Diameter { c: 0, value: 10.0 }, Some("10"), false, "mm", 2, 1), "⌀10.00 mm");
         let a = ConstraintKind::Angle { a: 0, b: 1, value: std::f64::consts::FRAC_PI_4, flip: false };
         assert_eq!(label(&a, Some("45 deg"), false, "mm", 2, 1), "45.0°");
         // The angle label follows Angle decimals, as the Preferences sample does (#18231).

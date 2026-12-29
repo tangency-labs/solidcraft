@@ -514,6 +514,22 @@ impl<'a> ExactSketchCurves<'a> {
 }
 
 impl ExactSketchCurves<'_> {
+    /// For each chain, for each of its segments, whether it is a span of the same spline of
+    /// `sketch` as the segment before it, the last coming before the first (the `one_curve` of
+    /// the kernel's sketch split tool). An ellipse's pieces are each their own: the one wall a
+    /// thickened cut would have along it refuses a fillet.
+    pub(crate) fn one_curve(&self, sketch: &solidcraft_sketch::Sketch, chains: &[Vec<Seg2>]) -> Vec<Vec<bool>> {
+        let spline = |id: &String| sketch.curves.iter().any(|c| c.id == *id && matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. }));
+        chains
+            .iter()
+            .map(|chain| {
+                let ids: Vec<Option<String>> = chain.iter().map(|s| self.find_free_form(s).filter(spline)).collect();
+                let before = ids.iter().cycle().skip(ids.len().saturating_sub(1));
+                ids.iter().zip(before).map(|(id, before)| id.is_some() && id == before).collect()
+            })
+            .collect()
+    }
+
     /// Whether there are any analytic sketch curves for [`Self::find_all_along`] to match.
     pub(crate) fn has_analytic_candidates(&self) -> bool {
         !self.segments.is_empty()
@@ -945,6 +961,8 @@ impl Document {
         // Bodies are named in today's form; a design saved before format 52 holds the older one.
         let name = &*crate::persistent_name::written_now(name);
         let names = crate::naming::names(body);
+        let today = names.with_same_meshes(name);
+        let name = today.as_deref().unwrap_or(name);
         // `face` is `name` itself or a piece of it (a piece of a piece, …). Compare the
         // identities in either saved spelling: 0.40 rc.3 wrote `blend:…`, now `blend(…)`.
         let piece_of = |face: &str| {
@@ -968,6 +986,11 @@ impl Document {
                 .filter(|(_, info)| info.synonyms.iter().chain(&info.aliases).any(|other| crate::persistent_name::same_face(other, name)))
                 .map(|(index, _)| index)
                 .collect();
+        }
+        if indices.is_empty() {
+            // A rim of a converted sheet, or a face made on one, by the name builds up to 0.51.2
+            // gave it (#42684).
+            indices = (0..names.faces.len()).filter(|&i| crate::history_names::old_rim_name(&names, i).is_some_and(piece_of)).collect();
         }
         if indices.is_empty() {
             let pieces: Vec<usize> = (0..names.faces.len())
