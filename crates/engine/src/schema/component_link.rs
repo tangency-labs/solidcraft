@@ -322,6 +322,12 @@ pub struct InsertDesignKeys {
     /// with `structure: false`.
     #[serde(default)]
     pub flexible: Option<bool>,
+    /// Keep a body made of several separate pieces as the one body it is in the design, also
+    /// through Update Links and Relink Source. Default: false: a body for each piece, the later
+    /// ones numbered (`Part`, `Part (2)`). With `reuse`, omitted takes any link to the design.
+    /// Not for a file an importer plugin reads.
+    #[serde(default)]
+    pub whole_bodies: Option<bool>,
 }
 
 /// `component.insert_design` parameters: [`InsertDesignKeys`].
@@ -599,6 +605,10 @@ pub struct RelinkParams {
     /// it is.
     #[serde(default)]
     pub flexible: Option<bool>,
+    /// Whether a body made of several separate pieces stays one body (see
+    /// `component.insert_design`). Default: as the link is.
+    #[serde(default)]
+    pub whole_bodies: Option<bool>,
 }
 
 /// Which names `component.relink` leaves on the linked bodies: `keep` (the names they have) or
@@ -896,6 +906,10 @@ pub enum LinkInfo {
         /// Its occurrences that are flexible, by id: each moves by the design's joints, which
         /// are joints here too, on its own copy of the design's components. The others are rigid.
         flexible: Vec<u64>,
+        /// Whether a body of the design made of several separate pieces is one body here too.
+        /// Left out when each piece is a body of its own.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_bodies: bool,
         /// Why the file can't be reached: `missing`, `unreadable` or `not_allowed`. Left out
         /// when it can be read.
         #[serde(default, skip_serializing_if = "Option::is_none")]

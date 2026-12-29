@@ -8476,6 +8476,11 @@ pub struct DesignLink {
     /// was kept, or one asked to stay flat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<LinkTree>,
+    /// A body of the linked design made of several separate pieces is one body here too, so it
+    /// keeps its name through Relink Source. False, as in every link made before this was kept:
+    /// each of its pieces is a body of its own here (`Part`, `Part (2)`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_bodies: bool,
 }
 
 /// The importer a linked source was read with: enough to read the file again, or to say what is

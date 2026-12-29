@@ -115,7 +115,10 @@ pub static COMMANDS: &[CommandSpec] = &[
          without joints stays rigid) → joints; with reuse and a link to the file there already → occurrence, component, and \
          warnings when `structure` is not how that link keeps the design (component.link_mode changes a link); a design with more \
          components than a link keeps (5000, or 20000 occurrences) is refused with `structure: true`, and with `flexible` alone \
-         comes in as one component, with a warning",
+         comes in as one component, with a warning; \
+         whole_bodies?: bool (default false: a body of several separate pieces comes in as a body for each piece, `Part` and \
+         `Part (2)`; true: it stays one body, as in that design, also through component.update_links and component.relink; with \
+         reuse, omitted takes any link to the design and a given value only one that keeps its bodies so; only for a design)",
     ),
     CommandSpec::new("component.update_links", "Update Links", crate::checked!("component.update_links", update_links))
         .icon("update")
@@ -137,7 +140,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RELINK_CONTRACT)
         .output(output_schema_for::<RelinkResult>)
         .params(
-        "component: id or name of a linked component; path: a saved design (.sc or .json); configuration?: row name or id, null to follow the saved source state (omitted: keep the selection for the same file, otherwise follow the new file); parameters?: {name: expression} (omitted: keep the link's for the same file; null clears them) — replaces the source and linked bodies for all its occurrences, preserving identities and placements; names?: \"keep\" (default) leaves the body names as relinking always did (replaced only when the new source has another number of bodies), \"sync\" takes the new source's body names, renames what other features, materials and appearances keep under the old names with them, and gives the linked feature the source design's name when it still has its component's (component and placement names stay yours; only for the whole component, a placement relinked on its own shows a component made from the new source); occurrence?: one of its placements — when it has others, only that placement comes to show the design, as a placement of the component already linked to it or of a new one under the same parent, keeping its position and joints (component is then the one it shows, previous_component the one it showed); structure?: bool (default: as the link is; true keeps the design's own components as components inside the linked one, as component.insert_design does, false puts every body into the linked component itself; with occurrence it is for a link made new, one that is there stays as it is); flexible?: bool (default: each occurrence as it is; see component.insert_design; with occurrence: that occurrence, which comes rigid without it, since its joints and its pose were its old design's; a joint of this design that is on an occurrence inside it stays where it is, as a frame on the occurrence, and is named in warnings); returns path, previous_path, warnings, joint_errors, joint_conflicts, joint_deviations, moved_occurrences, removed_joints and removed_motion_links (each joint and motion link the relink removed, with why)",
+        "component: id or name of a linked component; path: a saved design (.sc or .json); configuration?: row name or id, null to follow the saved source state (omitted: keep the selection for the same file, otherwise follow the new file); parameters?: {name: expression} (omitted: keep the link's for the same file; null clears them) — replaces the source and linked bodies for all its occurrences, preserving identities and placements; names?: \"keep\" (default) leaves the body names as relinking always did (replaced only when the new source has another number of bodies), \"sync\" takes the new source's body names, renames what other features, materials and appearances keep under the old names with them, and gives the linked feature the source design's name when it still has its component's (component and placement names stay yours; only for the whole component, a placement relinked on its own shows a component made from the new source); occurrence?: one of its placements — when it has others, only that placement comes to show the design, as a placement of the component already linked to it or of a new one under the same parent, keeping its position and joints (component is then the one it shows, previous_component the one it showed); structure?: bool (default: as the link is; true keeps the design's own components as components inside the linked one, as component.insert_design does, false puts every body into the linked component itself; with occurrence it is for a link made new, one that is there stays as it is); flexible?: bool (default: each occurrence as it is; see component.insert_design; with occurrence: that occurrence, which comes rigid without it, since its joints and its pose were its old design's; a joint of this design that is on an occurrence inside it stays where it is, as a frame on the occurrence, and is named in warnings); whole_bodies?: bool (default: as the link is; see component.insert_design); returns path, previous_path, warnings, joint_errors, joint_conflicts, joint_deviations, moved_occurrences, removed_joints and removed_motion_links (each joint and motion link the relink removed, with why)",
     ),
     CommandSpec::new(
         "component.set_link_parameters",
@@ -221,7 +224,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "→ linked components: component, name, path, importer? ({format, plugin?, version?}: `step`, `kicad` (a board SolidCraft read, with no plugin) or the importer plugin that read the file; for a plugin also available (it is installed and on), installed_version (when it differs or it can't be used) and needs (which plugin and version the link needs and why it can't be used)), configuration (selected row id, omitted when following the saved source state), file (resolved), found (null when the file is on a network location not allowed, \
          or names a device: it is not looked for), changed (whether the file is no longer what this design last read: Update Links \
          reads it again; null when not found or the link is older than this record), structure (whether the link keeps the linked \
-         design's components as components inside the linked one), flexible (its flexible occurrences, by id), then host (the \
+         design's components as components inside the linked one), flexible (its flexible occurrences, by id), whole_bodies (true when a body of several pieces stays one, else omitted), then host (the \
          network location); state (missing, unreadable, not_allowed: a network location not allowed or outside the folders this \
          agent may use) and reason when the file can't be reached",
     ),
@@ -465,7 +468,7 @@ type LeftOut = (solidcraft_io::StepFeature, Vec<Vec<String>>, bool, Vec<MeshData
 /// shallow read is never reused at a depth where nested links would exceed [`OPENING_DEPTH`],
 /// whether the link keeps the design's components ([`read_once`]'s `structure`), and whether it
 /// carries joints for flexible occurrences (`joints`).
-type ReadKey = (PathBuf, Option<(Option<u64>, Option<u64>, Option<&'static LinkParameters>)>, Option<PathBuf>, usize, bool, bool);
+type ReadKey = (PathBuf, Option<SelectedConfiguration>, Option<PathBuf>, usize, bool, bool);
 
 /// Cache key for a linked STEP file read during one open: `(absolute_path, mode, step_names)`,
 /// so a STEP file linked into many components is read, parsed and hashed once per open.
@@ -1087,7 +1090,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
             let configuration = selected_configuration(link);
             let structure = link.tree.is_some();
             let joints = structure && link.tree.as_ref().is_some_and(|tree| !tree.flexible.is_empty());
-            let key: ReadKey = (target, configuration.map(|c| (c.row, c.identity, c.parameters)), allowed_by.clone(), depth, structure, joints);
+            let key: ReadKey = (target, configuration, allowed_by.clone(), depth, structure, joints);
             if reading_read_get(&key).is_some() {
                 continue;
             }
@@ -1527,7 +1530,7 @@ fn left_out_bodies(link: &DesignLink, from: Option<&str>, mode: StepImportMode, 
         let reading = reading.borrow();
         (reading.which == LinkedRead::Folder).then(|| reading.opening.get(1).cloned().flatten()).flatten()
     });
-    let key = (target, configuration.map(|c| (c.row, c.identity, c.parameters)), allowed_by, depth, structure, joints);
+    let key = (target, configuration, allowed_by, depth, structure, joints);
     let read = match reading_read_acquire(&key) {
         ReadAcquire::Ready(read) => *read,
         acquired => {
@@ -1938,6 +1941,28 @@ struct SelectedConfiguration {
     identity: Option<u64>,
     /// The values the part is built with on top of the row ([`LinkParameters`]).
     parameters: Option<&'static LinkParameters>,
+    /// A body of several separate pieces stays one body ([`DesignLink::whole_bodies`]).
+    whole_bodies: bool,
+}
+
+impl SelectedConfiguration {
+    /// Whether the design is built otherwise than it was saved. `whole_bodies` alone only says how
+    /// the saved design's bodies come in.
+    fn changes_design(&self) -> bool {
+        self.row.is_some() || self.parameters.is_some()
+    }
+}
+
+/// `c` with its bodies of several pieces kept whole or not; none when nothing is left to select.
+fn with_whole_bodies(c: Option<SelectedConfiguration>, whole_bodies: bool) -> Option<SelectedConfiguration> {
+    match c {
+        Some(c) => Some(SelectedConfiguration { whole_bodies, ..c }).filter(|c| c.whole_bodies || c.changes_design()),
+        None => whole_bodies.then_some(SelectedConfiguration { row: None, identity: None, parameters: None, whole_bodies }),
+    }
+}
+
+fn keeps_whole_bodies(c: Option<SelectedConfiguration>) -> bool {
+    c.is_some_and(|c| c.whole_bodies)
 }
 
 /// Why the row a link selected no longer matches its source: the source deleted the row (nothing
@@ -1948,10 +1973,11 @@ fn configuration_mismatch(doc: &Document, row: u64) -> &'static str {
 
 fn selected_configuration(link: &DesignLink) -> Option<SelectedConfiguration> {
     let parameters = LinkParameters::intern(&link.parameters);
-    (link.configuration.is_some() || parameters.is_some()).then_some(SelectedConfiguration {
+    (link.configuration.is_some() || parameters.is_some() || link.whole_bodies).then_some(SelectedConfiguration {
         row: link.configuration,
         identity: link.configuration_identity,
         parameters,
+        whole_bodies: link.whole_bodies,
     })
 }
 
@@ -2445,7 +2471,7 @@ fn configuration_id(bytes: &[u8], key: Option<RowKey<'_>>, expected: Option<Opti
     let selected = doc
         .configs
         .row(key)
-        .map(|row| SelectedConfiguration { row: Some(row.id), identity: doc.configs.row_identity(row.id), parameters: None })
+        .map(|row| SelectedConfiguration { row: Some(row.id), identity: doc.configs.row_identity(row.id), parameters: None, whole_bodies: false })
         .ok_or_else(|| EngineError::Other(format!("configuration `{key}` does not exist in the source design")))?;
     if expected.is_some_and(|identity| identity != selected.identity) {
         return Err(EngineError::Other(format!("configuration `{key}` was replaced; select a configuration again")));
@@ -3180,6 +3206,9 @@ fn evaluate_parsed_design(
     failed_key: Option<FailedDesignKey>,
 ) -> Result<(Linked, tree::SourceTree, LinkedImages, bool)> {
     let shown = source.shown();
+    // Keeping bodies whole does not change what the design builds: its saved model serves.
+    let (asked, configuration) = (configuration, configuration.filter(SelectedConfiguration::changes_design));
+    let whole_bodies = keeps_whole_bodies(asked);
     if let Some(selected) = configuration
         && let Some(row) = selected.row
         && doc.configs.row_identity(row) != selected.identity
@@ -3346,7 +3375,7 @@ fn evaluate_parsed_design(
     load_warnings.extend(lost.iter().cloned());
     // With every body refused, the link itself fails: its error names the refusals, since no
     // warnings travel with an error.
-    let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(&part, &shown, structure, joints)
+    let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies_as(&part, &shown, structure, joints, whole_bodies)
         .map_err(|e| if lost.is_empty() { e } else { EngineError::Other(format!("{e}; refused: {}", lost.join("; "))) })?;
     let images = design_images(&part, &shown);
     // A design saved without its own linked bodies reads nested files on open, so its bodies do
@@ -3355,20 +3384,8 @@ fn evaluate_parsed_design(
         && !has_left_out_links
         && !has_failing_features
     {
-        remember_read(
-            file,
-            configuration,
-            None,
-            StepImportMode::default(),
-            digest(bytes),
-            &feature,
-            &faces,
-            &properties,
-            &metadata,
-            &meshes,
-            &load_warnings,
-        );
-        remember_images(file, configuration, None, StepImportMode::default(), digest(bytes), &images);
+        remember_read(file, asked, None, StepImportMode::default(), digest(bytes), &feature, &faces, &properties, &metadata, &meshes, &load_warnings);
+        remember_images(file, asked, None, StepImportMode::default(), digest(bytes), &images);
     }
     Ok(((name, feature, faces, metadata, properties, meshes, load_warnings), source_tree, images, has_failing_features))
 }
@@ -3605,6 +3622,12 @@ pub(super) fn record_issues(
 /// occurrences is flexible ([`tree::SourceTree::with_joints`]): they cost a solve of the design,
 /// which a link that is rigid throughout has no use for.
 fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) -> Result<(Linked, tree::SourceTree)> {
+    session_bodies_as(part, shown, structure, joints, false)
+}
+
+/// [`session_bodies`], with `whole_bodies` keeping a body of several separate pieces as the one
+/// body it is in the design instead of a body for each piece ([`DesignLink::whole_bodies`]).
+fn session_bodies_as(part: &Session, shown: &str, structure: bool, joints: bool, whole_bodies: bool) -> Result<(Linked, tree::SourceTree)> {
     let name = part.doc.name.clone();
     if !allow_failing_features()
         && let Some(e) = part.model.results.iter().find_map(|r| r.error.clone())
@@ -3655,7 +3678,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             continue;
         }
         let source_faces = solidcraft_doc::naming::face_names(body);
-        let multi_lump = painted_b.body.material_region_count() >= 2;
+        let multi_lump = !whole_bodies && painted_b.body.material_region_count() >= 2;
         let lumps = if multi_lump { painted_b.body.lumps().map_err(|e| EngineError::Other(format!("{shown}: {e}")))? } else { Vec::new() };
         if lumps.len() <= 1 {
             record_bodies.push((body.name.clone(), painted_b.body.clone()));
@@ -5156,7 +5179,11 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         Some(bytes) => configuration_id(bytes, selection, expected_identity).map_err(|e| bad(cmd, e.to_string()))?,
         None => None,
     };
-    let configuration = with_parameters(configuration, &given_parameters);
+    let asked_whole = p.get("whole_bodies").and_then(Value::as_bool);
+    if asked_whole == Some(true) && importer.is_some() {
+        return Err(bad(cmd, "`whole_bodies` applies to a design; a file an importer plugin reads has none"));
+    }
+    let configuration = with_whole_bodies(with_parameters(configuration, &given_parameters), asked_whole.unwrap_or(false));
     // A design comes in as one component, as it did before links kept components, unless the
     // call asks for its components (`structure`) or for a flexible occurrence, which needs them.
     let asked_flexible = matches!(p.get("flexible"), Some(Value::Bool(true)));
@@ -5176,7 +5203,9 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
             Source::File(file) => {
                 let target = link_target(file);
                 s.doc.links.iter().find_map(|(&id, link)| {
-                    if selected_configuration(link) != configuration {
+                    // Not told how bodies of several pieces come in: any link to the design does.
+                    let asked = with_whole_bodies(configuration, asked_whole.unwrap_or(link.whole_bodies));
+                    if selected_configuration(link) != asked {
                         return None;
                     }
                     let stored = link_target(&resolve(s.path.as_deref(), &link.path));
@@ -5228,7 +5257,8 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                     ));
                 }
                 let mine = tree::Keep { structure: true, flexible: Some(true), occurrence: Some(occurrence) };
-                let (_, _, told, kept) = take_design(s, component, &link, &resolve(s.path.as_deref(), &link.path), configuration, mine, false, cmd)?;
+                let (_, _, told, kept) =
+                    take_design(s, component, &link, &resolve(s.path.as_deref(), &link.path), selected_configuration(&link), mine, false, cmd)?;
                 warnings.extend(told);
                 joints = (kept.joints > 0 && flexible_occurrences(s, component).contains(&occurrence)).then_some(kept.joints);
                 super::joints::resolve(s);
@@ -5384,6 +5414,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         importer: record,
         canvases: None,
         tree: structure.then(solidcraft_doc::LinkTree::default),
+        whole_bodies: keeps_whole_bodies(configuration),
     };
     s.doc_mut().links.insert(comp, link);
     s.refresh();
@@ -5953,6 +5984,7 @@ fn eval_job_sequential(job: &EvalJob, validation: solidcraft_kernel::Validation)
         configuration: job.configuration.and_then(|c| c.row),
         configuration_identity: job.configuration.and_then(|c| c.identity),
         parameters: parameters_map(job.configuration),
+        whole_bodies: keeps_whole_bodies(job.configuration),
         step_names: job.step_names.clone(),
         ..Default::default()
     };
@@ -8115,6 +8147,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let configuration = configuration_id(&bytes, selection, expected_identity).map_err(|e| bad(cmd, e.to_string()))?;
     let no_parameters = std::collections::BTreeMap::new();
     let configuration = with_parameters(configuration, &link_parameters(p, if same_source { &link.parameters } else { &no_parameters }, cmd)?);
+    // A body of several pieces comes in as the link has it, unless told otherwise.
+    let whole_bodies = p.get("whole_bodies").and_then(Value::as_bool).unwrap_or(link.whole_bodies);
+    let configuration = with_whole_bodies(configuration, whole_bodies);
     if same_source && p.get("configuration").is_none() && configuration.and_then(|c| c.identity) != link.configuration_identity {
         return Err(bad(cmd, "the selected configuration was replaced; select a configuration again"));
     }
@@ -8722,6 +8757,7 @@ fn relink_placement(
     let mut insert = json!({
         "path": given, "parent": parent, "reuse": true,
         "configuration": configuration.and_then(|c| c.row), "parameters": parameters_json(configuration),
+        "whole_bodies": keeps_whole_bodies(configuration),
     });
     if !there {
         insert["structure"] = json!(keep.structure());
@@ -9180,6 +9216,7 @@ fn take_design(
             configuration: configuration.and_then(|c| c.row),
             configuration_identity: configuration.and_then(|c| c.identity),
             parameters: parameters_map(configuration),
+            whole_bodies: keeps_whole_bodies(configuration),
             inherited,
             source_names: source_names.clone(),
             ..link.clone()
@@ -9529,6 +9566,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
         let structure = s.doc.links.get(&c).is_some_and(|link| link.tree.is_some());
         (structure, flexible_occurrences(s, c))
     };
+    let whole = |c: u64| s.doc.links.get(&c).is_some_and(|link| link.whole_bodies);
     let links: Vec<LinkInfo> = entries
         .into_iter()
         .map(|entry| match entry {
@@ -9546,6 +9584,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     changed: None,
                     structure,
                     flexible,
+                    whole_bodies: whole(c),
                     state: None,
                     reason: None,
                 }
@@ -9564,6 +9603,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     changed: None,
                     structure,
                     flexible,
+                    whole_bodies: whole(c),
                     state: Some(LinkState::NotAllowed),
                     reason: Some(reason),
                 }
@@ -9648,6 +9688,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     changed,
                     structure,
                     flexible,
+                    whole_bodies: whole(c),
                     state,
                     reason,
                 }
@@ -16384,6 +16425,7 @@ mod tests {
                 }),
                 canvases: None,
                 tree: None,
+                whole_bodies: false,
             },
         );
         run(&mut sub, "file.save", json!({"path": &sub_path}));

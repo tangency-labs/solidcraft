@@ -969,7 +969,11 @@ it. **Keep its components** makes a linked subassembly. It starts off: all bodie
 one linked component, as in earlier versions. **Flexible** makes the new occurrence flexible.
 It starts off too, and it needs the first one: the panel greys it until that one is ticked. A
 paste of a copied linked component keeps its components as the last Insert Design did, and
-comes in rigid. In scripts, use `structure` and
+comes in rigid. **Keep separate pieces as one body** is for a design with a body made of several
+pieces that do not touch, such as a **Combine** with **Join** of two parts that stand apart. It starts
+off: each piece comes in as a body of its own, the second one named `Part (2)`. When on, the body
+stays one body with its own name, and **Update Links** and **Relink Source** keep it so
+(`whole_bodies` on `component.insert_design` and `component.relink`). In scripts, use `structure` and
 `flexible` on `component.insert_design` (both
 default to `false`, and `flexible` keeps the components as `structure` does),
 `component.relink` and `component.link_mode`. `component.link_mode` takes

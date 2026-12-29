@@ -1,9 +1,9 @@
 //! Insert Design's options: once a design is picked (from the file picker or the designs open in
 //! other tabs), the panel on the right asks how a linked design that has components of its own
-//! comes in, and OK inserts it beside the window as before (#5526, #11593). Both options start
+//! comes in, and OK inserts it beside the window as before (#5526, #11593). Every option starts
 //! off: off, the design comes in as one linked component, which is what `component.insert_design`
 //! does when it is not told. A script, the control channel or MCP calls the command with its own
-//! `structure` and `flexible` and never meets this panel.
+//! `structure`, `flexible` and `whole_bodies` and never meets this panel.
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
@@ -20,11 +20,13 @@ pub struct InsertDesign {
     pub keep: bool,
     /// The new occurrence is flexible: the design's joints come too. Needs `keep`.
     pub flexible: bool,
+    /// A body made of several separate pieces stays one body.
+    pub whole_bodies: bool,
 }
 
-/// Open the panel for the design at `path`, both options off.
+/// Open the panel for the design at `path`, every option off.
 pub fn open(app: &mut SolveApp, path: &str, note: Option<String>) {
-    app.dialog = Some(Dialog::new(Kind::InsertDesign(InsertDesign { path: path.into(), note, keep: false, flexible: false }), Vec::new()));
+    app.dialog = Some(Dialog::new(Kind::InsertDesign(InsertDesign { path: path.into(), note, ..Default::default() }), Vec::new()));
 }
 
 pub fn title() -> &'static str {
@@ -41,6 +43,9 @@ pub fn rows(host: &mut impl ToolBody, f: &mut InsertDesign) {
             .enabled(keep)
             .with_help(tr!("insert_design.flexible_help"))
             .target("dialog:insert_design:flexible"),
+        Field::toggle("whole_bodies", tr!("insert_design.whole_bodies"), &mut f.whole_bodies)
+            .with_help(tr!("insert_design.whole_bodies_help"))
+            .target("dialog:insert_design:whole_bodies"),
     ]);
 }
 
@@ -49,6 +54,10 @@ pub fn rows(host: &mut impl ToolBody, f: &mut InsertDesign) {
 /// copied occurrence, which has no panel of its own.
 pub fn run(app: &mut SolveApp, f: &InsertDesign) -> Result<(), String> {
     app.insert_design_keeps_components = f.keep;
-    app.insert_design_async(&f.path, f.note.clone(), &crate::linked_source::insert_design_options(f.keep, f.flexible));
+    let mut options = crate::linked_source::insert_design_options(f.keep, f.flexible);
+    if f.whole_bodies {
+        options.push(("whole_bodies", true));
+    }
+    app.insert_design_async(&f.path, f.note.clone(), &options);
     Ok(())
 }

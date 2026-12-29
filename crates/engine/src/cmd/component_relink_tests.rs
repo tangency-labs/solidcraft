@@ -7363,3 +7363,117 @@ fn made(s: &Session, reply: &Value) -> Vec<String> {
     let id = reply["feature"].as_u64().unwrap();
     s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect()
 }
+
+/// Saves a design at `path` with one body `Part` made of two pieces that do not touch, the plate
+/// `thickness` thick (#30212).
+fn two_piece_part(path: &Path, thickness: f64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": thickness, "corner": [0, 0, 0], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 6, "corner": [50, 0, 0], "body_name": "Piece"}));
+    run(&mut s, "solid.combine", json!({"target": "Part", "tools": ["Piece"], "operation": "join"}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1, "the join is one body");
+    assert_eq!(state.bodies[0].body.lumps().unwrap().len(), 2, "of two pieces");
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+fn linked_volumes(s: &Session, component: u64) -> Vec<f64> {
+    let state = s.model.state();
+    let volume = |b: &solidcraft_doc::ModelBody| solidcraft_kernel::measure(&b.body).unwrap().volume;
+    state.bodies.iter().filter(|b| b.component == component).map(volume).collect()
+}
+
+fn assert_volumes(s: &Session, component: u64, expected: &[f64]) {
+    let found = linked_volumes(s, component);
+    assert!(found.len() == expected.len() && found.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{found:?} for {expected:?}");
+}
+
+/// #30212: a body of several pieces comes in as a body for each piece untold, and stays the one
+/// body it is in its design with `whole_bodies`, through a relink that takes the new source's
+/// names, an update and a reopened file.
+#[test]
+fn a_body_of_separate_pieces_stays_one_body_when_asked() {
+    let dir = folder("whole-bodies");
+    let (a, b, host) = (dir.join("a.sc"), dir.join("b.sc"), dir.join("host.sc"));
+    two_piece_part(&a, 5.0);
+    two_piece_part(&b, 7.0);
+    let mut s = Session::default();
+    let split = run(&mut s, "component.insert_design", json!({"path": a}))["component"].as_u64().unwrap();
+    assert_eq!(linked_names(&s, split), ["Part", "Part (2)"], "untold: a body for each piece, as before");
+    assert!(!serde_json::to_string(&s.doc.links[&split]).unwrap().contains("whole_bodies"), "and the link says nothing new");
+
+    let mut s = Session::default();
+    let made = run(&mut s, "component.insert_design", json!({"path": a, "whole_bodies": true}));
+    let comp = made["component"].as_u64().unwrap();
+    assert_eq!(made["bodies"], json!(["Part"]));
+    // 30 x 20 x 5 and 6 x 6 x 6
+    assert_volumes(&s, comp, &[3216.0]);
+    assert_eq!(run(&mut s, "component.links", json!({}))["links"][0]["whole_bodies"], json!(true));
+
+    // Relinked to a changed copy with its names: the choice stays and no name is in the way.
+    let relinked = run(&mut s, "component.relink", json!({"component": comp, "path": b, "names": "sync"}));
+    assert_eq!(relinked["geometry_changed"], json!(true));
+    assert_eq!(relinked["warnings"], json!([]));
+    assert_eq!(linked_names(&s, comp), ["Part"]);
+    assert_volumes(&s, comp, &[4416.0]);
+
+    // Changed on disk, after the assembly was saved and opened again: Update Links keeps it whole.
+    run(&mut s, "file.save", json!({"path": host}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": host}));
+    assert!(s.doc.links[&comp].whole_bodies);
+    assert_volumes(&s, comp, &[4416.0]);
+    two_piece_part(&b, 9.0);
+    run(&mut s, "component.update_links", json!({"component": comp}));
+    assert_eq!(linked_names(&s, comp), ["Part"]);
+    assert_volumes(&s, comp, &[5616.0]);
+
+    // Relinking turns it off again when told to, and on.
+    run(&mut s, "component.relink", json!({"component": comp, "path": b, "whole_bodies": false}));
+    assert_eq!(linked_volumes(&s, comp).len(), 2);
+    run(&mut s, "component.relink", json!({"component": comp, "path": b, "whole_bodies": true, "names": "sync"}));
+    assert_eq!(linked_names(&s, comp), ["Part"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #30212: `reuse` takes the link that is there however it brings its bodies in, unless it is told
+/// how; one placement relinked on its own keeps its bodies as its link did.
+#[test]
+fn a_placement_of_a_whole_body_link_is_reused_and_relinked_whole() {
+    let dir = folder("whole-bodies-reuse");
+    let (a, b) = (dir.join("a.sc"), dir.join("b.sc"));
+    two_piece_part(&a, 5.0);
+    two_piece_part(&b, 7.0);
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": a, "whole_bodies": true}))["component"].as_u64().unwrap();
+    let again = run(&mut s, "component.insert_design", json!({"path": a, "reuse": true}));
+    assert_eq!(again["component"], json!(comp), "one more occurrence of the same link");
+    let apart = run(&mut s, "component.insert_design", json!({"path": a, "reuse": true, "whole_bodies": false}));
+    let apart = apart["component"].as_u64().unwrap();
+    assert_ne!(apart, comp, "asked for its pieces: a link of its own");
+    assert_eq!(linked_volumes(&s, apart).len(), 2);
+    let moved = run(&mut s, "component.relink", json!({"component": comp, "path": b, "occurrence": again["occurrence"]}));
+    let moved = moved["component"].as_u64().unwrap();
+    assert_ne!(moved, comp);
+    assert!(s.doc.links[&moved].whole_bodies);
+    assert_volumes(&s, moved, &[4416.0]);
+    assert_volumes(&s, comp, &[3216.0]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #30212: an assembly saved without its linked bodies builds them again as the link keeps them.
+#[test]
+fn a_whole_body_link_saved_without_its_bodies_opens_whole() {
+    let dir = folder("whole-bodies-left-out");
+    let (a, host) = (dir.join("a.sc"), dir.join("host.sc"));
+    two_piece_part(&a, 5.0);
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": a, "whole_bodies": true}))["component"].as_u64().unwrap();
+    run(&mut s, "component.insert_design", json!({"path": a, "whole_bodies": false}));
+    run(&mut s, "file.save", json!({"path": host, "linked_bodies": false}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": host}));
+    assert_volumes(&s, comp, &[3216.0]);
+    assert_eq!(s.model.state().bodies.len(), 3, "the other link still has a body for each piece");
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -723,6 +723,31 @@ mod tests {
         assert!(!h.app.insert_design_keeps_components);
     }
 
+    /// Insert Design's panel (#30212): a body of two pieces that do not touch comes in as two
+    /// bodies, and as the one it is in its design once "Keep separate pieces as one body" is ticked.
+    #[test]
+    fn insert_designs_panel_keeps_a_body_of_separate_pieces_whole() {
+        let mut h = crate::scenario::Harness::new();
+        let mut part = solidcraft_engine_app::session();
+        part.execute("solid.box", &json!({"length": 30, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Part"})).unwrap();
+        part.execute("solid.box", &json!({"length": 6, "width": 6, "height": 6, "corner": [50, 0, 0], "body_name": "Piece"})).unwrap();
+        part.execute("solid.combine", &json!({"target": "Part", "tools": ["Piece"], "operation": "join"})).unwrap();
+        part.execute("file.save", &json!({"path": h.dir.join("pair.solidcraft")})).unwrap();
+        for (whole, bodies) in [(false, 2), (true, 3)] {
+            h.step(&json!({"choose_file": "pair.solidcraft"})).unwrap();
+            h.app.start("component.insert_design");
+            h.frames(3);
+            if whole {
+                h.step(&json!({"click": {"handle": "dialog:insert_design:whole_bodies"}})).unwrap();
+                h.frames(2);
+            }
+            h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+            h.settle();
+            assert_eq!(h.app.session.model.state().bodies.len(), bodies, "two pieces, then one more body");
+            assert_eq!(h.app.session.doc.links.values().filter(|link| link.whole_bodies).count(), usize::from(whole));
+        }
+    }
+
     /// A linked design that has components (#5526): its menu switches it between rigid and
     /// flexible, and a component it gave opens the design it is changed in.
     #[test]
