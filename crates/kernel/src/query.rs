@@ -2,8 +2,10 @@
 //! ready ([`Query`]) answers where its edges run, where a point lies on its faces and which way
 //! they face, how far a point is from an edge, which faces a ray meets, and its outline.
 
+use std::borrow::Cow;
+
 use solidcraft_kernel_api::record::Vec3;
-use solidcraft_kernel_api::record::brep::Brep;
+use solidcraft_kernel_api::record::brep::{Brep, Curve};
 use solidcraft_kernel_api::{OpKind, Queries};
 
 pub use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, QueryRefused, SurfacePoint};
@@ -123,6 +125,18 @@ impl<'a> Query<'a> {
         match &self.form {
             Form::Record { form, .. } => kernel().query_edge_interval(form, e),
             Form::Held { held, .. } => held.edge_interval(e),
+        }
+    }
+
+    /// The curve edge `e`'s parameter is on: the one its intervals and [`Query::outline_stretches`]
+    /// are on. A kernel may give a curve on a parameter of its own, so where the record answers these
+    /// queries, the curve is the record's, whatever the kernel holding the body gives
+    /// ([`crate::Body::edge_exact`]).
+    #[must_use]
+    pub fn edge_parameters(&self, e: usize) -> Option<Cow<'a, Curve>> {
+        match &self.form {
+            Form::Record { record, .. } => record.edges.get(e).map(|x| Cow::Borrowed(x.parameters())),
+            Form::Held { body, .. } => body.edge_exact(e).map(|x| Cow::Owned(x.form.unwrap_or(x.curve))),
         }
     }
 

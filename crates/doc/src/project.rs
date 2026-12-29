@@ -5812,10 +5812,6 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     #[cfg(test)]
     cache_test_hooks::note_stretches();
     let stretches = q.outline_stretches(n, size).ok()?;
-    // A stretch is an interval on its edge's parameter, which each kernel chooses for itself. The
-    // record finds the stretches of a body whose kernel gives no queries, so they are on the
-    // record's curves, not on the ones that kernel gives.
-    let on_record = body.body.held_body().is_some_and(|held| !matches!(held.queries(), Some(Ok(_))));
     // One budget for the big spline nets of the whole edges and of the partial stretches together,
     // however many of them share one curve; a stretch past it is not read exactly (the mesh's
     // outline is traced then).
@@ -5832,15 +5828,10 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
             at_vertices(body, plane, e, &mut g);
             g
         } else {
-            let given;
-            let curve = if on_record {
-                q.record().edges.get(e)?.parameters()
-            } else {
-                given = body.body.edge_exact(e)?;
-                given.parameters()
-            };
+            // The stretch is an interval on the parameter of whoever answered `q`, so the curve is too.
+            let curve = q.edge_parameters(e)?;
             let pieces = solidcraft_kernel::projection::project_curve_within(
-                curve,
+                &curve,
                 stretch.range,
                 true,
                 stretch.ends,
@@ -5851,7 +5842,7 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
             )?;
             // The merge of a big net's stretch is paid from the budget its read was; a small
             // net's is not charged.
-            let classified = if solidcraft_kernel::projection::is_big_net(curve) {
+            let classified = if solidcraft_kernel::projection::is_big_net(&curve) {
                 solidcraft_kernel::projection::classify_pieces_within(
                     plane,
                     &pieces,
