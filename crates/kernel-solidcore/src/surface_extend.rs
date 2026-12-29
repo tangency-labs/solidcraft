@@ -3475,7 +3475,7 @@ fn law_rulings(angle: f64, distance: f64) -> Result<crate::surface_ruled::Ruled>
     use crate::surface_ruled::{Ruled, RuledCorners, RuledMode};
     let angle = ruling_angle(angle).ok_or_else(|| KernelError::Invalid("the law extension's angle must lie between -90° and 90°".into()))?;
     let mode = RuledMode::Angle { angle, reference: None };
-    Ok(Ruled { distance, mode, flip: false, corners: RuledCorners::Mitre, face: None })
+    Ok(Ruled { distance, mode, flip: false, corners: RuledCorners::Mitre, face: None, chain_side: None })
 }
 
 /// The law strip alone on the edges `at` pick (one chain), as its own surface body whose history

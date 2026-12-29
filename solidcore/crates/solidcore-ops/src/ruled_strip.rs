@@ -100,34 +100,16 @@ pub fn flat_strip_crosses(
     )
 }
 
-/// One strip's orientation sample at its base-edge midpoint for [`sheet_faces_inward`].
-#[derive(Clone, Debug)]
-pub struct StripOrientation {
-    /// Outward normal of the built strip face at the base-edge midpoint.
-    pub strip_normal: [f64; 3],
-    /// Tangent of the base edge along the chain at the midpoint.
-    pub edge_tangent: [f64; 3],
-    /// Each source-body face bordering the edge: `(outward_normal, face_left, is_chosen)`.
-    pub bordering: Vec<([f64; 3], bool, bool)>,
+/// Unit direction of `tangent`, or `None` when it is zero or non-finite.
+#[must_use]
+pub fn unit_tangent(tangent: [f64; 3]) -> Option<[f64; 3]> {
+    kernel::unit_tangent(vec(tangent)).map(|u| [u.x, u.y, u.z])
 }
 
-/// Whether a ruled sheet's strip normals point inward relative to its source body's bordering
-/// faces and should be turned over ([`kernel::sheet_faces_inward`]).
+/// Whether `tangent` runs opposite to `saved` ([`kernel::chain_tangent_reverses`]).
 #[must_use]
-pub fn sheet_faces_inward(samples: &[StripOrientation]) -> bool {
-    let mapped: Vec<_> = samples
-        .iter()
-        .map(|s| kernel::StripOrientation {
-            strip_normal: vec(s.strip_normal),
-            edge_tangent: vec(s.edge_tangent),
-            bordering: s
-                .bordering
-                .iter()
-                .map(|&(n, left, chosen)| (vec(n), left, chosen))
-                .collect(),
-        })
-        .collect();
-    kernel::sheet_faces_inward(&mapped)
+pub fn chain_tangent_reverses(tangent: [f64; 3], saved: [f64; 3]) -> bool {
+    kernel::chain_tangent_reverses(vec(tangent), vec(saved))
 }
 
 /// How many times a strip up to a target is halved while it folds ([`up_to_target`]).

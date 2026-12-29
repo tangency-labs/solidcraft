@@ -184,6 +184,16 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     solidcraft_kernel_solidcore::patch_region(plane, region)
 }
 
+/// [`solidcraft_kernel_solidcore::ruled_chain_edge_direction`].
+pub fn ruled_chain_edge_direction(
+    body: &Body,
+    old_edges: &[Vec3],
+    old_chain_side: Option<(Vec3, Vec3)>,
+    new_edges: &[Vec3],
+) -> Result<Option<(Vec3, Vec3)>> {
+    solidcraft_kernel_solidcore::ruled_chain_edge_direction(body, old_edges, old_chain_side, new_edges)
+}
+
 /// [`solidcraft_kernel_solidcore::ruled_surface_noted`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn ruled_surface_noted(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<(Body, Vec<crate::RuledNote>)> {

@@ -946,9 +946,15 @@ impl FeatureKind {
     pub fn source_picks_mut(&mut self) -> Vec<&mut Vec3> {
         match self {
             FeatureKind::SurfaceOffset { faces, .. } => faces.iter_mut().map(|p| &mut p.0).collect(),
-            FeatureKind::SurfaceRuled { edges, face, far, .. } => {
+            FeatureKind::SurfaceRuled { edges, face, far, chain_side, .. } => {
                 let handles = far.iter_mut().flatten().flatten();
-                edges.iter_mut().chain(handles).map(|p| &mut p.0).chain(face.iter_mut().map(|p| &mut p.0)).collect()
+                edges
+                    .iter_mut()
+                    .chain(handles)
+                    .map(|p| &mut p.0)
+                    .chain(face.iter_mut().map(|p| &mut p.0))
+                    .chain(chain_side.iter_mut().map(|s| &mut s.point.0))
+                    .collect()
             }
             FeatureKind::SurfaceUntrim { face, holes, .. } => {
                 std::iter::once(&mut face.point).chain(holes.iter_mut().flatten()).map(|p| &mut p.0).collect()
@@ -1039,10 +1045,17 @@ impl FeatureKind {
         }
         if let Some((body, kept)) = self.picks_on_source() {
             let delta = moved(&body);
+            let kept_tangent = match &*self {
+                FeatureKind::SurfaceRuled { chain_side: Some(s), picks_on_bodies: true, .. } => Some(s.tangent.0),
+                _ => None,
+            };
             self.transform_geometry(m);
             let points = kept.into_iter().map(|p| delta.as_ref().map_or(p, |d| apply_point(d, p)));
             for (slot, point) in self.source_picks_mut().into_iter().zip(points) {
                 *slot = point;
+            }
+            if let (Some(tan), FeatureKind::SurfaceRuled { chain_side: Some(s), picks_on_bodies: true, .. }) = (kept_tangent, self) {
+                s.tangent.0 = delta.as_ref().map_or(tan, |d| apply_vector(d, tan));
             }
             return;
         }

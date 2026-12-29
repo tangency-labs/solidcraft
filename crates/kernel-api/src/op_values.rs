@@ -134,6 +134,11 @@ pub struct Ruled {
     /// A point on the face the directions are taken from, for the edges it borders; elsewhere
     /// the face beside the most picked edges (the first in face order on a tie).
     pub face: Option<Vec3>,
+    /// One chain edge and its prior traversal direction `(point, tangent)` saved when an edit
+    /// changes `edges`: if the current chain runs the opposite way along that edge, the stitched
+    /// sheet is turned over so downstream offsets and thickens stay on the same side (#43662).
+    /// `None` keeps the natural chain direction (every unedited or older feature).
+    pub chain_side: Option<(Vec3, Vec3)>,
 }
 
 /// How a surface continues past its edge.

@@ -332,79 +332,23 @@ pub fn flat_strip_crosses(
     })
 }
 
-/// One strip's orientation sample at its base edge midpoint for [`sheet_faces_inward`]: the built
-/// strip normal, the base edge's tangent along the chain, and the source body faces bordering that
-/// edge (`(face_normal, face_left, is_chosen)`).
-#[derive(Clone, Debug)]
-pub struct StripOrientation {
-    /// Outward normal of the built strip face at the base-edge midpoint.
-    pub strip_normal: Vec3,
-    /// Tangent of the base edge along the chain at the midpoint (need not be unit length).
-    pub edge_tangent: Vec3,
-    /// Each source-body face bordering the edge: `(outward_normal, face_left, is_chosen)`.
-    pub bordering: Vec<(Vec3, bool, bool)>,
+/// Unit direction of `tangent`, or `None` when it is zero or non-finite.
+#[must_use]
+pub fn unit_tangent(tangent: Vec3) -> Option<Vec3> {
+    let u = tangent.normalized()?;
+    u.is_finite().then_some(u)
 }
 
-/// Whether a ruled sheet's strip normals point inward relative to its source body's bordering
-/// faces and should be turned over so orientation is independent of edge pick order and adding or
-/// removing edges along the chain (solidcraft#43662).
-///
-/// Preference order:
-/// 1. Sum of dot products with the bordering faces' outward normals (`n_A + n_B` on a solid edge,
-///    independent of the reference face and traversal order).
-/// 2. Where `strip_normal` is orthogonal to the bordering normals (e.g. a lamina edge of an open
-///    sheet ruled along its face normal), sum of dot products with the bordering faces' outward
-///    binormals (`tan × n` when `face_left`, else `n × tan`).
-/// 3. Where both vanish (an exact angle bisector on a solid edge), sum of dot products with the
-///    chosen reference face's outward binormal.
+/// Whether `tangent` (an edge's traversal direction along the current chain) runs opposite to a
+/// saved direction `saved` (`dot < 0`), indicating that the stitched ruled sheet should be turned
+/// over to keep its side after an edge edit (solidcraft#43662). Zero or non-finite inputs never
+/// request a flip.
 #[must_use]
-pub fn sheet_faces_inward(samples: &[StripOrientation]) -> bool {
-    let mut count = 0usize;
-    let (mut dot_normals, mut dot_binormals, mut dot_chosen) = (0.0, 0.0, 0.0);
-    for sample in samples {
-        let Some(sn) = sample.strip_normal.normalized() else {
-            continue;
-        };
-        let Some(tan) = sample.edge_tangent.normalized() else {
-            continue;
-        };
-        let (mut n_sum, mut b_sum, mut b_chosen) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
-        for &(nn, face_left, is_chosen) in &sample.bordering {
-            if !nn.is_finite() {
-                continue;
-            }
-            n_sum += nn;
-            let out = if face_left {
-                tan.cross(nn)
-            } else {
-                nn.cross(tan)
-            };
-            if let Some(out) = out.normalized() {
-                b_sum += out;
-                if is_chosen {
-                    b_chosen = out;
-                }
-            }
-        }
-        dot_normals += sn.dot(n_sum);
-        dot_binormals += sn.dot(b_sum);
-        dot_chosen += sn.dot(b_chosen);
-        count += 1;
-    }
-    if count == 0 {
+pub fn chain_tangent_reverses(tangent: Vec3, saved: Vec3) -> bool {
+    let (Some(a), Some(b)) = (unit_tangent(tangent), unit_tangent(saved)) else {
         return false;
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let tol = 1e-6 * (count as f64);
-    if dot_normals.abs() > tol {
-        dot_normals < 0.0
-    } else if dot_binormals.abs() > tol {
-        dot_binormals < 0.0
-    } else if dot_chosen.abs() > tol {
-        dot_chosen < 0.0
-    } else {
-        false
-    }
+    };
+    a.dot(b) < 0.0
 }
 
 /// One straight piece of a flat outline, from its point `at` to the next.
@@ -1014,75 +958,14 @@ mod tests {
     }
 
     #[test]
-    fn sheet_faces_inward_decides_solid_sheet_and_bisector_orientations() {
-        let x = Vec3::new(1.0, 0.0, 0.0);
+    fn chain_tangent_reverses_only_for_opposite_finite_directions() {
         let y = Vec3::new(0.0, 1.0, 0.0);
-        let z = Vec3::new(0.0, 0.0, 1.0);
-        // Solid box top edges (x = 20 along +Y, y = 0 along +X) ruled along +Z:
-        // outward normals are +X and -Y.
-        let solid_out = [
-            StripOrientation {
-                strip_normal: x,
-                edge_tangent: y,
-                bordering: vec![(z, true, true), (x, false, false)],
-            },
-            StripOrientation {
-                strip_normal: -y,
-                edge_tangent: x,
-                bordering: vec![(z, true, true), (-y, false, false)],
-            },
-        ];
-        let solid_in = [
-            StripOrientation {
-                strip_normal: -x,
-                edge_tangent: -y,
-                bordering: vec![(z, false, true), (x, true, false)],
-            },
-            StripOrientation {
-                strip_normal: y,
-                edge_tangent: -x,
-                bordering: vec![(z, false, true), (-y, true, false)],
-            },
-        ];
-        assert!(!sheet_faces_inward(&solid_out));
-        assert!(sheet_faces_inward(&solid_in));
-        // Open flat sheet on XY (+Z normal) ruled along +Z: strip normal is orthogonal to +Z, so
-        // the outward binormal decides.
-        assert!(!sheet_faces_inward(&[StripOrientation {
-            strip_normal: x,
-            edge_tangent: y,
-            bordering: vec![(z, true, true)],
-        }]));
-        assert!(sheet_faces_inward(&[StripOrientation {
-            strip_normal: -x,
-            edge_tangent: -y,
-            bordering: vec![(z, false, true)],
-        }]));
-        // Exact 45° bisector on a 90° solid edge: both normal_sum and binormal_sum vanish, so the
-        // chosen face's outward binormal decides.
-        let diag_out = Vec3::new(1.0, 0.0, -1.0);
-        let diag_in = Vec3::new(-1.0, 0.0, 1.0);
-        assert!(!sheet_faces_inward(&[StripOrientation {
-            strip_normal: diag_out,
-            edge_tangent: y,
-            bordering: vec![(z, true, true), (x, false, false)],
-        }]));
-        assert!(sheet_faces_inward(&[StripOrientation {
-            strip_normal: diag_in,
-            edge_tangent: -y,
-            bordering: vec![(z, false, true), (x, true, false)],
-        }]));
-        // Degenerate or empty samples stay unflipped.
-        assert!(!sheet_faces_inward(&[]));
-        assert!(!sheet_faces_inward(&[StripOrientation {
-            strip_normal: Vec3::ZERO,
-            edge_tangent: y,
-            bordering: vec![(z, true, true)],
-        }]));
-        assert!(!sheet_faces_inward(&[StripOrientation {
-            strip_normal: x,
-            edge_tangent: y,
-            bordering: vec![(Vec3::new(f64::NAN, 0.0, 0.0), true, true)],
-        }]));
+        assert!(!chain_tangent_reverses(y * 20.0, y));
+        assert!(chain_tangent_reverses(-y * 20.0, y));
+        assert!(!chain_tangent_reverses(Vec3::ZERO, y));
+        assert!(!chain_tangent_reverses(y, Vec3::ZERO));
+        assert!(!chain_tangent_reverses(Vec3::new(f64::NAN, 0.0, 0.0), y));
+        assert_eq!(unit_tangent(Vec3::new(0.0, 5.0, 0.0)), Some(y));
+        assert_eq!(unit_tangent(Vec3::ZERO), None);
     }
 }

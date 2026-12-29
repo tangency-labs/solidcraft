@@ -1911,6 +1911,7 @@ pub(super) fn eval(
             stays_surface,
             shown_pick,
             picks_on_bodies,
+            chain_side,
         } => {
             let d = val(vals, distance, Kind::Length)?;
             let mode = match mode {
@@ -1930,7 +1931,9 @@ pub(super) fn eval(
             };
             let placed = if *picks_on_bodies { Some(source_shown(doc, st, f, body)?) } else { None };
             let shown = |points: &[crate::Position]| -> Vec<Vec3> { points.iter().map(|p| where_shown(placed.as_ref(), p.0)).collect() };
-            let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(|p| where_shown(placed.as_ref(), p.0)) };
+            let chain_side = chain_side
+                .map(|s| (where_shown(placed.as_ref(), s.point.0), placed.as_ref().map_or(s.tangent.0, |m| crate::apply_vector(m, s.tangent.0))));
+            let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(|p| where_shown(placed.as_ref(), p.0)), chain_side };
             let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| shown(pts))).collect();
             let edges = shown(edges);
             let notes = std::cell::RefCell::new(Vec::new());
@@ -3963,6 +3966,76 @@ fn source_shown(doc: &Document, st: &ModelState, f: &Feature, name: &str) -> Res
 /// The pick `p` where [`source_shown`] shows it; as it is kept without a placement.
 fn where_shown(placed: Option<&crate::Mat>, p: Vec3) -> Vec3 {
     placed.map_or(p, |m| crate::apply_point(m, p))
+}
+
+/// Keeps a Ruled Surface's strip normal on the same side when an edit changes its `edges`
+/// (adding, removing or reordering edges on the same source body, #43662).
+///
+/// - When `edges` (and pick framing) did not change on the same body, preserves `before`'s
+///   `chain_side` (`None` stays `None`, `Some(...)` stays `Some(...)`).
+/// - When `edges` changed on the same body and at least one edge stays, saves one staying edge's
+///   midpoint and effective chain traversal direction before the edit in `after`'s storage frame.
+/// - When `body` changed or no edge stays in common, clears `chain_side` to `None`.
+pub fn keep_ruled_chain_side(doc: &Document, st: &ModelState, before: &Feature, after: &mut Feature) {
+    let next = {
+        let (
+            FeatureKind::SurfaceRuled {
+                body: old_body,
+                edges: old_edges,
+                shown_pick: old_shown,
+                picks_on_bodies: old_on_body,
+                chain_side: old_side,
+                ..
+            },
+            FeatureKind::SurfaceRuled { body: new_body, edges: new_edges, shown_pick: new_shown, picks_on_bodies: new_on_body, .. },
+        ) = (&before.kind, &after.kind)
+        else {
+            return;
+        };
+        if old_body != new_body {
+            None
+        } else if old_edges == new_edges && old_shown == new_shown && old_on_body == new_on_body {
+            *old_side
+        } else if let Some(mb) = st.body(old_body) {
+            let placed_for = |f: &Feature, shown_pick: bool, on_body: bool| -> Option<crate::Mat> {
+                (shown_pick && !on_body).then(|| source_shown(doc, st, f, old_body).ok()).flatten()
+            };
+            let old_placed = placed_for(before, *old_shown, *old_on_body);
+            let new_placed = placed_for(after, *new_shown, *new_on_body);
+            let to_model_pt = |placed: Option<&crate::Mat>, p: Vec3| -> Option<Vec3> {
+                match placed {
+                    Some(m) => crate::mat_inverse(m).map(|inv| crate::apply_point(&inv, p)),
+                    None => Some(p),
+                }
+            };
+            let to_model_vec = |placed: Option<&crate::Mat>, v: Vec3| -> Option<Vec3> {
+                match placed {
+                    Some(m) => crate::mat_inverse(m).map(|inv| crate::apply_vector(&inv, v)),
+                    None => Some(v),
+                }
+            };
+            let old_edges_m = old_edges.iter().map(|p| to_model_pt(old_placed.as_ref(), p.0)).collect::<Option<Vec<_>>>();
+            let new_edges_m = new_edges.iter().map(|p| to_model_pt(new_placed.as_ref(), p.0)).collect::<Option<Vec<_>>>();
+            let old_side_m =
+                old_side.and_then(|s| Some((to_model_pt(old_placed.as_ref(), s.point.0)?, to_model_vec(old_placed.as_ref(), s.tangent.0)?)));
+            match (old_edges_m, new_edges_m) {
+                (Some(old_m), Some(new_m)) => match kernel::ruled_chain_edge_direction(&mb.body, &old_m, old_side_m, &new_m) {
+                    Ok(Some((p_m, t_m))) => {
+                        let p_saved = new_placed.as_ref().map_or(p_m, |m| crate::apply_point(m, p_m));
+                        let t_saved = new_placed.as_ref().map_or(t_m, |m| crate::apply_vector(m, t_m));
+                        Some(crate::RuledChainSide { point: crate::Position(p_saved), tangent: crate::Dir(t_saved) })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            *old_side
+        }
+    };
+    if let FeatureKind::SurfaceRuled { chain_side, .. } = &mut after.kind {
+        *chain_side = next;
+    }
 }
 
 /// How near the points a hold line is read at keep to its curves, in mm: its law is then held to

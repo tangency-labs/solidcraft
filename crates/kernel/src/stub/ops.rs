@@ -2012,6 +2012,19 @@ pub fn meeting_edges(
     refused("meeting edges")
 }
 
+/// One staying edge's midpoint and traversal direction on `body`'s old ruled edge chain (#43662).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn ruled_chain_edge_direction(
+    _body: &Body,
+    _old_edges: &[Vec3],
+    _old_chain_side: Option<(Vec3, Vec3)>,
+    _new_edges: &[Vec3],
+) -> Result<Option<(Vec3, Vec3)>> {
+    refused("ruled surface")
+}
+
 /// A ruled surface along the picked edges, with the interior control points of free strips' far
 /// curves given, with what the caller may want to say about the strips.
 ///
