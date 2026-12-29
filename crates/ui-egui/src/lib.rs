@@ -155,6 +155,7 @@ pub mod fonts;
 pub mod forms_prototype;
 pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
+pub mod frame_section_picker;
 pub mod gizmo;
 pub mod gpu;
 pub mod help;
@@ -414,6 +415,7 @@ pub(crate) mod ui_surfaces;
 pub use solidcraft_ui_kit::prefs_window;
 #[cfg(test)]
 mod preselect_tests;
+pub(crate) mod press_pull;
 pub mod preview;
 #[cfg(test)]
 mod preview_placement_tests;
@@ -450,6 +452,7 @@ pub mod save_job;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
+pub(crate) mod section_look_at;
 pub mod select_other;
 pub mod selection;
 pub(crate) mod selection_mode;
@@ -1480,6 +1483,8 @@ pub struct SolveApp {
     synthetic_clock: Option<(f64, f64)>,
     /// Whether this frame's control-channel input began a primary gesture.
     synthetic_primary_press: bool,
+    /// Whether this frame's input came from [`SolveApp::synthetic`], in whole or in part.
+    pub(crate) scripted_input: bool,
     /// The modifiers of the synthetic press in progress (a Ctrl-drag keeps Ctrl while it moves).
     pub synthetic_mods: egui::Modifiers,
     /// A click that came in the same frame as typing before it, held for the next frame.
@@ -1930,6 +1935,7 @@ impl SolveApp {
             synthetic: Vec::new(),
             synthetic_clock: None,
             synthetic_primary_press: false,
+            scripted_input: false,
             synthetic_mods: egui::Modifiers::default(),
             held_click: Vec::new(),
             control_click: control_click::ControlClick::default(),
@@ -2828,6 +2834,7 @@ impl SolveApp {
                 }
                 r
             }
+            Some("sketch.line.segment_kind") => r.map(|v| sketch_line_arc::command_ran(self, v)),
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
             Some("view.set_compass") => r.and_then(|v| documents::set_compass(self, v)),
             Some(view) if view.starts_with("tab.view.") => r.and_then(|v| documents::view_command(self, view, v)),
@@ -2892,6 +2899,7 @@ impl SolveApp {
                     | "form.surface"
                     | "form.pipe"
                     | "form.extrude"
+                    | "form.revolve"
                     | "form.blend.import"
                     | "form.edit_face"
             ) {
@@ -3428,6 +3436,15 @@ impl SolveApp {
                     self.set_status(tr!(language, "sketch.delete_pattern_released"), false);
                     self.status_undo = true;
                 }
+                if matches!(id, "sketch.trim" | "sketch.trim.path" | "sketch.break")
+                    && v.get("dry_run").and_then(Value::as_bool) != Some(true)
+                    && v.get("released_patterns").and_then(Value::as_array).is_some_and(|patterns| !patterns.is_empty())
+                {
+                    // Cutting one curve of a sketch pattern leaves all its copies loose too.
+                    self.set_status(tr!(language, "sketch.pattern_released"), false);
+                    // A script can cut a model sketch beside an open drawing, where Undo is the drawing's.
+                    self.status_undo = self.session.history_part().is_none() || self.session.sheet_sketching();
+                }
                 if matches!(id, "parameters.change" | "sketch.pattern.rectangular" | "sketch.pattern.circular")
                     && let Some(lost) = v.get("lost_with_copies").and_then(Value::as_array).filter(|lost| !lost.is_empty())
                 {
@@ -3782,6 +3799,12 @@ impl SolveApp {
             }
             return;
         }
+        // From the command search, as the File menu and its key do: a design of its own, beside the
+        // one shown. Run as a command it takes that one's place, unsaved work and all.
+        if id == "file.new" {
+            documents::new_design(self);
+            return;
+        }
         // Before the folder pick is cleared: a clicked Browser folder is what Show/Hide acts on.
         // With a menu open, this runs that menu's Show/Hide on what the menu is for.
         // Show/Hide (`browser.visibility`) started with nothing to act on, from a 3D mouse button,
@@ -4003,24 +4026,7 @@ impl SolveApp {
         }
         if id == "view.normal_to" {
             if self.run(id, json!({"camera": self.cam})).is_ok() {
-                if let (Some(mut camera), Some(layout), Ok(usable)) = (self.session.camera, self.viewport.layout.as_ref(), shell::host_usable(self)) {
-                    // Match the established follow-view up-axis semantics before
-                    // calculating the exact full-domain projection offset.
-                    if !render_workspace::active(self) {
-                        camera.up = self.cam.up;
-                    }
-                    let bounds = viewport::selection_bounds(self);
-                    let centred = if render_workspace::active(self) {
-                        render_workspace::centre_host_product_camera(self, camera, bounds.as_ref(), layout, &usable)
-                    } else {
-                        viewport_layout::centre_host_camera(camera, bounds.as_ref(), layout, &usable, self.view_fov())
-                    };
-                    if let Some(centred) = centred {
-                        self.session.camera = Some(centred);
-                    }
-                }
-                self.follow_view_request(true);
-                self.home.open = false;
+                self.show_normal_view(viewport::selection_bounds(self));
             }
             return;
         }
@@ -4124,6 +4130,7 @@ impl SolveApp {
                 | "view.review"
                 | "view.next_tab"
                 | "view.previous_tab"
+                | "sketch.line.segment_kind"
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
                 | "tab.view.open"
@@ -4502,9 +4509,9 @@ impl SolveApp {
             self.cancel_sketch();
             return;
         }
-        // Press Pull: edges get a fillet, a fillet's round face or a chamfer's flat one reopens
-        // its feature (its size changes, as `solid.press_pull` does: #1932, #4986), other curved
-        // faces an offset, planar faces and profiles an extrude.
+        // Press Pull: edges get a fillet, a fillet's round faces or a chamfer's flat ones alone reopen
+        // their feature (its size changes, as `solid.press_pull` does: #1932, #4986), other curved
+        // faces an offset, flat faces an offset or an extrude (#20226), profiles an extrude.
         if id == "solid.press_pull" {
             if let Some(pending) = &mut self.pending_feature_edit {
                 pending.then_start(id);
@@ -4514,12 +4521,15 @@ impl SolveApp {
                 return self.start("solid.fillet");
             }
             let sel = &self.session.selection;
-            let blend = sel.iter().find_map(|s| match s {
-                solidcraft_engine::Sel::Face { body, index, point } => dialogs::blend_feature(&self.session, body, *index).map(|id| (id, *point)),
+            let mut blends = sel.iter().filter_map(|s| match s {
+                solidcraft_engine::Sel::Face { body, index, point } => Some((dialogs::blend_feature(&self.session, body, *index), *point)),
                 _ => None,
             });
-            // Its arrow sits on the edge of the face clicked.
-            if let Some((blend, point)) = blend {
+            // Its arrow sits on the edge of the face clicked. Beside other faces a round is one of
+            // the walls to move: a groove cut by a rounded part has that part's rounds in it.
+            if let Some((Some(blend), point)) = blends.next()
+                && blends.all(|(other, _)| other == Some(blend))
+            {
                 return self.edit_feature_at(blend, Some(point));
             }
             let curved = sel.iter().any(
@@ -4528,22 +4538,7 @@ impl SolveApp {
             if curved {
                 return self.start("solid.offset_face");
             }
-            let empty = sel.is_empty();
-            self.start("solid.extrude");
-            let mut press_pull_panel = false;
-            if let Some(d) = &mut self.dialog {
-                // Opened by Press Pull, so the dialog says so, whatever was picked (#11705).
-                d.press_pull = true;
-                if empty && let Some(input) = d.inputs.first_mut() {
-                    input.accept |= selection::FACES | selection::EDGES;
-                }
-                press_pull_panel = true;
-            }
-            // The panel is the Extrude one, but Press Pull is the command that runs: the ribbon
-            // shows Press Pull as the running command, and Repeat repeats it (#14359).
-            if press_pull_panel && let Some(spec) = solidcraft_engine_app::find_command("solid.press_pull") {
-                self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
-            }
+            press_pull::open(self);
             return;
         }
         let interactive = self.interactive(id);
@@ -4635,7 +4630,7 @@ impl SolveApp {
         {
             self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
         }
-        if matches!(id, "form.pipe" | "form.extrude" | "form.surface") {
+        if matches!(id, "form.pipe" | "form.extrude" | "form.revolve" | "form.surface") {
             forms_prototype::start_source(self, id);
             return;
         }
@@ -4891,7 +4886,7 @@ impl SolveApp {
 
     /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
-        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.surface")
+        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
             || tools::Tool::for_command(id).is_some()
             || dialogs::Dialog::for_command(self, id).is_some()
     }
@@ -6601,6 +6596,28 @@ impl SolveApp {
         self.pending_fit = Some((from, bounds, true, false));
     }
 
+    /// Show the camera `view.normal_to` turned to, what it faces in the middle of the free view:
+    /// the box `bounds`, else the camera's target.
+    pub(crate) fn show_normal_view(&mut self, bounds: Option<solidcraft_engine::geom::Aabb3>) {
+        if let (Some(mut camera), Some(layout), Ok(usable)) = (self.session.camera, self.viewport.layout.as_ref(), shell::host_usable(self)) {
+            // Match the established follow-view up-axis semantics before
+            // calculating the exact full-domain projection offset.
+            if !render_workspace::active(self) {
+                camera.up = self.cam.up;
+            }
+            let centred = if render_workspace::active(self) {
+                render_workspace::centre_host_product_camera(self, camera, bounds.as_ref(), layout, &usable)
+            } else {
+                viewport_layout::centre_host_camera(camera, bounds.as_ref(), layout, &usable, self.view_fov())
+            };
+            if let Some(centred) = centred {
+                self.session.camera = Some(centred);
+            }
+        }
+        self.follow_view_request(true);
+        self.home.open = false;
+    }
+
     /// Move the viewport to the camera a command asked for (`view.apply`): animated like a view
     /// change, or at once (control requests, so a screenshot right after shows it).
     pub fn follow_view_request(&mut self, animate: bool) {
@@ -7065,6 +7082,9 @@ impl SolveApp {
     /// Inject synthetic events (one pointer event per frame).
     fn synthetic_input(&mut self, raw: &mut egui::RawInput) {
         self.synthetic_primary_press = false;
+        // Input a frame holds back is still scripted in the frame that gets it.
+        let held = !self.held_click.is_empty() || self.issue_report.holds_input();
+        self.scripted_input = !self.synthetic.is_empty() || (self.scripted_input && held);
         if self.synthetic.is_empty() {
             self.synthetic_clock = None;
             return;
@@ -7786,7 +7806,7 @@ impl SolveApp {
     fn dispatch_held_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget, max_held: usize) {
         match documents::resolve_request_tab(self, &req) {
             Ok(documents::RequestTab::Active) => {
-                documents::strip_document_param(&req.method, &mut req.params);
+                documents::keep_named_design(&self.session, &mut req);
                 self.dispatch_control_request(ctx, req, target);
             }
             Ok(documents::RequestTab::Background(tab_id)) => {
@@ -7849,6 +7869,9 @@ impl SolveApp {
                     && (self.control_checks_waiting || !self.control_held.is_empty() || !self.chat_jobs.held.is_empty())
                 {
                     if self.control_held.len() < MAX_HELD {
+                        if let Some(slot) = self.docs.slot_for_tab(tab_id) {
+                            documents::keep_named_design(&slot.session, &mut req);
+                        }
                         self.control_held.push_back(req);
                     } else {
                         let _ = req.reply.send(json!({"ok": false, "error": "a file operation is in progress"}));
@@ -7858,6 +7881,7 @@ impl SolveApp {
                 self.route_background_tab_request(ctx, tab_id, req, MAX_HELD);
                 continue;
             }
+            documents::keep_named_design(&self.session, &mut req);
             // While requests wait held for the checks, a newer one that reads the active design
             // waits behind them; `document.list` reads none and is answered now.
             if self.control_checks_waiting && !control_job::lists_designs(&req) {
@@ -7890,7 +7914,6 @@ impl SolveApp {
                 self.control_checks_waiting = true;
                 continue;
             }
-            documents::strip_document_param(&req.method, &mut req.params);
             self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
         }
         self.control_rx = rx;
