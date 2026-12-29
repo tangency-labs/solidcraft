@@ -325,12 +325,12 @@ impl Drawing<'_> {
     /// it there, 1 ends it there.
     fn label(&self, letter: &'static str, at: Pos2, anchor: f32) {
         let anchor = if self.flip_x() { 1.0 - anchor } else { anchor };
-        let size = self.tokens.font_body * self.scale.clamp(1.0, 1.2);
+        let font_id = self.letter_font();
         let mut job = egui::text::LayoutJob::default();
         job.append(
             solidcraft_ui_text::tr_by_id(&format!("ui.weld.dim.{letter}")),
             0.0,
-            TextFormat { font_id: FontId::monospace(size), color: self.tokens.text, italics: true, ..Default::default() },
+            TextFormat { font_id, color: self.tokens.text, italics: true, ..Default::default() },
         );
         let galley = self.painter.layout_job(job);
         let centre = self.point(at);
@@ -619,10 +619,16 @@ impl Drawing<'_> {
         }
     }
 
+    /// The dimension letters' font: the body size, growing with the figure up to a fifth larger.
+    fn letter_font(&self) -> FontId {
+        let zoom = self.scale.clamp(1.0, 1.2);
+        FontId::monospace(self.tokens.font_body * zoom)
+    }
+
     /// A dimension's letter with no box of its own in the list under the sketch, so no click of it
     /// asks for one. Starts at `at.x`, centred on `at.y`.
     fn letter(&self, letter: &str, at: Pos2) {
-        let font_id = FontId::monospace(self.tokens.font_body * self.scale.clamp(1.0, 1.2));
+        let font_id = self.letter_font();
         let mut job = egui::text::LayoutJob::default();
         job.append(letter, 0.0, TextFormat { font_id, color: self.tokens.text, italics: true, ..Default::default() });
         let galley = self.painter.layout_job(job);

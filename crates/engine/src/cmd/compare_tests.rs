@@ -528,6 +528,66 @@ fn a_cancelled_cut_does_not_fall_back_to_sampled() {
     assert_eq!(notes.iter().filter(|n| n.contains("was cancelled: its regions' volumes are not measured")).count(), 2, "{notes:?}");
 }
 
+/// A rod 5 m long and 1 mm across, compared with its copy at the finest tolerance (0.001 mm): a
+/// closed body every face of which meshes, so nothing makes its measures less certain and there
+/// is no warning. The rod's volume is π r² h = π × 0.5² × 5000 mm³; its faces are the wall and
+/// the two ends, its edges the two rims and the wall's seam, its vertices one on each rim. The
+/// kernel meshes no finer than a millionth of a body's size, so the rod's triangles lie further
+/// from its wall than the quarter of the tolerance asked for (0.00025 mm): a sum of their volume
+/// (3901.653 mm³) fell 25.3 mm³ short of the rod's, more than chord × area (3.93 mm³), and the
+/// comparison called the rod open.
+#[test]
+fn a_closed_rod_compared_at_the_finest_tolerance_has_no_warning() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 5000, "axis": "Z", "body_name": "Rod"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Rod"], "translate": [0, 0, 0], "copy": true}));
+    let r = run(&mut s, "inspect.compare", json!({"a": "Rod", "b": "Rod (2)", "tolerance": 0.001}));
+    for side in ["a", "b"] {
+        let m = &r[side];
+        assert_eq!(m["closed"], true, "{m}");
+        assert_eq!((m["faces"].as_i64(), m["edges"].as_i64(), m["vertices"].as_i64()), (Some(3), Some(3), Some(2)), "{m}");
+        assert!(close(f(&m["volume_mm3"]), std::f64::consts::PI * 0.25 * 5000.0, 1e-9), "{m}");
+    }
+    assert_eq!(r["identical"], true, "{r}");
+    assert_eq!(r["warnings"], json!([]), "{r}");
+}
+
+/// A body whose comparison mesh leaves faces out (as a mesher that cannot mesh them does) is
+/// read without them: a warning names it and how many faces, in words for one. The two boxes'
+/// meshes, made as `inspect.compare` makes them, hold all six faces each and give no warning;
+/// with the top of `A` and the top and an end of `A (2)` taken out, each box gets its own count.
+#[test]
+fn faces_the_comparison_mesh_leaves_out_make_a_warning() {
+    let s = two_boxes();
+    let st = s.model.state();
+    let (Some(a), Some(b)) = (st.body("A"), st.body("A (2)")) else { panic!("the boxes are missing") };
+    let chord = solidcraft_kernel::MeshTolerance::chord(0.0025);
+    let (Ok(mesh_a), Ok(mesh_b)) = (a.body.mesh(&chord), b.body.mesh(&chord)) else { panic!("the boxes do not mesh") };
+    assert_eq!((a.body.face_count(), b.body.face_count()), (6, 6));
+    assert!(super::warnings([("A", a, &mesh_a), ("A (2)", b, &mesh_b)]).is_empty());
+    let face_at = |body: &solidcraft_doc::ModelBody, at: [f64; 3]| match body.body.face_at_point(cad_values::Vec3::new(at[0], at[1], at[2])) {
+        Ok(Some(f)) => u32::try_from(f).unwrap_or(u32::MAX),
+        other => panic!("no face of {} at {at:?}: {other:?}", body.name),
+    };
+    let without = |mesh: &solidcraft_geom::Mesh, faces: &[u32]| {
+        let mut kept = mesh.clone();
+        let _ = kept.remap_faces(|f| Ok::<_, ()>((!faces.contains(&f)).then_some(f)));
+        kept
+    };
+    let top = [20.0, 15.0, 10.0];
+    let end = [40.0, 15.0, 5.0];
+    let a_left = without(&mesh_a, &[face_at(a, top)]);
+    let b_left = without(&mesh_b, &[face_at(b, top), face_at(b, end)]);
+    assert_eq!(
+        super::warnings([("A", a, &a_left), ("A (2)", b, &b_left)]),
+        [
+            "`A`: one of its faces does not mesh, so the comparison reads its surface without them and the regions near them are unreliable",
+            "`A (2)`: 2 of its faces do not mesh, so the comparison reads its surface without them and the regions near them are unreliable",
+        ]
+    );
+    assert_eq!(super::warnings([("A", a, &mesh_a), ("A (2)", b, &b_left)]).len(), 1);
+}
+
 #[test]
 fn inspect_compare_stops_when_cancelled() {
     let mut s = moved_hole();

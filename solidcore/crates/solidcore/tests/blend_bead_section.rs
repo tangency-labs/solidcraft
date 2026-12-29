@@ -2460,10 +2460,11 @@ fn a_convex_bead_round_a_rod_stops_at_its_overhang_bound() {
     assert!(smb(&k, &part) == before, "the part changed");
 }
 
-/// A leg past the end of a curved face has no toe on it, and is refused with the leg that
-/// fits: round the rod on its plate (the rod 40 high, the plate reaching 35 beyond it) a leg
-/// of 45 along either face is refused as `NoToeAtLeg`, naming that face and its leg: the
-/// rod's height on the rod's cylinder, the plate's reach on the plate, each from below and
+/// A leg past the end of a face has no toe on it, and is refused with the leg that fits: round
+/// the rod on its plate (the rod 40 high, the plate reaching 35 beyond it) a leg of 45 along
+/// either face is refused, naming that face and its leg: along the rod as `NoToeAtLeg` (its
+/// cylinder ends there), along the plate as `LegPastFace` (the toe is a point of its plane, past
+/// the plate). The leg is the rod's height and the plate's reach, each from below and
 /// within the leg search's stop ([`leg_stop`] of 45). At the leg named along the rod the bead
 /// builds, and the part's file is unchanged.
 #[test]
@@ -2492,11 +2493,18 @@ fn a_leg_past_the_end_of_a_rod_is_refused_with_the_leg_that_fits() {
         .err()
         .unwrap();
         assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
-        assert!(
-            matches!(
-                err.blend_failure(),
-                Some(BlendFailure::NoRoom(NoRoomReason::NoToeAtLeg))
-            ),
+        let flat = matches!(
+            part.face(face).unwrap().surface.as_ref().unwrap().kind(),
+            solidcore::surface::surface::SurfaceKind::Plane(_)
+        );
+        let reason = if flat {
+            NoRoomReason::LegPastFace
+        } else {
+            NoRoomReason::NoToeAtLeg
+        };
+        assert_eq!(
+            err.blend_failure(),
+            Some(&BlendFailure::NoRoom(reason)),
             "{err:?}"
         );
         let named = err
@@ -6640,11 +6648,11 @@ fn a_leg_both_faces_of_a_tee_reach_is_not_refused_for_no_toe() {
 
 /// A face narrower than the smallest leg the body builds leaves no room: on a face 5e-5 wide
 /// (the body's tolerance is 1e-5, a leg is built from eight times it) no leg that builds
-/// finds its toe, whether 1 or 1e6 is asked along either face. The refusal is that a face
-/// has no toe at the leg (`NoToeAtLeg`: it ends within the leg). Where the face named is the
-/// narrow one no size is named: a leg below the body's resolution is not one that builds,
-/// and that no leg builds is not proved, so 0 is not named either. A size that is named is
-/// one the body builds.
+/// finds its toe on it, whether 1 or 1e6 is asked along either face. Both faces are flat, so the
+/// toe is a point of the face's plane past the face: the refusal is `LegPastFace`, from the planar
+/// bead and from the foot blend alike. Where the face named is the narrow one no size is named, and
+/// both say that no leg builds: at every leg the body builds, 8e-5 and more, the toe lies past the
+/// face's end at 5e-5. A size that is named is one the body builds.
 #[test]
 fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
     use solidcore::blend::fillet_executive::NoRoomReason;
@@ -6702,15 +6710,24 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
             assert!(
                 matches!(
                     err.blend_failure(),
-                    Some(BlendFailure::NoRoom(NoRoomReason::NoToeAtLeg))
+                    Some(BlendFailure::NoRoom(NoRoomReason::LegPastFace))
                 ),
                 "{leg} along {face:?}: {err:?}"
             );
-            // nor that no leg builds: the feet missed are samples, not a proof
-            assert_eq!(err.none_builds(), None, "{leg} along {face:?}: {err:?}");
+            // the planar bead's rule: no size and that no leg builds, or a size that does
             match err.fit() {
-                None => no_size += 1,
-                Some(fit) => assert!(fit.size >= smallest, "{leg} along {face:?}: {err:?}"),
+                None => {
+                    assert_eq!(
+                        err.none_builds(),
+                        Some(FitMeasure::Leg),
+                        "{leg} along {face:?}: {err:?}"
+                    );
+                    no_size += 1;
+                }
+                Some(fit) => assert!(
+                    fit.size >= smallest && err.none_builds().is_none(),
+                    "{leg} along {face:?}: {err:?}"
+                ),
             }
         }
         assert!(
@@ -6734,9 +6751,9 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
     let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &[], WHOLE, SQUARE)
         .err()
         .unwrap();
-    assert!(format!("{err:?}").contains("NoToeAtLeg"), "{err:?}");
+    assert!(format!("{err:?}").contains("LegPastFace"), "{err:?}");
     assert_eq!(err.fit().map(|f| f.size), None, "{err:?}");
-    assert_eq!(err.none_builds(), None, "{err:?}");
+    assert_eq!(err.none_builds(), Some(FitMeasure::Leg), "{err:?}");
 }
 
 /// A leg below the body's resolution is refused for its size by the welds' one entry point

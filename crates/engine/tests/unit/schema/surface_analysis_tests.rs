@@ -130,6 +130,89 @@ fn overhang_report_checks_a_countersink_at_its_angle_limit() {
     assert!((report["steepest_angle_deg"].as_f64().unwrap() - 45.0).abs() < 1e-6, "{report}");
 }
 
+/// Runs the overhang report of `s` with `params` and checks that every face was checked and `area`
+/// mm² of one face counts, or nothing where it is 0. The area is a numerical estimate.
+fn check_overhang(what: &str, s: &mut Session, params: serde_json::Value, area: f64) {
+    let report = s.execute("inspect.overhang.report", &params).unwrap();
+    assert_eq!((&report["complete"], &report["unchecked"]), (&json!(true), &json!([])), "{what}: {report}");
+    assert_eq!(report["face_count"], u32::from(area > 0.0), "{what}: {report}");
+    let total = report["total_area_mm2"].as_f64().unwrap();
+    assert!((total - area).abs() <= 5e-4 * area, "{what}: wanted {area}: {report}");
+}
+
+/// #41974: a chamfer or countersink exactly at the limit doesn't count, whatever its size and
+/// wherever it is. Its cone's angle is known only up to the rounding of its rims, more the narrower
+/// it is beside them: of these 57 chamfers, 26 were left unchecked and 6 had a part of them counted.
+#[test]
+fn overhang_report_leaves_out_chamfers_and_countersinks_at_the_limit_at_every_size() {
+    let run = |s: &mut Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    let chamfered = |radius: f64, distance: f64, x: f64| {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 10, "base": [x, 0, 0], "body_name": "Pin"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[x + radius, 0, 0]], "distance": distance}));
+        s
+    };
+    for distance in [0.5, 1.0, 1.5] {
+        for radius in 2..=20 {
+            let radius = f64::from(radius);
+            let what = format!("radius {radius}, chamfer {distance}");
+            let mut s = chamfered(radius, distance, 0.0);
+            check_overhang(&what, &mut s, json!({"angle_tolerance_deg": 0}), 0.0);
+            // One degree lower it counts, but for the 0.0001 mm above the plate.
+            let rims = radius.det_powi(2) - (radius - distance + 0.0001).det_powi(2);
+            check_overhang(&what, &mut s, json!({"angle": 44}), std::f64::consts::PI * std::f64::consts::SQRT_2 * rims);
+        }
+    }
+    for (radius, distance, x) in [(5.0, 1.0, 1000.0), (9.0, 1.0, 1000.0), (10.0, 0.5, -1000.0), (100.0, 0.05, 0.0)] {
+        let mut s = chamfered(radius, distance, x);
+        check_overhang(&format!("radius {radius}, chamfer {distance} at x = {x}"), &mut s, json!({}), 0.0);
+    }
+    for factor in [0.1, 0.5, 2.0, 4.0, 10.0] {
+        let mut s = chamfered(5.0, 1.0, 0.0);
+        run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "factor": factor}));
+        check_overhang(&format!("scaled by {factor}"), &mut s, json!({}), 0.0);
+    }
+    for mouth in [5.5, 6.0, 7.0, 8.0, 8.5, 9.0, 10.0, 11.5] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 4, "body_name": "Plate"}));
+        let sink =
+            json!({"position": [20, 20, 0], "direction": [0, 0, 1], "diameter": 4.5, "type": "countersink", "cs_diameter": mouth, "cs_angle": 90});
+        run(&mut s, "solid.hole", sink);
+        check_overhang(&format!("countersink {mouth}"), &mut s, json!({}), 0.0);
+    }
+}
+
+/// A cone past the limit by as little as anyone would ask for still counts, all of it, and one that
+/// only leans up to the limit doesn't (#41974). The wall of a frustum on its small end, 10 mm across
+/// at the foot, overhangs by the angle its side leans out; the foot is on the plate.
+#[test]
+fn overhang_report_counts_a_cone_a_thousandth_of_a_degree_past_the_limit() {
+    let pi = std::f64::consts::PI;
+    let frustum = |lean: f64, height: f64, turned: f64| {
+        let mut s = crate::session();
+        let top = 5.0 + height * lean.to_radians().det_tan();
+        s.execute("solid.cone", &json!({"radius": 5, "top_radius": top, "height": height, "base": [0, 0, 50], "body_name": "Cup"})).unwrap();
+        if turned != 0.0 {
+            s.execute("solid.move", &json!({"bodies": ["Cup"], "axis": [0, 1, 0], "origin": [0, 0, 50], "angle": format!("{turned} deg")})).unwrap();
+        }
+        (s, pi * (5.0 + top) * height / lean.to_radians().det_cos())
+    };
+    for height in [0.5, 0.7, 3.0] {
+        for (lean, counts) in [(44.999, false), (45.0, false), (45.001, true), (45.01, true)] {
+            let (mut s, wall) = frustum(lean, height, 0.0);
+            let area = if counts { wall } else { 0.0 };
+            check_overhang(&format!("leaning {lean}, {height} high"), &mut s, json!({"angle_tolerance_deg": 0}), area);
+        }
+    }
+    // Leaning 30° and turned by 15°, its steepest line is at the limit; turned by 20°, past it. The
+    // foot has left the plate and counts in both.
+    for (turned, faces) in [(15.0, 1), (20.0, 2)] {
+        let (mut s, _) = frustum(30.0, 3.0, turned);
+        let report = s.execute("inspect.overhang.report", &json!({})).unwrap();
+        assert_eq!((&report["complete"], &report["face_count"]), (&json!(true), &json!(faces)), "turned {turned}: {report}");
+    }
+}
+
 #[test]
 fn overhang_report_reads_the_curved_part_of_a_cylinder_and_its_extrema() {
     let mut s = crate::session();
@@ -167,6 +250,18 @@ fn overhang_report_excludes_the_plate_and_keeps_small_raised_faces_separate() {
     assert_eq!(own["complete"], true, "{own}");
     assert_eq!(own["face_count"], 0, "{own}");
     assert!((own["plate_level_mm"].as_f64().unwrap() - 6.0).abs() < 1e-6, "{own}");
+}
+
+#[test]
+fn overhang_report_with_nothing_overhanging_totals_plain_zero() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length":12,"width":10,"height":8})).unwrap();
+    for params in [json!({}), json!({"angle":0}), json!({"angle":90})] {
+        let report = s.execute("inspect.overhang.report", &params).unwrap();
+        assert_eq!(report["face_count"], 0, "{report}");
+        // Printed as the agent reads it: `0.0`, not `-0.0`.
+        assert_eq!(report["total_area_mm2"].to_string(), "0.0", "{params}: {report}");
+    }
 }
 
 #[test]

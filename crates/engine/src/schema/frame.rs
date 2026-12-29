@@ -570,8 +570,12 @@ pub struct MultiTrimParams {
     /// none.
     #[serde(default)]
     pub gap: Option<MemberGap>,
-    /// Take the override of these members away (the corner goes back to the frame's own rules); no `kind`, `flip`
-    /// or `gap` with it.
+    /// Whether a butt at this corner copes the butting tube to the through tube's real shape. Default: the frame's
+    /// `coped`.
+    #[serde(default)]
+    pub coped: Option<bool>,
+    /// Take the override of these members away (the corner goes back to the frame's own rules); no `kind`, `flip`,
+    /// `gap` or `coped` with it.
     #[serde(default)]
     pub remove: Option<bool>,
 }
@@ -738,7 +742,7 @@ impl JsonSchema for CornerParam {
 pub struct CornersParam(pub Vec<CornerOverride>);
 
 /// What a `corners` entry must be.
-pub const CORNER_ENTRY: &str = "`corners` entries must be {members: [2 to 1000 line or pair ids, or {line}], kind, gap?}";
+pub const CORNER_ENTRY: &str = "`corners` entries must be {members: [2 to 1000 line or pair ids, or {line}], kind, gap?, coped?}";
 
 /// A `corners` entry, either shape (`corner` for `kind`, members as bare ids), and its `flip` when it gives one (an
 /// older script's, or the dialog's: the handler saves it as an order). `None` for anything else.
@@ -778,7 +782,7 @@ impl JsonSchema for CornersParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Corners, crossings and overlaps finished their own way: the 2 to 1000 members that meet there (lines' or pairs' ids), in order (the first runs through, or stays whole), and the corner type. An older script's `corner` reads as `kind`, and its `flip` is saved as today's order with the first two swapped.",
+            "description": "Corners, crossings and overlaps finished their own way: the 2 to 1000 members that meet there (lines' or pairs' ids), in order (the first runs through, or stays whole), and the corner type, with its own `gap` and `coped` (a butt there copes the butting tube; default: the frame's). An older script's `corner` reads as `kind`, and its `flip` is saved as today's order with the first two swapped.",
             "type": "array", "maxItems": MAX_MEMBERS,
             "items": {
                 "type": "object",
@@ -790,7 +794,8 @@ impl JsonSchema for CornersParam {
                     "kind": {"type": "string", "enum": ["auto", "none", "mitre", "butt"]},
                     "corner": {"type": "string", "enum": ["auto", "none", "mitre", "butt"]},
                     "flip": {"type": "boolean"},
-                    "gap": {"type": ["string", "number"]}
+                    "gap": {"type": ["string", "number"]},
+                    "coped": {"type": "boolean"}
                 },
                 // Its type as `kind` or an older `corner`, one of them, as the handler reads it.
                 "required": ["members"],
@@ -1002,6 +1007,31 @@ fn member_locate<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[f64; 2]>, D:
     Ok(Some([x, y]))
 }
 
+/// A group's offset from its anchor, with the same bounds and errors as the member handler.
+fn member_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[f64; 2]>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some([x, y]) = value.as_array().map(Vec::as_slice) else {
+        return Err(D::Error::custom(whole("`offset` must be [a, b], how far the profile is moved from its anchor")));
+    };
+    let x = x.as_f64().filter(|v| v.is_finite()).ok_or_else(|| D::Error::custom(whole("`offset` x must be a finite length")))?;
+    let y = y.as_f64().filter(|v| v.is_finite()).ok_or_else(|| D::Error::custom(whole("`offset` y must be a finite length")))?;
+    if !(frame::within_offset(x) && frame::within_offset(y)) {
+        return Err(D::Error::custom(whole("`offset` is outside the largest profile")));
+    }
+    Ok(Some([x, y]))
+}
+
+fn member_offset_schema(_: &mut SchemaGenerator) -> Schema {
+    let limit = 2.0 * frame::MAX_PROFILE_SIZE;
+    json_schema!({"anyOf": [
+        {"type": "null"},
+        {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": -limit, "maximum": limit}}
+    ]})
+}
+
 fn member_locate_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf": [
         {"type": "null"},
@@ -1024,6 +1054,11 @@ pub struct MemberGroupParams {
     #[serde(default, deserialize_with = "member_locate")]
     #[schemars(schema_with = "member_locate_schema")]
     pub locate: Option<[f64; 2]>,
+    /// How far the profile is moved from its `anchor`, [a, b] in mm along its own axes as drawn;
+    /// kept when the profile's size changes. Not together with `locate`.
+    #[serde(default, deserialize_with = "member_offset")]
+    #[schemars(schema_with = "member_offset_schema")]
+    pub offset: Option<[f64; 2]>,
     /// The profile's rotation about each line. Default: zero.
     #[serde(default)]
     pub angle: Option<MemberAngle>,
@@ -1047,7 +1082,7 @@ impl<'de> Deserialize<'de> for MemberGroups {
             Some(groups) if !groups.is_empty() && groups.len() <= MAX_MEMBERS && groups.iter().all(Value::is_object) => groups,
             _ => {
                 return Err(D::Error::custom(whole(format!(
-                    "`groups` must list 1…{MAX_MEMBERS} groups, each {{lines, anchor?, locate?, angle?, mirror?, body_name?}}"
+                    "`groups` must list 1…{MAX_MEMBERS} groups, each {{lines, anchor?, locate?, offset?, angle?, mirror?, body_name?}}"
                 ))));
             }
         };
@@ -1175,20 +1210,134 @@ impl JsonSchema for NextPair {
     }
 }
 
-/// `sketch` or `pairs` (or both), and one of `profile` and `profile_sketch`, not both, as the
-/// schema says; the type leaves them to the handler's messages.
+/// An external DXF or SolidCraft file section specification for `frame.member` (`profile_file`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ProfileFileParam {
+    /// Path to a DXF or SolidCraft design/part file on disk. Give `path` or `text`.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Inline DXF or JSON design text. Give `text` or `path`.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Optional display file name when supplying `text`.
+    #[serde(default)]
+    pub file_name: Option<String>,
+    /// Optional explicit file format (`"dxf"` or `"solidcraft"`).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// For SolidCraft files: sketch id or name inside the file.
+    #[serde(default)]
+    pub sketch: Option<SketchRef>,
+    /// For DXF files: optional list of layer names to include.
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+    /// For DXF files: unit mode (`"file"`, `"mm"`, `"in"`, or `"cm"`). Default: `"file"`.
+    #[serde(default)]
+    pub units: Option<String>,
+    /// Enclosed area indices to combine into the frame member section (default: all outer material faces).
+    #[serde(default)]
+    pub regions: Option<Vec<usize>>,
+}
+
+/// Embedded custom section geometry for `frame.member` (`profile_custom`), as sent by the Section
+/// Picker dialog and Edit Feature.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ProfileCustomParam {
+    /// Exact 2D section regions in millimetres around the section's origin.
+    pub regions: Vec<Value>,
+    /// Optional human-readable label for default member naming.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Optional provenance metadata from the source DXF or SolidCraft file.
+    #[serde(default)]
+    pub origin: Option<Value>,
+}
+
+/// Parameters for `frame.profile_file.inspect`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ProfileFileInspectParams {
+    /// Path to a DXF or SolidCraft design/part file on disk. Give `path` or `text`.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Inline DXF or JSON design text. Give `text` or `path`.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Optional display file name when supplying `text`.
+    #[serde(default)]
+    pub file_name: Option<String>,
+    /// Optional explicit file format (`"dxf"` or `"solidcraft"`).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// For DXF files: unit mode (`"file"`, `"mm"`, `"in"`, or `"cm"`). Default: `"file"`.
+    #[serde(default)]
+    pub units: Option<String>,
+    /// For DXF files: optional list of layer names to include when detecting enclosed areas.
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+}
+
+/// One DXF layer summary returned by `frame.profile_file.inspect`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectedLayerInfo {
+    pub name: String,
+    pub entities: usize,
+}
+
+/// One enclosed area returned by `frame.profile_file.inspect`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectedRegionInfo {
+    pub index: usize,
+    pub area: f64,
+    pub width: f64,
+    pub height: f64,
+    pub min: [f64; 2],
+    pub max: [f64; 2],
+    pub holes: usize,
+    pub depth: usize,
+}
+
+/// One sketch (or DXF Model Space) returned by `frame.profile_file.inspect`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectedSketchInfo {
+    pub id: u64,
+    pub name: String,
+    pub component: String,
+    pub regions: Vec<InspectedRegionInfo>,
+}
+
+/// Result of `frame.profile_file.inspect`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ProfileFileInspectResult {
+    pub file_name: String,
+    pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_unit_mm: Option<f64>,
+    pub layers: Vec<InspectedLayerInfo>,
+    pub sketches: Vec<InspectedSketchInfo>,
+}
+
+/// `sketch` or `pairs` (or both), and one of `profile`, `profile_sketch`, `profile_file`, or
+/// `profile_custom`, not more than one, as the schema says; the type leaves them to the handler's
+/// messages.
 fn member_required(schema: &mut Schema) {
-    let only = |key: &str, other: &str| json!({"required": [key], "not": {"required": [other]}});
+    let sources = ["profile", "profile_sketch", "profile_file", "profile_custom"];
+    let only = |key: &str| {
+        let others: Vec<Value> = sources.iter().filter(|&&o| o != key).map(|&o| json!({"required": [o]})).collect();
+        json!({"required": [key], "not": {"anyOf": others}})
+    };
     schema.insert(
         "allOf".into(),
         json!([
             {"anyOf": [{"required": ["sketch"]}, {"required": ["pairs"]}]},
-            {"anyOf": [only("profile", "profile_sketch"), only("profile_sketch", "profile")]},
+            {"anyOf": sources.iter().map(|&k| only(k)).collect::<Vec<_>>()},
             // With groups, placement keys live inside each group, never beside them.
             {"anyOf": [
                 {"properties": {"groups": {"type": "null"}}},
                 {"required": ["sketch"], "properties": {
-                    "lines": {"type": "null"}, "anchor": {"type": "null"}, "locate": {"type": "null"}, "angle": {"type": "null"},
+                    "lines": {"type": "null"}, "anchor": {"type": "null"}, "locate": {"type": "null"}, "offset": {"type": "null"}, "angle": {"type": "null"},
                     "mirror": {"type": "null"}, "body_name": {"type": "null"}, "continuous": {"type": "null"}
                 }}
             ]},
@@ -1244,10 +1393,20 @@ pub struct FrameMemberKeys {
     #[schemars(with = "ProfileParam")]
     pub profile: Option<ProfileParam>,
     /// The section as a sketch: its profiles, in the sketch's own x and y around its origin. It
-    /// can't be the frame sketch. Give it or `profile`, not both.
+    /// can't be the frame sketch. Give one of `profile`, `profile_sketch`, `profile_file` or `profile_custom`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchRef")]
     pub profile_sketch: Option<SketchRef>,
+    /// The section from an external DXF or SolidCraft design/part file. Give one of `profile`,
+    /// `profile_sketch`, `profile_file` or `profile_custom`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ProfileFileParam")]
+    pub profile_file: Option<ProfileFileParam>,
+    /// The section as embedded exact 2D regions (from the Section Picker or Edit Feature). Give
+    /// one of `profile`, `profile_sketch`, `profile_file` or `profile_custom`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ProfileCustomParam")]
+    pub profile_custom: Option<ProfileCustomParam>,
     /// With `profile_sketch`: which of its profiles are the section, as `solid.extrude` takes
     /// them. Default: its material, nested loops alternating, so two circles make a tube. Not
     /// used with `profile`.
@@ -1268,6 +1427,11 @@ pub struct FrameMemberKeys {
     /// when the profile's size changes.
     #[serde(default)]
     pub locate: Option<[f64; 2]>,
+    /// How far the profile is moved from its `anchor`, [a, b] in mm along its own axes as drawn
+    /// (mirrored when the member is). It is measured from the anchor again when the profile's
+    /// size changes. Not together with `locate`.
+    #[serde(default)]
+    pub offset: Option<[f64; 2]>,
     /// How two members ending at one point are cut: `none` (ends square to their lines),
     /// `mitre`, `butt` or `auto` (each corner by its angle). Default: none. An older script's
     /// `coped_butt` reads as `butt` with `coped`.
@@ -1340,7 +1504,7 @@ impl<'de> Deserialize<'de> for FrameMemberParams {
         let mut value = Value::deserialize(d)?;
         if let Some(keys) = value.as_object_mut() {
             if keys.get("groups").is_some_and(|groups| !groups.is_null())
-                && let Some(key) = ["lines", "anchor", "locate", "angle", "mirror", "body_name", "continuous"]
+                && let Some(key) = ["lines", "anchor", "locate", "offset", "angle", "mirror", "body_name", "continuous"]
                     .iter()
                     .find(|key| keys.get(**key).is_some_and(|v| !v.is_null()))
             {
@@ -1348,16 +1512,17 @@ impl<'de> Deserialize<'de> for FrameMemberParams {
             }
 
             // A key counts as given when it is there, `null` included, as the handler tests it.
-            match (keys.contains_key("profile"), keys.contains_key("profile_sketch")) {
-                // A built-in profile: the sketch's profile picks are never read.
-                (true, false) => {
+            let sources = ["profile", "profile_sketch", "profile_file", "profile_custom"];
+            let count = sources.iter().filter(|k| keys.contains_key(**k)).count();
+            match (count, keys.contains_key("profile_sketch")) {
+                (1, true) => {}
+                (1, false) => {
                     keys.remove("profiles");
                     keys.remove("exact_regions");
                 }
-                (false, true) => {}
-                // Both or neither: the handler refuses before it reads any of them.
+                // Zero or multiple profile sources: the handler refuses before reading any of them.
                 _ => {
-                    for key in ["profile", "profile_sketch", "profiles", "exact_regions"] {
+                    for key in ["profile", "profile_sketch", "profile_file", "profile_custom", "profiles", "exact_regions"] {
                         keys.remove(key);
                     }
                 }

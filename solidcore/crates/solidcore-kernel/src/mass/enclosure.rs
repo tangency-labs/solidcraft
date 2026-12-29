@@ -39,7 +39,8 @@
 //! volume. A face is integrated on its surface as stored: a definition's net, which a
 //! certified face holds within its bound of the definition (that bound is not added here),
 //! except a round between NURBS faces, its section circular with a constant or linear
-//! radius, or G^n with constant radius and fixed thumbweight ([`section_enclosable`]), whose map
+//! radius, or G^n with constant radius and a fixed or the equal area thumbweight
+//! ([`section_enclosable`]), whose map
 //! takes its net onto its leader's knots ([`on_the_leader`]), whose feet stay on its supports'
 //! domains ([`feet_on_supports`]) and whose trims lie on its net's domain along s
 //! ([`FaceGeo::trims_on_domain`]), which is integrated on its
@@ -743,6 +744,24 @@ pub fn faces_volume_sign(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<V
     crate::profile::profile_scope!(k, "mass::enclosure::faces_volume_sign");
     k.work_counters.add_volume_sign_decision();
     sign_of(k, b, Some(faces), usize::MAX, None)
+}
+
+/// [`faces_volume_sign`] evaluating at most `cells` cells, as [`volume_sign_within_cells`] does
+/// for a whole body.
+///
+/// # Errors
+///
+/// Those of [`faces_volume_sign`]; [`SolidError::Unsupported`] once the faces' starting cells
+/// pass `cells`.
+pub fn faces_volume_sign_within_cells(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    cells: usize,
+) -> Result<VolumeSign> {
+    crate::profile::profile_scope!(k, "mass::enclosure::faces_volume_sign");
+    k.work_counters.add_volume_sign_decision();
+    sign_of(k, b, Some(faces), cells, None)
 }
 
 /// [`volume_sign`] evaluating at most `cells` cells, its starting cells and its refinement

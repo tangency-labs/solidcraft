@@ -11,6 +11,7 @@ use std::f64::consts::{PI, TAU};
 
 use serde_json::{Value, json};
 use solidcraft_doc::joints::JointKind;
+use solidcraft_doc::motion::StudyEasing;
 use solidcraft_dynamics as dyn_;
 use solidcraft_dynamics::{Anchor, Coord, Drive, Force, Model, Profile};
 use solidcraft_kernel::api::record::Vec3;
@@ -49,6 +50,8 @@ pub(super) struct Target {
 pub(super) struct Inputs {
     /// The drives, in the solver's order.
     pub(super) drives: Vec<Target>,
+    /// A replay starting away from the assembly can project onto a different branch.
+    pub(super) repositioned: bool,
     pub(super) warnings: Vec<String>,
     /// Whether drives, motors or loads put work into the run (springs do not: they store it).
     pub(super) has_input: bool,
@@ -113,6 +116,17 @@ fn profile(p: &ProfileParam, k: f64, current: f64) -> Profile {
     }
 }
 
+/// An easing as the cubic `[a, b, c]` of [`Profile::Eased`] ([`StudyEasing::apply`]). A step is
+/// only left here where it holds its value, so any blend does.
+fn blend(easing: StudyEasing) -> [f64; 3] {
+    match easing {
+        StudyEasing::Linear | StudyEasing::Step => [1.0, 0.0, 0.0],
+        StudyEasing::EaseIn => [0.0, 1.0, 0.0],
+        StudyEasing::EaseOut => [2.0, -1.0, 0.0],
+        StudyEasing::EaseInOut => [0.0, 3.0, -2.0],
+    }
+}
+
 /// The keys of a motion study as drives: its timeline of steps takes `seconds`.
 fn study_drives(
     s: &Session,
@@ -129,6 +143,9 @@ fn study_drives(
     let m = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(CMD, "study"))?;
     let m = resolve_study(s, &m, CMD)?;
     let steps = f64::from(m.steps.max(1));
+    if m.has_model_keys() {
+        warnings.push(format!("motion study `{}`: its configuration and parameter keys are not applied: the run uses the design as it is", m.name));
+    }
     for key in &m.keys {
         let skipped = |why: &str| format!("motion study `{}`: its key on joint {} (value {}) is skipped: {why}", m.name, key.joint, key.index);
         let Some(slot) = map.joints.iter().position(|(id, _)| *id == key.joint) else {
@@ -146,6 +163,22 @@ fn study_drives(
         if key.points.is_empty() {
             continue;
         }
+        // A drive needs the speed and acceleration of each segment: an easing has them exactly, a
+        // formula does not, and a step that changes the value is a jump.
+        for (i, w) in key.points.windows(2).enumerate() {
+            let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+            let why = if key.curve(i).is_some() {
+                "follows a formula, which a drive cannot follow"
+            } else if key.easing(i) == StudyEasing::Step && a.1 != b.1 {
+                "is a step, and an instant jump cannot be driven"
+            } else {
+                continue;
+            };
+            return Err(bad(
+                CMD,
+                format!("study `{}`: the segment of joint `{}` from step {} to {} {why}", m.name, name_of(map, key.joint), a.0, b.0),
+            ));
+        }
         // A study keeps its values in radians and mm already; only its steps become seconds.
         let mut points: Vec<(f64, f64)> = Vec::with_capacity(key.points.len());
         for (step, value) in &key.points {
@@ -161,7 +194,13 @@ fn study_drives(
             }
             points.push((step / steps * seconds, *value));
         }
-        out.push((target, Profile::Table { points }));
+        let motion = if key.has_non_linear_easings() {
+            let blends = (1..points.len()).map(|i| blend(key.easing(i - 1))).collect();
+            Profile::Eased { points, blends }
+        } else {
+            Profile::Table { points }
+        };
+        out.push((target, motion));
     }
     Ok(())
 }
@@ -272,6 +311,7 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duratio
     if let Some(study) = &params.study {
         study_drives(s, map, study, duration, &mut wanted, &mut warnings)?;
     }
+    let mut repositioned = false;
     let mut seen: Vec<(usize, usize)> = Vec::new();
     for (t, motion) in &wanted {
         if seen.contains(&(t.slot, t.index)) {
@@ -285,6 +325,7 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duratio
             let gap = from - start;
             let gap = if t.angle { gap - TAU * (gap / TAU).round() } else { gap };
             if gap.abs() > START_TOLERANCE {
+                repositioned = true;
                 let (shown, unit, now) = if t.angle { (from.to_degrees(), "deg", start.to_degrees()) } else { (from, "mm", start) };
                 warnings.push(format!(
                     "the drive on value {} of joint `{}` starts at {shown:.6} {unit} but the joint is at {now:.6} {unit}: the run starts from the drive's value",
@@ -314,6 +355,7 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duratio
     let has_forces = params.forces.as_ref().is_some_and(|f| !f.is_empty());
     let pushes = params.forces.iter().flatten().any(|f| matches!(f, ForceParam::Motor { .. } | ForceParam::Load { .. }));
     Ok(Inputs {
+        repositioned,
         drives: wanted.into_iter().map(|(t, _)| t).collect(),
         warnings,
         has_input: !model.drives.is_empty() || pushes,
@@ -447,4 +489,81 @@ pub(super) fn limit_warnings(map: &Mapping, inputs: &Inputs, samples: &[dyn_::Sa
         }
     }
     out
+}
+
+/// Joints that come apart by more than this (mm, or rad on an angle) in a run are reported.
+const TORN_TOLERANCE: f64 = 1e-2;
+
+/// The joints' names whose values a drive imposes, as "`A`, `B`"; empty without drives.
+fn drive_names(map: &Mapping, inputs: &Inputs) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for t in &inputs.drives {
+        let name = format!("`{}`", name_of(map, t.id));
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.join(", ")
+}
+
+/// What to add to a failed run's message when drives were in it: a drive that asks a closed loop
+/// for more than it can reach makes the equations unsolvable. Empty without drives.
+fn drive_hint(map: &Mapping, inputs: &Inputs) -> String {
+    if inputs.drives.is_empty() {
+        return String::new();
+    }
+    format!(
+        " (a drive on {} may ask a closed loop for more than it can reach: joint.drive to the value it reaches names the joint that cannot follow)",
+        drive_names(map, inputs)
+    )
+}
+
+/// Both callers must check closure before computing or exporting anything.
+/// Observe accepted steps, not just output frames: a drive can leave the
+/// feasible region and come back between two frames.
+pub(super) fn solve(
+    model: &Model,
+    settings: &dyn_::Settings,
+    map: &Mapping,
+    inputs: &Inputs,
+    require_closure: Option<bool>,
+) -> Result<(dyn_::Trajectory, Option<String>)> {
+    let strict = require_closure.unwrap_or(!inputs.drives.is_empty() && !inputs.repositioned);
+    let mut first = None;
+    let mut worst = 0.0_f64;
+    let progress = solidcraft_doc::progress::current();
+    let result = dyn_::simulate_monitored(model, settings, &mut |t, error| {
+        if error > TORN_TOLERANCE {
+            first.get_or_insert(t);
+            worst = worst.max(error);
+        }
+        !(strict && first.is_some() || progress.as_ref().is_some_and(|p| p.is_cancelled()))
+    });
+    let torn = first.map(|time| torn_warning(map, inputs, time, worst));
+    if strict && let Some(message) = &torn {
+        return Err(bad(
+            CMD,
+            format!(
+                "the motion diverged: {message}. To inspect the poses anyway, run motion.simulate with require_closure: false. The loads are not valid after separation."
+            ),
+        ));
+    }
+    let traj = result.map_err(|e| {
+        let unsolvable =
+            matches!(e, dyn_::DynamicsError::Diverged { .. } | dyn_::DynamicsError::StepTooSmall { .. } | dyn_::DynamicsError::Singular { .. });
+        bad(CMD, if unsolvable { format!("{e}{}", drive_hint(map, inputs)) } else { e.to_string() })
+    })?;
+    Ok((traj, torn))
+}
+
+fn torn_warning(map: &Mapping, inputs: &Inputs, first: f64, worst: f64) -> String {
+    let by = if inputs.drives.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ": a drive on {} may ask a closed loop for more than it can reach (joint.drive to the value it reaches names the joint that cannot follow)",
+            drive_names(map, inputs)
+        )
+    };
+    format!("the joints came apart from t = {first:.4} s, by up to {worst:.3} mm or rad, so the poses after that are not a real motion{by}")
 }
