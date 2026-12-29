@@ -232,7 +232,8 @@ pub struct InsertStepKeys {
     pub body_index: Option<usize>,
     /// For a STEP file read by SolidCraft's own reader: true brings its AP242 semantic PMI in as
     /// model annotations (datums and geometric tolerances on the imported faces and edges, on a
-    /// new annotation plane), as `file.export_step` with `pmi: true` writes it. Default: false.
+    /// new annotation plane of each component whose bodies have some), as `file.export_step` with
+    /// `pmi: true` writes it. Default: false.
     #[serde(default, deserialize_with = "pmi_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub pmi: Option<bool>,
@@ -334,13 +335,13 @@ impl<'de> Deserialize<'de> for InsertStepParams {
             && !path.and_then(Value::as_str).is_some_and(crate::cmd::usable_path)
         {
             let only = json!({"path": path.cloned().unwrap_or(Value::Null)});
-            return serde_path_to_error::deserialize::<_, InsertStepKeys>(&only).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)));
+            return super::path_de::deserialize_value::<InsertStepKeys>(&only).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)));
         }
         leave_unread(&mut value);
         if value.get("matrix").is_some_and(|v| !v.is_null()) && value.get("translate").is_some_and(|v| !v.is_null()) {
             return Err(D::Error::custom(whole("give either matrix or translate, not both")));
         }
-        serde_path_to_error::deserialize(&value).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -484,9 +485,13 @@ pub struct StepInserted {
 /// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.
 #[derive(Debug, Default, Serialize, serde::Deserialize, JsonSchema)]
 pub struct PmiRead {
-    /// The annotation plane they were put on; none when nothing came in.
+    /// The annotation plane they were put on, on the component of the bodies they are on (the first
+    /// of `planes` when several components have some); none when nothing came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
+    /// Every annotation plane made, one on each component that has some. Only when there are several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planes: Vec<u64>,
     /// Datums added, each on its datum feature's faces or edges.
     pub datums: usize,
     /// Feature control frames added.

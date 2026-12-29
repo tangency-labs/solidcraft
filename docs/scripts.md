@@ -74,7 +74,8 @@ With this option, `run`, `eval` and its alias `inspect` exit with status 1 if
 the STEP, mesh or point cloud reader reports any warning, even a minor repair.
 A STEP part that the check of the imported parts repaired, or finds needs repair,
 is a warning too. That check ends after the read, and the command waits for it
-with or without this option.
+with or without this option. Without it, a part that needs repair is still
+named on stderr.
 The warning still appears on stderr. The command stops before it runs a script
 or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
 This applies to a positional input file or `--in`. Imports inside scripts keep
@@ -101,6 +102,11 @@ changed, such as a stud's or a standoff's. That line gives both lengths instead 
 A body the saved model does not have, which this build makes from the same steps, has a line too: its
 volume, and that it is used. (Opened in the app, or by a `doc.open` step, it is left out where its step
 built when the design was saved, and the app says how to bring it in.)
+
+A sketch the rebuild has somewhere else, or no longer solves, has a line too, with how far its points or
+radii moved at most. It ends the same way. A design with no body keeps no model: there only sketches with
+a line or circle tangent to a spline, conic or ellipse are compared, with the design an older version
+stored, and the line is on stderr alone.
 
 The JSON report of `run` and `eval` has the same lines in `rebuilt_differently`, a list that is there
 only when something differs. When `run --results` prints a plain list of results (without `--timings` or

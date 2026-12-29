@@ -65,7 +65,7 @@ fn declared_open(ex: &Exchange, item: u64) -> bool {
 /// An import's limits: the deepest assembly nesting followed, the most body instances, and the
 /// most product occurrences and mapped representations visited (kernel-api's, which every reader
 /// of an assembly applies alike, the stub build's too).
-pub use solidcraft_kernel_api::import_records::{MAX_ASSEMBLY_DEPTH, MAX_BODIES, MAX_VISITS};
+pub use solidcraft_kernel_api::import_records::{MAX_ASSEMBLY_DEPTH, MAX_BODIES, MAX_VISITS, StepReadMode};
 /// Most planned solids converted in one go (bounds the geometry held at once).
 const MAX_WINDOW: usize = 64;
 /// Representations and items looked at, in all, for parts that came in as exact and mesh bodies.
@@ -1856,8 +1856,9 @@ impl Reader {
                         }
                         for f in &failed {
                             let (kind, faces, f) = match f {
-                                parallel::Note::LeftOut(f) => (IssueKind::FaceLeftOut, 1, f),
+                                parallel::Note::LeftOut(f) | parallel::Note::NotSewn(f) => (IssueKind::FaceLeftOut, 1, f),
                                 parallel::Note::Repaired(f) => (IssueKind::Repaired, 0, f),
+                                parallel::Note::NeedsRepair(f) => (IssueKind::NeedsRepair, 0, f),
                             };
                             self.note(kind, Some(item), faces, format!("{label}: {f}"));
                         }
@@ -1956,6 +1957,7 @@ impl Reader {
                         file_faces,
                         source_item: item,
                         face_origin,
+                        face_numbers: part.face_numbers.clone(),
                         refused: part.refused.clone(),
                         hidden: self.invisible.contains(&item),
                         layer: self.layers.get(&item).cloned(),
@@ -2700,67 +2702,59 @@ pub fn step_import_shared(text: &str) -> Result<std::sync::Arc<StepImport>> {
 /// slot, and each placement of a repeated part has its own. The file is parsed and walked once and
 /// only the selected occurrence is converted. A selected read is cached apart from a whole one.
 pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_shared_mode(text, body_index, true)
+    step_import_selection_shared_mode(text, body_index, StepReadMode::default())
 }
 
-/// [`step_import_selection_shared`] choosing whether closed-shell `SHELL_BASED_SURFACE_MODEL`
-/// entities stay closed surface bodies (`closed_surface_models == true`) or keep the legacy solid
-/// reading (`false`, for designs saved before #35269).
-pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, closed_surface_models: bool) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_with_workers(text, parallel::workers(), body_index, ReadMode { closed_surface_models, ..ReadMode::default() })
+/// [`step_import_selection_shared`] reading the text as `mode` says: a new
+/// import's way, or that of a design saved before it.
+pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, mode: StepReadMode) -> Result<std::sync::Arc<StepImport>> {
+    step_import_selection_with_workers(text, parallel::workers(), body_index, ReadMode { read: mode, saved: None })
 }
 
-/// The STEP text a design keeps, read as the design was made from it: `saved` is the product tree
-/// it kept of its import. Each part comes in with the shapes the design holds it in, whatever a
-/// new import would choose: later steps of the design work on their faces. A design made before
-/// the reader knew alternative shapes has a body for each shape of a part, and keeps them all. Any
-/// other read is [`step_import_selection_shared_mode`]'s. `workers`: at most so many threads
-/// (`None`: as many as there are).
+/// The STEP text a design keeps, read as the design was made from it: `read` is the way it was
+/// read ([`StepReadMode`]) and `saved` the product tree it kept of its import. Each part comes in
+/// with the shapes the design holds it in, whatever a new import would choose: later steps of the
+/// design work on their faces. A design made before the reader knew alternative shapes has a body
+/// for each shape of a part, and keeps them all. Any other read is
+/// [`step_import_selection_shared_mode`]'s. `workers`: at most so many threads (`None`: as many as
+/// there are).
 pub fn step_import_of_design(
     text: &str,
     workers: Option<usize>,
     body_index: Option<usize>,
-    closed_surface_models: bool,
+    read: StepReadMode,
     saved: &[StepNode],
 ) -> Result<std::sync::Arc<StepImport>> {
     let workers = workers.unwrap_or_else(parallel::workers);
-    let mode = ReadMode { closed_surface_models, saved: None };
-    let imp = step_import_selection_with_workers(text, workers, body_index, mode)?;
+    let imp = step_import_selection_with_workers(text, workers, body_index, ReadMode { read, saved: None })?;
     // A body the design selected is read whichever shape it is of.
     if body_index.is_some() || !imp.chose_other_shapes_than(saved) {
         return Ok(imp);
     }
-    step_import_selection_with_workers(text, workers, None, ReadMode { saved: Some(saved), ..mode })
+    step_import_selection_with_workers(text, workers, None, ReadMode { read, saved: Some(saved) })
 }
 
-/// What a read takes for bodies, where designs hold what an earlier reader took.
-#[derive(Clone, Copy)]
+/// What a read takes for bodies and units, where designs hold what an earlier reader took.
+#[derive(Clone, Copy, Default)]
 struct ReadMode<'a> {
-    /// [`Reader::closed_surface_models`].
-    closed_surface_models: bool,
+    /// The way the text is read.
+    read: StepReadMode,
     /// The product tree of a design that holds other shapes of the file's parts than a new import
     /// reads ([`Reader::keep_shapes`]).
     saved: Option<&'a [StepNode]>,
-}
-
-impl Default for ReadMode<'_> {
-    fn default() -> Self {
-        Self { closed_surface_models: true, saved: None }
-    }
 }
 
 /// [`step_import_shared`] with at most `workers` inner worker threads for solid conversion and
 /// background checks, used when a caller decodes multiple independent imports in parallel so
 /// nested parallelism stays bounded while preserving background check semantics on native targets.
 pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<std::sync::Arc<StepImport>> {
-    step_import_shared_with_workers_mode(text, workers, true)
+    step_import_shared_with_workers_mode(text, workers, StepReadMode::default())
 }
 
-/// [`step_import_shared_with_workers`] choosing whether closed-shell `SHELL_BASED_SURFACE_MODEL`
-/// entities stay closed surface bodies (`closed_surface_models == true`) or keep the legacy solid
-/// reading (`false`, for designs saved before #35269).
-pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, closed_surface_models: bool) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_with_workers(text, workers, None, ReadMode { closed_surface_models, ..ReadMode::default() })
+/// [`step_import_shared_with_workers`] reading the text as `mode` says: a new
+/// import's way, or that of a design saved before it.
+pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, mode: StepReadMode) -> Result<std::sync::Arc<StepImport>> {
+    step_import_selection_with_workers(text, workers, None, ReadMode { read: mode, saved: None })
 }
 
 /// A cache-hit import refreshed to the time stamp of the file being read now: the geometry is
@@ -2801,6 +2795,9 @@ fn pinned_text(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Option<usize>, mode: ReadMode) -> Result<std::sync::Arc<StepImport>> {
+    // Text with no such factor reads the same either way: one read serves old and new imports.
+    let complex_unit_factors = mode.read.complex_unit_factors || !solidcraft_geom::step_text::complex_measures(text);
+    let mode = ReadMode { read: StepReadMode { complex_unit_factors, ..mode.read }, ..mode };
     let pinned = pinned_text(text);
     let (key, heal) = (text_key_mode(pinned.as_ref(), body_index, mode), crate::heals_tolerance_defects());
     if let Some(imp) = recent(key, heal) {
@@ -2835,14 +2832,17 @@ fn text_key(text: &str, body_index: Option<usize>) -> ImportKey {
     text_key_mode(text, body_index, ReadMode::default())
 }
 
-/// The cache key of a STEP text, selection, and mode: a whole read, a selected one, a legacy
-/// solid read, and one in the shapes a design holds are kept apart.
+/// The cache key of a STEP text, selection and reading: a whole read, a selected one, an older
+/// design's reading, and one in the shapes a design holds are kept apart.
 fn text_key_mode(text: &str, body_index: Option<usize>, mode: ReadMode) -> ImportKey {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
-    if !mode.closed_surface_models {
+    if !mode.read.closed_surface_models {
         "legacy-closed-surface-solid".hash(&mut h);
+    }
+    if !mode.read.complex_unit_factors {
+        "first-record-unit-factors".hash(&mut h);
     }
     if let Some(saved) = mode.saved {
         ("shapes-as-saved", outline(saved)).hash(&mut h);
@@ -3112,12 +3112,12 @@ impl LiveReading {
         let cancelled = || watch.as_ref().is_some_and(|w| w.cancelled());
         let parsed = solidcraft_profile::scope("import", "step.parse", || p21::parse(text));
         let ex = match parsed {
-            Ok(ex) => Arc::new(ex),
+            Ok(ex) => Arc::new(Exchange { first_record_factors: !mode.read.complex_unit_factors, ..ex }),
             Err(_) if cancelled() => return Err(crate::watch::cancelled_error("STEP import")),
             Err(e) => return Err(KernelError::Invalid(e)),
         };
         let mut rd = Reader::new(ex.clone(), workers);
-        rd.closed_surface_models = mode.closed_surface_models;
+        rd.closed_surface_models = mode.read.closed_surface_models;
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
         // The figures the file states for its parts are about whole parts: a read of one body
