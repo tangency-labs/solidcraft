@@ -465,9 +465,17 @@ fn trim_segments_bounded(
     c: &Curve,
     poll: impl Fn() -> Result<()>,
 ) -> Result<Option<BoundedSegments>> {
-    let Some(nurb) = trim_nurb(c) else {
-        return Ok(None);
-    };
+    match trim_nurb(c) {
+        Some(nurb) => nurb_segments_bounded(nurb, &poll),
+        None => Ok(None),
+    }
+}
+
+/// [`trim_segments_bounded`] of the form itself.
+fn nurb_segments_bounded(
+    nurb: &crate::nurbs::crv_basic::Curve,
+    poll: impl Fn() -> Result<()>,
+) -> Result<Option<BoundedSegments>> {
     let Some(segments) = nurb_segments(nurb, &poll)? else {
         return Ok(None);
     };
@@ -527,16 +535,17 @@ fn nurb_parts(
     c: &crate::nurbs::crv_basic::Curve,
     poll: impl Fn() -> Result<()>,
 ) -> Result<Option<Vec<TrimPart>>> {
-    let Some(segments) = nurb_segments(c, &poll)? else {
+    let Some(segments) = nurb_segments_bounded(c, &poll)? else {
         return Ok(None);
     };
     segment_parts(segments, &poll).map(Some)
 }
 
 /// The boxes, `[u0, u1, v0, v1]`, of Bézier segments' homogeneous points ([`nurb_parts`]),
-/// with the parts they box, polling once per box.
+/// with the parts they box, polling once per box. Each box takes in how far the points may be off the
+/// curve's own ([`trim_segments_bounded`], #39522 review).
 fn segment_parts(
-    segments: Vec<Vec<[f64; 3]>>,
+    (segments, off): BoundedSegments,
     poll: impl Fn() -> Result<()>,
 ) -> Result<Vec<TrimPart>> {
     let mut out = Vec::new();
@@ -571,7 +580,7 @@ fn segment_parts(
             _ => TRIM_PARTS,
         };
         // At most `parts` levels of convex combinations: their rounding, of the size.
-        let err = gamma(3 * degree * parts + 3) * size;
+        let err = off * (1.0 + gamma(8)) + gamma(3 * degree * parts + 3) * size;
         let mut rest = pts;
         for i in 0..parts {
             poll()?;
@@ -4375,6 +4384,25 @@ mod tests {
         k.set_cancel_token(CancelToken::after_polls(50));
         let stopped = trim_segments_bounded(&long, || k.check_cancelled("trims"));
         assert!(stopped.is_err_and(|e| e.is_cancelled()));
+    }
+
+    /// (#39522 review) The boxes of a trim cut into segments take in what cutting it may have moved: along
+    /// the line `y = 0` from `x = 0` to `x = 8` in two spans they reach as far to either side.
+    #[test]
+    fn the_boxes_of_a_trim_take_in_the_rounding_of_its_segments() {
+        use crate::nurbs::math::CPoint;
+        let points = [0.0, 3.0, 8.0].map(|x| CPoint::new(x, 0.0, 0.0, 1.0));
+        let knots = vec![0.0, 0.0, 1.0, 2.0, 2.0];
+        let net = crate::nurbs::crv_basic::Curve::new(points.to_vec(), 1, knots).unwrap();
+        let (segments, off) = nurb_segments_bounded(&net, || Ok(())).unwrap().unwrap();
+        assert!(segments.len() == 2 && off > 0.0);
+        let parts = nurb_parts(&net, || Ok(())).unwrap().unwrap();
+        assert_eq!(parts.len(), 2);
+        for part in parts {
+            let [_, _, below, above] = part.bounds;
+            assert!(below <= -off && off <= above, "{below:e} {above:e} {off:e}");
+            assert!(part.may_meet([0.0, 8.0, off, 1.0]));
+        }
     }
 
     /// A long loop's trim curves are prepared one after another, and each preparation polls.

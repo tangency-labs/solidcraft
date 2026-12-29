@@ -1084,21 +1084,26 @@ impl BezierPatches {
         // the cut's own quotient, the difference, the product and the sum are each rounded once, by
         // at most half an epsilon of the knots' size (#40645 review)
         let [u0, u1, v0, v1] = knots;
-        let moved = |whole: bool, from: f64, to: f64| {
-            if whole {
-                0.0
-            } else {
-                8.0 * f64::EPSILON * (from.abs() + to.abs())
-            }
-        };
         let off = [
-            moved(a0 <= 0.0 && a1 >= 1.0, u0, u1),
-            moved(b0 <= 0.0 && b1 >= 1.0, v0, v1),
+            restricted_off(a0 <= 0.0 && a1 >= 1.0, u0, u1),
+            restricted_off(b0 <= 0.0 && b1 >= 1.0, v0, v1),
         ];
         Ok(Piece {
             off,
             ..Piece::new(h, err, 0, rectangle(knots, part))?
         })
+    }
+}
+
+/// How far a side of a part of the knots `from` to `to` may lie from the parameter told for it, nothing
+/// where the part is the `whole`. Never less than the smallest number, below which nothing rounds by a
+/// share of itself, as in [`Piece::off_cut`] (#39522 review). Pinned by
+/// `a_part_among_the_smallest_numbers_has_room_for_its_rounding`.
+fn restricted_off(whole: bool, from: f64, to: f64) -> f64 {
+    if whole {
+        0.0
+    } else {
+        (8.0 * f64::EPSILON * (from.abs() + to.abs())).max(f64::from_bits(1))
     }
 }
 
@@ -1498,6 +1503,20 @@ mod tests {
             assert!(a0 <= from && to <= a1, "the first half: {a0:e} {a1:e}");
             assert!(b0 <= from && to <= b1, "the second half: {b0:e} {b1:e}");
         }
+    }
+
+    /// (#39522 review) The part from 2 to 4 of knots from 1 to 6 times the smallest number there is: the
+    /// share its side is cut at stands for a parameter a little below 2, which only a step of that size
+    /// takes in. A whole patch is not cut, so its sides stand.
+    #[test]
+    fn a_part_among_the_smallest_numbers_has_room_for_its_rounding() {
+        let [least, from, side, to] = [1, 1, 2, 6].map(f64::from_bits);
+        let share = (side - from) / (to - from);
+        assert!(share < 0.2 + f64::EPSILON && 8.0 * f64::EPSILON * (from + to) == 0.0);
+        assert_eq!(restricted_off(false, from, to), least);
+        assert_eq!(restricted_off(true, from, to), 0.0);
+        let off = restricted_off(false, 1.0, 2.0);
+        assert!((24.0 * f64::EPSILON..1e-13).contains(&off));
     }
 
     /// #39522 (review): a piece is cut at the middle of its parameters, which lies between two doubles

@@ -12317,6 +12317,28 @@ fn every_other_offset_refusal_says_why_and_where() {
     );
 }
 
+/// (#39522 review) A shell refused for a gap at a corner, whose try with the strips split then met a
+/// defect of the kernel: the error is a defect, which ends a search for a wall that builds, and says
+/// both. Beside a retry that was only refused too it stays the refusal it is.
+#[test]
+fn a_defect_met_in_a_retry_is_told_as_a_defect() {
+    use solidcore::error::offset::OffsetFailure as O;
+    use solidcore::error::Failure;
+    let refused = || Failure::new("shell", O::ExactCurveUncut).into_error();
+    let why = "a statement of the kernel does not hold";
+    let fault = Failure::new("shell", O::Defect { why }).into_error();
+    assert!(fault.is_defect() && !refused().is_defect());
+    let met = refused().with_retry("with its closing strips split", fault.clone());
+    let told = super::refusal(&met).unwrap();
+    assert!(told.is_own_defect(), "{told:?}");
+    let words = told.to_string();
+    assert!(words.contains(why), "{words}");
+    assert!(words.contains(&refused().to_string()), "{words}");
+    let other = Failure::new("shell", O::InvalidValue("another refusal")).into_error();
+    let beside = refused().with_retry("with its closing strips split", other);
+    assert_eq!(super::refusal(&beside), super::refusal(&refused()));
+}
+
 /// A reason ops does not name yet (one the kernel adds later) is said by its class and in the
 /// kernel's words, never a bare status: [`super::unnamed`], the arm every unnamed reason takes,
 /// keeps the kernel's class, whether it is a defect, and its own statement, and the error says
