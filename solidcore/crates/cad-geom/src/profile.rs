@@ -2290,7 +2290,7 @@ pub enum BoundaryCurve {
 
 /// Exact enclosed area and probes just inside a planar loop and above its plane.
 /// Circular sectors contribute their analytic area, rather than a chord polygon's, and other
-/// pieces what they enclose with the plane's origin ([`Seg2Geom::area_term`]).
+/// pieces what they enclose with the plane's origin, a conic's exactly whatever its weight.
 pub fn boundary_area_and_probes(
     curves: &[BoundaryCurve],
     plane: &cad_values::Plane,
@@ -2302,7 +2302,14 @@ pub fn boundary_area_and_probes(
     for curve in curves {
         let (a, b, mid, tangent, sector) = match curve {
             BoundaryCurve::Piece(s) => {
-                area += 2.0 * s.area_term();
+                area += match *s {
+                    // (even steps miss the bend of a conic of large weight)
+                    Seg2::Conic { a, apex, b, w } => {
+                        let [segment, ..] = crate::conic_segment::moments(a, apex, b, w);
+                        a.cross(b) + 2.0 * segment
+                    }
+                    _ => 2.0 * s.area_term(),
+                };
                 mids.push((
                     plane.to_world(s.point_at(0.5)),
                     plane.dir_to_world(s.derivative(0.5)),
@@ -2592,6 +2599,33 @@ mod tests {
                 assert!(from_centre < 1.0 && from_centre > 0.99, "{p:?}");
                 assert!((p.z - 0.01).abs() < 1e-12, "{p:?}");
             }
+        }
+    }
+
+    /// A conic from (0, 0) to (10, 10) with its control point at (0, 10), closed by its chord. At
+    /// weight 1 it is a parabola's segment, two thirds of the triangle of its controls (100/3).
+    /// At weight `w` it is, with `k = sqrt(w² - 1)`, `50 (w² - w acosh(w) / k) / k²`: 49.99967 at
+    /// 1000, where the arc hugs the triangle's legs.
+    #[test]
+    fn a_boundary_with_a_heavy_conic_has_its_exact_area() {
+        let (a, apex, b) = (
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.0, 10.0),
+            Vec2::new(10.0, 10.0),
+        );
+        for w in [1.0f64, 20.0, 1000.0] {
+            let k = w * w - 1.0;
+            let want = if k == 0.0 {
+                100.0 / 3.0
+            } else {
+                50.0 * (w * w - w * det::acosh(w) / k.sqrt()) / k
+            };
+            let curves = [
+                BoundaryCurve::Piece(Seg2::Conic { a, apex, b, w }),
+                BoundaryCurve::Piece(Seg2::Line { a: b, b: a }),
+            ];
+            let (area, _) = boundary_area_and_probes(&curves, &cad_values::Plane::XY, 0.01);
+            assert!((area - want).abs() < 1e-11, "{w}: {area} for {want}");
         }
     }
 

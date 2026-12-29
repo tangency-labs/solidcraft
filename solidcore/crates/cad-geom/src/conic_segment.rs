@@ -147,7 +147,10 @@ pub fn chain_area(arcs: &[([Vec2; 3], f64)]) -> f64 {
 #[must_use]
 pub fn same_ellipse_runs_on(piece: ([Vec2; 3], f64), next: ([Vec2; 3], f64)) -> bool {
     const SAME: f64 = 1e-9;
-    let (([a, p, b], w), ([c, q, d], v)) = (piece, next);
+    let ((first, w), (second, v)) = (piece, next);
+    // From the point where they meet, so a small ellipse far from the origin loses no digits.
+    let [_, _, at] = first;
+    let ([a, p, b], [c, q, d]) = (first.map(|x| x - at), second.map(|x| x - at));
     if !(w > 0.0 && w < 1.0 && (w - v).abs() <= SAME) {
         return false;
     }
@@ -283,6 +286,17 @@ mod tests {
         // Seen from the other side of the bend: the same start, direction and size of curvature.
         let turned = ([v(0.0, 3.0), v(-5.0, 3.0), v(-5.0, 6.0)], FRAC_1_SQRT_2);
         assert!(!same_ellipse_runs_on(quarter(5.0, 3.0), turned));
+        // A thousandth of the size, and a kilometre away.
+        let far =
+            |(points, w): ([Vec2; 3], f64)| (points.map(|p| p * 0.001 + Vec2::new(1e6, 1e6)), w);
+        assert!(same_ellipse_runs_on(
+            far(quarter(5.0, 3.0)),
+            far(next(5.0, 3.0))
+        ));
+        assert!(!same_ellipse_runs_on(
+            far(quarter(5.0, 3.0)),
+            far(next(4.0, 3.0))
+        ));
     }
 
     /// The parabola `v = (1 - u²) / 2` (weight 1) over its chord from `(-1, 0)` to `(1, 0)`:
