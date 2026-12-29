@@ -11892,8 +11892,8 @@ impl Document {
         Ok(gone)
     }
 
-    /// Remove model parameters not referenced by any dimension, feature or other parameter,
-    /// and their places among the favourites.
+    /// Remove model parameters that nothing uses (no dimension, feature, other parameter or
+    /// anything else [`Document::param_users`] names), and their places among the favourites.
     pub fn prune_model_params(&mut self) {
         let used = self.referenced_names();
         let favorites = &mut self.favorites;
@@ -11922,6 +11922,7 @@ impl Document {
 
     pub(crate) fn referenced_names(&self) -> std::collections::HashSet<String> {
         let mut used = std::collections::HashSet::new();
+        self.uses_outside_steps(&mut |names, _| used.extend(names));
         for rule in &self.configs.rules {
             used.extend(rule.parameter_references());
         }
@@ -11930,7 +11931,7 @@ impl Document {
                 used.insert(name.clone());
                 for row in &self.configs.rows {
                     if let Some(value) = row.cells.get(index) {
-                        used.extend(expr::references(value));
+                        used.extend(self.set_value_references(name, value));
                     }
                 }
             }
@@ -11939,6 +11940,7 @@ impl Document {
             for e in f.kind.expressions() {
                 used.extend(expr::references(e));
             }
+            used.extend(f.kind.size_references());
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 used.extend(sketch.dimension_params().into_iter().cloned());
                 used.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
@@ -11954,7 +11956,7 @@ impl Document {
         for study in &self.assembly.studies {
             for pk in &study.params {
                 used.insert(pk.name.clone());
-                used.extend(expr::references(&pk.value));
+                used.extend(self.set_value_references(&pk.name, &pk.value));
             }
         }
         for p in &self.params {

@@ -2479,13 +2479,6 @@ impl Document {
 
     fn collect_param_users(&self, name: &str, include_targets: bool) -> Vec<ParamUser> {
         let mut out = Vec::new();
-        for section in &self.saved_sections {
-            for plane in &section.planes {
-                if plane.attachment.as_ref().is_some_and(|a| expr::references(&a.offset).iter().any(|r| r == name)) {
-                    out.push(ParamUser::Section { section: section.id, name: section.name.clone(), plane: plane.id });
-                }
-            }
-        }
         for rule in &self.configs.rules {
             if rule.parameter_references().iter().any(|reference| reference == name) {
                 out.push(ParamUser::Configuration { row: None, column: format!("rule `{}`", rule.name) });
@@ -2497,15 +2490,8 @@ impl Document {
                 if include_targets && target == name {
                     out.push(ParamUser::Configuration { row: None, column: key.clone() });
                 }
-                // A text column's cell names parameters only when it is built from them.
-                let text = self.text_param(target).is_some();
-                let references = |value: &String| match text {
-                    true if self.builds_text(value) => crate::text_params::references(value),
-                    true => Vec::new(),
-                    false => expr::references(value),
-                };
                 for row in &self.configs.rows {
-                    if row.cells.get(index).is_some_and(|value| references(value).iter().any(|reference| reference == name)) {
+                    if row.cells.get(index).is_some_and(|value| self.set_value_references(target, value).iter().any(|reference| reference == name)) {
                         out.push(ParamUser::Configuration { row: Some(row.name.clone()), column: key.clone() });
                     }
                 }
@@ -2615,72 +2601,93 @@ impl Document {
         }
         for study in &self.assembly.studies {
             for pk in &study.params {
-                // A text parameter's override names parameters only when it is built from them.
-                let references = match self.text_param(&pk.name) {
-                    Some(_) if self.builds_text(&pk.value) => crate::text_params::references(&pk.value),
-                    Some(_) => Vec::new(),
-                    None => expr::references(&pk.value),
-                };
-                if (include_targets && pk.name == name) || references.iter().any(|r| r == name) {
+                if (include_targets && pk.name == name) || self.set_value_references(&pk.name, &pk.value).iter().any(|r| r == name) {
                     out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
                 }
             }
         }
+        self.uses_outside_steps(&mut |names, user| {
+            if names.iter().any(|r| r == name) {
+                out.push(user());
+            }
+        });
+        out
+    }
+
+    /// The parameters named by `value`, which a configuration's cell or a motion study sets
+    /// parameter `target` to. A text parameter's value names some only when it is built from them.
+    pub(crate) fn set_value_references(&self, target: &str, value: &str) -> Vec<String> {
+        match self.text_param(target) {
+            Some(_) if self.builds_text(value) => crate::text_params::references(value),
+            Some(_) => Vec::new(),
+            None => expr::references(value),
+        }
+    }
+
+    /// Everything outside the timeline, the parameters, the configurations and the joints that can
+    /// name parameters: `visit` gets the names each use reads and the use itself. The one list of
+    /// them, for [`Document::param_users`] and for the clean-up of parameters nothing uses
+    /// ([`Document::prune_model_params`]), so neither can miss what the other sees (#41924).
+    pub(crate) fn uses_outside_steps(&self, visit: &mut dyn FnMut(Vec<String>, &dyn Fn() -> ParamUser)) {
+        for section in &self.saved_sections {
+            for plane in &section.planes {
+                if let Some(a) = &plane.attachment {
+                    visit(expr::references(&a.offset), &|| ParamUser::Section { section: section.id, name: section.name.clone(), plane: plane.id });
+                }
+            }
+        }
         for c in &self.components {
-            if c.metadata.bom_quantity().is_some_and(|e| expr::references(e).iter().any(|r| r == name)) {
-                out.push(ParamUser::Quantity { component: c.id, name: c.name.clone() });
+            if let Some(e) = c.metadata.bom_quantity() {
+                visit(expr::references(e), &|| ParamUser::Quantity { component: c.id, name: c.name.clone() });
             }
         }
         // Part numbers built from an expression (#26038).
-        let part_number_uses = |m: &crate::Metadata| {
-            m.text(crate::metadata::PART_NUMBER_EXPRESSION).is_some_and(|e| crate::text_params::references(e).iter().any(|r| r == name))
-        };
-        if part_number_uses(&self.metadata) {
-            out.push(ParamUser::PartNumber { component: 0, name: "the design".into() });
+        let part_number = |m: &crate::Metadata| m.text(crate::metadata::PART_NUMBER_EXPRESSION).map(crate::text_params::references);
+        if let Some(names) = part_number(&self.metadata) {
+            visit(names, &|| ParamUser::PartNumber { component: 0, name: "the design".into() });
         }
-        for c in self.components.iter().filter(|c| part_number_uses(&c.metadata)) {
-            out.push(ParamUser::PartNumber { component: c.id, name: c.name.clone() });
+        for c in &self.components {
+            if let Some(names) = part_number(&c.metadata) {
+                visit(names, &|| ParamUser::PartNumber { component: c.id, name: c.name.clone() });
+            }
         }
-        let uses = |e: &str| expr::references(e).iter().any(|r| r == name);
-        let rule_uses = |field: &str, e: &str| rule_references(field, e).iter().any(|r| r == name);
         for o in &self.occurrences {
-            let inputs: BTreeSet<String> =
-                o.expressed_moves.iter().flat_map(|m| m.exprs()).filter(|(_, e)| uses(e)).map(|(input, _)| input).collect();
-            for input in inputs {
-                out.push(ParamUser::Occurrence { occurrence: o.id, name: o.name.clone(), input });
+            let mut inputs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (input, e) in o.expressed_moves.iter().flat_map(|m| m.exprs()) {
+                inputs.entry(input).or_default().extend(expr::references(e));
+            }
+            for (input, names) in inputs {
+                visit(names, &|| ParamUser::Occurrence { occurrence: o.id, name: o.name.clone(), input: input.clone() });
             }
         }
         for r in &self.sheet.rules {
-            for (field, _, _) in r.fields().into_iter().filter(|(f, e, _)| rule_uses(f, e)) {
-                out.push(ParamUser::Rule { kind: "sheet metal".into(), name: r.name.clone(), field: field.into() });
+            for (field, e, _) in r.fields() {
+                visit(rule_references(field, e), &|| ParamUser::Rule { kind: "sheet metal".into(), name: r.name.clone(), field: field.into() });
             }
         }
         for r in &self.plastic.rules {
-            for (field, _, _) in r.fields().into_iter().filter(|(f, e, _)| rule_uses(f, e)) {
-                out.push(ParamUser::Rule { kind: "plastic".into(), name: r.name.clone(), field: field.into() });
+            for (field, e, _) in r.fields() {
+                visit(rule_references(field, e), &|| ParamUser::Rule { kind: "plastic".into(), name: r.name.clone(), field: field.into() });
             }
         }
         for c in &self.canvases {
             c.plane.walk_exprs(&mut |(label, e, _, _)| {
-                if uses(e) {
-                    out.push(ParamUser::Canvas { canvas: c.id, name: c.name.clone(), input: label.into() });
-                }
+                visit(expr::references(e), &|| ParamUser::Canvas { canvas: c.id, name: c.name.clone(), input: label.into() });
             });
         }
         for m in &self.assembly.mirrors {
             m.plane.walk_exprs(&mut |(label, e, _, _)| {
-                if uses(e) {
+                visit(expr::references(e), &|| {
                     let name = self.occurrences.iter().find(|o| o.id == m.occurrence).map_or_else(|| m.occurrence.to_string(), |o| o.name.clone());
-                    out.push(ParamUser::Mirror { occurrence: m.occurrence, name, input: label.into() });
-                }
+                    ParamUser::Mirror { occurrence: m.occurrence, name, input: label.into() }
+                });
             });
         }
         for w in &self.welds {
-            for (field, _) in w.settings.expressions.iter().filter(|(_, e)| uses(e)) {
-                out.push(ParamUser::Weld { weld: w.id, name: w.name(), field: field.clone() });
+            for (field, e) in &w.settings.expressions {
+                visit(expr::references(e), &|| ParamUser::Weld { weld: w.id, name: w.name(), field: field.clone() });
             }
         }
-        out
     }
 
     /// Remove a stored parameter; refused while something uses it (the error lists the users).
