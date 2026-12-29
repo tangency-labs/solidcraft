@@ -14,7 +14,7 @@ mod pdf;
 mod png;
 mod svg;
 
-pub use dxf::{DxfReport, paper_dxf};
+pub use dxf::{DxfReport, paper_dxf, paper_dxf_with_omissions};
 pub use pdf::{
     PdfMetadata, PdfOptions, PdfPictures, PdfReport, PdfText, paper_pdf, paper_pdf_pages, paper_pdf_pages_with, paper_pdf_pages_with_metadata,
 };
