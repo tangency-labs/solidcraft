@@ -1264,14 +1264,14 @@ struct PartThread {
 }
 
 /// The thread a size of `family` names: an ISO metric coarse size ([`metric`]), or, where the family's standard has
-/// it, one with a fine pitch (`M10x1`). None for any other text, a class or a hand included.
+/// it, one with a fine pitch (`M10x1`). None for any other text, a class, a hand or a lead of several starts included.
 fn part_thread(family: &str, size: &str) -> Option<PartThread> {
     if let Some(listed) = metric_listed(size) {
         let (d, pitch) = thread_numbers(&listed)?;
         return Some(PartThread { size: listed.clone(), nominal: listed, d, pitch, fine: false });
     }
     let t = kernel_threads::find(size.trim()).ok()?;
-    if t.item != ThreadItem::IsoMetricFine || t.class.is_some() || t.left_hand {
+    if t.item != ThreadItem::IsoMetricFine || t.class.is_some() || t.left_hand || t.starts != 1 {
         return None;
     }
     let (d, pitch) = thread_numbers(&t.designation)?;
@@ -2951,7 +2951,7 @@ fn first_hole_size(s: &Session, family: &str, p: &Value, cmd: &str) -> Result<St
 /// The refusal for a hole tapped with a thread no size of `family` has (#36051).
 fn untabled(cmd: &str, family: &str, thread: &thread_forms::ScrewThread) -> crate::EngineError {
     // A fine pitch the family has is asked for by name: a hole on its own picks a coarse size.
-    if let Some(size) = part_thread(family, &thread.designation).filter(|t| t.fine).map(|t| t.size) {
+    if let Some(size) = part_thread(family, &thread.designation).filter(|t| t.fine && thread.starts == 1 && !thread.left_hand).map(|t| t.size) {
         return bad(cmd, format!("the hole is tapped {size}: give `size` \"{size}\" for a {family} with that fine pitch"));
     }
     bad(cmd, format!("the hole is tapped {}, which no {family} size has: give `size`", thread.designation))
@@ -6545,6 +6545,8 @@ mod tests {
             ("hex_bolt", "M6x0.75"),
             ("hex_bolt", "M10x1-6g"),
             ("hex_bolt", "M10x1-LH"),
+            ("hex_bolt", "M16xPh3P1.5"),
+            ("hex_nut", "M16xPh3P1.5"),
             ("socket_head_cap_screw", "M20x2"),
             ("washer", "M10x1"),
             ("hex_nut_thin", "M10x1"),
