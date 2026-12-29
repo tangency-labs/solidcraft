@@ -46,10 +46,15 @@
 //! planned too, each wall carried on through the face along its own slope: its column is the
 //! slab below the face cut to the walls' half-spaces, their common part or their union. As a
 //! caller's last try (`square_runs`, [`super::BlendOptions::square_wall_runs`]), so is an open
-//! run of walls all square to the face that a straight picked edge runs into at its end (a
-//! window's sides): then the edges the first blends find must run no further than the picked
+//! run of walls all square to the face that a picked edge runs into at its end (a window's
+//! sides): then the edges the first blends find must run no further than the picked
 //! edges' ends ([`run_no_further`]), and where that gives nothing the outlines are drawn in
 //! close beside the walls ([`WallColumn::drawn_in`]) once more.
+//!
+//! The cut leaves a vertex where a wall's foot met a curved picked edge. The first blends run on
+//! past it under the walls ([`run_on_under`], tangency-labs/solidcore#3763), so that the walls
+//! given back cut them off: ending there they would end square to the edge, short of the walls.
+//! [`build`] keeps that only where the walls do cut them off.
 //!
 //! Both kinds are columns of feet that close no loop ([`WallColumn::open`]), and two things
 //! hold for both. A blend refused as having no room on its face is built here only beside a wall
@@ -67,15 +72,18 @@
 use solidcore::blend::blend_refusal::chain_continuation;
 use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use solidcore::blend::round_into_wall::{
-    any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
-    plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall, WallColumn, WallPiece,
+    any_on_an_edge, beside_curved, capped, edge_samples, end_points, join_parted, join_pieces,
+    on_feet, on_picked, picked_points, plan, plan_on_spheres, run_no_further, run_on_under,
+    sphere_faces, square_ends, straight, turns, vertex_points, SphereWall, SquareRuns, WallColumn,
+    WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::{edge, EdgeId, VertexId};
 use solidcore::{EntityRef, Vec3};
 
 use super::{
-    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
+    blend_expect, blend_impl_in, done, edge_point, Asked, Blend, BlendOptions, Corners, InTurn,
+    SplitEnds,
 };
 use crate::body::Expect;
 use crate::session::{read_body, with_body};
@@ -391,12 +399,29 @@ fn find_again(
         let runs_on =
             steps.square_only && chain_continuation(k, b, &found, BAND_CHAIN_TANGENCY)?.is_some();
         let stops = stops && !runs_on;
-        let missed = pieces
+        let missed: Vec<usize> = pieces
             .iter()
             .enumerate()
             .filter(|&(i, &piece)| piece && !at.contains(&i))
             .map(|(i, _)| i)
             .collect();
+        // (tangency-labs/solidcore#3763) and the edges carrying them on under the walls, so the
+        // blend is cut off by the walls given back
+        if let (Some(columns), Some(square)) = (columns, steps.run_on) {
+            let apart: Vec<EdgeId> = missed
+                .iter()
+                .filter_map(|&i| native.get(i).copied())
+                .collect();
+            let run = run_on_under(b, &found, columns, &apart)?;
+            square.borrow_mut().extend(square_ends(k, b, &run)?);
+            for e in run {
+                if let Some(i) = native.iter().position(|&n| n == e) {
+                    if !at.contains(&i) {
+                        at.push(i);
+                    }
+                }
+            }
+        }
         Ok(Ok(Some(Found { at, stops, missed })))
     })?
 }
@@ -464,6 +489,144 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
     Ok(Through::Made)
 }
 
+/// [`blend_into_walls_as`], and where a curved picked edge lies beside an open run of planar
+/// walls, first with its blend run on under them ([`run_on_under`],
+/// tangency-labs/solidcore#3763). Edges in more than one run of joined edges are then each run's
+/// blend on its own ([`super::walls_apart`]): the material given back in the column of one run's
+/// walls would undo the blend of another it reaches (tangency-labs/solidcraft#43620). Where that
+/// builds nothing the answer is the one without it.
+///
+/// # Errors
+/// As [`blend_into_walls_as`].
+pub(super) fn blend_into_walls(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    options: BlendOptions,
+    no_room: bool,
+    split: SplitEnds,
+    square_runs: bool,
+    square_only: bool,
+    pieces: Pieces<'_>,
+) -> Result<Option<IntoWalls>> {
+    let build = |ends: BlendEnds<'_>| {
+        blend_into_walls_as(
+            body,
+            order,
+            kind,
+            edges,
+            each,
+            options,
+            no_room,
+            split,
+            square_runs,
+            square_only,
+            pieces,
+            ends,
+        )
+    };
+    // with the square walls alone the blend must end by itself: a curved edge's would end square
+    // to the edge, short of the walls beside it
+    if !square_only {
+        let found = Beside::default();
+        let mut built = build(BlendEnds::UnderTheWalls(&found));
+        // (the last answer comes after the first, which tried this)
+        if found.runs_apart.get() && !square_runs {
+            let asked = Asked {
+                order,
+                edges,
+                each,
+                edge_turns: &[],
+                split,
+            };
+            built = super::walls_apart(body, asked, kind, options)
+                .map(|made| made.map(|m| IntoWalls::Made(m.made)));
+        }
+        match built {
+            Ok(Some(IntoWalls::Made(made))) => return Ok(Some(IntoWalls::Made(made))),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    build(BlendEnds::AtTheFeet)
+}
+
+/// The blend of one run of joined edges, a curved one of them beside an open run of planar walls,
+/// run on under those walls ([`BlendEnds::UnderTheWalls`]). `body` untouched where it is not
+/// [`UnderWalls::Made`].
+///
+/// # Errors
+/// As [`blend_into_walls_as`]'s of cancellation, fuel and a changed body.
+pub(super) fn blend_under_walls(
+    body: &Body,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    options: BlendOptions,
+    split: SplitEnds,
+) -> Result<UnderWalls> {
+    let found = Beside::default();
+    let note = crate::session::note();
+    match blend_into_walls_as(
+        body,
+        None,
+        kind,
+        edges,
+        each,
+        options,
+        false,
+        split,
+        false,
+        false,
+        Pieces::Either,
+        BlendEnds::UnderTheWalls(&found),
+    ) {
+        Ok(Some(IntoWalls::Made(made))) => Ok(UnderWalls::Made(made)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(_) | Err(_) => {
+            crate::session::note_back(note);
+            Ok(if found.leaning.get() {
+                UnderWalls::NotBuilt
+            } else {
+                UnderWalls::NoneLean
+            })
+        }
+    }
+}
+
+/// What [`blend_under_walls`] gives.
+pub(super) enum UnderWalls {
+    /// The faces the blend made, run on under the walls.
+    Made(Vec<usize>),
+    /// Walls that lean stand beside its edges, and the blend is not built run on under them.
+    NotBuilt,
+    /// No such walls: the blend of the edges alone ends where it should.
+    NoneLean,
+}
+
+/// What [`BlendEnds::UnderTheWalls`] found beside the picked edges.
+#[derive(Default)]
+struct Beside {
+    /// Set where the picked edges are more than one run of joined edges: not built.
+    runs_apart: std::cell::Cell<bool>,
+    /// Set where a planned wall leans.
+    leaning: std::cell::Cell<bool>,
+}
+
+/// Where a blend that runs into a wall ends on the part without the walls.
+#[derive(Clone, Copy)]
+enum BlendEnds<'a> {
+    /// Where the walls' feet met the picked edge.
+    AtTheFeet,
+    /// Further on, under the walls ([`run_on_under`]). Not built where the picked edges are more
+    /// than one run of joined edges.
+    UnderTheWalls(&'a Beside),
+}
+
 /// The convex blend `kind` of `each` (one size) on the edges at `edges` of `body` (through
 /// `order`), refused as running into a wall standing on a face beside it, built as the module
 /// says. `body` takes the result ([`IntoWalls::Made`]). [`IntoWalls::TooLarge`], `body`
@@ -483,12 +646,14 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
 /// none is planned (the build without them was tried first). `square_only`: with those runs
 /// alone, for a blend refused beside such a wall and not as running into one: the part's other
 /// walls, on which it may end, stay. `pieces`: which
-/// edges are blended where the cut parts a picked one ([`Pieces`]).
+/// edges are blended where the cut parts a picked one ([`Pieces`]). `ends`: with
+/// [`BlendEnds::UnderTheWalls`] only where a curved picked edge lies beside an open run of planar
+/// walls ([`build`]).
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
 /// where `body` changed while this was built.
-pub(super) fn blend_into_walls(
+fn blend_into_walls_as(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,
@@ -500,7 +665,9 @@ pub(super) fn blend_into_walls(
     square_runs: bool,
     square_only: bool,
     pieces: Pieces<'_>,
+    ends: BlendEnds<'_>,
 ) -> Result<Option<IntoWalls>> {
+    let curved = matches!(ends, BlendEnds::UnderTheWalls(_));
     let Some(&size) = each.first() else {
         return Ok(None);
     };
@@ -525,19 +692,45 @@ pub(super) fn blend_into_walls(
                 _ => return Ok(Ok(None)),
             }
         }
+        let mut any_curved = false;
+        for &e in &picked {
+            any_curved |= curved && !straight(k, b, e)?;
+        }
+        if curved && !any_curved {
+            return Ok(Ok(None));
+        }
         // convex edges only: a blend that adds material is the overflow's, not this
         for &e in &picked {
             if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
                 return Ok(Ok(None));
             }
         }
-        let mut columns = plan(k, b, &picked, size, square_runs)?;
+        let asked = match (square_runs, curved) {
+            (false, _) => SquareRuns::No,
+            (true, false) => SquareRuns::BesideStraight,
+            (true, true) => SquareRuns::BesideAny,
+        };
+        let mut columns = plan(k, b, &picked, size, asked)?;
+        if curved && !beside_curved(k, b, &columns, &picked)? {
+            return Ok(Ok(None));
+        }
+        if let BlendEnds::UnderTheWalls(found) = ends {
+            found.leaning.set(columns.iter().any(WallColumn::leans));
+            let mut ends = Vec::with_capacity(picked.len());
+            for &e in &picked {
+                ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+            }
+            if joined_runs(&ends).iter().any(|&r| r != 0) {
+                found.runs_apart.set(true);
+                return Ok(Ok(None));
+            }
+        }
         if square_only {
             columns.retain(|c| !c.half_spaces.is_empty() && !c.leans());
         }
         // walls on a sphere: a round's only, and not where there was no room on a flat face. Not
         // in the last answer either: the call before it tried them
-        let spheres = if kind == Blend::Round && !no_room && !square_runs {
+        let spheres = if kind == Blend::Round && !no_room && !square_runs && !curved {
             plan_on_spheres(k, b, &picked, size)?
         } else {
             Vec::new()
@@ -625,6 +818,7 @@ pub(super) fn blend_into_walls(
         mids: mids.clone(),
         picked: picked.clone(),
     };
+    let hollow = std::cell::Cell::new(false);
     let steps = Steps {
         ends,
         expect,
@@ -634,6 +828,9 @@ pub(super) fn blend_into_walls(
         split,
         square_only,
         pieces,
+        curved,
+        run_on: None,
+        hollow: &hollow,
     };
     // (#36232) with walls on a sphere alone the flat faces' columns are not tried
     if let Some(order) = order.as_ref().filter(|_| !columns.is_empty()) {
@@ -666,6 +863,19 @@ pub(super) fn blend_into_walls(
                     Ok(Some(Built::TooLarge { .. }) | None) | Err(_) => {}
                 }
             }
+            // a corner of the outline within the width the blend takes off: the blend runs out
+            // past it and leaves a hollow under the walls. Once more with that corner clear of it
+            if gave_nothing && hollow.get() {
+                let wider: Option<Vec<WallColumn>> =
+                    columns.iter().map(|c| c.moved_out(size)).collect();
+                if let Some(wider) = wider {
+                    match build(&snapshot, &wider, &[], &first, &second, steps) {
+                        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                        Ok(Some(Built::Made(out, made))) => return take(&out, made),
+                        Ok(Some(Built::TooLarge { .. }) | None) | Err(_) => {}
+                    }
+                }
+            }
             match built {
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                 Ok(Some(Built::Made(out, made))) => return take(&out, made),
@@ -686,6 +896,10 @@ pub(super) fn blend_into_walls(
                 Ok(None) | Err(_) => {}
             }
         }
+    }
+    // the answer without the blends run on follows
+    if curved {
+        return Ok(None);
     }
     // the columns of feet that close no loop are new (T-7242's open runs of planes, SolidCraft
     // #18424's cylinders carried on): where the build with them gives nothing (a boolean, the
@@ -776,10 +990,29 @@ fn joined_runs(ends: &[[Option<VertexId>; 2]]) -> Vec<usize> {
     run
 }
 
+/// Which run of joined edges each of the edges of `body` at `places` of its own edge list is in,
+/// as [`separate_square_runs`] gives it. `None` where one is not found or all are one run.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+pub(super) fn separate_runs(body: &Body, places: &[usize]) -> Result<Option<Vec<usize>>> {
+    read_body("separate_runs", body, |_, b| {
+        let mut ends = Vec::new();
+        for &place in places {
+            let Some(&e) = b.edge_list().get(place) else {
+                return Ok(None);
+            };
+            ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+        }
+        let run = joined_runs(&ends);
+        Ok(run.iter().any(|&r| r != 0).then_some(run))
+    })
+}
+
 /// Which run of joined edges each of `edges` of `body` (through `order`) is in, as the place in
 /// `edges` of the run's first, where a blend of `size` on them runs into an open run of walls
 /// square to its face and they are more than one run: a window's top and bottom edges. `None`
-/// where no such walls are planned, an edge is concave or not found, or all are one run.
+/// where no such walls are planned (beside a curved edge only with `curved`), an edge is concave or not found, or all are one run.
 ///
 /// Such edges are built a run at a time ([`super::square_walls`]): [`build`] gives a
 /// column's material back as it was before the blend, and the column of one run's walls holds
@@ -793,6 +1026,7 @@ pub(super) fn separate_square_runs(
     order: Option<&crate::Order>,
     edges: &[usize],
     size: f64,
+    curved: bool,
 ) -> Result<Option<Vec<usize>>> {
     // one run of joined edges, as most blends are, is told from the body as it is
     let runs = read_body("separate_square_runs", body, |_, b| {
@@ -835,7 +1069,12 @@ pub(super) fn separate_square_runs(
                 return Ok(Ok(None));
             }
         }
-        let square = plan(k, b, &picked, size, true)?
+        let asked = if curved {
+            SquareRuns::BesideAny
+        } else {
+            SquareRuns::BesideStraight
+        };
+        let square = plan(k, b, &picked, size, asked)?
             .iter()
             .any(|c| !c.half_spaces.is_empty() && !c.leans());
         Ok(Ok::<_, Error>(square.then_some(run)))
@@ -854,6 +1093,10 @@ thread_local! {
     static FAIL_CHECK: std::cell::Cell<Option<crate::SolidTest>> =
         const { std::cell::Cell::new(None) };
 }
+
+/// Where the first blends of a [`build`] end square to an edge that goes on
+/// ([`square_ends`]).
+type SquareEnds = std::cell::RefCell<Vec<(Vec3, Vec3)>>;
 
 /// How [`build`] blends, the same for each of its blends.
 #[derive(Clone, Copy)]
@@ -879,6 +1122,12 @@ struct Steps<'a> {
     square_only: bool,
     /// Which edges are blended where the cut parts a picked one.
     pieces: Pieces<'a>,
+    /// Whether the first blends run on under the walls ([`run_on_under`]), as [`build`] says.
+    curved: bool,
+    /// Where [`build_once`]'s first blends run on under the walls: the ends they still have.
+    run_on: Option<&'a SquareEnds>,
+    /// Set where a blend run on under the walls left a hollow the part did not have.
+    hollow: &'a std::cell::Cell<bool>,
 }
 
 /// What [`build`] made of the planned columns.
@@ -954,6 +1203,93 @@ fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body,
     }
 }
 
+/// Whether an edge of `out`, the body blended, lies along one of the edges `picked` of `part`, the
+/// body as it was given, within `tolerance`: the blend left that much of it sharp.
+///
+/// # Errors
+/// The kernel's errors reading the edges and measuring them.
+fn left_sharp(part: &Body, picked: &[EdgeId], out: &Body, tolerance: f64) -> Result<bool> {
+    let samples = read_body("blend_into_walls", out, |k, b| {
+        Ok(Ok::<_, Error>(edge_samples(k, b)?))
+    })??;
+    read_body("blend_into_walls", part, |k, b| {
+        let along = on_picked(k, b, picked, &samples, tolerance)?;
+        Ok(Ok::<_, Error>(along.contains(&true)))
+    })?
+}
+
+/// [`left_sharp`] of the edges of `part` at `places` of its own edge list.
+///
+/// # Errors
+/// As [`left_sharp`].
+pub(super) fn left_sharp_at(part: &Body, places: &[usize], out: &Body) -> Result<bool> {
+    let (picked, tolerance) = read_body("blend_into_walls", part, |_, b| {
+        let mut picked = Vec::new();
+        let mut tolerance = 1e-5_f64;
+        for &place in places {
+            if let Some(&e) = b.edge_list().get(place) {
+                tolerance = tolerance.max(edge::tolerance(b, e)?);
+                picked.push(e);
+            }
+        }
+        Ok(Ok::<_, Error>((picked, tolerance)))
+    })??;
+    left_sharp(part, &picked, out, tolerance)
+}
+
+/// [`build_once`], where [`Steps::curved`] asks with the first blends run on under the walls
+/// (tangency-labs/solidcore#3763). That stands only where the walls given back cut it off all
+/// over: none of the blends' own square ends is left on the body ([`capped`]), nor a hollow it
+/// did not have. Nor where the material given back in one face's column undoes the blend of a
+/// picked edge, so that some of it is sharp again ([`left_sharp`]). There is nothing else.
+///
+/// # Errors
+/// As [`build_once`].
+fn build(
+    snapshot: &Body,
+    columns: &[WallColumn],
+    spheres: &[SphereWall],
+    first: &[Set],
+    second: &Set,
+    steps: Steps<'_>,
+) -> Result<Option<Built>> {
+    let once = |run_on: Option<&SquareEnds>| {
+        let steps = Steps { run_on, ..steps };
+        build_once(snapshot, columns, spheres, first, second, steps)
+    };
+    if !steps.curved {
+        return once(None);
+    }
+    let ends = SquareEnds::default();
+    let tolerance = columns.iter().map(|c| c.tolerance).fold(0.0_f64, f64::max);
+    let looks = |body: &Body| {
+        with_body("blend_into_walls", body, |k, b| {
+            Ok(Ok::<_, Error>((
+                capped(k, b, &ends.borrow(), tolerance)?,
+                b.shells().len(),
+            )))
+        })?
+    };
+    if let Some(Built::Made(out, made)) = once(Some(&ends))? {
+        let (before, after) = (looks(snapshot)?, looks(&out)?);
+        if after.1 > before.1 {
+            steps.hollow.set(true);
+        }
+        let picked: Vec<EdgeId> = first
+            .iter()
+            .chain([second])
+            .flat_map(|set| set.picked.iter().copied())
+            .collect();
+        if after.0 <= before.0
+            && after.1 <= before.1
+            && !left_sharp(snapshot, &picked, &out, tolerance)?
+        {
+            return Ok(Some(Built::Made(out, made)));
+        }
+    }
+    Ok(None)
+}
+
 /// [`blend_into_walls`]'s steps for the planned `columns` and the walls on `spheres`, on a copy
 /// of `snapshot`: the part without the walls, the blends there, each through the edges at one
 /// of `first`, the walls given back, and (tangency-labs/solidcraft#18424) the blend through
@@ -965,7 +1301,7 @@ fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body,
 /// # Errors
 /// Those of the sweeps, the booleans and the blends, and the check of the body built
 /// refusing it.
-fn build(
+fn build_once(
     snapshot: &Body,
     columns: &[WallColumn],
     spheres: &[SphereWall],
@@ -1225,6 +1561,15 @@ fn build(
             }
             Through::Refused => return Ok(None),
         }
+    }
+    // an edge the cut or the walls given back parted (a tube window's other rim) in one piece again
+    if steps.run_on.is_some() {
+        let before = with_body("blend_into_walls", snapshot, |_, b| {
+            Ok(Ok::<_, Error>(vertex_points(b)?))
+        })??;
+        with_body("blend_into_walls", &out, |k, b| {
+            Ok(Ok::<_, Error>(join_parted(k, b, &before, tolerance)?))
+        })??;
     }
     let made = with_body("blend_into_walls", &out, |k, b| {
         #[cfg(test)]

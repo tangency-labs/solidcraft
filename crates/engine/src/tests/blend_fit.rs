@@ -2511,6 +2511,29 @@ fn a_strip_chamfer_beside_a_slot_saved_by_0_70_0_is_kept_and_says_so() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "the hole still builds");
 }
 
+/// A tube of radius 16 with a wall of 8 and a window whose sides lean 5 degrees out over its floor,
+/// the floor's outer edge chamfered 6.36, saved by 0.70.0. There the chamfer ended square to the edge,
+/// short of the leaning sides (tangency-labs/solidcore#3763), and took 210.150 mm³. It now runs on to
+/// them and takes 252.925862476: `16 - u` times the angle between the sides, `z` below the floor and
+/// `u` in from the outer face, integrated numerically over `u + z < 6.36`. The design opens as saved,
+/// the rebuild says it came out differently and keeps it, and Undo gives the new shape.
+#[test]
+fn a_chamfer_into_leaning_window_walls_saved_by_0_70_0_is_kept_and_says_so() {
+    // the tube with its window, before the chamfer
+    let sharp = 20_293.168318798;
+    let (saved, now) = (20_083.018797003, sharp - 252.925862476);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-into-leaning-window-walls-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "the chamfer still builds");
+}
+
 /// A strip's end edge picked besides its two sides (#36478: a 20 cube's upright edge chamfered 1,
 /// strip width `sqrt(2) = 1.4142`). For `r > 2 + sqrt(2) = 3.4142` (e.g. `3.5`), each side round's
 /// reach `r (sqrt(2) - 1)` exceeds the strip width so the chain construction cannot keep its bands

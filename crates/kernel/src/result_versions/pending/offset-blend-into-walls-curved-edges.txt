@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends a blend of a curved edge running into an open run of walls builds it cut off by those walls as a fillet does, where it was refused or, beside leaning walls, stopped short of them (tangency-labs/solidcore#3763)

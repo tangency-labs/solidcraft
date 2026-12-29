@@ -229,12 +229,31 @@ pub const LEANS: f64 = 1e-6;
 /// will do; another opening nearer than this is not told apart.
 pub const BESIDE: f64 = 0.125;
 
+/// How far [`WallColumn::moved_out`] moves the outline, in blend sizes: a corner of it within the
+/// blend's width (one size) comes clear of the blend whichever way that lies.
+const CLEAR_OF_THE_BLEND: f64 = 1.5;
+
 impl WallColumn {
     /// The column with its nearer outline ([`Self::beside`]), where it has one.
     pub fn drawn_in(&self) -> Option<WallColumn> {
         self.beside.map(|box_corners| WallColumn {
             box_corners,
             beside: None,
+            ..self.clone()
+        })
+    }
+
+    /// The column with its outline moved out on every side, clear of a blend of `size`
+    /// ([`CLEAR_OF_THE_BLEND`]). `None` where the outline has a side of no length.
+    pub fn moved_out(&self, size: f64) -> Option<WallColumn> {
+        let [c0, c1, c2, c3] = self.box_corners;
+        let (Ok(x), Ok(y)) = ((c1 - c0).unitize(), (c3 - c0).unitize()) else {
+            return None;
+        };
+        let by = CLEAR_OF_THE_BLEND * size;
+        let (x, y) = (x * by, y * by);
+        Some(WallColumn {
+            box_corners: [c0 - x - y, c1 + x - y, c2 + x + y, c3 - x + y],
             ..self.clone()
         })
     }
@@ -719,6 +738,115 @@ fn ends(b: &Brep, e: EdgeId) -> Result<Option<[VertexId; 2]>> {
     })
 }
 
+/// (tangency-labs/solidcore#3763) The edges `found` on the part without the walls of `columns`,
+/// with the edges that carry each on between the same two faces under those walls: cutting a
+/// wall's column away runs its face on across the wall's foot, and the picked edge with it, but
+/// leaves a vertex where the foot met the edge. A blend of the piece alone ends square to it
+/// there, short of the wall carried on; the blend of the whole run is cut off by the wall when
+/// it is given back. Carried on only within the columns' outlines, where the part's material is
+/// given back ([`run_no_further`]), and over none of `apart`, the picked edges' other pieces.
+/// In the order found, each edge once.
+///
+/// # Errors
+/// The kernel's errors reading the edges, faces and vertices.
+pub fn run_on_under(
+    b: &Brep,
+    found: &[EdgeId],
+    columns: &[WallColumn],
+    apart: &[EdgeId],
+) -> Result<Vec<EdgeId>> {
+    let pair = |e: EdgeId| -> Result<Option<[FaceId; 2]>> {
+        Ok(match edge::faces(b, e, None)?.as_slice() {
+            &[f, g] if f != g => Some(if f < g { [f, g] } else { [g, f] }),
+            _ => None,
+        })
+    };
+    let under = |v: VertexId| -> Result<bool> {
+        let p = vertex::point(b, v)?;
+        Ok(columns.iter().any(|c| c.covers(p, c.tolerance)))
+    };
+    let mut out: Vec<EdgeId> = Vec::new();
+    for &e in found {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    let mut next = 0;
+    while let Some(&e) = out.get(next) {
+        next += 1;
+        let Some(faces) = pair(e)? else {
+            continue;
+        };
+        for v in ends(b, e)?.into_iter().flatten() {
+            if !under(v)? {
+                continue;
+            }
+            for g in vertex::edges(b, v, None)? {
+                if out.contains(&g) || apart.contains(&g) || pair(g)? != Some(faces) {
+                    continue;
+                }
+                let Some([s, t]) = ends(b, g)? else {
+                    continue;
+                };
+                if under(s)? && under(t)? {
+                    out.push(g);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Where the blend of the edges `run` ends square to one of them though the edge goes on between
+/// the same two faces, each as the point and the way the edge runs there: the blend is capped by
+/// a plane there, which only material given back over all of it hides ([`capped`]).
+///
+/// # Errors
+/// The kernel's errors reading the edges, faces and vertices.
+pub fn square_ends(k: &Kernel, b: &Brep, run: &[EdgeId]) -> Result<Vec<(Point3, Vec3)>> {
+    let mut out = Vec::new();
+    for &e in run {
+        let mut faces = edge::faces(b, e, None)?;
+        faces.sort_unstable();
+        let Some(vs) = ends(b, e)? else {
+            continue;
+        };
+        for (v, at_start) in vs.into_iter().zip([true, false]) {
+            let mut goes_on = false;
+            for g in vertex::edges(b, v, None)? {
+                if !run.contains(&g) {
+                    let mut others = edge::faces(b, g, None)?;
+                    others.sort_unstable();
+                    goes_on |= others == faces;
+                }
+            }
+            if goes_on {
+                out.push((vertex::point(b, v)?, edge::end_tangent(k, b, e, at_start)?));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// How many faces of `b` lie in a plane square to one of `ends` through it ([`square_ends`]): a
+/// blend cut off by the walls given back leaves none.
+///
+/// # Errors
+/// The kernel's errors reading the faces.
+pub fn capped(k: &Kernel, b: &Brep, ends: &[(Point3, Vec3)], tolerance: f64) -> Result<usize> {
+    let mut count = 0;
+    for &f in b.face_list() {
+        let Ok((at, normal)) = outward_plane(k, b, f) else {
+            continue;
+        };
+        count += usize::from(ends.iter().any(|&(p, way)| {
+            way.cross(normal).length() <= SQUARE * way.length()
+                && (p - at).dot(normal).abs() <= tolerance
+        }));
+    }
+    Ok(count)
+}
+
 /// The chains the edges `feet` run in, each as its edges with whether each is run end to
 /// start: those that close into loops and, not the fork's (SolidCraft #18424), those left
 /// open, each from one free end to the other. `None` where three or more of them meet at a
@@ -989,6 +1117,18 @@ fn run_meets_picked(b: &Brep, run: &[Foot], f: FaceId, picked: &[EdgeId]) -> Res
     Ok(false)
 }
 
+/// Which open runs of walls all square to their face [`plan`] plans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SquareRuns {
+    /// None.
+    No,
+    /// Those on a face whose picked edges are all straight ([`straight`]).
+    BesideStraight,
+    /// Those beside a curved picked edge too, whose blend runs on under the walls
+    /// ([`run_on_under`]).
+    BesideAny,
+}
+
 /// Whether every edge of `picked` on face `f` is straight ([`straight`]).
 fn picked_edges_straight(k: &Kernel, b: &Brep, f: FaceId, picked: &[EdgeId]) -> Result<bool> {
     for &q in picked {
@@ -999,11 +1139,33 @@ fn picked_edges_straight(k: &Kernel, b: &Brep, f: FaceId, picked: &[EdgeId]) -> 
     Ok(true)
 }
 
+/// Whether a curved edge of `picked` lies on the face of one of the open runs of planar walls
+/// among `columns`.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+pub fn beside_curved(
+    k: &Kernel,
+    b: &Brep,
+    columns: &[WallColumn],
+    picked: &[EdgeId],
+) -> Result<bool> {
+    for c in columns.iter().filter(|c| !c.half_spaces.is_empty()) {
+        if !picked_edges_straight(k, b, c.face, picked)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether edge `q` is straight: every control point of its curve over its interval on the
 /// chord between its ends, to 1e-9 of the chord. The curve lies in the hull of its control
 /// points, so none between them is further off; an edge that waves about its chord and crosses
 /// it in the middle is not straight.
-fn straight(k: &Kernel, b: &Brep, q: EdgeId) -> Result<bool> {
+///
+/// # Errors
+/// The kernel's errors reading the edge.
+pub fn straight(k: &Kernel, b: &Brep, q: EdgeId) -> Result<bool> {
     let a = edge_point(k, b, q, 0.0)?;
     let z = edge_point(k, b, q, 1.0)?;
     let chord = (z - a).length();
@@ -1579,6 +1741,33 @@ pub fn join_pieces(
     Ok(true)
 }
 
+/// The points of the vertices of `b`.
+///
+/// # Errors
+/// The kernel's errors reading the vertices.
+pub fn vertex_points(b: &Brep) -> Result<Vec<Point3>> {
+    b.vertex_list()
+        .iter()
+        .map(|&v| vertex::point(b, v))
+        .collect()
+}
+
+/// The edges of `b` joined again where taking walls away and giving them back parted one: at each
+/// vertex between two pieces ([`join_run_on`]) that is none of `before`, the part's own vertices
+/// ([`vertex_points`]). The boolean joins the pieces of a line itself, not those of an arc.
+///
+/// # Errors
+/// Those of [`join_run_on`]; the body is then left as the failing step left it.
+pub fn join_parted(k: &mut Kernel, b: &mut Brep, before: &[Point3], tolerance: f64) -> Result<()> {
+    let mut parted = Vec::new();
+    for v in b.vertex_list().to_vec() {
+        if !is_an_end(vertex::point(b, v)?, before, tolerance) {
+            parted.push(v);
+        }
+    }
+    join_run_on(k, b, &parted)
+}
+
 /// How many points of each picked edge [`picked_points`] gives.
 const COVER: u32 = 32;
 
@@ -1679,9 +1868,8 @@ fn feet_on(k: &Kernel, b: &mut Brep, f: FaceId, up: Vec3, picked: &[EdgeId]) -> 
 /// ([`WallColumn::open_ends`]), and each open run of planar walls with one leaning over the
 /// face, as their half-spaces ([`WallColumn::half_spaces`]). Empty where there is none.
 ///
-/// `square_runs`: also open runs of walls all square to the face that a straight picked edge
-/// runs into at its end; without it only open runs with a wall leaning over the face are
-/// planned. The
+/// `square_runs`: also open runs of walls all square to the face that a picked edge runs into
+/// at its end ([`SquareRuns`]); without it only open runs with a wall leaning over the face are planned. The
 /// application asks for those last, after its other answers to the refusal: they would take
 /// the place of a different result there (a tapered blend, the corners of later edges).
 ///
@@ -1693,7 +1881,7 @@ pub fn plan(
     b: &mut Brep,
     picked: &[EdgeId],
     size: f64,
-    square_runs: bool,
+    square_runs: SquareRuns,
 ) -> Result<Vec<WallColumn>> {
     if picked.is_empty() || !(size.is_finite() && size > 0.0) {
         return Err(invalid("no edges, or a size not finite and positive"));
@@ -1787,12 +1975,9 @@ pub fn plan(
             // half-spaces (open runs): those off square to the face and, where the feet of
             // the walls ruled along the normal are not accounted for, the planes among those
             // too. A run with a wall leaning over the face is planned. A run of walls all
-            // square to it is planned only when asked (`square_runs`), for straight picked
-            // edges on it that run into it at an end: a curved edge's blend there ends square
-            // to the edge, short of the walls (tangency-labs/solidcore#3763), so it keeps the
-            // executive's answer
+            // square to it is planned only when asked (`square_runs`), for picked edges on it
+            // that run into it at an end
             let leaning = slanted.clone();
-            let square_runs = square_runs && picked_edges_straight(k, b, f, picked)?;
             let mut open = slanted;
             if found.is_none() {
                 open.extend(planar);
@@ -1806,6 +1991,11 @@ pub fn plan(
                 .map(|c| (*c - origin).dot(up))
                 .fold(0.0_f64, f64::max)
                 + size;
+            let square_runs = match square_runs {
+                SquareRuns::No => false,
+                SquareRuns::BesideStraight => picked_edges_straight(k, b, f, picked)?,
+                SquareRuns::BesideAny => true,
+            };
             for run in runs(b, &open)? {
                 let leans = run.iter().any(|foot| leaning.contains(foot));
                 if !(leans || (square_runs && run_meets_picked(b, &run, f, picked)?)) {
