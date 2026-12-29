@@ -51,21 +51,23 @@ Other cases that come up:
 
 | scx | SolidCraft |
 |---|---|
-| Solving sketch constraints and joints | Sketch tools, dragging, joint dialogs |
+| Solving sketch constraints | Sketch tools, dragging |
 | Hidden lines, hatch lines, section curves | Sheets, templates, title blocks |
 | Triangles for display | Drawing them on the graphics card |
 | What an operation did to each face and edge | Which face a saved pick means after an edit |
-| A typed reason for a refusal, with the size that fits | The sentence the user reads, and its translation |
+| A typed reason for a refusal, with the size that fits where one is known | The sentence the user reads, and its translation |
 
 ## Rule 2 (with scx): use the scx crate directly, or go through `kernel-api`?
 **The test: does the call take, give or read a body, or a face or edge of one?** If it does, it goes through the kernel interface.
 
 | Kind of scx crate | Examples | Who may depend on it |
 |---|---|---|
-| **Base:** numbers, curves, surfaces, profiles; no bodies. scx lists them under `[base]` in its `layers.txt` | `scx-num`, `scx-curve`, `scx-planar` | Any SolidCraft crate, directly |
+| **Base:** crates without bodies: numbers, curves, surfaces, profiles, the sketch solver, tables of sizes. Most are listed under `[base]` in scx's `layers.txt`; the rest are being checked for it | `scx-num`, `scx-curve`, `scx-planar`, `scx-sketch` | Any SolidCraft crate, directly |
 | **Kernel:** anything with bodies | `scx-brep`, `scx-boolean`, `scx-blend` | Only scx's adapter in SolidCraft. Everything else calls `kernel-api` |
 | **Feature:** a feature's calculation and steps, over its own small interface | `scx-gears` | SolidCraft's code for that feature, directly. It joins the feature's interface to `kernel-api`, so the feature runs on the kernel the design uses |
 | **Ready binding:** a feature joined to scx's kernel | `scx-gears-scx` | Nothing in SolidCraft. scx tests its features with it, and programs without a kernel interface of their own can use it |
+
+Hidden lines and display triangles are worked out in scx, but the crates that do it (`scx-hlr`, `scx-tess`, `scx-mesh`) read bodies. So they count as kernel crates and are reached through `kernel-api`.
 
 A body that crosses from one kernel to another goes through the neutral model, `scx-cadir-model` ([#42711](https://github.com/tangency-labs/solidcraft/pull/42711)).
 
@@ -77,7 +79,7 @@ If the kernel can't do an operation, the feature says so by name. It doesn't fal
 1. `scx-<feature>` holds the calculation, the values and the typed errors. It states what it needs from a kernel in one small interface of its own.
 2. It may use scx's base crates, inside and in that interface. It uses no kernel crate and no other feature.
 3. `scx-<feature>-scx` fulfils the interface with scx's kernel.
-4. The feature's tests can run with any binding: scx runs them with its own, SolidCraft with the one to `kernel-api`.
+4. The feature's tests can run with any binding: scx runs them with its own, SolidCraft with the one to `kernel-api`. This isn't so yet: gears' tests call scx's bodies directly, and need a small interface of their own to make a test part and measure it.
 5. Neither crate has SolidCraft types, texts or settings.
 6. A feature that is only calculation, such as a thread's sizes, needs no interface.
 
@@ -89,7 +91,12 @@ If the kernel can't do an operation, the feature says so by name. It doesn't fal
 ## Later: moving what is here
 - **Features move one at a time,** small ones first, each in its own pull requests and with the same results before and after. SolidCraft has 14 `feature-*` crates with about 187,000 lines including tests, so this will take a long time, and some may turn out to be fine where they are.
 - **Gears go first.** That shows what `kernel-api` still lacks, and these rules are corrected by what we learn.
-- **The timeline.** scx already has a crate that records what became of each face and edge through a chain of edits (`scx-fates`). We want to improve it and use it here, together with working out what depends on what and what can be reused after an edit. SolidCraft keeps the commands, the design file, what the user picked and how the timeline looks. Where exactly the line runs is open.
+- **The timeline.** We want a crate in scx that rebuilds a list of features for any application. This is a plan (called `scx-rebuild` in [scx's notes](https://github.com/tangency-labs/scx/blob/main/docs/research/85-rebuild-helpers-deferred.md)); there is no code yet, and a design study comes first.
+  - The application gives it features and says what each one needs. The crate doesn't know what a feature means.
+  - It works out what an edit affects, builds only that, and builds features that don't depend on each other at the same time on several threads. Results and errors are the same as when they are built one after another.
+  - Today SolidCraft does part of this itself: it reuses the results before the first changed feature, and builds components that don't depend on each other side by side when a design is first built (`crates/doc/src/eval_parallel.rs`). The design study starts from that code.
+  - SolidCraft keeps what a feature is and does, its parameters, the design file, undo, what the user picked and how the timeline looks.
+  - Following a face or edge through a chain of edits is a separate part. scx has it (`scx-fates`), but it reads scx's bodies, so by rule 2 SolidCraft would reach it through `kernel-api`, unless the part without bodies is split off.
 
 ## How it will be checked
 - **Today:** unchanged.
