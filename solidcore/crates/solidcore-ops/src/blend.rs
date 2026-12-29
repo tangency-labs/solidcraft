@@ -15083,6 +15083,31 @@ pub fn tangent_chain_with(
     }
 }
 
+/// [`tangent_chain_with`] from each of `starts`, one chain each, on one copy of the body: for a
+/// caller with many chains to follow on one body, where a copy for each would cost the most.
+///
+/// # Errors
+/// As [`tangent_chain_with`], for the first of `starts` that fails.
+pub fn tangent_chains_with(
+    body: &Body,
+    order: &crate::Order,
+    starts: &[Vec<usize>],
+    passed_over: &[usize],
+    angles: crate::tangent::ChainAngles,
+) -> Result<Vec<Chain>> {
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("tangent_chain", &copy, |k, b| {
+        let mut chains = Vec::with_capacity(starts.len());
+        for edges in starts {
+            match crate::tangent::edge_walk(k, b, &mapped.edges, edges, passed_over, angles)? {
+                Ok(chain) => chains.push(chain),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        Ok(Ok(chains))
+    })?
+}
+
 /// The edges of `body` at record indices `edges` chamfered `distance` back along the face of
 /// record index `along[i]` (one of edge i's two faces) and by `second` on the other, the
 /// corners bevelled. A closed manifold body gives one.
