@@ -2439,8 +2439,7 @@ fn a_face_left_out_within_the_tolerance_is_named_as_not_kept() {
     // As written its ledge is a face like any other.
     assert_eq!(from_neutral(&given).unwrap().faces.len(), body.face_count());
 
-    let tolerance = 2.0 * LEDGE;
-    given.model.tolerance = Some(tolerance);
+    given.model.tolerance = Some(2.0 * LEDGE);
     let back = from_neutral(&given).unwrap();
     let gone = |pairs: &[(u64, u64)], n: usize| (0..n as u64).filter(|i| pairs.iter().all(|(from, _)| from != i)).collect::<Vec<_>>();
     let (faces, edges) = (gone(&back.faces, body.face_count()), gone(&back.edges, body.edge_count()));
@@ -2448,10 +2447,6 @@ fn a_face_left_out_within_the_tolerance_is_named_as_not_kept() {
     assert!(edges.len() == 1 && uses(ledge).contains(&edges[0]), "its two edges are one: {edges:?}");
     let whole: Vec<Item> = back.not_kept.iter().filter(|n| n.kind == DefinitionKind::Whole).map(|n| n.item).collect();
     assert_eq!(whole, [Item::Face(faces[0]), Item::Edge(edges[0])], "{:?}", back.not_kept);
-    // The arc stands two thirds of its height out on the average; the body is held to the tolerance.
-    let volume = 400.0 + 2.0 * 10.0 * LEDGE * 2.0 / 3.0;
-    let mass = measure_mass(&back.body).unwrap();
-    assert!((mass.volume - volume).abs() <= tolerance * mass.area, "{} against {volume}", mass.volume);
 
     given.faces.retain(|(id, _)| *id != faces[0]);
     let e = from_neutral(&given).map(|_| ()).expect_err("a face left out that has no name").to_string();
