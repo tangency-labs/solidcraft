@@ -130,3 +130,60 @@ fn align_points_picked_in_the_dialog_let_a_refused_blend_build() {
     ok(&mut h);
     assert_eq!(align(&h), Some([Vec3::new(0.0, 40.0, 10.0), Vec3::new(120.0, 40.0, 10.0)]));
 }
+
+/// The ends of a sketch line clicked for Align points: with no sketch open such a pick names its
+/// sketch, and OK refused the points as if they had not been picked (#41743).
+#[test]
+fn sketch_points_picked_for_align_points_are_used() {
+    use crate::viewport::Hit;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 20, 5], "body_name": "B"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sketch = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.line", json!({"points": [[20, 15], [30, 15]], "ids": ["m"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let from = crate::dialogs::edge_sel(&h.app.session, Vec3::new(20.0, 10.0, 10.0)).unwrap();
+    let to = crate::dialogs::edge_sel(&h.app.session, Vec3::new(20.0, 20.0, 15.0)).unwrap();
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.blend"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![from];
+    d.inputs[1].items = vec![to];
+    d.active = 2;
+    for (id, x) in [("m.start", 20.0), ("m.end", 30.0)] {
+        let hit = Hit::SketchPoint { sketch, id: id.into(), at: cad_values::Vec2::new(x, 15.0) };
+        let pick = d.candidate(&h.app.session, &hit).expect("Align points takes the point");
+        d.pick(&h.app.session, pick);
+    }
+    assert_eq!(d.inputs[2].items.len(), 2, "{:?}", d.inputs[2].items);
+    ok(&mut h);
+    let made = &h.app.session.doc.features.last().unwrap().kind;
+    let FeatureKind::SurfaceBlend { align, .. } = made else { panic!("{made:?}") };
+    assert_eq!(align.map(|[p, q]| [p.0, q.0]), Some([Vec3::new(20.0, 15.0, 0.0), Vec3::new(30.0, 15.0, 0.0)]));
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 3, "the blend beside the boxes");
+}
+
+/// A point of the open sketch may have a colon in its own id, also after a number: it is found
+/// under that id, and `<sketch>:<point>` still names a point of any sketch (#41820).
+#[test]
+fn a_picked_point_with_a_colon_in_its_id_is_found() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let first = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.point", json!({"point": [5, 6], "id": "p"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let numbered = format!("{first}:centre");
+    for (id, x) in [("custom:point", 10), (numbered.as_str(), 20)] {
+        h.app.run("sketch.point", json!({"point": [x, 7], "id": id})).unwrap();
+    }
+    let at = |h: &Harness, id: &str| crate::primitive_placement::world_point(&h.app.session, &solidcraft_engine::Sel::SketchPoint { id: id.into() });
+    let other = format!("{first}:p");
+    assert_eq!(at(&h, "custom:point"), Some(Vec3::new(10.0, 7.0, 0.0)));
+    assert_eq!(at(&h, &numbered), Some(Vec3::new(20.0, 7.0, 0.0)));
+    assert_eq!(at(&h, &other), Some(Vec3::new(5.0, 6.0, 0.0)));
+    h.app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(at(&h, &other), Some(Vec3::new(5.0, 6.0, 0.0)));
+    assert_eq!(at(&h, "custom:point"), None, "no open sketch and no sketch named");
+}

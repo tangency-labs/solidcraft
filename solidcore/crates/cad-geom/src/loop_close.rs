@@ -10,6 +10,7 @@
 //! | [`without_runs_along`] | a chain less what its two ends run along the boundary |
 //! | [`orient_open_chain`] | a chain turned to have the cut's hole on its left, and a point of the hole beside it |
 //! | [`unhook_ends`] | a fitted chain whose first and last pieces don't start or end by running backwards |
+//! | [`on_turn_near`] | a point of a roll's chart on the turn a chain is drawn on |
 //!
 //! The boundary is walked in one direction: an outer loop anticlockwise, a hole clockwise, which
 //! is the way that keeps the material on the left. A chain has the cut's hole on its left, so
@@ -34,6 +35,14 @@ pub struct OpenChain {
     pub segs: Vec<Seg2>,
     /// A point of the hole beside the chain, which the loop closing the chain must hold.
     pub probe: Vec2,
+}
+
+/// `at` in a chart whose `y` is an angle round an axis, on the turn that brings `y` within half a
+/// turn of `around`.
+#[must_use]
+pub fn on_turn_near(at: Vec2, around: f64) -> Vec2 {
+    use std::f64::consts::TAU;
+    Vec2::new(at.x, at.y + ((around - at.y) / TAU).round() * TAU)
 }
 
 /// Why [`close_chains`] refuses.
@@ -529,6 +538,15 @@ mod tests {
         Vec2::new(x, y)
     }
 
+    /// An angle of 0.1 near 6.2 is the one a turn on, 0.1 + 2 pi; near 3 it stays.
+    #[test]
+    fn a_point_of_a_rolls_chart_comes_to_the_turn_near_another() {
+        let near = on_turn_near(pt(5.0, 0.1), 6.2);
+        assert_eq!(near.x, 5.0);
+        assert!((near.y - (0.1 + std::f64::consts::TAU)).abs() < 1e-12);
+        assert_eq!(on_turn_near(pt(5.0, 0.1), 3.0), pt(5.0, 0.1));
+    }
+
     /// The lines through `points`, end to end.
     fn lines(points: &[(f64, f64)]) -> Vec<Seg2> {
         points
@@ -679,6 +697,26 @@ mod tests {
             area(&closed.loops[0])
         );
         assert_ends(&closed.ends, &[[(4.0, 5.5), (4.0, 4.5)]]);
+    }
+
+    /// The sheet cut off along y = 5, across its hole: one chain from the outer loop to the hole and
+    /// one from the hole on to the outer loop. Together they close, round the hole's lower half and
+    /// the sheet's lower edge: 10 x 5 less 2 x 1 of the hole. Either alone does not.
+    #[test]
+    fn chains_that_meet_a_hole_from_both_sides_close_round_it() {
+        let left = chain(&[(4.0, 5.0), (0.0, 5.0)], (2.0, 4.9));
+        let right = chain(&[(10.0, 5.0), (6.0, 5.0)], (8.0, 4.9));
+        for alone in [&left, &right] {
+            assert_eq!(
+                close_chains(std::slice::from_ref(alone), &sheet(true), 1e-3),
+                Err(ChainsRefused::EndsUnpaired)
+            );
+        }
+        let closed = close_chains(&[left, right], &sheet(true), 1e-3).unwrap();
+        assert_eq!(closed.loops.len(), 1);
+        let below = &closed.loops[0];
+        assert!((area(below) - 48.0).abs() < 1e-9, "{}", area(below));
+        assert!(!below.contains(pt(5.0, 4.5)) && below.contains(pt(5.0, 3.5)));
     }
 
     /// A chain from the outer loop to the hole has one end on each: refused, an odd number on
