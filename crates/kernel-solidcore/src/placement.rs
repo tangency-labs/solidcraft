@@ -179,7 +179,7 @@ impl Rigid {
             Surface::RationalSpline { u_knots, v_knots, homogeneous } => Surface::RationalSpline {
                 u_knots: u_knots.clone(),
                 v_knots: v_knots.clone(),
-                homogeneous: homogeneous.iter().map(|row| row.iter().map(|h| self.homogeneous(*h)).collect()).collect(),
+                homogeneous: solidcore_ops::affine::moved_net(u_knots, v_knots, homogeneous, |h| self.homogeneous(h)).ok()?,
             },
             // The revolution's own placement is composed with the motion; profile and axis stay
             // where the producer put them.
@@ -288,7 +288,11 @@ impl Rigid {
             }
             Surface::BallPatch { center, .. } => self.stored_point_fits(*center),
             Surface::Spline { points, .. } => points.iter().flatten().all(|p| self.stored_point_fits(*p)),
-            Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().all(|h| self.stored_homogeneous_fits(*h)),
+            // (a net that is no surface is not stored: [`Self::surface`] gives `None`)
+            Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
+                solidcore_ops::affine::moved_net(u_knots, v_knots, homogeneous, |h| self.homogeneous(h))
+                    .map_or(true, |net| net.iter().flatten().all(|[x, y, z, _]| fits(*x) && fits(*y) && fits(*z)))
+            }
             Surface::PlacedRevolution { matrix, .. } => self.placement_fits(matrix),
             Surface::Blend { .. } => true,
             Surface::Sweep { definition } => {
@@ -698,7 +702,7 @@ impl Affine {
             Surface::RationalSpline { u_knots, v_knots, homogeneous } => Surface::RationalSpline {
                 u_knots: u_knots.clone(),
                 v_knots: v_knots.clone(),
-                homogeneous: homogeneous.iter().map(|row| row.iter().map(|h| self.homogeneous(*h)).collect()).collect(),
+                homogeneous: solidcore_ops::affine::moved_net(u_knots, v_knots, homogeneous, |h| self.homogeneous(h)).ok()?,
             },
             Surface::Cylinder { .. }
             | Surface::Cone { .. }

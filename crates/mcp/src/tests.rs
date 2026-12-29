@@ -3556,6 +3556,36 @@ fn save_overwrite_replaces_a_design_file_changed_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #43621: with the folders an agent gets by default it still discards recovery copies, and a batch
+/// that is taken back keeps the one it recovered.
+#[test]
+fn an_agent_discards_recovery_copies_with_its_default_folders() {
+    let recovery = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-recovery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&recovery);
+    std::fs::create_dir_all(&recovery).unwrap();
+    let copy = || {
+        let mut lost = app_session();
+        lost.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        solidcraft_engine::recovery::orphans(&recovery).pop().unwrap().id
+    };
+    let left = || solidcraft_engine::recovery::orphans(&recovery).len();
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_path_scope(Some(crate::agent_scope_with(Some(recovery.clone()), [])));
+    let id = copy();
+    let recover = json!({"command": "doc.recover", "params": {"dir": recovery, "id": id, "discard": true}});
+    let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+    let failed = raw_tool(&mut s, "batch", json!({"commands": [recover, bad]}));
+    assert_eq!((&failed["result"]["isError"], left()), (&json!(true), 1), "{failed}");
+    tool(&mut s, "batch", json!({"commands": [recover]}));
+    assert_eq!(left(), 0);
+    let id = copy();
+    tool(&mut s, "execute", json!({"command": "doc.recovery_discard", "params": {"dir": recovery, "id": id}}));
+    assert_eq!(left(), 0);
+    let _ = std::fs::remove_dir_all(&recovery);
+}
+
 /// #40683: on Windows no file could be saved in the scratch folder while the server held it open,
 /// so every screenshot without a `path` failed. Each picture has a folder of its own inside it,
 /// which goes with the picture.
@@ -12330,6 +12360,11 @@ fn run_script_builds_with_checked_steps_and_keeps_the_design() {
     assert!(steps[1..].iter().all(|s| s["line"] == 4 && s["command"] == "solid.hole" && s["delta"]["valid"] == true), "{r}");
     assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(5), Some(2)), "{r}");
     assert!(r.get("rolled_back").is_none(), "{r}");
+    // #40563: `steps: false` leaves out the steps that went well and nothing else.
+    let short = tool(&mut Server::new(Box::new(plain_headless())), "run_script", json!({"source": source, "steps": false}));
+    let mut same = r.clone();
+    same["steps"] = json!([]);
+    assert_eq!(short, same);
     let m = tool(&mut s, "measure", json!({}));
     assert!(rel(m["total"]["volume_mm3"].as_f64().unwrap(), 100.0 * 60.0 * 8.0 - 4.0 * PI * 9.0 * 8.0) < 1e-9, "{m}");
 }
@@ -12503,9 +12538,41 @@ fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
     assert_eq!(r["error"]["kind"], "invalid_step", "{r}");
     assert_eq!(r["failed_step"]["line"], 4, "{r}");
     assert_eq!(r["failed_step"]["why"], "invalid", "{r}");
+    // #40563: `steps: false` lists only that step, and stops there all the same when not allowed.
+    let r = tool(&mut s, "run_script", json!({"source": breaking, "allow_invalid": true, "dry_run": true, "steps": false}));
+    assert_eq!((r["steps"].as_array().map(Vec::len), r["commands"].as_u64()), (Some(1), Some(4)), "{r}");
+    assert!(r["steps"][0]["step"] == 4 && r["steps"][0]["delta"]["valid"] == false, "{r}");
+    let r = failed_script(&mut s, json!({"source": breaking, "steps": false}));
+    assert_eq!(r["failed_step"]["line"], 4, "{r}");
     let r = tool(&mut s, "run_script", json!({"source": breaking, "allow_invalid": true, "rollback": false}));
     assert_eq!(r["value"], "not reached", "{r}");
     assert_eq!(r["steps"][3]["delta"]["valid"], false, "{r}");
+}
+
+/// #40563: a parameter change that puts a joint in conflict only warns, and `steps: false` keeps
+/// that step. The block is held 5 mm off the plate by two distances, `G` and `10 mm - G`: at 8 mm
+/// they ask for 8 and 2, 6 mm apart.
+#[test]
+fn run_script_short_step_list_keeps_a_broken_joint() {
+    let source = "for (const [name, corner, size, height] of [['Plate', [0, 0, 0], 100, 10], ['Block', [30, 40, 50], 20, 20]] as any[]) {\n\
+        \x20 component.create({ name });\n\
+        \x20 solid.box({ length: size, width: size, height, corner });\n\
+        \x20 component.activate({ component: 'root' });\n\
+        }\n\
+        occurrence.ground({ occurrence: 'Plate', grounded: true });\n\
+        parameters.add({ name: 'G', expression: '5 mm' });\n\
+        const hold = (name: string, offset: string, z: number) => assembly.constraint.create({ type: 'distance', name, offset,\n\
+        \x20 a: { occurrence: 'Plate', face: [5, 5, 10] }, b: { occurrence: 'Block', face: [31, 41, z] } });\n\
+        hold('D1', 'G', 50);\n\
+        hold('D2', '10 mm - G', 15);\n\
+        parameters.change({ name: 'G', expression: '8 mm' }).mate_warnings.length";
+    let mut s = Server::new(Box::new(plain_headless()));
+    let r = tool(&mut s, "run_script", json!({"source": source, "steps": false}));
+    assert_eq!((r["ok"].as_bool(), r["value"].as_u64()), (Some(true), Some(1)), "{r}");
+    let steps = r["steps"].as_array().unwrap();
+    assert!(steps.len() == 1 && steps[0]["command"] == "parameters.change", "{r}");
+    let warning = steps[0]["delta"]["warnings"][0].as_str().unwrap_or_default();
+    assert!(warning.contains("D2") && warning.contains("6.0000 mm"), "{r}");
 }
 
 /// `dry_run` measures every step and then puts the design back, and never writes a file: a command
