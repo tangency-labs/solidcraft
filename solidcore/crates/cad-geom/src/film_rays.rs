@@ -60,31 +60,28 @@ impl FilmRays {
         let dv = f64::from(h) / f64::from(height);
         let mut near = 0.0_f64;
         let mut far = f64::INFINITY;
-        for k in 0..3 {
-            let offset = right[k] * u + up[k] * v;
-            let radius = right[k].abs() * du + up[k].abs() * dv;
+        let axes = right.into_iter().zip(up).zip(back);
+        let slabs = lo.into_iter().zip(hi).zip(eye);
+        for (((right, up), back), ((lo, hi), eye)) in axes.zip(slabs) {
+            let offset = right * u + up * v;
+            let radius = right.abs() * du + up.abs() * dv;
             // Expand f32 projection, slab and direction ranges in f64.
             // Directions need not be normalized: any positive scaling
             // yields the same half-ray. Ignore all axis correlations.
-            let uv_pad = MARGIN * (1.0 + right[k].abs() + up[k].abs());
-            let world_pad = MARGIN * (1.0 + eye[k].abs() + lo[k].abs() + hi[k].abs());
+            let uv_pad = MARGIN * (1.0 + right.abs() + up.abs());
+            let world_pad = MARGIN * (1.0 + eye.abs() + lo.abs() + hi.abs());
             let (o, o_radius, d, d_radius) = if perspective {
-                (eye[k], world_pad, offset - back[k], radius + uv_pad)
+                (eye, world_pad, offset - back, radius + uv_pad)
             } else {
-                (
-                    eye[k] + offset,
-                    world_pad + radius + uv_pad,
-                    -back[k],
-                    MARGIN,
-                )
+                (eye + offset, world_pad + radius + uv_pad, -back, MARGIN)
             };
             // For a possible hit, t >= 0 has to satisfy both inequalities
             // on every axis. Never divide by an interval containing zero.
             // (d + d_radius) * t >= lo - (o + o_radius)
             // (d_radius - d) * t >= (o - o_radius) - hi
             for (slope, bound) in [
-                (d + d_radius, lo[k] - o - o_radius),
-                (d_radius - d, o - hi[k] - o_radius),
+                (d + d_radius, lo - o - o_radius),
+                (d_radius - d, o - hi - o_radius),
             ] {
                 if slope > 0.0 {
                     near = near.max(bound / slope);
