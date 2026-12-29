@@ -11878,6 +11878,13 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // A combine moves tools placed differently from its target into the target's frame (#3383).
         FeatureKind::Combine { target, tools, tool_features, .. } => {
             frame = st.and_then(|st| st.body(target)).map(|b| body_world(doc, b));
+            // A tool used up in a part placed more than once is refused: placing that part again
+            // builds the Combine again at once, not at the next rebuild or opening.
+            for used in st.map(|st| combine_used_parts(doc, st, f)).unwrap_or_default() {
+                if used.placements > 1 {
+                    ("tool of a part placed more than once", used.tool.0.as_str()).hash(&mut h);
+                }
+            }
             reads.placed_body(st, target);
             // A tool from a further placement (`Bit (Drill:2)`) is read through its occurrence
             // path alone: reading every placement cut it again for each occurrence added anywhere.
@@ -12838,6 +12845,52 @@ fn copy_paths<'n>(doc: &Document, st: &ModelState, names: &'n [crate::BodyName])
         }
     }
     found
+}
+
+/// A tool a Combine uses up that is a body of another part than its target's
+/// ([`combine_used_parts`]).
+#[derive(Clone, Copy, Debug)]
+pub struct UsedPart<'f> {
+    /// The tool, as the Combine names it.
+    pub tool: &'f crate::BodyName,
+    /// Its part, by component id.
+    pub part: u64,
+    /// How many placements the part has where the Combine stands in the timeline.
+    pub placements: usize,
+}
+
+/// Each tool `combine` uses up, tools not kept, that is a body of another part than its target's,
+/// with its part and how many placements the part has where the Combine stands in the timeline:
+/// its occurrences, but not the copies that a pattern of components later in the timeline, or a
+/// suppressed one, places. That is what the Combine command counts when the Combine is made. Every
+/// placement shows the part's one body, so using up a tool of a part placed more than once would
+/// take it from all of them: the Combine refuses that. `st` is the model just before it.
+pub fn combine_used_parts<'f>(doc: &Document, st: &ModelState, combine: &'f Feature) -> Vec<UsedPart<'f>> {
+    let FeatureKind::Combine { target, tools, keep_tools: false, .. } = &combine.kind else { return Vec::new() };
+    let target_component = st.body(target).map(|b| b.component);
+    let mut later_copies: Option<std::collections::HashSet<u64>> = None;
+    let mut used = Vec::new();
+    for tool in tools {
+        let Some(part) = st.body(tool).map(|b| b.component).filter(|c| Some(*c) != target_component) else { continue };
+        let placed = || doc.occurrences.iter().filter(move |o| o.component == part);
+        // A part placed once has no copy to leave out.
+        let placements = if placed().nth(1).is_none() {
+            placed().count()
+        } else {
+            let later = later_copies.get_or_insert_with(|| {
+                let at = doc.feature_index(combine.id);
+                let later = |i: usize, f: &Feature| f.suppressed || at.is_some_and(|at| i > at);
+                let patterns = doc.features.iter().enumerate().filter(|(i, f)| later(*i, f)).filter_map(|(_, f)| match &f.kind {
+                    FeatureKind::Pattern { occurrences, .. } => Some(occurrences),
+                    _ => None,
+                });
+                patterns.flatten().copied().collect()
+            });
+            placed().filter(|o| !later.contains(&o.id)).count()
+        };
+        used.push(UsedPart { tool, part, placements });
+    }
+    used
 }
 
 /// Every occurrence's placement and every body offset (a feature read from a frame that cannot
@@ -44371,16 +44424,11 @@ fn eval_feature_kind(
                 _ => ModelState::default(),
             };
             // Consuming a part's first placement deletes every other placement, silently.
-            if !keep_tools {
-                let target_component = st.body(target).map(|b| b.component);
-                for t in tools {
-                    let Some(b) = st.body(t) else { continue };
-                    if Some(b.component) != target_component && doc.occurrences.iter().filter(|o| o.component == b.component).count() > 1 {
-                        return Err(DocError::Invalid(format!(
-                            "`{t}` is placed more than once, and combining it would remove all of its placements: keep the tools"
-                        )));
-                    }
-                }
+            if let Some(used) = combine_used_parts(doc, st, f).into_iter().find(|used| used.placements > 1) {
+                return Err(DocError::Invalid(format!(
+                    "`{}` is placed more than once, and combining it would remove all of its placements: keep the tools",
+                    used.tool
+                )));
             }
             let mut tb = Vec::new();
             // Where each tool of the model goes in the target's frame, for its thread records.
