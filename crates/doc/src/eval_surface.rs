@@ -5657,7 +5657,8 @@ mod tests {
         };
         let smooth = |ss: &SolvedSketch, profiles: Option<ProfileSel>, curves: &[&str]| {
             let curves = curves.iter().map(|c| c.to_string()).collect();
-            let sec = SheetSection { sketch: crate::SketchId(1), profiles, curves, body: None, edges: Vec::new(), point: None, tip: Default::default() };
+            let sec =
+                SheetSection { sketch: crate::SketchId(1), profiles, curves, body: None, edges: Vec::new(), point: None, tip: Default::default() };
             let chains = sheet_chains(ss, section_profiles(&sec), &sec.curves, false).unwrap();
             section_chords(ss, &sec, &chains[0], false).unwrap().into_iter().filter(|c| *c).count()
         };

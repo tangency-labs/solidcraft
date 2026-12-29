@@ -17066,9 +17066,7 @@ fn loft_one_to_point(
     }
     // The rails run from the end at the section.
     let start = lp.segs.first().map(|seg| plane.to_world(seg.start())).unwrap_or_default();
-    along_rails(doc, st, rails, f.component, start, &[rail_plane(plane)], |rails| {
-        Ok(kernel::loft_to_point_with_rails(plane, lp, apex, &rails, fit)?)
-    })
+    along_rails(doc, st, rails, f.component, start, &[rail_plane(plane)], |rails| Ok(kernel::loft_to_point_with_rails(plane, lp, apex, &rails, fit)?))
 }
 
 /// Collapsing the outline and its holes onto one apex cannot make a manifold solid.

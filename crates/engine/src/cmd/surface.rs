@@ -804,7 +804,15 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
             return Err(bad(cmd, "at most 1000 curves a section"));
         }
         let profiles = if sec.get("profiles").is_some() { Some(super::feature_sketch_profiles(s, sec, sketch, cmd)?) } else { None };
-        sections.push(solidcraft_doc::SheetSection { sketch: SketchId(sketch), profiles, curves, body: None, edges: Vec::new(), point: None, tip: Default::default() });
+        sections.push(solidcraft_doc::SheetSection {
+            sketch: SketchId(sketch),
+            profiles,
+            curves,
+            body: None,
+            edges: Vec::new(),
+            point: None,
+            tip: Default::default(),
+        });
     }
     let continuity = super::features::loft_continuity_param(p, cmd)?;
     let crown = match p.get("crown") {
@@ -9650,12 +9658,8 @@ mod tests {
             assert_eq!(seen.len(), faces, "{name}");
             let names = |s: &mut Session, body: &str| -> Vec<String> {
                 let faces = run(s, "model.faces", json!({ "body": body }));
-                let mut names: Vec<String> = faces["faces"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|f| f["name"].as_str().unwrap().split_once(':').unwrap().1.to_string())
-                    .collect();
+                let mut names: Vec<String> =
+                    faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().split_once(':').unwrap().1.to_string()).collect();
                 names.sort();
                 names
             };
