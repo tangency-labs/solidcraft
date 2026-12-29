@@ -2051,7 +2051,7 @@ these ends only, where Run on was refused.
 - **SolidCraft's main, and the port up to scx 0.3.0:** Thicken grows a surface body to the side its faces look to. In main a positive thickness goes inward after Reverse Normal on a whole closed surface.
 - **Now** (scx 0.4.0, PF11450, scx's D196): on a closed surface that knows which space it encloses, a positive thickness goes outward and a negative one inward. A solid's faces sewn into a surface know it.
 - **Not yet** (scx PF11954): a surface that was swept or revolved into itself doesn't know its inside. There Thicken still follows the faces, and Reverse Normal still turns the side over, as on an open surface.
-- **Reverse Normal** is refused on a closed surface taken from a solid, in every scx version so far (0.1.0, 0.3.0 and the 0.4.0 candidate were tried). Regular SolidCraft turns it. scx is asked to allow it, with the inside kept.
+- **Reverse Normal** is refused on a closed surface taken from a solid, in every scx version so far (0.1.0, 0.3.0 and the 0.4.0 candidate were tried). Regular SolidCraft turns it. scx will allow it, with the inside kept (PF12274).
 - **For users:** on such a surface the sign of the thickness chooses the side: negative goes inward.
 - **For later:** a surface of this kind with faces turned over also thickens to its outside. No command makes one yet, as Reverse Normal is refused.
 - **Example:** the six faces of a 10 mm cube as one surface, thickened by 2: 1744 mm³ outside it; thickened by -2: 784 mm³ inside it.
