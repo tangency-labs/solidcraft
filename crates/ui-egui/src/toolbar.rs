@@ -1269,8 +1269,9 @@ pub(crate) fn download_design(app: &mut SolveApp) {
 
 pub(crate) fn export(app: &mut SolveApp, ext: &str) {
     // These formats write bodies, and `file.export` refuses them without one: say so before
-    // asking for options or a file, in its words.
-    if matches!(ext, "step" | "igs" | "obj" | "glb" | "usd" | "3dm" | "sdf") && app.session.model.state().bodies.is_empty() {
+    // asking for options or a file, in its words. Not SDF: it writes the links and joints too,
+    // as URDF and MJCF do, so a design without bodies has something to export.
+    if matches!(ext, "step" | "igs" | "obj" | "glb" | "usd" | "3dm") && app.session.model.state().bodies.is_empty() {
         app.set_status("nothing to export: the design has no bodies", true);
         return;
     }
@@ -5199,7 +5200,7 @@ mod header_report_tests {
             seen.set(seen.get() + 1);
             Box::pin(std::future::ready(None))
         }));
-        for ext in ["step", "igs", "obj", "glb", "usd", "3dm", "sdf"] {
+        for ext in ["step", "igs", "obj", "glb", "usd", "3dm"] {
             h.app.status = None;
             crate::toolbar::export(&mut h.app, ext);
             h.frames(2);
@@ -5210,6 +5211,13 @@ mod header_report_tests {
             let refused = h.app.session.execute("file.export", &json!({"path": h.dir.join(format!("empty.{ext}"))})).unwrap_err().to_string();
             assert!(refused.contains("nothing to export: the design has no bodies"), "{ext}: {refused}");
         }
+        // SDF writes a model of a design without bodies, so its options are asked for as before.
+        crate::toolbar::export(&mut h.app, "sdf");
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::SdfExport(_))));
+        let model = crate::dialogs_sdf::params(&crate::dialogs_sdf::SdfExport::default(), &h.dir.join("empty").to_string_lossy());
+        h.app.session.execute("file.export", &model).unwrap();
+        assert!(h.dir.join("empty").join("model.sdf").is_file());
+        h.app.dialog = None;
         h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
         crate::toolbar::export(&mut h.app, "step");
         assert_eq!(asked.get(), 1, "with a body the file is asked for, as before");
