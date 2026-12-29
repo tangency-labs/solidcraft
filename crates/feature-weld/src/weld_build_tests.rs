@@ -2291,6 +2291,59 @@ fn a_fillet_beside_a_hole_that_reaches_a_little_under_the_web_is_built() {
     }
 }
 
+/// Two more openings that lost a weld saved before. Webs from -L/2 to L/2, their face at x, legs z:
+/// - a hole of radius 10.95 over the joint takes the leg from y -16.84 to 1.76 (sqrt(10.95^2 - (17.51 -
+///   11.737)^2) = 9.30 each way), a second one of radius 10.83 lies under the toe alone: 81.39 of the 100
+///   laid, on over the second hole, and that told;
+/// - a hole of radius 8.83 round the joint's own end takes sqrt(8.83^2 - (11.105 - 9.062)^2) = 8.59 of
+///   its 400.
+///
+/// A plate that is narrower than the leg all along is refused as it was: nothing opens its joint.
+#[test]
+fn a_fillet_past_two_holes_or_up_to_one_at_its_end_is_built() {
+    use crate::weld_fillet::FilletNotice::StopsAtGap;
+    let build = |x: f64, half: f64, z: f64, thick: f64, wide: f64, holes: &[[f64; 3]]| {
+        let web = block([-x, -half, 0.0], [x, half, 60.0]);
+        let mut plate = block([-60.0, -half - 10.0, -thick], [wide, half + 10.0, 0.0]);
+        for &[r, cx, cy] in holes {
+            let hole = solidcraft_kernel::cylinder([cx, cy, -thick - 1.0].into(), UP.into(), r, thick + 2.0).unwrap();
+            plate = solidcraft_kernel::boolean(&plate, &hole, BoolOp::Cut).unwrap().unwrap();
+        }
+        let (wall, top) = ([x, -half + 1.0, 30.0], [x + 1.0, -half + 1.0, 0.0]);
+        let line = vec![face("Web", face_at(&web, [1.0, 0.0, 0.0], wall), wall), face("Base", face_at(&plate, UP, top), top)];
+        let s = saved("fillet", &[("z", z)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+        build_weld(&s, &[("Web", &web), ("Base", &plate)])
+    };
+    let two = build(6.7, 50.0, 5.14, 11.06, 90.0, &[[10.95, 17.51, -7.54], [10.83, 18.37, 19.66]]).unwrap();
+    let volume = volume_of(&two.bodies);
+    assert!((volume / (0.5 * 5.14 * 5.14) - 81.39).abs() < 0.4, "{volume}");
+    assert_eq!((two.bodies.len(), two.bodies[0].lumps().unwrap().len()), (1, 2));
+    assert!(two.bodies[0].contains([8.0, 19.66, 0.5].into()) && !two.bodies[0].contains([8.0, -7.54, 0.5].into()));
+    let gap = |n: &WeldNotice| matches!(n, WeldNotice::Fillet(StopsAtGap { stretches: 2, length, .. }) if (length - 81.39).abs() < 0.4);
+    let under = |n: &WeldNotice| matches!(n, WeldNotice::HoleUnderToe { joint: 1, part } if part == "Base");
+    assert!(two.notices.iter().any(gap) && two.notices.iter().any(under), "{:?}", two.notices);
+
+    // (the last one, by the same sum, is 13.1 short: it ran on over the hole, up to where the web leaves it)
+    for (x, half, z, thick, hole, laid) in [
+        (2.555, 200.0, 6.64, 8.0, [8.83, 11.105, 200.0], 391.41),
+        // (this hole leaves the joint's own line 0.1 past the web's end)
+        (5.42, 200.0, 4.81, 12.0, [11.95, 17.185, 198.0], 398.0 - (11.95f64.det_powi(2) - (17.185f64 - 5.42 - 0.98 * 4.81).det_powi(2)).sqrt()),
+        (6.7, 50.0, 7.09, 12.0, [14.88, 20.54, 50.0], 100.0 - (14.88f64.det_powi(2) - (20.54f64 - 6.7 - 0.98 * 7.09).det_powi(2)).sqrt()),
+    ] {
+        let got = build(x, half, z, thick, 90.0, &[hole]).unwrap();
+        let volume = volume_of(&got.bodies);
+        assert!((volume / (0.5 * z * z) - laid).abs() < 0.4, "{volume}, not {}", 0.5 * z * z * laid);
+        let stops = |n: &WeldNotice| matches!(n, WeldNotice::Fillet(StopsAtGap { stretches: 1, length, .. }) if (length - laid).abs() < 0.4);
+        assert!(got.notices.iter().any(stops), "{:?}", got.notices);
+        assert!(!got.notices.iter().any(under), "{:?}", got.notices);
+    }
+
+    if let Ok(narrow) = build(6.7, 50.0, 5.14, 11.06, 9.0, &[]) {
+        assert!(narrow.notices.iter().any(|n| !matches!(n, WeldNotice::PathLength { .. })), "{:?}", narrow.notices);
+        assert!(volume_of(&narrow.bodies) < 0.5 * 5.14 * 5.14 * 99.0);
+    }
+}
+
 /// The end of a stretch whose legs lie on their faces from 37.3 on is found to `END_FIT`, 0.05 of it kept
 /// free; and the search ends on a stretch so long that no number lies between two 0.01 apart.
 #[test]
