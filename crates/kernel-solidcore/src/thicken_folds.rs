@@ -5,7 +5,9 @@
 //! the two meet. Two arcs that meet at a corner bend away from each other there: past some
 //! thickness the circles don't reach each other any more, and the wall was refused. Such a sheet is
 //! parted at its folds here, each piece is thickened by itself, and each fold is closed by the
-//! corner its two walls make when they run on straight from where they end.
+//! corner its two walls make when they run on straight from where they end. A fold whose two walls
+//! still meet keeps the corner that follows them: the sheet is parted there only where it can't be
+//! thickened otherwise.
 
 use cad_geom::sheet_walls::{FoldCorner, fold_corner};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
@@ -36,9 +38,9 @@ struct Fold {
 }
 
 /// The wall of the sheet `body`, refused as a whole, closed at each straight fold that opens on its
-/// side by the corner the two walls make running on straight. Half to each side where `symmetric`.
-/// `None` where the sheet has no such fold, a fold doesn't part it, or what comes out is not one
-/// solid with every face of the sheet.
+/// side, and whose two walls don't meet, by the corner they make running on straight. Half to each
+/// side where `symmetric`. `None` where the sheet has no such fold, a fold doesn't part it, or what
+/// comes out is not one solid with every face of the sheet.
 pub(crate) fn thicken_over_folds(body: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Option<Body>> {
     if !body.is_surface() || body.face_count() < 2 {
         return Ok(None);
@@ -54,9 +56,40 @@ pub(crate) fn thicken_over_folds(body: &Body, thickness: f64, symmetric: bool, e
     if folds.is_empty() || folds.len() > MOST_FOLDS {
         return Ok(None);
     }
+    let mut apart = Vec::new();
+    for fold in &folds {
+        if !walls_meet(body, fold, thickness)? {
+            apart.push(fold);
+        }
+    }
+    let every: Vec<&Fold> = folds.iter().collect();
+    if !apart.is_empty() && apart.len() < every.len() {
+        match over_folds(body, &apart, thickness, every_wall) {
+            Ok(None) => {}
+            Err(e) if !matches!(e, KernelError::Stopped(_)) => {}
+            answer => return answer,
+        }
+    }
+    over_folds(body, &every, thickness, every_wall)
+}
+
+/// Whether the walls of the two faces beside `fold`, run on along their own surfaces, meet over
+/// it: the two alone are thickened as one sheet.
+fn walls_meet(body: &Body, fold: &Fold, thickness: f64) -> Result<bool> {
+    let [one, other] = fold.faces;
+    let pair = taken(body, body.record(), &[(one, false), (other, false)])?;
+    match crate::offset_backend::thicken(&pair, thickness, false) {
+        Ok(wall) => Ok(!loses_a_face(&pair, &wall)),
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The wall of `body` to one side, parted at `folds` and closed there by their corners.
+fn over_folds(body: &Body, folds: &[&Fold], thickness: f64, every_wall: bool) -> Result<Option<Body>> {
     let r = body.record();
     let mut cut = vec![false; r.edges.len()];
-    for fold in &folds {
+    for fold in folds {
         if let Some(slot) = cut.get_mut(fold.edge) {
             *slot = true;
         }
@@ -85,7 +118,7 @@ pub(crate) fn thicken_over_folds(body: &Body, thickness: f64, symmetric: bool, e
     }
     let whole = crate::union_all(&parts.iter().collect::<Vec<_>>())?;
     let history = whole.history().cloned().and_then(|h| over_the_sheet(h, &parts));
-    kept(body, thickness, symmetric, whole.with_checked_history(history, &record::counts(&[body])))
+    kept(body, thickness, false, whole.with_checked_history(history, &record::counts(&[body])))
 }
 
 /// `whole` where it is one solid that has every face of the sheet.

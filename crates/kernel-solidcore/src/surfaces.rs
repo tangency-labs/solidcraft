@@ -9497,6 +9497,40 @@ mod tests {
         assert!(rel(v, want) < 1e-9 && both.validity().is_empty(), "{v} vs {want}");
     }
 
+    /// Three arcs in a row over chords of 20, radius 12.5, 12.5 and 25, extruded 20: at 3 towards
+    /// the centres the first two circles (of radius 9.5) no longer reach each other, while the
+    /// second and third (9.5 and 22) do. Only the first corner is closed straight, t²·tan a as in
+    /// [`thicken_a_corner_of_two_arcs_past_where_their_circles_meet`]; the second is the one the
+    /// second and third arc make when they are thickened by themselves.
+    #[test]
+    fn thicken_keeps_a_corner_whose_circles_meet_beside_one_whose_do_not() {
+        let (t, height) = (3.0f64, 20.0);
+        let up = std::f64::consts::FRAC_PI_2;
+        let arc = |x: f64, radius: f64| {
+            let half = (10.0 / radius).det_asin();
+            Seg2::Arc { center: Vec2::new(x, -(radius * radius - 100.0).sqrt()), radius, start: up + half, sweep: -2.0 * half }
+        };
+        let row = [arc(10.0, 12.5), arc(30.0, 12.5), arc(50.0, 25.0)];
+        let volume = |arcs: &[Seg2], sign: f64| {
+            let sheet = extrude_sheet(&Plane::XY, &[arcs.to_vec()], 0.0, height).unwrap();
+            let wall = thicken(&sheet, sign * t, false).unwrap();
+            assert!(wall.validity().is_empty(), "{:?}", wall.validity());
+            assert_eq!((wall.shell_count(), wall.material_region_count()), (1, 1));
+            measure(&wall).unwrap().volume
+        };
+        let [first, _, last] = &row;
+        let ring = |radius: f64| height * (10.0 / radius).det_asin() * (radius * radius - (radius - t) * (radius - t));
+        let sign = if rel(volume(std::slice::from_ref(first), 1.0), ring(12.5)) < 1e-9 { 1.0 } else { -1.0 };
+        let pair = volume(&row[1..], sign);
+        // (that corner is not the straight one: the half angles there are asin(0.8) and asin(0.4))
+        let between = (0.8f64.det_asin() + 0.4f64.det_asin()) / 2.0;
+        let straight = ring(12.5) + ring(25.0) + height * t * t * between.det_tan();
+        assert!((pair - straight).abs() > 1.0, "{pair} vs {straight}");
+        assert!(rel(volume(std::slice::from_ref(last), sign), ring(25.0)) < 1e-9);
+        let (v, want) = (volume(&row, sign), ring(12.5) + height * t * t * 4.0 / 3.0 + pair);
+        assert!(rel(v, want) < 1e-9, "{v} vs {want}");
+    }
+
     /// A half circle of radius 5 extruded 10 as a sheet on each origin plane, thickened by 1, 2
     /// and 4 out, in and half each way: a half tube between radii r0 and r1, π/2·(r1² − r0²)·10,
     /// closed by a half ring at each end and a strip along each side (6 faces, 12 edges, 8
