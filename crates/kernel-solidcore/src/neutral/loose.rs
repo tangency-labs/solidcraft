@@ -248,9 +248,8 @@ impl<'r, 'm> Loose<'r, 'm> {
                 (curve, interval)
             }
             // The line between its vertices, each at the nearest point of it.
-            (Some(Carried::Curve { curve: Curve::Line { start, end }, .. }), None) => {
-                let d = sub(end, start);
-                let [start, end] = ends.map(|p| along(start, d, dot(sub(p, start), d) / dot(d, d)));
+            (Some(Carried::Line { origin, direction: d }), None) => {
+                let [start, end] = ends.map(|p| along(origin, d, dot(sub(p, origin), d) / dot(d, d)));
                 (Curve::Line { start, end }, [0.0, 1.0])
             }
             (Some(_), None) => return Err(refused("an edge without its parameters, on a curve that is not a line")),
