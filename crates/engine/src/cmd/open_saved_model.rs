@@ -2775,6 +2775,7 @@ impl Recheck {
                 let twice = !again.said.is_empty() || again.rebuilt.is_some() || again.settled.is_some();
                 let found = !differs.is_empty() || !refused.is_empty() || !new.is_empty() || twice;
                 let keep = edited.is_some() || (against.is_some() && found);
+                let sizes_say = against.as_ref().filter(|saved| comparable(&on, saved));
                 let kept = keep.then(|| {
                     let (undo, settled) = (again.rebuilt.clone(), again.settled.clone());
                     let (said, first) = solidcraft_doc::progress::watch(watched.clone(), || match (&edited, &against) {
@@ -2793,7 +2794,7 @@ impl Recheck {
                     Vec::new()
                 } else {
                     let mut said = hardware_differing(&shown, &model.state(), &design, &[]);
-                    said.extend(against.iter().filter(|saved| comparable(&on, saved)).flat_map(|saved| shown_wrong(saved, &model.state())));
+                    said.extend(sizes_say.iter().flat_map(|saved| shown_wrong(saved, &model.state())));
                     said.extend(against.iter().flat_map(|saved| super::open_saved_facing::not_compared(&design, &model, saved)));
                     said
                 };
