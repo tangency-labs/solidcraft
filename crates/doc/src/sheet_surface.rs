@@ -17,7 +17,7 @@ use solidcraft_kernel::BoolOp;
 
 use crate::sheet::FlatWork;
 use crate::sheet_surface_cuts::{holds, near_each_other, region_holds};
-use crate::{DocError, Result};
+use crate::{DocError, Result, SurfaceSheet};
 
 /// Entry `index` of `list`, the `what` (say "face") an id read from a record or from a sheet's
 /// own lists names: [`DocError::Missing`] where the list has no such entry, never a panic.
@@ -695,6 +695,23 @@ pub(crate) fn join_pieces(pieces: &[(Piece, Region2)], work: &mut FlatWork) -> R
         })
         .collect();
     Ok(stage("joining the sheet's pieces", put_back(joined, carried, work))?.geometry)
+}
+
+impl SurfaceSheet {
+    /// On the shown flat, one entry per bend in bend order. A slot can split the center line
+    /// into several stretches within one box. A cut that takes the entire zone leaves `None`.
+    pub fn bend_zone_bounds(&self) -> Vec<Option<Aabb2>> {
+        // Use the same grid and exact queries as the flat. Reading its boundaries
+        // keeps even the holes carried past the booleans in `join_pieces` out of
+        // the boolean's size cap.
+        let clip = cad_geom::profile::RegionClip { close: CLOSE, on_grid: ON_GRID, crossings, contains: region_holds };
+        let mut boxes = Vec::with_capacity(self.bends.len());
+        for bend in &self.bends {
+            let bounds = clip.bounds(&on_grid(&bend.zone), &self.regions);
+            boxes.push((!bounds.is_empty()).then_some(bounds));
+        }
+        boxes
+    }
 }
 
 /// How long (mm) an edge two pieces of the flat share must be to join them: far longer than the
