@@ -3819,7 +3819,7 @@ mod tests {
         )
         .unwrap();
         let elevated = cubic.elevate_degree(8).unwrap();
-        let gen = Curve::from(BSplineCurve::from_nurb(elevated, 11, false));
+        let gen = Curve::from(BSplineCurve::from_nurb(elevated, 3, false));
         assert_eq!(
             super::super::p2::generator_side(&k, &gen, Vec3::ZERO, Vec3::X).unwrap(),
             -1.0
