@@ -3851,7 +3851,7 @@ impl StepEvaluationLedger<'_> {
     fn live(&self) -> Vec<(Arc<ModelState>, Arc<state_steps::Added>)> {
         let mut states: Vec<Arc<ModelState>> = self.model.results.iter().map(|r| Arc::clone(&r.state)).collect();
         states.push(self.model.state());
-        let steps = self.model.ledger_steps.of(states.iter());
+        let steps = self.model.ledger_steps.of(states.iter(), &self.model.states_changing_in_place());
         states.into_iter().zip(steps).collect()
     }
 

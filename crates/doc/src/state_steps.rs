@@ -43,8 +43,9 @@ impl<T> Default for Steps<T> {
 }
 
 impl<T: Step> Steps<T> {
-    /// The step of each of `states`, which follow each other.
-    pub(super) fn of<'a>(&self, states: impl Iterator<Item = &'a Arc<ModelState>>) -> Vec<Arc<T>> {
+    /// The step of each of `states`, which follow each other. The steps beside a state in
+    /// `changing` ([`Model::states_changing_in_place`]) are worked out and not kept.
+    pub(super) fn of<'a>(&self, states: impl Iterator<Item = &'a Arc<ModelState>>, changing: &[usize]) -> Vec<Arc<T>> {
         let mut kept = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut used = HashSet::new();
         let mut before: Option<&Arc<ModelState>> = None;
@@ -54,17 +55,17 @@ impl<T: Step> Steps<T> {
                     return Arc::default();
                 }
                 let key = (before.map_or(0, |b| Arc::as_ptr(b) as usize), Arc::as_ptr(after) as usize);
-                used.insert(key);
-                let pair = kept.entry(key).or_insert_with(|| {
+                let old = before.replace(after);
+                let step = || {
                     #[cfg(test)]
-                    super::cost_tests::count(|c| c.step_body_walks += before.map_or(0, |b| b.bodies.len()) + after.bodies.len());
-                    Pair {
-                        _before: before.map(Arc::downgrade),
-                        _after: Arc::downgrade(after),
-                        step: Arc::new(T::between(before.map(|b| &**b), after)),
-                    }
-                });
-                before = Some(after);
+                    super::cost_tests::count(|c| c.step_body_walks += old.map_or(0, |b| b.bodies.len()) + after.bodies.len());
+                    Arc::new(T::between(old.map(|b| &**b), after))
+                };
+                if changing.contains(&key.0) || changing.contains(&key.1) {
+                    return step();
+                }
+                used.insert(key);
+                let pair = kept.entry(key).or_insert_with(|| Pair { _before: old.map(Arc::downgrade), _after: Arc::downgrade(after), step: step() });
                 Arc::clone(&pair.step)
             })
             .collect();
@@ -140,6 +141,15 @@ impl Model {
     /// What each feature of `results` did to the bodies, in their order. Only steps that are new
     /// since the last time are worked out.
     pub fn body_steps(&self) -> Vec<Arc<BodyStep>> {
-        self.body_steps.of(self.results.iter().map(|r| &r.state))
+        self.body_steps.of(self.results.iter().map(|r| &r.state), &self.states_changing_in_place())
+    }
+
+    /// The states, by address, that the frames of a drag change in place: the dragged sketch's
+    /// own and the last one ([`Model::show_live_sketch`]). A `Weak` to one would have the next
+    /// frame move it out instead.
+    pub(super) fn states_changing_in_place(&self) -> Vec<usize> {
+        let dragged = self.results.iter().find(|r| r.stale);
+        let shown = self.results.iter().rev().find(|r| !r.skipped).filter(|r| r.stale);
+        dragged.into_iter().chain(shown).map(|r| Arc::as_ptr(&r.state) as usize).collect()
     }
 }

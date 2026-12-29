@@ -11203,6 +11203,33 @@ fn work_after_a_command_looks_only_at_what_each_feature_changed() {
             assert_eq!(ledger(&copy), all_live(&copy), "{n} blocks, change {change}: the copy");
             assert!(same_steps(&model) && same_steps(&copy), "{n} blocks, change {change}");
         }
+
+        // The frames of a drag change the dragged sketch's state and the last one in place, also
+        // when both were read in between, and only the three steps beside
+        // those two are read again, once by each half of the ledger.
+        let sketch = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(2., 1.)), None).unwrap();
+        for k in 0..3 {
+            doc.add_feature(cube(2 * n + k), None).unwrap();
+        }
+        model.evaluate(&doc);
+        assert!(ledger(&model) == all_live(&model) && same_steps(&model));
+        let solved = model.state().sketch(sketch).unwrap().clone();
+        let mut states = Vec::new();
+        for frame in 1..=3 {
+            let mut live = solved.sketch.clone();
+            live.points[1].pos.y += frame as f64;
+            assert!(model.show_live_sketch(sketch, live, solved.report.clone()));
+            states.push(model.results.iter().map(|r| Arc::as_ptr(&r.state) as usize).collect::<Vec<_>>());
+            for _ in 0..2 {
+                let work = counted(|| assert_eq!(ledger(&model), all_live(&model), "{n} blocks, frame {frame}"));
+                assert!(work.step_body_walks <= 2 * 6 * (n + 3), "{n} blocks, frame {frame}: {}", work.step_body_walks);
+                assert!(same_steps(&model), "{n} blocks, frame {frame}");
+            }
+        }
+        assert_eq!(states[0], states[1], "{n} blocks: the second frame changes the states of the first");
+        assert_eq!(states[1], states[2], "{n} blocks: and so does the third");
+        model.evaluate(&doc);
+        assert!(ledger(&model) == all_live(&model) && same_steps(&model), "{n} blocks: after the drag");
     }
 }
 
