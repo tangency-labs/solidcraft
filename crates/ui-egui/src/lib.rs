@@ -4033,7 +4033,7 @@ impl SolveApp {
         // feature, so it needs a target. With nothing selected it used to run the
         // command with no feature and the engine answered "Feature Dependents:
         // `feature` must be an id or name". The status line names the features
-        // that use what is selected, one command call per selected feature.
+        // that use what is selected.
         if id == "timeline.dependents" {
             let selected = timeline::selected_feature_ids(self);
             if selected.is_empty() {

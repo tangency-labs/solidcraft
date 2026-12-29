@@ -765,26 +765,18 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
 const DEPENDENTS_NAMED: usize = 8;
 
 /// The Dependents button (INSPECT ▸ HISTORY): name in the status line what uses the features
-/// `ids`, in timeline order (#6549). Images that take their size from one of them come last.
+/// `ids`, in timeline order (#6549). It reads the graph the 2D Timeline draws its outlines from,
+/// so both give the same answer and nothing is evaluated. Images that take their size from one of
+/// these features come last.
 pub(crate) fn show_dependents(app: &mut SolveApp, ids: &[u64]) {
-    let mut using = std::collections::BTreeSet::new();
-    let mut canvases = std::collections::BTreeSet::new();
-    for id in ids {
-        match app.run("timeline.dependents", json!({ "feature": id })) {
-            Ok(report) => {
-                using.extend(["deleted_with_it", "would_fail"].iter().flat_map(|key| crate::delete::names(&report, key)));
-                canvases.extend(crate::delete::names(&report, "lost_canvases"));
-            }
-            Err(why) => {
-                app.set_status(why, true);
-                return;
-            }
-        }
-    }
-    let features = &app.session.doc.features;
-    let picked: Vec<&str> = features.iter().filter(|f| ids.contains(&f.id)).map(|f| f.name.as_str()).collect();
-    let mut names: Vec<String> = features.iter().filter(|f| !ids.contains(&f.id) && using.contains(&f.name)).map(|f| f.name.clone()).collect();
-    names.extend(canvases);
+    let doc = &app.session.doc;
+    let graph = crate::timeline_2d::deps::DependencyGraph::from_doc(doc);
+    let using: std::collections::BTreeSet<u64> = ids.iter().filter_map(|id| graph.dependents_of(*id)).flatten().copied().collect();
+    let picked: Vec<String> = doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| crate::i18n::tr_name(&f.name)).collect();
+    let features = doc.features.iter().filter(|f| using.contains(&f.id) && !ids.contains(&f.id)).map(|f| f.name.as_str());
+    let sized_by = |sketch: u64| ids.contains(&sketch) || using.contains(&sketch);
+    let images = doc.canvases.iter().filter(|c| c.anchor.as_ref().is_some_and(|a| sized_by(a.sketch))).map(|c| c.name.as_str());
+    let mut names: Vec<String> = features.chain(images).map(crate::i18n::tr_name).collect();
     let picked = picked.join(", ");
     let text = if names.is_empty() {
         tr!(app, "ui.dependents_none", name = &picked).to_string()
