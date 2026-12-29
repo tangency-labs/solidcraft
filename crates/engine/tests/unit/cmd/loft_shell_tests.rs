@@ -94,6 +94,118 @@ fn shells_to(cases: &[(Section, Section, f64, f64, bool, f64)]) {
     }
 }
 
+/// #41868: a loft from a circle through a heptagon to a circle, open at the bottom. 0.73.0 builds these
+/// walls, with these volumes; 0.74.0 refused them all. The insides of two neighbouring sides cross in two
+/// curves that meet, and the march along one took that point for a jump onto the other (#38652): it came
+/// to it in ever smaller steps, and the many points it left there bent the curve.
+#[test]
+fn a_loft_through_a_heptagon_shells_to_the_volumes_of_0_73_0() {
+    for (wall, want) in [(0.5, 414.816_554), (0.8, 629.195_062), (0.96, 733.596_465), (1.0, 758.651_583)] {
+        let mut s = crate::session();
+        let at = |z: f64| json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+        run(&mut s, "sketch.create", at(0.0));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, -0.5], "radius": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", at(14.5));
+        let corners = [[4.5, 0.0], [2.6, 3.5], [-0.6, 4.2], [-2.9, 1.3], [-4.1, -1.9], [-0.6, -2.8], [2.4, -3.1]];
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", at(22.0));
+        run(&mut s, "sketch.circle.center", json!({"center": [-2, 0.2], "radius": 6.8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}]}));
+        run(&mut s, "solid.shell", json!({"faces": [[0.1, 0.1, 0]], "thickness": wall}));
+        let said = run(&mut s, "inspect.measure", json!({}));
+        let body = &said["bodies"][0];
+        let got = body["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 2e-4, "{wall} mm: {got} mm³, not {want}");
+        assert_eq!(body["faces"], 17, "{wall} mm");
+    }
+}
+
+/// #41868: shells 0.74.0 builds, with these volumes, that are refused where the march goes on over the
+/// points where two curves meet: it does so only in a second try, so they build as they did. At the last
+/// one 0.73.0's volumes for walls of 0.98, 1.0008 and 1.02 mm (478.220_819, 486.561_945 and 494.199_285)
+/// lie on one curve: 401.0 mm³ a millimetre between the first two and 397.8 between the others. The
+/// volumes here are 0.74.0's with "Certify geometry" on, as a test runs: with it off, as in the
+/// numbers above, 0.74.0's last volume is 0.000_025 more.
+#[test]
+fn lofts_that_shell_with_the_march_turned_aside_still_do() {
+    let cases = [
+        (
+            (json!([9.7208, 3.3628]), 149.7983),
+            (
+                264.4461,
+                json!([[78.6921, 0.9541], [42.052, 93.8702], [-38.0701, 64.8225], [-73.2376, -3.784], [-54.8056, -88.9277], [61.7562, -69.7222]]),
+            ),
+            (387.485, (json!([6.8824, -19.5486]), 126.7052)),
+            14.2458,
+            3_979_775.607_114,
+            15,
+        ),
+        (
+            (json!([19.5061, 8.4407]), 117.5552),
+            (
+                153.1984,
+                json!([
+                    [96.7346, 5.8247],
+                    [64.2872, 48.4256],
+                    [6.1178, 86.3771],
+                    [-65.8205, 60.5088],
+                    [-89.7727, -4.0286],
+                    [-53.8897, -45.8768],
+                    [-4.8876, -100.7329],
+                    [54.403, -68.7184]
+                ]),
+            ),
+            (239.259, (json!([-14.5533, 1.5096]), 85.5134)),
+            9.9427,
+            1_539_682.167_912,
+            19,
+        ),
+        (
+            (json!([0.118, -0.2086]), 7.343),
+            (
+                10.1043,
+                json!([
+                    [4.5244, -0.2372],
+                    [3.0088, 2.6991],
+                    [0.2175, 3.6704],
+                    [-2.6032, 3.6369],
+                    [-3.5881, -0.275],
+                    [-3.3396, -2.8753],
+                    [0.1976, -5.154],
+                    [3.0772, -2.6793]
+                ]),
+            ),
+            (14.689, (json!([-0.7553, -0.8775]), 5.1758)),
+            1.0008,
+            486.561_920,
+            19,
+        ),
+    ];
+    for ((low, low_radius), (middle_at, middle), (high_at, (high, high_radius)), wall, want, faces) in cases {
+        let mut s = crate::session();
+        let at = |z: f64| json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+        run(&mut s, "sketch.create", at(0.0));
+        run(&mut s, "sketch.circle.center", json!({"center": low, "radius": low_radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", at(middle_at));
+        run(&mut s, "sketch.line", json!({"points": middle, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", at(high_at));
+        run(&mut s, "sketch.circle.center", json!({"center": high, "radius": high_radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}]}));
+        run(&mut s, "solid.shell", json!({"faces": [[0.1, 0.1, 0]], "thickness": wall}));
+        let said = run(&mut s, "inspect.measure", json!({}));
+        let body = &said["bodies"][0];
+        let got = body["volume_mm3"].as_f64().unwrap();
+        assert!((got / want - 1.0).abs() < 1e-8, "{wall} mm: {got} mm³, not {want}");
+        assert_eq!(body["faces"], faces, "{wall} mm");
+    }
+}
+
 /// #39719: a pipe that winds 320 degrees round the Z axis through nine circles, radius 8 to 18,
 /// with both ends open. The inside of the wall is cut by the plane of an end in a curve that runs
 /// once round and meets itself at a corner of the pipe, with a scrap 3e-4 long beside it there. The

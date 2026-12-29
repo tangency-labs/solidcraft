@@ -4703,6 +4703,67 @@ fn a_patterned_round_of_a_hole_rim_rounds_the_other_holes_rim() {
     assert!((v - want).abs() < 1e-3, "{v} {want}");
 }
 
+/// A plate 80 × 90 × 10 with a pocket 20 × 10, 5 deep, one long side at y = -10, and a slot through
+/// it with straight sides 20 long at y = 0 and y = 10 and round ends of radius 5.
+fn plate_with_a_pocket_and_a_slot() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 90, "height": 10, "corner": [-40, -45, 0]}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [-10, -20, 5], "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "through": [15, 5], "end": [10, 10]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [-10, 10]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 10], "through": [-15, 5], "end": [-10, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "cut"}));
+    let v = volume(&mut s);
+    assert!((v - (71000.0 - 10.0 * (200.0 + 25.0 * PI))).abs() < 1e-6, "{v}");
+    s
+}
+
+/// #34783: two copies of one pattern can land on one tangent chain. The blend of the pocket's side
+/// lands on both long sides of the slot: the first copy blends the slot's whole rim, and the second,
+/// whose edge that took, is done.
+///
+/// The rim's section has the area A = 1 - π/4 for a round of 1, with its middle
+/// d = (1/2 - (π/4)(1 - 4/(3π))) / A from the wall, and 1/2 and 1/3 for a chamfer of 1. By Pappus the
+/// rim takes A (40 + 2π (5 + d)): 15.627 and 36.755 mm³.
+#[test]
+fn copies_of_a_blend_on_one_tangent_chain_blend_it_once() {
+    let quarter = PI / 4.0;
+    let round = 1.0 - quarter;
+    let middle = (0.5 - quarter * (1.0 - 4.0 / (3.0 * PI))) / round;
+    for (command, size, area, d) in [("solid.fillet", "radius", round, middle), ("solid.chamfer", "distance", 0.5, 1.0 / 3.0)] {
+        let mut s = plate_with_a_pocket_and_a_slot();
+        run(&mut s, command, json!({"edges": [[0, -10, 10]], size: 1, "tangent_chain": true, "name": "Blend1"}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Blend1"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 10}));
+        let took = before - volume(&mut s);
+        let want = area * (40.0 + 2.0 * PI * (5.0 + d));
+        assert!((took - want).abs() < 1e-3, "{command}: {took} against {want}");
+    }
+}
+
+/// #34783: only an edge an earlier copy took is done. In the same plate a fourth copy lands at
+/// y = 20, where no edge ever was, and is refused by that place. So is a copy
+/// on the slot's far side once a copy of another pattern has taken the rim.
+#[test]
+fn a_copy_of_a_blend_where_no_edge_was_is_refused_after_a_shared_chain() {
+    for (command, size, word) in [("solid.fillet", "radius", "round"), ("solid.chamfer", "distance", "chamfer")] {
+        let mut s = plate_with_a_pocket_and_a_slot();
+        run(&mut s, command, json!({"edges": [[0, -10, 10]], size: 1, "tangent_chain": true, "name": "Blend1"}));
+        let before = volume(&mut s);
+        let pattern = |count: u32, spacing: f64| json!({"features": ["Blend1"], "dir1": [0, 1, 0], "count1": count, "spacing1": spacing});
+        let why = s.execute("solid.pattern.rectangular", &pattern(4, 10.0)).unwrap_err().to_string();
+        assert!(why.contains(&format!("Blend1 has no edge at (0.000, 20.000, 10.000) to {word}")), "{command}: {why}");
+        assert!((volume(&mut s) - before).abs() < 1e-9, "{command}: the part changed");
+        // The slot's rim, taken by another pattern: its copies are not this one's.
+        run(&mut s, "solid.pattern.rectangular", pattern(2, 10.0));
+        let why = s.execute("solid.pattern.rectangular", &pattern(2, 20.0)).unwrap_err().to_string();
+        assert!(why.contains(&format!("Blend1 has no edge at (0.000, 10.000, 10.000) to {word}")), "{command}: {why}");
+    }
+}
+
 /// #37045: a round patterned to a hole whose size was changed takes that hole's rim, which passes
 /// 0.1 from the copied point. The box 40 × 20 × 10 has holes of radius R = 2 and 2.1 through it,
 /// 10 apart: 8000 − (4 + 4.41) × 10π. A round of radius r = 0.5 takes 2π (r² (R + r / 2) −
