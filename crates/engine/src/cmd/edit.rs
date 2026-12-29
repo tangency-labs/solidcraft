@@ -259,7 +259,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "feature: id|name, set: {fields to change, merged into the feature's definition as timeline.inspect returns it, \
          e.g. {\"extent\": {\"distance\": \"30\"}} (extrude), {\"angle\": \"90 deg\"} (revolve); \
          a dotted key names a nested field ({\"plane.distance\": \"8 mm\"} = {\"plane\": {\"distance\": \"8 mm\"}}); \
-         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a hole's `clearance: null` (or a `thread` given) drops its bolt record: a hole that followed a bolt parameter keeps the size it has now, and a recess its screw head sized is cut at its field's size, without the allowance, as taking the head off in Edit Hole does; a size given (`diameter`, `hole.cb_diameter`, `far.cb_diameter`) is the hole's own, even at the text it had; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
+         expressions are text or a number; one with no unit is in the design's unit for a length and in degrees for an angle, as the feature's own command reads it, but a length equal to the saved one stays as saved (a saved one with no unit is in mm); a point's coordinates are in mm; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a hole's `clearance: null` (or a `thread` given) drops its bolt record: a hole that followed a bolt parameter keeps the size it has now, and a recess its screw head sized is cut at its field's size, without the allowance, as taking the head off in Edit Hole does; a size given (`diameter`, `hole.cb_diameter`, `far.cb_diameter`) is the hole's own, even at the text it had; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
          failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
     CommandSpec::new("solid.convert_blend", "Convert Fillet / Chamfer", crate::checked!("solid.convert_blend", convert_blend))
@@ -2325,8 +2325,8 @@ fn number_leaves(set: &Value, before: &Value, path: &mut Vec<Step>, out: &mut Ve
     }
 }
 
-/// Finite numbers given for expression fields become the expression's text (`8` → `"8"`, mm or
-/// degrees by context), as the feature commands take them (`params::expr`). Which fields are
+/// Finite numbers given for expression fields become the expression's text (`8` → `"8"`, read as that
+/// text is), as the feature commands take them (`params::expr`). Which fields are
 /// expressions is what the feature's own walk says: each number is put in as a marker text, and
 /// the markers the feature then shows among its expressions are expression fields. Numbers
 /// anywhere else stay numbers.
@@ -3017,6 +3017,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, invalid_feature_message(&before, set, &e)))?;
     nf.id = f.id;
+    // Before anything reads or changes the sizes: what the edit gives is what was typed.
+    super::features::changed_in_design_units(s, &f.kind, &mut nf.kind);
     // A Coil's sizing record (#31021) says how the dialog sized it. It stays only while it still
     // gives the coil this edit leaves: the record's centre-line height equal to turns times pitch.
     // An edit of either given input (or of the section or diameter an overall height reads)

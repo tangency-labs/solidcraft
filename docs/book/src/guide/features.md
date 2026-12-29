@@ -980,6 +980,9 @@ with their current values. `timeline.edit {feature, set}` merges `set` into that
 reports `recomputed` and `restored`. The feature's type cannot change, and sketch geometry is
 edited with the sketch commands. Expressions are text (`"30"`, `"30 mm"`, `"width / 2"`,
 `"45 deg"`); a bare number is a length in the design's units, or degrees for an angle.
+A definition can be sent back as `timeline.inspect` gave it: a length that is equal to the saved one
+keeps its size, also where it is saved without a unit, which is millimetres. The coordinates of a
+point are millimetres.
 
 ```json
 {"command": "timeline.inspect", "params": {"feature": "Slab"}}
