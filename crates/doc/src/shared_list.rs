@@ -241,6 +241,12 @@ impl<T> SharedSlice<T> {
         (Self::ref_cast(head), Self::ref_cast(tail))
     }
 
+    /// The last item and those before it, as a slice's `split_last` gives them.
+    pub fn split_last(&self) -> Option<(&T, &Self)> {
+        let (last, before) = self.0.split_last()?;
+        Some((last, Self::ref_cast(before)))
+    }
+
     /// The items in runs of `size`, as a slice's `chunks` gives them.
     pub fn chunks(&self, size: usize) -> impl Iterator<Item = &Self> {
         self.0.chunks(size).map(Self::ref_cast)
