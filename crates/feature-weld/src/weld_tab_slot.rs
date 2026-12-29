@@ -200,8 +200,9 @@ impl TabInSlot {
                 free => <[Seg2; 2]>::from(free.split_half()).to_vec(),
             };
             let outline = Loop2 { segs: outline.segs.iter().flat_map(halved).collect() };
-            let segs = solidcraft_kernel::offset_loop(&outline, right)
-                .map_err(|_| SlotRefusal::Invalid("the root gap asked cannot be laid round a tab of this shape: leave it empty for the gap the parts have"))?;
+            let segs = solidcraft_kernel::offset_loop(&outline, right).map_err(|_| {
+                SlotRefusal::Invalid("the root gap asked cannot be laid round a tab of this shape: leave it empty for the gap the parts have")
+            })?;
             Ok(Loop2 { segs: segs.into_iter().flatten().collect() })
         };
         let mut slot = self.clone();
@@ -234,6 +235,37 @@ impl TabInSlot {
             let v = Vec2::new(along(p, self.plane.x), along(p, self.plane.y));
             self.hole.outer.segs.iter().any(|seg| affine::segment_distance(seg, v).is_none_or(|d| d <= OFF_EDGE))
         })
+    }
+
+    /// Whether the tab is round, a disc or a tube, and lies no more than `gap` off a tube round it: `plate`
+    /// is narrower beside it than it is deep, on all four sides.
+    ///
+    /// # Errors
+    /// [`SlotRefusal::Invalid`] where there is no plate beside the tab; the kernel's failure.
+    pub(crate) fn round_in_tube(&self, plate: &Body, gap: f64) -> Result<bool> {
+        let zone = zone()?;
+        let segs = &self.tab.outer.segs;
+        let Some(&Seg2::Arc { center, radius, .. }) = segs.first() else { return Ok(false) };
+        let on_it = |seg: &Seg2| matches!(*seg, Seg2::Arc { center: c, radius: r, .. } if affine::same_circle((center, radius), (c, r), zone));
+        if !segs.iter().all(on_it) {
+            return Ok(false);
+        }
+        let centre = self.world(center);
+        let [_, first] = affine::orthonormal_axes(self.normal, [1.0, 0.0, 0.0])?;
+        for k in 0..4 {
+            let away = affine::apply_point(&affine::rotation([0.0; 3], self.normal, f64::from(k) * FRAC_PI_2)?, first);
+            let (off, wall) = across_from(plate, self.normal, add(centre, scale(away, radius)), away, 10.0 * zone)?;
+            if off > gap || !wall.is_finite() {
+                return Ok(false);
+            }
+            // down through the middle of the wall
+            let over = add(add(centre, scale(away, radius + off + 0.5 * wall)), self.normal);
+            let hits = plate.face_hits_by_ray(over, scale(self.normal, -1.0))?;
+            if !matches!(hits.as_slice(), [top, under, ..] if under.distance - top.distance > wall) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The point `v` of the top plane, in space.
@@ -353,13 +385,7 @@ const OFF_EDGE: f64 = 0.05;
 ///
 /// # Errors
 /// The kernel's failure reading the faces.
-pub fn tab_in_slot_by_edge(
-    edge_part: &Body,
-    edge_faces: &[usize],
-    points: &[Vec3],
-    q: [f64; 3],
-    other: &Body,
-) -> Result<Option<(TabInSlot, bool)>> {
+pub fn tab_in_slot_by_edge(edge_part: &Body, edge_faces: &[usize], points: &[Vec3], q: [f64; 3], other: &Body) -> Result<Option<(TabInSlot, bool)>> {
     let zone = zone()?;
     // (another tab's slot that cannot be read from here does not hide the one clicked)
     let mut failed = None;
@@ -484,10 +510,20 @@ fn run_out(face: Option<EdgeFace>) -> f64 {
 /// One side of the tab's top, in space.
 #[derive(Debug, Clone, Copy)]
 enum Side {
-    Line { a: [f64; 3], b: [f64; 3] },
+    Line {
+        a: [f64; 3],
+        b: [f64; 3],
+    },
     /// From `a` by `turn` (positive) about `axis`, the top's normal (`left`) or back along it.
     /// `bulges`: the centre lies on the tab's side.
-    Arc { a: [f64; 3], centre: [f64; 3], axis: [f64; 3], turn: f64, left: bool, bulges: bool },
+    Arc {
+        a: [f64; 3],
+        centre: [f64; 3],
+        axis: [f64; 3],
+        turn: f64,
+        left: bool,
+        bulges: bool,
+    },
 }
 
 impl Side {

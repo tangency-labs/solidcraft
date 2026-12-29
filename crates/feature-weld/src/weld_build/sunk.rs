@@ -8,21 +8,20 @@
 //! out of its floor on one side by a gap no wider than a fillet bridges ([`let_down`]), the legs grown by it past what parts that
 //! touch may have.
 //!
-//! A branch pushed through a pipe's wall into its bore is the piece of it outside the pipe ([`cut_through`]).
+//! A branch pushed through a pipe's wall into its bore, or through both its walls, is the piece of it outside the pipe
+//! ([`cut_through`]), a post pushed through a flat plate the piece of it over the face clicked ([`pushed_through`]). Where such
+//! a part comes out again it has a joint of its own: the other side, or the one of a second face clicked ([`exits`]).
 //!
-//! Not here: a foot that slopes out of its floor by a wider gap, which the legs would have to grow by, a part that reaches on
-//! deeper below the floor beside or behind the other one, through a flat plate, or through both walls of a pipe.
+//! Not here: a part that reaches on deeper below the floor beside or behind the other one.
 
-use super::{fillet_leg, plate_thickness};
 use solidcraft_geom::PlaneGeom as _;
 use solidcraft_kernel::api::{Plane, Vec3};
-use solidcraft_kernel::{
-    Body, BoolOp, FaceSurface, PointClass, affine, boolean, face_surface, half_space, levels_along_direction, transform_matrix,
-};
+use solidcraft_kernel::{Body, BoolOp, FaceSurface, PointClass, affine, boolean, face_surface, half_space, levels_along_direction, transform_matrix};
 
 use super::{
-    Asking, BuiltWeld, GAP_SLACK, OFF_JOINT, Picked, TOUCH, WeldNotice, arr, beside, boxes_beyond, build_touching, carried, distance_within,
-    fillet_joints, fillet_size, joint_faces, level, on_face, picked, run_length, sunk_under,
+    Asking, BuiltWeld, GAP_SLACK, NO_FAR_CORNER, OFF_JOINT, Picked, TOUCH, WeldBuildRefusal, WeldNotice, arr, beside, boxes_beyond, build_touching,
+    carried, distance, distance_within, fillet_joints, fillet_leg, fillet_size, joint_faces, level, on_face, other_side_added, picked,
+    plate_thickness, run_length, sunk_under, surfaces, through,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, FilletSize};
@@ -53,13 +52,163 @@ struct Sunk {
 /// where none does so, or it does not build: the other builders take the parts as they are. With the start its lengths
 /// chose, on the parts as they are, for the weld to save.
 pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) -> Option<(BuiltWeld, Option<WeldPick>)> {
+    let Some(exits) = exits(s, &round_line(s, parts)?, parts) else { return on_it(s, parts, curved) };
+    let mut laid = exits.iter().map(|asked| on_it(asked, parts, curved));
+    let (mut built, start) = laid.next()??;
+    for more in laid {
+        // (how deep the part reaches in is told once)
+        let more = more.map(|(mut far, _)| {
+            far.notices.retain(|n| !matches!(n, WeldNotice::FilletApart(FilletNotice::Overlap { .. })));
+            far
+        });
+        if s.both_sides {
+            other_side_added(&mut built, more.ok_or(WeldBuildRefusal::Picks(NO_FAR_CORNER)), false);
+        } else {
+            surfaces::add(&mut built, more?);
+        }
+    }
+    Some((built, start))
+}
+
+/// Whether the part the fillet `s` runs round is pushed right through the other one, so that the joint where it comes out is its
+/// other side.
+pub(super) fn comes_out(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let both = WeldSettings { both_sides: true, ..s.clone() };
+    round_line(&both, parts).and_then(|line| exits(&both, &line, parts)).is_some_and(|exits| exits.len() > 1)
+}
+
+/// The picks of the fillet `s` where it runs all around or round a tube; `None` for any other weld.
+fn round_line(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<Picked>> {
     if s.weld_type != "fillet" || s.stretch.is_some() {
         return None;
     }
     let line = picked(s, "line", parts).ok()?;
-    if !s.all_around && !line.iter().any(|p| carried::runs_round(p, parts)) {
+    (s.all_around || line.iter().any(|p| carried::runs_round(p, parts))).then_some(line)
+}
+
+/// The picks on the part pushed through, and the face it comes out of with a place on it.
+type Exit = (Vec<WeldPick>, (usize, P3));
+
+/// The fillet `s` at each place where its part comes out of the other one, where it goes right through that one and more than the
+/// place clicked is asked for: the other side, last, or a second face clicked. `None` for every other weld.
+fn exits(s: &WeldSettings, line: &[Picked], parts: &[(&str, &Body)]) -> Option<Vec<WeldSettings>> {
+    let mut seen: Vec<[usize; 2]> = Vec::new();
+    let pairs = line.iter().flat_map(|wall| line.iter().map(move |seat| (wall, seat)));
+    pairs.filter(|(wall, seat)| wall.part != seat.part).find_map(|(wall, seat)| {
+        let pair = [wall.part, seat.part];
+        if seen.contains(&pair) || line.iter().any(|p| p.edge || !pair.contains(&p.part)) {
+            return None;
+        }
+        seen.push(pair);
+        let seats: Vec<&Picked> = line.iter().filter(|p| p.part == seat.part).collect();
+        if seats.len() < 2 && !s.both_sides && s.side != "other" {
+            return None;
+        }
+        let flat = parts[seat.part].1.planar_face(seat.index).is_some();
+        let found = if flat { flat_exits(s, wall, &seats, parts) } else { round_exits(s, wall, &seats, parts) }?;
+        let asked = found.into_iter().enumerate().map(|(n, (mut picks, (face, on)))| {
+            let mut asked = WeldSettings { both_sides: false, side: "arrow".to_owned(), ..s.clone() };
+            // (z1 stays on the part picked first)
+            let place = if line[0].part == seat.part { 0 } else { picks.len() };
+            picks.insert(place, through::face_pick(parts[seat.part].0, face, on));
+            asked.picks.insert("line".to_owned(), picks);
+            if n > 0 {
+                // (where lengths start is a place on the first one)
+                asked.picks.remove("start");
+            }
+            asked
+        });
+        Some(asked.collect())
+    })
+}
+
+/// [`exits`] out of the flat faces `seats` of a part; the other side of one is the face behind it.
+fn flat_exits(s: &WeldSettings, wall: &Picked, seats: &[&Picked], parts: &[(&str, &Body)]) -> Option<Vec<Exit>> {
+    let (name, body) = parts[wall.part];
+    let first = seats.first()?;
+    let other = parts[first.part].1;
+    let up = |face: usize| other.face_plane_normal(face).ok().flatten().map(|n| n.value);
+    let [low, high] = levels_along_direction(body, first.at?.into(), up(first.index)?.into()).ok()?;
+    if low >= -TOUCH || high <= TOUCH || boolean(body, other, BoolOp::Cut).ok().flatten()?.lumps().ok()?.len() < 2 {
         return None;
     }
+    let behind = |seat: &Picked| -> Option<(usize, P3)> {
+        let down = affine::parallelogram_point([0.0; 3], up(seat.index)?, [0.0; 3], -1.0, 0.0);
+        let hits = other.face_hits_by_ray(seat.at?, down).ok()?;
+        hits.into_iter().find(|h| h.face != seat.index).map(|h| (h.face, h.point))
+    };
+    let mut found: Vec<(usize, P3)> = Vec::new();
+    for seat in seats.iter().filter(|seat| other.planar_face(seat.index).is_some()) {
+        let near = if s.both_sides || s.side != "other" { Some((seat.index, seat.at?)) } else { None };
+        let far = if s.both_sides || s.side == "other" { behind(seat) } else { None };
+        for at in near.into_iter().chain(far) {
+            if !found.iter().any(|(face, _)| *face == at.0) {
+                found.push(at);
+            }
+        }
+    }
+    let walls: Vec<WeldPick> = s.picks.get("line")?.iter().filter(|p| p.body.as_deref() == Some(name)).cloned().collect();
+    (found.len() > 1 || (s.side == "other" && !found.is_empty())).then(|| found.into_iter().map(|at| (walls.clone(), at)).collect())
+}
+
+/// [`exits`] out of the curved face `seats` name, a pipe's: that face is the same where the branch comes out on the far side.
+fn round_exits(s: &WeldSettings, wall: &Picked, seats: &[&Picked], parts: &[(&str, &Body)]) -> Option<Vec<Exit>> {
+    let (name, body) = parts[wall.part];
+    let first = seats.first()?;
+    let other = parts[first.part].1;
+    if boxes_beyond(body, other, 0.0) {
+        return None;
+    }
+    let on_skin = |p: &Vec3| on_face(other, first.index, arr(*p), TOUCH).is_some();
+    let stands = |piece: &Body| piece.edge_faces_and_points().iter().any(|(_, points)| !points.is_empty() && points.iter().all(on_skin));
+    let pieces: Vec<Body> = boolean(body, other, BoolOp::Cut).ok().flatten()?.lumps().ok()?.into_iter().filter(stands).collect();
+    if pieces.len() < 2 {
+        return None;
+    }
+    let nearest = |q: P3| (0..pieces.len()).min_by(|&a, &b| distance(&pieces[a], q).total_cmp(&distance(&pieces[b], q)));
+    let mut found: Vec<(usize, P3)> = Vec::new();
+    for seat in seats.iter().filter(|seat| seat.index == first.index) {
+        // (one click on the pipe: the branch's own tells which end is meant)
+        let own = nearest(if seats.len() > 1 { seat.at? } else { wall.at? })?;
+        let near = if s.both_sides || s.side != "other" { Some(own) } else { None };
+        let far = if s.both_sides || s.side == "other" { (0..pieces.len()).find(|n| *n != own) } else { None };
+        for n in near.into_iter().chain(far) {
+            if !found.iter().any(|(had, _)| *had == n) {
+                found.push((n, seat.at?));
+            }
+        }
+    }
+    if found.len() < 2 && s.side != "other" {
+        return None;
+    }
+    let exit = |(n, on): (usize, P3)| Some((vec![through::face_pick(name, wall.index, moved(wall, body, &pieces[n])?)], (first.index, on)));
+    found.into_iter().map(exit).collect()
+}
+
+/// The click `wall` on a face of `body`, moved along that face onto `piece` of it.
+fn moved(wall: &Picked, body: &Body, piece: &Body) -> Option<P3> {
+    let clicked = wall.at?;
+    if distance_within(piece, clicked, TOUCH) <= TOUCH {
+        return Some(clicked);
+    }
+    let there = if let Some(FaceSurface::Cylinder { axis, .. }) = face_surface(body, wall.index) {
+        let (axis, bounds) = (arr(axis.vec()), piece.exact_bounds().ok()?);
+        let middle = affine::parallelogram_point([0.0; 3], bounds.min.into(), bounds.max.into(), 0.5, 0.5);
+        affine::parallelogram_point(clicked, axis, [0.0; 3], affine::distance_along(clicked, axis, middle), 0.0)
+    } else {
+        // (the middle of its edges on that face)
+        let edges = piece.edge_faces_and_points();
+        let points = edges.iter().flat_map(|(_, points)| points).map(|p| arr(*p));
+        let on: Vec<P3> = points.filter(|p| on_face(body, wall.index, *p, GAP_SLACK).is_some()).collect();
+        let share = 1.0 / on.len() as f64;
+        on.iter().fold([0.0; 3], |sum, p| affine::parallelogram_point(sum, *p, [0.0; 3], share, 0.0))
+    };
+    (distance_within(piece, there, TOUCH) <= TOUCH).then_some(there)
+}
+
+/// [`around`] at the one place clicked.
+fn on_it(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) -> Option<(BuiltWeld, Option<WeldPick>)> {
+    let line = round_line(s, parts)?;
     // (a joint down the other part's side shorter than the bead's own leg has no bead of its own)
     let least = match fillet_size(s).ok()? {
         FilletSize::Throat(a) => a,
@@ -116,8 +265,8 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) ->
 }
 
 /// The part that stands inside the curved face of another among the faces picked, how deep, and what is left of it outside that
-/// part: its foot then follows the curved face. `None` where none does with a whole edge of its foot, or where the rest is in
-/// pieces (through a pipe's wall).
+/// part: its foot then follows the curved face. Where the rest is in pieces, it goes on through a pipe's wall ([`cut_through`]).
+/// `None` where none does with a whole edge of its foot.
 fn cut_round(line: &[Picked], parts: &[(&str, &Body)]) -> Option<(usize, f64, Body)> {
     let faces = || line.iter().filter(|p| !p.edge);
     let pairs = faces().flat_map(|wall| faces().map(move |seat| (wall, seat)));
@@ -141,12 +290,13 @@ fn cut_round(line: &[Picked], parts: &[(&str, &Body)]) -> Option<(usize, f64, Bo
             return None;
         }
         let rest = boolean(body, other, BoolOp::Cut).ok().flatten()?;
-        (rest.lumps().ok()?.len() <= 1).then_some((wall.part, by, rest))
+        if rest.lumps().ok()?.len() > 1 { cut_through(wall, seat, parts) } else { Some((wall.part, by, rest)) }
     })
 }
 
-/// The part of the face `wall` where it goes on through the wall of a pipe, under whose curved face `seat` a whole edge of it lies,
-/// how deep, and the piece of it outside that holds the click. `None` where the pipe does not cut it in two, as with a hole for it.
+/// The part of the face `wall` where it goes on through the wall of a pipe, under whose curved face `seat` a whole edge of it lies, or
+/// out through the far wall too, how deep, and the piece of it outside that holds the click. `None` where the pipe does not cut it in
+/// two, as with a hole for it.
 fn cut_through(wall: &Picked, seat: &Picked, parts: &[(&str, &Body)]) -> Option<(usize, f64, Body)> {
     let (body, other, clicked) = (parts[wall.part].1, parts[seat.part].1, wall.at?);
     let bounds = other.exact_bounds().ok()?;
@@ -156,14 +306,42 @@ fn cut_through(wall: &Picked, seat: &Picked, parts: &[(&str, &Body)]) -> Option<
         Some(-affine::distance_along(on, up, arr(*p))).filter(|by| *by > GAP_SLACK)
     };
     let edges = body.edge_faces_and_points();
-    let own = edges.iter().filter(|(faces, _)| faces.contains(&(wall.index as u32)));
-    let by = own.filter_map(|(_, points)| points.iter().map(&under).collect::<Option<Vec<f64>>>()?.into_iter().reduce(f64::max)).reduce(f64::max)?;
+    let own = || edges.iter().filter(|(faces, _)| faces.contains(&(wall.index as u32))).map(|(_, points)| points.as_slice());
+    let deepest = |points: &[Vec3], depth: &dyn Fn(&Vec3) -> Option<f64>| -> Option<f64> {
+        points.iter().map(depth).collect::<Option<Vec<f64>>>()?.into_iter().reduce(f64::max)
+    };
+    // (straight down from the face over that place, of an edge the wall runs to through the pipe)
+    let (on, up) = on_face(other, seat.index, clicked, far)?;
+    let [low, _] = levels_along_direction(other, on.into(), up.into()).ok()?;
+    let down = |p: &Vec3| Some(-affine::distance_along(on, up, arr(*p))).filter(|by| *by > GAP_SLACK);
+    let reached = |points: &[Vec3]| -> bool {
+        let long = |p: &P3| run_length([clicked, *p]);
+        let Some(end) = points.iter().map(|p| arr(*p)).min_by(|a, b| long(a).total_cmp(&long(b))) else { return false };
+        let way = affine::parallelogram_point(end, clicked, [0.0; 3], -1.0, 0.0);
+        other.face_hits_by_ray(clicked, way).is_ok_and(|hits| hits.iter().any(|h| long(&h.point) < long(&end) - TOUCH))
+    };
+    let past = own().filter_map(|points| deepest(points, &down).filter(|_| reached(points))).reduce(f64::max);
+    // (past the pipe's middle the skin nearest the end is the far one)
+    let by = match (own().filter_map(|points| deepest(points, &under)).reduce(f64::max), past) {
+        (Some(by), past) if past.is_none_or(|past| past <= -0.5 * low) => by,
+        (_, past) => past?.min(-low),
+    };
     let pieces = boolean(body, other, BoolOp::Cut).ok().flatten()?.lumps().ok()?;
     if pieces.len() < 2 {
         return None;
     }
     let outside = pieces.into_iter().find(|piece| distance_within(piece, clicked, TOUCH) <= TOUCH)?;
     Some((wall.part, by, outside))
+}
+
+/// The part `body` of `sunk` where it goes right through the part `other` or ends in its far face, with no hole for it: how deep it
+/// reaches into that one's metal, and the piece of it that is left on the floor. `None` where none is left standing on it, as with a hole.
+fn pushed_through(body: &Body, other: &Body, sunk: &Sunk) -> Option<(f64, Body)> {
+    let levels = |of: &Body| levels_along_direction(of, sunk.floor.into(), sunk.up.into()).ok();
+    let pieces = boolean(body, other, BoolOp::Cut).ok().flatten()?.lumps().ok()?;
+    let over = pieces.into_iter().find(|piece| levels(piece).is_some_and(|[low, high]| low.abs() <= GAP_SLACK && high > TOUCH))?;
+    let [low, _] = levels(&boolean(body, other, BoolOp::Intersect).ok().flatten()?)?;
+    Some((-low, over))
 }
 
 /// The part that stands inside the other one at the joint `pick`, and what is left of it over that one's face. `None`
@@ -193,7 +371,10 @@ fn cut_level(pick: &FilletPick, parts: &[(&str, &Body)], least: f64, shut: f64) 
             feet.iter().filter(|(_, [low, high])| *low < -GAP_SLACK && *high > GAP_SLACK).map(|&(f, [_, high])| (f, high)).collect();
         let stands_in = |side: usize| sunk_under((sunk.part, side), (sunk.under, face), parts).is_some();
         match sloping[..] {
-            [] if sunk.by > TOUCH && !stands_in(side) => return None,
+            [] if sunk.by > TOUCH && !stands_in(side) => {
+                let (by, rest) = pushed_through(body, parts[sunk.under].1, &sunk)?;
+                return Some((Sunk { by, ..sunk }, rest));
+            }
             [] => {}
             // (the side clicked may be the one over the gap)
             [(foot, gap)] if sunk.by <= least && gap <= shut + GAP_SLACK => {

@@ -92,9 +92,8 @@ fn tells_gap(n: &WeldNotice) -> bool {
 /// only where no notice gives the places.
 pub fn in_words(notices: &[WeldNotice]) -> Vec<String> {
     let placed = notices.iter().any(by_place);
-    let hole = |n: &WeldNotice| {
-        matches!(n, WeldNotice::HoleUnderToe { .. } | WeldNotice::Fillet(crate::weld_fillet::FilletNotice::HoleUnderToe { .. }))
-    };
+    let hole =
+        |n: &WeldNotice| matches!(n, WeldNotice::HoleUnderToe { .. } | WeldNotice::Fillet(crate::weld_fillet::FilletNotice::HoleUnderToe { .. }));
     notices.iter().filter(|n| !(placed && hole(n))).map(ToString::to_string).filter(|text| !text.is_empty()).collect()
 }
 
@@ -229,7 +228,9 @@ fn hanging(bead: &Body, bodies: &[&Body], deep: f64, bridged: bool) -> Vec<Spot>
     let asked: Vec<P3> = middles.iter().filter_map(|&(k, at, ..)| Some(drawn.get(k)?.skin.at(at))).collect();
     let air = in_air(&beside, &asked);
     let open = middles.iter().zip(air).filter(|(_, air)| *air).filter_map(|(&(k, at, way, _), _)| Some((drawn.get(k)?, at, way)));
-    open.filter_map(|(on, at, way)| {
+    let open: Vec<(&Drawn, [f64; 2], [f64; 2])> = open.collect();
+    // (each place asks the bead and the parts several times, by itself: side by side, told in the same order)
+    let told = map_on_threads(&open, 16, |&(on, at, way)| {
         if edges.get(on.edge).is_some_and(|(faces, _)| at_end(bead, faces, &on.skin, at)) {
             return None;
         }
@@ -257,8 +258,8 @@ fn hanging(bead: &Body, bodies: &[&Body], deep: f64, bridged: bool) -> Vec<Spot>
         let open = if root || long <= BESIDE { None } else { whole() }?;
         let own = runs_through(bead, &on.skin, at, inward, Some(open), deep) || (bridged && in_gap(&beside, &asked, &spot));
         (!own).then_some(spot)
-    })
-    .collect()
+    });
+    told.into_iter().flatten().flatten().collect()
 }
 
 /// Whether the edge between `faces` of `bead`, at the place `at` on `skin`, is one of a square end's and not of a toe: the

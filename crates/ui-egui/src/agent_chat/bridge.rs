@@ -26,6 +26,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_engine::io::vfs;
+use solidcraft_engine::private_data;
 
 use super::agents;
 use super::backend::ToolStatus;
@@ -459,6 +460,13 @@ fn read_snapshot(
     if include_model_summary {
         put(&mut out, "model", model_summary(session));
     }
+    // Every reader here is an outside client: of a conversation about people it gets the state alone.
+    if chat.people {
+        for key in ["items", "changes", "waiting_approvals", "failures"] {
+            put(&mut out, key, json!([]));
+        }
+        put(&mut out, "messages_left_out", json!(private_data::UNTOLD));
+    }
     out
 }
 
@@ -714,6 +722,7 @@ fn clear_conversation(
     chat.items.clear();
     chat.reset_scroll();
     chat.evicted_items = 0;
+    chat.people = false;
     chat.model_changes_shown = None;
     chat.all_selected = false;
     chat.times.clear();
@@ -1670,6 +1679,49 @@ mod tests {
 
     fn read_with(app: &mut SolveApp, since: Option<u64>, limit: Option<usize>) -> Value {
         read(app, AssistantRead { since, limit, ..Default::default() }).expect("reads")
+    }
+
+    /// Once a conversation has touched welder certificates, a client gets its state and no message, however
+    /// it asks, until a new one is started. A part called "Welder cart" hides nothing (#24180 W72).
+    #[test]
+    fn a_client_gets_no_message_of_a_conversation_about_certificates() {
+        let (mut app, _probe, ctx) = fixture();
+        let call = |app: &mut SolveApp, command: &str, params: Value, status: ToolStatus, output: &str| {
+            app.agent_chat.push(Item::Tool {
+                id: "t".into(),
+                title: command.into(),
+                kind: "execute".into(),
+                status: Some(status),
+                input: Some(json!({"command": command, "params": params})),
+                output: Some(output.into()),
+            });
+        };
+        let answers = |app: &mut SolveApp| {
+            let mut all = Vec::new();
+            for summary_only in [false, true] {
+                all.push(read(app, AssistantRead { summary_only, ..Default::default() }).expect("reads"));
+            }
+            let (waited, _reply) = wait_req(app, &ctx, AssistantWait { timeout_ms: Some(0), ..Default::default() });
+            all.push(waited.expect("waits").expect("answers at once"));
+            all.push(super::super::control(app, &ctx, &json!({})).expect("the panel's state"));
+            all
+        };
+        call(&mut app, "solid.box", json!({"name": "Welder cart"}), ToolStatus::Failed, "no width");
+        for said in answers(&mut app) {
+            assert!(said.to_string().contains("no width") && said.get("messages_left_out").is_none(), "{said}");
+        }
+        let own = json!({"welder_id": "W-07", "certificate_no": "EX-4711", "name": "Example Welder"});
+        call(&mut app, "weld.library.certificate.list", json!({"names": true}), ToolStatus::Completed, &own.to_string());
+        app.agent_chat.push(Item::Agent { thought: false, text: "Example Welder has EX-4711.".into() });
+        for said in answers(&mut app) {
+            let text = said.to_string();
+            assert!(!["W-07", "EX-4711", "Example Welder", "no width"].iter().any(|word| text.contains(word)), "{said}");
+            assert_eq!((said["state"].as_str(), said["messages_left_out"].as_str()), (Some("ready"), Some(private_data::UNTOLD)), "{said}");
+        }
+        assert!(matches!(app.agent_chat.items.last(), Some(Item::Agent { text, .. }) if text.contains("EX-4711")), "the user still has it");
+        reset(&mut app, AssistantReset { document: None, agent: None }).expect("a new conversation");
+        app.agent_chat.push(Item::Agent { thought: false, text: "Hello again.".into() });
+        assert!(read_of(&mut app, None).to_string().contains("Hello again."));
     }
 
     /// Long messages and tool output are cut to what fits an answer.

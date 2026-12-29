@@ -53,12 +53,12 @@
 //!
 //! A traced intersection curve no profile takes (`curve_pieces` refuses it).
 
-use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use cad_values::Plane;
 use solidcraft_geom::PlaneGeom;
+use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::api::{Loop2, Plane as Frame, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::curves;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
@@ -133,11 +133,8 @@ impl TackRefusal {
 
     /// The refusal with its tack counted on from the `before` tacks of the joints laid before.
     pub(crate) fn counted_on(mut self, before: usize) -> Self {
-        if let Self::NoNormal { tack }
-        | Self::OffSection { tack }
-        | Self::GapUnsettled { tack }
-        | Self::Buried { tack }
-        | Self::Gap { tack, .. } = &mut self
+        if let Self::NoNormal { tack } | Self::OffSection { tack } | Self::GapUnsettled { tack } | Self::Buried { tack } | Self::Gap { tack, .. } =
+            &mut self
         {
             *tack += before;
         }
@@ -445,18 +442,19 @@ pub fn tack_spans(length: f64, placement: &TackPlacement) -> Result<(Vec<[f64; 2
 pub(crate) type LaidTacks = (Vec<[f64; 2]>, Vec<TackNotice>);
 
 /// Where tacks of `length` at `points` lie along `paths` (a floating weld's, W89): for each path the
-/// tacks of the points nearest it, in the points' order. A tack runs on past an end of the paths that `on` names.
+/// tacks of the points nearest it, in the points' order. `on`: whether a tack runs on past the start and the end of
+/// each path, else it is cut there (none told: all are).
 ///
 /// # Errors
 /// As [`tack_weld`]'s for its path and its points.
-pub(crate) fn point_spans(paths: &[Vec<Curve>], on: &[bool], length: f64, points: &[[f64; 3]]) -> Result<Vec<LaidTacks>> {
+pub(crate) fn point_spans(paths: &[Vec<Curve>], on: &[[bool; 2]], length: f64, points: &[[f64; 3]]) -> Result<Vec<LaidTacks>> {
     let tol = profiles::zone_tolerance()?;
     let paths = paths.iter().map(|path| Path::new(path, tol)).collect::<Result<Vec<_>>>()?;
     at_points(&paths, on, length, points, tol)
 }
 
 /// [`point_spans`] on `paths` already laid out. A path that closes has no end to cut a tack at.
-fn at_points(paths: &[Path], on: &[bool], l: f64, points: &[[f64; 3]], tol: f64) -> Result<Vec<LaidTacks>> {
+fn at_points(paths: &[Path], on: &[[bool; 2]], l: f64, points: &[[f64; 3]], tol: f64) -> Result<Vec<LaidTacks>> {
     if points.is_empty() || points.len() > MAX_TACKS || !(l.is_finite() && l > 0.0) {
         return bad("tacks at no points or too many, or a tack length that is not finite and positive");
     }
@@ -484,8 +482,12 @@ fn at_points(paths: &[Path], on: &[bool], l: f64, points: &[[f64; 3]], tol: f64)
     }
     let mut out = Vec::with_capacity(paths.len());
     for (k, (path, (spans, moved))) in paths.iter().zip(placed).enumerate() {
-        let past = if on.get(k) == Some(&true) || path.closed(tol)? { l } else { 0.0 };
-        let (spans, mut told) = clip([-past, path.length + past], spans);
+        let closed = path.closed(tol)?;
+        let [before, after] = on.get(k).copied().unwrap_or_default().map(|on| if on || closed { l } else { 0.0 });
+        let (mut spans, mut told) = clip([-before, path.length + after], spans);
+        if closed {
+            told.extend(cut_to_ring(&mut spans, path.length));
+        }
         told.extend(moved);
         out.push((spans, told));
     }

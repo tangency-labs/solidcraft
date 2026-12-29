@@ -1,5 +1,7 @@
 # The destructive confirmation lists affected features in its own modal.
 dialogs.rs::show 2
+# A separate naming modal edits the library entry.
+dialogs_weld/presets.rs::name_prompt 3
 # Joint glyphs are drawn in the model viewport.
 dialogs_assembly.rs::joint_glyphs 1
 # Joint history uses the workspace navigation tree.

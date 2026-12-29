@@ -20,6 +20,7 @@ use super::{
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_joints::{GapLimit, max_gap};
 use crate::weld_plug::inner_point;
+use crate::weld_surfacing::whole_face;
 use crate::weld_tolerance::Family;
 
 const IN_LENGTHS: WeldBuildRefusal = WeldBuildRefusal::NotBuiltYet(
@@ -54,16 +55,133 @@ struct Root {
     length: f64,
 }
 
+impl Root {
+    fn ends_at(&self, p: [f64; 3]) -> bool {
+        self.ends.iter().any(|&q| run_length([p, q]) <= TOUCH)
+    }
+}
+
+/// An edge of the foot carried on that goes straight down a side of the other part.
+struct Step {
+    top: [f64; 3],
+    bottom: [f64; 3],
+    /// That side, where it is flat.
+    side: Option<usize>,
+}
+
+/// Whether `from`, one of the lower roots `open`, lies on a lower level of the other part, which the foot goes on
+/// over: all the `steps` that lead down to it, and to the roots it runs on into, go down one flat side. Between two
+/// sides it is the floor of a slot or a notch, however shallow, and in a round one that of a hole: an opening in
+/// the joint, where the bead stops and starts again (AlexanderMech, 24 Dec 2026).
+fn one_level(from: &Root, open: &[Root], steps: &[Step]) -> bool {
+    let mut level = vec![from];
+    let mut next = 0;
+    while let Some(&one) = level.get(next) {
+        let more: Vec<&Root> = open.iter().filter(|r| r.ends.iter().any(|&p| one.ends_at(p)) && !level.iter().any(|l| l.edge == r.edge)).collect();
+        level.extend(more);
+        next += 1;
+    }
+    let mut sides = steps.iter().filter(|step| level.iter().any(|r| r.ends_at(step.bottom))).map(|step| step.side);
+    let first = sides.next().flatten();
+    first.is_some() && sides.all(|side| side == first)
+}
+
 /// The fillet `s` round such a foot. `None` for every other joint.
 pub(super) fn fillet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<BuiltWeld>> {
     if s.weld_type != "fillet" {
         return None;
     }
-    let foot = foot(&picked(s, "line", parts).ok()?, parts, s.all_around, TOUCH)?;
+    on_foot(s, parts, &foot(&picked(s, "line", parts).ok()?, parts, s.all_around, TOUCH)?)
+}
+
+/// The fillet `s` round a foot that opens past what a fillet may bridge (`limit` mm) along part of its rim, laid as
+/// far as that limit: a round post leaning on its plate, a branch cut to fit its run and standing wedged on it
+/// (AlexanderMech, 22 Dec: "stop at the iso limit"). `None` for every other joint.
+pub(super) fn to_the_limit(s: &WeldSettings, parts: &[(&str, &Body)], limit: f64) -> Option<Result<BuiltWeld>> {
+    if s.weld_type != "fillet" {
+        return None;
+    }
+    let line = picked(s, "line", parts).ok()?;
+    let foot = coped(s, &line, parts).or_else(|| foot(&line, parts, s.all_around, limit))?;
+    if foot.others.is_empty() && s.side == "other" && !s.both_sides {
+        return Some(Err(WeldBuildRefusal::Picks(NO_INSIDE)));
+    }
+    on_foot(s, parts, &foot)
+}
+
+/// [`super::no_other_side`] of such a foot that is cut to fit the part under it. `None` for every other joint.
+pub(super) fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Option<&'static str>> {
+    let foot = coped(s, &picked(s, "line", parts).ok()?, parts)?;
+    Some(foot.others.is_empty().then_some(NO_INSIDE))
+}
+
+/// The foot picked in `line`, round or square, that is cut to fit the part under it.
+fn coped(s: &WeldSettings, line: &[Picked], parts: &[(&str, &Body)]) -> Option<Foot> {
+    let ([part, floor], own, inside, down) = carried::curved_foot(s, parts)?;
+    let body = parts[part].1;
+    let faces: Vec<u32> = own.iter().filter_map(|&f| u32::try_from(f).ok()).collect();
+    let edges = body.edge_faces_and_points();
+    // each edge of the foot, and the wall over it
+    let mut rim: Vec<(usize, usize)> = Vec::new();
+    for (e, (fs, _)) in edges.iter().enumerate() {
+        if let (true, Some(&wall)) = (fs.iter().any(|f| faces.contains(f)), fs.iter().find(|f| !faces.contains(f))) {
+            rim.push((e, wall as usize));
+        }
+    }
+    let square = rim.iter().any(|&(_, wall)| body.planar_face(wall).is_some());
+    let picks_it = |e: usize, wall: usize| line.iter().any(|p| p.part == part && if p.edge { p.index == e } else { p.index == wall });
+    let mut walls: Vec<usize> = rim.iter().filter(|&&(e, wall)| picks_it(e, wall)).flat_map(|&(_, wall)| whole_face(body, wall)).collect();
+    walls.sort_unstable();
+    walls.dedup();
+    if walls.is_empty() {
+        return None;
+    }
+    // (all around a square foot: every wall its rim runs on into, not those of its hollow)
+    let run_on = |walls: &mut Vec<usize>| {
+        let ends = |e: usize| edges[e].1.first().zip(edges[e].1.last()).map(|(a, b)| [arr(*a), arr(*b)]);
+        let meet = |a: usize, b: usize| ends(a).zip(ends(b)).is_some_and(|(a, b)| a.iter().any(|&p| b.iter().any(|&q| run_length([p, q]) <= TOUCH)));
+        let next = |walls: &[usize]| {
+            let beside = |e: usize| rim.iter().any(|&(own, wall)| walls.contains(&wall) && meet(e, own));
+            rim.iter().find(|&&(e, wall)| !walls.contains(&wall) && beside(e)).map(|&(_, wall)| wall)
+        };
+        while let Some(wall) = next(walls) {
+            walls.push(wall);
+        }
+    };
+    if square && s.all_around {
+        run_on(&mut walls);
+    }
+    let mut others: Vec<usize> = if square {
+        // straight in through the wall, as on any standing part: its hollow's wall, or a solid one's far wall
+        let behind = |&wall: &usize| {
+            let out = body.face_plane_normal(wall).ok().flatten()?.value;
+            let from = vsub(inner_point(body, wall)?, vscale(out, 0.01));
+            let hits = body.face_hits_by_ray(from, vscale(out, -1.0)).ok()?;
+            // (low on the wall the saddle under a solid one lies in the way: past it)
+            let over_rim = |face: usize| rim.iter().any(|&(_, own)| own == face);
+            let far = hits.iter().filter(|hit| hit.distance > 0.01 && over_rim(hit.face));
+            let far = far.min_by(|a, b| a.distance.total_cmp(&b.distance))?.face;
+            (!walls.contains(&far)).then_some(far)
+        };
+        let mut far: Vec<usize> = walls.iter().filter_map(behind).collect();
+        if s.all_around {
+            run_on(&mut far);
+        }
+        far
+    } else {
+        rim.iter().map(|&(_, wall)| wall).filter(|wall| !walls.contains(wall)).collect()
+    };
+    others.sort_unstable();
+    others.dedup();
+    Some(Foot { part, floor, faces, inside, level: None, down, walls, others })
+}
+
+/// The fillet `s` round `foot`.
+fn on_foot(s: &WeldSettings, parts: &[(&str, &Body)], foot: &Foot) -> Option<Result<BuiltWeld>> {
     let thickness = [foot.part, foot.floor].iter().filter_map(|&i| plate_thickness(parts[i].1)).reduce(f64::min);
     let limit = max_gap(s, thickness)?;
-    let reached = carried_on(&foot, parts, limit.mm)?;
-    let side = |walls: &[usize]| laid(s, parts, &foot, &reached, walls, (&limit, thickness));
+    let reached = carried_on(foot, parts, limit.mm)?;
+    let side = |walls: &[usize]| laid(s, parts, foot, &reached, walls, (&limit, thickness));
     if !s.both_sides && s.side == "other" {
         return if foot.others.is_empty() { None } else { side(&foot.others) };
     }
@@ -93,9 +211,8 @@ fn foot(line: &[Picked], parts: &[(&str, &Body)], around: bool, near: f64) -> Op
             [f, g] if flat(g) && !flat(f) => Some((g as usize, f as usize)),
             _ => None,
         };
-        let floors: Vec<usize> = (0..parts.len())
-            .filter(|&b| b != part && (named.len() == 1 || named.contains(&b)) && !boxes_beyond(body, parts[b].1, near))
-            .collect();
+        let floors: Vec<usize> =
+            (0..parts.len()).filter(|&b| b != part && (named.len() == 1 || named.contains(&b)) && !boxes_beyond(body, parts[b].1, near)).collect();
         let mut found: Option<(usize, usize)> = None;
         let mut walls: Vec<usize> = Vec::new();
         for (e, (fs, pts)) in edges.iter().enumerate() {
@@ -158,7 +275,7 @@ fn roots(foot: &Foot, parts: &[(&str, &Body)], reached: &Body, walls: &[usize], 
     // (a wall with no point would have no bead, untold: none of them then)
     let on: Vec<[f64; 3]> = walls.iter().map(|&w| inner_point(body, w)).collect::<Option<_>>()?;
     let walls: Vec<usize> = on.into_iter().filter_map(|q| reached.face_within(q.into(), TOUCH).ok().flatten()).collect();
-    let mut open: Vec<Root> = Vec::new();
+    let (mut open, mut steps): (Vec<Root>, Vec<Step>) = (Vec::new(), Vec::new());
     for (edge, (fs, pts)) in reached.edge_faces_and_points().iter().enumerate() {
         let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else { continue };
         if !fs.iter().any(|&f| walls.contains(&(f as usize))) {
@@ -174,22 +291,30 @@ fn roots(foot: &Foot, parts: &[(&str, &Body)], reached: &Body, walls: &[usize], 
         if ![first, at, last].into_iter().all(|p| distance_within(floor, arr(p), TOUCH) <= TOUCH) {
             continue;
         }
-        let length = seen_length(pts, foot.down);
+        let (length, ends) = (seen_length(pts, foot.down), [arr(first), arr(last)]);
         // (straight down: the side of a slot or the other part's own end. That part stops there, it does not
         // fall away, and so does the bead: W301, W360)
         if most - least > TOUCH && length <= TOUCH {
+            let [top, bottom] = if under(&first) <= under(&last) { ends } else { [ends[1], ends[0]] };
+            let side = floor.face_within(at, TOUCH).ok().flatten().filter(|&f| floor.planar_face(f).is_some());
+            steps.push(Step { top, bottom, side });
             continue;
         }
-        open.push(Root { edge, at: arr(at), ends: [arr(first), arr(last)], gap: most, length });
+        open.push(Root { edge, at: arr(at), ends, gap: most, length });
     }
     let (mut kept, mut open): (Vec<Root>, Vec<Root>) = open.into_iter().partition(|r| r.gap <= TOUCH);
     // (a leaning or wedged foot touches at one place at most, so none of its edges lies on the other part: what is within
     // reach is the joint)
-    if kept.is_empty() {
+    if kept.is_empty() && steps.is_empty() {
         kept.append(&mut open);
     }
-    let meet = |a: &Root, b: &Root| a.ends.iter().any(|&p| b.ends.iter().any(|&q| run_length([p, q]) <= TOUCH));
-    while let Some(i) = open.iter().position(|r| kept.iter().any(|k| meet(k, r))) {
+    let runs_on = |kept: &[Root], r: &Root| kept.iter().any(|k| k.ends.iter().any(|&p| r.ends_at(p)));
+    // (down a step no higher than the gap a fillet bridges the foot goes on along the lower level, and so does
+    // the bead, a piece on each: a step higher than that has no root at its bottom, W567)
+    let steps_down = |kept: &[Root], open: &[Root], r: &Root| {
+        steps.iter().any(|step| r.ends_at(step.bottom) && kept.iter().any(|k| k.ends_at(step.top))) && one_level(r, open, &steps)
+    };
+    while let Some(i) = open.iter().position(|r| runs_on(&kept, r)).or_else(|| open.iter().position(|r| steps_down(&kept, &open, r))) {
         kept.push(open.swap_remove(i));
     }
     kept.iter().any(|r| r.gap > TOUCH).then_some(kept)
@@ -197,7 +322,7 @@ fn roots(foot: &Foot, parts: &[(&str, &Body)], reached: &Body, walls: &[usize], 
 
 /// Whether the legs of `s` grow by the gap under them, as across every gap past the standard's silent band.
 /// Not where the bead `stops` at an ISO document's limit: it keeps the size asked there (AlexanderMech, 22 Dec
-/// 2026). AWS D1.1:2000 5.22.1 asks the larger leg for every opening past 1.6 mm.
+/// 2026). AWS D1.1:2000 5.22.1 asks the larger leg for every opening past 1/16 in [2 mm].
 pub(crate) fn grows(s: &WeldSettings, stops: bool) -> bool {
     !stops || Family::of(&s.symbol_standard) == Family::Aws
 }

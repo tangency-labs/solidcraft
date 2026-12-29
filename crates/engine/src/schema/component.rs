@@ -2046,6 +2046,12 @@ wraps_keys!(CopyParams, CopyKeys, "CopyParams");
 pub struct CopyResult {
     /// The new placement, by id.
     pub occurrence: u64,
+    /// The welds made along with it, by number: those wholly between its parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub welds: Vec<String>,
+    /// What was told while those welds were built, and each one left out with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weld_notes: Vec<String>,
     /// The component it places, by id.
     pub component: u64,
     /// When a Combine had used up a body of the part, tools not kept: the new placement places a
@@ -2156,6 +2162,12 @@ pub struct PasteNewResult {
     /// What was left behind or kept pointing outside the copy: links to bodies, sketches, planes,
     /// parameters and features outside it, and joints and motion across its boundary.
     pub notices: Vec<String>,
+    /// The welds made along with it, by number: those wholly between its parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub welds: Vec<String>,
+    /// What was told while those welds were built, and each one left out with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weld_notes: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2809,6 +2821,10 @@ pub struct MirrorComponentsResult {
     /// when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub independent: Vec<IndependentPlacement>,
+    /// The welds made along with it, by number: those wholly between its parts.
+    pub welds: Vec<String>,
+    /// What was told while those welds were built, and each one left out with why.
+    pub weld_notes: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

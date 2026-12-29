@@ -16,12 +16,12 @@ use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use super::{
-    BuiltWeld, END_FIT, Result, StraightCorner, TOUCH, WeldBuildRefusal, WeldNotice, arr, direct, dot, faced_section, foot, joint_faces,
-    leg_room, root_arc, sections_told, start_pick, straight_corner, vadd, vscale, vsub, vunit,
+    BuiltWeld, END_FIT, Result, StraightCorner, TOUCH, WeldBuildRefusal, WeldNotice, arr, direct, dot, faced_section, foot, joint_faces, leg_room,
+    root_arc, sections_told, start_pick, straight_corner, vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, Row};
-use crate::weld_tolerance::{Deviation, Family, Level};
+use crate::weld_tolerance::{Deviation, Level};
 
 type P3 = [f64; 3];
 
@@ -308,7 +308,7 @@ pub(super) fn laid(
     notices.extend(told.notices.into_iter().chain(told.stops).map(WeldNotice::Fillet));
     let own = s.tolerances.get(Deviation::Concavity.key()).copied();
     let angle = std::f64::consts::PI - dot(joint.on[0].2, joint.on[1].2).clamp(-1.0, 1.0).det_acos();
-    let family = Family::of_weld(&s.symbol_standard, s.quality.as_deref());
+    let family = s.family();
     notices.extend(crate::weld_fillet::concavity_told(family, level, own, fit.size, fit.face, angle, 1).map(WeldNotice::Fillet));
     let length = c.to - c.from;
     notices.push(WeldNotice::PathLength { length });

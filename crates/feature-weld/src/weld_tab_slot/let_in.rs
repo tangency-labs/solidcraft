@@ -5,8 +5,8 @@
 use solidcraft_kernel::PointClass;
 
 use super::{
-    Body, BoolOp, Loop2, OFF_EDGE, Region2, Result, Seg2, SlotRefusal, TabInSlot, Vec2, across_from, affine, extrude_planar_regions,
-    planar_faces_on, planar_regions_boolean, zone,
+    Body, BoolOp, Loop2, OFF_EDGE, Region2, Result, Seg2, SlotRefusal, TabInSlot, Vec2, across_from, affine, extrude_planar_regions, planar_faces_on,
+    planar_regions_boolean, zone,
 };
 use crate::weld_joints::DEFAULT_REACH_MM;
 

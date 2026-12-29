@@ -779,7 +779,11 @@ fn solution(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joi
 /// Solves the joints with `held` kept, with the report `analysis` asks for, and moves the design
 /// to the solution.
 fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints::Analysis, adjust_base: bool) -> joints::Solution {
-    let sol = solution(s, held, analysis);
+    let mut sol = solution(s, held, analysis);
+    // (solved without waiting for the welds being built, and a part would move: again with what they hold)
+    if s.tie_welds_late(&sol) {
+        sol = solution(s, held, analysis);
+    }
     apply_solution(s, &sol, adjust_base);
     sol
 }

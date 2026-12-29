@@ -116,7 +116,10 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Frame(_) => Some("frame.member"),
         Kind::EndCap(_) => Some("frame.end_cap"),
         Kind::EndPlate(_) => Some("frame.end_plate"),
+        Kind::WeldLibrary(k) => Some(crate::dialogs_weld_library::command_id(k)),
         Kind::Dogbone(_) => Some("solid.dogbone"),
+        Kind::WeldPart(k) => Some(if k.editing.is_some() { "weld.part.edit" } else { "weld.part.place" }),
+        Kind::WeldsEdit(_) => Some(crate::dialogs_weld_several::EDIT),
         Kind::TabSlot(_) => Some("solid.tab_slot"),
         Kind::CellGrid(_) => Some("solid.cell_grid"),
         Kind::LivingHinge(_) => Some("solid.living_hinge"),
@@ -2816,12 +2819,18 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Frame(_) => enter |= crate::dialogs_frame::rows(app, host, d),
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, host, k, &d.inputs),
         Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &mut d.inputs, &mut d.extra, &mut d.drag_undo),
+        Kind::WeldLibrary(k) => {
+            enter |= crate::dialogs_weld_library::rows(app, host, k);
+            crate::dialogs_weld_library::export_asked(app, k);
+        }
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Tspline(k) => enter |= crate::dialogs_tspline::rows(app, host, k, &mut d.inputs),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
         Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
         Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),
+        Kind::WeldPart(k) => enter |= crate::dialogs_weld_part::rows(app, host, k, &d.inputs),
+        Kind::WeldsEdit(k) => enter |= crate::dialogs_weld_several::rows(host, k),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),
         Kind::LivingHinge(k) => enter |= crate::dialogs_living_hinge::rows(app, host, k, &mut d.inputs),

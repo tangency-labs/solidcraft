@@ -218,6 +218,11 @@ pub(super) fn behind_told(joints: &[FoundJoint], left: &[FoundJoint], alone: boo
     std::iter::once(words).chain(alone.then_some(WeldNotice::BeadsLaid { beads: left.len(), length })).collect()
 }
 
+/// Whether `notice` is the words of [`behind_told`].
+pub(super) fn tells_behind(notice: &WeldNotice) -> bool {
+    matches!(notice, WeldNotice::Curved(told) if told.starts_with(BEHIND))
+}
+
 /// Whether the straight joint `k` runs on the line of `j`, open to the same side.
 pub(super) fn in_line(j: &FoundJoint, k: &FoundJoint) -> bool {
     let Some(along) = vunit(vsub(j.path[1], j.path[0])) else { return false };
@@ -240,6 +245,17 @@ const GOES_ON: &str = "The joint goes on in line past a notch: only the piece pi
 pub(super) fn not_picked_long(bare: &[f64]) -> Option<WeldNotice> {
     let lengths: Vec<String> = bare.iter().map(|length| format!("{length:.2} mm")).collect();
     (!bare.is_empty()).then(|| WeldNotice::Curved(format!("{GOES_ON} {}. Pick it too to weld it.", lengths.join(", "))))
+}
+
+/// [`not_picked`] on a mitre, whose parts' sides may run on beside the notch: only its edge names a piece.
+pub(super) fn edge_not_picked(bare: &[[[f64; 3]; 2]]) -> Option<WeldNotice> {
+    let lengths: Vec<String> = bare.iter().map(|&path| format!("{:.2} mm", run_length(path))).collect();
+    (!bare.is_empty()).then(|| WeldNotice::Curved(format!("{GOES_ON} {}. Click its edge on the seam too to weld it.", lengths.join(", "))))
+}
+
+/// Whether `notice` is one of [`not_picked`]'s.
+pub(super) fn tells_not_picked(notice: &WeldNotice) -> bool {
+    matches!(notice, WeldNotice::Curved(told) if told.starts_with(GOES_ON))
 }
 
 /// Whether the face `p` picks for an edge weld lies at an inside corner of `joints`, nearer than the

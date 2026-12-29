@@ -105,9 +105,7 @@ fn a_slot_is_read_beside_another_and_never_from_an_open_notch_w521() {
 #[test]
 fn every_flush_tab_s_slot_is_filled_through_and_partly_w570() {
     use crate::weld_motion_tests::{Cases, UP, at as moved_point, dir, face_at, moved_read_back};
-    let bar = |x: f64, y: f64, at: [f64; 2], z: [f64; 2]| {
-        cuboid([at[0] - x / 2.0, at[1] - y / 2.0, z[0]], [at[0] + x / 2.0, at[1] + y / 2.0, z[1]])
-    };
+    let bar = |x: f64, y: f64, at: [f64; 2], z: [f64; 2]| cuboid([at[0] - x / 2.0, at[1] - y / 2.0, z[0]], [at[0] + x / 2.0, at[1] + y / 2.0, z[1]]);
     let rod = |r: f64, z: [f64; 2]| solidcraft_kernel::cylinder([0.0, 0.0, z[0]].into(), UP.into(), r, z[1] - z[0]).unwrap();
     // an L, its outer corner at (a, a), its legs up to b, c - a wide
     let ell = |[a, b, c]: [f64; 3], z: [f64; 2]| {
@@ -322,16 +320,8 @@ fn round(inner: f64, outer: f64, z: [f64; 2]) -> Body {
 fn edge_on(tab: &Body, plate: &Body, q: [f64; 3], w: Option<f64>, face: &str) -> (Body, Vec<crate::weld_build::WeldNotice>) {
     use crate::weld::{WeldPick, WeldSettings};
     let (index, _) = tab.nearest_edge(q.into(), 1e-6).unwrap().expect("the gap's edge");
-    let pick = WeldPick {
-        point: None,
-        edge: Some(q),
-        face: None,
-        body: Some("tab".into()),
-        index: Some(index),
-        name: None,
-        from_edges: None,
-        source: None,
-    };
+    let pick =
+        WeldPick { point: None, edge: Some(q), face: None, body: Some("tab".into()), index: Some(index), name: None, from_edges: None, source: None };
     let s = WeldSettings {
         weld_type: "edge".into(),
         face: face.into(),
@@ -469,12 +459,64 @@ fn an_edge_weld_round_a_box_section_let_in_a_plate_stops_at_its_bore_w472() {
             near(cap.volume_at(1e-9).unwrap(), run * segment(6.0, 1.5), &format!("corners {r}, {w:?} wide"));
             close(cap.exact_bounds().unwrap().max.x, 23.0, "3 on the plate");
             assert_eq!(cap.classify_point([16.5, 0.0, 0.05].into()).unwrap(), solidcraft_kernel::PointClass::Outside, "over the bore");
-            let told = |n: &WeldNotice| matches!(n, WeldNotice::Edge(EdgeNotice::Wider { asked, spans }) if *asked == 10.0 && (spans - 6.0).abs() < 1e-6);
+            let told =
+                |n: &WeldNotice| matches!(n, WeldNotice::Edge(EdgeNotice::Wider { asked, spans }) if *asked == 10.0 && (spans - 6.0).abs() < 1e-6);
             assert_eq!(notices.iter().any(told), w.is_some(), "{notices:?}");
         }
     }
 }
 
+/// B40-U5: a disc and a tube flush in a tube mean an edge weld by either rim, clicked where the hunter did (a
+/// rounding off the disc: the rim named a fillet) or on an axis, or by both ends; it builds, 351.3 mm3 as in
+/// W403's test. A pin flush in a plate stays the butt weld of any tab in its slot.
+#[test]
+fn a_disc_flush_in_a_tube_is_told_as_an_edge_weld_w472() {
+    use crate::weld_build::weld_type_for;
+    let outer = round(20.0, 22.0, [0.0, 30.0]);
+    // (the edge on the click's own circle, r 20 at z 30 or the pin's, nearest it. Not `nearest_edge` to 1e-6: it draws no edge
+    // with more than 4096 points, so the last chord of the outer rim, r 22, was 44 long and ran through this click)
+    let index = |body: &Body, q: [f64; 3]| {
+        let edges = body.edge_faces_and_points();
+        let on_joint = |p: &Vec3| ((p.x * p.x + p.y * p.y).sqrt() - (q[0] * q[0] + q[1] * q[1]).sqrt()).abs() < 1e-6 && (p.z - q[2]).abs() < 1e-6;
+        let off = |e: usize| edges[e].1.iter().map(|&p| len(sub(p.into(), q))).fold(f64::INFINITY, f64::min);
+        let rims = (0..edges.len()).filter(|&e| !edges[e].1.is_empty() && edges[e].1.iter().all(on_joint));
+        rims.min_by(|&a, &b| off(a).total_cmp(&off(b))).expect("the rim")
+    };
+    let top = |body: &Body, p: [f64; 3]| body.face_hits_by_ray(add(p, [0.0, 0.0, 5.0]), [0.0, 0.0, -1.0]).unwrap()[0].face;
+    for (what, tab) in [("disc", round(0.0, 20.0, [28.0, 30.0])), ("tube", round(18.0, 20.0, [0.0, 30.0]))] {
+        let parts = [("tab", &tab), ("plate", &outer)];
+        // where the read by the plate's rim stops, for a failure: the point beside the slot, the slot's rim, and how far
+        // off it the edge's points lie; first the nearest points of the two tops, and how far apart they are
+        let read = |q: [f64; 3]| {
+            let (p, t) = (top(&outer, [21.0, 0.0, 30.0]), top(&tab, [19.0, 0.0, 30.0]));
+            let foot = outer.closest_to_point(&[p], &[], q).unwrap().unwrap().to;
+            let near = tab.closest_to_point(&[t], &[], foot).unwrap().unwrap().to;
+            let beside = beside_slot(&outer, p, &tab, t, q);
+            let slot = beside.as_ref().ok().copied().flatten().map(|at| tab_in_slot(&outer, p, at, &tab, t));
+            let (faces, points) = outer.edge_faces_and_points().swap_remove(index(&outer, q));
+            let off: Option<Vec<Option<f64>>> =
+                slot.as_ref().and_then(|s| s.as_ref().ok()?.as_ref()).map(|s| points.iter().map(|&p| s.rim_distance(p.into())).collect());
+            let rim = slot.as_ref().map(|s| s.as_ref().map(|s| s.as_ref().map(|s| (&s.plane, &s.hole.outer.segs, s.depth))));
+            format!(
+                "foot {foot:?}, near {near:?}, {:e} apart; beside {beside:?}; tops {p} {t}; the edge's faces {faces:?}, points {points:?}, off the rim {off:?}; slot {rim:?}",
+                len(sub(foot, near))
+            )
+        };
+        for q in [[-16.357363863159556, -11.508112245203439, 29.999999999999996], [20.0, 0.0, 30.0]] {
+            for (name, body) in parts {
+                assert_eq!(weld_type_for(&parts, &[(name, index(body, q), true, q)]), Some("edge"), "{what}, {name}'s rim at {q:?}: {}", read(q));
+            }
+            let (cap, _) = edge_on(&tab, &outer, q, None, "convex");
+            near(cap.volume_at(1e-9).unwrap(), TAU * 20.0 * segment(4.0, 1.0), what);
+        }
+        let (p, q) = ([19.0, 0.0, 30.0], [21.0, 0.0, 30.0]);
+        assert_eq!(weld_type_for(&parts, &[("tab", top(&tab, p), false, p), ("plate", top(&outer, q), false, q)]), Some("edge"), "{what}, both ends");
+    }
+    let pin = round(0.0, 1.5, [-20.0, 0.0]);
+    let plate = boolean(&cuboid([-20.0, -20.0, -6.0], [20.0, 20.0, 0.0]), &round(0.0, 1.5, [-7.0, 1.0]), BoolOp::Cut).unwrap().unwrap();
+    let q = [1.5, 0.0, 0.0];
+    assert_eq!(weld_type_for(&[("pin", &pin), ("plate", &plate)], &[("pin", index(&pin, q), true, q)]), Some("butt"), "a pin in a plate");
+}
 
 /// B7-10, B7-11: a lid 2 thick let in a folded box flush with its rims, 0.2 clear, the box's 2 mm walls apart
 /// at the corners. The butt weld by one edge of the lid or of a wall, or by the lid's top and a rim, fills the
@@ -536,6 +578,16 @@ fn a_lid_let_in_a_folded_box_is_welded_all_round_w419() {
         assert_eq!(cap.len(), 1);
         near(cap[0].volume_at(1e-9).unwrap(), 2.0 * (115.8 + 85.8) * segment(2.2, 0.55), "the cap round the lid");
     }
+    // (a thickness `s` is in the symbol alone there, and told: W639)
+    let around = |size: &[(&str, f64)]| WeldSettings {
+        weld_type: "edge".into(),
+        all_around: true,
+        size: size.iter().map(|&(key, v)| (key.to_owned(), v)).collect(),
+        picks: [("line".to_owned(), vec![near_edge.clone()])].into_iter().collect(),
+        ..WeldSettings::default()
+    };
+    let told = |s: &WeldSettings| build_weld(s, &parts).unwrap().notices.iter().any(|n| format!("{n:?}").contains("not drawn round a part"));
+    assert!(told(&around(&[("s", 2.0)])) && !told(&around(&[])));
     let one = make("edge", "line", vec![near_edge], "convex", false);
     assert!(one.len() == 1 && one[0].exact_bounds().unwrap().max.y < 10.0, "one side alone");
     let bodies = [&lid, &boxed];

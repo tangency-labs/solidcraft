@@ -35,7 +35,7 @@ can run it. People without administrator rights can install it just for themselv
 | Show the Donate button | `ShowDonateButton` | `REG_DWORD` | `1`: the application bar shows it and people cannot hide it. `0`: hidden. The Help menu keeps the link. SolidCraft 0.46 or later. |
 | Show AI features | `AiFeatures` | `REG_DWORD` | `1`: the Assistant button, shortcut, menu entry and chat panel show. `0`: no AI features, and SolidCraft looks for or starts no AI agent. SolidCraft 0.46 or later. |
 | Show the Assistant button | `AiToolbarButton` | `REG_DWORD` | `1`: the application bar shows it and people cannot hide it. `0`: hidden; the shortcut and View menu stay. SolidCraft 0.46 or later. |
-| AI agent permissions | `AiPermissions` | `REG_SZ` | `ask` (every change asks first), `edits` (modelling runs, files and destructive actions ask) or `all` (nothing asks). An agent's own permissions and the **Always allowed** answers don't apply while it is set. SolidCraft 0.46 or later. |
+| AI agent permissions | `AiPermissions` | `REG_SZ` | `ask` (every change asks first), `edits` (modelling runs, files and destructive actions ask) or `all` (nothing asks; the agent can then read, change, delete and export the welder certificates in a user's weld library, and welder names and certificate numbers go to the company that runs the AI). An agent's own permissions and the **Always allowed** answers don't apply while it is set. SolidCraft 0.46 or later. |
 | Changes per message | `AgentTurnLimit` | `REG_DWORD` | `1` to `200`: the most changes an agent in the chat makes for one message. `0`: no limit. SolidCraft 0.46 or later. |
 | Let AI agents connect | `AgentControl` | `REG_DWORD` | `1`: the control channel (MCP, this computer only) is on. `0`: SolidCraft opens no port for agents, not even one named with `--control` or `SOLIDCRAFT_CONTROL_PORT`. SolidCraft 0.46 or later. |
 | Allow crash reports | `AllowCrashReports` | `REG_DWORD` | `0`: SolidCraft writes no [crash report](https://github.com/tangency-labs/solidcraft/blob/main/docs/crash-reports.md), so it keeps no copy of a design for one. Reports written before stay until deleted. `1` or not set: it writes them. SolidCraft 0.54 or later. |
@@ -263,6 +263,8 @@ read it, for example `C:\ProgramData\ACME\solidcraft-profile.json`,
   a line break, a file that is missing or cannot be read, and a file that is not a settings
   profile each count as not set. SolidCraft writes one line to its log and starts with the usual
   defaults.
+- A profile also carries the weld presets of the person who saved it (the Weld panel's Personal
+  presets), so new people start with the company's. From then on the presets are their own.
 - A profile carries the Donate and Discord buttons as ordinary preferences, but not the usage
   statistics choice: use the `UsageStatistics` policy for that.
 

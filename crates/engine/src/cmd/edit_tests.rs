@@ -3631,6 +3631,12 @@ fn assistant_toggle_is_refused_headlessly_without_changing_the_document() {
     assert_eq!((s.doc.to_json(), s.undo.len()), before);
     let spec = crate::find_command("ui.dialog_ok").unwrap();
     assert_eq!((spec.shortcut, spec.tab, spec.undoable), (None, "", false));
+    // Dialog Apply likewise (#24180).
+    let error = s.execute("ui.dialog_apply", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("headless session"), "{error}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), before);
+    let spec = crate::find_command("ui.dialog_apply").unwrap();
+    assert_eq!((spec.shortcut, spec.tab, spec.undoable), (None, "", false));
 }
 
 #[test]

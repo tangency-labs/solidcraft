@@ -1059,6 +1059,7 @@ fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world
     settings.picks.insert("line".into(), vec![pick(&peg), pick("Block")]);
     s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
         id: 900,
+        tests: Vec::new(),
         number: 1,
         label: None,
         settings,
@@ -1066,6 +1067,7 @@ fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world
         symbol_place: None,
         suppressed: false,
         symbol_deleted: false,
+        review: None,
     });
     let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
     let (peg_was, block_was) = (min(&s, &peg), min(&s, "Block"));

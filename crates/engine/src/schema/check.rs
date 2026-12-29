@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use super::record;
 use crate::cmd::Run;
 use crate::params::bad;
+use crate::private_data;
 use crate::{Result, Session};
 
 /// How a session treats calls that break a command's contract.
@@ -356,7 +357,21 @@ fn typo_distance(a: &str, b: &str) -> usize {
 /// The command `cmd`'s parameters `p` as its contract type `P`, refused in the words the contract
 /// check uses, so the handler and the check say the same thing about the same mistake.
 pub fn read<P: DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
-    serde_path_to_error::deserialize(p).map_err(|e| bad(cmd, parse_issue(&e).message))
+    serde_path_to_error::deserialize(p).map_err(|e| bad(cmd, said(cmd, parse_issue(&e).message)))
+}
+
+/// `message`, which quotes what the caller gave, as the command `cmd` may say it.
+fn said(cmd: &str, message: String) -> String {
+    if private_data::command(cmd) { private_data::UNREAD.into() } else { message }
+}
+
+/// `issues`, which quote what the caller gave, as the command `id` may tell them: of one about people,
+/// only that there are any.
+fn told(id: &str, issues: Vec<Issue>) -> Vec<Issue> {
+    if issues.is_empty() || !private_data::command(id) {
+        return issues;
+    }
+    vec![Issue { path: String::new(), message: private_data::UNREAD.into(), suggestion: None }]
 }
 
 /// A deserialization failure as an issue, in the engine's style.
@@ -492,7 +507,7 @@ pub(crate) fn reword_raw_serde(contract: Option<&dyn Contract>, p: &Value, msg: 
 /// command without a contract, or an id the registry lacks (a runner in another process may be
 /// another version).
 pub fn issues(id: &str, params: &Value) -> Vec<Issue> {
-    crate::cmd::find_command(id).and_then(|c| c.contract).map(|c| c.check(params)).unwrap_or_default()
+    crate::cmd::find_command(id).and_then(|c| c.contract).map(|c| told(id, c.check(params))).unwrap_or_default()
 }
 
 /// Run `handler` as the command `id`, checking the call against the contract `id` publishes
@@ -529,11 +544,11 @@ pub(crate) fn run_detached_checked(level: ParamCheck, p: &Value, id: &str, handl
 }
 
 fn checked_value(level: ParamCheck, p: &Value, id: &str, contract: &dyn Contract, handler: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    let recording = record::enabled();
+    let recording = record::enabled() && !private_data::call(id, p);
     if level == ParamCheck::Off && !recording {
         return handler();
     }
-    let issues = contract.check(p);
+    let issues = told(id, contract.check(p));
     if level == ParamCheck::Strict
         && let Some(first) = issues.first()
     {

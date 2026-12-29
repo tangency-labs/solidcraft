@@ -272,6 +272,7 @@ pub(super) fn fills(s: &WeldSettings, feet: [(&str, &Body); 2], radius: f64) -> 
         groove: "flare_bevel".into(),
         symbol_standard: s.symbol_standard.clone(),
         quality: s.quality.clone(),
+        inches: s.inches,
         ..WeldSettings::default()
     };
     let options = FillOptions { face: Contour::Flat, second_face: None, depth: None, run_out: None };
@@ -361,6 +362,18 @@ fn bead(s: &WeldSettings, parts: &[(&str, &Body)], picks: [&Picked; 2], options:
         text.push_str(&format!(". It ends flush with the side of {}: the rim of {} stands out past it and stays bare", on.0, bar.0));
     }
     let mut told = vec![WeldNotice::PathRun { ends: [end(-reach), end(reach)] }, WeldNotice::Groove(WeldNote { text, warning: false })];
+    told.extend(channel.deep().map(|built| WeldNotice::FlareDepth { asked: options.depth, built }));
+    // (thin or far out, a tube's wall leaves the root open under its bore)
+    if let (Some([open, held]), Some(root)) = (channel.open_root(), max_gap(s, None))
+        && open > root.mm
+    {
+        let text = format!(
+            "in its middle the bore of {} ends {open:.1} mm above the rounded edge of {}, more than the {:.2} mm of {}: the weld is held on \
+             {held:.1} mm of that edge there",
+            bar.0, on.0, root.mm, root.source
+        );
+        told.push(WeldNotice::Groove(WeldNote { text, warning: true }));
+    }
     if wants_passes(s) {
         told.push(WeldNotice::PassesNotShown);
     }

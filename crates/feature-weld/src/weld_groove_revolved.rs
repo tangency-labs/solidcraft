@@ -29,16 +29,17 @@ use cad_geom::blended_curve;
 use cad_geom::fold::{Fold, way_off};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{
-    AxialPiece, Body, BoolOp, ChannelFill, CommonAxis, Contour, FaceSurface, FillOptions, KernelError, affine, boolean, common_axis, edge_circle, face_surface,
-    fill_channel, revolve, revolved_face_section, same_surface,
+    AxialPiece, Body, BoolOp, ChannelFill, CommonAxis, Contour, FaceSurface, FillOptions, KernelError, affine, boolean, common_axis, edge_circle,
+    face_surface, fill_channel, revolve, revolved_face_section, same_surface,
 };
 
+use crate::weld_build::{TOUCH, toe_runs};
 use crate::weld_groove::{
     ALLOWANCE, Chain, DRIFT, GroovePick, GrooveRefusal, JointPart, MARK_HEIGHT, Seam, TFillet, WeldNote, apart, chain, ends, fill_from_root, lowest,
     near, reversed, run_section, stem_first, walls_at_gap, wedge_fill, weld_note, zone_tolerance,
 };
-use crate::weld_build::{TOUCH, toe_runs};
 use crate::weld_groove_broken::{Axis, Broken, Cuts};
+use crate::weld_inspected::Prepared;
 use crate::weld_mitre::RUN_OUT_LIFT;
 use crate::weld_tolerance::butt_gap_past;
 
@@ -52,28 +53,26 @@ pub enum RevolvedRefusal {
     /// Face `face` of a part (a groove face or its outer face) is not turned about the axis the
     /// first of the faces' axes gives, within the zone tolerance, and no other face's axis holds
     /// them all ([`common_axis`]): tubes off one axis, or a face of another shape.
-    #[error("face {face} of the {part:?} part is not turned about the joint's axis")]
+    #[error("{part}: one of its faces at the groove is not turned about the joint's axis")]
     NotAboutTheAxis { part: JointPart, face: usize },
     /// The faces give no axis: every one is a plane or a sphere.
     #[error("the faces give no axis for the joint")]
     AxisUndetermined,
     /// Face `face` of a part is no plane or analytic surface turned about an axis (a spline that
     /// may only follow one): it is not taken unproved.
-    #[error("face {face} of the {part:?} part cannot be proved turned about an axis")]
+    #[error("{part}: one of its faces at the groove could not be shown to be round about an axis")]
     FaceNotProved { part: JointPart, face: usize },
     /// Face `face` of a part does not run all the way round the axis: an edge of it is not closed.
     /// A groove part way round is not built yet.
-    #[error("face {face} of the {part:?} part does not run all the way round the joint: not built yet")]
+    #[error("{part}: one of its faces at the groove does not run all the way round the joint: not built yet")]
     NotAllRound { part: JointPart, face: usize },
     /// Groove face `face` of a part gives no one line or arc on the toe's side of the axis that
     /// starts where the wall before it ends ([`revolved_face_section`]): an edge held as the
     /// intersection of two surfaces, or faces that do not meet in the section.
-    #[error("face {face} of the {part:?} part gives no section through the joint's axis")]
+    #[error("{part}: one of its faces at the groove gives no section through the joint's axis")]
     NoSection { part: JointPart, face: usize },
     /// A square end standing on a plate or a flange with no gap: nothing to fill.
-    #[error(
-        "there is no groove to fill: the parts meet with no gap (a T joint). Weld the foot with a fillet, or cut a groove (bevel, V, J)"
-    )]
+    #[error("there is no groove to fill: the parts meet with no gap (a T joint). Weld the foot with a fillet, or cut a groove (bevel, V, J)")]
     ShutT,
 }
 
@@ -165,6 +164,21 @@ pub(crate) struct RevolvedFill {
     /// Where holes or notches interrupt the groove: why it does not run all the way round, and what they
     /// leave of it. The fill and what is turned from it are whole ([`crate::weld_groove_broken`]).
     pub broken: Option<(RevolvedRefusal, Broken)>,
+    /// The groove as it is cut in the parts (W70); `None` where square ends touch.
+    pub prepared: Option<Prepared>,
+}
+
+/// The preparation of a groove cut from both faces of round parts, whose picks from the `arrow` side and from the `other`
+/// one name the groove faces that open there, and whether it lies between the ends of tubes. `None` where a side does not
+/// read, or square ends touch.
+pub(crate) fn prepared_from_both(arrow: [&GroovePick<'_>; 2], other: [&GroovePick<'_>; 2]) -> Option<(Prepared, bool)> {
+    let flat = FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None };
+    let side = |picks| {
+        let read = revolved_groove_fillet_fill(picks, &flat, None, None).ok()?;
+        Some((read.prepared?, read.between_tubes()))
+    };
+    let ((near, tubes), (far, _)) = (side(arrow)?, side(other)?);
+    Some((near.and_other_side(&far), tubes))
 }
 
 impl RevolvedFill {
@@ -177,6 +191,11 @@ impl RevolvedFill {
     pub fn seam(&self) -> Seam {
         let [toe, _] = self.toe;
         Seam { at: toe, normal: Vec2::new(0.0, 1.0), thickness: (toe - self.root[0]).y.abs(), step: 0.0 }
+    }
+
+    /// Whether the groove lies between the ends of tubes: not round a disc in a hole, nor between solid bars.
+    pub(crate) fn between_tubes(&self) -> bool {
+        self.turn.x != 0.0 && !self.to_the_axis()
     }
 
     /// Whether the groove runs in to the axis (solid bars): it has no back.
@@ -346,9 +365,7 @@ fn fill_round(
             let about = match common_axis(&rest)? {
                 // (square ends alone give a direction, no place: the toe's own circle does)
                 CommonAxis::Undetermined => match chains.first().and_then(|c| c.toe().first()).and_then(|&e| edge_circle(picks[0].part, e)) {
-                    Some(c) => {
-                        CommonAxis::About { origin: [c.center.x, c.center.y, c.center.z], axis: [c.axis.x, c.axis.y, c.axis.z], by: 0 }
-                    }
+                    Some(c) => CommonAxis::About { origin: [c.center.x, c.center.y, c.center.z], axis: [c.axis.x, c.axis.y, c.axis.z], by: 0 },
                     None => continue,
                 },
                 about => about,
@@ -416,7 +433,7 @@ fn fill_round(
         let bent = bent_outer.iter().find(|(bent, _)| *bent == part).copied();
         let round = chain.toe().first().and_then(|&e| circle(pick.part, e));
         let strayed = match (bent, round) {
-            (Some(_), None) => strayed_toe(pick.part, chain.toe(), origin, [axis, radial, normal]),
+            (Some(_), None) => strayed_toe(pick.part, chain.toe(), origin, [axis, radial, normal]).map(|(toe, _)| toe),
             _ => None,
         };
         if let (Some((part, face)), None, None) = (bent, round, strayed) {
@@ -501,9 +518,7 @@ fn fill_round(
                 let hole = rims.into_iter().filter(|&r| r > root.y + tol && r < toe.y - tol).fold(root.y, f64::max);
                 Seg2::Line { a: Vec2::new(x, toe.y), b: Vec2::new(x, hole) }
             }
-            Some(FaceSurface::Cylinder { radius, .. }) if stem_flat => {
-                Seg2::Line { a: Vec2::new(toe.x, radius), b: Vec2::new(root.x, radius) }
-            }
+            Some(FaceSurface::Cylinder { radius, .. }) if stem_flat => Seg2::Line { a: Vec2::new(toe.x, radius), b: Vec2::new(root.x, radius) },
             _ => return Err(GrooveRefusal::StemOffThroughPart { part: parts[0] }.into()),
         };
         walls[1] = vec![line];
@@ -672,7 +687,10 @@ fn fill_round(
         let walls = picks.iter().map(|p| p.part.clone()).zip(cuts).collect();
         (why, Broken { axis: Axis { origin, along: axis, out: radial, side: normal }, toe: *edge, walls, tol })
     });
-    Ok(RevolvedFill { section, turn, fill, zone, toe, root, fold, broken })
+    let [o, across_it, up] = [section.origin, section.x, section.y].map(|v| [v.x, v.y, v.z]);
+    let place = |p: Vec2| affine::parallelogram_point(o, across_it, up, p.x, p.y);
+    let prepared = if shut { None } else { Prepared::read(picks, &walls, [through, !through], &place, up.map(|v| -v), tol) };
+    Ok(RevolvedFill { section, turn, fill, zone, toe, root, fold, broken, prepared })
 }
 
 /// The groove's fill `flat` between parts end to end, flat from the left toe `l` to the right one `r`, with a face `height` high on it whose toes run
@@ -861,8 +879,8 @@ fn ring_of(body: &Body, face: usize) -> Result<Vec<usize>> {
 /// Where a toe `edges` that is no circle about the axis lies in the section (along the axis through
 /// `origin` along `x`, and its distance from it): the middle between its nearest and its farthest
 /// point from the axis, where they are within [`DRIFT`] of each other, the most a groove's face
-/// may drift and still be built with one section. `None` past it.
-fn strayed_toe(body: &Body, edges: &[usize], origin: [f64; 3], [x, y, z]: [[f64; 3]; 3]) -> Option<Vec2> {
+/// may drift and still be built with one section; and how far from it the two are. `None` past it.
+fn strayed_toe(body: &Body, edges: &[usize], origin: [f64; 3], [x, y, z]: [[f64; 3]; 3]) -> Option<(Vec2, f64)> {
     let all = body.edge_faces_and_points();
     let points = edges.iter().filter_map(|&e| all.get(e)).flat_map(|(_, points)| points);
     let at = points.map(|p| {
@@ -873,7 +891,40 @@ fn strayed_toe(body: &Body, edges: &[usize], origin: [f64; 3], [x, y, z]: [[f64;
         let (low, high) = ends.unwrap_or((p, p));
         Some((if p.y < low.y { p } else { low }, if p.y > high.y { p } else { high }))
     })?;
-    near(low, high, DRIFT).then(|| (low + high) / 2.0)
+    let o = [0.0; 3];
+    let across = affine::parallelogram_point([high.x, high.y, 0.0], [low.x, low.y, 0.0], o, -1.0, 0.0);
+    let off = affine::distance_along(o, across, across).sqrt() / 2.0;
+    near(low, high, DRIFT).then(|| ((low + high) / 2.0, off))
+}
+
+/// What is told of `weld`, one section all round between the two `picks`, beside a part whose edge is no circle about its axis
+/// ([`strayed_toe`]): how far it lies off that edge. None within the accuracy of a built bead.
+///
+/// # Errors
+/// As [`revolved_groove_weld`]'s of the picks.
+pub(crate) fn strays(weld: &RevolvedFill, picks: [&GroovePick<'_>; 2]) -> Result<Vec<WeldNote>> {
+    let (picks, parts, through) = stem_first(picks)?;
+    let o = [0.0; 3];
+    let [origin, x, y] = [weld.section.origin, weld.section.x, weld.section.y].map(|v| [v.x, v.y, v.z]);
+    let axis = affine::parallelogram_point(o, x, y, weld.turn.x, weld.turn.y);
+    let radial = affine::parallelogram_point(o, x, y, -weld.turn.y, weld.turn.x);
+    let [normal, _] = affine::frame_axes(radial, axis)?;
+    let axes = [axis, radial, normal];
+    let mut told = Vec::new();
+    for (pick, part) in picks.into_iter().zip(parts).take(if through { 1 } else { 2 }) {
+        let chain = chain(&GroovePick { faces: &whole_rings(pick)?, ..*pick }, part)?;
+        if chain.toe().first().is_none_or(|&e| ring(pick.part, e, origin, axes, weld.zone * ALLOWANCE).is_some()) {
+            continue;
+        }
+        let off = strayed_toe(pick.part, chain.toe(), origin, axes).map(|(_, off)| off);
+        if let Some(off) = off.filter(|off| *off > crate::weld_tolerance::ACCURACY) {
+            let text = format!(
+                "the {part:?} part's edge is no circle round the joint, and the weld has one section all round: up to {off:.2} mm off that edge"
+            );
+            told.push(WeldNote { text, warning: false });
+        }
+    }
+    Ok(told)
 }
 
 /// A point of the first toe edge of `pick` (its middle: on the toe's circle).
@@ -940,10 +991,8 @@ fn wall_of(
             _ => None,
         };
         let between = || {
-            let straight = matches!(
-                face_surface(pick.part, face),
-                Some(FaceSurface::Plane { .. } | FaceSurface::Cone { .. } | FaceSurface::Cylinder { .. })
-            );
+            let straight =
+                matches!(face_surface(pick.part, face), Some(FaceSurface::Plane { .. } | FaceSurface::Cone { .. } | FaceSurface::Cylinder { .. }));
             match *circles.as_slice() {
                 [a, b] if straight && near(a, from, tol) => Some(Seg2::Line { a, b }),
                 [a, b] if straight && near(b, from, tol) => Some(Seg2::Line { a: b, b: a }),

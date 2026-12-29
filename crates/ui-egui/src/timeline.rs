@@ -655,6 +655,9 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
 /// The icon a History folder takes from its features when Preferences says so: theirs, when every
 /// feature in it (and in the folders inside it) has the same icon and it holds no joints.
 pub(crate) fn folder_kind_icon(app: &SolveApp, id: ObjectId) -> Option<&'static str> {
+    if weld_part_of(app, id).is_some() {
+        return Some("weld_part");
+    }
     if !app.preferences.history_folder_kind_icon {
         return None;
     }
@@ -1750,12 +1753,40 @@ pub(crate) fn tick_playback(app: &mut SolveApp, ctx: &egui::Context) {
     app.timeline_playback = Some(playback);
 }
 
-/// A folder's Edit Holes item, when it holds holes only: one Hole dialog for all of them.
+/// The weld-on part whose features folder `id` holds, and nothing else: the user sees one step ("weld.part.place").
+pub(crate) fn weld_part_of(app: &SolveApp, id: ObjectId) -> Option<u64> {
+    let doc = &app.session.doc;
+    if doc.weld_parts.is_empty() {
+        return None;
+    }
+    let folder = doc.timeline_group(id)?;
+    let part = doc.feature(*folder.features.first()?)?.component;
+    let own = |id: &u64| doc.feature(*id).is_some_and(|f| f.component == part);
+    (doc.weld_parts.contains_key(&part) && folder.features.iter().all(own)).then_some(part)
+}
+
+/// Opens the weld-on part of folder `id`, all its places together; false for any other folder.
+pub(crate) fn edit_weld_part(app: &mut SolveApp, id: ObjectId) -> bool {
+    let Some(part) = weld_part_of(app, id) else { return false };
+    crate::dialogs_part_size::open(app, part);
+    true
+}
+
+/// A folder's Edit Holes item, when it holds holes only: one Hole dialog for all of them; or that of the weld-on part it holds.
 pub(crate) fn edit_holes_item(app: &SolveApp, folder: ObjectId) -> Option<Item> {
+    if weld_part_of(app, folder).is_some() {
+        return Some(Item::action(EDIT_WELD_PART, "cmd.weld.part.edit", "weld_part").with(json!({"folder":folder})));
+    }
     crate::hole_folder::holes(app, folder).map(|_| Item::action("ui.history.editHoles", "Edit Holes", "hole").with(json!({"folder":folder})))
 }
 
+const EDIT_WELD_PART: &str = "ui.history.editWeldPart";
+
 pub(crate) fn run_holes_item(app: &mut SolveApp, item: &Item) -> bool {
+    if item.id == EDIT_WELD_PART {
+        let folder = item.params.as_ref().and_then(|p| p.get("folder")).and_then(ObjectId::from_json);
+        return folder.is_some_and(|folder| edit_weld_part(app, folder));
+    }
     if item.id != "ui.history.editHoles" {
         return false;
     }

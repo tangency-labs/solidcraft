@@ -47,12 +47,37 @@ pub struct Analysis {
     followed: Option<u64>,
     /// The chart's `motion.plot` answer (or why none) and what it was for.
     plot: Option<(u64, Result<Value, String>)>,
+    /// The same chart worked out beside the window, with the weld beads of the configurations the study puts on.
+    own_plot: Option<OwnPlot>,
     /// The last collision check's answer and what it was for.
     collisions: Option<(u64, Result<Value, String>)>,
     /// The collision check under way, off the window thread.
     check: Option<Check>,
     /// The picked parts' occurrences ([`picked_occurrences`]).
     picked: Vec<Picked>,
+}
+
+/// A chart under way off the window thread, what it is for and what stops it.
+#[derive(Clone, Debug)]
+struct OwnPlot {
+    key: u64,
+    answer: crate::motion_study_job::Beside<Value>,
+    progress: Arc<solidcraft_engine::doc::progress::Progress>,
+}
+
+impl OwnPlot {
+    fn start(mut sc: Session, study: Value, params: Value, key: u64) -> Self {
+        let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        let watched = progress.clone();
+        let work = move || solidcraft_engine::doc::progress::watch(watched, || plot_now(&mut sc, &study, params));
+        Self { key, answer: crate::motion_study_job::beside(work), progress }
+    }
+}
+
+/// The chart `p` of the study `st`, on `sc`, a copy of the design.
+fn plot_now(sc: &mut Session, st: &Value, mut p: Value) -> Result<Value, String> {
+    p["study"] = super::scratch_study(sc, st)?;
+    sc.execute("motion.plot", &p).map_err(|e| e.to_string())
 }
 
 /// A collision check under way, off the window thread: where it leaves its reply, what it was
@@ -386,13 +411,35 @@ fn plot_rows(
         let token = s.design_token();
         let params = study.as_ref().map_err(Clone::clone).and_then(|st| plot_params(s, what, st, &a.duration, inputs).map(|p| (st, p)));
         let key = key_of((generation, params.as_ref().map(|(_, p)| p), &token.document_id, &token.revision));
-        if a.plot.as_ref().is_none_or(|(k, _)| *k != key) {
-            let r = params.and_then(|(st, mut p)| {
-                let mut sc = s.scratch();
-                p["study"] = super::scratch_study(&mut sc, st)?;
-                sc.execute("motion.plot", &p).map_err(|e| e.to_string())
+        // (the first waits for the weld beads the joints need, W966)
+        if a.plot.is_none() && crate::weld_wait::may_wait(app) && crate::weld_wait::needs_beads(app, "motion.plot") {
+            host.request_frame_after(crate::motion_study_job::POLL);
+        } else if a.plot.as_ref().is_none_or(|(k, _)| *k != key) {
+            if let Some(old) = a.own_plot.take() {
+                old.progress.cancel();
+            }
+            let r = params.and_then(|(st, p)| {
+                let mut sc = s.scratch_building_no_beads();
+                let r = plot_now(&mut sc, st, p.clone());
+                // (another configuration's weld beads are built beside the window, and the chart is drawn again then: H40)
+                if sc.lacks_weld_beads() && crate::weld_wait::may_wait(app) {
+                    a.own_plot = Some(OwnPlot::start(s.scratch_with_own_beads(), st.clone(), p, key));
+                }
+                r
             });
             a.plot = Some((key, r));
+        }
+        if let Some(own) = a.own_plot.as_ref().filter(|own| own.key == key) {
+            match own.answer.lock().ok().and_then(|mut answer| answer.take()) {
+                Some(answer) => {
+                    // (one that failed leaves the chart as it is shown)
+                    if answer.is_ok() {
+                        a.plot = Some((key, answer));
+                    }
+                    a.own_plot = None;
+                }
+                None => host.request_frame_after(crate::motion_study_job::POLL),
+            }
         }
         match a.plot.as_ref().map(|(_, result)| result) {
             Some(Ok(v)) => {

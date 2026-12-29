@@ -243,6 +243,9 @@ fn run_actions(app: &mut SolveApp, ctx: &egui::Context) {
 pub struct PanelView {
     /// AI features are on: otherwise nothing of the chat is drawn.
     pub shown: bool,
+    /// A picture of the window is asked for, and the conversation has touched welder certificates: it is
+    /// left out of the picture.
+    pub left_out: bool,
     /// The app's layout (floating panels, and the frame a feature panel gets).
     /// The history bar when it is on the right: the floating panel stops above it.
     /// The open design's name, for the chat window's title.
@@ -317,6 +320,7 @@ impl PanelView {
         let entity_index = super::entity_links::cached_index(app);
         PanelView {
             shown: shown(app),
+            left_out: left_out(app),
             document: app.session.doc.name.clone(),
             revision: super::Revision::of(&app.session.doc),
             undo_history: super::UndoMark::current(&app.agent_chat.items, &app.session.undo),
@@ -348,6 +352,11 @@ impl PanelView {
             visible_models,
         }
     }
+}
+
+/// Whether the conversation is left out of what is drawn now ([`PanelView::left_out`]).
+fn left_out(app: &SolveApp) -> bool {
+    app.agent_chat.people && crate::notice_host::pictured(app)
 }
 
 /// What the content tells the shared panel host it is drawn in: kept while the panel draws and
@@ -623,7 +632,9 @@ pub(crate) fn finish_shared(app: &mut SolveApp, ctx: &egui::Context) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if !shared_section(app).is_some_and(|section| section.location.zone() == solidcraft_engine::panels::Zone::Window) {
-        gallery_window(&mut app.agent_chat, ctx);
+        if !left_out(app) {
+            gallery_window(&mut app.agent_chat, ctx);
+        }
         export_dialog(&mut app.agent_chat, ctx);
     }
     show_drop_hint(&app.agent_chat, ctx);
@@ -647,7 +658,9 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow) 
     if ctx.viewport_id() != egui::ViewportId::ROOT {
         if ui.is_enabled() {
             window_input(&mut app.agent_chat, &ctx, ui.max_rect());
-            gallery_window(&mut app.agent_chat, &ctx);
+            if !view.left_out {
+                gallery_window(&mut app.agent_chat, &ctx);
+            }
         }
         app.agent_chat.panel_rect = None;
         app.agent_chat.drop_rect = None;
@@ -1082,7 +1095,9 @@ fn window(chat: &mut AgentChat, view: &PanelView, ctx: &egui::Context, prefs: &m
         let panel = Container::new(ui.ctx(), Surface::Viewport).central();
         let r = Container::show_central(ui, panel, frame, |ui| ui_kit::scope(ui, |ui| body(chat, view, ui, prefs)));
         // The picture viewer opens over this window, where the click was, not over the main one.
-        gallery_window(chat, ui.ctx());
+        if !view.left_out {
+            gallery_window(chat, ui.ctx());
+        }
         if class == egui::ViewportClass::EmbeddedWindow {
             // Floating inside the app: its handles are the main window's, as the panel's are. The
             // app's own drop handling sees the drops, so the window counts as the chat's place
@@ -1258,6 +1273,10 @@ fn body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut A
 }
 
 fn content(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, flow: Flow, prefs: &AgentPanelPrefs) {
+    if view.left_out {
+        ui.label(tr!("ui.agent_chat_left_out"));
+        return;
+    }
     #[cfg(target_arch = "wasm32")]
     let _ = (chat, view, flow, prefs);
     #[cfg(not(target_arch = "wasm32"))]
@@ -1646,7 +1665,11 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                                 }),
                                 |ui| {
                                     for choice in agents::Mode::ALL {
-                                        if ui_kit::list_picker(ui, choice.id(), choice.label(), mode == choice).clicked() {
+                                        let mut pick = ui_kit::list_picker(ui, choice.id(), choice.label(), mode == choice);
+                                        if let Some(care) = choice.care() {
+                                            pick = pick.backing_on_hover_text(care);
+                                        }
+                                        if pick.clicked() {
                                             chat.actions.push(PanelAction::SetPermission { agent: view.permission_agent.clone(), mode: choice });
                                         }
                                     }
@@ -5041,6 +5064,7 @@ mod tests {
     fn plain_view(shared: bool) -> PanelView {
         PanelView {
             shown: true,
+            left_out: false,
             document: "Plate".into(),
             revision: Revision::of(&solidcraft_engine::Session::default().doc),
             undo_history: None,
@@ -5108,6 +5132,33 @@ mod tests {
         }
         assert_eq!(chat.actions, [PanelAction::Send { text: "Make a plate".into(), steer: false }]);
         assert!(chat.items.is_empty(), "the panel itself sends nothing");
+    }
+
+    /// A conversation that touched welder certificates is not drawn while a picture of the window is asked
+    /// for, and is there again after it (#24180 W72).
+    #[test]
+    fn a_picture_leaves_out_a_conversation_about_certificates() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        for (people, asked) in [(false, true), (true, false), (true, true)] {
+            app.agent_chat.people = people;
+            app.shots.queued.clear();
+            if asked {
+                app.shots.queued.push((1, 0.0, 0));
+            }
+            assert_eq!(PanelView::of(&mut app, &ctx).left_out, people && asked);
+        }
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(440.0, 720.0));
+        for left_out in [true, false] {
+            let (mut chat, view) = (plain_chat(), PanelView { left_out, ..plain_view(false) });
+            let prefs = AgentPanelPrefs { popped: false, window: None };
+            solidcraft_ui_registry::clear_handles();
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                ctx.run_ui(input, |ui| draw_content(&mut chat, &view, &prefs, ui, Flow::Tall)).textures_delta.clear();
+            }
+            assert_eq!(solidcraft_ui_registry::handle_at("agent_chat:send").is_none(), left_out);
+        }
     }
 
     /// In the shared host's body the content keeps what the host measures (the composer's

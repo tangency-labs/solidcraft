@@ -259,6 +259,21 @@ fn limited(s: &str, n: usize) -> String {
     format!("{}… ({} bytes)", s.get(..end).unwrap_or_default(), s.len())
 }
 
+/// The parameters of command `id` as a journal keeps them: not where they are long or about people.
+fn kept_params(id: &str, params: &Value) -> Option<String> {
+    bounded_json(params, MAX_PARAMS_BYTES).filter(|_| !crate::private_data::call(id, params))
+}
+
+/// How command `id` ended, as a journal keeps it.
+fn kept_outcome(id: &str, params: &Value, outcome: std::result::Result<(), String>) -> std::result::Result<(), String> {
+    outcome.map_err(|why| if crate::private_data::call(id, params) { crate::private_data::WITHHELD.into() } else { why })
+}
+
+/// Command `id` as a crash report names it.
+fn called(id: &str, params: &Value) -> Value {
+    if crate::private_data::call(id, params) { json!({ "command": id, "params_omitted": true }) } else { json!({ "command": id, "params": params }) }
+}
+
 /// Serialise `v`, giving up past `limit` bytes.
 fn bounded_json(v: &Value, limit: usize) -> Option<String> {
     struct W(Vec<u8>, usize);
@@ -991,6 +1006,7 @@ pub(crate) fn command_done(
     outcome: std::result::Result<(), String>,
 ) {
     let Some(state) = STATE.get() else { return };
+    let outcome = kept_outcome(id, params, outcome);
     if journaled && let Ok(mut j) = state.journal.lock() {
         j.done(&outcome, changed);
         j.last_doc = std::sync::Arc::as_ptr(after) as usize;
@@ -1006,6 +1022,10 @@ pub(crate) fn command_done(
     // ([`kernel_caught`]), that catch was the worker's panic, resumed on the calling thread.
     let kernel_error = KERNEL_CAUGHT.with(|c| c.replace(false));
     for mut p in pending {
+        // (its own words may quote what the command was given)
+        if crate::private_data::call(id, params) {
+            p.message = crate::private_data::WITHHELD.into();
+        }
         if p.on_pool && kernel_error {
             p.recovered = true;
         }
@@ -1014,10 +1034,10 @@ pub(crate) fn command_done(
         // A container, as the design's own file is: it carries binary data a JSON design can't.
         // Kept even when it would not open again: that may be the fault.
         let design = solidcraft_io::write_design_container_as_is(&openable).ok();
-        let replay = json!({ "commands": [{ "command": id, "params": params }], "ids": ids });
+        let replay = json!({ "commands": [called(id, params)], "ids": ids });
         let recent = if journaled { read_live_journal(state).recent } else { Vec::new() };
         let extra = Extra {
-            command: Some(json!({ "command": id, "params": params })),
+            command: Some(called(id, params)),
             design,
             replay: Some(replay),
             recent,
@@ -1131,7 +1151,7 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
     if matches!(id, "edit.undo" | "edit.redo") {
         trace.forget_replay();
     }
-    let command = if bounded_json(params, MAX_PARAMS_BYTES).is_some() {
+    let command = if kept_params(id, params).is_some() {
         json!({"command": id, "params": params})
     } else {
         trace.forget_replay();
@@ -1273,8 +1293,9 @@ impl Journal {
             return;
         }
         self.running_at = Some(self.bytes);
+        let kept = kept_params(id, params);
         let id = Value::String(id.to_string()).to_string();
-        let line = match bounded_json(params, MAX_PARAMS_BYTES) {
+        let line = match kept {
             Some(p) => format!("{{\"run\":{id},\"params\":{p}}}"),
             None => format!("{{\"run\":{id},\"params_omitted\":true}}"),
         };

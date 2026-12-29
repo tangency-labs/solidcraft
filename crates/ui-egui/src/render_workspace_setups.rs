@@ -537,6 +537,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 // Design notes record changes; they draw nothing.
                 design_notes: _,
                 weld_symbol_look: _,
+                weld_procedures: _,
                 next_id,
                 $($field),*
             } = source.as_ref();
@@ -566,6 +567,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         sheet,
         plastic,
         parts,
+        weld_parts,
         gears,
         links,
         linked_bodies_left_out,

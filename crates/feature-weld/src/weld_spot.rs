@@ -53,10 +53,10 @@
 //! back as a [`SpotNotice`] with its size, and [`spot_weld_fitted`] puts the marks on the faces as
 //! they are (a gap within the tolerance included, so no mark is buried).
 //!
-//! Provisional: ISO 14373:2024 (clauses 7 and 8.2, as far as its preview shows) asks for good
-//! contact between the sheets and no excessive parallelism error, but names no number, and no other
-//! standard value was found. Until one is, the silent band is the zone tolerance and no gap is too
-//! large to build.
+//! ISO 14373:2024 (clauses 7 and 8.2, as far as its preview shows) asks for good contact between the
+//! sheets and no excessive parallelism error, but names no number, and no other standard value was
+//! found: no gap is too large to build. Which of these notices the user is told is the weld tolerance's
+//! ([`crate::weld_tolerance`], its resistance rows): the weld's build applies it.
 //!
 //! # Curved sheets
 //!
@@ -95,7 +95,6 @@
 //! proved, [`SpotRefusal::FaceNotSingleValued`] with no diameter that fits. A ball only for two
 //! sheets: in a stack every faying face has its own nugget, which no look draws.
 
-use crate::weld_surfacing::one_skin;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use solidcraft_kernel::api::FaceHit;
@@ -110,6 +109,7 @@ use solidcraft_kernel::{
 use crate::weld_repeat;
 use crate::weld_rolled::{Round, dot, turned};
 use crate::weld_seam::{len, sub};
+use crate::weld_surfacing::{one_skin, whole_face};
 use crate::weld_tack::SQUARE;
 
 /// Why a spot is refused.
@@ -982,10 +982,16 @@ fn picked_body<'a>(sheets: &[&'a Body], picked: usize, face: usize, point: [f64;
 /// other rays do: past the kernel's reach at a ray's end (its 0.001 curve tolerance).
 const RAY_BACK: f64 = 0.01;
 
+/// How many times the zone tolerance apart two pieces of one round face may be met by a line through the seam between
+/// them: the kernel tells one crossing by as much.
+const SEAM: f64 = 2.0;
+
 /// Where the line from `point`, on a face of the stack, along unit `normal` meets the faces of `b`,
 /// nearest first, each distance measured from the point. A point on a face is on it only to within
 /// rounding, and whether a ray started there meets that face is then left to the kernel's solve of
 /// the ray's end, which finds it or not by where the point is: the ray starts [`RAY_BACK`] outside.
+/// A round face parted along the line it closes on ([`whole_face`]) is met once there, not once a piece (SP17: a
+/// sheet clicked on that line read as 0 thick).
 ///
 /// # Errors
 /// The kernel's.
@@ -995,6 +1001,7 @@ pub(crate) fn hits_from(b: &Body, point: [f64; 3], normal: [f64; 3], tol: f64) -
         hit.distance -= RAY_BACK;
     }
     hits.retain(|hit| hit.distance >= -tol);
+    hits.dedup_by(|next, hit| next.distance - hit.distance <= SEAM * tol && one_skin(b, hit.face, next.face));
     Ok(hits)
 }
 
@@ -1162,7 +1169,7 @@ pub(crate) fn crossed_site(sheets: &[&Body], face: usize, point: [f64; 3]) -> Re
         };
         let reach = reach(b, 0.0)?;
         for hit in [near, far] {
-            let edges = b.rim_edges(&[hit.face])?;
+            let edges = b.rim_edges(&whole_face(b, hit.face))?;
             if edges.is_empty() {
                 continue;
             }
@@ -1227,7 +1234,7 @@ pub(crate) fn curved_site(sheets: &[&Body], picked: usize, face: usize, point: [
         };
         let reach = reach(b, diameter)?;
         for hit in [near, far] {
-            let edges = b.rim_edges(&[hit.face])?;
+            let edges = b.rim_edges(&whole_face(b, hit.face))?;
             if !edges.is_empty() {
                 // (a hole in a tube's far wall is in the same face, but not by the spot)
                 let [low, high] = own_wall(b, Some(hit.face), hit.point, normal, [-reach, reach]);
@@ -1329,7 +1336,7 @@ pub fn along(p: [f64; 3], u: [f64; 3], s: f64) -> [f64; 3] {
 /// (the face itself, at a fitting tolerance the zone tolerance `tol`, kept in the call's range), a round one whole ([`whole_face`]).
 pub fn face_sheet(b: &Body, face: usize, tol: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("weld", "spot_face_sheet");
-    Ok(offset_surface(b, &[face], 0.0, tol.clamp(1e-6, 10.0))?)
+    Ok(offset_surface(b, &whole_face(b, face), 0.0, tol.clamp(1e-6, 10.0))?)
 }
 
 /// How far `b` reaches along the line through `at` along unit `u`, `[low, high]`, and `margin`
@@ -1364,12 +1371,15 @@ pub(crate) fn own_wall(b: &Body, face: Option<usize>, at: [f64; 3], u: [f64; 3],
         }
     }
     let hits = b.face_hits_by_ray(along(at, u, low), u).unwrap_or_default();
-    let levels: Vec<f64> = hits.iter().filter(|h| face.is_none_or(|f| h.face == f)).map(|h| low + h.distance).collect();
+    let skin = face.map(|f| whole_face(b, f));
+    let levels: Vec<f64> = hits.iter().filter(|h| skin.as_ref().is_none_or(|skin| skin.contains(&h.face))).map(|h| low + h.distance).collect();
     let Some(own) = levels.iter().copied().min_by(|a, b| a.abs().total_cmp(&b.abs())) else {
         return whole;
     };
-    let before = levels.iter().copied().filter(|&l| l < own).fold(f64::NEG_INFINITY, f64::max);
-    let after = levels.iter().copied().filter(|&l| l > own).fold(f64::INFINITY, f64::min);
+    // (the pieces of a round face are both met on the seam between them, a last digit apart)
+    let seam = SEAM * profiles::zone_tolerance().unwrap_or(0.0);
+    let before = levels.iter().copied().filter(|&l| l < own - seam).fold(f64::NEG_INFINITY, f64::max);
+    let after = levels.iter().copied().filter(|&l| l > own + seam).fold(f64::INFINITY, f64::min);
     [if before.is_finite() { (before + own) / 2.0 } else { low }, if after.is_finite() { (own + after) / 2.0 } else { high }]
 }
 
@@ -1393,8 +1403,8 @@ fn footprint(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<Option<B
 
 /// Whether face `face` of `b` is single-valued within `r` of the line through `at`, a point on it,
 /// along unit `u` by its surface alone, as [`single_valued`] proves it from the face's footprint: a
-/// plane, or a cylinder that the line runs straight out from the axis of, its normals within an eighth
-/// of a turn of the line (nearer the quarter turn the kernel's proof decides); a whole tube's far side
+/// plane, or a cylinder or a ball that the line runs straight out from the axis or the middle of, its normals within an
+/// eighth of a turn of the line (nearer the quarter turn the kernel's proof decides); a whole tube's far side
 /// is not in the footprint. The caller checks the face's edges, as for [`single_valued`]. False where
 /// the surface does not say.
 pub(crate) fn told_by_surface(b: &Body, face: usize, at: [f64; 3], u: [f64; 3], r: f64, tol: f64) -> Result<bool> {
@@ -1407,6 +1417,11 @@ pub(crate) fn told_by_surface(b: &Body, face: usize, at: [f64; 3], u: [f64; 3], 
             let middle = along(origin, axis, affine::distance_along(origin, axis, at));
             let on_line = along(at, u, affine::distance_along(at, u, middle));
             Ok(r <= FRAC_1_SQRT_2 * radius && lean(axis) <= SQUARE && len(sub(middle, on_line)) <= tol)
+        }
+        Some(FaceSurface::Sphere { center, radius }) => {
+            let center: [f64; 3] = center.into();
+            let on_line = along(at, u, affine::distance_along(at, u, center));
+            Ok(r <= FRAC_1_SQRT_2 * radius && len(sub(center, on_line)) <= tol)
         }
         _ => Ok(false),
     }

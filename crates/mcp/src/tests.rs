@@ -3088,6 +3088,27 @@ fn step_log_writes_each_checked_step() {
     assert!(rows[2]["error"].is_string() && rows[2].get("delta").is_none(), "{}", rows[2]);
 }
 
+/// What a welder's certificate says is in no refusal of `call_command` and in no line of the step log
+/// (#24180 W72); any other command's line has it all.
+#[test]
+fn nothing_about_people_is_said_again_or_logged() {
+    let wrong = json!({"certificate": {"welder_id": "W-07", "certificate_no": "C-9", "Example Welder": 1}});
+    let refused = crate::find::refusal("weld.library.certificate.set", &wrong).unwrap();
+    assert!(refused.contains("not repeated here"), "{refused}");
+    let line = |command: &str, params: Value| {
+        let outcome = Err("no C-9 of W-07, Example Welder");
+        crate::step_log::Row { tool: "batch", index: Some(0), command, params: &params, outcome, expect: None, expectation: None }.json().to_string()
+    };
+    let logged = [
+        line("weld.library.certificate.set", wrong.clone()),
+        line("timeline.redefine", json!({"command": "weld.library.certificate.set", "params": {"nme": "Example Welder"}})),
+    ];
+    for text in logged.iter().chain([&refused]) {
+        assert!(!["W-07", "C-9", "Example Welder"].iter().any(|word| text.contains(word)), "{text}");
+    }
+    assert!(line("solid.box", json!({"name": "Welder cart"})).contains("Welder cart"));
+}
+
 #[test]
 fn helper_sketches_can_be_hidden() {
     let mut s = server();
@@ -12965,8 +12986,17 @@ fn run_script_dry_run_refuses_every_command_that_writes_a_file() {
                 || crate::tools::dry_run_refusal(id, Some(&with_path)).is_some()
         })
         .collect();
-    for id in ["drawing.export", "drawing.print", "drawing.template.save", "drawing.save_file", "frame.export_cope_dxf", "render.start", "file.save"]
-    {
+    for id in [
+        "drawing.export",
+        "drawing.print",
+        "drawing.template.save",
+        "drawing.save_file",
+        "frame.export_cope_dxf",
+        "render.start",
+        "file.save",
+        "weld.library.delete",
+        "weld.library.certificate.delete",
+    ] {
         assert!(writers.contains(&id), "{id} is not seen as writing a file");
     }
     let mut s = server();

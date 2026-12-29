@@ -1,5 +1,6 @@
 //! Finding things in the browser by name (#1413): every placement of a component, and the
 //! bodies, sketches, construction planes, axes and points, joints, named joint origins, canvases, features and groups,
+//! and the design's welds and their symbols,
 //! as the browser lists them. The browser's search field and the `browser.find` command both use
 //! it, so they always agree.
 
@@ -8,6 +9,7 @@ use std::collections::HashMap;
 use schemars::JsonSchema;
 use serde::Serialize;
 use solidcraft_doc::ids::ObjectId;
+use solidcraft_doc::weld::WeldRecord;
 use solidcraft_doc::{Feature, FeatureKind};
 
 use crate::occurrences::OccurrencePlacement;
@@ -37,10 +39,25 @@ pub enum Kind {
     Canvas,
     Feature,
     Group,
+    /// A weld, in the Welds folder.
+    Weld,
+    /// A weld's symbol, in the Annotations folder's Weld Symbols.
+    WeldSymbol,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [Kind::Component, Kind::Body, Kind::Sketch, Kind::Construction, Kind::Joint, Kind::Canvas, Kind::Feature, Kind::Group];
+    pub const ALL: [Kind; 10] = [
+        Kind::Component,
+        Kind::Body,
+        Kind::Sketch,
+        Kind::Construction,
+        Kind::Joint,
+        Kind::Canvas,
+        Kind::Feature,
+        Kind::Group,
+        Kind::Weld,
+        Kind::WeldSymbol,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -52,6 +69,8 @@ impl Kind {
             Kind::Canvas => "canvas",
             Kind::Feature => "feature",
             Kind::Group => "group",
+            Kind::Weld => "weld",
+            Kind::WeldSymbol => "weld_symbol",
         }
     }
 
@@ -167,7 +186,7 @@ pub struct Found {
     pub name: String,
     /// The browser's key for it: a body's name in its component, a sketch's or construction
     /// feature's id, a placement's occurrence id, a joint's id, `joint-origin:<name>` for a named
-    /// joint origin, or a canvas's id.
+    /// joint origin, a canvas's id, or a weld's id (a weld symbol's is its weld's).
     pub key: String,
     /// The placement it is listed in, or a component's own placement (empty: the design itself).
     pub path: Vec<u64>,
@@ -175,7 +194,7 @@ pub struct Found {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<u64>")]
     pub groups: Vec<ObjectId>,
-    /// What `select.set` takes for it (named joint origins have an item, joints and canvases do not).
+    /// What `select.set` takes for it (named joint origins have an item; joints, canvases and welds do not).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub item: Option<Sel>,
@@ -188,6 +207,8 @@ fn holding_groups(s: &Session, held: &HashMap<(&str, &str), ObjectId>, found: &F
         Kind::Body => "bodies",
         Kind::Sketch => "sketches",
         Kind::Construction => "construction",
+        Kind::Weld => "welds",
+        Kind::WeldSymbol => "weld_symbols",
         Kind::Group => "",
         _ => return Vec::new(),
     };
@@ -201,6 +222,14 @@ fn holding_groups(s: &Session, held: &HashMap<(&str, &str), ObjectId>, found: &F
         std::iter::successors(holder, |id| s.doc.browser_group(*id).and_then(|g| g.parent)).take(solidcraft_doc::MAX_GROUP_NESTING + 1).collect();
     ids.reverse();
     ids
+}
+
+/// The name a weld is searched by, as its row in the Welds folder reads: its label or `W<number>`,
+/// then its type, or its weld-on part and its size, in this thread's language (the type's id where no catalog is installed).
+fn weld_name(w: &WeldRecord) -> String {
+    let id = format!("ui.weld.type.{}", w.settings.kind_id());
+    let kind = solidcraft_ui_text::tr_by_id(&id);
+    format!("{} {}", w.name(), w.settings.kind_name(if kind == id { w.settings.kind_id() } else { kind }))
 }
 
 /// What a search found.
@@ -217,7 +246,7 @@ pub struct Search {
     /// browser's kind list shows them. Not part of `browser.find`'s reply.
     #[serde(skip)]
     #[schemars(skip)]
-    by_kind: [usize; 8],
+    by_kind: [usize; 10],
 }
 
 impl Search {
@@ -286,9 +315,21 @@ impl Walk<'_> {
     /// Counts `name` for its kind if it matches, and lists it if its kind is asked for; `rest` gives
     /// its key and item.
     fn hit(&mut self, kind: Kind, name: &str, rest: impl FnOnce() -> (String, Option<Sel>), path: &[u64]) {
-        if !self.pattern.is_none_or(|p| p.matches(name)) {
-            return;
+        if self.pattern.is_none_or(|p| p.matches(name)) {
+            self.add(kind, name, rest, path);
         }
+    }
+
+    /// [`Walk::hit`] for a weld or its symbol: by its row's name, and one with a label by its number too.
+    fn weld(&mut self, kind: Kind, w: &WeldRecord) {
+        let name = weld_name(w);
+        if self.pattern.is_none_or(|p| p.matches(&name) || p.matches(&format!("W{}", w.number))) {
+            self.add(kind, &name, || (w.id.to_string(), None), &[]);
+        }
+    }
+
+    /// Counts a match for its kind, and lists it if its kind is asked for.
+    fn add(&mut self, kind: Kind, name: &str, rest: impl FnOnce() -> (String, Option<Sel>), path: &[u64]) {
         if let Some(n) = self.out.by_kind.get_mut(kind.index()) {
             *n += 1;
         }
@@ -307,6 +348,11 @@ impl Walk<'_> {
     fn folders(&mut self, component: u64, path: &[u64], placed: Option<&OccurrencePlacement>) {
         let s = self.s;
         let first = self.out.found.len();
+        // Welds belong to the design: its Welds folder comes first, its Weld Symbols after Features.
+        let welds: &[WeldRecord] = if placed.is_none() { &s.doc.welds } else { &[] };
+        for w in welds {
+            self.weld(Kind::Weld, w);
+        }
         // Bodies are walked whether they are asked for or not: every kind is counted (`Search::count`).
         let world: HashMap<&str, &str> = placed.map(|p| p.bodies.iter().map(|b| (b.source.as_str(), b.world.as_str())).collect()).unwrap_or_default();
         let state = s.model.state();
@@ -330,6 +376,10 @@ impl Walk<'_> {
             if !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction() {
                 self.hit(Kind::Feature, &f.name, || (f.id.to_string(), Some(Sel::Feature { id: f.id })), path);
             }
+        }
+        // The welds the view draws a symbol for: one deleted, or of a weld that has none, has no row.
+        for w in welds.iter().filter(|w| !w.symbol_deleted && (w.symbol.is_some() || w.settings.symbol().is_ok())) {
+            self.weld(Kind::WeldSymbol, w);
         }
         for g in s
             .doc

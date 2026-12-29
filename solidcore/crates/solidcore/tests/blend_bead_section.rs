@@ -2174,7 +2174,10 @@ fn a_bead_s_root_edges_lie_on_the_joint_itself() {
                 assert!(gap <= 1e-9, "{count}: {gap} off the circle at {i}/16");
             }
             let (own, whole) = (edge::tolerance(&body, e).unwrap(), body.tolerance());
-            assert!(own <= whole, "{count}: a root edge of {own}, the body's {whole}");
+            assert!(
+                own <= whole,
+                "{count}: a root edge of {own}, the body's {whole}"
+            );
         }
         assert_eq!(roots, count);
     }
@@ -4151,7 +4154,10 @@ fn half_faces_build_on_walls_that_bend_both_ways() {
             let at = solidcore::math::Point2::new(f64::from(i) / 20.0, f64::from(j) / 20.0);
             let p = net.evaluate_point(&k, at).unwrap();
             let over = p.z - (a * p.x * p.x + b * p.y * p.y);
-            assert!(over > 0.0 && p.x > 0.0, "{what} {halves:?} at {at:?}: {p:?}");
+            assert!(
+                over > 0.0 && p.x > 0.0,
+                "{what} {halves:?} at {at:?}: {p:?}"
+            );
         }
         let mut body = blend.body(&mut k, legs, face, WELD_FIT_TOLERANCE).unwrap();
         assert_sound(&mut k, &mut body, &format!("{what} {halves:?}"));
@@ -5261,7 +5267,10 @@ fn an_opening_under_a_toe_keeps_the_legs_asked() {
         .unwrap_or_else(|e| panic!("z {from} to {to}: {e:?}"));
         assert!(smb(&k, &b) == before, "the part changed");
         let got = volume(&k, &mut bead);
-        assert!((got - 61_250.0).abs() <= 1e-9 * 61_250.0, "z {from} to {to}: {got}");
+        assert!(
+            (got - 61_250.0).abs() <= 1e-9 * 61_250.0,
+            "z {from} to {to}: {got}"
+        );
         let [BeadNotice::ToeNotProved {
             joint: 0,
             at: Some(at),
@@ -5328,8 +5337,8 @@ fn an_outer_edge_at_a_slant_gets_the_leg_that_fits_and_a_cut_corner_keeps_it() {
     let cut = |k: &mut Kernel, corners: [[f64; 2]; 4]| {
         let (b, at) = corner(k, FRAC_PI_2);
         let point = |j: usize| Vec3::new(corners[j % 4][1], -12.0, corners[j % 4][0]);
-        let sides = [0, 1, 2, 3]
-            .map(|j| Curve::from(create_line_segment(point(j), point(j + 1)).unwrap()));
+        let sides =
+            [0, 1, 2, 3].map(|j| Curve::from(create_line_segment(point(j), point(j + 1)).unwrap()));
         let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
         let off = create_linear_sweep(k, &sides, Vec3::new(0.0, 1.0, 0.0), 13.0, true).unwrap();
         let b = boolean_difference(k, b, off).unwrap();
@@ -5415,7 +5424,10 @@ fn a_bead_over_an_opening_unites_with_its_part() {
     assert!((got - want).abs() <= 1e-6 * want, "{got} not {want}");
     let root = Point3::new(0.0, 0.0, 25.0);
     for &e in both.edge_list() {
-        let far = edge_closest_point(&k, &both, e, root).unwrap().closest.distance;
+        let far = edge_closest_point(&k, &both, e, root)
+            .unwrap()
+            .closest
+            .distance;
         assert!(far > 1.0, "{e:?} still runs along the joint, {far} from it");
     }
 }
@@ -5541,14 +5553,7 @@ fn a_toe_not_decided_at_the_tip_of_a_v_is_built_and_told() {
         .collect();
     let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
     let arm = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 1.0, 0.0), 10.0, true).unwrap();
-    let wall = create_box(
-        &mut k,
-        Point3::new(-10.0, -10.0, 0.0),
-        10.0,
-        50.0,
-        100.0,
-    )
-    .unwrap();
+    let wall = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 10.0, 50.0, 100.0).unwrap();
     let mut part = boolean_union(&mut k, arm, wall).unwrap();
     let edge = pick(&k, &part, [0.0, 0.0, 50.0]);
     let (mut body, notices) = bead_body_with_notices(
@@ -5639,9 +5644,8 @@ fn a_bent_web_s_far_foot_is_not_told_of_its_toe() {
                     .unwrap(),
             )
         };
-        let arc = |r: f64| {
-            Curve::from(create_arc(Point3::new(0.0, 0.0, 10.0), r, 0.0, 180.0).unwrap())
-        };
+        let arc =
+            |r: f64| Curve::from(create_arc(Point3::new(0.0, 0.0, 10.0), r, 0.0, 180.0).unwrap());
         let mut sides = vec![arc(r)];
         if straight > 0.0 {
             sides.push(line([-r, 0.0], [-r, -straight]));
@@ -5660,8 +5664,7 @@ fn a_bent_web_s_far_foot_is_not_told_of_its_toe() {
         }
         let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
         let web = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 40.0, true).unwrap();
-        let plate =
-            create_box(&mut k, Point3::new(-60.0, -60.0, 0.0), 120.0, 120.0, 10.0).unwrap();
+        let plate = create_box(&mut k, Point3::new(-60.0, -60.0, 0.0), 120.0, 120.0, 10.0).unwrap();
         let mut part = boolean_union(&mut k, plate, web).unwrap();
         let want = leg * leg / 2.0 * PI * (r + leg / 3.0);
         told_of_nothing(&mut k, &mut part, [0.0, r, 10.0], leg, want, 1e-3);
@@ -5789,7 +5792,11 @@ fn a_tapered_end_s_toes_are_checked_under_its_leg_law() {
         let want = 612.5 * (long - less);
         let got = volume_to(&k, &mut bead, 1e-8);
         assert!((got - want).abs() <= within * want, "{what}: {got}, {want}");
-        assert_eq!(notices.len(), usize::from(over.is_some()), "{what}: {notices:?}");
+        assert_eq!(
+            notices.len(),
+            usize::from(over.is_some()),
+            "{what}: {notices:?}"
+        );
         for (notice, (toe, last)) in notices.iter().zip(over) {
             let BeadNotice::ToeNotProved {
                 joint: 0,

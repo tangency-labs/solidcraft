@@ -600,6 +600,7 @@ fn weld_identification_keeps_the_shared_svg_dash_pattern() {
             contour: None,
             gap_mm: None,
             angle_deg: None,
+            fillet: None,
         }),
         other_side: None,
         all_round: false,

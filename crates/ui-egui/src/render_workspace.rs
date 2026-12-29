@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use egui::Sense;
 use serde_json::json;
 use solidcraft_engine::doc::render_settings::RenderSetup;
+use solidcraft_engine::product_scene::ShownBeads;
 #[cfg(test)]
 use solidcraft_engine::render::job::LightingPreset;
 use solidcraft_engine::render::job::{ImageHost, Integrator, PreviewInfo, RaytraceOptions};
@@ -186,9 +187,16 @@ pub struct State {
     /// addresses, a hash of what decides visibility and the geometry budget
     /// ([`State::prepare_preview`]).
     scene_signature: Option<(u64, usize, u64, u64)>,
-    /// The document and world state `scene_signature` names, held so their addresses cannot be
-    /// reused by others while the signature refers to them.
-    scene_sources: Option<(Arc<solidcraft_engine::doc::Document>, Arc<solidcraft_engine::doc::ModelState>)>,
+    /// The document, world state and welds' beads `scene_signature` names, held so their addresses
+    /// cannot be reused by others while the signature refers to them.
+    scene_sources: Option<(Arc<solidcraft_engine::doc::Document>, Arc<solidcraft_engine::doc::ModelState>, ShownBeads)>,
+    /// The welds' beads as last asked for, by the live picture's tick or the preview, one of which runs
+    /// at every frame: what only compares them reads them here ([`shown_beads`] goes over all welds).
+    beads: ShownBeads,
+    /// The user was told that the welds are left out ([`tell_welds_left_out`]).
+    welds_left_out: bool,
+    /// Whether the preview just prepared had no room for the welds, until the user is told.
+    preview_left_out: Option<bool>,
     /// The product scene's palette slots and blocks, kept across scenes ([`gpu_scene_cached`]).
     product_cache: ProductCache,
     scene: Option<ProductScene>,
@@ -649,6 +657,9 @@ impl Default for State {
             key: None,
             scene_signature: None,
             scene_sources: None,
+            beads: ShownBeads::default(),
+            welds_left_out: false,
+            preview_left_out: None,
             product_cache: ProductCache::default(),
             scene: None,
             scene_error: None,
@@ -1252,7 +1263,7 @@ pub fn enter(app: &mut SolveApp, render: bool) -> Result<(), String> {
         // Only an uncomposed first view fits automatically. An explicit saved or
         // remembered Render camera keeps its lens projection and exact framing.
         if entering && !restored {
-            let scene = solidcraft_engine::product_scene::extract(&app.session).map_err(|e| e.to_string())?;
+            let scene = product_scene(app).map_err(|e| e.to_string())?;
             if !scene.bounds.is_empty() {
                 let clean =
                     app.render_workspace.view.clean_setup.clone().filter(|clean| {
@@ -3026,18 +3037,45 @@ fn show_result(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
+/// The shown welds' beads as the Render workspace draws them. As in the design view, those to be
+/// built again are built off the window thread and drawn when they are ready; tests build them in
+/// place.
+fn shown_beads(app: &SolveApp) -> ShownBeads {
+    app.session.set_standard_bead_colour(app.preferences.weld_bead_colour);
+    let world = crate::open_meshing::beads_world(app);
+    if cfg!(test) { ShownBeads::of(&app.session, world) } else { ShownBeads::of_soon(&app.session, world) }
+}
+
+/// Tell the user, once until it changes, when what the Render workspace draws has no room for the
+/// welds' beads.
+fn tell_welds_left_out(app: &mut SolveApp, left_out: bool) {
+    if left_out && !app.render_workspace.welds_left_out {
+        app.set_status(tr!("render.welds_left_out"), true);
+    }
+    app.render_workspace.welds_left_out = left_out;
+}
+
+/// The product scene as the window thread asks for it: with [`shown_beads`].
+pub(crate) fn product_scene(app: &SolveApp) -> solidcraft_engine::Result<ProductScene> {
+    solidcraft_engine::product_scene::extract_with(&app.session, &shown_beads(app))
+}
+
 /// What the product scene is extracted from: the document (appearances, the history marker),
-/// the world state (geometry and placements) and what decides which bodies are visible. Not the
-/// session's revision, which every command moves: a selection or a view change extracts no scene
-/// and builds no vertices. The document and world state are held while the signature names them.
+/// the world state (geometry and placements), the welds' beads and what decides which bodies are
+/// visible. Not the session's revision, which every command moves: a selection or a view change
+/// extracts no scene and builds no vertices. The document, world state and beads are held while the
+/// signature names them.
 fn preview_signature(app: &mut SolveApp) -> (u64, usize, u64) {
     let mut visibility = std::collections::hash_map::DefaultHasher::new();
     let v = &app.session.visibility;
     (&v.hidden_bodies, &v.hidden_occurrences, &v.hidden_folders, app.session.sketching_view, crate::sketch_view::active_sketch(app))
         .hash(&mut visibility);
     let (doc, world) = (app.session.doc.clone(), crate::open_meshing::session_world(&app.session));
+    let beads = shown_beads(app);
+    beads.hash(&mut visibility);
+    app.render_workspace.beads = beads.clone();
     let signature = (Arc::as_ptr(&doc) as usize as u64, Arc::as_ptr(&world) as usize, visibility.finish());
-    app.render_workspace.scene_sources = Some((doc, world));
+    app.render_workspace.scene_sources = Some((doc, world, beads));
     signature
 }
 
@@ -3053,15 +3091,24 @@ pub(super) fn adaptive_preview_label(_app: &SolveApp, progress: solidcraft_engin
 }
 
 impl State {
+    /// Draw what `capture` gives, within the budget of the signature. A scene that does not fit it with
+    /// the welds' beads is drawn without them ([`State::preview_left_out`]).
     fn prepare_preview(
         &mut self,
         signature: (u64, usize, u64, u64),
         capture: impl FnOnce() -> Result<(ProductScene, Vec<Option<Placement>>), String>,
     ) -> Result<(), String> {
         if self.scene_signature != Some(signature) {
+            let beads = self.scene_sources.as_ref().map(|(_, _, beads)| beads.clone()).unwrap_or_default();
             let cache = &mut self.product_cache;
-            let prepared = capture()
-                .and_then(|(scene, placements)| gpu_scene_cached(&scene, &placements, signature.3, cache).map(|(key, gpu)| (scene, key, gpu)));
+            let prepared = capture().and_then(|(mut scene, placements)| {
+                let mut built = gpu_scene_cached(&scene, &placements, signature.3, cache);
+                if built.is_err() && beads.take_out(&mut scene) {
+                    built = gpu_scene_cached(&scene, &placements, signature.3, cache);
+                }
+                built.map(|(key, gpu)| (scene, key, gpu))
+            });
+            self.preview_left_out = prepared.as_ref().ok().map(|(scene, _, _)| beads.missing_from(scene));
             self.scene_signature = Some(signature);
             match prepared {
                 Ok((scene, key, gpu)) => {
@@ -3975,13 +4022,17 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         let budget = preferred_geometry_budget(app.render_workspace.geometry_budget, app.preferences.render_previous_geometry_budget);
         let signature = (doc, world, visibility ^ assign::preview_key(app), budget);
         let preview = assign::preview(app);
+        let beads = app.render_workspace.scene_sources.as_ref().map(|(_, _, beads)| beads.clone()).unwrap_or_default();
         let previous_key = app.render_workspace.key;
         app.render_workspace.prepare_preview(signature, || {
-            let mut scene = solidcraft_engine::product_scene::extract(&app.session).map_err(|error| error.to_string())?;
+            let mut scene = solidcraft_engine::product_scene::extract_with(&app.session, &beads).map_err(|error| error.to_string())?;
             assign::preview_scene(&mut scene, preview.as_ref())?;
             let placements = solidcraft_engine::product_scene::placements(&app.session, &scene);
             Ok((scene, placements))
         })?;
+        if let Some(left_out) = app.render_workspace.preview_left_out.take() {
+            tell_welds_left_out(app, left_out);
+        }
         if app.render_workspace.key != previous_key {
             ui.ctx().request_repaint();
         }
@@ -4112,6 +4163,11 @@ pub(crate) fn apply_command(app: &mut SolveApp, id: &str, reply: &serde_json::Va
         }
         "render.batch" => follow_batch(app),
         "render.start" | "render.result.regrade" => {
+            if reply["welds_left_out"].as_bool() == Some(true) {
+                // (said for each picture asked for, whatever the preview said before)
+                app.render_workspace.welds_left_out = false;
+                tell_welds_left_out(app, true);
+            }
             let job = serde_json::from_value(reply["job"].clone()).map_err(|e| format!("invalid render job identity: {e}"))?;
             let shot = if id == "render.result.regrade" {
                 app.render_workspace

@@ -677,7 +677,7 @@
     "help.surface.offset_curve": "Dodaje do aktywnego szkicu krzywą 3D w odległości od krawędzi ściany lub od leżącej na niej krzywej, mierzonej wzdłuż ściany. Służy do linii przycięcia w stałym odsunięciu od krawędzi.",
     "help.view.browser": "Pokazuje lub ukrywa panel drzewa Przeglądarki z komponentami, bryłami i szkicami projektu. Służy do przywrócenia Przeglądarki po zamknięciu jej z jej własnego menu.",
     "help.view.parts_library": "Pokazuje lub ukrywa bibliotekę części. Przeciągnij zapisaną część z jej folderu do projektu.",
-    "help.weld.create": "Dodaje oznaczenie spoiny z jej wymiarami i ustawieniami wykonania. Służy do przechowywania instrukcji spawania razem z projektem.",
+    "help.weld.create": "Tworzy ścieg spoiny w wybranym złączu, razem z symbolem spoiny. Typ, wymiar i proces spawania ustawia się w panelu.",
     "home.recovery_hide": "Ukryj do następnego uruchomienia",
     "import_options.body_names": "Nazwy brył",
     "import_options.freecad_history": "Historia FreeCAD",

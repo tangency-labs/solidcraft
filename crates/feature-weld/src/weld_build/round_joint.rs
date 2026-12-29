@@ -48,6 +48,9 @@ fn two_sides(near: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curv
     let far = build_parts(&other, parts, Some(task), curved).and_then(|(mut far, _)| {
         // (all around a bar or a web the arrow side's ring runs along its other side already)
         far.bodies.retain(|bead| !lies_along(&built.bodies, bead));
+        // (a branch pushed right through: how deep it reaches in is told once)
+        let deep = |n: &WeldNotice| matches!(n, WeldNotice::FilletApart(crate::weld_fillet_apart::FilletNotice::Overlap { .. }));
+        far.notices.retain(|n| !(deep(n) && built.notices.iter().any(deep)));
         if far.bodies.is_empty() { Err(WeldBuildRefusal::Picks(FAR_SIDE_IS_ARROW_SIDE)) } else { Ok(far) }
     });
     other_side_added(&mut built, far, false);

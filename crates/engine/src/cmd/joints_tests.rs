@@ -5492,6 +5492,7 @@ fn a_weld_between_two_copies_of_a_sub_assembly_ties_them() {
     settings.picks.insert("line".into(), pins.iter().map(|p| pick(p)).collect());
     s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
         id: 900,
+        tests: Vec::new(),
         number: 1,
         label: None,
         settings,
@@ -5499,6 +5500,7 @@ fn a_weld_between_two_copies_of_a_sub_assembly_ties_them() {
         symbol_place: None,
         suppressed: false,
         symbol_deleted: false,
+        review: None,
     });
     let joints = s.doc.weld_joints(&s.model.state(), &[]);
     let [joint] = joints.as_slice() else { panic!("one joint: {joints:?}") };

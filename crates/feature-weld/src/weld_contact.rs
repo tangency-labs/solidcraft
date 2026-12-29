@@ -371,6 +371,12 @@ fn bores(lines: &[Line]) -> Vec<bool> {
         .collect()
 }
 
+/// Whether the round face `face` of `body`, `p` a point of it, closes on itself, as a pipe's outside
+/// does and a bent plate's does not.
+pub(crate) fn closes_round(body: &Body, face: usize, p: [f64; 3]) -> bool {
+    BraceWall::at_face(body, face).is_some_and(|wall| goes_round(body, wall, p))
+}
+
 /// Whether the round face `wall` of `body` closes on itself as a tube's bore does: seen from its
 /// axis, somewhere along it from the root at `p`, the wall stands all the way round.
 fn goes_round(body: &Body, wall: BraceWall, p: [f64; 3]) -> bool {

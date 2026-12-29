@@ -1,0 +1,32 @@
+{
+  "en": {
+    "cmd.weld.rename": "Rename Weld",
+    "cmd.weld.renumber": "Renumber Welds",
+    "ui.weld.rename_pick": "Pick one weld first, in the Welds folder or in the view."
+  },
+  "ar": {
+    "cmd.weld.rename": "إعادة تسمية اللحام",
+    "cmd.weld.renumber": "إعادة ترقيم اللحامات",
+    "ui.weld.rename_pick": "اختر لحامًا واحدًا أولًا، من مجلد اللحامات أو من العرض."
+  },
+  "he": {
+    "cmd.weld.rename": "שינוי שם הריתוך",
+    "cmd.weld.renumber": "מספור מחדש של הריתוכים",
+    "ui.weld.rename_pick": "בחרו תחילה ריתוך אחד, בתיקיית הריתוכים או בתצוגה."
+  },
+  "ja": {
+    "cmd.weld.rename": "溶接の名前を変更",
+    "cmd.weld.renumber": "溶接番号を振り直す",
+    "ui.weld.rename_pick": "先に溶接フォルダーまたはビューで溶接を 1 つ選択してください。"
+  },
+  "vi": {
+    "cmd.weld.rename": "Đổi tên mối hàn",
+    "cmd.weld.renumber": "Đánh số lại mối hàn",
+    "ui.weld.rename_pick": "Trước tiên hãy chọn một mối hàn, trong thư mục mối hàn hoặc trong khung nhìn."
+  },
+  "zh": {
+    "cmd.weld.rename": "重命名焊缝",
+    "cmd.weld.renumber": "重新编号焊缝",
+    "ui.weld.rename_pick": "请先在焊缝文件夹或视图中选择一条焊缝。"
+  }
+}

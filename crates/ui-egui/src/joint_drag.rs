@@ -229,10 +229,15 @@ fn on_the_design(app: &SolveApp) -> bool {
     if s.doc.assembly.contact_enabled && ON_THE_DESIGN.with(std::cell::Cell::get) {
         return true;
     }
+    cannot_be_shown(app) || app.viewport.joint_handles.is_some() || (s.active_component != 0 && s.active_occurrence_path.is_some())
+}
+
+/// Whether a drag's frames cannot be shown at all, only run: the others are run for what they show meanwhile, and are
+/// shown where running them would build a weld's bead first ([`crate::weld_drag`]).
+fn cannot_be_shown(app: &SolveApp) -> bool {
+    let s = &app.session;
     !s.pending_moves.is_empty()
         || s.doc.assembly.joints.iter().filter(|j| !j.kind.dofs().is_empty()).count() > solidcraft_engine::cmd::MAX_REACH_JOINTS
-        || app.viewport.joint_handles.is_some()
-        || (s.active_component != 0 && s.active_occurrence_path.is_some())
 }
 
 /// Begin a drag on the part under `p` when joints place it and leave it free to move (it is
@@ -254,6 +259,9 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
         let st = s.model.state();
         if joints::motion_axes(&s.doc, &st, occurrence, &path).is_empty() {
             return false;
+        }
+        if crate::weld_drag::begin(app, "joint.reach", false) == crate::weld_drag::Begin::Refused {
+            return true;
         }
         // The point grabbed with the placement shown, moves not captured included, so a part an
         // exploded view shows apart is taken where it is drawn (#25873).
@@ -320,13 +328,21 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
         app.viewport.refused_press = true;
         return true;
     }
+    let can_show = !cannot_be_shown(app) && crate::weld_drag::joints_only(app);
+    let begin = crate::weld_drag::begin(app, "joint.reach", can_show);
+    if begin == crate::weld_drag::Begin::Refused {
+        return true;
+    }
+    // (dropped before and still waiting: the drag goes on from there)
+    let dropped = crate::weld_drag::pose(app);
+    let s = &app.session;
     let shown_path = path.get(..=chosen_idx).map(<[u64]>::to_vec).unwrap_or_default();
     // The point grabbed with the placement shown, moves not captured included, so a part an
     // exploded view shows apart or a non-first copy of an ordinary sub-assembly is taken where it
     // is drawn (#25873).
-    let placed = app.session.placed_document();
+    let placed = dropped.as_ref().map_or_else(|| app.session.placed_document(), std::borrow::Cow::Borrowed);
     let Some(local) = mat_inverse(&world_of(&placed, occurrence, &shown_path)).map(|inv| apply_point(&inv, at)) else { return false };
-    let pointer = match shown_to_solve(&s.doc, occurrence, &[], &shown_path) {
+    let pointer = match shown_to_solve(dropped.as_ref().unwrap_or(&*s.doc), occurrence, &[], &shown_path) {
         Some(to_solve) => apply_point(&to_solve, at),
         None => at,
     };
@@ -334,7 +350,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let pivot = if app.preferences.joint_drag_trackball { pivot(app, occurrence, &sol.fixed) } else { None };
     let revision = app.session.design_revision();
     let s = &app.session;
-    let frames = if on_the_design(app) {
+    let frames = if on_the_design(app) && begin != crate::weld_drag::Begin::Shown {
         Frames::Applied { step: None, behind: false }
     } else if s.doc.assembly.contact_enabled {
         // The frames run on a copy of the session as it is now; should it take no commands, on
@@ -359,9 +375,9 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             design: s.doc.clone(),
             document_id: s.document_id.clone(),
             revision,
-            world: crate::open_meshing::session_world(s),
+            world: crate::weld_drag::world(app).unwrap_or_else(|| crate::open_meshing::session_world(s)),
             pending: s.pending_moves.clone(),
-            pose: (*s.doc).clone(),
+            pose: dropped.unwrap_or_else(|| (*s.doc).clone()),
             last: None,
             carry: joints::FrameCarry::default(),
             reported: BTreeSet::new(),
@@ -682,7 +698,7 @@ fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool, Vec<Ex
     // A frame that changes the design adds an undo step (a full history drops its oldest for it,
     // so its length says nothing).
     let before = app.session.doc.clone();
-    let reply = app.run("joint.reach", params);
+    let reply = app.run_now("joint.reach", params);
     let moved = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
     let behind = moved && reply.as_ref().is_ok_and(|r| r["moved"] == true && stopped_short(r));
     let pushed = match own {
@@ -750,8 +766,15 @@ pub fn end(app: &mut SolveApp) {
     if from.as_array().is_some_and(|f| !f.is_empty()) {
         params["from"] = from;
     }
+    let began = (sh.design, sh.world, sh.pending);
+    // (behind the beads: it starts from the design and says where every joint moved so far stood, so the reaches
+    // dropped before are in it)
+    if app.weld_ahead.dragging() {
+        behind_beads(app, "joint.reach", params, &began.0, sh.pose);
+        return;
+    }
     app.session.drag_preview = shown_frame;
-    release(app, "joint.reach", params, (sh.design, sh.world, sh.pending));
+    release(app, "joint.reach", params, began);
 }
 
 /// The one command a drag's release applies, still computing off the window thread. The view
@@ -824,6 +847,18 @@ pub(crate) fn release(app: &mut SolveApp, command: &'static str, params: Value, 
         }
         result
     };
+    landed(app, command, &params, &result);
+}
+
+/// The release of a drag whose frames were only shown because a weld's bead is still being built
+/// ([`crate::weld_drag`]): its command waits in the queue, its parts shown where `pose` has them.
+pub(crate) fn behind_beads(app: &mut SolveApp, command: &'static str, params: Value, design: &Arc<Document>, pose: Document) {
+    if command == "joint.reach" {
+        crate::weld_drag::take_back_all(app);
+    }
+    let result = app.run(command, params.clone());
+    let moved = moves(design, &pose);
+    crate::weld_drag::keep(app, &result, moved, Some(pose));
     landed(app, command, &params, &result);
 }
 
@@ -978,6 +1013,7 @@ pub fn cancel(app: &mut SolveApp) -> bool {
     app.viewport.joint_drag = None;
     app.session.drag_preview = None;
     app.viewport.joint_motions = None;
+    crate::weld_drag::cancel(app);
     true
 }
 
@@ -1192,6 +1228,50 @@ mod tests {
             assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
             assert!(said(&h).contains("Hinge"), "still there after the release: {:?}", said(&h));
         }
+    }
+
+    /// W588c: the arm is dragged a quarter round while a weld's bead is being built (held here): it turns under the
+    /// pointer and stays shown there, the design as it was. Dragged back and round again it is still one move. The bead
+    /// ready, the move is done by itself in one undo step.
+    #[test]
+    fn a_jointed_part_is_dragged_while_a_bead_is_built_w588c() {
+        let (mut h, end, a, b) = hinged_arm();
+        let undo = h.app.session.undo.len();
+        h.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+        let held = crate::weld_wait::hold();
+        for (from, to) in [(a, b), (b, a), (a, b)] {
+            press_and_move(&mut h, from, to);
+            assert!(super::began_on(&h.app).is_some(), "its frames are shown");
+            release(&mut h, to);
+            assert!(arm_at(&h, end).dist(end) < 1e-9 && h.app.deferred_queue.len() == 1, "{:?}", h.app.deferred_queue);
+            assert!(!h.app.session.drag_moves().is_empty() || to == a, "shown where it was dropped");
+        }
+        drop(held);
+        h.frames(4);
+        assert!(arm_at(&h, end).dist(Vec3::new(0.0, 55.0, 10.0)) < 1.0, "{:?}", arm_at(&h, end));
+        assert_eq!((h.app.session.undo.len(), h.app.session.drag_moves().len()), (undo + 1, 0));
+    }
+
+    /// W979p: the arm dropped a quarter round while a bead is being built (held here): Undo takes the waiting move away, Redo
+    /// brings it back, shown where it was dropped, the design as it was. The bead ready, it is done in one undo step.
+    #[test]
+    fn redo_brings_a_waiting_joint_drag_back_w979p() {
+        let (mut h, end, a, b) = hinged_arm();
+        let undo = h.app.session.undo.len();
+        h.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+        let held = crate::weld_wait::hold();
+        press_and_move(&mut h, a, b);
+        release(&mut h, b);
+        for (id, moves) in [("edit.undo", 0), ("edit.redo", 1)] {
+            h.app.run(id, json!({})).unwrap();
+            h.frames(1);
+            assert_eq!((h.app.deferred_queue.len(), h.app.session.drag_moves().is_empty()), (moves, moves == 0), "{id}");
+            assert!(arm_at(&h, end).dist(end) < 1e-9 && h.app.session.undo.len() == undo, "{id}: the design is as it was");
+        }
+        drop(held);
+        h.frames(4);
+        assert!(arm_at(&h, end).dist(Vec3::new(0.0, 55.0, 10.0)) < 1.0, "{:?}", arm_at(&h, end));
+        assert_eq!((h.app.session.undo.len(), h.app.session.drag_moves().len()), (undo + 1, 0));
     }
 
     /// Dragged by its far end a quarter turn round, the arm turns there in one undo step, and undo

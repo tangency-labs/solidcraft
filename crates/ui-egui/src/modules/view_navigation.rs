@@ -33,7 +33,7 @@ pub(crate) fn isolating(app: &SolveApp) -> bool {
 }
 
 /// Something is selected that Isolate keeps: a placement, or a body or one of its faces, edges
-/// or vertices.
+/// or vertices; or welds, which the engine's selection does not hold (W64).
 pub(crate) fn can_isolate(app: &SolveApp) -> bool {
     use solidcraft_engine::Sel;
     // Select All's whole-body scope counts too.
@@ -43,6 +43,7 @@ pub(crate) fn can_isolate(app: &SolveApp) -> bool {
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => !body.is_empty(),
             _ => false,
         })
+        || crate::browser::can_isolate_picked_welds(app)
 }
 
 /// The page picks by a rule of its own, not the selection mode: an open sketch picks its own
@@ -343,6 +344,9 @@ fn find<'a>(node: &'a Node, id: &NodeId) -> Option<&'a Node> {
 fn run(app: &mut SolveApp, target: &ActionRef) {
     match target {
         ActionRef::Command { id, params } => {
+            if id.as_str() == "browser.isolate" && crate::browser::isolate_picked_welds(app) {
+                return;
+            }
             if let Err(error) = app.run(id, params.clone().unwrap_or_else(|| json!({})))
                 && matches!(id.as_str(), "browser.isolate" | "browser.unisolate" | "view.isolate_others")
             {

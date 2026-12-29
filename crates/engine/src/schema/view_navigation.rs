@@ -669,8 +669,9 @@ reads!(graphics_preset_value -> GraphicsPreset, "preset must be default, perform
 
 /// `view.graphics_preset`: one preset for ambient occlusion, tessellation and supersampling.
 /// Default: ambient occlusion on, Normal, no supersampling. Quality: ambient occlusion on, Fine, adaptive 2x supersampling. Performance: no ambient
-/// occlusion, Normal, no supersampling. MSAA stays independent. A display setting the app keeps;
-/// the design is not changed.
+/// occlusion, Normal, no supersampling. MSAA stays independent. The app also draws weld beads with
+/// their lines and process textures in Quality and without in Performance. A display setting the
+/// app keeps; the design is not changed.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = preset_required)]
 pub struct GraphicsPresetParams {

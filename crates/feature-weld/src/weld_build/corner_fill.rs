@@ -17,6 +17,7 @@ use super::{
     dot, keep_clear, picked, picked_as_saved, relief_face, relief_half, vadd, vscale, vsub, vunit, wants_passes,
 };
 use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_edge::{home_of, moved_body};
 use bends::{all_arms, near_round};
 use cad_geom::ball_corner::BallCorner;
 use cad_geom::bend_corner::{BendSkin, crease};
@@ -81,6 +82,67 @@ impl Arm {
     fn thinned(&self, layer: relief::Layer) -> Self {
         Self { radii: layer.of(self.radii), ..self.clone() }
     }
+
+    /// It on the part moved by `by`.
+    fn moved(&self, by: P3) -> Self {
+        Self { origin: vadd(self.origin, by), end: self.end.iter().map(|&at| vadd(at, by)).collect(), ..self.clone() }
+    }
+}
+
+/// Where a corner is made: the parts, the edges of the one it is in and its two bends, all moved by `by` from where they lie.
+struct Place<'a> {
+    parts: &'a [(&'a str, &'a Body)],
+    edges: &'a Edges,
+    arms: [&'a Arm; 2],
+    by: P3,
+}
+
+impl Place<'_> {
+    /// `s` with its picks clicked here. (They are read by their faces' and edges' numbers, which stay: how the app finds those
+    /// again, [`WeldPick::from_edges`], is not read in a build.)
+    fn settings(&self, s: &WeldSettings) -> WeldSettings {
+        let mut s = s.clone();
+        for pick in s.picks.values_mut().flatten() {
+            for at in [&mut pick.point, &mut pick.edge, &mut pick.face].into_iter().flatten() {
+                *at = vadd(*at, self.by);
+            }
+        }
+        s
+    }
+
+    fn clicks(&self, clicks: &[P3]) -> Vec<P3> {
+        clicks.iter().map(|&at| vadd(at, self.by)).collect()
+    }
+}
+
+/// What `lay` makes in the corner between the bends `arms` of `parts[part]`, made near the origin where the corner lies farther off
+/// than it is large ([`home_of`]) and moved back: the kernel refused what is inside both bends of SM10, their ends 1e-10 off, 14 m
+/// off the origin, and not near it. What it gives beside the weld must name no place.
+fn near_the_origin<T>(
+    (parts, part): (&[(&str, &Body)], usize),
+    edges: &Edges,
+    arms: [&Arm; 2],
+    lay: impl FnOnce(&Place) -> Option<(BuiltWeld, T)>,
+) -> Option<(BuiltWeld, T)> {
+    let Some(home) = home_of(&arms.map(|arm| arm.end.as_slice()).concat()) else {
+        return lay(&Place { parts, edges, arms, by: [0.0; 3] });
+    };
+    let by = vscale(home, -1.0);
+    let bodies = parts.iter().map(|(_, body)| moved_body(body, by).ok()).collect::<Option<Vec<Body>>>()?;
+    let near: Vec<(&str, &Body)> = parts.iter().zip(&bodies).map(|(&(name, _), body)| (name, body)).collect();
+    let there = |points: &[Vec3]| points.iter().map(|&at| Vec3::from(vadd(arr(at), by))).collect::<Vec<Vec3>>();
+    let round: Vec<(Vec<u32>, Vec<Vec3>)> = edges.iter().map(|(faces, points)| (faces.clone(), there(points))).collect();
+    let [p, q] = arms.map(|arm| arm.moved(by));
+    let (built, more) = lay(&Place { parts: &near, edges: &round, arms: [&p, &q], by })?;
+    let bodies = built.bodies.iter().map(|body| moved_body(body, home).ok()).collect::<Option<Vec<Body>>>()?;
+    // (of all that is told of a corner only the path names places)
+    let back = |notice: WeldNotice| match notice {
+        WeldNotice::PathCourse { points } => WeldNotice::PathCourse { points: points.into_iter().map(|(on, at)| (on, vadd(at, home))).collect() },
+        notice => notice,
+    };
+    let clear: Vec<bool> = (0..parts.len()).map(|k| k == part).collect();
+    keep_clear(&bodies, parts, &clear);
+    Some((BuiltWeld { bodies, notices: built.notices.into_iter().map(back).collect() }, more))
 }
 
 /// An [`Arm`] with the base known: its section's directions, square to `w`, and how much of it is carried on.
@@ -480,18 +542,23 @@ pub(super) fn half_corner(c: P3, [n, other, down]: [P3; 3], toe: f64, far: f64, 
     solidcraft_kernel::boolean(&sector, &to_mitre, BoolOp::Intersect).ok().flatten()
 }
 
-/// Whether the bends ending on `faces` are square ones, cut on one face each by a relief that goes no deeper into the
-/// base than they do and not into a wall, with a seam between their walls: the corner [`super::relief_ends`] reads. Also
-/// where no two such bends are read here.
-pub(super) fn only_the_bends(body: &Body, faces: [usize; 2]) -> bool {
-    let edges = body.edge_faces_and_points();
-    let [p, q] = faces.map(|f| arms_on(body, &edges, f));
-    let ([p], [q]) = (&p[..], &q[..]) else { return true };
-    if p.faces.len() + q.faces.len() > 2 || closed::third(body, &edges, [p, q]).is_some() || !wall_cuts(body, &edges, [p, q]).is_empty() {
-        return false;
-    }
-    let quarter = |c: &Carried| (c.turn - std::f64::consts::FRAC_PI_2).abs() < ALIKE;
-    carried(body, &edges, [p, q]).is_none_or(|(bends, _, past)| bends.iter().all(quarter) && past <= TOUCH)
+/// The crease ([`run`]) of a square corner: its two bends, alike, square and square to each other, end on the two faces picked, one flat face
+/// each, no farther from where their axes cross than they reach, with nothing cut deeper. Wherever on those faces the picks are: a wall's end can
+/// be one face with its bend's. `None` for any other corner.
+pub(super) fn square_run(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<P3>, P3, f64)> {
+    at_ends(s, parts, |part, edges, [p, q]| {
+        let body = parts[part].1;
+        let (bends, _, past) = carried(body, edges, [p, q])?;
+        let c = bowed::crossing_of(&bends[0]);
+        let square = |b: &Carried| {
+            let ahead = b.arm.flat.zip(b.arm.end.first()).map(|(n, &end)| dot(vsub(c, end), n));
+            let near = ahead.is_some_and(|ahead| (-TOUCH..=b.arm.radii[1]).contains(&ahead));
+            near && b.arm.radii[0] > SAME && (b.turn - std::f64::consts::FRAC_PI_2).abs() < ALIKE
+        };
+        let alike = (p.radii[1] - q.radii[1]).abs() < SAME && dot(p.w, q.w).abs() < ALIKE && bends.iter().all(square);
+        let alone = || closed::third(body, edges, [p, q]).is_none() && wall_cuts(body, edges, [p, q]).is_empty();
+        if alike && past <= TOUCH && alone() { run_of(body, edges, [p, q]) } else { None }
+    })
 }
 
 /// Whether an edge or a butt weld is clicked on two walls, each over its bend, beside a cutout that goes on past the bends
@@ -718,9 +785,9 @@ fn side_laid(s: &WeldSettings, body: &Body, arms: &[&Arm], turned: Turned, click
     }
 }
 
-/// A point clicked on the bends' `inner` skins or their outer ones, and the way out of the metal there; where every
-/// click lies nearer to the other skin, the place on this one nearest to the first.
-fn at_side(body: &Body, arms: &[&Arm], inner: bool, clicks: &[P3]) -> Option<(P3, P3)> {
+/// A point clicked on the bends' `inner` skins or their outer ones, and the places on that skin and on the other nearest
+/// to it; where every click lies nearer to the other skin, the place on this one nearest to the first.
+fn at_side(body: &Body, arms: &[&Arm], inner: bool, clicks: &[P3]) -> Option<(P3, [P3; 2])> {
     let mut near = clicks.iter().filter_map(|&click| {
         let [i, o] = skins_at(body, arms, click)?;
         Some(if inner { (click, i, o) } else { (click, o, i) })
@@ -728,7 +795,7 @@ fn at_side(body: &Body, arms: &[&Arm], inner: bool, clicks: &[P3]) -> Option<(P3
     let first = near.clone().next()?;
     let on_it = near.find(|(_, here, there)| there.0 - here.0 >= SAME);
     let (at, here, there) = on_it.unwrap_or((first.1.1, first.1, first.2));
-    Some((at, vunit(vsub(here.1, there.1))?))
+    Some((at, [here.1, there.1]))
 }
 
 /// A pick on a corner's faces: its place among all the picks of its weld, as [`WeldSettings::corner_sides`] counts them,
@@ -960,8 +1027,14 @@ fn layers(s: &WeldSettings, body: &Body, arms: &[&Arm], turned: Turned, clicks: 
     relief::layers(s, sheet, inner, turned == Turned::In)
 }
 
-/// [`corner`] in each layer the weld is asked in ([`layers`]).
+/// [`corner`] in each layer the weld is asked in ([`layers`]), made [`near_the_origin`].
 fn corner_in_layers(s: &WeldSettings, parts: &[(&str, &Body)], part: usize, edges: &Edges, pair: [&Arm; 2], clicks: &[P3]) -> Option<BuiltWeld> {
+    let lay = |at: &Place| Some((corner_in_layers_at(&at.settings(s), at, part, &at.clicks(clicks))?, ()));
+    near_the_origin((parts, part), edges, pair, lay).map(|(built, ())| built)
+}
+
+fn corner_in_layers_at(s: &WeldSettings, at: &Place, part: usize, clicks: &[P3]) -> Option<BuiltWeld> {
+    let Place { parts, edges, arms: pair, .. } = *at;
     let body = parts[part].1;
     let (_, turned, _) = carried(body, edges, pair)?;
     // (the side is read for a partial depth alone)
@@ -976,6 +1049,13 @@ fn corner_in_layers(s: &WeldSettings, parts: &[(&str, &Body)], part: usize, edge
 /// the sheet, as it is built). `None` for any other weld, where the clicks tell no side, and under an open seam, where the side
 /// clicked says nothing (W962h).
 pub(crate) fn clicked_from(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(P3, P3)> {
+    let (at, [here, there]) = skins_clicked(s, parts)?;
+    Some((at, vunit(vsub(here, there))?))
+}
+
+/// Where the weld of [`clicked_from`] was clicked, and the places nearest to it on the skin of that side and on the one
+/// across the sheet.
+pub(super) fn skins_clicked(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(P3, [P3; 2])> {
     let deep = relief::depth_asked(s)?;
     let picks: Vec<Picked> = ["line", "area", "groove"].iter().filter_map(|k| picked_as_saved(s, k, parts).ok()).flatten().collect();
     let part = picks.first()?.part;
@@ -986,7 +1066,7 @@ pub(crate) fn clicked_from(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<
     let edges = body.edge_faces_and_points();
     let arms = all_arms(body, &edges);
     let named = picks.iter().find_map(|p| corner_named(body, &edges, &arms, &faces_picked(&edges, p), p.at));
-    let Some(corner) = named else { return round::clicked_from(s, parts) };
+    let Some(corner) = named else { return round::skins_clicked(s, parts) };
     let pair = corner.bends.map(|k| &arms[k]);
     let (_, turned, _) = carried(body, &edges, pair)?;
     if seam::from_root(body, pair, deep).is_some() {
@@ -997,6 +1077,50 @@ pub(crate) fn clicked_from(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<
     let (others, rolled) = (closed::others(body, &edges, pair), round::sheet_at(body, &edges, pair[0]));
     let round: Vec<&Arm> = pair.into_iter().chain(&others).chain(&rolled).collect();
     at_side(body, &round, side_laid(s, body, &round, turned, &at)?, &at)
+}
+
+/// Whether the pick `p` alone names a corner between bends ([`Corner::has`]).
+pub(super) fn names_a_corner(parts: &[(&str, &Body)], p: &Picked) -> bool {
+    let body = parts[p.part].1;
+    let edges = body.edge_faces_and_points();
+    let (faces, arms) = (faces_picked(&edges, p), all_arms(body, &edges));
+    let beside = |f: usize| edges.iter().any(|(fs, _)| fs.iter().any(|&g| g as usize == f) && fs.iter().any(|&g| faces.contains(&(g as usize))));
+    let near = (0..arms.len()).filter(|&k| beside(arms[k].face));
+    near.filter_map(|k| corner_at(body, &edges, &arms, k)).any(|c| faces.iter().any(|&f| c.has(&arms, f, p.at)))
+}
+
+/// Whether the picks `a` and `b` lie on the cutout of one and the same corner between bends.
+pub(super) fn one_corner(parts: &[(&str, &Body)], a: &Picked, b: &Picked) -> bool {
+    if a.part != b.part {
+        return false;
+    }
+    let body = parts[a.part].1;
+    let edges = body.edge_faces_and_points();
+    let arms = all_arms(body, &edges);
+    let on = |c: &Corner, p: &Picked| faces_picked(&edges, p).iter().any(|&f| c.has(&arms, f, p.at));
+    (0..arms.len()).filter_map(|k| corner_at(body, &edges, &arms, k)).any(|c| on(&c, a) && on(&c, b))
+}
+
+/// Whether the seam between the faces `seam` of `part` runs up from a corner between bends, from the one the pick `at`
+/// lies on where that is given: its two faces are the sheets of the walls on the corner's two bends, or beside them
+/// (the walls' ends).
+pub(super) fn runs_up_from(parts: &[(&str, &Body)], part: usize, seam: [usize; 2], at: Option<&Picked>) -> bool {
+    let body = parts[part].1;
+    let edges = body.edge_faces_and_points();
+    let arms = all_arms(body, &edges);
+    let meant = |c: &Corner| at.is_none_or(|p| faces_picked(&edges, p).iter().any(|&f| c.has(&arms, f, p.at)));
+    let between_walls = |c: &Corner| {
+        let [p, q] = c.bends.map(|k| &arms[k]);
+        let Some([i, j]) = base_of(p, q) else { return false };
+        let on = |f: usize, wall: &Side| {
+            let sheet = |f: usize| wall.outer.contains(&f) || wall.inner.contains(&f);
+            sheet(f) || edges.iter().any(|(fs, _)| fs.iter().any(|&g| g as usize == f) && fs.iter().any(|&g| sheet(g as usize)))
+        };
+        let (one, two) = (&p.sides[1 - i], &q.sides[1 - j]);
+        let [f, g] = seam;
+        (on(f, one) && on(g, two)) || (on(g, one) && on(f, two))
+    };
+    (0..arms.len()).filter_map(|k| corner_at(body, &edges, &arms, k)).any(|c| meant(&c) && between_walls(&c))
 }
 
 /// The faces a pick is on: its own, or its edge's.
@@ -1159,7 +1283,27 @@ pub(super) fn run(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<P3>,
     if corner.closed || !named.rest.is_empty() {
         return None;
     }
-    let (bends, turned, _) = carried(parts[named.part].1, &named.edges, corner.bends.map(|k| &named.arms[k]))?;
+    run_of(parts[named.part].1, &named.edges, corner.bends.map(|k| &named.arms[k]))
+}
+
+/// [`run`] of the first corner the picks name, whatever else they name, for the arrow of the face's height: where three
+/// bends meet a short way through the middle of the ball between them.
+pub(super) fn first_run(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<P3>, P3, f64)> {
+    let named = named(s, parts)?;
+    let (corner, body) = (named.corners.first()?, parts[named.part].1);
+    if !corner.closed {
+        return run_of(body, &named.edges, corner.bends.map(|k| &named.arms[k]));
+    }
+    let [p, q] = corner.bends.map(|k| &named.arms[k]);
+    let g = closed::third(body, &named.edges, [p, q])?;
+    let (middle, way) = closed::ball_middle(body, &named.edges, [p, q, &g])?;
+    let along = vunit(cross(way, p.w))?;
+    Some((vec![vsub(middle, along), middle, vadd(middle, along)], way, 1.0))
+}
+
+/// [`run`] of the corner between the bends `pair`, which no third one meets.
+fn run_of(body: &Body, edges: &Edges, pair: [&Arm; 2]) -> Option<(Vec<P3>, P3, f64)> {
+    let (bends, turned, _) = carried(body, edges, pair)?;
     // (the skin that stands out at the corner: the bends' outside, or inside where the sheets turn away)
     let (skin, out) = if turned == Turned::In { (1, 1.0) } else { (0, -1.0) };
     // (two bends sharp there meet in a point, and no crease runs down between them)
@@ -1272,17 +1416,18 @@ pub(super) fn picked_corners(s: &WeldSettings, parts: &[(&str, &Body)], task: Op
         one.corner_sides = for_corner(s, &picks_on(s, parts, &edges, &arms, corner_picked)).corner_sides;
         // (one face can be the end of both: a round cutout's wall)
         let clicks = clicks_on(s, parts, &edges, &arms, corner_picked);
-        let filled = |own: &WeldSettings| {
-            if p.face == q.face { corner_in_layers(own, parts, part, &edges, [p, q], &clicks) } else { corner_fill(own, parts, &clicks) }
+        let filled = |own: &WeldSettings, at: &Place| {
+            let (own, clicks) = (at.settings(own), at.clicks(&clicks));
+            if p.face == q.face { corner_in_layers(&own, at.parts, part, at.edges, at.arms, &clicks) } else { corner_fill(&own, at.parts, &clicks) }
         };
         // (its walls' ends picked too, in any order: one weld runs on up the seam between them, W822)
-        let flush = || filled(&WeldSettings { face: "flat".into(), blend_toes: false, ..one.clone() });
+        let flush = |at: &Place| filled(&WeldSettings { face: "flat".into(), blend_toes: false, ..one.clone() }, at);
         let fill = match seam::run_on(s, (parts, part), &edges, [p, q], &rest, flush, &mut built.notices) {
             Some((fill, left)) => {
                 rest = left;
                 fill
             }
-            None => filled(&one)?,
+            None => filled(&one, &Place { parts, edges: &edges, arms: [p, q], by: [0.0; 3] })?,
         };
         built.bodies.extend(fill.bodies);
         tell(&mut built.notices, fill.notices);

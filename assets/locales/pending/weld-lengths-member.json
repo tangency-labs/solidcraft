@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.weld.notice.lengths_member": "Both plates run the whole length of this weld, as in a built-up member. There {source} asks for a continuous length of at least {limit} at each end on each side, three quarters of the narrower plate's width; the shortest here is {length}. A notice only: the weld is not changed for it."
+  },
+  "ar": {
+    "ui.weld.notice.lengths_member": "تمتد الصفيحتان على كامل طول هذا اللحام كما في عضو مركّب. يطلب {source} هناك طولًا متصلًا لا يقل عن {limit} عند كل طرف وعلى كل جانب، أي ثلاثة أرباع عرض الصفيحة الأضيق؛ وأقصر طول هنا {length}. ملاحظة فقط: لا يتغيّر اللحام بسببها."
+  },
+  "de": {
+    "ui.weld.notice.lengths_member": "Beide Bleche laufen über die ganze Länge dieser Naht, wie bei einem zusammengesetzten Bauteil. Dort verlangt {source} an jedem Ende und auf jeder Seite eine durchgehende Länge von mindestens {limit}, drei Viertel der Breite des schmaleren Blechs; die kürzeste ist hier {length}. Nur ein Hinweis: Die Naht wird dafür nicht geändert."
+  },
+  "he": {
+    "ui.weld.notice.lengths_member": "שני הלוחות נמשכים לכל אורך הריתוך הזה, כמו ברכיב מורכב. שם {source} דורש אורך רציף של {limit} לפחות בכל קצה ובכל צד, שלושה רבעים מרוחב הלוח הצר יותר; הקצר ביותר כאן הוא {length}. הערה בלבד: הריתוך אינו משתנה בגללה."
+  },
+  "ja": {
+    "ui.weld.notice.lengths_member": "両方の板がこの溶接の全長にわたっており、組立部材と同じ形です。この場合 {source} は、両端それぞれの各側に {limit} 以上（狭い方の板幅の 4 分の 3）の連続した溶接長を求めています。ここで最も短いのは {length} です。通知のみで、溶接は変更されません。"
+  },
+  "ko": {
+    "ui.weld.notice.lengths_member": "두 판이 모두 이 용접의 전체 길이에 걸쳐 있어 조립 부재와 같습니다. 이 경우 {source}은(는) 양 끝의 각 면에 {limit} 이상(좁은 판 너비의 4분의 3)의 연속 용접 길이를 요구합니다. 여기서 가장 짧은 것은 {length}입니다. 알림일 뿐이며 용접은 변경되지 않습니다."
+  },
+  "vi": {
+    "ui.weld.notice.lengths_member": "Cả hai tấm chạy suốt chiều dài mối hàn này, như trong một cấu kiện tổ hợp. Khi đó {source} yêu cầu ở mỗi đầu, trên mỗi phía, một đoạn hàn liên tục ít nhất {limit}, bằng ba phần tư chiều rộng của tấm hẹp hơn; đoạn ngắn nhất ở đây là {length}. Chỉ là thông báo: mối hàn không bị thay đổi."
+  },
+  "zh": {
+    "ui.weld.notice.lengths_member": "两块板都贯穿这条焊缝的全长，如同组合构件。此时 {source} 要求每一端、每一侧都有至少 {limit} 的连续焊缝，即较窄板宽度的四分之三；此处最短的为 {length}。仅为提示：焊缝不会因此改变。"
+  }
+}

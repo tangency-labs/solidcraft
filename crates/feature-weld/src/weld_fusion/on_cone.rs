@@ -3,7 +3,8 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
-use cad_geom::{round_dome, slant};
+use cad_geom::round_dome;
+use cad_geom::slant;
 use cad_geom::taper::{Course, Taper};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::profiles;

@@ -466,7 +466,42 @@ fn both_sides_of_a_v_round_a_bend_lay_a_backing_run_and_the_other_side_alone_is_
             assert!(!built.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })), "side {side}: {:?}", built.notices);
         }
         let other = weld("flat", false, "other");
-        assert!(matches!(&other, Err(e @ WeldBuildRefusal::WrongJoint(_)) if e.to_string().contains("open on the other face")), "side {side}: {:?}", other.err());
+        assert!(
+            matches!(&other, Err(e @ WeldBuildRefusal::WrongJoint(_)) if e.to_string().contains("open on the other face")),
+            "side {side}: {:?}",
+            other.err()
+        );
+    }
+}
+
+/// W70: the V of the sheets here, [`T`] = 4 thick with a gap of 2 and a root face of 1, named a Y: outside ISO 9692-1:2004 by its
+/// thickness and its root face, from one side (Table 1 ref. 1.5: 5 to 40, 2 to 4) and from both (Table 2 ref. 2.3: over 10, 2 to
+/// 4). As the V it is it is within refs 1.3 and 2.2: nothing to tell.
+#[test]
+fn a_groove_round_a_bend_is_held_against_its_row_w70() {
+    use crate::weld::{WeldPick, WeldSettings};
+    use crate::weld_build::{WeldNotice, build_weld};
+    use crate::weld_inspected::Looked;
+    let (left, right) = v_sheets(-1.0, L2);
+    let p = [-15.0, GAP / 2.0 + bevel() / 2.0, (T - LAND) / 2.0];
+    let (_, index) = left.nearest_face(p.into()).unwrap();
+    for (groove, both_sides) in [("y", false), ("y", true), ("v", false), ("v", true)] {
+        let body = Some("left".into());
+        let pick = WeldPick { point: None, edge: None, face: Some(p), body, index: Some(index), name: None, from_edges: None, source: None };
+        let s = WeldSettings {
+            weld_type: "butt".into(),
+            groove: groove.into(),
+            face: "flat".into(),
+            both_sides,
+            size: [("h".into(), 0.5)].into_iter().collect(),
+            picks: [("groove".into(), vec![pick])].into_iter().collect(),
+            ..WeldSettings::default()
+        };
+        let built = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("{groove}, both {both_sides}: {e}"));
+        let told = built.notices.iter().filter_map(|n| if let WeldNotice::Inspected(told) = n { Some(told) } else { None });
+        let told: Vec<Vec<(Looked, f64)>> = told.map(|told| told.found.iter().map(|f| (f.what, f.value)).collect()).collect();
+        let want = if groove == "y" { vec![vec![(Looked::PlateThickness, T), (Looked::RootFace, LAND)]] } else { Vec::new() };
+        assert_eq!(told, want, "{groove}, both {both_sides}");
     }
 }
 

@@ -122,7 +122,7 @@ pub enum FloatRefusal {
     /// Arc `piece` turns tighter than the section reaches toward its centre: its `radius` is no
     /// more than `reach`, so the section would cross the arc's axis.
     #[error(
-        "the path has a bend of radius {radius:.2} mm, tighter than the weld reaches toward its centre ({reach:.2} mm): make the weld smaller or the bend wider"
+        "the path has a bend of radius {radius:.2} mm, tighter than the weld reaches toward its center ({reach:.2} mm): make the weld smaller or the bend wider"
     )]
     ArcTighterThanSection { piece: usize, radius: f64, reach: f64 },
     /// The section cannot be filled as asked ([`FillFailure`]); `fit` is the nearest size that
@@ -1683,7 +1683,7 @@ pub(crate) fn on_path(path: &[PathSeg], s: f64) -> Result<f64> {
 ///
 /// # Errors
 /// As [`station`]'s.
-pub(crate) fn closes(path: &[PathSeg]) -> Result<bool> {
+pub fn closes(path: &[PathSeg]) -> Result<bool> {
     Ok(len(station(path, path_length(path)?)?.0 - station(path, 0.0)?.0) <= profiles::zone_tolerance()?)
 }
 

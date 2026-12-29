@@ -465,6 +465,7 @@ weld_contour_fillet_concave	false
 weld_contour_fillet_convex	false
 weld_contour_fillet_flat	false
 weld_contour_fillet_none	false
+weld_part	false
 weld_side_arrow	false
 weld_side_both	false
 weld_side_other	false

@@ -1,6 +1,7 @@
 //! Contracts and result types for the commands in `cmd/parts.rs`: standard parts (#11003).
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -298,6 +299,9 @@ pub struct PartsResizeParams {
     /// The new size (default: the part's).
     #[serde(default)]
     pub size: Option<String>,
+    /// A weld-on part's dimensions in mm by their keys, as `weld.part.edit` takes them.
+    #[serde(default)]
+    pub typed: Option<BTreeMap<String, f64>>,
     #[serde(default, deserialize_with = "length")]
     #[schemars(schema_with = "length_schema")]
     pub length: Option<f64>,

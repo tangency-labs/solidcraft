@@ -4,12 +4,15 @@
 //! design refused, with `index` (its place in a `batch`) and, when the call had one, `expect`
 //! and its `expectation` (`ok`, `measured`, `expected`, `mismatch`). A refused step and the step
 //! that then went through make a failure and its fix. Nothing is sent anywhere; the file is the
-//! operator's, named on the command line or in [`STEP_LOG_ENV`], never by the agent.
+//! operator's, named on the command line or in [`STEP_LOG_ENV`], never by the agent. A step about people
+//! ([`solidcraft_engine::private_data`]), or of a command that does not exist here, has `params_omitted`
+//! in place of its parameters.
 
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
+use solidcraft_engine::private_data;
 
 /// The command-line flag that names the step log file.
 pub const STEP_LOG_FLAG: &str = "--step-log";
@@ -68,10 +71,15 @@ impl Row<'_> {
             o.insert("index".into(), json!(i));
         }
         o.insert("command".into(), json!(self.command));
-        o.insert("params".into(), self.params.clone());
+        let private = private_data::call(self.command, self.params);
+        if private || solidcraft_engine::find_command(self.command).is_none() {
+            o.insert("params_omitted".into(), json!(true));
+        } else {
+            o.insert("params".into(), self.params.clone());
+        }
         match self.outcome {
             Ok(delta) => o.insert("delta".into(), delta.clone()),
-            Err(error) => o.insert("error".into(), json!(error)),
+            Err(error) => o.insert("error".into(), json!(if private { private_data::WITHHELD } else { error })),
         };
         if let Some(e) = self.expect {
             o.insert("expect".into(), e.clone());

@@ -17,11 +17,13 @@ use super::{
     wants_passes, within_gap,
 };
 use crate::weld::WeldSettings;
-use crate::weld_groove::{GroovePick, GrooveRefusal, MARK_HEIGHT, ends, groove_weld_on_wall};
+use crate::weld_groove::{GroovePick, GrooveRefusal, HighLow, MARK_HEIGHT, ends, groove_weld_on_wall};
 use crate::weld_groove_bent::{BentPick, BentRefusal, STANDS_SHUT, ToeSection, curves_on_plate, hollow_groove_weld, hollow_section, opened_on_plate};
 use crate::weld_passes::{PassRefusal, Section};
 
 const NO_FAR_SIDE: WeldBuildRefusal = WeldBuildRefusal::Picks("the other part closes the section here: there is no wall to weld on the other side");
+/// Why a butt weld on a hopper's end is refused ([`leans`]).
+pub(super) const WALLS_LEAN: &str = "the walls of one of these parts lean off its end and do not run on into the other part's walls (a hopper on a plate), which is no butt joint: pick the outside of a wall of each part and weld their corner with a fillet";
 const NOT_ROUND: WeldBuildRefusal = WeldBuildRefusal::Picks("the walls square to this joint do not run closed round it");
 
 /// One face along a tube, outside or in the bore, that a wall of its end `land` is welded from.
@@ -201,7 +203,9 @@ impl Joint {
                     return -1.0;
                 }
                 let points = x.toe.iter().filter_map(|&e| edges.get(e)).flat_map(|(_, pts)| pts.windows(2));
-                points.filter_map(|w| if let [u, v] = w { Some(to_segment(q, [[u.x, u.y, u.z], [v.x, v.y, v.z]])) } else { None }).fold(f64::INFINITY, f64::min)
+                points
+                    .filter_map(|w| if let [u, v] = w { Some(to_segment(q, [[u.x, u.y, u.z], [v.x, v.y, v.z]])) } else { None })
+                    .fold(f64::INFINITY, f64::min)
             };
             // (the end face itself names the wall, not its bore: two clicks half way through one wall were
             // read as one outside and one in the bore, and gave two beads in one gap, W544)
@@ -281,10 +285,14 @@ impl Joint {
             let gap = opened_on_plate(bent, &mut read, s.root_gap);
             let picks = [&GroovePick { part: a, faces: &fa, outer: *oa }, &GroovePick { part: b, faces: &fb, outer: *ob }];
             return match groove_weld_on_wall(picks, options, read.edge(), read.run(), &read.walls, gap) {
-                Ok(g) => in_passes(s, g, None),
+                Ok(mut g) => {
+                    g.offset = g.offset.map(HighLow::round);
+                    in_passes(s, g, None)
+                }
                 Err(GrooveRefusal::NoGroove(ng)) => {
                     let mark = ng.mark(&ng.arrow, ng.arrow.mark_width(), MARK_HEIGHT)?;
-                    Ok(BuiltWeld { bodies: vec![mark], notices: ng.notes.into_iter().map(WeldNotice::Groove).chain(untold()).collect() })
+                    let told = super::high_low::told(s, ng.offset.map(HighLow::round));
+                    Ok(BuiltWeld { bodies: vec![mark], notices: ng.notes.into_iter().map(WeldNotice::Groove).chain(told).chain(untold()).collect() })
                 }
                 Err(e) => Err(e.into()),
             };
@@ -355,6 +363,28 @@ impl Joint {
         Ok(built)
     }
 
+    /// What is told of the groove's preparation (W70).
+    // shortcut: read across the first wall picked; every wall if ends come up that are not cut alike all round
+    fn told(&self, s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<WeldNotice> {
+        let [ours, theirs] = &self.sides;
+        let [a, b] = self.pair.map(|i| parts[i].1);
+        let read = || {
+            let first = *self.chosen.first()?;
+            let far = s.side == "other" && !s.both_sides;
+            let i = if far { nearest_side(ours, ours[first].at, !ours[first].bore)? } else { first };
+            let own = &ours[i];
+            let mut read = self.section(parts, &[i], s.both_sides)?.ok()?.prepared(false)?;
+            // (two tubes end to end: the other part hollow too, its wall in line with this one, not a plate stood on)
+            let beside = &theirs[nearest_side(theirs, own.at, own.bore)?];
+            let up = a.face_plane_normal(own.face).ok().flatten()?.value;
+            let off = b.face_square_level(beside.face, up.into(), a.planar_face(own.face)?.origin).ok().flatten();
+            let within = read.thickness[0]?;
+            read.butt = theirs.iter().any(|side| side.bore) && off.is_some_and(|off| off.level.abs() < within);
+            Some(read)
+        };
+        super::pulled::of_read(s, read().as_ref(), true)
+    }
+
     /// The weld `s`: from the side picked, the other one, or both.
     fn weld(&self, s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         if !s.both_sides {
@@ -388,13 +418,29 @@ pub(super) fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<B
     };
     let backing = picked(s, "backing", parts).ok()?;
     Some(within_gap(s, joint.pair.map(|i| parts[i].1), groove_name(s)).and_then(|()| {
-        let built = joint.weld(s, parts)?;
+        let mut built = joint.weld(s, parts)?;
+        built.notices.extend(joint.told(s, parts));
         // (a sleeve or strip in the bore: the wall is filled down to it, as a pipe's is to its ring)
         match backing.iter().find(|p| !built.bodies.iter().any(|b| lies_against(b, parts[p.part].1))) {
             Some(strip) => Err(GrooveRefusal::BackingNotUnderRoot { face: strip.index }.into()),
             None => Ok(built),
         }
     }))
+}
+
+/// Whether one of the two parts `groove` names is hollow at the end it stands on the other with, and none of its
+/// walls runs along the joint there: they all lean off it (B33-6), and [`Joint::of`] reads no wall.
+pub(super) fn leans(groove: &[Picked], parts: &[(&str, &Body)]) -> bool {
+    let mut groove = groove.to_vec();
+    if let Some((part, index)) = plate_across(&groove, parts) {
+        groove.push(Picked { part, index, at: None, edge: false });
+    }
+    let [a, b] = named(&[&groove])[..] else { return false };
+    let Some((ends, _)) = lands(parts[a].1, parts[b].1) else { return false };
+    [a, b].into_iter().zip(ends).any(|(part, end)| {
+        let body = parts[part].1;
+        loops(body, end).len() > 1 && sides(body, end).is_some_and(|sides| sides.is_empty())
+    })
 }
 
 /// The edges the bead of `s` runs along on the hollow part, and that part; `None` for any other joint.

@@ -82,7 +82,13 @@ pub(crate) fn from_panel(p: &crate::weld_panel::WeldPanelState) -> FigureState {
         tack_mode: p.tack_mode,
         rows: p.rows_separate(),
         smooth_edges: p.smooth_edges_built(),
-        mitre: p.mitre_joint && p.weld_type == crate::weld_panel::WeldType::Butt,
+        mitre: p.mitre_joint && matches!(p.weld_type, crate::weld_panel::WeldType::Butt | crate::weld_panel::WeldType::Edge),
+        // (not to scale: a tip-ignition collar is a twentieth of the stud high)
+        stud_collar: match p.process.as_str() {
+            "784" | "785" => [6.0, 4.0],
+            "786" => [3.0, 2.0],
+            _ => [9.0, 8.0],
+        },
         values,
         shown,
         highlight: None,
@@ -105,7 +111,7 @@ pub(crate) fn paint_size_figure(ui: &mut egui::Ui, tokens: &Tokens, figure: Size
     let drawing = Drawing { painter: ui.painter(), origin: rect.min, scale: width / 176.0, tokens, state, figure, labels: Default::default() };
     match figure {
         SizeFigure::Fillet => drawing.fillet(),
-        SizeFigure::Groove if state.mitre => drawing.mitre(),
+        SizeFigure::Groove | SizeFigure::Edge if state.mitre => drawing.mitre(),
         SizeFigure::Groove => drawing.groove(),
         SizeFigure::Spot => drawing.spot(),
         SizeFigure::Plug => drawing.plug(),
@@ -605,11 +611,13 @@ impl Drawing<'_> {
         }
         if self.shows("w") {
             let above = 14.0;
-            for a in [-TOE, TOE] {
+            // (an edge weld's flush mark, half as wide in the sketch)
+            let toe = if self.state.blend_toes || self.state.face == Face::Convex { TOE } else { TOE / 2.0 };
+            for a in [-toe, toe] {
                 self.leader(skin(a), pos2(skin(a).x, above + 3.0));
             }
-            self.dimension("w", pos2(CORNER.x - TOE, above), pos2(CORNER.x + TOE, above), false);
-            self.label("w", pos2(CORNER.x + TOE + 4.0, above), 0.0);
+            self.dimension("w", pos2(CORNER.x - toe, above), pos2(CORNER.x + toe, above), false);
+            self.label("w", pos2(CORNER.x + toe + 4.0, above), 0.0);
         }
         if self.shows("o") && self.state.blend_toes {
             let above = 30.0;
@@ -618,6 +626,15 @@ impl Drawing<'_> {
             self.leader(far, pos2(far.x, above + 3.0));
             self.dimension("o", pos2(toe.x, above), pos2(far.x, above), false);
             self.label("o", pos2(far.x + 4.0, above), 0.0);
+        }
+        if self.shows("s") {
+            // from the crest down the mitre, its letter out to the right, past the plate's end
+            let root = CORNER.y + CREST;
+            for y in [crest.y, root] {
+                self.leader(pos2(CORNER.x, y), pos2(147.0, y));
+            }
+            self.dimension("s", pos2(144.0, crest.y), pos2(144.0, root), false);
+            self.label("s", pos2(150.0, CORNER.y), 0.0);
         }
     }
 
@@ -790,8 +807,9 @@ impl Drawing<'_> {
         self.part(pos2(14.0, 84.0), pos2(162.0, 100.0));
         self.part(pos2(78.0, 20.0), pos2(98.0, 84.0));
         // the weld shows as a collar round the stud's foot
+        let [out, up] = self.state.stud_collar;
         for (x, way) in [(98.0, 1.0), (78.0, -1.0)] {
-            let collar = [pos2(x, 84.0), pos2(x, 76.0), pos2(x + 9.0 * way, 84.0)];
+            let collar = [pos2(x, 84.0), pos2(x, 84.0 - up), pos2(x + out * way, 84.0)];
             self.fill(&collar, t.accent);
             self.outline(&collar);
         }
@@ -918,6 +936,15 @@ impl Drawing<'_> {
             self.dimension("h", pos2(86.0, ENDS), crown, true);
             self.leader(crown, pos2(126.0, crown.y));
             self.label("h", pos2(128.0, crown.y), 0.0);
+        }
+        if self.shows("s") {
+            // from the face to the bottom of the melt (ISO 2553:2019 Table 6 No. 7), its letter out to the left
+            let (top, root) = (ENDS - rise, ENDS + 9.0);
+            for y in [top, root] {
+                self.leader(pos2(86.0, y), pos2(43.0, y));
+            }
+            self.dimension("s", pos2(46.0, top), pos2(46.0, root), false);
+            self.label("s", pos2(40.0, (top + root) / 2.0), 1.0);
         }
     }
 

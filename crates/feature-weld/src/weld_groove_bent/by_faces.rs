@@ -9,15 +9,20 @@ use super::{
     BentPick, BentRefusal, GrooveRefusal, JointPart, Result, Toe, WeldNote, back_run_of, filled_over, line_or_arc, middle, swept_along, through,
     toe_edges, toe_section_on, weld_note,
 };
-use crate::weld_groove::{GroovePick, Stretch, joint_length, stepped};
+use crate::weld_groove::{GroovePick, HighLow, Stretch, groove_weld_over, joint_length, stepped};
+use crate::weld_inspected::Prepared;
 
 /// A groove weld built flange by flange and bend by bend.
 pub(crate) struct ByFaces {
     /// A flange's or a bend's bead each, one for each stretch of a flange whose groove steps.
     pub(crate) bodies: Vec<Body>,
     pub(crate) notes: Vec<WeldNote>,
+    /// The sheets standing off each other, where they do so most.
+    pub(crate) offset: Option<HighLow>,
     /// Whether every one is filled through to the far side of the sheets.
     pub(crate) through: bool,
+    /// The groove as it is cut on each of them (W70).
+    pub(crate) prepared: Vec<Prepared>,
     /// The backing run on the back of each, where asked for and the groove is cut from the weld's side only (W97).
     pub(crate) behind: Vec<Body>,
     /// Whether one of them has no flat, free place there.
@@ -41,7 +46,8 @@ pub(crate) fn bent_groove_by_faces(picks: [&BentPick<'_>; 2], options: &FillOpti
     }
     let on_plate = through(right);
     let others = if on_plate { vec![(right.outer[0], right.faces.to_vec())] } else { sides(right, JointPart::Right)? };
-    let mut built = ByFaces { bodies: Vec::new(), notes: Vec::new(), through: true, behind: Vec::new(), bare: false };
+    let (bodies, notes, prepared, runs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut built = ByFaces { bodies, notes, offset: None, through: true, prepared, behind: runs, bare: false };
     // (each bend tells whether the groove is cut from one side only)
     let mut behind = behind && !on_plate;
     let toe = toe_edges(left, JointPart::Left)?;
@@ -61,6 +67,7 @@ pub(crate) fn bent_groove_by_faces(picks: [&BentPick<'_>; 2], options: &FillOpti
                 }
             }
             built.through &= fill.through;
+            built.prepared.extend(read.prepared(on_plate));
             built.notes.extend(fill.notes.iter().map(|note| weld_note(note, read.zone)));
             built.bodies.push(swept_along(left, &read, &fill.region)?.0);
             continue;
@@ -81,7 +88,7 @@ pub(crate) fn bent_groove_by_faces(picks: [&BentPick<'_>; 2], options: &FillOpti
         // the stretches where the sheets stand too far apart, a notch in a flange's end: no weld there
         let mut open: Vec<(Stretch, f64, f64)> = Vec::new();
         for &over in &stretches {
-            match crate::weld_groove::groove_weld_over(flange, options, over, None, false) {
+            match groove_weld_over(flange, options, over, None, false) {
                 Err(GrooveRefusal::RootOpeningPastLimit { opening, limit }) => open.push((over, opening, limit)),
                 weld => {
                     let weld = weld?;
@@ -92,7 +99,12 @@ pub(crate) fn bent_groove_by_faces(picks: [&BentPick<'_>; 2], options: &FillOpti
                             None => built.bare = true,
                         }
                     }
+                    built.prepared.extend(weld.prepared);
                     built.notes.extend(weld.notes());
+                    let by = |off: Option<HighLow>| off.map_or(0.0, |off| off.by);
+                    if by(weld.offset) > by(built.offset) {
+                        built.offset = weld.offset;
+                    }
                     built.bodies.push(weld.body);
                 }
             }

@@ -208,6 +208,7 @@ pub(crate) use features::MAX_LOFT_CONNECTORS;
 pub(crate) use features::PLANE_FORMS;
 pub(crate) use features::active_ancestor_frame;
 pub(crate) use features::and_list;
+pub(crate) use features::append_reply_warning;
 pub use features::auto_operation;
 #[cfg(test)]
 pub(crate) use features::auto_operation_point_tests;
@@ -557,6 +558,10 @@ pub use surface_tspline::{
     feature_after as tspline_feature_after, made_after as tspline_made_after, net as tspline_net, weight_range as tspline_weight_range,
     whole as tspline_whole,
 };
+pub use weld_on::outline::{
+    WeldPartAsked, WeldPartDim, WeldPartGhost, WeldPartGhosts, WeldPartInk, WeldPartOutline, WeldPartTop, weld_part_ghosts, weld_part_outline,
+};
+pub use weld_on::place_sketch::weld_part_step;
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;
@@ -574,8 +579,17 @@ mod view_dxf;
 mod view_navigation;
 mod view_pick;
 pub(crate) mod weld;
+pub(crate) mod weld_along;
+mod weld_certificate;
+mod weld_check;
+mod weld_cover;
 mod weld_export;
 mod weld_import;
+mod weld_library;
+mod weld_limits;
+pub(crate) mod weld_on;
+pub mod weld_papers;
+mod weld_procedure;
 mod where_used;
 
 use serde::Serialize;
@@ -1087,8 +1101,14 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_joint_plate::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
+    v.extend(weld_along::COMMANDS.iter());
+    v.extend(weld_check::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
     v.extend(weld_import::COMMANDS.iter());
+    v.extend(weld_library::COMMANDS.iter());
+    v.extend(weld_certificate::COMMANDS.iter());
+    v.extend(weld_procedure::COMMANDS.iter());
+    v.extend(weld_on::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());

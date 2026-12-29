@@ -76,7 +76,6 @@
 //! ([`nugget_builds`]), is not built yet; a seam whose faces turn past a quarter turn from the
 //! start's line (round most of a tube, say) is refused: split it where the sheet curves away.
 
-use crate::weld_surfacing::one_skin;
 use cad_geom::det::DetMath;
 use cad_geom::over_face::Place;
 use cad_geom::round_dome;
@@ -96,6 +95,7 @@ use crate::weld_spot::{
     MARKS, MarkTop, SpotNotice, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotZone, all_planes, along, check_sheets, crossed_sheets,
     curved_site as curved_spot, cut_down, hundredth, positive, reach as sheet_reach, spot_site, spot_site_as_found, stack_reach, told_by_surface,
 };
+use crate::weld_surfacing::{one_skin, skin_normal, whole_face};
 use crate::weld_tack::SQUARE;
 
 /// Why a seam is refused.
@@ -238,6 +238,26 @@ pub fn proposed_seam_pitch(thicknesses: &[f64]) -> Option<f64> {
     }
     let near = WELDS_PER_INCH.iter().min_by(|a, b| (a.0 - thin).abs().total_cmp(&(b.0 - thin).abs()))?;
     Some(25.4 / near.1)
+}
+
+/// How many spots `width` wide `look` lays at `site`, and their pitch along it (mm), where each stands clear of the
+/// next: spots in series for the symbol (ISO 2553:2019 5.8). None for a band, and for spots that overlap: a seam (5.9).
+///
+/// # Errors
+/// [`SeamRefusal::Invalid`] for a path or a pitch no seam is laid on.
+pub fn spots_in_series(site: &SeamSite, width: f64, look: SeamLook) -> Result<Option<(u16, f64)>> {
+    let SeamLook::Spots { pitch } = look else { return Ok(None) };
+    let tol = profiles::zone_tolerance()?;
+    let [n, _] = affine::orthonormal_axes(site.normal, [1.0, 0.0, 0.0])?;
+    let laid = lay(site.start, &site.path, n, tol)?;
+    let spots = stations(&laid, pitch, tol)?;
+    if neighbours(&spots).iter().any(|d| *d < width - CLEAR / 2.0) {
+        return Ok(None);
+    }
+    let start = start_of(&laid)?;
+    let closed = laid.last().is_some_and(|piece| len(sub(piece.ends().1, start)) <= tol);
+    let pitch = if closed { laid.iter().map(Laid::length).sum::<f64>() / spots.len().max(1) as f64 } else { pitch };
+    Ok(u16::try_from(spots.len()).ok().map(|count| (count, pitch)))
 }
 
 /// The radius `r` of round spots whose neighbours lie `apart`, held under half of that where two would
@@ -687,7 +707,7 @@ fn curved_site(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], pa
     };
     for (i, piece) in path.iter().enumerate() {
         let to = piece.to();
-        if on.face_normal_at(face, solidcraft_kernel::api::record::Vec3::new(to[0], to[1], to[2]))?.is_none() {
+        if skin_normal(on, face, to)?.is_none() {
             return Err(SeamRefusal::AtJoint { joint: i + 1, why: SpotRefusal::PointOffFace });
         }
     }
@@ -725,7 +745,7 @@ fn curved_site(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], pa
         let from = along(seen.middle()?, u, -sheet_reach(on, width).map_err(at)?);
         let middle = on.face_hits_by_ray(from, u)?.into_iter().find(|h| one_skin(on, face, h.face)).map(|h| h.point);
         for p in middle.into_iter().chain([piece.to()]) {
-            let own = on.face_normal_at(face, p.into())?.map_or(u, |n| [-n.x, -n.y, -n.z]);
+            let own = skin_normal(on, face, p)?.map_or(u, |n| [-n.x, -n.y, -n.z]);
             keep_largest(&mut notices, &off(p, own).or_else(|_| off(p, u)).map_err(at)?);
         }
     }
@@ -1280,11 +1300,7 @@ fn nugget_on_rolled(sheets: &[&Body], site: &SeamSite, gap: f64, width: f64, (lo
     };
     // the rims' level: under the path's where the sheets fall away from it, over it in a hollow
     let sag = r - (r * r - a * a).sqrt();
-    let level = if round {
-        0.0
-    } else {
-        (if face.outward(u) { -sag } else { sag }).min((0.5 * up).min(a - down)).max((-0.5 * down).max(up - a))
-    };
+    let level = if round { 0.0 } else { (if face.outward(u) { -sag } else { sag }).min((0.5 * up).min(a - down)).max((-0.5 * down).max(up - a)) };
     let quarter = affine::rotation([0.0; 3], u, FRAC_PI_2)?;
     let left = affine::apply_point(&quarter, t);
     let build = || -> Result<Body> {
@@ -1451,7 +1467,15 @@ fn marks_on_faces(sheets: &[&Body], site: &SeamSite, width: f64, look: SeamLook)
 /// the face's cylinder in the zone's column, and a seam of the same path elsewhere on them (its lengths)
 /// is the first one moved. The site has proved that the faces hold the column. `None` on any other face,
 /// or where the path comes too near a quarter turn round one for its skin.
-fn rolled_marks(sheets: &[&Body], site: &SeamSite, laid: &[Laid], radii: [f64; 3], h: f64, reach: f64, look: SeamLook) -> Result<Option<Vec<SpotPiece>>> {
+fn rolled_marks(
+    sheets: &[&Body],
+    site: &SeamSite,
+    laid: &[Laid],
+    radii: [f64; 3],
+    h: f64,
+    reach: f64,
+    look: SeamLook,
+) -> Result<Option<Vec<SpotPiece>>> {
     let (tol, start, u) = (profiles::zone_tolerance()?, site.start, site.normal);
     let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
         return bad("fewer than two sheets");
@@ -1904,7 +1928,7 @@ pub fn scale(a: [f64; 3], k: f64) -> [f64; 3] {
 /// kernel call; move to solidcore if a reviewer asks.
 /// Record face `face` of `b` as a sheet of its own, as [`crate::weld_spot::face_sheet`] makes it.
 pub(crate) fn face_sheet(b: &Body, face: usize, tol: f64) -> Result<Body> {
-    Ok(solidcraft_kernel::offset_surface(b, &[face], 0.0, tol.clamp(1e-6, 10.0))?)
+    Ok(solidcraft_kernel::offset_surface(b, &whole_face(b, face), 0.0, tol.clamp(1e-6, 10.0))?)
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {

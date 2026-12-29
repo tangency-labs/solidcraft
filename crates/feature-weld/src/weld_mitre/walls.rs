@@ -214,6 +214,20 @@ fn runs(a: &Body, on: &[WallEdge]) -> Result<Vec<Vec<(WallEdge, PathSeg)>>> {
     Ok(runs)
 }
 
+/// The line along the flat wall `w` that the height of its bead's face is measured from ([`across`]), in the middle of a
+/// gap, and the unit way out between the two walls' faces. `None` round a bend.
+pub(crate) fn wall_seam([(a, fa), (b, fb)]: [(&Body, usize); 2], w: &WallEdge) -> Option<([[f64; 3]; 2], [f64; 3])> {
+    let n = normal(a, fa)?;
+    let off = add(scale(outward(a, n, w.skin, w.at)?, w.level.max(0.0)), scale(n, mitre_gap(a, fa, b, fb)? / 2.0));
+    let edges = a.edge_faces_and_points();
+    let pts: Vec<[f64; 3]> = edges.get(w.edge)?.1.iter().map(|&p| arr(p)).collect();
+    if !w.flat() || !is_straight(&pts) {
+        return None;
+    }
+    let run = [add(*pts.first()?, off), add(*pts.last()?, off)];
+    Some((run, unit(add(normal(a, w.skin)?, normal(b, w.mate[1])?))))
+}
+
 /// The section across the seam in the middle of a wall: `x` into the first part, `y` out of the wall, the origin
 /// on the first part's edge; which way the seam runs there, and how high the crest stands over the toes.
 struct Across {

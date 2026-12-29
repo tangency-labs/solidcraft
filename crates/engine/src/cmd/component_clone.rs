@@ -703,6 +703,20 @@ fn copy_print_face(scratch: &mut Session, source: &Document, old: &str, new: &st
     scratch.doc_mut().print_faces.insert(new.to_string(), face);
 }
 
+/// What to say of the weld-on parts among `components` (each with its copy) that come without their weld: those that
+/// stand on a part that is not copied, and all of another design.
+fn welds_left(source: &Document, state: &solidcraft_doc::ModelState, components: &BTreeMap<u64, u64>, other_design: bool) -> Vec<String> {
+    let held = components.keys().filter_map(|c| source.weld_parts.get(c)?.weld);
+    let welds: Vec<_> = held.filter_map(|id| source.welds.iter().find(|w| w.id == id)).collect();
+    if welds.is_empty() {
+        return Vec::new();
+    }
+    let owners: BTreeMap<String, u64> = source.body_frames_with_source(state).into_iter().map(|(name, _, owner, ..)| (name, owner)).collect();
+    let copied = |body: &String| owners.get(body).is_some_and(|owner| components.contains_key(owner));
+    let left = welds.into_iter().filter(|w| other_design || !w.settings.picks.values().flatten().filter_map(|p| p.body.as_ref()).all(copied));
+    left.map(|w| format!("weld {} stays with the original: weld the copied part again with Weld-on Parts", w.name())).collect()
+}
+
 /// An independent copy of `component` (and what it holds), from the session's own design, into
 /// `parent`.
 pub(super) fn paste(
@@ -1895,6 +1909,10 @@ fn build_to(
         if let Some(part) = source.parts.get(old) {
             scratch.doc_mut().parts.insert(*new, part.clone());
         }
+        // Without its weld: that comes along afterwards where what the part stands on is copied too.
+        if let Some(part) = source.weld_parts.get(old) {
+            scratch.doc_mut().weld_parts.insert(*new, solidcraft_doc::weld_on::WeldPart { weld: None, ..part.clone() });
+        }
         if let Some(gear) = source.gears.get(old) {
             scratch.doc_mut().gears.insert(*new, gear.clone());
         }
@@ -2128,6 +2146,10 @@ fn build_to(
         }
     }
     notices.extend(left_out_annotations);
+    // (Break Link brings the welds along itself: `weld_along::bring`)
+    if into.is_none() {
+        notices.extend(welds_left(source, &state, &components, origin.other_design));
+    }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     notices.extend(
         left_out_face_appearances
@@ -2629,6 +2651,9 @@ fn build_to(
         bodies: expected_count,
         frozen_bodies: frozen,
         notices,
+        // (made once the copy is in the design: `component::paste_new`)
+        welds: Vec::new(),
+        weld_notes: Vec::new(),
         param_warnings: Vec::new(),
     })?;
     let config_maps = solidcraft_doc::config::ConfigCloneMaps { features, components, bodies, parameters: parameters.clone() };

@@ -13,7 +13,7 @@ use super::{MARK_HEIGHT, Ring, StraightCorner, TOUCH, arr, corner_with_openings,
 use crate::weld::WeldSettings;
 use crate::weld_fillet::{FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, FootJoint, OutsideCorner, OutsideCorners, foot_told};
 use crate::weld_joints::DEFAULT_REACH_MM;
-use crate::weld_tolerance::{Deviation, Family, Level};
+use crate::weld_tolerance::{Deviation, Level};
 
 /// The rounding (mm) two numbers read off the parts for one place may differ by.
 const HAIR: f64 = 1e-4;
@@ -870,7 +870,7 @@ pub(super) fn told(
         way: None,
         ends: [End::Square; 2],
         corner: OutsideCorners::from(OutsideCorner::Wrap),
-        family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
+        family: s.family(),
         level,
         concavity: s.tolerances.get(Deviation::Concavity.key()).copied(),
         convexity: s.tolerances.get(Deviation::Convexity.key()).copied(),

@@ -3699,6 +3699,11 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "diagnostics.crash_reports.clear"
             | "diagnostics.report_issue"
             | "diagnostics.crash_test"
+            | "weld.library.set"
+            | "weld.library.delete"
+            | "weld.library.import"
+            | "weld.library.certificate.set"
+            | "weld.library.certificate.delete"
     );
     let writes_file = always_side_effect
         || solidcraft_engine::control_pending::command_effect(canonical, params.unwrap_or(&Value::Null)) == solidcraft_control::Effect::WritesFile

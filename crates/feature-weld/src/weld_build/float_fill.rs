@@ -19,7 +19,7 @@ use crate::weld_groove::WeldNote;
 /// always welded from both, whose root lies inside the weld.
 pub(super) fn groove_faces(s: &WeldSettings, both: bool, notices: &mut Vec<WeldNotice>) -> (Contour, Option<Contour>) {
     let height = match s.root.as_str() {
-        "melt_through" => Some(ROOT_BEAD),
+        "melt_through" => Some(s.root_height.unwrap_or(ROOT_BEAD)),
         "backing_run" => Some(2.0 * ROOT_BEAD),
         _ => None,
     };
@@ -77,6 +77,29 @@ pub(super) fn legs_under_dip(a: f64, angle: f64, options: &mut FillOptions, noti
         }
     }
     legs(if let Contour::Concave { depth } = options.face { depth } else { 0.0 })
+}
+
+/// How deep the flare groove `s` of the sketch is filled between its rounds, which are `across` wide: half that, whether
+/// it was given as their size t or as a depth s; and what else an AWS size is read from ([`flare_radius`]). None for any
+/// other groove.
+pub(super) fn flare_depth(s: &WeldSettings, sections: &[FloatSection], across: f64, face: Contour) -> Vec<WeldNotice> {
+    if !FLARE_GROOVES.contains(&s.groove.as_str()) {
+        return Vec::new();
+    }
+    let flat = FillOptions { face: Contour::Flat, second_face: None, depth: None, run_out: None };
+    let deep = sections.iter().filter_map(|on| fill_section(on, &flat).ok()).map(|fill| fill.filled_depth);
+    let Some(built) = deep.reduce(f64::min) else { return Vec::new() };
+    let depth = WeldNotice::FlareDepth { asked: (s.penetration == "partial").then_some(across), built };
+    std::iter::once(depth).chain(flare_radius(None, built, face)).collect()
+}
+
+/// What an AWS size of a flare filled `deep` is read from besides that: the `smaller` round's radius with the one its corner
+/// is modelled with, where it is another than that depth, and how far its `face` lies under flush. `None` where nothing
+/// changes the size.
+pub(super) fn flare_radius(smaller: Option<(f64, Option<f64>)>, deep: f64, face: Contour) -> Option<WeldNotice> {
+    let under = if let Contour::Concave { depth } = face { depth } else { 0.0 };
+    let (smaller, corner) = smaller.unwrap_or((deep, None));
+    ((smaller - deep).abs() > super::TOUCH || corner.is_some() || under > 0.0).then_some(WeldNotice::FlareRadius { smaller, corner, under })
 }
 
 /// `section` filled as `options` asks, its face in two `halves` where given.

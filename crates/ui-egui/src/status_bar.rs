@@ -1,6 +1,7 @@
 //! The status bar (Preferences › Interface › Status bar, #7243; off by default): a thin bar
 //! along the window's bottom edge, below the History strip, with what is being edited, the open
-//! sketch's state in that state's colour, and the design's units. A click on the units opens
+//! sketch's state in that state's colour, how many things are selected (W64), and the design's
+//! units. A click on the units opens
 //! the Units menu, whose rows run Change Design Units (`document.units`, one undo step). Beside
 //! it, the mouse mapping (Preferences › Navigation) opens a menu of the mappings, and picking one
 //! sets what that page sets for it (#7023). While the bar is on, the sketch's state is not also
@@ -20,6 +21,10 @@ use egui::Color32;
 use solidcraft_theme::Tokens;
 
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // (kept there, so the bar does not count the same selection again at every frame)
+    if shown(app) {
+        crate::agent_chat::selected_count(app);
+    }
     app.present_modules(ui);
 }
 
@@ -200,10 +205,24 @@ pub(crate) struct Contents<T> {
     pub editing: Option<T>,
     /// The open sketch's state.
     pub sketch: Option<SketchState>,
+    /// How many things are selected, in the view or in the Browser ([`selected`]).
+    pub selected: usize,
     /// The design's units (`mm`, `cm`, `m`, `in`, `ft`).
     pub units: String,
     /// The mouse mapping's name.
     pub navigation: T,
+}
+
+/// How many things are selected, as they were clicked (a rim's two halves are one): in the view, and the
+/// rows picked in the Browser and the History that the view's selection does not hold, welds among them.
+fn selected(app: &SolveApp) -> usize {
+    let tree = &app.tree;
+    let rows = tree.picked_components.len()
+        + tree.picked_canvases.len()
+        + tree.picked_joints.len()
+        + tree.picked_links.len()
+        + tree.picked_timeline_groups.len();
+    crate::agent_chat::count_selected(app) + rows + crate::browser::selected_welds(app).len()
 }
 
 /// Read the model once. The desktop and other hosts receive the same message keys.
@@ -222,6 +241,7 @@ pub(crate) fn describe_contents(app: &SolveApp) -> Contents<Text> {
         editing: edited
             .map(|name| Text::Msg { id: MessageId("status.editing".into()), args: [("name".into(), Arg::Text(crate::i18n::tr_name(&name)))].into() }),
         sketch: sketch.map(SketchState::of),
+        selected: selected(app),
         units: app.session.doc.units.clone(),
         navigation: Text::Msg { id: MessageId(crate::prefs::nav_preset(&app.preferences.navigation.nav).label_id.into()), args: Default::default() },
     }
@@ -229,9 +249,9 @@ pub(crate) fn describe_contents(app: &SolveApp) -> Contents<Text> {
 
 #[cfg(test)]
 pub(crate) fn contents(app: &SolveApp) -> Contents<String> {
-    let Contents { editing, sketch, units, navigation } = describe_contents(app);
+    let Contents { editing, sketch, selected, units, navigation } = describe_contents(app);
     let resolve = crate::ui_kit::present::resolve;
-    Contents { editing: editing.as_ref().map(resolve), sketch, units, navigation: resolve(&navigation) }
+    Contents { editing: editing.as_ref().map(resolve), sketch, selected, units, navigation: resolve(&navigation) }
 }
 
 /// Desktop menus anchor to the measured button. A host without screen geometry can

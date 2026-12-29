@@ -1433,8 +1433,10 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         welds: _,
         weld_standard: _,
         weld_bodies: _,
+        weld_parts: _,
         weld_symbol_look: _,
         weld_execution_class: _,
+        weld_procedures: _,
         bend_notes: _,
         // Design notes record changes; no feature reads them.
         design_notes: _,

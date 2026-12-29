@@ -86,9 +86,19 @@ fn past_the_silent_band_both_legs_grow_by_the_whole_gap_with_a_notice() {
         "{:?}",
         w.notices
     );
-    // AWS D1.1 7.21.1: past 1.6 the legs grow by the whole gap, up to 5 mm
+    // AWS D1.1 7.21.1: past 2 the legs grow by the whole gap, up to 5 mm
     let p = parts(3.0, 40.0);
     check(&weld(&p, &joint(&p, DEFAULT_REACH_MM), &aws()).unwrap(), 9.0, "AWS gap 3");
+    // in a design in inches past 1/16 in, 1.5875, up to 3/16 in, 4.7625
+    let inch = WeldSettings { inches: true, ..aws() };
+    let p = parts(1.8, 40.0);
+    check(&weld(&p, &joint(&p, DEFAULT_REACH_MM), &aws()).unwrap(), 6.0, "AWS gap 1.8, mm");
+    check(&weld(&p, &joint(&p, DEFAULT_REACH_MM), &inch).unwrap(), 7.8, "AWS gap 1.8, inches");
+    let p = parts(4.9, 40.0);
+    assert!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &aws()).is_ok());
+    assert!(
+        matches!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &inch), Err(FilletRefusal::GapPastStandard { limit, .. }) if (limit - 4.7625).abs() < 1e-9)
+    );
 }
 
 #[test]
@@ -108,6 +118,113 @@ fn past_the_standard_s_limit_the_gap_is_refused_naming_how_far_to_close_it() {
     assert!(matches!(weld(&p, &joint(&p, 6.0), &aws()), Err(FilletRefusal::GapPastStandard { limit, .. }) if limit == 5.0));
 }
 
+/// W30: how thick the sheet is whose end a joint is on, a sheet lapped 0.5 over a part, its end looking along x: as its sides
+/// are apart, with a chamfer or a bevel on the end too, on one 0.6 thick, on one bent up 10 behind its end, and cut off at 45
+/// degrees (2 thick, its end 2.83 high), and on one rolled to R 50. A plate's face is no end, nor the side of a plate standing on edge.
+#[test]
+fn a_sheet_is_as_thick_as_its_sides_are_apart_w30() {
+    use solidcraft_kernel::profiles::ProfileCurve as Curve;
+    let sheet = |outline: &[[f64; 2]]| {
+        let at = |i: usize| [outline[i % outline.len()][0], -20.0, outline[i % outline.len()][1]];
+        let lines: Vec<Curve> = (0..outline.len()).map(|i| Curve::Line { start: at(i), end: at(i + 1) }).collect();
+        profiles::extrude_curves(&lines, [0.0, 1.0, 0.0], 40.0, true).unwrap()
+    };
+    let plate = || cuboid([-50.0, -30.0, -5.0], [30.0, 30.0, 0.0]);
+    // (a rolled sheet's skins have no one normal: [`joint`] asks for one)
+    let on_end = |p: &[Body; 2]| {
+        let ahead = |j: &FoundJoint| {
+            let rising = j.faces[1];
+            rising.part == 1 && p[1].face_plane_normal(rising.face).unwrap().is_some_and(|n| n.value[0] > 0.5)
+        };
+        find_joints([&p[0], &p[1]], 1.0).unwrap().into_iter().find(ahead).unwrap()
+    };
+    let ends = |p: &[Body; 2]| {
+        let joint = on_end(p);
+        let normals = joint_normals([&p[0], &p[1]], &joint).unwrap();
+        ([0, 1].map(|i| sheet_end([&p[0], &p[1]], &joint, normals, i).unwrap()), joint)
+    };
+    for (what, outline, want) in [
+        ("square", vec![[-40.0, 0.5], [-40.0, 3.5], [0.0, 3.5], [0.0, 0.5]], 3.0),
+        ("chamfered", vec![[-40.0, 0.5], [-40.0, 3.5], [-1.0, 3.5], [0.0, 2.5], [0.0, 0.5]], 3.0),
+        ("bevelled to a nose of 2", vec![[-40.0, 0.5], [-40.0, 10.5], [-8.0, 10.5], [0.0, 2.5], [0.0, 0.5]], 10.0),
+        ("thin", vec![[-40.0, 0.5], [-40.0, 1.1], [0.0, 1.1], [0.0, 0.5]], 0.6),
+        ("bent up", vec![[-10.0, 0.5], [-10.0, 20.0], [-8.0, 20.0], [-8.0, 2.5], [0.0, 2.5], [0.0, 0.5]], 2.0),
+        ("cut off at 45 degrees", vec![[-40.0, 0.5], [-40.0, 2.5], [-2.0, 2.5], [0.0, 0.5]], 2.0),
+    ] {
+        let (got, _) = ends(&[plate(), sheet(&outline)]);
+        assert!(got[0].is_none() && got[1].is_some_and(|t| (t - want).abs() < 1e-6), "{what}: {got:?}, not {want}");
+    }
+    assert_eq!(ends(&parts(0.5, 40.0)).0, [None, None]);
+    // 2 thick, bent up behind its end about y through (0, 52.5), inside 50, outside 52, 30 degrees of it
+    let (sin, cos) = 30.0_f64.to_radians().det_sin_cos();
+    let at = |r: f64| [-r * sin, -20.0, 52.5 - r * cos];
+    let arc = |radius: f64, turn: f64, reference: [f64; 3]| Curve::Arc {
+        center: [0.0, -20.0, 52.5],
+        axis: [0.0, turn, 0.0],
+        reference,
+        radius,
+        start: 0.0,
+        end: 30.0_f64.to_radians(),
+    };
+    let lines = [
+        Curve::Line { start: [0.0, -20.0, 2.5], end: [0.0, -20.0, 0.5] },
+        arc(52.0, 1.0, [0.0, 0.0, -1.0]),
+        Curve::Line { start: at(52.0), end: at(50.0) },
+        arc(50.0, -1.0, [-sin, 0.0, -cos]),
+    ];
+    let rolled = [plate(), profiles::extrude_curves(&lines, [0.0, 1.0, 0.0], 40.0, true).unwrap()];
+    // (no joint is found along an edge of a round skin: the one of a flat sheet with its end in the same place)
+    let as_flat = on_end(&[plate(), sheet(&[[-40.0, 0.5], [-40.0, 2.5], [0.0, 2.5], [0.0, 0.5]])]);
+    let end = crate::weld_joints::PartFace { part: 1, face: rolled[1].nearest_face([0.0, 0.0, 1.5].into()).unwrap().1 };
+    let on_rolled = FoundJoint { faces: [as_flat.faces[0], end], ..as_flat };
+    let normals = joint_normals([&rolled[0], &rolled[1]], &on_rolled).unwrap();
+    let got = [0, 1].map(|i| sheet_end([&rolled[0], &rolled[1]], &on_rolled, normals, i).unwrap());
+    assert!(got[0].is_none() && got[1].is_some_and(|t| (t - 2.0).abs() < 1e-3), "rolled: {got:?}");
+
+    // AWS D1.3: a lap takes t/2, 1.5 on the chamfered sheet of 3. A bar 30 wide and 40 deep is no sheet welded on its end: 2
+    // thick on its narrow side is a lap too, 1, not a corner's t/4
+    let silent = |p: &[Body; 2], joint: &FoundJoint| {
+        let zone = profiles::zone_tolerance().unwrap();
+        bands([&p[0], &p[1]], joint, 1.5, &flat(), &aws(), Level::C, zone).unwrap()[0]
+    };
+    let chamfered = sheet(&[[-40.0, 0.5], [-40.0, 3.5], [-1.0, 3.5], [0.0, 2.5], [0.0, 0.5]]);
+    let chamfered = [plate(), chamfered];
+    assert!((silent(&chamfered, &on_end(&chamfered)).silent - 1.5).abs() < 1e-6);
+    assert!((silent(&rolled, &on_rolled).silent - 1.0).abs() < 1e-3);
+    let bar = [cuboid([-10.0, -20.0, -40.0], [20.0, 20.0, 0.0]), cuboid([-40.0, -20.0, 0.5], [0.0, 20.0, 2.5])];
+    let got = ends(&bar).0;
+    assert!(got[0].is_some_and(|t| (t - 30.0).abs() < 1e-6) && got[1].is_some_and(|t| (t - 2.0).abs() < 1e-6), "{got:?}");
+    let band = silent(&bar, &on_end(&bar));
+    assert!((band.silent - 1.0).abs() < 1e-6 && band.source.contains("5.2B"), "{band:?}");
+}
+
+/// ISO 5817:2023 row 3.2 goes by the thinner part: a sheet 2 thick and 40 long, lapped 0.5 over a 5 mm plate and welded on
+/// its end with legs of 1.5 (a = 1.0607), is in the row up to 3 mm: at level C 0.3 + 0.1 a = 0.4061 passes, up to level D's
+/// 0.5 + 0.1 a = 0.6061. So 0.5 is told and both legs grow to 2: 2 x 2 / 2 x 40 = 80 mm3; at 0.7 it is refused. By the
+/// sheet's length, 40, both built untold (0.5 + 0.2 a = 0.7121).
+#[test]
+fn a_thin_sheet_welded_on_its_end_takes_iso_s_row_for_thin_sheets_l4() {
+    let lap = |gap: f64| [cuboid([-50.0, -30.0, -5.0], [30.0, 30.0, 0.0]), cuboid([-40.0, -20.0, gap], [0.0, 20.0, gap + 2.0])];
+    let laid = |p: &[Body; 2]| {
+        let ahead = |j: &FoundJoint| {
+            let rising = j.faces[1];
+            rising.part == 1 && p[1].face_plane_normal(rising.face).unwrap().is_some_and(|n| n.value[0] > 0.5)
+        };
+        let joint = find_joints([&p[0], &p[1]], 1.0).unwrap().into_iter().find(ahead).unwrap();
+        fillet_weld_between([&p[0], &p[1]], &joint, 1.5, &flat(), &iso(), Level::C)
+    };
+    let throat = 1.5 / SQRT_2;
+    let built = laid(&lap(0.5)).unwrap();
+    check(&built, 2.0, "0.5 off");
+    assert!(
+        matches!(built.notices.as_slice(), [FilletNotice::Gap { largest, band, .. }]
+            if (largest - 0.5).abs() < 1e-6 && (band - (0.3 + 0.1 * throat)).abs() < 1e-9),
+        "{:?}",
+        built.notices
+    );
+    let refused = laid(&lap(0.7));
+    assert!(matches!(refused, Err(FilletRefusal::GapPastStandard { limit, .. }) if (limit - (0.5 + 0.1 * throat)).abs() < 1e-9), "{refused:?}");
+}
 
 /// A face of its own on each half, on legs grown from 6 to 8 by a gap of 2: flat beside the base, convex 1 high
 /// beside the plate. 32 mm2 and the segment 1 high over half the chord, 4 root 2 (R 4.5): 3.86390, along 40.

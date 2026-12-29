@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.weld.one_symbol_row": "One symbol for the row",
+    "ui.weld.root_height": "Root reinforcement, {unit}",
+    "ui.weld.root_height.aws": "Typed, the symbol gives it beside the melt-through sign of a full penetration weld (AWS A2.4:2012 6.13). Left empty, the bead is {height} {unit} high and the sign has no number.",
+    "ui.weld.root_height.iso": "Typed, the symbol gives it beside the root reinforcement sign of a full penetration weld (ISO 2553:2019 4.5.5). Left empty, the bead is {height} {unit} high and the symbol does not show it."
+  },
+  "ar": {
+    "ui.weld.one_symbol_row": "رمز واحد للصف",
+    "ui.weld.root_height": "بروز الجذر، {unit}",
+    "ui.weld.root_height.aws": "عند كتابته يعرضه الرمز بجانب علامة النفاذ للحام كامل الاختراق (AWS A2.4:2012 6.13). إذا تُرك فارغًا يكون ارتفاع الخرزة {height} {unit} وتكون العلامة بلا رقم.",
+    "ui.weld.root_height.iso": "عند كتابته يعرضه الرمز بجانب علامة بروز الجذر للحام كامل الاختراق (ISO 2553:2019 4.5.5). إذا تُرك فارغًا يكون ارتفاع الخرزة {height} {unit} ولا يعرضه الرمز."
+  },
+  "he": {
+    "ui.weld.one_symbol_row": "סמל אחד לשורה",
+    "ui.weld.root_height": "בליטת שורש, {unit}",
+    "ui.weld.root_height.aws": "אם הוקלדה, הסמל מציג אותה ליד סימן החדירה של ריתוך בחדירה מלאה (AWS A2.4:2012 6.13). אם נותר ריק, גובה התפר הוא {height} {unit} והסימן ללא מספר.",
+    "ui.weld.root_height.iso": "אם הוקלדה, הסמל מציג אותה ליד סימן בליטת השורש של ריתוך בחדירה מלאה (ISO 2553:2019 4.5.5). אם נותר ריק, גובה התפר הוא {height} {unit} והסמל אינו מציג אותה."
+  },
+  "ja": {
+    "ui.weld.one_symbol_row": "列全体に 1 つの記号",
+    "ui.weld.root_height": "裏波の高さ、{unit}",
+    "ui.weld.root_height.aws": "入力すると、完全溶込み溶接の裏波記号の横に高さが示されます (AWS A2.4:2012 6.13)。空欄ではビードの高さは {height} {unit} で、記号に数値は付きません。",
+    "ui.weld.root_height.iso": "入力すると、完全溶込み溶接の裏波記号の横に高さが示されます (ISO 2553:2019 4.5.5)。空欄ではビードの高さは {height} {unit} で、記号には示されません。"
+  },
+  "vi": {
+    "ui.weld.one_symbol_row": "Một ký hiệu cho cả hàng",
+    "ui.weld.root_height": "Độ lồi chân, {unit}",
+    "ui.weld.root_height.aws": "Khi nhập, ký hiệu ghi giá trị này cạnh dấu ngấu thấu của mối hàn ngấu hoàn toàn (AWS A2.4:2012 6.13). Để trống thì đường hàn cao {height} {unit} và dấu không có số.",
+    "ui.weld.root_height.iso": "Khi nhập, ký hiệu ghi giá trị này cạnh dấu độ lồi chân của mối hàn ngấu hoàn toàn (ISO 2553:2019 4.5.5). Để trống thì đường hàn cao {height} {unit} và ký hiệu không thể hiện."
+  },
+  "zh": {
+    "ui.weld.one_symbol_row": "整排使用一个符号",
+    "ui.weld.root_height": "根部余高，{unit}",
+    "ui.weld.root_height.aws": "输入后，符号会在全熔透焊缝的熔透标记旁标出该值（AWS A2.4:2012 6.13）。留空时焊道高 {height} {unit}，标记不带数字。",
+    "ui.weld.root_height.iso": "输入后，符号会在全熔透焊缝的根部余高标记旁标出该值（ISO 2553:2019 4.5.5）。留空时焊道高 {height} {unit}，符号中不标出。"
+  },
+  "de": {
+    "ui.weld.one_symbol_row": "Ein Symbol für die Reihe",
+    "ui.weld.root_height": "Wurzelüberhöhung, {unit}",
+    "ui.weld.root_height.aws": "Eingegeben steht sie im Symbol neben dem Zeichen für Durchschweißung einer voll durchgeschweißten Naht (AWS A2.4:2012 6.13). Leer ist die Raupe {height} {unit} hoch und das Zeichen hat keine Zahl.",
+    "ui.weld.root_height.iso": "Eingegeben steht sie im Symbol neben dem Zeichen für Wurzelüberhöhung einer voll durchgeschweißten Naht (ISO 2553:2019 4.5.5). Leer ist die Raupe {height} {unit} hoch und das Symbol zeigt sie nicht."
+  },
+  "ko": {
+    "ui.weld.one_symbol_row": "한 줄에 기호 하나",
+    "ui.weld.root_height": "루트 보강 높이, {unit}",
+    "ui.weld.root_height.aws": "입력하면 완전 용입 용접의 용락 기호 옆에 표시됩니다(AWS A2.4:2012 6.13). 비워 두면 비드 높이는 {height} {unit}이고 기호에 숫자가 없습니다.",
+    "ui.weld.root_height.iso": "입력하면 완전 용입 용접의 루트 보강 기호 옆에 표시됩니다(ISO 2553:2019 4.5.5). 비워 두면 비드 높이는 {height} {unit}이고 기호에 표시되지 않습니다."
+  }
+}

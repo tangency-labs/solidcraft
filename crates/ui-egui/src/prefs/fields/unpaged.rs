@@ -291,6 +291,17 @@ macro_rules! unpaged_preferences {
             view_dxf_zero: String = "target".into();
             /// Named, app-wide arrangements of design windows.
             view_window_setups: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            /// The metal last picked or typed for a new weld-on part, saved at OK; empty: none yet, each kind opens with its
+            /// own default, as does a kind that does not come in it. No Preferences page shows or resets it.
+            weld_part_material: String = String::new();
+            /// For a metal typed by name, the listed one it takes its density and look from.
+            weld_part_material_like: String = String::new();
+            /// The last new weld-on part was placed without its weld symbol, so the next one is too. Set by the box in its
+            /// panel, saved at OK; no Preferences page shows or resets it. Off (the default): each weld has its symbol.
+            weld_part_no_symbol: bool = false;
+            /// Personal weld presets, shared by every design in this profile.
+            /// No page reset discards this user-authored library.
+            weld_presets: crate::dialogs_weld::presets::Library = crate::dialogs_weld::presets::Library::default();
         }
     };
 }

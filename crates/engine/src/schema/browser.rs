@@ -1086,7 +1086,7 @@ impl JsonSchema for TreeFolderKeys {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Browser folder or group keys: `c0` (the design) or `o:` and the placement's occurrence ids joined by `/`, then `/bodies`, `/sketches`, `/construction`, `/joints`, `/routes`, `/canvases`, `/point_clouds` or `/g` and a group id.",
+            "description": "Browser folder or group keys: `c0` (the design) or `o:` and the placement's occurrence ids joined by `/`, then `/bodies`, `/sketches`, `/construction`, `/joints`, `/routes`, `/canvases`, `/point_clouds` or `/g` and a group id; or `c0/welds`, every weld's beads, or `c0/welds/` and a weld id, that weld's.",
             "type": "array",
             "items": {"type": "string", "maxLength": 2048},
             "minItems": 1,
@@ -1223,12 +1223,14 @@ pub struct BrowserVisibilityParams {
     #[schemars(with = "PlacementPaths")]
     pub paths: Option<PlacementPaths>,
     /// With `paths`, or `items` of bodies, and `visible: true`: show only those and hide
-    /// everything else, other placements as placements. Default: false.
+    /// everything else, other placements as placements. With `tree_folders` of welds' beads: hide the
+    /// other welds' beads and no part. Default: false.
     #[serde(default)]
     pub isolate: Option<bool>,
     /// With `visible: true` and no target: put back what the Isolates since the last Unisolate
     /// hid, leaving changes made since alone; with none in effect, show every body and placement
-    /// (as `folder: bodies`), leaving sketches, construction items and joints as they are.
+    /// (as `folder: bodies`) and every weld's beads, leaving sketches, construction items and joints
+    /// as they are.
     /// Default: false.
     #[serde(default)]
     pub unisolate: Option<bool>,
@@ -1453,6 +1455,8 @@ pub enum Isolated {
     Bodies(Vec<String>),
     /// The placements kept, by occurrence path (`paths`).
     Paths(Vec<Vec<u64>>),
+    /// The welds whose beads were kept, by tree key (`tree_folders`).
+    Welds(Vec<String>),
 }
 
 /// `browser.show_hidden_at` (#24208): a ray in world space, as the view casts it under the
@@ -2438,7 +2442,7 @@ impl JsonSchema for FindKinds {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let ids: Vec<&str> = Kind::ALL.iter().map(|k| k.id()).collect();
         json_schema!({
-            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, a canvas, a feature, or a group. An empty list means every kind.",
+            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, a canvas, a feature, a group, a weld, or a weld's symbol. An empty list means every kind.",
             "type": "array",
             "items": {"enum": ids},
             "maxItems": Kind::ALL.len()

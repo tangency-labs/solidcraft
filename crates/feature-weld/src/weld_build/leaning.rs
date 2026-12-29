@@ -13,7 +13,7 @@ use super::{
 };
 use crate::weld::WeldSettings;
 use crate::weld_joints::DEFAULT_REACH_MM;
-use crate::weld_mitre::{WallEdge, corner_gap, wall_edges, walls_weld};
+use crate::weld_mitre::{WallEdge, corner_gap, wall_edges, wall_seam, walls_weld};
 use crate::weld_tolerance::{self, Band, Deviation, Sizes};
 
 const NO_FAR_WALL: WeldBuildRefusal = WeldBuildRefusal::Picks("there is no seam between the two parts' walls on the other side here");
@@ -181,6 +181,13 @@ impl Joint {
         }
         other_side_added(&mut built, far, true);
         Ok(built)
+    }
+
+    /// The seam along the first wall picked that is flat, on the side `s` is welded on, and the way out there ([`wall_seam`]).
+    pub(super) fn seam(&self, s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<([[f64; 3]; 2], [f64; 3])> {
+        let picked = WeldSettings { all_around: false, ..s.clone() };
+        let on = self.along(&picked, s.side == "other" && !s.both_sides)?;
+        wall_seam([0, 1].map(|k| (parts[self.pair[k]].1, self.ends[k])), on.iter().find(|w| w.flat())?)
     }
 
     /// Whether its walls run closed round it.

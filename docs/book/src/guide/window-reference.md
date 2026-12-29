@@ -509,6 +509,8 @@ for example "Laptop" and "Large monitor", and switches them at once. A profile h
   command lists, and the sketch modifier keys;
 - the interface language;
 - the keyboard shortcuts, the toolbar and the S box favourites;
+- your personal weld presets: applying a profile adds the ones you do not have, and never changes
+  or removes your own;
 - the imported theme it uses, so it travels with an exported profile.
 
 Settings that belong to the computer stay out: the 3D mouse (calibration, driver, speeds and

@@ -16482,7 +16482,8 @@ mod ambient_occlusion_tests {
     }
 }
 
-/// Manual edits are preserved and shown as Custom rather than claiming to match a preset.
+/// Manual edits are preserved and shown as Custom rather than claiming to match a preset. The looks of weld beads
+/// a preset also sets do not count: the defaults are Performance's settings with both looks on.
 pub(crate) fn graphics_preset(prefs: &Prefs) -> &'static str {
     match (prefs.ambient_occlusion, prefs.display_quality.as_str(), prefs.supersampling, prefs.supersampling_adaptive) {
         (true, "normal", 1.0, _) => "default",
@@ -16822,6 +16823,25 @@ mod graphics_preset_tests {
             }
             assert_eq!(h.app.preferences.perspective_fov, 0.6);
         }
+    }
+
+    /// W66: choosing Performance draws weld beads plainly and Quality in full. A new user keeps both looks, and one
+    /// switched on again by hand stays on.
+    #[test]
+    fn the_performance_preset_draws_weld_beads_plainly() {
+        let mut h = crate::scenario::Harness::new();
+        let shown = |h: &crate::scenario::Harness| {
+            let p = &h.app.preferences;
+            (graphics_preset(p), p.weld_section_lines, p.process_textures)
+        };
+        assert_eq!(shown(&h), ("performance", true, true), "the defaults keep both looks");
+        for (preset, on) in [("performance", false), ("quality", true), ("performance", false)] {
+            h.call("engine.execute", json!({"command":"view.graphics_preset","params":{"preset":preset}}));
+            assert_eq!(shown(&h), (preset, on, on));
+        }
+        h.app.preferences.process_textures = true;
+        h.frames(2);
+        assert_eq!(shown(&h), ("performance", false, true));
     }
 
     #[test]

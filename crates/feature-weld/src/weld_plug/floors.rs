@@ -8,7 +8,8 @@ use solidcraft_kernel::{Body, BoolOp, PointClass, affine, boolean, datum, levels
 
 use super::held::{floor_reaches, holds_room};
 use super::{
-    Hole, PlugRefusal, PlugStyle, Result, above, apart, block, curves, face_loops, filled, flat_hole, hits_below, inner_point, reach_of, sewn, v3,
+    Hole, PlugRefusal, PlugStyle, Result, above, apart, block, curves, face_loops, filled, flat_hole, floor_at, hits_below, inner_point, reach_of,
+    sewn, v3,
 };
 use crate::weld_build::{BELOW_REACH, TOUCH};
 
@@ -115,7 +116,17 @@ pub(crate) fn floors_under(top: &Body, below: &Body, parts: &[&Body], wall: usiz
     {
         let gaps = [floor.gap, gap].into_iter().filter(|gap| *gap > tol).collect();
         let on = vec![floor.part, tilted];
-        return Ok(Some(Floors { hole, pieces: vec![whole], down: Vec::new(), raised, on, gaps, lower: Vec::new(), run_over: Vec::new(), open: Vec::new() }));
+        return Ok(Some(Floors {
+            hole,
+            pieces: vec![whole],
+            down: Vec::new(),
+            raised,
+            on,
+            gaps,
+            lower: Vec::new(),
+            run_over: Vec::new(),
+            open: Vec::new(),
+        }));
     }
     if found.is_empty() || (found.len() < 2 && !deeper) {
         return Ok(None);
@@ -180,6 +191,32 @@ pub(crate) fn floors_under(top: &Body, below: &Body, parts: &[&Body], wall: usiz
         told.dedup_by(|a, b| (*a - *b).abs() <= tol);
     }
     Ok(Some(Floors { hole, pieces, down, raised, on, gaps, lower, run_over, open }))
+}
+
+/// The width and length of each stretch of the hole of `top` whose face is `wall` that stays open where the weld stands on `parts[on]`
+/// alone ([`super::plug_on_floor`]): with none of `parts` under it within `reach`. None where a part stands in the hole.
+///
+/// # Errors
+/// As [`super::plug_on_floor`]'s.
+pub(crate) fn open_beside(top: &Body, parts: &[&Body], on: usize, wall: usize, reach: f64) -> Result<Vec<[f64; 2]>> {
+    let tol = profiles::zone_tolerance()?;
+    let hole = flat_hole(top, parts[on], wall, tol)?;
+    let mut open = Vec::new();
+    if hole.room.is_some() {
+        return Ok(open);
+    }
+    let (face, gap, _) = floor_at(top, parts[on], &hole, tol)?;
+    let whole = sewn(top, &hole, tol)?;
+    let over = over_face(parts[on], face, hole.up, gap + reach_of(top)?, &whole)?;
+    let Some(left) = boolean(&whole, &over, BoolOp::Cut)? else { return Ok(open) };
+    for stretch in left.lumps()? {
+        let foot = points_at_foot(&stretch, &hole, 0.0, tol)?;
+        let [width, length] = cad_geom::vector::narrowest_span(&foot, hole.up).unwrap_or_default();
+        if width > TOUCH && next_floor(&stretch, &hole, 0.0, parts, &[Floor { part: on, face, gap }], reach, tol)?.is_none() {
+            open.push([width, length]);
+        }
+    }
+    Ok(open)
 }
 
 /// The widest gap under `left`, what is left of `hole` beside `floor`, and the part there: where under all of it, within `reach`, lies a

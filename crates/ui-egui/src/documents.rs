@@ -468,7 +468,7 @@ fn finish_group(app: &mut SolveApp) {
 fn save_group_next(app: &mut SolveApp) {
     let next = app.docs.group.as_mut().and_then(|g| g.pending.pop());
     let Some(i) = next else {
-        finish_group(app);
+        group_saved(app);
         return;
     };
     switch(app, i);
@@ -480,6 +480,24 @@ fn save_group_next(app: &mut SolveApp) {
     }
 }
 
+/// Every ticked design was saved, or none is to be. That can take minutes (a weld being built): one that has changes
+/// again, or for the first time, is asked about before any tab goes. Only an unticked one is discarded.
+fn group_saved(app: &mut SolveApp) {
+    let scope = if app.docs.quitting.is_some() { (0..app.docs.count()).collect() } else { app.docs.batch.clone().unwrap_or_default() };
+    let rows = app.docs.group.as_ref().map(|g| g.rows.clone()).unwrap_or_default();
+    let discarded = |i: usize| rows.iter().any(|(row, ticked)| *row == i && !ticked);
+    let left: Vec<usize> = scope.into_iter().filter(|i| dirty(app, *i) && !discarded(*i)).collect();
+    let Some(first) = left.first().copied() else {
+        finish_group(app);
+        return;
+    };
+    if let Some(group) = app.docs.group.as_mut() {
+        group.rows.extend(left.into_iter().filter(|i| !rows.iter().any(|(row, _)| row == i)).map(|i| (i, true)));
+        group.rows.sort_unstable();
+    }
+    app.docs.closing = Some(first);
+}
+
 /// Answer one grouped row through the same save flow as Save Selected.
 fn answer_row(app: &mut SolveApp, i: usize, save: bool) {
     if app.file_picker_busy() || app.docs.saving || !app.docs.group.as_ref().is_some_and(|g| g.rows.iter().any(|(row, _)| *row == i)) {
@@ -487,6 +505,10 @@ fn answer_row(app: &mut SolveApp, i: usize, save: bool) {
     }
     if !save {
         close_group_row(app, i);
+        return;
+    }
+    if i == app.docs.active && crate::weld_wait::delete_asked(app) {
+        answer_prompt(app, Answer::Cancel);
         return;
     }
     let previous = (app.docs.active, app.docs.closing.unwrap_or(i));
@@ -539,7 +561,7 @@ fn close_group_row(app: &mut SolveApp, i: usize) {
     let done = group.rows.is_empty();
     app.docs.group = Some(group);
     if done {
-        finish_group(app);
+        group_saved(app);
     }
 }
 
@@ -961,6 +983,12 @@ pub fn moved_index(i: usize, from: usize, to: usize) -> usize {
     }
 }
 
+/// Whether leaving the design shown for another tab cancels an OK not done yet: it goes with its dialog ([`take_work`]).
+pub(crate) fn cuts_off_ok(app: &SolveApp) -> bool {
+    let held = !app.preferences.keep_work_on_tab_switch && app.dialog.as_ref().is_some_and(crate::weld_wait::ok_held);
+    app.applying.is_some() || held
+}
+
 /// Make tab `i` the active design.
 pub fn switch(app: &mut SolveApp, i: usize) {
     if app.file_picker_busy() {
@@ -979,9 +1007,15 @@ pub fn switch(app: &mut SolveApp, i: usize) {
         }
         return;
     }
+    // Its close waits for a save, which waits for a weld's bead: left meanwhile, it is not closed. (It is saved when
+    // it is shown again.)
+    if app.docs.saving && crate::weld_wait::save_waits(app) {
+        save_dropped(app);
+    }
     let Some(incoming) = app.docs.slots.get_mut(i).and_then(Option::take) else {
         return;
     };
+    let cut_off = cuts_off_ok(app);
     let prev_tab = app.docs.active_tab();
     let incoming_tab = incoming.tab;
     crate::linked_source::note_unread(app);
@@ -996,6 +1030,11 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // A network question pending for the old design is about its links; its answer must not act
     // on this one.
     app.network_prompt = None;
+    // Nor may a Delete asked in the old design run here, where its numbers name other features; the other cards of the
+    // menus are about the old design as well.
+    app.menu.confirm = None;
+    app.menu.link_copies = None;
+    app.menu.joint_move_warning = None;
     crate::open_meshing::resume_if_cold(app, false);
     if fit && !app.docs.restore_views {
         app.fit_view();
@@ -1023,6 +1062,9 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // workspace came back too (`put_work`).
     sync_views(app);
     crate::plugin_events::observe(app);
+    if cut_off {
+        app.set_localized_status(tr!("ui.weld.ok_cut_off").to_string(), true);
+    }
 }
 
 /// Show the next design tab (`forward`) or the previous one, going round from the last to the
@@ -3004,7 +3046,8 @@ pub(crate) fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
     if app.deferred.is_some() || !app.deferred_queue.is_empty() {
         return false;
     }
-    if !active_is_blank(app) || crate::plugin_menu::form_waits_with_file(app) {
+    // (its first feature is being computed: it is blank no longer, and leaving it says that the OK is cut off)
+    if !active_is_blank(app) || app.applying.is_some() || crate::plugin_menu::form_waits_with_file(app) {
         return false;
     }
     if app.agent_chat.following_document {
@@ -3564,7 +3607,7 @@ pub(crate) fn close_clean_tab(
     }
     let discard = request.discard.unwrap_or(false);
     if !discard && dirty(app, at) {
-        return Err(dirty_close_error(slot.session.read_only));
+        return Err(if slot_pending(app, slot) { WAITING_CLOSE_ERROR.into() } else { dirty_close_error(slot.session.read_only) });
     }
     let closed = slot.session.document_id.clone();
     // The turn closing the tab it works on goes on in the tab shown after the close, as when it
@@ -3639,7 +3682,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     }
     let discard = request.discard.unwrap_or(false);
     if !discard && dirty(app, app.docs.active) {
-        return Err(dirty_close_error(app.session.read_only));
+        return Err(if crate::weld_wait::pending(app) { WAITING_CLOSE_ERROR.into() } else { dirty_close_error(app.session.read_only) });
     }
     // Agents act for the user and may close any tab, including one whose assistant is busy: the
     // busy-tab question is for people clicking the tab's ×, so `document.close` answers it here.
@@ -3671,6 +3714,14 @@ fn close_guard_error(app: &SolveApp, id: &str) -> String {
         "no open design has that document_id; nothing was closed (document.list names the open designs)".into()
     }
 }
+
+/// [`crate::weld_wait::pending`] of a design in a tab not shown.
+pub(crate) fn slot_pending(app: &SolveApp, slot: &DocSlot) -> bool {
+    let kept = !slot.session.provisional && app.rebuild_queue.iter().any(|(tab, _, _)| *tab == slot.tab);
+    kept || slot.jobs.is_busy() || slot.work.dialog.as_ref().is_some_and(crate::weld_wait::ok_held)
+}
+
+const WAITING_CLOSE_ERROR: &str = "something the user asked for in the design is not done yet (it is computed, or waits for a weld): call document.close again, or pass discard: true to drop it";
 
 fn dirty_close_error(read_only: bool) -> String {
     if read_only {
@@ -4051,6 +4102,17 @@ fn batch_step(app: &mut SolveApp) {
     if app.docs.batch.is_none() {
         return;
     }
+    // (the design shown first where something is still to come in it, as in [`answer_prompt`]: the tabs after it move up)
+    let shown = app.docs.active;
+    if crate::weld_wait::pending(app)
+        && let Some(tabs) = app.docs.batch.as_mut()
+        && tabs.contains(&shown)
+    {
+        tabs.retain(|i| *i != shown);
+        tabs.iter_mut().filter(|i| **i > shown).for_each(|i| *i -= 1);
+        app.docs.closing = Some(shown);
+        return;
+    }
     // The tabs left stay in `batch` while each closes, so the tabs shown on the way know it.
     while let Some(i) = app.docs.batch.as_mut().and_then(Vec::pop) {
         if i >= app.docs.count() {
@@ -4075,6 +4137,10 @@ pub fn request_quit(app: &mut SolveApp) {
     }
     // Someone is here to answer: the background programs at work are asked about.
     app.updater.at_quit.unattended = false;
+    // A close answered with Save whose save has not begun is given up: its question is asked again, with the others.
+    if std::mem::take(&mut app.docs.saving) {
+        crate::weld_wait::drop_saves(app);
+    }
     if app.docs.quitting.is_none() {
         // Quit replaces a pending tab-close group with this window's complete set. The
         // legacy preference keeps an existing individual question before moving on.
@@ -4100,7 +4166,9 @@ fn quit_step(app: &mut SolveApp) {
     if app.docs.closing.is_some() || app.docs.closing_busy.is_some() {
         return;
     }
-    match (0..app.docs.count()).find(|i| !skip.contains(i) && dirty(app, *i)) {
+    // (the design shown first where something is still to come in it, as in [`answer_prompt`])
+    let first = crate::weld_wait::pending(app).then_some(app.docs.active);
+    match first.into_iter().chain(0..app.docs.count()).find(|i| !skip.contains(i) && dirty(app, *i)) {
         Some(i) => {
             switch(app, i);
             app.docs.closing = Some(i);
@@ -4183,9 +4251,9 @@ fn dirty(app: &SolveApp, i: usize) -> bool {
     let asks = |s: &Session| s.is_dirty() && !s.unchanged_import();
     if i == app.docs.active || app.docs.slots.is_empty() {
         // A part drag's release still computing is a change too.
-        return app.released.is_some() || asks(&app.session);
+        return app.released.is_some() || asks(&app.session) || crate::weld_wait::pending(app);
     }
-    app.docs.slots.get(i).and_then(Option::as_ref).is_some_and(|s| s.jobs.has_release() || asks(&s.session))
+    app.docs.slots.get(i).and_then(Option::as_ref).is_some_and(|s| s.jobs.has_release() || asks(&s.session) || slot_pending(app, s))
 }
 
 /// A tab's name: the file a saved design was opened or saved as (without its extension), so a
@@ -4213,14 +4281,14 @@ fn shown_unsaved(app: &SolveApp) -> bool {
 /// Tab names (with an unsaved-changes flag), in order.
 pub fn tabs_info(app: &SolveApp) -> Vec<(String, bool)> {
     if app.docs.slots.is_empty() {
-        return vec![(tab_name(app, &app.session), shown_unsaved(app))];
+        return vec![(tab_name(app, &app.session), shown_unsaved(app) || crate::weld_wait::pending(app))];
     }
     app.docs
         .slots
         .iter()
         .map(|s| match s {
-            Some(d) => (tab_name(app, &d.session), d.jobs.has_release() || d.session.is_dirty()),
-            None => (tab_name(app, &app.session), shown_unsaved(app)),
+            Some(d) => (tab_name(app, &d.session), d.jobs.has_release() || d.session.is_dirty() || slot_pending(app, d)),
+            None => (tab_name(app, &app.session), shown_unsaved(app) || crate::weld_wait::pending(app)),
         })
         .collect()
 }
@@ -5280,7 +5348,7 @@ pub fn revert(app: &mut SolveApp) {
     if app.session.path.is_none() {
         return;
     }
-    if app.session.is_dirty() {
+    if app.session.is_dirty() || crate::weld_wait::pending(app) {
         app.docs.reverting = true;
         app.docs.reverting_tab = app.docs.active_tab();
     } else {
@@ -5391,8 +5459,8 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     }
     quit_step(app);
     // Saved, it asks the Capture Position question first (#9736): that question is the one to
-    // answer meanwhile, not this one again.
-    if app.tree.capture_prompt.is_some() {
+    // answer meanwhile, not this one again. Nor while the save it was answered with waits for a weld's bead.
+    if app.tree.capture_prompt.is_some() || (app.docs.saving && crate::weld_wait::save_waits(app)) {
         return;
     }
     let Some(i) = app.docs.closing else { return };
@@ -5557,19 +5625,39 @@ pub fn answer_prompt(app: &mut SolveApp, answer: Answer) {
     if app.file_picker_busy() || app.tree.capture_prompt.is_some() {
         return;
     }
+    // Answered Save already, which waits for a weld's bead: only Cancel is still an answer.
+    if app.docs.saving && crate::weld_wait::save_waits(app) {
+        if answer != Answer::Cancel {
+            return;
+        }
+        crate::weld_wait::drop_saves(app);
+        app.docs.saving = false;
+    }
     let Some(i) = app.docs.closing else { return };
+    // A Delete of the design shown still asks: its question is answered first, nothing is saved or closed without it.
+    let shown = app.docs.active;
+    let saves_shown = app.docs.group.as_ref().map_or(i == shown, |g| g.rows.iter().any(|(row, ticked)| *ticked && *row == shown));
+    let asked = answer == Answer::Save && saves_shown && crate::weld_wait::delete_asked(app);
+    let answer = if asked { Answer::Cancel } else { answer };
     app.docs.choice = Answer::Save;
     if app.docs.group.is_some() {
         match answer {
             Answer::Save => {
+                // (the design shown first where something is still to come in it: leaving its tab cancels a feature
+                // being computed)
+                let first = crate::weld_wait::pending(app).then_some(app.docs.active);
                 if let Some(group) = app.docs.group.as_mut() {
                     group.pending = group.rows.iter().rev().filter(|(_, checked)| *checked).map(|(i, _)| *i).collect();
+                    group.pending.sort_by_key(|i| Some(*i) == first);
                 }
                 save_group_next(app);
                 return;
             }
             Answer::DontSave => {
-                finish_group(app);
+                if let Some(group) = app.docs.group.as_mut() {
+                    group.rows.iter_mut().for_each(|(_, ticked)| *ticked = false);
+                }
+                group_saved(app);
                 return;
             }
             Answer::Cancel => {
@@ -5613,17 +5701,25 @@ pub(crate) fn saving_to_close(app: &SolveApp) -> bool {
     app.docs.saving
 }
 
+/// The save a closing tab waited for was cancelled before it began, or the tab left: nothing is closed.
+pub(crate) fn save_dropped(app: &mut SolveApp) {
+    if std::mem::take(&mut app.docs.saving) {
+        answer_prompt(app, Answer::Cancel);
+    }
+}
+
 /// Resume Close/Quit only after Save As has answered and the write succeeded.
 pub(crate) fn saved_for_close(app: &mut SolveApp) {
     // Save asks the Capture Position question first while a move isn't captured (#9736): the
-    // close waits for its answer.
-    if app.tree.capture_prompt.is_some() {
+    // close waits for its answer. It waits for a save that waits for a weld's bead too.
+    if app.tree.capture_prompt.is_some() || crate::weld_wait::save_waits(app) {
         return;
     }
     if !std::mem::take(&mut app.docs.saving) || app.docs.closing.is_none() {
         return;
     }
-    let saved = !app.session.is_dirty();
+    // (a save refused while a move waits saved nothing, though the design itself has no change yet)
+    let saved = !app.session.is_dirty() && !crate::weld_wait::pending(app);
     let row_save = app.docs.group.as_mut().and_then(|g| g.saving_row.take());
     if let Some((previous, closing)) = row_save {
         if saved {

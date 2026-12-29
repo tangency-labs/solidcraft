@@ -216,6 +216,10 @@ impl Foot {
 
     fn read(on: [usize; 2], parts: &[(&str, &Body)]) -> Option<Self> {
         let [tube, base] = on.map(|i| parts[i].1);
+        // (a plate is no tube: the least one of flat faces has three walls outside, three inside and two ends)
+        if tube.face_count() < 8 && (0..tube.face_count()).all(|f| tube.planar_face(f).is_some()) {
+            return None;
+        }
         let edges = tube.edge_faces_and_points();
         let straight = along(tube, &edges).and_then(|way| Self::read_along(on, parts, &edges, way, false));
         // (a hopper has no way along it but the one off the plate)
@@ -453,7 +457,8 @@ impl Foot {
             let (from, to, face) = if let Some(run) = run {
                 let on_base = |far: f64| {
                     toes.iter().all(|p| {
-                        let over = vadd(vadd(*p, vscale(down, self.deep - low - OFF)), vscale(out, cad_geom::section_points::right_of(toe, foot) + far));
+                        let over =
+                            vadd(vadd(*p, vscale(down, self.deep - low - OFF)), vscale(out, cad_geom::section_points::right_of(toe, foot) + far));
                         base.face_hits_by_ray(over, down).is_ok_and(|hits| hits.first().is_some_and(|hit| (hit.distance - OFF).abs() < TOUCH))
                     })
                 };
@@ -710,7 +715,7 @@ impl Foot {
         }
         let mut asked = WeldSettings { weld_type: "fillet".into(), add_fillet: false, all_around: s.all_around || line.len() == 1, ..s.clone() };
         (asked.penetration, asked.root, asked.side) = ("full".into(), "as_welded".into(), "arrow".into());
-        asked.passes_shown = false;
+        (asked.passes_shown, asked.root_height) = (false, None);
         asked.picks = [("line".to_owned(), line)].into_iter().collect();
         let leg = s.size.get("z").copied();
         asked.size = s.size.iter().filter(|(key, _)| key.as_str() == "h").map(|(key, h)| (key.clone(), *h)).collect();

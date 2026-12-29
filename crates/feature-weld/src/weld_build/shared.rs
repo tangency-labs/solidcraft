@@ -23,6 +23,9 @@ pub struct LessShared {
     pub steps: usize,
     /// How many corners between its end and another weld's stay bare.
     pub bare: usize,
+    /// How much of its metal (mm³) is left to each of the earlier beads, in their order; what two of them lay is the
+    /// first one's.
+    pub taken: Vec<f64>,
 }
 
 /// The kernel cuts a bead at another one neither way.
@@ -34,13 +37,16 @@ pub fn less_shared(beads: &[Body], earlier: &[Body]) -> LessShared {
     let _span = solidcraft_profile::span("weld", "less_shared");
     let (mut shares, mut refused) = (false, 0);
     let mut left = Vec::with_capacity(beads.len());
+    let mut taken = vec![0.0; earlier.len()];
+    let volume = |body: &Body| body.volume_at(1e-9).unwrap_or(0.0);
     for bead in beads {
         let mut rest = Some(bead.clone());
-        for other in earlier {
+        for (other, taken) in earlier.iter().zip(&mut taken) {
             let Some(now) = &rest else { break };
             match less(now, other) {
                 Ok(Some(cut)) => {
                     shares = true;
+                    *taken += volume(now) - cut.as_ref().map_or(0.0, volume);
                     rest = cut;
                 }
                 Ok(None) => {}
@@ -49,7 +55,7 @@ pub fn less_shared(beads: &[Body], earlier: &[Body]) -> LessShared {
         }
         left.push(rest);
     }
-    LessShared { left: shares.then_some(left), refused, steps: 0, bare: 0 }
+    LessShared { left: shares.then_some(left), refused, steps: 0, bare: 0, taken }
 }
 
 /// Run `drawn`, the beads `whole` of a weld as they are drawn so far, on round the outside corners of a part where they

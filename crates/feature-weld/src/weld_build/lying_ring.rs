@@ -26,9 +26,8 @@ use crate::weld_groove::MARK_HEIGHT;
 
 type P3 = [f64; 3];
 
-const NO_ROOM: WeldBuildRefusal = WeldBuildRefusal::WrongJoint(
-    "no fillet fits on this side of the ring: the flat face ends beside it, or the ring is too narrow inside",
-);
+const NO_ROOM: WeldBuildRefusal =
+    WeldBuildRefusal::WrongJoint("no fillet fits on this side of the ring: the flat face ends beside it, or the ring is too narrow inside");
 
 /// A ring lying on a flat face.
 pub(super) struct Lying {
@@ -94,7 +93,8 @@ pub(super) fn found(line: &[Picked], parts: &[(&str, &Body)]) -> Option<Vec<Lyin
         // the side the face was clicked on, else the wire
         let side = [clicked, wire.at].into_iter().flatten().map(|q| out(q).0 - major).find(|d| d.abs() > 1e-6);
         let side = side.map_or(1.0, f64::signum);
-        let start = wire.at.and_then(|q| vunit(out(q).1)).or_else(|| vunit(cross(n, [1.0, 0.0, 0.0]))).or_else(|| vunit(cross(n, [0.0, 1.0, 0.0])))?;
+        let start =
+            wire.at.and_then(|q| vunit(out(q).1)).or_else(|| vunit(cross(n, [1.0, 0.0, 0.0]))).or_else(|| vunit(cross(n, [0.0, 1.0, 0.0])))?;
         // (a wire's skin may be in several pieces)
         let foot = vsub(centre, vscale(n, minor));
         let same = |r: &Lying| {
@@ -324,7 +324,8 @@ fn bead(s: &WeldSettings, parts: &[(&str, &Body)], ring: &Lying, side: f64, seco
         None => vec![ring.carried(&section, [0.0, 1.0]).ok_or_else(failed)?],
         Some(row) => {
             let mut told = Vec::new();
-            let laid = row_round(&row, length, true, 1, &mut told)?;
+            let mut laid = row_round(&row, length, true, 1, &mut told)?;
+            crate::weld_fillet::on_over_start(&row, length, 1, &mut laid, &mut told);
             if s.extent.is_some() {
                 let points = (0..=36).map(|k| length * f64::from(k) / 36.0).map(|run| (run, at(run))).collect();
                 notices.push(WeldNotice::PathCourse { points });

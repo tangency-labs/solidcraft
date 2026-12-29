@@ -40,7 +40,7 @@ fn raised(s: &WeldSettings) -> Result<bool> {
 pub(super) fn root_height(s: &WeldSettings) -> Option<f64> {
     match s.root.as_str() {
         _ if s.both_sides => None,
-        "melt_through" => Some(ROOT_BEAD),
+        "melt_through" => Some(s.root_height.unwrap_or(ROOT_BEAD)),
         "backing_run" => Some(2.0 * ROOT_BEAD),
         _ => None,
     }
@@ -253,6 +253,7 @@ pub(super) fn laid(
         return Err(LAID_FROM_EACH_SIDE);
     }
     let mut notices = vec![WeldNotice::NoHollow { why: NO_HOLLOW }];
+    notices.extend(super::pulled::touching(s, Some(ng.arrow.thickness), false));
     let bead = |region: &Region2| extrude_planar_regions(&ng.frame, std::slice::from_ref(region), ng.along[0], ng.along[1]);
     let x: [f64; 3] = ng.frame.x.into();
     let from = in_space(&ng.frame, ng.arrow.at);
@@ -329,6 +330,7 @@ pub(super) fn round_bends(
     let mut built = BuiltWeld { bodies: Vec::new(), notices: vec![WeldNotice::NoHollow { why: NO_HOLLOW }] };
     built.notices.extend(seam.told().cloned().map(WeldNotice::Groove));
     let [arrow, under] = seam.seams;
+    built.notices.extend(super::pulled::touching(s, Some(arrow.thickness), false));
     let mut face_asked = None;
     if raised {
         let beside = [(picks[0], -1.0), (picks[1], 1.0)].map(|(pick, way)| room(pick.part, pick.outer, seam.from, vscale(seam.across, way)));
@@ -415,6 +417,7 @@ pub(super) fn round(
     let seam = r.seam();
     let toe = seam.at;
     depth_told(s, seam.thickness, &mut told)?;
+    told.extend(super::pulled::touching(s, Some(seam.thickness), r.between_tubes()));
     let mut front = None;
     if raised {
         let (from, x) = (in_space(&r.section, toe), <[f64; 3]>::from(r.section.x));

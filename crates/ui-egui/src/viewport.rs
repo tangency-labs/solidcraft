@@ -104,6 +104,7 @@ pub(crate) struct ViewScenes {
     lod: std::sync::Mutex<crate::display_lod::Lod>,
     lod_view: u64,
     lod_rest: CameraRest,
+    weld_symbols: std::sync::Mutex<crate::model_weld_symbols::Aside>,
     thin_edges: std::sync::Mutex<ThinEdges>,
     last_scene: std::sync::Mutex<Option<GpuScene>>,
     lod_waiting: std::sync::Mutex<Vec<(usize, std::sync::Arc<solidcraft_engine::geom::Mesh>)>>,
@@ -181,6 +182,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.lod, &mut vp.lod);
         std::mem::swap(&mut self.lod_view, &mut vp.lod_view);
         std::mem::swap(&mut self.lod_rest, &mut vp.lod_rest);
+        std::mem::swap(&mut self.weld_symbols, &mut vp.weld_symbols);
         std::mem::swap(&mut self.thin_edges, &mut vp.thin_edges);
         std::mem::swap(&mut self.last_scene, &mut vp.last_scene);
         std::mem::swap(&mut self.lod_waiting, &mut vp.lod_waiting);
@@ -323,6 +325,8 @@ pub struct ViewportState {
     lod_view: u64,
     /// Refinement waits for the camera to stop ([`REFINE_STILL_MS`]).
     lod_rest: CameraRest,
+    /// How far weld symbols were moved clear of each other when this view last stood still.
+    pub(crate) weld_symbols: std::sync::Mutex<crate::model_weld_symbols::Aside>,
     /// GPU composition fixtures hold display geometry fixed while checking cached frames.
     #[cfg(test)]
     pub(crate) suspend_refinement: bool,
@@ -1547,6 +1551,8 @@ fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     app.session.uid.hash(&mut h);
     doc.hash(&mut h);
     Colouring::of(app).hash(&mut h);
+    // (the grades too: the vent holes are read while neither the design nor its model changes)
+    crate::weld_check_view::colouring(&app.session).hash(&mut h);
     world.hash(&mut h);
     view.hash(&mut h);
     h.finish()
@@ -2719,7 +2725,7 @@ fn shown_mesh(
 /// (#1320), the reference mesh at Normal display quality, else the plan's mesh at the chosen
 /// quality (finer or coarser faces and edges alike), falling back to the reference mesh when the
 /// body has no plan.
-fn drawn_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> std::sync::Arc<solidcraft_engine::geom::Mesh> {
+pub(crate) fn drawn_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> std::sync::Arc<solidcraft_engine::geom::Mesh> {
     if crate::render_workspace::active(app) {
         return b.mesh();
     }
@@ -2749,6 +2755,10 @@ fn shown_as_skin(app: &SolveApp, name: &str) -> bool {
 /// The process's texture body `name` is shown with (W73), where it is a weld's bead, the open
 /// Weld panel's preview of one, or a bead converted to a body and not changed since (W78).
 fn bead_look(app: &SolveApp, name: &str) -> Option<solidcraft_engine::doc::weld_process::Look> {
+    if app.session.weld_check() {
+        let fault = app.session.weld_bead_grade(name) == Some(solidcraft_engine::schema::weld_check::WeldGrade::Fault);
+        return fault.then_some(solidcraft_engine::doc::weld_process::CHECK_FAULT);
+    }
     if !app.preferences.process_textures {
         return None;
     }
@@ -2810,7 +2820,7 @@ const REFINE_STILL_MS: f64 = 200.0;
 
 /// The camera the last frame had and when it last differed from the one before (ms).
 #[derive(Default)]
-struct CameraRest {
+pub(crate) struct CameraRest {
     camera: u64,
     moved_at: f64,
 }
@@ -2818,7 +2828,7 @@ struct CameraRest {
 impl CameraRest {
     /// Notes this frame's camera (a hash of the view) at `now` (ms); how much longer (ms) the
     /// camera has to stand still, 0 once it has for [`REFINE_STILL_MS`].
-    fn wait(&mut self, camera: u64, now: f64) -> f64 {
+    pub(crate) fn wait(&mut self, camera: u64, now: f64) -> f64 {
         if camera != self.camera {
             *self = CameraRest { camera, moved_at: now };
         }
@@ -3038,6 +3048,8 @@ fn hash_look(look: Option<&solidcraft_engine::doc::appearance::Look>, h: &mut im
 struct Colouring {
     components: bool,
     kernel: bool,
+    /// The Weld Check view's grades and colours ([`crate::weld_check_view::colouring`]).
+    welds: u64,
 }
 
 impl Colouring {
@@ -3045,7 +3057,7 @@ impl Colouring {
         // Render's hover pass shows the product finish even with Component Colors on in Design.
         let kernel = app.session.surface_types;
         let components = !kernel && app.session.colored_components.is_some() && !crate::render_workspace::active(app);
-        Colouring { components, kernel }
+        Colouring { components, kernel, welds: crate::weld_check_view::colouring(&app.session) }
     }
 }
 
@@ -3092,6 +3104,17 @@ fn look_key(doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::
     h.finish()
 }
 
+/// How `mesh`, drawn for the weld bead `name`, lies along its run ([`BeadStrips`]): a Move's preview
+/// lays the bead's texture on it as the model does.
+pub(crate) fn bead_strips(
+    app: &SolveApp,
+    name: &str,
+    mesh: &std::sync::Arc<solidcraft_engine::geom::Mesh>,
+    dome: bool,
+) -> std::sync::Arc<solidcraft_engine::weld_beads::Strips> {
+    app.viewport.bead_strips.of(app, name, mesh, dome)
+}
+
 /// A body's own colour (its look, or its component's identification colour, else the theme's)
 /// and each face's (a face with a look of its own takes that), opaque: how a Move's preview draws
 /// the bodies it moves, so they keep their look while they move.
@@ -3099,7 +3122,8 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     let doc = preview_doc.as_ref().unwrap_or(&app.session.doc);
     let resolved = cached_appearance(app, doc, b);
-    let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
+    let own = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
+    let base = if !app.session.weld_check() && app.session.weld_beads_in_error().contains(&b.name) { Tokens::get().error } else { own };
     let faces = (0..b.body.face_count()).map(|f| c4(resolved.face_looks.get(&f).map_or(base, look_color))).collect();
     (c4(base), faces)
 }
@@ -3148,6 +3172,17 @@ fn has_face_looks(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool
 fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
     #[cfg(test)]
     app.viewport.appearance_resolves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(grade) = app.session.weld_bead_grade(&b.name) {
+        // Weld Check: a weld's bead in its grade's colour, whatever else colours the view.
+        return ResolvedAppearance {
+            component: None,
+            body: Some(crate::weld_check_view::colour(&Tokens::get(), grade)),
+            opacity: 1.0,
+            display: app.display_opacity(&b.name),
+            face_looks: Default::default(),
+            pbr: None,
+        };
+    }
     let colored = Colouring::of(app);
     if colored.kernel {
         // Surface Types: every face in its kind's colour, drawn solid; a plane keeps the theme's
@@ -5174,7 +5209,18 @@ fn body_scene(
     // on the fallback path, keeping wireframe and explicit inspection styles intact.
     sc.defer_block_edges = shaded && edges && !hidden_edges && !markers && instances.edges.is_none();
     let mut thread_markings = solidcraft_engine::cosmetic_threads::Markings::new(&st.threads);
-    let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
+    // The beads of welds that do not build now (Q24). Not a look of the appearance cache: a weld can stop building
+    // with no edit of the design, which is what clears that.
+    // (in the Weld Check view they have their grade's red, as the legend)
+    let in_error = if s.weld_check() { Default::default() } else { s.weld_beads_in_error() };
+    let process_textures = app.preferences.process_textures && shaded && !s.weld_check();
+    let bead_looks = if process_textures {
+        s.weld_bead_looks()
+    } else if shaded && s.weld_check() {
+        s.weld_check_looks()
+    } else {
+        Default::default()
+    };
     let mut bead_pictures = BeadPictures::new();
     for (b, (faded, slots, copy, triangle_edge, resolved)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
@@ -5207,7 +5253,13 @@ fn body_scene(
         }
         // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
         let ghosted = !faded && (frame_ghosted(app, b) || assemble_ghosted(app, b));
-        let base = if ghosted { tk.body } else { resolved.component.or(resolved.body).unwrap_or(tk.body) };
+        let base = if in_error.contains(&b.name) {
+            tk.error
+        } else if ghosted {
+            tk.body
+        } else {
+            resolved.component.or(resolved.body).unwrap_or(tk.body)
+        };
         let col = if faded { at_display(faded_colour(c4(base)), display) } else { c4(base) };
         set_palette_color(&mut arena, &mut sc.palette, slots.body, col);
         // Appearances: the body's opacity, and faces with looks of their own.
@@ -5231,7 +5283,7 @@ fn body_scene(
         let bead = bead_looks
             .get(&b.name)
             .copied()
-            .or_else(|| crate::dialogs_weld::preview_look(app, &b.name).filter(|_| app.preferences.process_textures && shaded))
+            .or_else(|| crate::dialogs_weld::preview_look(app, &b.name).filter(|_| process_textures))
             .filter(|_| !faded && !wire && !ghosted)
             .filter(|_| slots.faces != u32::MAX && slots.face_capacity as usize >= faces && thickness_of(app, b).is_none())
             .map(|look| {
@@ -9937,6 +9989,46 @@ pub fn selection_bounds(app: &SolveApp) -> Option<solidcraft_engine::geom::Aabb3
     (!b.is_empty()).then_some(b)
 }
 
+/// The box around weld `id`'s beads where they are drawn, or around the shown bodies it was converted
+/// to; of a failed weld without a bead, around its picks ([`failed_weld_bounds`]). None while none of them is shown.
+pub(crate) fn weld_bounds(app: &SolveApp, id: u64) -> Option<solidcraft_engine::geom::Aabb3> {
+    let st = crate::open_meshing::shown_world(app);
+    let made_of_it = |feature: u64| app.session.doc.weld_bodies.iter().any(|b| b.weld == id && b.feature == feature);
+    let bodies = st.bodies.iter().filter(|b| made_of_it(b.feature) && app.body_visible(&b.name)).map(|b| b.name.clone());
+    let shown = app.session.weld_bead_names(&[id]).into_iter().chain(bodies);
+    bounds_of(app, shown.map(|name| Sel::Body { name })).or_else(|| failed_weld_bounds(app, id))
+}
+
+/// The box around the faces and edges weld `id`, which failed, was picked on: those still there, on parts on show.
+/// None for a weld that is hidden, suppressed, or put aside with a suppressed part, and in an exploded view, which
+/// shows no welds.
+fn failed_weld_bounds(app: &SolveApp, id: u64) -> Option<solidcraft_engine::geom::Aabb3> {
+    let suppressed = app.session.doc.welds.iter().find(|w| w.id == id)?.suppressed;
+    if suppressed || app.session.weld_hidden(id) || app.session.welds_folder_hidden() || !app.session.exploded.is_empty() {
+        return None;
+    }
+    app.session.weld_problem(id)?;
+    let (now, gone) = app.session.weld_to_edit(id)?;
+    let st = crate::open_meshing::shown_world(app);
+    // a pick saved without a point is a face, and `gone` leaves it out: it is there while its name is that index's
+    let named_so = |pick: &solidcraft_engine::doc::weld::WeldPick| {
+        let part = pick.body.as_deref().and_then(|body| st.body(body));
+        let (Some(part), Some(index), Some(name)) = (part, pick.index, &pick.name) else { return false };
+        solidcraft_engine::doc::naming::face_names(part).get(index) == Some(name)
+    };
+    let there = |pick: &solidcraft_engine::doc::weld::WeldPick| {
+        if pick.edge.is_some() || pick.face.is_some() { !gone.contains(pick) } else { named_so(pick) }
+    };
+    let picks = now.picks.into_values().flatten().filter(there).filter_map(|pick| {
+        let (body, index) = (pick.body.filter(|body| app.body_visible(body))?, pick.index?);
+        Some(match pick.edge {
+            Some(at) => Sel::Edge { body, index, point: at.into() },
+            None => Sel::Face { body, index, point: pick.face.unwrap_or_default().into() },
+        })
+    });
+    bounds_of(app, picks)
+}
+
 /// The box around the geometry a feature made (its bodies, or its faces on bodies later features
 /// changed), also where a dialog's preview stands in for it: a pattern of the feature previews
 /// the body the feature is on. None when the feature made nothing.
@@ -10771,8 +10863,8 @@ pub(crate) fn component_selection(app: &SolveApp, body: &str) -> Sel {
 
 /// A pick for the open dialog's active input (a click, or a Select Other row).
 pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
-    // While OK computes, the dialog's inputs hold.
-    if app.applying.is_some() {
+    // While OK computes, the dialog's inputs hold; so do a weld's while its tacks are ticked.
+    if app.applying.is_some() || crate::dialogs_weld::ticking(app) {
         return;
     }
     // Press Pull's first pick of a curved face, a chamfer's face or an edge reopens it as an
@@ -10877,6 +10969,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
     }
     crate::dialogs_assembly::resolve_alignment_order(&app.session, &mut d, None);
     crate::model_notes::picked(&mut d, hit);
+    crate::dialogs_weld::picked_where(&mut d, hit);
     crate::model_gdt::picked(&mut d, hit);
     if let crate::dialogs::Kind::PathPlane { sketch, .. } = &mut d.kind {
         *sketch = match hit {
@@ -12338,9 +12431,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     sel.retain(|x| !align_picks.iter().any(|(y, _)| crate::selection::same_item(x, y)));
     // A picked item whose dialog row is under the pointer shows as hovered, not as picked.
     let list_hover = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()).map(|(_, item)| item);
+    let mut row_lit = Vec::new();
     if let Some(item) = list_hover {
         let lit = displayed_selection(app, item);
-        sel.retain(|x| !lit.iter().any(|y| crate::selection::same_item(x, y)));
+        (row_lit, sel) = sel.into_iter().partition(|x| lit.iter().any(|y| crate::selection::same_item(x, y)));
     }
     // Component hover expands through the same occurrence selection as a Browser row.
     // Render's appearance drop target; a whole-object selection mode lights its pick below.
@@ -13326,13 +13420,16 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 let patch = m.surface_patch(*index);
                 let face_selected = |fi: usize| items.iter().any(|x| matches!(x, Sel::Face { body: b, index: i, .. } if b == body && *i == fi));
                 let selected = face_selected(*index);
+                // (a face whose dialog row is under the pointer lost its selection fill above: it takes the hover's)
+                let on_row = |fi: usize| row_lit.iter().any(|x| matches!(x, Sel::Face { body: b, index: i, .. } if b == body && *i == fi));
+                let filled = |fi: usize| face_selected(fi) && !on_row(fi);
                 // An imported mesh has one display face. Tint its existing instance using the
                 // face's palette slot so hovering can reuse its triangles.
                 let own = highlight_opaque(app, b, &active_bodies).then(|| body_slots.slots(&b.name)).flatten();
                 let draw_fill = !(outlines && has_pickable_outline(&m));
                 let reused = draw_fill
                     && *index == 0
-                    && !selected
+                    && !filled(*index)
                     && b.body.is_mesh()
                     && carry(b).is_none()
                     && gpu_lit(b)
@@ -13341,7 +13438,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     let lit = shown(b);
                     match own {
                         Some(slots) => {
-                            for &f in patch.iter().filter(|f| !face_selected(**f)) {
+                            for &f in patch.iter().filter(|f| !filled(**f)) {
                                 let slot = slots.face(f);
                                 mesh_faces(&lit, |t| t as usize == f, |_, p, n| feedback.hover_face_tri(p, n, slot));
                             }
@@ -14386,6 +14483,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !card {
         paint_thickness_balls(app, &painter, &proj, &t);
         legends.extend(crate::viewport_details::legacy_legends(app, ui, overlay_rect));
+        crate::weld_check_view::take_click(app, ui.ctx());
         if let Some(node) = crate::modules::viewport_overlay::placement_note(app) {
             crate::ui_kit::present::viewport_overlay::note(&painter, overlay_rect, &node);
         }
@@ -15285,6 +15383,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.dialog.is_none()
             && crate::sketch_view::active_sketch(app).is_none()
             && let Some(Hit::Face { body, index, point }) = app.viewport.hover.clone()
+            && !crate::dialogs_part_size::double_click_weld_part(app, &body)
             && !crate::edit_in_place::double_click_face(app, &body)
         {
             app.edit_feature_of_face(&body, index, point);
@@ -16036,6 +16135,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);
     paint_weld_spot(app, &painter, &proj);
+    crate::weld_part_hover::show(app, &painter, &proj);
     crate::model_annotations::draw(app, &painter, &proj);
     crate::model_weld_symbols::draw(app, &painter, &proj);
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
@@ -22389,6 +22489,40 @@ mod tests {
         assert_eq!(scene_key_base(&app), off);
     }
 
+    /// The Weld Check view draws a bead red once the vent holes are read, though the design is as it was (W70).
+    #[test]
+    fn vent_holes_read_rebuild_the_scene_w70() {
+        let mut s = solidcraft_engine_app::session();
+        for (name, corner, [l, w, h]) in [("Base", [0, 0, 0], [100, 100, 8]), ("Tube", [20, 20, 8], [60, 60, 60]), ("Top", [0, 0, 68], [100, 100, 8])]
+        {
+            s.execute("solid.box", &json!({"corner": corner, "length": l, "width": w, "height": h, "operation": "new_body", "body_name": name}))
+                .unwrap();
+        }
+        s.execute("solid.box", &json!({"corner": [25, 25, 8], "length": 50, "width": 50, "height": 60, "operation": "cut", "targets": ["Tube"]}))
+            .unwrap();
+        for z in [8, 68] {
+            let weld = |s: &mut solidcraft_engine::Session, index: usize| {
+                let pick = json!({"body": "Tube", "index": index, "edge": [50, 20, z]});
+                s.execute("weld.create", &json!({"weld_type": "fillet", "size": {"a": 3.5}, "all_around": true, "picks": {"line": [pick]}})).is_ok()
+            };
+            assert!((0..24).any(|index| weld(&mut s, index)), "a weld at {z}");
+        }
+        s.execute("document.metadata.set", &json!({"values": {"finish": "Hot dip galvanised"}})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.run("inspect.weld_check", json!({"enabled": true})).unwrap();
+        let before = scene_key_base(&app);
+        app.run("inspect.weld_check", json!({"enabled": true, "vents": true})).unwrap();
+        for _ in 0..12_000 {
+            if !app.session.weld_vents_reading() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let read = app.run("inspect.weld_check", json!({"enabled": true})).unwrap();
+        assert_eq!(read["fault"], json!(1), "{read}");
+        assert_ne!(scene_key_base(&app), before);
+    }
+
     /// A hovered face of a see-through body is lit in the colour the model draws it in: when
     /// colouring by component, the component's colour, not the face's own look.
     #[test]
@@ -24004,30 +24138,43 @@ mod tests {
     /// 3MF) drawn offscreen at 3600 × 2190 px (divided by `SOLIDCRAFT_BENCH_DIV`) with 4× MSAA
     /// while the camera turns, each frame waited for: the placements' own triangles (`merged`, as
     /// before instancing) and as instances. Prints the median frame time of each.
+    /// With `SOLIDCRAFT_BENCH_DESIGN` (a design with welds) instead: that design with its weld beads
+    /// plain, with the lines across them, with their process's texture and with both.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     #[ignore = "manual: SOLIDCRAFT_BENCH_MESH=part.stl cargo test --release -p solidcraft-ui-egui --lib -- --ignored instanced_scene_gpu_benchmark --nocapture"]
     fn instanced_scene_gpu_benchmark() {
         use egui_wgpu::wgpu;
-        let Some(path) = std::env::var_os("SOLIDCRAFT_BENCH_MESH") else { return };
+        let design = std::env::var_os("SOLIDCRAFT_BENCH_DESIGN");
+        let Some(path) = design.clone().or_else(|| std::env::var_os("SOLIDCRAFT_BENCH_MESH")) else { return };
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.ui.ground_shadow = false;
         app.set_origin_shown(false);
-        let component = app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap()["component"].clone();
-        app.run("component.activate", json!({"component":"root"})).unwrap();
-        let size = crate::open_meshing::session_world(&app.session).bodies[0].mesh_bounds().size();
-        let step = size.x.max(size.y) * 1.3;
-        for k in 1..25 {
-            app.run("occurrence.copy", json!({"component":component,"translate":[f64::from(k % 5) * step, f64::from(k / 5) * step, 0.0]})).unwrap();
+        if design.is_some() {
+            app.run("doc.open", json!({"path": path.to_string_lossy()})).unwrap();
+            // (a weld with no process has no texture to draw)
+            for weld in &mut app.session.doc_mut().welds {
+                weld.settings.process.get_or_insert_with(|| "135".into());
+            }
+        } else {
+            let component = app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap()["component"].clone();
+            app.run("component.activate", json!({"component":"root"})).unwrap();
+            let size = crate::open_meshing::session_world(&app.session).bodies[0].mesh_bounds().size();
+            let step = size.x.max(size.y) * 1.3;
+            for k in 1..25 {
+                let at = [f64::from(k % 5) * step, f64::from(k / 5) * step, 0.0];
+                app.run("occurrence.copy", json!({"component":component,"translate":at})).unwrap();
+            }
+            // `SOLIDCRAFT_BENCH_OPACITY=0.5`: every placement see-through.
+            if let Some(opacity) = std::env::var("SOLIDCRAFT_BENCH_OPACITY").ok().and_then(|v| v.parse::<f64>().ok()) {
+                app.run("appearance.assign", json!({"components": [component.to_string()], "color": "#b4b8bc", "opacity": opacity})).unwrap();
+            }
         }
-        // `SOLIDCRAFT_BENCH_OPACITY=0.5`: every placement see-through.
-        if let Some(opacity) = std::env::var("SOLIDCRAFT_BENCH_OPACITY").ok().and_then(|v| v.parse::<f64>().ok()) {
-            app.run("appearance.assign", json!({"components": [component.to_string()], "color": "#b4b8bc", "opacity": opacity})).unwrap();
-        }
-        let Some((_, device, queue)) = crate::gpu::offscreen_device() else {
+        let Some((adapter, device, queue)) = crate::gpu::offscreen_device() else {
             eprintln!("skipping: no GPU adapter");
             return;
         };
+        eprintln!("drawn on {}", adapter.get_info().name);
         let scale: u32 = std::env::var("SOLIDCRAFT_BENCH_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
         let (w, h, samples) = (3600u32 / scale, 2190u32 / scale, 4u32);
         let depth = solidcraft_viewport_gpu::depth_format(&device, true);
@@ -24108,7 +24255,27 @@ mod tests {
         if std::env::var_os("SOLIDCRAFT_BENCH_PNG_ONLY").is_some() {
             return;
         }
-        for (label, scene) in [("own triangles", scene.clone().merged()), ("instanced", scene), ("instanced, levels of detail", lod)] {
+        let mut scenes = Vec::new();
+        if design.is_some() {
+            for (label, lines, textures) in [
+                ("plain beads", false, false),
+                ("beads with lines", true, false),
+                ("beads with textures", false, true),
+                ("beads with both", true, true),
+            ] {
+                (app.preferences.weld_section_lines, app.preferences.process_textures) = (lines, textures);
+                // Nothing kept from the look before: each build does the same work but for the beads' look.
+                (app.viewport.bead_meshes, app.viewport.bead_strips) = Default::default();
+                app.viewport.blocks.lock().unwrap().clear();
+                let t = std::time::Instant::now();
+                let scene = build_scene(&app);
+                eprintln!("{label}: scene built in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+                scenes.push((label, scene));
+            }
+        } else {
+            scenes.extend([("own triangles", scene.clone().merged()), ("instanced", scene), ("instanced, levels of detail", lod)]);
+        }
+        for (label, scene) in scenes {
             let mut renderer =
                 crate::gpu::Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples, tess: false, oit: false, edges: false }, None);
             let slot: SceneSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(scene)));
@@ -28144,6 +28311,49 @@ mod tests {
         state.panel.process = "141".into();
         h.frames(2);
         assert_ne!(looks(&h.app), before);
+    }
+
+    /// W529: the last good bead of a weld whose stem was set 15 mm up, off its plate, is drawn in the error colour
+    /// without its process's texture. With the stem suppressed neither bead nor symbol is drawn; both are back with
+    /// it. The suppressed stem deleted, the joint is gone: the error colour again.
+    #[test]
+    fn a_weld_that_lost_its_joint_is_red_and_one_on_a_suppressed_part_is_hidden_w529() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (name, width, height, corner) in [("Plate", 60, 8, [-50, -30, -8]), ("Stem", 8, 40, [-50, -4, 0])] {
+            let params = json!({"length":100,"width":width,"height":height,"corner":corner,"operation":"new","name":name,"body_name":name});
+            h.app.run("solid.box", params).unwrap();
+        }
+        let world = h.app.session.world_state().unwrap();
+        let foot = world.body("Stem").unwrap().body.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap().0;
+        let line = json!([{"body":"Stem","index":foot,"edge":[0,-4,0]}]);
+        h.app.run("weld.create", json!({"weld_type":"fillet","process":"135","size":{"a":4},"picks":{"line":line}})).unwrap();
+        let id = h.app.session.doc.welds[0].id;
+        // of the bead, where it is drawn: whether it is in the error colour, and whether it has its process's texture
+        let bead = |app: &SolveApp| {
+            crate::open_meshing::shown_world(app).body("W1 fillet 1")?;
+            let scene = build_scene(app);
+            let face = app.viewport.palette.lock().unwrap().slots("W1 fillet 1")?.face(0);
+            Some((scene.palette.get(face) == Some(c4(Tokens::get().error)), scene.palette.materials().iter().any(|m| m.strip.is_some())))
+        };
+        let symbols = |h: &mut crate::scenario::Harness| {
+            h.frames(3);
+            crate::model_weld_symbols::drawn_count(id)
+        };
+        let good = Some((false, true));
+        assert_eq!((bead(&h.app), symbols(&mut h)), (good, 1));
+        h.app.run("timeline.edit", json!({"feature":"Stem","set":{"corner":[-50, -4, 15]}})).unwrap();
+        assert_eq!(bead(&h.app), Some((true, false)));
+        h.app.run("timeline.edit", json!({"feature":"Stem","set":{"corner":[-50, -4, 0]}})).unwrap();
+        assert_eq!(bead(&h.app), good);
+        h.app.run("timeline.suppress", json!({"feature":"Stem","suppressed":true})).unwrap();
+        assert_eq!((bead(&h.app), symbols(&mut h)), (None, 0));
+        h.app.run("timeline.suppress", json!({"feature":"Stem","suppressed":false})).unwrap();
+        assert_eq!((bead(&h.app), symbols(&mut h)), (good, 1));
+        h.app.run("timeline.suppress", json!({"feature":"Stem","suppressed":true})).unwrap();
+        assert_eq!(bead(&h.app), None);
+        h.app.run("timeline.delete", json!({"feature":"Stem"})).unwrap();
+        assert_eq!(bead(&h.app), Some((true, false)));
     }
 
     #[test]

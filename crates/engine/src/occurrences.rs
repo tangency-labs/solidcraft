@@ -976,12 +976,18 @@ impl Session {
         }
     }
 
+    /// Whether an exploded view shows a part elsewhere than the design has it: not one whose parts were all moved
+    /// since, whose placements stay in [`Session::exploded`] until the view is left.
+    pub fn shown_apart(&self) -> bool {
+        self.pending_moves.iter().any(|(id, m)| self.exploded.get(id) == Some(m))
+    }
+
     /// The occurrence moves of the design not captured yet: `pending_moves` without the
     /// placements the exploded view shows ([`Session::exploded`]), which are display only. An
     /// entry the exploded view put there and nothing has moved since is left out; one moved since
     /// (dragged, played) is a move like any other.
     pub fn uncaptured_moves(&self) -> std::borrow::Cow<'_, std::collections::BTreeMap<u64, Mat>> {
-        if !self.pending_moves.iter().any(|(id, m)| self.exploded.get(id) == Some(m)) {
+        if !self.shown_apart() {
             return std::borrow::Cow::Borrowed(&self.pending_moves);
         }
         std::borrow::Cow::Owned(self.pending_moves.iter().filter(|(id, m)| self.exploded.get(id) != Some(*m)).map(|(id, m)| (*id, *m)).collect())

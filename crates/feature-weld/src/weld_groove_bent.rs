@@ -51,11 +51,13 @@ use crate::weld_groove::{
     walls_at_gap, weld_note, zone_tolerance,
 };
 use crate::weld_groove_revolved::seg;
+use crate::weld_inspected::Prepared;
 
 mod by_faces;
 mod free_curve;
 
 pub(crate) use by_faces::bent_groove_by_faces;
+pub(crate) use free_curve::along_free_curve;
 
 /// One part's side of a joint of lines and arcs.
 #[derive(Debug, Clone, Copy)]
@@ -84,29 +86,29 @@ pub enum BentRefusal {
     Groove(#[from] GrooveRefusal),
     /// The first part's toe edges do not run one after another from one end to the other: they
     /// branch, or fall apart into runs.
-    #[error("the Left part's toe does not run as one line of edges from one end to the other")]
+    #[error("{}: its edge along the groove does not run as one line from one end to the other", JointPart::Left)]
     ToeNotOneRun,
     /// The first part's toe closes on itself (a tube's end): not built here.
-    #[error("the Left part's toe closes on itself: a joint all the way round is not built here yet")]
+    #[error("{}: its edge along the groove closes on itself: a joint all the way round is not built here yet", JointPart::Left)]
     ToeClosed,
     /// Toe edge `edge` of the first part is not one line or one arc (a free curve): not built yet
     /// (Q200).
-    #[error("toe edge {edge} of the Left part is not one line or one arc: not built yet")]
+    #[error("{}: its edge along the groove is not made of lines and arcs alone: not built yet", JointPart::Left)]
     ToeNotLineOrArc { edge: usize },
     /// Toe edge `edge` of the first part leaves the plane square to the joint that the toe starts
     /// in, by more than the tolerance.
-    #[error("toe edge {edge} of the Left part leaves the plane the joint starts in")]
+    #[error("{}: its edge along the groove leaves the plane the joint starts in", JointPart::Left)]
     ToeNotFlat { edge: usize },
     /// A part's groove gives no section across the first part's toe edge `edge`: no groove face
     /// of it is square to the cut there or turned about the bend (a J face on a flange, an edge
     /// held as the intersection of two surfaces), its faces do not meet one after another from
     /// its toe, or the part does not run alongside the other there, or stops short of the edge's
     /// end.
-    #[error("the {part:?} part's groove gives no section across toe edge {edge} of the Left part")]
+    #[error("{part}: its groove could not be read on one stretch of the joint")]
     NoSection { part: JointPart, edge: usize },
     /// The section across the first part's toe edge `edge` is not the one across its first toe
     /// edge, or changes along the edge: not built yet (Q217).
-    #[error("the groove's section changes at toe edge {edge} of the Left part: a section that changes along the joint is not built yet")]
+    #[error("the groove's section changes along this bent joint: that is not built yet")]
     SectionChanges { edge: usize },
 }
 
@@ -137,6 +139,8 @@ pub struct BentGrooveWeld {
     /// The section's fill: its region in `section`, its depths and notes (in the kernel's words;
     /// [`BentGrooveWeld::notes`] says them in weld words).
     pub fill: ChannelFill,
+    /// The groove as it is cut in the parts (W70).
+    pub(crate) prepared: Option<Prepared>,
     /// The zone tolerance it was built with.
     zone: f64,
     /// Its notes that are not the fill's: where a rolled plate ends before the other, toes with less room than asked.
@@ -233,6 +237,8 @@ pub(crate) fn bent_groove_weld_as_asked(
     let mut read = toe_section(picks, false)?;
     if let Some(gap) = gap {
         read.walls = opened(picks, &read, gap)?;
+    } else if strip.is_none() {
+        free_curve::shut_at_root(&mut read);
     }
     if level {
         crate::weld_groove::level_ends(&mut read.walls, read.tol);
@@ -245,7 +251,7 @@ pub(crate) fn bent_groove_weld_as_asked(
     let (fill, told) = filled_over(picks, &read, options)?;
     let (body, section, path) = swept_along(picks[0], &read, &fill.region)?;
     let own = read.told.iter().cloned().chain(told).collect();
-    Ok(BentGrooveWeld { body, section, path, fill, zone: read.zone, own })
+    Ok(BentGrooveWeld { prepared: read.prepared(through(picks[1])), body, section, path, fill, zone: read.zone, own })
 }
 
 /// Sets the walls of `read` so far apart, each as far, that they stand `gap` apart at the root.
@@ -550,7 +556,13 @@ fn toe_section_on(picks: [&BentPick<'_>; 2], hollow: bool, on: Option<Vec<Toe>>)
         reaches_ends(picks, t, &mid, across, &whole_at, tol)?;
         sections.push(mid);
     }
-    // every groove face gives a wall somewhere
+    // every groove face gives a wall somewhere, or a piece of its surface joined to it does (a cone parted where
+    // it closes, W25)
+    for section in &mut sections {
+        for (pick, faces) in picks.into_iter().zip(&mut section.faces) {
+            *faces = faces.iter().flat_map(|&f| crate::weld_surfacing::whole_face(pick.part, f)).collect();
+        }
+    }
     for ((pick, part), i) in picks.into_iter().zip(parts).zip(0..) {
         if let Some(&face) = pick.faces.iter().find(|f| whole_toe && !sections.iter().any(|s| s.faces[i].contains(f))) {
             return Err(GrooveRefusal::PicksNotOneChain { part, face }.into());
@@ -711,6 +723,12 @@ pub(crate) struct ToeSection {
 }
 
 impl ToeSection {
+    /// The groove as it is cut in the parts (W70), its walls read down to their backs; `on_plate`: a T joint's, the second
+    /// part its through part.
+    pub(crate) fn prepared(&self, on_plate: bool) -> Option<Prepared> {
+        Prepared::of_walls(&self.whole, [on_plate, !on_plate], self.tol)
+    }
+
     /// The first toe edge, a record edge of the first part.
     pub(crate) fn edge(&self) -> usize {
         self.toe.first().map_or(0, |t| t.edge)
@@ -1116,9 +1134,8 @@ fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], [throug
         let right_toe = right_toe.ok_or(no(JointPart::Right))?;
         walk(&right_pieces, right_toe, tol).ok_or(no(JointPart::Right))?
     };
-    let in_pieces = |pieces: &[(usize, Seg2)], wall: &[(usize, Seg2)]| {
-        wall.last().is_some_and(|(last, _)| pieces.iter().filter(|(f, _)| f == last).count() > 1)
-    };
+    let in_pieces =
+        |pieces: &[(usize, Seg2)], wall: &[(usize, Seg2)]| wall.last().is_some_and(|(last, _)| pieces.iter().filter(|(f, _)| f == last).count() > 1);
     let hollow = [in_pieces(&left_pieces, &left_wall), in_pieces(&right_pieces, &right_wall)];
     let faces = [left_wall.iter().map(|&(f, _)| f).collect(), right_wall.iter().map(|&(f, _)| f).collect()];
     let walls = [left_wall.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), right_wall.into_iter().map(|(_, s)| s).collect()];

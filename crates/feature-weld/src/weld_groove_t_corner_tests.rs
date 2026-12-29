@@ -460,6 +460,58 @@ fn a_fillet_leg_that_leaves_the_through_face_only_at_its_end_is_refused() {
     }
 }
 
+/// CodeRabbit on #24129: a stem whose bevel drifts about 4 mm over the 120 (it runs
+/// `x + y = 8 / cos a + z tan a`, `tan a = -1/30`), its side and the through plate straight: the
+/// joint's direction comes from the side and the plate, the bevel is read as drifting past
+/// [`DRIFT`], and the groove follows it (W25): triangles `b` up the stem, 8 and `8 - 4 cos a` at its ends, and `b / cos a` along the plate, so
+/// `120 / 6 (b1² + b1 b2 + b2²) / cos a`, 2241.96 mm³. A fillet over it with legs of 10 lies on it all along, 10 × 10 / 2 × 120 =
+/// 6000 mm³ more; one of 8 meets the bevel's own toe on the way (8 up at one end, 4.002 at the other): 8 × 8 / 2 × 120 =
+/// 3840 more, one body (N3), and refused with blended toes, naming the bevel. Blended toes on the groove's own face, 1 high and run out 1, build too, with more metal than its flat face.
+#[test]
+fn a_stem_bevel_drifting_past_the_tolerance_is_followed_under_a_fillet_and_blended_toes() {
+    let from = Plane { origin: Vec3::new(0.0, 0.0, -40.0), ..Plane::XY };
+    let through = swept_by(&from, &[(-40.0, -8.0), (40.0, -8.0), (40.0, 0.0), (-40.0, 0.0)], 200.0);
+    let block = plate(&[(0.0, 0.0), (10.0, 0.0), (10.0, 60.0), (0.0, 60.0)]);
+    let a = -(1.0_f64 / 30.0).det_atan();
+    let (c, s) = (a.det_cos(), a.det_sin());
+    let tilted = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(c, 0.0, -s), y: Vec3::new(0.0, 1.0, 0.0) };
+    let wedge = Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(13.0, -5.0), Vec2::new(-5.0, 13.0)]);
+    let wedge = extrude_planar_regions(&tilted, &[Region2 { outer: wedge, holes: Vec::new() }], -10.0, 140.0).unwrap();
+    let stem = boolean(&block, &wedge, BoolOp::Cut).unwrap().unwrap();
+    let bevel: Vec<usize> = (0..stem.try_record().unwrap().faces.len())
+        .filter(|&f| stem.face_plane_normal(f).unwrap().is_some_and(|n| n.value[0] < -0.5 && n.value[1] < -0.5))
+        .collect();
+    assert_eq!(bevel.len(), 1, "{bevel:?}");
+    let top = facing(&through, UP);
+    let [t, s] = t_picks(&through, &stem, &top, &bevel);
+    for picks in [[&s, &t], [&t, &s]] {
+        let (one, other) = (8.0, 8.0 - 4.0 * c);
+        let (got, want) = (volume(picks), 20.0 * (one * one + one * other + other * other) / c);
+        assert!((got - want).abs() <= 1e-4 * want, "{got} != {want}");
+        let body = groove_fillet_weld(picks, &flat(), legs(8.0, 8.0)).unwrap().body;
+        let (laid, all) = (body.volume_at(1e-9).unwrap(), want + 3840.0);
+        assert!((laid - all).abs() <= 1e-4 * all && body.lumps().unwrap().len() == 1, "legs of 8: {laid} != {all}");
+        let run_out = FillOptions { face: Contour::ConvexBlended { height: 1.0, overlap: 1.0 }, ..flat() };
+        let got = groove_fillet_weld(picks, &run_out, legs(8.0, 8.0)).unwrap_err();
+        assert!(matches!(got, GrooveRefusal::GrooveFaceNotStraight { face, .. } if face == bevel[0]), "{got:?}");
+        let got = groove_fillet_weld(picks, &flat(), legs(10.0, 10.0)).unwrap();
+        let (laid, all) = (got.body.volume_at(1e-9).unwrap(), want + 6000.0);
+        assert!((laid - all).abs() <= 1e-4 * all, "{laid} != {all}");
+        assert!(got.notes().iter().any(|n| n.text.contains("the weld follows it")), "{:?}", got.notes());
+        let blended = FillOptions { face: Contour::ConvexBlended { height: 1.0, overlap: 1.0 }, ..flat() };
+        let laid = groove_weld(picks, &blended).unwrap().body.volume_at(1e-9).unwrap();
+        assert!(laid > want + 1.0, "{laid}");
+        // H124: 2 asked: the triangles as they are and 10 x 2 under the whole stem, 2400 more, the plate's face kept (y 0);
+        // legs of 12 pass the groove's toe, 8 + 2 up, all along: 12 x 12 / 2 x 120 = 8640 on that
+        let body = groove_weld_to_part_end_at_gap(picks, &flat(), Some(2.0), false).unwrap().body;
+        let (laid, all) = (body.volume_at(1e-9).unwrap(), want + 2400.0);
+        assert!((laid - all).abs() <= 1e-4 * all, "2 asked: {laid} != {all}");
+        assert!(bounds(&body).0[1].abs() < 1e-6, "2 asked: {:?}", bounds(&body));
+        let fillet = TFillet { gap: Some(2.0), ..legs(12.0, 12.0) };
+        let (laid, all) = (groove_fillet_weld(picks, &flat(), fillet).unwrap().body.volume_at(1e-9).unwrap(), all + 8640.0);
+        assert!((laid - all).abs() <= 1e-4 * all, "2 asked under a fillet: {laid} != {all}");
+    }
+}
 
 /// Guide BT10: a fillet a 5 on both sides of a stem K-bevelled under it (12 thick, root face 2
 /// from x 5 to 7, bevels up to y 6), picked on the stem's +x face above the groove and on the

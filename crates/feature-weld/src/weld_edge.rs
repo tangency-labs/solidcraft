@@ -336,6 +336,8 @@ pub enum EdgeNotice {
     Drift { by: f64 },
     /// The cap was asked `asked` wide, wider than the plates' stack: it spans the stack, `spans` wide.
     Wider { asked: f64, spans: f64 },
+    /// The weld metal thickness `s` asked, `asked`, leaves no depth to draw in the plates under a face `height` high.
+    Shallow { asked: f64, height: f64 },
     /// The cap turns a corner of the path at `at`, built as `corner`: the Weld panel
     /// draws it to be clicked (pg2 W2). `rounds`: [`EdgeCorner::Round`] turns it otherwise than
     /// [`EdgeCorner::Wrap`] (not over a fold of the parts, W128).
@@ -920,13 +922,7 @@ impl EndSite {
 /// What a tapered or rounded `end` cuts from a bead `height` high: all above its fall, over the
 /// length `need`, to the base at the bead's end `at`; `out` the unit way out of the bead there, `n`
 /// up from the base and `s` across, between the toes `lo` and `hi`, with `margin` more all round.
-pub(crate) fn end_tool(
-    end: EdgeEnd,
-    [need, height]: [f64; 2],
-    [at, out, s, n]: [[f64; 3]; 4],
-    [lo, hi]: [f64; 2],
-    margin: f64,
-) -> Result<Body> {
+pub(crate) fn end_tool(end: EdgeEnd, [need, height]: [f64; 2], [at, out, s, n]: [[f64; 3]; 4], [lo, hi]: [f64; 2], margin: f64) -> Result<Body> {
     // in the plane of `out` and n at offset o: u along `out` from the end, z along n
     let q = |o: f64, u: f64, z: f64| add(add(add(at, scale(s, o)), scale(out, u)), scale(n, z));
     let (from, wide) = (lo - margin, hi - lo + 2.0 * margin);
@@ -1320,7 +1316,12 @@ fn edge_weld_laid(
     let silent = |d: Deviation| band(d).map_or(tol, |b| b.silent.max(tol));
 
     let mut notices = notices_early;
-    if gap > silent(Deviation::Gap) {
+    // (a value of the user's own silences no gap or step the cap does not fill, nor a joint that moves over half the cap's
+    // width, out from under it: those are refused all the same, W645)
+    let own_to = |d: Deviation, most: f64| if band(d).is_some_and(|b| b.user) { silent(d).min(most.max(tol)) } else { silent(d) };
+    let filled = |d: Deviation| own_to(d, fills - tol);
+    let drifts = own_to(Deviation::Drift, width.unwrap_or(first[1] - first[0]) / 2.0);
+    if gap > filled(Deviation::Gap) {
         if gap >= fills {
             return Err(EdgeRefusal::GapTooWide { gap, fits: fills });
         }
@@ -1333,7 +1334,7 @@ fn edge_weld_laid(
         notices.push(EdgeNotice::Tilt { degrees: tilt });
     }
     let step = top - low;
-    let within = step <= silent(Deviation::Misalignment);
+    let within = step <= filled(Deviation::Misalignment);
     if !within {
         if step >= fills {
             return Err(EdgeRefusal::EndsApart { step });
@@ -1351,7 +1352,7 @@ fn edge_weld_laid(
         for (piece, ends) in caps.chunks(2).enumerate() {
             if let [a, b] = ends {
                 let by = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
-                if by > silent(Deviation::Drift) {
+                if by > drifts {
                     return Err(EdgeRefusal::JointMoves { width: w, by, piece });
                 }
             }
@@ -1362,7 +1363,7 @@ fn edge_weld_laid(
     for pair in caps.windows(2) {
         drift = drift.max((pair[1][0] - pair[0][0]).abs()).max((pair[1][1] - pair[0][1]).abs());
     }
-    if drift > silent(Deviation::Drift) {
+    if drift > drifts {
         notices.push(EdgeNotice::Drift { by: drift });
     }
 
@@ -1376,14 +1377,12 @@ fn edge_weld_laid(
             edge.body = solidcraft_kernel::boolean(&edge.body, p.body, BoolOp::Cut)?.ok_or(EdgeRefusal::Invalid("an edge weld cut away whole"))?;
         }
     }
-    // the depth `s` (ISO 2553:2019 5.10, Table 6 No. 7): a flat slab `s` deep under the plane the
-    // cap stands on, the cap's width, lying in the plates (penetration is part of the bead, 18 Dec).
+    // the weld metal thickness `s` (ISO 2553:2019 5.10, Table 6 No. 7), from the cap's face down to the bottom of the
+    // penetration: a flat slab under the plane the cap stands on, as deep as `s` leaves under the cap's middle and as
+    // wide as the cap, lying in the plates (penetration is part of the bead, 18 Dec).
     // shortcut: the slab is not turned round the path's corners (hidden in the plates); upgrade if
     // a cut section shows the notch
-    if let Some(&depth) = settings.size.get("s") {
-        if !(depth.is_finite() && depth > 0.0) {
-            return bad("an edge weld depth `s` that is not a size");
-        }
+    if let Some(depth) = depth_in_plates(settings, cap_shape(face)?, &mut notices)? {
         let sunk = scale(n, base - depth);
         let slab = EdgeWeld {
             start: add(start, sunk),
@@ -1398,6 +1397,22 @@ fn edge_weld_laid(
     }
     edge.notices.extend(notices);
     Ok(edge)
+}
+
+/// How deep under the plane its cap stands on an edge weld lies in the plates: its weld metal thickness `s` less what the
+/// cap's middle, `height` high with `shape`, has of it. None without `s`, and, told, where the cap has all of it or nearly so.
+fn depth_in_plates(settings: &WeldSettings, (height, shape): (f64, Shape), notices: &mut Vec<EdgeNotice>) -> Result<Option<f64>> {
+    let Some(&asked) = settings.size.get("s") else { return Ok(None) };
+    if !positive(asked) {
+        return bad("an edge weld depth `s` that is not a size");
+    }
+    let height = if let Shape::Concave { dip } = shape { height - dip } else { height };
+    // (a slab takes no less than a flush mark, but for the rounding: 1.2 less 1)
+    if asked - height < FLUSH_MARK - 1e-9 {
+        notices.push(EdgeNotice::Shallow { asked, height });
+        return Ok(None);
+    }
+    Ok(Some(asked - height))
 }
 
 /// How wide a gap and how high a step between the plates' ends a cap `width` wide with `face`
@@ -1773,7 +1788,58 @@ enum Meeting {
 /// # Errors
 /// The errors of the kernel calls that read the caps.
 pub fn edge_welds_joined(runs: Vec<EdgeRun>, corners: impl Into<EdgeCorners>) -> Result<Vec<(Edge, bool)>> {
-    joined_by(runs, &corners.into(), &united)
+    let mut corners = corners.into();
+    let Some(home) = far_off(&runs) else { return joined_by(runs, &corners, &united) };
+    let to = scale(home, -1.0);
+    let near = |run: EdgeRun| -> Result<EdgeRun> {
+        Ok(EdgeRun {
+            edge: carried(run.edge, to)?,
+            path: run.path.map(|p| add(p, to)),
+            normal: run.normal,
+            arc: run.arc.map(|arc| solidcraft_kernel::RunArc { centre: add(arc.centre, to), ..arc }),
+        })
+    };
+    for (at, _) in &mut corners.at {
+        *at = add(*at, to);
+    }
+    let runs = runs.into_iter().map(near).collect::<Result<Vec<_>>>()?;
+    let welds = joined_by(runs, &corners, &united)?;
+    welds.into_iter().map(|(edge, closed)| Ok((carried(edge, home)?, closed))).collect()
+}
+
+/// [`home_of`] `runs`, if any of them meet. The kernel refuses a union far off that it makes near the origin (ED19: four
+/// half round caps and their turns at x 5400), so such runs are joined there. None: joined where they are.
+fn far_off(runs: &[EdgeRun]) -> Option<[f64; 3]> {
+    let paths: Vec<[[f64; 3]; 2]> = runs.iter().map(|r| r.path).collect();
+    if free_ends(&paths).iter().all(|free| *free == [true, true]) {
+        return None;
+    }
+    home_of(&paths.concat())
+}
+
+/// Where `points` lie, in whole mm (so that points move there and back without rounding), if that is farther from the
+/// origin than they are apart.
+pub(crate) fn home_of(points: &[[f64; 3]]) -> Option<[f64; 3]> {
+    let of = |k: usize, pick: fn(f64, f64) -> f64, from: f64| points.iter().fold(from, |m, p| pick(m, p[k]));
+    let low = [0, 1, 2].map(|k| of(k, f64::min, f64::INFINITY));
+    let long = [0, 1, 2].map(|k| of(k, f64::max, f64::NEG_INFINITY) - low[k]);
+    let most = |v: [f64; 3]| v.into_iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    (most(low) > most(long)).then(|| low.map(f64::round)).filter(|home| most(*home) > 0.0)
+}
+
+/// `body` moved by `by`; its faces and edges keep their order.
+pub(crate) fn moved_body(body: &Body, by: [f64; 3]) -> Result<Body> {
+    Ok(solidcraft_kernel::transform_matrix(body, affine::translation(by)?)?)
+}
+
+/// `edge` moved by `by`, the points its notices name with it; its faces keep their order.
+fn carried(edge: Edge, by: [f64; 3]) -> Result<Edge> {
+    let notices = edge.notices.into_iter().map(|n| match n {
+        EdgeNotice::Corner { at, rounds, corner } => EdgeNotice::Corner { at: add(at, by), rounds, corner },
+        EdgeNotice::Sharp { at, slope } => EdgeNotice::Sharp { at: add(at, by), slope },
+        n => n,
+    });
+    Ok(Edge { body: moved_body(&edge.body, by)?, notices: notices.collect() })
 }
 
 /// `bodies` as one. (A one-call union the kernel refuses is tried two at a time, as a cornered cap's pieces are.)

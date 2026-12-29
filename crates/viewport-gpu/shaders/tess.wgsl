@@ -19,7 +19,7 @@ struct Surface {
     nv: u32,
     // Offsets into `data` (f32 units): knots along u, knots along v, homogeneous control
     // points (4 each, u fastest), and the placement (plane: origin, du, dv; revolved: origin,
-    // axis, row-major 3×4 transform).
+    // axis, row-major 3×4 transform; NURBS: the point its control points are given about, 0: none).
     knots_u: u32,
     knots_v: u32,
     ctrl: u32,
@@ -239,6 +239,8 @@ fn nurbs(s: Surface, u_in: f32, v_in: f32) -> Derivs {
     r.ok = abs(a.w) > 0.0;
     if (r.ok) {
         r.p = rational_point(a);
+        // (the tangents do not depend on where the surface lies)
+        if (s.extra != 0u) { r.p = r.p + vec3_at(s.extra); }
         r.du = rational_der(a, au);
         r.dv = rational_der(a, av);
     }

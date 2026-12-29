@@ -11,7 +11,7 @@ use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, EdgeCurveKind, edge_circle};
 
-use super::{BuiltWeld, Picked, Result, TOUCH, arr, curved, dot, lengths, to_segment, vsub};
+use super::{BuiltWeld, Picked, Result, TOUCH, WeldNotice, arr, curved, distance_within, dot, lengths, picked, run_length, to_segment, vsub};
 use crate::weld::WeldSettings;
 use crate::weld_contact::{ContactEdge, Root, contact_roots};
 
@@ -282,14 +282,14 @@ fn slivers(picked: &[(ContactEdge, bool)], parts: &[(&str, &Body)]) -> Vec<(usiz
     out
 }
 
-/// The contact edges that `edges`, of one part round its face `wall`, run on into with no corner,
+/// The contact edges that `edges`, of one part round its wall (the faces `walls`), run on into with no corner,
 /// whichever part lies under them (`contact`: an edge's contact, where it has one): a round tube's
 /// foot on a box section also stands on the member that ends flush at the section's edge, and the
 /// arc there was left bare because it lies on neither picked face (W115). Not past a gap.
 fn run_on(
     body: &Body,
     edges: &[(ContactEdge, bool)],
-    wall: usize,
+    walls: &[usize],
     contact: impl Fn(usize) -> Option<(ContactEdge, bool)>,
 ) -> Vec<(ContactEdge, bool)> {
     let top = body.topology();
@@ -297,7 +297,7 @@ fn run_on(
     let mut next: Vec<(ContactEdge, bool)> = solidcraft_kernel::curve_chain_of_edges(body, &named, solidcraft_geom::TANGENT_CHAIN)
         .unwrap_or_default()
         .into_iter()
-        .filter(|&e| !named.contains(&e) && top.edge_face_pair(e).is_some_and(|pair| pair.contains(&(wall as u32))))
+        .filter(|&e| !named.contains(&e) && top.edge_face_pair(e).is_some_and(|pair| pair.iter().any(|&f| walls.contains(&(f as usize)))))
         .filter_map(contact)
         .collect();
     let meet = |a: usize, b: usize| top.edge_vertices(a).zip(top.edge_vertices(b)).is_some_and(|(a, b)| a.iter().any(|v| b.contains(v)));
@@ -372,6 +372,46 @@ fn in_line(ends: &[[f64; 3]; 2], near: [[f64; 3]; 2]) -> bool {
     let through = [-ON, ON].map(|t| crate::weld_fillet::openings::between(near, t));
     ends.iter().all(|&p| to_segment(p, through) <= TOUCH)
 }
+
+/// Tells in `built`, the fillet `s` on a round side and a flat face, of the other straight edge that side stands on there and
+/// that has no bead (a half-round bar, a half pipe on both its rims): one click welds the edge it is nearest
+/// ([`side_clicked`]) and names the other, as of one face on two feet (AlexanderMech, 22 Dec 2026).
+/// shortcut: for two faces picked; upgrade when a round side clicked alone, read as the edges of its foot, is to tell it too.
+pub(super) fn far_rim_told(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) {
+    if s.weld_type != "fillet" || s.all_around || s.path.is_some() || s.stretch.is_some() {
+        return;
+    }
+    let Ok(line) = picked(s, "line", parts) else { return };
+    let [a, b] = line[..] else { return };
+    if a.edge || b.edge || a.part == b.part {
+        return;
+    }
+    for (side, floor) in [(a, b), (b, a)] {
+        let ((name, body), (under_name, under)) = (parts[side.part], parts[floor.part]);
+        if body.planar_face(side.index).is_some() || under.planar_face(floor.index).is_none() {
+            continue;
+        }
+        let walls = crate::weld_surfacing::whole_face(body, side.index);
+        let of_wall = |f: &u32| walls.contains(&(*f as usize));
+        let on_floor = |p: [f64; 3]| under.point_lies_on_face(floor.index, p.into(), TOUCH).ok().flatten().is_some();
+        let edges = body.edge_faces_and_points();
+        // (a straight edge's points are its two ends; one with the side on both hands is the line it closes on)
+        let rims = edges.iter().filter(|(faces, _)| faces.iter().any(of_wall) && !faces.iter().all(of_wall));
+        let straight = rims.filter_map(|(_, points)| if let [p, q] = points[..] { Some([arr(p), arr(q)]) } else { None });
+        let beaded = |path: &[[f64; 3]; 2]| {
+            let mut places = (1..8).map(|k| crate::weld_fillet::openings::between(*path, f64::from(k) / 8.0));
+            places.any(|p| built.bodies.iter().any(|bead| distance_within(bead, p, TOUCH) <= TOUCH))
+        };
+        let (laid, bare): (Vec<_>, Vec<_>) = straight.filter(|path| path.iter().all(|&p| on_floor(p))).partition(beaded);
+        let other = bare.iter().filter(|path| !laid.iter().any(|&one| in_line(path, one))).map(|&path| run_length(path)).reduce(f64::max);
+        if let Some(length) = other.filter(|_| !laid.is_empty()) {
+            built.notices.push(WeldNotice::Curved(format!(
+                "The round side of {name} stands on {under_name} along another edge too, {length:.2} mm long, which has no bead. Weld it on its own."
+            )));
+        }
+    }
+}
+
 /// Of the `edges` of one wall of `body` on one flat face, those in line with the one nearest the click `at`: a bar
 /// lying with a flat side down meets the plate along both edges of its one round side, and the arrow side is the one
 /// clicked (W441). All of them where one is not straight (a post's foot, a ring in pieces).
@@ -385,6 +425,7 @@ fn side_clicked(body: &Body, edges: Vec<(ContactEdge, bool)>, at: [f64; 3]) -> V
     let Some(&near) = lines.iter().min_by(|a, b| to_segment(at, **a).total_cmp(&to_segment(at, **b))) else { return edges };
     edges.into_iter().zip(&lines).filter(|(_, ends)| in_line(ends, near)).map(|(edge, _)| edge).collect()
 }
+
 /// The contact edges the picks `line` name, with `all_around` every edge they run on into. `None`
 /// where a pick names none, or all of them are straight edges between flat faces of two parts,
 /// which another builder takes, unless `straight_too`; that one takes them too beside a bar picked that lies along
@@ -438,7 +479,10 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
             // whose rising wall is the picked face identifies this fillet.
             let bodies: Vec<_> = parts.iter().map(|(_, body)| *body).collect();
             let edges = [(a, b), (b, a)].into_iter().find_map(|(rest, below)| {
-                let top = parts.get(rest.part)?.1.topology();
+                let body = parts.get(rest.part)?.1;
+                let top = body.topology();
+                // (a round wall in pieces is one wall: the bead stopped where half a shaft's cylinder closes, W567)
+                let walls = crate::weld_surfacing::whole_face(body, rest.index);
                 // The face picked below, and the faces running on from it smoothly: a round tube on a
                 // box section's top also sits on the rounded edges beside it (item 18, the frame's
                 // north arc on its rounded edge).
@@ -450,24 +494,24 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
                         .collect();
                 let welds = |e: &ContactEdge| {
                     let (runs, _) = contact_roots(&bodies, std::slice::from_ref(e), false);
-                    runs.iter().any(|(run, _)| run.iter().any(|root| root.wall == rest.index))
+                    runs.iter().any(|(run, _)| run.iter().any(|root| walls.contains(&root.wall)))
                 };
                 // Use the same incidence query as the edge picker. A trimmed
                 // cylinder can have several loops and repeated seam uses.
                 let edges: Vec<_> = (0..top.edge_count())
-                    .filter(|&edge| top.edge_face_pair(edge).is_some_and(|pair| pair.contains(&(rest.index as u32))))
+                    .filter(|&edge| top.edge_face_pair(edge).is_some_and(|pair| pair.iter().any(|&f| walls.contains(&(f as usize)))))
                     .filter_map(|edge| seats.iter().find_map(|seat| candidate(rest.part, edge, Some(seat))))
                     .filter(|(e, _)| welds(e))
                     .collect();
                 let flat = parts.get(below.part)?.1.planar_face(below.index).is_some();
                 let edges = match rest.at {
-                    Some(at) if flat && !all_around => side_clicked(parts.get(rest.part)?.1, edges, at),
+                    Some(at) if flat && !all_around => side_clicked(body, edges, at),
                     _ => edges,
                 };
                 if edges.is_empty() {
                     return None;
                 }
-                let on = run_on(parts.get(rest.part)?.1, &edges, rest.index, |edge| candidate(rest.part, edge, None).filter(|(e, _)| welds(e)));
+                let on = run_on(body, &edges, &walls, |edge| candidate(rest.part, edge, None).filter(|(e, _)| welds(e)));
                 Some((edges, on))
             });
             paired |= edges.is_some();

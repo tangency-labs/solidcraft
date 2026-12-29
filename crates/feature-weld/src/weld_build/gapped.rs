@@ -3,14 +3,14 @@
 //! gap builder only joints across a gap: each joint across a gap is built on its own, and its bead added
 //! to the others', cut back where they fill.
 
-use super::{WeldBuildRefusal, distance_within, vadd, vscale, vsub};
 use super::{
-    BuiltWeld, GAP_SLACK, Picked, TOUCH, WeldNotice, as_face_picks, beside, boxes_beyond, fillet_joined, fillet_joints, find_joints, in_order_of,
-    joint_faces, joint_picks, names_joint, nearest, one_by_one, other_side_added, picked,
+    BuiltWeld, GAP_SLACK, Picked, TOUCH, WeldBuildRefusal, WeldNotice, as_face_picks, beads_added, beside, boxes_beyond, distance_within,
+    fillet_joined, fillet_joints, find_joints, in_order_of, joint_faces, joint_picks, joint_reach, names_joint, nearest, one_by_one, picked,
+    plate_thickness, vadd, vscale, vsub,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, no_edge_between};
-use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, max_gap};
+use crate::weld_joints::{FoundJoint, GapLimit, JointKind, max_gap};
 use crate::weld_tolerance::Level;
 use solidcraft_kernel::Body;
 
@@ -86,7 +86,7 @@ pub(super) fn too_wide(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<WeldNot
     if s.weld_type != "fillet" || s.all_around || s.stretch.is_some() || s.path.is_some() || s.contact.is_some() {
         return Vec::new();
     }
-    let (Some(limit), Ok(line)) = (max_gap(s, None), picked(s, "line", parts)) else { return Vec::new() };
+    let Ok(line) = picked(s, "line", parts) else { return Vec::new() };
     let faces: Vec<(&Picked, [f64; 3])> = line.iter().filter(|p| !p.edge).filter_map(|p| Some((p, p.at?))).collect();
     // (two faces alone are refused by that gap)
     if faces.len() < 3 {
@@ -100,7 +100,7 @@ pub(super) fn too_wide(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<WeldNot
     // (those the builders were given: built, or told by them)
     let named: Vec<_> = fillet_joints(&line, parts).0.iter().filter_map(|pick| joint_picks(pick, parts)).map(|[a, b]| key(&a, &b)).collect();
     let mut seen = named.clone();
-    let meets = |i: usize, j: usize| named.contains(&key(faces[i].0, faces[j].0)) || corner(&[*faces[i].0, *faces[j].0], parts).is_some();
+    let meets = |i: usize, j: usize| named.contains(&key(faces[i].0, faces[j].0)) || corner(s, &[*faces[i].0, *faces[j].0], parts).is_some();
     let name = |p: &Picked| parts.get(p.part).map_or("", |(name, _)| *name);
     let mut told = Vec::new();
     for (i, &(a, _)) in faces.iter().enumerate() {
@@ -109,7 +109,8 @@ pub(super) fn too_wide(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<WeldNot
                 continue;
             }
             seen.push(key(a, b));
-            let Some(joint) = corner(&[*a, *b], parts) else { continue };
+            let pair = [*a, *b];
+            let (Some(joint), Some(limit)) = (corner(s, &pair, parts), widest(s, &pair, parts)) else { continue };
             let gap = joint.gap[0].min(joint.gap[1]);
             if gap <= limit.mm + GAP_SLACK || filled(&joint, [a.part, b.part], parts) || one_by_one::past_a_gusset(&faces, [i, j], meets, parts) {
                 continue;
@@ -119,6 +120,27 @@ pub(super) fn too_wide(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<WeldNot
         }
     }
     told
+}
+
+/// Why the fillet `s` is refused whose every pick is a foot edge clicked over a part further under it than the weld bridges,
+/// where the edge lies on another part beside that one: the other was welded in its place (W673). `None` for any other weld;
+/// an edge over one part alone is refused by its builder.
+pub(super) fn clicked_too_low(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldBuildRefusal> {
+    if super::one_foot::on_whole_joint(s) {
+        return None;
+    }
+    let line = picked(s, "line", parts).ok()?;
+    let too_low = |p: &Picked| -> Option<(f64, GapLimit)> {
+        // (the joint at the click is the first)
+        let joints = if p.edge { fillet_joints(std::slice::from_ref(p), parts).0 } else { Vec::new() };
+        let first = joints.first().filter(|_| joints.len() > 1)?;
+        let pair = joint_picks(first, parts)?;
+        let (joint, limit) = (corner(s, &pair, parts)?, widest(s, &pair, parts)?);
+        Some((joint.gap[0].min(joint.gap[1]), limit)).filter(|(gap, limit)| *gap > limit.mm + GAP_SLACK)
+    };
+    let gaps: Vec<(f64, GapLimit)> = line.iter().map(too_low).collect::<Option<_>>()?;
+    let (gap, limit) = gaps.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
+    Some(crate::weld_fillet_apart::FilletRefusal::GapPastStandard { gap, limit: limit.mm, standard: limit.source }.into())
 }
 
 /// Whether another part lies in the gap of `joint`, between the parts `pair`, halfway along it.
@@ -136,22 +158,34 @@ fn filled(joint: &FoundJoint, pair: [usize; 2], parts: &[(&str, &Body)]) -> bool
 
 /// The joint across a gap between the two faces `pair`, where the fillet `s` may bridge it.
 pub(super) fn across(s: &WeldSettings, pair: &[Picked; 2], parts: &[(&str, &Body)]) -> Option<FoundJoint> {
-    let joint = corner(pair, parts)?;
+    let joint = corner(s, pair, parts)?;
     let gap = joint.gap.into_iter().fold(0.0, f64::max);
     // (one that grows past the limit along the joint is the gap builder's, whose bead stops there)
     let least = joint.gap.into_iter().fold(gap, f64::min);
-    (gap > TOUCH && max_gap(s, None).is_none_or(|limit| least <= limit.mm + GAP_SLACK)).then_some(joint)
+    (gap > TOUCH && widest(s, pair, parts).is_none_or(|limit| least <= limit.mm + GAP_SLACK)).then_some(joint)
 }
 
-/// The corner the two faces `pair` make where they do not touch, whatever the gap up to [`DEFAULT_REACH_MM`].
-fn corner(pair: &[Picked; 2], parts: &[(&str, &Body)]) -> Option<FoundJoint> {
+/// The widest gap the weld `s` may bridge between the parts of the faces `pair`: that of any parts, or the wider one of parts as
+/// heavy as these (AWS).
+fn widest(s: &WeldSettings, pair: &[Picked; 2], parts: &[(&str, &Body)]) -> Option<GapLimit> {
+    let usual = max_gap(s, None)?;
+    let thickness = pair.iter().filter_map(|p| plate_thickness(parts.get(p.part)?.1)).reduce(f64::min);
+    max_gap(s, thickness).filter(|own| own.mm > usual.mm).or(Some(usual))
+}
+
+/// The corner the two faces `pair` make where they do not touch, whatever the gap up to [`joint_reach`].
+fn corner(s: &WeldSettings, pair: &[Picked; 2], parts: &[(&str, &Body)]) -> Option<FoundJoint> {
     let [a, b] = pair;
     let bodies = [parts.get(a.part)?.1, parts.get(b.part)?.1];
     // (faces that touch along an edge of one are no gap: known without the kernel's joints)
-    if a.part == b.part || boxes_beyond(bodies[0], bodies[1], DEFAULT_REACH_MM) || !no_edge_between(bodies, [a.index, b.index]) {
+    if a.part == b.part || !no_edge_between(bodies, [a.index, b.index]) {
         return None;
     }
-    let joints = find_joints(bodies, DEFAULT_REACH_MM).ok()?;
+    let reach = joint_reach(s, bodies);
+    if boxes_beyond(bodies[0], bodies[1], reach) {
+        return None;
+    }
+    let joints = find_joints(bodies, reach).ok()?;
     nearest(&joints, Some(JointKind::InsideCorner), pair, a.part).filter(|j| names_joint(j, pair, a.part)).cloned()
 }
 
@@ -221,7 +255,8 @@ pub(super) fn added(
             }
         };
         one_path(&mut built, &mut more);
-        other_side_added(&mut built, Ok(more), true);
+        // (another joint, not another side: each has told its own sides' sizes)
+        beads_added(&mut built, Ok(more), true);
     }
     (built, start)
 }

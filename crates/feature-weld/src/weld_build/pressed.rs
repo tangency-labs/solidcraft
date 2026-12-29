@@ -8,6 +8,7 @@ use super::{
 };
 use crate::weld::WeldSettings;
 use crate::weld_fusion::FusionRefusal;
+use crate::weld_groove::JointPart;
 use crate::weld_projection::ProjectionRefusal;
 use crate::weld_seam::{SeamPiece, SeamRefusal, nugget_builds, proposed_seam_pitch};
 use crate::weld_spot::{SpotRefusal, SpotSite, crossed_site, cut_down, folded_under, proposed_spot_diameter};
@@ -109,7 +110,7 @@ fn spot_stack_at(s: &WeldSettings, place: SpotPlace, named_sheets: &[usize], pic
     let alone = under.as_ref().map_or(true, |sheets| sheets.len() < 2) && !folded_under(parts[top].1, face, at);
     let found = on_stack(&under, alone, picked_below, parts, |sheets| {
         let (site, notices) = crossed_site(sheets, face, at)?;
-        if picked_below || !apart_past_second(&notices, |i| place_of(&site, i)) {
+        if picked_below || !apart_past_second(s, &notices, |i| place_of(&site, i)) {
             return Ok(site);
         }
         match sheets {
@@ -142,6 +143,31 @@ impl WeldBuildRefusal {
     }
 }
 
+impl WeldBuildRefusal {
+    /// This refusal, where it begins with one of a groove's two parts ([`JointPart`]), with that part's name instead; any other as
+    /// it is.
+    pub(super) fn on_plates(self, s: &WeldSettings, parts: &[(&str, &Body)]) -> Self {
+        match plate_named(&self.to_string(), s, parts) {
+            Some(said) => Self::OnSheets { why: Box::new(self), said },
+            None => self,
+        }
+    }
+}
+
+/// `text`, where it begins with one of the two parts of the groove of `s`, with that part's name instead: the first is the one
+/// picked first, the second the next one picked, or the only other there. `None` where it does not, or the name is not known.
+pub(super) fn plate_named(text: &str, s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<String> {
+    let picked = || s.picks.get("groove").into_iter().flatten().filter_map(|p| p.body.as_deref());
+    let first = picked().next()?;
+    // (the second part picked may be the backing strip, where none is named)
+    let strip = crate::weld::BACKING_ROOTS.contains(&s.root.as_str()) && s.picks.get("backing").is_none_or(Vec::is_empty);
+    let only = || if let [_, _] = parts { parts.iter().map(|(name, _)| *name).find(|name| *name != first) } else { None };
+    let second = picked().find(|name| *name != first).filter(|_| !strip).or_else(only);
+    [(JointPart::Left, Some(first)), (JointPart::Right, second)]
+        .into_iter()
+        .find_map(|(part, name)| Some(format!("{}{}", name?, text.strip_prefix(&part.to_string())?)))
+}
+
 /// The largest size that fits, to a hundredth of a mm, never rounded up.
 fn most(fits: f64) -> String {
     format!("at most {} mm fits there", cut_down(fits, 100.0))
@@ -170,6 +196,7 @@ fn of_spot(why: &SpotRefusal, weld: &str, name: &impl Fn(usize) -> String) -> Op
         SpotRefusal::DishUnderFace { sheet, diameter, fits, .. } => {
             format!("{} is curved too tightly for the dent of {}{}", name(sheet), across(diameter), or_most(fits))
         }
+        SpotRefusal::EdgeNotMeasured { sheet, .. } => format!("how far the edges of {} lie from {weld} was not found", name(sheet)),
         _ => return None,
     })
 }
@@ -185,6 +212,7 @@ fn of_seam(why: &SeamRefusal, name: &impl Fn(usize) -> String) -> Option<String>
             format!("{} turns away from the seam along its path: split the seam where the sheet curves away", name(*sheet))
         }
         SeamRefusal::EdgeInsideSeam { sheet, .. } => format!("an edge of {} lies within half the seam's width of its path", name(*sheet)),
+        SeamRefusal::EdgeNotMeasured { sheet, .. } => format!("how far the edges of {} lie from a seam was not found", name(*sheet)),
         _ => return None,
     })
 }

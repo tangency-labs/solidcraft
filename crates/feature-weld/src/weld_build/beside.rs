@@ -329,7 +329,7 @@ fn stands_on(body: &Body, faces: &[u32], up: [f64; 3]) -> bool {
 }
 
 /// Whether the box of `body` comes within the widest gap joints are looked for in of the box of `foot`.
-fn is_near(body: &Body, foot: &[[f64; 3]]) -> bool {
+pub(super) fn is_near(body: &Body, foot: &[[f64; 3]]) -> bool {
     let Ok(b) = body.exact_bounds() else { return false };
     let (lo, hi): ([f64; 3], [f64; 3]) = (b.min.into(), b.max.into());
     (0..3).all(|k| foot.iter().any(|p| p[k] <= hi[k] + DEFAULT_REACH_MM) && foot.iter().any(|p| p[k] >= lo[k] - DEFAULT_REACH_MM))
@@ -511,9 +511,7 @@ fn stretches_read(parts: &[(&str, &Body)], p: &Picked, pair: [[f64; 3]; 2]) -> O
     // the clicked part's face in pieces, whatever lies between them; the floor of a groove is none of them
     let own = |t: &Stretch| clicked == under && t.pair[1].part == under;
     all.retain(|t| !own(t) || (t.gap - gap).abs() <= TOUCH);
-    let reached = |t: &Stretch, run: [f64; 2]| {
-        own(t) || (t.along[0] <= run[1] + DEFAULT_REACH_MM && t.along[1] >= run[0] - DEFAULT_REACH_MM)
-    };
+    let reached = |t: &Stretch, run: [f64; 2]| own(t) || (t.along[0] <= run[1] + DEFAULT_REACH_MM && t.along[1] >= run[0] - DEFAULT_REACH_MM);
     // (each round takes in one more stretch at least, or is the last)
     for _ in 0..all.len() {
         run = all.iter().filter(|t| reached(t, run)).fold(run, |r, t| [r[0].min(t.along[0]), r[1].max(t.along[1])]);
@@ -538,9 +536,8 @@ fn stretches_read(parts: &[(&str, &Body)], p: &Picked, pair: [[f64; 3]; 2]) -> O
 /// Whether another face of `body` lies in the plane of its flat face `floor`, whose normal is `up` and which
 /// `foot` stands on: the pieces a groove or a split leaves of one face.
 fn in_pieces(body: &Body, floor: usize, up: [f64; 3], foot: &[[f64; 3]]) -> bool {
-    let alike = |f: usize| {
-        f != floor && lies_level(body, f, foot) && body.face_plane_normal(f).ok().flatten().is_some_and(|n| dot(n.value, up) > SAME_WAY)
-    };
+    let alike =
+        |f: usize| f != floor && lies_level(body, f, foot) && body.face_plane_normal(f).ok().flatten().is_some_and(|n| dot(n.value, up) > SAME_WAY);
     let level: Vec<usize> = (0..body.face_count()).filter(|&f| alike(f)).collect();
     !level.is_empty() && body.faces_flush_with(floor, &level).is_ok_and(|on| !on.is_empty())
 }

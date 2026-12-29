@@ -806,8 +806,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             EndPlate(crate::dialogs_end_plate::EndPlate),
             /// Weld tool (`dialogs_weld`).
             Weld(Box<crate::dialogs_weld::WeldDialog>),
+            /// An entry of the user's own weld library (`dialogs_weld_library`).
+            WeldLibrary(Box<crate::dialogs_weld_library::Form>),
             /// Dogbone reliefs in inside corners (`dialogs_dogbone`).
             Dogbone(crate::dialogs_dogbone::Dogbone),
+            /// Weld-on Parts (`dialogs_weld_part`).
+    WeldPart(Box<crate::dialogs_weld_part::WeldPart>),
+    /// The data of several welds at once (`dialogs_weld_several`).
+            WeldsEdit(Box<crate::dialogs_weld_several::Form>),
             /// Tab and Slot (`dialogs_tab_slot`).
             TabSlot(crate::dialogs_tab_slot::TabSlot),
             /// Living Hinge (`dialogs_living_hinge`).
@@ -1081,6 +1087,8 @@ pub struct Dialog {
     pub(crate) pick_refused: Option<&'static str>,
     /// A right-click in the viewport asked for OK ([`right_click`]); taken on the next frame.
     pub(crate) confirm: bool,
+    /// That OK is the window's Apply ([`confirm_again`]): the window stays open for the next feature.
+    confirm_again: bool,
     /// Folded to its header (the shared disclosure chevron).
     pub collapsed: bool,
     reset_scroll: bool,
@@ -1290,12 +1298,17 @@ struct DialogComputation {
     cmds: Vec<(String, Value)>,
     marker: Option<Option<usize>>,
     editing: Option<EditingState>,
+    /// What the preview has computed already for these very commands, checked: OK only takes it over.
+    ready: Option<solidcraft_engine::ComputedCommands>,
 }
 
 impl DialogComputation {
     fn new(app: &SolveApp, d: &Dialog) -> Result<Self, String> {
         if app.file_load_holds() || app.file_picker_busy() {
             return Err("a file operation is in progress".into());
+        }
+        if let Some(why) = crate::weld_wait::refusal(app) {
+            return Err(why);
         }
         let cmds = apply_commands(app, d)?;
         let mut session = app.session.scratch();
@@ -1311,9 +1324,11 @@ impl DialogComputation {
         if let Some(previewed) = app.preview.evaluated_for(&cmds, app.session.revision) {
             session.prime_also(previewed);
         }
+        let ready = app.preview.ready_for(&cmds, &app.session).filter(|_| d.editing.is_none());
         Ok(Self {
             session,
             cmds,
+            ready,
             marker: d.editing.map(|(_, marker)| marker),
             // The editor's pinned original is for a dialog that previews (as `open_feature_edit`
             // keeps it); one that no longer does (Modeled unticked) edits the design as it is.
@@ -1326,6 +1341,9 @@ impl DialogComputation {
     }
 
     fn compute(mut self) -> Result<solidcraft_engine::ComputedCommands, String> {
+        if let Some(ready) = self.ready {
+            return Ok(ready);
+        }
         match self.editing {
             Some(state) => {
                 let revolves = |p: &Value| matches!(p.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve"));
@@ -1360,6 +1378,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     {
         // One command for each To point (#36933), one Undo for all the copies.
         prepared.coalesce_undo("Move/Copy Sketch Entities");
+    } else if matches!(d.kind, Kind::WeldPart(_)) {
+        // (one edit for each part picked)
+        prepared.coalesce_undo("Weld-on Parts");
     }
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
@@ -1640,6 +1661,7 @@ impl Dialog {
             awaiting_pick: false,
             pick_refused: None,
             confirm: false,
+            confirm_again: false,
             collapsed: false,
             reset_scroll: true,
             preview_enabled: true,
@@ -2202,8 +2224,11 @@ impl Dialog {
                     .or_else(|| crate::dialogs_end_cap::start(app, id))
                     .or_else(|| crate::dialogs_end_plate::start(app, id))
                     .or_else(|| crate::dialogs_weld::start(app, id))
+                    .or_else(|| crate::dialogs_weld_part::start(app, id))
+                    .or_else(|| crate::dialogs_weld_library::start(app, id))
                     .or_else(|| crate::dialogs_dogbone::start(app, id))
                     .or_else(|| crate::dialogs_tab_slot::start(app, id))
+                    .or_else(|| crate::dialogs_weld_several::start(app, id))
                     .or_else(|| crate::dialogs_cell_grid::start(app, id))
                     .or_else(|| crate::dialogs_living_hinge::start(app, id))
                     .or_else(|| crate::dialogs_rotate_member::start(app, id))
@@ -2823,6 +2848,7 @@ impl Dialog {
             | Kind::FramePlate(_)
             | Kind::FrameTrim(_)
             | Kind::Gusset(_)
+            | Kind::WeldPart(_)
             | Kind::TabSlot(_) => return true,
             Kind::Part(_) | Kind::PartSize(_) | Kind::InsertDrawing(_) | Kind::InsertAirfoil(_) => return true,
             Kind::PartingDraft { .. } => return !cfg!(target_arch = "wasm32"),
@@ -3317,6 +3343,14 @@ impl Dialog {
         if let Some(edges) = self.path_chain_edges(s) {
             items.extend(edges.iter().cloned());
         }
+        // (what a weld runs from and to is no pick of its joint)
+        if let Kind::Weld(state) = &self.kind {
+            items.extend(state.panel.limits_lit().cloned());
+        }
+        // (the placed parts taken from the panel's list: lit as long as it is open)
+        if let Kind::WeldPart(k) = &self.kind {
+            items.extend(k.lit().iter().cloned());
+        }
         items
     }
 
@@ -3775,6 +3809,13 @@ impl Dialog {
     /// single picks and ordinary multi selections are left for the next Esc, as everywhere else.
     /// True when it emptied something, which is how the two callers above let the press stop here.
     pub(crate) fn cancel_pending_places(&mut self) -> bool {
+        // the Weld panel's Define weld window lies over the panel: it closes first, what is set in it stays
+        if let Kind::Weld(state) = &mut self.kind
+            && state.panel.symbol_open
+        {
+            state.panel.symbol_open = false;
+            return true;
+        }
         // the Weld panel's picked length or Instances to skip: back to the whole row (6d)
         if let Kind::Weld(state) = &mut self.kind
             && (state.panel.section_picked.is_some() || state.panel.skipping)
@@ -5670,7 +5711,10 @@ fn title(k: &Kind) -> &'static str {
         Kind::EndCap(_) => "ui.end_cap_title",
         Kind::EndPlate(_) => "ui.end_plate_title",
         Kind::Weld(_) => "cmd.weld.create",
+        Kind::WeldLibrary(k) => crate::dialogs_weld_library::title(k),
         Kind::Dogbone(_) => "ui.dogbone_title",
+        Kind::WeldPart(_) => "cmd.weld.part.place",
+        Kind::WeldsEdit(_) => "cmd.weld.edit",
         Kind::TabSlot(_) => "ui.tab_slot_title",
         Kind::CellGrid(_) => "ui.cell_grid_title",
         Kind::LivingHinge(_) => "ui.living_hinge_title",
@@ -5699,6 +5743,12 @@ fn title(k: &Kind) -> &'static str {
     }
 }
 
+/// Whether the window has Apply beside OK (the Weld panel's reads New weld bead): it makes a new
+/// feature, not one of a pattern's copies, of a kind that is [`repeatable`].
+fn repeats(d: &Dialog) -> bool {
+    d.editing.is_none() && !d.extra.contains_key("pattern") && repeatable(d)
+}
+
 /// Whether a new feature of this dialog's kind can be applied and the dialog kept open for the
 /// next one (#6940): several extrusions from one sketch, fillets or holes in a row. Press Pull
 /// works on the face it was opened on, so it ends with OK.
@@ -5710,6 +5760,7 @@ fn repeatable(d: &Dialog) -> bool {
         Kind::Move { .. } => !crate::dialogs_move::pasted(d),
         // One hole or round of an imported part after another (#36916).
         Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } | Kind::Weld(_) | Kind::DeleteFaces { .. } => true,
+        Kind::WeldPart(k) => k.editing.is_none(),
         // A new section: Apply keeps it and leaves the dialog open, its plane cleared, for the next one.
         Kind::Section { add, .. } => *add,
         // A text just placed: Apply keeps it, and the next click places another (#36875).
@@ -8143,6 +8194,9 @@ fn reveal_refusal(on_ok: bool, typing: bool, shown: Option<&str>, error: &str) -
 /// prefix (the dialog already names the command), and in the interface language when the
 /// message is in the catalogs.
 fn shown_error(error: &str) -> String {
+    if let Some(told) = crate::dialogs_weld::refused(error, solidcraft_ui_text::locale()) {
+        return told;
+    }
     let msg = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, msg)| msg);
     crate::i18n::tr_diagnostic(solidcraft_ui_text::tr_label(msg))
 }
@@ -8789,8 +8843,10 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
     if app.dialog.as_ref().and_then(|d| d.editing).is_some_and(|(id, _)| app.session.doc.feature(id).is_none()) {
         // Undo or deletion already chose the current document and history. Cancel's rollback
         // would try to restore the obsolete editing session; just discard its work instead.
-        app.dialog = None;
-        app.applying = None;
+        let held = app.dialog.take().is_some_and(|d| crate::weld_wait::ok_held(&d));
+        if app.applying.take().is_some() || held {
+            crate::weld_wait::failed(app);
+        }
         if let Some(state) = app.editing_state.take() {
             // Undo can save the editor's temporary rollback in Redo (deletion saves it in
             // Undo), and a parameter changed meanwhile has a step of its own (#38464). Those
@@ -8844,7 +8900,8 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
         t.form_card_width + t.form_label_width + 2.0 * t.space_24
     } else if matches!(&d.kind, Kind::Motion(k) if k.shows_table()) {
         t.form_card_width * 3.0
-    } else if matches!(d.kind, Kind::Weld(_)) {
+    } else if matches!(d.kind, Kind::Weld(_) | Kind::WeldPart(_)) {
+        // (four pictures of weld-on parts side by side)
         t.form_card_width + 2.0 * (t.space_24 + t.space_16)
     } else if matches!(d.kind, Kind::Measure { dual_units: true, .. }) {
         // Room for the second unit column beside Name, Value and Copy.
@@ -8994,7 +9051,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         !opacity_card && (!crate::viewport_status::enabled(app) || app.escape_owner.is_none_or(|owner| owner == crate::EscapeOwner::Dialog));
     // Editors can consume Escape while dropping focus. Keep the press for the command's
     // late cancellation handler; escape_routed_here still gives overlays first refusal.
-    let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) && !crate::ui_kit::Menu::any_open(ctx);
+    let escape_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let escape_pressed = escape_key && !egui::Popup::is_any_open(ctx) && !crate::ui_kit::Menu::any_open(ctx);
     // A click in the view's corner is for the dialog open this frame, or for none.
     let corner = app.viewport.corner.take();
     app.viewport.corner_ok = false;
@@ -9191,7 +9249,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let (ok_label, close_label) = action_labels(&d.kind);
     // A window with Apply ends its run with Done, not OK (#6940); windows without Apply keep OK.
-    let repeatable = d.editing.is_none() && !d.extra.contains_key("pattern") && repeatable(&d);
+    let repeatable = repeats(&d);
     let ok_label = if repeatable && ok_label == "OK" { tr("ui.dialog_done") } else { ok_label };
     // What the footer's OK takes, for the check in the view's corner too (#6709).
     use crate::tool_form::host::{SecondaryAction, ToolActions, ToolHeader, ToolHost};
@@ -9263,7 +9321,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let panel = panel.height_bottom((!weld && !held_by_bar).then(|| crate::shell::bottom_readout_under(app, drag_bounds, column).bottom()));
     let reset_scroll = d.reset_scroll;
     let panel = panel.reset_scroll(
-        reset_scroll && matches!(d.kind, Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_)),
+        reset_scroll
+            && matches!(
+                d.kind,
+                Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_) | Kind::Weld(_)
+            ),
     );
     // A Press Pull's extrude shows the Press Pull command, not Extrude (#11705).
     let spec = if press_pull_extrude(&d) {
@@ -9340,7 +9402,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let seconds = ((crate::now_ms() - job.started) / 1000.0).floor().max(0.0);
                     tr!("dialog.computing", seconds = &format!("{seconds:.0}"))
                 });
-                crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
+                crate::ui_kit::ComputeStatus {
+                    text,
+                    busy: app.applying.is_some() || app.preview.busy || crate::dialogs_weld::building(d),
+                    applying: app.applying.is_some(),
+                }
             };
             let before = crate::tool_form::adapter::pending(ctx, d.opened).then(|| crate::dialog_drag_undo::Values::of(&d));
             let (closed, action) = if weld {
@@ -9384,7 +9450,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         apply_again = false;
                     }
                     crate::ui_kit::Action::Cancel => {
-                        if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        // The key as the frame began: a list open in a window drawn after the form (Define
+                        // weld) has taken the press by now, and Esc read as a click on Cancel.
+                        if !escape_key || (escape_pressed && !app.esc_handled && escape_routed_here) {
                             cancel = true;
                         }
                     }
@@ -9505,6 +9573,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let preset_prompt = crate::hole_presets::name_prompt(ctx, &mut d, &mut app.preferences.hole_presets, &app.session.doc)
         | crate::personal_sheet_rules::name_prompt(ctx, &mut d, &mut app.preferences.personal_sheet_rules, &app.session.doc)
         | crate::thread_sizes::name_prompt(ctx, &mut d, &mut app.preferences.thread_sizes, &app.session.doc)
+        | crate::dialogs_weld::presets::name_prompt(ctx, app, &mut d)
         | opacity_card;
     crate::sheet_rule_library::run_request(app, &mut d);
     if preset_prompt {
@@ -9528,6 +9597,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let enter_applies = enter_applies(&d) && !matches!(&d.kind, Kind::ModelGdt(k) if k.placing(&d.inputs));
     let report_active = app.issue_report.draft.is_some();
     let confirm = std::mem::take(&mut d.confirm);
+    let again = std::mem::take(&mut d.confirm_again);
     // A bare Enter in sketch Mirror goes on to the empty line field first (#24829).
     let moved_on = enter_free
         && nothing_focused
@@ -9542,6 +9612,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
     {
         ok = true;
+        apply_again |= again;
         // Shift+Enter makes an Extrude a new body, whatever it would have joined or cut (#18455).
         // Only a key press does: the OK button and a rebound OK key keep the dialog's choice.
         // The Shift is the one the Enter press itself carried, not the keyboard's state when the
@@ -9559,9 +9630,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // While an apply computes, Escape belongs to that operation: this branch must not swallow
         // the press that ends it (#14205).
         let cleared = app.applying.is_none() && d.cancel_pending_places();
-        if !cleared {
-            cancel = true;
-        }
+        // (set, not only added: with the keyboard in a value box the form's own Cancel has taken this
+        // press above already)
+        cancel = !cleared;
     }
     // A plane picked for a new sketch starts it right away.
     let mut then_start = None;
@@ -9605,7 +9676,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // the next OK applies it: OK never applies an operation the row did not show (#34433).
     let ok = ok && (cancel || !crate::preview::decide_mirror_operation(app, &mut d));
     // A window still choosing its operation applies once its check is in (#6901).
-    let ok = crate::op_auto::hold_ok(&mut d, ok, &mut apply_again, cancel);
+    // So does OK pressed while a move waits for a weld's bead: after the move.
+    if cancel && crate::weld_wait::ok_held(&d) {
+        crate::weld_wait::failed(app);
+    }
+    let held = crate::weld_wait::holds_ok(app, &d, ok);
+    let ok = crate::op_auto::hold_ok(&mut d, ok, &mut apply_again, cancel, held);
     if ok && !cancel && app.applying.is_none() {
         d.repeat_after_apply = apply_again;
         // Only components picked, not moved, and Capture All Positions unticked: nothing to do.
@@ -9621,6 +9697,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Kind::Move { .. } if nothing_to_run => Some(Ok(())),
             // The net editor's changes ran as they were made: OK keeps them.
             Kind::TsplineEdit(_) => Some(Ok(())),
+            Kind::Weld(_) => Some(crate::dialogs_weld::place(app, &mut d)),
             _ => match begin_applying(app, &d) {
                 // Computing: the dialog stays, saying so, until it is in.
                 Some(job) => {
@@ -9636,7 +9713,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 cancel = !apply_again;
                 adopted = d.previews();
             }
-            Some(Err(e)) => d.refuse(app, e),
+            Some(Err(e)) => {
+                d.refuse(app, e);
+                crate::weld_wait::ok_refused(app);
+            }
             None => {}
         }
     }
@@ -9719,6 +9799,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         }
         // Not computing again: the computation ended, applied or refused (saying why).
         if app.applying.is_none() {
+            if !applied {
+                crate::weld_wait::ok_refused(app);
+            }
             let outcome = match &d.error {
                 Some(why) if !applied => crate::operations::Outcome::Failed(why.clone()),
                 _ => crate::operations::Outcome::Done,
@@ -9744,8 +9827,13 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
             // is no preview of the next one.
             app.preview.clear();
         }
-        for input in &mut d.inputs {
-            input.items.clear();
+        if let Kind::WeldPart(k) = &mut d.kind {
+            // (the direction of a row holds for the next one too)
+            crate::dialogs_weld_part::again(k, &mut d.inputs);
+        } else {
+            for input in &mut d.inputs {
+                input.items.clear();
+            }
         }
         // The edges picked for the feature just applied belong to it: a Tangent Chain toggle must
         // not bring them back into the next one.
@@ -9780,6 +9868,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         }
         let _ = app.session.execute("select.clear", &json!({}));
     }
+    if applied && let Kind::WeldPart(k) = &d.kind {
+        crate::dialogs_weld_part::remember(app, k);
+    }
     if applied && d.editing.is_none() {
         remember(app, &d);
         crate::hole_presets::remember_last(app, &d);
@@ -9798,6 +9889,7 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
     // Cancel while computing: the result goes (its worker stops at its next feature).
     if cancel && !applied && app.applying.take().is_some() {
         crate::operations::ended(app, "apply", crate::operations::Outcome::Cancelled);
+        crate::weld_wait::failed(app);
     }
     if cancel
         && !applied
@@ -10195,6 +10287,45 @@ pub(crate) fn confirm(app: &mut SolveApp) {
     }
 }
 
+/// Dialog Apply (`ui.dialog_apply`, a key of the user's choosing, #24180): runs the open dialog's Apply on
+/// the next frame, as its button does. Where a dialog has none, the status line says so.
+pub(crate) fn confirm_again(app: &mut SolveApp) {
+    match app.dialog.as_mut() {
+        Some(d) if enter_applies(d) && repeats(d) => (d.confirm, d.confirm_again) = (true, true),
+        _ => {
+            let text = tr!(app, "ui.dialog_apply_none").to_owned();
+            app.set_status(text, false);
+        }
+    }
+}
+
+/// Dialog Apply's and Dialog OK's keys while the open dialog's value box has the keyboard, where a click in the
+/// view puts it for a size to be typed (#24180). True where one ran; the key is then used up. Only a function key
+/// or a Ctrl chord: any other key types there (with Alt and AltGr too) or moves the cursor, and is the box's. No
+/// other command's key runs.
+pub(crate) fn confirm_by_key(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    let focus = ctx.memory(|memory| memory.focused());
+    if focus.is_none() || focus != app.dialog.as_ref().and_then(Dialog::value_focus) {
+        return false;
+    }
+    let presses: Vec<crate::keymap::ChordKey> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed && !c.repeat).collect());
+    for press in presses {
+        let function = (egui::Key::F1..=egui::Key::F35).contains(&press.key);
+        if !function && (!press.raw.command || press.raw.alt) {
+            continue;
+        }
+        let run: fn(&mut SolveApp) = match crate::keymap::command_for(app, &crate::keymap::key_name(press.key, press.raw)) {
+            Some("ui.dialog_apply") => confirm_again,
+            Some("ui.dialog_ok") => confirm,
+            _ => continue,
+        };
+        run(app);
+        ctx.input_mut(|i| i.consume_key(press.raw, press.key));
+        return true;
+    }
+    false
+}
+
 /// Empty pen and finger taps use the same validation and application as OK.
 /// Keep this list explicit: drawing tools and tools that place points keep their clicks.
 pub(crate) fn finish_on_empty_tap(app: &mut SolveApp) -> bool {
@@ -10306,8 +10437,12 @@ pub fn cancel(app: &mut SolveApp) {
     if let Some(pending) = &mut app.pending_feature_edit {
         pending.cancel();
     }
-    if app.applying.take().is_some() {
+    let computing = app.applying.take().is_some();
+    if computing {
         crate::operations::ended(app, "apply", crate::operations::Outcome::Cancelled);
+    }
+    if computing || app.dialog.as_ref().is_some_and(crate::weld_wait::ok_held) {
+        crate::weld_wait::failed(app);
     }
     crate::command_sketch::closed(app, false);
     if let Some(mut d) = app.dialog.take() {
@@ -11394,8 +11529,14 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::ModelGdt(k) = &d.kind {
         return crate::model_gdt::run(app, k, &d.inputs);
     }
+    if let Kind::WeldsEdit(form) = &d.kind {
+        return crate::dialogs_weld_several::run(app, form);
+    }
     if let Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } = &d.kind {
         return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin, *omit_tangent);
+    }
+    if let Kind::WeldLibrary(form) = &d.kind {
+        return crate::dialogs_weld_library::run(app, form);
     }
     if let Kind::ViewNavigator(form) = &d.kind {
         return crate::view_gizmo::run_dialog(app, form, &d.inputs);
@@ -12265,6 +12406,9 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
     // goes and how big it is, with its thread left cosmetic; OK cuts it.
     if let Kind::PartSize(k) = &d.kind {
         crate::dialogs_part_size::preview(k, &mut cmds);
+    }
+    if let Kind::WeldPart(k) = &d.kind {
+        crate::dialogs_weld_part::preview(k, &mut cmds);
     }
     if let Kind::EndPlate(k) = &d.kind {
         crate::dialogs_end_plate::preview(app, k, &mut cmds);
@@ -14282,7 +14426,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::EndPlate(k) => return crate::dialogs_end_plate::commands(app, k, &d.inputs, &d.extra),
         // with the picks in the view and the weld it replaces: OK places what the preview shows
         Kind::Weld(_) => return crate::dialogs_weld::request(d).map(|p| vec![("weld.create".into(), p)]),
+        Kind::WeldLibrary(k) => return crate::dialogs_weld_library::commands(app, k),
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
+        Kind::WeldPart(k) => return crate::dialogs_weld_part::commands(app, k, &d.inputs),
+        Kind::WeldsEdit(k) => return Ok(crate::dialogs_weld_several::commands(app, k)),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),
         Kind::CellGrid(k) => return crate::dialogs_cell_grid::commands(app, k, &d.inputs, &d.extra),
         Kind::LivingHinge(k) => return crate::dialogs_living_hinge::commands(app, k, &d.inputs, &d.extra),
@@ -20469,6 +20616,19 @@ mod right_click_tests {
             h.frames(1);
         }
         assert_eq!(h.app.session.doc.features.len(), features + 1, "the key made the Mirror feature");
+    }
+
+    /// #24180: Dialog Apply's key says so with no dialog open and in one without Apply (Mirror), which stays open.
+    #[test]
+    fn a_key_bound_to_dialog_apply_says_so_where_there_is_no_apply() {
+        for open in [false, true] {
+            let mut h = if open { mirror() } else { Harness::new() };
+            crate::keymap::bind(&mut h.app, "ui.dialog_apply", "F9", false).unwrap();
+            h.step(&json!({"key": "F9"})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.status.as_ref().map(|(text, _, _)| text.as_str()), Some(tr!(h.app, "ui.dialog_apply_none")));
+            assert_eq!(h.app.dialog.is_some(), open);
+        }
     }
 
     #[test]

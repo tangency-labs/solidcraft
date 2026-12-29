@@ -104,6 +104,17 @@ impl Module<SolveApp> for StatusLine {
                 });
             }
         }
+
+        // (last, so what is before it stays where it is as things are selected)
+        if contents.selected > 0 {
+            let args = [("count".into(), Arg::Text(contents.selected.to_string()))].into();
+            let value = Text::Msg { id: MessageId("status.selected".into()), args };
+            children.push(Node {
+                id: self.selection.clone(),
+                kind: NodeKind::StatusItem { label: message("ui.selection"), value, severity: Severity::Info },
+                hints: Hints::default(),
+            });
+        }
         Node {
             id: self.id.as_node_id().clone(),
             kind: NodeKind::Group { purpose: GroupPurpose::Toolbar, label: None, children },

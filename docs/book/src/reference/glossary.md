@@ -1474,7 +1474,8 @@ A named set of input and interface preferences that can be switched, exported an
 one.
 
 A settings profile holds the Interface, Navigation and Sketch preferences, the interface
-language, keyboard shortcuts, the toolbar and the S box favourites. Settings that belong to one
+language, keyboard shortcuts, the toolbar, the S box favourites and the personal weld presets.
+Settings that belong to one
 computer (the 3D mouse, graphics, units) stay out. It is an app setting, not part of a design.
 
 - **In SolidCraft:** `settings.profile.list`, `settings.profile.save`, `settings.profile.apply`,
@@ -1808,6 +1809,14 @@ The space left between frame members where they meet, for a weld to fill.
 - **Elsewhere:** weld gap, root gap, root opening.
 - **For translators:** not a sheet metal hem gap and not a clearance.
 
+### weld-on part
+
+A stud, weld nut, weld screw, earthing part or pin that is placed on a flat face together with its weld.
+
+- **In SolidCraft:** `weld.part.place`, `weld.part.edit` and `weld.part.library`; the design-file key `weld_parts`.
+- **Don't use:** fastener, which is a part put in without a weld; stud for the whole group.
+- **For translators:** the part, not the weld. The panel's title names the tool that places it.
+
 ### weld symbol
 
 A mark identifying the type of weld required at a joint.
@@ -1889,9 +1898,9 @@ Normal line type as "normal vector".
 
 ## Weld graphic
 
-A saved record of a weld's manufacturing settings and optional manual symbol.
-It is separate from timeline features and bodies; creating it does not add a
-solid bead or change mass properties.
+A saved weld: its settings, its picks and its symbol. It is separate from timeline features and bodies.
+Where its picks place it, its bead is built and drawn; the bead is not a body and does not change mass
+properties until it is converted to one. See [Welds](../guide/welds.md).
 
 ## Mounting plate
 

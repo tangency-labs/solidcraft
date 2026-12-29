@@ -60,8 +60,18 @@ fn face(part: &ModelBody, index: usize, p: [f64; 3]) -> WeldPick {
 
 /// `s` saved as a weld and read back.
 fn saved(s: WeldSettings) -> WeldSettings {
-    let record =
-        WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None, suppressed: false, symbol_deleted: false };
+    let record = WeldRecord {
+        id: 1,
+        number: 1,
+        label: None,
+        settings: s,
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+        review: None,
+        tests: Vec::new(),
+    };
     serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings
 }
 
@@ -160,6 +170,61 @@ fn a_fillet_follows_its_named_faces_when_its_parts_change() {
     let web = moved.picks["line"][0].face.unwrap();
     assert!((web[0] - 6.0).abs() < 1e-6, "{web:?}");
     assert_eq!(moved.picks["line"][1].face, Some([-15.0, 0.0, 8.0]));
+}
+
+/// W32: a fillet along y left of the web, from the origin's XZ plane (y 0) to the near face of a rib (feature 3)
+/// 2 mm left at it. The rib's face at y 10: the bead lies in y 0 to 8. The rib moved to 15: y 0 to 13, its
+/// face found by name. The rib gone: built all the same, as last measured, and told. A construction plane that
+/// is not there is a limit that is gone too.
+#[test]
+fn a_fillet_follows_what_it_runs_from_and_to_w32() {
+    use crate::weld_build::WeldNotice;
+    use crate::weld_limits::{LimitAt, WeldLimit, WeldLimits};
+    let with_rib = |y: f64| tee(-4.0, 60.0).into_iter().chain([boxed(3, [-12.0, y, 8.0], [8.0, 4.0, 20.0])]).collect::<Vec<_>>();
+    let before = evaluated(with_rib(10.0)).state();
+    let (rib, at) = (part(&before, 3), [-8.0, 10.0, 20.0]);
+    let picked = Box::new(face(rib, face_at(&rib.body, [0.0, 1.0, 0.0], at), at));
+    let limits = WeldLimits {
+        from: Some(WeldLimit { at: LimitAt::Origin("XZ".into()), offset: 0.0, now: None }),
+        to: Some(WeldLimit { at: LimitAt::Face(picked), offset: 2.0, now: None }),
+        ..WeldLimits::default()
+    };
+    let mut weld = WeldSettings { limits: Some(limits), ..fillet(&before, -4.0) };
+    super::take_limits(&mut weld, None, &before).unwrap();
+    let lies = |weld: &WeldSettings, state: &ModelState, to: f64| {
+        let followed = follow_weld(&super::with_planes(weld, state), &parts(state));
+        assert_eq!(followed.status, WeldStatus::Built);
+        let built = followed.built.unwrap();
+        let bounds: Vec<_> = built.bodies.iter().map(|b| b.exact_bounds().unwrap()).collect();
+        let low = bounds.iter().map(|b| b.min.y).fold(f64::INFINITY, f64::min);
+        let high = bounds.iter().map(|b| b.max.y).fold(f64::NEG_INFINITY, f64::max);
+        assert!(low.abs() < 1e-3 && (high - to).abs() < 1e-3, "{low} to {high}, not 0 to {to}");
+        let lost = built.notices.iter().any(|n| matches!(n, WeldNotice::LimitLost { .. }));
+        (saved(followed.settings), lost)
+    };
+    let (weld, lost) = lies(&weld, &before, 8.0);
+    assert!(!lost && weld.extent.is_some_and(|[_, length]| (length - 8.0).abs() < 1e-6), "{:?}", weld.extent);
+    let after = evaluated(with_rib(15.0)).state();
+    let (weld, lost) = lies(&weld, &after, 13.0);
+    assert!(!lost);
+    let gone = evaluated(tee(-4.0, 60.0)).state();
+    let (mut weld, lost) = lies(&weld, &gone, 13.0);
+    assert!(lost && weld.limits.is_some(), "the limit stays saved, to come back with its part");
+
+    assert!(super::same_planes(&weld, &before, &after));
+    if let Some(limits) = &mut weld.limits {
+        limits.to = Some(WeldLimit { at: LimitAt::Plane(99), offset: 0.0, now: None });
+    }
+    assert!(lies(&weld, &gone, 13.0).1);
+    assert!(super::take_limits(&mut weld, None, &gone).is_err());
+
+    // 30 typed from y 0, the middle of the 40 long path: cut off at its end, 20 on, and still 30 as saved
+    let from = Some(WeldLimit { at: LimitAt::Origin("XZ".into()), offset: 0.0, now: None });
+    let weld = WeldSettings { limits: Some(WeldLimits { from, ..WeldLimits::default() }), extent: Some([0.0, 30.0]), ..weld };
+    let followed = follow_weld(&super::with_planes(&weld, &gone), &parts(&gone));
+    let laid = crate::weld_build::measured(&followed.built.unwrap().notices).unwrap();
+    assert!(laid.iter().all(|v| (v - 20.0).abs() < 1e-6), "{laid:?}");
+    assert_eq!(followed.settings.extent.map(|[_, length]| length), Some(30.0));
 }
 
 /// T345: the start an intermittent fillet chooses on its first follow is saved named, like its
@@ -335,8 +400,113 @@ fn a_fillet_goes_on_past_a_cut_through_its_joint() {
     }
 }
 
+/// W785: the same rathole with the web's side clicked alone, both lengths (375); and clicked at y 12 after the cut, that one
+/// length (15 x 12.5 = 187.5), however often it is followed.
+#[test]
+fn a_fillet_on_a_web_s_side_keeps_the_lengths_it_was_clicked_for_w785() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let rathole = tee_cut(2, [-5.0, -5.0, 7.0], [10.0, 10.0, 9.0]);
+    let mut alone = fillet(&before, -4.0);
+    alone.picks.get_mut("line").unwrap().truncate(1);
+    let (named, whole) = built(&alone, &before);
+    assert!((total(&whole) - 500.0).abs() < 1e-3, "{}", total(&whole));
+    let (now, beads) = built(&saved(named.clone()), &rathole);
+    assert!((total(&beads) - 375.0).abs() < 1e-3, "{}", total(&beads));
+    let (edited, gone) = super::picks_to_edit(&named, &parts(&rathole));
+    assert!(gone.is_empty() && edited.picks == now.picks, "{edited:?} {gone:?}");
 
+    let mut late = fillet(&rathole, -4.0);
+    late.picks.get_mut("line").unwrap()[0].face = Some([-4.0, 12.0, 20.0]);
+    for _ in 0..3 {
+        let (now, beads) = built(&late, &rathole);
+        assert!((total(&beads) - 187.5).abs() < 1e-3, "clicked after the cut: {}", total(&beads));
+        late = saved(now);
+    }
+}
 
+/// W34: a weld over the whole contact area of the tee, its web picked by its top. The top cut in two by a slot,
+/// or cut off with the 2 mm under it, leaves the web's foot as it was: the same weld, 132.544 mm3 (8 x 40 x 0.4 = 128,
+/// and the line round it, by hand at the engine's test). Without the web it is lost.
+#[test]
+fn a_contact_surface_weld_outlives_the_face_it_was_clicked_on() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let on = |of: u64, p: [f64; 3]| face(part(&before, of), face_at(&part(&before, of).body, UP, p), p);
+    let s = WeldSettings {
+        weld_type: "interface".into(),
+        size: Default::default(),
+        picks: [("area".to_owned(), vec![on(2, [0.0, 10.0, 40.0]), on(1, [-15.0, 0.0, 8.0])])].into_iter().collect(),
+        ..WeldSettings::default()
+    };
+    let (named, whole) = built(&saved(s), &before);
+    assert!((total(&whole) - 132.544).abs() < 1e-3, "{}", total(&whole));
+    let slot = tee_cut(2, [-5.0, -2.0, 36.0], [10.0, 4.0, 6.0]);
+    let topped = tee_cut(2, [-5.0, -21.0, 38.0], [10.0, 42.0, 4.0]);
+    for (what, cut) in [("slot", &slot), ("topped", &topped)] {
+        let (now, beads) = built(&saved(named.clone()), cut);
+        assert!((total(&beads) - 132.544).abs() < 1e-3, "{what}: {}", total(&beads));
+        // saved, followed again and opened to be edited: the same picks, none of them gone
+        assert_eq!(built(&saved(now.clone()), cut).0, now, "{what}");
+        assert!(super::picks_to_edit(&now, &parts(cut)).1.is_empty(), "{what}: {now:?}");
+    }
+    let alone = evaluated(tee(-4.0, 60.0).into_iter().take(1).collect()).state();
+    assert!(matches!(follow_weld(&named, &parts(&alone)).status, WeldStatus::Lost(_)));
+}
+
+/// W34: an arch on a plate, its feet 20 x 20: the weld lies under both, 2 x 163.232 mm3 (one post's, by hand in
+/// `weld_interface_tests.rs`). The arch is then cut in two between its legs, the left one keeping its name. Clicked on
+/// the front both legs share the weld goes on under both (W643), on the outer side of the right one under that one alone.
+/// Clicked on the left leg's outer side it goes on there, and tells that the right foot has no weld now, which went untold;
+/// one made after the cut tells nothing.
+#[test]
+fn a_contact_surface_weld_never_goes_on_under_another_foot_w623() {
+    let mut features = vec![boxed(1, [-60.0, -30.0, 0.0], [120.0, 60.0, 8.0]), boxed(2, [-30.0, -10.0, 8.0], [60.0, 20.0, 50.0])];
+    let arch = part(&evaluated(features.clone()).state(), 2).name.clone();
+    let mut gap = boxed(3, [-10.0, -11.0, 7.0], [20.0, 22.0, 41.0]);
+    (gap["operation"], gap["participants"]) = (json!("cut"), json!([arch]));
+    features.push(gap);
+    let before = evaluated(features.clone()).state();
+    let middle = json!({"type": "origin", "name": "YZ"});
+    features.push(json!({"id": 4, "name": "Split", "type": "split", "body": arch, "plane": middle, "keep_name_at": [-20.0, 0.0, 20.0]}));
+    let split = evaluated(features).state();
+    let off = part(&split, 4).name.clone();
+    let on = |of: u64, n: [f64; 3], p: [f64; 3]| face(part(&before, of), face_at(&part(&before, of).body, n, p), p);
+    for side in [-1.0, 1.0] {
+        for (n, p) in [([1.0, 0.0, 0.0], [30.0 * side, 0.0, 20.0]), ([0.0, 1.0, 0.0], [20.0 * side, -10.0, 20.0])] {
+            let s = WeldSettings {
+                weld_type: "interface".into(),
+                size: Default::default(),
+                picks: [("area".to_owned(), vec![on(2, n, p), on(1, UP, [0.0, 20.0, 8.0])])].into_iter().collect(),
+                ..WeldSettings::default()
+            };
+            let (named, whole) = built(&saved(s), &before);
+            assert!((total(&whole) - 326.464).abs() < 1e-3, "{p:?}: {}", total(&whole));
+            let both = n[1] != 0.0;
+            let told = |s: &WeldSettings| {
+                let f = follow_weld(s, &parts(&split));
+                let built = f.built.unwrap_or_else(|| panic!("{p:?}: {:?}", f.status));
+                let want = if both { 326.464 } else { 163.232 };
+                assert!((total(&built.bodies) - want).abs() < 1e-3, "{p:?}: {}", total(&built.bodies));
+                let on_its_side = |b: &solidcraft_kernel::Body| b.exact_bounds().is_ok_and(|r| (r.min.x + r.max.x) * side > 0.0);
+                assert!(both || built.bodies.iter().all(on_its_side), "{p:?}: under the foot clicked");
+                let said = built.notices.iter().filter_map(|n| n.text()).filter(|text| text.contains("Cut off this weld's part")).collect::<Vec<_>>();
+                (saved(f.settings), said)
+            };
+            if side < 0.0 && !both {
+                // (told at every rebuild, not once)
+                let (again, said) = told(&saved(named.clone()));
+                assert!(matches!(&said[..], [one] if one.contains(&format!("`{off}`"))), "{p:?}: {said:?}");
+                assert_eq!(told(&again).1.len(), 1, "{p:?}");
+                let late = WeldSettings { cut_off: None, ..named };
+                let (late, said) = told(&late);
+                assert!(said.is_empty() && late.cut_off == Some(1), "{p:?}: made after the cut: {said:?}, {:?}", late.cut_off);
+                assert!(told(&late).1.is_empty(), "{p:?}");
+            } else {
+                let (again, said) = told(&saved(named));
+                assert!(said.is_empty() && told(&again).1.is_empty(), "{p:?}: {said:?}");
+            }
+        }
+    }
+}
 
 /// `features` with feature 3, a Split Face of the face of part `of` at `at` by the origin plane `plane`.
 fn with_split(mut features: Vec<Value>, of: u64, at: [f64; 3], plane: &str) -> std::sync::Arc<ModelState> {
@@ -345,6 +515,105 @@ fn with_split(mut features: Vec<Value>, of: u64, at: [f64; 3], plane: &str) -> s
     evaluated(features).state()
 }
 
+/// Hunt 28 (his answer): a butt weld between two plates 1 apart, 8 deep and 120 long (960 mm3) goes on over the
+/// whole of a plate's end that a later Split Face puts in two pieces, and is the one weld again without it.
+#[test]
+fn a_weld_goes_on_over_a_split_face_w535() {
+    let plates = || vec![boxed(1, [-40.0, -8.0, -60.0], [39.5, 8.0, 120.0]), boxed(2, [0.5, -8.0, -60.0], [39.5, 8.0, 120.0])];
+    let before = evaluated(plates()).state();
+    let on = |of: u64, n: [f64; 3], p: [f64; 3]| face(part(&before, of), face_at(&part(&before, of).body, n, p), p);
+    let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let s = WeldSettings {
+        weld_type: "butt".into(),
+        size: [("h".to_owned(), 1.0)].into_iter().collect(),
+        picks: [
+            ("groove".to_owned(), vec![on(1, x, [-0.5, -4.0, 20.0]), on(2, x, [0.5, -4.0, 0.0])]),
+            ("area".to_owned(), vec![on(1, y, [-20.0, 0.0, 0.0]), on(2, y, [20.0, 0.0, 0.0])]),
+        ]
+        .into_iter()
+        .collect(),
+        face: "flat".into(),
+        ..WeldSettings::default()
+    };
+    let (named, whole) = built(&saved(s), &before);
+    assert!((total(&whole) - 960.0).abs() < 1e-3, "{}", total(&whole));
+
+    let split = with_split(plates(), 1, [-0.5, -4.0, 20.0], "XY");
+    let (pieces, beads) = built(&saved(named.clone()), &split);
+    assert!((total(&beads) - 960.0).abs() < 1e-3, "{}", total(&beads));
+    // the plate clicked at z 20, then its other piece, below 0
+    let z: Vec<f64> = pieces.picks["groove"].iter().map(|p| p.face.unwrap()[2]).collect();
+    assert!(z.len() == 3 && z[0] == 20.0 && z[1] < 0.0 && z[2] == 0.0, "{z:?}");
+    // saved and followed again: the same picks; opened to be edited too, none of them gone
+    assert_eq!(built(&saved(pieces.clone()), &split).0, pieces);
+    let (edited, gone) = super::picks_to_edit(&named, &parts(&split));
+    assert!(gone.is_empty() && edited.picks == pieces.picks, "{edited:?} {gone:?}");
+    // the split taken out of the design again
+    let (again, beads) = built(&saved(pieces), &before);
+    assert!(again.picks["groove"].len() == 2 && (total(&beads) - 960.0).abs() < 1e-3, "{again:?}");
+}
+
+/// W643: a part cut in two by a later Split Body. The butt weld above, picked on either side of the cut at z 0, goes on
+/// over both halves of its plate, 960 mm3, and is the one weld again without the cut; so are the tee's fillet of 500 mm3,
+/// its web or its plate cut at y 0, and a spot beside the cut. Picked on one half after the cut the weld stays on it,
+/// 1 x 8 x 60 = 480 mm3, however often it is followed.
+#[test]
+fn a_weld_goes_on_over_a_split_body_w643() {
+    let halved = |mut features: Vec<Value>, of: u64, plane: &str| {
+        let body = part(&evaluated(features.clone()).state(), of).name.clone();
+        features.push(json!({"id": 3, "name": "Split", "type": "split", "body": body, "plane": {"type": "origin", "name": plane}}));
+        let state = evaluated(features).state();
+        assert_eq!(state.bodies.len(), 3);
+        state
+    };
+    let plates = || vec![boxed(1, [-40.0, -8.0, -60.0], [39.5, 8.0, 120.0]), boxed(2, [0.5, -8.0, -60.0], [39.5, 8.0, 120.0])];
+    let on = |b: &ModelBody, n: [f64; 3], p: [f64; 3]| face(b, face_at(&b.body, n, p), p);
+    let butt = |left: &ModelBody, right: &ModelBody, z: f64| {
+        let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let groove = vec![on(left, x, [-0.5, -4.0, z]), on(right, x, [0.5, -4.0, z])];
+        let area = vec![on(left, y, [-20.0, 0.0, z]), on(right, y, [20.0, 0.0, z])];
+        saved(WeldSettings {
+            weld_type: "butt".into(),
+            size: [("h".to_owned(), 1.0)].into_iter().collect(),
+            picks: [("groove".to_owned(), groove), ("area".to_owned(), area)].into_iter().collect(),
+            face: "flat".into(),
+            ..WeldSettings::default()
+        })
+    };
+    let (before, cut) = (evaluated(plates()).state(), halved(plates(), 1, "XY"));
+    for z in [20.0, -20.0] {
+        let (named, _) = built(&butt(part(&before, 1), part(&before, 2), z), &before);
+        let (now, beads) = built(&saved(named), &cut);
+        assert!(beads.len() == 1 && (total(&beads) - 960.0).abs() < 1e-3, "{z}: {}", total(&beads));
+        let (_, again) = built(&saved(now), &before);
+        assert!((total(&again) - 960.0).abs() < 1e-3, "{z}: {} without the cut", total(&again));
+    }
+    for (of, half) in [(1, part(&cut, 1)), (3, part(&cut, 3))] {
+        let z = if half.body.exact_bounds().unwrap().min.z < -1.0 { -30.0 } else { 30.0 };
+        let mut s = butt(half, part(&cut, 2), z);
+        for _ in 0..3 {
+            let (now, beads) = built(&s, &cut);
+            assert!((total(&beads) - 480.0).abs() < 1e-3, "picked on the half of {of}: {}", total(&beads));
+            s = saved(now);
+        }
+    }
+
+    let tees = || tee(-4.0, 60.0);
+    let before = evaluated(tees()).state();
+    for (how, s) in [("faces", fillet(&before, -4.0)), ("edge", foot_fillet(&before))] {
+        let (named, _) = built(&s, &before);
+        for of in [1, 2] {
+            let (_, beads) = built(&saved(named.clone()), &halved(tees(), of, "XZ"));
+            assert!((total(&beads) - 500.0).abs() < 1e-3, "{how}, the part of {of} cut: {}", total(&beads));
+        }
+    }
+    let before = evaluated(slid(0.0)).state();
+    for y in [-1.0, 1.0] {
+        let (named, spot) = built(&on_top(&before, "spot", &[("d", 5.0)], "point", &[[15.0, y, 2.5]]), &before);
+        let (_, there) = built(&saved(named), &halved(slid(0.0), 2, "XZ"));
+        assert!((total(&there) - total(&spot)).abs() < 1e-6 * total(&spot), "{y}: {} {}", total(&there), total(&spot));
+    }
+}
 
 /// An edge cut in two with the face beside it is picked on both halves; a spot keeps its place on a sheet that
 /// slides 10 mm with its top split under it, by its own edges (one of them in two pieces), not by the split line.
@@ -372,6 +641,40 @@ fn an_edge_and_a_spot_follow_a_split_face_w535() {
     assert!((total(&there) - total(&spot)).abs() < 1e-6 * total(&spot), "{} {}", total(&there), total(&spot));
 }
 
+/// A web 10 thick and 40 long on a plate cut in two beside it by a later Split Body, which puts it on either half, and a
+/// web cut in two itself, clicked on either side of that cut: its foot edge has its 5 mm fillet, 40 x 12.5 = 500 mm3, and
+/// no click is told as cut off. It was lost with the plate cut, as Split Body names no body as a piece of the first.
+#[test]
+fn a_split_body_beside_a_weld_does_not_lose_it_nor_cut_its_click_off_w660() {
+    for (x, y) in [(-50.0, 5.0), (50.0, 5.0), (50.0, -5.0)] {
+        let boxes = || vec![boxed(1, [-100.0, -20.0, 0.0], [200.0, 40.0, 8.0]), boxed(2, [x - 5.0, -20.0, 8.0], [10.0, 40.0, 32.0])];
+        let before = evaluated(boxes()).state();
+        let (web, at) = (part(&before, 2), [x - 5.0, y, 8.0]);
+        let edge = web.body.nearest_edge(at.into(), 1e-6).unwrap().unwrap().0;
+        let s = saved(WeldSettings {
+            weld_type: "fillet".into(),
+            size: [("z".to_owned(), 5.0)].into_iter().collect(),
+            picks: [("line".to_owned(), vec![WeldPick { edge: Some(at), face: None, ..face(web, edge, at) }])].into_iter().collect(),
+            face: "flat".into(),
+            ..WeldSettings::default()
+        });
+        let (named, beads) = built(&s, &before);
+        assert!((total(&beads) - 500.0).abs() < 1e-3, "{x}: {}", total(&beads));
+        for (of, plane) in [(1, "YZ"), (2, "XZ")] {
+            let mut features = boxes();
+            let body = part(&before, of).name.clone();
+            features.push(json!({"id": 3, "name": "Split", "type": "split", "body": body, "plane": {"type": "origin", "name": plane}}));
+            let cut = evaluated(features).state();
+            assert_eq!(cut.bodies.len(), 3);
+            let now = follow_weld(&saved(named.clone()), &parts(&cut));
+            assert_eq!(now.status, WeldStatus::Built, "{x}, {y}, the part of {of} cut");
+            let now = now.built.unwrap();
+            assert!((total(&now.bodies) - 500.0).abs() < 1e-3, "{x}, {y}, the part of {of} cut: {}", total(&now.bodies));
+            let told = now.notices.iter().any(|n| matches!(n, crate::weld_build::WeldNotice::ClickCutOff { .. }));
+            assert!(!told, "{x}, {y}, the part of {of} cut: {:?}", now.notices);
+        }
+    }
+}
 
 #[test]
 fn a_spot_that_no_longer_fits_names_the_size_that_fits() {
@@ -440,6 +743,38 @@ fn an_edge_pick_follows_its_named_edge() {
     let at = p.edge.unwrap();
     assert!((at[0] - 50.0).abs() < 1e-6 && (at[2] - 8.0).abs() < 1e-6, "{at:?}");
     assert_eq!(p.index, Some(edge_at(part(&after, 1), 50.0)));
+}
+
+/// Edit Weld's picks (B38-U1): the plate's right edge, saved at x = 30, is found at x = 50 with the
+/// plate 80 long, and at x = 30.1 with it 60.1 long, where the lookup by name keeps the old point
+/// (0.1 mm off, more than the 0.05 mm weld.create takes). A pick not on its edge and without a name
+/// is gone, and left as saved.
+#[test]
+fn a_weld_is_edited_from_its_picks_as_they_are_now() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let plate = part(&before, 1);
+    let at = [30.0, 5.0, 8.0];
+    let (index, _) = plate.body.nearest_edge(at.into(), 1e-6).unwrap().unwrap();
+    let mut pick = face(plate, index, at);
+    (pick.edge, pick.face) = (Some(at), None);
+    let s = WeldSettings { weld_type: "butt".into(), picks: [("groove".to_owned(), vec![pick])].into_iter().collect(), ..WeldSettings::default() };
+    let named = follow_picks(&s, &parts(&before)).unwrap();
+    for (long, x) in [(60.0, 30.0), (80.0, 50.0), (60.1, 30.1)] {
+        let after = evaluated(tee(-4.0, long)).state();
+        let (now, gone) = super::picks_to_edit(&named, &parts(&after));
+        let p = now.picks["groove"][0].edge.unwrap();
+        assert!(gone.is_empty() && (p[0] - x).abs() < 1e-6 && (p[2] - 8.0).abs() < 1e-6, "{long}: {p:?} {gone:?}");
+    }
+    // a rathole through the web's foot: a pick on each piece of the edge
+    let foot = follow_picks(&foot_fillet(&before), &parts(&before)).unwrap();
+    let cut = tee_cut(2, [-5.0, -5.0, 7.0], [10.0, 10.0, 9.0]);
+    let (now, gone) = super::picks_to_edit(&foot, &parts(&cut));
+    let sides: Vec<bool> = now.picks["line"].iter().map(|p| p.edge.unwrap()[1] > 0.0).collect();
+    assert!(gone.is_empty() && sides.len() == 2 && sides[0] != sides[1], "{now:?} {gone:?}");
+    let mut off = s.clone();
+    off.picks.get_mut("groove").unwrap()[0].edge = Some([30.0, 5.0, 4.0]);
+    let (now, gone) = super::picks_to_edit(&off, &parts(&before));
+    assert_eq!((&now, &gone), (&off, &off.picks["groove"]));
 }
 
 /// Two `size` mm square sheets, the lower 1.5 thick from `z`, the upper `upper` thick on it.
@@ -624,6 +959,8 @@ fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>)
             symbol_place: None,
             suppressed: false,
             symbol_deleted: false,
+            review: None,
+            tests: Vec::new(),
         })
         .collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };
@@ -659,6 +996,27 @@ fn a_weld_on_a_suppressed_or_rolled_back_part_is_suppressed_and_comes_back_with_
     let followed = follow_document(&mut doc, &st);
     assert_eq!(followed[0].status, WeldStatus::Built);
     assert!(followed[0].built.is_some());
+}
+
+/// W99: a part a weld finds by contact names the left out feature that makes it (the web's box) or
+/// shapes it (a slot cut in the plate, which stays); a part no left out feature made names none.
+#[test]
+fn a_contact_part_names_the_left_out_feature_that_makes_or_shapes_it() {
+    let mut features = tee(-4.0, 60.0);
+    // a slot right across the plate's top, clear of the web
+    let mut slot = boxed(3, [15.0, -21.0, 4.0], [4.0, 42.0, 6.0]);
+    slot["operation"] = json!("cut");
+    slot["participants"] = json!([part(&evaluated(tee(-4.0, 60.0)).state(), 1).name]);
+    features.push(slot);
+    let whole = evaluated(features.clone()).state();
+    for (off, by, contact, other) in [(1, "Box2", 2, 1), (2, "Box3", 1, 2)] {
+        let mut features = features.clone();
+        features[off]["suppressed"] = json!(true);
+        let (doc, now) = design(features, None, Vec::new());
+        let why = super::left_out_contact(&doc, &now, [part(&whole, contact)]);
+        assert!(why.as_ref().is_some_and(|w| w.contains(by) && w.contains("suppressed")), "{why:?}");
+        assert_eq!(super::left_out_contact(&doc, &now, [part(&whole, other)]), None);
+    }
 }
 
 #[test]

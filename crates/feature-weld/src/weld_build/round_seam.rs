@@ -30,6 +30,7 @@ use crate::weld_fusion::{FusionShape, FusionWeld, fusion_seam_round, fusion_seam
 use crate::weld_rolled::turned;
 use crate::weld_seam::{SeamFound, SeamPiece, SeamRefusal, SeamShows, nugget_round};
 use crate::weld_spot::{MARKS, MarkTop, SpotNotice};
+use crate::weld_surfacing::whole_face;
 
 type P3 = [f64; 3];
 
@@ -106,7 +107,10 @@ fn wall(body: &Body, face: usize, about: (Vec3, Vec3), zone: f64) -> Option<Wall
     }
     // (each level with the turn its arcs make)
     let (mut rims, mut sides): (Vec<(f64, f64)>, Vec<Vec3>) = (Vec::new(), Vec::new());
-    for e in body.rim_edges(&[face]).ok()? {
+    let skin = whole_face(body, face);
+    let own = body.edge_faces_and_points();
+    let parting = |e: &usize| own.get(*e).is_some_and(|(faces, _)| faces.len() > 1 && faces.iter().all(|f| skin.contains(&(*f as usize))));
+    for e in body.rim_edges(&skin).ok()?.into_iter().filter(|e| !parting(e)) {
         let (center, axis, span) = match body.edge_curve_kind(e) {
             EdgeCurveKind::Circle { center, axis, span, .. } => (center, axis, span),
             EdgeCurveKind::Line => {
@@ -141,7 +145,12 @@ fn round_face(line: &[Picked], parts: &[(&str, &Body)]) -> Option<(Vec3, Vec3, f
     if line.iter().any(|p| p.edge || p.part != first.part) {
         return None;
     }
-    let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(parts.get(first.part)?.1, first.index) else { return None };
+    let body = parts.get(first.part)?.1;
+    let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(body, first.index) else { return None };
+    let skin = whole_face(body, first.index);
+    if line.iter().any(|p| !skin.contains(&p.index)) {
+        return None;
+    }
     Some((origin, axis.vec(), radius))
 }
 
@@ -477,7 +486,14 @@ fn read_from(s: &WeldSettings, parts: &[(&str, &Body)], least: f64) -> Option<Ro
         let [near, far, ..] = &hits[..] else { return None };
         let (a, b) = (wall(sheet, near.face, about, zone)?, wall(sheet, far.face, about, zone)?);
         let round = [a.round(way, from)?, b.round(way, from)?];
-        Some(Sheet { part, faces: [near.face, far.face], radii: [a.radius, b.radius], at: [near.distance, far.distance], reach: [a.reach, b.reach], round })
+        Some(Sheet {
+            part,
+            faces: [near.face, far.face],
+            radii: [a.radius, b.radius],
+            at: [near.distance, far.distance],
+            reach: [a.reach, b.reach],
+            round,
+        })
     };
     let mut sheets: Vec<Sheet> = order.iter().filter_map(tube).collect();
     sheets.sort_by(|a, b| a.at[0].total_cmp(&b.at[0]));
@@ -530,7 +546,6 @@ impl RoundSeam {
         vec![PathSeg::Arc { a: self.start.into(), center: self.centre.into(), axis: self.axis.into(), angle: self.angle }]
     }
 
-
     /// Where `run`, a stretch of [`RoundSeam::course`], starts on the face, how far it turns about the axis and climbs along
     /// it, and the level it ends at. `None` for no stretch.
     fn stretch(&self, run: &[PathSeg]) -> Option<(P3, [f64; 2], f64)> {
@@ -541,7 +556,9 @@ impl RoundSeam {
         };
         let (a, b) = (slant.share(first.start()), slant.share(last.end()));
         Some((arr(slant.at(a)), [slant.angle * (b - a), slant.rise * (b - a)], self.level + (self.end - self.level) * b))
-    }    /// Refuses a seam `w` wide that comes nearer than half of that to the straight edge of a half shell.
+    }
+
+    /// Refuses a seam `w` wide that comes nearer than half of that to the straight edge of a half shell.
     /// shortcut: read for the whole run between the clicks, also where its From/To stops short of the edge.
     fn clear_of_sides(&self, w: f64, order: &[usize], parts: &[(&str, &Body)]) -> Result<()> {
         for (k, sheet) in self.sheets.iter().enumerate() {
@@ -593,6 +610,7 @@ impl RoundSeam {
             let depth = fusion_depth(s);
             let weld = FusionWeld { start: site.start, path: site.path.clone(), normal: site.normal, thicknesses, width: w, shape, depth };
             let made = fusion_seam_round(&sheets, &site, &weld, (self.axis, angle))?;
+            let left = left.into_iter().chain(super::faying_size(&weld));
             built.bodies.extend(made.pieces.into_iter().map(|piece| piece.body));
             for notice in made.notices.into_iter().map(WeldNotice::Seam).chain(left) {
                 if !built.notices.contains(&notice) {

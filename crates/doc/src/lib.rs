@@ -216,6 +216,7 @@ pub use sheet_surface_convert::SurfaceBendLine;
 pub use sheet_surface_convert::SurfaceConversion;
 pub use sheet_surface_convert::SurfaceSheet;
 pub use sheet_surface_convert::convert_surfaces;
+pub use sheet_surface_convert::flat_and_thick;
 pub use sheet_surface_convert::measure_sheet_body;
 pub use sheet_surface_convert::measure_sheet_to_recognize;
 pub use sheet_surface_convert::recognized_gap;
@@ -239,13 +240,16 @@ pub mod weld_beads;
 pub mod weld_copy;
 pub mod weld_follow;
 // The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
+pub use solidcraft_feature_weld::weld_limits;
 pub use solidcraft_feature_weld::{
-    weld, weld_build, weld_contact, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
-    weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_process, weld_projected, weld_projection, weld_seam, weld_spot, weld_stake,
-    weld_stud, weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance, weld_touch,
+    weld, weld_build, weld_certificate, weld_contact, weld_cover, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion,
+    weld_groove, weld_groove_bent, weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_procedure, weld_process, weld_projected,
+    weld_projection, weld_seam, weld_spot, weld_stake, weld_standard_unknown, weld_stud, weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack,
+    weld_tolerance, weld_touch,
 };
 pub mod weld_import;
 pub mod weld_import_place;
+pub mod weld_on;
 pub mod weld_path;
 
 pub use assembly::BomType;

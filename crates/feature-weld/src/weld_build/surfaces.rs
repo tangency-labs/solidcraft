@@ -129,7 +129,7 @@ pub(super) fn fillet(
 }
 
 /// `more` beside `built`: each thing told once, and the weld as long as both.
-fn add(built: &mut BuiltWeld, more: BuiltWeld) {
+pub(super) fn add(built: &mut BuiltWeld, more: BuiltWeld) {
     built.bodies.extend(more.bodies);
     for notice in more.notices {
         let had = built.notices.iter().position(|own| matches!((own, &notice), (WeldNotice::PathLength { .. }, WeldNotice::PathLength { .. })));
@@ -141,6 +141,16 @@ fn add(built: &mut BuiltWeld, more: BuiltWeld) {
             built.notices.push(notice);
         }
     }
+}
+
+/// Why a butt or edge weld picked on a surface body is refused: it is as deep as the parts are thick.
+pub(super) fn no_thickness(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldBuildRefusal> {
+    let surface = |p: &WeldPick| parts.iter().any(|(name, body)| p.body.as_deref() == Some(*name) && body.is_surface());
+    (matches!(s.weld_type.as_str(), "butt" | "edge") && s.path.is_none() && s.picks.values().flatten().any(surface)).then_some(
+        WeldBuildRefusal::Picks(
+            "a surface has no thickness, and this weld is as deep as the parts are thick: thicken the surface into a solid, or weld a fillet",
+        ),
+    )
 }
 
 /// `ask` about the fillet `s` with its surfaces read as solids, the bead on the arrow side; `None` where it has none.
@@ -220,10 +230,7 @@ fn on_solids(mut solids: Solids, parts: &[(&str, &Body)], task: Option<&WeldTask
 }
 
 /// The side or sides `s` asks for, each laid by `one`: on the arrow side of the surfaces read for it, or on the far one.
-fn on_sides(
-    s: &WeldSettings,
-    one: impl Fn(&WeldSettings, bool) -> Result<(BuiltWeld, Option<WeldPick>)>,
-) -> Result<(BuiltWeld, Option<WeldPick>)> {
+fn on_sides(s: &WeldSettings, one: impl Fn(&WeldSettings, bool) -> Result<(BuiltWeld, Option<WeldPick>)>) -> Result<(BuiltWeld, Option<WeldPick>)> {
     if !s.both_sides {
         let far = s.side == "other";
         return one(&WeldSettings { side: "arrow".to_owned(), ..s.clone() }, far);
@@ -320,7 +327,14 @@ fn corner_picks(j: &Joint, s: &WeldSettings, parts: &[(&str, &Body)], far: bool)
     let [stand, base] = [j.stand, j.base].map(|i| parts[i].1);
     let [up, across] = [Vec3::from(j.up), Vec3::from(j.across)];
     let sides = sheet_side::beside_fold(j.foot.into(), across, up, OFF_JOINT)?.map(|q| on_face(base, j.base_face, arr(q), TOUCH));
-    let [Some((out, _)), None] = (if j.front == far { let [a, b] = sides; [b, a] } else { sides }) else { return None };
+    let [Some((out, _)), None] = (if j.front == far {
+        let [a, b] = sides;
+        [b, a]
+    } else {
+        sides
+    }) else {
+        return None;
+    };
     let [on, _] = sheet_side::beside_fold(j.foot.into(), up, across, OFF_JOINT)?;
     let own = stand.edge_faces_and_points();
     let (face, on) = own.get(j.edge)?.0.iter().find_map(|&f| Some((f as usize, on_face(stand, f as usize, arr(on), TOUCH)?.0)))?;
@@ -673,6 +687,9 @@ pub(super) fn cut_by(one: &Body, under: &Body) -> Result<Option<Body>> {
 /// The joints that the picks of the fillet or the tacks `s` name, where one of them has a surface body: an edge picked, or an
 /// edge of a face picked, with a face of another part under it. `None` for every other weld.
 fn joints(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<Joint>> {
+    if !parts.iter().any(|(_, body)| body.is_surface()) {
+        return None;
+    }
     let line = picks_on(s, parts)?;
     let edges: Vec<(usize, usize, [f64; 3])> = line.iter().filter(|p| p.edge).filter_map(|p| Some((p.part, p.index, p.at?))).collect();
     let mut found: Vec<Joint> = edges.iter().filter_map(|&edge| joint(edge, &line, parts)).collect();
@@ -702,7 +719,9 @@ fn joint((stand, edge, foot): (usize, usize, [f64; 3]), line: &[Picked], parts: 
     let along = super::vunit(super::vsub(step[1], step[0]))?;
     let named = |i: usize| line.iter().any(|p| !p.edge && p.part == i);
     let any = (0..parts.len()).any(|i| i != stand && named(i));
-    let under = (0..parts.len()).filter(|&i| i != stand && (!any || named(i))).find_map(|i| {
+    // (a part whose box is not there is not asked: 0.7 s in a design of a thousand)
+    let there = |i: usize| i != stand && (!any || named(i)) && beside::is_near(parts[i].1, &[foot]);
+    let under = (0..parts.len()).filter(|&i| there(i)).find_map(|i| {
         let near = parts[i].1.faces_within(Vec3::from(foot), TOUCH).ok()?;
         let (face, _) = near.into_iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
         let (_, n) = on_face(parts[i].1, face, foot, TOUCH)?;

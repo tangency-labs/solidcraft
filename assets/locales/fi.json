@@ -6386,7 +6386,7 @@
   "ui.browser_search_kinds": "Suodata tyypin mukaan",
   "ui.browser_search_none": "Ei osumia",
   "ui.browser_search_nothing_named": "Ei mitään nimellä ”{text}”",
-  "ui.browser_search_tip": "Etsi komponentteja, kappaleita, luonnoksia, niveliä sekä aputasoja, -akseleita ja -pisteitä nimen perusteella. * tarkoittaa mitä tahansa tekstiä ja ? mitä tahansa yhtä merkkiä. Ctrl+F",
+  "ui.browser_search_tip": "Etsi komponentteja, kappaleita, luonnoksia, niveliä sekä aputasoja, -akseleita ja -pisteitä nimen perusteella sekä hitsejä numeron, nimen tai tyypin perusteella. * tarkoittaa mitä tahansa tekstiä ja ? mitä tahansa yhtä merkkiä. Ctrl+F",
   "ui.browser_search_wildcards": "Käytä merkkiä * tai ? nimen osan hakemiseen, esimerkiksi *:1",
   "ui.browser_select_all": "Valitse kaikki {count}",
   "ui.browser_select_all_tip": "Valitse kaikki, mitä haku löysi",

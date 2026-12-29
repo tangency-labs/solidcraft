@@ -730,6 +730,10 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     // From where the design places its parts: an occurrence move not captured yet is left out.
     let mut copy = placed.scratch();
     copy.clear_pending_moves();
+    // (another model's weld beads are built apart from the design's, which stay)
+    if choice.evaluates() {
+        copy.on_own_beads(&mut None);
+    }
     // The configuration first: the position and the explode start from the geometry it builds.
     let mut failing = Vec::new();
     if let Some(row) = choice.configuration {
@@ -761,6 +765,10 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     let joints = &copy.doc.assembly.joints;
     let want: Vec<(u64, Vec<f64>)> = want.into_iter().filter(|(joint, _)| joints.iter().any(|j| j.id == *joint)).collect();
     if !want.is_empty() {
+        // (a weld holds there what its beads touch there: H71)
+        if choice.evaluates() {
+            copy.tie_welds_to_step();
+        }
         drive_with_contact(&mut copy, &want, &given).map_err(|_| Unmeasured::NotPosed)?;
     }
     if let Exploded::View(id) = choice.exploded {
@@ -1881,6 +1889,49 @@ mod tests {
         assert!((kept.volume().unwrap() - 12_000.0).abs() < 1e-6, "{:?}", kept.volume());
         let bounds = kept.body.exact_bounds().unwrap();
         assert!((bounds.max.x - 40.0).abs() < 1e-9 && (bounds.max.z - 20.0).abs() < 1e-9, "{bounds:?}");
+    }
+
+    /// H71: a spot picked on Top holds Under, the sheet below it, but not in the configuration that has Under 5 mm
+    /// lower. A view with Top slid 5 mm along x draws Under slid along with it in the design, and where it is in the other
+    /// configuration. The design keeps its own ties.
+    #[test]
+    fn a_view_of_another_configuration_holds_parts_by_its_own_welds_h71() {
+        use serde_json::json;
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name":"gap","expression":"0 mm"})).unwrap();
+        for (name, height, z) in [("Under", 1.5, "-1.5 mm - gap"), ("Top", 1.0, "0 mm")] {
+            s.execute("component.activate", &json!({"component":"root"})).unwrap();
+            s.execute("component.create", &json!({"name":name,"grounded":false})).unwrap();
+            s.execute("solid.box", &json!({"length":60,"width":40,"height":height,"corner":[-30, -20, z],"body_name":name})).unwrap();
+        }
+        s.execute("component.activate", &json!({"component":"root"})).unwrap();
+        s.execute("config.configure", &json!({"params":["gap"]})).unwrap();
+        for (row, gap) in [("Far", "5 mm"), ("Near", "0 mm")] {
+            s.execute("config.row", &json!({"name":row,"values":{"param:gap":gap}})).unwrap();
+        }
+        s.execute("config.activate", &json!({"row":"Near"})).unwrap();
+        let (_, face) = s.world_state().unwrap().body("Top").unwrap().body.nearest_face([0.0, 0.0, 1.0].into()).unwrap();
+        let picks = json!({"point":[{"body":"Top","index":face,"face":[0.0,0.0,1.0]}]});
+        s.execute("weld.create", &json!({"weld_type":"spot","size":{"d":5},"picks":picks})).unwrap();
+        let _ = s.with_weld_beads(s.world_state().unwrap());
+        let at = json!({"point":[0,0,0],"z":[1,0,0]});
+        s.execute("joint.as_built", &json!({"type":"slider","name":"Slide","a":0,"b":"Top","at":at})).unwrap();
+
+        let (joint, far) = (s.doc.assembly.joints[0].id, s.doc.configs.rows.iter().find(|row| row.name == "Far").unwrap().id);
+        let ties = s.doc.weld_touches.lock().unwrap().clone();
+        let corner = |configuration: Option<u64>, slid: Option<f64>, name: &str| {
+            let pose = slid.map(|by| (joint, vec![by.to_bits()])).into_iter().collect();
+            let copy = copy_for(&s, &Choice { configuration, pose, ..Choice::default() }).unwrap_or_else(|_| panic!("{configuration:?} {slid:?}"));
+            copy.session.world_state().unwrap().body(name).unwrap().body.exact_bounds().unwrap().min
+        };
+        for (configuration, along, z) in [(None, true, -1.5), (Some(far), false, -6.5)] {
+            let slid = |name: &str| corner(configuration, Some(5.0), name).x - corner(configuration, None, name).x;
+            let (top, under) = (slid("Top"), slid("Under"));
+            assert!((top.abs() - 5.0).abs() < 1e-6, "{configuration:?}: Top slid {top}");
+            assert!((under - if along { top } else { 0.0 }).abs() < 1e-6, "{configuration:?}: Under slid {under}");
+            assert!((corner(configuration, Some(5.0), "Under").z - z).abs() < 1e-6, "{configuration:?}");
+        }
+        assert_eq!(*s.doc.weld_touches.lock().unwrap(), ties, "the design's own ties stay");
     }
 
     #[test]

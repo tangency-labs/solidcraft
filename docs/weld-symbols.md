@@ -10,7 +10,7 @@ It does not implement the model-side weldment work in #4003 or symbol families #
 `Weld` has independent optional `arrow_side` and `other_side` records, all-round and field
 marks, and an optional single-line tail. Each `WeldSide` has a kind, an optional typed size,
 nominal length, optional intermittent centre-to-centre pitch and element count, and a contour.
-Supported elementary shapes are fillet, square butt and single-V butt.
+Every weld type and groove shape has its elementary sign.
 
 Fillet sizes distinguish leg, nominal throat and deep-penetration throat. A deep-penetration
 size stores **both** `total_mm` and `nominal_mm`, with total greater than nominal. Butt
@@ -18,6 +18,15 @@ penetration is a different size kind. Values are never converted between size me
 The straight-face contour is `Contour::Flush`: ISO calls it flush, while AWS distinguishes
 flat fillet faces from flush groove faces. Convex and concave faces are separate choices.
 No finishing operation, grinding allowance or surface-roughness requirement is inferred.
+
+`draw_tail_lines` draws the tail's items (`WeldSettings::tail_items`) below one another, centred on
+the reference line: with a `/` after each but the last in ISO (ISO 2553:2019 4.8, Figure 6 a), with
+none in AWS (A2.4:2012 Figures 28 and 30). A weld or design asks for it by `tail_lines` in its look.
+On the model one symbol has arrows to several welds, or to each spot of one, by `weld.symbol.place {id, with}`: only
+where their symbols are the same (ISO 2553:2019 4.6.2, A2.4:2012 6.6). One that is changed later has its own again.
+On the model the arrow line is straight, or has one bend by `jogged` in the look. A bend on a groove points at the
+plate cut alone (ISO 2553:2019 4.6.3, A2.4:2012 6.4.1), so any other groove keeps a straight line. The arrowhead is
+closed and filled (ISO 2553:2019 4.6.1) and no choice: A2.4 shows the same one in its figures.
 
 The tail is author-supplied text, including any WPS/process/quality references; it is not a
 validated ISO 4063 or ISO 5817 catalogue. A tail-only note supports details elsewhere without
@@ -30,7 +39,9 @@ external notes or WPS references.
 Dimensions are finite mm in `1e-6..=100000`. Intermittent fillets require element length and
 a centre pitch exceeding it by at least `1e-6 mm`. An optional count is 2 to 65535 and never
 allocates repeated geometry. Each side has its own length, pitch and count, or none where it is
-continuous beside an intermittent one. Staggered patterns, all-round intermittent notes and
+continuous beside an intermittent one. Staggered lengths are marked `staggered` on both sides: ISO
+has its "Z" across the line between `n×length` and `(gap)` (ISO 2553:2019 5.3.2.3, Table 6 No. 2.6),
+AWS offsets the two signs (A2.4:2012 8.4.4, 13.7.4, Figure 33 (C)). All-round intermittent notes and
 intermittent butt welds are unsupported. These bounds
 are implementation limits, not universal manufacturing rules. Tails contain nonblank text of
 at most 512 UTF-8 bytes. Ordinary spaces are allowed, and controls, line separators,
@@ -50,12 +61,57 @@ The summary is not a standards callout, parser format, localized UI label or com
 
 `draw(convention, style, format_number, measure)` requires an explicit edition/system. Changing it never
 modifies the semantic record. No drawing-wide default or silent standard conversion is added.
+All that differs between the standards is a row of `STANDARDS` in
+`crates/feature-weld/src/symbol_standard.rs`; a name that has no row there is an error.
+
+JIS Z 3021:2016 is ISO 2553's system B with its own writing: a fillet's leg bare, a throat after `a`,
+unequal legs the smaller first (5.5.1), a groove weld's depth in brackets (5.4.1; bare it would be the
+groove's, 6.5), lengths `L(n)-P` and spots `(n)-P` centre to centre (5.3.2, 5.8), staggered signs shifted
+with no "Z" (Table 5 No. 1.5 and 2.6), and a letter past the contour sign for the finishing (Table 3 No. 14
+to 17: `WeldSettings::finishing`, put in by `Drawing::finish`). What it has no sign or rule for (a broad
+root face, a stake weld's size, a hole welded shut, inches) is not made up: `WeldSettings::standard_told`
+says so, in the panel and in the notes of `weld.create` and `weld.status`.
+
+GB/T 324-2008 is laid out as ISO 2553's system A, its signs in the proportions of GB/T 12212-2012 (`Drawn`): the
+reference lines and the arrow 0.7 as wide as the signs, the dashed line 0.3 of the lettering's height away. A fillet
+has its leg bare and nothing else (a throat is written as its leg); no size has a letter, for GB's `H` is a groove's
+depth and its `h` the height of the cap, not ISO's `h` and `s`. Lengths are `n×l(e)`, spots `n×(e)`. The root gap
+stands outside the sign after the angle, as `b2`. A backing strip has `M` or `MR` from the weld's root, and a weld with
+`three_sides` a bracket after the elbow: `WeldSettings::convention` puts both in the `Convention`, so ask it there and
+not by the name alone. Studs, stake welds, an unlettered backing strip and unequal legs have no sign and are errors to
+draw; a plug's depth of filling, a surfacing layer's thickness and a fillet's penetration are left off. All of it is told.
 
 | Convention | Arrow side | Other side | Supported dimension labels |
 |---|---|---|---|
 | `Iso2553_2019A` | Continuous line | Dashed identification line, explicitly above or below | Fillet `z` or `a`; paired deep throat `s8 a5`; numeric butt penetration; length or intermittent `n×length (gap)` / `length (gap)` |
 | `Iso2553_2019B` | Below the single line | Above the single line | Same ISO size and spacing meanings |
 | `AwsA2_4_2020` | Below the single line | Above the single line | Fillet leg without prefix; length or uncounted intermittent `length-pitch` |
+
+Unequal legs are `z₁6 z₂8` in ISO and `6 × 8` in AWS (ISO 2553:2019 5.5.1; A2.4:2012 8.2.2). A plug gives its
+hole where the parts meet, `d20` or a slot's `c12`, in AWS `Ø 20` and `12`, with the depth of filling inside its
+sign (5.6, 5.7; 9.2, 9.4, 10.2) and a single slot's length, end to end, to its right (5.3.1; 10.3). Spots, studs and round plugs in a row are `n (e)`, `e` centre to centre (5.6,
+5.8, 5.11); AWS writes the pitch of studs and plugs beside the sign and their number, as a seam's or a slot's,
+in brackets outside it (9.5, 9.6, 12.5, 14.3, 14.4). An edge weld gives its thickness, never its width (5.10; 13.2).
+
+### GOST 2.312-72: a text on the shelf
+
+`Gost2_312_72` has another layout (`Layout::Text`): no sign per weld kind, no dashed line and no tail, but one line of
+text on the shelf of the leader, in the order of its Fig. 5: `ГОСТ 14806-80-Т3-РИНп-◺6-50Z100`. The
+number of the joint's standard and the weld's code are typed (`joint_standard`, `weld_code`; the process code goes after the
+code). `WeldSettings::written`, asked between `shown` and `draw` whatever the standard is, puts them in and is an error
+that names what is missing: a GOST shelf left bare means another kind of weld (2.3), so nothing is drawn without them.
+The model adds a fillet's leg (a throat is written as its leg), a spot's diameter, a resistance seam's width, the
+lengths of an intermittent weld and the pitch, in mm in an inch design too. The document does not say what its pitch is
+measured from; here it is centre to centre, which is told. A size worked out is rounded to a tenth of a mm in an inch design
+too. All else about a weld is in its code and is not written; the sizes left out are named in the notes.
+
+The text stands above the shelf for the arrow side and below it for the other side (2.4), once for a weld on both sides.
+The knee has the circle (3 to 5 mm; on intermittent welds too) and the site sign; behind the text stand "reinforcement
+taken off" (a flat face with `finishing` set, on grooves and spots only: a flat face alone is no order, ISO 2553:2019 Table
+3, note b) and "smooth transition" (toes blended), on each side its own. The
+leader ends in half an arrowhead (1.1). A weld marked as on three sides of a part has the sign of an open line, a bracket
+behind the text (p. 8). Two fillets that differ from side to side, unequal legs, stud, surfacing and tack welds, plugs in
+a row and a hole welded shut have no form there and are errors.
 
 ISO A's two reference lines have equal extents. Identical double-sided welds omit the dashed
 line and put the symbols opposite one another on the continuous line. Tail-only ISO A notes
@@ -75,6 +131,16 @@ The all-round circle and filled field flag are at the elbow; the fork and tail a
 A later leader must use these junctions, terminating at the all-round circle boundary to keep
 its interior hollow. A fragment alone is not a complete welding symbol on a sheet.
 Later sheet composition must declare the system and engineering units (mm).
+
+A side of a groove weld may carry a `fillet` over it, by its leg or throat: its sign stands clear
+of the groove's, past it (ISO 2553:2019 Table 2 No. 4, AWS A2.4:2012 6.5), its size to its left, and the side's
+contour is then the fillet's. GOST's text has its leg behind the weld's code (GOST 2.312-72 2.2, Fig. 5).
+
+`draw_operations(operations, …, away, …)` draws several reference lines up one arrow line, each as
+`draw_tail_lines` draws it, the first operation nearest the arrowhead (ISO 2553:2019 4.7.3, AWS
+A2.4:2012 6.7.1), a lettering height of clear paper between their ink. `Weld::operations` gives
+them: where the standard says so (`Rules::back_run`, AWS's: A2.4:2012 7.7.2, 7.7.3) a groove
+weld with a back or backing weld takes a line for each, every other note one line.
 
 `format_number(value_mm)` supplies the drawing profile's decimal marker and precision for every
 size, length, pitch and derived ISO gap. It returns the formatted text and rounded value in mm;
@@ -129,8 +195,7 @@ clearance remain explicit original choices; no unverified normative ratios are a
 Font qualification, complete sheet composition and application-specific drafting acceptance
 remain caller/reviewer responsibilities. This is not certification to every ISO/AWS clause.
 
-Further work includes additional weld kinds, compound/multiple-reference symbols, unequal
-legs, joint-preparation/root dimensions, staggered patterns, finish methods, validated process
+Further work includes additional weld kinds, compound/multiple-reference symbols, finish methods, validated process
 catalogues and alternative intermittent notations. Edition identifiers do not imply those
 features are implemented. Unsupported cases return errors rather than partial drawings.
 

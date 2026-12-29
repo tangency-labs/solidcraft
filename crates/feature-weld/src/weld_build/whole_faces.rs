@@ -24,20 +24,26 @@ pub(super) struct Whole {
     pub(super) asked: WeldSettings,
     /// The parts joined, by their place among the parts.
     joined: Vec<(usize, Body)>,
+    /// The parts that are part of another now, the other half of one cut in two: the place of each and of that one.
+    gone: Vec<(usize, usize)>,
 }
 
 impl Whole {
     /// `parts`, as they were asked about, with the split ones whole.
     pub(super) fn parts<'a>(&'a self, parts: &[(&'a str, &'a Body)]) -> Vec<(&'a str, &'a Body)> {
         let whole = |i: usize| self.joined.iter().find(|(k, _)| *k == i).map(|(_, one)| one);
-        parts.iter().enumerate().map(|(i, &(name, body))| (name, whole(i).unwrap_or(body))).collect()
+        let own = parts.iter().enumerate().filter(|(i, _)| !self.gone.iter().any(|(k, _)| k == i));
+        own.map(|(i, &(name, body))| (name, whole(i).unwrap_or(body))).collect()
     }
 
     /// A pick on one of [`Whole::parts`], back on the piece of `parts` it lies on.
     pub(super) fn back(&self, pick: WeldPick, parts: &[(&str, &Body)]) -> WeldPick {
         let host = self.joined.iter().map(|(i, _)| *i).find(|&i| pick.body.as_deref() == Some(parts[i].0));
         match host {
-            Some(i) => beside::back(pick, parts, &[i]),
+            Some(i) => {
+                let halves = self.gone.iter().filter(|(_, host)| *host == i).map(|(k, _)| *k);
+                beside::back(pick, parts, &std::iter::once(i).chain(halves).collect::<Vec<_>>())
+            }
             None => pick,
         }
     }
@@ -48,7 +54,6 @@ fn by_itself(weld_type: &str, kind: &str) -> bool {
     matches!(kind, "point" | "start" | "backing") || (weld_type == "seam" && kind == "line")
 }
 
-/// The weld `s` on its parts with their split faces whole; `None` where none it is picked on is split.
 /// The bodies `halves` of one part cut in two made one again, one that touches the rest at a time; `None` where they
 /// do not all touch.
 fn halves_as_one(halves: &[&Body]) -> Option<Body> {
@@ -62,6 +67,7 @@ fn halves_as_one(halves: &[&Body]) -> Option<Body> {
     }
     Some(one)
 }
+
 /// Whether the bodies `halves` are one part cut in two, no metal gone, whose face at each one's point (its edge, with
 /// `edge`) is one across the cut: a weld picked there goes on over them all ([`WeldSettings::halves`]).
 pub fn one_in_halves(halves: &[(&Body, Vec3)], edge: bool) -> bool {
@@ -76,11 +82,41 @@ pub fn one_in_halves(halves: &[(&Body, Vec3)], edge: bool) -> bool {
     let on: Vec<Option<usize>> = halves.iter().map(on).collect();
     on.first().is_some_and(|first| first.is_some() && on.iter().all(|at| at == first))
 }
+
+/// The weld `s` on its parts that a later cut halved ([`WeldSettings::halves`]) made one again, each under the name of
+/// the half picked; `None` where there are none, or the kernel does not join them.
+fn halves_whole(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Whole> {
+    if s.halves.is_empty() || s.path.is_some() {
+        return None;
+    }
+    let mut all = Whole { asked: WeldSettings { halves: Vec::new(), ..s.clone() }, joined: Vec::new(), gone: Vec::new() };
+    for names in &s.halves {
+        let at = |half: &String| parts.iter().position(|(name, _)| *name == half.as_str());
+        let Some(own) = names.iter().map(at).collect::<Option<Vec<usize>>>() else { continue };
+        let Some((&host, others)) = own.split_first() else { continue };
+        let from: Vec<(&str, &Body)> = own.iter().map(|&i| parts[i]).collect();
+        let bodies: Vec<&Body> = from.iter().map(|(_, body)| *body).collect();
+        if let Some(one) = halves_as_one(&bodies)
+            && let Some(asked) = beside::onto(&all.asked, &from, &one)
+        {
+            all.asked = asked;
+            all.joined.push((host, one));
+            all.gone.extend(others.iter().map(|&i| (i, host)));
+        }
+    }
+    (!all.joined.is_empty()).then_some(all)
+}
+
+/// The weld `s` on its parts with their split faces whole; `None` where none it is picked on is split. Halves of a part
+/// cut in two come first, for a fillet as well.
 pub(super) fn whole(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Whole> {
+    if let Some(one) = halves_whole(s, parts) {
+        return Some(one);
+    }
     if s.weld_type == "fillet" || s.path.is_some() {
         return None;
     }
-    let mut all = Whole { asked: s.clone(), joined: Vec::new() };
+    let mut all = Whole { asked: s.clone(), joined: Vec::new(), gone: Vec::new() };
     for (i, &(name, body)) in parts.iter().enumerate() {
         let (mut faces, mut edges, mut places): (Vec<usize>, Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new(), Vec::new());
         for (kind, picks) in &s.picks {

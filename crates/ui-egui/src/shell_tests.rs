@@ -1980,6 +1980,32 @@ fn status_bar_names_what_is_edited_and_the_sketch_state() {
     assert_eq!(crate::i18n::tr_name("Sketch1"), "スケッチ1");
 }
 
+/// W64: the bar counts what is selected in the view, a weld picked in its folder too; with nothing
+/// selected it shows no count.
+#[test]
+fn status_bar_counts_what_is_selected() {
+    use crate::scenario::handle_at;
+    let mut h = Harness::new();
+    h.call("ui.prefs", json!({"status_bar": true}));
+    let weld = crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+    h.app.session.clear_selection();
+    h.settle();
+    assert_eq!(crate::status_bar::contents(&h.app).selected, 0);
+    assert!(handle_at("status/selection").is_none());
+    // the T joint's two parts
+    let bodies: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    h.app.session.selection = bodies.into_iter().map(|name| solidcraft_engine::Sel::Body { name }).collect();
+    h.settle();
+    assert_eq!(crate::status_bar::contents(&h.app).selected, 2);
+    assert!(painted_texts(&h).iter().any(|t| t == "2 selected"), "{:?}", painted_texts(&h));
+    assert!(handle_at("status/selection").unwrap().x < handle_at("status:units").unwrap().x);
+    h.app.session.clear_selection();
+    crate::browser::pick_weld(&mut h.app, weld, false);
+    h.settle();
+    assert_eq!(crate::status_bar::contents(&h.app).selected, 1);
+}
+
 #[test]
 fn status_bar_units_open_the_units_menu_above_the_bar_and_change_units_in_one_undo_step() {
     let mut h = Harness::new();

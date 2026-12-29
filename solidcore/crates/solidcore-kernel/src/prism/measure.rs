@@ -210,9 +210,8 @@ fn net(b: &BSplineSurface) -> Option<Net> {
 
 /// [`wall_error`] of a plane of unit normal `n`.
 fn plane_error(n: Vec3, d: Vec3, height: f64) -> f64 {
-    let error = 1024.0
-        * f64::EPSILON
-        * ((n.x * d.x).abs() + (n.y * d.y).abs() + (n.z * d.z).abs() + 1.0);
+    let error =
+        1024.0 * f64::EPSILON * ((n.x * d.x).abs() + (n.y * d.y).abs() + (n.z * d.z).abs() + 1.0);
     (n.dot(d).abs() + error) * height * 2.0
 }
 

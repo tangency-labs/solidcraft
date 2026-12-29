@@ -218,9 +218,7 @@ fn named_side(body: &Body, c: &Corner, pick: &Picked) -> Option<usize> {
             (true, true) => c.edges[k] == pick.index,
             (true, false) => outer(pick.index, f),
             (false, true) => f == pick.index,
-            (false, false) => {
-                f == pick.index || edges.iter().enumerate().any(|(e, (faces, _))| faces.contains(&(pick.index as u32)) && outer(e, f))
-            }
+            (false, false) => f == pick.index || edges.iter().enumerate().any(|(e, (faces, _))| faces.contains(&(pick.index as u32)) && outer(e, f)),
         }
     })
 }
@@ -322,6 +320,59 @@ type Wall = (usize, usize, [f64; 3]);
 /// Whether the picks `line` name open corners of one folded part.
 pub(super) fn names_corners(line: &[Picked], parts: &[(&str, &Body)]) -> bool {
     named_corners(line, parts, DEFAULT_REACH_MM).is_some_and(|(_, corners)| !corners.is_empty())
+}
+
+/// The two edges of the slit in one wall that clicks `a` and `b` lie on either side of, and how far they lie
+/// from them together. `None` where each lies nearer a joint of its own, the open corner it names by itself or
+/// another part (a plate butted on either end of a grooved one): it means that one.
+pub(super) fn slit_between(a: &Picked, b: &Picked, parts: &[(&str, &Body)]) -> Option<(f64, [Picked; 2])> {
+    let body = parts[a.part].1;
+    let slit = seam::slit_in_wall(body, a, b)?;
+    let edges = body.edge_faces_and_points();
+    let (mut off, mut at_joints) = (0.0, true);
+    for (p, side) in [a, b].into_iter().zip(&slit) {
+        let (q, points) = (p.at?, &edges.get(side.index)?.1);
+        let to_slit = to_segment(q, [arr(*points.first()?), arr(*points.last()?)]);
+        let corner = named_seams(std::slice::from_ref(p), parts);
+        let to_corner = corner.and_then(|(_, corners)| corners.first().map(|c| to_segment(q, c.line)));
+        let by_part = || parts.iter().enumerate().any(|(i, (_, other))| i != a.part && distance_within(other, q, to_slit) < to_slit);
+        at_joints &= to_corner.is_some_and(|to_corner| to_corner < to_slit) || by_part();
+        off += to_slit;
+    }
+    (!at_joints).then_some((off, slit))
+}
+
+/// An open corner a pick names: its part, its two walls ([`Corner::insides`]) and where it runs.
+pub(super) type NamedCorner = (usize, [usize; 2], [[f64; 3]; 2]);
+
+/// The open corners each of `picks` names by itself: every corner whose two walls it and another pick are,
+/// else the one nearest its click.
+pub(super) fn corners_of_each(picks: &[Picked], parts: &[(&str, &Body)]) -> Vec<Vec<NamedCorner>> {
+    let mut each: Vec<Vec<NamedCorner>> = vec![Vec::new(); picks.len()];
+    for (i, a) in picks.iter().enumerate() {
+        for (k, b) in picks.iter().enumerate().skip(i + 1) {
+            // (an edge lies at one corner: it needs no other pick to name it)
+            if a.part != b.part || (a.edge && b.edge) {
+                continue;
+            }
+            let Some((part, corners)) = named_seams(&[*a, *b], parts) else { continue };
+            for c in &corners {
+                let (x, y) = (named_side(parts[part].1, c, a), named_side(parts[part].1, c, b));
+                if x.is_some() && y.is_some() && x != y {
+                    each[i].push((part, c.insides(), c.line));
+                    each[k].push((part, c.insides(), c.line));
+                }
+            }
+        }
+    }
+    for (p, own) in picks.iter().zip(&mut each) {
+        if own.is_empty()
+            && let Some((part, corners)) = named_seams(std::slice::from_ref(p), parts)
+        {
+            own.extend(corners.first().map(|c| (part, c.insides(), c.line)));
+        }
+    }
+    each
 }
 
 /// The fillet `s` in a folded part's corner, `built` on the side clicked, with the other side `far` gives

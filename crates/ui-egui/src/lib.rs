@@ -126,6 +126,9 @@ pub mod dialogs_tspline;
 pub mod dialogs_urdf;
 pub mod dialogs_view_dxf;
 pub mod dialogs_weld;
+pub mod dialogs_weld_library;
+pub mod dialogs_weld_part;
+pub mod dialogs_weld_several;
 pub mod dim_view;
 #[cfg(test)]
 mod dimension_create_ui_tests;
@@ -589,10 +592,18 @@ mod viewport_details;
 mod viewport_layout;
 mod viewport_status;
 mod viewport_status_fixture;
+mod weld_check_view;
+mod weld_drag;
+mod weld_export;
 mod weld_figures;
+mod weld_import;
 #[doc(hidden)]
 pub mod weld_panel;
+mod weld_part_hover;
+mod weld_part_pictures;
+mod weld_part_sketch;
 pub mod weld_symbol_paint;
+mod weld_wait;
 pub mod wheel_hint;
 pub use solidcraft_ui_kit::window_chrome;
 mod wireframe_silhouettes;
@@ -1176,6 +1187,8 @@ pub struct SolveApp {
     pub(crate) snaps: dialogs_assembly::SnapMemo,
     /// Each command dialog's options and values as last applied (this session only).
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
+    /// The settings of the last weld of each type, without its place (this session only).
+    pub(crate) last_welds: Vec<solidcraft_engine::doc::weld::WeldSettings>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
     pub(crate) last_fillet_radius: String,
     /// Font and height of the last text the Text tool placed this session, for the next one.
@@ -1261,6 +1274,19 @@ pub struct SolveApp {
     /// A command recomputing the history (the marker moved, undo) computing off the window
     /// thread, and those asked for meanwhile ([`deferred`]).
     pub deferred: Option<deferred::Deferred>,
+    /// Since when (ms) commands of the active design wait for a weld's bead, or behind one that does
+    /// ([`weld_wait`]); they stand in `deferred_queue`.
+    pub(crate) weld_wait: Option<f64>,
+    /// The command being run waits for no bead: a program's, the queue's own, a frame of a drag.
+    pub(crate) runs_now: bool,
+    /// Commands of the active design that Undo took out of the queue, for Redo ([`weld_wait`]).
+    pub(crate) weld_undone: Vec<weld_wait::Undone>,
+    /// The animations being saved beside the window, each with its file ([`dialogs_motion::tick_animations`]).
+    pub(crate) animations: Vec<(String, motion_study_job::Beside<serde_json::Value>)>,
+    /// The parts of the active design shown where a drag brought them, while the move waits ([`weld_drag`]).
+    pub(crate) weld_ahead: weld_drag::Ahead,
+    /// Save All was asked for while a move in some tab waits for a weld's bead: it is done after them.
+    pub(crate) save_all_waits: bool,
     /// Commands waiting their turn, each with its operation's serial ([`operations::serial`]).
     pub deferred_queue: Vec<(String, Value, u64)>,
     /// The copies of a paste that landed with the one before them, and their replies, until each is
@@ -1393,6 +1419,8 @@ pub struct SolveApp {
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
     /// Add Drawing Revision's window, while it is open.
     pub revision_dialog: Option<revision_dialog::AddRevision>,
+    /// Import Weld Points' window, while it is open.
+    pub(crate) weld_import: Option<weld_import::ImportWeldPoints>,
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
@@ -1809,6 +1837,7 @@ impl SolveApp {
             dialog: None,
             snaps: Default::default(),
             remembered_commands: Vec::new(),
+            last_welds: Vec::new(),
             last_fillet_radius: String::new(),
             last_text: None,
             flange_profile_sketch: None,
@@ -1852,6 +1881,12 @@ impl SolveApp {
             op_check: op_auto::OpCheck::default(),
             cut_check: op_auto::OpCheck::default(),
             deferred: None,
+            weld_wait: None,
+            runs_now: false,
+            weld_undone: Vec::new(),
+            animations: Vec::new(),
+            weld_ahead: weld_drag::Ahead::default(),
+            save_all_waits: false,
             deferred_queue: Vec::new(),
             landed_with: Vec::new(),
             dim_waiting: Vec::new(),
@@ -1908,6 +1943,7 @@ impl SolveApp {
             cut_faces: Default::default(),
             mesh_units: None,
             revision_dialog: None,
+            weld_import: None,
             import_options: None,
             import_options_waiting: Default::default(),
             open_picks: Vec::new(),
@@ -2575,9 +2611,15 @@ impl SolveApp {
         if rest.is_empty() {
             return self.run(first, params.clone()).map(|reply| vec![reply]);
         }
+        if let Some(why) = weld_wait::refusal(self) {
+            return Err(why);
+        }
         // The steps go to one drawing or the model: the view that takes the first takes them all.
         workspace::command_receiver(self, first, params)?;
         let commands: Vec<(String, Value)> = steps.iter().map(|(id, params)| ((*id).to_string(), params.clone())).collect();
+        if weld_wait::come_too_early(self, &commands) {
+            return Err(weld_wait::too_early(self, first));
+        }
         let mut prepared = self.session.scratch().compute_commands(&commands, None).map_err(|e| e.to_string())?;
         prepared.coalesce_undo(solidcraft_engine::find_command(first).map_or(*first, |spec| spec.label));
         let mut replies = Vec::with_capacity(steps.len());
@@ -2624,6 +2666,19 @@ impl SolveApp {
         }
     }
 
+    /// [`Self::run`] of a command that waits for no weld's bead ([`weld_wait`]): a program's, a frame of a drag.
+    pub(crate) fn run_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.at_once(|app| app.run(id, params))
+    }
+
+    /// `run`, none of whose commands waits for a weld's bead ([`weld_wait`]).
+    pub(crate) fn at_once<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = std::mem::replace(&mut self.runs_now, true);
+        let result = run(self);
+        self.runs_now = outer;
+        result
+    }
+
     /// Run a command programmatically (JSON parameters, no dialogs).
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // The rules below name registered ids; a command spelled in another case is the same
@@ -2634,6 +2689,10 @@ impl SolveApp {
             && !control_job::refused_export(id, &params, solidcraft_engine::io::vfs::current_scope().as_ref())
         {
             joint_drag::land(self);
+        }
+
+        if let Some(answer) = weld_wait::before(self, id, &params) {
+            return answer;
         }
         crate::sketch_view::sync(self)?;
         self.sketch_view_named = params.get("view").is_some_and(|view| !view.is_null());
@@ -2703,7 +2762,8 @@ impl SolveApp {
         }
         // A tab showing its saved model while this build rebuilds the design: what would act on
         // it waits for the rebuild and runs then, in the order asked, instead of being refused.
-        if self.session.provisional && solidcraft_engine::waits_for_rebuild(id) {
+        let behind = !self.runs_now && file_load::rebuild_pending(self);
+        if (self.session.provisional || behind) && solidcraft_engine::waits_for_rebuild(id) {
             return file_load::wait_for_rebuild(self, id, params);
         }
         if matches!(id, "view.next_tab" | "view.previous_tab")
@@ -3243,6 +3303,17 @@ impl SolveApp {
                 }
                 _ => {}
             }
+            // (a stud or a nut now over another weld's: no panel is open that would say so)
+            // (each of several by itself: together, joined by "; ", they are no text of the languages)
+            let told = v.get("warning").and_then(Value::as_str).into_iter().flat_map(|all| all.split("; "));
+            let words = |one: &str| {
+                let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                dialogs_weld::by_command(one, language).unwrap_or_else(|| one.to_owned())
+            };
+            let over: Vec<String> = told.filter(|one| one.contains(" stands over stud ")).map(words).collect();
+            if !over.is_empty() {
+                self.set_localized_status(over.join(" "), false);
+            }
             if id == "view.render_inspector" {
                 if v.get("visible").and_then(Value::as_bool).unwrap_or(true) {
                     render_workspace::reveal_inspector(self);
@@ -3386,6 +3457,9 @@ impl SolveApp {
                     self.preferences.display_quality = v.get("display_quality").and_then(Value::as_str).unwrap_or("normal").to_string();
                     self.preferences.supersampling = v.get("supersampling").and_then(Value::as_f64).unwrap_or(1.0) as f32;
                     self.preferences.supersampling_adaptive = v.get("supersampling_adaptive").and_then(Value::as_bool).unwrap_or(true);
+                    // Performance draws weld beads plainly, for big frames (W66); Quality with their lines and textures.
+                    self.preferences.weld_section_lines = self.preferences.ambient_occlusion;
+                    self.preferences.process_textures = self.preferences.ambient_occlusion;
                 }
             }
             if id == "view.navigate" {
@@ -3660,7 +3734,12 @@ impl SolveApp {
                 self.session.echo(msg.clone());
                 match try_folder {
                     Some(folder) => save_job::say_try_folder(self, &msg, folder),
-                    None => self.set_status(msg, true),
+                    None => {
+                        self.set_status(msg, true);
+                        if solidcraft_engine::private_data::command(id) {
+                            self.notice_frame.reason = Some(i18n::tr_diagnostic(&whole_error(id, e)));
+                        }
+                    }
                 }
             }
         }
@@ -3933,6 +4012,11 @@ impl SolveApp {
             dialogs::confirm(self);
             return;
         }
+        // Dialog Apply runs its Apply (#24180).
+        if id == "ui.dialog_apply" {
+            dialogs::confirm_again(self);
+            return;
+        }
         // A tool or dialog started, for usage statistics (`usage_stats`), even if it is cancelled.
         #[cfg(feature = "usage-stats")]
         if self.session.count_usage
@@ -4178,6 +4262,27 @@ impl SolveApp {
             self.break_links_of_selected_components();
             return;
         }
+        // The window asks for the file; run with no parameters the command could only fail.
+        if id == weld_import::COMMAND {
+            weld_import::open(self);
+            return;
+        }
+        // The name is typed in its box; run with no weld and no name the command could only fail.
+        if id == "weld.rename" {
+            browser::rename_picked_weld(self);
+            return;
+        }
+        // Run with no class the command only reads it: say it, and where it is set.
+        if id == "weld.execution_class" {
+            let class = self.session.doc.weld_execution_class.map_or(solidcraft_ui_text::tr_label("None"), |c| c.name());
+            self.set_localized_status(tr!(self, "ui.weld.execution_class_now", class = class), false);
+            return;
+        }
+        // From the command search: the weld list of every weld, once its file is chosen.
+        if id == weld_export::COMMAND {
+            weld_export::save(self, json!({}));
+            return;
+        }
         if render_workspace::start_interactive(self, id) {
             return;
         }
@@ -4191,6 +4296,16 @@ impl SolveApp {
                 crate::view_windows::cycle_view(self);
                 return;
             }
+            // with no values they act on every weld of the design
+            "weld.to_bodies" | "weld.symbol.look" => {
+                browser::start_on_welds(self, id);
+                return;
+            }
+            "weld.next" | "weld.previous" => {
+                browser::step_weld(self, id);
+                return;
+            }
+            "browser.isolate" if browser::isolate_picked_welds(self) => return,
             _ => {}
         }
         // Set Current View as Home captures the on-screen camera, like the ViewCube menu's
@@ -4285,7 +4400,7 @@ impl SolveApp {
             }
             return;
         }
-        if id == "inspect.colored_components" || id == "inspect.surface_types" {
+        if matches!(id, "inspect.colored_components" | "inspect.surface_types" | "inspect.weld_check") {
             drop(self.run(id, serde_json::json!({})));
             return;
         }
@@ -4956,7 +5071,7 @@ impl SolveApp {
             return;
         }
         // Change Part Size with no standard part selected (its dialog had nothing to open on).
-        if id == "parts.resize" {
+        if matches!(id, "parts.resize" | "weld.part.edit") {
             dialogs_part_size::needs_a_part(self);
             self.restore_command_tab();
             return;
@@ -5758,6 +5873,7 @@ impl SolveApp {
     /// the text with [`i18n::tr_diagnostic`] before building it.
     pub(crate) fn set_localized_status(&mut self, text: String, error: bool) {
         self.notice_frame.status_revision = self.notice_frame.status_revision.wrapping_add(1);
+        self.notice_frame.reason = None;
         self.messages.push(&text, error, now_ms());
         self.status = Some((text, self.status_now_ms(), error));
         // Stickiness is matched by time; a frame clock gives two messages one time, so a new
@@ -5845,6 +5961,15 @@ impl SolveApp {
                 self.messages.push(&text, false, now_ms());
             }
             let text = notice(file.format, file.reads_up_to, &file.unknown_changes, Some(&drawing.name));
+            if status.is_some() {
+                self.messages.push(&text, false, now_ms());
+            } else {
+                status = Some(text);
+            }
+        }
+        // its welds in a symbol standard this version doesn't know: they have a bead but no symbol
+        for (name, count) in solidcraft_engine::doc::weld_standard_unknown::named(&self.session.doc.welds) {
+            let text = tr!("ui.weld.notice.standards_unknown", name = &name, count = &count.to_string());
             if status.is_some() {
                 self.messages.push(&text, false, now_ms());
             } else {
@@ -6348,7 +6473,7 @@ impl SolveApp {
         }
         if render_workspace::active(self) {
             self.cancel_view_animation();
-            match solidcraft_engine::product_scene::extract(&self.session) {
+            match render_workspace::product_scene(self) {
                 Ok(scene) if !scene.bounds.is_empty() => self.fit_bounds(scene.bounds),
                 Err(e) => self.set_status(e.to_string(), true),
                 _ => {}
@@ -6863,7 +6988,7 @@ impl SolveApp {
         stand_up::tick(self, ctx);
         open_meshing::refresh(self, ctx.input(|i| i.time));
         // weld beads being built off the window thread: look again soon, to draw them when ready
-        if self.session.weld_beads_building() {
+        if self.session.weld_beads_building() || self.session.weld_vents_reading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         // (and while it is found out which welds of an opened design lie on another part: their rows say so)
@@ -6906,8 +7031,10 @@ impl SolveApp {
         // An agent's requests: a step of their own, which a frame stuck in them names (#29140).
         frame_watch::step(self, "background ticks");
         frame_watch::enters(self, "control jobs");
-        self.poll_control_jobs(ctx);
-        self.drain_control(ctx);
+        weld_drag::for_a_program(self, |app| {
+            app.poll_control_jobs(ctx);
+            app.drain_control(ctx);
+        });
         // Panel replies must progress even when a clean view hides the plugin UI.
         plugin_menu::poll(self);
         frame_watch::step(self, "control jobs");
@@ -7427,6 +7554,8 @@ impl SolveApp {
         scenario::clear_handles();
         self.poll_feature_edit(ui.ctx());
         self.poll_deferred(ui.ctx());
+        weld_wait::tick_save_all(self, ui.ctx());
+        dialogs_motion::tick_animations(self, ui.ctx());
         self.poll_delete_check(ui.ctx());
         timeline::tick_playback(self, ui.ctx());
         if !self.home.open && view_windows::is_clean(self) {
@@ -7458,6 +7587,7 @@ impl SolveApp {
         import_options::show(self, ui.ctx());
         insert_design_options::show(self, ui.ctx());
         revision_dialog::show(self, ui.ctx());
+        weld_import::show(self, ui.ctx());
         parts_gallery::show(self, ui.ctx());
         open_meshing::show(self, ui.ctx());
         documents::prompt(self, ui.ctx());
@@ -8386,10 +8516,18 @@ pub fn display_user_path(path: &str) -> &str {
 /// An engine error with the command's label instead of its id: "Shell: offset must be …".
 /// The command label and catalogued engine messages follow the interface language.
 /// A panel or layout command's structured error reads as a sentence, not as its JSON (#31020).
+/// Of a command about people without the reason: a report holds the messages, and an agent reads the
+/// status. The user is told it on screen alone (`notice_host`).
 pub fn friendly_error(id: &str, e: &str) -> String {
     if let Some(message) = panel_runtime::panel_command_message(id, e) {
         return message;
     }
+
+    whole_error(id, issue_report::ticket::reason(id, e))
+}
+
+/// [`friendly_error`] with the reason, whatever the command is about.
+fn whole_error(id: &str, e: &str) -> String {
     let label = solidcraft_ui_text::tr_command(id, command_label(id));
     let msg = e.replace(&format!("invalid parameters for `{id}`: "), "").replace(&format!("{id}: "), "").replace(&format!("`{id}`"), label);
     let msg = i18n::tr_engine_error(&msg);

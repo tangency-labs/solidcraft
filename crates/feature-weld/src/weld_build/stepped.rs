@@ -131,6 +131,9 @@ pub(super) fn by_faces(
         Err(_) => return None,
     };
     let mut notices = groove_notes(built.notes);
+    // (told once where the flanges and the bends are cut alike)
+    notices.extend(built.prepared.iter().flat_map(|read| super::pulled::of_read(s, Some(read), false)));
+    notices.extend(super::high_low::told(s, built.offset));
     let flat = matches!(options.face, Contour::Flat) && matches!(options.second_face, Some(Contour::Flat));
     let whole = |bodies: Vec<Body>| union_all(&bodies.iter().collect::<Vec<_>>()).and_then(|whole| whole.lumps()).unwrap_or(bodies);
     let mut bodies = whole(built.bodies);

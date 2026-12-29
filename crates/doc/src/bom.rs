@@ -1013,13 +1013,23 @@ impl<'a> Tree<'a> {
         out
     }
 
-    /// What a row of `member` gathers by: its part number when `group` asks for that and it has
-    /// one, else its definition. `None` for a damaged file's occurrence of a component that isn't
+    /// The metal of a weld-on part, whose part number names its size alone: the same stud in two metals is two rows. Empty for
+    /// any other part.
+    fn metal(&self, id: u64) -> &'a str {
+        if !self.doc.weld_parts.contains_key(&id) {
+            return "";
+        }
+        let given = || self.own_bodies(id).first().and_then(|b| self.doc.materials.get(&b.name)).map(String::as_str);
+        self.static_material(id).or_else(given).unwrap_or_default()
+    }
+
+    /// What a row of `member` gathers by: its part number (a weld-on part's metal with it) when `group` asks for that and it
+    /// has one, else its definition. `None` for a damaged file's occurrence of a component that isn't
     /// there, which has no row.
     fn part(&self, member: Member, group: Group) -> Option<Part<'a>> {
         let c: &'a Component = self.components.get(&member.component)?;
         Some(match c.metadata.part_number() {
-            Some(pn) if group == Group::PartNumber => Part::Number(pn),
+            Some(pn) if group == Group::PartNumber => Part::Number(pn, self.metal(member.component)),
             _ => Part::Definition(member.component),
         })
     }
@@ -1352,10 +1362,10 @@ fn list_order(a: &Row, b: &Row) -> Ordering {
     ))
 }
 
-/// What a row gathers by: a part number, borrowed from its definition, or the definition.
+/// What a row gathers by: a part number, borrowed from its definition, with a weld-on part's metal, or the definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Part<'a> {
-    Number(&'a str),
+    Number(&'a str, &'a str),
     Definition(u64),
 }
 

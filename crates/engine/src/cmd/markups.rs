@@ -142,7 +142,7 @@ fn now() -> u64 {
 }
 
 /// A new guid: 32 hexadecimal digits from the clock, a counter and this process's random keys.
-fn new_guid() -> String {
+pub(super) fn new_guid() -> String {
     use std::hash::{BuildHasher, RandomState};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);

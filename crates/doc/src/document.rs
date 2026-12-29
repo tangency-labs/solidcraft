@@ -9017,6 +9017,10 @@ pub struct Document {
     /// Components that are standard parts (by component id): what to rebuild them from.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub parts: std::collections::BTreeMap<u64, StandardPart>,
+    /// Which of those standard parts are weld-on parts (by component id), each with its weld, its typed sizes and its
+    /// places (W207).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty", deserialize_with = "crate::weld_on::checked")]
+    pub weld_parts: std::collections::BTreeMap<u64, crate::weld_on::WeldPart>,
     /// Components that are spur gears (by component id): what to rebuild their teeth from.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub gears: std::collections::BTreeMap<u64, SpurGear>,
@@ -9172,6 +9176,10 @@ pub struct Document {
     /// The design's execution class to EN 1090-2 (#24180 W43), for its welds as one weldment.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld::deserialize_execution_class")]
     pub weld_execution_class: Option<crate::weld::ExecutionClass>,
+    /// The design's own copies of the welding procedures its welds name by their `wps` (#24180 W38).
+    /// Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld_procedure::deserialize_procedures")]
+    pub weld_procedures: Vec<crate::weld_procedure::KeptProcedure>,
     /// Bend notes (RFC 0025, §4.6): where each shows a sheet-metal bend's note, whose text is
     /// read from the bend. Off until asked for (`sheet.bend_notes.add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -9287,7 +9295,8 @@ pub struct Visibility {
     /// Browser folders and groups hidden themselves, by tree key: `<scope>/<folder>` or
     /// `<scope>/g<group id>`, where the scope is `c0` (the design) or `o:<placement path>`
     /// (`o:4/9/bodies`). Their items keep their own state: they are drawn again, as they were,
-    /// once the folder is shown.
+    /// once the folder is shown. Every weld's beads go by `c0/welds`, one weld's by
+    /// `c0/welds/<weld id>`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_folders: Vec<String>,
     /// How opaque bodies and placements are drawn in the modelling view (`browser.opacity`),
@@ -9317,6 +9326,12 @@ pub struct BeforeIsolate {
     /// The bodies on screen when the first Isolate began (world names). Those hidden now are
     /// what Isolate hid, which the view may show see-through or as edges.
     pub shown_bodies: std::collections::BTreeSet<String>,
+    /// The tree keys of the welds whose beads an Isolate on a weld hid: Unisolate shows them again.
+    pub hidden_welds: Vec<String>,
+    /// The Welds folder's eye was closed when an Isolate on a weld opened it: Unisolate closes it again.
+    pub welds_folder_hidden: bool,
+    /// Only welds are isolated: no part was hidden, and Unisolate leaves the parts as they are.
+    pub only_welds: bool,
 }
 
 impl Visibility {
@@ -9328,7 +9343,7 @@ impl Visibility {
                 hidden_bodies: self.hidden_bodies.clone(),
                 hidden_occurrences: self.hidden_occurrences.clone(),
                 hidden_folders: self.hidden_folders.clone(),
-                shown_bodies: Default::default(),
+                ..Default::default()
             });
         }
     }
@@ -9831,6 +9846,7 @@ impl Document {
             plastic: Default::default(),
             configs: Default::default(),
             parts: Default::default(),
+            weld_parts: Default::default(),
             gears: Default::default(),
             links: Default::default(),
             linked_bodies_left_out: false,
@@ -9870,6 +9886,7 @@ impl Document {
             weld_bodies: Vec::new(),
             weld_symbol_look: None,
             weld_execution_class: None,
+            weld_procedures: Vec::new(),
             bend_notes: Vec::new(),
             design_notes: Default::default(),
             visibility: Visibility::default(),
@@ -10010,6 +10027,15 @@ impl Document {
                     *name = new.to_string();
                 }
             }
+        }
+        for touched in self.weld_bodies.iter_mut().map(|b| &mut b.touched) {
+            if touched.iter().any(|b| renames.contains_key(b.as_str())) {
+                let new = |b: String| renames.get(b.as_str()).map_or_else(|| b.clone(), |new| (*new).to_string());
+                *touched = std::mem::take(touched).into_iter().map(new).collect();
+            }
+        }
+        for limits in self.welds.iter_mut().filter_map(|w| w.settings.limits.as_mut()) {
+            limits.rename_bodies(|body| renames.get(body).map(|new| (*new).to_string()));
         }
         // A saved intended contact's body side follows its body, also by a placed name (`KB (K:2)`
         // becomes `KC (K:2)`), so a body that later takes the old name is not paired in its place
@@ -10379,6 +10405,7 @@ impl Document {
             sheet,
             plastic,
             parts,
+            weld_parts,
             gears,
             links,
             linked_bodies_left_out,
@@ -10418,6 +10445,7 @@ impl Document {
             weld_standard,
             weld_bodies,
             weld_execution_class,
+            weld_procedures,
             weld_symbol_look,
             bend_notes,
             design_notes,
@@ -10453,6 +10481,7 @@ impl Document {
             && *weld_standard == other.weld_standard
             && *weld_bodies == other.weld_bodies
             && *weld_execution_class == other.weld_execution_class
+            && *weld_procedures == other.weld_procedures
             && *weld_symbol_look == other.weld_symbol_look
             && *weld_sequence == other.weld_sequence
             && *bend_notes == other.bend_notes
@@ -10476,6 +10505,7 @@ impl Document {
             && *sheet == other.sheet
             && *plastic == other.plastic
             && *parts == other.parts
+            && *weld_parts == other.weld_parts
             && *gears == other.gears
             && *links == other.links
             && *linked_bodies_left_out == other.linked_bodies_left_out

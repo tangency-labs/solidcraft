@@ -9,10 +9,10 @@ use solidcraft_kernel::Body;
 use solidcraft_kernel::api::Vec3;
 
 use super::{
-    NEIGHBOUR_REACH, OFF_JOINT, PICK_SNAP, Picked, TOUCH, arr, bar_beside, box_beyond, boxes_beyond, crossing, distance, dot,
+    EdgeCurveKind, NEIGHBOUR_REACH, OFF_JOINT, PICK_SNAP, Picked, TOUCH, arr, bar_beside, box_beyond, boxes_beyond, crossing, distance, dot,
     edge_as_faces, face_at, faces_meet, find_joints, joint_face, kept, let_in, lies_ahead, nearest_point, on_face, to_segment, vadd, vscale, vsub,
 };
-use crate::weld_joints::{DEFAULT_REACH_MM, JointKind};
+use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind};
 
 /// The cosine from which two faces look the same way (a bend and the flat it runs into).
 const SAME_WAY: f64 = 0.999;
@@ -72,10 +72,15 @@ fn moved(line: &[Picked], parts: &[(&str, &Body)]) -> Option<[Picked; 2]> {
     match *line {
         [p] => {
             let at = p.at?;
-            if names_its_joint(&p, at, parts) || crossing::crossing(line, parts).is_some() {
+            if names_its_joint(&p, at, parts) {
+                return off_a_slot(&p, at, parts);
+            }
+            if crossing::crossing(line, parts).is_some() {
                 return None;
             }
-            own(&p, at, parts).or_else(|| beside(&p, at, None, parts))
+            // (put beside its joint, a wall off its plate may be over a slot as well)
+            let own = own(&p, at, parts).map(|near| near[0].at.and_then(|at| off_a_slot(&near[0], at, parts)).unwrap_or(near));
+            own.or_else(|| beside(&p, at, None, parts))
         }
         [a, b] if a.part != b.part => {
             let (at_a, at_b) = (a.at?, b.at?);
@@ -97,6 +102,40 @@ fn names_its_joint(p: &Picked, at: [f64; 3], parts: &[(&str, &Body)]) -> bool {
     joint_face(p.part, p.index, at, parts)
         .is_some_and(|(_, other, _)| body.planar_face(p.index).is_none() || distance(body, other) <= DEFAULT_REACH_MM + 2.0 * OFF_JOINT)
         || bar_beside(p, at, parts).is_some()
+}
+
+/// The joint of the flat wall `p` clicked at `at` over a slot in the part it stands on, nearer the slot's floor or side
+/// than the part's face beside it: the one its foot edge clicked there names, off the slot (W556, W653). `None` for a
+/// click that names the joint it is at.
+fn off_a_slot(p: &Picked, at: [f64; 3], parts: &[(&str, &Body)]) -> Option<[Picked; 2]> {
+    let body = parts[p.part].1;
+    body.planar_face(p.index)?;
+    let (_, other, _) = joint_face(p.part, p.index, at, parts)?;
+    let (under, floor, _) = face_at(parts, other).filter(|(under, ..)| *under != p.part)?;
+    let joints = find_joints([body, parts[under].1], DEFAULT_REACH_MM).ok()?;
+    let by_foot = |j: &&FoundJoint| {
+        let straight = j.arc.is_none() && matches!(body.edge_curve_kind(j.edge.1), EdgeCurveKind::Line);
+        j.kind == JointKind::InsideCorner && j.edge.0 == 0 && j.faces[1].face == p.index && straight
+    };
+    let feet: Vec<&FoundJoint> = joints.iter().filter(by_foot).collect();
+    let off = |j: &FoundJoint| j.gap[0].abs().max(j.gap[1].abs());
+    let nearer = |j: &FoundJoint| feet.iter().any(|k| k.edge == j.edge && off(k) + TOUCH < off(j));
+    let far = |j: &FoundJoint| to_segment(at, j.path);
+    let index = feet.iter().min_by(|x, y| far(x).total_cmp(&far(y)))?.edge.1;
+    let ends = super::beside::straight(&body.edge_faces_and_points().get(index)?.1)?;
+    let below = along(ends, at);
+    // (the foot rests there, or the face named makes a corner of its own with the wall, a rib of that part)
+    let rests = |j: &&FoundJoint| j.edge.1 == index && !nearer(j) && to_segment(below, j.path) <= off(j) + TOUCH;
+    let named = |j: &FoundJoint| j.faces.iter().all(|f| f.face == if f.part == 0 { p.index } else { floor }) && !(j.edge.0 == 0 && nearer(j));
+    if feet.iter().any(rests) || joints.iter().any(named) {
+        return None;
+    }
+    let foot = Picked { part: p.part, index, at: Some(below), edge: true };
+    let foot = super::edge_along::at_the_joint(foot, &[JointKind::InsideCorner], DEFAULT_REACH_MM, parts);
+    let [on_wall, on_floor] = edge_as_faces(&foot, parts)?;
+    let (seat, index, _) = face_at(parts, on_floor).filter(|(seat, ..)| *seat != p.part)?;
+    face_at(parts, on_wall).filter(|&(part, wall, _)| (part, wall) == (p.part, p.index))?;
+    Some([Picked { at: Some(on_wall), ..*p }, Picked { part: seat, index, at: Some(on_floor), edge: false }])
 }
 
 /// The joint face `p` itself makes with another part, the one nearest `at`: its two faces, `p` first.

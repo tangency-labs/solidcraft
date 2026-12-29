@@ -7,9 +7,14 @@
 
 use solidcraft_kernel::Body;
 
-use super::{ALONG, Path, Placement, Whole, first_pick, lay, off_bead, picked, placement, whole, whole_of};
+use super::{
+    ALONG, Path, Placement, Whole, first_pick, lay, of_path, off_bead, path_told, picked, placement, shaped, slot_of, turns_at, whole, whole_of,
+};
 use crate::weld::WeldSettings;
-use crate::weld_build::{BuiltWeld, WeldTask, across_a_butt, corner_of, face_round_a_tab, out_of_parts, round_groove, slots};
+use crate::weld_build::{
+    BuiltWeld, WeldNotice, WeldTask, across_a_butt, corner_of, edge_face, face_round_a_tab, let_in, out_of_parts, round_groove, sharp_told, slots,
+    tells_sharp,
+};
 use crate::weld_tab_slot::{TabInSlot, slot_cap_beside, slot_groove};
 
 /// The lengths of the butt weld `s` laid so, `built` the weld whole. `None` where it is no such weld, or one of them does
@@ -45,18 +50,57 @@ pub(super) fn laid(s: &WeldSettings, parts: &[(&str, &Body)], (task, curved): (&
     made.bodies.append(&mut fills);
     Some(made)
 }
+
 /// Where a row of lengths starts: `shift`, `second` and `from` as [`lay`] has them.
 type Begin = (f64, bool, Option<[f64; 3]>);
+
+/// The lengths of the edge weld `s` round a flush tab, `built` the weld whole: each a cap of its own along it, its ends square
+/// where they were asked, over the gap left open below. `None` where it is no weld round a tab, or one of them does not build
+/// (all the way round, or an end a hair past a corner): cut from the whole cap.
+pub(super) fn caps_laid(s: &WeldSettings, parts: &[(&str, &Body)], built: &Whole, from: Begin) -> Option<BuiltWeld> {
+    let mut tops = picked(s, "line", parts).ok()?;
+    tops.extend(picked(s, "area", parts).ok()?);
+    let (tabs, _) = slots::slots_of(parts, &tops, slot_of);
+    // (else a lid between a folded box's walls, read from its own sides as the whole weld's builder reads it, W833)
+    let lid = if tabs.is_empty() { Some(let_in::capped(s, parts, &tops)?) } else { None };
+    let Placement { paths, spans, ends, sections, told } = placed(s, parts, built, from)?;
+    let mut bodies = Vec::new();
+    for &(k, span) in &spans {
+        let stretch = stretch_of(paths.get(k)?, span);
+        let (slot, plate) = match &lid {
+            Some((slot, walls)) => (slot.clone(), parts.get(*walls)?.1),
+            None => tab_beside(&tabs, parts, stretch[1])?,
+        };
+        bodies.push(slot_cap_beside(&slot, plate, s.size.get("w").copied(), edge_face(s), corner_of(s), stretch).ok()?);
+    }
+    if bodies.is_empty() {
+        return None;
+    }
+    // told as [`lay`] tells the lengths it cuts
+    let mut notices: Vec<WeldNotice> = built.notices.iter().filter(|n| !of_path(n)).cloned().collect();
+    notices.extend(path_told(s, &paths, sections, told, from.1));
+    if ends.iter().any(shaped::asked) {
+        notices.push(WeldNotice::LengthEndsSquare);
+    }
+    if notices.iter().any(tells_sharp) {
+        notices.retain(|n| !tells_sharp(n));
+        sharp_told(s, &mut notices, |at| turns_at(&paths, &spans, at));
+    }
+    Some(BuiltWeld { bodies, notices })
+}
+
 /// Where the lengths of `s` lie along the paths of `built`, the weld whole.
 fn placed(s: &WeldSettings, parts: &[(&str, &Body)], built: &Whole, (shift, second, from): Begin) -> Option<Placement> {
     let start = picked(s, "start", parts).ok()?.into_iter().next();
     let start = start.as_ref().and_then(|p| Some((parts.get(p.part)?.1, p)));
     placement(s, &built.paths, start, from.or_else(|| first_pick(s, parts)), shift, second).ok()
 }
+
 /// The two ends of the length `from` to `to` along `path`, and its middle between them.
 fn stretch_of(path: &Path, [from, to]: [f64; 2]) -> [[f64; 3]; 3] {
     [from, 0.5 * (from + to), to].map(|s| path.at(s))
 }
+
 /// The one of `tabs`, flush in their slots, whose rim `at` lies on, and its plate. `None` where another stands in its slot too.
 fn tab_beside<'a>(tabs: &[(TabInSlot, usize)], parts: &[(&str, &'a Body)], at: [f64; 3]) -> Option<(TabInSlot, &'a Body)> {
     let off = |slot: &TabInSlot| slot.rim_distance(at).unwrap_or(f64::INFINITY);

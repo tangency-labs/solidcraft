@@ -76,6 +76,8 @@ pub enum Target {
     Origin,
     /// Document Settings › Units.
     Units,
+    /// Document Settings › the standard every weld symbol of the design follows (W42).
+    WeldStandard,
     /// Insert › Insert Design: the designs open in other tabs, and Browse… (#8570).
     InsertDesign,
     /// Model › Edit Sketch: choose an existing sketch when none is uniquely selected.
@@ -449,6 +451,7 @@ pub enum RenameWhat {
     Selection(String),
     Joint(u64),
     SavedSection(String),
+    Weld(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -632,7 +635,10 @@ fn joint_part_items(app: &SolveApp, body: Option<&str>) -> Vec<Item> {
 
 /// Anything of the bodies or placements is hidden.
 fn parts_hidden(app: &SolveApp) -> bool {
-    !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty()
+    !app.session.visibility.hidden_bodies.is_empty()
+        || !app.session.visibility.hidden_occurrences.is_empty()
+        // (a design saved while a weld was isolated opens with the other beads hidden, W64)
+        || app.session.doc.welds.iter().any(|w| app.session.weld_hidden(w.id))
 }
 
 /// The empty-space menus' Show All.
@@ -736,7 +742,7 @@ fn unisolate_item(app: &SolveApp) -> Item {
 }
 
 /// `browser.isolate`'s key, for the menus' Isolate entries (#3504).
-fn isolate_key(app: &SolveApp) -> String {
+pub(crate) fn isolate_key(app: &SolveApp) -> String {
     crate::keymap::display_for(app, "browser.isolate").unwrap_or_default()
 }
 
@@ -770,6 +776,9 @@ fn add_unisolate(app: &SolveApp, v: &mut Vec<Item>) {
 /// Whether Isolate entry `item` would change nothing: its bodies are exactly the ones shown.
 fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
     let params = item.params.as_ref();
+    if let Some(welds) = params.and_then(|p| p.get("welds")).and_then(Value::as_array) {
+        return crate::browser::welds_alone(app, &welds.iter().filter_map(Value::as_u64).collect::<Vec<_>>());
+    }
     let bodies: Vec<String> = match item.id.as_str() {
         "ui.isolate" => params
             .and_then(|p| p.get("bodies"))
@@ -945,7 +954,15 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),
-        Target::Weld { id } => crate::browser::weld_items(app, *id),
+        Target::Weld { id } => {
+            let mut v = crate::browser::weld_items(app, *id);
+            // Opened on its bead in the view: what lies behind the bead is picked as from the view's own menu.
+            if app.menu.opened.is_some_and(|(at, _)| app.viewport.context_menu == Some(at)) {
+                v.insert(0, act("ui.selectOther", "Select Other…", "select").key("Hold click"));
+                v.insert(1, Item::sep());
+            }
+            v
+        }
         Target::WeldSymbol { id } => crate::browser::weld_symbol_items(app, *id),
         Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
@@ -1007,6 +1024,12 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 item
             })
             .collect(),
+        // (nothing to choose where the design has no standard of its own to set)
+        Target::WeldStandard if solidcraft_engine::find_command("weld.standard").is_some() => {
+            let names = solidcraft_engine::doc::weld::SYMBOL_STANDARDS.iter().zip(crate::weld_panel::symbol::standards().0);
+            names.map(|(name, label)| choice(app, "weld.standard", label, json!({ "standard": name }), &Value::Null)).collect()
+        }
+        Target::WeldStandard => Vec::new(),
         Target::Navigation => crate::prefs::NAV_PRESETS
             .iter()
             .map(|preset| {
@@ -1888,8 +1911,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // carry the same entry (#27137).
         v.push(cmd(app, "inspect.measure", "Measure"));
         v.push(Item::sep());
-        v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty()));
-        v.push(cmd(app, "edit.redo", "Redo").on(!app.session.redo.is_empty()));
+        v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty() || crate::weld_wait::can_take_back(app)));
+        v.push(cmd(app, "edit.redo", "Redo").on(!app.session.redo.is_empty() || crate::weld_wait::can_redo(app)));
         v.push(Item::sep());
         v.push(act("ui.origin", if app.origin_shown() { "Hide Origin" } else { "Show Origin" }, "origin"));
         return v;
@@ -3580,25 +3603,38 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.insertBrowse" => app.pick_design_to_insert(),
         "ui.weldEdit" => {
-            if let Some(id) = p.get("weld").and_then(Value::as_u64) {
+            let several: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+            if several.len() > 1 {
+                crate::dialogs_weld_several::edit(app, several);
+            } else if let Some(id) = p.get("weld").and_then(Value::as_u64) {
                 crate::dialogs_weld::edit(app, id);
             }
+        }
+        "ui.weldLike" => {
+            if let Some(id) = p.get("weld").and_then(Value::as_u64) {
+                crate::dialogs_weld::like(app, id);
+            }
+        }
+        // from the weld the menu was opened on, also where several are picked (W66)
+        "weld.next" | "weld.previous" => {
+            if let Some(id) = p.get("weld").and_then(Value::as_u64) {
+                app.tree.selected_weld = Some(id);
+            }
+            app.start(&item.id);
         }
         // a weld folder listed by type and size, or by the user's groups again (W41)
         "ui.weldsByKind" => {
             if let Some(folder) = p.get("folder").and_then(Value::as_str)
-                && !app.tree.weld_kind_folders.remove(folder)
+                && !crate::browser::regroup_welds(app, folder, p.get("by").and_then(Value::as_str))
             {
                 app.tree.weld_kind_folders.insert(folder.to_string());
+                app.tree.welds_by_status &= folder != "welds";
             }
         }
-        // every weld picked with the one clicked (W87): all shown when any was hidden, else all hidden
-        "ui.weldVisible" => {
-            let ids: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
-            let hide = ids.iter().all(|id| !app.session.weld_hidden(*id));
-            for id in ids {
-                app.session.set_weld_hidden(id, hide);
-            }
+        // the Welds folder listed by status (W64), or as before
+        "ui.weldsByStatus" => {
+            app.tree.welds_by_status = !app.tree.welds_by_status;
+            app.tree.weld_kind_folders.remove("welds");
         }
         // welds as bodies (W78); the ones left as they are say why. No weld named is none here, where
         // the command takes every one.
@@ -3619,6 +3655,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             }
             Err(why) => app.set_status(why, true),
         },
+        "ui.weldExport" => crate::weld_export::save(app, p),
         "ui.weldDelete" => {
             let ids: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
             if !ids.is_empty() {
@@ -3798,6 +3835,13 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     if crate::browser::toggle_picked_folder(app) || crate::section_look_at::toggle_picked(app) {
         return;
     }
+    // Picked welds are the selected thing alone: their symbols when picked by one, else their beads.
+    let welds = crate::browser::selected_welds(app);
+    if !welds.is_empty() {
+        let folder = if app.tree.weld_symbol_picked { "weld_symbols" } else { "welds" };
+        let item = crate::browser::weld_eye_item(app, folder, &welds);
+        return run_item(app, &item, Pos2::ZERO);
+    }
     let paths: Vec<Vec<u64>> =
         app.session.selection.iter().filter_map(|s| if let Sel::Occurrence { path } = s { Some(path.clone()) } else { None }).collect();
     if !paths.is_empty() {
@@ -3892,6 +3936,11 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
         start_rename(app, RenameWhat::TimelineGroup(*g), at);
         return true;
     }
+    // One weld picked, by its row or its bead in the view: it has no selection of its own either.
+    if let [w] = crate::browser::selected_welds(app)[..] {
+        start_rename(app, RenameWhat::Weld(w), at);
+        return true;
+    }
     // One joint picked in the browser or the History, with nothing else selected.
     if app.session.selection.is_empty()
         && app.tree.picked_components.is_empty()
@@ -3946,6 +3995,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::Selection(v) => v.clone(),
         RenameWhat::SavedSection(s) => s.clone(),
         RenameWhat::Joint(j) => doc.assembly.joints.iter().find(|x| x.id == *j).map(|x| x.name.clone()).unwrap_or_default(),
+        RenameWhat::Weld(w) => doc.welds.iter().find(|x| x.id == *w).map(|x| x.name()).unwrap_or_default(),
     };
     app.menu.rename = Some(Rename { what, text, at, focused: false, inline: false, inline_id: None, session: app.session.uid });
 }
@@ -3960,7 +4010,8 @@ pub(crate) fn start_inline_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2
 
 pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String> {
     let name = r.text.trim().to_string();
-    if name.is_empty() {
+    // (a weld with no name shows its number again)
+    if name.is_empty() && !matches!(r.what, RenameWhat::Weld(_)) {
         return Ok(());
     }
     let result = match &r.what {
@@ -4006,6 +4057,7 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
             renamed
         }
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
+        RenameWhat::Weld(w) => app.run("weld.rename", json!({ "id": w, "name": name })).map(|_| ()),
     };
     // The command's own status line explains a refusal; the caller decides whether to keep the
     // editor open on it.
@@ -4109,6 +4161,21 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     {
         return open_for(app, at, Target::PlaneDimension { plane, id });
     }
+    // And a weld's symbol, then its bead, which is drawn like a body but is none: the weld's own menu.
+    if app.session.active_sketch.is_none() && app.dialog.is_none() && app.tool.is_none() {
+        if let Some(id) = crate::model_weld_symbols::hit(at) {
+            crate::browser::right_click_weld(app, id, true);
+            return open_for(app, at, Target::WeldSymbol { id });
+        }
+        if let Some(id) = crate::browser::weld_under_pointer(app) {
+            let (before, ink_paths) = (app.session.selection.clone(), picked_ink_paths(app));
+            let in_browser = crate::browser::browser_picks(app);
+            crate::browser::right_click_weld(app, id, false);
+            app.menu.opened = Some((at, held));
+            app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths, in_browser });
+            return open_for(app, at, Target::Weld { id });
+        }
+    }
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
     let before = app.session.selection.clone();
@@ -4176,20 +4243,20 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     open_for(app, at, Target::Viewport);
 }
 
+/// The strokes' picked paths in the design shown, kept with a selection a right-click replaces.
+fn picked_ink_paths(app: &SolveApp) -> crate::brush_3d::InkPickPaths {
+    let here = app.viewport.ink_selected_paths.iter().filter(|((uid, _, _), _)| *uid == app.session.uid);
+    here.map(|(key, path)| (key.clone(), path.clone())).collect()
+}
+
 /// A right-click on something not selected selects it first, so the menu is about what is under
 /// the cursor; something already in the selection keeps the whole selection.
 fn select_under(app: &mut SolveApp, at: Pos2, before: Vec<Sel>, sel: Sel) {
     if !in_selection(app, &sel) {
-        let ink_paths = app
-            .viewport
-            .ink_selected_paths
-            .iter()
-            .filter(|((uid, _, _), _)| *uid == app.session.uid)
-            .map(|(key, path)| (key.clone(), path.clone()))
-            .collect();
+        let (ink_paths, in_browser) = (picked_ink_paths(app), crate::browser::browser_picks(app));
         let items = crate::sketch_group_tree::whole_groups(&app.session, vec![sel]);
         let _ = app.run("select.set", json!({ "items": items }));
-        app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths });
+        app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths, in_browser });
     }
 }
 
@@ -4198,6 +4265,8 @@ struct MenuSelection {
     before: Vec<Sel>,
     made: Vec<Sel>,
     ink_paths: crate::brush_3d::InkPickPaths,
+    /// What was picked in the Browser, which the same right-click may let go.
+    in_browser: crate::browser::BrowserPicks,
 }
 
 /// [`open`] in the Drawing workspace: `under` is what the sheet page found under the pointer, or
@@ -4237,6 +4306,7 @@ pub(crate) fn restore_picked(app: &mut SolveApp, at: Pos2) {
         && app.run("select.set", json!({ "items": picked.before })).is_ok()
     {
         app.viewport.ink_selected_paths.extend(picked.ink_paths);
+        crate::browser::put_back_picks(app, picked.in_browser);
     }
 }
 
@@ -4380,6 +4450,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::Viewport
         | Target::Origin
         | Target::Units
+        | Target::WeldStandard
         | Target::InsertDesign
         | Target::EditSketch
         | Target::JointLimits
@@ -5348,6 +5419,33 @@ mod tests {
         assert_eq!(h.app.session.doc.units, "mm");
         h.app.run("edit.redo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.units, "in");
+    }
+
+    /// W42: the design's weld standard is chosen of the six the symbols know, JIS, GB/T and GOST among them, once the
+    /// command that keeps it is there (#29347). A pick rewrites every weld or, where one has no form there, none.
+    #[test]
+    fn the_design_s_weld_standard_is_chosen_in_document_settings_w42() {
+        use solidcraft_engine::doc::weld::SYMBOL_STANDARDS;
+        let mut h = crate::scenario::Harness::new();
+        crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+        let menu = items(&h.app, &Target::WeldStandard);
+        if solidcraft_engine::find_command("weld.standard").is_none() {
+            assert!(menu.is_empty(), "nothing is offered that cannot be set");
+            return;
+        }
+        let offered: Vec<_> = menu.iter().map(|item| item.params.as_ref().unwrap()["standard"].as_str().unwrap()).collect();
+        assert_eq!(offered, SYMBOL_STANDARDS);
+        for name in ["jis_z_3021_2016", "gb_t_324_2008", "gost_2_312_72"] {
+            assert!(offered.contains(&name), "{name}");
+        }
+        for name in SYMBOL_STANDARDS {
+            let all = |h: &crate::scenario::Harness| h.app.session.doc.welds.iter().map(|w| w.settings.symbol_standard.clone()).collect::<Vec<_>>();
+            let before = all(&h);
+            match h.app.run("weld.standard", json!({ "standard": name })) {
+                Ok(_) => assert!(all(&h).iter().all(|own| own == name), "{name}"),
+                Err(why) => assert_eq!(all(&h), before, "{name}: {why}"),
+            }
+        }
     }
 
     #[test]

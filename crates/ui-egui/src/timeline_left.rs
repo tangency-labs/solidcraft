@@ -785,7 +785,7 @@ fn vertical_group_row(
         let origin_x = drag_press_x(&response, rect.center().x);
         *drag = Some(Drag::Items(selected_drag_items(app, origin_x, group.parent)));
     }
-    if !renaming && response.double_clicked() {
+    if !renaming && response.double_clicked() && !crate::timeline::edit_weld_part(app, group.id) {
         start_folder_rename(app, group.id);
     }
     if response.secondary_clicked() && !selected {

@@ -6,7 +6,7 @@
 //!
 //! The root gap is read from the joint (the larger of its two ends) and judged by the weld's
 //! standard ([`crate::weld_tolerance`], AlexanderMech, 29 Nov):
-//! - within the silent band (ISO 5817 row 3.2 at the weld's level; AWS D1.1 7.21.1's 1/16 in):
+//! - within the silent band (ISO 5817 row 3.2 at the weld's level; AWS D1.1 7.21.1's 2 mm, D1.3's t/2 on sheet):
 //!   legs as asked, no notice;
 //! - past it, up to the standard's limit (ISO 5817 level D; AWS's 5 mm): both legs grow by the
 //!   whole gap, measured from where the faces' planes meet, the root left open (Q224 a), with a
@@ -38,7 +38,7 @@
 //! to both beads (a box's corner, a tab's); a slanted one is left open. Spans are not built here.
 
 use cad_geom::plate_layout::seg_distance;
-use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel::api::{FaceHit, Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{
     Body, BoolOp, Contour, FillFailure, FillOptions, KernelError, PathSeg, affine, boolean, datum, extrude_planar_regions, face_edge_indices,
@@ -525,6 +525,16 @@ fn root_line(joint: &FoundJoint, [n, m]: [[f64; 3]; 2], zone: f64) -> Result<([[
     Ok(([0, 1].map(|i| affine::parallelogram_point(joint.path[i], up, o, -joint.gap[i] / rise, 0.0)), rise))
 }
 
+/// The line the bead of `joint` between `parts` runs along: where its faces' planes meet. The lines of two
+/// sides of a part meet at its corner, which the joints' own edges need not (a tab clear of its slot).
+///
+/// # Errors
+/// [`FilletRefusal::Invalid`] for a joint [`fillet_weld_between`] takes no bead on.
+pub(crate) fn root_of(parts: [&Body; 2], joint: &FoundJoint) -> Result<[[f64; 3]; 2]> {
+    let zone = profiles::zone_tolerance().map_err(|e| KernelError::Failed(format!("zone tolerance: {e}")))?;
+    Ok(root_line(joint, joint_normals(parts, joint)?, zone)?.0)
+}
+
 /// The root gap's and the overlap's bands `settings`' standard gives `joint` at `level` for
 /// `legs`, read at the thinner of its parts there (the zone tolerance where it gives none).
 fn bands(
@@ -539,11 +549,19 @@ fn bands(
     let [n, m] = joint_normals(parts, joint)?;
     let [on, rising] = joint.faces;
     let thickness = [thickness(parts[on.part], on.face, [n, m], joint)?, thickness(parts[rising.part], rising.face, [m, n], joint)?];
-    let t = thickness.into_iter().flatten().fold(f64::INFINITY, f64::min);
+    // the sheets' own thickness, a sheet welded on its end too, for AWS D1.3's shares and for ISO 5817's rows, whose t is
+    // the "wall or plate thickness" (2023, clause 4): under the end its length was read, and a 2 mm sheet took the row of
+    // plates over 3 mm
+    let ends = [sheet_end(parts, joint, [n, m], 0)?, sheet_end(parts, joint, [n, m], 1)?];
+    let own: [Option<f64>; 2] = std::array::from_fn(|i| ends[i].or(thickness[i]));
+    // (a bar's narrower side is no end of a sheet of D1.3's Figure 5.2A)
+    let corner = Family::of(&settings.symbol_standard) == Family::Aws
+        && ends.iter().all(|t| t.is_some_and(|t| t <= crate::weld_tolerance::AWS_SHEET_CORNER_MAX));
+    let t = own.into_iter().flatten().fold(f64::INFINITY, f64::min);
     // (the throat of the legs laid, legs / √2 in a square corner only, less what the face dips)
     let dip = if let Contour::Concave { depth } = options.face { depth } else { 0.0 };
     let a = (legs * throat_per_leg(n, m) - dip).max(0.0);
-    let sizes = Sizes { t, a: Some(a), reach: Some(legs), ..Sizes::default() };
+    let sizes = Sizes { t, a: Some(a), reach: Some(legs), corner, ..Sizes::default() };
     let band = |d: Deviation| -> Band {
         settings.tolerance(Joint::Fillet, d, sizes, level).unwrap_or(Band {
             silent: zone,
@@ -728,7 +746,13 @@ fn bead(
             let far = edge.min(nose);
             let own = direct::runs_off(body, face, other, [foot, d, way], all, toe_at - before)
                 || plate_edge::narrows(&parts, (body, face), [foot, d, way], all, toe_at - before);
-            let reach = if own { far - before } else if far < size[part] + run { reach.max(far - before) } else { reach };
+            let reach = if own {
+                far - before
+            } else if far < size[part] + run {
+                reach.max(far - before)
+            } else {
+                reach
+            };
             if run > 0.0 && reach >= leg - run {
                 return Err(FilletRefusal::Invalid("the weld's blended toe runs past the end of its face: a smaller overlap or leg fits"));
             }
@@ -769,7 +793,7 @@ fn bead(
         notices.extend(told.into_iter().map(FilletNotice::HalfLowered));
         region = laid.ok_or(FilletRefusal::Invalid("a face on each half that runs past the bead's toes: make them lower"))?;
     }
-    let family = Family::of_weld(&settings.symbol_standard, settings.quality.as_deref());
+    let family = settings.family();
     let own = settings.tolerances.get(Deviation::Convexity.key()).copied();
     let mut crown = crown_told((family, level), own, faced, &face, angle);
     // (blended toes run out along the parts)
@@ -1022,6 +1046,67 @@ fn up_face(along: [f64; 3], m: [f64; 3], n: [f64; 3], air: [f64; 3]) -> Result<[
     // from the other face (towards the air above it)
     let sense = affine::distance_along(o, n, up) + affine::distance_along(o, air, up) * 1e-6;
     Ok(if sense >= 0.0 { up } else { affine::parallelogram_point(o, up, o, -1.0, 0.0) })
+}
+
+/// How thick the sheet is whose end `joint`'s face `i` is (outward `normals`): how far apart the two sides are that this
+/// face runs between, across the joint, read past a chamfer or a rounding of its edges. `None` where the part goes on
+/// behind the face by no more than that, along those sides (a sheet's side, a plate's face), and where no such sides are found.
+/// As two of three places along the joint have it: a window or a notch over one of them ends no sheet.
+fn sheet_end(parts: [&Body; 2], joint: &FoundJoint, normals: [[f64; 3]; 2], i: usize) -> Result<Option<f64>> {
+    let mut thick = Vec::new();
+    for share in [0.25, 0.5, 0.75] {
+        thick.push(sheet_end_at(parts, joint, normals, i, share)?.unwrap_or(f64::INFINITY));
+    }
+    thick.sort_by(f64::total_cmp);
+    Ok(thick.get(1).copied().filter(|t| t.is_finite()))
+}
+
+/// [`sheet_end`] as it is `share` of the way along the joint.
+fn sheet_end_at(parts: [&Body; 2], joint: &FoundJoint, normals: [[f64; 3]; 2], i: usize, share: f64) -> Result<Option<f64>> {
+    /// How far under the face, or past a chamfer's end, it is read (mm).
+    const UNDER: f64 = 0.05;
+    /// How far two sides run one way (a cosine, 18 degrees): a rolled flange's do, a chamfer and a groove's bevel lean more.
+    const ONE_WAY: f64 = 0.95;
+    let o = [0.0; 3];
+    let back = |v: [f64; 3]| affine::parallelogram_point(o, v, o, -1.0, 0.0);
+    let (body, face, n) = (parts[joint.faces[i].part], joint.faces[i].face, normals[i]);
+    let along = affine::directed_unit(affine::parallelogram_point(joint.path[1], joint.path[0], o, -1.0, 0.0))
+        .ok_or(FilletRefusal::Invalid("a joint of no length"))?;
+    // half way to the point 1 mm out into the air, so inside the end of a sheet thinner than that too
+    let mid = affine::parallelogram_point(o, joint.path[0], joint.path[1], 1.0 - share, share);
+    let on = |p: [f64; 3]| -> Result<Option<[f64; 3]>> { Ok(body.closest_to_point(&[face], &[], p)?.map(|foot| foot.to)) };
+    let (Some(root), Some(out)) = (on(mid)?, on(affine::parallelogram_point(mid, joint.air, o, 1.0, 0.0))?) else { return Ok(None) };
+    let foot = affine::parallelogram_point(o, root, out, 0.5, 0.5);
+    let first = |depth: f64, way: [f64; 3]| -> Result<Option<FaceHit>> {
+        let from = affine::parallelogram_point(foot, n, o, -depth, 0.0);
+        Ok(body.face_hits_by_ray(from, way)?.into_iter().next())
+    };
+    // (as the side looks where the ray meets it: a rolled sheet's are round)
+    let out_of = |hit: &FaceHit| -> Result<Option<[f64; 3]>> { Ok(body.face_normal_at(hit.face, hit.point.into())?.map(Into::into)) };
+    let up = up_face(along, n, normals[1 - i], joint.air)?;
+    let Some(deep) = first(UNDER, back(n))? else { return Ok(None) };
+    let mut depth = UNDER;
+    while depth < deep.distance {
+        let (Some(over), Some(under)) = (first(depth, up)?, first(depth, back(up))?) else { return Ok(None) };
+        if let (Some(a), Some(b)) = (out_of(&over)?, out_of(&under)?)
+            && affine::distance_along(o, a, b) < -ONE_WAY
+        {
+            let thick = (over.distance + under.distance) * affine::distance_along(o, up, a).abs();
+            let behind = first(depth, up_face(along, a, back(n), o)?)?;
+            return Ok(behind.filter(|behind| thick < behind.distance).map(|_| thick));
+        }
+        // one of the two is a chamfer or a rounding: on where the first of them ends
+        let end = |face: usize| {
+            let middles = face_edge_indices(body, face).into_iter().filter_map(|e| solidcraft_kernel::edge_middle(body, e).ok().flatten());
+            middles.map(|m| affine::distance_along(foot, back(n), m.into())).fold(0.0, f64::max)
+        };
+        let next = end(over.face).min(end(under.face)) + UNDER;
+        if next <= depth {
+            return Ok(None);
+        }
+        depth = next;
+    }
+    Ok(None)
 }
 
 /// How thick `body` is under its planar face `face` (outward normal `n`, the other face's `other`) near the joint's

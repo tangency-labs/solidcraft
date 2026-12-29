@@ -22,12 +22,13 @@ pub(super) fn without(bead: Body, part: &Body, parts: &[(&str, &Body)]) -> (Vec<
         match cut_off(&piece, part) {
             Some(rest) => {
                 cut = true;
-                left.extend(rest);
+                // (by the piece's own root: by the whole bead's, the other joints' stretches went as crumbs, B18-1)
+                left.extend(rooted(&piece, rest, part, parts));
             }
             None => left.push(piece),
         }
     }
-    if cut { (rooted(&bead, left, part, parts), true) } else { (vec![bead], false) }
+    if cut { (left, true) } else { (vec![bead], false) }
 }
 
 /// What is left of `bead` outside `part`; `None` where it stays whole.

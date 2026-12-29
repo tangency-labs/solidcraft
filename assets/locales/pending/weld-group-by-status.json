@@ -1,0 +1,44 @@
+{
+  "en": {
+    "ui.weld.group_by_status": "Group by Status",
+    "ui.weld.status_group.bodies": "Converted to bodies",
+    "ui.weld.status_group.built": "Built",
+    "ui.weld.status_group.failed": "Failed",
+    "ui.weld.status_group.suppressed": "Suppressed"
+  },
+  "ar": {
+    "ui.weld.group_by_status": "التجميع حسب الحالة",
+    "ui.weld.status_group.bodies": "محوّلة إلى أجسام",
+    "ui.weld.status_group.built": "مبنية",
+    "ui.weld.status_group.failed": "فاشلة",
+    "ui.weld.status_group.suppressed": "معطّلة"
+  },
+  "he": {
+    "ui.weld.group_by_status": "קיבוץ לפי מצב",
+    "ui.weld.status_group.bodies": "הומרו לגופים",
+    "ui.weld.status_group.built": "נבנו",
+    "ui.weld.status_group.failed": "נכשלו",
+    "ui.weld.status_group.suppressed": "מושבתים"
+  },
+  "ja": {
+    "ui.weld.group_by_status": "状態でグループ化",
+    "ui.weld.status_group.bodies": "ボディに変換済み",
+    "ui.weld.status_group.built": "作成済み",
+    "ui.weld.status_group.failed": "失敗",
+    "ui.weld.status_group.suppressed": "抑制中"
+  },
+  "vi": {
+    "ui.weld.group_by_status": "Nhóm theo trạng thái",
+    "ui.weld.status_group.bodies": "Đã chuyển thành khối",
+    "ui.weld.status_group.built": "Đã dựng",
+    "ui.weld.status_group.failed": "Lỗi",
+    "ui.weld.status_group.suppressed": "Đã tắt"
+  },
+  "zh": {
+    "ui.weld.group_by_status": "按状态分组",
+    "ui.weld.status_group.bodies": "已转换为实体",
+    "ui.weld.status_group.built": "已生成",
+    "ui.weld.status_group.failed": "失败",
+    "ui.weld.status_group.suppressed": "已抑制"
+  }
+}

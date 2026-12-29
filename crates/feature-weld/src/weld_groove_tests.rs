@@ -17,7 +17,7 @@
 //! hair past its ends still built as they should; two halves of one circle not taken for one
 //! section; a pick off the chain refused naming it; the fill's notes and refusals in weld words
 //! (ISO 6520-1 no. 511 as a warning on the weld face, no. 515 on the root side, full penetration).
-//! Plates not level filled from toe to toe with a notice past ISO 5817 level B, plates of
+//! Plates not level filled from toe to toe, their offset read, plates of
 //! different thickness with none; square ends touching with a step no groove, the mark following
 //! the step; a wall drawn with a draft followed from end to end, with a notice past the drift tolerance;
 //! plates that taper in thickness, and both plates cut at a slant; a plate a little off straight read as
@@ -916,16 +916,18 @@ fn i_groove_with(right: Body) -> ([Body; 2], [Vec<usize>; 2]) {
 }
 
 /// CodeRabbit on #22033: a concave root-side face below the plates' root-side surfaces is root
-/// concavity (ISO 6520-1 no. 515), still a warning, but not an incompletely filled groove (511)
-/// and not said to fail every quality level.
+/// concavity (ISO 6520-1 no. 515), not an incompletely filled groove (511) and not said to fail every
+/// quality level: a warning past 0.5 mm only, the most level D permits all along a weld (0.1 t + 0.2, t to 3).
 #[test]
 fn a_concave_root_side_face_is_root_concavity_not_an_incompletely_filled_groove() {
     let (parts, faces) = y_groove();
     let through = FillOptions { run_out: None, face: Contour::Flat, second_face: Some(Contour::Concave { depth: 0.3 }), depth: Some(20.0) };
     let notes = weld(&parts, &faces, &through).unwrap().notes();
     let root = notes.iter().find(|n| n.text.contains("root-side weld face dips")).unwrap_or_else(|| panic!("no root-side note: {notes:?}"));
-    assert!(root.warning && root.text.contains("root concavity (ISO 6520-1 no. 515)"), "{root:?}");
+    assert!(!root.warning && root.text.contains("root concavity (ISO 6520-1 no. 515)"), "{root:?}");
     assert!(notes.iter().all(|n| !n.text.contains("no. 511") && !n.text.contains("no quality level")), "{notes:?}");
+    let dip = FillNote::BelowToes { side: FillSide::Second, depth: 0.6, below: [0.6, 0.6], ratio: 0.1 };
+    assert!(super::weld_note(&dip, 1e-3).warning, "0.6 mm is past level D on any plate");
 }
 
 /// CodeRabbit on #22033 (major): an I groove whose right plate has a square hole through it along
@@ -1271,29 +1273,23 @@ fn y_groove_dropped(drop: f64) -> ([Body; 2], [Vec<usize>; 2]) {
     ([left, right], [lf, rf])
 }
 
-/// The notes of a weld that speak of linear misalignment.
-fn offset_notes(notes: &[WeldNote]) -> Vec<&WeldNote> {
-    notes.iter().filter(|n| n.text.contains("ISO 6520-1 no. 507")).collect()
+/// Whether `off` is plates `by` apart, `t` thick.
+fn stands_off(off: Option<HighLow>, by: f64, t: f64) -> bool {
+    off.is_some_and(|off| (off.by - by).abs() < 1e-6 && (off.thickness - t).abs() < 1e-6)
 }
 
 /// T202: butt plates not level are filled from toe to toe, from the higher toe down to the lower
-/// plate's underside; a notice says where the offset is past ISO 5817 level B (0.8 mm on 8 mm
-/// plates), never a warning. The depth s runs from the lower plate's surface (Q59), and blended
+/// plate's underside, and their offset is read (told by the weld's build, W30). The depth s runs from the lower plate's surface (Q59), and blended
 /// toes are built on the two levels (T142, #23749).
 #[test]
-fn plates_not_level_are_filled_toe_to_toe_with_a_notice_past_iso_5817_level_b() {
-    for (drop, notice) in [(0.6, false), (2.0, true), (-2.0, true)] {
+fn plates_not_level_are_filled_toe_to_toe_and_their_offset_read() {
+    for drop in [0.6, 2.0, -2.0_f64] {
         let (parts, faces) = y_groove_dropped(drop);
         let before: Vec<_> = parts.iter().map(|b| b.try_record().unwrap().clone()).collect();
         let got = weld(&parts, &faces, &flat()).unwrap();
         let (lo, hi) = bounds(&got.body);
         assert!((hi[1] - (-drop).max(0.0)).abs() < 1e-6 && (lo[1] - (-8.0 + (-drop).min(0.0))).abs() < 1e-6, "{drop}: {lo:?} {hi:?}");
-        let notes = got.notes();
-        let offset = offset_notes(&notes);
-        assert_eq!(offset.len(), usize::from(notice), "{drop}: {notes:?}");
-        if let Some(note) = offset.first() {
-            assert!(note.text.contains("offset by 2.00 mm") && note.text.contains("0.80 mm for plates 8.00 mm thick") && !note.warning, "{note:?}");
-        }
+        assert!(stands_off(got.offset, drop.abs(), 8.0), "{drop}: {:?}", got.offset);
         let after: Vec<_> = parts.iter().map(|b| b.try_record().unwrap().clone()).collect();
         assert_eq!(after, before);
     }
@@ -1312,25 +1308,25 @@ fn plates_not_level_are_filled_toe_to_toe_with_a_notice_past_iso_5817_level_b() 
 }
 
 /// T202: plates of different thickness (8 and 10, an I groove with a gap of 1) whose tops are 1 apart
-/// get no misalignment notice: ISO 5817 measures from the centrelines unless otherwise specified,
+/// read no misalignment: ISO 5817 measures from the centrelines unless otherwise specified,
 /// and the model specifies where they sit.
 #[test]
-fn plates_of_different_thickness_get_no_misalignment_notice() {
+fn plates_of_different_thickness_read_no_misalignment() {
     let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-0.5, -8.0), (-0.5, 0.0)]);
     let right = plate(&[(0.5, -1.0), (0.5, -11.0), (40.0, -11.0), (40.0, -1.0)]);
     let faces = [facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0])];
     let got = weld(&[left, right], &faces, &flat()).unwrap();
-    assert!(offset_notes(&got.notes()).is_empty(), "{:?}", got.notes());
+    assert_eq!(got.offset, None);
 }
 
 /// T202, Q214: square ends touching with a step between them are no groove. The arrow side's mark
 /// lies on each plate's own surface and climbs the step at 45° (its section the two strips, 6 wide
 /// in all, and the triangle the slope adds, step² / 2); the seam under the plates, whose undersides
-/// step the other way, likewise (item 24: it was dropped with no word); a notice past level B
-/// (0.6 mm on 6 mm plates).
+/// step the other way, likewise (item 24: it was dropped with no word); the step is the
+/// plates' offset.
 #[test]
 fn square_ends_touching_with_a_step_are_no_groove_their_mark_following_it() {
-    for (step, notice) in [(-0.4, false), (0.4, false), (-1.0, true)] {
+    for step in [-0.4, 0.4, -1.0_f64] {
         let left = plate(&[(-40.0, 0.0), (-40.0, -6.0), (0.0, -6.0), (0.0, 0.0)]);
         let right = plate(&[(0.0, step), (0.0, step - 6.0), (40.0, step - 6.0), (40.0, step)]);
         let faces = [facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0])];
@@ -1353,11 +1349,7 @@ fn square_ends_touching_with_a_step_are_no_groove_their_mark_following_it() {
         assert!((lo[1] - step.min(0.0)).abs() < 1e-6 && (hi[1] - (step.max(0.0) + MARK_HEIGHT)).abs() < 1e-6, "{step}: {lo:?} {hi:?}");
         let (lo, hi) = bounds(&below);
         assert!((lo[1] - (step.min(0.0) - 6.0 - MARK_HEIGHT)).abs() < 1e-6 && (hi[1] - (step.max(0.0) - 6.0)).abs() < 1e-6, "{step}: {lo:?} {hi:?}");
-        let offset = offset_notes(&no.notes);
-        assert_eq!(offset.len(), usize::from(notice), "{step}: {:?}", no.notes);
-        if let Some(note) = offset.first() {
-            assert!(note.text.contains("offset by 1.00 mm") && note.text.contains("0.60 mm for plates 6.00 mm thick"), "{note:?}");
-        }
+        assert!(stands_off(no.offset, step.abs(), 6.0), "{step}: {:?}", no.offset);
     }
 }
 
@@ -1505,7 +1497,7 @@ fn drafted_area(a: f64, z: f64) -> f64 {
     8.0 + 49.0 * t + (1.0 / a.det_cos() - 1.0) * wall + 8.0 * z * a.det_tan()
 }
 
-/// T203, Q223: a right plate whose bevel drifts 1.2 mm over the 120 (within the 1.6 mm of [`DRIFT`]) is
+/// T203, Q223: a right plate whose bevel drifts 1.2 mm over the 120 (within the 2 mm of [`DRIFT`]) is
 /// followed from end to end with no notice: the middle section's area times 120, out to the far end's toe.
 #[test]
 fn a_wall_drawn_with_a_draft_within_the_tolerance_is_followed_with_no_notice() {
@@ -1552,13 +1544,13 @@ fn plates_that_taper_in_thickness_are_welded_from_end_to_end_w025taper() {
     assert!(note.contains("drifts 4.00 mm") && !note.contains("root gap"), "{note}");
 }
 
-/// W25: a bevel whose angle opens from 25° to 35° along the joint, no plane, beside a square end, the gap 2 and
+/// W25: a bevel whose angle opens from 25° to 40° along the joint, no plane, beside a square end, the gap 2 and
 /// the plates 8 thick: 8 x 2 + 32 tan of the angle, and the tangent runs evenly along the ruled face, so
-/// (16 + 16 (tan 25° + tan 35°)) x 120 = 4159.7 mm³. The toe moves 8 (tan 35° - tan 25°) = 1.87 mm.
+/// (16 + 16 (tan 25° + tan 40°)) x 120 = 4426.4 mm³. The toe moves 8 (tan 40° - tan 25°) = 2.98 mm.
 #[test]
 fn a_bevel_whose_angle_changes_along_the_joint_is_followed_w025twist() {
     let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-1.0, -8.0), (-1.0, 0.0)]);
-    let [near, far] = [25.0_f64, 35.0].map(|angle| angle.to_radians().det_tan());
+    let [near, far] = [25.0_f64, 40.0].map(|angle| angle.to_radians().det_tan());
     let end = |z: f64, t: f64| {
         let corners = [(1.0, -8.0), (40.0, -8.0), (40.0, 0.0), (1.0 + 8.0 * t, 0.0)].map(|(x, y)| Vec2::new(x, y));
         (Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY }, Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() })
@@ -1571,22 +1563,22 @@ fn a_bevel_whose_angle_changes_along_the_joint_is_followed_w025twist() {
     let (volume, note) = followed(&[left, right], &faces, up);
     let want = 120.0 * (16.0 + 16.0 * (near + far));
     assert!((volume - want).abs() <= 1e-4 * want, "{volume} != {want}");
-    assert!(note.contains("drifts 1.87 mm") && !note.contains("root gap"), "{note}");
+    assert!(note.contains("drifts 2.98 mm") && !note.contains("root gap"), "{note}");
 }
 
 /// Q269: a V with a root face 1 on plates 8 thick, both cut at a slant along their edges so that the gap
-/// opens from 2 to 6: four drifting faces. Its section is 8 g + 49 tan 30°, the gap 4 half way:
-/// (8 x 4 + 49 tan 30°) x 120 = 7234.8 mm³.
+/// opens from 2 to 7: four drifting faces. Its section is 8 g + 49 tan 30°, the gap 4.5 half way:
+/// (8 x 4.5 + 49 tan 30°) x 120 = 7714.8 mm³.
 #[test]
 fn a_v_between_two_plates_cut_at_a_slant_is_welded_from_end_to_end_w025splay() {
     use solidcraft_geom::PlaneGeom;
     let t = 30.0_f64.to_radians().det_tan();
-    // the plate on the side `s` of x = 0: past its root face, x = s (1 + z / 60), and its bevel, 7 tan 30°
+    // the plate on the side `s` of x = 0: past its root face, x = s (1 + z / 48), and its bevel, 7 tan 30°
     // farther at the top
     let plate = |s: f64| {
         let (lo, hi) = if s > 0.0 { (0.0, 40.0) } else { (-40.0, 0.0) };
         let block = plate(&[(lo, 0.0), (lo, -8.0), (hi, -8.0), (hi, 0.0)]);
-        let ways = [[s, 0.0, -1.0 / 60.0], [s, -t, -1.0 / 60.0]];
+        let ways = [[s, 0.0, -1.0 / 48.0], [s, -t, -1.0 / 48.0]];
         let mut kept = block;
         for n in ways {
             let across = Plane::from_normal(Vec3::new(s, -7.0, 0.0), Vec3::new(n[0], n[1], n[2])).unwrap();
@@ -1600,9 +1592,9 @@ fn a_v_between_two_plates_cut_at_a_slant_is_welded_from_end_to_end_w025splay() {
     let ((left, lf), (right, rf)) = (plate(-1.0), plate(1.0));
     let up = [facing(&left, UP)[0], facing(&right, UP)[0]];
     let (volume, note) = followed(&[left, right], &[lf, rf], up);
-    let want = 120.0 * (32.0 + 49.0 * t);
+    let want = 120.0 * (36.0 + 49.0 * t);
     assert!((volume - want).abs() <= 1e-4 * want, "{volume} != {want}");
-    assert!(note.contains("drifts 2.00 mm") && note.contains("(root gap 2.00 to 6.00 mm)"), "{note}");
+    assert!(note.contains("drifts 2.50 mm") && note.contains("(root gap 2.00 to 7.00 mm)"), "{note}");
 }
 
 /// T203, Q215: a bevel drifting 4 mm over the 120, past [`DRIFT`]: the weld is lofted between the
@@ -1615,8 +1607,7 @@ fn a_wall_drifting_past_the_tolerance_is_lofted_end_to_end_with_a_notice() {
     let (right, rf) = drafted_right(a);
     let got = weld(&[left, right], &[lf, rf.clone()], &flat()).unwrap();
     let notes = got.notes();
-    assert!(notes.iter().any(|n| n.text.contains("of the Right part drifts 4.00 mm") && !n.warning), "{notes:?}");
-    assert!(rf.iter().any(|f| notes.iter().any(|n| n.text.starts_with(&format!("face {f} ")))), "{notes:?}");
+    assert!(notes.iter().any(|n| n.text.starts_with("the second part: one of its faces at the groove drifts 4.00 mm") && !n.warning), "{notes:?}");
     let volume = got.body.volume_at(1e-9).unwrap();
     let want = 120.0 * drafted_area(a, 60.0);
     assert!((volume - want).abs() <= 1e-4 * want, "{volume} != {want}");

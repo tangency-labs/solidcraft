@@ -204,6 +204,21 @@ fn alike([p, q, g]: &[Carried; 3]) -> bool {
     square(p, q) && square(q, g) && square(g, p)
 }
 
+/// The middle of the ball between the three bends `arms` on its outside, and the way out there. `None` where they are not
+/// [`alike`]: they come to a point.
+pub(super) fn ball_middle(body: &Body, edges: &Edges, [p, q, g]: [&Arm; 3]) -> Option<(P3, P3)> {
+    let pair = |b| carried(body, edges, [p, b]).filter(|(_, turned, _)| *turned == Turned::In);
+    let (([a, b], ..), ([_, c], ..)) = (pair(q)?, pair(g)?);
+    let bends = [a, b, c];
+    if !alike(&bends) {
+        return None;
+    }
+    // (where the three axes meet, as [`with_ball`] has it)
+    let centre = vadd(p.origin, vscale(p.w, bends[0].crossing - dot(p.origin, p.w)));
+    let way = vunit(vadd(vadd(p.w, q.w), g.w))?;
+    Some((vadd(centre, vscale(way, p.radii[1])), way))
+}
+
 /// Three bends that are [`alike`]: each carried on to where the other two start, and the eighth of a ball
 /// between them, as a fillet round a box's corner has it. `None` where the kernel refuses it.
 pub(super) fn rounded(bends: &[Carried; 3]) -> Option<Body> {

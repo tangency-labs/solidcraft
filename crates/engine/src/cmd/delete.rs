@@ -737,6 +737,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         sub(s, "solid.remove", json!({ "bodies": chunk }))?;
         done = true;
     }
+    // The feet of a deleted placement leave the weld of its weld-on part, once all are gone.
+    let welded = if placements.is_empty() && keys(p, "components").is_empty() { Vec::new() } else { super::weld_on::keep::welded(s) };
     // An occurrence goes alone while its component has others; the last one takes the component.
     let mut components: Vec<u64> = Vec::new();
     for (id, component) in placements {
@@ -783,6 +785,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         joints.extend(joints_before.into_iter().filter(|id| !left.contains(id)));
         done = true;
     }
+    super::weld_on::keep::refit(s, welded)?;
     for (k, id) in images {
         let canvas = id.and_then(|id| s.doc.canvases.iter().find(|c| c.id == id));
         if id.is_some() && canvas.is_none() {

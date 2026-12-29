@@ -216,8 +216,8 @@ pub(super) fn spot_looks(ui: &mut Ui, labels: &[&str], selected: &mut usize, off
 
 /// A weld symbol's reference line, drawn between the two sides' fields: the arrow at its left end,
 /// down to the joint, the tail's fork at its right, and the identification line dashed below or
-/// above it (`dashed_below`).
-pub(super) fn reference_line(ui: &mut Ui, dashed_below: Option<bool>) {
+/// above it (`dashed_below`). A standard may draw half an arrowhead (`half_arrow`) and no `tail`.
+pub(super) fn reference_line(ui: &mut Ui, dashed_below: Option<bool>, half_arrow: bool, tail: bool) {
     let t = &Tokens::get();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 2.0), Sense::hover());
     if rect.width() <= t.space_24 * 4.0 {
@@ -233,9 +233,10 @@ pub(super) fn reference_line(ui: &mut Ui, dashed_below: Option<bool>) {
     painter.line_segment([pos2(left, y), tip], stroke);
     let back = vec2(left - tip.x, y - tip.y).normalized() * t.space_8;
     let across = vec2(-back.y, back.x) * 0.4;
-    painter.add(egui::Shape::convex_polygon(vec![tip, tip + back + across, tip + back - across], t.form_ink, egui::Stroke::NONE));
-    // the tail
-    for up in [-1.0, 1.0] {
+    let behind = if half_arrow { egui::Vec2::ZERO } else { across };
+    painter.add(egui::Shape::convex_polygon(vec![tip, tip + back + across, tip + back - behind], t.form_ink, egui::Stroke::NONE));
+    // the tail, where the standard has one
+    for up in [-1.0, 1.0].into_iter().filter(|_| tail) {
         painter.line_segment([pos2(right, y), pos2(right + t.space_12, y + up * t.space_8)], stroke);
     }
     if let Some(below) = dashed_below {

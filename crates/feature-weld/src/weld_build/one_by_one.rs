@@ -3,11 +3,10 @@
 //! its own. Here each is built as if it were picked alone, and the beads are put together; the caller cuts
 //! them at the parts and joins those that cross.
 
-use super::lying;
 use super::{
-    BuiltWeld, MOST_JOINTS_ALONE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, as_face_picks, boxes_beyond, build_any, corners, cross,
-    distance_within, faces_meet, fillet_joints, gapped, in_plain_words, joint_faces, joint_picks, openings, other_kinds, picked, planes_fillet, vunit,
-    walls,
+    BuiltWeld, MOST_JOINTS_ALONE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, WeldTask, arr, as_face_picks, beads_added, boxes_beyond,
+    build_any, corners, cross, distance_within, faces_meet, fillet_joints, gapped, in_plain_words, joint_faces, joint_picks, lengths, lying,
+    openings, other_kinds, picked, planes_fillet, vunit, walls,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, FilletRefusal};
@@ -114,6 +113,140 @@ pub(super) fn mended(
         built.notices.push(WeldNotice::PicksSkipped { count: left_out });
     }
     Ok((built, start))
+}
+
+/// The fillet `s` on joints along round parts picked with others whose builder drops them ([`lying::split`]): the others as one
+/// weld, each round part's joints as another, each with the From/To and lengths of `s` along its own joints. `None` for every
+/// other weld. What does not build is told with its reason, and refused where nothing does.
+pub(super) fn beside_rounds(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    task: Option<&WeldTask>,
+    curved: bool,
+) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+    let (rest, rounds) = lying::split(s, parts)?;
+    let count = picked(&rest, "line", parts).map_or(1, |line| fillet_joints(&line, parts).0.len());
+    let in_lengths = s.extent.is_some() || s.spans.is_some();
+    let lay = |one: &WeldSettings, task: Option<&WeldTask>| {
+        if in_lengths { lengths::build(one, parts, task, curved) } else { mended(build_any(one, parts, task, curved), one, parts, curved) }
+    };
+    let (mut built, mut start, refused) = match lay(&rest, task) {
+        Ok((built, start)) => (built, start, None),
+        Err(why) => (BuiltWeld { bodies: Vec::new(), notices: Vec::new() }, None, Some(why)),
+    };
+    let (mut paths, mut closed) = paths_told(&built);
+    let mut bare = 0;
+    for (k, one) in rounds.iter().enumerate() {
+        if lying::bare(one, parts) {
+            bare += 1;
+            continue;
+        }
+        match lay(one, None) {
+            Ok((mut more, own_start)) => {
+                more.notices.iter_mut().for_each(|n| number(n, count + k));
+                // (the start saved is the others': a round part's own is found afresh from its joint's end)
+                if !in_lengths {
+                    start = start.or(own_start);
+                }
+                let own = paths_told(&more).0;
+                closed &= own.iter().all(|length| paths.iter().any(|longest| longest >= length));
+                paths.extend(own);
+                if !built.bodies.is_empty() {
+                    gapped::one_path(&mut built, &mut more);
+                }
+                beads_added(&mut built, Ok(more), true);
+            }
+            Err(why) => built.notices.push(WeldNotice::Curved(format!("a joint along a round part is not welded: {}", in_plain_words(&why)))),
+        }
+    }
+    if let Some(why) = refused {
+        if built.bodies.is_empty() {
+            return Some(Err(why));
+        }
+        built.notices.push(WeldNotice::Curved(format!("a joint picked is not welded: {}", in_plain_words(&why))));
+    }
+    if bare > 0 {
+        built.notices.push(WeldNotice::JointsTooNarrow { count: bare, fits: Some(0.0) });
+    }
+    // (lengths are counted anew on each path, which the Weld panel goes by)
+    if in_lengths && paths.len() > 1 {
+        built.notices.retain(|n| !matches!(n, WeldNotice::JointPaths { .. }));
+        if let Some(at) = built.notices.iter().position(|n| matches!(n, WeldNotice::PathLength { .. })) {
+            built.notices.insert(at + 1, WeldNotice::JointPaths { lengths: paths, closed });
+        }
+    }
+    Some(Ok((built, start)))
+}
+
+/// The fillet `s` on `runs` straight joints apart, which its From and To limits cut each at a number of its own: each laid as if it
+/// were picked alone by `lay`, which measures the limits on it, and the start of the first. The panel's arrows, the From/To saved
+/// and the symbol are the first one's: told where another is not as long. `None` for another weld, where two of its
+/// joints make one run, and where one of the runs is not laid between them.
+// shortcut: fillets only; a groove or edge weld on several joints is one weld a joint when it is made (w495)
+pub(super) fn between_limits(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    runs: usize,
+    lay: &dyn Fn(&WeldSettings) -> Result<(BuiltWeld, Option<WeldPick>)>,
+) -> Option<(BuiltWeld, Option<WeldPick>)> {
+    if s.weld_type != "fillet" || s.all_around || s.stretch.is_some() {
+        return None;
+    }
+    let (joints, unread) = each(s, parts)?;
+    if unread > 0 || joints.len() != runs {
+        return None;
+    }
+    let mut made = Vec::new();
+    for (k, joint) in joints.into_iter().enumerate() {
+        let mut one = joint?;
+        // (the start saved is on the first one's end)
+        if k > 0 {
+            one.picks.remove("start");
+        }
+        let (mut built, start) = lay(&one).ok()?;
+        let measured = super::measured(&built.notices)?;
+        built.notices.iter_mut().for_each(|n| number(n, k));
+        made.push((built, start, measured[1]));
+    }
+    let long: Vec<f64> = made.iter().map(|(.., long)| *long).collect();
+    let mut made = made.into_iter();
+    let (mut built, start, first) = made.next()?;
+    let mut paths = paths_told(&built).0;
+    for (mut more, ..) in made {
+        paths.extend(paths_told(&more).0);
+        gapped::one_path(&mut built, &mut more);
+        more.notices.retain(|n| !matches!(n, WeldNotice::Limited { .. } | WeldNotice::JointPaths { .. }));
+        built.bodies.extend(more.bodies);
+        built.notices.extend(more.notices);
+    }
+    if let Some(at) = built.notices.iter().position(|n| matches!(n, WeldNotice::PathLength { .. })) {
+        built.notices.insert(at + 1, WeldNotice::JointPaths { lengths: paths, closed: false });
+    }
+    if long.iter().any(|other| (other - first).abs() > TOUCH) {
+        let long: Vec<String> = long.iter().map(|long| format!("{long:.1}")).collect();
+        built.notices.push(WeldNotice::Curved(format!(
+            "Between the From and To picks the runs of this weld are {} mm long. The symbol gives the first one's length: make a weld of each run \
+             for a symbol of its own.",
+            long.join(", ")
+        )));
+    }
+    Some((built, start))
+}
+
+/// The length of each path that `built` tells its From/To and lengths run along, and whether the longest is told as closed.
+fn paths_told(built: &BuiltWeld) -> (Vec<f64>, bool) {
+    let several =
+        built.notices.iter().find_map(|n| if let WeldNotice::JointPaths { lengths, closed } = n { Some((lengths.clone(), *closed)) } else { None });
+    several.unwrap_or_else(|| {
+        let one = built.notices.iter().find_map(|n| if let WeldNotice::PathLength { length } = n { Some(*length) } else { None });
+        let ring = |points: &[(f64, [f64; 3])]| matches!(points, [(_, first), .., (_, last)] if (0..3).all(|k| (first[k] - last[k]).abs() <= TOUCH));
+        let closed = |n: &WeldNotice| match n {
+            WeldNotice::PathCloses => true,
+            WeldNotice::PathCourse { points } => ring(points),
+            _ => false,
+        };
+        (one.into_iter().collect(), built.notices.iter().any(closed))
+    })
 }
 
 /// The fillet `s` on flat faces picked two and two, each two of a pair of parts that touch, their corner lying off

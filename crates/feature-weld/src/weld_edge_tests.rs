@@ -282,10 +282,15 @@ fn bad_input_is_refused() {
 /// The weld along the seam between plates at x 0..3 and 3..6 (ends at z 0 and `second`), and the
 /// plates, compared before and after.
 fn on_two(second: f64, gap: f64, face: Option<EdgeFace>) -> Result<Edge> {
+    on_two_by(second, gap, face, &WeldSettings::default())
+}
+
+/// [`on_two`] of a weld with these settings.
+fn on_two_by(second: f64, gap: f64, face: Option<EdgeFace>, settings: &WeldSettings) -> Result<Edge> {
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0 + gap, 6.0 + gap, second));
     let (ra, rb) = (a.try_record().unwrap().clone(), b.try_record().unwrap().clone());
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5 + gap, 15.0) }];
-    let got = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], face, &WeldSettings::default(), Level::C);
+    let got = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], face, settings, Level::C);
     assert_eq!(a.try_record().unwrap(), &ra, "plate 1 changed");
     assert_eq!(b.try_record().unwrap(), &rb, "plate 2 changed");
     got
@@ -299,6 +304,31 @@ fn the_weld_on_two_plates_spans_the_stack_at_a_quarter_of_its_width() {
     assert!(e.notices.is_empty(), "{:?}", e.notices);
     let bb = e.body.exact_bounds().unwrap();
     assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 6.0).abs() < 1e-6, "toes at x 0 and 6: {bb:?}");
+}
+
+/// W639: `s` is the weld metal thickness in all, from the face to the bottom of the penetration (ISO 2553:2019 Table 6
+/// No. 7). Two 3 mm plates, 6 wide in all and 30 long, `s` 3: under a convex cap 1.5 high lie 1.5 more, 6 x 1.5 x 30 =
+/// 270 mm3; under the flush mark of 0.2, 2.8; under a face dipping 1, 0.2 thick in its middle, 2.8 too. `s` 1 under the
+/// cap 1.5 high leaves nothing in the plates, and is told.
+#[test]
+fn an_edge_weld_s_thickness_is_its_face_and_its_depth_together_w639() {
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
+    let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5, 15.0) }];
+    let laid = |face: EdgeFace, s: Option<f64>| {
+        let settings = WeldSettings { size: s.map(|s| ("s".to_owned(), s)).into_iter().collect(), ..WeldSettings::default() };
+        edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], Some(face), &settings, Level::C).unwrap()
+    };
+    let convex = EdgeFace::Convex { height: 1.5 };
+    for (what, face, depth) in [("convex", convex, 1.5), ("flush", EdgeFace::Flush, 2.8), ("concave", EdgeFace::Concave { depth: 1.0 }, 2.8)] {
+        let deep = laid(face, Some(3.0));
+        check(&deep.body, what);
+        close(volume(&deep.body) - volume(&laid(face, None).body), 6.0 * depth * 30.0, 1e-6, what);
+        assert!((deep.body.exact_bounds().unwrap().min.z + depth).abs() < 1e-6 && deep.notices.is_empty(), "{what}: {:?}", deep.notices);
+    }
+    assert!(laid(EdgeFace::Convex { height: 1.0 }, Some(1.2)).notices.is_empty(), "0.2 left is drawn");
+    let shallow = laid(convex, Some(1.0));
+    close(volume(&shallow.body), volume(&laid(convex, None).body), 1e-9, "nothing in the plates");
+    assert!(matches!(shallow.notices[..], [EdgeNotice::Shallow { asked, height }] if asked == 1.0 && height == 1.5), "{:?}", shallow.notices);
 }
 
 #[test]
@@ -567,6 +597,37 @@ fn a_gap_is_bridged_with_a_notice_and_refused_past_the_cap() {
     let wide = on_two(0.0, 3.0, Some(EdgeFace::Flush));
     assert!(matches!(wide, Err(EdgeRefusal::GapTooWide { fits, .. }) if (fits - 2.25).abs() < 1e-9), "{:?}", wide.map(|e| e.notices));
     assert!(matches!(on_two(0.0, 2.0, Some(EdgeFace::Convex { height: 1.0 })), Err(EdgeRefusal::GapTooWide { .. })));
+}
+
+/// W645: plates 3 thick, 0.5 apart: told past 10 % of 3 = 0.3. With an own value of 0.6 it is not, with 0.4 it is. An
+/// own value of 10 lets no cap 1 high bridge a gap of 2, nor a flat one, which fills 6 / 4 = 1.5, a step of 2.
+/// Nor does an own drift let a joint move out from under the cap.
+#[test]
+fn an_own_value_silences_a_gap_the_cap_fills_and_no_other_w645() {
+    let own = |key: &str, value: f64| WeldSettings { tolerances: [(key.to_owned(), value)].into(), ..Default::default() };
+    assert!(on_two_by(0.0, 0.5, None, &own("gap", 0.6)).unwrap().notices.is_empty());
+    assert!(matches!(on_two_by(0.0, 0.5, None, &own("gap", 0.4)).unwrap().notices[..], [EdgeNotice::Gap { .. }]));
+    let cap = Some(EdgeFace::Convex { height: 1.0 });
+    let wide = on_two_by(0.0, 2.0, cap, &own("gap", 10.0));
+    assert!(matches!(wide, Err(EdgeRefusal::GapTooWide { .. })), "{:?}", wide.map(|e| e.notices));
+    // (as wide as the cap is high: nor that)
+    let level = on_two_by(0.0, 1.0, cap, &own("gap", 10.0));
+    assert!(!matches!(&level, Ok(edge) if edge.notices.is_empty()), "nothing told");
+    let apart = on_two_by(-2.0, 0.0, Some(EdgeFace::Flush), &own("misalignment", 10.0));
+    assert!(matches!(apart, Err(EdgeRefusal::EndsApart { .. })), "{:?}", apart.map(|e| e.notices));
+    // the joint moves 2, from x 3 to x 5: over half a cap 2 wide, which it leaves, not half of one 5 wide
+    let prism = |corners: [[f64; 2]; 4]| {
+        let ring: Vec<[f64; 3]> = corners.iter().map(|&[x, y]| [x, y, -15.0]).collect();
+        profiles::extrude_curves(&closed(&ring), [0.0, 0.0, 1.0], 15.0, true).unwrap()
+    };
+    let (a, b) = (prism([[0.0, 0.0], [3.0, 0.0], [5.0, 30.0], [0.0, 30.0]]), prism([[3.0, 0.0], [8.0, 0.0], [8.0, 30.0], [5.0, 30.0]]));
+    let plates = [EdgePlate { body: &a, end: end(&a, 1.0, 15.0) }, EdgePlate { body: &b, end: end(&b, 7.0, 15.0) }];
+    let moved = |width: f64| {
+        let asked = EdgeAsked { width: Some(width), ..EdgeAsked::default() };
+        edge_weld_on_as(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], &asked, &own("drift", 10.0), Level::C)
+    };
+    assert!(matches!(moved(2.0), Err(EdgeRefusal::JointMoves { by, .. }) if (by - 2.0).abs() < 1e-6));
+    assert!(moved(5.0).unwrap().notices.is_empty());
 }
 
 #[test]

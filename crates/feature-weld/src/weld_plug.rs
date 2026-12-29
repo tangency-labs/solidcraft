@@ -77,7 +77,7 @@ mod floors;
 mod held;
 mod standing;
 
-pub(crate) use floors::floors_under;
+pub(crate) use floors::{floors_under, open_beside};
 pub(crate) use standing::{inner_point, open_room, opening, walled_by};
 
 pub use curved::{CurvedOpening, openings as curved_openings};
@@ -92,7 +92,7 @@ pub enum PlugRefusal {
     /// onto a planar face facing the part below: no hole's face, the hole's own top or bottom
     /// face, or a hole that reaches the part's sides (a top that is not flat and square to the weld
     /// included).
-    #[error("no hole at the pick (face {face}): click the hole's wall or rim, the plate round it, or the part below through it")]
+    #[error("no hole at the pick: click the hole's wall or rim, the plate round it, or the part below through it")]
     NotAHole {
         /// The picked face.
         face: usize,
@@ -101,20 +101,21 @@ pub enum PlugRefusal {
     /// from below).
     #[error("the hole has no single flat top face square to the weld")]
     NoTopFace,
-    /// The floor, record face `face` of the part below, is not flat and square to the way down.
-    #[error("the floor under the hole, face {face} of the part below, is not flat and square to the weld")]
+    /// The floor, record face `face` of the part below, is not flat, or it is tilted and does not reach
+    /// under the whole hole.
+    #[error("the part below is not flat under the hole, or is tilted and does not reach under the whole hole")]
     FloorNotFlat { face: usize },
     /// The floor, record face `face` of the part below, does not hold the whole hole: one of its
     /// edges runs under the hole, or it has a hole of its own there.
-    #[error("the floor under the hole, face {face} of the part below, does not reach under the whole hole")]
+    #[error("the part below does not reach under the whole hole")]
     FloorShort { face: usize },
     /// The kernel found no closest points between the floor's edges, on record face `face` of the
     /// part below, and the hole's loop, so the floor could not be checked.
-    #[error("the floor under the hole, face {face} of the part below, could not be measured against the hole")]
+    #[error("the part below could not be measured against the hole")]
     FloorUnmeasured { face: usize },
     /// The line down from the hole starts inside the part below: the parts overlap there. Record
     /// face `face` of the part below is the first face it meets, facing down.
-    #[error("the part below reaches into the top part under the hole (face {face} of the part below)")]
+    #[error("the part below reaches into the top part under the hole")]
     PartsOverlap { face: usize },
     /// A partial depth reaches `max` or past it, or a concave face's leaves less than [`FLUSH_MARK`]
     /// of weld under it there.
@@ -222,6 +223,8 @@ pub struct Plug {
     /// How far the part below lies from the top part under the hole, when more than the zone
     /// tolerance: the gap is not filled, and the weld tool says so.
     pub gap: Option<f64>,
+    /// How far the part below is tilted under the hole, in degrees; 0 where it is square to it.
+    pub tilt: f64,
 }
 
 fn v3(p: [f64; 3]) -> Vec3 {
@@ -338,7 +341,7 @@ pub(crate) fn plug_among(top: &Body, below: &Body, others: &[&Body], wall: usize
             if held::floor_reaches(&body, below, h.hole.up)? {
                 return Err(PlugRefusal::Held);
             }
-            return Ok(Plug { body, gap: (h.gap > tol).then_some(h.gap) });
+            return Ok(Plug { body, gap: (h.gap > tol).then_some(h.gap), tilt: 0.0 });
         }
     };
     // (a part standing in the hole is no floor: the fill goes through the plate, the clearance round it: F12 ruling,
@@ -347,11 +350,11 @@ pub(crate) fn plug_among(top: &Body, below: &Body, others: &[&Body], wall: usize
         let hole = standing::off_its_base(top, below, hole, others, tol);
         let stand: Vec<&Body> = std::iter::once(below).chain(others.iter().copied()).collect();
         let body = filled(top, &hole, style, tol, |room| left_round(room, &stand, &hole, tol))?;
-        return Ok(Plug { body, gap: None });
+        return Ok(Plug { body, gap: None, tilt: 0.0 });
     }
-    let gap = floor_under(top, below, &hole, tol)?;
+    let (gap, tilt) = floor_under(top, below, &hole, tol)?;
     let body = filled_among([top, below], hole, others, wall, style, tol, Ok)?;
-    Ok(Plug { body, gap: (gap > tol).then_some(gap) })
+    Ok(Plug { body, gap: (gap > tol).then_some(gap), tilt })
 }
 
 /// [`plug_weld`] where the floor does not reach under the whole hole (W130): the hole filled
@@ -367,12 +370,17 @@ pub fn plug_on_floor(top: &Body, below: &Body, others: &[&Body], wall: usize, st
     if hole.room.is_some() {
         return plug_among(top, below, others, wall, style);
     }
-    let (floor, gap) = floor_at(below, &hole, tol)?;
+    let (floor, gap, tilt) = floor_at(top, below, &hole, tol)?;
+    // shortcut: a tilted floor that is short as well is refused; cut the fill by its outline seen
+    // along the hole if a model asks for it
+    if tilt > 0.0 {
+        return Err(PlugRefusal::FloorNotFlat { face: floor });
+    }
     // up past the plate's top, however thick it is
     let height = gap + reach_of(top)?;
     let up = hole.up;
     let body = filled_among([top, below], hole, others, wall, style, tol, |whole| over_floor(whole, below, floor, up, height))?;
-    Ok(Plug { body, gap: (gap > tol).then_some(gap) })
+    Ok(Plug { body, gap: (gap > tol).then_some(gap), tilt })
 }
 
 /// The hole of `top` filled from end to end over a part `below` that lies apart from it, whatever
@@ -388,11 +396,11 @@ pub fn fill_over_gap(top: &Body, below: &Body, others: &[&Body], wall: usize, st
     if hole.room.is_some() {
         return plug_among(top, below, others, wall, style).map(Some);
     }
-    let (_, gap) = floor_at(below, &hole, tol)?;
+    let (_, gap, tilt) = floor_at(top, below, &hole, tol)?;
     if gap <= tol {
         return Ok(None);
     }
-    Ok(Some(Plug { body: filled_among([top, below], hole, others, wall, style, tol, Ok)?, gap: Some(gap) }))
+    Ok(Some(Plug { body: filled_among([top, below], hole, others, wall, style, tol, Ok)?, gap: Some(gap), tilt }))
 }
 
 /// The weld that fills the through hole of `part` whose record face `wall` is given shut, no part
@@ -695,12 +703,22 @@ fn hole_size(part: &Body, hole: &Hole) -> Option<(f64, f64, Option<f64>)> {
     Some((hole.thickness, width, Some(length)))
 }
 
-/// How wide the hole of `top` with face `wall` is where it meets `below` (the faying surface), and whether it is
-/// a slot, not round: what a plug weld's symbol gives (ISO 2553:2019 5.6, 5.7). None where a part stands in the
-/// hole, in a curved plate, and for a hole that cannot be read.
-pub fn faying_width(top: &Body, below: &Body, wall: usize) -> Option<(f64, bool)> {
+/// How wide the hole of `top` with face `wall` is where it meets `below` (the faying surface), whether it is
+/// a slot, not round, and how long a slot is from end to end: what a plug weld's symbol gives (ISO 2553:2019 5.6,
+/// 5.7; JIS Z 3021:2016 5.7). None where a part stands in the hole, in a curved plate, and for a hole that cannot
+/// be read.
+pub fn faying_width(top: &Body, below: &Body, wall: usize) -> Option<(f64, bool, Option<f64>)> {
     let hole = find_hole(top, below, wall, profiles::zone_tolerance().ok()?).ok().filter(|hole| hole.room.is_none())?;
-    hole_size(top, &hole).map(|(_, width, length)| (width, length.is_some()))
+    hole_size(top, &hole).map(|(_, width, length)| (width, length.is_some(), length))
+}
+
+/// Where the round hole of `top` with face `wall` meets `below`: the middle of its rim there, the way up out of it, and its
+/// diameter. None where [`faying_width`] has none, and for a slot.
+pub(crate) fn round_mouth(top: &Body, below: &Body, wall: usize) -> Option<([f64; 3], [f64; 3], f64)> {
+    let hole = find_hole(top, below, wall, profiles::zone_tolerance().ok()?).ok().filter(|hole| hole.room.is_none())?;
+    let rim = round_loop(top, &hole.bottom_loop).ok()??;
+    let first = rim.first()?;
+    Some((first.center.into(), hole.up, 2.0 * first.radius))
 }
 
 /// How the hole of `part` with face `wall` is past what the standard allows a plug or slot weld, in words
@@ -1157,27 +1175,40 @@ fn over_floor(fill: Body, b: &Body, floor: usize, up: [f64; 3], height: f64) -> 
     Ok(kept)
 }
 
-/// The floor under the hole, a record face of `b` flat, square and facing up, and the gap down to it.
-fn floor_at(b: &Body, hole: &Hole, tol: f64) -> Result<(usize, f64)> {
+/// The floor under the hole, a record face of `b` flat and facing up, the gap down to it from the
+/// hole of `t`, and how many degrees it is off square to the hole's way: tilted, the gap is the one at the
+/// hole's middle, the hole is filled down to its own rim as over any gap, and the weld tool says so (W30).
+fn floor_at(t: &Body, b: &Body, hole: &Hole, tol: f64) -> Result<(usize, f64, f64)> {
     let first = hits_below(b, hole.at, hole.up, tol)?;
     let Some(hit) = first.first() else {
         return Err(PlugRefusal::NotAHole { face: hole.bottom });
     };
     let (floor, gap) = (hit.face, hit.distance);
-    if b.face_square_level(floor, v3(hole.up), v3(hole.at))?.is_none() {
+    let Some(n) = b.face_plane_normal(floor)? else {
         return Err(PlugRefusal::FloorNotFlat { face: floor });
-    }
+    };
     // a floor facing down: the line started inside the part below (brett19 on #22646)
-    let faces_up = b.face_plane_normal(floor)?.is_some_and(|n| n.value.iter().zip(hole.up).map(|(a, u)| a * u).sum::<f64>() > 0.0);
-    if !faces_up {
+    let along = affine::distance_along([0.0; 3], hole.up, n.value);
+    if along <= 0.0 {
         return Err(PlugRefusal::PartsOverlap { face: floor });
     }
-    Ok((floor, gap))
+    if b.face_square_level(floor, v3(hole.up), v3(hole.at))?.is_some() {
+        return Ok((floor, gap, 0.0));
+    }
+    let bounds = profiles::planar_faces(&curves(t, &hole.bottom_loop)?)?.exact_bounds()?;
+    let (lo, hi): ([f64; 3], [f64; 3]) = (bounds.min.into(), bounds.max.into());
+    let middle = std::array::from_fn(|i| f64::midpoint(lo[i], hi[i]));
+    let under = hits_below(b, middle, hole.up, tol)?.into_iter().find(|hit| hit.face == floor);
+    let Some(under) = under else { return Err(PlugRefusal::FloorShort { face: floor }) };
+    Ok((floor, under.distance, along.min(1.0).det_acos().to_degrees()))
 }
 
-/// The gap under the hole, once the floor is found ([`floor_at`]) and holds the whole bottom loop.
-fn floor_under(t: &Body, b: &Body, hole: &Hole, tol: f64) -> Result<f64> {
-    let (floor, gap) = floor_at(b, hole, tol)?;
+/// The gap under the hole and the floor's tilt, once the floor is found ([`floor_at`]) and holds the
+/// whole bottom loop.
+fn floor_under(t: &Body, b: &Body, hole: &Hole, tol: f64) -> Result<(f64, f64)> {
+    let (floor, gap, tilt) = floor_at(t, b, hole, tol)?;
+    // (under the far side of the hole a tilted floor lies at most twice as deep as under its middle)
+    let deepest = if tilt > 0.0 { 2.0 * gap } else { gap };
     let down = hole.up.map(|v| -v);
     // no edge of the floor under the loop: none closer to it than the gap
     let rims = b.rim_edges(&[floor])?;
@@ -1185,14 +1216,14 @@ fn floor_under(t: &Body, b: &Body, hole: &Hole, tol: f64) -> Result<f64> {
         let Some(closest) = b.closest_to_edge_of(&[], &rims, t, e)? else {
             return Err(PlugRefusal::FloorUnmeasured { face: floor });
         };
-        if closest.distance <= gap + tol {
+        if closest.distance <= deepest + tol {
             return Err(PlugRefusal::FloorShort { face: floor });
         }
     }
     // no loop of the floor inside the loop: one point of each, against the loop's prism down to it.
     // The prism runs on past the floor by the top part's own size, so a floor loop at the gap lies
     // inside it, not on its end face, at any scale.
-    let prism = profiles::extrude_curves(&curves(t, &hole.bottom_loop)?, down, gap + reach_of(t)?, true)?;
+    let prism = profiles::extrude_curves(&curves(t, &hole.bottom_loop)?, down, deepest + reach_of(t)?, true)?;
     for l in face_loops(b, floor) {
         let Some(&e) = l.first() else { continue };
         let q = edge_middle(b, e)?;
@@ -1200,7 +1231,7 @@ fn floor_under(t: &Body, b: &Body, hole: &Hole, tol: f64) -> Result<f64> {
             return Err(PlugRefusal::FloorShort { face: floor });
         }
     }
-    Ok(gap)
+    Ok((gap, tilt))
 }
 
 /// A block holding everything of `fill` above `depth` along `up` from `at`: a square in the plane at

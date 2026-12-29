@@ -231,6 +231,7 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
         (app.design_properties.as_ref().is_some_and(|d| !d.edits_component()), "document.metadata"),
         (app.design_properties.as_ref().is_some_and(|d| d.edits_component()), "component.metadata"),
         (app.sketch_report.is_some(), "sketch.inspect"),
+        (app.weld_import.is_some(), crate::weld_import::COMMAND),
         (app.design_report.is_some(), "document.inspect"),
         (app.bom.is_some(), "assembly.bom"),
         (app.material_card_review.is_some(), "material.properties.validate"),
@@ -366,7 +367,8 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // let the existing placement diagnostic explain the unavailable world.
     let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
     app.docs.camera_recalled = false;
-    let r = app.run(id, params);
+    // (a program reads the answer: its command waits for no weld's bead in the queue, it builds it)
+    let r = app.run_now(id, params);
     // Update Links in a part edited in place reads the assembly around it too, as its button does.
     if r.is_ok() && is_command(Some(id), "component.update_links") && app.edit_in_place.active.is_some() {
         crate::edit_in_place::refresh(app);
@@ -1201,6 +1203,18 @@ pub(crate) fn save_reply(result: Result<Value, String>, level: Option<ParamCheck
 /// Run `run` as an agent's request: counted as the agent's, with the feature checks settled
 /// first, within its chat turn.
 fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&mut SolveApp) -> Outcome) -> Outcome {
+    // Whose a welder's certificate is goes to the app's own Assistant alone, never to an outside client, and
+    // no outside client reads the conversation after that.
+    let run = |app: &mut SolveApp| {
+        use solidcraft_engine::private_data;
+        let out = private_data::telling(req.chat_turn.is_some(), || run(app));
+        if let Some(turn) = &req.chat_turn
+            && (private_data::was_told() || private_data::reaches(&req.params.to_string()))
+        {
+            crate::agent_chat::touched_people(app, turn);
+        }
+        out
+    };
     // What a request does is an agent's action in usage statistics (`usage_stats`).
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
@@ -1634,8 +1648,9 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),
         "ui.selectOther" => wrap(crate::select_other::control(app, p)),
-        "ui.menuPick" => with(p, |q: params::MenuPick| wrap(crate::context_menu::pick(app, &q.item))),
-        "ui.rename" => with(p, |q: params::Rename| match crate::context_menu::finish_rename(app, q.text.as_deref(), q.commit) {
+        // (both answer that it is done: nothing of it waits for a weld's bead)
+        "ui.menuPick" => with(p, |q: params::MenuPick| wrap(app.at_once(|app| crate::context_menu::pick(app, &q.item)))),
+        "ui.rename" => with(p, |q: params::Rename| match app.at_once(|app| crate::context_menu::finish_rename(app, q.text.as_deref(), q.commit)) {
             Ok(()) => ok(json!({"done": true})),
             Err(e) => err(e),
         }),
@@ -2924,10 +2939,13 @@ pub(crate) fn handle_background_slot(
         let reply = match crate::agent_chat::refuses_going_back(chat, session, req) {
             Some(why) => outcome_value(err(why)),
             None => crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
-                handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
+                solidcraft_engine::private_data::telling(true, || handle_background_request(session, cam, big_operation, sketch_last_views, bg, req))
             }),
         };
         crate::agent_chat::checkpoint_taken(chat, session, req, &reply);
+        if solidcraft_engine::private_data::was_told() || solidcraft_engine::private_data::reaches(&req.params.to_string()) {
+            chat.people = true;
+        }
         chat.clear_model_changes();
         reply
     } else {

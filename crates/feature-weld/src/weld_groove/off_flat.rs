@@ -70,11 +70,8 @@ pub(super) fn as_level(picks: [&GroovePick<'_>; 2]) -> Result<bool> {
 /// What the butt weld `s` between the plates `picks` tells of plates a little off flat, past its tolerance.
 pub(crate) fn off_flat_note(s: &WeldSettings, picks: [&GroovePick<'_>; 2]) -> Option<WeldNote> {
     let OffFlat { degrees, leg } = read(picks).ok()??;
-    // (a beam weld's quality standard has a row of its own for a butt joint's angle)
-    let beam = Family::of(&s.symbol_standard) == Family::Iso && s.quality.as_deref().is_some_and(|q| q.starts_with("ISO 13919-1-"));
-    let joint = if beam { Joint::Fusion } else { Joint::Butt };
     let sizes = Sizes { l: Some(leg), ..Sizes::default() };
-    let band = s.tolerance(joint, Deviation::Tilt, sizes, crate::weld_build::level(s))?;
+    let band = s.tolerance(s.butt_tilt_joint(), Deviation::Tilt, sizes, crate::weld_build::level(s))?;
     // (half of the last figure told: never "0.75° past 0.75°")
     if degrees <= band.silent + 0.005 || degrees > PARALLEL {
         return None;

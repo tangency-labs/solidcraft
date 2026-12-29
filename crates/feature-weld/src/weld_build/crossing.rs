@@ -7,12 +7,11 @@
 //! toes run on over the bars as two closed curves, one on each, and the face spans from the one to
 //! the other. The bead is a collar with that face, less both bars.
 
-use crate::weld_fillet::{ENDS_SHORTENED, row_round};
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
 use cad_geom::about_line::arc_under;
 use cad_geom::det::DetMath;
-use cad_geom::ring_passes::{PassPlace, RingSection, length_in_half, nose, ramp, square_size};
+use cad_geom::ring_passes::{PassPlace, RingSection, length_in_half, nose, ramp, square_size, way_out_of_half};
 use cad_geom::round_toes::{RoundSkin, RunOut, rounded};
 use cad_geom::track::{self, Skin};
 use solidcraft_geom::PlaneGeom;
@@ -22,11 +21,11 @@ use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, FaceSurface, SurfSpec,
 use solidcraft_weld_curved::ROOT_STRIPS;
 
 use super::{
-    BLEND_OVERLAP, BuiltWeld, END_FIT, Picked, ROOT_GAP, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, face_surface,
-    fillet_faces, fillet_size, float_fill, lying, picked, row_of, toe_openings, toe_runs, vadd, vscale, vsub, vunit,
+    BLEND_OVERLAP, BuiltWeld, END_FIT, Picked, ROOT_GAP, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, face_surface, fillet_faces,
+    fillet_size, float_fill, lying, picked, row_of, toe_openings, toe_runs, vadd, vscale, vsub, vunit,
 };
 use crate::weld::WeldSettings;
-use crate::weld_fillet::{FilletFace, FilletSize, PlacedSection};
+use crate::weld_fillet::{ENDS_SHORTENED, FilletFace, FilletSize, PlacedSection, on_over_start, row_round};
 use crate::weld_passes::{auto_layout, check_layout, pass_limits};
 use crate::weld_tolerance::{Deviation, Joint, Sizes};
 
@@ -276,11 +275,8 @@ impl Collar<'_> {
     /// The skin of a bar, seen from the other.
     fn skin(&self, bar: usize) -> RoundSkin {
         let (_, axis, radius) = self.on.bars[bar];
-        let (crest, up) = if bar == 0 {
-            (self.on.at, self.on.out)
-        } else {
-            (vadd(self.on.at, vscale(self.on.out, self.on.gap)), vscale(self.on.out, -1.0))
-        };
+        let (crest, up) =
+            if bar == 0 { (self.on.at, self.on.out) } else { (vadd(self.on.at, vscale(self.on.out, self.on.gap)), vscale(self.on.out, -1.0)) };
         RoundSkin { crest: crest.into(), axis: axis.into(), up: up.into(), radius }
     }
 
@@ -655,6 +651,36 @@ fn half(rail: &dyn Fn(f64) -> [f64; 3], from: f64) -> EdgeSpec {
 /// other than they are wide are not joined, and the Weld panel edits the first one's lengths, as a
 /// floating weld's first path's.
 pub(super) fn fillet_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<BuiltWeld>> {
+    round_each(s, parts, None)
+}
+
+/// A fillet on both sides whose other side is a fillet of its own, round each crossing its picks name (H71): the ring is
+/// parted along the first bar, the arrow side where the click lies beside it, and each half has its own size, face and
+/// passes, and its own From/To and intermittent lengths, both from the first bar's one end. `None` for any other weld.
+pub(super) fn on_each_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<BuiltWeld>> {
+    let (arrow, other) = s.sides_apart()?;
+    if arrow.weld_type != "fillet" || other.weld_type != "fillet" {
+        return None;
+    }
+    let half = |one: WeldSettings, far: bool| {
+        // (the crossing the weld is picked at, whichever side)
+        round_each(&WeldSettings { picks: s.picks.clone(), ..one }, parts, Some(far))
+    };
+    let near = half(arrow, false)?;
+    let mut far = half(other, true)?;
+    Some(near.map(|mut built| {
+        if let Ok(far) = &mut far {
+            super::sides_in_passes(&mut built.notices, &mut far.notices);
+        }
+        let own = built.notices.len();
+        super::other_side_added(&mut built, far, false);
+        super::other_side::as_behind(built.notices.iter_mut().skip(own));
+        built
+    }))
+}
+
+/// [`fillet_round`], of the ring round each crossing all of it, or the half on the arrow side (`false`) or the other.
+fn round_each(s: &WeldSettings, parts: &[(&str, &Body)], half: Option<bool>) -> Option<Result<BuiltWeld>> {
     if s.weld_type != "fillet" {
         return None;
     }
@@ -668,13 +694,32 @@ pub(super) fn fillet_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<
         found.retain(|on| too_far(s, on).is_none());
     }
     let left = line.iter().filter(|p| !found.iter().any(|on| on.parts.contains(&p.part))).count();
-    let beads: Result<Vec<BuiltWeld>> = found.iter().map(|on| build(s, parts, on, None)).collect();
+    // (the first bar's click first)
+    let parted = |on: &Crossing, other: bool| {
+        let clicks = on.parts.iter().flat_map(|part| line.iter().filter(move |p| p.part == *part)).filter_map(|p| p.at);
+        let (at, out) = (Vec3::from(on.at), Vec3::from(on.out));
+        Plane::from_normal(at, way_out_of_half(at, out, on.bars[0].1.into(), clicks.map(Vec3::from), other)).ok_or(NOT_ROUND)
+    };
+    let one = |on: &Crossing| {
+        let half = half.map(|other| parted(on, other).map(|plane| (plane, other))).transpose()?;
+        build(s, parts, on, half.as_ref())
+    };
+    let beads: Result<Vec<BuiltWeld>> = found.iter().map(one).collect();
     Some(beads.map(|beads| {
         let mut all = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
         for (k, bead) in beads.into_iter().enumerate() {
             all.bodies.extend(bead.bodies);
             for notice in bead.notices {
-                let told = matches!(notice, WeldNotice::FilletApart(_) | WeldNotice::SizeReduced { .. } | WeldNotice::Curved(_));
+                let told = matches!(
+                    notice,
+                    WeldNotice::FilletApart(_)
+                        | WeldNotice::SizeReduced { .. }
+                        | WeldNotice::Curved(_)
+                        | WeldNotice::PenetrationNotDrawn
+                        | WeldNotice::PenetrationTooSmall { .. }
+                        | WeldNotice::PenetrationHeld { .. }
+                        | WeldNotice::PassesNotShown
+                );
                 // (each crossing's own length: the weld list adds them up)
                 let length = matches!(notice, WeldNotice::PathLength { .. });
                 if k == 0 || length || (told && !all.notices.contains(&notice)) {
@@ -685,22 +730,38 @@ pub(super) fn fillet_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<
         if left > 0 {
             all.notices.push(WeldNotice::PicksSkipped { count: left });
         }
-        all.notices.extend(not_drawn(s));
         all
     }))
 }
 
-/// What a fillet asks for that is not drawn round a crossing.
-fn not_drawn(s: &WeldSettings) -> Vec<WeldNotice> {
-    let mut told = Vec::new();
-    if super::wants_passes(s) {
-        told.push(WeldNotice::PassesNotShown);
+/// The layout of the passes the bead of `collar` is laid in, and what the user is told of it, as [`super::passes_at`] has
+/// them, its section read as between flat faces square to each other, as its legs are; `leg` the longer one asked. None for
+/// one pass.
+fn passes_laid(s: &WeldSettings, collar: &Collar, leg: f64, told: &mut Vec<WeldNotice>) -> Result<Option<(Vec<u32>, Vec<WeldNotice>)>> {
+    let mut tell = Vec::new();
+    let layout = if s.passes_shown && !s.passes.is_empty() {
+        s.passes.clone()
+    } else {
+        let limits = pass_limits(s.process.as_deref(), s.position.as_deref(), true);
+        let (high, wide, area) = square_size(collar.legs, collar.bows);
+        let size = if s.passes_vertical { (wide, high, area) } else { (high, wide, area) };
+        let Some(layout) = auto_layout(true, size.0, size.1, area, leg, limits.as_ref(), s.pass_height) else {
+            if super::more_side_by_side(s, size, Some(leg)) {
+                told.push(WeldNotice::MoreSideBySide);
+            }
+            return Ok(None);
+        };
+        if let (None, Some(l)) = (s.pass_height, limits) {
+            tell.push(WeldNotice::PassesByThemselves { passes: layout.iter().sum(), limit: l.fillet, table: l.table });
+        }
+        layout
+    };
+    check_layout(&layout)?;
+    if layout.iter().sum::<u32>() <= 1 {
+        return Ok(None);
     }
-    let shaped = |ends: &str| matches!(ends, "tapered" | "rounded");
-    if (s.extent.is_some() || s.spans.is_some()) && (shaped(&s.ends) || s.last_end.as_deref().is_some_and(shaped)) {
-        told.push(WeldNotice::LengthEndsSquare);
-    }
-    told
+    tell.push(WeldNotice::PassLayout { layout: layout.clone() });
+    Ok(Some((layout, tell)))
 }
 
 /// The refusal of a fillet at a crossing whose bars lie farther apart than it may bridge.
@@ -750,9 +811,7 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing, half: Option<
     if share < 1.0 {
         let thinner = parts[on.parts[usize::from(r2 < r1)]].0;
         told.push(WeldNotice::SizeReduced { share });
-        told.push(WeldNotice::Curved(format!(
-            "The legs are {largest:.2} mm, the most that fits on the round side of {thinner}."
-        )));
+        told.push(WeldNotice::Curved(format!("The legs are {largest:.2} mm, the most that fits on the round side of {thinner}.")));
     }
     let across = |r: f64, z: f64| (r * r - (r - z) * (r - z)).sqrt();
     // past the standard's silent band both legs grow by the gap, the user told, as between flat faces
@@ -779,9 +838,8 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing, half: Option<
     if s.blend_toes {
         let asked = s.overlap.unwrap_or(BLEND_OVERLAP);
         // each toe as far as asked, else the most that fits all the way round
-        let runs = [0, 1].map(|bar| {
-            toe_runs::longest(asked, |run| (0..TOES).all(|k| collar.blended(bar, TAU * f64::from(k) / f64::from(TOES), run).is_some()))
-        });
+        let runs = [0, 1]
+            .map(|bar| toe_runs::longest(asked, |run| (0..TOES).all(|k| collar.blended(bar, TAU * f64::from(k) / f64::from(TOES), run).is_some())));
         if runs.iter().all(Option::is_some) {
             told.extend(toe_runs::told(asked, runs));
         } else {
@@ -807,9 +865,7 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing, half: Option<
     let toes = [toes(0, on.parts[0]), toes(1, on.parts[1])];
     let opened = [0, 1].map(|bar| collar.opened(bar, parts[on.parts[bar]].1));
     if toes.iter().any(|on| !on.iter().any(|on| *on)) {
-        return Err(WeldBuildRefusal::WrongJoint(
-            "a bar's round side is cut away beside the crossing, where the bead would lie: set a smaller size",
-        ));
+        return Err(WeldBuildRefusal::WrongJoint("a bar's round side is cut away beside the crossing, where the bead would lie: set a smaller size"));
     }
     let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut)?.ok_or(WeldBuildRefusal::NotBuiltYet("a fillet round these bars"));
     let (deep, unfused) = penetration(s, parts, &collar);
@@ -875,7 +931,7 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing, half: Option<
         told.push(WeldNotice::Curved(format!("{name} ends beside the crossing: the bead stops level with its end.")));
     }
     if let Some(leg) = leg
-        && let Some((layout, tell)) = passes_laid(s, &collar, leg)?
+        && let Some((layout, tell)) = passes_laid(s, &collar, leg, &mut told)?
     {
         match collar.in_passes(&layout, s.passes_vertical, &built.bodies) {
             Some(passes) => {
@@ -899,6 +955,35 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing, half: Option<
     }
     built.notices.extend(told.into_iter().chain(grown));
     Ok(built)
+}
+
+/// The throat with penetration the bead of `collar` is fused to, no deeper than its bars' walls hold, and what the user
+/// is told of the one asked.
+fn penetration(s: &WeldSettings, parts: &[(&str, &Body)], collar: &Collar) -> (Option<f64>, Option<WeldNotice>) {
+    const OFF: f64 = 0.05;
+    let Some(&asked) = s.size.get("s") else { return (None, None) };
+    let on = collar.on;
+    // how thick each bar is under the crossing, and how deep in it a root comes
+    let walls = [(0, on.at, -1.0), (1, vadd(on.at, vscale(on.out, on.gap)), 1.0)].map(|(bar, crest, sign): (usize, [f64; 3], f64)| {
+        let into = vscale(on.out, sign);
+        super::comes_out(parts[on.parts[bar]].1, vadd(crest, vscale(into, OFF)), into).map_or(f64::INFINITY, |(far, ..)| far + OFF)
+    });
+    let holds = |deep: f64| {
+        let points: Vec<[f64; 3]> = (0..24).filter_map(|k| collar.root(TAU * f64::from(k) / 24.0, deep)).flatten().collect();
+        on.bars.iter().zip(walls).all(|(bar, wall)| points.iter().all(|&p| -off_skin(bar, p) <= wall))
+    };
+    let deep = super::deep::deepest(asked, holds);
+    let thin = usize::from(walls[1] < walls[0]);
+    let held = |built| WeldNotice::PenetrationHeld { asked, built, part: parts[on.parts[thin]].0.to_owned() };
+    // (as the legs are beside the crossing, from the corner under a bar's widest point)
+    let toes = [Vec2::new(0.0, collar.legs[1]), Vec2::new(collar.legs[0], 0.0)];
+    let face = if collar.dip() > 0.0 { FilletFace::Concave { depth: collar.dip() } } else { FilletFace::Flat };
+    let fits = |deep: f64| super::deep::under_legs(toes, Vec2::new(0.0, 0.0), face, deep);
+    match (fits(asked), fits(deep)) {
+        (Err(why), _) => (None, Some(why)),
+        (_, Err(_)) => (None, Some(held(None))),
+        _ => (Some(deep), (deep < asked).then(|| held(Some(deep)))),
+    }
 }
 
 /// `beads` whole, or their From/To and intermittent lengths, with what the Weld panel shows of them.
@@ -947,8 +1032,13 @@ fn lengths(s: &WeldSettings, collar: &Collar, ends: &[WireEnd], beads: Vec<Body>
     } else {
         laid
     };
-    // the point `run` along the middle of the face
+    let mut laid = laid;
+    if half.is_none() {
+        on_over_start(&row, length, 1, &mut laid, &mut told);
+    }
+    // the point `run` along the middle of the face (past its end, on from its start)
     let at = |run: f64| {
+        let run = course.last().map_or(run, |&(whole, _)| if run > whole { run - whole } else { run });
         let k = course.partition_point(|c| c.0 < run).clamp(1, STEPS);
         let ((from, p), (to, q)) = (course[k - 1], course[k]);
         vadd(p, vscale(vsub(q, p), ((run - from) / (to - from).max(1e-12)).clamp(0.0, 1.0)))
@@ -975,6 +1065,8 @@ fn lengths(s: &WeldSettings, collar: &Collar, ends: &[WireEnd], beads: Vec<Body>
     };
     // the place round the crossing `run` along
     let turn = |run: f64| {
+        // (past the end of the way round, on from its start, as `at`)
+        let run = if run > length { run - length } else { run };
         let k = course.partition_point(|c| c.0 < run).clamp(1, STEPS);
         let (from, to) = (course[k - 1].0, course[k].0);
         TAU * ((k - 1) as f64 + ((run - from) / (to - from).max(1e-12)).clamp(0.0, 1.0)) / STEPS as f64
@@ -1060,62 +1152,8 @@ fn lengths(s: &WeldSettings, collar: &Collar, ends: &[WireEnd], beads: Vec<Body>
     Ok(BuiltWeld { bodies, notices })
 }
 
-/// The layout of the passes the bead of `collar` is laid in, and what the user is told of it, as [`super::passes_at`] has
-/// them, its section read as between flat faces square to each other, as its legs are; `leg` the longer one asked. None for
-/// one pass.
-fn passes_laid(s: &WeldSettings, collar: &Collar, leg: f64) -> Result<Option<(Vec<u32>, Vec<WeldNotice>)>> {
-    let mut tell = Vec::new();
-    let layout = if s.passes_shown && !s.passes.is_empty() {
-        s.passes.clone()
-    } else {
-        let limits = pass_limits(s.process.as_deref(), s.position.as_deref(), true);
-        let (high, wide, area) = square_size(collar.legs, collar.bows);
-        let size = if s.passes_vertical { (wide, high, area) } else { (high, wide, area) };
-        let Some(layout) = auto_layout(true, size.0, size.1, area, leg, limits.as_ref(), s.pass_height) else {
-            return Ok(None);
-        };
-        if let (None, Some(l)) = (s.pass_height, limits) {
-            tell.push(WeldNotice::PassesByThemselves { passes: layout.iter().sum(), limit: l.fillet, table: l.table });
-        }
-        layout
-    };
-    check_layout(&layout)?;
-    if layout.iter().sum::<u32>() <= 1 {
-        return Ok(None);
-    }
-    tell.push(WeldNotice::PassLayout { layout: layout.clone() });
-    Ok(Some((layout, tell)))
-}
-
 /// Whether the picks of a fillet name two crossing bars, for the weld type the clicks mean and for
 /// what the panel offers: such a weld runs closed round the crossing.
 pub(super) fn closed_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     s.weld_type == "fillet" && row_of(s, 0.0, false).is_none() && picked(s, "line", parts).is_ok_and(|line| crossing(&line, parts).is_some())
-}
-
-fn penetration(s: &WeldSettings, parts: &[(&str, &Body)], collar: &Collar) -> (Option<f64>, Option<WeldNotice>) {
-    const OFF: f64 = 0.05;
-    let Some(&asked) = s.size.get("s") else { return (None, None) };
-    let on = collar.on;
-    // how thick each bar is under the crossing, and how deep in it a root comes
-    let walls = [(0, on.at, -1.0), (1, vadd(on.at, vscale(on.out, on.gap)), 1.0)].map(|(bar, crest, sign): (usize, [f64; 3], f64)| {
-        let into = vscale(on.out, sign);
-        super::comes_out(parts[on.parts[bar]].1, vadd(crest, vscale(into, OFF)), into).map_or(f64::INFINITY, |(far, ..)| far + OFF)
-    });
-    let holds = |deep: f64| {
-        let points: Vec<[f64; 3]> = (0..24).filter_map(|k| collar.root(TAU * f64::from(k) / 24.0, deep)).flatten().collect();
-        on.bars.iter().zip(walls).all(|(bar, wall)| points.iter().all(|&p| -off_skin(bar, p) <= wall))
-    };
-    let deep = super::deep::deepest(asked, holds);
-    let thin = usize::from(walls[1] < walls[0]);
-    let held = |built| WeldNotice::PenetrationHeld { asked, built, part: parts[on.parts[thin]].0.to_owned() };
-    // (as the legs are beside the crossing, from the corner under a bar's widest point)
-    let toes = [Vec2::new(0.0, collar.legs[1]), Vec2::new(collar.legs[0], 0.0)];
-    let face = if collar.dip() > 0.0 { FilletFace::Concave { depth: collar.dip() } } else { FilletFace::Flat };
-    let fits = |deep: f64| super::deep::under_legs(toes, Vec2::new(0.0, 0.0), face, deep);
-    match (fits(asked), fits(deep)) {
-        (Err(why), _) => (None, Some(why)),
-        (_, Err(_)) => (None, Some(held(None))),
-        _ => (Some(deep), (deep < asked).then(|| held(Some(deep)))),
-    }
 }

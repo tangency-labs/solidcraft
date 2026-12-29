@@ -9,10 +9,13 @@ use crate::vec_geom::Vec3Geom;
 /// below zero behind the plane. `None` for no points.
 #[must_use]
 pub fn reach(points: &[Vec3], origin: Vec3, normal: Vec3) -> Option<[f64; 2]> {
-    points.iter().map(|&p| (p - origin).dot(normal)).fold(None, |so_far: Option<[f64; 2]>, d| {
-        let [low, high] = so_far.unwrap_or([d, d]);
-        Some([low.min(d), high.max(d)])
-    })
+    points
+        .iter()
+        .map(|&p| (p - origin).dot(normal))
+        .fold(None, |so_far: Option<[f64; 2]>, d| {
+            let [low, high] = so_far.unwrap_or([d, d]);
+            Some([low.min(d), high.max(d)])
+        })
 }
 
 /// How far the direction `v` leans along `way`: 1 the same way, 0 square to it, -1 against it.

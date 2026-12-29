@@ -17,12 +17,16 @@
 
 mod halves;
 mod kept;
+mod limits;
 mod on_sketch;
 mod pieces;
-use halves::halves;
+
+pub use limits::{same_planes, take_limits, with_limits, with_planes};
+
+pub use halves::halves;
 pub use kept::tie_points;
 pub(crate) use on_sketch::point_of;
-pub use on_sketch::{on_sketches, tie_sketch_points};
+pub use on_sketch::{on_sketches, sketch_point_went, tie_sketch_points};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -66,7 +70,8 @@ pub enum WeldStatus {
     Ambiguous { why: String, part: String, faces: Vec<usize> },
     /// Its picks' names are all found, but it does not build there: the builder's refusal.
     Failed(String),
-    /// A part, face or edge it was picked on is made by a feature the design leaves out now
+    /// A part, face or edge it was picked on, or a part it finds by contact
+    /// ([`left_out_contact`]), is made by a feature the design leaves out now
     /// (suppressed, or rolled back): why. It comes back when the feature does; like a lost weld,
     /// it keeps its last good shape and builds nothing ([`follow_document`]).
     Suppressed(String),
@@ -94,21 +99,24 @@ pub fn follow_weld(settings: &WeldSettings, parts: &[&ModelBody]) -> FollowedWel
 fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Option<Box<WeldPick>>) {
     let (mut now, lost, cut) = match follow_picks_dropping(settings, parts, true) {
         Ok(now) => now,
-        Err((status, pick)) => return (FollowedWeld { settings: settings.clone(), status, built: None }, Some(pick)),
+        Err((status, pick)) => return (FollowedWeld { settings: limits::settled(settings.clone()), status, built: None }, Some(pick)),
     };
+    limits::follow_limits(&mut now, parts);
     sides_of_pieces(settings, &mut now);
     let named: Vec<_> = parts.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     // a start its intermittent lengths chose afresh is saved with the picks (T345), named against
     // the parts as they are now, so it follows them when they next move
     let result = build_saving_start(&mut now, &named);
     name_new_picks(&mut now, parts);
+    now.halves.clear();
     // joints left out with their part keep their picks, so they come back with it (WW1)
-    let saved = if lost.is_empty() { now } else { settings.clone() };
+    let mut saved = limits::settled(if lost.is_empty() { now } else { settings.clone() });
     let followed = match result {
         Ok(mut built) => {
             if let Some(why) = lost.first() {
                 built.notices.push(WeldNotice::JointsLost { count: lost.len(), why: why.clone() });
             }
+            crate::weld_build::keep_laid(&mut saved, &built.notices);
             if cut > 0 {
                 built.notices.push(WeldNotice::ClickCutOff { count: cut });
             }
@@ -186,7 +194,7 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
         // a part unfolded flat: hidden, never followed onto the flat (its picks stay for the refold)
         match hidden_in_flat(&record.settings, &flat, state) {
             Some(why) => Err(WeldStatus::Suppressed(why)),
-            None => Ok(follow(&record.settings, &parts)),
+            None => Ok(follow(&limits::with_planes(&record.settings, state), &parts)),
         }
     });
     let mut followed = Vec::with_capacity(doc.welds.len());
@@ -207,9 +215,9 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
             followed.push(DocumentWeld { id: record.id, status, built: f.built, saved: false });
             continue;
         }
-        // only the pick that was lost says why: another pick's feature being left out does not
+        // only the picks that were lost say why: another pick's feature being left out does not
         let status = match (f.status, lost) {
-            (WeldStatus::Lost(why), Some(pick)) => match left_out_by(&pick, &out, &parts) {
+            (WeldStatus::Lost(why), Some(_)) => match put_aside_by(&record.settings, &out, &parts) {
                 Some(by) => WeldStatus::Suppressed(by),
                 None => WeldStatus::Lost(why),
             },
@@ -322,6 +330,107 @@ fn left_out_by(pick: &WeldPick, out: &BTreeMap<u64, (&Feature, &'static str)>, p
     Some(format!("{what} `{name}` is made by `{}`, which is {why}", f.name))
 }
 
+/// A number for the features `doc` leaves out of its model now, suppressed or rolled back: another one when one is
+/// left out, back, deleted or renamed; 0 for none.
+pub fn left_out_key(doc: &Document) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let out = left_out(&doc.features, doc.marker);
+    if out.is_empty() {
+        return 0;
+    }
+    let mut h = std::hash::DefaultHasher::new();
+    for (id, (feature, why)) in &out {
+        (id, &feature.name, why).hash(&mut h);
+    }
+    h.finish() | 1
+}
+
+/// Whether every pick of the weld `settings` describe is found on `state`, nothing built. Where one is lost: `Err`,
+/// in [`WeldStatus::Suppressed`]'s words if a feature `doc` leaves out now made it, with none if it is really gone.
+pub fn picks_found(doc: &Document, settings: &WeldSettings, state: &ModelState) -> Result<(), Option<String>> {
+    let out = left_out(&doc.features, doc.marker);
+    if let Some(path) = &settings.path {
+        return match out.get(&path.sketch) {
+            Some((sketch, why)) => Err(Some(format!("its sketch `{}` is {why}", sketch.name))),
+            None => Ok(()),
+        };
+    }
+    let parts: Vec<&ModelBody> = state.bodies.iter().collect();
+    match follow_picks_dropping(settings, &parts, true) {
+        Ok(_) => Ok(()),
+        Err((WeldStatus::Lost(_), _)) => Err(put_aside_by(settings, &out, &parts)),
+        Err(_) => Err(None),
+    }
+}
+
+/// Why a weld of `settings` that lost a pick is left out with the features in `out`: every pick it lost is
+/// ([`left_out_by`], the first one's words), or one of those that are joints of their own ([`own_joints`]), which it
+/// stands on without the others. `None` where it is lost for good, in whatever order it was picked.
+fn put_aside_by(settings: &WeldSettings, out: &BTreeMap<u64, (&Feature, &'static str)>, parts: &[&ModelBody]) -> Option<String> {
+    let mut why = None;
+    for (kind, picks) in &settings.picks {
+        let places = kind == "point" || (settings.weld_type == "seam" && kind == "line");
+        let alone = picks.len() > 1 && own_joints(&settings.weld_type, kind, picks);
+        let mut stands = !alone;
+        for (mut pick, found) in on_pieces(&settings.weld_type, kind, places, picks.clone(), parts) {
+            let saved = pick.clone();
+            if found || !matches!(follow_pick(&mut pick, places, parts), Err(WeldStatus::Lost(_))) {
+                stands = true;
+            } else if let Some(by) = left_out_by(&saved, out, parts) {
+                stands = true;
+                why.get_or_insert(by);
+            } else if !alone {
+                return None;
+            }
+        }
+        if !stands {
+            return None;
+        }
+    }
+    why
+}
+
+/// Why a weld on `parts`, all of them there now, that builds with every feature of `doc` back in it and not now is
+/// left out: the left out Move, Align or Capture Position that puts one of them in its place, else the left out
+/// features as they are. `None` where `doc` leaves none out.
+pub fn left_out_move<'a>(doc: &Document, parts: impl IntoIterator<Item = &'a ModelBody>) -> Option<String> {
+    let out = left_out(&doc.features, doc.marker);
+    // shortcut: a part in a component that a captured one holds is not named; walk up its occurrences when one asks
+    let moves = |f: &Feature, part: &ModelBody| match &f.kind {
+        FeatureKind::Move { bodies, body_features, copy: false, .. } | FeatureKind::Align { bodies, body_features, .. } => {
+            bodies.iter().any(|b| b.0 == part.definition_name()) || body_features.iter().any(|id| id.0 == part.feature)
+        }
+        FeatureKind::CapturePosition { moves, .. } => {
+            let component = doc.model_body_component(part);
+            moves.iter().any(|m| doc.occurrences.iter().any(|o| o.id == m.occurrence && o.component == component))
+        }
+        _ => false,
+    };
+    let moved = parts.into_iter().find_map(|part| {
+        let (f, why) = out.values().find(|(f, _)| moves(f, part))?;
+        Some(format!("part `{}` is moved by `{}`, which is {why}", part.name, f.name))
+    });
+    moved.or_else(|| (!out.is_empty()).then(|| "it needs features that are suppressed or rolled back".to_owned()))
+}
+
+/// Why a weld that does not build on `now`, but does with every feature of `doc` back in it, is
+/// left out with a part it finds by contact (W99): the first of `contacts` (the parts its bead
+/// then touches and no pick names, as they are then) that is gone from `now` with the left out
+/// feature that made it, or has a face a left out feature makes.
+pub fn left_out_contact<'a>(doc: &Document, now: &ModelState, contacts: impl IntoIterator<Item = &'a ModelBody>) -> Option<String> {
+    let out = left_out(&doc.features, doc.marker);
+    contacts.into_iter().find_map(|part| {
+        if let (None, Some((f, why))) = (now.body(&part.name), out.get(&part.feature)) {
+            return Some(format!("part `{}` is made by `{}`, which is {why}", part.name, f.name));
+        }
+        face_names(part).iter().find_map(|name| {
+            let features = FaceName::parse(name).map(|n| n.features()).unwrap_or_default();
+            let (f, why) = features.iter().find_map(|id| out.get(&id.0))?;
+            Some(format!("face `{name}` of part `{}` is made by `{}`, which is {why}", part.name, f.name))
+        })
+    })
+}
+
 /// The weld's settings with every face and edge pick found again on `parts` by its saved name
 /// (its index and point moved there), and named from its part where it has no name yet.
 ///
@@ -378,13 +487,7 @@ fn follow_picks_dropping(
     for (kind, picks) in &mut now.picks {
         // picks whose points are the weld's places: a spot's, a stud's, a seam path's corners
         let places = kind == "point" || (seam && kind == "line");
-        // (a fillet's faces pair up, two to a joint: only its edges are joints of their own)
-        let own = match (kind_of.as_str(), kind.as_str()) {
-            ("fillet", "line") => picks.iter().all(|p| p.edge.is_some()),
-            ("spot", "point") | ("plug", "hole") | ("stud", "ring") => true,
-            _ => false,
-        };
-        let alone = drop && picks.len() > 1 && own;
+        let alone = drop && picks.len() > 1 && own_joints(&kind_of, kind, picks);
         let mut kept = Vec::with_capacity(picks.len());
         let mut first = None;
         let asked = std::mem::take(picks);
@@ -424,6 +527,7 @@ fn follow_picks_dropping(
         }
         *picks = kept;
     }
+    now.halves = joined;
     Ok((now, lost, cut))
 }
 
@@ -533,6 +637,39 @@ fn cut_off_since(settings: &WeldSettings, parts: &[&ModelBody]) -> Option<WeldNo
     })
 }
 
+/// Whether each of `picks`, the group `kind` of a weld of type `weld_type`, is a joint of its own,
+/// so one that is lost leaves the others standing (WW1).
+fn own_joints(weld_type: &str, kind: &str, picks: &[WeldPick]) -> bool {
+    match (weld_type, kind) {
+        // (a fillet's faces pair up, two to a joint: only its edges are joints of their own)
+        ("fillet", "line") => picks.iter().all(|p| p.edge.is_some()),
+        ("spot", "point") | ("plug", "hole") | ("stud", "ring") => true,
+        _ => false,
+    }
+}
+
+/// Takes out of `asked`, an edit of the weld `saved`, the picks it still has as saved whose part is
+/// not among `parts`, where the weld builds without them ([`follow_weld`] leaves the same joints
+/// out). Gives them as saved, each with its group, for the edited weld to keep: they come back
+/// with their part (W40).
+pub fn set_lost_aside(asked: &mut WeldSettings, saved: &WeldSettings, parts: &[&ModelBody]) -> Vec<(String, WeldPick)> {
+    let gone = |pick: &WeldPick| pick.body.as_deref().is_some_and(|part| !parts.iter().any(|b| b.name == part));
+    let mut aside = Vec::new();
+    for (kind, picks) in &mut asked.picks {
+        let Some(had) = saved.picks.get(kind) else { continue };
+        if !own_joints(&asked.weld_type, kind, picks) || picks.iter().all(gone) {
+            continue;
+        }
+        picks.retain(|pick| {
+            let same = |h: &&WeldPick| (&h.body, h.index, h.edge, h.face) == (&pick.body, pick.index, pick.edge, pick.face);
+            let lost = had.iter().filter(|_| gone(pick)).find(same);
+            aside.extend(lost.map(|h| (kind.clone(), h.clone())));
+            lost.is_none()
+        });
+    }
+    aside
+}
+
 /// The picks of `settings` without a name (a weld just placed, which weld.create saves named so a
 /// later move or edit of its parts finds them, SY20; a start its intermittent lengths chose
 /// afresh, T345) named from `parts` as they are now, as [`follow_pick`] names a pick saved before
@@ -551,6 +688,7 @@ pub fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
         }
     }
     kept::keep_partner(settings, parts);
+    kept::keep_length(settings, parts);
     let bodies: Vec<_> = parts.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     let sides = corner_sides(settings, &bodies);
     if !sides.is_empty() {
@@ -558,6 +696,59 @@ pub fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
     }
     if settings.weld_type == "interface" && settings.cut_off.is_none() {
         settings.cut_off = Some(cut_off_pieces(settings, parts).len());
+    }
+}
+
+/// The settings to edit a saved weld from (Edit Weld): as saved, each face and edge pick that its
+/// name finds on `parts` moved there, or onto every piece of one cut or split since, as
+/// [`follow_picks`] does; with them, the picks that are gone from a part still there.
+pub fn picks_to_edit(settings: &WeldSettings, parts: &[&ModelBody]) -> (WeldSettings, Vec<WeldPick>) {
+    let (mut now, gone) = picks_now(settings, parts);
+    sides_of_pieces(settings, &mut now);
+    (now, gone)
+}
+
+/// [`picks_to_edit`], the sides of its corners as they were saved.
+fn picks_now(settings: &WeldSettings, parts: &[&ModelBody]) -> (WeldSettings, Vec<WeldPick>) {
+    let mut now = settings.clone();
+    kept::follow_corners(&mut now, parts);
+    let mut gone = Vec::new();
+    let seam = now.weld_type == "seam";
+    for (kind, picks) in &mut now.picks {
+        let places = kind == "point" || (seam && kind == "line");
+        let (all, there): (Vec<WeldPick>, Vec<bool>) = on_pieces(&now.weld_type, kind, places, std::mem::take(picks), parts).into_iter().unzip();
+        *picks = all;
+        for (pick, there) in picks.iter_mut().zip(there) {
+            let mut found = pick.clone();
+            // (one of several lengths found already stays on its own: followed by its click it was on the first again)
+            if !there && follow_pick(&mut found, places, parts).is_ok() {
+                *pick = found;
+                pull_onto_edge(pick, parts);
+            }
+            if pick.edge.is_none() && pick.face.is_none() {
+                continue;
+            }
+            let (Some(name), Some(index)) = (pick.body.as_deref(), pick.index) else { continue };
+            let Some(part) = parts.iter().find(|b| b.name == name) else { continue };
+            if !saved_point_on(part, pick, index) {
+                gone.push(pick.clone());
+            }
+        }
+    }
+    limits::follow_limits(&mut now, parts);
+    (limits::settled(now), gone)
+}
+
+/// An edge pick's point moved onto its edge where it stands off it: the lookup by name keeps a point
+/// within a reach that grows with the part (0.2 mm on a 100 mm part), weld.create takes [`TOUCH`].
+fn pull_onto_edge(pick: &mut WeldPick, parts: &[&ModelBody]) {
+    let (Some(at), Some(name), Some(index)) = (pick.edge, pick.body.as_deref(), pick.index) else { return };
+    let Some(part) = parts.iter().find(|b| b.name == name) else { return };
+    let near = solidcraft_kernel::point_closest(Vec3::from(at), &part.body, solidcraft_kernel::Members::Edges(&[index]));
+    if let Ok(Some(near)) = near
+        && near.distance > TOUCH
+    {
+        pick.edge = Some([near.to.x, near.to.y, near.to.z]);
     }
 }
 
@@ -578,7 +769,11 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
         return Ok(false);
     };
     let fresh = pick.name.is_none();
-    let part = parts.iter().find(|b| b.name == part_name).ok_or_else(|| WeldStatus::Lost(format!("part `{part_name}` is gone")))?;
+    let part = parts.iter().copied().find(|b| b.name == part_name).ok_or_else(|| WeldStatus::Lost(format!("part `{part_name}` is gone")))?;
+    // (of a part cut in two since, the half that has it: W643)
+    let part = halves::home(pick, place, part, parts).unwrap_or(part);
+    let part_name = part.name.as_str();
+    pick.body = Some(part_name.to_owned());
     let what = if pick.edge.is_some() { "edge" } else { "face" };
     if pick.name.is_none() {
         // a pick saved before names: named from its part at its index, then followed as any other
@@ -597,6 +792,7 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
             return Ok(false);
         }
         pick.name = Some(name.clone());
+        halves::name_half(pick, parts);
     }
     let Some(name) = pick.name.clone() else {
         return Ok(false);
@@ -791,9 +987,10 @@ pub fn saved_point_on(part: &ModelBody, pick: &WeldPick, index: usize) -> bool {
 /// Each point of `settings`' picks within the display mesh's chord of its edge or face (where a
 /// click on the drawn edge or faces lands, up to that far off a curved one, F11) moved onto the
 /// exact edge or face, so [`saved_point_on`] takes it as on it; one farther off is left as it is,
-/// for weld.create to refuse.
+/// for weld.create to refuse. The faces its limits are on alike.
 pub fn snap_picks(settings: &mut WeldSettings, state: &ModelState) {
-    for pick in settings.picks.values_mut().flatten() {
+    let limits = settings.limits.iter_mut().flat_map(crate::weld_limits::WeldLimits::faces_mut);
+    for pick in settings.picks.values_mut().flatten().chain(limits) {
         let (Some(name), Some(index)) = (pick.body.as_deref(), pick.index) else { continue };
         let Some(part) = state.body(name).filter(|b| !b.body.is_mesh()) else { continue };
         let (reach, one) = (part.display_tol() + TOUCH, [index]);

@@ -7,16 +7,15 @@
 //! bead has no face in it, so the bead lies wholly inside or wholly outside that part, and one point
 //! says which.
 
-use solidcraft_kernel::EdgeCurve;
-use solidcraft_kernel::api::record::brep::{Curve as RecordCurve, Surface};
-use solidcraft_weld_curved::slack;
 use std::sync::OnceLock;
 
 use cad_geom::UnitVec3;
 use cad_geom::det::DetMath;
 use solidcraft_geom::bspline::CurveN;
 use solidcraft_kernel::api::Vec3;
-use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, PointClass, face_surface};
+use solidcraft_kernel::api::record::brep::{Curve as RecordCurve, Surface};
+use solidcraft_kernel::{Body, EdgeCurve, EdgeCurveKind, FaceSurface, PointClass, face_surface};
+use solidcraft_weld_curved::slack;
 
 use super::{arr, cross, dot, vadd, vscale, vsub, vunit};
 

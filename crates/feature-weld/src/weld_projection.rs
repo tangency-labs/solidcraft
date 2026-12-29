@@ -60,8 +60,8 @@ use solidcraft_kernel::{Body, BoolOp, KernelError, affine, box_solid, transform_
 
 use crate::weld_seam::{SeamPiece, SeamRefusal, seam_site};
 use crate::weld_spot::{
-    MARKS, MarkFaces, MarkTop, SpotFound, SpotLook, SpotMarks, SpotNotice, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotStyle, SpotWeld,
-    SpotZone, along, check_sheets, curved_site, face_sheet, fold_fit, mark_slab, positive, reach, spot_site, spot_site_as_found, spot_weld,
+    MARKS, MarkFaces, MarkTop, SpotFound, SpotLook, SpotMarks, SpotNotice, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotStyle,
+    SpotWeld, SpotZone, along, check_sheets, curved_site, face_sheet, fold_fit, mark_slab, positive, reach, spot_site, spot_site_as_found, spot_weld,
     spot_weld_found, spot_weld_on, stack_reach,
 };
 
@@ -447,7 +447,8 @@ impl Laid {
         }
         let under = solidcraft_kernel::union_all(&under.iter().collect::<Vec<_>>()).map_err(|_| not_built())?;
         let h = dish.most();
-        let slab = mark_slab(face_sheet, on, out, extent + dish.reach + h, h).map_err(|why| ProjectionRefusal::AtProjection { projection: 0, why })?;
+        let slab =
+            mark_slab(face_sheet, on, out, extent + dish.reach + h, h).map_err(|why| ProjectionRefusal::AtProjection { projection: 0, why })?;
         let slab = slab.map_err(|_| not_built())?;
         solidcraft_kernel::boolean(&slab, &under, BoolOp::Intersect).map_err(|_| not_built())?.ok_or_else(not_built)
     }

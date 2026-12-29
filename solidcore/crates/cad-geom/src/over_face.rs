@@ -21,11 +21,7 @@ impl Place {
     #[must_use]
     pub fn along(&self, line: Vec3, way: Vec3) -> Option<Vec3> {
         let on = line.cross(way).cross(self.out).normalized()?;
-        Some(if on.dot(way) < 0.0 {
-            on * -1.0
-        } else {
-            on
-        })
+        Some(if on.dot(way) < 0.0 { on * -1.0 } else { on })
     }
 
     /// The plane square to the run that goes on along `along` here: y the way `up` (out of the face or into it), x square to both.

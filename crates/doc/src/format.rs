@@ -1629,6 +1629,11 @@ fn finish_decode(
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
     }
+    for (name, count) in crate::weld_standard_unknown::named(&d.welds) {
+        d.load_warnings.push(format!(
+            "Weld symbol standard \"{name}\" is not known to this version (welds: {count}): built without their symbol and held to ISO limits. Saving keeps the name"
+        ));
+    }
     d.drawings = crate::drawing::in_design(drawings).map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
     // A drawing's sketch with a group saved open opens with it closed, as the design's do.
     for drawing in &mut d.drawings {

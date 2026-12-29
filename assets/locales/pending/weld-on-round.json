@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.weld.command.part_circle_round": "دائرة القطع توضع على وجه مستوٍ: وزّعها على هذا الوجه في صف أو شبكة"
+  },
+  "de": {
+    "ui.weld.command.part_circle_round": "ein Kreis von Teilen gehört auf eine ebene Fläche: auf dieser als Reihe oder Raster anordnen"
+  },
+  "en": {
+    "ui.weld.command.part_circle_round": "a circle of parts goes on a flat face: set them out as a row or a grid on this one"
+  },
+  "he": {
+    "ui.weld.command.part_circle_round": "מעגל של חלקים מונח על פאה מישורית: סדרו אותם כאן בשורה או ברשת"
+  },
+  "ja": {
+    "ui.weld.command.part_circle_round": "部品の円形配置は平らな面に限られます。この面では列または格子で配置してください"
+  },
+  "ko": {
+    "ui.weld.command.part_circle_round": "부품의 원형 배열은 평평한 면에만 놓을 수 있습니다. 이 면에서는 행이나 격자로 배치하십시오"
+  },
+  "vi": {
+    "ui.weld.command.part_circle_round": "vòng tròn các chi tiết chỉ đặt trên mặt phẳng: trên mặt này hãy bố trí theo hàng hoặc lưới"
+  },
+  "zh": {
+    "ui.weld.command.part_circle_round": "零件的圆形排列只能放在平面上：在此面上请排成一行或网格"
+  }
+}

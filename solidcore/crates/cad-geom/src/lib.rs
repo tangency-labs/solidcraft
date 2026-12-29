@@ -39,6 +39,7 @@ pub mod blended_curve;
 pub mod box2;
 pub mod box_parts;
 pub mod box_vertex;
+pub mod branch_foot;
 pub mod buffer;
 pub mod cage_limit;
 pub mod cage_profile;
@@ -46,6 +47,7 @@ pub mod cage_symmetry;
 pub mod carried;
 pub mod cell_pairs;
 pub mod chain;
+pub mod channel_cut;
 pub mod channel_walls;
 pub mod chord_step;
 pub mod circle_points;
@@ -80,6 +82,7 @@ pub mod fair_chain;
 pub mod flat_loop;
 pub mod fold;
 pub mod foot_channel;
+pub mod foot_outline;
 pub mod forms;
 pub mod frame;
 pub mod half_spaces;
@@ -94,6 +97,7 @@ pub mod interval;
 pub mod junction;
 pub mod label_place;
 pub mod lay_against;
+pub mod leader_bend;
 pub mod lean_geom;
 pub mod lean_seam;
 pub mod least;
@@ -127,11 +131,15 @@ pub mod path_corner;
 pub mod placed_copy;
 pub mod placement3;
 pub mod placement_chain;
+pub mod places;
 pub mod planar;
 pub mod planar_shapes;
 pub mod plane_geom;
 pub mod plate_layout;
+#[cfg(test)]
+mod plate_layout_tests;
 pub mod plate_samples;
+pub mod point_layout;
 pub mod polyline;
 pub mod process_spread;
 pub mod profile;
@@ -155,6 +163,7 @@ pub mod rounded_line;
 pub mod run;
 pub mod runs_along;
 pub mod seam_bead;
+pub mod seam_marks;
 pub mod section_axes;
 pub mod section_path;
 pub mod section_points;
@@ -172,6 +181,8 @@ pub mod sketch;
 pub mod slant;
 pub mod space_points;
 pub mod space_section;
+#[cfg(test)]
+mod space_section_tests;
 pub mod split_curve;
 pub mod spread;
 pub mod stepped_lines;
@@ -187,18 +198,13 @@ pub mod touch;
 pub mod track;
 pub mod tube_collar;
 pub mod turned_wall;
+#[cfg(test)]
+mod unit_vec3_tests;
 pub mod values;
 pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
 pub mod view_part;
-
-#[cfg(test)]
-mod plate_layout_tests;
-#[cfg(test)]
-mod space_section_tests;
-#[cfg(test)]
-mod unit_vec3_tests;
 
 /// The vector maths traits ([`vec_geom`]), for a glob import.
 pub mod prelude {

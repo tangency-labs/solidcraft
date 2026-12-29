@@ -13,7 +13,7 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, RunArc, affine, edge_circle, 
 
 use super::{
     EDGE_MELT, Edge, EdgeAsked, EdgeEnd, EdgeFace, EdgeNotice, EdgePlate, EdgeRefusal, EdgeRun, EndSite, MEET, Part, Result, Section, Shape, apart,
-    bad, cap_shape, fills, foot, outline, proposed_height, stack_at, stands, way_out,
+    bad, cap_shape, depth_in_plates, fills, foot, outline, proposed_height, stack_at, stands, way_out,
 };
 use crate::weld::WeldSettings;
 use crate::weld_joints::{FoundJoint, JointKind, PartFace};
@@ -305,7 +305,12 @@ fn laid(
     if let Some(asked) = width.filter(|_| wider > 0.0 && !melt) {
         notices.push(EdgeNotice::Wider { asked, spans: wider });
     }
-    if gap > silent(Deviation::Gap) {
+    // (a value of the user's own silences no gap or step the cap does not fill, nor a joint that moves over half the cap's
+    // width, out from under it: those are refused all the same, W645)
+    let own_to = |d: Deviation, most: f64| if band(d).is_some_and(|b| b.user) { silent(d).min(most.max(tol)) } else { silent(d) };
+    let filled = |d: Deviation| own_to(d, fills - tol);
+    let drifts = own_to(Deviation::Drift, width.unwrap_or(hi - lo) / 2.0);
+    if gap > filled(Deviation::Gap) {
         if gap >= fills {
             return Err(EdgeRefusal::GapTooWide { gap, fits: fills });
         }
@@ -316,7 +321,7 @@ fn laid(
     }
     let [top, low] = span;
     let step = top - low;
-    let within = step <= silent(Deviation::Misalignment);
+    let within = step <= filled(Deviation::Misalignment);
     if !within {
         if step >= fills {
             return Err(EdgeRefusal::EndsApart { step });
@@ -328,7 +333,7 @@ fn laid(
     let (base, lift) = stands(face, [top, low], within);
     let height = height + lift;
     let drift = caps.iter().fold(0.0_f64, |m, c| m.max((c[0] - lo).abs()).max((c[1] - hi).abs()));
-    if drift > silent(Deviation::Drift) {
+    if drift > drifts {
         if let Some(width) = width {
             return Err(EdgeRefusal::JointMoves { width, by: drift, piece: 0 });
         }
@@ -371,10 +376,7 @@ fn laid(
         }
     }
     // the depth `s` lying in the plates, as [`super::edge_weld_laid`] lays it
-    if let Some(&depth) = settings.size.get("s") {
-        if !(depth.is_finite() && depth > 0.0) {
-            return bad("an edge weld depth `s` that is not a size");
-        }
+    if let Some(depth) = depth_in_plates(settings, (height, shape), &mut notices)? {
         if !round.hole && depth >= radius + base - tol {
             return bad("an edge weld depth `s` that reaches past the middle of the round end");
         }

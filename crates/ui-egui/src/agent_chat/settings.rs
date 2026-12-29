@@ -698,7 +698,7 @@ fn allowed_folders_section(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn permissions_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_section(ui, "permissions", tr!("ui.ai_permissions"), |ui| {
         let mut selected = Mode::ALL.iter().position(|mode| *mode == app.preferences.ai_permissions).unwrap_or(0);
-        let all_help = format!("{}\n\n{}", tr!("prefs.assistant_use_care"), tr!("ui.ai_mode_all_note"));
+        let all_help = Mode::All.care().unwrap_or_default();
         let choices = [
             ui_kit::SettingsChoice {
                 icon: None,
@@ -733,7 +733,8 @@ fn permissions_section(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui_kit::text(ui, tr!("policy.ai_permissions_hold"), ui_kit::Text::Hint("permissions_policy"));
         }
         if app.preferences.ai_permissions == Mode::All {
-            ui_kit::text(ui, tr!("ui.ai_mode_all_warning"), ui_kit::Text::Report("permissions_warning", true));
+            let warning = format!("{} {}", tr!("ui.ai_mode_all_warning"), tr!("ui.ai_mode_all_certificates"));
+            ui_kit::text(ui, &warning, ui_kit::Text::Report("permissions_warning", true));
         }
         ui_kit::text(ui, tr!("ui.ai_modes_scope"), ui_kit::Text::Hint("permissions_scope"));
         let remembered: Vec<_> = app
@@ -1077,7 +1078,11 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                                     pick = Some(None);
                                                 }
                                                 for mode in Mode::ALL {
-                                                    if ui_kit::list_picker(ui, mode.id(), mode.label(), current == Some(mode)).clicked() {
+                                                    let mut choice = ui_kit::list_picker(ui, mode.id(), mode.label(), current == Some(mode));
+                                                    if let Some(care) = mode.care() {
+                                                        choice = choice.backing_on_hover_text(care);
+                                                    }
+                                                    if choice.clicked() {
                                                         pick = Some(Some(mode));
                                                     }
                                                 }
@@ -1370,7 +1375,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                             }
                             if app.preferences.agent_permissions.get(&entry.id) == Some(&Mode::All) {
                                 ui_kit::text(ui, tr!("ai.prefs.override_all_warning"), ui_kit::Text::Report("agent_permissions_warning", true))
-                                    .backing_on_hover_text(tr!("ui.ai_mode_all_warning"));
+                                    .backing_on_hover_text(format!("{}\n\n{}", tr!("ui.ai_mode_all_warning"), tr!("ui.ai_mode_all_certificates")));
                             }
                             test_line(ui, &app.agent_chat.settings.tests.get(&entry.id));
                         });

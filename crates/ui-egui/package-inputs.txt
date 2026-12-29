@@ -17,6 +17,7 @@ assets/samples/exports/3.png
 assets/samples/exports/4.png
 assets/samples/exports/5.png
 assets/samples/exports/scripts.json
+assets/weld-on/parts.png
 packaging/linux/policies/policy.json
 packaging/macos/policies/solidcraft.mobileconfig
 packaging/windows/policies/en-US/solidcraft.adml

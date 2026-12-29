@@ -126,8 +126,12 @@ impl SavedModel {
 /// The one rigid motion that took every part weld `settings` names from `was` to `now`, each the
 /// same part moved and its shape as it was: the weld's beads moved by it are its beads on `now`,
 /// with no build (#24180: a weldment moved as one). `None` when a pick names no part, a part is
-/// missing or changed, or the parts moved apart.
+/// missing or changed, or the parts moved apart, and for a weld between limits (W32), which may not have
+/// moved along: it is built.
 pub fn carried_motion(settings: &WeldSettings, was: &ModelState, now: &ModelState) -> Option<Mat> {
+    if settings.limits.is_some() {
+        return None;
+    }
     let names: BTreeSet<&str> = settings.picks.values().flatten().map(|p| p.body.as_deref()).collect::<Option<_>>()?;
     let mut motion: Option<Mat> = None;
     for name in names {
@@ -185,6 +189,7 @@ const SAME_SHAPE: f64 = 1e-7;
 /// of one rigid motion worked out two ways, far below any bead's accuracy.
 const SAME: f64 = 1e-9;
 
-fn same_motion(a: &Mat, b: &Mat) -> bool {
+/// Whether `a` and `b` are one motion, but for rounding.
+pub fn same_motion(a: &Mat, b: &Mat) -> bool {
     a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= SAME * (1.0 + x.abs()))
 }

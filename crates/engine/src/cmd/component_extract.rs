@@ -1360,6 +1360,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.assembly = Default::default();
     // Routes belong to the host root, even when all their anchors are inside the extracted component.
     part.cable_routes.clear();
+    keep_own_welds(&mut part, s, bodies);
     let features: BTreeMap<u64, u64> = sc.inside.iter().chain(&sc.carried).map(|f| (*f, *f)).collect();
     let body_map: BTreeMap<String, String> =
         bodies.iter().map(String::as_str).chain(removed.keys().map(|(_, name)| *name)).map(|b| (b.to_owned(), b.to_owned())).collect();
@@ -1470,10 +1471,72 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     Ok((part, notices, at))
 }
 
+/// Leave in `part`, cut out of the design of `s`, only its own welds: those with a converted bead among `bodies`, the
+/// bodies that go with it, those whose parts all are, and those on a sketch that goes along.
+fn keep_own_welds(part: &mut Document, s: &Session, bodies: &BTreeSet<String>) {
+    let state = s.model.state();
+    let made: BTreeSet<u64> = part.features.iter().map(|f| f.id).collect();
+    part.weld_bodies.retain(|b| made.contains(&b.feature));
+    let there = |b: &&solidcraft_doc::weld::WeldBody| state.bodies.iter().any(|body| body.feature == b.feature);
+    let converted: BTreeSet<u64> = part.weld_bodies.iter().filter(there).map(|b| b.weld).collect();
+    let ties = s.doc.weld_touches.lock().map(|ties| ties.clone()).unwrap_or_default();
+    part.welds.retain(|w| {
+        let picked = w.settings.picks.values().flatten().filter_map(|p| p.body.as_ref());
+        let parts: BTreeSet<&String> = picked.chain(ties.get(&w.id).into_iter().flatten()).collect();
+        let placed = w.settings.path.as_ref().map_or(!parts.is_empty(), |path| made.contains(&path.sketch));
+        converted.contains(&w.id) || (placed && parts.iter().all(|b| bodies.contains(*b)))
+    });
+    // (a copied design shares this one's: what its beads touch is its own)
+    part.weld_touches = Default::default();
+}
+
+/// What [`clear_history`] did with the converted welds whose beads all went.
+#[derive(Default)]
+struct WeldsGone {
+    /// The names of those that went too: the new design has them, with their parts.
+    names: Vec<String>,
+    /// The weld whose beads were all the component held: its parts stay, so it does, converted, once this names the
+    /// link's Import feature.
+    stays: Option<solidcraft_doc::weld::WeldBody>,
+}
+
+/// The converted welds that have no bead left once the history of `sc` is gone. Left as they are they would lay their
+/// beads anew, over those the link brings in.
+fn welds_going(s: &Session, sc: &Scope) -> (BTreeSet<u64>, WeldsGone) {
+    let mut left = s.converted_welds();
+    if left.is_empty() {
+        return Default::default();
+    }
+    let mut without = s.scratch();
+    without.doc_mut().weld_bodies.retain(|b| !sc.inside.contains(&b.feature));
+    let still = without.converted_welds();
+    left.retain(|id| !still.contains(id));
+    let state = s.model.state();
+    let bead_of = |name: &String| {
+        let feature = state.body(name)?.feature;
+        s.doc.weld_bodies.iter().find(|b| b.feature == feature).map(|b| b.weld)
+    };
+    let held: BTreeSet<Option<u64>> = sc.bodies.iter().map(bead_of).collect();
+    let mut gone = WeldsGone::default();
+    if let (Some(Some(only)), 1) = (held.first().copied(), held.len())
+        && left.remove(&only)
+    {
+        gone.stays = s.doc.weld_bodies.iter().find(|b| b.weld == only && sc.inside.contains(&b.feature)).cloned();
+    }
+    gone.names = s.doc.welds.iter().filter(|w| left.contains(&w.id)).map(|w| w.name()).collect();
+    (left, gone)
+}
+
 /// Take the history of `sc` out of this design: its features, subcomponents, their placements
 /// and the joints among them. The component itself and its own placements stay.
-fn clear_history(s: &mut Session, sc: &Scope) {
+fn clear_history(s: &mut Session, sc: &Scope) -> WeldsGone {
+    let (leaving, gone) = welds_going(s, sc);
+    s.visibility.hidden_weld_symbols.retain(|id| !leaving.contains(id));
+    let beads: Vec<String> = leaving.iter().map(|id| Session::weld_bead_key(*id)).collect();
+    s.visibility.hidden_folders.retain(|key| !beads.contains(key));
     let d = s.doc_mut();
+    d.welds.retain(|w| !leaving.contains(&w.id));
+    d.weld_bodies.retain(|b| !sc.inside.contains(&b.feature));
     // An inserted import owns its component tree. Detach imports on the extracted component
     // and those pulled in from outside so deleting their history keeps the components they own.
     for f in d.features.iter_mut().filter(|f| f.made_component.is_some() && sc.inside.contains(&f.id)) {
@@ -1542,6 +1605,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
         s.active_occurrence_path = None;
     }
     s.clear_selection();
+    gone
 }
 
 /// What a command does with a component's history, for what `Before::check` says when a feature
@@ -1869,7 +1933,7 @@ struct Swapped {
 fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     let comp = sc.comp;
     let stem = crate::cmd::file::import::file_stem_name(file).unwrap_or_else(|| sc.name.clone());
-    let (mut part, notices, last) = part_design(s, sc, &stem, CMD)?;
+    let (mut part, mut notices, last) = part_design(s, sc, &stem, CMD)?;
     // The display opacity of the placements inside it goes along, from where the component was.
     let mut opacity = solidcraft_doc::display_opacity::DisplayOpacity::default();
     for entry in s.visibility.opacity.placements() {
@@ -1930,7 +1994,10 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     }
     let before = Before::take(s)?;
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
-    clear_history(s, sc);
+    let gone = clear_history(s, sc);
+    if !gone.names.is_empty() {
+        notices.push(format!("converted welds that go into {stem} with their bodies: {}", gone.names.join(", ")));
+    }
     let d = s.doc_mut();
     let id = d.add_feature_in(sf.kind, Some(&stem), comp)?;
     if let Some(i) = d.feature_index(id)
@@ -1944,6 +2011,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
         f.link_faces = faces.into();
     }
+    d.weld_bodies.extend(gone.stays.map(|bead| solidcraft_doc::weld::WeldBody { feature: id, ..bead }));
     let path = stored(s.path.as_deref(), file);
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
     s.refresh();
@@ -1953,6 +2021,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     }
     inherit_properties(s, comp, &properties)?;
     s.refresh();
+    crate::cmd::weld_along::onto_new_bodies(s, &before.world, &|b| sc.inside.contains(&b.feature), &|b| b.feature == id);
     let mut warnings = sf.warnings;
     warnings.extend(before.check(s, CMD, &sc.name, HistoryChange::Removed)?);
     Ok(Swapped { part, notices, bodies: body_names.into_iter().collect(), feature: id, path, warnings })
@@ -2044,8 +2113,12 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("{} is not the same as {lname}", sc.name)));
         }
         let before = Before::take(s)?;
-        clear_history(s, &sc);
+        let gone = clear_history(s, &sc);
+        if !gone.names.is_empty() {
+            warnings.push(format!("converted welds that went with the history of {}: {}", sc.name, gone.names.join(", ")));
+        }
         let d = s.doc_mut();
+        d.weld_bodies.extend(gone.stays.map(|bead| solidcraft_doc::weld::WeldBody { feature: link.feature, ..bead }));
         // Named as the linked component's next placements, as add_occurrence names them: the
         // next number, else the first one no other placement's name has.
         let mut k = d.occurrences.iter().filter(|o| o.component == linked).count();
@@ -2072,6 +2145,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.refresh();
         rename_joint_faces(s, &state, link.feature, &sc.own);
+        crate::cmd::weld_along::onto_new_bodies(s, &before.world, &|b| sc.inside.contains(&b.feature), &|b| b.feature == link.feature);
         warnings.extend(before.check(s, cmd, &sc.name, HistoryChange::Removed)?);
         replaced.push(sc.name);
     }
@@ -2303,21 +2377,7 @@ fn open_linked(
     if !part.doc.configs.is_empty() {
         *table_in = Some(shown.clone());
     }
-    if let Some(row) = link.configuration {
-        if part.doc.configs.row_identity(row) != link.configuration_identity {
-            let why = super::configuration_mismatch(&part.doc, row);
-            return Err(format!("{shown}: configuration `{row}` {why}; select a configuration again"));
-        }
-        part.execute("config.activate", &json!({"row": row})).map_err(|e| format!("{shown}: {e}"))?;
-    }
-    if !link.parameters.is_empty() {
-        // The link's own values on top of the row, as the linked part is built.
-        let values: Vec<(String, String)> = link.parameters.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let mut next = (*part.doc).clone();
-        next.set_parameters_within_limits(&values).map_err(|e| format!("{shown}: {e}"))?;
-        *part.doc_mut() = next;
-        part.refresh();
-    }
+    as_linked(&mut part, link, &shown)?;
     stack.push(absolute(&file));
     let nested: Vec<(u64, DesignLink)> = part.doc.links.iter().map(|(c, l)| (*c, l.clone())).collect();
     for (c, inner) in nested {
@@ -2356,6 +2416,44 @@ fn open_linked(
         return Err(format!("{shown} has a feature that fails ({e})"));
     }
     Ok(part)
+}
+
+/// Brings `part`, opened from its file `shown`, to the configuration `link` selects and the values it sets.
+fn as_linked(part: &mut Session, link: &DesignLink, shown: &str) -> std::result::Result<(), String> {
+    if let Some(row) = link.configuration {
+        if part.doc.configs.row_identity(row) != link.configuration_identity {
+            let why = super::configuration_mismatch(&part.doc, row);
+            return Err(format!("{shown}: configuration `{row}` {why}; select a configuration again"));
+        }
+        part.execute("config.activate", &json!({"row": row})).map_err(|e| format!("{shown}: {e}"))?;
+    }
+    if !link.parameters.is_empty() {
+        // The link's own values on top of the row, as the linked part is built.
+        let values: Vec<(String, String)> = link.parameters.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut next = (*part.doc).clone();
+        next.set_parameters_within_limits(&values).map_err(|e| format!("{shown}: {e}"))?;
+        *part.doc_mut() = next;
+        part.refresh();
+    }
+    Ok(())
+}
+
+/// The design `link` of `s` brings in, opened from its own file as the link has it, for its welds, which no link carries; its own
+/// links are kept. `None` where it has no weld and links no design.
+pub(in crate::cmd) fn opened_for_welds(s: &Session, link: &DesignLink) -> std::result::Result<Option<Session>, String> {
+    if link.path.is_empty() {
+        return Err("it was linked from a design open in the session that has no file".into());
+    }
+    let file = resolve(s.path.as_deref(), &link.path);
+    let shown = file.display().to_string();
+    let bytes = super::read_linked_file(&file, s.path.as_deref(), false).map_err(|p| p.reason)?;
+    let (doc, saved) = super::parse_design_bytes(&super::Source::File(file), &bytes).map_err(|e| e.to_string())?;
+    if doc.welds.is_empty() && doc.links.is_empty() {
+        return Ok(None);
+    }
+    let mut part = Session::opened_at_validating(doc, saved.as_ref(), Some(&shown), s.validation());
+    as_linked(&mut part, link, &shown)?;
+    Ok(Some(part))
 }
 
 /// A Break Link reply with nothing in it yet.
@@ -2521,6 +2619,17 @@ fn history_brought_in(
             "{name}: {n} {what} of drawing `{drawing}` to its bodies could not be carried over and read lost: Check Drawing lists them"
         ));
     }
+
+    // A converted weld whose bead was the linked body stays converted: the bead is the history's now
+    if next.doc.weld_bodies.iter().any(|b| b.feature == link.feature) {
+        let makers: BTreeSet<u64> = next.model.state().bodies.iter().map(|b| b.feature).filter(|f| ids.contains(f)).collect();
+        let d = next.doc_mut();
+        let (linked, mut others): (Vec<_>, Vec<_>) = std::mem::take(&mut d.weld_bodies).into_iter().partition(|b| b.feature == link.feature);
+        for bead in linked {
+            others.extend(makers.iter().map(|feature| solidcraft_doc::weld::WeldBody { feature: *feature, ..bead.clone() }));
+        }
+        d.weld_bodies = others;
+    }
     next.refresh();
     rename_kept_pieces(&mut next, s, &ids);
     number_the_only_part(&mut next, s, comp, &new_ids);
@@ -2567,6 +2676,9 @@ fn history_brought_in(
             out.notices.push(format!("{name}: the configuration table of {file} was not brought in, since there is a table here already{stay}"));
         }
     }
+    crate::cmd::weld_along::onto_new_bodies(&mut next, &before.world, &linked, &|b| ids.contains(&b.feature));
+    out.notices.extend(crate::cmd::weld_along::bring(&mut next, &part, comp, &copied));
+    next.refresh();
     out.warnings.extend(before.check(&next, cmd, &name, HistoryChange::BroughtIn).map_err(text)?);
     out.features = next.doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| f.name.clone()).collect();
     out.components = copy["components"].as_u64().unwrap_or(1).saturating_sub(1) as usize;

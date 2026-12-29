@@ -42,7 +42,7 @@ use solidcraft_kernel::bead::{self, BeadFace, BeadStop, Between, JointRead, Meet
 pub use solidcraft_kernel::bead::{CornerRead, End, OutsideCorner, OutsideCorners};
 use solidcraft_kernel::{Body, KernelError, affine, profiles};
 
-use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
+use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level, READ};
 
 mod behind;
 pub(crate) mod openings;
@@ -121,7 +121,7 @@ impl TubeZone {
 pub const MIN_THROAT_MM: f64 = 3.0;
 
 /// The thinnest part [`MIN_THROAT`] is read on (mm): EN 1993-1-8:2005 4.1(1).
-const MIN_THROAT_PARTS: f64 = 4.0;
+pub(crate) const MIN_THROAT_PARTS: f64 = 4.0;
 
 /// Where an AWS document's least fillet size comes from ([`aws_min_leg`]).
 pub const AWS_MIN_SIZE: &str = "AWS D1.1:2025 7.13, Table 7.7: minimum fillet weld size by the thicker part";
@@ -641,7 +641,8 @@ const ENDS_TOO_LONG: &str = "a span shorter than its two ends need";
 type LaidGroup = ([End; 2], Vec<[f64; 2]>, Stretches);
 
 /// Told where [`shaped_or_square`] shaped the ends of a length within what there is of it.
-pub(crate) const ENDS_SHORTENED: &str = "Lengths too short for whole tapered or rounded ends at this size: their ends are shorter and meet in the middle.";
+pub(crate) const ENDS_SHORTENED: &str =
+    "Lengths too short for whole tapered or rounded ends at this size: their ends are shorter and meet in the middle.";
 /// Told where it left them square.
 const ENDS_SQUARED: &str = "Lengths too short for their tapered or rounded ends are built with square ends.";
 
@@ -710,6 +711,9 @@ pub struct Fillet {
     /// The length of the weld's path (mm), its runs' together; none where a joint has no length
     /// of its own (faces met along several stretches).
     pub length: Option<f64>,
+    /// The lengths of the paths that make up `length`, where the weld's joints make several apart, in the
+    /// order a row is laid on them, and whether the longest runs closed; none for one path.
+    pub paths: Option<(Vec<f64>, bool)>,
     /// The joint a row is laid along, from the end it starts at (6a: the From/To drag arrows
     /// stand on it); none where the weld has no row.
     pub run: Option<[[f64; 3]; 2]>,
@@ -862,6 +866,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     // where set (6d)
     let mut course = Course::new();
     let mut opened: Option<openings::Paths> = None;
+    let mut several = None;
     let (groups, start, from, sections) = match weld.row.as_ref() {
         None if weld.ends[0] == weld.ends[1] || !weld.spans.is_empty() => (vec![(weld.ends, weld.spans.clone(), Vec::new())], None, None, Vec::new()),
         // (none: a whole weld whose two ends differ, one length from its start)
@@ -876,6 +881,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
             let reach = profiles::zone_tolerance()?;
             // (a joint's pieces beside an opening: one path over it, B14-6)
             let path = opened.insert(openings::Paths::over(each, joints.clone(), reach));
+            several = several_paths(&path.each, reach);
             // one joint that is not a ring: laid from its saved end; a ring or several joints: over them
             match path.each.as_slice() {
                 [(ends, length, points)] if !closes(ends_of(*ends), reach) => {
@@ -965,7 +971,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
         Some(_) => hole_notices_each(&[weld.part], &placed, &joints, face, &groups, &mut notices),
         None => hole_notices(&[weld.part], &placed, &joints, face, &hole_spans(spans), &mut notices),
     }
-    Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections, chained, course, corners, short_ends })
+    Ok(Fillet { body, notices, start, length, paths: several, run: from.map(ends_of), more, sections, chained, course, corners, short_ends })
 }
 
 /// Whether none of the weld lies where a fillet runs: every run a tube on a tube opening past
@@ -1110,6 +1116,50 @@ pub(crate) fn placed_sections(laid: &[Laid], [a, b]: [Vec3; 2], length: f64, tur
         .collect()
 }
 
+/// The path each of the joints `each` (as [`row_over`] has them) belongs to: the lowest joint it reaches
+/// end to end, through others.
+fn paths_apart(each: &[([Vec3; 2], f64, Vec<[f64; 3]>)], reach: f64) -> Vec<usize> {
+    let tips: Vec<[[f64; 3]; 2]> = each.iter().map(|(e, ..)| ends_of(*e)).collect();
+    let meet = |i: usize, j: usize| tips[i].iter().any(|&p| tips[j].iter().any(|&q| closes([p, q], reach)));
+    let mut path: Vec<usize> = (0..each.len()).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..each.len() {
+            for j in 0..each.len() {
+                if path[j] < path[i] && meet(i, j) {
+                    path[i] = path[j];
+                    changed = true;
+                }
+            }
+        }
+    }
+    path
+}
+
+/// [`Fillet::paths`] of the joints `each`.
+fn several_paths(each: &[([Vec3; 2], f64, Vec<[f64; 3]>)], reach: f64) -> Option<(Vec<f64>, bool)> {
+    let path = paths_apart(each, reach);
+    let mut firsts = path.clone();
+    firsts.sort_unstable();
+    firsts.dedup();
+    if firsts.len() < 2 {
+        return None;
+    }
+    let (mut lengths, mut longest, mut closed) = (Vec::with_capacity(firsts.len()), 0.0, false);
+    for first in firsts {
+        let mine = || each.iter().zip(&path).filter(|(_, path)| **path == first).map(|(joint, _)| joint);
+        let own: Vec<f64> = mine().map(|(_, length, _)| *length).collect();
+        let length: f64 = own.iter().sum();
+        if length > longest {
+            let ends: Vec<[[f64; 3]; 2]> = mine().map(|(e, ..)| ends_of(*e)).collect();
+            (longest, closed) = (length, bead::chain(&ends, &own, reach).is_some_and(|chain| closes(chain.ends, reach)));
+        }
+        lengths.push(length);
+    }
+    Some((lengths, closed))
+}
+
 /// A row laid over joints `each` (their ends, each its curve's start first, lengths and points
 /// from their start) that meet end to end, carried over their corners, or round a closed path
 /// (#24180 W10): each group of end shapes with every joint's stretches
@@ -1129,23 +1179,7 @@ fn row_over(
     joints: &[usize],
     notices: &mut Vec<FilletNotice>,
 ) -> Result<(Vec<([End; 2], Vec<Option<Vec<[f64; 2]>>>)>, Option<RowStart>, [Vec3; 2], Vec<PlacedSection>, Course)> {
-    let reach = profiles::zone_tolerance()?;
-    let tips: Vec<[[f64; 3]; 2]> = each.iter().map(|(e, ..)| ends_of(*e)).collect();
-    let meet = |i: usize, j: usize| tips[i].iter().any(|&p| tips[j].iter().any(|&q| closes([p, q], reach)));
-    // each joint's path: the lowest joint it reaches end to end, through others
-    let mut path: Vec<usize> = (0..each.len()).collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in 0..each.len() {
-            for j in 0..each.len() {
-                if path[j] < path[i] && meet(i, j) {
-                    path[i] = path[j];
-                    changed = true;
-                }
-            }
-        }
-    }
+    let path = paths_apart(each, profiles::zone_tolerance()?);
     let mut firsts: Vec<usize> = path.clone();
     firsts.sort_unstable();
     firsts.dedup();
@@ -1243,7 +1277,17 @@ fn row_one(
     let paths: Vec<Vec<[f64; 3]>> = each.iter().map(|(.., p)| p.clone()).collect();
     let reach = profiles::zone_tolerance()?;
     let chain = bead::chain(&ends, &lengths, reach).ok_or(FilletRefusal::RowNotOnePath { joints: each.len() })?;
-    let laid = laid_on(row, chain.length, joint, notices)?;
+    let laid = match row {
+        Some(row) => {
+            let closed = closes(chain.ends, reach);
+            let mut laid = row_round(row, chain.length, closed, joint, notices)?;
+            if closed {
+                on_over_start(row, chain.length, joint, &mut laid, notices);
+            }
+            laid
+        }
+        None => laid_on(None, chain.length, joint, notices)?,
+    };
     let [first, last] = chain.ends.map(Vec3::from);
     // a closed path has no end to start from: the row starts at the saved start's point, else
     // at the path's start, saved (Weld Bead Geometry p60); one length may then run over the
@@ -1282,12 +1326,13 @@ fn row_one(
         (laid, start, from, turned, 0.0)
     };
     // fractions of the row to fractions of the path from its start
-    let shift = |t: f64| if t + phase > 1.0 { t + phase - 1.0 } else { t + phase };
+    let shift = |t: f64| if t + phase > 1.0 { t + phase - ((t + phase).ceil() - 1.0) } else { t + phase };
     let over = |spans: Vec<[f64; 2]>| -> Vec<[f64; 2]> {
         let mut out = Vec::new();
         for [a, b] in spans {
-            match (a + phase, b + phase) {
-                (a, b) if a >= 1.0 => out.push([a - 1.0, b - 1.0]),
+            // (a From/To that runs on over the row's start may start past the path's as well)
+            let on = if a + phase >= 1.0 { phase - 1.0 } else { phase };
+            match (a + on, b + on) {
                 (a, b) if b > 1.0 => out.extend([[a, 1.0], [0.0, b - 1.0]]),
                 (a, b) => out.push([a, b]),
             }
@@ -1300,8 +1345,10 @@ fn row_one(
     let mut groups: Vec<([End; 2], Stretches)> = Vec::new();
     for l in laid.iter().filter(|l| !l.skip) {
         let own = [l.ends[0].unwrap_or(shapes[0]), l.ends[1].unwrap_or(shapes[1])];
-        let spans = over(vec![l.span]);
-        let made = if round && l.span[1] - l.span[0] >= 1.0 {
+        // (all the way round, wherever it starts: one piece)
+        let whole = round && l.span[1] - l.span[0] >= 1.0 - 1e-9;
+        let spans = if whole { vec![[0.0, 1.0]] } else { over(vec![l.span]) };
+        let made = if whole {
             // (all round: no end to shape)
             vec![(own, bead::chain_stretches(&chain, &lengths, &spans))]
         } else {
@@ -1616,6 +1663,7 @@ pub(crate) fn row_round(row: &Row, length: f64, closed: bool, joint: usize, noti
     }
     Ok(laid)
 }
+
 /// Round a closed path `length` long the lengths of `row` within a From/To that ends past the path's start run on over it:
 /// `laid` ([`row_round`]) anew, a span past 1 where a length lies over the start. At most once round, the last keeping the
 /// row's gap from the first; one cut or left out for that is told at joint `joint`, one past the From/To's own end is not.
@@ -1649,6 +1697,7 @@ pub(crate) fn row_over_start(row: &Row, length: f64, joint: usize, laid: &mut Ve
         notices.push(FilletNotice::RowPastJoint { joint, length, built, saved: row.count as usize });
     }
 }
+
 /// Round a closed path `length` long a From/To alone (`row`) runs on over its start: its one length among
 /// `laid` ([`row_round`]) then ends past 1, at most once round, and is not told as cut at joint `joint`'s end. Its
 /// intermittent lengths do as well ([`row_over_start`]).
@@ -1668,6 +1717,7 @@ pub(crate) fn on_over_start(row: &Row, length: f64, joint: usize, laid: &mut Vec
         }
     }
 }
+
 /// The exact length of record edge `edge` of `part`, along its own curve.
 pub(crate) fn edge_length(part: &Body, edge: usize) -> Result<f64> {
     let e = part.edge_exact(edge).ok_or(FilletRefusal::Invalid("the joint's edge is not in the part"))?;
@@ -1678,7 +1728,7 @@ pub(crate) fn edge_length(part: &Body, edge: usize) -> Result<f64> {
 }
 
 /// The two ends of record edge `edge` of `part` on its exact curve, start first.
-fn edge_ends(part: &Body, edge: usize) -> Option<[Vec3; 2]> {
+pub(crate) fn edge_ends(part: &Body, edge: usize) -> Option<[Vec3; 2]> {
     let curve = part.edge_curve(edge)?;
     let [t0, t1] = curve.interval();
     Some([curve.point(t0)?, curve.point(t1)?])
@@ -1780,9 +1830,9 @@ fn hole_there(parts: &[&Body], one: &Placed, part: usize, face: BeadFace, spans:
     let cut = |[from, to]: [f64; 2]| from + GOLDEN * (to - from);
     let first: Vec<[f64; 2]> = asked.iter().map(|&s| [s[0], cut(s)]).collect();
     let last: Vec<[f64; 2]> = asked.iter().map(|&s| [cut(s), s[1]]).collect();
-    [first, last]
-        .iter()
-        .any(|spans| bead::holes_under(parts, std::slice::from_ref(one), face, spans).map_or(true, |found| found.iter().any(|hole| hole.part == part)))
+    [first, last].iter().any(|spans| {
+        bead::holes_under(parts, std::slice::from_ref(one), face, spans).map_or(true, |found| found.iter().any(|hole| hole.part == part))
+    })
 }
 
 /// [`hole_notices`] for each of `placed` over its own stretches in `groups`.
@@ -2451,28 +2501,28 @@ pub(crate) fn short_throat_told_once(notices: &mut Vec<FilletNotice>) {
     });
 }
 
-/// AWS D1.1:2025 Table 7.7's minimum fillet weld size (leg, mm) for base metal `t` thick, in its
-/// metric column: 3 to 6 mm, 5 to 12, 6 to 20, 8 over 20 (each band holds its upper end). The
+/// AWS D1.1:2025 Table 7.7's minimum fillet weld size (leg, mm) for base metal `t` thick, in the column of
+/// `family`: 1/8 in [3 mm] to 1/4 in [6 mm], 3/16 [5] to 1/2 [12], 1/4 [6] to 3/4 [20], 5/16 [8] over it (each band holds its upper end). The
 /// table's 5 mm for cyclic loading up to 6 mm is not read: the document does not say how a part is
 /// loaded.
-fn aws_min_leg(t: f64) -> f64 {
-    if t <= 6.0 {
-        3.0
-    } else if t <= 12.0 {
-        5.0
-    } else if t <= 20.0 {
-        6.0
+fn aws_min_leg(family: Family, t: f64) -> f64 {
+    let to = |sixteenths: f64, mm: f64| t <= family.aws_size(sixteenths, mm) + READ;
+    if to(4.0, 6.0) {
+        family.aws_size(2.0, 3.0)
+    } else if to(8.0, 12.0) {
+        family.aws_size(3.0, 5.0)
+    } else if to(12.0, 20.0) {
+        family.aws_size(4.0, 6.0)
     } else {
-        8.0
+        family.aws_size(5.0, 8.0)
     }
 }
 
 /// AWS D1.1:2025 4.5.2.9's largest leg of a fillet weld along the edge of base metal `t` thick
-/// (mm): the plate's thickness under 1/4 in (6 mm); 1/16 in less from 6 mm, taken as 1.6 mm, the
-/// inch value, as the fillet gap's row in [`crate::weld_tolerance`] takes it (not D1.1's metric 2
-/// mm). A weld the drawing builds out to full throat is not told apart.
-pub(crate) fn aws_edge_leg(t: f64) -> f64 {
-    if t < 6.0 { t } else { t - 1.6 }
+/// (mm): the plate's thickness under 1/4 in (6 mm); 1/16 in [2 mm] less from there on,
+/// in the unit of `family`, as [`crate::weld_tolerance`] takes D1.1's. A weld the drawing builds out to full throat is not told apart.
+pub(crate) fn aws_edge_leg(family: Family, t: f64) -> f64 {
+    if t < family.aws_size(4.0, 6.0) - READ { t } else { t - family.aws_size(1.0, 2.0) }
 }
 
 /// What is told of joint `joint`, whose legs are a throat's where its faces are `angle` apart (radians), at the place
@@ -2534,16 +2584,16 @@ fn size_notices(weld: &FilletWeld, size: Size, face: BeadFace, sides: &[JointSid
             }
             // The 3 mm least throat is EN 1993-1-8's, a steel rule: aluminium welds get no throat notice.
             Family::IsoAluminium => {}
-            Family::Aws => {
+            Family::Aws | Family::AwsInch => {
                 let [Some(a), Some(b)] = plates() else { continue };
                 let thicker = a.thickness.max(b.thickness);
-                let minimum = aws_min_leg(thicker).min(a.thickness.min(b.thickness));
+                let minimum = aws_min_leg(weld.family, thicker).min(a.thickness.min(b.thickness));
                 let leg = legs[0].min(legs[1]);
                 if leg < minimum - zone {
                     notices.push(FilletNotice::LegUnderMinimum { joint: s.joint, leg, minimum, thickness: thicker, source: AWS_MIN_SIZE });
                 }
                 for (under, leg) in [a, b].into_iter().zip(legs) {
-                    let limit = aws_edge_leg(under.thickness);
+                    let limit = aws_edge_leg(weld.family, under.thickness);
                     if under.edge && leg > limit + zone {
                         notices.push(FilletNotice::LegPastEdge { joint: s.joint, leg, limit, thickness: under.thickness, source: AWS_EDGE });
                     }
@@ -2906,7 +2956,8 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                 if on_line.is_empty() {
                     placed.push((Placed::Meet(meet), joint, told));
                 }
-                placed.extend(on_line.iter().map(|one| (Placed::Between(Between { parts: [a, b], faces: [f, g], line: one.ends, size }), joint, told)));
+                placed
+                    .extend(on_line.iter().map(|one| (Placed::Between(Between { parts: [a, b], faces: [f, g], line: one.ends, size }), joint, told)));
             }
         }
     }
@@ -2946,6 +2997,7 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
     let mut course = Course::new();
     let numbers: Vec<usize> = placed.iter().map(|(_, joint, _)| *joint).collect();
     let mut opened: Option<openings::Paths> = None;
+    let mut several = None;
     let (groups, start, from, sections) = match weld.row.as_ref() {
         None if weld.ends[0] == weld.ends[1] || !weld.spans.is_empty() => (vec![(weld.ends, weld.spans.clone(), Vec::new())], None, None, Vec::new()),
         // (none: a whole weld whose two ends differ, one length from its start)
@@ -2977,6 +3029,7 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
             // (a joint's stretches beside an opening: one path over it, B14-6)
             let on: Vec<Option<[(usize, usize); 2]>> = placed.iter().map(|(one, ..)| faces_of(one)).collect();
             let path = opened.insert(openings::Paths::among(&parts, &on, each, numbers.clone(), reach));
+            several = several_paths(&path.each, reach);
             // one joint that is not a ring: laid from its saved end; a ring or several joints: over them
             match path.each.as_slice() {
                 [(ends, length, points)] if !closes(ends_of(*ends), reach) => {
@@ -3156,7 +3209,7 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
     let mut bodies = bodies.into_iter();
     let body = bodies.next().ok_or(FilletRefusal::AllSectionsSkipped)?;
     let (body, more) = rejoined(body, bodies.collect(), &groups);
-    Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections, chained, course, corners, short_ends })
+    Ok(Fillet { body, notices, start, length, paths: several, run: from.map(ends_of), more, sections, chained, course, corners, short_ends })
 }
 
 /// What openings leave of each of `joints` that is one straight stretch between two of `parts`
@@ -3196,46 +3249,13 @@ fn face_width(size: Size, angle: f64) -> f64 {
     }
 }
 
-/// The largest convex height a fillet weld's face of width `width` may have, and its source
-/// (PROVISIONAL until the Weld tolerance and gaps table has these rows, Q190):
-/// - ISO documents: ISO 5817 Table 1, excess convexity of a fillet weld (reference 503 of ISO
-///   6520-1): level B `1 + 0.1 b`, at most 3 mm; C `1 + 0.15 b`, at most 4 mm; D `1 + 0.25 b`, at
-///   most 5 mm;
-/// - ISO documents whose weld names ISO 10042 (aluminium): ISO 10042:2018 Table 1 row 1.12 (503):
-///   B `1.5 + 0.1 b`, at most 3 mm; C `1.5 + 0.15 b`, at most 4 mm; D `1.5 + 0.3 b`, at most 5 mm;
-/// - AWS documents: AWS D1.1:2025 7.23.1, Table 7.9 Schedule C (2000: 5.24.3), by face width W:
-///   W up to and at 5/16 in (8 mm) 1/16 in (1.6 mm); W past 5/16 in and under 1 in (25 mm) 1/8 in
-///   (3.2 mm); W of 1 in and more 3/16 in (4.8 mm). So a face exactly 25 mm wide is in the widest
-///   band.
+/// The largest convex height a fillet weld's face of width `width` may have, and its source: the
+/// weld tolerance table's convexity of a fillet.
 fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static str) {
-    match family {
-        Family::Iso => {
-            let (k, max, source) = match level {
-                Level::B => (0.1, 3.0, "ISO 5817 level B (excess convexity, 503)"),
-                Level::C => (0.15, 4.0, "ISO 5817 level C (excess convexity, 503)"),
-                Level::D => (0.25, 5.0, "ISO 5817 level D (excess convexity, 503)"),
-            };
-            ((1.0 + k * width).min(max), source)
-        }
-        Family::IsoAluminium => {
-            let (k, max, source) = match level {
-                Level::B => (0.1, 3.0, "ISO 10042 level B (excess convexity, 503)"),
-                Level::C => (0.15, 4.0, "ISO 10042 level C (excess convexity, 503)"),
-                Level::D => (0.3, 5.0, "ISO 10042 level D (excess convexity, 503)"),
-            };
-            ((1.5 + k * width).min(max), source)
-        }
-        Family::Aws => {
-            let limit = if width <= 8.0 {
-                1.6
-            } else if width < 25.0 {
-                3.2
-            } else {
-                4.8
-            };
-            (limit, "AWS D1.1:2025 7.23.1, Table 7.9 Schedule C (fillet weld convexity)")
-        }
-    }
+    use crate::weld_tolerance::{Deviation, Joint, Sizes, tolerance};
+    let sizes = Sizes { b: Some(width), ..Sizes::default() };
+    // (every family has the row for a face of any width)
+    tolerance(family, Joint::Fillet, Deviation::Convexity, sizes, level).map_or((f64::INFINITY, ""), |band| (band.silent, band.source))
 }
 
 #[cfg(test)]
@@ -4780,13 +4800,13 @@ mod tests {
         }
     }
 
-    /// AWS D1.1's convexity bands by face width W: 1/16 in up to and at 5/16 in (8 mm), 1/8 in
-    /// past it and under 1 in (25 mm), 3/16 in from 1 in on. A face exactly 25 mm wide is in the
+    /// AWS D1.1's convexity bands by face width W, in its metric values: 2 mm up to and at 8 mm, 3 mm
+    /// past it and under 25 mm, 5 mm from 25 mm on. A face exactly 25 mm wide is in the
     /// widest band (W >= 1 in), one just under it in the middle band.
     #[test]
     fn the_aws_convexity_bands_change_just_past_8_mm_and_at_25_mm() {
         let aws = |w: f64| convexity_limit(Family::Aws, Level::C, w).0;
-        for (w, want) in [(8.0, 1.6), (8.001, 3.2), (24.999, 3.2), (25.0, 4.8), (40.0, 4.8)] {
+        for (w, want) in [(8.0, 2.0), (8.001, 3.0), (24.999, 3.0), (25.0, 5.0), (40.0, 5.0)] {
             let got = aws(w);
             assert!((got - want).abs() < 1e-12, "W {w}: {got}, want {want}");
         }
@@ -4797,9 +4817,9 @@ mod tests {
     }
 
     /// W23 (#29353): a convex half is held to the limit of the face the kernel builds. Sized by a
-    /// 3.9 mm throat at 90 degrees, a concave second half's dip grows the legs to about 5.86, so
-    /// the face is about 8.28 wide, past AWS's 8 mm band: 1.7 is within its 3.2 mm limit. With a
-    /// flat second half the face is 7.8 wide (the symmetric width, unchanged): limit 1.6, told.
+    /// 3.9 mm throat at 90 degrees, a concave second half's dip of 0.8 grows the legs to about 6.17, so
+    /// the face is about 8.73 wide, past AWS's 8 mm band: 2.05 is within its 3 mm limit. With a
+    /// flat second half the face is 7.8 wide (the symmetric width, unchanged): limit 2, told.
     #[test]
     fn a_convex_half_is_held_to_the_width_a_concave_half_builds() {
         let part = tee();
@@ -4812,11 +4832,11 @@ mod tests {
             angle_notices(&w, Size::Throat(3.9), face, &[joint], &mut notices);
             notices
         };
-        assert!(told(BeadFace::Halves([1.7, -0.5])).is_empty(), "the face built is past 8 mm");
+        assert!(told(BeadFace::Halves([2.05, -0.8])).is_empty(), "the face built is past 8 mm");
         assert!(
-            matches!(told(BeadFace::Halves([1.7, 0.0])).as_slice(), [FilletNotice::ConvexityPastStandard { half: Some(1), limit, .. }] if (limit - 1.6).abs() < 1e-12),
+            matches!(told(BeadFace::Halves([2.05, 0.0])).as_slice(), [FilletNotice::ConvexityPastStandard { half: Some(1), limit, .. }] if (limit - 2.0).abs() < 1e-12),
             "{:?}",
-            told(BeadFace::Halves([1.7, 0.0]))
+            told(BeadFace::Halves([2.05, 0.0]))
         );
         // one arc keeps the width it always had, bit for bit
         assert_eq!(built_width(Size::Throat(3.9), BeadFace::Arc(-0.5), joint.angle).to_bits(), face_width(Size::Throat(3.9), joint.angle).to_bits());
@@ -4890,12 +4910,18 @@ mod tests {
             }
         }
         for (t, want) in [(6.0, 3.0), (6.001, 5.0), (12.0, 5.0), (20.0, 6.0), (20.001, 8.0)] {
-            assert!((aws_min_leg(t) - want).abs() < 1e-12, "{t}: {}", aws_min_leg(t));
+            let got = aws_min_leg(Family::Aws, t);
+            assert!((got - want).abs() < 1e-12, "{t}: {got}");
+        }
+        // the inch column, in inches: a plate of 1/4 takes 1/8, where 6.35 mm is past the metric 6
+        for (t, want) in [(0.25, 0.125), (0.251, 0.1875), (0.5, 0.1875), (0.75, 0.25), (1.0, 0.3125)] {
+            let got = aws_min_leg(Family::AwsInch, t * 25.4) / 25.4;
+            assert!((got - want).abs() < 1e-12, "{t} in: {got}");
         }
     }
 
     /// AWS documents, D1.1:2025 4.5.2.9: a lap joint, a top plate 10 thick lying on a bottom plate
-    /// as two parts, welded along the top plate's end. Legs 9 run up its end past 10 - 1.6 = 8.4:
+    /// as two parts, welded along the top plate's end. Legs 9 run up its end past 10 - 2 = 8:
     /// told, naming the top plate's thickness; legs 8 are silent. The bottom plate's face is no
     /// edge. Under 6 mm the plate's own thickness is the limit.
     #[test]
@@ -4911,15 +4937,20 @@ mod tests {
             if told {
                 assert!(
                     matches!(got.as_slice(), [FilletNotice::LegPastEdge { joint: 1, leg, limit, thickness, source }]
-                        if (leg - legs).abs() < 1e-12 && (limit - 8.4).abs() < 1e-6 && (thickness - 10.0).abs() < 1e-6 && *source == AWS_EDGE),
+                        if (leg - legs).abs() < 1e-12 && (limit - 8.0).abs() < 1e-6 && (thickness - 10.0).abs() < 1e-6 && *source == AWS_EDGE),
                     "legs {legs}: {got:?}"
                 );
             } else {
                 assert!(got.is_empty(), "legs {legs}: {got:?}");
             }
         }
-        for (t, want) in [(5.0, 5.0), (5.999, 5.999), (6.0, 4.4), (10.0, 8.4)] {
-            assert!((aws_edge_leg(t) - want).abs() < 1e-9, "{t}: {}", aws_edge_leg(t));
+        for (t, want) in [(5.0, 5.0), (5.999, 5.999), (6.0, 4.0), (10.0, 8.0)] {
+            let got = aws_edge_leg(Family::Aws, t);
+            assert!((got - want).abs() < 1e-9, "{t}: {got}");
+        }
+        for (t, want) in [(0.24, 0.24), (0.25, 0.1875), (0.5, 0.4375)] {
+            let got = aws_edge_leg(Family::AwsInch, t * 25.4) / 25.4;
+            assert!((got - want).abs() < 1e-9, "{t} in: {got}");
         }
     }
 

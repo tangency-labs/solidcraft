@@ -3,12 +3,17 @@
 //! its hole.
 
 use solidcraft_kernel::Body;
-use solidcraft_kernel::profiles::ProfileCurve;
+use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::curves::reversed_metadata;
+use solidcraft_kernel::profiles::{ProfileCurve, curve_pieces, zone_tolerance};
 
 use super::tacks::{ends, same};
-use super::{Result, Ring, Row, TOUCH, arr, direct, dot, ring_at, ring_feet, ring_foot, to_segment, vadd, vscale, vsub, vunit};
+use super::{Result, Ring, Row, TOUCH, arr, direct, dot, ring_at, ring_feet, ring_foot, run_length, to_segment, vadd, vscale, vsub, vunit};
 use crate::weld_joints::{FoundJoint, JointKind};
-use crate::weld_tack::{LaidTacks, RADIUS, TackJoint, TackNotice, TackPlacement, TackRefusal, clip, tack_spans};
+use crate::weld_surfacing::whole_face;
+use crate::weld_tack::{
+    LaidTacks, RADIUS, TackJoint, TackNotice, TackPlacement, TackRefusal, clip, laid_along, path_length, point_along, tack_spans,
+};
 
 type P3 = [f64; 3];
 
@@ -230,22 +235,135 @@ fn along(places: &[[f64; 2]], placement: &TackPlacement) -> std::result::Result<
     Ok(laid)
 }
 
+/// Whether all of `points` lie on the faces `faces` of `body`.
+fn lies(body: &Body, faces: &[usize], points: &[Vec3]) -> bool {
+    points.iter().all(|p| faces.iter().any(|&f| body.point_lies_on_face(f, *p, TOUCH).ok().flatten().is_some()))
+}
+
+/// `piece` from its end to its start.
+fn turned(piece: ProfileCurve) -> ProfileCurve {
+    match piece {
+        ProfileCurve::Line { start, end } => ProfileCurve::Line { start: end, end: start },
+        ProfileCurve::Arc { center, axis, reference, radius, start, end } => {
+            ProfileCurve::Arc { center, axis: vscale(axis, -1.0), reference, radius, start: -end, end: -start }
+        }
+        ProfileCurve::Nurbs { degree, mut points, knots } => {
+            points.reverse();
+            // (the weights lie in the points)
+            ProfileCurve::Nurbs { degree, points, knots: reversed_metadata(&knots, &[]).0 }
+        }
+    }
+}
+
+/// The edges of the faces `walls` of `body` on the faces `seats` of `other` that run on into each other, `edge`
+/// among them: each as its pieces, all of them end to end. Read from the first of them, so that any one of them
+/// clicked gives the same run. And whether another such edge starts within [`TOUCH`] of an end of the run, but not on
+/// it: no tack path goes over that.
+fn whole_run(body: &Body, edge: usize, walls: &[usize], other: &Body, seats: &[usize]) -> Option<(Vec<Vec<ProfileCurve>>, bool)> {
+    let tol = zone_tolerance().ok()?;
+    let mut left: Vec<(usize, Vec<ProfileCurve>)> = Vec::new();
+    for (e, (faces, points)) in body.edge_faces_and_points().iter().enumerate() {
+        if points.len() > 1 && faces.iter().any(|&f| walls.contains(&(f as usize))) && lies(other, seats, points) {
+            let exact = body.edge_exact(e)?;
+            left.push((e, curve_pieces(exact.parameters(), exact.interval).ok()?));
+        }
+    }
+    while !left.is_empty() {
+        let (first, pieces) = left.remove(0);
+        let (mut named, mut run) = (first == edge, vec![pieces]);
+        let apart = loop {
+            let (from, to) = (ends(run.first()?)?[0], ends(run.last()?)?[1]);
+            // the next edge: its place in `left`, whether it goes on after the last, and whether it is turned
+            let next = left.iter().enumerate().find_map(|(k, (_, pieces))| {
+                let [a, b] = ends(pieces)?;
+                let ways = [(to, a, true, false), (to, b, true, true), (from, b, false, false), (from, a, false, true)];
+                ways.into_iter().find(|&(p, q, ..)| run_length([p, q]) <= tol).map(|(_, _, after, back)| (k, after, back))
+            });
+            let Some((k, after, back)) = next else {
+                let mut starts = left.iter().filter_map(|(_, pieces)| ends(pieces)).flatten();
+                break starts.any(|p| run_length([p, from]) <= TOUCH || run_length([p, to]) <= TOUCH);
+            };
+            let (e, pieces) = left.remove(k);
+            named |= e == edge;
+            let pieces = if back { pieces.into_iter().rev().map(turned).collect() } else { pieces };
+            let place = if after { run.len() } else { 0 };
+            run.insert(place, pieces);
+        };
+        if named {
+            return Some((run, apart));
+        }
+    }
+    None
+}
+
+/// The rows of tacks along the whole run that edge `edge` of part `part`, between the faces `on`, is a piece of:
+/// on past the line where the side of half a cone closes, or the side of a round part the joint lies on
+/// ([`whole_face`], W567). One row, but a row a tack where one of the two faces is in pieces, so that each has the
+/// piece at its own place. `None` for an edge that is all of its run, between faces in one piece.
+/// shortcut: at points, a tack that reaches over such a line is cut there and told; upgrade when a user asks.
+pub(super) fn run_rows<'a>(
+    (part, edge): (usize, usize),
+    on: [(usize, usize, P3); 2],
+    parts: &[(&str, &'a Body)],
+    placement: &TackPlacement,
+) -> Option<std::result::Result<LaidRows<'a>, TackRefusal>> {
+    let faces = on.map(|(k, face, _)| (parts[k].1, whole_face(parts[k].1, face)));
+    let own = usize::from(on[0].0 != part);
+    let ((body, walls), (other, seats)) = (&faces[own], &faces[1 - own]);
+    let (run, apart) = whole_run(body, edge, walls, other, seats)?;
+    let whole = walls.len() == 1 && seats.len() == 1;
+    if whole && run.len() == 1 && !apart {
+        return None;
+    }
+    let row = |path: Vec<ProfileCurve>, at: f64, laid: Option<LaidTacks>| -> std::result::Result<Row<'a>, TackRefusal> {
+        let p = point_along(&path, at)?;
+        let nearest = |(body, pieces): &(&'a Body, Vec<usize>)| {
+            let off = |f: usize| body.closest_to_point(&[f], &[], p).ok().flatten().map_or(f64::INFINITY, |near| near.distance);
+            (*body, pieces.iter().copied().min_by(|&a, &b| off(a).total_cmp(&off(b))).unwrap_or(pieces[0]))
+        };
+        Ok(Row { laid, ..Row::of(TackJoint { path, faces: [nearest(&faces[0]), nearest(&faces[1])] }) })
+    };
+    let path = run.concat();
+    let laid = || -> std::result::Result<LaidRows<'a>, TackRefusal> {
+        if whole {
+            return Ok((vec![row(path, 0.0, None)?], Vec::new(), apart));
+        }
+        let mut rows = Vec::new();
+        if let TackPlacement::Points { .. } = placement {
+            for edge in run {
+                let middle = path_length(&edge)? / 2.0;
+                rows.push(row(edge, middle, None)?);
+            }
+            return Ok((rows, Vec::new(), apart));
+        }
+        let (spans, told) = laid_along(&path, placement)?;
+        for [a, b] in spans {
+            rows.push(row(path.clone(), 0.5 * (a + b), Some((vec![[a, b]], Vec::new())))?);
+        }
+        Ok((rows, told, apart))
+    };
+    Some(laid())
+}
+
+/// Rows of tacks, what is told of them, counted over the rows, and whether the joint goes on past their run along an
+/// edge that does not start right on its end.
+type LaidRows<'a> = (Vec<Row<'a>>, Vec<TackNotice>, bool);
+
 /// The edge the two faces of the joint named by `pair` (each point's part and face in `on`) share: one of
-/// either face that lies on the other all along, the nearest to the points. Its part and index.
+/// either face that lies on the other all along ([`whole_face`]), the nearest to the points. Its part and index.
 pub(super) fn shared_edge(pair: [P3; 2], on: [(usize, usize, P3); 2], parts: &[(&str, &Body)]) -> Option<(usize, usize)> {
     let mut best: Option<(f64, (usize, usize))> = None;
     for (k, (part, face, _)) in on.into_iter().enumerate() {
         let (other, beside, _) = on[1 - k];
         let other = parts[other].1;
+        let (walls, seats) = (whole_face(parts[part].1, face), whole_face(other, beside));
         for (i, (faces, points)) in parts[part].1.edge_faces_and_points().iter().enumerate() {
-            if !faces.contains(&(face as u32)) || points.len() < 2 {
+            if !faces.iter().any(|&f| walls.contains(&(f as usize))) || points.len() < 2 {
                 continue;
             }
             let off = |p: P3| points.windows(2).map(|w| to_segment(p, [arr(w[0]), arr(w[1])])).fold(f64::INFINITY, f64::min);
             let off = off(pair[0]) + off(pair[1]);
-            if best.is_some_and(|(least, _)| least <= off)
-                || !points.iter().all(|p| other.point_lies_on_face(beside, *p, TOUCH).ok().flatten().is_some())
-            {
+            if best.is_some_and(|(least, _)| least <= off) || !lies(other, &seats, points) {
                 continue;
             }
             best = Some((off, (part, i)));
