@@ -458,13 +458,25 @@ pub fn find_infinite_region(
 }
 
 /// Use the extra witness only for bodies with an exact offset screw wall.
-pub(crate) fn has_offset_screw_wall(b: &Brep) -> bool {
+fn has_offset_screw_wall(b: &Brep) -> bool {
     b.face_list().iter().any(|&face| {
         b.face(face)
             .ok()
             .and_then(|face| face.surface.as_ref())
             .and_then(Surface::procedural_sweep)
             .is_some_and(|definition| definition.sweep.normal_offset_source().is_some())
+    })
+}
+
+/// Whether `b` has a thread: a wall that keeps the definition of a screw, live or as its label
+/// only, as in a body read from a record.
+pub(crate) fn has_screw_wall(b: &Brep) -> bool {
+    b.face_list().iter().any(|&face| {
+        b.face(face)
+            .ok()
+            .and_then(|face| face.surface.as_ref())
+            .and_then(Surface::kept_sweep)
+            .is_some_and(|sweep| sweep.screw().is_some())
     })
 }
 
@@ -4538,6 +4550,62 @@ mod tests {
         }
         let ball = create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
         assert_eq!(infinite_region_by_flat_end(&k, &ball).unwrap(), None);
+    }
+
+    /// Where another wall lies on an end's plane or within the tolerance of it, or the body has no
+    /// inside, a flat end names the region the rays do or none: none on a box with a hollow behind
+    /// a wall two tolerances thick, whose far side is an end too and names the hollow, so the rays
+    /// decide; theirs on two boxes that touch in a face, as one body and with the face between them
+    /// kept, and on an open sheet.
+    #[test]
+    fn a_flat_end_beside_another_wall_names_the_region_the_rays_do() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_merge, boolean_union};
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut block = |corner: [f64; 3], [x, y, z]: [f64; 3]| {
+            create_box(&mut k, Point3::from_array(corner), x, y, z).unwrap()
+        };
+        let whole = block([0.0; 3], [20.0; 3]);
+        let wall = 2.0 * whole.tolerance();
+        let hollow = block([5.0, 5.0, wall], [10.0, 10.0, 10.0]);
+        let [a, c] = [0; 2].map(|_| block([0.0; 3], [10.0; 3]));
+        let [beside, on_it] = [0; 2].map(|_| block([10.0, 2.0, 2.0], [10.0, 6.0, 6.0]));
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [0.0, 20.0]]
+            .map(|[x, y]| Point3::new(x, y, 0.0));
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| {
+                Curve::from(
+                    crate::curve::line::Line::create_line_segment(
+                        3,
+                        square[i],
+                        square[(i + 1) % 4],
+                        None,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let bodies = [
+            ("hollow", boolean_difference(&mut k, whole, hollow).unwrap()),
+            ("joined", boolean_union(&mut k, a, beside).unwrap()),
+            ("touching", boolean_merge(&mut k, c, on_it).unwrap()),
+            (
+                "sheet",
+                crate::primitive::api_trim_ops::create_planar_faces(&mut k, &sides).unwrap(),
+            ),
+        ];
+        for (name, mut b) in bodies {
+            let query = BrepQuery::of_brep(&b);
+            let rays = find_infinite_region(&mut k, &mut b, &query, None, None).unwrap();
+            assert!(rays.is_some(), "{name}");
+            let shown = infinite_region_by_flat_end(&k, &b).unwrap();
+            println!(
+                "{name}: rays {rays:?}, flat end {shown:?}, regions {}",
+                brep_regions(&b).unwrap().len()
+            );
+            let expected = if name == "hollow" { None } else { rays };
+            assert_eq!(shown, expected, "{name}");
+        }
     }
 
     #[test]

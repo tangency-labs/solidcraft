@@ -30047,6 +30047,12 @@ fn moving_a_chamfered_thread_costs_work_in_proportion_to_its_length() {
         moved.unwrap_or_else(|e| panic!("{height} mm, over the limit after {spent} fuel: {e:?}"));
         spent
     };
+    // (at these the ends' chamfers are met over half the tolerance off, within the whole)
+    for height in [7.9, 8.0, 8.1, 11.0] {
+        let spent = work(height);
+        println!("fuel: {height} mm {spent}");
+        assert!(spent < 60_000, "{height} mm: {spent}");
+    }
     let [short, middle, long] = [12.0, 16.0, 24.0].map(work);
     println!("fuel: 12 mm {short}, 16 mm {middle}, 24 mm {long}");
     // (long - middle) / 8 <= 1.3 (middle - short) / 4

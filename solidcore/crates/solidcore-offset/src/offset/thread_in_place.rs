@@ -633,7 +633,8 @@ impl<'a> Thread<'a> {
             source,
             net,
             &net.natural_uv_domain_with_nurb(k)?,
-            [lift, self.tolerance],
+            // (its trims raise the edge to twice their distance: `set_uv_trim_curve`)
+            [lift, 0.5 * self.tolerance],
             true,
         )?;
         Ok(section.map(|section| (from > to, section)))
