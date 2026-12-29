@@ -156,31 +156,6 @@ pub struct SplineRemovePointResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Cut an open fit-point spline at one of its interior fit points. Both halves retain the exact
-/// original spans and get independent derivative handles at their shared point.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct SplineSplitParams {
-    #[serde(deserialize_with = "spline_id")]
-    pub curve: String,
-    #[serde(deserialize_with = "point_ref")]
-    pub point: String,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "SketchRef")]
-    pub sketch: Option<SketchRef>,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct SplineSplitResult {
-    /// Original curve id and the new curve id, in curve order.
-    pub curves: [String; 2],
-    /// The shared fit point id.
-    pub point: String,
-    pub sketch: Value,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_warnings: Vec<String>,
-}
-
 /// Convert a spline into an editable fit-point spline.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -319,21 +294,6 @@ impl JsonSchema for FitPointSplineDegree {
             "enum": [3, 5, 7, 9]
         })
     }
-}
-
-/// Join two open splines at their shared endpoint into fit-point spans of a supported degree.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct SplineJoinParams {
-    #[serde(deserialize_with = "spline_id")]
-    pub a: String,
-    #[serde(deserialize_with = "spline_id")]
-    pub b: String,
-    #[serde(deserialize_with = "point_ref")]
-    pub point: String,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "SketchRef")]
-    pub sketch: Option<SketchRef>,
 }
 
 /// A point reference, with the handler's message for anything else.

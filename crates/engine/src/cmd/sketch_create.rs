@@ -38,10 +38,9 @@ use crate::schema::sketch_create::{
     FitPointQuinticParams, FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SegmentKind, SegmentKindParams,
     SegmentKindResult, SketchTextParams, SlotCenterPointParams, SplineChangeDegreeParams, SplineChangeDifferentiabilityParams,
     SplineControlPolygonParams, SplineConvertToFitPointParams, SplineConvertToPolynomialParams, SplineHandlesParams, SplineHandlesResult,
-    SplineInsertPointParams, SplineInsertPointResult, SplineJoinParams, SplineParameterIntervalParams, SplineRemovePointParams,
-    SplineRemovePointResult, SplineResetHandlesParams, SplineResetHandlesResult, SplineReverseParams, SplineReverseResult, SplineSplitParams,
-    SplineSplitResult, TextChange, TextEditsResult, TextExpressions, TextResult, ThreeTangentCircleParams, ToleranceSplineParams,
-    ToleranceSplineResult, TwoTangentCircleParams,
+    SplineInsertPointParams, SplineInsertPointResult, SplineParameterIntervalParams, SplineRemovePointParams, SplineRemovePointResult,
+    SplineResetHandlesParams, SplineResetHandlesResult, SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions,
+    TextResult, ThreeTangentCircleParams, ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -73,13 +72,11 @@ const TEXT_CONTRACT: TypedContract<SketchTextParams> = TypedContract::new();
 const EDIT_TEXT_CONTRACT: TypedContract<EditTextParams> = TypedContract::new();
 const SPLINE_REVERSE_CONTRACT: TypedContract<SplineReverseParams> = TypedContract::new();
 const SPLINE_REMOVE_POINT_CONTRACT: TypedContract<SplineRemovePointParams> = TypedContract::new();
-const SPLINE_SPLIT_CONTRACT: TypedContract<SplineSplitParams> = TypedContract::new();
 const SPLINE_CONVERT_TO_FIT_POINT_CONTRACT: TypedContract<SplineConvertToFitPointParams> = TypedContract::new();
 const SPLINE_CONVERT_TO_POLYNOMIAL_CONTRACT: TypedContract<SplineConvertToPolynomialParams> = TypedContract::new();
 const SPLINE_CHANGE_DEGREE_CONTRACT: TypedContract<SplineChangeDegreeParams> = TypedContract::new();
 const SPLINE_CHANGE_DIFFERENTIABILITY_CONTRACT: TypedContract<SplineChangeDifferentiabilityParams> = TypedContract::new();
 const SPLINE_PARAMETER_INTERVAL_CONTRACT: TypedContract<SplineParameterIntervalParams> = TypedContract::new();
-const SPLINE_JOIN_CONTRACT: TypedContract<SplineJoinParams> = TypedContract::new();
 const SPLINE_INSERT_POINT_CONTRACT: TypedContract<SplineInsertPointParams> = TypedContract::new();
 const SPLINE_CONTROL_POLYGON_CONTRACT: TypedContract<SplineControlPolygonParams> = TypedContract::new();
 const SPLINE_HANDLES_CONTRACT: TypedContract<SplineHandlesParams> = TypedContract::new();
@@ -233,12 +230,6 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLINE_REMOVE_POINT_CONTRACT)
         .output(output_schema_for::<SplineRemovePointResult>)
         .params(concat!("curve: spline id, point: one of its points (a point id, or the curve's start or end such as s1.end): the spline runs through (or over) its other points only, and the point goes with the constraints on it unless another curve uses it. Fit point, control point and closed splines. Refused for a closed spline's closing point, for an end joined to other geometry or held by a constraint, when fewer than 2 points would be left (3 on a closed spline), and for a projected, offset or patterned spline. Returns curve, point: the point's id, deleted: whether the point went too", sketch_target_doc!())),
-    CommandSpec::new("sketch.spline.split", "Split Spline", crate::checked!("sketch.spline.split", spline_split))
-        .icon("sketch_break")
-        .enabled(in_sketch)
-        .contract(&SPLINE_SPLIT_CONTRACT)
-        .output(output_schema_for::<SplineSplitResult>)
-        .params(concat!("curve: open fit-point spline id, point: an interior fit point id. Replaces the spline with two exact-curve halves that share that fit point and have separate derivative handles of every supported order. The first half keeps the original curve id. Returns curves: [first, second], point: the shared point id", sketch_target_doc!())),
     CommandSpec::new(
         "sketch.spline.convert_to_fit_point",
         "Convert to Polynomial Fit Point Spline",
@@ -282,12 +273,6 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DrawResult>)
         .params(concat!("curve: open polynomial fit-point spline id; span: zero-based span index; interval: positive parameter interval length; live?: bool for an interactive drag frame. Keeps the parameter values before the span and shifts all following values by the interval change. Later features stay stale until sketch.drag_end during a live drag. Returns the curve id", sketch_target_doc!()))
         .live(spline_parameter_interval_live),
-    CommandSpec::new("sketch.spline.join", "Join Splines", crate::checked!("sketch.spline.join", spline_join))
-        .icon("sketch_break")
-        .enabled(in_sketch)
-        .contract(&SPLINE_JOIN_CONTRACT)
-        .output(output_schema_for::<DrawResult>)
-        .params(concat!("a, b: two open editable spline ids with exact polynomial spans; point: their shared endpoint id. Joins their exact spans into degree-five, seven or nine fit-point splines as needed, averaging every carried derivative at the joint. Adjacent spans share handles where they agree within rounding tolerance. Returns the resulting curve ids", sketch_target_doc!())),
     CommandSpec::new(
         "sketch.spline.control_polygon",
         "Add Control Polygon",
@@ -1603,19 +1588,6 @@ fn spline_remove_point(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-fn spline_split(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sketch.spline.split";
-    let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
-    let point = str_(p, "point").ok_or_else(|| bad(cmd, "`point` must be an interior fit point id"))?.to_string();
-    let (curves, info) = edit(s, p, cmd, false, |sk, _| {
-        let curve = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
-        let fit = sk.resolve_point(&point).ok_or_else(|| bad(cmd, format!("unknown sketch point `{point}`")))?;
-        sk.split_fit_point_spline(curve, fit).map_err(|e| bad(cmd, e.to_string()))
-    })?;
-    serde_json::to_value(SplineSplitResult { curves: [curves.0, curves.1], point, sketch: info, param_warnings: Vec::new() })
-        .map_err(|e| EngineError::Other(e.to_string()))
-}
-
 fn spline_convert_to_fit_point(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.spline.convert_to_fit_point";
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
@@ -1706,21 +1678,6 @@ fn spline_parameter_interval_live(s: &mut Session, p: &Value) -> Result<(Value, 
     })?;
     let reply = drawn(out, report.as_ref().map_or(Value::Null, super::sketch::report_json))?;
     Ok((reply, report.map(|report| crate::LiveEdit { sketch, report })))
-}
-
-fn spline_join(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sketch.spline.join";
-    let a = str_(p, "a").ok_or_else(|| bad(cmd, "`a` must be a spline id"))?.to_string();
-    let b = str_(p, "b").ok_or_else(|| bad(cmd, "`b` must be a spline id"))?.to_string();
-    let point = str_(p, "point").ok_or_else(|| bad(cmd, "`point` must be their shared endpoint id"))?.to_string();
-    let (out, info) = edit(s, p, cmd, false, |sk, _| {
-        let first = sk.curve_index(&a).ok_or_else(|| bad(cmd, format!("unknown curve `{a}`")))?;
-        let second = sk.curve_index(&b).ok_or_else(|| bad(cmd, format!("unknown curve `{b}`")))?;
-        let joint = sk.resolve_point(&point).ok_or_else(|| bad(cmd, format!("unknown sketch point `{point}`")))?;
-        let curves = sk.join_fit_point_splines(first, second, joint).map_err(|e| bad(cmd, e.to_string()))?;
-        Ok((curves, Vec::new()))
-    })?;
-    drawn(out, info)
 }
 
 fn spline_control_polygon(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2421,44 +2378,6 @@ mod blend_tests {
     }
 
     #[test]
-    fn degree_five_split_command_keeps_shared_fit_point_and_exact_shape() {
-        let mut s = new_sketch();
-        let id = ids(&run(
-            &mut s,
-            "sketch.spline.fit_point_5",
-            json!({
-                "points": [[0., 0.], [8., 5.], [16., -2.], [25., 7.], [34., 1.]]
-            }),
-        )["curves"])[0]
-            .clone();
-        let before_sketch = sketch(&s);
-        let curve = before_sketch.curve_index(&id).unwrap();
-        let CurveKind::Spline { pts, .. } = &before_sketch.curves[curve].kind else { panic!("spline") };
-        let point = before_sketch.points[pts[2]].id.clone();
-        let before = before_sketch.exact_segs(curve).unwrap();
-        let reply = run(&mut s, "sketch.spline.split", json!({"curve": id, "point": point}));
-        let halves = ids(&reply["curves"]);
-        assert_eq!(halves.len(), 2);
-        assert_eq!(halves[0], id);
-        let changed = sketch(&s);
-        let joined = halves.iter().flat_map(|name| changed.exact_segs(changed.curve_index(name).unwrap()).unwrap()).collect::<Vec<_>>();
-        assert_eq!(before.len(), joined.len());
-        for (old, new) in before.iter().zip(joined.iter()) {
-            for t in [0., 0.25, 0.5, 0.75, 1.] {
-                assert!(old.point_at(t).dist(new.point_at(t)) < 1e-7);
-            }
-        }
-        let (left, right) = (changed.curve_index(&halves[0]).unwrap(), changed.curve_index(&halves[1]).unwrap());
-        let (CurveKind::Spline { pts: a, handles: ah, .. }, CurveKind::Spline { pts: b, handles: bh, .. }) =
-            (&changed.curves[left].kind, &changed.curves[right].kind)
-        else {
-            panic!("split halves")
-        };
-        assert_eq!(a.last(), b.first());
-        assert_ne!(ah.last(), bh.first());
-    }
-
-    #[test]
     fn spline_conversion_commands_preserve_exact_shape() {
         let mut s = new_sketch();
         let control =
@@ -2524,34 +2443,6 @@ mod blend_tests {
         let after = sk.fit_point_parameters(sk.curve_index(&id).unwrap()).unwrap();
         assert!((after[1] - after[0] - 2.0).abs() < 1e-12);
         assert_ne!(before, after);
-    }
-
-    #[test]
-    fn spline_join_command_keeps_adjacent_straight_spans() {
-        let mut s = new_sketch();
-        let left = ids(&run(&mut s, "sketch.spline.fit_point_5", json!({"points": [[0., 0.], [10., 0.]]}))["curves"])[0].clone();
-        let left_sketch = sketch(&s);
-        let left_curve = left_sketch.curve_index(&left).unwrap();
-        let CurveKind::Spline { pts, .. } = &left_sketch.curves[left_curve].kind else { panic!("expected a spline") };
-        let joint = left_sketch.points[*pts.last().unwrap()].id.clone();
-        let right = ids(&run(&mut s, "sketch.spline.fit_point_5", json!({"points": [joint.clone(), [20., 0.]]}))["curves"])[0].clone();
-        let before_sketch = sketch(&s);
-        let before: Vec<_> = [left.as_str(), right.as_str()]
-            .into_iter()
-            .flat_map(|id| before_sketch.exact_segs(before_sketch.curve_index(id).unwrap()).unwrap())
-            .collect();
-        let joined = run(&mut s, "sketch.spline.join", json!({"a": left.clone(), "b": right, "point": joint}));
-        let joined_ids = ids(&joined["curves"]);
-        assert_eq!(joined_ids.len(), 1);
-        assert_eq!(joined_ids[0], left);
-        let after_sketch = sketch(&s);
-        let after = after_sketch.exact_segs(after_sketch.curve_index(&joined_ids[0]).unwrap()).unwrap();
-        assert_eq!(before.len(), after.len());
-        for (old, new) in before.iter().zip(&after) {
-            for t in [0.0, 0.2, 0.5, 0.8, 1.0] {
-                assert!(old.point_at(t).dist(new.point_at(t)) < 1e-8);
-            }
-        }
     }
 
     #[test]

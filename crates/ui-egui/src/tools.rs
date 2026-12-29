@@ -66,20 +66,8 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     fit_point_registration,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
-            command: "sketch.spline.join",
-            reason: "joins the two supplied curves at their shared point",
-        })
-    },
-    || {
-        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.spline.parameter_interval",
             reason: "updates one span from the viewport drag or supplied interval",
-        })
-    },
-    || {
-        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
-            command: "sketch.spline.split",
-            reason: "splits the supplied curve at the specified fit point",
         })
     },
 ];

@@ -76,12 +76,6 @@ fn point_along_tables(segs: &[cad_values::Seg2]) -> Option<(Vec<Vec<f64>>, Vec<f
     Some((tables, cumulative))
 }
 
-/// Cumulative piece lengths at each segment boundary, measured the same way as [`point_along`].
-/// Lines and arcs are exact; each other piece uses the same 64 chords as the solver.
-pub(crate) fn point_along_length_table(segs: &[cad_values::Seg2]) -> Option<Vec<f64>> {
-    point_along_tables(segs).map(|(_, cumulative)| cumulative)
-}
-
 /// The point at share `at` (0 to 1) of the length of the pieces `segs`, measured along them from
 /// the first one's start. Lines and arcs are measured exactly; other pieces over
 /// [`ALONG_SAMPLES`] chords each. The point is evaluated on its piece, so it lies on the curve.

@@ -3,9 +3,7 @@
     "cmd.sketch.spline.change_degree": "Change Spline Degree",
     "cmd.sketch.spline.change_differentiability": "Change Differentiability",
     "cmd.sketch.spline.convert_to_fit_point": "Convert to Polynomial Fit Point Spline",
-    "cmd.sketch.spline.join": "Join Splines",
     "cmd.sketch.spline.parameter_interval": "Adjust Spline Parameterization",
-    "cmd.sketch.spline.split": "Split Spline",
     "ui.sketch_spline_change_degree": "Change Degree",
     "ui.sketch_spline_change_differentiability": "Change Differentiability",
     "ui.sketch_spline_degree_3_lossy": "Degree 3",
@@ -28,8 +26,6 @@
   "ar": {
     "cmd.sketch.spline.change_degree": "تغيير درجة المنحنى الشريحي",
     "cmd.sketch.spline.convert_to_fit_point": "تحويل إلى منحنى ملاءمة متعدد الحدود بنقاط",
-    "cmd.sketch.spline.join": "ضم المنحنيات الشريحية",
-    "cmd.sketch.spline.split": "تقسيم المنحنى الشريحي",
     "ui.sketch_spline_change_degree": "تغيير الدرجة",
     "ui.sketch_spline_degree_3_lossy": "الدرجة 3",
     "ui.sketch_spline_degree_5_lossy": "الدرجة 5",
@@ -54,8 +50,6 @@
   "he": {
     "cmd.sketch.spline.change_degree": "שינוי דרגת הספליין",
     "cmd.sketch.spline.convert_to_fit_point": "המרה לספליין פולינומי מבוסס נקודות התאמה",
-    "cmd.sketch.spline.join": "חיבור ספליינים",
-    "cmd.sketch.spline.split": "פיצול הספליין",
     "ui.sketch_spline_change_degree": "שינוי דרגה",
     "ui.sketch_spline_degree_3_lossy": "דרגה 3",
     "ui.sketch_spline_degree_5_lossy": "דרגה 5",
@@ -80,8 +74,6 @@
   "ja": {
     "cmd.sketch.spline.change_degree": "スプラインの次数を変更",
     "cmd.sketch.spline.convert_to_fit_point": "多項式フィット点スプラインに変換",
-    "cmd.sketch.spline.join": "スプラインを結合",
-    "cmd.sketch.spline.split": "スプラインを分割",
     "ui.sketch_spline_change_degree": "次数を変更",
     "ui.sketch_spline_degree_3_lossy": "次数 3",
     "ui.sketch_spline_degree_5_lossy": "次数 5",
@@ -106,8 +98,6 @@
   "vi": {
     "cmd.sketch.spline.change_degree": "Đổi bậc spline",
     "cmd.sketch.spline.convert_to_fit_point": "Chuyển thành spline đa thức qua điểm",
-    "cmd.sketch.spline.join": "Nối spline",
-    "cmd.sketch.spline.split": "Tách spline",
     "ui.sketch_spline_change_degree": "Đổi bậc",
     "ui.sketch_spline_degree_3_lossy": "Bậc 3",
     "ui.sketch_spline_degree_5_lossy": "Bậc 5",
@@ -132,8 +122,6 @@
   "zh": {
     "cmd.sketch.spline.change_degree": "更改样条次数",
     "cmd.sketch.spline.convert_to_fit_point": "转换为多项式拟合点样条",
-    "cmd.sketch.spline.join": "连接样条曲线",
-    "cmd.sketch.spline.split": "分割样条曲线",
     "ui.sketch_spline_change_degree": "更改次数",
     "ui.sketch_spline_degree_3_lossy": "3 次",
     "ui.sketch_spline_degree_5_lossy": "5 次",
@@ -158,8 +146,6 @@
   "de": {
     "cmd.sketch.spline.change_degree": "Splinegrad ändern",
     "cmd.sketch.spline.convert_to_fit_point": "In Polynom-Fit-Point-Spline umwandeln",
-    "cmd.sketch.spline.join": "Splines verbinden",
-    "cmd.sketch.spline.split": "Spline teilen",
     "ui.sketch_spline_change_degree": "Grad ändern",
     "ui.sketch_spline_degree_3_lossy": "Grad 3",
     "ui.sketch_spline_degree_5_lossy": "Grad 5",
@@ -184,8 +170,6 @@
   "ko": {
     "cmd.sketch.spline.change_degree": "스플라인 차수 변경",
     "cmd.sketch.spline.convert_to_fit_point": "다항식 통과점 스플라인으로 변환",
-    "cmd.sketch.spline.join": "스플라인 결합",
-    "cmd.sketch.spline.split": "스플라인 분할",
     "ui.sketch_spline_change_degree": "차수 변경",
     "ui.sketch_spline_degree_3_lossy": "3차",
     "ui.sketch_spline_degree_5_lossy": "5차",

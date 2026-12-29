@@ -3411,35 +3411,6 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     {
         v.push(cmd(app, "sketch.spline.reset_handles", "Reset Tangent Handles").with(json!({ "curve": spline })));
     }
-    // An interior fit point cuts its spline into two independently editable halves.
-    if let ([], [point]) = (curves.as_slice(), points.as_slice())
-        && let Some(fit) = ss.sketch.resolve_point(point)
-        && let [spline] = ss
-            .sketch
-            .curves
-            .iter()
-            .filter(|c| {
-                c.link.is_none()
-                    && matches!(&c.kind,
-                CurveKind::Spline { pts, control: false, degree: 3 | 5 | 7 | 9, periodic: false, .. }
-                    if pts.iter().position(|p| *p == fit).is_some_and(|i| i > 0 && i + 1 < pts.len()))
-            })
-            .collect::<Vec<_>>()
-            .as_slice()
-    {
-        v.push(cmd(app, "sketch.spline.split", tr!(app, "cmd.sketch.spline.split")).with(json!({ "curve": spline.id, "point": point })));
-    }
-    // Join the two selected splines at their shared endpoint, or find the unique pair meeting at
-    // a selected endpoint. In either case the cursor must be over that one shared endpoint.
-    if let [a, b] = curves.as_slice()
-        && let Some(point) = menu_shared_spline_endpoint(app, &ss.sketch, &ss.plane, a, b)
-    {
-        v.push(cmd(app, "sketch.spline.join", tr!(app, "cmd.sketch.spline.join")).with(json!({ "a": a, "b": b, "point": point })));
-    } else if let ([], [selected_point]) = (curves.as_slice(), points.as_slice())
-        && let Some((a, b, point)) = menu_splines_at_selected_endpoint(app, &ss.sketch, &ss.plane, selected_point)
-    {
-        v.push(cmd(app, "sketch.spline.join", tr!(app, "cmd.sketch.spline.join")).with(json!({ "a": a, "b": b, "point": point })));
-    }
     // #10783: a point of one spline of the sketch's own, alone, comes out of that spline.
     if let ([], [point]) = (curves.as_slice(), points.as_slice())
         && let Some(at) = ss.sketch.resolve_point(point)
@@ -3614,76 +3585,6 @@ fn menu_sketch_point(app: &SolveApp, plane: &cad_values::Plane) -> Option<cad_va
     let proj = crate::viewport::projection(app, app.viewport.rect?);
     let (o, d) = proj.ray(at);
     Some(plane.to_local(plane.intersect_ray(o, d)?))
-}
-
-fn menu_shared_spline_endpoint(
-    app: &SolveApp,
-    sketch: &solidcraft_engine::sketch::Sketch,
-    plane: &solidcraft_kernel::api::Plane,
-    a: &str,
-    b: &str,
-) -> Option<String> {
-    let (cursor, _) = app.menu.opened?;
-    let projection = crate::viewport::projection(app, app.viewport.rect?);
-    let a = sketch.curve_index(a).and_then(|index| sketch.curves.get(index))?;
-    let b = sketch.curve_index(b).and_then(|index| sketch.curves.get(index))?;
-    if a.link.is_some()
-        || b.link.is_some()
-        || sketch.offset_distance(&a.id).is_some()
-        || sketch.offset_distance(&b.id).is_some()
-        || a.construction != b.construction
-        || !matches!(&a.kind, solidcraft_engine::sketch::CurveKind::Spline { periodic: false, .. })
-        || !matches!(&b.kind, solidcraft_engine::sketch::CurveKind::Spline { periodic: false, .. })
-    {
-        return None;
-    }
-    let (a0, a1) = a.kind.ends()?;
-    let (b0, b1) = b.kind.ends()?;
-    let mut shared = Vec::new();
-    for first in [a0, a1] {
-        for second in [b0, b1] {
-            let (Some(first_at), Some(second_at)) = (sketch.point(first), sketch.point(second)) else { continue };
-            if !solidcraft_kernel::curves::ordered_nearby_points(&[first_at], &[second_at], 1e-6, 4).unwrap_or(false) {
-                continue;
-            }
-            shared.push((first, first_at));
-        }
-    }
-    let [(point, at)] = shared.as_slice() else { return None };
-    let screen = projection.to_screen(plane.to_world(*at))?;
-    let screen = solidcraft_kernel::api::Vec2::new(f64::from(screen.x), f64::from(screen.y));
-    let cursor = solidcraft_kernel::api::Vec2::new(f64::from(cursor.x), f64::from(cursor.y));
-    solidcraft_kernel::curves::point_distance(screen, cursor)
-        .is_some_and(|distance| distance <= 8.0)
-        .then(|| sketch.points.get(*point).map(|point| point.id.clone()))
-        .flatten()
-}
-
-/// The unique pair of open splines meeting at a selected point, when the cursor is over their
-/// single shared endpoint. Any third spline endpoint at that point makes the choice ambiguous.
-fn menu_splines_at_selected_endpoint(
-    app: &SolveApp,
-    sketch: &solidcraft_engine::sketch::Sketch,
-    plane: &solidcraft_kernel::api::Plane,
-    selected_point: &str,
-) -> Option<(String, String, String)> {
-    let selected = sketch.resolve_point(selected_point)?;
-    let at = sketch.point(selected)?;
-    let mut candidates = Vec::new();
-    for curve in &sketch.curves {
-        if !matches!(&curve.kind, solidcraft_engine::sketch::CurveKind::Spline { periodic: false, .. }) {
-            continue;
-        }
-        let Some((start, end)) = curve.kind.ends() else { continue };
-        if [start, end].into_iter().any(|point| {
-            sketch.point(point).is_some_and(|position| solidcraft_kernel::curves::ordered_nearby_points(&[position], &[at], 1e-6, 4).unwrap_or(false))
-        }) {
-            candidates.push(curve.id.as_str());
-        }
-    }
-    let [a, b] = candidates.as_slice() else { return None };
-    let point = menu_shared_spline_endpoint(app, sketch, plane, a, b)?;
-    Some((a.to_string(), b.to_string(), point))
 }
 
 /// Insert Design's list (#8570): each design open in another tab, inserted with one click (its
