@@ -697,10 +697,13 @@ fn a_text_beside_the_tolerance_stands_after_its_value() {
     assert_eq!(before.compartments.len(), after.compartments.len());
     assert!(after.size_mm.x > before.size_mm.x + 3.0 * 0.6 * 3.5, "three letters wider: {after:?}");
 
-    // Every character it takes is drawn, inside its compartment.
+    // Every character it takes is drawn, all but the space, and the frame can go on a sheet.
+    let strokes = |text: &str| drawn(&Frame { tolerance_text: text.into(), ..plain.clone() }).unwrap().items.len();
+    let without = strokes("AZ");
     for c in ('A'..='Z').chain('0'..='9').chain(" .,-/()*".chars()) {
         let f = Frame { tolerance_text: format!("A{c}Z"), ..plain.clone() };
         let layout = drawn(&f).unwrap_or_else(|e| panic!("{c:?}: {e}"));
+        assert_eq!(layout.items.len() > without, c != ' ', "{c:?}");
         assert!(
             Scene::new(Vec2::new(400.0, 50.0), vec![Group { object: 1, kind: ObjectKind::FeatureFrame, items: layout.items }]).validate().is_ok()
         );

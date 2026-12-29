@@ -170,7 +170,7 @@ pub struct FrameAddParams {
     pub characteristic: CharacteristicParam,
     pub tolerance_mm: f64,
     /// Words or a mark right after the number, such as TBD: at most 24 capital letters, digits,
-    /// spaces and . , - / ( ) *, not starting with a digit. The standard's checks don't read it.
+    /// spaces and . , - / ( ) *, starting with a letter, a bracket or *. The standard's checks don't read it.
     #[serde(default)]
     pub tolerance_text: Option<String>,
     /// A diameter (⌀) zone.
