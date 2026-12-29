@@ -4549,6 +4549,16 @@ fn a_point_hits_the_smallest_box_then_the_topmost() {
         assert_eq!(on(p, band), None, "{p:?} {band}");
     }
     assert_eq!(hit(&[], at(0.0, 0.0), 0.0), None);
+
+    // Everything there, for a list to choose from: what `hit` finds first, then what is beneath it,
+    // an object drawn in two parts once.
+    let all = |objects: &[SheetObject], p: Vec2| hits(objects, p, 0.0).iter().map(|h| h.object).collect::<Vec<_>>();
+    assert_eq!(all(&nested, at(50.0, 47.0)), [3, 2, 1]);
+    assert_eq!(all(&[dimension, small, big, border], at(50.0, 47.0)), [3, 2, 1]);
+    assert_eq!(all(&[big, small, twin], at(50.0, 55.0)), [4, 2, 1]);
+    assert_eq!(all(&[small, big, small], at(50.0, 55.0)), [2, 1]);
+    assert_eq!(all(&nested, at(200.0, 200.0)), [0; 0]);
+    assert_eq!(all(&nested, at(f64::NAN, 50.0)), [0; 0]);
 }
 
 /// The command answers from the sheet as drawn, evaluating nothing: a view, a dimension on it, and

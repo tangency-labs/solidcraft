@@ -198,6 +198,12 @@ with Select Other** in Preferences › Sketch & selection to restore the origina
 list under the pointer. Picking a hidden object leaves its
 visibility unchanged, so an Extrude profile can be chosen through a covering body.
 
+On a drawing sheet, right-click where things lie on top of each other and open **Select Other** in
+the menu: it lists every object under the pointer, by its name in the browser. The row the pointer
+is on lights its object on the sheet. The one you click is selected in place of the topmost, or
+beside the selection with Shift or Ctrl held at the right-click, and the next right-click on
+the same things is about it.
+
 Hold over a closed cavity to list the faces the pointer crosses inside the solid, nearest first
 within that body. Hover a face row to see its shape through the wall. With Extrude open, click
 the row for a flat end of the cavity to use it as the profile.

@@ -314,12 +314,7 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
         ("revision_tag", "", objects.tags),
     ] {
         for (index, object) in ids.into_iter().enumerate() {
-            let table_kind = (kind == "table").then(|| drawing.tables.by_id(object)).flatten().map(|table| &table.kind);
-            let label = match table_kind {
-                Some(table::Kind::PartsList(_)) => tr!(app, "ui.drawing_browser_parts_list").to_string(),
-                Some(table::Kind::Revision) => tr!(app, "ui.drawing_browser_revision_table").to_string(),
-                None => solidcraft_ui_text::format(&format!("ui.drawing_browser_{kind}"), &[("number", &(index + 1).to_string())]),
-            };
+            let label = object_label(app, drawing, kind, index, object);
             let editor = matches!(kind, "table" | "dimension" | "note" | "balloon" | "revision_tag").then(|| page_for(drawing, object)).flatten();
             let hit = row(
                 rows,
@@ -339,6 +334,56 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
             }
         }
     }
+}
+
+/// What the browser calls the object at `index` of a sheet's objects of kind `kind`.
+fn object_label(app: &SolveApp, drawing: &Drawing, kind: &str, index: usize, object: u64) -> String {
+    let table_kind = (kind == "table").then(|| drawing.tables.by_id(object)).flatten().map(|table| &table.kind);
+    match table_kind {
+        Some(table::Kind::PartsList(_)) => tr!(app, "ui.drawing_browser_parts_list").to_string(),
+        Some(table::Kind::Revision) => tr!(app, "ui.drawing_browser_revision_table").to_string(),
+        None => solidcraft_ui_text::format(&format!("ui.drawing_browser_{kind}"), &[("number", &(index + 1).to_string())]),
+    }
+}
+
+/// Object `id` of sheet `sheet` as the browser calls it, or by its kind when the browser has no row
+/// for it, with its icon.
+pub(crate) fn object_name(app: &SolveApp, sheet: u64, id: u64) -> Option<(String, &'static str)> {
+    if let Some(name) = name_of(app, id) {
+        return Some((name, "drawing_base_view"));
+    }
+    let drawing = app.session.drawing("drawing.inspect").ok()?;
+    let on = drawing.on_sheet(sheet);
+    for (kind, icon, ids) in [
+        ("table", "drawing_edit_table", &on.tables),
+        ("dimension", "dimension", &on.dimensions),
+        ("balloon", "drawing_balloon", &on.balloons),
+        ("note", "drawing_note", &on.notes),
+        ("image", "drawing_image", &on.images),
+        ("revision_tag", "drawing_revision_tag", &on.tags),
+    ] {
+        if let Some(index) = ids.iter().position(|object| *object == id) {
+            return Some((object_label(app, drawing, kind, index, id), icon));
+        }
+    }
+    let (name, icon) = if drawing.centre_mark(id).is_some() {
+        (tr!(app, "ui.drawing_panel.center_mark"), "drawing_centre_mark")
+    } else if drawing.centre_line(id).is_some() {
+        (tr!(app, "ui.drawing_panel.center_line"), "drawing_centre_line")
+    } else if drawing.centre_circle(id).is_some() {
+        (tr!(app, "ui.drawing_select_other.centre_circle"), "drawing_centre_mark")
+    } else if drawing.feature_frames.by_id(id).is_some() {
+        (tr!(app, "ui.drawing_gdt.frame_title"), "drawing_gdt")
+    } else if drawing.datum_features.by_id(id).is_some() {
+        (tr!(app, "ui.drawing_gdt.datum_title"), "drawing_datum")
+    } else if drawing.weld_annotations.by_id(id).is_some() {
+        (tr!(app, "cmd.drawing.weld"), "drawing_weld")
+    } else if drawing.placed_symbols.by_id(id).is_some() {
+        (tr!(app, "ui.drawing_select_other.symbol"), "")
+    } else {
+        return None;
+    };
+    Some((name.to_string(), icon))
 }
 
 fn show_views(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, sheet: u64, key: &str, eyes: &mut Vec<Eye>) {

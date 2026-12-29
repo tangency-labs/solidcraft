@@ -801,6 +801,75 @@ fn a_note_saved_before_alignments_has_its_own_choice_in_the_notes_panel() {
     assert_eq!(align(&h), Some(solidcraft_engine::geom::cell::HAlign::Centre), "Centre is per-line centring");
 }
 
+/// A right-click where a note lies on a view lists both under Select Other. The row the pointer is on
+/// lights its object, the chosen one is selected, and the next right-click there is about it. Shift
+/// adds, and nothing in the design changes (#37120).
+#[test]
+fn a_right_click_lists_every_object_under_the_pointer_and_keeps_the_chosen_one() {
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [135, 180], "content": "Over the view"})).unwrap();
+    settle(&mut h);
+    let note = h.app.session.drawing("drawing.inspect").unwrap().notes[0].id;
+    let view_name = crate::drawing_workspace::browser::name_of(&h.app, front).unwrap();
+    let middle = h.app.drawing_workspace.page.objects.iter().find(|o| o.object == note).unwrap().bounds_mm.center();
+    let at = on_screen(middle.x, middle.y);
+    let others = |h: &Harness| -> Vec<String> {
+        let menu = crate::context_menu::describe(&h.app);
+        let rows = menu["items"].as_array().cloned().unwrap_or_default();
+        let flyout = rows.into_iter().find(|item| item["label"] == "Select Other").unwrap_or_default();
+        flyout["children"].as_array().into_iter().flatten().filter_map(|item| item["label"].as_str().map(str::to_owned)).collect()
+    };
+    let picked = |h: &Harness| -> Vec<u64> {
+        h.app.session.selection.iter().filter_map(|s| if let Sel::Drawing { object, .. } = s { Some(*object) } else { None }).collect()
+    };
+    let right_click = |h: &mut Harness, at: [f32; 2], shift: bool| {
+        h.step(&json!({"click": at, "button": "right", "shift": shift})).unwrap();
+        h.frames(3);
+    };
+    let undo = h.app.session.undo.len();
+
+    right_click(&mut h, at, false);
+    assert_eq!(picked(&h), [note], "the right-click selects the note, the smaller of the two");
+    assert_eq!(others(&h), ["Note 1".to_owned(), view_name.clone()]);
+    crate::context_menu::pick(&mut h.app, &view_name).unwrap();
+    h.frames(3);
+    assert_eq!(picked(&h), [front], "the view beneath it is selected instead");
+    assert!(h.app.viewport.context_menu.is_none());
+
+    // The next right-click there is about the view, and still lists both.
+    right_click(&mut h, at, false);
+    assert_eq!(picked(&h), [front]);
+    let first = crate::context_menu::describe(&h.app)["items"][0]["label"].clone();
+    assert_eq!(first, "Edit View");
+    assert_eq!(others(&h), ["Note 1".to_owned(), view_name.clone()]);
+    crate::context_menu::pick(&mut h.app, "Note 1").unwrap();
+    h.frames(3);
+    assert_eq!(picked(&h), [note]);
+
+    // Elsewhere on the view, only the view is there: no list.
+    right_click(&mut h, on_screen(118.0, 177.0), false);
+    assert_eq!(picked(&h), [front]);
+    assert_eq!(others(&h), [""; 0]);
+    crate::context_menu::close(&mut h.app);
+    // With Shift held, the chosen one joins what was selected before the click.
+    let dimension = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    crate::viewport::select(&mut h.app, Some(Sel::Drawing { drawing, object: dimension }), false, false);
+    h.frames(2);
+    right_click(&mut h, at, true);
+    crate::context_menu::pick(&mut h.app, &view_name).unwrap();
+    h.frames(3);
+    assert_eq!(picked(&h), [dimension, front]);
+
+    // A row lights its object alone, until the menu closes.
+    assert!(light_listed(&mut h.app, Some(Under::Object(front))));
+    assert!(!light_listed(&mut h.app, Some(Under::Object(front))));
+    crate::context_menu::close(&mut h.app);
+    assert_eq!(h.app.drawing_workspace.page.listed, None);
+    assert_eq!(h.app.session.undo.len(), undo, "nothing in the design changed");
+}
+
 /// A right-click on the sheet opens the menu a sketch's right-click opens: it selects what is under
 /// the pointer first, offers Edit and Delete for it, then the tools, then Undo and Redo. On empty
 /// paper the selection stays, and a right-click with a tool in hand puts the tool down.
@@ -10752,6 +10821,23 @@ fn an_automatic_centre_line_is_picked_hidden_and_shown_again() {
     settle(&mut h);
     assert_eq!(auto_marks_drawn(&mut h).len(), 1, "the line is back");
     assert_eq!(h.app.session.undo.len(), undo + 2);
+
+    // Select Other lists the line and the view it lies on. The view chosen there keeps the menu until
+    // the line is chosen, whose row comes first (#37120).
+    h.step(&json!({"click": on_line, "button": "right"})).unwrap();
+    h.frames(3);
+    let name = crate::drawing_workspace::browser::name_of(&h.app, solidcraft_engine::doc::ids::decode(&view).unwrap()).unwrap();
+    crate::context_menu::pick(&mut h.app, &name).unwrap();
+    h.frames(3);
+    assert!(auto_marks::picked(&h.app).is_none());
+    assert_eq!(h.app.session.selection.len(), 1);
+    h.step(&json!({"click": on_line, "button": "right"})).unwrap();
+    h.frames(3);
+    assert_eq!(menu_labels(&h).first().map(String::as_str), Some("Edit View"));
+    crate::context_menu::pick(&mut h.app, crate::context_menu::SELECT_ON_SHEET).unwrap();
+    h.frames(3);
+    assert!(auto_marks::picked(&h.app).is_some_and(|mark| mark.line), "the line is picked again");
+    assert!(h.app.session.selection.is_empty());
 
     // A right-click on the line is its own menu, whose Hide Center Line hides it; Undo shows it again.
     h.step(&json!({"click": on_line, "button": "right"})).unwrap();

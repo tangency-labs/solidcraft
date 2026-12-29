@@ -325,6 +325,14 @@ pub struct Page {
     /// The parts list under the pointer on the last frame. A table is not one of the selection's
     /// objects, so a right-click's menu finds it here ([`parts_list_under`]).
     parts_list: Option<u64>,
+    /// What the last frame drew, in paint order: a right-click's menu lists what is under the
+    /// pointer from it ([`all_under`]).
+    objects: Arc<[SheetObject]>,
+    /// What the pointer is on in that list: lit alone on the sheet, to tell it from what covers it.
+    listed: Option<Under>,
+    /// What was chosen from that list last, and the list: a right-click that finds the same objects
+    /// again is about it.
+    chosen: Option<(Vec<Under>, solidcraft_engine::Sel)>,
     /// The sheet the last frame drew and where its paper was on screen: a right-click's menu finds
     /// the model line under the pointer with it ([`line_under`]).
     drawn_at: Option<(u64, OnScreen)>,
@@ -353,6 +361,9 @@ impl Default for Page {
             auto_marks: Default::default(),
             hover: None,
             parts_list: None,
+            objects: Arc::from([]),
+            listed: None,
+            chosen: None,
             drawn_at: None,
             shown: None,
             line_width: LineWidthDisplay::Paper,
@@ -512,6 +523,42 @@ pub(crate) fn hovered(app: &SolveApp) -> Option<solidcraft_engine::Sel> {
 /// The parts list under the pointer on the last frame: a right-click's menu offers Renumber for it.
 pub(crate) fn parts_list_under(app: &SolveApp) -> Option<u64> {
     app.drawing_workspace.page.parts_list
+}
+
+/// Something under the pointer on the sheet, as its menu's Select Other lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Under {
+    /// An object of the drawing, by its id.
+    Object(u64),
+    /// An automatic centre mark, or centre line: part of its view, picked on its own.
+    AutoMark { line: bool },
+}
+
+/// Every object of the open drawing under screen point `at` on the sheet the last frame drew: what
+/// a click there selects first, then what lies beneath it.
+pub(crate) fn all_under(app: &SolveApp, at: Pos2) -> Vec<u64> {
+    let page = &app.drawing_workspace.page;
+    let (Some((_, on_screen)), Ok(drawing)) = (page.drawn_at, app.session.drawing(drawing_scene::CMD)) else { return Vec::new() };
+    let hits = drawing_scene::hits(&page.objects, on_screen.paper(at), HOVER_BAND / on_screen.scale);
+    hits.into_iter().map(|hit| hit.object).filter(|object| drawing.has_object(*object)).collect()
+}
+
+/// Light `under` alone on the sheet from the next frame on, or what is hovered and selected again.
+/// Whether that changes anything.
+pub(crate) fn light_listed(app: &mut SolveApp, under: Option<Under>) -> bool {
+    std::mem::replace(&mut app.drawing_workspace.page.listed, under) != under
+}
+
+/// Keep `sel`, chosen from `list`, for the next right-click there ([`chosen_from`]).
+pub(crate) fn keep_chosen(app: &mut SolveApp, list: Vec<Under>, sel: solidcraft_engine::Sel) {
+    app.drawing_workspace.page.chosen = Some((list, sel));
+}
+
+/// What was chosen from `list` last, while it is still all that is selected: the menu opened there
+/// again is about it, not about what covers it.
+pub(crate) fn chosen_from(app: &SolveApp, list: &[Under]) -> Option<solidcraft_engine::Sel> {
+    let (chosen_from, sel) = app.drawing_workspace.page.chosen.as_ref()?;
+    (chosen_from == list && app.session.selection.as_slice() == std::slice::from_ref(sel)).then(|| sel.clone())
 }
 
 /// The model line under screen point `at` on the sheet the last frame drew, within the band the
@@ -1031,6 +1078,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     app.drawing_workspace.page.parts_list =
         hit.filter(|hit| hit.kind == ObjectKind::PartsList && hovered_object == Some(hit.object)).map(|hit| hit.object);
     app.drawing_workspace.page.drawn_at = Some((sheet, at));
+    app.drawing_workspace.page.objects = view.objects.clone();
     // A right-click, as in the model and a sketch: it finishes the tool in hand, keeping its work as
     // the card's Finish does, or else opens the menu on what is under the pointer.
     if owns_tools
@@ -1094,13 +1142,21 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         lit.push(balloon_id);
     }
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
+    // The menu's list of what is under the pointer lights the one it is on, and nothing else.
+    match app.drawing_workspace.page.listed {
+        Some(Under::Object(object)) => lit = vec![object],
+        Some(Under::AutoMark { .. }) => lit.clear(),
+        None => {}
+    }
     lit.retain(|object| !live.contains(object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
     }
-    auto_marks::paint_lit(app, &painter, at, hovered_mark.as_ref());
+    if !matches!(app.drawing_workspace.page.listed, Some(Under::Object(_))) {
+        auto_marks::paint_lit(app, &painter, at, hovered_mark.as_ref());
+    }
     for (r, text, colour, view) in state_words {
         say(&painter, r, text, colour, view);
     }
