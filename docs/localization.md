@@ -131,7 +131,9 @@ For example, write “color”, “center” and “recognize”. Review the **d
 including messages with placeholders. A key such as `Colour` can display “Color”.
 Keep stable keys, command IDs, input syntax and proper names unchanged.
 
-## English (UK)
+## English (US) and English (UK)
+
+The language lists show `en` as English (US), so nobody takes it for the UK one. Its id stays `en`.
 
 `en-GB.json` holds only the English messages whose spelling differs in UK English (Centre,
 Customise, Organisation, Licence, colours, …); every other message falls back to English. When an
@@ -163,6 +165,8 @@ each conditional label branches on (origin shown, bodies locked, bodies hidden) 
 are seen, and fails on any label the catalog has never seen. Unit symbols are left out of the
 sweep: `mm` is `mm` in every language, so they are not prose to translate. The sweep also asserts
 it keeps reaching a broad set of labels, so it cannot pass by finding nothing.
+`every_menu_label_in_the_code_is_in_the_english_catalog` reads the labels in the code too, for the rows
+of states the sweep does not open, such as a lost projection or a sketch pattern.
 
 `cargo xtask i18n` prints the same picture across every locale — which messages each one is
 missing and which command labels English cannot translate. `--check` turns it into a non-zero exit
