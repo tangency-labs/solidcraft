@@ -28521,10 +28521,36 @@ fn feature_tools_with_constructor(
                     sketch_in_feature_frame(doc, ss, f.component)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            // The profile of each section, or its several separate ones: such a loft is one body for
+            // each of them (#5766, a text to a text).
+            let picked =
+                sections
+                    .iter()
+                    .zip(&mapped)
+                    .map(|(sec, ss)| {
+                        if sec.loop_3d.is_empty() {
+                            Ok(solidcraft_sketch::merge_regions(&select_profiles(ss, &sec.profiles)?))
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+            if picked.iter().any(|regions| regions.len() > 1) {
+                let plain = rails.is_empty() && centerline.is_none() && connectors.is_empty() && !crate::LoftEndLeave::any_set(leave);
+                if !plain || *continuity != [kernel::Continuity::G0; 2] || sections.iter().any(|sec| !sec.loop_3d.is_empty()) {
+                    return Err(DocError::Invalid(
+                        "not supported yet: a loft of several profiles at once with rails, a centerline, connectors, a shaped end or a 3D sketch loop: loft them one by one".into(),
+                    ));
+                }
+                let base = kernel::LoftShape { homogeneous_spacing: !*measured_spacing, control_point_ends: !*measured_ends, ..Default::default() };
+                return loft_shape::several_profiles(&mapped, picked, &base, *keep_circle_starts);
+            }
+            let mut picked = picked.into_iter();
             // A section on a flat 3D sketch loop (#32026): in the loop's own plane, its walls named
             // by its curves' ids.
             let mut loop_ids: Vec<Option<Vec<String>>> = Vec::with_capacity(sections.len());
             for (sec, ss) in sections.iter().zip(&mapped) {
+                let regions = picked.next().unwrap_or_default();
                 if !sec.loop_3d.is_empty() {
                     // A section edited to a profile too (`timeline.edit` sets one field) says
                     // which it is not.
@@ -28541,7 +28567,6 @@ fn feature_tools_with_constructor(
                     loop_ids.push(Some(ids));
                     continue;
                 }
-                let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &sec.profiles)?);
                 let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
                 for lp in std::iter::once(&r.outer).chain(&r.holes) {
                     joins.extend(surface::section_joins(ss, &lp.segs));

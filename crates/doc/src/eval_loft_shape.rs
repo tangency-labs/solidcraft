@@ -13,10 +13,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel as kernel;
-use solidcraft_kernel::api::{Loop2, Plane, Seg2, Vec2, Vec3};
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_sketch::Sketch;
 
-use super::{ModelState, SolvedSketch};
+use super::{ModelState, SolvedSketch, Traced};
 use crate::config::ExactSketchCurves;
 use crate::{DocError, Document, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, Result};
 
@@ -753,6 +753,76 @@ fn rails_as_built(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], c
         Ok(rails)
     });
     met.or_else(|_| super::rail_polylines(doc, st, rails, component, start, &[]))
+}
+
+/// The bodies of a loft whose sections have several separate profiles each (#5766), one for each
+/// profile of the first section, in its order: it goes on to one profile of every section after
+/// it, the ones that lie alike in their groups ([`cad_geom::pair_by_place`]). `regions` are the
+/// profiles of each of `sketches`, `base` how far apart the loft takes the sections to be, and
+/// `keep_starts` whether circles keep the points they were drawn from.
+///
+/// # Errors
+/// Sections with different numbers of profiles, and whatever one of the lofts is refused for.
+pub(super) fn several_profiles(
+    sketches: &[SolvedSketch],
+    regions: Vec<Vec<Region2>>,
+    base: &kernel::LoftShape,
+    keep_starts: bool,
+) -> Result<Vec<Traced>> {
+    let counts: Vec<usize> = regions.iter().map(Vec::len).collect();
+    if counts.contains(&1) {
+        return Err(DocError::Invalid("each loft section must be one profile".into()));
+    }
+    if counts.windows(2).any(|w| w.first() != w.last()) {
+        let counts = counts.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        return Err(DocError::Invalid(format!(
+            "the loft's sections have {counts} separate profiles: pick the same number in every section, so that each goes on to one of the next"
+        )));
+    }
+    // Section after section, its profiles in the order of the ones of the first they go with.
+    let mut ordered: Vec<Vec<(Plane, Region2)>> = Vec::with_capacity(regions.len());
+    let middles = |section: &[(Plane, Region2)]| section.iter().map(|(plane, r)| plane.to_world(r.outer.centroid())).collect::<Vec<_>>();
+    for (ss, regions) in sketches.iter().zip(regions) {
+        let section: Vec<(Plane, Region2)> = regions.into_iter().map(|r| (ss.plane, r)).collect();
+        let Some(before) = ordered.last() else {
+            ordered.push(section);
+            continue;
+        };
+        let pairs = cad_geom::pair_by_place::pair_by_place(&middles(before), &middles(&section)).ok_or_else(|| {
+            DocError::Invalid(format!(
+                "a loft takes at most {} separate profiles at once: loft them in smaller groups",
+                cad_geom::pair_by_place::MAX_PAIRED
+            ))
+        })?;
+        ordered.push(pairs.into_iter().filter_map(|i| section.get(i).cloned()).collect());
+    }
+    let count = ordered.first().map_or(0, Vec::len);
+    (0..count)
+        .map(|k| {
+            let secs: Vec<(Plane, Region2)> = ordered.iter().filter_map(|section| section.get(k).cloned()).collect();
+            let with: Vec<_> = secs.iter().zip(sketches).collect();
+            let joins: Vec<bool> = with
+                .iter()
+                .flat_map(|((_, r), ss)| std::iter::once(&r.outer).chain(&r.holes).flat_map(|lp| super::surface::section_joins(ss, &lp.segs)))
+                .collect();
+            let shaped: Vec<ShapeSection> = with.iter().map(|((_, r), ss)| ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
+            // As for one profile: with Keep circle start points a loft between whole circles pairs
+            // them start to start.
+            let keep = keep_starts && secs.iter().all(|(_, r)| r.holes.is_empty());
+            let kept = keep.then(|| circle_start_connector(&shaped)).flatten();
+            let connectors = kernel_shape(kept.as_slice(), &[None, None], &shaped)?.connectors;
+            let shape = kernel::LoftShape { connectors, align_circle_seams: !keep, ..base.clone() };
+            let said = if kept.is_some() { "; or switch off Keep circle start points" } else { "" };
+            let body = kernel::loft_regions_shaped(&secs, &joins, &shape).map_err(|e| kernel::failure::and_said(e, said))?;
+            let roles = crate::lineage::SectionRoles {
+                sections: with
+                    .iter()
+                    .map(|((_, r), ss)| (crate::lineage::SectionCurves::Sketch(ss), std::iter::once(&r.outer).chain(&r.holes).collect()))
+                    .collect(),
+            };
+            Ok(roles.tool(body))
+        })
+        .collect()
 }
 
 /// What the app draws to edit the shape of a loft described by `kind` (a [`FeatureKind::Loft`] or
