@@ -49,9 +49,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, GapClosing,
-    Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds, PoleReading,
-    PoleReadings, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, DifferencedSpans,
+    Dip, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds,
+    PoleReading, PoleReadings, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -756,6 +756,31 @@ fn settling<T>(
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     (first, Some(false))
+}
+
+/// Whether this thread is in a blend that [`differencing`] runs.
+pub(crate) fn is_differencing() -> bool {
+    CONTACTS.with(|c| c.borrow().says_differenced())
+}
+
+/// Whether this thread is in a blend's second try of that kind: [`differencing`] on other spans than
+/// the first try's, the slivers alone.
+pub(crate) fn is_differenced_otherwise() -> bool {
+    CONTACTS.with(|c| c.borrow().differenced()) != DifferencedSpans::Slivers
+}
+
+/// Runs `f` with this thread's blends taking a spline face's derivatives from the differences of
+/// its control points on the spans `spans` ([`DifferencedSpans`]): its answer, and whether one of
+/// its stations was on a sliver span.
+pub(crate) fn differencing<T>(spans: DifferencedSpans, f: impl FnOnce() -> T) -> (T, bool) {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let readings = own.differencing(spans);
+    let answer = reading_contacts(readings.clone(), f);
+    if readings.met_sliver() {
+        // (a blend this one is part of met it too)
+        own.note_sliver();
+    }
+    (answer, readings.met_sliver())
 }
 
 /// `attempt`, an operation that reads its bodies or puts them back when it is refused, done once
