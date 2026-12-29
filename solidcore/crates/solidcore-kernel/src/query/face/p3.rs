@@ -4608,8 +4608,24 @@ pub fn sector_classify_curve_on(
             min_dist = min3(diff1, diff2, diff3);
         } // end after first iteration check
 
+        // The curve has to leave along the face to be placed in a sector: the face's normal is
+        // `tan1 x bin1`, and a tangent with a part in the face has a direction there. A tangent
+        // square to the face has none, and rounding in an edge's tangent can read it as inside
+        // either way (#40957, #41101: a chamfer 1e-4 larger than the step beside its edge, whose
+        // short end runs square to the step's face from its corner).
+        let ten_deg = 10.0 * PI / 180.0;
+        let angle_tol = crate::geom::tol::ANG_TOL_RAD;
+        let (along_face, square_to_face) = match (tan1.cross(bin1).unitize(), curve_pv[1].unitize())
+        {
+            (Ok(normal), Ok(t)) => {
+                let approach = normal.dot(t).abs();
+                (approach < det::sin(ten_deg), approach > det::cos(angle_tol))
+            }
+            _ => (false, false),
+        };
+
         // classify curve's tangent as in (or on) sector defined by EU1 and EU2 tangents
-        inside = curve_pv[1].is_inside_sector(tan1, bin1, eu2_pv[1]);
+        inside = !square_to_face && curve_pv[1].is_inside_sector(tan1, bin1, eu2_pv[1]);
 
         // when forced to high iteration classifications and they toggle - note a
         // possible problem
@@ -4664,7 +4680,6 @@ pub fn sector_classify_curve_on(
         // of the angles between tangents are less than 10 degrees, or if the dMinDist is
         // less than tolerance
         let tol_factor = 20.0; // 2.0 is too small [B606 x-hatch] (But 50 is too big: prog_test)
-        let ten_deg = 10.0 * PI / 180.0;
         let two_deg = 2.0 * PI / 180.0;
         // Not upstream (#29866): where the edge uses and the curve leave one point, their
         // tangents there bound the sector and place the curve in it exactly. Upstream
@@ -4680,13 +4695,6 @@ pub fn sector_classify_curve_on(
         // A curve that turns there has two tangents, and the one read may be that of the
         // span past the crossing (for a use that ends there): such a reading is stepped off,
         // as upstream.
-        // The curve has to leave along the face too: across it, its tangent has no direction in
-        // the face to place (#40957: a chamfer 1e-4 larger than the step beside its edge, whose
-        // short end runs square to the step's face from its corner).
-        let along_face = match (tan1.cross(bin1).unitize(), curve_pv[1].unitize()) {
-            (Ok(normal), Ok(t)) => normal.dot(t).abs() < det::sin(ten_deg),
-            _ => false,
-        };
         let at_crossing = count == 0
             && !input.on_singularity
             && first_max_dist < one_point
@@ -6918,6 +6926,23 @@ mod tests {
             let curve = Curve::from(BSplineCurve::from_nurb(net, 3, false));
             let r = classify_at_corner(&curve, curve.natural_interval(), OrientType::Same, None);
             assert!(r.possible_problem, "up {up}: {r:?}");
+        }
+    }
+
+    /// #41101: the same short curve across the face is not inside the corner's sector, whichever
+    /// side of the face it leaves from. Rounding in a spline edge's tangent must not put it inside.
+    #[test]
+    fn a_short_curve_that_leaves_across_the_face_is_not_inside_the_sector() {
+        for up in [1.0, -1.0] {
+            let long = 1.1e-4;
+            let points = vec![
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 0.0, up * long, NOW),
+            ];
+            let net = NurbCurve::new(points, 1, vec![0.0, 0.0, long, long]).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+            let r = classify_at_corner(&curve, curve.natural_interval(), OrientType::Same, None);
+            assert!(!r.inside, "up {up}: {r:?}");
         }
     }
 
