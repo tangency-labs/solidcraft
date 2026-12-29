@@ -2833,6 +2833,15 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, kind) in rewritten {
         s.doc_mut().feature_mut(id).ok_or_else(|| bad(cmd, "missing feature"))?.kind = kind;
     }
+    // A plain number in an equation curve follows the unit (#9333): the reply says so (#43637).
+    let values = s.doc.evaluation_values();
+    for f in &s.doc.features {
+        if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind
+            && sketch.equations.iter().any(|eq| solidcraft_doc::sketch_equation::differs_in(&values, eq, &old))
+        {
+            left.push(format!("the equation curve of {}", f.name));
+        }
+    }
     s.doc_mut().preserve_configuration_units(&old, &kept, &|cell, values| super::clipboard_foreign::cell_with_unit(cell, &old, values));
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
@@ -7654,6 +7663,39 @@ mod tests {
         let r = run(&mut s, "document.units", json!({"units": "cm"}));
         let warning = r["warning"].as_str().unwrap_or_default();
         assert!(warning.contains("`round(3*w)` of Rounded;") && !warning.contains("Box"), "{r}");
+    }
+
+    /// #43637: an equation curve whose plain numbers are lengths follows the design's unit, and the reply names its
+    /// sketch. One whose lengths have a unit, are parameters, or were marked with a unit as it was pasted is not named.
+    #[test]
+    fn a_change_of_units_names_the_equation_curves_it_resizes() {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+        for (name, x, y) in [
+            ("Plain", "2*cos(t)", "sin(t)"),
+            ("Given", "2 in*cos(t)", "1 in*sin(t)"),
+            ("Driven", "2*w*cos(t)", "w*sin(t)"),
+            ("Marked", "2*cos(t)", "sin(t)"),
+        ] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.equation_curve", json!({"x": x, "y": y, "start": 0, "end": 360}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let marked = s.doc.find_feature("Marked").unwrap().id;
+        s.doc_mut().sketch_mut(marked).unwrap().equations[0].units = Some("in".into());
+        s.refresh();
+        let widths = |s: &Session| -> Vec<f64> {
+            let state = s.model.state();
+            let reach = |id: u64| state.sketch(id).unwrap().sketch.points.iter().map(|p| p.pos.x).fold(0.0, f64::max);
+            s.doc.features.iter().map(|f| reach(f.id)).collect()
+        };
+        let near = |got: &[f64], want: [f64; 4]| got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+        assert!(near(&widths(&s), [50.8, 50.8, 20.0, 50.8]), "{:?}", widths(&s));
+        let r = run(&mut s, "document.units", json!({"units": "mm"}));
+        assert!(near(&widths(&s), [2.0, 50.8, 20.0, 50.8]), "{:?}", widths(&s));
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains(": the equation curve of Plain; give the numbers a unit"), "{r}");
     }
 
     /// A direction's components have no unit: one typed as a sum or a parameter is not given
