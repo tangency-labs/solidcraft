@@ -336,6 +336,9 @@ pub struct ViewportState {
     /// GPU composition fixtures hold display geometry fixed while checking cached frames.
     #[cfg(test)]
     pub(crate) suspend_refinement: bool,
+    /// Run once while the next model scene is built, as a worker that ends then would.
+    #[cfg(test)]
+    during_build: Option<fn(&mut SolveApp)>,
     /// [`PATCH_BUDGET_MS`] in tests that rebuild one block a frame, and the blocks rebuilt.
     #[cfg(test)]
     pub(crate) patch_budget_ms: Option<f64>,
@@ -4646,6 +4649,10 @@ fn publish_model_scene(app: &mut SolveApp, key: u64) {
     let key_base = scene_key_base(app);
     forget_last_pictures_gone(app);
     let (sc, published) = build_scene_published(app);
+    #[cfg(test)]
+    if let Some(change) = app.viewport.during_build.take() {
+        change(app);
+    }
     // A cached highlight may still draw from the blocks the scene kept.
     if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
         let kept: std::collections::HashSet<u64> = sc.blocks.iter().map(|b| b.key).collect();
@@ -27078,6 +27085,22 @@ mod tests {
         let after = every_edge_step_changed_back(&mut app);
         build_scene_again(&mut app);
         assert!(!patch_edge_steps(&mut app, after), "asked for again: to be built");
+    }
+
+    /// What the scene is drawn from changes while it is built (a worker's display or thickness
+    /// measurement ends): the next frame builds it again, even one whose edge steps changed too.
+    #[test]
+    fn a_change_while_the_scene_is_built_has_it_built_again() {
+        let mut app = row_of_cylinders(3);
+        app.viewport.during_build = Some(|app| app.preferences.vertex_markers = !app.preferences.vertex_markers);
+        let after = every_edge_step_changed(&mut app);
+        assert!(app.viewport.during_build.is_none(), "it changed during the build");
+        assert!(!patch_edge_steps(&mut app, after), "to be built, not patched");
+        // With no change meanwhile, the edge steps alone are patched.
+        let key = scene_key(&app);
+        publish_model_scene(&mut app, key);
+        let after = every_edge_step_changed_back(&mut app);
+        assert!(patch_edge_steps(&mut app, after), "patched");
     }
 
     /// The edge steps [`every_edge_step_changed`] chose, let go again: the key the scene patches to.
