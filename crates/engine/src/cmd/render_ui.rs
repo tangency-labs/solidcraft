@@ -238,7 +238,10 @@ pub(crate) fn shared_batch_request(s: &Session, params: &Value) -> Result<Option
 
 fn batch(s: &mut Session, params: &Value) -> Result<Value> {
     let requests = match shared_batch_request(s, params)? {
-        Some(common) => vec![std::sync::Arc::new(common); s.doc.render.setups.len()],
+        Some(common) => {
+            let shared = std::sync::Arc::new(common);
+            vec![shared; s.doc.render.setups.len()]
+        }
         None => saved_batch_rows(s, &Default::default()).map(|row| row.map(std::sync::Arc::new)).collect::<Result<Vec<_>>>()?,
     };
     let shots = s
