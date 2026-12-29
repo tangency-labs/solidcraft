@@ -1031,11 +1031,15 @@ fn path_to_item(
     found.map_err(|e| e.to_string())
 }
 
-/// Whether a piece of `path` is a conic other than a parabola (weights that differ). A parabola is
-/// a degree 2 spline.
+/// Whether a piece of `path` is a conic other than a parabola, or a piece of a weighted spline
+/// (weights that differ). A parabola is a degree 2 spline.
 fn has_conic(path: &[PathSeg]) -> bool {
     path.iter().any(|piece| match piece {
         PathSeg::Curve { seg: cad_values::Seg2::Conic { w, .. }, .. } => *w != 1.0,
+        PathSeg::Curve { seg: cad_values::Seg2::Rational { n, w, .. }, .. } => {
+            let used = w.iter().take(usize::from(*n) + 1);
+            used.clone().zip(used.skip(1)).any(|(a, b)| a != b)
+        }
         PathSeg::Bezier(b) => b.ctrl().iter().zip(b.ctrl().iter().skip(1)).any(|(p, q)| p.w != q.w),
         _ => false,
     })

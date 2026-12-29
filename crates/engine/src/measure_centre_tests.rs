@@ -1705,6 +1705,33 @@ fn a_sketch_spline_beside_an_edge_says_how_far_its_distance_is_proved() {
     assert!(r["closest_note"].as_str().is_some_and(|n| n.contains("mm less")), "{r}");
 }
 
+/// A weighted cubic is one rational piece (#34064), and against a curved body it is approximate as a
+/// conic is, drawn or linked from another sketch. With equal weights it is a plain cubic, and exact,
+/// as either is against a box.
+#[test]
+fn a_weighted_cubic_is_approximate_against_a_curved_body() {
+    for (weights, weighted) in [([1, 2, 2, 1], true), ([2, 2, 2, 2], false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [-10, 100, -5], "body_name": "Block"}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, 150, -5], "radius": 8, "height": 10, "operation": "new", "body_name": "Rod"}));
+        let source = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}))["sketch"].clone();
+        let points = [[0, 0], [10, 20], [20, 20], [30, 0]];
+        let cubic = json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": weights});
+        let drawn = drawn_curve(&mut s, &source, "sketch.spline.control_knots", cubic);
+        run(&mut s, "sketch.finish", json!({}));
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Linked"}))["sketch"].clone();
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Source", "curve": drawn["id"]}]}));
+        let curves = run(&mut s, "sketch.inspect", json!({}))["curves"].clone();
+        let id = curves.as_array().unwrap().iter().find(|c| c.get("link").is_some()).unwrap_or_else(|| panic!("{curves}"))["id"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        let linked = json!({"type": "external_sketch_curve", "sketch": sketch, "id": id});
+        for curve in [&drawn, &linked] {
+            approximate_both_ways(&mut s, curve, &json!({"type": "body", "name": "Rod"}), weighted);
+            approximate_both_ways(&mut s, curve, &json!({"type": "body", "name": "Block"}), false);
+        }
+    }
+}
+
 /// Only a conic and a curved face or body are approximate, as the kernel doesn't prove those: a conic
 /// is exact against another curve, a point, a line, an axis and a box, and a spline against
 /// everything but a body with a conic edge. A cylinder's flat end is curved too, by its rim.
