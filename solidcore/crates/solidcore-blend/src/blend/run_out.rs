@@ -55,7 +55,7 @@ use crate::blend::band_islands::islands_in_band;
 use crate::blend::carried_face::{face_normal_at, plane_normal};
 use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::outward;
-use crate::blend::fill_past_rim::exact_implicit_of;
+use crate::blend::fill_past_rim::{exact_implicit_of, exact_ruling, Ruling, SQUARE};
 use crate::blend::fillet_executive::session::edge_section;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::straight_wedge::{
@@ -193,6 +193,9 @@ pub struct RunOut {
     /// The picks this one prism carries, along x × y from the origin. Stopped
     /// short of either end it would leave part of a pick sharp.
     picks: [f64; 2],
+    /// The picks on the edge's line that this prism can run on through, its own among them, along
+    /// x × y from the origin: no unpicked edge lies between them ([`bound_run`]).
+    run: [f64; 2],
     /// Whether a preceding pick can carry the same section through to this edge.
     pub shared: bool,
     /// A point within the section at the edge's middle, halfway from the edge to the blend's
@@ -664,8 +667,8 @@ pub struct BackingSlab {
     /// `y` the prism's length each way.
     pub rect: [[f64; 2]; 4],
     /// The slab's levels along the normal, lower first: its depth behind the plane, twice the
-    /// blend's reach so that moved by it the slab covers the blend's section (which lies within
-    /// one reach of the edge), and 0.
+    /// blend's reach ([`RunOut::shallow_backing_slabs`]: a tenth over it) so that moved by it the
+    /// slab covers the blend's section (which lies within one reach of the edge), and 0.
     pub levels: [f64; 2],
     /// The move that carries the slab past the face: the normal times the depth.
     pub shift: Vec3,
@@ -676,6 +679,20 @@ impl RunOut {
     /// none for a convex edge, and none for a face whose normal is not found.
     #[must_use]
     pub fn backing_slabs(&self) -> Vec<BackingSlab> {
+        self.slabs(2.0 * self.reach)
+    }
+
+    /// [`RunOut::backing_slabs`] only as deep as the blend needs (tangency-labs/solidcraft#38494):
+    /// moved by its depth, a slab still covers the section, within one reach of the edge, with a
+    /// tenth of the reach over. The part is a uniform prism in one where an opening's floor lies
+    /// deeper than that and not as deep as twice the reach.
+    #[must_use]
+    pub fn shallow_backing_slabs(&self) -> Vec<BackingSlab> {
+        self.slabs(1.1 * self.reach)
+    }
+
+    /// The slabs of [`RunOut::backing_slabs`], `depth` deep.
+    fn slabs(&self, depth: f64) -> Vec<BackingSlab> {
         if !self.concave {
             return Vec::new();
         }
@@ -698,7 +715,6 @@ impl RunOut {
         if let Some((_, n2)) = (self.x - t2 * self.x.dot(t2)).length_and_unit() {
             normals.push(n2);
         }
-        let depth = 2.0 * self.reach;
         let gap = self.reach * 1e-3;
         normals
             .into_iter()
@@ -721,6 +737,175 @@ impl RunOut {
             .collect()
     }
 
+    /// The faces of `b` at the vertices on the edge's line from the first picked end the fill can
+    /// run through to the last, the edge's own two among them.
+    fn faces_at_ends(&self, b: &Brep) -> Result<Vec<FaceId>> {
+        let along = self.x.cross(self.y);
+        let [from, to] = self.run;
+        let mut at_ends: Vec<FaceId> = Vec::new();
+        for v in b.vertex_list().to_vec() {
+            let p = vertex::point(b, v)? - self.origin;
+            let t = p.dot(along);
+            if p.cross(along).length() <= self.tolerance
+                && t >= from - self.tolerance
+                && t <= to + self.tolerance
+            {
+                for f in vertex::faces(b, v)? {
+                    if !at_ends.contains(&f) {
+                        at_ends.push(f);
+                    }
+                }
+            }
+        }
+        Ok(at_ends)
+    }
+
+    /// Whether the slab `s`'s face has an opening of its own (or a boss) within the blend, clear
+    /// of the edge (tangency-labs/solidcraft#38494, review): a hole in the wall just above the
+    /// floor. Only a backing made of that face shows where such an opening is, so the face is to
+    /// back the fill, whatever else it closes.
+    ///
+    /// Read off the edges of `b` that lie in the face's plane, those of any face in it. Edges joined
+    /// to one that has a vertex on the blended edge's line are the face's outline and the
+    /// openings that cut the edge. Any other that comes within the blend's reach of the line,
+    /// between the ends of the picks the fill can run through, bounds an opening of its own. An edge
+    /// is read at 65 places, and what lies between them is taken in by a hundredth of the length
+    /// they show: a circle's bulge past a chord is a five-thousandth of its circumference.
+    ///
+    /// # Errors
+    /// Those of the topology walks and of evaluating the edges.
+    pub fn opening_clear_of_edge(&self, k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
+        const STEPS: u32 = 64;
+        let Some((_, normal)) = s.x.cross(s.y).length_and_unit() else {
+            return Ok(false);
+        };
+        let along = self.x.cross(self.y);
+        let [from, to] = self.run;
+        let near = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(self.tolerance);
+        // each edge in the plane: its vertices, and whether it comes within the blend
+        let mut edges: Vec<([Option<VertexId>; 2], bool)> = Vec::new();
+        let mut outline: Vec<VertexId> = Vec::new();
+        for &e in b.edge_list() {
+            let held = b.edge(e)?;
+            let Some(curve) = held.curve.as_ref() else {
+                continue;
+            };
+            let mut points = Vec::new();
+            for i in 0..=STEPS {
+                let t = held.interval.evaluate(f64::from(i) / f64::from(STEPS));
+                let p = curve.evaluate_point(k, t)? - self.origin;
+                if p.dot(normal).abs() > near {
+                    break;
+                }
+                points.push(p);
+            }
+            if points.len() <= STEPS as usize {
+                continue; // it leaves the plane
+            }
+            let shown: f64 = points
+                .iter()
+                .zip(points.iter().skip(1))
+                .map(|(p, q)| (*q - *p).length())
+                .sum();
+            let past = near + 0.01 * shown;
+            let within = points.iter().any(|p| {
+                let t = p.dot(along);
+                p.cross(along).length() < self.reach + past && t > from - past && t < to + past
+            });
+            let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+            for v in ends.into_iter().flatten() {
+                let p = vertex::point(b, v)? - self.origin;
+                if p.cross(along).length() <= near && !outline.contains(&v) {
+                    outline.push(v);
+                }
+            }
+            edges.push((ends, within));
+        }
+        // the edges joined to the line's, vertex by vertex
+        let mut next = 0;
+        while let Some(&v) = outline.get(next) {
+            next += 1;
+            for (ends, _) in &edges {
+                if ends.contains(&Some(v)) {
+                    for w in ends.iter().flatten() {
+                        if !outline.contains(w) {
+                            outline.push(*w);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(edges
+            .iter()
+            .any(|(ends, within)| *within && !ends.iter().flatten().any(|v| outline.contains(v))))
+    }
+
+    /// Whether each of a concave edge's two faces, moved out to back the fill, would close an
+    /// opening the edge ends on (tangency-labs/solidcraft#38494), in the order of
+    /// [`RunOut::backs`]. A hole drilled square into one face, beside the other and cutting into
+    /// it, ends on a ceiling there. Moved out, that other face takes the ceiling with it, over
+    /// the hole's mouth: the fill above the ceiling's level would cover the hole. The face the
+    /// hole is drilled into carries the hole's wall on along the hole's own axis, so it is the
+    /// backing that shows where the fill ends.
+    ///
+    /// `true` for a face where a cylinder at a picked end runs along the other face's outward
+    /// normal and is bounded by a face looking against that normal, an end of that boundary over
+    /// the edge by more than the tolerance and by less than the blend's reach. A ceiling at the
+    /// reach or higher is clear of the fill. An end on a flat wall is not judged: it runs along
+    /// both faces' normals, and does not say which way the opening was cut. All of it is read
+    /// from the exact surfaces and edges. A face with an opening of its own beside the edge
+    /// ([`RunOut::opening_clear_of_edge`]) is `false` too: the fill would cover that one without it.
+    ///
+    /// # Errors
+    /// Those of the topology walks and of reading the surfaces, the normals and the vertices.
+    pub fn backs_close_an_opening(&self, k: &Kernel, b: &mut Brep) -> Result<[bool; 2]> {
+        let mut closes = [false; 2];
+        let slabs = self.backing_slabs();
+        let normals: Vec<Vec3> = slabs
+            .iter()
+            .filter_map(|s| s.x.cross(s.y).length_and_unit().map(|(_, n)| n))
+            .collect();
+        let [first, second] = normals.as_slice() else {
+            return Ok(closes);
+        };
+        let at_ends = self.faces_at_ends(b)?;
+        // each face with the way out of the other one
+        for (closed, up) in closes.iter_mut().zip([*second, *first]) {
+            for &wall in &at_ends {
+                if !matches!(exact_ruling(k, b, wall)?, Some(r @ Ruling::Axis { .. }) if r.holds(up))
+                {
+                    continue;
+                }
+                for e in face_edges(b, wall)? {
+                    let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+                    let mut over = false;
+                    for v in ends.into_iter().flatten() {
+                        let level = (vertex::point(b, v)? - self.origin).dot(up);
+                        over =
+                            over || (level > self.tolerance && level < self.reach - self.tolerance);
+                    }
+                    if !over {
+                        continue;
+                    }
+                    let middle = b.edge(e)?.interval.evaluate(0.5);
+                    for f in edge::faces(b, e, None)? {
+                        if f == wall {
+                            continue;
+                        }
+                        if let Some(u) = edge::edgeuse_of_face(b, e, Some(f))? {
+                            let (_, out) = outward(k, b, u, middle)?;
+                            *closed = *closed || out.dot(up) < -SQUARE;
+                        }
+                    }
+                }
+            }
+        }
+        for (closed, s) in closes.iter_mut().zip(&slabs) {
+            *closed = *closed && !self.opening_clear_of_edge(k, b, s)?;
+        }
+        Ok(closes)
+    }
+
     /// Whether the slab `s` of `b` shows everything the faces at the picked edges' ends do behind
     /// the slab's face (tangency-labs/solidcraft#38092). The slab starts a thousandth of the
     /// reach behind that face, so an opening let into the face less deep than that is not in it:
@@ -739,8 +924,6 @@ impl RunOut {
         let Some((_, normal)) = s.x.cross(s.y).length_and_unit() else {
             return Ok(false);
         };
-        let along = self.x.cross(self.y);
-        let [from, to] = self.picks;
         let up = Vec3::new(0.0, 0.0, 1.0);
         let across = normal.cross(up);
         let axis = match across.length_and_unit() {
@@ -751,21 +934,7 @@ impl RunOut {
         let degrees = det::atan2(across.length(), normal.dot(up)).to_degrees();
         let gap = (self.origin - s.origin).dot(normal);
         let zone = brep_zone_tol_3d(k, b, SmallTopoType::default());
-        let mut at_ends: Vec<FaceId> = Vec::new();
-        for v in b.vertex_list().to_vec() {
-            let p = vertex::point(b, v)? - self.origin;
-            let t = p.dot(along);
-            if p.cross(along).length() <= self.tolerance
-                && t >= from - self.tolerance
-                && t <= to + self.tolerance
-            {
-                for f in vertex::faces(b, v)? {
-                    if !at_ends.contains(&f) {
-                        at_ends.push(f);
-                    }
-                }
-            }
-        }
+        let at_ends = self.faces_at_ends(b)?;
         api_rotate(
             k,
             Some(TransformObject::Brep(&mut *b)),
@@ -3772,6 +3941,7 @@ pub fn plan_sized_chamfer_cut(
         strip_stops: None,
         loose_stops: None,
         picks: [0., length],
+        run: [0., length],
         shared: false,
         inside: at(cut.inside),
         face_point: on(0.5),
@@ -3927,7 +4097,7 @@ pub fn plan_to_square_ends(
     edges: &[EdgeId],
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
-    let planned = between_square_ends(k, b, edges, each, RunOutKind::Round)?;
+    let planned = between_square_ends(k, b, edges, each, RunOutKind::Round, false)?;
     Ok(planned.and_then(|(plans, missed)| missed.then_some(plans)))
 }
 
@@ -3952,7 +4122,8 @@ pub fn plan_chamfer_through_walls(
     edges: &[EdgeId],
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
-    let Some((mut plans, _)) = between_square_ends(k, b, edges, each, RunOutKind::Chamfer)? else {
+    let Some((mut plans, _)) = between_square_ends(k, b, edges, each, RunOutKind::Chamfer, false)?
+    else {
         return Ok(None);
     };
     for p in &mut plans {
@@ -3965,13 +4136,46 @@ pub fn plan_chamfer_through_walls(
     Ok(Some(plans))
 }
 
+/// The run-outs of equal chamfers (distances `each`) of concave `edges` that end on planes square
+/// to them, for chamfers refused because one of the edge's faces goes on past the edge's end
+/// (a tab under a wall, flush with it, beside a chamfer as wide as the wall): the end faces at the
+/// edge then hold only part of the chamfer's end; `None` where that is not the case.
+///
+/// The chamfer itself is plain there: between its ends' planes it fills the air between its plane
+/// and the edge, and nothing past them, so what goes on past an end stays as it was. A plan is made
+/// only where the edges are as [`plan_to_square_ends`] takes them but concave, where an end that
+/// misses a contact point is open (every face there turned away from the edge, not a wall lower
+/// than the chamfer), and where nothing of the part stands in the air to fill
+/// ([`ends_once_from_the_edge`]).
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_chamfer_fill_to_square_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    let Some((plans, true)) = between_square_ends(k, b, edges, each, RunOutKind::Chamfer, true)?
+    else {
+        return Ok(None);
+    };
+    for p in &plans {
+        if !ends_once_from_the_edge(k, b, p)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(plans))
+}
+
 /// How near the edge [`plan_chamfer_through_walls`] looks for the material its chamfer takes, of the
 /// way [`RunOut::inside`] otherwise lies in: within any wall a hundredth of the chamfer thick.
 const NEAR_EDGE: f64 = 0.02;
 
-/// The prisms of blends of `kind` and sizes `each` on convex `edges`, each from one end of its
-/// edge to the other, and whether at some end the faces there miss a contact point of the blend:
-/// [`plan_to_square_ends`]'s conditions but that one. `None` where one of them does not hold.
+/// The prisms of blends of `kind` and sizes `each` on `edges`, all convex or all `concave`, each
+/// from one end of its edge to the other, and whether at some end the faces there miss a contact
+/// point of the blend: [`plan_to_square_ends`]'s conditions but that one. `None` where one of them
+/// does not hold.
 ///
 /// # Errors
 /// The kernel's errors from the wedges, the topology walks and the bounding box.
@@ -3981,6 +4185,7 @@ fn between_square_ends(
     edges: &[EdgeId],
     each: &[f64],
     kind: RunOutKind,
+    concave: bool,
 ) -> Result<Option<(Vec<RunOut>, bool)>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
@@ -4000,7 +4205,7 @@ fn between_square_ends(
         let Some(w) = flat_wedge(k, b, e, tolerance)? else {
             return Ok(None);
         };
-        if w.concave {
+        if w.concave != concave {
             return Ok(None);
         }
         let Some(mut p) = one(&w, kind, r, size, tolerance) else {
@@ -4037,7 +4242,8 @@ fn between_square_ends(
 /// over the blend's `reach`, and then whether at either end such faces miss a contact point,
 /// `reach` in from the edge along one of its faces. `None` where a face there is not so, or where
 /// such a point lies off those faces by less than `zone`: the face's side then runs a hair from
-/// the round's, and the strip between them is too thin to hold.
+/// the round's, and the strip between them is too thin to hold. `None` too where a face that turns
+/// towards a concave edge, a wall across its end, misses such a point: the blend goes on past it.
 ///
 /// # Errors
 /// The kernel's errors from the topology walk.
@@ -4049,12 +4255,22 @@ fn ends_square(
     [tolerance, zone]: [f64; 2],
 ) -> Result<Option<bool>> {
     let mut missed = false;
-    for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
+    let ways_out = [w.along * -1.0, w.along];
+    for ((v, at), way_out) in w.vertices.into_iter().zip([w.start, w.end]).zip(ways_out) {
         let mut ends = vertex::faces(b, v)?;
         ends.retain(|f| !w.faces.contains(f));
+        let mut walled = false;
         for &f in &ends {
             match plane_normal(k, b, f, tolerance)? {
-                Some(n) if n.cross(w.along).length() * reach <= tolerance => {}
+                Some(n) if n.cross(w.along).length() * reach <= tolerance => {
+                    if w.concave {
+                        // the plane's normal points either way, the face's out of the material
+                        let Some(out) = face_normal_at(k, b, f, at, zone)? else {
+                            return Ok(None);
+                        };
+                        walled |= out.dot(way_out) < 0.0;
+                    }
+                }
                 _ => return Ok(None),
             }
         }
@@ -4065,7 +4281,7 @@ fn ends_square(
                 held = held || point_on_face(k, b, f, contact, tolerance)?.is_some();
                 near = near || point_on_face(k, b, f, contact, zone)?.is_some();
             }
-            if near && !held {
+            if (near || walled) && !held {
                 return Ok(None);
             }
             missed |= !held;
@@ -4670,7 +4886,11 @@ fn bound_run(
         if apart(q.edge)? {
             continue;
         }
-        p.shared |= ends.include(span) && earlier;
+        if ends.include(span) {
+            p.shared |= earlier;
+            let ([from, to], [a, z]) = (p.run, span);
+            p.run = [from.min(a), to.max(z)];
+        }
         if let Some(other) = short.as_mut() {
             other.include(span);
         }
@@ -5073,6 +5293,7 @@ pub(crate) fn one(
         strip_stops: None,
         loose_stops: None,
         picks: [0., length],
+        run: [0., length],
         shared: false,
         inside: mid + bisector * (face_at / 2.0),
         face_point: mid + bisector * face_at,
