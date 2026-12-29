@@ -15164,6 +15164,160 @@ fn end_plate_mating_hostile_params_never_panic() {
     }
 }
 
+/// Lines `(id, start, end)` in the sketch `Layout`, and the Frame Member `X` on them, each member named by its
+/// line's letter. The member on `a` is Steel and red, the one on `b` Brass.
+fn crossing_tubes(lines: &[(&str, [i64; 2], [i64; 2])], corner: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+    for (id, start, end) in lines {
+        run(&mut s, "sketch.line", json!({"points": [start, end], "ids": [id], "connect": false}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let mut params = crossing_params(corner);
+    params["name"] = json!("X");
+    run(&mut s, "frame.member", params);
+    run(&mut s, "material.assign", json!({"bodies": ["A"], "material": "Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["A"], "color": "#d01c1c"}));
+    if lines.iter().any(|l| l.0 == "b") {
+        run(&mut s, "material.assign", json!({"bodies": ["B"], "material": "Brass"}));
+    }
+    s
+}
+
+fn crossing_params(corner: &str) -> Value {
+    json!({"sketch": "Layout", "profile": tube(), "corner": corner, "names": {"a": "A", "b": "B", "c": "C", "d": "D"}})
+}
+
+/// Every body's material, and whether it is in `A`'s colour.
+fn made_of(s: &Session) -> Vec<(String, String, bool)> {
+    let looks = &s.doc.appearances.bodies;
+    let row = |name: &str| (name.to_string(), s.doc.body_material(name), looks.contains_key(name) && looks.get(name) == looks.get("A"));
+    let mut rows: Vec<_> = s.model.state().bodies.iter().map(|b| row(&b.name)).collect();
+    rows.sort();
+    rows
+}
+
+fn made_rows(want: &[(&str, &str, bool)]) -> Vec<(String, String, bool)> {
+    want.iter().map(|(name, material, red)| (name.to_string(), material.to_string(), *red)).collect()
+}
+
+/// #42976: when an edit makes a crossing cut a tube in two, the new piece is made of what the tube on its line
+/// is, in its colour: after a line made longer, a corner type switched on, a post moved in and a line drawn.
+#[test]
+fn a_piece_a_new_crossing_cuts_off_keeps_its_tubes_material_and_colour() {
+    let cross = [("a", [-300, -200], [300, 200]), ("b", [-280, 200], [280, -200])];
+    let move_b = |end: &str, to: [i64; 2]| ("sketch.move_point", json!({"sketch": "Layout", "point": format!("b.{end}"), "to": to}));
+    let corner = |kind: &str| ("timeline.redefine", json!({"feature": "X", "command": "frame.member", "params": crossing_params(kind)}));
+    let b_cut = [("A", "Steel", true), ("B", "Brass", false), ("B · A", "Brass", false)];
+    let a_cut = [("A", "Steel", true), ("A · B", "Steel", true), ("B", "Brass", false)];
+    let rail = ("a", [-300, 0], [300, 0]);
+    let cases: [(Session, Vec<(&str, Value)>, &[(&str, &str, bool)]); 7] = [
+        (crossing_tubes(&cross, "none"), vec![corner("mitre")], &b_cut),
+        (crossing_tubes(&cross, "none"), vec![corner("butt")], &b_cut),
+        (crossing_tubes(&cross, "none"), vec![corner("auto")], &b_cut),
+        (crossing_tubes(&cross, "none"), vec![move_b("end", [420, -300]), corner("auto")], &a_cut),
+        (crossing_tubes(&[rail, ("b", [400, -100], [400, 100])], "auto"), vec![move_b("start", [50, -100]), move_b("end", [50, 100])], &b_cut),
+        (
+            crossing_tubes(&[rail], "auto"),
+            vec![("sketch.line", json!({"sketch": "Layout", "points": [[0, -400], [0, 400]], "ids": ["b"], "connect": false}))],
+            &[("A", "Steel", true), ("A · Rect Tube 40x40x3", "Steel", true), ("Rect Tube 40x40x3", "Default", false)],
+        ),
+        (
+            crossing_tubes(&[("a", [-300, 0], [300, 0]), ("c", [100, -400], [100, 400]), ("d", [0, -400], [0, 400])], "none"),
+            vec![corner("auto")],
+            &[("A", "Steel", true), ("A · C", "Steel", true), ("A · D", "Steel", true), ("C", "Default", false), ("D", "Default", false)],
+        ),
+    ];
+    for (mut s, edits, want) in cases {
+        for (command, params) in edits {
+            run(&mut s, command, params);
+        }
+        assert_eq!(made_of(&s), made_rows(want));
+    }
+}
+
+/// #42976: the design of the issue, in the window's way too: in the open sketch, with the later features rolled
+/// back, by a point moved or dragged, or built after every command. Undo takes the piece's material
+/// and colour back, a piece that comes back has what was chosen for it, and all of it is saved.
+#[test]
+fn a_piece_that_comes_back_keeps_what_was_chosen_for_it() {
+    for (edit, drag) in [(None, false), (Some(json!({})), false), (Some(json!({})), true), (Some(json!({"restore_marker": false})), false)] {
+        let how = format!("{edit:?}, dragged: {drag}");
+        let mut s = crossing_tubes(&[("a", [-300, -200], [300, 200]), ("b", [-280, 200], [280, -200])], "auto");
+        let (near, far) = ([280, -200], [420, -300]);
+        let move_end = |s: &mut Session, from: [i64; 2], to: [i64; 2]| {
+            if let Some(edit) = &edit {
+                let mut edit = edit.clone();
+                edit["sketch"] = json!("Layout");
+                run(s, "sketch.edit", edit);
+            }
+            if drag {
+                let half = [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2];
+                run(s, "sketch.drag", json!({"entity": "b.end", "from": from, "to": half, "live": true}));
+                run(s, "sketch.drag", json!({"entity": "b.end", "from": half, "to": to, "live": true}));
+                run(s, "sketch.drag_end", json!({}));
+            } else {
+                run(s, "sketch.move_point", json!({"sketch": "Layout", "point": "b.end", "to": to}));
+            }
+            if edit.is_some() {
+                run(s, "sketch.finish", json!({}));
+            }
+        };
+        // Named as drawn, before anything was chosen for it: `b` was cut from the start.
+        let start = made_rows(&[("A", "Steel", true), ("B", "Brass", false), ("B · A", "Default", false)]);
+        assert_eq!(made_of(&s), start);
+        move_end(&mut s, near, far);
+        let a_cut = |material: &str| made_rows(&[("A", "Steel", true), ("A · B", material, true), ("B", "Brass", false)]);
+        assert_eq!(made_of(&s), a_cut("Steel"), "{how}");
+        if edit.as_ref().is_none_or(|edit| edit.get("restore_marker").is_none()) {
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(made_of(&s), start);
+            assert!(!s.doc.materials.contains_key("A · B") && !s.doc.appearances.bodies.contains_key("A · B"));
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(made_of(&s), a_cut("Steel"));
+        }
+        run(&mut s, "material.assign", json!({"bodies": ["A · B"], "material": "Aluminum"}));
+        move_end(&mut s, far, near);
+        // `b` is cut again, as it was when the design was made.
+        assert!(s.model.state().body("A · B").is_none());
+        move_end(&mut s, near, far);
+        assert_eq!(made_of(&s), a_cut("Aluminum"), "{how}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.sc");
+        run(&mut s, "file.save_as", json!({"path": path}));
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert_eq!(made_of(&s), a_cut("Aluminum"), "reopened");
+    }
+}
+
+/// #42976: a design whose piece has the Default material, as an earlier version made it, keeps it when it is opened,
+/// edited and when the piece is renamed; a tube named by hand gives its material to a piece cut off it.
+#[test]
+fn a_piece_an_older_design_has_keeps_the_default_material() {
+    let mut s = crossing_tubes(&[("a", [-300, -200], [300, 200]), ("b", [-280, 200], [280, -200])], "auto");
+    let was = made_rows(&[("A", "Steel", true), ("B", "Brass", false), ("B · A", "Default", false)]);
+    assert_eq!(made_of(&s), was);
+    run(&mut s, "body.rename", json!({"body": "A", "name": "Brace"}));
+    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let materials = |s: &Session| -> Vec<(String, String)> { made_of(s).into_iter().map(|(name, material, _)| (name, material)).collect() };
+    let rows = |want: &[(&str, &str)]| -> Vec<(String, String)> { want.iter().map(|(n, m)| (n.to_string(), m.to_string())).collect() };
+    let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Brace" && n != "B").unwrap();
+    for open in [false, true] {
+        if open {
+            run(&mut s, "sketch.edit", json!({"sketch": "Layout"}));
+        }
+        run(&mut s, "sketch.move_point", json!({"sketch": "Layout", "point": "b.end", "to": if open { [260, -180] } else { [270, -190] }}));
+        if open {
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        assert_eq!(materials(&s), rows(&[("B", "Brass"), (piece.as_str(), "Default"), ("Brace", "Steel")]), "in the open sketch: {open}");
+    }
+    run(&mut s, "body.rename", json!({"body": piece, "name": "Stub"}));
+    assert_eq!(materials(&s), rows(&[("B", "Brass"), ("Brace", "Steel"), ("Stub", "Default")]));
+    run(&mut s, "sketch.move_point", json!({"sketch": "Layout", "point": "b.end", "to": [420, -300]}));
+    assert_eq!(materials(&s), rows(&[("B", "Brass"), ("Brace", "Steel"), ("Brace · B", "Steel")]));
+}
+
 /// #35163: a gap to a surface body of two faces meeting at a sharp corner trims the bar short of the face
 /// it meets, instead of failing in the kernel's split.
 #[test]
