@@ -9339,7 +9339,7 @@ const NEAR_RATIO_PIECES: usize = 64;
 /// of a gap past `enough` the parts' ends show, less those same slacks (#36256: the bisection
 /// stops within the larger of `floor` and [`CLOSE_RELATIVE`] of the gap). A gap shown past
 /// `over` is infinite, as there. Elsewhere (no such structure, or a bound that has not closed)
-/// the answer is [`trim_same_parameter_gap_bound_within`]'s, without a piece budget.
+/// the answer is [`trim_same_parameter_gap_bound_within`]'s, with [`MAX_PIECES`] as its budget.
 /// The composed bound costs a few polynomial products per piece, where the bisection
 /// evaluates the pair's derivatives on hundreds of pieces for a gap near `enough`.
 ///
@@ -9385,7 +9385,18 @@ pub fn trim_same_parameter_gap_bound_near(
             }
         }
     }
-    trim_same_parameter_gap_bound_within(k, surface, curve, uv, range, floor, [enough, over], None)
+    // (the whole piece limit as a budget: the same bound, but a piece that cannot widen it is not
+    // cut on to a thousandth of its own gap)
+    trim_same_parameter_gap_bound_within(
+        k,
+        surface,
+        curve,
+        uv,
+        range,
+        floor,
+        [enough, over],
+        Some(MAX_PIECES),
+    )
 }
 
 /// Not upstream (#36256): what [`trim_same_parameter_gap_bound_near`] answers from the composed
@@ -15530,6 +15541,32 @@ mod tests {
                 );
                 assert!(sampled <= g && g <= most, "{g:e} for {sampled:e}");
             }
+        }
+    }
+
+    /// An edge further off its spline face than `enough`, where no composed bound applies (degree
+    /// 57 on a patch of degrees 9 by 9, past [`NEAR_MAX_DEGREE`]), is bisected. The pieces that
+    /// cannot widen the bound are not cut, and it is the bound of a bisection without a budget,
+    /// bit for bit.
+    #[test]
+    fn an_edge_past_the_cutoff_is_cut_only_where_that_can_widen_its_bound() {
+        for lift in [0.0, 0.05] {
+            let (_, s, edge, trim, range) = wavy_patch(lift, [9, 9]);
+            let (floor, cut) = (1e-7, [5e-6, f64::INFINITY]);
+            let k = Kernel::default();
+            let near = trim_same_parameter_gap_bound_near(&k, &s, &edge, &trim, range, floor, cut)
+                .unwrap()
+                .unwrap();
+            let pieces = k.work_counters.trim_bisection_pieces();
+            assert!(near > cut[0] && pieces > 0, "{near:e}, {pieces} pieces");
+            let k = Kernel::default();
+            let whole =
+                trim_same_parameter_gap_bound_within(&k, &s, &edge, &trim, range, floor, cut, None)
+                    .unwrap()
+                    .unwrap();
+            let all = k.work_counters.trim_bisection_pieces();
+            assert_eq!(near.to_bits(), whole.to_bits(), "{near:e}, {whole:e}");
+            assert!(2 * pieces < all, "{pieces} pieces, {all} without a budget");
         }
     }
 

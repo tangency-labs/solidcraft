@@ -824,6 +824,10 @@ pub struct TimelineDependentsResult {
     pub deleted_with_it: Vec<String>,
     /// The names of the features that work now and would fail without it.
     pub would_fail: Vec<String>,
+    /// The names of the canvases that take their size and place from a sketch that would go. They
+    /// stay in the design, at the size and place set by hand. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_canvases: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

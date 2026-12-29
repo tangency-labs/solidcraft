@@ -2223,10 +2223,13 @@ fn thicken_in_halves(body: &Body, thickness: f64, by_joints: bool, exact: bool) 
 /// offsets' fit, and the walls' own offsets then need not meet there within what the
 /// construction can prove. The halves both start from the sheet's own faces and edges. `back` is
 /// half the thickness, against the normals. `None` where a half or their union gives no closed
-/// solid, for the caller's own refusal.
+/// solid, or one that fails the validity check in more than the sheet does, for the caller's own
+/// refusal: at a corner of a fraction of a degree the halves' rims lie almost on each other, and
+/// a body with such a face, given as built, kept SolidCraft from building the wall face by face
+/// (solidcraft#43257).
 ///
 /// # Errors
-/// Cancellation, and those of the topology test on a wall made.
+/// Cancellation, and those of the topology test and the validity check on a wall made.
 fn thicken_by_halves(
     k: &mut Kernel,
     given: Option<&Brep>,
@@ -2248,12 +2251,30 @@ fn thicken_by_halves(
         return Ok(None);
     };
     match solidcore::boolean::api_brep::boolean_union(k, std::mem::take(&mut solid), behind) {
-        Ok(joined) => Ok(replace_closed(k, &mut solid, joined, expect)?
-            .is_ok()
-            .then_some(solid)),
+        Ok(joined) => {
+            let stands = replace_closed(k, &mut solid, joined, expect)?.is_ok()
+                && !fails_beyond(k, &solid, given)?;
+            Ok(stands.then_some(solid))
+        }
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// Whether `made` fails the validity check in more than `given`, the body it was made from, does.
+/// `false` where the check can't be run ([`level2`](crate::body::level2)).
+///
+/// # Errors
+/// The kernel's from the check, a cancellation among them.
+fn fails_beyond(k: &mut Kernel, made: &Brep, given: &Brep) -> solidcore::Result<bool> {
+    let mut check = |b: &Brep| {
+        let mut copy = b.clone_standing_for_self_keeping_definitions()?;
+        crate::body::level2(k, &mut copy)
+    };
+    let Some(now) = check(made)?.filter(|c| c.failures().next().is_some()) else {
+        return Ok(false);
+    };
+    Ok(check(given)?.is_none_or(|before| !now.failures_beyond(&before).is_empty()))
 }
 
 /// One wall of [`thicken_by_halves`]: a copy of `given` thickened by `half` to one side, directly
