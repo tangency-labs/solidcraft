@@ -76,6 +76,22 @@ pub struct Body {
     material: Option<Arc<PhysicalMaterial>>,
 }
 
+/// The body behind [`Body::queries`]: the body's own calls, the stub keeping nothing between them.
+#[derive(Debug)]
+struct QueriesOf<'a> {
+    body: &'a Body,
+}
+
+impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
+    fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<FaceHit>> {
+        self.body.face_hits_by_ray(origin, direction)
+    }
+
+    fn classify_point(&mut self, p: Vec3) -> Result<PointClass> {
+        self.body.classify_point(p)
+    }
+}
+
 /// A kernel form a body let go of, under the solidcore build's name. The stub makes none.
 pub type LetGoForm = Arc<dyn std::any::Any + Send + Sync>;
 
@@ -415,6 +431,12 @@ impl Body {
         refused("the centres of the faces' meshes")
     }
 
+    /// Where the centres of [`Body::mesh_face_centres`] can lie; none (counted) in the stub build.
+    #[must_use]
+    pub fn mesh_face_centre_balls(&self, _faces: &[usize], _tol: f64) -> Option<Vec<(Vec3, f64)>> {
+        unanswered("Body::mesh_face_centre_balls", None)
+    }
+
     /// The face nearest `p` and how far it is; none (counted) in the stub build.
     #[must_use]
     pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
@@ -496,6 +518,14 @@ impl Body {
     /// The stub's refusal: no kernel meshes its edges.
     pub fn edge_polylines(&self, _tol: f64) -> Result<Vec<Vec<Vec3>>> {
         refused("the edges of the body as polylines")
+    }
+
+    /// One edge as a polyline.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn edge_polyline(&self, _edge: usize, _t: &MeshTolerance) -> Result<Vec<Vec3>> {
+        refused("an edge of the body as a polyline")
     }
 
     /// Where the line through `through` along `direction` meets face `face_index`.
@@ -958,6 +988,11 @@ impl Body {
     /// None in the stub build.
     pub fn with_extrude_cap_certificates(self, _producer: u64, _sketch: u64, _signatures: &[Option<crate::CapSignature>]) -> Result<Self> {
         Ok(self)
+    }
+
+    /// Many rays and points asked of this body in a row, under the solidcore build's name.
+    pub fn queries(&self) -> Box<dyn solidcraft_kernel_api::BodyQueries + '_> {
+        Box::new(QueriesOf { body: self })
     }
 
     /// The faces the ray from `origin` along `direction` meets, nearest first.
@@ -1542,6 +1577,14 @@ impl Body {
     /// Always, in the stub build: it reads no topology of its own.
     pub fn open_edge_count(&self) -> Result<usize> {
         refused("open boundary edges")
+    }
+
+    /// The edges that lie whole along an edge two other faces share.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn edges_on_shared_edges(&self, _tol: f64) -> Result<Vec<usize>> {
+        refused("edges on shared edges")
     }
 
     /// Whether the body reads back in the kernel's own form.
@@ -2455,6 +2498,14 @@ pub fn offset_surface_with(
     refused("offset")
 }
 
+/// Two faces of `body` whose offsets in `moved` cross each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offsets_that_cross(_body: &Body, _moved: &Body) -> Result<Option<solidcraft_kernel_api::OffsetsCross>> {
+    refused("offset")
+}
+
 /// The sheet `body` thickened.
 ///
 /// # Errors
@@ -2803,6 +2854,7 @@ mod tests {
         assert_eq!(body.planar_edges_tolerance(), 0.0);
         assert_eq!(body.classify_point(Vec3::new(0.5, 0.0, 0.0)), Ok(PointClass::Inside));
         assert_eq!(body.classify_point(Vec3::new(2.0, 0.0, 0.0)), Ok(PointClass::Outside));
+        assert_eq!(body.queries().classify_point(Vec3::new(2.0, 0.0, 0.0)), Ok(PointClass::Outside));
         assert!(matches!(body.classify_point(Vec3::new(f64::NAN, 0.0, 0.0)), Err(KernelError::Invalid(_))));
         let words = |r: Result<Body>| r.map(|_| ()).unwrap_err().to_string();
         assert_eq!(words(union_all(&[&body])), "the operation failed: union: this build has no geometry kernel");
