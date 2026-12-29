@@ -111,10 +111,14 @@ pub fn curve_meets_plane(pieces: Pieces, plane: &Plane) -> Result<Meets> {
         return Err(Error::Argument);
     }
     let pieces = records(pieces)?;
-    let [origin, x, y] = axes.map(|p| Point3::new(p[0], p[1], p[2]));
+    let [origin, ..] = axes;
+    let (origin, normal) = (
+        Point3::from(origin),
+        cad_geom::constraint::frame_normal(plane.x.into(), plane.y.into()).into(),
+    );
     run("curve_meet::curve_meets_plane", |k| {
         let found = made(k, &pieces)
-            .and_then(|pieces| kernel::curve_meets_plane(k, &pieces, origin, x.cross(y)));
+            .and_then(|pieces| kernel::curve_meets_plane(k, &pieces, origin, normal));
         answer(found, true)
     })?
 }
