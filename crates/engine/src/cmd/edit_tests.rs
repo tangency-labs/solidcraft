@@ -8757,7 +8757,7 @@ fn an_edit_leaves_a_length_it_does_not_give_as_saved() {
     let mut s = rounded_in_mm("1");
     run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"style": {"type": "chord"}}}));
     assert_eq!(input_texts(&s, "Round"), [("Chord length", "1".to_string())]);
-    run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"style": {"type": "circular"}, "radius": "0.125"}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"style": {"type": "constant"}, "radius": "0.125"}}));
     assert_eq!(input_texts(&s, "Round"), [("Radius", "0.125 in".to_string())]);
 }
 
