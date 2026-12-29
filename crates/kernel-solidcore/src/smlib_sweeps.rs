@@ -82,9 +82,9 @@ pub(crate) use imp::first_sound;
 pub(crate) use imp::{
     at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrude_loops,
     extrusion_sources, face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails,
-    loft_sections_to_point, loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain,
-    path_curve, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis,
-    screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    loft_sections_to_point, loft_sections_to_point_with_rails, loft_to_point, loft_to_point_smooth, loft_to_point_tangent, loft_to_point_with_rails,
+    nearest_on_chain, path_curve, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw,
+    screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 
 pub(crate) use imp::extrude_box;
@@ -4050,6 +4050,15 @@ mod imp {
     pub(crate) fn loft_to_point_tangent(plane: &Plane, pieces: &[Piece], apex: Vec3) -> Result<Body> {
         let c = curves(plane, pieces)?;
         let brep = Brep::loft_to_point_tangent(&c, p(apex)).map_err(|e| failed("loft to a point", e))?;
+        name_loft_to_point(body_of(brep, "loft to a point")?, plane, pieces)
+    }
+
+    /// [`loft_to_point`] leaving the base with `order` derivatives of its straight extrusion, to a
+    /// sharp point or, `rounded`, a dome: the base the start cap, each curved wall from the
+    /// segment it stands on.
+    pub(crate) fn loft_to_point_smooth(plane: &Plane, pieces: &[Piece], apex: Vec3, order: usize, rounded: bool) -> Result<Body> {
+        let c = curves(plane, pieces)?;
+        let brep = Brep::loft_to_point_smooth(&c, p(apex), order, rounded).map_err(|e| failed("loft to a point", e))?;
         name_loft_to_point(body_of(brep, "loft to a point")?, plane, pieces)
     }
 

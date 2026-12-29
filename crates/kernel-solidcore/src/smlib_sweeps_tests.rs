@@ -412,6 +412,49 @@ fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
     assert!(crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(1.0, 1.0, 0.0)).is_err(), "a point in the base's plane");
 }
 
+/// #12195: a loft to a point that leaves its base smoothly. Over the square of half side 10 to
+/// the point 15 above its centre, the wall on the edge y = -10 at the order k is
+/// (x (1 - t^m), -10 (1 - t^m), z(t)) with m = k + 1, z = 15 t to a sharp point and
+/// 15 (m t - t^m) / (m - 1) to a rounded one, so its outward normal runs along
+/// (0, -z'(t), 10 m t^(m - 1)). At the base it is square to z, and in the plane x = 0 the wall
+/// bends there by nothing from order 2 on: near it, y + 10 = 10 t^m. At the rounded tip the
+/// normal is +z. Its faces are named as the pyramid's.
+#[test]
+fn a_loft_to_a_point_leaves_its_base_smoothly() {
+    use crate::Continuity::{G0, G1, G2, G3, G4};
+    let sq = Loop2::polygon(&[Vec2::new(-10.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 10.0), Vec2::new(-10.0, 10.0)]);
+    let apex = Vec3::new(0.0, 0.0, 15.0);
+    let mut names = vec![cap(false), profile(0), profile(1), profile(2), profile(3)];
+    names.sort();
+    for (start, rounded, part) in [
+        (G1, false, 8.0 / 15.0),
+        (G2, false, 9.0 / 14.0),
+        (G3, false, 32.0 / 45.0),
+        (G1, true, 11.0 / 15.0),
+        (G2, true, 67.0 / 84.0),
+        (G3, true, 113.0 / 135.0),
+    ] {
+        let what = format!("{start:?}, rounded {rounded}");
+        let b = crate::loft_to_point_smooth(&Plane::XY, &sq, apex, start, rounded).unwrap();
+        close(volume(&b), 6000.0 * part, 1e-7, &what);
+        assert_eq!(origins(&b), names, "{what}");
+        let m = start.order() as f64 + 1.0;
+        for t in [1e-3, 0.2, 0.7, 0.999] {
+            let (gone, slope) = (t.det_powf(m), m * t.det_powf(m - 1.0));
+            let (z, rise) = if rounded { ((m * t - gone) / (m - 1.0), (m - slope) / (m - 1.0)) } else { (t, 1.0) };
+            let at = Vec3::new(3.0 * (1.0 - gone), -10.0 * (1.0 - gone), 15.0 * z);
+            let got =
+                (0..b.face_count()).find_map(|f| b.face_normal_at(f, at).ok().flatten()).unwrap_or_else(|| panic!("{what}: no face at t = {t}"));
+            let len = (15.0 * rise).det_hypot(10.0 * slope);
+            let want = Vec3::new(0.0, -15.0 * rise / len, 10.0 * slope / len);
+            assert!((got - want).len() < 1e-9, "{what}, normal at t = {t}: {got:?} vs {want:?}");
+        }
+    }
+    for refused in [G0, G4] {
+        assert!(crate::loft_to_point_smooth(&Plane::XY, &sq, apex, refused, false).is_err(), "{refused:?}");
+    }
+}
+
 #[test]
 fn a_drafted_extrusion_stands_on_a_straight_foot() {
     // A 10 x 10 square, 1 straight, then sloping out 5 degrees (taken from the base) up to 10:

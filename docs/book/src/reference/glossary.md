@@ -1702,6 +1702,8 @@ the profile's sketch plane.
 - **In SolidCraft:** the `tip` key of a point section of `solid.loft` (`{sketch, point, tip}`)
   and of the design file: `pointed` (the default, and a loft saved without the key) or
   `tangent`; the Loft dialog's Tip row, shown when a sketch point is among the profiles.
+  How the loft leaves the profile is its `continuity` there (Start or End continuity in the
+  dialog), which works with both tips; the point's end has none.
 - **Don't use:** end condition (that is how a loft leaves a profile or a face), cap, apex (for
   the choice; the apex is the sketch point itself).
 - **Elsewhere:** point end condition, sharp or tangent point, domed end.

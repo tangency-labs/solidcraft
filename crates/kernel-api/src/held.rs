@@ -1563,6 +1563,20 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// [`HeldKernel::loft_to_point`] whose walls agree at the section with its straight extrusion
+    /// to the order `start` (G1 to G3), ending in a sharp point or, `rounded`, in a dome. `None`:
+    /// the router runs solidcore's.
+    fn loft_to_point_smooth(
+        &self,
+        _plane: &crate::Plane,
+        _section: &crate::Loop2,
+        _apex: crate::Vec3,
+        _start: crate::Continuity,
+        _rounded: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A loft through two or more closed planar `sections`, in order, closing at `apex` past the
     /// last, following guide `rails` if any, held by this kernel, with its history over no
     /// operands. `None`: the router runs solidcore's (#15860).

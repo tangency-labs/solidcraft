@@ -43,6 +43,16 @@ pub(crate) fn solid(picks: &[Sel]) -> Vec<Vec<usize>> {
     out.into_iter().map(|(_, held)| held).collect()
 }
 
+/// Whether a Loft of `picks` starts and whether it ends at a sketch point, where its Tip says how
+/// it closes and a continuity has nothing to act on.
+pub(crate) fn point_ends(picks: &[Sel]) -> [bool; 2] {
+    let sections = solid(picks);
+    let at_point = |held: Option<&Vec<usize>>| {
+        held.and_then(|held| held.first()).and_then(|&i| picks.get(i)).is_some_and(|x| matches!(x, Sel::SketchPoint { .. }))
+    };
+    [at_point(sections.first()), at_point(sections.last())]
+}
+
 /// A Loft's sketch point pick `"<sketch>:<point>"`: its sketch and point.
 pub(crate) fn point_section(id: &str) -> Option<(u64, &str)> {
     id.split_once(':').and_then(|(sk, point)| Some((sk.parse::<u64>().ok()?, point)))

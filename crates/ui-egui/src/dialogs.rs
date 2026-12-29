@@ -13078,7 +13078,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 crate::loft_handles::shape_params(&d.extra, count, &mut p);
             }
             // Each end's continuity, as the dialog shows it (#20545).
-            p["continuity"] = json!(continuity.map(solidcraft_engine::kernel::Continuity::as_str));
+            // An end at a point has none, so the dialog shows no row for it (#12195).
+            let mut ends = *continuity;
+            for (end, at_point) in ends.iter_mut().zip(crate::loft_sections::point_ends(picks)) {
+                if at_point {
+                    *end = solidcraft_engine::kernel::Continuity::G0;
+                }
+            }
+            p["continuity"] = json!(ends.map(solidcraft_engine::kernel::Continuity::as_str));
             // Keep circle start points, once ticked or unticked.
             if let Some(keep) = d.extra.get("keep_circle_starts").and_then(Value::as_bool) {
                 p["keep_circle_starts"] = json!(keep);

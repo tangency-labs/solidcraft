@@ -293,6 +293,15 @@ pub fn loft_to_point_tangent(_plane: &Plane, _lp: &Loop2, _apex: Vec3) -> Result
     refused("loft to point tangent")
 }
 
+/// `loft_to_point` leaving the loop smoothly, to the order `start`, and ending in a sharp point
+/// or, `rounded`, a dome.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_to_point_smooth(_plane: &Plane, _lp: &Loop2, _apex: Vec3, _start: Continuity, _rounded: bool) -> Result<Body> {
+    refused("loft to point smooth")
+}
+
 /// `loft_to_point` following 1…`MAX_LOFT_RAILS` guide `rails` (polylines from the loop
 /// to the apex), `fit` saying how one or two reshape the section on the way. Without rails, the
 /// plain loft to a point.

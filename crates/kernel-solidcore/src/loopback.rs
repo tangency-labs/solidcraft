@@ -894,6 +894,18 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::backend::Solidcore.loft_to_point_tangent(plane, section, apex))
     }
 
+    fn loft_to_point_smooth(
+        &self,
+        plane: &solidcore_record::Plane,
+        section: &solidcore_record::Loop2,
+        apex: solidcore_record::Vec3,
+        start: solidcraft_kernel_api::Continuity,
+        rounded: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.loft_to_point_smooth(plane, section, apex, start, rounded))
+    }
+
     fn loft(
         &self,
         sections: &[(solidcore_record::Plane, solidcore_record::Loop2)],

@@ -355,12 +355,18 @@ pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, va
 /// A loft's two continuity rows, its first section's and its last's (#20545), over what the
 /// active kernel builds for a loft's ends (`Construction::LoftEnds`). A saved level outside them
 /// stays shown and kept ([`continuity_row`]). `id` prefixes the rows' ids; `note` is the
-/// dialog's own line under the orders' hover lines ([`continuity_row_noted`]).
-pub(crate) fn loft_continuity_rows(host: &mut impl ToolBody, id: &str, continuity: &mut [Continuity; 2], note: Option<&str>) {
+/// dialog's own line under the orders' hover lines ([`continuity_row_noted`]). An end marked in
+/// `points` closes at a sketch point and gets no row.
+pub(crate) fn loft_continuity_rows(host: &mut impl ToolBody, id: &str, continuity: &mut [Continuity; 2], points: [bool; 2], note: Option<&str>) {
     let [first, last] = continuity;
     let offered = Construction::LoftEnds.offered();
-    continuity_row_noted(host, "Start continuity", &format!("{id}_cont0"), first, &offered, note);
-    continuity_row_noted(host, "End continuity", &format!("{id}_cont1"), last, &offered, note);
+    let [starts_at_point, ends_at_point] = points;
+    if !starts_at_point {
+        continuity_row_noted(host, "Start continuity", &format!("{id}_cont0"), first, &offered, note);
+    }
+    if !ends_at_point {
+        continuity_row_noted(host, "End continuity", &format!("{id}_cont1"), last, &offered, note);
+    }
 }
 
 /// The Surface Loft's "keep part between sections" rows (#36116): a toggle, and while it is on the
@@ -1210,7 +1216,7 @@ pub(crate) fn rows(
             if !crate::dialogs_sweep::is_centerline(*rail_type) {
                 crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
             }
-            loft_continuity_rows(host, "sl", continuity, Some(tr!("ui.surface_loft_continuity_tip")));
+            loft_continuity_rows(host, "sl", continuity, [false; 2], Some(tr!("ui.surface_loft_continuity_tip")));
             // A loft along a centerline is not cut at its sections.
             if !crate::dialogs_sweep::is_centerline(*rail_type) {
                 let picks = inputs.first().map_or(0, |sections| sections.items.len());

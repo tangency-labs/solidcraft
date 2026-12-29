@@ -192,6 +192,10 @@ impl Modelling for Solidcore {
         crate::helix::loft_to_point_tangent(plane, section, apex)
     }
 
+    fn loft_to_point_smooth(&self, plane: &Plane, section: &Loop2, apex: Vec3, start: crate::Continuity, rounded: bool) -> Result<Body> {
+        crate::helix::loft_to_point_smooth(plane, section, apex, start, rounded)
+    }
+
     fn assemble(&self, assembly: &Assembly, from: Option<(&Body, Vec<FaceProv>)>) -> Result<Body> {
         let finished = crate::assemble::Finish::finish(assembly)?;
         match from {
