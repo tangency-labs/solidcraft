@@ -630,7 +630,7 @@ fn three_tabs(s: &mut Session) {
     }
     run(s, "sketch.finish", json!({}));
     run(s, "sheet.tab", json!({"sketch": "Tabs"}));
-    run(s, "sheet.flange", json!({"edges": [[64, 52, 0]], "height": 20, "angle": 90}));
+    run(s, "sheet.flange", json!({"edges": [[64, 52, 2.5]], "height": 20, "angle": 90}));
 }
 
 fn outline(s: &mut Session, x: i32, w: i32) {
@@ -703,16 +703,16 @@ fn a_flange_on_a_tab_stays_there_when_another_outline_of_the_sketch_changes() {
 fn a_tabs_walls_are_named_after_the_curves_of_its_sketch() {
     let mut s = crate::session();
     three_tabs(&mut s);
-    // The line inside the plate makes no wall.
+    // The line inside the plate makes no wall, and the flange stands where the one of `l7` was.
     let walls = |ks: &[u32]| ks.iter().map(|k| format!("F4:side:l{k}")).collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(tab_walls(&s), walls(&[2, 3, 4, 6, 7, 8, 10, 11, 12]));
+    assert_eq!(tab_walls(&s), walls(&[2, 3, 4, 6, 8, 10, 11, 12]));
     run(&mut s, "sketch.edit", json!({"sketch": "Tabs"}));
     run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
-    run(&mut s, "sketch.circle.center_radius", json!({"center": [30, 40], "radius": 8}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 40], "radius": 8}));
     run(&mut s, "sketch.finish", json!({}));
     let now = tab_walls(&s);
-    assert!(now.is_superset(&walls(&[6, 7, 8, 10, 11, 12])), "{now:?}");
-    let round: Vec<&String> = now.iter().filter(|n| !walls(&[6, 7, 8, 10, 11, 12]).contains(*n)).collect();
+    assert!(now.is_superset(&walls(&[6, 8, 10, 11, 12])), "{now:?}");
+    let round: Vec<&String> = now.iter().filter(|n| !walls(&[6, 8, 10, 11, 12]).contains(*n)).collect();
     assert!(!round.is_empty() && round.iter().all(|n| n.starts_with("F4:side:")), "{now:?}");
 }
 
