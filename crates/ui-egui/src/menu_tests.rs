@@ -493,30 +493,141 @@ fn face_menu_lists_only_what_acts_on_the_faces() {
     }
 }
 
-/// #21776: Export Face as DXF offers the body's name, then writes the right-clicked face.
+/// #27422: Export Face as DXF opens a sketch of the right-clicked face instead of asking for a
+/// file. The face's edges are in it as profile curves linked to the face, also where the design
+/// projects references as construction and starts a sketch on a face empty (both stay so), and
+/// the sketch's Export DXF then writes them.
 #[test]
-fn export_face_as_dxf_writes_the_face_to_the_file_picked() {
+fn export_face_as_dxf_opens_a_sketch_of_the_face() {
     let mut h = crate::scenario::Harness::new();
+    let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = asked.clone();
+    h.app.services.pick_save = Some(Box::new(move |_, _| {
+        seen.set(true);
+        Box::pin(std::future::ready(None))
+    }));
+    h.app.session.project_construction = true;
+    h.app.session.auto_project = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 15, 20]}]})).unwrap();
+    let items = context_menu::items(&h.app, &Target::Viewport);
+    context_menu::run_item(&mut h.app, &find(&items, "Export Face as DXF…"), pos2(0.0, 0.0));
+    h.frames(3);
+    assert!(!asked.get(), "a file was asked for");
+    let id = h.app.session.active_sketch.expect("an open sketch");
+    let name = h.app.session.doc.feature(id).unwrap().name.clone();
+    assert!(h.app.status.as_ref().is_some_and(|(text, ..)| text.contains(&name)), "{:?}", h.app.status);
+    {
+        let world = h.app.session.world_state().unwrap();
+        let solved = world.sketch(id).unwrap();
+        assert!((solved.plane.origin.z - 20.0).abs() < 1e-9 && solved.plane.normal().z.abs() > 0.999, "the sketch is on the top face");
+        let sk = &solved.sketch;
+        assert_eq!(sk.curves.len(), 4, "the face's four edges");
+        assert!(sk.curves.iter().all(|c| !c.construction && c.link.is_some()), "linked profile curves");
+        let pts: Vec<_> = (0..sk.points.len()).filter_map(|k| sk.point(k)).collect();
+        let span =
+            |f: fn(&cad_values::Vec2) -> f64| pts.iter().map(f).fold(f64::NEG_INFINITY, f64::max) - pts.iter().map(f).fold(f64::INFINITY, f64::min);
+        let mut size = [span(|p| p.x), span(|p| p.y)];
+        size.sort_by(f64::total_cmp);
+        assert!((size[0] - 30.0).abs() < 1e-6 && (size[1] - 40.0).abs() < 1e-6, "{size:?}");
+    }
+    assert!(h.app.session.project_construction && !h.app.session.auto_project, "the design's own choices are kept");
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let path = h.dir.join("Plate.dxf");
+    h.app.run("sketch.export_dxf", json!({"sketch": id, "path": path.to_string_lossy()})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(solidcraft_engine::io::read_dxf(&text).unwrap().len(), 4);
+    // A box with its top taken off is a surface body, which has no such export.
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[100,0,0],"body_name":"Tray"})).unwrap();
+    h.app.run("face.delete", json!({"faces": [[105, 5, 10]], "heal": false})).unwrap();
+    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Tray", "point": [105, 0, 5]}]})).unwrap();
+    let items = context_menu::items(&h.app, &Target::Viewport);
+    assert!(items.iter().any(|i| i.label == "Create Sketch"), "a flat face is selected");
+    assert!(!items.iter().any(|i| i.label == "Export Face as DXF…"), "offered for a surface body");
+}
+
+/// #27422: on a design still being rebuilt, Export Face as DXF waits for the rebuild, and the
+/// sketch it then makes still has the face's edges as profile curves, though the design projects
+/// references as construction: the command carries that choice itself.
+#[test]
+fn export_face_as_dxf_waiting_for_a_rebuild_keeps_profile_edges() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.session.project_construction = true;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 15, 20]}]})).unwrap();
+    let face = h.app.session.selection[0].clone();
+    assert!(matches!(face, solidcraft_engine::Sel::Face { .. }), "{face:?}");
+    h.app.session.provisional = true;
+    crate::dialogs::start_face_dxf_sketch(&mut h.app, &face).unwrap();
+    assert!(h.app.session.active_sketch.is_none(), "it waits for the rebuild");
+    assert!(h.app.rebuild_queue.iter().any(|(_, id, _)| id == crate::dialogs::FACE_DXF_AFTER_REBUILD), "{:?}", h.app.rebuild_queue);
+    h.app.session.provisional = false;
+    crate::file_load::run_after_rebuild(&mut h.app);
+    let id = h.app.session.active_sketch.expect("the sketch, once the rebuild is in");
+    let world = h.app.session.world_state().unwrap();
+    let sk = &world.sketch(id).unwrap().sketch;
+    assert_eq!(sk.curves.len(), 4, "the face's four edges");
+    assert!(sk.curves.iter().all(|c| !c.construction && c.link.is_some()), "linked profile curves");
+    assert!(h.app.session.project_construction, "the design's own choice is kept");
+}
+
+/// A flat face of a wedge, which can't keep an attachment (a wedge names no faces), with the
+/// file picker answering in the harness's folder and the names it was offered.
+fn wedge_face_to_save(h: &mut crate::scenario::Harness) -> (solidcraft_engine::Sel, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
     let offered = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
     let (seen, dir) = (offered.clone(), h.dir.clone());
     h.app.services.pick_save = Some(Box::new(move |name, _| {
         seen.borrow_mut().push(name.to_string());
         Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
     }));
-    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
-    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 15, 20]}]})).unwrap();
-    let items = context_menu::items(&h.app, &Target::Viewport);
-    context_menu::run_item(&mut h.app, &find(&items, "Export Face as DXF…"), pos2(0.0, 0.0));
+    h.app
+        .run(
+            "solid.wedge",
+            json!({"corner":[0,0,0],"length":30,"width":20,"height":20,"top_x_min":0,"top_x_max":30,"top_z_min":0,"top_z_max":0,"body_name":"Ramp"}),
+        )
+        .unwrap();
+    let (index, point) = {
+        let world = h.app.session.world_state().unwrap();
+        let face = world.body("Ramp").unwrap().body.faces(0.01).unwrap().into_iter().find(|face| face.plane_normal.is_some()).unwrap();
+        (face.index, face.centroid)
+    };
+    let face = solidcraft_engine::Sel::Face { body: "Ramp".into(), index, point };
+    assert!(crate::dialogs::start_sketch(&mut h.app, &face).unwrap_err().contains("fixed"), "Create Sketch alone is refused here");
+    (face, offered)
+}
+
+/// The face was saved as `Ramp.dxf` with its edges, and no sketch was left open.
+fn saved_at_once(h: &crate::scenario::Harness, offered: &std::cell::RefCell<Vec<String>>) {
+    assert!(h.app.session.active_sketch.is_none(), "no empty sketch is left open");
+    assert_eq!(*offered.borrow(), ["Ramp.dxf"]);
+    let text = std::fs::read_to_string(h.dir.join("Ramp.dxf")).unwrap();
+    assert!(solidcraft_engine::io::read_dxf(&text).unwrap().len() >= 3, "the face's edges: {text}");
+}
+
+/// #27422: a sketch on a face that can't keep an attachment would get no edges, so Export Face
+/// as DXF saves that face as a DXF at once instead.
+#[test]
+fn export_face_as_dxf_on_a_face_that_cannot_keep_an_attachment_saves_it_at_once() {
+    let mut h = crate::scenario::Harness::new();
+    let (face, offered) = wedge_face_to_save(&mut h);
+    crate::dialogs::start_face_dxf_sketch(&mut h.app, &face).unwrap();
     h.frames(3);
-    assert_eq!(*offered.borrow(), ["Plate.dxf"]);
-    let text = std::fs::read_to_string(h.dir.join("Plate.dxf")).unwrap();
-    assert_eq!(solidcraft_engine::io::read_dxf(&text).unwrap().len(), 4);
-    // With its top taken off the box is a surface body, which has no such export.
-    h.app.run("face.delete", json!({"faces": [[20, 15, 20]], "heal": false})).unwrap();
-    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 0, 10]}]})).unwrap();
-    let items = context_menu::items(&h.app, &Target::Viewport);
-    assert!(items.iter().any(|i| i.label == "Create Sketch"), "a flat face is selected");
-    assert!(!items.iter().any(|i| i.label == "Export Face as DXF…"), "offered for a surface body");
+    saved_at_once(&h, &offered);
+}
+
+/// The same while the design is still being rebuilt: the entry waits whole, so once the design
+/// is in it still saves the face instead of stopping at the refused sketch.
+#[test]
+fn export_face_as_dxf_waiting_for_a_rebuild_on_a_face_that_cannot_keep_an_attachment_saves_it() {
+    let mut h = crate::scenario::Harness::new();
+    let (face, offered) = wedge_face_to_save(&mut h);
+    h.app.session.provisional = true;
+    crate::dialogs::start_face_dxf_sketch(&mut h.app, &face).unwrap();
+    assert!(offered.borrow().is_empty(), "nothing is asked before the rebuild");
+    h.app.session.provisional = false;
+    crate::file_load::run_after_rebuild(&mut h.app);
+    h.frames(3);
+    saved_at_once(&h, &offered);
 }
 
 #[test]
