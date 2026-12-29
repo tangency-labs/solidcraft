@@ -67,28 +67,37 @@ use crate::surface::surface::Surface;
 ///
 /// Propagates conversion, decomposition and cancellation errors.
 pub fn round_radius(k: &Kernel, s: &Surface, tol: f64) -> Result<Option<f64>> {
-    // At most 16 homogeneous control points per patch, about 2 MiB of
-    // coordinates at the limit, plus knot arrays and decomposition scratch.
     const MAX_PATCHES: usize = 4096;
+    // Keep the former bicubic budget (about 2 MiB of homogeneous coordinates).
+    const MAX_POLES: usize = 16 * MAX_PATCHES;
     let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
         return Ok(None);
     };
     let Some(net) = form.gw_nurb().filter(|_| form.is_rational()) else {
         return Ok(None);
     };
-    // Only quadratic or cubic sections. Bound the scratch space of this
-    // optional measurement before expanding the tensor into Bezier patches.
+    // Only the section must be quadratic or cubic. A higher-degree spine
+    // can use more poles per patch, so bound the expanded net separately.
+    let (p, q) = (net.p(), net.q());
     if !(tol.is_finite() && tol > 0.0)
-        || !matches!(net.p().max(net.q()), 2 | 3)
-        || net.p().min(net.q()) == 0
+        || !(matches!(p, 2 | 3) || matches!(q, 2 | 3))
+        || p.min(q) == 0
+        || p > net.n()
+        || q > net.m()
         || net.n().saturating_mul(net.m()) > MAX_PATCHES
+        || net.counts_are_valid().is_err()
     {
+        return Ok(None);
+    }
+    let (u, v) = net.knot_vectors()?;
+    let spans = u.span_count(p).saturating_mul(v.span_count(q));
+    if spans.saturating_mul((p + 1) * (q + 1)) > MAX_POLES {
         return Ok(None);
     }
     let patches = crate::nurbs::srf_tool::p1::decompose_to_bez_with_poll(net, || {
         k.check_cancelled("surface::recognise::round_radius")
     })?;
-    Ok(round::radius(&patches, tol))
+    Ok(round::radius(net, &patches, tol))
 }
 
 /// A recognised analytic surface.
