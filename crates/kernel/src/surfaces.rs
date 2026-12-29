@@ -3434,7 +3434,7 @@ pub(crate) fn loft_closed_sheet(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bo
                 pair.points.iter().zip(sections).map(|(p, (plane, segs))| Some(plane.to_world(segs.get(p.piece)?.point_at(p.fraction)))).collect();
             at.map_or(f64::INFINITY, |at| at.windows(2).map(|w| w[0].dist(w[1])).sum())
         };
-        let pairs = loft_shown(sections, &[], &[], &shape)?;
+        let pairs = loft_shown(sections, &[], &[], &shape, false)?;
         shape.connectors.extend(pairs.into_iter().min_by(|a, b| long(a).total_cmp(&long(b))).map(|pair| pair.points));
     }
     let how = loft_how(&shape)?;
