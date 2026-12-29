@@ -30,15 +30,22 @@ pub const NATIVE_CAD_EXTS: [&str; 4] = ["fcstd", "3dm", "prt", "asm"];
 const CREO_EXTS: [&str; 2] = ["prt", "asm"];
 
 /// A file name's extension, lower case, as a format is chosen by it: a Creo version number after
-/// it (`part.prt.3`, `top.ASM.12`) is not the extension. `None` without one.
+/// it (`part.prt.3`, `top.ASM.12`) is not the extension, and a STEP file packed with GZip has both
+/// its endings (`part.step.gz` is `step.gz`). `None` without one.
 pub fn cad_extension(path: &str) -> Option<String> {
     let path = std::path::Path::new(path);
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let inner = || Some(std::path::Path::new(path.file_stem()?).extension()?.to_str()?.to_ascii_lowercase());
     if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_digit()) {
-        let inner = std::path::Path::new(path.file_stem()?).extension()?.to_str()?.to_ascii_lowercase();
+        let inner = inner()?;
         if CREO_EXTS.contains(&inner.as_str()) {
             return Some(inner);
         }
+    }
+    if ext == "gz"
+        && let Some(inner) = inner().filter(|e| matches!(e.as_str(), "step" | "stp"))
+    {
+        return Some(format!("{inner}.gz"));
     }
     Some(ext)
 }
@@ -69,9 +76,11 @@ pub fn dialog_extensions(ext: &str) -> Vec<String> {
 
 /// [`dialog_patterns`] for a dialog that goes by a name's last extension alone (macOS's): the
 /// extension, and for a Creo one its first 99 versions, which is all such a dialog sees of
-/// `part.prt.12`. It matches other files ending in such a number too, and macOS's panel matches
-/// folders, so the app gives that panel no list holding them.
+/// `part.prt.12`, as `gz` is all it sees of `part.step.gz`. It matches other files ending in such
+/// a number too, and macOS's panel matches folders, so the app gives that panel no list holding
+/// them.
 pub fn dialog_last_extensions(ext: &str) -> Vec<String> {
+    let ext = ext.rsplit('.').next().unwrap_or(ext);
     let versions = 1..=if CREO_EXTS.contains(&ext) { 99 } else { 0 };
     std::iter::once(ext.to_string()).chain(versions.map(|version: u32| version.to_string())).collect()
 }
@@ -693,6 +702,7 @@ pub use usd::{USD_EXTS, is_usd_path};
 
 mod cadir_out;
 mod cadir_physics;
+pub use cadir_physics::named_origin;
 mod export;
 
 /// What the design's view hides, for an export that writes it: bodies by their world name
@@ -726,6 +736,9 @@ pub struct CadmpegOptions {
     pub root_name: Option<String>,
     /// OpenUSD: each placement of a component placed once is named after the component.
     pub component_names: bool,
+    /// OpenUSD physics: the named joint origin whose point the link of its placement is written
+    /// about (`base_frame`).
+    pub base_frame: Option<String>,
     /// OpenUSD: the stage has Y up, the design turned to stand in it, as phone viewers and game
     /// engines have it; Z up, as the design has it, when physics is written.
     pub y_up: bool,
@@ -742,9 +755,10 @@ pub use solidcraft_cadmpeg::{CouplingForm, DecalPlan, OpticsPlan, Simulation, Su
 impl CadmpegOptions {
     /// Whether an export of `bodies` (all when empty) of `doc` writes the physics
     /// [`Self::physics`] asks for: only the whole design, with its components, each placed
-    /// rigidly. Otherwise each body is written where the world shows it, without physics.
+    /// rigidly and the same way in every copy of what holds it. Otherwise each body is written
+    /// where the world shows it, without physics.
     pub fn physics_fits(doc: &solidcraft_doc::Document, bodies: &[String]) -> bool {
-        bodies.is_empty() && !doc.occurrences.is_empty() && doc.occurrences.iter().all(|o| solidcraft_doc::is_placement(&o.transform))
+        bodies.is_empty() && !doc.occurrences.is_empty() && cadir_out::shown_transforms(doc).is_ok()
     }
 }
 

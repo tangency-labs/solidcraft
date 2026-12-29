@@ -1191,3 +1191,57 @@ fn native_records_from_bodies_preserve_body_issues_across_json_reload_without_fl
     assert_eq!(reloaded_noted.report.issues[3].kind, super::IssueKind::File);
     assert_eq!(reloaded_noted.report.issues[3].detail, file_note);
 }
+
+/// A box record whose first edge is a polyline of `points` points, an item each. `at` places point
+/// `i` of the edge that runs from `a` to `b`.
+fn box_with_dense_edge(points: usize, at: impl Fn(usize, [f64; 3], [f64; 3]) -> [f64; 3]) -> ImportRecords {
+    use solidcore_record::Vec3;
+    let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let input = super::NativeRecordBody { name: "Dense".into(), body: &bx, issues: Vec::new() };
+    let (records, _) = super::records_from_bodies("Dense", &[input]).unwrap();
+    let mut records: ImportRecords = (*records).clone();
+    let brep = records.bodies[0].brep.as_mut().unwrap();
+    let [a, b] = brep.edges[0].vertices.map(|v| brep.vertices[v as usize].point);
+    let [old0, old1] = brep.edges[0].interval;
+    // A polyline's parameter counts its segments, and each pcurve runs on its edge's interval.
+    let last = (points - 1) as f64;
+    for u in brep.edges[0].uses.clone() {
+        let brep::Loop::Edges { edges } = &mut brep.faces[u.face as usize].loops[u.r#loop as usize] else { panic!("an edge loop") };
+        let (brep::Curve2::Spline { knots, .. } | brep::Curve2::RationalSpline { knots, .. }) = &mut *edges[u.position as usize].pcurve;
+        knots.iter_mut().for_each(|k| *k = (*k - old0) / (old1 - old0) * last);
+    }
+    brep.edges[0].curve = brep::Curve::Polyline { points: (0..points).map(|i| at(i, a, b)).collect() };
+    brep.edges[0].interval = [0.0, last];
+    records
+}
+
+#[test]
+fn a_record_past_the_fixed_item_cap_reads_when_its_size_pays_for_it() {
+    // A body the kernel built can hold more items than the fixed cap on a record from outside it.
+    // SolidCraft writes its record, so it should read it back: the cap rises with the length of
+    // the records as SolidCraft writes them.
+    let n = brep::MAX_ITEMS;
+    let records = box_with_dense_edge(n, |i, a, b| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * (i as f64 / (n - 1) as f64)));
+    assert!(records.bodies[0].brep.as_ref().unwrap().validate().is_err(), "past the fixed cap");
+    let bytes = records_digest(&records).unwrap().bytes as u64;
+    assert!(brep::item_limit(bytes) > n + 1000, "{bytes} bytes pay for the record");
+    let imp = records_import(&records).unwrap();
+    assert_eq!(imp.warnings, Vec::<String>::new());
+    assert_eq!(imp.bodies.len(), 1);
+    assert_eq!(imp.bodies[0].body.record().faces.len(), 6);
+    assert!((measure(&imp.bodies[0].body).unwrap().volume - 6000.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_record_with_more_items_than_its_size_pays_for_is_refused() {
+    // Points as short as SolidCraft writes them, 14 bytes an item where the cap charges 16: the
+    // records as written again do not pay for a raised cap, and the body is refused before
+    // anything is built.
+    let n = brep::MAX_ITEMS;
+    let records = box_with_dense_edge(n, |i, _, _| [if i % 2 == 0 { 0.0 } else { 1.0 }, 0.0, 0.0]);
+    let bytes = records_digest(&records).unwrap().bytes as u64;
+    assert_eq!(brep::item_limit(bytes), brep::MAX_ITEMS, "{bytes} bytes keep the floor");
+    let imp = records_import(&records).unwrap();
+    assert!(imp.bodies.is_empty());
+    assert!(imp.warnings.iter().any(|w| w.contains("too large")), "{:?}", imp.warnings);
+}

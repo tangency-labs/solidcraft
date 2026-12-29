@@ -80,7 +80,7 @@ use super::{
 use crate::body::Expect;
 use crate::session::with_body;
 use crate::sweep::Curve;
-use crate::{Body, BooleanOp, Error, Result, RoomReason};
+use crate::{Body, BooleanOp, Error, RefusedAt, Result, RoomReason};
 
 /// The attribute id of the faces the blends made ([`IntoWallMade`]), carried through the join
 /// that gives the walls back; below [`super::past_opening`]'s.
@@ -427,7 +427,17 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(Error::TooLarge { why, at, .. }) => return Ok(Through::TooLarge { why, at }),
-        Err(Error::NoRoom) => {
+        // no room, with its reason, and the edge where the kernel names one
+        Err(Error::NoRoomBecause { why, at, .. }) => {
+            return Ok(Through::TooLarge {
+                why: Some(why),
+                at: at.and_then(|a| match a {
+                    RefusedAt::Edge(middle) => Some(middle),
+                    RefusedAt::Point(_) => None,
+                }),
+            });
+        }
+        Err(e) if e.is_no_room() => {
             return Ok(Through::TooLarge {
                 why: None,
                 at: None,
@@ -632,16 +642,23 @@ pub(super) fn blend_into_walls(
         if let Some(&at) = first.iter().flat_map(|set| &set.mids).next() {
             let built = build(&snapshot, &columns, &[], &first, &second, steps);
             // another opening within the columns' outlines (the next window, a thin wall
-            // away): once more with the outlines close beside the walls, where the first gave
-            // nothing
-            if square_runs
-                && columns.iter().any(|c| c.beside.is_some())
-                && matches!(built, Ok(None) | Err(_))
-                && !matches!(built, Err(Error::Cancelled | Error::OutOfFuel { .. }))
-            {
+            // away), or another feature within one carried on past a leaning wall: once more
+            // with the outlines close beside the walls, where the first gave nothing
+            let gave_nothing = matches!(built, Ok(None) | Err(_))
+                && !matches!(built, Err(Error::Cancelled | Error::OutOfFuel { .. }));
+            // the leaning walls' outlines first, then every one
+            for leaning_only in [true, false] {
+                let drawn = |c: &WallColumn| c.beside.is_some() && c.leans() == leaning_only;
+                if !gave_nothing || !columns.iter().any(drawn) {
+                    continue;
+                }
                 let near: Vec<WallColumn> = columns
                     .iter()
-                    .map(|c| c.drawn_in().unwrap_or_else(|| c.clone()))
+                    .map(|c| {
+                        c.drawn_in()
+                            .filter(|_| !leaning_only || c.leans())
+                            .unwrap_or_else(|| c.clone())
+                    })
                     .collect();
                 match build(&snapshot, &near, &[], &first, &second, steps) {
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),

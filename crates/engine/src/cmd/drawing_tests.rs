@@ -242,6 +242,12 @@ fn tolerances(made: &Value) -> Value {
     cells.iter().find(|cell| cell["name"] == "general_tolerances").unwrap()["text"].clone()
 }
 
+/// A built-in template's note as these drawings print it: in English, the language of the engine's
+/// test catalogs for every language here but French (`paper_words::install_test_catalogs`).
+fn printed(note: &str) -> Value {
+    json!(crate::paper_words::english(note).unwrap())
+}
+
 /// A drawing starts from the template named, else its kind's: a part's on ISO A3 with the part
 /// note over its general tolerances, an assembly's on ISO A2 with the assembly note, which
 /// `drawing.template.list` marks for the design. It keeps the template's projection unless given
@@ -261,16 +267,16 @@ fn a_drawing_starts_from_a_template() {
     assert_eq!(marked, [json!({"name": "iso-a3-part", "title": "ISO A3", "assembly": false, "default": true})]);
     let made = run(&mut s, "drawing.create", json!({}));
     assert_eq!((&made["sheets"][0]["size_mm"], &made["projection"]), (&json!([420.0, 297.0]), &json!("third")));
-    assert_eq!(tolerances(&made), json!(template::PART_NOTE));
+    assert_eq!(tolerances(&made), printed(template::PART_NOTE));
     run(&mut s, "drawing.close", json!({}));
     let made = run(&mut s, "drawing.create", json!({"template": "iso-a4-assembly", "projection": "first", "language": "de"}));
     let sheet = &made["sheets"][0];
     assert_eq!((&sheet["size_mm"], &sheet["orientation"]), (&json!([297.0, 210.0]), &json!("landscape")), "the one named wins");
-    assert_eq!((&made["projection"], &made["language"], tolerances(&made)), (&json!("first"), &json!("de"), json!(template::ASSEMBLY_NOTE)));
+    assert_eq!((&made["projection"], &made["language"], tolerances(&made)), (&json!("first"), &json!("de"), printed(template::ASSEMBLY_NOTE)));
     assert_eq!(open_one(&s).sheets[0].title_block, Some(solidcraft_geom::title_block::default_block()), "the built-in block");
     run(&mut s, "drawing.close", json!({}));
     let made = run(&mut s, "drawing.create", json!({"template": "iso-a1"}));
-    assert_eq!((&made["sheets"][0]["size_mm"], tolerances(&made)), (&json!([841.0, 594.0]), json!(template::PART_NOTE)), "an older name");
+    assert_eq!((&made["sheets"][0]["size_mm"], tolerances(&made)), (&json!([841.0, 594.0]), printed(template::PART_NOTE)), "an older name");
     let (undo, before) = (s.undo.len(), s.doc.drawings.clone());
     for old in ["iso-b2", "iso-a3-parts", "iso-a5-part"] {
         assert!(refused(&mut s, "drawing.create", json!({"template": old})).contains(&format!("no template `{old}`")), "{old}");
@@ -290,7 +296,7 @@ fn a_drawing_starts_from_a_template() {
     assert_eq!(default(&mut s).1.iter().map(|t| t["name"].clone()).collect::<Vec<_>>(), [json!("iso-a2-assembly")]);
     let made = run(&mut s, "drawing.create", json!({}));
     assert_eq!((&made["sheets"][0]["size_mm"], &made["projection"]), (&json!([594.0, 420.0]), &json!("third")));
-    assert_eq!(tolerances(&made), json!(template::ASSEMBLY_NOTE));
+    assert_eq!(tolerances(&made), printed(template::ASSEMBLY_NOTE));
 }
 
 /// A one-part STEP draws as a part (#19753), rounded or not; two parts, or one beside a body, as an assembly.
@@ -304,8 +310,8 @@ fn an_opened_step_part_draws_from_the_part_template() {
         run(s, "drawing.close", json!({}));
         (made["sheets"][0]["size_mm"].clone(), tolerances(&made))
     };
-    let part = (json!([420.0, 297.0]), json!(template::PART_NOTE));
-    let assembly = (json!([594.0, 420.0]), json!(template::ASSEMBLY_NOTE));
+    let part = (json!([420.0, 297.0]), printed(template::PART_NOTE));
+    let assembly = (json!([594.0, 420.0]), printed(template::ASSEMBLY_NOTE));
 
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": step}));
@@ -633,7 +639,7 @@ fn a_drawing_of_the_design_is_kept_in_it_and_opened() {
     assert!(d.sheets[0].border.is_some(), "the ISO border");
     let built_in = template::built_in(template::default_for(false)).unwrap().unwrap();
     assert_eq!(d.sheets[0].title_block, built_in.sheets[0].title_block, "the built-in block");
-    assert_eq!(sheet["title_block"]["size_mm"], json!([180.0, 61.0]));
+    assert_eq!(sheet["title_block"]["size_mm"], json!([170.0, 45.0]));
     assert_eq!((s.doc.drawings.len(), s.open_drawing), (1, Some(d.id)));
     assert_eq!((s.undo.len(), s.undo.last().map(|u| u.part)), (undo + 1, Some(None)), "a step of the model");
     assert_eq!((s.evaluations, &s.doc.features), (evaluations, &features), "nothing evaluated, the model as it was");
@@ -648,8 +654,7 @@ fn a_drawing_of_the_design_is_kept_in_it_and_opened() {
 }
 
 /// A new drawing's first sheet documents the design it draws (#19009), so its title block shows the
-/// design's name, material and mass, and the design's name as its number until the drawing has one,
-/// also with standard views, a sheet named or no title block,
+/// design's name, material and mass, and no reference until the design is saved, also with standard views, a sheet named or no title block,
 /// and after a template is applied. A template saved from it still documents nothing.
 #[test]
 fn a_new_drawings_title_block_shows_the_design() {
@@ -663,7 +668,7 @@ fn a_new_drawings_title_block_shows_the_design() {
     let made = run(&mut s, "drawing.create", json!({}));
     assert_eq!(made["sheets"][0]["documents"], own(&s));
     assert_eq!(cell(&made, "title"), json!(s.doc.name));
-    assert_eq!(cell(&made, "identification_number"), json!(s.doc.name), "the design's name until the drawing has a number");
+    assert_eq!(cell(&made, "reference"), json!(""), "in no file yet");
     assert_eq!(cell(&made, "material"), json!("Steel"));
     let mass = cell(&made, "mass");
     assert!(mass.as_str().is_some_and(|mass| mass.ends_with(" kg") && mass != "0.00 kg"), "{mass}");
@@ -1304,6 +1309,30 @@ fn a_refused_change_leaves_the_drawing_as_it_was() {
     let open = s.open_drawing;
     refused(&mut s, "drawing.open", json!({"drawing": "AAAAAAAAAAAAA"}));
     assert_eq!(s.open_drawing, open);
+}
+
+/// A drawing's language follows one rule, the drawing's own (#19884): `drawing.create` refuses a
+/// tag for the reason `drawing.set` refuses it, at each edge of that rule, with nothing changed,
+/// and takes every tag `drawing.set` takes. Left out, it is the template's, English for the
+/// built-ins, so a script that names none makes an English drawing, whatever app it runs beside.
+#[test]
+fn drawing_create_takes_a_language_as_drawing_set_does() {
+    let why = |e: &str| e.find("the language").map(|at| e[at..].to_string());
+    let mut s = design();
+    assert_eq!(run(&mut s, "drawing.create", json!({}))["language"], "en");
+    let longest = "en-aaaaaaaa-aaaaaaaa-aaaaaaaa-bbbbb";
+    let too_long = format!("{longest}b");
+    for bad in ["", "e", "en_GB", "x-private", "en-", "1a", "en-toolongsub", too_long.as_str()] {
+        let (before, steps) = (s.doc.clone(), s.undo.len());
+        let set = refused(&mut s, "drawing.set", json!({"language": bad}));
+        let created = refused(&mut s, "drawing.create", json!({"language": bad}));
+        assert!(why(&created).is_some() && why(&created) == why(&set), "{bad:?}: {created} / {set}");
+        assert!(Arc::ptr_eq(&s.doc, &before) && s.undo.len() == steps, "{bad:?}: nothing changed");
+    }
+    for good in ["fr", "zh-TW", "zh-Hans-CN", longest] {
+        assert_eq!(run(&mut s, "drawing.set", json!({"language": good}))["language"], good);
+        assert_eq!(run(&mut s, "drawing.create", json!({"language": good}))["language"], good);
+    }
 }
 
 /// A checkpoint brings back the design's drawings, the one open and the undo history. Going back
@@ -3600,9 +3629,19 @@ fn sheet_next_polygon_commands_keep_analytic_paper_geometry_and_history() {
 fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
     use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
-    for (command, params, centres) in [
-        ("sketch.slot.center_to_center", json!({"p0":[30,30],"p1":[70,30],"width":10}), [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)]),
-        ("sketch.slot.overall", json!({"p0":[30,30],"p1":[90,30],"width":10}), [Vec2::new(35.0, 30.0), Vec2::new(85.0, 30.0)]),
+    for (command, params, centres, axis_ends) in [
+        (
+            "sketch.slot.center_to_center",
+            json!({"p0":[30,30],"p1":[70,30],"width":10}),
+            [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)],
+            [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)],
+        ),
+        (
+            "sketch.slot.overall",
+            json!({"p0":[30,30],"p1":[90,30],"width":10}),
+            [Vec2::new(35.0, 30.0), Vec2::new(85.0, 30.0)],
+            [Vec2::new(30.0, 30.0), Vec2::new(90.0, 30.0)],
+        ),
     ] {
         let (mut s, d, sk, _) = sheet_editor();
         let before = s.doc.clone();
@@ -3619,7 +3658,7 @@ fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
         let (axis, guide) = guides[0];
         assert_eq!(result["centre_line"].as_str(), Some(guide.id.as_str()));
         let CurveKind::Line { a, b } = guide.kind else { panic!("expected slot centre line") };
-        assert!(sketch.points[a].pos.dist(centres[0]) < 1e-7 && sketch.points[b].pos.dist(centres[1]) < 1e-7);
+        assert!(sketch.points[a].pos.dist(axis_ends[0]) < 1e-7 && sketch.points[b].pos.dist(axis_ends[1]) < 1e-7);
         let middle = sketch.resolve_point(result["middle"].as_str().unwrap()).unwrap();
         assert!(sketch.points[middle].pos.dist((centres[0] + centres[1]) * 0.5) < 1e-7);
         assert!(
@@ -5668,6 +5707,62 @@ fn an_open_drawing_allows_every_model_command_it_would_without_one() {
     assert!(!s.selection.is_empty(), "Select All in Design picks the model's bodies with a drawing open");
 }
 
+/// Renaming a parameter keeps the sheet sketches that use it whole, through Undo and Redo of the
+/// model and of the drawing, and through Cancel of an edit it was renamed in (#39397).
+#[test]
+fn sheet_sketches_follow_a_renamed_parameter_through_undo_redo_and_cancel() {
+    let (mut s, drawing, sketch, made) = sheet_editor();
+    run(&mut s, "parameters.add", json!({"name": "Width", "expression": "20 mm"}));
+    run(&mut s, "sketch.line", json!({"points": [["Width / 2", "10"], [60, 10]], "ids": ["sized"], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["sized"], "value": "2 * Width"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let used = |s: &Session| -> (Vec<String>, Vec<String>) {
+        s.doc.solve_sheet_sketch(drawing, sketch).unwrap();
+        let sk = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+        let points = sk.points.iter().filter_map(|p| p.exprs.as_ref()?.x.clone()).collect();
+        (sk.constraints.iter().filter_map(|c| c.param.clone()).collect(), points)
+    };
+    let named = |name: &str| (vec![format!("2 * {name}")], vec![format!("{name} / 2")]);
+    assert_eq!(used(&s), named("Width"));
+    let renamed = run(&mut s, "parameters.rename", json!({"name": "Width", "new_name": "Plate"}));
+    assert_eq!(renamed["references_updated"], 2, "{renamed}");
+    assert_eq!(used(&s), named("Plate"));
+    run(&mut s, "parameters.rename", json!({"name": "Plate", "new_name": "Span"}));
+
+    // The drawing's own steps go back and forth under the new name.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(used(&s), (vec![], vec!["Span / 2".to_string()]), "the dimension is undone");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(used(&s), named("Span"));
+
+    // The model's steps take the drawing's names with them.
+    s.model_focus = true;
+    for (id, name) in [("edit.undo", "Plate"), ("edit.undo", "Width"), ("edit.redo", "Plate"), ("edit.redo", "Span")] {
+        run(&mut s, id, json!({}));
+        assert!(s.doc.param(name).is_some(), "{id}");
+        assert_eq!(used(&s), named(name), "{id}");
+    }
+    s.model_focus = false;
+
+    // What Cancel puts back has the new name too, also after the rename is undone and redone.
+    for undone in [false, true] {
+        run(&mut s, "drawing.sketch.edit", json!({"sketch": made["sketch"]}));
+        let from = if undone { "Width" } else { "Span" };
+        run(&mut s, "parameters.rename", json!({"name": from, "new_name": "Width_2"}));
+        if undone {
+            s.model_focus = true;
+            run(&mut s, "edit.undo", json!({}));
+            s.model_focus = false;
+        }
+        run(&mut s, "sketch.cancel", json!({}));
+        let now = if undone { "Width" } else { "Width_2" };
+        assert_eq!(used(&s), named(now));
+        if !undone {
+            run(&mut s, "parameters.rename", json!({"name": "Width_2", "new_name": "Width"}));
+        }
+    }
+}
+
 /// A circumscribed polygon's size naming a source parameter works on a sheet sketch: the support
 /// circle's dimension keeps the expression and no model parameter is defined (#20920).
 #[test]
@@ -5775,6 +5870,58 @@ fn a_failed_save_leaves_the_drawing_file_as_it_was() {
     run(&mut s, "file.save", json!({}));
     let saved = solidcraft_io::read_drawing_file(&file).unwrap();
     assert_eq!((saved.name.as_str(), saved.sources[0].path.as_deref()), ("Renamed", Some("bracket.scprt")));
+}
+
+/// Another program writes the design's file while a save of it is under way, once the drawing file is
+/// written. The refused save puts that back, but not over a version the other program wrote after it.
+#[test]
+fn a_refused_save_puts_a_drawing_file_back_only_over_its_own_version() {
+    use solidcraft_kernel::watch::{Watch, watching};
+
+    /// The other program: writes the design, and the drawing too if `both`, once the save has
+    /// written the drawing file.
+    struct Meanwhile {
+        part: String,
+        file: String,
+        before: Option<Vec<u8>>,
+        both: bool,
+        acted: std::sync::atomic::AtomicBool,
+    }
+    impl Watch for Meanwhile {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn progress(&self, stage: &'static str, _: usize, _: usize) {
+            if stage != "writing" || std::fs::read(&self.file).ok() == self.before || self.acted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if self.both {
+                std::fs::write(&self.file, b"their drawing").unwrap();
+            }
+            std::fs::write(&self.part, b"their design").unwrap();
+        }
+    }
+
+    for (there, both) in [(true, true), (true, false), (false, true), (false, false)] {
+        let folder = Folder::new(&format!("drawing-file-refused-save-{there}-{both}"));
+        let (part, file) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"));
+        let mut s = design();
+        run(&mut s, "file.save_as", json!({"path": part}));
+        run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+        run(&mut s, "drawing.save_file", json!({"path": file}));
+        run(&mut s, "file.save", json!({}));
+        run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+        if !there {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let before = std::fs::read(&file).ok();
+        let other = Arc::new(Meanwhile { part: part.clone(), file: file.clone(), before: before.clone(), both, acted: Default::default() });
+        let refused = watching(other, || s.execute("file.save", &json!({})));
+        assert!(matches!(refused, Err(EngineError::FileChangedOnDisk(_))), "there {there}, both {both}: {refused:?}");
+        assert_eq!(std::fs::read(&part).unwrap(), b"their design");
+        let want = if both { Some(b"their drawing".to_vec()) } else { before };
+        assert!(std::fs::read(&file).ok() == want, "there {there}, both {both}: the drawing file");
+    }
 }
 
 /// Putting the drawing files back removes the file the save made, not a link to it, leaves a file
@@ -5914,6 +6061,84 @@ fn a_save_as_taken_up_from_a_copy_forgets_the_drawing_file() {
     assert_eq!(solidcraft_io::read_design(&std::fs::read(&copy).unwrap()).unwrap().drawings[0].name, "Second");
 }
 
+/// Whether a save goes to the design's own file is worked out once: a link that changes before
+/// the window takes the save up doesn't give the copy the original's drawing file (#39388).
+#[cfg(unix)]
+#[test]
+fn a_link_changed_after_the_save_leaves_the_drawing_file_with_the_original() {
+    let folder = Folder::new("drawing-file-save-link");
+    let (part, file, other) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("variant.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "First"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let mut copy = s.scratch();
+    copy.path.clone_from(&s.path);
+    copy.disk = s.disk;
+    run(&mut copy, "file.save_as", json!({"path": other}));
+    std::fs::remove_file(&other).unwrap();
+    std::os::unix::fs::symlink(&part, &other).unwrap();
+    assert!(s.saves_own_file(&other), "the new path leads to the original now");
+    s.adopt_save(&copy);
+    assert!(s.drawing_files.is_empty(), "the drawing file stays the original's");
+}
+
+/// Every part of a running save goes by the answer it started with, whatever the path says now:
+/// the drawing is in the design's file or in its drawing file, never in neither (#39388).
+#[test]
+fn a_running_save_keeps_to_its_first_answer_about_the_drawing_files() {
+    let folder = Folder::new("drawing-file-save-once");
+    let (part, file, other) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("variant.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "First"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    assert_eq!(s.own_file_save, None, "no save runs");
+    for own in [true, false] {
+        s.own_file_save = Some(own);
+        for path in [&part, &other] {
+            assert_eq!(s.design_saved(Some(path)).drawings.is_empty(), own, "{path}");
+            let written = crate::cmd::file::files_to_write(&s, path).unwrap();
+            assert_eq!(written.contains(&std::path::PathBuf::from(&file)), own, "{path}");
+        }
+    }
+    s.own_file_save = None;
+    refused(&mut s, "file.save_as", json!({"path": folder.path("missing/variant.scprt")}));
+    std::fs::create_dir(&other).unwrap();
+    refused(&mut s, "file.save_as", json!({"path": other}));
+    assert_eq!(s.own_file_save, None, "a failed save lets go of it");
+    s.own_file_save = Some(true);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let save = crate::cmd::file::OwnFileSave(&mut s);
+        assert_eq!(save.0.own_file_save, None, "a save that panics");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(s.own_file_save, None, "so does one that panics");
+}
+
+/// A copy of the session has no path of its own: a Save As on it goes by the file of the design
+/// it copies, so the drawing file stays the original's (#39388).
+#[test]
+fn a_save_as_on_a_copy_without_a_path_leaves_the_drawing_file() {
+    let folder = Folder::new("drawing-file-save-pathless");
+    let (part, file, other) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("variant.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "First"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let before = std::fs::read(&file).unwrap();
+    let mut copy = s.scratch();
+    assert_eq!(copy.path, None);
+    run(&mut copy, "drawing.set", json!({"name": "Second"}));
+    run(&mut copy, "file.save_as", json!({"path": other}));
+    s.adopt_save(&copy);
+    assert!(s.drawing_files.is_empty(), "the drawing file stays the original's");
+    assert!(std::fs::read(&file).unwrap() == before, "and is as it was");
+    assert_eq!(solidcraft_io::read_design(&std::fs::read(&other).unwrap()).unwrap().drawings[0].name, "Second");
+}
+
 /// File › Package writes a new file and leaves the design and its drawing file as they are: the
 /// drawing file is not rewritten to draw the package, and the package holds the drawing itself.
 #[test]
@@ -6037,8 +6262,41 @@ fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
         let error = refused(&mut opened, "doc.open", json!({"path": crafted}));
         assert!(error.contains(why), "{named}: {error}");
         assert!(opened.path.is_none() && opened.doc.drawings.is_empty(), "{named}: nothing opens");
+        assert_eq!(crate::cmd::drawing_file::design_of(&crafted), None, "{named}: no open tab is looked for");
     }
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": file}));
     assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
+    assert_eq!(crate::cmd::drawing_file::design_of(&file).as_deref(), Some(part.as_str()), "and its open tab is looked for");
+}
+
+/// A drawing shows no second unit unless told (#22084). `drawing.set` sets one, `null` takes it away,
+/// and it refuses a unit that isn't a length, too many decimals or an unknown place, with nothing
+/// changed. `drawing.inspect` reads it as it is saved.
+#[test]
+fn a_drawing_sets_a_second_unit_for_its_dimensions() {
+    use solidcraft_doc::display_units::{AlternatePlacement, AlternateUnit};
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"name": "Plate", "template": "iso-a4-part", "units": "mm"}));
+    assert_eq!(
+        (open_one(&s).alternate_unit.clone(), run(&mut s, "drawing.inspect", json!({}))["alternate_unit"].clone()),
+        (None, serde_json::Value::Null)
+    );
+    let inch = json!({"unit": "in", "decimals": 3, "place": "below"});
+    run(&mut s, "drawing.set", json!({"alternate_unit": inch}));
+    assert_eq!(open_one(&s).alternate_unit, Some(AlternateUnit { unit: "in".into(), decimals: 3, place: AlternatePlacement::Below }));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["alternate_unit"], inch);
+    let (steps, before) = (s.undo.len(), open_one(&s));
+    for p in [
+        json!({"alternate_unit": {"unit": "kg", "decimals": 3, "place": "below"}}),
+        json!({"alternate_unit": {"unit": "in", "decimals": 9, "place": "below"}}),
+        json!({"alternate_unit": {"unit": "in", "decimals": 3, "place": "left"}}),
+        json!({"alternate_unit": {"unit": "in", "decimals": 3}}),
+        json!({"alternate_unit": "in"}),
+    ] {
+        refused(&mut s, "drawing.set", p.clone());
+        assert!(Arc::ptr_eq(&open_one(&s), &before) && s.undo.len() == steps, "{p}: nothing changed");
+    }
+    run(&mut s, "drawing.set", json!({"alternate_unit": null}));
+    assert_eq!(open_one(&s).alternate_unit, None, "null takes it away");
 }
