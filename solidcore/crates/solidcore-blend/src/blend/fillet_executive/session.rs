@@ -14725,7 +14725,7 @@ mod rails_fit_seam_tests {
                     Some("an earlier note"),
                 );
             }
-            let result = super::with_failures_sized(|| s.do_fillet(&mut k));
+            let result = with_failures_sized(|| s.do_fillet(&mut k));
             assert!(result.is_err(), "{result:?}");
             let refusal = &s.error_info().comment;
             assert!(
