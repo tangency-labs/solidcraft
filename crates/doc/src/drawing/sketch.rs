@@ -15,6 +15,8 @@ use crate::{DocError, Result};
 
 /// Maximum sheet sketches in one drawing; independently of the number of sheets.
 pub const MAX_SHEET_SKETCHES: usize = 1000;
+/// The highest degree of a spline in a sheet sketch: a curvature-continuous fillet's.
+pub const MAX_SHEET_SPLINE_DEGREE: u8 = cad_geom::lead_in::DEGREE;
 // One drawing cannot multiply the shared sketch array caps by its sketch count.
 const MAX_ENTITIES: usize = MAX_POINTS + MAX_CURVES + MAX_CONSTRAINTS;
 const MAX_VALIDATION_WORK: usize = 2_000_000;
@@ -302,7 +304,9 @@ fn check_payload(record: &SheetSketch) -> Result<()> {
         require(curve.link.is_none(), || "not supported yet: linked sheet sketch curve".into())?;
         if let CurveKind::Spline { pts, degree, control, .. } = &curve.kind {
             require(
-                (2..=MAX_SPLINE_POINTS).contains(&pts.len()) && (1..=5).contains(degree) && (!control || pts.len() > usize::from(*degree)),
+                (2..=MAX_SPLINE_POINTS).contains(&pts.len())
+                    && (1..=MAX_SHEET_SPLINE_DEGREE).contains(degree)
+                    && (!control || pts.len() > usize::from(*degree)),
                 || "invalid sheet sketch spline size or degree".into(),
             )?;
         }

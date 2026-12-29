@@ -170,6 +170,23 @@ construction line takes its place, and points held on the line stay held on it, 
 would stop the sketch from solving or move its geometry. The message names the kinds of constraint
 that were removed with the line.
 
+Set **Continuity** to **Curvature (G2)** in the Fillet window for a corner that flows out of its
+lines instead of an arc that starts at once. The curvature climbs gradually from each line to the
+middle, where the round touches the arc of the same **Radius**. In a square or sharper corner that is
+its one peak; in a more open corner the curvature dips a little in the middle. That needs room: the
+round starts 1.91 times as far along the lines as the arc would, so a 10 mm radius reaches 19.1 mm
+along each side of a square corner. The radius is an ordinary dimension: change it, or the angle of
+the corner, and the round follows. Equal, Mirror and patterns take the round as they take an arc. It
+works between two straight lines on the sketch plane, and each line has to keep a part of its
+length. **Lead-in** makes the round start closer in where a line has no room for that: at 0.5 it
+starts 1.46 times as far out as the arc, at 0.2 it starts 1.18 times as far. For an arc, a conic or a
+spline side, use an arc, or join the two curves with **Blend Curve** at Curvature (G2). Scripts pass
+`type: "curvature"` and `lead_in` to `sketch.fillet`.
+
+Scripts can change a round that is already in the sketch with `sketch.fillet.edit`: from an arc to a
+curvature-continuous round and back, or to another lead-in. The round keeps its radius dimension and
+whatever is built from it, and the lines beside it get longer or shorter to meet it.
+
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
 ends the chain. A click on the chain's first point closes the outline and ends the chain; the
 Line tool stays on, and the next click starts a new chain. To draw one separate line with a press, a drag and the release instead, turn on

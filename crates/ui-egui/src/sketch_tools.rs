@@ -3607,10 +3607,19 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         _ => hidden.contains(c.id.as_str()),
     };
     let mut anchors: Vec<(String, Option<Fixed>, Vec3, Option<Vec3>)> = Vec::new();
+    let round_starts = ss.sketch.lead_in_starts();
     for c in glyph_constraints(&ss.sketch).filter(|c| !hides(c)) {
         if app.ui.constraint_glyphs_selected_only
             && !glyph_group_visible_when_selected(&ss.sketch, &c.id, &app.session.selection, picked.as_deref(), |id| ss.report.failing.contains(id))
         {
+            continue;
+        }
+        // What holds a curvature-continuous round on its lines shows where they run into it, not at
+        // the hidden corner.
+        if let solidcraft_engine::sketch::ConstraintKind::PointOnCurve { p, c: on } = c.kind
+            && let Some(at) = round_starts.get(&(p, on))
+        {
+            anchors.push((c.id.clone(), None, ss.plane.to_world(*at), None));
             continue;
         }
         anchors.extend(

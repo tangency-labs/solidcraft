@@ -1053,8 +1053,8 @@ pub(super) fn join_in(sk: &mut solidcraft_sketch::Sketch, doc: &solidcraft_doc::
 /// the plane of the two lines ([`solidcraft_sketch::Sketch::fillet_drawn_lines`]). The first
 /// arc carries the radius dimension, with a parameter of its own, and the others are equal to
 /// it. `None` when no corner names two drawn 3D lines, for the planar command (which refuses
-/// every other 3D curve).
-pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, corners: &[Value]) -> Result<Option<FilletResult>> {
+/// every other 3D curve). A curvature-continuous round (`lead_in`) is not made in 3D yet.
+pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, corners: &[Value], lead_in: bool) -> Result<Option<FilletResult>> {
     if s.sheet_sketching() {
         return Ok(None);
     }
@@ -1072,6 +1072,9 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
     }
     if pairs.iter().all(Option::is_none) {
         return Ok(None);
+    }
+    if lead_in {
+        return Err(bad(cmd, "not supported yet: a curvature-continuous round of 3D lines; use `type` constant"));
     }
     if let Some((other, _)) = corners.iter().zip(&pairs).find(|(_, pair)| pair.is_none()) {
         let spatial = ["a", "b"].iter().any(|k| text(other, k).is_some_and(|id| sk.is_spatial_corner_curve(id)));

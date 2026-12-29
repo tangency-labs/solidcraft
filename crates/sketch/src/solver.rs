@@ -457,7 +457,7 @@ impl State<'_> {
             _ => (Vec2::ZERO, Vec2::X),
         }
     }
-    /// Centre and radius of a circle or arc.
+    /// Centre and radius of a circle or arc, or of the circular round a lead-in round touches.
     fn round(&self, c: usize) -> (Vec2, f64) {
         match self.sk.curves.get(c).map(|c| &c.kind) {
             Some(CurveKind::Circle { c: ci, r }) => {
@@ -471,8 +471,17 @@ impl State<'_> {
                 let cc = self.p(*ci);
                 (cc, cc.dist(self.p(*a)))
             }
-            _ => (Vec2::ZERO, 0.0),
+            Some(kind) => kind.lead_in().and_then(|points| crate::lead_in::round_at(&points, &|i| self.p(i))).unwrap_or((Vec2::ZERO, 0.0)),
+            None => (Vec2::ZERO, 0.0),
         }
+    }
+    /// The own knots and weights of spline `c` with trial values: a lead-in round's weights
+    /// follow from the angle of the corner it rounds.
+    fn nurbs(&self, c: usize) -> Option<std::borrow::Cow<'_, crate::Nurbs>> {
+        let kind = &self.sk.curves.get(c)?.kind;
+        let CurveKind::Spline { nurbs: Some(stored), .. } = kind else { return None };
+        let now = kind.lead_in().and_then(|points| crate::lead_in::nurbs_at(&points, &|i| self.p(i)));
+        Some(now.map_or(std::borrow::Cow::Borrowed(stored), std::borrow::Cow::Owned))
     }
     fn is_line(&self, c: usize) -> bool {
         matches!(self.sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. }))
@@ -528,10 +537,10 @@ impl State<'_> {
                 };
                 crate::curves::ellipse_polyline(self.p(*ci), self.p(*m), r)
             }
-            Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, handles }) => {
+            Some(CurveKind::Spline { pts, control, degree, periodic, handles, .. }) => {
                 let p = self.spline_points(pts, *periodic && !*control);
                 if handles.is_empty() || *control {
-                    crate::curves::spline_polyline_mode(&p, *control, *degree, *periodic, nurbs.as_ref())
+                    crate::curves::spline_polyline_mode(&p, *control, *degree, *periodic, self.nurbs(c).as_deref())
                 } else {
                     let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
                     crate::curves::spline_polyline_with_handles(&p, &handles, *periodic)
@@ -570,11 +579,12 @@ impl State<'_> {
                 let y = delta.cross(u) / (a * r);
                 return (x.det_hypot(y) - 1.0) * a.min(r);
             }
-            Some(CurveKind::Spline { pts, control, periodic, degree, nurbs, .. }) => {
+            Some(CurveKind::Spline { pts, control, periodic, degree, .. }) => {
                 let p = self.spline_points(pts, *periodic && !*control);
                 if p.len() < 2 {
                     return q.dist(p.first().copied().unwrap_or_default());
                 }
+                let nurbs = self.nurbs(c);
                 // A general weighted spline has no Seg2 form. Its display chords pull an
                 // on-curve point off the spline, including points used as Break/Trim boundaries.
                 if let Some(record) =
@@ -672,12 +682,12 @@ impl State<'_> {
                     })
                     .collect()
             }
-            Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, handles }) => {
+            Some(CurveKind::Spline { pts, control, degree, periodic, handles, .. }) => {
                 let p = self.spline_points(pts, *periodic && !*control);
                 if p.len() < 2 {
                     return Vec::new();
                 }
-                if let Some(nurbs) = nurbs {
+                if let Some(nurbs) = self.nurbs(c) {
                     nurbs.segs(&p, *degree).unwrap_or_default()
                 } else if *control && *periodic {
                     let pieces = crate::nurbs::closed_control_beziers(&p, *degree).unwrap_or_default();
@@ -724,7 +734,8 @@ impl State<'_> {
             return turning_gap(segs.len(), &at, &|i| segs.get(i).map_or(f64::INFINITY, piece_reach), other);
         }
         // A general weighted spline has no exact pieces: its record, from knot to knot.
-        let CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(nurbs), .. } = &self.sk.curves.get(f)?.kind else { return None };
+        let CurveKind::Spline { pts, control, periodic, degree, .. } = &self.sk.curves.get(f)?.kind else { return None };
+        let nurbs = self.nurbs(f)?;
         let p = self.spline_points(pts, *periodic && !*control);
         let record = self.memoized(f, |m| &mut m.records, spline_memo::record_size, || nurbs.rational_record(&p, *degree))?;
         let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = &record else { return None };
@@ -739,9 +750,16 @@ impl State<'_> {
         };
         turning_gap(breaks.len().saturating_sub(1), &at, &|_| f64::INFINITY, other)
     }
+    /// [`State::segs`], and for a lead-in, which has none, the polynomial pieces that stand for it,
+    /// a few billionths of its size from it: for what measures along a curve.
+    fn pieces(&self, c: usize) -> Vec<Seg2> {
+        let at = |i: usize| self.p(i);
+        let lead_in = self.sk.curves.get(c).and_then(|curve| crate::lead_in::segs_at(&curve.kind.lead_in()?, &at));
+        lead_in.unwrap_or_else(|| self.segs(c))
+    }
     /// Where a point at share `at` of curve `c`'s length lies, with trial values.
     fn along(&self, c: usize, at: f64) -> Vec2 {
-        crate::curves::point_along(&self.segs(c), at).unwrap_or_default()
+        crate::curves::point_along(&self.pieces(c), at).unwrap_or_default()
     }
     /// Radius of a circle or arc; an ellipse's minor radius.
     fn radius_of(&self, c: usize) -> f64 {
@@ -823,11 +841,14 @@ impl State<'_> {
                 let (cc, r) = self.round(c);
                 (cc - self.p(p)) / (r * r).max(1e-24)
             }
-            CurveKind::Spline { pts, control, degree, periodic, nurbs, handles } => {
+            // A lead-in round has none where it leaves its lines.
+            CurveKind::Spline { .. } if kind.lead_in().is_some_and(|round| round.ends().contains(&p)) => Vec2::ZERO,
+            CurveKind::Spline { pts, control, degree, periodic, handles, .. } => {
                 let q = self.spline_points(pts, *periodic && !*control);
                 let at_end = pts.last() == Some(&p) && pts.first() != Some(&p);
                 if handles.is_empty() || *control {
-                    crate::curves::end_curvature(&|t| crate::curves::spline_point_mode(&q, *control, *degree, *periodic, nurbs.as_ref(), t), at_end)
+                    let nurbs = self.nurbs(c);
+                    crate::curves::end_curvature(&|t| crate::curves::spline_point_mode(&q, *control, *degree, *periodic, nurbs.as_deref(), t), at_end)
                 } else {
                     let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
                     crate::curves::end_curvature(&|t| crate::curves::spline_point_with_handles(&q, &handles, *periodic, t), at_end)
@@ -843,7 +864,7 @@ impl State<'_> {
     /// exact pieces, or for a general weighted spline (no `Seg2` form) from its rational curve,
     /// as [`State::freeform_dist`] reads it.
     fn direction_nearest(&self, c: usize, q: Vec2) -> Option<Vec2> {
-        if let Some(CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(n), .. }) = self.sk.curves.get(c).map(|c| &c.kind) {
+        if let (Some(CurveKind::Spline { pts, control, periodic, degree, .. }), Some(n)) = (self.sk.curves.get(c).map(|c| &c.kind), self.nurbs(c)) {
             let p = self.spline_points(pts, *periodic && !*control);
             if let Some(record) = self.memoized(c, |m| &mut m.records, spline_memo::record_size, || n.rational_record(&p, *degree)) {
                 let hit = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten()?;
@@ -1324,7 +1345,7 @@ pub fn point_along(sk: &Sketch, c: usize, at: f64) -> Option<Vec2> {
         return None;
     }
     let lay = Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
-    crate::curves::point_along(&State { sk, lay: &lay, x: &[] }.segs(c), at).filter(|p| p.x.is_finite() && p.y.is_finite())
+    crate::curves::point_along(&State { sk, lay: &lay, x: &[] }.pieces(c), at).filter(|p| p.x.is_finite() && p.y.is_finite())
 }
 
 /// One residual block: implicit arc radius equality, a user constraint, or a tangency at a known
@@ -1340,6 +1361,8 @@ enum Block<'a> {
         a: usize,
         b: usize,
     },
+    /// A lead-in round's points are that round's ([`cad_geom::lead_in::rows`]).
+    LeadIn(crate::lead_in::LeadInPoints),
     /// A sketch group's member point `p` at its place (u, v) in the frame of the group's axis
     /// from `o` to `x`: `p = o + u·d + v·perp(d)`, `d = x − o`. `f`: the group, by its index
     /// in [`Sketch::frame_rows`].
@@ -1383,6 +1406,7 @@ fn copy_block<'a>(b: &Block<'a>) -> Block<'a> {
     match b {
         Block::Closure { a, b } => Block::Closure { a: *a, b: *b },
         Block::Arc { c, a, b } => Block::Arc { c: *c, a: *a, b: *b },
+        Block::LeadIn(points) => Block::LeadIn(*points),
         Block::Frame { p, o, x, u, v, f } => Block::Frame { p: *p, o: *o, x: *x, u: *u, v: *v, f: *f },
         Block::FrameLength { o, x, l0 } => Block::FrameLength { o: *o, x: *x, l0: *l0 },
         Block::FrameRadius { r, o, x, k, l0, f } => Block::FrameRadius { r: *r, o: *o, x: *x, k: *k, l0: *l0, f: *f },
@@ -1406,6 +1430,7 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
             let cc = s.p(*c);
             out.push(cc.dist(s.p(*b)) - cc.dist(s.p(*a)));
         }
+        Block::LeadIn(points) => out.extend(cad_geom::lead_in::rows(s.p(points.corner), points.sides.map(|p| s.p(p)), points.reach)),
         Block::Frame { p, o, x, u, v, .. } => {
             let origin = s.p(*o);
             let d = s.p(*x) - origin;
@@ -1675,7 +1700,7 @@ fn block_vars(sk: &Sketch, lay: &Layout, b: &Block) -> (Vec<usize>, bool) {
             }
             Ref::Curve(c) => (c, |_| true),
             Ref::Line(c) => (c, |k| matches!(k, CurveKind::Line { .. })),
-            Ref::Round(c) => (c, |k| matches!(k, CurveKind::Circle { .. } | CurveKind::Arc { .. })),
+            Ref::Round(c) => (c, |k| matches!(k, CurveKind::Circle { .. } | CurveKind::Arc { .. }) || k.lead_in().is_some()),
         };
         // A curve of another kind reads as a constant (see `State::line`, `State::round`).
         let Some(k) = sk.curves.get(c).map(|c| &c.kind).filter(|k| fits(k)) else {
@@ -1726,6 +1751,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
     match b {
         Block::Closure { a, b } => vec![P(*a), P(*b)],
         Block::Arc { c, a, b } => vec![P(*c), P(*a), P(*b)],
+        Block::LeadIn(points) => std::iter::once(points.corner).chain(points.sides).map(P).collect(),
         Block::Frame { p, o, x, .. } => vec![P(*p), P(*o), P(*x)],
         Block::FrameLength { o, x, .. } => vec![P(*o), P(*x)],
         Block::FrameRadius { r, l0: Some(_), .. } => vec![C(*r)],
@@ -1888,9 +1914,14 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
 /// other curve types so callers fall back to central finite differences.
 fn point_on_bspline_gradient(s: &State<'_>, b: &Block<'_>) -> Option<(f64, Vec<(usize, f64)>)> {
     let Block::User(_, ConstraintKind::PointOnCurve { p, c }) = b else { return None };
-    let CurveKind::Spline { pts, control: true, periodic, degree, nurbs, .. } = &s.sk.curves.get(*c)?.kind else {
+    let kind = &s.sk.curves.get(*c)?.kind;
+    let CurveKind::Spline { pts, control: true, periodic, degree, nurbs, .. } = kind else {
         return None;
     };
+    // A lead-in round's weights move with its points, which this gradient takes as constant.
+    if kind.lead_in().is_some() {
+        return None;
+    }
     let ctrl = s.spline_points(pts, false);
     let hit = solidcraft_kernel::curves::bspline_closest(
         &ctrl,
@@ -3921,6 +3952,7 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
         {
             raw.push(Block::Arc { c, a, b });
         }
+        raw.extend(c.kind.lead_in().map(Block::LeadIn));
     }
     for (_, offset) in sk.driven_offsets() {
         raw.extend(offset.per_piece().into_iter().map(|piece| Block::Offset(std::rc::Rc::new(piece))));
@@ -5180,10 +5212,39 @@ fn mirror_arc(sk: &mut Sketch, arc: usize, p: usize, across: usize) {
     swap_arc_ends(sk, arc);
 }
 
+/// The constraints, by their places, that hold a line to a lead-in round it runs on out of, read at
+/// `pos`, as a fillet's line leaves its arc: the `PointOnCurve` of the round's corner on each of its
+/// lines. A line with no length left, or turned back along the curve, does not run on.
+fn lines_out_of_lead_ins(sk: &Sketch, pos: &dyn Fn(usize) -> Vec2) -> Vec<usize> {
+    let rounds: std::collections::BTreeMap<usize, usize> =
+        sk.curves.iter().enumerate().filter_map(|(i, c)| Some((c.kind.lead_in()?.corner, i))).collect();
+    let runs_on = |line: usize, curve: usize| {
+        let CurveKind::Line { a, b } = sk.curves.get(line)?.kind else { return None };
+        let CurveKind::Spline { pts, .. } = &sk.curves.get(curve)?.kind else { return None };
+        // The curve leaves its end point `p` towards the control point next to it.
+        let [first, second, .., last_but_one, last] = pts[..] else { return None };
+        let (p, next) = [(first, second), (last, last_but_one)].into_iter().find(|(p, _)| *p == a || *p == b)?;
+        let far = if p == a { b } else { a };
+        Some(cad_geom::sketch::runs_along(pos(p), pos(far), pos(next), pos(p), 1e-9))
+    };
+    let held = |kind: &ConstraintKind| match *kind {
+        ConstraintKind::PointOnCurve { p, c } => rounds.get(&p).and_then(|round| runs_on(c, *round)),
+        _ => None,
+    };
+    sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven && held(&c.kind) == Some(true)).map(|(ci, _)| ci).collect()
+}
+
 /// Every fillet of `before` is still an arc of its corner in `after` (the same sketch moved: its
-/// lines keep their sense at the arc and the arc its side of its chord): what a feasible move
-/// of the cursor may keep. See [`solve_sensed`].
+/// lines keep their sense at the arc and the arc its side of its chord), and every line still runs
+/// on out of its lead-in: what a feasible move of the cursor may keep. See [`solve_sensed`].
 pub fn fillets_kept(before: &Sketch, after: &Sketch) -> bool {
+    let ran_on = lines_out_of_lead_ins(before, &|i| before.points.get(i).map(|p| p.pos).unwrap_or_default());
+    if !ran_on.is_empty() {
+        let runs_on = lines_out_of_lead_ins(after, &|i| after.points.get(i).map(|p| p.pos).unwrap_or_default());
+        if ran_on.iter().any(|ci| !runs_on.contains(ci)) {
+            return false;
+        }
+    }
     let was = arc_senses(before, &|i| before.points.get(i).map(|p| p.pos).unwrap_or_default());
     let now = arc_senses(after, &|i| after.points.get(i).map(|p| p.pos).unwrap_or_default());
     was.iter().all(|b| now.iter().find(|a| a.arc == b.arc).is_none_or(|a| matches!(turn(b, a), Turn::Kept)))
@@ -5225,7 +5286,8 @@ fn settle(sk: &mut Sketch, before: &[ArcSense], restore: bool) -> Vec<(usize, Tu
 /// stored ones. A corner that mirrored gets its arc on the mirrored side (its ends swapped, or
 /// the arc reflected across the line that stayed and solved again). A solve that would loop
 /// the arc round the other way, or fold a line back onto it, is refused as a fold is: the
-/// geometry stays and the tangent constraints are reported as `folded`.
+/// geometry stays and the tangent constraints are reported as `folded`. So is one that would fold
+/// a line back onto the lead-in it runs out of; a lead-in follows its corner when that mirrors.
 fn solve_sensed(
     sk: &mut Sketch,
     hold: &Hold,
@@ -5237,9 +5299,17 @@ fn solve_sensed(
     let stored: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
     let pos = |i: usize| reference.and_then(|r| r.get(i)).or_else(|| stored.get(i)).copied().unwrap_or_default();
     let before = arc_senses(sk, &pos);
-    if before.is_empty() {
+    let ran_on = lines_out_of_lead_ins(sk, &pos);
+    if before.is_empty() && ran_on.is_empty() {
         return solve_inner(sk, hold, reference, analysis, old_values, budget);
     }
+    let turned_back = |sk: &Sketch| -> Vec<usize> {
+        if ran_on.is_empty() {
+            return Vec::new();
+        }
+        let runs_on = lines_out_of_lead_ins(sk, &|i| sk.points.get(i).map(|p| p.pos).unwrap_or_default());
+        ran_on.iter().copied().filter(|ci| !runs_on.contains(ci)).collect()
+    };
     let start = sk.clone();
     let mut report = solve_inner(sk, hold, reference, analysis, old_values, budget);
     if !report.ok() {
@@ -5257,7 +5327,7 @@ fn solve_sensed(
         }
         let again = solve_inner(sk, hold, reference, analysis, old_values, budget);
         let again_turns = if again.ok() { settle(sk, &before, true) } else { Vec::new() };
-        if again.ok() && again_turns.iter().all(|(_, t)| matches!(t, Turn::Swap)) {
+        if again.ok() && again_turns.iter().all(|(_, t)| matches!(t, Turn::Swap)) && turned_back(sk).is_empty() {
             return again;
         }
         *sk = solved;
@@ -5275,7 +5345,8 @@ fn solve_sensed(
         .filter(|(_, t)| matches!(t, Turn::Mirror { .. }))
         .flat_map(|(arc, _)| before.iter().find(|b| b.arc == *arc).map(|b| b.lines.iter().map(|l| l.2).collect::<Vec<_>>()).unwrap_or_default())
         .collect();
-    let mut folded: Vec<String> = over.into_iter().chain(mirrored_still).filter_map(|ci| sk.constraints.get(ci).map(|c| c.id.clone())).collect();
+    let mut folded: Vec<String> =
+        over.into_iter().chain(mirrored_still).chain(turned_back(sk)).filter_map(|ci| sk.constraints.get(ci).map(|c| c.id.clone())).collect();
     // A swap puts the arc on the other side of its chord: a point held at its middle would now sit
     // at the opposite end of the circle while the solve reported success. Read it again.
     for (arc, t) in &turns {
@@ -6348,8 +6419,10 @@ impl DrivenReadings {
 }
 
 /// Geometry can also be finalized by feasible cursor motion, without another solve.
-/// Both paths must measure reference dimensions from the pose they publish.
+/// Both paths must measure reference dimensions from the pose they publish, and give lead-in
+/// rounds the weights of the corners they round there.
 fn refresh_driven_dimensions(sk: &mut Sketch) {
+    sk.settle_lead_ins();
     keep_driven_angles_inside(sk);
     let fixed_lay =
         Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };

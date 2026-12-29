@@ -442,7 +442,7 @@ fn turned(d: Vec2, by: f64) -> Vec2 {
 }
 
 /// `x` mirrored across the line through `o` along the unit direction `d`.
-fn reflected(x: Vec2, o: Vec2, d: Vec2) -> Vec2 {
+pub(crate) fn reflected(x: Vec2, o: Vec2, d: Vec2) -> Vec2 {
     let w = x - o;
     o + d * (2.0 * w.dot(d)) - w
 }

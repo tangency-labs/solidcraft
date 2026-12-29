@@ -3132,8 +3132,8 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             if crate::dim_view::unnamed_driven(app, &dims[0]) {
                 v.push(act("ui.nameDimension", tr!("ui.name_dimension"), "rename").with(json!({ "constraint": dims[0] })));
             }
-            // A circle's or an arc's radius or diameter switches to the other one (#7499).
-            let round = |c: usize| matches!(ss.sketch.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+            // A circle's, an arc's or a round's radius or diameter switches to the other one (#7499).
+            let round = |c: usize| ss.sketch.curves.get(c).is_some_and(|c| c.kind.is_round());
             // So does a distance from a construction line, centreline or axis (#20660).
             let reference = |l: usize| {
                 ss.sketch.curves.get(l).is_some_and(|c| {
@@ -7439,6 +7439,21 @@ mod workspace_menu_tests {
         assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Radius { .. }));
         h.app.start("sketch.toggle_diameter");
         assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Diameter { .. }));
+
+        // So does a curvature-continuous round, by its curve and by its dimension.
+        let corner = h.app.run("sketch.line", json!({"points": [[100, 0], [140, 0], [140, 40]]})).unwrap()["curves"].clone();
+        let fillet = json!({"a": corner[0], "b": corner[1], "radius": 5, "type": "curvature"});
+        let round = h.app.run("sketch.fillet", fillet).unwrap();
+        let pr = round["param"].as_str().unwrap().to_owned();
+        assert!(matches!(dim_for(&h, &pr).kind, ConstraintKind::Radius { .. }));
+        let by_curve = Sel::SketchCurve { id: round["curves"][0].as_str().unwrap().to_owned(), sketch: None };
+        let by_dimension = Sel::SketchConstraint { id: dim_for(&h, &pr).id };
+        for (selected, diameter) in [(by_curve, true), (by_dimension, false)] {
+            h.app.session.selection = vec![selected];
+            let offered = items(&h.app, &Target::Viewport).into_iter().find(|i| i.id == "sketch.toggle_diameter").expect("a round offers it too");
+            run_item(&mut h.app, &offered, egui::pos2(0.0, 0.0));
+            assert_eq!(matches!(dim_for(&h, &pr).kind, ConstraintKind::Diameter { .. }), diameter);
+        }
 
         // 1 radial dimension on arc: shortcut and menu toggle Radius <-> Diameter.
         let pa = h.app.run("sketch.dimension", json!({"entities": [a.clone()]})).unwrap()["param"].as_str().unwrap().to_owned();

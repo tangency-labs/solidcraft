@@ -3059,12 +3059,14 @@ pub(crate) fn sketch_changes(
             if unchanged { None } else { Some(index) }
         })
         .collect::<Vec<_>>();
+    // A lead-in round's helper points are not shown in the sketch either.
+    let helpers = sketch.sketch.lead_in_own_points();
     let points = sketch
         .sketch
         .points
         .iter()
         .enumerate()
-        .filter_map(|(i, p)| if old_points.get(p.id.as_str()) == Some(&p.pos) { None } else { Some(i) })
+        .filter_map(|(i, p)| if old_points.get(p.id.as_str()) == Some(&p.pos) || helpers.contains(&i) { None } else { Some(i) })
         .collect::<Vec<_>>();
     // Drawn 3D curves, and linked ones whose link is new or reads something else now (an Offset
     // Curve added or changed, #22414): a link that stays as it was follows the model, which a

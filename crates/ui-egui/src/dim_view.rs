@@ -815,14 +815,11 @@ fn about_axis_default(app: &SolveApp, a: &str, b: &str) -> Option<bool> {
     })
 }
 
-/// If `curve_id` is a circle or arc of `sk` with **exactly one** `Radius` or `Diameter`
+/// If `curve_id` is a circle, arc or curvature-continuous round of `sk` with **exactly one** `Radius` or `Diameter`
 /// constraint, return that constraint's id. Zero or multiple radial dimensions return `None`.
 pub(crate) fn single_radial_dimension(sk: &solidcraft_engine::sketch::Sketch, curve_id: &str) -> Option<String> {
     let curve_idx = sk.curve_index(curve_id)?;
-    if !matches!(
-        sk.curves.get(curve_idx)?.kind,
-        solidcraft_engine::sketch::CurveKind::Circle { .. } | solidcraft_engine::sketch::CurveKind::Arc { .. }
-    ) {
+    if !sk.curves.get(curve_idx)?.kind.is_round() {
         return None;
     }
     let mut matches = sk.constraints.iter().filter_map(|k| match k.kind {

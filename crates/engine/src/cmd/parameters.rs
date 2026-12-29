@@ -811,8 +811,8 @@ fn keep_lines_at_rounds(s: &mut Session) {
     }
 }
 
-/// The parameter of each driving radius or diameter of an arc, or of a curve an arc may take its
-/// radius from through Equal, and the value that curve has now.
+/// The parameter of each driving radius or diameter of an arc or a curvature-continuous round, or
+/// of a curve one may take its radius from through Equal, and the value that curve has now.
 fn arc_radii(sketch: &Sketch) -> Vec<(String, f64)> {
     let equal: std::collections::BTreeSet<usize> = sketch
         .constraints
@@ -828,8 +828,9 @@ fn arc_radii(sketch: &Sketch) -> Vec<(String, f64)> {
                 ConstraintKind::Diameter { c, .. } => (c, 2.0),
                 _ => return None,
             };
-            let arc = equal.contains(&curve) || matches!(sketch.curves.get(curve)?.kind, CurveKind::Arc { .. });
-            arc.then(|| Some((c.param.clone()?, times * sketch.radius(curve)?)))?
+            let kind = &sketch.curves.get(curve)?.kind;
+            let round = equal.contains(&curve) || matches!(kind, CurveKind::Arc { .. }) || kind.lead_in().is_some();
+            round.then(|| Some((c.param.clone()?, times * sketch.round_radius(curve)?)))?
         })
         .collect()
 }

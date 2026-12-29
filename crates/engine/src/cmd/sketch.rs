@@ -1014,7 +1014,7 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
             Some(CurveKind::Line { .. }) => [line_pts(sk, i).map(|(a, b)| a.dist(b)), None],
             Some(CurveKind::Arc { .. }) => [sk.radius(i), arc_len(sk, i)],
             Some(CurveKind::Circle { .. }) => [sk.radius(i), None],
-            _ => [None; 2],
+            _ => [sk.lead_in_round(i).map(|(_, r)| r), None],
         }
     };
     (0..before.curves.len().min(after.curves.len()))
@@ -4250,7 +4250,7 @@ fn collapsed(before: &Sketch, after: &Sketch) -> bool {
     let size = |sk: &Sketch, i: usize| match sk.curves.get(i).map(|c| &c.kind) {
         Some(CurveKind::Line { .. }) => line_pts(sk, i).map(|(a, b)| a.dist(b)),
         Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => sk.radius(i),
-        _ => None,
+        _ => sk.lead_in_round(i).map(|(_, r)| r),
     };
     (0..before.curves.len()).any(|i| match (size(before, i), size(after, i)) {
         (Some(b), Some(a)) => b > 1e-6 && a < b * 1e-3,
@@ -5527,6 +5527,8 @@ fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize,
         Some(CurveKind::Line { .. }) => Some(Size::Length),
         Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }) => Some(Size::Radius),
         Some(CurveKind::Ellipse { .. }) => Some(Size::HalfAxes),
+        // A curvature-continuous round has a radius as an arc does.
+        Some(kind) if kind.lead_in().is_some() => Some(Size::Radius),
         _ => None,
     };
     match (size(a), size(b)) {
@@ -6508,7 +6510,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 }
             }
             ((None, Some(c)), None) => {
-                let r = sk.radius(c).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
+                let r = sk.round_radius(c).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
                 let diameter = ty == "diameter" || (ty != "radius" && is_circle(c));
                 if diameter { (ConstraintKind::Diameter { c, value: 2.0 * r }, 2.0 * r) } else { (ConstraintKind::Radius { c, value: r }, r) }
             }

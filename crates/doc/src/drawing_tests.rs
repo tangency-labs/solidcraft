@@ -1780,6 +1780,28 @@ fn sheet_sketch_count_limit_is_inclusive_and_entity_budget_is_shared() {
     assert!(refusal(&v).contains("drawing sketch entity limit exceeded"));
 }
 
+/// A curvature-continuous fillet is a spline of degree 6, the highest a sheet sketch takes.
+#[test]
+fn sheet_sketch_takes_a_lead_in_round_and_no_higher_spline() {
+    use solidcraft_sketch::CurveKind;
+    let mut d = read(&paper_sketch_file()).unwrap();
+    let sketch = &mut Arc::make_mut(&mut d.sketches[0]).sketch;
+    let a = sketch.add_point(cad_values::Vec2::new(45.0, 10.0), Some("a")).unwrap();
+    let b = sketch.add_point(cad_values::Vec2::new(55.0, 20.0), Some("b")).unwrap();
+    let round = sketch.add_lead_in(2, a, b, 1.455).unwrap();
+    d.validate().unwrap();
+    let saved = file(&d);
+    assert_eq!(read(&saved).unwrap().to_json().unwrap(), d.to_json().unwrap());
+    let sketch = &mut Arc::make_mut(&mut d.sketches[0]).sketch;
+    let CurveKind::Spline { pts, degree, nurbs, .. } = &mut sketch.curves[round].kind else { panic!("a spline") };
+    assert_eq!((pts.len(), *degree), (7, 6));
+    // The same curve as one of degree 7 through one more point.
+    (*degree, *nurbs) = (7, None);
+    pts.insert(3, 1);
+    let why = d.validate().unwrap_err().to_string();
+    assert!(why.contains("spline size or degree"), "{why}");
+}
+
 #[test]
 fn sheet_sketch_payload_refuses_bad_geometry_identity_and_constraints_without_repair() {
     let original = paper_sketch_file();

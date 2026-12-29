@@ -1938,6 +1938,8 @@ fn sheet_sketch_statuses_and_supported_strokes_reach_the_export() {
             ("sketch.circle.center", json!({"center": [80,30], "radius": 5})),
             ("sketch.spline.fit_point", json!({"points": [[100,10],[102,12],[104,10]], "connect": false})),
             ("sketch.conic", json!({"start": [120,10], "end": [140,10], "apex": [130,30], "rho": 0.5, "connect": false})),
+            ("sketch.line", json!({"points": [[160,40],[160,10],[190,10]], "ids": ["side", "base"], "infer": false})),
+            ("sketch.fillet", json!({"a": "side", "b": "base", "radius": 5, "type": "curvature", "lead_in": 0.5})),
         ],
     );
     let (doc, model, evaluations, undo, redo) = (s.doc.clone(), s.model.state(), s.evaluations, s.undo.len(), s.redo.len());
