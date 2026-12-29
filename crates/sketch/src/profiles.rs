@@ -714,6 +714,57 @@ fn overlapping(x: &Shape, y: &Shape, tol: f64) -> bool {
     }
 }
 
+/// Whether the chord joint at the start (or, `at_far_end`, the end) of free-form chord `from` runs
+/// into `on`, a line or an arc: every chord joint of its curve from there to one of the curve's own ends lies within
+/// `tol` of `on`, and that curve end is an end of `on` too. A curve that meets another
+/// tangentially at a corner they share (a curvature-continuous round's edge ending on a wall's
+/// edge, its contact of order four) stays within the tolerance of it for a stretch before the
+/// corner, and a fit of it may wander across it there by less than that: such a joint is the
+/// corner, not a point the curves touch at of their own. An interior joint that only touches
+/// `on` (the curve leaves it again before its end) still cuts it.
+fn runs_into_shared_end(
+    shapes: &[(usize, Shape)],
+    tags: &[Option<Piece>],
+    curve_ends: &[Vec2],
+    from: usize,
+    at_far_end: bool,
+    on: &Shape,
+    tol: f64,
+) -> bool {
+    let chord = |t: usize| match (shapes.get(t), tags.get(t)) {
+        (Some(&(ci, Shape::Line { a, b })), Some(Some(_))) => Some((ci, a, b)),
+        _ => None,
+    };
+    let Some((curve, a, b)) = chord(from) else { return false };
+    let joint = if at_far_end { b } else { a };
+    if curve_ends.iter().any(|q| q.dist(joint) <= tol) {
+        return false;
+    }
+    let on_end = |p: Vec2| end_param(on, p, tol).is_some();
+    let along = |mut t: usize, forward: bool| -> bool {
+        loop {
+            let Some((ci, a, b)) = chord(t) else { return false };
+            if ci != curve {
+                return false;
+            }
+            let far = if forward { b } else { a };
+            if on.dist(far) > tol {
+                return false;
+            }
+            let next = if forward { t.checked_add(1) } else { t.checked_sub(1) };
+            if !next.and_then(chord).is_some_and(|(c, ..)| c == curve) {
+                return curve_ends.iter().any(|q| q.dist(far) <= tol) && on_end(far);
+            }
+            match next {
+                Some(n) => t = n,
+                None => return false,
+            }
+        }
+    };
+    let (ahead, behind) = if at_far_end { (from.checked_add(1), Some(from)) } else { (Some(from), from.checked_sub(1)) };
+    ahead.is_some_and(|t| along(t, true)) || behind.is_some_and(|t| along(t, false))
+}
+
 /// Parameter of `p` at an end of the shape (lines: 0 or 1), for intersections at end points.
 fn end_param(sh: &Shape, p: Vec2, tol: f64) -> Option<f64> {
     match *sh {
@@ -3213,7 +3264,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     };
     let mut end_corners: Vec<Corner> = Vec::new();
     let mut own_corners: Vec<[Corner; 2]> = Vec::new();
-    for (ci, sh) in &shapes {
+    // The shape each end is an end of.
+    let mut end_shapes: Vec<usize> = Vec::new();
+    for (s, (ci, sh)) in shapes.iter().enumerate() {
         let corners = corner_of(*ci);
         own_corners.push(corners);
         match *sh {
@@ -3222,6 +3275,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             Shape::Round { .. } => continue,
         }
         end_corners.extend(corners);
+        end_shapes.extend([s, s]);
     }
     let mut carriers = std::collections::HashMap::<usize, Option<Carrier>>::new();
     // Whether the end (corner, point, curve) `e` was joined with an end of the shape's own curve
@@ -3300,6 +3354,15 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             // corner, and no loop gets past it. An end that merely lies near stays a cut, so a
             // line overshooting a corner keeps the short piece open.
             if touches_own_end(end_corners.get(k).copied().flatten(), own) {
+                continue;
+            }
+            // A chord joint of a free-form curve that runs within the tolerance of this line or
+            // arc from the joint into an end the two curves share lies on it only because the
+            // curve meets it there tangentially: their corner, not a touch of its own (#43053).
+            // Two free-form curves along each other (one drawn twice) keep their joints' cuts.
+            if tags.get(i).is_some_and(Option::is_none)
+                && end_shapes.get(k).is_some_and(|&from| runs_into_shared_end(&shapes, &tags, &curve_ends, from, k % 2 == 1, sh, tol))
+            {
                 continue;
             }
             if let Some(p) = ends.get(k)
@@ -8738,5 +8801,245 @@ mod tests {
         sk.curves[projected].construction = true;
         sk.curves[projected].link = Some("projected".to_string());
         assert!(find_drawn_profiles(&sk).is_empty(), "a projected edge closes nothing");
+    }
+
+    /// The edge of a curvature-continuous round, as Press Pull projects it from the end face of a
+    /// plate under an overhanging wall (#43053): from the plate's top at (-4, 0) up to the wall's
+    /// edge at (0, 4), the end it shares with that edge. The round meets the wall with contact of
+    /// order four, and the edge's cubic fit runs within 2e-6 of the wall's line over its last
+    /// 0.07, a chord joint at (1.5e-7, 3.9311) on it. That joint cut the line and both curves
+    /// were cut at their crossing at 3.9303: the outline lost the round's tip, and the extrusion
+    /// built from it did not meet the round, so the union was refused. Both curves are whole in
+    /// the outline, each piece from end to end.
+    #[test]
+    fn a_curve_running_into_its_shared_end_along_a_line_does_not_cut_it_short() {
+        const ROUND: &[(f64, f64)] = &[
+            (-3.9999999999999956, 0.0),
+            (-3.966299878568822, 2.6925184811253815e-95),
+            (-3.932599752906384, -4.765804085919587e-06),
+            (-3.866237969683459, 3.207328739070279e-05),
+            (-3.8335761938340047, 7.275534400115127e-05),
+            (-3.7691297266875328, 0.00034939303543072035),
+            (-3.7373444556285036, 0.0005813515872667779),
+            (-3.675556568943952, 0.0014259504945547982),
+            (-3.6455522955383346, 0.0020179990604472405),
+            (-3.5935690576179016, 0.003537413721619238),
+            (-3.5715849285695938, 0.0043334112311985504),
+            (-3.528807688195606, 0.006257553865748642),
+            (-3.5080121841609637, 0.007365884743977651),
+            (-3.448949292392925, 0.01108995842039551),
+            (-3.4107030891418715, 0.014194279873187273),
+            (-3.3384729189838156, 0.02163322355849702),
+            (-3.304458125186488, 0.025801097613695773),
+            (-3.2399034099225905, 0.035082109635300895),
+            (-3.2093327525209965, 0.04006657626513226),
+            (-3.1281705010980385, 0.05491167713354391),
+            (-3.077739849570601, 0.06582366020289324),
+            (-2.9846036262012654, 0.0890582147813692),
+            (-2.9417567209059703, 0.10098371309196656),
+            (-2.8648093303647117, 0.12452527887685806),
+            (-2.830573045754587, 0.13577577740684216),
+            (-2.76544819468847, 0.15858503976536303),
+            (-2.7345106296343604, 0.17004089807737796),
+            (-2.6757120475256184, 0.19293809336534415),
+            (-2.647810024680576, 0.2042970545807782),
+            (-2.5940450136403266, 0.22709483815031925),
+            (-2.5681565417464305, 0.238488520553993),
+            (-2.497681957826426, 0.27059291445023137),
+            (-2.453388858365426, 0.2919778426353067),
+            (-2.369394902323684, 0.3346715450009304),
+            (-2.329604116183169, 0.35584542441106726),
+            (-2.242321913250944, 0.40425876837076835),
+            (-2.194995650828206, 0.4318336368888633),
+            (-2.104788615743174, 0.4867737806462662),
+            (-2.061815414527941, 0.514024751953824),
+            (-1.9799440870824427, 0.5679074385776927),
+            (-1.9409678593016375, 0.5944450927470952),
+            (-1.8655273562538388, 0.6474696522114595),
+            (-1.8290202705645449, 0.6739129953622438),
+            (-1.7539984180341355, 0.7298272141601255),
+            (-1.7155340498767873, 0.7593813918104289),
+            (-1.6406521593524763, 0.8186141868821908),
+            (-1.604201219607694, 0.8482655952379043),
+            (-1.4990298750247288, 0.9361604934698355),
+            (-1.4313527942202426, 0.9957012781383447),
+            (-1.2997891014974936, 1.1172903765102682),
+            (-1.235828721563509, 1.1793393685169706),
+            (-1.111565510744508, 1.3058201216703547),
+            (-1.051198591664046, 1.3702617622224071),
+            (-0.9365724898820994, 1.4987244657997434),
+            (-0.8821278812928187, 1.5626459147010137),
+            (-0.8023453220666286, 1.6610053563831093),
+            (-0.7758319135839123, 1.6945229105742146),
+            (-0.7230487730728915, 1.7630094322615326),
+            (-0.6967950406060605, 1.7979997429940446),
+            (-0.6480917869295314, 1.864758096873309),
+            (-0.6255392550592709, 1.8964592161365026),
+            (-0.5805313077204558, 1.961417990274077),
+            (-0.5580977372611452, 1.9946985436268077),
+            (-0.5134859212122408, 2.062836403670306),
+            (-0.4913304672350381, 2.097717810272009),
+            (-0.4470747435488729, 2.1696918796467357),
+            (-0.4250167208186332, 2.206821808409516),
+            (-0.38567709160475905, 2.2755581127649145),
+            (-0.36820629691826506, 2.3070662408894167),
+            (-0.3333095577665667, 2.372186608669721),
+            (-0.315927450430694, 2.405831625537229),
+            (-0.28144829359878076, 2.4752859790858337),
+            (-0.2644001723656701, 2.5111316397530916),
+            (-0.23046559735625677, 2.5859442921356086),
+            (-0.21366819957518574, 2.624968068341094),
+            (-0.18524983119901048, 2.6949952752223956),
+            (-0.17330049648440574, 2.7258794057997693),
+            (-0.14966234987053104, 2.7902764379546783),
+            (-0.13805050789252804, 2.823829708375615),
+            (-0.11542176497527329, 2.8936656378203733),
+            (-0.10449517796181539, 2.9299940365681607),
+            (-0.08329962259383185, 3.006658805076556),
+            (-0.07319425634680539, 3.047063480909527),
+            (-0.05737288091902333, 3.1180275878521035),
+            (-0.05119023552726718, 3.1485018832903617),
+            (-0.03950330242456367, 3.212428530764364),
+            (-0.03410984566090662, 3.2459142334996836),
+            (-0.024289089692497226, 3.316034704776675),
+            (-0.01998856689263444, 3.3527025861909547),
+            (-0.01248942522912553, 3.4302936885561253),
+            (-0.009468480402225523, 3.4712500596182454),
+            (-0.005237970469888029, 3.5475315906726386),
+            (-0.003831641355865012, 3.5828583801700695),
+            (-0.0017088313260050921, 3.656887812886526),
+            (-0.0010672485002260145, 3.69559739536186),
+            (-0.0002438551919864433, 3.776947311058476),
+            (-0.00010883742743321303, 3.8195906165961118),
+            (1.6563464988062713e-05, 3.908155416121532),
+            (-2.1620305486321483e-48, 3.954077726816099),
+            (-4.195308024329802e-63, 3.9999999999999996),
+        ];
+        const KNOTS: &[f64] = &[
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.10110036429352272,
+            0.10110036429352272,
+            0.1990853803442304,
+            0.1990853803442304,
+            0.29444154693359775,
+            0.29444154693359775,
+            0.38446635723861017,
+            0.38446635723861017,
+            0.4504578627805135,
+            0.4504578627805135,
+            0.5129278361730683,
+            0.5129278361730683,
+            0.6279984079490862,
+            0.6279984079490862,
+            0.7307645141635625,
+            0.7307645141635625,
+            0.8236538091587966,
+            0.8236538091587966,
+            0.9782906596159799,
+            0.9782906596159799,
+            1.1116256926295045,
+            1.1116256926295045,
+            1.2196947939559288,
+            1.2196947939559288,
+            1.3186367505020586,
+            1.3186367505020586,
+            1.4089934819875256,
+            1.4089934819875256,
+            1.4938330350818871,
+            1.4938330350818871,
+            1.6413213360543228,
+            1.6413213360543228,
+            1.7764982643886396,
+            1.7764982643886396,
+            1.9407513168487678,
+            1.9407513168487678,
+            2.093360311933383,
+            2.093360311933383,
+            2.2347858787278883,
+            2.2347858787278883,
+            2.3699933914059095,
+            2.3699933914059095,
+            2.5154851911386014,
+            2.5154851911386014,
+            2.656423826004913,
+            2.656423826004913,
+            2.926677024361628,
+            2.926677024361628,
+            3.1938586841707086,
+            3.1938586841707086,
+            3.45860609701291,
+            3.45860609701291,
+            3.710362590042788,
+            3.710362590042788,
+            3.8385515256237137,
+            3.8385515256237137,
+            3.9697622280057248,
+            3.9697622280057248,
+            4.0864590942498955,
+            4.0864590942498955,
+            4.206844953968604,
+            4.206844953968604,
+            4.33078845990699,
+            4.33078845990699,
+            4.460319847542104,
+            4.460319847542104,
+            4.568381754568493,
+            4.568381754568493,
+            4.681963711272581,
+            4.681963711272581,
+            4.801006936662453,
+            4.801006936662453,
+            4.928411261550914,
+            4.928411261550914,
+            5.0277286168848025,
+            5.0277286168848025,
+            5.134206445001097,
+            5.134206445001097,
+            5.24796043435643,
+            5.24796043435643,
+            5.372828834311546,
+            5.372828834311546,
+            5.466079630098708,
+            5.466079630098708,
+            5.567787306719165,
+            5.567787306719165,
+            5.678494200359521,
+            5.678494200359521,
+            5.801645269225011,
+            5.801645269225011,
+            5.9076904541434985,
+            5.9076904541434985,
+            6.023824856668792,
+            6.023824856668792,
+            6.151752702030137,
+            6.151752702030137,
+            6.2895195215818385,
+            6.2895195215818385,
+            6.2895195215818385,
+            6.2895195215818385,
+        ];
+        let mut sk = Sketch::new();
+        let mut at = |x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let round: Vec<usize> = ROUND.iter().map(|&(x, y)| at(x, y)).collect();
+        let [low, high, right_low, foot, right_high] = [(-15.0, -10.0), (-15.0, 0.0), (15.0, -10.0), (0.0, 0.0), (15.0, 0.0)].map(|(x, y)| at(x, y));
+        let (start, end) = (round[0], round[round.len() - 1]);
+        for (a, b) in [(low, high), (low, right_low), (high, start), (end, foot), (foot, right_high), (right_low, right_high)] {
+            sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        }
+        let nurbs = Some(crate::Nurbs { knots: KNOTS.to_vec(), weights: vec![1.0; ROUND.len()] });
+        sk.add_curve(CurveKind::Spline { pts: round, control: true, degree: 3, periodic: false, nurbs, handles: Vec::new() }, None).unwrap();
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 1);
+        let pieces = profiles[0].outer_pieces(&sk).unwrap();
+        assert_eq!(pieces.len(), 7, "{pieces:?}");
+        for piece in &pieces {
+            let (a, b) = (piece.params[0].min(piece.params[1]), piece.params[0].max(piece.params[1]));
+            assert!(a < 1e-9 && b > 1.0 - 1e-9, "{} is cut: {:?}", piece.curve, piece.params);
+        }
+        let tip = pieces.iter().filter(|p| p.start.dist(Vec2::new(0.0, 4.0)) < 1e-9 || p.end.dist(Vec2::new(0.0, 4.0)) < 1e-9).count();
+        assert_eq!(tip, 2, "the round and the wall's edge meet at (0, 4): {pieces:?}");
     }
 }

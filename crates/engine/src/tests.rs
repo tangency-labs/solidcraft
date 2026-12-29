@@ -8246,6 +8246,28 @@ fn press_pull() {
     assert!(rel(volume(&mut s), 24000.0 - (9.0 - PI * 9.0 / 4.0) * 20.0) < 2e-4);
 }
 
+/// Press Pull on a plate's end face beside a wall that overhangs it, the wall's foot rounded with
+/// a curvature-continuous fillet that ends on that face (#43053). The face's outline in the
+/// sketch lost the round's tip where the round runs into the wall's edge, and the union was
+/// refused. The end face moves by the distance and takes the round's section along: 30 x 10
+/// for each millimetre, and the round's section, `(before - plate - wall) / 30`, once more. Out
+/// and in, with either round.
+#[test]
+fn press_pull_moves_an_end_face_beside_a_curvature_round() {
+    for (kind, distance) in [("curvature", 1.0), ("curvature", 5.0), ("curvature", -1.0), ("constant", 1.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -15, -10], "length": 30, "width": 30, "height": 10, "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 15, "height": 8, "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 0]], "radius": 4, "type": kind}));
+        let before = volume(&mut s);
+        let section = (before - 30.0 * 30.0 * 10.0 - 40.0 * 15.0 * 8.0) / 30.0;
+        assert!(section > 3.0 && section < 4.0, "{kind}: the round's section {section}");
+        run(&mut s, "solid.press_pull", json!({"face": [30, -10, -5], "distance": distance}));
+        let want = before + (300.0 + section) * distance;
+        assert!(rel(volume(&mut s), want) < 1e-6, "{kind} by {distance}: {} want {want}", volume(&mut s));
+    }
+}
+
 /// Press Pull takes a distance typed as a formula (`=-w`, #4681) when it pushes a face in, as it
 /// does when it pulls one out: the cut it makes reads the same expression without the `=`.
 #[test]

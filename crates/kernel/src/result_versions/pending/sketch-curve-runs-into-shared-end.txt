@@ -1,0 +1,1 @@
+sketch: a free-form curve running along a line or arc into the end they share is not cut short there, so a face outline keeps a curvature round's tip (#43053)
