@@ -573,6 +573,301 @@ fn floors_on_both_sides_of_a_wall_face_one_way_in_every_order() {
     assert_eq!((apart, on_a), (8, 8));
 }
 
+/// A solid box of side 20 apart from [`floors_and_walls`], at x 100..120.
+fn box_beside() -> Body {
+    make_box([100., 0., 0.], [20., 20., 20.]).unwrap()
+}
+
+/// [`Sewing`] of the floors in a body with boxes at x >= 100. A box face is left unnamed,
+/// so its joins cannot be mistaken for the floors' joins. The area-vector and shell-use
+/// calculation is the same as in [`sewing`].
+#[allow(clippy::indexing_slicing)]
+fn sewing_beside_boxes(body: &Body) -> Sewing {
+    use solidcore_record::brep::{Loop, Shell};
+    let (rec, _) = body.to_record().unwrap();
+    let mut up = [None, None];
+    let mut names = Vec::new();
+    for (i, face) in rec.faces.iter().enumerate() {
+        let edges = if let Loop::Edges { edges } = &face.loops[0] {
+            edges.as_slice()
+        } else {
+            &[]
+        };
+        let corners: Vec<[f64; 3]> = edges
+            .iter()
+            .map(|e| {
+                let start = rec.edges[e.edge as usize].vertices[usize::from(!e.forward)];
+                rec.vertices[start as usize].point
+            })
+            .collect();
+        assert_eq!(corners.len(), 4, "each face has four sides");
+        let mean = |axis: usize| corners.iter().map(|c| c[axis]).sum::<f64>() / 4.0;
+        if mean(0) >= 100.0 {
+            names.push(None);
+            continue;
+        }
+        let name = match (mean(0), mean(1)) {
+            (x, _) if x > 1.0 => "B",
+            (x, y) if x < -1.0 && y < -1.0 => "A",
+            (x, _) if x < -1.0 => "W1",
+            _ => "W2",
+        };
+        names.push(Some(name));
+        let turn: f64 = corners
+            .iter()
+            .zip(corners.iter().cycle().skip(1))
+            .map(|(p, q)| p[0] * q[1] - p[1] * q[0])
+            .sum();
+        let forward = rec
+            .shells
+            .iter()
+            .find_map(|s| {
+                if let Shell::Faces { faces, .. } = s {
+                    faces
+                        .iter()
+                        .find(|f| f.face as usize == i)
+                        .map(|f| f.forward)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let side = Some((turn > 0.0) == forward);
+        match name {
+            "A" => up[0] = side,
+            "B" => up[1] = side,
+            _ => {}
+        }
+    }
+    let mut joined: Vec<[&str; 2]> = rec
+        .edges
+        .iter()
+        .filter(|e| e.uses.len() == 2)
+        .filter_map(|e| {
+            let mut pair = [
+                names[e.uses[0].face as usize]?,
+                names[e.uses[1].face as usize]?,
+            ];
+            pair.sort_unstable();
+            Some(pair)
+        })
+        .collect();
+    joined.sort_unstable();
+    Sewing {
+        joined,
+        up: up.map(Option::unwrap),
+    }
+}
+
+/// Each bounded region's void flag and number of boundary faces, independent of region ids.
+/// The record's first region is the outside, which is not marked as a bounded void.
+fn bounded_spaces(body: &Body) -> Vec<(bool, usize)> {
+    use solidcore_record::brep::Shell;
+    let (rec, _) = body.to_record().unwrap();
+    let mut spaces: Vec<_> = rec
+        .regions
+        .iter()
+        .skip(1)
+        .map(|r| {
+            let faces: usize = r
+                .shells
+                .iter()
+                .map(|&s| {
+                    if let Shell::Faces { faces, .. } = rec.shells.get(s as usize).unwrap() {
+                        faces.len()
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+            (r.void, faces)
+        })
+        .collect();
+    spaces.sort_unstable();
+    spaces
+}
+
+/// #38412: the four sheets in the order that joined B to W2 alone, and a solid box picked in
+/// each of the five places. A and B are joined as without the box, both up. Four sheets of
+/// four edges with three joins give 13 edges, 10 open; the box adds 6 faces and 12 closed edges:
+/// 10 faces, 25 edges. Its one bounded material region still has six faces and volume 20³ = 8000.
+#[test]
+fn floors_beside_a_solid_box_face_one_way() {
+    all_fixes();
+    let sheets = floors_and_walls(flat_floor());
+    let solid = box_beside();
+    for at in 0..=4 {
+        let mut picked: Vec<&Body> = sheets.iter().map(|(_, s)| s).collect();
+        picked.insert(at, &solid);
+        let (plain, _) = stitch(gather(&picked).unwrap(), 1e-6).unwrap();
+        let was = sewing_beside_boxes(&plain);
+        assert_ne!(was.up[0], was.up[1], "{at}: {was:?}");
+        for requested in [false, true] {
+            let gathered = gather(&picked).unwrap();
+            let (made, closed) = if requested {
+                solidcore_ops::stitch::stitch_sheets_at_requested_tolerance(gathered, 1e-6)
+            } else {
+                stitch_sheets(gathered, 1e-6)
+            }
+            .unwrap();
+            assert!(!closed, "{at}, {requested}");
+            let now = sewing_beside_boxes(&made);
+            assert_eq!(now.up, [true, true], "{at}, {requested}: {now:?}");
+            assert_eq!(now.joined, [["A", "B"], ["A", "W1"], ["W1", "W2"]], "{at}");
+            assert_eq!(made.counts().unwrap()[..2], [10, 25], "{at}");
+            assert_eq!(open_edges(&made).unwrap().len(), 10, "{at}");
+            assert_eq!(bounded_spaces(&made), [(false, 6)], "{at}");
+            assert!((made.volume(1e-6).unwrap() - 8000.0).abs() < 1e-6, "{at}");
+            let check = made.check(solidcore_ops::check::CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{at}: {check}");
+        }
+    }
+}
+
+/// A box x 0..50, y 0..50, z 0..20 and a sheet x -50..0 in the plane of its bottom, ending on
+/// the bottom's x = 0 edge. The bottom must face out, and keep its own edge. Joining it to the
+/// sheet would open the box. Both sheet sides and both pick orders are sewn exactly as
+/// [`stitch`] does: 6 + 1 = 7 faces and 12 + 4 = 16 edges, four open, volume 50 · 50 · 20 = 50000.
+#[test]
+fn a_sheet_in_the_plane_of_a_boxs_bottom_leaves_the_box_closed() {
+    all_fixes();
+    let solid = make_box([0.; 3], [50., 50., 20.]).unwrap();
+    let mut corners = [[-50., 0., 0.], [0.; 3], [0., 50., 0.], [-50., 50., 0.]];
+    for _ in 0..2 {
+        let wing = sheet(&corners);
+        for picked in [[&solid, &wing], [&wing, &solid]] {
+            let (plain, _) = stitch(gather(&picked).unwrap(), 1e-6).unwrap();
+            let (made, closed) = stitch_sheets(gather(&picked).unwrap(), 1e-6).unwrap();
+            assert!(!closed);
+            assert_eq!(made.to_record().unwrap().0, plain.to_record().unwrap().0);
+            assert_eq!(made.counts().unwrap()[..2], [7, 16]);
+            assert_eq!(open_edges(&made).unwrap().len(), 4);
+            assert_eq!(bounded_spaces(&made), [(false, 6)]);
+            assert!((made.volume(1e-6).unwrap() - 50_000.0).abs() < 1e-6);
+        }
+        corners.reverse();
+    }
+}
+
+/// Two separate boxes of side 20 keep their two material spaces, whether stitched alone or
+/// beside the floors. Alone: 12 faces, 24 edges, volume 2 · 20³ = 16000. The four sheets add
+/// 4 faces and 13 edges, 10 open; their seam is repaired without changing either space.
+#[test]
+fn two_solids_keep_their_spaces_when_the_floors_are_joined_again() {
+    all_fixes();
+    let boxes = [box_beside(), make_box([150., 0., 0.], [20.; 3]).unwrap()];
+    let (plain, _) = stitch(gather(&boxes.each_ref()).unwrap(), 1e-6).unwrap();
+    let (made, closed) = stitch_sheets(gather(&boxes.each_ref()).unwrap(), 1e-6).unwrap();
+    assert!(closed);
+    assert_eq!(made.to_record().unwrap().0, plain.to_record().unwrap().0);
+    assert_eq!(made.counts().unwrap(), [12, 24, 16]);
+    assert!((made.volume(1e-6).unwrap() - 16_000.0).abs() < 1e-6);
+    let sheets = floors_and_walls(flat_floor());
+    let mut picked: Vec<&Body> = sheets.iter().map(|(_, s)| s).collect();
+    picked.extend(boxes.iter());
+    let (made, closed) = stitch_sheets(gather(&picked).unwrap(), 1e-6).unwrap();
+    assert!(!closed);
+    assert_eq!(sewing_beside_boxes(&made).up, [true, true]);
+    assert_eq!(made.counts().unwrap()[..2], [16, 37]);
+    assert_eq!(open_edges(&made).unwrap().len(), 10);
+    assert_eq!(bounded_spaces(&made), [(false, 6), (false, 6)]);
+    assert!((made.volume(1e-6).unwrap() - 16_000.0).abs() < 1e-6);
+    let check = made.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+}
+
+/// The six outward faces of the box between `low` and `high`, as separate sheets.
+fn box_sheets(low: [f64; 3], high: [f64; 3]) -> [Body; 6] {
+    let [x, y, z] = low;
+    let [u, v, w] = high;
+    [
+        sheet(&[[x, y, z], [x, v, z], [u, v, z], [u, y, z]]),
+        sheet(&[[x, y, w], [u, y, w], [u, v, w], [x, v, w]]),
+        sheet(&[[x, y, z], [u, y, z], [u, y, w], [x, y, w]]),
+        sheet(&[[x, v, z], [x, v, w], [u, v, w], [u, v, z]]),
+        sheet(&[[x, y, z], [x, y, w], [x, v, w], [x, v, z]]),
+        sheet(&[[u, y, z], [u, v, z], [u, v, w], [u, y, w]]),
+    ]
+}
+
+/// Six sheets close a cube of side 20 beside the floors. Stitch's nesting fills the cube's
+/// only bounded space: 20³ = 8000. Its six faces and twelve edges add to the floors' four and
+/// thirteen: 10 faces, 25 edges, 10 open. Joining the floors again keeps that closed shell.
+#[test]
+fn floors_beside_a_closed_box_of_sheets_face_one_way() {
+    all_fixes();
+    let shell = box_sheets([100., 0., 0.], [120., 20., 20.]);
+    let sheets = floors_and_walls(flat_floor());
+    let mut picked: Vec<&Body> = sheets.iter().map(|(_, s)| s).collect();
+    picked.extend(shell.iter());
+    let (plain, _) = stitch(gather(&picked).unwrap(), 1e-6).unwrap();
+    let (made, closed) = stitch_sheets(gather(&picked).unwrap(), 1e-6).unwrap();
+    assert!(!closed);
+    assert_eq!(sewing_beside_boxes(&made).up, [true, true]);
+    assert_eq!(made.counts().unwrap()[..2], [10, 25]);
+    assert_eq!(open_edges(&made).unwrap().len(), 10);
+    assert_eq!(bounded_spaces(&plain), [(false, 6)]);
+    assert_eq!(bounded_spaces(&made), bounded_spaces(&plain));
+    assert!((made.volume(1e-6).unwrap() - 8000.0).abs() < 1e-6);
+    let check = made.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+}
+
+/// A hollow box made from twelve sheets: a cube of side 20, and a concentric cube of side 10
+/// round its cavity. Sewing closes both shells; the wall material is 20³ - 10³ = 7000, bounded
+/// by twelve faces, and the empty cavity by six. Beside the floors, the 12 + 4 faces and 24 + 13
+/// edges remain, 10 edges open. Repairing the floors must neither fill nor open the cavity.
+#[test]
+fn floors_beside_a_hollow_box_of_sheets_keep_its_cavity() {
+    all_fixes();
+    let outer = box_sheets([100., 0., 0.], [120., 20., 20.]);
+    let inner = box_sheets([105., 5., 5.], [115., 15., 15.]);
+    let sheets = floors_and_walls(flat_floor());
+    let mut picked: Vec<&Body> = sheets.iter().map(|(_, s)| s).collect();
+    picked.extend(outer.iter().chain(inner.iter()));
+    let (plain, _) = stitch(gather(&picked).unwrap(), 1e-6).unwrap();
+    let (made, closed) = stitch_sheets(gather(&picked).unwrap(), 1e-6).unwrap();
+    assert!(!closed);
+    assert_eq!(sewing_beside_boxes(&made).up, [true, true]);
+    assert_eq!(made.counts().unwrap()[..2], [16, 37]);
+    assert_eq!(open_edges(&made).unwrap().len(), 10);
+    assert_eq!(bounded_spaces(&plain), [(false, 12), (true, 6)]);
+    assert_eq!(bounded_spaces(&made), bounded_spaces(&plain));
+    assert!((made.volume(1e-6).unwrap() - 7000.0).abs() < 1e-6);
+    let check = made.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+}
+
+/// Picked W1, B, A, W2, so with B before A and W2, the floors' seam joins A to W2 and leaves B
+/// separate. B given down is turned over whole, and A, on the first sheet picked, keeps its side:
+/// all three joins stay, with both floors up. The separate box adds six faces and twelve edges:
+/// 10 faces, 25 edges, 10 open, and one material space of 20³ = 8000.
+#[test]
+fn a_separate_floor_is_turned_over_with_a_solid_beside_it() {
+    all_fixes();
+    let b = flat_floor();
+    b.turn_over_listed(&[0]).unwrap();
+    let sheets = floors_and_walls(b);
+    let solid = box_beside();
+    let mut picked: Vec<&Body> = [2, 1, 0, 3].map(|i| &sheets[i].1).into();
+    picked.push(&solid);
+    let (plain, _) = stitch(gather(&picked).unwrap(), 1e-6).unwrap();
+    let was = sewing_beside_boxes(&plain);
+    assert_eq!(was.up, [true, false]);
+    assert!(was.joined.contains(&["A", "W2"]));
+    let (made, closed) = stitch_sheets(gather(&picked).unwrap(), 1e-6).unwrap();
+    assert!(!closed);
+    let now = sewing_beside_boxes(&made);
+    assert_eq!(now.up, [true, true]);
+    assert_eq!(now.joined, was.joined);
+    assert_eq!(made.counts().unwrap()[..2], [10, 25]);
+    assert_eq!(open_edges(&made).unwrap().len(), 10);
+    assert_eq!(bounded_spaces(&made), [(false, 6)]);
+    assert!((made.volume(1e-6).unwrap() - 8000.0).abs() < 1e-6);
+    let check = made.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+}
+
 /// [`floors_on_both_sides_of_a_wall_face_one_way_in_every_order`] with each sheet given facing
 /// either way, 16 ways. Where A and W2 are the two joined at the seam, B shares no edge with
 /// any sheet: where it faces the other way from A, one of the two sheets is turned over whole, and
@@ -890,6 +1185,60 @@ fn sheets_kept_two_sided_leave_the_joint_that_would_turn_them_over_open() {
         let (body, _) = stitch_two_sided(gather(&[a, b, c]).unwrap(), 1e-6, false).unwrap();
         assert_eq!(body.counts().unwrap()[0], 3, "{order:?}");
         assert!((area(&body) - 9_700.0).abs() < 1e-6, "{order:?}");
+    }
+}
+
+/// Both rules at once: the four sheets of #38412 and a solid box in each of the five places, kept
+/// two-sided. No ring of the four turns over (A, W1 and W2 meet at a corner), so no joint is held
+/// back, and the floors are joined to each other and face up as [`stitch_sheets`] makes them
+/// ([`floors_beside_a_solid_box_face_one_way`] has the counts worked out). The box stays filled.
+#[test]
+fn floors_beside_a_solid_box_kept_two_sided_face_one_way() {
+    all_fixes();
+    let sheets = floors_and_walls(flat_floor());
+    let solid = box_beside();
+    for at in 0..=4 {
+        let mut picked: Vec<&Body> = sheets.iter().map(|(_, s)| s).collect();
+        picked.insert(at, &solid);
+        let (made, closed) = stitch_two_sided(gather(&picked).unwrap(), 1e-6, true).unwrap();
+        assert!(!closed, "{at}");
+        let now = sewing_beside_boxes(&made);
+        assert_eq!(now.up, [true, true], "{at}: {now:?}");
+        assert_eq!(now.joined, [["A", "B"], ["A", "W1"], ["W1", "W2"]], "{at}");
+        assert_eq!(made.counts().unwrap()[..2], [10, 25], "{at}");
+        assert_eq!(open_edges(&made).unwrap().len(), 10, "{at}");
+        assert_eq!(bounded_spaces(&made), [(false, 6)], "{at}");
+        assert!((made.volume(1e-6).unwrap() - 8000.0).abs() < 1e-6, "{at}");
+        let check = made.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{at}: {check}");
+    }
+}
+
+/// The joint that would turn the halves and their wall over stays open beside a solid box too, the
+/// box in each of the three places: the 3 faces, 24 edges and 16 vertices of
+/// [`sheets_kept_two_sided_leave_the_joint_that_would_turn_them_over_open`] and the box's 6, 12 and
+/// 8, one pair of edges left on each other, and the box still filled: 20³ = 8000.
+#[test]
+fn a_joint_left_open_beside_a_solid_box_stays_open_and_the_box_filled() {
+    all_fixes();
+    let [near, other, wall] = halves_and_wall(Some(50.0));
+    let halves = sew(&[&near, &other], 1e-6).unwrap().body;
+    let solid = box_beside();
+    for at in 0..=2 {
+        for sheets in [false, true] {
+            let mut picked = vec![&halves, &wall];
+            picked.insert(at, &solid);
+            let gathered = gather(&picked).unwrap();
+            let (made, closed) = stitch_two_sided(gathered, 1e-6, sheets).unwrap();
+            assert!(!closed, "{at}, {sheets}");
+            assert_eq!(made.counts().unwrap(), [9, 36, 24], "{at}, {sheets}");
+            let (_, order) = made.to_record().unwrap();
+            let left = open_edges_on_each_other(&made, &order, 1e-6).unwrap();
+            assert_eq!(left.len(), 1, "{at}, {sheets}: {left:?}");
+            assert_eq!(bounded_spaces(&made), [(false, 6)], "{at}, {sheets}");
+            let volume = made.volume(1e-6).unwrap();
+            assert!((volume - 8000.0).abs() < 1e-6, "{at}, {sheets}: {volume}");
+        }
     }
 }
 

@@ -17,8 +17,8 @@
 //! | [`Hanging`] | (none) |
 //! | [`open_edges_on_each_other`] | (none) |
 //!
-//! Everything here reads: each function that measures works on a copy, as measuring gives edge
-//! uses trims they lack, which can widen an edge. What to do with a parted seam is the caller's:
+//! Everything here reads: measuring copies the body when it needs to give edge uses trims they
+//! lack, which can widen an edge. What to do with a parted seam is the caller's:
 //! it sews its sheets again with the pair in [`Stitch::join_first`](super::p1::Stitch), and keeps
 //! the result only if it is better.
 //!
@@ -39,15 +39,15 @@ use crate::geom::tol::ANG_TOL_RAD;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, PI};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::query::brep::LazyBrep;
 use crate::query::tangent_edge::{tangent_all_along, Tangency};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::brep_copy_mapped;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{
-    evaluate_binormal, get_or_create_uv_trim_curve, BinormalOptions,
+    evaluate_binormal_in, get_or_create_uv_trim_curve, BinormalOptions,
 };
 use crate::topology::face::p2::upward_faceuse;
-use crate::topology::proto_topology::p1::CopyBrepMap;
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 use crate::{Result, SolidError};
 
@@ -495,18 +495,15 @@ pub fn parted_seams(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<Part
     if seams.is_empty() {
         return Ok(Vec::new());
     }
-    let (mut c, map) = brep_copy_mapped(k, b)?;
+    // Sewn sheets normally have trims already. Read those without copying a solid picked
+    // beside them; a missing trim or cache copies only at the first edit.
+    let mut measured = LazyBrep::from(b);
     let mut parted = Vec::new();
     for edges in seams {
-        let mut left = Vec::new();
-        for e in edges {
-            if let Some(EntityRef::Edge(ce)) = map.get_at(Some(EntityRef::Edge(e)))? {
-                left.push((e, ce));
-            }
-        }
+        let mut left = edges;
         // edges between the same vertices can lie on several curves (two halves of a circle)
         while let Some(&first) = left.first() {
-            let (on, off) = match on_one_curve(k, &mut c, first, &left, tolerance) {
+            let (on, off) = match on_one_curve(k, measured.get(), first, &left, tolerance) {
                 Ok(split) => split,
                 Err(err) if err.is_cancelled() => return Err(err),
                 Err(_) => {
@@ -515,7 +512,7 @@ pub fn parted_seams(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<Part
                 }
             };
             left = off;
-            match parted_at(k, b, &mut c, &map, &on) {
+            match parted_at(k, b, &mut measured, &on) {
                 Ok(found) => parted.extend(found),
                 Err(err) if err.is_cancelled() => return Err(err),
                 Err(_) => {}
@@ -525,30 +522,29 @@ pub fn parted_seams(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<Part
     Ok(parted)
 }
 
-/// An edge on a seam: its id in the body asked about, in the copy measured, and the parameter of
-/// its curve at the seam's middle.
-type OnSeam = (EdgeId, EdgeId, f64);
+/// An edge on a seam: its id (kept by the lazy copy) and its curve's parameter at the middle.
+type OnSeam = (EdgeId, f64);
 
 /// The edges of `left` on the curve of `first` (itself the first of them), and the others.
-#[allow(clippy::type_complexity)]
 fn on_one_curve(
     k: &mut Kernel,
-    c: &mut Brep,
-    first: (EdgeId, EdgeId),
-    left: &[(EdgeId, EdgeId)],
+    b: &Brep,
+    first: EdgeId,
+    left: &[EdgeId],
     tolerance: f64,
-) -> Result<(Vec<OnSeam>, Vec<(EdgeId, EdgeId)>)> {
-    let middle = edge::interval(c, first.1)?.mid();
-    let glue = RadialGlue::at(k, c, first.1, middle, tolerance)?;
-    let mut on = vec![(first.0, first.1, middle)];
+) -> Result<(Vec<OnSeam>, Vec<EdgeId>)> {
+    let middle = edge::interval(b, first)?.mid();
+    let glue = RadialGlue::at(k, b, first, middle, tolerance)?;
+    let mut on = vec![(first, middle)];
     let mut off = Vec::new();
-    for &(e, ce) in left {
-        if e == first.0 {
+    for &e in left {
+        if e == first {
             continue;
         }
-        match glue.coincident(k, c, (first.1, middle), ce)? {
-            Some(t) => on.push((e, ce, t)),
-            None => off.push((e, ce)),
+        if let Some(t) = glue.coincident(k, b, (first, middle), e)? {
+            on.push((e, t));
+        } else {
+            off.push(e);
         }
     }
     Ok((on, off))
@@ -558,12 +554,11 @@ fn on_one_curve(
 fn parted_at(
     k: &mut Kernel,
     b: &Brep,
-    c: &mut Brep,
-    map: &CopyBrepMap<EntityRef>,
+    measured: &mut LazyBrep<'_>,
     on: &[OnSeam],
 ) -> Result<Vec<PartedSeam>> {
     let mut sides: Vec<Side> = Vec::new();
-    for (i, &(e, ce, t)) in on.iter().enumerate() {
+    for (i, &(e, t)) in on.iter().enumerate() {
         let faces = edge::faces(b, e, None)?;
         // a face that meets the curve twice: a periodic face closed there, or a sliver
         if edge::is_manifold(b, e)? && faces.len() != 2 {
@@ -573,10 +568,7 @@ fn parted_at(
             if sides.iter().any(|s| s.face == face) {
                 return Ok(Vec::new());
             }
-            let Some(EntityRef::Face(copy)) = map.get_at(Some(EntityRef::Face(face)))? else {
-                return Err(SolidError::invalid_input(OP, "a face without a copy"));
-            };
-            let (into, normal) = leaving(k, c, ce, copy, t)?;
+            let (into, normal) = leaving(k, measured, e, face, t)?;
             sides.push(Side {
                 face,
                 edge: i,
@@ -588,12 +580,12 @@ fn parted_at(
     if sides.len() < 3 {
         return Ok(Vec::new());
     }
-    let Some(&(_, first, t)) = on.first() else {
+    let Some(&(first, t)) = on.first() else {
         return Ok(Vec::new());
     };
-    let at = curve_of(c, first)?.evaluate_point(k, t)?;
+    let at = curve_of(measured.get(), first)?.evaluate_point(k, t)?;
     let mut joined = Vec::new();
-    for &(e, _, _) in on {
+    for &(e, _) in on {
         joined.extend(joined_faces(b, e)?);
     }
     let opposed =
@@ -621,11 +613,18 @@ fn parted_at(
 }
 
 /// The direction `face` leaves edge `e` in at parameter `t`, and its normal on its upper side.
-fn leaving(k: &Kernel, b: &mut Brep, e: EdgeId, face: FaceId, t: f64) -> Result<(Vec3, Vec3)> {
-    let up = upward_faceuse(b, face)?;
-    for eu in edge::edgeuses(b, e, None, None)? {
-        if up.is_some() && eu1::faceuse(b, eu)? == up {
-            let at = evaluate_binormal(k, b, eu, t, true, &BinormalOptions::default())?;
+fn leaving(
+    k: &Kernel,
+    measured: &mut LazyBrep<'_>,
+    e: EdgeId,
+    face: FaceId,
+    t: f64,
+) -> Result<(Vec3, Vec3)> {
+    let up = upward_faceuse(measured.get(), face)?;
+    for eu in edge::edgeuses(measured.get(), e, None, None)? {
+        if up.is_some() && eu1::faceuse(measured.get(), eu)? == up {
+            let at =
+                evaluate_binormal_in(k, measured, eu, t, true, BinormalOptions::default())?.eval;
             return Ok((at.binormal, at.face_normal));
         }
     }

@@ -1103,7 +1103,8 @@ pub fn profile_curve_point(_pieces: &[Seg2], _fraction: f64) -> Result<Vec2> {
 /// opposite keeps its place and the original surface's own frame, and the middle is shaped to
 /// stay as close to the original surface as the conditions allow. Its history is over
 /// `[body, target]`: the face is the body's face, modified; its edges are new. With it comes a
-/// warning naming a trim at the kept side it could not keep.
+/// warning naming a trim at the kept side it could not keep. The body's other faces stay with
+/// `keep_others`; without, the rebuilt face is alone.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -1114,6 +1115,7 @@ pub fn match_surface(
     _target_pick: &[Vec3],
     _order: Continuity,
     _turned_side: bool,
+    _keep_others: bool,
 ) -> Result<(Body, Option<String>)> {
     refused("match surface")
 }
@@ -2299,6 +2301,15 @@ pub fn fillet_variable_spline_chain(_body: &Body, _edges: &[Vec3], _start: Vec3,
     refused("fillet variable spline chain")
 }
 
+/// Fillet several chains of edges in one blend, each of `chains` with the radius `spline` along the
+/// whole of it from its end nearest `start`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_variable_spline_chains(_body: &Body, _chains: &[Vec<Vec3>], _start: Vec3, _spline: &RadiusSpline) -> Result<Body> {
+    refused("fillet variable spline chains")
+}
+
 /// A two-sided patch: one face that meets boundary `i` at the continuity its `order` asks for (G0 up
 /// to G3), with `samples` stations every boundary must carry and `crown` shaping the middle of the
 /// patch without touching any boundary condition (0 the plain blend, up to 3 fuller, down to -0.9
@@ -3029,6 +3040,14 @@ pub type ToNextEnd = solidcraft_kernel_api::op_values::ToNextEnd<Body>;
 /// # Errors
 /// Always, in the stub build.
 pub fn extrude_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result<ToNextEnd> {
+    refused("the extrude To Next")
+}
+
+/// [`extrude_to_next`] for the tool of a cut.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn cut_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result<ToNextEnd> {
     refused("the extrude To Next")
 }
 
