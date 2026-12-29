@@ -172,7 +172,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_vi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_geom::vector;
     use solidcraft_viewport::{UpAxis, ViewFrame};
 
     #[test]
