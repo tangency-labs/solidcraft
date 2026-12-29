@@ -1268,6 +1268,12 @@ pub(crate) fn download_design(app: &mut SolveApp) {
 }
 
 pub(crate) fn export(app: &mut SolveApp, ext: &str) {
+    // These formats write bodies, and `file.export` refuses them without one: say so before
+    // asking for options or a file, in its words.
+    if matches!(ext, "step" | "igs" | "obj" | "glb" | "usd" | "3dm" | "sdf") && app.session.model.state().bodies.is_empty() {
+        app.set_status("nothing to export: the design has no bodies", true);
+        return;
+    }
     match ext {
         // MJCF is saved as the usual `.xml`, which alone does not name the format.
         "mjcf" => export_as(app, "xml", Some("mjcf")),
@@ -5180,6 +5186,33 @@ mod header_report_tests {
         run_file_row(&mut h.app, EXPORT_VISIBLE_ONLY);
         assert!(!h.app.preferences.export_visible_only);
         assert_eq!(export(&mut h, "file.export_step", "again.step"), 2, "unticked again: every body");
+    }
+
+    /// A format that writes bodies is refused on a design with none before anything is asked, in
+    /// the words `file.export` refuses it with.
+    #[test]
+    fn an_export_with_no_bodies_to_write_is_refused_before_anything_is_asked() {
+        let mut h = crate::scenario::Harness::new();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = asked.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| {
+            seen.set(seen.get() + 1);
+            Box::pin(std::future::ready(None))
+        }));
+        for ext in ["step", "igs", "obj", "glb", "usd", "3dm", "sdf"] {
+            h.app.status = None;
+            crate::toolbar::export(&mut h.app, ext);
+            h.frames(2);
+            assert_eq!(asked.get(), 0, "{ext}: no file asked for");
+            assert!(h.app.dialog.is_none(), "{ext}: no options asked for");
+            let said = h.app.status.clone().map(|(text, _, error)| (text, error));
+            assert_eq!(said, Some(("nothing to export: the design has no bodies".to_string(), true)), "{ext}");
+            let refused = h.app.session.execute("file.export", &json!({"path": h.dir.join(format!("empty.{ext}"))})).unwrap_err().to_string();
+            assert!(refused.contains("nothing to export: the design has no bodies"), "{ext}: {refused}");
+        }
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        crate::toolbar::export(&mut h.app, "step");
+        assert_eq!(asked.get(), 1, "with a body the file is asked for, as before");
     }
 
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
