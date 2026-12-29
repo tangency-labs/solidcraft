@@ -5,7 +5,7 @@
     "sketch.hint.project_to_surface.left_out_faces": "Projected {landed} curves; {count} miss every picked face and were left out: {curves}"
   },
   "ar": {
-    "sketch.hint.project_to_surface.add_faces": "يختار Shift مع النقر عدة وجوه",
+    "sketch.hint.project_to_surface.add_faces": "النقر مع Shift يختار عدة وجوه",
     "sketch.hint.project_to_surface.last_face": "إسقاط على سطح: تم اختيار {count} من المنحنيات و{faces} من الوجوه. انقر وجوهًا أخرى مع Shift (أو وجهًا مختارًا لإلغائه)، ثم انقر الوجه الأخير للإسقاط عليها كلها",
     "sketch.hint.project_to_surface.left_out_faces": "أُسقط {landed} من المنحنيات؛ {count} لا تقع على أي وجه مختار وتُركت: {curves}"
   },

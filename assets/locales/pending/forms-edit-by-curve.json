@@ -24,7 +24,7 @@
     "forms.edit_curve.on_curve": "وضع النقاط على المنحنى",
     "forms.edit_curve.open_chain": "سلسلة مفتوحة من {count} من النقاط",
     "forms.edit_curve.reset": "إعادة تعيين المنحنى",
-    "forms.edit_curve.select_chain": "حدّد حواف سلسلة واحدة للتعديل بمنحنى: حواف يتصل بعضها ببعض طرفًا بطرف دون تفرّع، مفتوحة أو مغلقة.",
+    "forms.edit_curve.select_chain": "حدّد حواف سلسلة واحدة لأمر «تعديل بمنحنى»: حواف يتصل بعضها ببعض طرفًا بطرف دون تفرّع، مفتوحة أو مغلقة.",
     "forms.edit_curve.title": "تعديل بمنحنى"
   },
   "de": {
