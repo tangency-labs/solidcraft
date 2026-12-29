@@ -5,6 +5,7 @@
 use cad_geom::det::DetMath;
 use cad_geom::loop_corner::{arc_between, circles_cross, moved_corner, opening_corner};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::ArcMap;
 use solidcraft_geom::prelude::*;
 
 pub use solidcore_ops::prism::symmetric_offset_probe_points;
@@ -536,6 +537,10 @@ pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
     let s = hi - lo;
     if !(s.x > 1e-6 && s.y > 1e-6 && s.z > 1e-6 && s.is_finite() && s.len() < 1e7) {
         return Err(KernelError::Invalid("box needs a positive size in x, y and z".into()));
+    }
+    // Within the kernel's tolerance (1e-5 mm) two opposite sides are one: no box is left.
+    if s.x.min(s.y).min(s.z) <= 1e-5 {
+        return Err(KernelError::Invalid("the box is too thin: each side must be longer than 0.00001 mm".into()));
     }
     let r = Region2 {
         outer: Loop2::polygon(&[Vec2::new(lo.x, lo.y), Vec2::new(hi.x, lo.y), Vec2::new(hi.x, hi.y), Vec2::new(lo.x, hi.y)]),
@@ -1704,7 +1709,97 @@ fn smlib_loft_regions_by(
     }
 }
 
+/// The order a loft's closed sections are taken in, and which of them share a plane.
+struct LoftOrder {
+    /// The last section given comes first.
+    reversed: bool,
+    /// The first two neighbours in one plane, by the place of the first.
+    level: Option<usize>,
+    /// All of them are in one plane.
+    all_level: bool,
+}
+
+/// Whether a solid loft takes its `sections` last first ([`loft_order`]). Two neighbours in one
+/// plane span no volume between them: a loft through them used to build a flat, zero-volume body
+/// and report success, and is refused.
 pub(crate) fn loft_reversed(sections: &[(Plane, Loop2)]) -> Result<bool> {
+    let order = loft_order(sections)?;
+    match order.level {
+        Some(i) => Err(KernelError::Invalid(format!("loft sections {} and {} lie in the same plane (no volume between them)", i + 1, i + 2))),
+        None => Ok(order.reversed),
+    }
+}
+
+/// [`loft_reversed`] of a sheet loft with free ends and no rails (#33031): sections all in one
+/// plane ([`all_in_one_plane`]) bound a ring, where nothing says which comes first but the order
+/// given. The matcher winds each section as the one before by the step between them, which says
+/// nothing there, so the `sections` are given in the first one's axes, the same curves piece for
+/// piece. Two neighbours in one plane with another section off it are refused, as for a solid.
+fn sheet_loft_reversed(sections: &mut [(Plane, Loop2)]) -> Result<bool> {
+    if !all_in_one_plane(sections) {
+        return loft_reversed(sections);
+    }
+    if let Some(((first, _), rest)) = sections.split_first_mut() {
+        for (plane, l) in rest {
+            let to = Plane { origin: plane.origin, x: first.x, y: first.y };
+            *l = placed_in(l, plane, &to);
+            *plane = to;
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a loft takes its closed `sections` last first. With `ring` (a sheet with free ends and no
+/// rails, [`crate::loft_shape::makes_ring`]) sections all in one plane are taken as given, once each
+/// is known to lie inside the next or to hold it ([`refuse_unless_nested`], [`sheet_loft_reversed`]);
+/// else two neighbours in one plane are refused ([`loft_reversed`]). What the loft is built by, and
+/// what its handles are shown by.
+pub(crate) fn closed_loft_reversed(sections: &mut [(Plane, Loop2)], ring: bool) -> Result<bool> {
+    if !ring {
+        return loft_reversed(sections);
+    }
+    refuse_unless_nested(sections)?;
+    sheet_loft_reversed(sections)
+}
+
+/// The loop `l` drawn on `own`, in the coordinates of `to`, the same plane.
+fn placed_in(l: &Loop2, own: &Plane, to: &Plane) -> Loop2 {
+    let place = |p: Vec2| to.to_local(own.to_world(p));
+    let arcs = ArcMap::rigid(place);
+    Loop2 { segs: l.segs.iter().map(|s| s.mapped(place, arcs)).collect() }
+}
+
+/// How far apart (mm) the outlines of a sheet loft in one plane must be: what a 3D sketch's loops
+/// are flat to and its curves meet to. Nearer, they touch.
+const RING_GAP: f64 = 1e-5;
+
+/// Refuses closed sections of a sheet loft that all lie in one plane (#33031; a 3D section's its
+/// mean plane) unless each lies strictly inside the next, or each holds the next
+/// ([`solidcore_ops::prism::loop_nesting`]). The rings between nested outlines lie side by side,
+/// so a sheet can cover them once; between outlines that cross, touch, lie beside each other or
+/// grow and then shrink it lies over itself or has no width somewhere.
+fn refuse_unless_nested(sections: &[(Plane, Loop2)]) -> Result<()> {
+    use solidcore_ops::prism::Nesting;
+    let Some((first, _)) = sections.first().filter(|_| all_in_one_plane(sections)) else { return Ok(()) };
+    let loops: Vec<Loop2> = sections.iter().map(|(plane, l)| placed_in(l, plane, first)).collect();
+    let refused = |why: String| {
+        KernelError::Invalid(format!("the closed loft sections lie in one plane, so each must lie inside the next, or each hold the next: {why}"))
+    };
+    match solidcore_ops::prism::loop_nesting(&loops, RING_GAP) {
+        Some(Nesting::Nested) => Ok(()),
+        Some(Nesting::Meets(i)) => Err(refused(format!("sections {} and {} cross, touch or lie beside each other", i + 1, i + 2))),
+        Some(Nesting::InsideBoth(i)) => Err(refused(format!("section {} lies inside both section {i} and section {}", i + 1, i + 2))),
+        Some(Nesting::HoldsBoth(i)) => Err(refused(format!("sections {i} and {} both lie inside section {}", i + 2, i + 1))),
+        None => Err(refused("it could not be decided whether they do".into())),
+    }
+}
+
+/// Whether a loft's closed sections all lie in one plane, a 3D section's its mean plane.
+pub(crate) fn all_in_one_plane(sections: &[(Plane, Loop2)]) -> bool {
+    loft_order(sections).is_ok_and(|order| order.all_level)
+}
+
+fn loft_order(sections: &[(Plane, Loop2)]) -> Result<LoftOrder> {
     if sections.len() < 2 || sections.len() > 50 {
         return Err(KernelError::Invalid("a loft needs 2…50 sections".into()));
     }
@@ -1718,22 +1813,18 @@ pub(crate) fn loft_reversed(sections: &[(Plane, Loop2)]) -> Result<bool> {
     // loft touches the body along an edge: an internal panic, or "shell not oriented and
     // closed").
     let centre = |(p, l): &(Plane, Loop2)| p.to_world(l.centroid());
-    // Two consecutive sections in one plane span no volume between them: a loft through them
-    // used to build a flat, zero-volume body and report success.
-    for (i, w) in sections.windows(2).enumerate() {
-        let (a, b) = (&w[0], &w[1]);
+    let in_one_plane = |a: &(Plane, Loop2), b: &(Plane, Loop2)| {
         let n = a.0.normal();
         let size = (centre(a) - a.0.origin).len().max((centre(b) - b.0.origin).len()).max(1.0);
         let parallel = n.cross(b.0.normal()).len() < 1e-9;
         let in_plane = (centre(b) - centre(a)).dot(n).abs() < 1e-9 * size;
-        if parallel && in_plane {
-            return Err(KernelError::Invalid(format!("loft sections {} and {} lie in the same plane (no volume between them)", i + 1, i + 2)));
-        }
-    }
+        parallel && in_plane
+    };
+    let level: Vec<bool> = sections.windows(2).map(|w| matches!(w, [a, b] if in_one_plane(a, b))).collect();
     let (Some(first), Some(last)) = (sections.first(), sections.last()) else { return Err(KernelError::Invalid("no sections".into())) };
     let step = centre(last) - centre(first);
     let big = [step.x, step.y, step.z].into_iter().max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
-    Ok(big < 0.0)
+    Ok(LoftOrder { reversed: big < 0.0, level: level.iter().position(|l| *l), all_level: level.iter().all(|l| *l) })
 }
 
 /// The loft's sections as the walls are built through them: in canonical order (`reversed`
@@ -1870,8 +1961,8 @@ fn loft_numbered_loops_by(sections: &[(Plane, NumberedLoop)], reversed: bool, re
 /// loop that is not a full circle by splitting its longest segment in half until it has them,
 /// a full circle at the directions of the section before it), each wound as the section before it
 /// about the normal they share, and the numbering turned once to start where every vertex lines
-/// up best with the one of the same number in the section before it. The first section is
-/// matched to the one with the most segments.
+/// up best with the one of the same number in the section before it, the two planes laid over each
+/// other. The first section is matched to the one with the most segments.
 pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Result<Vec<(Plane, NumberedLoop)>> {
     let n = ordered.iter().map(|(_, l)| l.lp.segs.len()).max().unwrap_or(0);
     if n == 0 || n > MAX_SEGS {
@@ -1884,8 +1975,11 @@ pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Resul
     };
     let first_normal = ordered.first().map(|(p, _)| p.normal()).ok_or_else(|| KernelError::Invalid("no sections".into()))?;
     // What each section is matched to: the normal the windings share, and the corners' directions
-    // from the centre (the lead's for the first section, then the section before).
-    let (mut normal, mut dirs) = (first_normal, corners(&lead.0, &lead.1.oriented(lead.0.normal().dot(first_normal) < 0.0)).1);
+    // from the centre (the lead's for the first section, then the section before) with the normal
+    // of the plane they lie in, from which they are turned onto the section's own.
+    let lead_back = lead.0.normal().dot(first_normal) < 0.0;
+    let (mut normal, mut dirs) = (first_normal, corners(&lead.0, &lead.1.oriented(lead_back)).1);
+    let mut dirs_normal = if lead_back { lead.0.normal() * -1.0 } else { lead.0.normal() };
     // The share of the lead's perimeter before each of its vertices: where a circle section
     // breaks when the matched directions do not go round in order.
     let lead_len: f64 = lead.1.lp.segs.iter().map(Seg2::length).sum();
@@ -1907,7 +2001,15 @@ pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Resul
         let back =
             before.is_some_and(|c: Vec3| solidcore_ops::sweep::loft_section_faces_back(normal.into(), c.into(), p.normal().into(), centre.into()));
         before = Some(centre);
-        let local: Vec<Vec2> = dirs.iter().map(|d| Vec2::new(d.dot(p.x), d.dot(p.y))).collect();
+        let own_normal = if back { p.normal() * -1.0 } else { p.normal() };
+        let turned: Vec<[f64; 3]> = dirs.iter().map(|d| (*d).into()).collect();
+        let local: Vec<Vec2> = solidcore_ops::sweep::loft_directions_turned(&turned, dirs_normal.into(), own_normal.into())
+            .into_iter()
+            .map(|d| {
+                let d = Vec3::from(d);
+                Vec2::new(d.dot(p.x), d.dot(p.y))
+            })
+            .collect();
         // Break angles: the matched corners seen in this plane. A re-split circle runs counter-
         // clockwise in its plane; wound the other way when the plane faces back.
         let angles: Vec<f64> = local.iter().map(|d| d.angle()).collect();
@@ -1922,7 +2024,7 @@ pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Resul
         if let Some(k) = (0..m).min_by(|a, b| fit(*b).total_cmp(&fit(*a))) {
             r.rotate_left(k);
         }
-        normal = if back { p.normal() * -1.0 } else { p.normal() };
+        (normal, dirs_normal) = (own_normal, own_normal);
         dirs = corners(p, &r).1;
         out.push((*p, r));
     }

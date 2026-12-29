@@ -57,7 +57,8 @@ impl Modelling for Solidcore {
     }
 
     fn boolean(&self, a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        crate::ops::boolean(a, b, op)
+        // (the user's own; those of the rounds and the other operations are their own steps)
+        solidcore_ops::session::combining(|| crate::ops::boolean(a, b, op))
     }
 
     fn fillet(&self, body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Body> {

@@ -1,1 +1,0 @@
-offset: A face move that makes a round again leaves the faces the round carries on their own tolerance; one could take the round's, four times wider.
