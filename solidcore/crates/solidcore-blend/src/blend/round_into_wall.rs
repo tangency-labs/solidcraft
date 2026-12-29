@@ -229,12 +229,31 @@ pub const LEANS: f64 = 1e-6;
 /// will do; another opening nearer than this is not told apart.
 pub const BESIDE: f64 = 0.125;
 
+/// How far [`WallColumn::moved_out`] moves the outline, in blend sizes: a corner of it within the
+/// blend's width (one size) comes clear of the blend whichever way that lies.
+const CLEAR_OF_THE_BLEND: f64 = 1.5;
+
 impl WallColumn {
     /// The column with its nearer outline ([`Self::beside`]), where it has one.
     pub fn drawn_in(&self) -> Option<WallColumn> {
         self.beside.map(|box_corners| WallColumn {
             box_corners,
             beside: None,
+            ..self.clone()
+        })
+    }
+
+    /// The column with its outline moved out on every side, clear of a blend of `size`
+    /// ([`CLEAR_OF_THE_BLEND`]). `None` where the outline has a side of no length.
+    pub fn moved_out(&self, size: f64) -> Option<WallColumn> {
+        let [c0, c1, c2, c3] = self.box_corners;
+        let (Ok(x), Ok(y)) = ((c1 - c0).unitize(), (c3 - c0).unitize()) else {
+            return None;
+        };
+        let by = CLEAR_OF_THE_BLEND * size;
+        let (x, y) = (x * by, y * by);
+        Some(WallColumn {
+            box_corners: [c0 - x - y, c1 + x - y, c2 + x + y, c3 - x + y],
             ..self.clone()
         })
     }

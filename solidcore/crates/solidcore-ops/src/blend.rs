@@ -8510,7 +8510,7 @@ fn crossing_in_turns(
             strips: 0,
             measured: false,
             tag: PICKED_ID,
-            alone: false,
+            alone: OnItsOwn::No,
             later_contact: LaterContact::Allow,
         };
         let built = match in_turns(&snapshot, turned, &sequence) {
@@ -8642,7 +8642,7 @@ fn sides_in_turns(
         strips: 0,
         measured: false,
         tag: SIDE_PICKED_ID,
-        alone,
+        alone: if alone { OnItsOwn::Yes } else { OnItsOwn::No },
         later_contact: if sides == [Side::Concave, Side::Convex] {
             LaterContact::KeepApart
         } else {
@@ -9369,7 +9369,7 @@ fn pinched_wall_in_turns(
             strips: 0,
             measured: false,
             tag: PICKED_ID,
-            alone: false,
+            alone: OnItsOwn::No,
             later_contact: LaterContact::Allow,
         };
         if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
@@ -9552,7 +9552,7 @@ fn turned_over_in_turns(
         strips: 0,
         measured: false,
         tag: PICKED_ID,
-        alone: false,
+        alone: OnItsOwn::No,
         later_contact: LaterContact::Allow,
     };
     let mut refused = None;
@@ -9680,7 +9680,7 @@ fn sides_turned_over_in_turns(
         strips: 0,
         measured: false,
         tag: PICKED_ID,
-        alone: false,
+        alone: OnItsOwn::No,
         later_contact: LaterContact::Allow,
     };
     let mut refused = None;
@@ -9712,6 +9712,19 @@ enum LaterContact {
     KeepApart,
 }
 
+/// Whether each of [`Turned`]'s turns is a blend of its own ([`Turned::alone`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnItsOwn {
+    /// The turns are parts of one blend.
+    No,
+    /// Each is a blend of its own.
+    Yes,
+    /// And each whose edges run into walls that lean is run on under them, or is not built
+    /// ([`round_into_wall::blend_under_walls`], [`walls_apart`]): the blend of the edges alone may
+    /// end square to them, short of the walls.
+    UnderWalls,
+}
+
 /// What [`in_turns`] builds: each asked edge's place in the body's native edge list and its
 /// turn, and how every turn builds the asked edges it takes.
 #[derive(Clone, Copy)]
@@ -9737,7 +9750,7 @@ struct Turned<'a> {
     /// `body`'s: none that an earlier turn joined to one of them for a while (the next window's
     /// top), and it is refused where an earlier blend took part of one (two edges with less
     /// than the blend's size of wall between them).
-    alone: bool,
+    alone: OnItsOwn,
     /// Whether a later turn's non-planar round faces must stay apart from earlier turns'
     /// non-planar round faces ([`LaterContact`]).
     later_contact: LaterContact,
@@ -9911,6 +9924,8 @@ fn in_turns_noting(
         alone,
         later_contact,
     } = turned;
+    let under_walls = alone == OnItsOwn::UnderWalls;
+    let alone = alone != OnItsOwn::No;
     let (out, seen) = body.copy_counted()?;
     let mut ends_of = Vec::new();
     with_body("blend_in_turns", &out, |_, b| {
@@ -10097,20 +10112,38 @@ fn in_turns_noting(
                 edge_turns: _,
                 options,
                 split,
-            } => blend_impl_in(
-                &out,
-                None,
-                kind,
-                &at,
-                &sizes,
-                &turns_for_at,
-                &[],
-                Corners::Filled,
-                options,
-                if alone { InTurn::No } else { InTurn::Yes },
-                split,
-            )
-            .map(|made| made.made),
+            } => {
+                let alone = |on: &Body| {
+                    blend_impl_in(
+                        on,
+                        None,
+                        kind,
+                        &at,
+                        &sizes,
+                        &turns_for_at,
+                        &[],
+                        Corners::Filled,
+                        options,
+                        if alone { InTurn::No } else { InTurn::Yes },
+                        split,
+                    )
+                    .map(|made| made.made)
+                };
+                if under_walls {
+                    let untouched = out.copy()?;
+                    match round_into_wall::blend_under_walls(
+                        &out, kind, &at, &sizes, options, split,
+                    )? {
+                        // only of a size that builds alone: a larger one is refused there
+                        round_into_wall::UnderWalls::Made(made) => alone(&untouched).map(|_| made),
+                        // built alone it would end short of the walls, with no word of it
+                        round_into_wall::UnderWalls::NotBuilt => return Ok(None),
+                        round_into_wall::UnderWalls::NoneLean => alone(&out),
+                    }
+                } else {
+                    alone(&out)
+                }
+            }
         };
         let made = match turn {
             Ok(made) => made,
@@ -10328,7 +10361,7 @@ fn full_round_in_turns(
         strips: 0,
         measured: false,
         tag: PICKED_ID,
-        alone: false,
+        alone: OnItsOwn::No,
         later_contact: LaterContact::Allow,
     };
     match in_turns(body, turned, &[0, 1]) {
@@ -10369,8 +10402,8 @@ fn square_walls(
         order,
         edges,
         each,
-        edge_turns,
         split,
+        ..
     } = asked;
     let blended = |made| Blended {
         dropped: vec![false; edges.len()],
@@ -10424,6 +10457,59 @@ fn square_walls(
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
     };
+    if let Some(built) = run_by_run(body, asked, kind, options, &places, &run_of, false)? {
+        return Ok(Some(built));
+    }
+    if or_together {
+        return together();
+    }
+    Ok(None)
+}
+
+/// The blend `kind` of `asked` beside walls its edges run into, built a run of joined edges at a
+/// time as [`square_walls`] builds them. `body` takes the result. `None`, `body` untouched, where
+/// all are one run, a run is refused both ways or part of an edge is still sharp.
+///
+/// # Errors
+/// As [`square_walls`].
+fn walls_apart(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let Some(places) = native_places(body, asked.order, asked.edges)? else {
+        return Ok(None);
+    };
+    let Some(run_of) = round_into_wall::separate_runs(body, &places)? else {
+        return Ok(None);
+    };
+    run_by_run(body, asked, kind, options, &places, &run_of, true)
+}
+
+/// The blend `kind` of `asked`, its edges at `places` of `body`'s own edge list, each run of
+/// `run_of` as a blend of its own on what the ones before it left: in the body's own edge order,
+/// whatever order they were picked in, else the other way round. `none_sharp`: a result
+/// with part of an edge still sharp is none ([`round_into_wall::left_sharp_at`]). `body`
+/// takes the result. `None`, `body` untouched, where a run is refused both ways.
+///
+/// # Errors
+/// As [`square_walls`].
+fn run_by_run(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+    places: &[usize],
+    run_of: &[usize],
+    none_sharp: bool,
+) -> Result<Option<Blended>> {
+    let Asked {
+        each,
+        edge_turns,
+        split,
+        ..
+    } = asked;
     let mut by_place: Vec<(usize, usize)> =
         places.iter().copied().zip(run_of.iter().copied()).collect();
     by_place.sort_unstable();
@@ -10435,7 +10521,7 @@ fn square_walls(
     }
     let turn_of: Vec<Option<usize>> = run_of.iter().copied().map(Some).collect();
     let turned = Turned {
-        places: &places,
+        places,
         turn_of: &turn_of,
         build: TurnBuild::Blend {
             kind,
@@ -10449,20 +10535,28 @@ fn square_walls(
         strips: 0,
         measured: false,
         tag: PICKED_ID,
-        alone: true,
+        alone: if none_sharp {
+            OnItsOwn::UnderWalls
+        } else {
+            OnItsOwn::Yes
+        },
         later_contact: LaterContact::Allow,
     };
     let backwards: Vec<usize> = sequence.iter().rev().copied().collect();
     for sequence in [sequence, backwards] {
         if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
+            if none_sharp && round_into_wall::left_sharp_at(body, places, &out)? {
+                continue;
+            }
             if !body.take_from_unchanged(&out, seen) {
                 return Err(Error::ChangedMeanwhile);
             }
-            return Ok(Some(blended(made)));
+            return Ok(Some(Blended {
+                dropped: vec![false; run_of.len()],
+                holes: Vec::new(),
+                made,
+            }));
         }
-    }
-    if or_together {
-        return together();
     }
     Ok(None)
 }
@@ -13884,7 +13978,7 @@ fn strips_then_the_rest(
         strips: pairs.len(),
         measured,
         tag: PICKED_ID,
-        alone: false,
+        alone: OnItsOwn::No,
         later_contact: LaterContact::Allow,
     };
     let sequence: Vec<usize> = (0..turns).collect();
@@ -14024,7 +14118,7 @@ fn strips_without_their_ends(
         strips,
         measured: false,
         tag: PICKED_ID,
-        alone: false,
+        alone: OnItsOwn::No,
         later_contact: LaterContact::Allow,
     };
     let sequence: Vec<usize> = (0..=strips).collect();

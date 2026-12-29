@@ -9364,6 +9364,241 @@ fn assert_taken_in_either_order(
     }
 }
 
+/// A tube standing on z = -10 (`height` tall, its outer and inner radius `tube`) with a window cut
+/// into its wall at x < 0 whose walls lean inward by `lean` degrees: the outline `window` at
+/// z = 0, narrowing up to its ceiling at z = `ceiling`.
+fn tube_with_leaning_window(
+    tube: [f64; 2],
+    height: f64,
+    window: [[f64; 2]; 4],
+    ceiling: f64,
+    lean: f64,
+) -> Body {
+    let [outer, inner] = tube;
+    let solid = make_cylinder([0.0, 0.0, -10.0], outer, height).unwrap();
+    let hollow = make_cylinder([0.0, 0.0, -11.0], inner, height + 2.0).unwrap();
+    let ring = boolean(solid, hollow, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let outline: Vec<Curve> = window
+        .iter()
+        .zip(window.iter().cycle().skip(1))
+        .map(|(a, b)| Curve::Line {
+            start: [a[0], a[1], 0.0],
+            end: [b[0], b[1], 0.0],
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let corner = DraftCorner::default();
+    let cutter = extrude(&outline, up, ceiling, lean.to_radians(), corner, true).unwrap();
+    boolean(ring, cutter, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// `body` and a block on the other side of the axis from the window (`corner`, `size`, the
+/// opening `hole` cut through it), joined to it by a bar at the bottom.
+fn beside_a_block(
+    body: Body,
+    block: [[f64; 3]; 2],
+    hole: [[f64; 3]; 2],
+    bar: [[f64; 3]; 2],
+) -> Body {
+    let [solid, hole, bar] = [block, hole, bar].map(|[at, size]| make_box(at, size).unwrap());
+    let block = boolean(solid, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let joined = boolean(body, bar, BooleanOp::Union).unwrap().unwrap();
+    boolean(joined, block, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// Both edges of `picks` blended in one feature: none of either is left sharp, and they take
+/// `expected`, whichever is picked first.
+fn assert_neither_left_sharp(
+    body: &Body,
+    picks: [[f64; 3]; 2],
+    kind: Blend,
+    size: f64,
+    expected: f64,
+) {
+    use solidcore::blend::round_into_wall::{any_on_an_edge, picked_points};
+    let (k, before) = common::kernel_copy(body);
+    let edges: Vec<_> = picks
+        .iter()
+        .map(|&m| before.edge_list()[edge_at(body, m)])
+        .collect();
+    let points = picked_points(&k, &before, &edges, &[]).unwrap();
+    for picks in [picks, [picks[1], picks[0]]] {
+        let what = format!("{kind:?} {size}, {picks:?}");
+        let b = body.copy().unwrap();
+        let removed = window_blends_removed(&b, &picks, kind, size, true, &what)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let (k, after) = common::kernel_copy(&b);
+        assert!(
+            !any_on_an_edge(&k, &after, &points, 1e-5).unwrap(),
+            "{what}: a picked edge is still there; removed {removed}, expected {expected}"
+        );
+        assert!(
+            (removed - expected).abs() < 2e-3,
+            "{what}: removed {removed}, expected {expected}"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#43620: the outer top edge of a window whose walls lean, blended in one
+/// feature with an edge that does not touch it. The walls given back after the blend reach past
+/// the window, and brought the other edge back sharp, or the material under it, without a word;
+/// each run of joined edges is now a blend of its own.
+///
+/// What the window's edge takes: at the radius `rho = R - u` the section's height
+/// (`r - sqrt(r^2 - (r - u)^2)` for a round, `d - u` for a chamfer) over the arc of that circle
+/// inside the window's outline moved in by `tan(lean)` for each mm above z = 0, by quadrature
+/// apart from the kernel: 20.342049, 1.564971 and 323.7120 for this and the next two. A straight
+/// edge of length l between square ends takes `(1 - pi / 4) r^2 l`.
+#[test]
+fn a_leaning_window_s_round_leaves_a_far_window_s_edge_rounded() {
+    fixes();
+    let r = 8.184;
+    let outline = [
+        [-31.5, -5.9],
+        [-21.21, -4.5623],
+        [-21.21, 1.0377],
+        [-31.5, -0.3],
+    ];
+    let body = beside_a_block(
+        tube_with_leaning_window([25.5, 21.5], 33.0, outline, 8.0, 10.0),
+        [[35.5, -20.0, -10.0], [18.54, 40.0, 33.0]],
+        [[33.5, -6.17, 0.0], [22.54, 12.34, 8.0]],
+        [[23.9, -3.0, -9.0], [20.87, 6.0, 3.0]],
+    );
+    let picks = [
+        [-25.395_052_164_7, -2.311_130_795_0, 8.0],
+        [54.04, 0.0, 8.0],
+    ];
+    let expected = 20.342_049 + (1.0 - PI / 4.0) * r * r * 12.34;
+    assert_neither_left_sharp(&body, picks, Blend::Round, r, expected);
+}
+
+/// As [`a_leaning_window_s_round_leaves_a_far_window_s_edge_rounded`], with the tube's own rim 15
+/// above the window, whose chamfer takes the wall's whole width: `2 pi (12 - u) (d - u)` over u
+/// from 0 to 2, `2 pi (24 d - 24 - 2 d + 8 / 3)`.
+#[test]
+fn a_leaning_window_s_chamfer_leaves_the_tube_s_rim_chamfered() {
+    fixes();
+    let d = 4.778;
+    let outline = [[-18.0, 0.55], [-9.89, 0.55], [-9.89, 3.05], [-18.0, 3.05]];
+    let body = tube_with_leaning_window([12.0, 10.0], 35.0, outline, 10.0, 5.0);
+    let picks = [
+        [-11.864_292_477_9, 1.799_601_066_6, 10.0],
+        [-12.0, 0.0, 25.0],
+    ];
+    let expected = 1.564_971 + 2.0 * PI * (22.0 * d - 24.0 + 8.0 / 3.0);
+    assert_neither_left_sharp(&body, picks, Blend::Chamfer, d, expected);
+}
+
+/// As [`a_leaning_window_s_round_leaves_a_far_window_s_edge_rounded`], with a straight outer edge
+/// of the block 140 away, 40 long.
+#[test]
+fn a_leaning_window_s_round_leaves_a_far_straight_edge_rounded() {
+    fixes();
+    let r = 11.156;
+    let outline = [
+        [-66.0, -11.95],
+        [-56.07, -12.1486],
+        [-56.07, 9.7654],
+        [-66.0, 11.95],
+    ];
+    let body = beside_a_block(
+        tube_with_leaning_window([60.0, 55.0], 35.0, outline, 10.0, 5.0),
+        [[70.0, -20.0, -10.0], [15.08, 40.0, 35.0]],
+        [[68.0, -7.27, 0.0], [19.08, 14.54, 10.0]],
+        [[58.0, -3.0, -9.0], [19.54, 6.0, 3.0]],
+    );
+    let picks = [
+        [-59.994_151_440_6, -0.837_730_820_3, 10.0],
+        [85.08, 0.0, 25.0],
+    ];
+    let expected = 323.712_0 + (1.0 - PI / 4.0) * r * r * 40.0;
+    assert_neither_left_sharp(&body, picks, Blend::Round, r, expected);
+}
+
+/// A leaning window's top and bottom edges in one feature: the bottom one, whose walls lean away
+/// below it, is run on under them like the top one, though its blend builds without that, short of
+/// the walls. By hand, as in [`a_leaning_window_s_round_leaves_a_far_window_s_edge_rounded`]:
+/// 27.676178 at the top; at the bottom the outline moves out by `tan(lean)` for each mm below
+/// z = 0, 31.115031 (built alone it stops at 30.725815).
+#[test]
+fn a_leaning_window_s_top_and_bottom_chamfers_both_end_on_its_walls() {
+    fixes();
+    let outline = [
+        [-51.5, -2.38],
+        [-41.0, -2.38],
+        [-41.0, 17.37],
+        [-51.5, 17.37],
+    ];
+    let body = tube_with_leaning_window([45.5, 42.5], 40.0, outline, 15.0, 3.0);
+    let on_rim = |y: f64, z: f64| [-(45.5_f64 * 45.5 - y * y).sqrt(), y, z];
+    let picks = [on_rim(7.5, 15.0), on_rim(7.5, 0.0)];
+    let expected = 27.676_178 + 31.115_031;
+    assert_neither_left_sharp(&body, picks, Blend::Chamfer, 1.758, expected);
+}
+
+/// A leaning window's top and bottom edges where the bottom one's blend is not built run on under
+/// its walls. Built alone it would stop 0.496 short of them (28.733518, by hand 29.229781), so the
+/// feature is left to the ways before it, whose refusal stands.
+#[test]
+fn a_leaning_window_s_blend_short_of_its_walls_stays_refused() {
+    fixes();
+    let outline = [
+        [-51.5, -1.43],
+        [-40.24, -1.43],
+        [-40.24, 17.99],
+        [-51.5, 17.99],
+    ];
+    let body = tube_with_leaning_window([45.5, 42.5], 40.0, outline, 15.0, 4.0);
+    let on_rim = |y: f64, z: f64| [-(45.5_f64 * 45.5 - y * y).sqrt(), y, z];
+    let picks = [on_rim(8.28, 15.0), on_rim(8.28, 0.0)];
+    for picks in [picks, [picks[1], picks[0]]] {
+        let b = body.copy().unwrap();
+        let built = window_blends_removed(&b, &picks, Blend::Chamfer, 1.709, true, "refused");
+        assert!(built.is_err(), "{picks:?}: {built:?}, by hand 54.733980");
+    }
+}
+
+/// A chamfer of 10.446 on both edges of a leaning window, 10 above the tube's end: each edge alone
+/// is refused at that size, and so are the two together.
+#[test]
+fn a_leaning_window_s_edges_too_large_alone_stay_refused_together() {
+    fixes();
+    let outline = [[-18.0, -1.0], [-6.97, 1.206], [-6.97, 5.412], [-18.0, 1.0]];
+    let body = tube_with_leaning_window([12.0, 7.0], 35.0, outline, 10.0, -8.0);
+    let on_rim = |y: f64, z: f64| [-(144.0 - y * y).sqrt(), y, z];
+    let (top, bottom) = (on_rim(2.197, 10.0), on_rim(1.934, 0.0));
+    for picks in [&[top][..], &[bottom], &[top, bottom], &[bottom, top]] {
+        let b = body.copy().unwrap();
+        let built = window_blends_removed(&b, picks, Blend::Chamfer, 10.446, true, "too large");
+        assert!(built.is_err(), "{picks:?}: {built:?}");
+    }
+}
+
+/// The same where the ways before it build: their body stays, though part of both edges is still
+/// sharp on it (15.006033 taken, by hand 24.745719; tangency-labs/solidcraft#43620).
+#[test]
+fn a_leaning_window_s_blend_short_of_its_walls_stays_as_it_was_built() {
+    fixes();
+    let outline = [
+        [-51.5, -2.13],
+        [-41.08, -2.13],
+        [-41.08, 18.3],
+        [-51.5, 18.3],
+    ];
+    let body = tube_with_leaning_window([45.5, 42.5], 40.0, outline, 15.0, 3.0);
+    let on_rim = |y: f64, z: f64| [-(45.5_f64 * 45.5 - y * y).sqrt(), y, z];
+    let picks = [on_rim(8.0, 15.0), on_rim(8.0, 0.0)];
+    for picks in [picks, [picks[1], picks[0]]] {
+        let b = body.copy().unwrap();
+        let removed = window_blends_removed(&b, &picks, Blend::Round, 1.714, true, "as before")
+            .unwrap_or_else(|e| panic!("{picks:?}: {e:?}"));
+        assert!((removed - 15.006_033).abs() < 2e-3, "{picks:?}: {removed}");
+    }
+}
+
 /// A window whose outer top edge is straight in one half and round in the other, on one ceiling,
 /// both picked: a blend that stays on the ceiling takes half of the flat wall's and, over the
 /// round half, `asin(15 / rho)` at `rho = 100 + u`. A round past the corner cut on the straight
