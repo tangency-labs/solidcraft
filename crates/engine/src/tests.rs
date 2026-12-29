@@ -2338,7 +2338,8 @@ fn a_cup_shelled_loose_round_an_edited_pocket_floor_measures_and_takes_a_cut() {
 /// #29302, the issue's plate: a 20 × 20 × 2 plate with a 2 × 2 × 6 post joined at z 1, cut through
 /// the post by a slab at z 2.5 to 3. The plate's piece (800 + 2 × 2 × 0.5 = 802 mm³) keeps the
 /// name, not the post's top (2 × 2 × 4 = 16 mm³), and the reply and the timeline say so in that
-/// order. The cut saves which piece it gave the name to.
+/// order. The cut saves which piece it gave the name to: by the face it cut on it, and by a face of
+/// the plate only that piece holds (#43524).
 #[test]
 fn the_largest_piece_of_a_cut_body_keeps_its_name() {
     let mut s = Session::default();
@@ -2361,12 +2362,12 @@ fn the_largest_piece_of_a_cut_body_keeps_its_name() {
     let at = |what: &str| said.find(what).unwrap_or(usize::MAX);
     assert!(at("`Plate` (802 mm³)") < at("`Plate (1)`") && at("`Plate (1)`") < usize::MAX, "{said:?}");
     let saved = s.doc.features.iter().find(|f| f.name == "Slab").and_then(|f| f.name_kept_by.clone());
-    assert_eq!(saved.map(|k| k.len()), Some(1), "the cut saves the piece that kept the name");
+    assert_eq!(saved.map(|k| k.len()), Some(2), "the cut saves the piece that kept the name");
 }
 
 /// #29302: a component copied with Paste New copies its cut with its record (#40688), so the copy's
 /// plate keeps its name on the same piece (802 mm³, the post's top 16 mm³ is the cut's), the
-/// largest, and its record names the copy's plate.
+/// largest, and its record names the copy's plate (twice: by the cut's face and the plate's, #43524).
 #[test]
 fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
     let mut s = Session::default();
@@ -2397,7 +2398,7 @@ fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
         assert!(kept.len() == 1 && (kept[0] - 802.0).abs() < 1e-6, "component {component}: {kept:?}");
         assert!(cut.len() == 1 && (cut[0] - 16.0).abs() < 1e-6, "component {component}: {cut:?}");
         let record: Vec<u64> = slab.name_kept_by.iter().flatten().map(|(id, _)| *id).collect();
-        assert_eq!(record, [plate.id], "component {component}");
+        assert_eq!(record, [plate.id, plate.id], "component {component}");
     }
 }
 
