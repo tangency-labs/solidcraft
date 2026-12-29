@@ -363,6 +363,53 @@ fn copies_of_a_copy_are_what_that_copy_is() {
     }
 }
 
+/// The copies of a grid keep their numbers when a count changes (#39109), so they are no longer counted in
+/// order: what repeats the grid still takes the material of the copy it repeats, made before the change or
+/// after it.
+#[test]
+fn copies_of_a_grid_whose_count_changed_are_what_the_grids_copies_are() {
+    let grid = json!({
+        "features": ["Other"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "dir2": [1, 0, 0], "count2": 2, "spacing2": 20, "name": "Grid"
+    });
+    let above = json!({"features": ["Grid"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 20, "name": "Above"});
+    for before in [true, false] {
+        for (painted, counts) in [(1, ["3", "2"]), (2, ["3", "4"]), (3, ["4", "3"]), (4, ["3", "2"])] {
+            let what = format!("copy {painted}, then {counts:?}, repeated before {before}");
+            let mut s = Session::default();
+            other(&mut s);
+            let id = run(&mut s, "solid.pattern.rectangular", grid.clone())["feature"].clone();
+            let copper = weighed(&mut s)[painted].0.clone();
+            run(&mut s, "material.assign", json!({"bodies": [copper], "material": "Copper"}));
+            if before {
+                run(&mut s, "solid.pattern.rectangular", above.clone());
+            }
+            for count in counts {
+                run(&mut s, "timeline.edit", json!({"feature": id, "set": {"pattern": {"count2": count}}}));
+            }
+            if !before {
+                run(&mut s, "solid.pattern.rectangular", above.clone());
+            }
+            let found = weighed(&mut s);
+            let state = s.model.state();
+            // Where each body stands in its layer, and which layer that is.
+            let mut layers = [Vec::new(), Vec::new()];
+            for (name, _, material, _) in &found {
+                let at = state.body(name).unwrap().body.exact_bounds().unwrap().center();
+                layers[usize::from(at.z > 10.0)].push(((at.x.round() as i64, at.y.round() as i64), material.clone()));
+            }
+            // The seed itself is not repeated, only the grid's copies are.
+            let seed = (63, 3);
+            let [mut below, mut above] = layers;
+            below.retain(|(at, _)| *at != seed);
+            above.retain(|(at, _)| *at != seed);
+            below.sort();
+            above.sort();
+            assert_eq!(below.iter().filter(|b| b.1 == "Copper").count(), 1, "{what}: {found:?}");
+            assert_eq!(above, below, "{what}: {found:?}");
+        }
+    }
+}
+
 /// A copy that was given the default material and no colour, beside a Steel and red first body, is pasted so.
 #[test]
 fn a_pasted_copy_keeps_the_default_material_of_its_original() {

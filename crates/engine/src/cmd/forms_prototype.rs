@@ -19,6 +19,7 @@ mod interpolate_tests;
 mod pipe;
 mod pull;
 mod refined_weld;
+mod revolve;
 mod weld_references;
 
 const CREATE: TypedContract<params::Create> = TypedContract::new();
@@ -55,6 +56,7 @@ const MATCH: TypedContract<params::Match> = TypedContract::new();
 const SURFACE: TypedContract<params::Surface> = TypedContract::new();
 const PIPE: TypedContract<params::Pipe> = TypedContract::new();
 const EXTRUDE: TypedContract<params::Extrude> = TypedContract::new();
+const REVOLVE: TypedContract<params::Revolve> = TypedContract::new();
 const BLEND_IMPORT: TypedContract<params::BlendImport> = TypedContract::new();
 const BLEND_EXPORT: TypedContract<params::BlendExport> = TypedContract::new();
 
@@ -81,6 +83,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.extrude","Form Extrude",crate::checked!("form.extrude",extrude::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&EXTRUDE).output(output_schema_for::<params::Reply>)
         .params("sketch and optional curves, or body and optional edges: one closed, flat profile of at most 128 curves that does not cross itself; distance?: mm along the normal of the profile's plane, either way (20); symmetric?: false; segments?: 3..256 around the profile (16); layers?: 1..64 along the distance (2), at most 1875 cage faces in all; corner_angle?: degrees, 1..180 (30), a sharper turn of the profile stays a sharp edge; caps?: true, close both ends. regenerate?: false, required to replace a sculpted cage."),
+    CommandSpec::new("form.revolve","Form Revolve",crate::checked!("form.revolve",revolve::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
+        .noundo().doc_only().contract(&REVOLVE).output(output_schema_for::<params::Reply>)
+        .params("sketch and optional curves, or body and optional edges: one open or closed profile of at most 128 curves in one half-plane beside the axis; axis: as solid.revolve takes it, a line of the profile's sketch (a construction line too), {sketch, curve}, x|y, X|Y|Z, a construction axis, {origin?, dir} or {edge|face: [x,y,z]}, in the sketch plane of a sketched profile, kept by the open Form when left out; angle?: degrees, 0.001..360 either way (360), positive towards the sketch normal's side as solid.revolve turns, right-handed about the axis for a profile of edges or 3D curves; symmetric?: false; segments?: 1..256 along the profile (16); around?: 1..256 around the axis (16), where the profile meets the axis raised to the next multiple of 8 for a full turn, and of 2 for each started quarter of a partial one, at most 1875 cage faces in all; corner_angle?: degrees, 1..180 (30), a sharper turn of the profile stays a sharp edge and a profile that leaves the axis at more makes a pointed tip; caps?: true, close a partial turn of a closed profile. regenerate?: false, required to replace a sculpted cage."),
     CommandSpec::new("form.surface","Form Surface",crate::checked!("form.surface",surface)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&SURFACE).output(output_schema_for::<params::Reply>)
         .params("body, face: existing CAD source; segments?: [U,V] (2,2); continuity?:0|1. Edit interior guide points while retaining the source rim; Finish replaces that face in its solid. A retained-repair tool preview requires reattach:{swap,reverse_u,reverse_v} and unchanged guide counts."),
@@ -292,8 +297,9 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; _] = [
+    let operations: &[Preview] = &[
         ("extrude", args.extrude.is_some(), extrude::create),
+        ("revolve", args.revolve.is_some(), revolve::create),
         ("pipe", args.pipe.is_some(), pipe::create),
         ("surface", args.surface.is_some(), if repairing_surface { surface_repair } else { surface }),
         ("matching", args.matching.is_some(), if repairing_match { matching_repair } else { matching }),
@@ -307,7 +313,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         ("unweld", args.unweld.is_some(), unweld),
         ("weld", args.weld.is_some(), weld),
     ];
-    let mut chosen = operations.into_iter().filter(|(_, present, _)| *present);
+    let mut chosen = operations.iter().copied().filter(|(_, present, _)| *present);
     let Some((key, _, handler)) = chosen.next() else {
         return Err(EngineError::Other("preview exactly one Form operation".into()));
     };
@@ -1014,7 +1020,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
             profile.transform_picks(&inverse);
         }
         if let Some(pipe) = &mut definition.pipe {
-            pipe.source.transform_picks(&inverse);
+            pipe.transform_picks(&inverse);
         }
     }
     let previous = form.editing_feature.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
@@ -1049,6 +1055,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         }
     }
     let parts = form.parts.clone();
+    let author = form.authoring_component;
     let imported_name = form.imported.as_ref().map(|i| i.object.clone());
     let consumed = form.consumed.clone();
     for (&id, saved) in &consumed {
@@ -1106,7 +1113,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         {
             named["name"] = json!(imported_name);
         }
-        super::features::add_feature(s, &named, kind)?
+        pipe::add_feature(s, &named, kind, author)?
     };
     let mut made = Vec::new();
     for part in parts.values() {
@@ -1116,7 +1123,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
             operation: crate::doc::Operation::NewBody,
             targets: Vec::new(),
         };
-        let child = super::features::add_feature(s, &json!({"name":part.name}), kind)?;
+        let child = pipe::add_feature(s, &json!({"name":part.name}), kind, author)?;
         made.push(child.get("feature").cloned().ok_or_else(|| EngineError::Other("new Form did not return its identity".into()))?);
     }
     if !made.is_empty() {
@@ -1560,14 +1567,15 @@ fn edit_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value> {
     let mut definition = definition.as_ref().clone();
     let mut pipe_segments = Vec::new();
     if let Some(pipe) = &definition.pipe {
-        let (state, _) = pipe::state(s, feature.component, Some(feature.id))?;
+        let (state, _, unframed) = pipe::state(s, feature.component, Some(feature.id))?;
+        let model = crate::doc::forms::SourceModel::new(&s.doc, feature.component, &state, &unframed);
         if pipe.follow_path {
-            let built = pipe.rebuild(&state)?;
+            let built = pipe.rebuild(&model)?;
             definition.cage = built.cage;
             pipe_segments = built.segments;
         } else {
             // Source annotations are optional for a retained sculpted cage.
-            pipe_segments = pipe.rebuild(&state).map(|built| built.segments).unwrap_or_default();
+            pipe_segments = pipe.rebuild(&model).map(|built| built.segments).unwrap_or_default();
         }
     }
     let saved = definition.clone();
@@ -1606,7 +1614,7 @@ fn edit_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value> {
         profile.transform_picks(&frame);
     }
     if let Some(pipe) = &mut definition.pipe {
-        pipe.source.transform_picks(&frame);
+        pipe.transform_picks(&frame);
     }
     let mut form = crate::forms_prototype::Form::from_definition(definition, levels, Some(feature.id))?;
     form.repair = repair_error.clone();
@@ -5089,6 +5097,28 @@ mod tests {
     }
 
     #[test]
+    fn form_revolve_refuses_to_replace_the_source_of_a_refined_weld_before_it_edits() {
+        let (mut s, [a, b]) = refined_weld_fixture(0.0);
+        // A profile before both Forms on the timeline, where the edited Form may follow it:
+        // a rectangle beside the world Y axis.
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Profile"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0":[10,0],"p1":[40,30]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("timeline.reorder", &json!({"feature":sketch,"position":0})).unwrap();
+        s.execute("form.refined_weld", &json!({"features":[a,b]})).unwrap();
+        let welded = s.doc.to_json();
+        s.execute("form.edit", &json!({"feature":a})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        for request in [json!({"sketch":sketch,"axis":"Y"}), json!({})] {
+            let error = s.execute("form.revolve", &request).unwrap_err().to_string();
+            assert!(error.contains("remove the refined Weld before replacing its Form source"), "{request}: {error}");
+            let form = s.forms_prototype.as_ref().unwrap();
+            assert_eq!((form.definition(), form.editing_feature, form.inspect()["undo"].as_u64()), (source.clone(), Some(a), Some(0)));
+        }
+        assert_eq!(s.doc.to_json(), welded);
+    }
+
+    #[test]
     fn saved_object_weld_cancel_preserves_incoming_links_and_finish_is_one_document_action() {
         let mut s = Session::default();
         s.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
@@ -5255,6 +5285,44 @@ mod tests {
         assert!(!body.is_surface() && body.validity().is_empty(), "{:?}", body.validity());
         let volume = solidcraft_kernel::measure(body).unwrap().volume;
         assert!((volume - 41402.495).abs() < 0.01, "{volume}");
+    }
+
+    /// #39109: a pattern keeps the places it had through a pattern deleted since. The deleted one's
+    /// id was the smallest free one, which Weld took for its check of the references to the Form it
+    /// uses up, so it refused over a pattern that has nothing to do with that Form.
+    #[test]
+    fn weld_leaves_the_places_a_pattern_had_through_a_deleted_one() {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.box", json!({"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0], "name": "Plate"})),
+            ("solid.cylinder", json!({"base": [15, 15, 6], "radius": 5, "height": 4, "operation": "cut", "name": "Pocket"})),
+            ("solid.pattern.rectangular", json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40, "name": "Row"})),
+            ("solid.pattern.rectangular", json!({"features": ["Pocket", "Row"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20, "name": "Rows"})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        let [row, rows] = ["Row", "Rows"].map(|name| s.doc.features.iter().find(|f| f.name == name).unwrap().id);
+        s.execute("timeline.edit", &json!({"feature": "Rows", "set": {"features": ["Pocket"]}})).unwrap();
+        s.execute("timeline.delete", &json!({"feature": "Row"})).unwrap();
+        assert_eq!((1..).find(|id| s.doc.feature(*id).is_none()), Some(row));
+        let places = s.doc.feature(rows).unwrap().copy_places.clone();
+        assert!(places.iter().flatten().any(|level| level.0.0 == row), "{places:?}");
+
+        s.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        let edges = seam(&s.forms_prototype.as_ref().unwrap().cage);
+        s.execute("form.prototype.unweld", &json!({"edges":edges})).unwrap();
+        let finished = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+        let first = finished["feature"].as_u64().unwrap();
+        let second = finished["parts"][0].as_u64().unwrap();
+        s.execute("form.edit", &json!({"feature":first})).unwrap();
+        let a = opening(&s.forms_prototype.as_ref().unwrap().cage);
+        let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(second).unwrap().kind else { panic!("expected donor Form") };
+        let b = opening(&definition.cage);
+        s.execute("form.prototype.weld", &json!({"other":{"kind":"feature","feature":second},"first_edge":a,"second_edge":b})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+        assert!(s.doc.feature(first).is_some() && s.doc.feature(second).is_none());
+        assert_eq!(s.doc.feature(rows).unwrap().copy_places, places);
+        assert!(s.model.result(rows).unwrap().error.is_none());
     }
     #[test]
     fn weld_refuses_to_merge_distinct_body_pattern_inputs() {
