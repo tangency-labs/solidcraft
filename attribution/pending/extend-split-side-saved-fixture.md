@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/extend-split-side-slanted-0.76.0.sc` | SolidCraft | made for the test, not from anyone's model: a flat 20 x 10 mm sheet whose lower side is two lines in a row, one of them extended by 3 mm, saved by SolidCraft 0.76.0 | MIT OR Apache-2.0 |
