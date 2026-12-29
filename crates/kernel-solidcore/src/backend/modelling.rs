@@ -104,7 +104,7 @@ impl Modelling for Solidcore {
         crate::polyhedron::shell_with_walls(body, open, thickness)
     }
 
-    fn shell_outward(&self, body: &Body, open: &[Vec3], thickness: f64) -> Result<Option<Body>> {
+    fn shell_outward(&self, body: &Body, open: &[Vec3], thickness: f64) -> Result<Option<(Body, Vec<ThickWall>)>> {
         crate::polyhedron::shell_outward(body, open, thickness).map(Some)
     }
 

@@ -42308,15 +42308,18 @@ fn eval_feature_kind(
                         };
                         // The body's own shell, for a wall that joins the opened face smoothly: grown as offset
                         // bodies it runs out thin toward the opening, or can't be made. The step it ends in is
-                        // the kernel's to make. Walls to both sides are a shell each way, joined.
-                        let stepped = || -> Result<Option<(Body, Vec<Traced>)>> {
+                        // the kernel's to make. Walls to both sides are a shell each way, joined. With what it says
+                        // of a wall it left thicker than asked, the other side's half counted in.
+                        let stepped = || -> Result<Option<(Body, Vec<Traced>, Vec<String>)>> {
                             if apart.is_some() || !crate::shell_outward::joins_smoothly(&mb.body, &open_whole)? {
                                 return Ok(None);
                             }
-                            let Some(grown) = kernel::shell_outward(&mb.body, &open, out)? else { return Ok(None) };
+                            let Some((grown, mut thick)) = kernel::shell_outward(&mb.body, &open, out)? else { return Ok(None) };
                             let (made, operands) = if inn > 0.0 {
                                 let grown = Traced::step(grown, &[&input, &inner]);
-                                let sunk = Traced::step(kernel::shell(&mb.body, &open, inn)?, &[&input]);
+                                let (sunk, under) = kernel::shell_with_walls(&mb.body, &open, inn)?;
+                                let sunk = Traced::step(sunk, &[&input]);
+                                thick = thick.into_iter().map(|w| w.grown_by(inn)).chain(under.into_iter().map(|w| w.grown_by(out))).collect();
                                 let Some(both) = kernel::boolean(&grown.body, &sunk.body, BoolOp::Union)? else { return Ok(None) };
                                 (both, vec![grown, sunk])
                             } else {
@@ -42324,7 +42327,7 @@ fn eval_feature_kind(
                             };
                             let whole = crate::shell_outward::whole_walls(&mb.body, &made, &open_whole, (out, inn))?
                                 && crate::shell_outward::runs_over(&mb.body, &made, &open_whole, out)?.is_none();
-                            Ok(whole.then_some((made, operands)))
+                            Ok(whole.then(|| (made, operands, thick.iter().map(ToString::to_string).collect())))
                         };
                         let (cut, outer, cavity) = match hollowed {
                             Ok(made) => made,
@@ -42332,7 +42335,7 @@ fn eval_feature_kind(
                                 // (what the proofs may still build comes first)
                                 let last = !kernel::rigor::certified_retry_follows() || proofs_cannot_change(&f.kind, &e);
                                 return match if last && !rebuild_stopped(&e) { stepped() } else { Ok(None) } {
-                                    Ok(Some((made, operands))) => Ok((made, operands, Vec::new())),
+                                    Ok(Some(made)) => Ok(made),
                                     Err(stop) if rebuild_stopped(&stop) => Err(stop),
                                     _ => Err(e),
                                 };
@@ -42350,7 +42353,7 @@ fn eval_feature_kind(
                         };
                         if thin.is_some() || over.is_some() {
                             match stepped() {
-                                Ok(Some((made, operands))) => return Ok((made, operands, Vec::new())),
+                                Ok(Some(made)) => return Ok(made),
                                 Err(stop) if rebuild_stopped(&stop) => return Err(stop),
                                 _ => {}
                             }

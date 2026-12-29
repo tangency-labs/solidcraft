@@ -1991,7 +1991,7 @@ pub fn shell_with_walls(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(B
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn shell_outward(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Option<Body>> {
+pub fn shell_outward(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Option<(Body, Vec<crate::ThickWall>)>> {
     refused("shell")
 }
 

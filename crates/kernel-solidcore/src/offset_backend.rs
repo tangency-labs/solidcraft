@@ -502,21 +502,28 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         }
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
+    Ok((r.with_checked_history(h, &record::counts(&[b])), thick_walls(b, walls, thickness)))
+}
+
+/// The places `walls` where a shell of `b` left the wall thicker than the `thickness` asked, each
+/// with the face of `b` it is under.
+fn thick_walls(b: &Body, walls: Vec<solidcraft_smlib::ThickWall>, thickness: f64) -> Vec<solidcraft_kernel_api::ThickWall> {
     let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
     let walls = walls.into_iter().map(|w| solidcraft_kernel_api::ThickWall {
         face: b.nearest_face(point(w.outside)).map(|(_, face)| face),
         at: point(w.at),
         thickness: w.thickness,
         asked: thickness,
+        moved: thickness,
     });
-    let walls = walls.collect();
-    Ok((r.with_checked_history(h, &record::counts(&[b])), walls))
+    walls.collect()
 }
 
 /// `b` hollowed by SMLib's shell with its walls grown out of the faces by `thickness`, open at the
 /// faces under `open`. Its history is over `[b, b]`: a wall's outside is a face of the first, moved,
 /// as is what is left of an opened face; its inside, where the face was, is a face of the second.
-pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+/// With the places where a feature of a hollow in `b` stays solid and the wall is thicker than asked.
+pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
     if !(thickness.is_finite() && thickness > 1e-6 && thickness <= 1e6) {
         return Err(KernelError::Invalid("shell thickness must be positive and at most 1000000 mm".into()));
     }
@@ -524,7 +531,7 @@ pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<B
     let (sb, order) = smlib_operand_ordered(b)?;
     let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
-    let (r, h) = crate::validation::validating(crate::Validation::EachStep, || {
+    let ((r, h), walls) = crate::validation::validating(crate::Validation::EachStep, || {
         let made = solidcore_ops::session::settling_narrow_gaps(
             || {
                 let once = || tagged.shell_faces_with_walls(&opened.smlib, thickness, ShellRules::Usual);
@@ -532,8 +539,8 @@ pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<B
             },
             std::result::Result::is_ok,
         );
-        let (result, _) = made.map_err(|e| refused("shell", Some(thickness), e))?;
-        finish_run("shell", b, &sb, order.clone(), result)
+        let (result, walls) = made.map_err(|e| refused("shell", Some(thickness), e))?;
+        finish_run("shell", b, &sb, order.clone(), result).map(|finished| (finished, walls))
     })
     .0?;
     let faces = h.and_then(|h| with_offsets(&r, b, h, thickness)).map(|h| {
@@ -558,7 +565,7 @@ pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<B
             })
             .collect()
     });
-    Ok(record::attach(r, &record::counts(&[b, b]), faces, &[]))
+    Ok((record::attach(r, &record::counts(&[b, b]), faces, &[]), thick_walls(b, walls, thickness)))
 }
 
 /// The largest wall a fold refusal names for a wall of `thickness`: the smallest radius the
