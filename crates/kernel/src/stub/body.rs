@@ -76,6 +76,22 @@ pub struct Body {
     material: Option<Arc<PhysicalMaterial>>,
 }
 
+/// The body behind [`Body::queries`]: the body's own calls, the stub keeping nothing between them.
+#[derive(Debug)]
+struct QueriesOf<'a> {
+    body: &'a Body,
+}
+
+impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
+    fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<FaceHit>> {
+        self.body.face_hits_by_ray(origin, direction)
+    }
+
+    fn classify_point(&mut self, p: Vec3) -> Result<PointClass> {
+        self.body.classify_point(p)
+    }
+}
+
 /// A kernel form a body let go of, under the solidcore build's name. The stub makes none.
 pub type LetGoForm = Arc<dyn std::any::Any + Send + Sync>;
 
@@ -972,6 +988,11 @@ impl Body {
     /// None in the stub build.
     pub fn with_extrude_cap_certificates(self, _producer: u64, _sketch: u64, _signatures: &[Option<crate::CapSignature>]) -> Result<Self> {
         Ok(self)
+    }
+
+    /// Many rays and points asked of this body in a row, under the solidcore build's name.
+    pub fn queries(&self) -> Box<dyn solidcraft_kernel_api::BodyQueries + '_> {
+        Box::new(QueriesOf { body: self })
     }
 
     /// The faces the ray from `origin` along `direction` meets, nearest first.
@@ -2268,6 +2289,14 @@ pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> 
     refused("a tangent chain")
 }
 
+/// [`tangent_chain`] of each of `groups`, each point with its edge's index.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chains(_body: &Body, _groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usize, Vec3)>>> {
+    refused("a tangent chain")
+}
+
 /// Whether the tangent chain of the edge at `pick` closes on itself.
 ///
 /// # Errors
@@ -2808,6 +2837,7 @@ mod tests {
         assert_eq!(body.planar_edges_tolerance(), 0.0);
         assert_eq!(body.classify_point(Vec3::new(0.5, 0.0, 0.0)), Ok(PointClass::Inside));
         assert_eq!(body.classify_point(Vec3::new(2.0, 0.0, 0.0)), Ok(PointClass::Outside));
+        assert_eq!(body.queries().classify_point(Vec3::new(2.0, 0.0, 0.0)), Ok(PointClass::Outside));
         assert!(matches!(body.classify_point(Vec3::new(f64::NAN, 0.0, 0.0)), Err(KernelError::Invalid(_))));
         let words = |r: Result<Body>| r.map(|_| ()).unwrap_err().to_string();
         assert_eq!(words(union_all(&[&body])), "the operation failed: union: this build has no geometry kernel");
