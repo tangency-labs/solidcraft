@@ -572,8 +572,9 @@ type End = (usize, usize, bool);
 ///
 /// Then at each point: with a group tube passing through, each group end there fits it and the ends laid earlier
 /// (never a sibling piece); else the two earliest group ends make a corner and later ones fit; one end alone is left.
-/// Members in no group plane come after: where no group tube passes through and no group end is, the two earliest of
-/// theirs chain (mitred, or as their override says); any other end fits every tube already there (ruling A17).
+/// Members in no group plane come after: where no tube passes through and no group end is, the two earliest of theirs
+/// chain (mitred); any other end fits every tube already there (ruling A17). An override naming the ends there still
+/// chains its two beside a tube of theirs that passes through, never beside a group's.
 ///
 /// An override matches the point whose ending lines, or whose crossing lines, are exactly its `members` (line ids,
 /// never piece ids; decision 3); one that matches nothing fails. Of three or more, its first two are the two that
@@ -824,8 +825,10 @@ pub(crate) fn planned(
             );
         }
         let mut done = 0;
-        // A17: where a group tube passes through or group ends meet, the others are fitted, never chained.
-        if let ([a, b, ..], true) = (rest.as_slice(), group_whole.is_empty() && group.is_empty()) {
+        // A17: where a tube passes through or group ends meet, the others are fitted, never chained: two posts on
+        // either side of a rail each end at it (#42720). An override there joins its two all the same.
+        let free = group.is_empty() && if o.is_some() { group_whole.is_empty() } else { whole.is_empty() };
+        if let ([a, b, ..], true) = (rest.as_slice(), free) {
             done = 2;
             // An Auto override at a chain's corner is its own joint, a mitre.
             let o = matching(&ids).and_then(|o| overrides.get(o));
