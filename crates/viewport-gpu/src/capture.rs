@@ -794,6 +794,7 @@ fn frame_with_slot(
         outline: true,
         eye: [eye[0], eye[1], eye[2], if cam.fov > 0.0 { 1.0 } else { 0.0 }],
         ao_radius: 0.0,
+        ao_strength: 1.0,
         ao_samples: crate::view::AO_SAMPLES,
         occlusion: false,
         coarse_lod_px: None,

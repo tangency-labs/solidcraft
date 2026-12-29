@@ -1,0 +1,26 @@
+{
+  "en": {
+    "prefs.ambient_occlusion_strength": "Occlusion strength"
+  },
+  "ar": {
+    "prefs.ambient_occlusion_strength": "شدة الإظلال"
+  },
+  "de": {
+    "prefs.ambient_occlusion_strength": "Verdeckungsstärke"
+  },
+  "he": {
+    "prefs.ambient_occlusion_strength": "עוצמת הצללת AO"
+  },
+  "ja": {
+    "prefs.ambient_occlusion_strength": "遮蔽の強さ (AO)"
+  },
+  "ko": {
+    "prefs.ambient_occlusion_strength": "오클루전 강도"
+  },
+  "vi": {
+    "prefs.ambient_occlusion_strength": "Cường độ AO"
+  },
+  "zh": {
+    "prefs.ambient_occlusion_strength": "遮蔽强度"
+  }
+}

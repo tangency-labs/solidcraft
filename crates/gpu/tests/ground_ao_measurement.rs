@@ -231,6 +231,7 @@ fn comparison_frame(scene: GpuScene, cam: &Camera, width: u32, height: u32, key:
         outline: false,
         eye: [0.0; 4],
         ao_radius: 0.0,
+        ao_strength: 1.0,
         ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
         occlusion: false,
         coarse_lod_px: None,

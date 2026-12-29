@@ -291,6 +291,7 @@ fn overdraw_frame(scene: GpuScene, cam: &Camera, width: u32, height: u32, finish
         outline: false,
         eye: [0.0; 4],
         ao_radius: 0.0,
+        ao_strength: 1.0,
         ao_samples: AO_SAMPLES,
         hover_tint: [0.0; 3],
         hover_body: None,

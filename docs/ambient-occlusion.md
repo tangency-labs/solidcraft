@@ -10,6 +10,8 @@ shading comes back once the pointer has rested for 0.25 s. There only redraws fo
 a dragged part count, as other frames show the last picture again. Only the time frames take decides, not
 the kind of graphics hardware. It also shades contacts with the viewport's virtual ground, independently
 of the Ground shadow setting. Turning Ground shadow off leaves AO contacts enabled.
+**Occlusion strength** in **Preferences → Graphics** makes the shading weaker or stronger,
+from 0.2× to 4×. 1×, the default, is the shading as sampled; open surfaces stay clear at any strength.
 The shared **Graphics Preset** selector in both settings surfaces
 combines AO with the display-quality and supersampling controls from #1319 and #1321:
 
@@ -37,7 +39,8 @@ The control channel and connected MCP clients can use the same command as the UI
 
 `view.graphics_preset {"preset":"quality"}` (or `"default"`, `"performance"`) selects the preset.
 
-`ui.prefs {"ambient_occlusion": true}` also sets the preference. The command changes
+`ui.prefs {"ambient_occlusion": true}` also sets the preference, and
+`ui.prefs {"ambient_occlusion_strength": 2.5}` how strong it is. The command changes
 only display preferences, without adding a modelling undo step or moving the camera.
 
 The GPU viewport uses 32 hemisphere samples per shaded pixel against an opaque depth

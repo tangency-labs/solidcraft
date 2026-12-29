@@ -557,6 +557,7 @@ mod tests {
             outline: false,
             eye: [0.0; 4],
             ao_radius: 0.0,
+            ao_strength: 1.0,
             ao_samples: crate::view::AO_SAMPLES,
             hover_tint: [0.0; 3],
             hover_body: None,

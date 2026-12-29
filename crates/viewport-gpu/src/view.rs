@@ -1755,6 +1755,14 @@ pub const AO_SAMPLES: u32 = 32;
 /// nearby parts (#4167).
 pub const AO_SAMPLES_MOVING: u32 = 8;
 
+/// The strengths ambient occlusion is drawn at (#23541), from faint to nearly black corners.
+pub const AO_STRENGTHS: std::ops::RangeInclusive<f32> = 0.2..=4.0;
+
+/// `strength` as the shader takes it: within [`AO_STRENGTHS`], and 1 for a value that is no number.
+fn ao_strength(strength: f32) -> f32 {
+    if strength.is_nan() { 1.0 } else { strength.clamp(*AO_STRENGTHS.start(), *AO_STRENGTHS.end()) }
+}
+
 /// Per-frame parameters.
 pub struct Frame {
     /// Bounded unshadowed product-light preview. None retains the fixed studio.
@@ -1830,6 +1838,9 @@ pub struct Frame {
     pub eye: [f32; 4],
     /// World-space occlusion radius; zero skips the depth prepass and all AO sampling.
     pub ao_radius: f32,
+    /// How strongly occlusion darkens (#23541): the power its visibility is raised to, within
+    /// [`AO_STRENGTHS`]. 1 is the shading as sampled.
+    pub ao_strength: f32,
     /// Occlusion samples per shaded pixel: [`AO_SAMPLES`] for a still picture,
     /// [`AO_SAMPLES_MOVING`] while the view moves (#7165).
     pub ao_samples: u32,
@@ -5753,6 +5764,7 @@ fn picture_key(cb: &Frame, temporal_occlusion: bool) -> u64 {
     cb.outline.hash(&mut h);
     cb.ao_radius.to_bits().hash(&mut h);
     cb.ao_samples.hash(&mut h);
+    cb.ao_strength.to_bits().hash(&mut h);
     cb.ssaa.to_bits().hash(&mut h);
     // The bodies drawn moved, and how, and the ground under them.
     cb.motions.key().hash(&mut h);
@@ -7268,7 +7280,7 @@ fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: boo
         None => v.extend([0.0; 8]),
     }
     v.extend(cb.eye);
-    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, 0.0, 0.0]);
+    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, ao_strength(cb.ao_strength), 0.0]);
     v.extend(cb.analysis_colors);
     v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE * slope_gain, first_moved]);
     v.extend(model.iter().flatten());
@@ -8175,6 +8187,24 @@ mod tests {
         assert_eq!(samples_sent(1000), 32.0, "at most the shader's 32");
     }
 
+    /// The strength of ambient occlusion rides beside the samples, in `ao.z`, within the range the
+    /// setting has (#23541).
+    #[test]
+    fn ambient_occlusion_strength_follows_the_samples_in_the_uniform() {
+        let sent = |strength: f32| {
+            let mut f = cached_frame();
+            f.ao_radius = 123.5;
+            f.ao_strength = strength;
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
+            let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let radius = v.iter().position(|&x| x == 123.5).unwrap();
+            v[radius + 2]
+        };
+        for (strength, expected) in [(1.0, 1.0), (2.5, 2.5), (0.0, 0.2), (-1.0, 0.2), (1e30, 4.0), (f32::INFINITY, 4.0), (f32::NAN, 1.0)] {
+            assert_eq!(sent(strength), expected, "{strength}");
+        }
+    }
+
     /// The sky (#7974) is the uniform's last `vec4`: the world's up direction and the switch, with
     /// anything not finite sent as zero (shaded as before).
     #[test]
@@ -8313,6 +8343,7 @@ mod tests {
             outline: false,
             eye: [0.0; 4],
             ao_radius: 0.0,
+            ao_strength: 1.0,
             ao_samples: crate::view::AO_SAMPLES,
             coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
@@ -8538,6 +8569,7 @@ mod tests {
             ("ambient occlusion", key(|f| f.ao_radius = 1.0)),
             // The settled view's full count replaces the moving view's picture (#7165).
             ("ambient occlusion samples", key(|f| f.ao_samples = super::AO_SAMPLES_MOVING)),
+            ("ambient occlusion strength", key(|f| f.ao_strength = 2.0)),
             ("supersampling", key(|f| f.ssaa = 2.0)),
             ("image", key(|f| f.images.push(image(1)))),
             ("image pixels", key(|f| f.images.push(image(2)))),
@@ -9664,6 +9696,7 @@ mod glass_tests {
             outline: false,
             eye: [0.0, 0.0, 100.0, 0.0],
             ao_radius: 0.0,
+            ao_strength: 1.0,
             ao_samples: crate::view::AO_SAMPLES,
             coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
@@ -9879,6 +9912,7 @@ mod glass_tests {
             outline: false,
             eye: [0.0, 0.0, 100.0, 0.0],
             ao_radius: 0.0,
+            ao_strength: 1.0,
             ao_samples: crate::view::AO_SAMPLES,
             coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
@@ -9936,6 +9970,43 @@ mod glass_tests {
 
         let mut renderer = Renderer::new(&device, GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false }, None);
         assert_eq!(pixel(&render(&mut renderer, 7, &[far_opaque, near_thin], false), 32), first);
+    }
+
+    /// A stronger setting darkens the floor beside a step more and a weaker one less, while the open
+    /// floor away from it stays as bright as without ambient occlusion (#23541).
+    #[test]
+    fn ambient_occlusion_strength_darkens_corners_and_leaves_open_faces() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth = Some(crate::depth_format(&device, true));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth, samples: 1, tess: false, oit: false, edges: false }, None);
+        let mut key = 0;
+        // The floor just right of the step at x = 0, and far from it, both in the middle row.
+        let mut drawn = |radius: f32, strength: f32| -> [i32; 2] {
+            let mut scene = GpuScene::default();
+            let grey = scene.color([200, 200, 200, 255]);
+            for (left, right, z) in [(-10.0_f32, 10.0_f32, 0.0_f32), (-10.0, 0.0, 2.0)] {
+                for [x, y] in [[left, -10.0], [right, -10.0], [right, 10.0], [left, -10.0], [right, 10.0], [left, 10.0]] {
+                    scene.tri([x, y, z], [0.0, 0.0, 1.0], grey);
+                }
+            }
+            key += 1;
+            let mut frame = test_frame(scene, 1.0);
+            (frame.key, frame.ao_radius, frame.ao_strength) = (key, radius, strength);
+            let picture = render_frame(&mut renderer, &device, &queue, &frame, true);
+            [34, 60].map(|column| i32::from(picture[(32 * 64 + column) * 4]))
+        };
+        let [bare, open] = drawn(0.0, 1.0);
+        assert_eq!(bare, open, "one flat floor without ambient occlusion");
+        let shades = [0.2, 1.0, 2.0, 4.0].map(|strength| drawn(3.0, strength));
+        assert!(shades.iter().all(|s| s[1] == open), "the open floor stays {open}: {shades:?}");
+        let corner = shades.map(|s| s[0]);
+        assert!(bare > corner[0] && corner.windows(2).all(|w| w[0] > w[1] + 5), "{bare} without, then {corner:?}");
+        assert!(corner[3] > 0, "never quite black: {corner:?}");
     }
 
     /// A raised line lying on a sloping face shows its whole width however finely the frame is

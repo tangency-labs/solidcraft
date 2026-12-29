@@ -13,6 +13,9 @@ macro_rules! graphics_preferences {
             /// Soft contact shading in the GPU viewport, on by default and applied immediately. While
             /// the view or the pointer moves it is left out where frames are slow (`viewport::shades_contacts`).
             ambient_occlusion: bool = true, PAGE_GRAPHICS;
+            /// How strongly ambient occlusion darkens corners and contacts (#23541). 1, the default, is
+            /// the shading as it always was; the view reads a value outside the range as 1.
+            ambient_occlusion_strength: f32 = 1.0, PAGE_GRAPHICS, accept(solidcraft_viewport_gpu::view::AO_STRENGTHS);
             /// A preview that removes material shows the removed shape as a red see-through ghost. Off:
             /// the ghost is fully transparent and only its outline is drawn (`preview::Colors::cut_tint`).
             /// A Combine's preview always shows its ghosts.
