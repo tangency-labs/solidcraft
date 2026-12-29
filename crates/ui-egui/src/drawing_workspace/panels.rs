@@ -606,7 +606,10 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 shows: settings.shows.value,
             };
             let edges = (settings.tangent_edges.value, settings.follow_edge_lines.value);
-            let display = (settings.visual_style.value, edges, drawing.hatch_thin_faces(view.id));
+            // Only the design the drawing is in can say which bodies hide their edge lines.
+            let has_edgeless = !app.session.doc.edgeless_bodies.is_empty()
+                && drawing.sources.iter().any(|source| source.id == settings.source && source.path.is_none());
+            let display = (settings.visual_style.value, (edges, has_edgeless), drawing.hatch_thin_faces(view.id));
             let number = drawing.views.iter().filter(|other| other.sheet == view.sheet).position(|other| other.id == view.id).unwrap_or_default() + 1;
             let names = (view.name.clone(), super::browser::given_view_name(app, drawing, view, number));
             let scale = ViewScale {
@@ -622,7 +625,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let Some((
         view,
         scale,
-        (style, (tangent, follow_edge_lines), hatch_thin_faces),
+        (style, ((tangent, follow_edge_lines), has_edgeless), hatch_thin_faces),
         from,
         inherited,
         flat,
@@ -711,9 +714,8 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             edit.tangent = if shown { TangentEdges::Show } else { TangentEdges::Hide };
         }
         // Only a design with bodies set to Hide Edge Lines (or a view that follows them) has a choice
-        // to make. A view with no list to read, such as one of a linked design, can't follow them.
-        let offered = edit.bodies.is_some() && !app.session.doc.edgeless_bodies.is_empty();
-        if !flat && (offered || follow_edge_lines) {
+        // to make. A view of a linked design can't follow them.
+        if !flat && (has_edgeless || follow_edge_lines) {
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.follow_edge_lines"), &mut edit.follow_edge_lines)
                 .on_hover_text(tr!("ui.drawing_panel.follow_edge_lines_tip"));
         }

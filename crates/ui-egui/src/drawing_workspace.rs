@@ -2734,6 +2734,15 @@ mod tests {
         h.frames(2);
         assert_eq!(own(&h), Some(true));
         assert_eq!(h.app.session.drawing("test").unwrap().view(base).unwrap().settings.tangent_edges, None, "nothing else is set");
+
+        // Another design's hidden edge lines can't be read: a view of one isn't offered them.
+        h.app.run("drawing.view.edit", json!({"view": made["view"], "set": {"follow_edge_lines": null}})).unwrap();
+        let mut linked = (**h.app.session.drawing("test").unwrap()).clone();
+        linked.sources[0].path = Some("other.sc".into());
+        h.app.session.doc_mut().put_drawing(std::sync::Arc::new(linked));
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(h.step(&json!({"widget": "Follow Hide Edge Lines"})).is_err(), "a linked design's view");
     }
 
     /// Edit View turns a view's automatic centre marks on (#32487): the tick shows the kinds and

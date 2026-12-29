@@ -905,8 +905,13 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     {
         check_follows_design(s, s.drawing(EDIT)?, id, "the eyes", EDIT)?;
     }
-    if request.set.follow_edge_lines == Some(Some(true)) {
-        check_follows_design(s, s.drawing(EDIT)?, id, "the hidden edge lines", EDIT)?;
+    // `null` can take it from the parent or the drawing's default.
+    if matches!(request.set.follow_edge_lines, Some(None | Some(true))) {
+        let mut staged = Drawing::clone(s.drawing(EDIT)?);
+        change(&mut staged, id, &ViewSet { follow_edge_lines: request.set.follow_edge_lines, ..ViewSet::default() }, &Found::default())?;
+        if staged.resolve_view(id).map_err(|e| bad(EDIT, e.to_string()))?.follow_edge_lines.value {
+            check_follows_design(s, &staged, id, "the hidden edge lines", EDIT)?;
+        }
     }
     if request.set.source.is_some() || request.set.hide.is_some() || request.set.hide_bodies.is_some() {
         let source = request.set.source.as_ref().and_then(Option::as_ref).map(|chosen| chosen.occurrences.as_slice());

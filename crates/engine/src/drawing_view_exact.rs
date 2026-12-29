@@ -26,7 +26,7 @@ use solidcraft_doc::ModelState;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
-use solidcraft_geom::{Aabb2, EPS, Similarity2};
+use solidcraft_geom::{Aabb2, Aabb3, Bvh, EPS, Similarity2};
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
 use super::lines::{LineRequest, Piece, ViewLine, continues, flatten_paper_arc, joined_sweep, on_arc, paper_arc_fits, within};
@@ -710,6 +710,14 @@ impl Calls<'_> {
                 found
             }
         };
+        let bare = match if out.contains(&true) { laid_bare(&found.lines, &out, cancel) } else { Ok(Bared::new()) } {
+            Ok(bare) => bare,
+            Err(HlrError::Cancelled) => return Err(DrawError::Cancelled),
+            Err(_) => {
+                refuse(exact, |i| keep.get(i) == Some(&true));
+                return Ok(());
+            }
+        };
         // A drawable edge without an HLR line goes to the mesh. This includes seams and curved
         // edges trimmed along a jog.
         let mut has_line: Vec<Vec<bool>> = shown_at.iter().map(|i| self.group(*i).map_or(Vec::new(), |g| vec![false; g.drawn.len()])).collect();
@@ -727,7 +735,6 @@ impl Calls<'_> {
         }
         let hidden = if of_reference { self.request.reference_hidden } else { self.request.hidden };
         let clip = self.clip.filter(|_| of_reference);
-        let bare = if out.contains(&true) { laid_bare(&found.lines, &out, self.model_chord) } else { BTreeMap::new() };
         for (at, line) in found.lines.iter().enumerate() {
             let Some(&i) = shown_at.get(line.placement).filter(|i| keep.get(**i) == Some(&true)) else { continue };
             let Some(g) = self.group(i) else { continue };
@@ -739,8 +746,9 @@ impl Calls<'_> {
             let Some(Ok(lines)) = exact.drawn.get_mut(i) else { continue };
             let mut pieces = Vec::with_capacity(line.pieces.len());
             for (n, piece) in line.pieces.iter().enumerate() {
-                let (seen, covered) = bare.get(&(at, n)).map_or((piece.visibility, piece.covered), |seen| (*seen, false));
-                let Some(visibility) = shown_as(seen, covered, hidden, &mut exact.covered, &mut exact.uncertain) else {
+                let bared = bare.get(&(at, n));
+                let Some(visibility) = shown_as(piece.visibility, piece.covered && bared.is_none(), hidden, &mut exact.covered, &mut exact.uncertain)
+                else {
                     // HLR drops coincident strokes. Keep their model references separate from
                     // the painted paths, bounded per view. Never pick an end-on edge or a chord.
                     const MAX_COVERED_EDGES: usize = 8192;
@@ -764,11 +772,14 @@ impl Calls<'_> {
                 };
                 // An edge seen end on is a point on the lines that meet at its ends, so `hlr` gives it
                 // as covered; a piece with no length left is dropped with the paper scene's strokes.
-                let geometry: Vec<Seg2> = piece.geometry.iter().map(|seg| seg.similar(&self.shift)).collect();
-                let runs = match clip {
-                    Some(area) => clipped(&geometry, &area, self.model_chord),
-                    None => vec![(geometry, false)],
-                };
+                let stretches = bared.map_or(std::slice::from_ref(&piece.geometry), Vec::as_slice);
+                let runs = stretches.iter().flat_map(|stretch| {
+                    let geometry: Vec<Seg2> = stretch.iter().map(|seg| seg.similar(&self.shift)).collect();
+                    match clip {
+                        Some(area) => clipped(&geometry, &area, self.model_chord),
+                        None => vec![(geometry, false)],
+                    }
+                });
                 for (run, chorded) in runs {
                     let (path, accuracy) = on_paper(&run, piece.accuracy, self.frame, self.request.chord_mm, chorded);
                     pieces.push(Piece { visibility, path, accuracy });
@@ -782,42 +793,128 @@ impl Calls<'_> {
     }
 }
 
-/// The pieces of `lines` that only a line left out covers, each by its line and its place in it, with
-/// how it is seen without that one: visible where the line left out is, so what they outline together
-/// keeps its outline. `out` says per placement whether its lines are left out; pieces within `near` mm
-/// of each other lie on one another, as `hlr` pairs them.
-fn laid_bare(lines: &[hlr::Line], out: &[bool], near: f64) -> BTreeMap<(usize, usize), Visibility> {
+/// What a piece of a line lies among where [`laid_bare`] looks.
+#[derive(Clone, Copy)]
+enum Among {
+    /// A line left out, that no other covers.
+    LeftOut,
+    /// A line the view draws, that no other covers: seen, or hidden.
+    Kept { seen: bool },
+    /// A line the view draws that others cover, by its turn: those not hidden first.
+    Covered { turn: (bool, usize, usize) },
+}
+
+/// The stretches of each piece `hlr` gives as covered that only lines left out cover, by its line and
+/// its place in it, each run end to end: they are drawn as the piece itself is seen, so what it and
+/// the line left out outline together keeps its outline. The piece is cut where a line on it begins or
+/// ends. Of several pieces laid bare on one stretch the first is drawn, one not hidden before a hidden
+/// one. `out` says per placement whether its lines are left out.
+///
+/// # Errors
+/// Cancelled, or more than [`MAX_BARED_TESTS`] lines to look at.
+fn laid_bare(lines: &[hlr::Line], out: &[bool], cancel: &(dyn Fn() -> bool + Sync)) -> std::result::Result<Bared, HlrError> {
     let left_out = |line: &hlr::Line| out.get(line.placement) == Some(&true);
-    let seen = |piece: &hlr::Piece| piece.visibility != Visibility::Hidden;
-    // The uncovered pieces by whether they are left out and seen, with their boxes.
-    let of = |leaves: bool, visible: bool| -> Vec<(Aabb2, &Seg2)> {
-        let pieces = lines.iter().filter(|line| left_out(line) == leaves).flat_map(|line| &line.pieces);
-        pieces.filter(|p| !p.covered && seen(p) == visible).flat_map(|p| &p.geometry).map(|seg| (seg.bounds(), seg)).collect()
-    };
-    let (out_seen, out_hidden, kept_seen, kept_hidden) = (of(true, true), of(true, false), of(false, true), of(false, false));
-    let on = |among: &[(Aabb2, &Seg2)], p: Vec2| {
-        among.iter().any(|(b, seg)| {
-            p.x >= b.min.x - near && p.x <= b.max.x + near && p.y >= b.min.y - near && p.y <= b.max.y + near && seg.distance_to(p) <= near
-        })
-    };
-    let mut bare: BTreeMap<(usize, usize), Visibility> = BTreeMap::new();
-    // Of several pieces laid bare on one stretch the first is drawn.
-    let mut drawn: Vec<(Aabb2, &Seg2)> = Vec::new();
-    for (at, line) in lines.iter().enumerate().filter(|(_, line)| !left_out(line)) {
-        for (n, piece) in line.pieces.iter().enumerate().filter(|(_, piece)| piece.covered) {
-            // An edge seen end on has no length: the lines that meet there draw it.
-            let Some(middle) = piece.geometry.get(piece.geometry.len() / 2).filter(|seg| seg.length() > EPS).map(|seg| seg.mid()) else { continue };
-            let visible = on(&out_seen, middle);
-            let stays =
-                !(visible || on(&out_hidden, middle)) || on(&kept_seen, middle) || (!visible && on(&kept_hidden, middle)) || on(&drawn, middle);
-            if stays {
-                continue;
-            }
-            bare.insert((at, n), if visible { Visibility::Visible } else { piece.visibility });
-            drawn.extend(piece.geometry.iter().map(|seg| (seg.bounds(), seg)));
+    let hides = |piece: &hlr::Piece| piece.visibility == Visibility::Hidden;
+    let mut among: Vec<(Among, &Seg2, f64)> = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        for (n, piece) in line.pieces.iter().enumerate() {
+            let is = match (left_out(line), piece.covered) {
+                (true, true) => continue,
+                (true, false) => Among::LeftOut,
+                (false, false) => Among::Kept { seen: !hides(piece) },
+                (false, true) => Among::Covered { turn: (hides(piece), at, n) },
+            };
+            among.extend(piece.geometry.iter().map(|seg| (is, seg, strays(piece.accuracy))));
         }
     }
-    bare
+    let boxes: Vec<Aabb3> = among.iter().map(|(_, seg, _)| flat_box(seg.bounds())).collect();
+    let index = Bvh::new(&boxes);
+    let all = index.bounds();
+    // `hlr` takes lines this close as one, by the size of what it draws.
+    let level = 1e-6 + 1e-9 * if all.is_empty() { 0.0 } else { all.size().len() };
+    let mut bare = Bared::new();
+    let mut tests = 0usize;
+    for (at, line) in lines.iter().enumerate().filter(|(_, line)| !left_out(line)) {
+        for (n, piece) in line.pieces.iter().enumerate().filter(|(_, piece)| piece.covered) {
+            if cancel() {
+                return Err(HlrError::Cancelled);
+            }
+            let turn = (hides(piece), at, n);
+            let mut runs: Vec<Vec<Seg2>> = Vec::new();
+            // The last part laid bare reached the end of its segment, so one from the next one's start goes on.
+            let mut going = false;
+            // An edge seen end on has no length: the lines that meet there draw it.
+            for seg in piece.geometry.iter().filter(|seg| seg.length() > EPS) {
+                let reach = flat_box(seg.bounds()).inflated(level + strays(piece.accuracy));
+                let mut beside: Vec<(&Among, &Seg2, f64)> = Vec::new();
+                index.visit(
+                    |b| b.meets(&reach),
+                    |i| {
+                        let on = among.get(i as usize).filter(|(is, ..)| !matches!(is, Among::Covered { turn: other } if *other >= turn));
+                        beside.extend(on.map(|(is, other, off)| (is, *other, level + off + strays(piece.accuracy))));
+                    },
+                );
+                // One look for where each begins and ends, and one for each part that makes.
+                tests = tests.saturating_add(beside.len().saturating_mul(beside.len().saturating_add(1)));
+                if tests > MAX_BARED_TESTS {
+                    return Err(HlrError::Budget("lines laid bare"));
+                }
+                let ends = beside.iter().flat_map(|(_, other, near)| [other.start(), other.end()].map(|p| (p, *near)));
+                let mut cuts: Vec<f64> = ends.filter(|(p, near)| seg.distance_to(*p) <= *near).map(|(p, _)| seg.closest_param(p)).collect();
+                // Cuts closer than lines taken as one are one cut, and one that close to an end is that end.
+                let step = (level / seg.length()).min(0.5);
+                cuts.retain(|t| *t > step && *t < 1.0 - step);
+                cuts.sort_by(f64::total_cmp);
+                cuts.dedup_by(|b, a| *b - *a <= step);
+                cuts.push(1.0);
+                let mut from = 0.0;
+                for to in cuts {
+                    let middle = seg.point_at((from + to) / 2.0);
+                    let (mut bared, mut drawn) = (false, false);
+                    for (is, ..) in beside.iter().filter(|(_, other, near)| other.distance_to(middle) <= *near) {
+                        match is {
+                            Among::LeftOut => bared = true,
+                            Among::Kept { seen } => drawn |= *seen || hides(piece),
+                            Among::Covered { .. } => drawn = true,
+                        }
+                    }
+                    let bared = bared && !drawn;
+                    if bared {
+                        let part = if (from, to) == (0.0, 1.0) { *seg } else { seg.part(from, to) };
+                        match runs.last_mut() {
+                            Some(run) if going => run.push(part),
+                            _ => runs.push(vec![part]),
+                        }
+                    }
+                    going = bared;
+                    from = to;
+                }
+            }
+            if !runs.is_empty() {
+                bare.insert((at, n), runs);
+            }
+        }
+    }
+    Ok(bare)
+}
+
+/// [`laid_bare`]'s stretches, by their line and piece.
+type Bared = BTreeMap<(usize, usize), Vec<Vec<Seg2>>>;
+
+/// Most lines [`laid_bare`] looks at for one scene: past it the bodies come from the mesh.
+const MAX_BARED_TESTS: usize = 4_000_000;
+
+/// How far a piece's geometry can lie from its line.
+fn strays(accuracy: CurveAccuracy) -> f64 {
+    match accuracy {
+        CurveAccuracy::Analytic => 0.0,
+        CurveAccuracy::Bounded { max_deviation_mm: off } | CurveAccuracy::Sampled { max_sample_deviation_mm: off } => off,
+    }
+}
+
+/// `b` as a box of [`Bvh`].
+fn flat_box(b: Aabb2) -> Aabb3 {
+    Aabb3 { min: Vec3::new(b.min.x, b.min.y, 0.0), max: Vec3::new(b.max.x, b.max.y, 0.0) }
 }
 
 /// HLR can split one circular edge into several rational quadratics. Keep each

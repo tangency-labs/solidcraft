@@ -3,7 +3,7 @@
 //! triangle coordinates are evaluated only in visited leaves. Covered line intervals prune
 //! subsequent nodes and instances, including the entire query once coverage is complete.
 use solidcraft_geom::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use web_time::Instant;
@@ -15,7 +15,7 @@ use solidcraft_geom::{Aabb3, Mesh};
 use super::Refused;
 use super::meshes::{Placement, Scene, claim, every_core, transformed_bounds};
 use super::progress::Stage;
-use super::projection::{Drawing, Line, Origin, Owner, Part, Path, View, bounds, clip, key, merge_lines, occluded, overlap, xy};
+use super::projection::{Drawing, Line, Origin, Owner, Part, Path, View, bounds, clip, key, merge_lines, occluded, overlap, track, xy};
 
 const MAX_LINES: usize = 1_000_000;
 const MAX_SEGMENTS: usize = 4_000_000;
@@ -459,6 +459,8 @@ struct Query<'a, 'b> {
     bounds: Aabb3,
     /// This line is the model's, in a scene where reference parts don't cover it.
     sees_through_reference: bool,
+    /// Only bodies whose lines are drawn cover it here ([`Placement::edgeless`]).
+    sees_through_left_out: bool,
     covered: Coverage,
     budget: &'b mut Budget<'a>,
 }
@@ -484,7 +486,8 @@ impl Query<'_, '_> {
             }
         } else {
             for id in self.instances.ids.get(node.start..node.end).ok_or("invalid instance tree")? {
-                if self.sees_through_reference && self.scene.placements.get(*id).is_some_and(|p| p.reference) {
+                let through = |p: &Placement| self.sees_through_reference && p.reference || self.sees_through_left_out && p.edgeless;
+                if self.scene.placements.get(*id).is_some_and(through) {
                     continue;
                 }
                 self.mesh_node(*id, 0)?;
@@ -720,37 +723,50 @@ pub(crate) fn drawing_from(
     let global = AtomicUsize::new(WORK.max(segment_count.saturating_mul(WORK_PER_SEGMENT)));
     let output = AtomicUsize::new(0);
     let hidden_pieces = AtomicUsize::new(0);
-    // A line left out can lie on a hidden one, which is then drawn in its place.
     let left_out = |owner: Option<Owner>| owner.and_then(|o| scene.placements.get(o.placement as usize)).is_some_and(|p| p.edgeless);
     let any_left_out = scene.placements.iter().any(|p| p.edgeless);
     let too_many = || Refused::Pieces { most: MAX_LINES, hidden: hidden_pieces.load(Ordering::Relaxed) };
-    let chunks = projected.iter().flat_map(|p| p.segments.chunks(128)).collect::<Vec<_>>();
+    let chunks_of = |edgeless: bool| {
+        let of = projected.iter().zip(&scene.placements).filter(move |(_, placement)| placement.edgeless == edgeless);
+        of.flat_map(|(p, _)| p.segments.chunks(128)).collect::<Vec<_>>()
+    };
     let progress = Stage::new("dxf_occlusion", segment_count);
-    let results = parallel(&chunks, |chunk| {
+    // The visible stretches of the chunk's lines, and the hidden ones the drawing can need: all with
+    // hidden lines, else those on one of the lines `bared`, that only left out bodies hide.
+    let intervals_of = |chunk: &[(Vec3, Vec3, Option<Owner>)], bared: &BTreeSet<[i64; 3]>| {
         progress.check()?;
         let mut budget = Budget::new(&global, &progress);
         let mut lines = Vec::new();
-        for &(a, b, owner) in *chunk {
+        for &(a, b, owner) in chunk {
             let is_reference = owner.is_some_and(|o| is_reference(scene, o));
-            let mut query = Query {
-                shared,
-                scene,
-                projected: &projected,
-                instances: &instances,
-                view,
-                depth_eps,
-                a,
-                b,
-                bounds: bounds([a, b]),
-                sees_through_reference: !scene.reference_hides_model && !is_reference,
-                covered: Coverage::default(),
-                budget: &mut budget,
+            let mut covered_by = |sees_through_left_out: bool| -> Result<Vec<(f64, f64)>, Refused> {
+                let mut query = Query {
+                    shared,
+                    scene,
+                    projected: &projected,
+                    instances: &instances,
+                    view,
+                    depth_eps,
+                    a,
+                    b,
+                    bounds: bounds([a, b]),
+                    sees_through_reference: !scene.reference_hides_model && !is_reference,
+                    sees_through_left_out,
+                    covered: Coverage::default(),
+                    budget: &mut budget,
+                };
+                query.instance_node(0)?;
+                Ok(query.covered.spans)
             };
-            query.instance_node(0)?;
+            let covered = covered_by(false)?;
+            // What the bodies whose lines are drawn cover of it, where a left out line lies on it: the
+            // rest of its hidden stretches is drawn where that line was visible.
+            let lies_under = !covered.is_empty() && !left_out(owner) && bared.contains(&track(xy(a), xy(b), eps).0);
+            let kept = if lies_under { covered_by(true)? } else { vec![(0., 1.)] };
             let mut cursor = 0.;
-            let mut emit = |lo: f64, hi: f64, is_hidden: bool| -> Result<(), Refused> {
+            let mut emit = |lo: f64, hi: f64, is_hidden: bool, behind_left_out: bool| -> Result<(), Refused> {
                 let (p, q) = (xy(a + (b - a) * lo), xy(a + (b - a) * hi));
-                if p.dist(q) > eps && (hidden || any_left_out || !is_hidden) {
+                if p.dist(q) > eps && (hidden || behind_left_out || !is_hidden) {
                     if !claim(&output, 1, MAX_LINES) {
                         return Err(too_many());
                     }
@@ -758,20 +774,30 @@ pub(crate) fn drawing_from(
                         hidden_pieces.fetch_add(1, Ordering::Relaxed);
                     }
                     let depth = a.z + (b.z - a.z) * (lo + hi) / 2.;
-                    lines.push(Line { a: p, b: q, hidden: is_hidden, owner, covered: false, depth });
+                    lines.push(Line { a: p, b: q, hidden: is_hidden, behind_left_out, owner, covered: false, depth });
                 }
                 Ok(())
             };
-            for (lo, hi) in query.covered.spans {
-                emit(cursor, lo, false)?;
-                emit(lo, hi, true)?;
+            for (lo, hi) in covered {
+                emit(cursor, lo, false, false)?;
+                cursor = lo;
+                for (from, to) in kept.iter().map(|(from, to)| (from.max(lo), to.min(hi))).filter(|(from, to)| from < to) {
+                    emit(cursor, from, true, true)?;
+                    emit(from, to, true, false)?;
+                    cursor = to;
+                }
+                emit(cursor, hi, true, true)?;
                 cursor = hi;
             }
-            emit(cursor, 1., false)?;
+            emit(cursor, 1., false, false)?;
         }
         progress.advance(chunk.len())?;
         Ok((lines, budget.spent))
-    })?;
+    };
+    let mut results = parallel(&chunks_of(true), |chunk| intervals_of(chunk, &BTreeSet::new()))?;
+    let visible = results.iter().flat_map(|(lines, _)| lines).filter(|line| !line.hidden);
+    let bared: BTreeSet<[i64; 3]> = visible.map(|line| track(line.a, line.b, eps).0).collect();
+    results.extend(parallel(&chunks_of(false), |chunk| intervals_of(chunk, &bared))?);
     let work = results.iter().map(|(_, n)| *n).sum();
     // Apart, so a reference line on one stretch with a model line never takes the model's place.
     let (reference, model): (Vec<Line>, Vec<Line>) =
@@ -821,6 +847,7 @@ pub(crate) fn drawing_from(
                     bounds: bounds([a, b]),
                     // A sketch curve is the model's: a reference part hides it only as it hides the model.
                     sees_through_reference: !scene.reference_hides_model,
+                    sees_through_left_out: false,
                     covered,
                     budget: &mut budget,
                 };
@@ -895,6 +922,7 @@ mod tests {
             owner: edge(id),
             depth: if hidden { 0. } else { 1. },
             hidden,
+            behind_left_out: false,
             covered: false,
         };
         let intervals = Intervals { lines: vec![line(0, 3., 7., true), line(1, 0., 10., false)], segments: 2, eps: 1e-8 };
