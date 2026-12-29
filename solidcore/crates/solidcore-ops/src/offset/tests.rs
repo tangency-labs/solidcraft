@@ -179,65 +179,354 @@ fn a_bored_ring_shells_where_its_bore_runs_out_through_the_cavitys_roof() {
     }
 }
 
-/// #22792's 10 s part: a ball r 20 cut flat at z = 12 (the flat r 16), a notch r 2 from z = 0
-/// up through the flat's rim, its axis 3 along the rim from the sphere's seam on either side
-/// (10.742 degrees), shelled 1.6 inward with the flat open. The notch wall's offset loses its
-/// seam (the line on its side away from the ball's axis), which meets the face's boundary at
-/// one end only, and the boundary is rebuilt only where a seam meets one closed rim at two
-/// ends: refused, naming the face, the seam and how it meets the boundary (it read "periodic
-/// rim needs exactly two boundary ends", which named none of them). The retry with the seams
-/// turned clear gets further, to a gap in the loops of another face's offset, and the kernel's
-/// words for the refusal now end with the retry's (they were dropped).
-#[test]
+/// The area of a disc of radius `a` outside one of radius `b` whose centre is `d` away.
+#[allow(clippy::disallowed_methods)] // independent closed form
+fn disc_less_disc(a: f64, b: f64, d: f64) -> f64 {
+    if a <= 0.0 || a + d <= b {
+        return 0.0;
+    }
+    if a + b <= d {
+        return PI * a * a;
+    }
+    if b + d <= a {
+        return PI * (a * a - b * b);
+    }
+    let segment = |r: f64, chord_at: f64| {
+        let half = (chord_at / r).acos();
+        r * r * (half - half.sin() * half.cos())
+    };
+    let at = (d * d + a * a - b * b) / (2.0 * d);
+    PI * a * a - segment(a, at) - segment(b, d - at)
+}
+
+/// The space in a ball r 20 cut flat at z = 12, its axis `z`, with a notch r 2 from z = 0 up
+/// about an axis 16 away, moved in by `wall` everywhere but at the flat: each height's disc less
+/// the notch's, r `2 + wall` from `z = -wall` up, by the midpoint rule.
+#[allow(clippy::disallowed_methods)] // independent closed form
+fn notched_ball_hollow(wall: f64) -> f64 {
+    let (r, steps) = (20.0 - wall, 200_000_u32);
+    let part = |from: f64, to: f64, notch: f64| {
+        let step = (to - from) / f64::from(steps);
+        (0..steps)
+            .map(|i| from + step * (f64::from(i) + 0.5))
+            .map(|z| step * disc_less_disc((r * r - z * z).max(0.0).sqrt(), notch, 16.0))
+            .sum::<f64>()
+    };
+    part(-r, -wall, 0.0) + part(-wall, 12.0, 2.0 + wall)
+}
+
+/// #22792's notched ball: r 20 cut flat at z = 12 (the flat r 16), with a notch r 2 from z = 0
+/// up through the flat's rim, `deg` round from the sphere's seam; and the record face of the flat.
 #[allow(clippy::disallowed_methods)] // the notch's placement, not ops geometry
-fn a_cut_sphere_notched_beside_its_seam_names_how_the_seam_meets_its_boundary() {
+fn notched_ball(deg: f64) -> (Body, usize) {
+    let cut = crate::boolean::boolean(
+        make_sphere([0.0; 3], 20.0).unwrap(),
+        make_box([-30.0, -30.0, 12.0], [60.0, 60.0, 20.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let (s, c) = deg.to_radians().sin_cos();
+    let b = crate::boolean::boolean(
+        cut,
+        make_cylinder([16.0 * c, 16.0 * s, 0.0], 2.0, 12.0).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let flat = face(&b, &order(&b), |bx| {
+        (bx.min().z - 12.0).abs() < 1e-9 && (bx.max().z - 12.0).abs() < 1e-9
+    });
+    (b, flat)
+}
+
+/// #22792: from a wall of 1 the notch, grown by the wall, breaks through the ball's inset all
+/// the way down and past its floor, so the hollow has other edges there than the body. The
+/// offset of the faces alone is refused, naming the face, the seam and how it meets the boundary
+/// where the notch's axis is 3 along the rim from the sphere's seam (10.742 degrees); its words
+/// end with those of the retry with the seams turned clear. The shell grows the notch on its own.
+#[test]
+fn a_cut_sphere_notched_through_its_rim_shells_past_the_notch() {
     all_fixes();
-    for deg in [10.742_f64, -10.742] {
-        let sphere = make_sphere([0.0; 3], 20.0).unwrap();
-        let cut = crate::boolean::boolean(
-            sphere,
-            make_box([-30.0, -30.0, 12.0], [60.0, 60.0, 20.0]).unwrap(),
-            crate::BooleanOp::Subtract,
-        )
-        .unwrap()
-        .unwrap();
-        let (s, c) = deg.to_radians().sin_cos();
-        let b = crate::boolean::boolean(
-            cut,
-            make_cylinder([16.0 * c, 16.0 * s, 0.0], 2.0, 12.0).unwrap(),
-            crate::BooleanOp::Subtract,
-        )
-        .unwrap()
-        .unwrap();
+    for deg in [10.742, -10.742] {
+        let (b, flat) = notched_ball(deg);
         let o = order(&b);
-        let flat = face(&b, &o, |bx| {
-            (bx.min().z - 12.0).abs() < 1e-9 && (bx.max().z - 12.0).abs() < 1e-9
-        });
-        let before = volume(&b);
-        let e = shell(&b, &o, &[flat], -1.6).unwrap_err().to_string();
-        assert!(
-            e.contains("loses its surface's seam") && e.contains("at 1 end on 1 rim:"),
-            "{deg}: {e}"
-        );
-        // the kernel's own words for the refusal (ops types it): the first attempt's, then
-        // the retry's
         let words = session::with_body("SmApiShellBrepFull", &b, |k, brep| {
+            let options = solidcore::offset::offset_executive::p2::ShellOptions {
+                offset: super::offset_options(-1.6),
+                create_offset_solid: true,
+                merge_sheet_side_walls: true,
+            };
             let open = super::faces_of(brep, &o, &[flat]).unwrap();
-            Ok(super::shell_brep_full(k, brep, -1.6, &open)
-                .err()
-                .map(|e| e.to_string()))
+            let made =
+                solidcore::offset::offset_executive::p2::shell_brep_simple(k, brep, options, &open);
+            Ok(made.err().map(|e| e.to_string()))
         })
         .unwrap()
-        .unwrap_or_else(|| panic!("{deg}: the kernel's shell built"));
+        .unwrap_or_else(|| panic!("{deg}: the faces' own offset built"));
         let (first, retry) = words
             .split_once("; with the seams turned clear: ")
             .unwrap_or_else(|| panic!("{deg}: no retry in {words}"));
-        assert!(first.contains("at 1 end on 1 rim:"), "{deg}: {words}");
+        assert!(
+            first.contains("loses its seam") && first.contains("at 1 end on 1 rim:"),
+            "{deg}: {words}"
+        );
         assert!(
             retry.contains("leaves a gap in its loops") && retry.contains("the gap stays open"),
             "{deg}: {words}"
         );
-        assert!(rel(volume(&b), before) < 1e-12, "{deg}");
+        let before = volume(&b);
+        shell(&b, &o, &[flat], -1.6).unwrap();
+        assert!(b.check(crate::CheckLevel::All).unwrap().is_valid(), "{deg}");
+        let hollow = before - volume(&b);
+        assert!(
+            rel(hollow, notched_ball_hollow(1.6)) < 1e-6,
+            "{deg}: {hollow}"
+        );
+    }
+}
+
+/// #22792: the same just after the grown notch breaks through, with a thick wall, and
+/// turned, far from the origin, large and small.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn a_notched_ball_shells_at_any_wall_size_and_place() {
+    all_fixes();
+    for (wall, turned, size, shift) in [
+        (1.01, false, 1.0, 0.0),
+        (3.0, true, 1.0, 3000.0),
+        (2.0, true, 1.0, 5000.0),
+        (2.0, false, 1000.0, 0.0),
+        (2.0, false, 0.01, 0.0),
+    ] {
+        let name = format!("wall {wall}, turned {turned}, size {size}, shifted {shift}");
+        let (b, flat) = notched_ball(30.0);
+        b.transform(&placed(turned, size, shift)).unwrap();
+        let before = volume(&b);
+        shell(&b, &order(&b), &[flat], -wall * size).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{name}"
+        );
+        let hollow = (before - volume(&b)) / size.powi(3);
+        let expected = notched_ball_hollow(wall);
+        assert!(
+            (hollow / expected - 1.0).abs() < 1e-6,
+            "{name}: {hollow} vs {expected}"
+        );
+    }
+}
+
+/// Where `turned`, turned about x and then about z by the angle of a 3-4-5 triangle, `size` times
+/// as large, and moved off. The rows of that turn are of length 1 as computed too: a thread moved
+/// by a map that is longer one way than another, be it by a last digit, is no thread any more.
+fn placed(turned: bool, size: f64, shift: f64) -> [[f64; 4]; 4] {
+    let (s, c) = if turned { (0.6, 0.8) } else { (0.0, 1.0) };
+    let rows = [[c, s, 0.0], [-c * s, c * c, s], [s * s, -s * c, c]];
+    let [x, y, z] = rows.map(|[x, y, z]| [x * size, y * size, z * size, 0.0]);
+    [x, y, z, [shift, 0.4 * shift, -0.7 * shift, 1.0]]
+}
+
+/// A cylinder of radius `r` from z = 0 to `height`, its top edge chamfered by `chamfer` where
+/// that is not zero, with a modelled 60 degree thread of pitch `pitch` cut from end to end the
+/// way the app cuts one: its root, a quarter of the pitch wide, at `r - 5 sqrt(3)/16 pitch`.
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn threaded(r: f64, pitch: f64, height: f64, chamfer: f64) -> Body {
+    use crate::sweep::{screw_sweep_faces_with, Curve, ScrewSweepOptions, ScrewWalls};
+    let bolt = make_cylinder([0.0; 3], r, height).unwrap();
+    if chamfer > 0.0 {
+        let rim = edge_at(&bolt, [0.0, -r, height]);
+        blend(
+            &bolt,
+            Blend::Chamfer,
+            &[rim],
+            &[chamfer],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+    }
+    let root = thread_root(r, pitch);
+    let outside = r + pitch / 20.0;
+    let flank = (outside - root) / 3f64.sqrt();
+    let (low, high) = (-1.125 * pitch, -0.875 * pitch);
+    let corners = [
+        [0.0, root, low],
+        [0.0, outside, low - flank],
+        [0.0, outside, high + flank],
+        [0.0, root, high],
+    ];
+    let line = |i: usize| Curve::Line {
+        start: corners[i],
+        end: corners[(i + 1) % 4],
+    };
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: pitch * 1e-4,
+        walls: ScrewWalls::Joined,
+    };
+    let turns = (height / pitch).ceil() + 2.0;
+    let profile = [0, 1, 2, 3].map(line);
+    let axis = [0.0, 0.0, 1.0];
+    let (groove, _) =
+        screw_sweep_faces_with(&profile, [0.0; 3], axis, pitch, turns, &options).unwrap();
+    crate::boolean::boolean(bolt, groove, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn thread_root(r: f64, pitch: f64) -> f64 {
+    r - 5.0 * 3f64.sqrt() / 16.0 * pitch
+}
+
+/// The room inside a threaded cylinder ([`threaded`]) from `from` up to a wall of `t` under its
+/// top, where the wall takes the whole thread: the root's cylinder less the wall, cut by the
+/// chamfer's cone moved in by the wall.
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn threaded_room(r: f64, height: f64, chamfer: f64, root: f64, t: f64, from: f64) -> f64 {
+    let (top, radius) = (height - t, root - t);
+    // the cone's radius, moved in, at the height `top`: it grows by 1 for each 1 down
+    let cone = r - chamfer + t * (1.0 - 2f64.sqrt());
+    if chamfer == 0.0 || cone >= radius {
+        return PI * radius * radius * (top - from);
+    }
+    let under = top - (radius - cone);
+    PI * radius * radius * (under - from) + PI * (radius.powi(3) - cone.powi(3)) / 3.0
+}
+
+/// #22792's threaded plate: an M1 x 0.25 boss, 0.5 high and chamfered by 0.25, on a plate 1
+/// thick, shelled 0.24. The plate is 200 square here, 1000 by 200 there. The wall takes the whole
+/// thread, so the boss leaves the root's cylinder less the wall in the hollow, r 0.1247. It was
+/// refused after minutes ("periodic boundary arcs do not close in their prescribed order").
+#[test]
+fn a_plate_with_a_small_threaded_boss_shells() {
+    all_fixes();
+    for open in [false, true] {
+        let plate = make_box([-100.0, -100.0, -1.0], [200.0, 200.0, 1.0]).unwrap();
+        let bolt = threaded(0.5, 0.25, 0.5, 0.25);
+        let b = crate::boolean::boolean(plate, bolt, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let below = face(&b, &o, |bx| bx.max().z < -0.9);
+        let faces = if open { vec![below] } else { Vec::new() };
+        let before = volume(&b);
+        shell(&b, &o, &faces, -0.24).unwrap();
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{open}"
+        );
+        let height = if open { 0.76 } else { 0.52 };
+        let boss = threaded_room(0.5, 0.5, 0.25, thread_root(0.5, 0.25), 0.24, -0.24);
+        let (hollow, expected) = (before - volume(&b), 199.52 * 199.52 * height + boss);
+        assert!(
+            (hollow - expected).abs() < 1e-5,
+            "{open}: {hollow} vs {expected}"
+        );
+    }
+}
+
+/// #22792: a threaded boss on a plate, and a threaded rod with a chamfered end, with chamfers
+/// inside the thread, past its root and into the room inside; turned, far from the origin, large
+/// and small; and with a wall that leaves a thin room inside.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn threaded_bosses_and_chamfered_rods_shell_at_any_size_and_place() {
+    all_fixes();
+    let (r, pitch, height) = (5.0, 1.5, 12.0);
+    let root = thread_root(r, pitch);
+    for (on_a_plate, chamfer, wall, turned, size, shift) in [
+        (true, 0.0, 1.0, false, 1.0, 0.0),
+        (true, 0.6, 1.0, true, 1.0, 5000.0),
+        (true, 2.5, 1.2, false, 1.0, 3000.0),
+        (true, 1.2, 1.0, false, 1000.0, 0.0),
+        (true, 1.2, 4.0, false, 1.0, 0.0),
+        (false, 0.6, 1.0, false, 1.0, 0.0),
+        (false, 2.0, 1.0, true, 1.0, 0.0),
+        (false, 1.2, 1.0, false, 0.01, 0.0),
+    ] {
+        let name = format!(
+            "plate {on_a_plate}, chamfer {chamfer}, wall {wall}, turned {turned}, size {size}, \
+             shifted {shift}"
+        );
+        let mut b = threaded(r, pitch, height, chamfer);
+        if on_a_plate {
+            let plate = make_box([-30.0, -30.0, -10.0], [60.0, 60.0, 10.0]).unwrap();
+            b = crate::boolean::boolean(plate, b, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        b.transform(&placed(turned, size, shift)).unwrap();
+        let before = volume(&b);
+        shell(&b, &order(&b), &[], -wall * size).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{name}"
+        );
+        let from = if on_a_plate { -wall } else { wall };
+        let room = threaded_room(r, height, chamfer, root, wall, from);
+        let side = 60.0 - 2.0 * wall;
+        let plate = if on_a_plate {
+            side * side * (10.0 - 2.0 * wall)
+        } else {
+            0.0
+        };
+        let hollow = (before - volume(&b)) / size.powi(3);
+        let expected = plate + room;
+        assert!(
+            (hollow / expected - 1.0).abs() < 1e-6,
+            "{name}: {hollow} vs {expected}"
+        );
+    }
+}
+
+/// #22792: a threaded stud (M10 x 1.5) and a plain pin of 3 mm on one plate, both 12 high, so that
+/// their ends lie in one plane. Shell opens the ends that are picked and no other: the stud's end
+/// loses the ridge's share when the thread is taken off, more than the pin's whole end holds.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn only_the_picked_end_of_a_stud_beside_a_pin_opens() {
+    all_fixes();
+    let (r, pitch, height, wall) = (5.0, 1.5, 12.0, 1.0);
+    let (root, pin) = (thread_root(r, pitch), 1.5);
+    for (stud_open, pin_open) in [(true, false), (false, true), (true, true)] {
+        let name = format!("stud open {stud_open}, pin open {pin_open}");
+        let mut b = make_box([-30.0, -30.0, -10.0], [60.0, 60.0, 10.0]).unwrap();
+        for part in [
+            threaded(r, pitch, height, 0.0),
+            make_cylinder([15.0, 0.0, 0.0], pin, height).unwrap(),
+        ] {
+            b = crate::boolean::boolean(b, part, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        let o = order(&b);
+        let mut picked = Vec::new();
+        if stud_open {
+            picked.push(face(&b, &o, |bx| bx.min().z > 11.9 && bx.max().x < 10.0));
+        }
+        if pin_open {
+            picked.push(face(&b, &o, |bx| bx.min().z > 11.9 && bx.min().x > 10.0));
+        }
+        let before = volume(&b);
+        shell(&b, &o, &picked, -wall).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{name}"
+        );
+        // each room starts at the plate's, a wall under its top, and ends a wall under its own
+        // end or runs out through it
+        let room = |radius: f64, open: bool| {
+            let long = if open { height + wall } else { height };
+            PI * (radius - wall).powi(2) * long
+        };
+        let expected = 58.0 * 58.0 * 8.0 + room(root, stud_open) + room(pin, pin_open);
+        let hollow = before - volume(&b);
+        assert!(
+            (hollow - expected).abs() < 1e-5,
+            "{name}: {hollow} vs {expected}"
+        );
     }
 }
 
@@ -10628,6 +10917,53 @@ fn a_wall_on_a_part_of_a_floors_side_thickens_to_both_sides() {
     }
 }
 
+/// solidcraft#42828: the floor of 50 x 50 with a wall 10 high on a part of its side `x = 50`, whose
+/// free end leans along that side (`y = 30 + m z`), thickened into the corner. The wall adds to the
+/// floor's slab what stands on its new top, so the volume is
+/// `2500 t + t (30 (10 - t) + m (100 - t^2) / 2)`. Leaning over the floor's side it was left open.
+/// Leaning away it is closed by a triangle from the corner, which leaves out `m t^3 / 6`.
+#[test]
+fn a_wall_whose_free_end_leans_thickens_into_the_corner() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let floor = make_box([0.0, 0.0, -10.0], [50.0, 50.0, 10.0]).unwrap();
+    for (m, counts) in [
+        (0.02, [10, 23, 15]),
+        (0.15, [10, 23, 15]),
+        (0.6, [10, 23, 15]),
+        (-0.15, [11, 24, 15]),
+    ] {
+        let p = [
+            [50.0, 0.0, -10.0],
+            [50.0, 30.0 - 10.0 * m, -10.0],
+            [50.0, 30.0 + 10.0 * m, 10.0],
+            [50.0, 0.0, 10.0],
+        ];
+        let profile = [(0, 1), (1, 2), (2, 3), (3, 0)].map(|(a, b)| Curve::Line {
+            start: p[a],
+            end: p[b],
+        });
+        let post = extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            10.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let b = crate::boolean::union_copies(&floor, &post)
+            .unwrap()
+            .unwrap();
+        let points = [[25.0, 25.0, 0.0], [50.0, 15.0, 5.0]];
+        for t in [0.5, 2.0] {
+            let wall = t * (30.0 * (10.0 - t) + 0.5 * m * (100.0 - t * t));
+            let left_out = f64::max(-m, 0.0) * t * t * t / 6.0;
+            sheet_thickens(&b, &points, t, 2500.0 * t + wall - left_out, counts);
+        }
+    }
+}
+
 /// solidcraft#41784: the same where the floor runs on into a round past the wall's end: a floor
 /// 50 x 50 with a round of radius 10 over 0.4 radians tangent to its side x = 50, and a wall
 /// 10 high along its side y = 0, which ends where the round starts.
@@ -13239,6 +13575,299 @@ fn splits_across_the_seam_of_a_thickened_closed_loft_pass_the_full_check() {
             assert!(report.is_valid(), "{name}: {}", report.text);
         }
     }
+}
+
+/// `body` written to its record ([`Body::to_record`], the kernel's own writer) and read back
+/// from it. SolidCraft writes a body through its flat arrays instead; that path is tested in
+/// its `kernel-solidcore` crate (`a_loft_through_three_ellipses_grown_sharp_cuts_a_block`).
+fn through_its_record(body: &Body) -> Body {
+    let (record, _) = body.to_record().unwrap();
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// A grown solid grown again: the prism of height 7.4 over #38184's first closed spline (its
+/// wall one closed face with a seam) grown by 0.2 and, read back from its record, by 0.3, with
+/// sharp edges. The second step offsets the net the first was written with, its seam edge on
+/// that net's seam, and its result passes SMLib's full check read back.
+///
+/// The wall is smooth and the ends are flat, so each step moves every face along its normal
+/// and meets them again: the two steps give the prism grown by 0.5, by Steiner's formula
+/// `(A + P d + pi d^2) (h + 2 d)` with the spline's area `A` = 968.306 600 and perimeter `P` =
+/// 112.032 681 (five-point Gauss sums of its own six cubic pieces, the same to nine decimals
+/// from 8 parts a piece on): 7 165.468 841 for the prism and 8 610.910 046 grown, each met to
+/// the body's tolerance over its area.
+#[test]
+fn a_grown_closed_prism_is_grown_again() {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let section = [
+        [21.77, 10.46],
+        [0.0, 18.81],
+        [-21.3, 10.23],
+        [-20.78, -8.72],
+        [0.0, -17.28],
+        [20.3, -8.52],
+    ];
+    let prism = closed_spline_loft([(&section, 0.0), (&section, 7.4)], 0);
+    let within = |body: &Body, want: f64| {
+        let bound = body.tolerance().unwrap() * body.area(1e-8).unwrap();
+        let got = volume(body);
+        assert!((got - want).abs() < bound, "{got} {want} {bound}");
+    };
+    within(&prism, 7_165.468_841);
+    offset_solid(&prism, 0.2, false).unwrap();
+    let prism = through_its_record(&prism);
+    offset_solid(&prism, 0.3, false).unwrap();
+    let prism = through_its_record(&prism);
+    assert!(prism.is_manifold_solid().unwrap());
+    let report = prism.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    within(&prism, 8_610.910_046);
+}
+
+/// #38184's first loft (a solid through two closed splines at z = 0 and z = 7.4, its wall one
+/// closed face with a seam) grown by 0.5 with sharp edges: the wall of the grown solid is the
+/// net SolidCraft's flat arrays are written with, and the solid, as it is and read back from
+/// its record, passes SMLib's full check, whose test #36 asks that the seam edge lies on the
+/// wall's seam.
+///
+/// This proves that `offset_solid` puts the writer's own choice in the body, not which net
+/// that choice is: the expected net is the same function's
+/// ([`written_net::written_face_surface`], which the flat arrays' writer calls), asked here
+/// for the wall of the body the kernel's offset leaves, at the tolerances that body states.
+/// (For this loft it is not the plain certified net at that tolerance.) The grown solid's wall
+/// has that net's knots and control points, bit for bit, and keeps no definition:
+/// [`Body::to_record`] writes a spline the body holds as it is.
+#[test]
+fn a_grown_closed_lofts_wall_is_its_written_net() {
+    use super::written_net;
+    use solidcore::offset::offset_executive::p1::seamed_implicit_offset_faces;
+    use solidcore::offset::offset_executive::p2::OffsetOptions;
+    use solidcore::surface::surface::{Surface, SurfaceKind};
+    type Net = (Vec<u64>, Vec<u64>, Vec<[u64; 4]>);
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let loft = || {
+        closed_spline_loft(
+            [
+                (
+                    &[
+                        [21.77, 10.46],
+                        [0.0, 18.81],
+                        [-21.3, 10.23],
+                        [-20.78, -8.72],
+                        [0.0, -17.28],
+                        [20.3, -8.52],
+                    ],
+                    0.0,
+                ),
+                (
+                    &[
+                        [14.08, 6.49],
+                        [0.0, 13.74],
+                        [-15.34, 7.07],
+                        [-14.05, -3.7],
+                        [0.0, -7.86],
+                        [15.31, -4.03],
+                    ],
+                    7.4,
+                ),
+            ],
+            0,
+        )
+    };
+    let bits = |nurb: &solidcore::nurbs::srf_basic::Surface| -> Net {
+        let knots = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect();
+        let points = nurb
+            .cpts()
+            .iter()
+            .flatten()
+            .map(|p| [p.x, p.y, p.z, p.w].map(f64::to_bits))
+            .collect();
+        (knots(nurb.u_knots()), knots(nurb.v_knots()), points)
+    };
+
+    // the net the flat arrays' writer makes of the wall of the body the kernel's offset leaves
+    let left = loft();
+    let written = session::with_body("the offset as the kernel leaves it", &left, |k, b| {
+        let options = OffsetOptions {
+            extend_convex_edges: true,
+            ..super::offset_options(0.5)
+        };
+        let mut made = match super::offset_by_shell(k, b, options)? {
+            Some(made) => made,
+            None => super::offset_brep_simple(k, b, options)?,
+        };
+        solidcore::topology::face::p3::raise_faces_to_body_tolerance(&mut made)?;
+        let seamed = seamed_implicit_offset_faces(&made)?;
+        let [f] = seamed.as_slice() else {
+            panic!("{} implicit offset faces with a seam", seamed.len());
+        };
+        let record = written_net::record_tolerance(
+            &made,
+            written_net::max_zone_tol(&made).map_err(|(_, e)| e)?,
+        );
+        let surface = made.face(*f)?.surface.as_ref().unwrap();
+        let net = written_net::written_face_surface(k, &made, *f, surface, record)
+            .map_err(|(_, e)| e)?
+            .unwrap();
+        let SurfaceKind::BSpline(part) = net.kind() else {
+            panic!("the written net is no spline");
+        };
+        Ok(Some(bits(part.gw_nurb().unwrap())))
+    })
+    .unwrap()
+    .unwrap();
+
+    let grown = loft();
+    offset_solid(&grown, 0.5, false).unwrap();
+    let held = session::with_body("the grown solid's wall", &grown, |_, b| {
+        let mut walls = Vec::new();
+        for &f in b.face_list() {
+            let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
+            if let Some(SurfaceKind::BSpline(wall)) = kind {
+                assert!(b
+                    .face(f)?
+                    .surface
+                    .as_ref()
+                    .unwrap()
+                    .offset_definition()
+                    .is_none());
+                walls.push(bits(wall.gw_nurb().unwrap()));
+            }
+        }
+        Ok(Some(walls))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(held.len(), 1, "one spline wall");
+    assert!(held[0] == written, "the wall is not the net written before");
+    let report = grown.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "as grown: {}", report.text);
+    let report = through_its_record(&grown)
+        .check(crate::CheckLevel::All)
+        .unwrap();
+    assert!(report.is_valid(), "read back: {}", report.text);
+}
+
+/// A loft through four circles (radius 6.01926 at z = 0, 8.91362 about (2.45792, -1.74334) at
+/// z = 13.33333, 6.94253 about (0.4572, 0.99964) at z = 26.66667, 7.90644 about (-1.26332,
+/// -2.18484) at z = 40) grown by 0.6 with sharp edges keeps its wall as the implicit offset, with
+/// the seam edge lifted from it, and passes SMLib's full check read back from its record. The
+/// wall's net turns along its seam by 1.17 degrees where the wall is carried on past the last
+/// section, so the seam edge put on it was a curve the check refuses (`SmBSplineCurve` test 8,
+/// "Kink at interior knot").
+#[test]
+fn a_grown_loft_whose_nets_seam_kinks_keeps_its_wall_and_seam() {
+    use solidcore::surface::surface::{Surface, SurfaceKind};
+    use std::f64::consts::TAU;
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let circle = |[x, y, z, radius]: [f64; 4]| {
+        vec![crate::sweep::Curve::Arc {
+            center: [x, y, z],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.0,
+            end: TAU,
+        }]
+    };
+    let sections = [
+        [0.0, 0.0, 0.0, 6.01926],
+        [2.45792, -1.74334, 13.33333, 8.91362],
+        [0.4572, 0.99964, 26.66667, 6.94253],
+        [-1.26332, -2.18484, 40.0, 7.90644],
+    ]
+    .map(circle);
+    let grown = crate::sweep::loft(&sections, 3, true).unwrap();
+    offset_solid(&grown, 0.6, false).unwrap();
+    let walls = session::with_body("the grown loft's wall", &grown, |_, b| {
+        let mut walls = 0;
+        for &f in b.face_list() {
+            let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
+            assert!(!matches!(kind, Some(SurfaceKind::BSpline(_))), "a net");
+            walls += usize::from(matches!(kind, Some(SurfaceKind::OffsetSurface(_))));
+        }
+        Ok(Some(walls))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(walls, 1, "one wall, the implicit offset");
+    let report = through_its_record(&grown)
+        .check(crate::CheckLevel::All)
+        .unwrap();
+    assert!(report.is_valid(), "read back: {}", report.text);
+}
+
+/// A spheroid (a sphere of radius 10 scaled by 1.5, 1.5 and 2.5: one rational face with a seam
+/// between its two poles) grown by 0.5 with sharp edges. Its wall is put on the net it is
+/// written with, and the seam's two UV trims stay exact iso lines of two points on the sides of
+/// that net's box. One of the two lies in the slot of the use's mate: read from the uses' own
+/// slots alone it was lost in the swap and dropped again as a fit of 301 points up to 1.1e-16
+/// beside the side, and Edit Face refused the face as trimmed (on a rational surface a trim is
+/// on a side exactly or not at all).
+#[test]
+fn a_grown_spheroids_seam_keeps_its_exact_trims() {
+    use crate::surface_cvs::{face_edit_net, field_of_moves, untrimmed_face, FieldLocks};
+    use solidcore_record::brep::{Curve2, Loop};
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let spheroid = make_sphere([0.0, 0.0, 0.0], 10.0).unwrap();
+    spheroid
+        .transform(&[
+            [1.5, 0.0, 0.0, 0.0],
+            [0.0, 1.5, 0.0, 0.0],
+            [0.0, 0.0, 2.5, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let spheroid = through_its_record(&spheroid);
+    offset_solid(&spheroid, 0.5, false).unwrap();
+    let (record, _) = spheroid.to_record().unwrap();
+    let [wall] = record.faces.as_slice() else {
+        panic!("{} faces", record.faces.len());
+    };
+    let [Loop::Edges { edges }] = wall.loops.as_slice() else {
+        panic!("the wall's loops");
+    };
+    // the seam's two uses: an edge the loop runs twice
+    let seam: Vec<_> = edges
+        .iter()
+        .filter(|a| edges.iter().filter(|b| b.edge == a.edge).count() == 2)
+        .collect();
+    assert_eq!(seam.len(), 2, "the seam's uses");
+    let mut sides = Vec::new();
+    for used in seam {
+        let Curve2::Spline { points, .. } = &*used.pcurve else {
+            panic!("a seam trim that is no plain spline: {:?}", used.pcurve);
+        };
+        assert_eq!(points.len(), 2, "{points:?}");
+        let side = (0..2).find_map(|axis| {
+            let at = points[0][axis];
+            (points.iter().all(|p| p[axis].to_bits() == at.to_bits())
+                && wall.domain[axis].contains(&at))
+            .then_some((axis, at.to_bits()))
+        });
+        sides.push(side.unwrap_or_else(|| panic!("a seam trim off the box's sides: {points:?}")));
+    }
+    assert_eq!(sides[0].0, sides[1].0, "{sides:?}");
+    assert_ne!(sides[0].1, sides[1].1, "{sides:?}");
+    // Edit Face: its condition, its net and a move of one control point
+    assert!(
+        untrimmed_face(wall).is_ok(),
+        "{:?}",
+        untrimmed_face(wall).err()
+    );
+    let net = face_edit_net(&record, 0, 10_000).unwrap();
+    assert_eq!(net.edit_refusal(), None);
+    field_of_moves(
+        &record,
+        0,
+        &[((2, 1), [0.0, -0.05, 0.0])],
+        FieldLocks::default(),
+    )
+    .unwrap();
 }
 
 /// The rounded rectangle `x` in [x0, x1], `z` in [z0, z1] with corners of radius 8 on the plane

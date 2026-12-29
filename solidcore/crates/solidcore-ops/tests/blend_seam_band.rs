@@ -26,8 +26,8 @@ use solidcore_ops::affine::{rotation, scaling, then, translation};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::session::certifying;
 use solidcore_ops::{
-    blend, make_box, make_cone, make_cylinder, make_sphere, make_torus, Blend, Body, BooleanOp,
-    CheckLevel, Corners, Error, FitKind,
+    blend, blend_with, make_box, make_cone, make_cylinder, make_sphere, make_torus, Blend,
+    BlendOptions, Body, BooleanOp, CheckLevel, Corners, Error, FitKind,
 };
 
 /// The pin's seam ruling the subjects are built with (any off the gap's middle), in degrees from
@@ -2172,6 +2172,61 @@ fn a_round_too_large_beside_a_bore_is_refused_and_leaves_the_body() {
     );
     assert_eq!(b.counts().unwrap(), counts);
     assert_eq!(volume(&b), before);
+}
+
+/// solidcraft#43145: a round that builds only with the bore's seam turned, and that the caller's
+/// own check fails, is refused as it was before the seam was turned, and the part is left as it was.
+/// Taken, it was refused by that check later, when the caller no longer looked for a smaller radius.
+/// Where that check fails the part itself too, the round is kept, for the caller to judge.
+#[test]
+fn a_round_past_a_turned_seam_the_caller_would_not_keep_is_refused() {
+    use solidcore_ops::body::FinishJudge;
+    // the part has 10 faces, and one more with the round
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn fails_the_round(b: Body) -> Option<bool> {
+        Some(b.counts().ok()?[0] == 10)
+    }
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn fails_both(_: Body) -> Option<bool> {
+        Some(false)
+    }
+    all_fixes();
+    let round = |seam: f64, judge: Option<FinishJudge>| {
+        let b = bore_beside_a_wall(9.0, seam);
+        let e = edge_near(&b, [20.0, 10.0, 20.0]);
+        let options = BlendOptions {
+            judge,
+            ..BlendOptions::default()
+        };
+        let made = blend_with(
+            &b,
+            Blend::Round,
+            &[e],
+            &[4.0],
+            &[],
+            Corners::Filled,
+            options,
+        );
+        (made.map(|_| ()), volume(&b), b.counts().unwrap()[0])
+    };
+    let plain = volume(&bore_beside_a_wall(9.0, 35.128));
+    let want = bore_beside_a_wall_volume(9.0, &[4.0]);
+
+    let (made, v, faces) = round(35.128, Some(FinishJudge(fails_the_round)));
+    assert!(matches!(made, Err(Error::TooLarge { .. })), "{made:?}");
+    assert_eq!((v, faces), (plain, 10));
+
+    for judge in [None, Some(FinishJudge(fails_both))] {
+        let (made, v, faces) = round(35.128, judge);
+        assert!(made.is_ok(), "{judge:?}: {made:?}");
+        assert_eq!(faces, 11, "{judge:?}");
+        assert!(rel(v, want) < 1e-8, "{judge:?}: volume {v}, not {want}");
+    }
+
+    // with the seam out of the way the first try builds, and its result is taken as before
+    let (made, v, _) = round(270.0, Some(FinishJudge(fails_the_round)));
+    assert!(made.is_ok(), "{made:?}");
+    assert!(rel(v, want) < 1e-8, "volume {v}, not {want}");
 }
 
 /// Part B of solidcraft#41231: a ball r 30 with a pipe r 18 along +X, 70 long, and one r 15, 55
