@@ -6655,9 +6655,28 @@ fn shell_trying_clearances(
     match shell_with_rim_clearance(kernel, original, options, faces, splits) {
         Ok(Ok(shell)) => Ok(shell),
         Err(e) if e.is_cancelled() => Err(e),
-        Ok(Err(Some(retry))) => Err(refused.with_retry("with the seams turned clear", retry)),
-        _ => Err(refused),
+        Ok(Err(None)) => Err(refused),
+        Err(e) if !is_fault(&e) => Err(refused),
+        Ok(Err(Some(retry))) | Err(retry) => Err(match refused {
+            SolidError::Failed(_) => refused.with_retry("with the seams turned clear", retry),
+            // (no room for a second message: a fault goes before the refusal, #39522 review)
+            _ if is_fault(&retry) => retry,
+            _ => refused,
+        }),
     }
+}
+
+/// Whether `e` says something of the kernel and not of the body: a defect, or a call that is not
+/// ported or asks its caller to prepare geometry.
+fn is_fault(e: &SolidError) -> bool {
+    e.is_defect() || e.is_port_failure()
+}
+
+/// `refusal`, the last of the tries with the seams turned clear, after another one failed with `e`: a
+/// fault of the kernel stays, whatever is refused after it (#39522 review). Pinned by
+/// `a_fault_among_the_tries_with_seams_turned_is_kept`.
+fn last_refusal(refusal: Option<SolidError>, e: SolidError) -> Option<SolidError> {
+    refusal.filter(is_fault).or(Some(e))
 }
 
 /// Whether the full check finds faults in the shell `made` that `original` does not have. A check
@@ -6689,8 +6708,8 @@ fn fails_the_check(kernel: &mut Kernel, original: &Brep, made: &Brep) -> Result<
 /// [`Clearance::SlantedRims`] come after all of these, on a fresh copy too, so that a shell one
 /// of them builds keeps the seams it has (#36539); they are not tried where a shell with a
 /// pole on its rim was already made. `Ok(Err(_))` means no further
-/// shell was built: it holds the last retry's refusal, `None` where no clearance turned a seam
-/// to try or no try was refused for a reason of its own (an unported step, work given up).
+/// shell was built: it holds the last retry's refusal, or the first fault of the kernel among them
+/// ([`last_refusal`]), `None` where no clearance turned a seam to try or a try only gave its work up.
 fn shell_with_rim_clearance(
     kernel: &mut Kernel,
     original: &Brep,
@@ -6717,14 +6736,20 @@ fn shell_with_rim_clearance(
         }
         if fresh {
             (source, cleared) = match cleared_source(kernel, original, faces, clearance) {
-                Err(e) if !e.is_cancelled() => break,
+                Err(e) if !e.is_cancelled() => {
+                    refusal = faulted(refusal, e);
+                    break;
+                }
                 r => r?,
             };
             tried = cleared.features;
         }
         if clearance == tori || (fresh && tried > 0) {
             let more = match seams_clear_of_loops(kernel, &mut source, faces, tori) {
-                Err(e) if !e.is_cancelled() => break,
+                Err(e) if !e.is_cancelled() => {
+                    refusal = faulted(refusal, e);
+                    break;
+                }
                 r => r?,
             };
             if clearance == tori {
@@ -6751,12 +6776,25 @@ fn shell_with_rim_clearance(
             }
             Ok(made) => return Ok(Ok(made)),
             Err(e) if e.is_cancelled() => return Err(e),
-            Err(e @ SolidError::FaceTrimsUnavailable { .. }) => refusal = Some(e),
-            Err(e) if e.is_unported_or_cancelled() => break,
-            Err(e) => refusal = Some(e),
+            Err(e @ SolidError::FaceTrimsUnavailable { .. }) => refusal = last_refusal(refusal, e),
+            Err(e) if e.is_unported_or_cancelled() => {
+                refusal = faulted(refusal, e);
+                break;
+            }
+            Err(e) => refusal = last_refusal(refusal, e),
         }
     }
     Ok(pole_on_rim.ok_or(refusal))
+}
+
+/// [`last_refusal`] where `e` is a fault of the kernel, else `refusal` as it is: work given up, or a
+/// seam that cannot be turned, says nothing of the shell.
+fn faulted(refusal: Option<SolidError>, e: SolidError) -> Option<SolidError> {
+    if is_fault(&e) {
+        last_refusal(refusal, e)
+    } else {
+        refusal
+    }
 }
 
 /// [`shell_brep_simple_reporting`]'s working copy of `original`, with the seams of its cones
@@ -11777,6 +11815,27 @@ mod tests {
                     "{t} {splits:?}: {got} against {want}"
                 );
             }
+        }
+    }
+
+    /// (#39522 review) A fault of the kernel met by one of the tries with the seams turned clear is kept
+    /// through the refusals after it. Before, a later refusal took its place, and an unported call was
+    /// dropped.
+    #[test]
+    fn a_fault_among_the_tries_with_seams_turned_is_kept() {
+        let failure = |cause: OffsetFailure| Failure::new(OP_SHELL, cause).into_error();
+        let refused = || failure(OffsetFailure::LoopGapUncertified { face: None });
+        let later = || failure(OffsetFailure::ShellTangentCurveUncertified);
+        let defect = failure(OffsetFailure::Defect {
+            why: "a face lost its loop",
+        });
+        let unported = SolidError::unported("a_call", "not ported");
+        assert_eq!(last_refusal(Some(refused()), later()), Some(later()));
+        assert_eq!(faulted(Some(refused()), later()), Some(refused()));
+        for fault in [defect, unported] {
+            let met = faulted(Some(refused()), fault.clone());
+            assert_eq!(met, Some(fault.clone()));
+            assert_eq!(last_refusal(met, later()), Some(fault));
         }
     }
 

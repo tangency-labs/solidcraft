@@ -101,19 +101,40 @@ struct LastPiece {
 /// Those of `found` whose neighbours past a crease are among them too, on the same plane and under
 /// the same face: the parts of one foot, which an inset passes as a whole. Where a side of the foot
 /// stays, its inset bounds the cavity next to the parts left out, and they stay as well.
-fn whole_feet(mut found: Vec<LastPiece>) -> Vec<LastPiece> {
-    loop {
-        let parts: BTreeSet<_> = found.iter().map(|l| (l.piece, l.before, l.end)).collect();
-        let before = found.len();
-        found.retain(|l| {
-            l.creased
-                .iter()
-                .all(|&f| parts.contains(&(f, l.before, l.end)))
-        });
-        if found.len() == before {
-            return found;
+///
+/// Each part that stays is asked once for the parts beside it, so a foot of many parts takes work in
+/// proportion to them (#39522 review).
+///
+/// # Errors
+///
+/// A cancellation.
+fn whole_feet(k: &Kernel, mut found: Vec<LastPiece>) -> Result<Vec<LastPiece>> {
+    let part = |l: &LastPiece| (l.piece, l.before, l.end);
+    let parts: BTreeSet<_> = found.iter().map(part).collect();
+    // the parts that go only where the one named does
+    let mut leaning: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut stay = BTreeSet::new();
+    let mut ask = Vec::new();
+    for l in &found {
+        for &f in &l.creased {
+            let beside = (f, l.before, l.end);
+            if parts.contains(&beside) {
+                leaning.entry(beside).or_default().push(part(l));
+            } else if stay.insert(part(l)) {
+                ask.push(part(l));
+            }
         }
     }
+    while let Some(stays) = ask.pop() {
+        k.check_cancelled("offset::offset_executive::round_end")?;
+        for l in leaning.remove(&stays).unwrap_or_default() {
+            if stay.insert(l) {
+                ask.push(l);
+            }
+        }
+    }
+    found.retain(|l| !stay.contains(&part(l)));
+    Ok(found)
 }
 
 /// The edge uses of face `f`'s one loop; `None` for a face of more loops.
@@ -449,7 +470,7 @@ impl RoundEnds {
                 }
             }
         }
-        let found = whole_feet(found);
+        let found = whole_feet(k, found)?;
         let gone: Vec<FaceId> = found
             .iter()
             .flat_map(|l| [Some(l.piece), l.zone])
