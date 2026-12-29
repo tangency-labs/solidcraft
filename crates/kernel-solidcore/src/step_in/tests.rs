@@ -16723,6 +16723,20 @@ fn a_face_that_crosses_itself_is_displayed_without_thousands_of_nodes() {
     let plan = part.mesh_plan_shared(&t).unwrap();
     let shown = solidcraft_kernel_api::DisplayPlan::faces_with_triangles(&*plan, 9);
     assert!(shown.iter().all(|s| *s), "faces with triangles: {shown:?}");
-    let nodes = part.mesh(&t).unwrap().positions.len();
-    assert!(nodes < 500, "{nodes} nodes for nine small faces");
+    let mesh = part.mesh(&t).unwrap();
+    assert!(mesh.positions.len() < 500, "{} nodes for nine small faces", mesh.positions.len());
+    // Every side of every triangle is shared by two, by the nodes' places: the crossing face has
+    // the same nodes on its edges as the faces beside it.
+    let at = |i: u32| {
+        let p = mesh.positions[i as usize];
+        [p.x, p.y, p.z].map(|x| (x + 0.0).to_bits())
+    };
+    let mut sides = std::collections::HashMap::new();
+    for t in &mesh.triangles {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let (a, b) = (at(a), at(b));
+            *sides.entry(if a < b { (a, b) } else { (b, a) }).or_insert(0_usize) += 1;
+        }
+    }
+    assert!(sides.values().all(|n| n % 2 == 0), "open sides: {}", sides.values().filter(|n| *n % 2 == 1).count());
 }

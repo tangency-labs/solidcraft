@@ -476,8 +476,6 @@ fn plan_with_stations(
         stats.averaged_poles = averaged;
         Ok((Planned::Face(FacePlan { poles, ..fp }), stats))
     };
-    // A face [`untangle`] gave up on. More nodes on its edges do not part its curves, they only
-    // multiply its crossings, so it asks for none and is not untangled again.
     let crosses = |fi: usize| tangled.iter().any(|(f, _)| *f == fi);
     // Every face once; on the mesh path, the boundary sides a face's shaping splits are put on
     // their edges as nodes, and every face of those edges is planned again, until none splits
@@ -485,6 +483,12 @@ fn plan_with_stations(
     let shape = match purpose {
         Purpose::Mesh(shape) => Some(shape),
         Purpose::Display => None,
+    };
+    // The display's faces [`untangle`] gave up on, filled leniently. More nodes on their edges do
+    // not part their curves, they only multiply the crossings: such a face asks for none.
+    let given_up: Vec<usize> = match purpose {
+        Purpose::Display => tangled.iter().map(|(fi, _)| *fi).collect(),
+        Purpose::Mesh(_) => Vec::new(),
     };
     let mut slots: Vec<Option<Result<(FacePlan, PlanStats)>>> =
         faces.iter().map(|_| None).collect();
@@ -533,7 +537,7 @@ fn plan_with_stations(
                 // The mesh path's rounds plan faces again anyway, for their shape. A face whose
                 // shaping is done asks up to [`MESH_HALVINGS`] times, in the first [`HALVING_ROUNDS`].
                 let may_halve = if shape.is_none() {
-                    round == 0 && !crosses(fi)
+                    round == 0 && !given_up.contains(&fi)
                 } else {
                     round < HALVING_ROUNDS
                         && capped.get(fi) == Some(&false)
@@ -696,9 +700,8 @@ fn plan_with_stations(
         // (two arcs leaving a vertex tangentially), a chord from a node put in may cross a chord
         // of the other curve that crossed none before. The faces that moved are untangled as
         // every face was before planning ([`untangle`]), and every face of an edge that takes
-        // nodes doing so is planned again; a face that still crosses itself is left out, named. A
-        // face that crossed itself before planning already has its reason, and keeps its fill.
-        moved.retain(|&fi| !crosses(fi));
+        // nodes doing so is planned again; a face that still crosses itself is left out, named, but
+        // one of `given_up` keeps its lenient fill, on its edges' nodes as they are then.
         if !moved.is_empty() {
             // Left out: faces left out before planning, and faces whose slot holds an error that
             // stands (not planned again this round: an edge that could not take its nodes, a
@@ -746,6 +749,7 @@ fn plan_with_stations(
                 &face_boundary,
                 &mut left,
                 Some(&moved),
+                &given_up,
             )?;
             for (e, n) in nodes.iter().enumerate() {
                 if before.get(e).map(Vec::as_slice) != Some(n.points.as_slice()) {
@@ -808,6 +812,7 @@ fn plan_with_stations(
         let mut left: Vec<Option<TessError>> = (0..faces.len())
             .map(|fi| match slots.get(fi) {
                 Some(Some(Err(e))) => Some(e.clone()),
+                Some(Some(Ok(_))) if given_up.contains(&fi) => None,
                 _ if crosses(fi) => Some(unsupported(format!("face {fi}: tangled"))),
                 Some(Some(Ok(_))) => None,
                 _ => Some(unsupported(format!("face {fi}: not planned"))),
@@ -833,6 +838,7 @@ fn plan_with_stations(
             &face_boundary,
             &pinched,
             &left,
+            &given_up,
         )?;
         let changed_incident = |nodes: &[edges::Nodes], left: &[Option<TessError>]| -> Vec<usize> {
             let mut out: Vec<usize> = Vec::new();
@@ -856,6 +862,7 @@ fn plan_with_stations(
         let crossing_faces: Vec<usize> = changed_faces
             .iter()
             .copied()
+            .filter(|fi| !given_up.contains(fi))
             .filter(|&fi| {
                 evals
                     .get(fi)
@@ -873,6 +880,7 @@ fn plan_with_stations(
                 &face_boundary,
                 &crossing_faces,
                 &left,
+                &given_up,
             )?;
             for (fi, c) in still {
                 let mut es: Vec<u32> = c.iter().map(|(e, _)| *e).collect();
@@ -1407,6 +1415,7 @@ pub(crate) fn prepare(
         &face_boundary,
         &mut why,
         None,
+        &[],
     )?;
     if !stations.is_empty() && nodes.iter().any(|nodes| !nodes.snapped.is_empty()) {
         return Err(unsupported(
@@ -2024,7 +2033,9 @@ struct Boundary {
 /// point first (see [`touching_nodes`]). Boundaries that still cross after [`MAX_UNTANGLE`]
 /// rounds, or would put more than [`edges::MAX_EDGE_NODES`] on an edge, are an error naming the face and edges.
 /// `only`: the faces looked at first (every face where `None`); every face of an edge split is
-/// looked at again, whichever it is.
+/// looked at again, whichever it is. `given_up`: the faces a call before this one named, which are
+/// filled as they cross: they start no round and are not named again, but their boundary is built
+/// again with every node put on their edges.
 #[allow(clippy::too_many_arguments)]
 fn untangle(
     b: &brep::Brep,
@@ -2036,6 +2047,7 @@ fn untangle(
     face_boundary: &(dyn Fn(usize, &[edges::Nodes]) -> Result<Boundary> + Sync),
     why: &mut [Option<TessError>],
     only: Option<&[usize]>,
+    given_up: &[usize],
 ) -> Result<Vec<(usize, String)>> {
     // An edge that cannot be split further (it has all the nodes an edge may have) leaves out
     // the faces it bounds, each naming it; so does a face whose boundary cannot then be read.
@@ -2049,7 +2061,7 @@ fn untangle(
         }
     };
     let crossing = |fi: usize, fb: &Boundary| -> Vec<(u32, u32)> {
-        let Some(s) = evals.get(fi) else {
+        let Some(s) = evals.get(fi).filter(|_| !given_up.contains(&fi)) else {
             return Vec::new();
         };
         tangle::crossing(s, fb.reach, &fb.loops)
@@ -2111,6 +2123,7 @@ fn untangle(
                 face_boundary,
                 &faces,
                 why,
+                given_up,
             )?;
             // Each face still crossing, with why: planned leniently, and named (`plan_or_fill`).
             return Ok(tangled
@@ -2355,8 +2368,8 @@ const MAX_SNAP: u32 = 8;
 /// polyline there: a slit, which bounds the face on neither side. A node is not snapped where the
 /// pinch would turn part of its loop inside out by more than the tolerance (two curves crossing
 /// at an angle: the boundary is wrong there, not within the tolerance). Every face of a changed
-/// edge has its boundary built again, except one already left out (`why`). Returns the faces whose boundaries still cross, with the
-/// crossing segments.
+/// edge has its boundary built again, except one already left out (`why`). `given_up`: as in
+/// [`untangle`]. Returns the faces whose boundaries still cross, with the crossing segments.
 #[allow(clippy::too_many_arguments)]
 fn snap_touches(
     evals: &[poles::Face],
@@ -2367,9 +2380,10 @@ fn snap_touches(
     face_boundary: &(dyn Fn(usize, &[edges::Nodes]) -> Result<Boundary> + Sync),
     faces: &[usize],
     why: &[Option<TessError>],
+    given_up: &[usize],
 ) -> Result<Vec<(usize, Vec<(u32, u32)>)>> {
     let crossing = |fi: usize, fb: &Boundary| -> Vec<(usize, usize)> {
-        let Some(s) = evals.get(fi) else {
+        let Some(s) = evals.get(fi).filter(|_| !given_up.contains(&fi)) else {
             return Vec::new();
         };
         tangle::crossing(s, fb.reach, &fb.loops)
@@ -2739,7 +2753,8 @@ fn inverted_exterior_pinch_cycles(
 }
 
 /// Snap any remaining sub-tolerance exterior inverted pinch cycles onto the opposing coarse
-/// chord's edge via [`edges::snap`], never splitting curves or refusing faces.
+/// chord's edge via [`edges::snap`], never splitting curves or refusing faces. `given_up`: as in
+/// [`untangle`].
 #[allow(clippy::too_many_arguments)]
 fn snap_inverted_pinches(
     evals: &[poles::Face],
@@ -2750,6 +2765,7 @@ fn snap_inverted_pinches(
     face_boundary: &(dyn Fn(usize, &[edges::Nodes]) -> Result<Boundary> + Sync),
     initial_faces: &[usize],
     why: &[Option<TessError>],
+    given_up: &[usize],
 ) -> Result<()> {
     let mut active: Vec<usize> = initial_faces
         .iter()
@@ -2802,6 +2818,7 @@ fn snap_inverted_pinches(
             let fb = face_boundary(fi, nodes)?;
             let still = evals
                 .get(fi)
+                .filter(|_| !given_up.contains(&fi))
                 .is_some_and(|s| !inverted_exterior_pinch_cycles(s, &fb, tol).is_empty());
             if let Some(slot) = boundaries.get_mut(fi) {
                 *slot = fb;
