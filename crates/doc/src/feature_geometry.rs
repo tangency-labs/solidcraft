@@ -111,6 +111,7 @@ impl FeatureKind {
             FeatureKind::Boss { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => &["position"],
             FeatureKind::Thread { .. } => &["face", "up_to"],
             FeatureKind::ShaftSpline { .. } => &["shaft", "shaft_start", "bore", "bore_start"],
+            FeatureKind::Keyway { .. } => &["shaft", "shaft_start", "bore"],
             FeatureKind::SheetConvert { .. } | FeatureKind::Lip { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceRuled { .. } => {
                 &["face"]
             }
@@ -160,12 +161,19 @@ impl FeatureKind {
         }
     }
 
-    /// Whether face point `slot` of a Shaft Spline, in the order the geometry walk gives its points, is a face
-    /// the teeth start from (`shaft_start`, `bore_start`). Such a face only says which end of the round face the
-    /// teeth start at, and the point saved for it says so as well.
+    /// Whether face point `slot` of a Shaft Spline or a Keyway, in the order the geometry walk gives its points,
+    /// is a face the teeth or the keyseat start from (`shaft_start`, `bore_start`). Such a face only says which
+    /// end of the round face they start at, and the point saved for it says so as well.
     pub fn spline_start_slot(&self, slot: usize) -> bool {
-        let FeatureKind::ShaftSpline { shaft, shaft_start, bore, bore_start, .. } = self else { return false };
-        let points = [(shaft.is_some(), false), (shaft_start.is_some(), true), (bore.is_some(), false), (bore_start.is_some(), true)];
+        let points = match self {
+            FeatureKind::ShaftSpline { shaft, shaft_start, bore, bore_start, .. } => {
+                [(shaft.is_some(), false), (shaft_start.is_some(), true), (bore.is_some(), false), (bore_start.is_some(), true)]
+            }
+            FeatureKind::Keyway { shaft, shaft_start, bore, .. } => {
+                [(shaft.is_some(), false), (shaft_start.is_some(), true), (bore.is_some(), false), (false, true)]
+            }
+            _ => return false,
+        };
         points.into_iter().filter(|(given, _)| *given).nth(slot).is_some_and(|(_, start)| start)
     }
 

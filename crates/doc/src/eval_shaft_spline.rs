@@ -176,7 +176,7 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
 }
 
 /// A round face the kernel read off a body, as the numbers the tooth geometry takes.
-fn round_face(c: &kernel::CylinderFace) -> RoundFace {
+pub(super) fn round_face(c: &kernel::CylinderFace) -> RoundFace {
     RoundFace { axis_point: c.axis_point, axis: *c.axis, radius: c.radius, start: c.start, end: c.end }
 }
 
@@ -320,7 +320,7 @@ fn span_name(name: &str, span: usize) -> String {
 /// profile segments has the names `segment` gives them (a wall along a whole curve is swept from several spans, and
 /// is called by the first of their names), a cap the name `caps` gives its end (the start, then the end). A face
 /// with an origin that has no name is left without one: never a partial guess.
-fn built(body: Body, segment: &dyn Fn(usize) -> Option<String>, caps: [&str; 2]) -> Traced {
+pub(super) fn built(body: Body, segment: &dyn Fn(usize) -> Option<String>, caps: [&str; 2]) -> Traced {
     let roles = body.history().filter(|h| h.operands == 0).map(|h| {
         h.faces
             .iter()
@@ -617,7 +617,7 @@ impl Seat {
 /// A hub that sits on its shaft with no play has its bore on the shaft's own surface, so the pick lies on both
 /// faces: the one of the kind asked for is the one meant. A face of the other kind is given (for [`seat_at`] to
 /// refuse in words) only where no face of the kind asked for lies.
-fn round_face_at(st: &ModelState, component: u64, p: Vec3, bore: bool) -> Option<(usize, kernel::CylinderFace)> {
+pub(super) fn round_face_at(st: &ModelState, component: u64, p: Vec3, bore: bool) -> Option<(usize, kernel::CylinderFace)> {
     let (asked, other): (Vec<(usize, kernel::CylinderFace)>, Vec<(usize, kernel::CylinderFace)>) = st
         .bodies
         .iter()
@@ -764,7 +764,7 @@ fn also_from(st: &mut ModelState, body: &str, role: &str, face: Option<usize>) {
 
 /// Joins or cuts `tool` into the body called `body`, which keeps its name. The body's own faces keep their names,
 /// and the faces the tool leaves are called by the tool's.
-fn change(st: &mut ModelState, body: &str, tool: &Traced, op: BoolOp, what: &str) -> Result<()> {
+pub(super) fn change(st: &mut ModelState, body: &str, tool: &Traced, op: BoolOp, what: &str) -> Result<()> {
     let i = st.bodies.iter().position(|b| b.name == body).ok_or_else(|| DocError::Invalid(format!("the body `{body}` is gone")))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid(format!("the body `{body}` is gone"))) };
     let input = mb.traced();

@@ -199,6 +199,9 @@ impl Walk for crate::document::SurfaceFilletType {}
 impl Walk for crate::document::ExtrudeConvention {}
 impl Walk for crate::document::FoldSide {}
 impl Walk for crate::document::OffsetEdges {}
+impl Walk for crate::keyway::KeyStandard {}
+impl Walk for crate::keyway::KeyEnds {}
+impl Walk for crate::keyway::HubFit {}
 impl Walk for crate::shaft_spline::SplineForm {}
 impl Walk for crate::shaft_spline::SplineMake {}
 impl Walk for crate::shaft_spline::SplineCorner {}

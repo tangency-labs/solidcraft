@@ -99,6 +99,7 @@ hole_allowance
 thread
 thread_with_clearance
 shaft_spline
+keyway
 loft
   sketches: [4, 5, 6, 7]
   remap_refs: centerline.sketch, rails[0].sketch, sections[0].sketch, sections[1].sketch, target_features[0]

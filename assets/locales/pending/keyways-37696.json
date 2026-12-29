@@ -1,0 +1,32 @@
+{
+  "en": {
+    "cmd.keyway.insert": "Keyway"
+  },
+  "ar": {
+    "cmd.keyway.insert": "مجرى الخابور"
+  },
+  "de": {
+    "cmd.keyway.insert": "Passfedernut"
+  },
+  "es": {
+    "cmd.keyway.insert": "Chavetero"
+  },
+  "fr": {
+    "cmd.keyway.insert": "Rainure de clavette"
+  },
+  "he": {
+    "cmd.keyway.insert": "חריץ טריז"
+  },
+  "ja": {
+    "cmd.keyway.insert": "キー溝"
+  },
+  "ko": {
+    "cmd.keyway.insert": "키 홈"
+  },
+  "vi": {
+    "cmd.keyway.insert": "Rãnh then"
+  },
+  "zh": {
+    "cmd.keyway.insert": "键槽"
+  }
+}

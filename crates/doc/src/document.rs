@@ -3632,6 +3632,58 @@ pub enum FeatureKind {
         #[walk(angle = "Entry chamfer angle")]
         entry_chamfer_angle: Option<Expr>,
     },
+    /// A parallel key's seat cut into a picked shaft (the keyseat), its slot cut into a picked bore (the keyway),
+    /// or both with one size and one angle (#37696). The size is DIN 6885-1's (`crate::key_sizes`): the one named,
+    /// or with none the one the shaft's diameter takes, chosen again at every rebuild. Every number given stays a
+    /// parameter (`crate::keyway`).
+    Keyway {
+        /// A point on the outside of the shaft the keyseat is cut into.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shaft: Option<FacePick>,
+        /// A point on the face the keyseat starts from (the shaft's end, a shoulder, a chamfer): it starts at the end
+        /// of the shaft's round face nearest it. None: the end nearest `shaft`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shaft_start: Option<FacePick>,
+        /// A point on the bore the keyway is cut into, the whole bore long.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bore: Option<FacePick>,
+        /// The standard the sizes come from.
+        #[serde(default)]
+        standard: crate::keyway::KeyStandard,
+        /// The size by name (`8x7`). None: the size the diameter takes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+        /// The width of both slots, where it is not the size's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Width")]
+        width: Option<Expr>,
+        /// The depth of the keyseat, in from the shaft's surface, where it is not the size's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Shaft depth")]
+        shaft_depth: Option<Expr>,
+        /// The depth of the keyway, out from the bore, where it is not the size's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Hub depth")]
+        hub_depth: Option<Expr>,
+        /// How far the keyseat runs along the shaft. None with `through` ends, and with no shaft picked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Length")]
+        length: Option<Expr>,
+        /// How far from the end it starts from the keyseat starts (default 0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Offset")]
+        offset: Option<Expr>,
+        /// Where the slots are about the axis, counter-clockwise from angle 0 (a Shaft Spline's), default 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(angle = "Angle")]
+        angle: Option<Expr>,
+        /// How the keyseat's ends are made.
+        #[serde(default)]
+        ends: crate::keyway::KeyEnds,
+        /// Which of the size's hub depths the keyway takes.
+        #[serde(default)]
+        hub_fit: crate::keyway::HubFit,
+    },
     /// A helical coil: a circular, square or triangular section swept `turns` times about `axis`,
     /// rising `pitch` per turn, on a helix of `diameter` (the section's centre, or its inside or
     /// outside). A picked circular edge, round face or flat end face (`axis_ref`) can give the
@@ -7058,6 +7110,7 @@ impl FeatureKind {
             FeatureKind::LivingHinge { .. } => "LivingHingeFeature",
             FeatureKind::TabSlot { .. } => "TabSlotFeature",
             FeatureKind::ShaftSpline { .. } => "ShaftSplineFeature",
+            FeatureKind::Keyway { .. } => "KeywayFeature",
             FeatureKind::Rib { web: false, .. } => "RibFeature",
             FeatureKind::Rib { .. } => "WebFeature",
             FeatureKind::ReplaceFace { .. } => "ReplaceFaceFeature",
@@ -7160,6 +7213,7 @@ impl FeatureKind {
             FeatureKind::LivingHinge { .. } => "living_hinge",
             FeatureKind::TabSlot { .. } => "tab_slot",
             FeatureKind::ShaftSpline { .. } => "shaft_spline",
+            FeatureKind::Keyway { .. } => "keyway",
             FeatureKind::SheetBase { .. } => "sheet_base",
             FeatureKind::SheetContour { .. } => "sheet_contour",
             FeatureKind::SheetFlange { .. } => "sheet_flange",
@@ -7302,6 +7356,7 @@ impl FeatureKind {
             "SolidSweepFeature" => "solid_sweep",
             "TabSlotFeature" => "tab_slot",
             "ShaftSplineFeature" => "shaft_spline",
+            "KeywayFeature" => "keyway",
             "RibFeature" | "WebFeature" => "rib",
             "ReplaceFaceFeature" => "replace_face",
             "AlignFeature" => "align",
@@ -7436,6 +7491,7 @@ impl FeatureKind {
             FeatureKind::LivingHinge { .. } => DefaultFeatureKind::LivingHinge,
             FeatureKind::TabSlot { .. } => DefaultFeatureKind::TabSlot,
             FeatureKind::ShaftSpline { .. } => DefaultFeatureKind::ShaftSpline,
+            FeatureKind::Keyway { .. } => DefaultFeatureKind::Keyway,
             FeatureKind::Rib { web: false, .. } => DefaultFeatureKind::Rib,
             FeatureKind::Rib { .. } => DefaultFeatureKind::Web,
             FeatureKind::ReplaceFace { .. } => DefaultFeatureKind::ReplaceFace,
@@ -7698,6 +7754,7 @@ define_default_feature_kinds!(
     SolidSweep => ("SolidSweep", "feature_name.SolidSweep", Some("cmd.solid_solid_sweep")),
     TabSlot => ("TabSlot", "feature_name.TabSlot", Some("cmd.solid_tab_slot")),
     ShaftSpline => ("Shaft Spline", "feature_name.Shaft Spline", Some("cmd.shaft_spline_insert")),
+    Keyway => ("Keyway", "feature_name.Keyway", Some("cmd.keyway.insert")),
     Rib => ("Rib", "feature_name.Rib", Some("cmd.solid_rib")),
     Web => ("Web", "feature_name.Web", Some("cmd.solid_web")),
     ReplaceFace => ("ReplaceFace", "feature_name.ReplaceFace", Some("cmd.solid_replace_face")),

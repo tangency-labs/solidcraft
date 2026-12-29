@@ -237,6 +237,12 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "end_chamfer_angle": "shaft_spline.end_chamfer_angle", "entry_chamfer_distance2": "shaft_spline.entry_chamfer_distance2",
                 "entry_chamfer_angle": "shaft_spline.entry_chamfer_angle"}),
         ),
+        (
+            "keyway",
+            json!({"type": "keyway", "shaft": o, "shaft_start": o, "bore": o, "size": "6x6", "width": "keyway.width",
+                "shaft_depth": "keyway.shaft_depth", "hub_depth": "keyway.hub_depth", "length": "keyway.length",
+                "offset": "keyway.offset", "angle": "keyway.angle"}),
+        ),
         ("loft", json!({"type": "loft", "sections": []})),
         ("sweep", json!({"type": "sweep", "sketch": 1, "profiles": {"type": "all"}, "path_sketch": 2, "path": ["l1"]})),
         (
