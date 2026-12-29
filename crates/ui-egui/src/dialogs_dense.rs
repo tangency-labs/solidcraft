@@ -4529,7 +4529,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let toggle = |h: &mut Harness| {
-            h.step(&json!({"click":{"handle":"dialog:Keep Edges"}})).unwrap();
+            h.step(&json!({"click":{"handle":"dialog:Keep edges"}})).unwrap();
             h.frames(2);
         };
         h.app.edit_feature(saved);
