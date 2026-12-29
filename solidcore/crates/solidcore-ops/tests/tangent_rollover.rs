@@ -9448,30 +9448,28 @@ fn window_blends_of_several_edges_in_one_feature_take_what_each_takes_alone() {
 }
 
 /// Two windows' top and bottom edges chamfered in one feature. At 2.8 the chamfers build as if
-/// the ceilings went on, and take [`window_chamfer_removed`] each. At 2.6001, a hair past the
-/// corner cuts, the second window's chamfer is refused once the first's are built, in one
-/// feature as in a feature an edge: in one feature the part is then untouched, never a wrong
-/// solid.
+/// the ceilings went on, and take [`window_chamfer_removed`] each. So they do at 2.6001, a hair
+/// past the corner cuts: a chamfer ends in the plane both windows' faces lie in, and only the
+/// window it comes to is continued (#4499). Before, the second window's chamfer was refused once
+/// the first's were built.
 #[test]
-fn two_close_windows_chamfered_in_one_feature_are_right_or_untouched() {
+fn two_close_windows_chamfered_in_one_feature_are_right() {
     fixes();
     for centres in [[-17.0, 17.0], [0.0, 31.0]] {
         let mids: Vec<[f64; 3]> = centres
             .iter()
             .flat_map(|&y| [[0.0, y, CEILING], [0.0, y, 15.0]])
             .collect();
-        let b = wall_with_close_windows(0.0, CORNER_CUT_AT, &centres);
-        let removed = window_blends_removed(&b, &mids, Blend::Chamfer, 2.8, true, "2.8").unwrap();
-        let expected = 4.0 * window_chamfer_removed(0.0, 2.8);
-        assert!(
-            (removed - expected).abs() < 1e-6,
-            "{centres:?}: {removed}, expected {expected}"
-        );
-        let b = wall_with_close_windows(0.0, CORNER_CUT_AT, &centres);
-        let before = b.volume(1e-10).unwrap();
-        let got = window_blends_removed(&b, &mids, Blend::Chamfer, 2.6001, true, "2.6001");
-        assert!(got.is_err(), "{centres:?}: {got:?}");
-        assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9);
+        for d in [2.8, 2.6001] {
+            let b = wall_with_close_windows(0.0, CORNER_CUT_AT, &centres);
+            let removed = window_blends_removed(&b, &mids, Blend::Chamfer, d, true, "one feature")
+                .unwrap_or_else(|e| panic!("{centres:?} {d}: {e}"));
+            let expected = 4.0 * window_chamfer_removed(0.0, d);
+            assert!(
+                (removed - expected).abs() < 1e-6,
+                "{centres:?} {d}: {removed}, expected {expected}"
+            );
+        }
     }
 }
 
