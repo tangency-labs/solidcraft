@@ -3844,13 +3844,12 @@ mod imp {
         fit: crate::RailFit,
         runs: bool,
         homogeneous_spacing: bool,
-    ) -> Result<Vec<Vec<Curve>>> {
+    ) -> Result<crate::loft_rails::RailedRows> {
         if rails.is_empty() || rails.len() > 2 {
             return Err(KernelError::Invalid("a loft takes one or two guide rails".into()));
         }
         let secs = rail_sections(sections, runs)?;
-        let all = crate::loft_rails::railed(&secs, true, reversed, rails, fit, homogeneous_spacing)?;
-        Ok(all.iter().map(|section| section.iter().map(rows_curve).collect()).collect())
+        crate::loft_rails::railed_with_contacts(&secs, true, reversed, rails, fit, homogeneous_spacing)
     }
 
     /// A railed loft's row curve (homogeneous control points `[x w, y w, z w, w]`) as SMLib takes
@@ -3867,13 +3866,22 @@ mod imp {
     pub(crate) fn loft_curves(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
-        all: &[Vec<Curve>],
+        all: &crate::loft_rails::RailedRows,
         connected: bool,
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         homogeneous_spacing: bool,
     ) -> Result<Body> {
+        if !all.contacts.is_empty() {
+            let rows: Vec<Vec<_>> = all.curves.iter().map(|row| row.iter().map(crate::loft_rails::loft_curve).collect()).collect();
+            let how = RailLoft { cap: true, ends, homogeneous_spacing, ..RailLoft::relative(1e-4) };
+            let skin = crate::watch::under_stop(|| solidcore_ops::sweep::railed::skin_rail_stations(&rows, &all.contacts, &how, PLAIN_ENDS.0))
+                .map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
+            let (record, _) = skin.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
+            return loft_roles(body_from_record(&record, "loft")?, sections, first);
+        }
+        let curves: Vec<Vec<_>> = all.curves.iter().map(|row| row.iter().map(rows_curve).collect()).collect();
         let options = solidcore_ops::sweep::LoftOptions { homogeneous_spacing, ..Default::default() };
-        loft_through(sections, first, all, 3, (PLAIN_ENDS.0, ends), connected, options)
+        loft_through(sections, first, &curves, 3, (PLAIN_ENDS.0, ends), connected, options)
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's

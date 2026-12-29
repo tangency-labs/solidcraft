@@ -51,6 +51,76 @@ fn volume(b: &crate::Body) -> f64 {
     b.volume_at(1e-4).unwrap()
 }
 
+#[test]
+fn two_level_guides_beside_a_kept_side_do_not_enlarge_the_loft() {
+    for mirror in [1.0, -1.0] {
+        let outline =
+            |h: f64| Loop2::polygon(&[Vec2::new(mirror * h, -h), Vec2::new(mirror * h, h), Vec2::new(-mirror * h, h), Vec2::new(-mirror * h, -h)]);
+        let sections = [(at(0.0), outline(100.0)), (at(400.0), outline(60.0))];
+        let rails = [
+            vec![Vec3::new(mirror * 72.0, 100.0, 0.0), Vec3::new(-mirror * 14.4, -60.0, 400.0)],
+            vec![Vec3::new(-mirror * 100.0, -48.0, 0.0), Vec3::new(-mirror * 60.0, -6.0, 400.0)],
+        ];
+        for fit in [RailFit::Scale, RailFit::Stretch] {
+            let body = loft_with_rails(&sections, &rails, fit).unwrap_or_else(|e| panic!("mirror {mirror}, {fit:?}: {e:?}"));
+            let got = measure(&body).unwrap_or_else(|e| panic!("mirror {mirror}, {fit:?}: measure: {e:?}")).volume;
+            // For scale, A(f)=4|r|²/(X²+Y²); the three rational pieces and
+            // their integral are derived in solidcore/tests/loft_rails.rs. Each area
+            // is <= 200², so V <= 200²*400. Stretch has determinant |r|/|a|,
+            // the geometric mean of the plain and scaled areas, also <= 200².
+            assert!(got > 0.0 && got < 16_000_000.0, "mirror {mirror}, {fit:?}: volume {got}");
+        }
+    }
+}
+
+/// Squares of 100 and 80 mm, 300 mm apart. The moving guide's wire parameter is 0.92 + 1.28 f,
+/// so it reaches a corner at f = 1/16, where an even station stands too, but for rounding.
+/// Two rows so close refused the loft.
+///
+/// The other guide is at 2.92 - 0.17 f. On a square of half width 1 the guides are
+/// (X, Y) = (2, 1.68 + 2.22 f) apart, then (2.16 - 2.56 f, 1.84 - 0.34 f), then from f = 27/32
+/// (0, 4 - 2.9 f), and the rails r = (100 - 100 f, 84 - 40 f). The volume is
+/// `1200 integral_0^1 |r|²/(X²+Y²) df` = 2,116,202.28 mm³.
+#[test]
+fn a_guide_at_a_corner_on_an_even_station_still_lofts() {
+    let outline = |h: f64| Loop2::polygon(&[Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h), Vec2::new(-h, -h)]);
+    let sections = [(at(0.0), outline(50.0)), (at(300.0), outline(40.0))];
+    let rails = [vec![Vec3::new(50.0, 42.0, 0.0), Vec3::new(-40.0, 24.0, 300.0)], vec![Vec3::new(-50.0, -42.0, 0.0), Vec3::new(-40.0, -20.0, 300.0)]];
+    let body = loft_with_rails(&sections, &rails, RailFit::Scale).unwrap();
+    let got = measure(&body).unwrap().volume;
+    assert!((got - 2_116_202.28).abs() < 2_000.0, "{got}");
+}
+
+/// Cyclically turn the axes of the reported part at one tenth size: (x,y,z)->(z,x,y).
+/// Similarity preserves the area ratio 4|r|²/(X²+Y²), and volume scales by 1/1000,
+/// so the scale volume stays below 16,000 mm³. The neighbouring fixed contacts give
+/// `40 integral_0^1 4(10-4f)² df` = 31,360/3 mm³ exactly. Two contact events give
+/// three strips per wall (twelve walls, two caps); the old smooth skin had four walls.
+#[test]
+fn a_turned_rail_loft_splits_at_contacts_and_keeps_its_neighbour() {
+    let point = |x: f64, y: f64, z: f64| Vec3::new(z, x, y);
+    let plane = |z: f64| Plane { origin: point(0.0, 0.0, z), x: Vec3::Y, y: Vec3::Z };
+    let outline = |h: f64| Loop2::polygon(&[Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h), Vec2::new(-h, -h)]);
+    let sections = [(plane(0.0), outline(10.0)), (plane(40.0), outline(6.0))];
+    for neighbour in [false, true] {
+        let moving_end = if neighbour { point(4.32, 6.0, 40.0) } else { point(-1.44, -6.0, 40.0) };
+        let kept_end = if neighbour { point(-6.0, -2.88, 40.0) } else { point(-6.0, -0.6, 40.0) };
+        // The rail order is exchanged too: it must not choose different corner events.
+        let rails = [vec![point(-10.0, -4.8, 0.0), kept_end], vec![point(7.2, 10.0, 0.0), moving_end]];
+        let body = loft_with_rails(&sections, &rails, RailFit::Scale).unwrap();
+        assert_eq!(body.face_count(), if neighbour { 6 } else { 14 });
+        let got = measure(&body).unwrap().volume;
+        if neighbour {
+            assert!(close(got, 31_360.0 / 3.0, 1e-6), "{got}");
+        } else {
+            assert!(got > 0.0 && got < 16_000.0, "{got}");
+        }
+        let sheet_sections: Vec<_> = sections.iter().map(|(plane, outline)| (*plane, outline.segs.clone())).collect();
+        let sheet = loft_sheet_with_rails(&sheet_sections, &rails, RailFit::Scale).unwrap();
+        assert_eq!(sheet.face_count(), if neighbour { 4 } else { 12 });
+    }
+}
+
 /// How far `p` is from the nearest face's surface of the body.
 fn off(b: &crate::Body, p: Vec3) -> f64 {
     off_faces(b, p, |_| true)
