@@ -6760,8 +6760,10 @@ fn a_dimension_does_not_break_the_centre_line_it_measures() {
     let pieces = pieces_along_y(group_of(&settled(&mut s, sheet).scene, line));
     assert!(near(&pieces, &[(115.0, 185.0)]), "its own text leaves it whole: {pieces:?}");
 
+    // Added with no offset it steps clear of the first, so it is given the default 10 mm here.
     let other = top_edge(&mut s, front);
-    run(&mut s, "drawing.dimension.edit", json!({"dimension": ids::encode(other), "set": {"text": {"at": [20.0, 0.0]}, "override_text": "1"}}));
+    let set = json!({"offset_mm": 10.0, "text": {"at": [20.0, 0.0]}, "override_text": "1"});
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": ids::encode(other), "set": set}));
     let crossed = settled(&mut s, sheet);
     let pieces = pieces_along_y(group_of(&crossed.scene, line));
     assert!(near(&pieces, &[(115.0, 164.0), (166.0, 185.0)]), "only the other dimension breaks it: {pieces:?}");
