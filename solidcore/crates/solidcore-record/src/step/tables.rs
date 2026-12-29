@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::p21::{Entity, Exchange, Param};
+use super::units::{measure_kind, source_unit_factor};
 
 /// A reference in a source record. A missing entry still occupies its slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,8 +124,13 @@ pub fn read(ex: &Exchange) -> Result<Vec<TableSource>, &'static str> {
     }
     reader.drain()?;
     // Follow incoming links in layers, independent of the order of the instance numbers.
-    // A table's containing representation precedes the property, then its presentation.
-    for layer in [Layer::Representation, Layer::Property, Layer::Association] {
+    // A relationship can name a representation discovered only through its table items.
+    for layer in [
+        Layer::Representation,
+        Layer::Relationship,
+        Layer::Property,
+        Layer::Association,
+    ] {
         for (&id, e) in &ex.entities {
             if reader.incoming(e, layer) {
                 reader.queue(id)?;
@@ -156,6 +162,7 @@ pub fn read(ex: &Exchange) -> Result<Vec<TableSource>, &'static str> {
 #[derive(Clone, Copy)]
 enum Layer {
     Representation,
+    Relationship,
     Property,
     Association,
 }
@@ -168,10 +175,23 @@ fn is_defaults(e: &Entity) -> bool {
 }
 
 fn is_dimension(e: &Entity) -> bool {
-    e.has("DIMENSIONAL_SIZE")
-        || e.has("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE")
-        || e.has("DIMENSIONAL_LOCATION")
-        || e.has("ANGULAR_LOCATION")
+    // A simple instance names only its subtype, not the inherited size or location.
+    e.records.iter().any(|r| {
+        matches!(
+            r.name.as_str(),
+            "DIMENSIONAL_SIZE"
+                | "ANGULAR_SIZE"
+                | "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE"
+                | "DIMENSIONAL_SIZE_WITH_PATH"
+                | "EXTERNALLY_DEFINED_DIMENSION_DEFINITION"
+                | "DIMENSIONAL_LOCATION"
+                | "ANGULAR_LOCATION"
+                | "DIMENSIONAL_LOCATION_WITH_DATUM_FEATURE"
+                | "DIMENSIONAL_LOCATION_WITH_PATH"
+                | "DIRECTED_DIMENSIONAL_LOCATION"
+                | "DIMENSIONAL_LOCATION_WITH_NORMAL_CONSTRAINT"
+        )
+    })
 }
 
 fn kind(e: &Entity) -> Option<&'static str> {
@@ -286,20 +306,19 @@ impl Reader<'_> {
         let known =
             |p: &[Param], at| reference(p, at).is_some_and(|id| self.records.contains_key(&id));
         match layer {
-            Layer::Representation => {
-                if let Some(p) = e.record("REPRESENTATION_RELATIONSHIP") {
-                    return known(p, 2) || known(p, 3);
-                }
-                e.record("REPRESENTATION")
-                    .and_then(|p| p.get(1))
-                    .and_then(Param::as_list)
-                    .is_some_and(|items| {
-                        items
-                            .iter()
-                            .filter_map(Param::as_ref_id)
-                            .any(|id| self.records.get(&id).is_some_and(|r| r.kind == TABLE))
-                    })
-            }
+            Layer::Representation => e
+                .record("REPRESENTATION")
+                .and_then(|p| p.get(1))
+                .and_then(Param::as_list)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .filter_map(Param::as_ref_id)
+                        .any(|id| self.records.get(&id).is_some_and(|r| r.kind == TABLE))
+                }),
+            Layer::Relationship => e
+                .record("REPRESENTATION_RELATIONSHIP")
+                .is_some_and(|p| known(p, 2) || known(p, 3)),
             Layer::Property => e
                 .record("PROPERTY_DEFINITION_REPRESENTATION")
                 .is_some_and(|p| known(p, 1)),
@@ -580,78 +599,36 @@ impl Reader<'_> {
         let Some(unit) = self.ex.get(id) else {
             return Ok(());
         };
-        let length = matches!(
-            quantity.as_str(),
-            "LENGTH_MEASURE" | "POSITIVE_LENGTH_MEASURE" | "NON_NEGATIVE_LENGTH_MEASURE"
-        );
-        let angle = matches!(
-            quantity.as_str(),
-            "PLANE_ANGLE_MEASURE" | "POSITIVE_PLANE_ANGLE_MEASURE"
-        );
         if record_count(unit, &["SI_UNIT", "CONVERSION_BASED_UNIT"]) > 1
             || record_count(unit, &["LENGTH_UNIT", "PLANE_ANGLE_UNIT"]) > 1
         {
             out.problem = Some("ambiguous_unit");
             return Ok(());
         }
-        let name = if let Some(si) = unit.record("SI_UNIT") {
-            match si {
-                [prefix, Param::Enum(base)]
-                    if (length && base == "METRE") || (angle && base == "RADIAN") =>
-                {
-                    let prefix = match prefix {
-                        Param::Enum(s) if super::units::si_prefix(Some(prefix)) != 1.0 => {
-                            Some(s.as_str())
-                        }
-                        Param::Null => Some(""),
-                        _ => None,
-                    };
-                    if let Some(prefix) = prefix {
-                        let mut name = self.copy(prefix)?;
-                        self.bytes_left = self.bytes_left.checked_sub(base.len()).ok_or(LIMIT)?;
-                        name.push_str(base);
-                        Some(name)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        } else if let Some([Param::Str(name), Param::Ref(factor)]) =
-            unit.record("CONVERSION_BASED_UNIT")
-        {
-            self.link(out, "conversion_factor", Some(*factor))?;
-            let Some(scale) = self.ex.get(*factor) else {
+        let conversion = unit.record("CONVERSION_BASED_UNIT");
+        if let Some(cb) = conversion {
+            self.link(out, "conversion_factor", reference(cb, 1))?;
+        }
+        let Some((kind, _)) = source_unit_factor(self.ex, id, &self.duplicates) else {
+            out.problem = Some(if conversion.is_some() {
+                "invalid_conversion"
+            } else {
+                "unsupported_unit"
+            });
+            return Ok(());
+        };
+        if measure_kind(e, quantity) == Some(kind) {
+            let unit_name = if let Some([Param::Str(name), _]) = conversion {
+                self.copy(name)?
+            } else if let Some([prefix, Param::Enum(base)]) = unit.record("SI_UNIT") {
+                let mut name = self.copy(prefix.as_enum().unwrap_or_default())?;
+                self.bytes_left = self.bytes_left.checked_sub(base.len()).ok_or(LIMIT)?;
+                name.push_str(base);
+                name
+            } else {
+                out.problem = Some("unsupported_unit");
                 return Ok(());
             };
-            if self.duplicates.contains(factor)
-                || *factor == out.id
-                || *factor == id
-                || !matches!(
-                    kind(scale),
-                    Some(
-                        "MEASURE_WITH_UNIT"
-                            | "LENGTH_MEASURE_WITH_UNIT"
-                            | "PLANE_ANGLE_MEASURE_WITH_UNIT"
-                            | "MEASURE_REPRESENTATION_ITEM"
-                    )
-                )
-                || super::units::unit_factor(self.ex, id).is_none()
-            {
-                out.problem = Some("invalid_conversion");
-                return Ok(());
-            }
-            Some(self.copy(name)?)
-        } else {
-            None
-        };
-        if let Some(unit_name) = name.filter(|s| !s.is_empty())
-            && unit.has("LENGTH_UNIT") == length
-            && unit.has("PLANE_ANGLE_UNIT") == angle
-            && (length || angle)
-            && (!e.has("LENGTH_MEASURE_WITH_UNIT") || length)
-            && (!e.has("PLANE_ANGLE_MEASURE_WITH_UNIT") || angle)
-        {
             out.measure = Some(TableMeasure {
                 quantity: self.copy(quantity)?,
                 value,

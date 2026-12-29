@@ -883,6 +883,107 @@ ENDSEC;END-ISO-10303-21;";
 }
 
 #[test]
+fn step_table_sources_follow_relationships_to_the_containing_representation() {
+    let data = "#1=REPRESENTATION_RELATIONSHIP('before','',#2,#10);
+#2=REPRESENTATION('other',(#13),#20);
+#10=REPRESENTATION('instructions',(#11),#20);
+#11=TABLE_REPRESENTATION_ITEM('',LIST_REPRESENTATION_ITEM((#12)));
+#12=ROW_REPRESENTATION_ITEM('',(#13));
+#13=DESCRIPTIVE_REPRESENTATION_ITEM('','Inspect');
+#20=REPRESENTATION_CONTEXT('','');
+#21=REPRESENTATION_RELATIONSHIP('after','',#10,#2);";
+    let read = |s: &str| step_read_pmi(&format!("ISO-10303-21;DATA;{s}ENDSEC;END-ISO-10303-21;"), &[]).unwrap().table_sources;
+    let records = read(data);
+    assert_eq!(records, read(&data.lines().rev().collect::<Vec<_>>().join("\n")));
+    let at = |id| records.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(at(10).referenced_by, [1, 21]);
+    for (id, role) in [(1, "related"), (21, "relating")] {
+        let link = at(id).links.iter().find(|l| l.role == role).unwrap();
+        assert_eq!((link.target, link.problem), (Some(10), None));
+    }
+    assert!(!records.iter().any(|r| r.id == 2));
+}
+
+#[test]
+fn step_table_sources_check_dimension_subtypes_on_both_links() {
+    let check = |dimension: &str, problem: Option<&str>| {
+        let source = format!(
+            "ISO-10303-21;DATA;
+#1=DEFAULT_TOLERANCE_TABLE('',(#2),#20);
+#2=DEFAULT_TOLERANCE_TABLE_CELL('A',SET_REPRESENTATION_ITEM((#8)));
+#3=PLUS_MINUS_TOLERANCE(#4,#5);
+#4=LIMITS_AND_FITS('H','7','','');
+#5={dimension};
+#6=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#5,#7);
+#7=SHAPE_DIMENSION_REPRESENTATION('',(#8),#20);
+#8=DESCRIPTIVE_REPRESENTATION_ITEM('','A');
+#20=REPRESENTATION_CONTEXT('','');
+ENDSEC;END-ISO-10303-21;"
+        );
+        let records = step_read_pmi(&source, &[]).unwrap().table_sources;
+        for id in [3, 6] {
+            let record = records.iter().find(|r| r.id == id).unwrap();
+            let link = record.links.iter().find(|l| l.role == "dimension").unwrap();
+            assert_eq!((link.target, link.problem), (Some(5), problem), "{dimension}");
+        }
+        assert!(!records.iter().any(|r| r.id == 5));
+    };
+    for dimension in [
+        "ANGULAR_SIZE(#11,'angle',.SMALL.)",
+        "DIRECTED_DIMENSIONAL_LOCATION('offset','',#11,#12)",
+        "DIMENSIONAL_SIZE_WITH_PATH(#11,'length',#13)",
+        "DIMENSIONAL_LOCATION_WITH_PATH('distance','',#11,#12,#13)",
+        "DIMENSIONAL_LOCATION_WITH_NORMAL_CONSTRAINT('distance','',#11,#12,.UNIFORM_THICKNESS_PLANE_PLANE.)",
+        "(ANGULAR_SIZE(.SMALL.)DIMENSIONAL_SIZE(#11,'angle'))",
+    ] {
+        check(dimension, None);
+    }
+    check("DESCRIPTIVE_REPRESENTATION_ITEM('','ANGULAR_SIZE')", Some("unexpected_kind"));
+}
+
+#[test]
+fn step_table_sources_validate_every_unit_in_a_conversion() {
+    let read = |factor: &str, base: &str| {
+        let source = format!(
+            "ISO-10303-21;DATA;
+#1=TABLE_REPRESENTATION_ITEM('',LIST_REPRESENTATION_ITEM((#2)));
+#2=ROW_REPRESENTATION_ITEM('',(#3));
+#3=MEASURE_REPRESENTATION_ITEM('upper limit',LENGTH_MEASURE(2.),#4);
+#4=(CONVERSION_BASED_UNIT('foot',#5)LENGTH_UNIT()NAMED_UNIT(*));
+#5=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(12.),#6);
+#6=(CONVERSION_BASED_UNIT('inch',#7)LENGTH_UNIT()NAMED_UNIT(*));
+#7={factor};
+#8={base};
+ENDSEC;END-ISO-10303-21;"
+        );
+        step_read_pmi(&source, &[]).unwrap().table_sources.into_iter().find(|r| r.id == 3).unwrap()
+    };
+    let metre = "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.))";
+    let simple = "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.0254),#8)";
+    let complex = "(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(0.0254),#8))";
+    let record = read(complex, metre);
+    assert_eq!(record, read(simple, metre));
+    assert_eq!(record.problem, None);
+    let m = record.measure.unwrap();
+    assert_eq!((m.value, m.unit.as_str(), m.unit_id), (2., "foot", 4));
+    for (factor, base) in [
+        (complex, "DESCRIPTIVE_REPRESENTATION_ITEM('','metre')"),
+        (simple, "(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))"),
+        (simple, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.RADIAN.))"),
+        (simple, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.UNKNOWN.,.METRE.))"),
+        ("MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(1.),#8)", metre),
+        ("PLANE_ANGLE_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.),#8)", metre),
+        ("MEASURE_WITH_UNIT(LENGTH_MEASURE(0.),#8)", metre),
+        ("MEASURE_WITH_UNIT(LENGTH_MEASURE(1.),#4)", metre),
+    ] {
+        let bad = read(factor, base);
+        assert_eq!(bad.problem, Some("invalid_conversion"), "{factor} over {base}");
+        assert!(bad.measure.is_none());
+        assert_eq!(bad.links[1].target, Some(5));
+    }
+}
+
+#[test]
 fn step_table_sources_discard_the_whole_list_on_record_or_text_overflow() {
     let records = (1..=4097).map(|id| format!("#{id}=TABLE_REPRESENTATION_ITEM('',());")).collect::<Vec<_>>().join("\n");
     let long = format!("#1=STRUCTURED_TEXT_REPRESENTATION('',(#2),#3);#2=DESCRIPTIVE_REPRESENTATION_ITEM('','{}');", "x".repeat((1 << 20) + 1));

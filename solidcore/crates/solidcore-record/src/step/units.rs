@@ -16,10 +16,12 @@
 //!
 //! Deviations from SolidCraft: [`Units`] lives here (it was in `read.rs`, which is not carried
 //! over yet). The nesting bound of a `CONVERSION_BASED_UNIT` chain is the named
-//! `MAX_CONVERSION_DEPTH` (was the literal 4). Otherwise only formatting and doc comments on every
-//! public item.
+//! `MAX_CONVERSION_DEPTH` (was the literal 4). Table sources require a verified definition
+//! at each link, without changing how a representation context handles missing units.
 
-use super::p21::{Exchange, Param};
+use std::collections::BTreeSet;
+
+use super::p21::{Entity, Exchange, Param};
 
 /// Most `CONVERSION_BASED_UNIT` links followed from one unit (a unit defined from a unit defined
 /// from …); a deeper chain, or a cycle, reads as no unit.
@@ -53,7 +55,7 @@ pub struct Context {
 }
 
 /// The factor of an SI prefix (`$` or an unknown prefix: 1).
-pub(super) fn si_prefix(p: Option<&Param>) -> f64 {
+fn si_prefix(p: Option<&Param>) -> f64 {
     match p.and_then(Param::as_enum) {
         Some("EXA") => 1e18,
         Some("PETA") => 1e15,
@@ -90,11 +92,69 @@ pub enum UnitKind {
 /// else, or a unit that cannot be read). `None` when `#id` is not an entity, or is a
 /// `CONVERSION_BASED_UNIT` whose measure cannot be read or is not finite and positive.
 pub fn unit_factor(ex: &Exchange, id: u64) -> Option<(UnitKind, f64)> {
-    factor(ex, id, 0)
+    factor(ex, id, 0, None)
 }
 
-fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
-    if depth > MAX_CONVERSION_DEPTH {
+/// Source evidence cannot use the context's fallback for an unknown unit. Check each
+/// definition and factor in the same bounded traversal used for context units.
+pub(super) fn source_unit_factor(
+    ex: &Exchange,
+    id: u64,
+    duplicates: &BTreeSet<u64>,
+) -> Option<(UnitKind, f64)> {
+    factor(ex, id, 0, Some(duplicates))
+}
+
+/// The typed quantity must also agree with any declared measure subtype.
+pub(super) fn measure_kind(e: &Entity, quantity: &str) -> Option<UnitKind> {
+    match quantity {
+        "LENGTH_MEASURE" | "POSITIVE_LENGTH_MEASURE" | "NON_NEGATIVE_LENGTH_MEASURE"
+            if !e.has("PLANE_ANGLE_MEASURE_WITH_UNIT") =>
+        {
+            Some(UnitKind::Length)
+        }
+        "PLANE_ANGLE_MEASURE" | "POSITIVE_PLANE_ANGLE_MEASURE"
+            if !e.has("LENGTH_MEASURE_WITH_UNIT") =>
+        {
+            Some(UnitKind::Angle)
+        }
+        _ => None,
+    }
+}
+
+fn source_measure(m: &Entity, kind: UnitKind) -> Option<&[Param]> {
+    // In a complex instance the subtype can be empty and precede the value and unit.
+    let p = if m.is_complex() {
+        let mut measures = m.records.iter().filter(|r| r.name == "MEASURE_WITH_UNIT");
+        let record = measures.next()?;
+        if measures.next().is_some() {
+            return None;
+        }
+        record.params.as_slice()
+    } else {
+        match m.name() {
+            "MEASURE_REPRESENTATION_ITEM" => m.params().get(1..)?,
+            "MEASURE_WITH_UNIT" | "LENGTH_MEASURE_WITH_UNIT" | "PLANE_ANGLE_MEASURE_WITH_UNIT" => {
+                m.params()
+            }
+            _ => return None,
+        }
+    };
+    let [Param::Typed(quantity, v), Param::Ref(_)] = p else {
+        return None;
+    };
+    (measure_kind(m, quantity) == Some(kind)
+        && matches!(v.as_slice(), [Param::Real(_) | Param::Int(_)]))
+    .then_some(p)
+}
+
+fn factor(
+    ex: &Exchange,
+    id: u64,
+    depth: usize,
+    source: Option<&BTreeSet<u64>>,
+) -> Option<(UnitKind, f64)> {
+    if depth > MAX_CONVERSION_DEPTH || source.is_some_and(|ids| ids.contains(&id)) {
         return None;
     }
     let e = ex.get(id)?;
@@ -105,19 +165,55 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
     } else {
         UnitKind::Other
     };
+    if source.is_some() {
+        let unique = |a: &str, b: &str| {
+            e.records
+                .iter()
+                .filter(|r| r.name == a || r.name == b)
+                .take(2)
+                .count()
+                == 1
+        };
+        if !unique("LENGTH_UNIT", "PLANE_ANGLE_UNIT") || !unique("SI_UNIT", "CONVERSION_BASED_UNIT")
+        {
+            return None;
+        }
+    }
     if let Some(si) = e.record("SI_UNIT") {
-        let base = match si.get(1).and_then(Param::as_enum) {
-            Some("METRE") => 1000.0,
-            Some("RADIAN") => 1.0,
+        let (base_kind, base) = match si.get(1).and_then(Param::as_enum) {
+            Some("METRE") => (UnitKind::Length, 1000.0),
+            Some("RADIAN") => (UnitKind::Angle, 1.0),
+            _ if source.is_some() => return None,
             _ => return Some((kind, 1.0)),
         };
-        return Some((kind, si_prefix(si.first()) * base));
+        let prefix = si_prefix(si.first());
+        if source.is_some()
+            && (kind != base_kind
+                || si.len() != 2
+                || (prefix == 1.0 && !matches!(si.first(), Some(Param::Null))))
+        {
+            return None;
+        }
+        return Some((kind, prefix * base));
     }
     if let Some(cb) = e.record("CONVERSION_BASED_UNIT") {
-        let m = ex.get(cb.get(1)?.as_ref_id()?)?;
-        let mp = m.params();
+        let mid = cb.get(1)?.as_ref_id()?;
+        let m = ex.get(mid)?;
+        let mp = if let Some(duplicates) = source {
+            if duplicates.contains(&mid)
+                || !matches!(cb, [Param::Str(name), _] if !name.trim().is_empty())
+            {
+                return None;
+            }
+            source_measure(m, kind)?
+        } else {
+            m.params()
+        };
         let v = mp.first()?.as_f64()?;
-        let (_, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
+        let (base_kind, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1, source)?;
+        if source.is_some() && base_kind != kind {
+            return None;
+        }
         let x = v * f;
         return (x.is_finite() && x > 0.0).then_some((kind, x));
     }
@@ -269,6 +365,24 @@ mod tests {
                 ang: PI / 180.0
             }
         );
+        // The table reader accepts the same units even when the value is on a different
+        // record from the subtype. A repeated factor id is not reliable source evidence.
+        let complex = data.replace(
+            "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1)",
+            "(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1))",
+        );
+        for ex in [parse(&data), parse(&complex)] {
+            let unique = BTreeSet::new();
+            assert_eq!(
+                source_unit_factor(&ex, 11, &unique),
+                Some((UnitKind::Length, c.units.len))
+            );
+            assert_eq!(
+                source_unit_factor(&ex, 14, &unique),
+                Some((UnitKind::Angle, c.units.ang))
+            );
+            assert_eq!(source_unit_factor(&ex, 11, &BTreeSet::from([10])), None);
+        }
         // An inch defined from metres: 0.0254 times 1000 mm.
         let c = ctx(
             "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\
