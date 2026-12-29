@@ -9230,10 +9230,13 @@ impl Session {
         // showed meanwhile (#22153). A session not made by `scratch` changed nothing to keep.
         let mut start = computed.scratch_visibility.take().map(|v| *v).unwrap_or_else(|| computed.visibility.clone());
         let mut renames = self.doc.body_renames_to(&computed.doc);
+        // Whether the renames are noted in the documents, so each step's can be read from its own.
+        let mut noted = true;
         if renames.is_empty()
             && let Some((old, new, _)) = computed.body_rename(&self.doc)
         {
             renames.insert(old, new);
+            noted = false;
         }
         // Body names in the computation's undo steps are this document's where it renamed no
         // body or placement.
@@ -9241,11 +9244,29 @@ impl Session {
         // Each computed step's undo restores the view at acceptance: what this session hid or
         // showed meanwhile, and what the computation's earlier steps hid or showed.
         let live = &self.visibility;
+        let state = self.model.state();
         for (i, before) in computed.undo.iter_mut().enumerate() {
-            if same_names || (i == 0 && Arc::ptr_eq(&before.doc, &self.doc)) {
-                rebase_hidden(&mut before.visibility.hidden_bodies, &live.hidden_bodies, &start.hidden_bodies);
-                rebase_hidden(&mut before.visibility.locked_bodies, &live.locked_bodies, &start.locked_bodies);
-                rebase_hidden(&mut before.visibility.unpickable_bodies, &live.unpickable_bodies, &start.unpickable_bodies);
+            let first = i == 0 && Arc::ptr_eq(&before.doc, &self.doc);
+            if noted || first {
+                // Both sides in the names the bodies have at this step.
+                let [hidden, locked, unpickable, hidden_start, locked_start, unpickable_start] = occurrences::names_in_step(
+                    &before.doc,
+                    &self.doc,
+                    &state,
+                    [
+                        &live.hidden_bodies,
+                        &live.locked_bodies,
+                        &live.unpickable_bodies,
+                        &start.hidden_bodies,
+                        &start.locked_bodies,
+                        &start.unpickable_bodies,
+                    ],
+                );
+                rebase_hidden(&mut before.visibility.hidden_bodies, &hidden, &hidden_start);
+                rebase_hidden(&mut before.visibility.locked_bodies, &locked, &locked_start);
+                rebase_hidden(&mut before.visibility.unpickable_bodies, &unpickable, &unpickable_start);
+            }
+            if same_names || first {
                 // The display opacity in the same names: this session's percentages, with what
                 // the computation's earlier steps set.
                 if before.visibility.opacity != start.opacity || live.opacity != start.opacity {
@@ -9270,7 +9291,6 @@ impl Session {
         let base = std::mem::take(&mut computed.opacity_base);
         let changed = std::mem::replace(&mut computed.visibility.opacity, self.visibility.opacity.clone());
         let ran = std::mem::replace(&mut computed.visibility.hidden_bodies, self.visibility.hidden_bodies.clone());
-        let state = self.model.state();
         let selection = std::mem::take(&mut computed.selection);
         // This session's inspection picks follow the computation's renames.
         computed.control_nets = std::mem::take(&mut self.control_nets);

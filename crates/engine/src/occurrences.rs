@@ -680,12 +680,24 @@ impl Session {
         renames: &std::collections::BTreeMap<String, String>,
         wanted: &std::collections::BTreeSet<&str>,
     ) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeSet<String>) {
+        Self::placed_names_in(&self.doc, previous, state, renames, wanted)
+    }
+
+    /// What the bodies `wanted` of `previous` (evaluated as `state`) are called in `doc`, after its
+    /// `renames` and its placements' new names, and the names that belong to another body there.
+    fn placed_names_in(
+        doc: &solidcraft_doc::Document,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+        wanted: &std::collections::BTreeSet<&str>,
+    ) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeSet<String>) {
         if renames.is_empty() {
-            if previous.occurrences == self.doc.occurrences {
+            if previous.occurrences == doc.occurrences {
                 return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
             let old_names: std::collections::BTreeMap<_, _> = previous.occurrences.iter().map(|o| (o.id, &o.name)).collect();
-            if !self.doc.occurrences.iter().any(|o| old_names.get(&o.id).is_some_and(|name| **name != o.name)) {
+            if !doc.occurrences.iter().any(|o| old_names.get(&o.id).is_some_and(|name| **name != o.name)) {
                 return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
         }
@@ -699,7 +711,7 @@ impl Session {
         }
         let mut names = std::collections::BTreeMap::new();
         let mut destinations = std::collections::BTreeSet::new();
-        let (before, after) = (solidcraft_doc::WorldNames::new(previous, state), solidcraft_doc::WorldNames::new(&self.doc, &renamed));
+        let (before, after) = (solidcraft_doc::WorldNames::new(previous, state), solidcraft_doc::WorldNames::new(doc, &renamed));
         let owners = previous.model_body_components(state);
         let mut by_component: std::collections::HashMap<u64, Vec<&solidcraft_doc::ModelBody>> = std::collections::HashMap::new();
         for (body, owner) in state.bodies.iter().zip(owners) {
@@ -2215,4 +2227,22 @@ pub(crate) fn captured_move_from_delta(
         rotation,
         path,
     }
+}
+
+/// `lists` of body names of `previous` as `doc`, a later step of the same design, calls them.
+/// A stale name another body has there is dropped, so that body doesn't take the setting.
+pub(crate) fn names_in_step<const N: usize>(
+    doc: &solidcraft_doc::Document,
+    previous: &solidcraft_doc::Document,
+    state: &solidcraft_doc::ModelState,
+    lists: [&[String]; N],
+) -> [Vec<String>; N] {
+    let wanted = lists.iter().flat_map(|names| names.iter().map(String::as_str)).collect::<std::collections::BTreeSet<_>>();
+    if wanted.is_empty() {
+        return [const { Vec::new() }; N];
+    }
+    let (names, destinations) = Session::placed_names_in(doc, previous, state, &previous.body_renames_to(doc), &wanted);
+    lists.map(|list| {
+        list.iter().filter_map(|name| names.get(name).cloned().or_else(|| (!destinations.contains(name)).then(|| name.clone()))).collect()
+    })
 }

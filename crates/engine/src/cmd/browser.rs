@@ -6524,6 +6524,27 @@ mod tests {
         assert_eq!(picks(&s), (false, true, 1), "undoing the second step leaves what was set meanwhile");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(picks(&s), (false, true, 1), "so does undoing the first");
+
+        // A rename and a second step together: each step's undo leaves the settings, in the names
+        // the bodies have there. The free name `Peg` goes to a new body, which takes none of them.
+        let mut s = start(&["Peg", "Lid"]);
+        run(&mut s, "body.selectable", json!({"body": "Lid", "selectable": false}));
+        let mut computed = s.scratch();
+        run(&mut computed, "body.rename", json!({"body": "Peg", "name": "Stud"}));
+        run(&mut computed, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Pin", "operation": "new_body"}));
+        run(&mut computed, "body.rename", json!({"body": "Pin", "name": "Peg"}));
+        run(&mut s, "body.selectable", json!({"body": "Peg", "selectable": false}));
+        run(&mut s, "body.selectable", json!({"body": "Lid"}));
+        run(&mut s, "browser.visibility", json!({"items": ["Peg"], "visible": false}));
+        s.visibility.locked_bodies = vec!["Peg".into()];
+        s.accept_computed(computed).unwrap();
+        for (undone, name) in ["Stud", "Stud", "Stud", "Peg"].into_iter().enumerate() {
+            if undone > 0 {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            let view = &s.visibility;
+            assert_eq!([&view.unpickable_bodies, &view.locked_bodies, &view.hidden_bodies], [&[name.to_string()]; 3], "after {undone} undo steps");
+        }
     }
 
     #[test]
