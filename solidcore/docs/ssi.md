@@ -388,6 +388,23 @@ came out as if the centres were one. Between two exact surfaces the trace is now
 (going out across it, the two sides come to lie clear of the other surface on opposite sides of it) and
 the arc is found over the seam, one root per point, with its ends where the seam itself crosses the
 other surface, so both arcs end at the same points (`adv_surface_intersector/side_arcs.rs`).
+A trace that starts where a boundary crosses the other surface can be such an arc too. At its far tip it
+runs on through the band the surfaces lie within the tolerance in, and two of them ended 0.001 mm apart
+(#39711). A boolean leaves them so at first, and what it gives then is its result where that keeps the
+crossing: a valid body that is neither empty nor an operand given back whole (as many faces of each kind,
+and the same volume). Else, where the user combines two bodies (`session::combining`), it runs again with
+the pieces joined (`Kernel::with_side_pieces`, `with_pieces_joined`), and takes that body only if it is
+valid and has every piece of the operands. Every other caller leaves the pieces as they are: the booleans
+inside a round, an offset or a split, and `union_all`, `union_copies` and `intersect_copies`. In the second
+run the arc takes the trace's place where it is proved and has the same ends. An arc too low to be proved, cut off the tip of a loop that is clear
+elsewhere, keeps its trace, with its ends moved to the tips (`side_arcs::end_at_the_tips`). Where its
+last span would then cross the seam by more than the tolerance, which the crossing never does, the
+crossing is lost. An end that is an exact root on a boundary stays: the next curve ends in it too.
+Where a trace from inside proves a crossing and no curve follows it, as round a tip that turns in under
+twenty tolerances, it is lost too. Two faces that both hold a point of a lost crossing are refused: a
+body cut without that curve is wrong and nothing would say so. One that runs where either face is cut away
+refuses nothing. Two losses are still silent: a sliver under twenty tolerances high proves nothing, and a
+trace from a boundary that runs on past such a tip keeps its end there, which leaves the loop open.
 
 In `ssi` (`ssi/src/intersect.rs`, `piece.rs`) completeness is proved instead of seeded:
 1. each B-spline is cut into rational Bézier pieces by knot insertion [12];
@@ -586,7 +603,10 @@ faces' UV domains with the curve angle tolerance, then for each curve:
   caps across the seam of a closed B-spline and on blends without a certified bound, still use the eight-sample centre-of-curvature check `cap_centre_within_tolerance` until after the SSI
   switchover (Phase A1). When collapsed, the curve becomes a touch point once per cap. An edge there
   would join faces within tolerance of each other across a band tol / θ wide, wider than the cap,
-  which the merge pairs as coincident. A cap proved within the tolerance,
+  which the merge pairs as coincident. Where the sampled check decides, a piece of a longer closed loop
+  stays a curve in a boolean's second try (`keep_pieces_of_longer_loops`, #39711): a seam can cut a cap's
+  worth off the tip of a loop of any length, and a point there leaves the rest of the loop open.
+  A cap proved within the tolerance,
   its middle on both faces, but cut by an edge of one of them (or not proved clear of their edges)
   stays a crossing, and a boolean refused with it is tried once more with it as a touch
   (`ContactReadings::closing_kept_caps`). A cap whose middle is off a face, as over a hole, or whose

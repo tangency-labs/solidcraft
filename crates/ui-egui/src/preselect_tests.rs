@@ -315,6 +315,100 @@ fn a_selected_sketch_circle_is_not_a_circular_patterns_axis() {
     assert!(axis.items.is_empty(), "{:?}", axis.items);
 }
 
+/// #39318: a line of a finished sketch selected in the view before the window opens is its axis or
+/// direction, as a click on it in the open window is.
+#[test]
+fn a_selected_sketch_line_fills_the_axis_or_direction() {
+    for (command, label) in [("solid.pattern.circular", "Axis"), ("solid.revolve", "Axis"), ("solid.pattern.rectangular", "Direction")] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Guide"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[40,0],[40,30]],"ids":["guide"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Guide").unwrap().id;
+        h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: "guide".into() }];
+        h.app.start(command);
+        h.frames(1);
+        let line = Sel::SketchCurve { id: "guide".into(), sketch: Some(sketch) };
+        let d = h.app.dialog.as_ref().unwrap();
+        let filled: Vec<_> = d.inputs.iter().filter(|i| i.items.contains(&line)).map(|i| i.label).collect();
+        assert_eq!(filled, [label], "{command}: {:?}", d.inputs);
+    }
+}
+
+/// #39318: a window that takes sketch curves as well as an axis keeps taking a selected line as
+/// its curve.
+#[test]
+fn a_selected_sketch_line_stays_the_curve_of_a_surface_revolve() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Guide"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[40,0],[40,30]],"ids":["guide"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Guide").unwrap().id;
+    h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: "guide".into() }];
+    h.app.start("surface.revolve");
+    h.frames(1);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::SketchCurve { id: "guide".into(), sketch: Some(sketch) }]);
+    assert!(d.inputs[1].items.is_empty(), "{:?}", d.inputs[1].items);
+}
+
+/// #39318: a point of a finished sketch selected before the window opens fills its point input.
+/// Editing a plane made without a point takes none from the selection.
+#[test]
+fn a_selected_sketch_point_fills_the_point_input() {
+    let mut app = app_with(json!([
+        {"command":"construct.plane.offset","params":{"base":"XY","offset":5,"name":"Shelf"}},
+        {"command":"sketch.create","params":{"plane":"XY","offset":10,"name":"Marks"}},
+        {"command":"sketch.point","params":{"point":[10,10],"id":"mark"}},
+        {"command":"sketch.finish","params":{}}
+    ]));
+    let sketch = app.session.doc.find_feature("Marks").unwrap().id;
+    let selected = Sel::ExternalSketchPoint { sketch, id: "mark".into() };
+    let point = Sel::SketchPoint { id: format!("{sketch}:mark") };
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+
+    let d = start(&mut app, vec![selected.clone(), xy.clone()], "construct.plane.offset");
+    assert_eq!(d.inputs[0].items, vec![xy]);
+    assert_eq!(d.inputs[1].items, vec![point.clone()], "Through point");
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1["through"], json!({"sketch": sketch, "point": "mark"}));
+
+    for (command, input) in [("construct.plane.tangent", 2), ("construct.point.vertex", 0), ("construct.axis.two_points", 0)] {
+        app.dialog = None;
+        let d = start(&mut app, vec![selected.clone()], command);
+        assert_eq!(d.inputs[input].items, vec![point.clone()], "{command}");
+    }
+
+    app.dialog = None;
+    app.session.selection = vec![selected];
+    let shelf = app.session.doc.find_feature("Shelf").unwrap().id;
+    let d = crate::dialogs::for_feature(&app, shelf, None).unwrap();
+    assert!(d.inputs[1].items.is_empty(), "{:?}", d.inputs[1].items);
+}
+
+/// #39318: a selected line is no joint alignment before the joint's sides are picked, one line or
+/// point is no datum of Align Scan, and a sketch's own origin is no loft section.
+#[test]
+fn a_selected_sketch_line_or_point_stays_out_of_inputs_that_cannot_use_it() {
+    let mut app = app_with(json!([
+        {"command":"sketch.create","params":{"plane":"XY","offset":10,"name":"Marks"}},
+        {"command":"sketch.line","params":{"points":[[40,0],[40,30]],"ids":["guide"]}},
+        {"command":"sketch.point","params":{"point":[10,10],"id":"mark"}},
+        {"command":"sketch.finish","params":{}}
+    ]));
+    let sketch = app.session.doc.find_feature("Marks").unwrap().id;
+    let line = Sel::ExternalSketchCurve { sketch, id: "guide".into() };
+    let point = |id: &str| Sel::ExternalSketchPoint { sketch, id: id.into() };
+    for (command, selection) in [("joint.create", vec![line.clone()]), ("scan.align", vec![line, point("mark")])] {
+        app.session.selection = selection;
+        let d = crate::dialogs::Dialog::for_command(&app, command).unwrap();
+        assert!(d.inputs.iter().all(|i| i.items.is_empty()), "{command}: {:?}", d.inputs);
+    }
+    app.session.selection = vec![point("origin"), point("mark")];
+    let d = crate::dialogs::Dialog::for_command(&app, "solid.loft").unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::SketchPoint { id: format!("{sketch}:mark") }]);
+}
+
 /// #31406: a line of a finished sketch selected in the view before Rib or Web opens is the
 /// window's curve.
 #[test]
