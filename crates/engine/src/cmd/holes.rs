@@ -135,7 +135,7 @@ impl BodyFaces {
         if body.held_body().is_some() {
             return;
         }
-        let record = body.record();
+        let Ok(record) = body.try_record() else { return };
         let mut meeting: HashSet<(usize, usize)> = HashSet::new();
         for edge in &record.edges {
             for a in &edge.uses {
