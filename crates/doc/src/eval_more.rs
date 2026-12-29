@@ -5176,7 +5176,7 @@ pub(super) fn surface_prism_cut(
                 }
             }
         }
-        crate::sheet_surface_cuts::keep_overhangs(sk, &mut out).map_err(|e| DocError::Invalid(e.to_string()))?;
+        crate::sheet_surface_cuts::keep_overhangs(sk, &mut out, tol).map_err(|e| DocError::Invalid(e.to_string()))?;
         plans.push((i, out));
     }
     let letters = cut_letters(vals, st, f);

@@ -135,3 +135,81 @@ fn an_extrude_cut_beside_a_relief_saved_by_0_76_0_opens_as_saved() {
     run(&mut s, "timeline.use_rebuilt", json!({}));
     near(&mut s, open, "rebuilt");
 }
+
+/// The plate with reliefs 8 wide and 2 deep beside a flange set back by `setback` at both ends.
+fn wide_plate(shape: &str, setback: f64) -> Session {
+    let mut s = Session::default();
+    let rule =
+        json!({"name": "Q", "active": true, "thickness": 2, "k_factor": 0.44, "bend_radius": 2, "gap": 0.5, "relief_width": 8, "relief_depth": 2});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    let flange = json!({"edges": [[30, 40, 2]], "height": 15, "start_setback": setback, "end_setback": setback, "bend_relief_shape": shape});
+    run(&mut s, "sheet.flange", flange);
+    s
+}
+
+/// The same cut with a box, for the reading off the cut body.
+fn box_cut(s: &mut Session, [x0, x1, y0, y1]: [f64; 4]) {
+    run(s, "solid.box", json!({"corner": [x0, y0, -5], "length": x1 - x0, "width": y1 - y0, "height": 25, "operation": "cut"}));
+}
+
+/// Set back 10, the reliefs lie at x = 2 to 10 and 50 to 58 from y = 34 on. An obround one's half
+/// round ends at y = 38, past the bend's line at y = 36, so a sliver of the plate stands on each side
+/// of it in the bend's band. The ear beside it cut off, both stay; cut to the relief's middle, the
+/// one beside the bend does. A square relief has no slivers.
+#[test]
+fn a_cut_beside_a_wide_obround_relief_keeps_the_slivers_beside_its_half_round() {
+    for shape in ["obround", "rectangular"] {
+        // What the half round leaves in one corner of the relief, all of it below y = 38.
+        let corner = if shape == "obround" { 16.0 * (1.0 - PI / 4.0) } else { 0.0 };
+        let bare = 2.0 * (60.0 * 36.0 + 2.0 * 10.0 * 4.0 - 2.0 * (8.0 * 6.0 - 2.0 * corner));
+        let (folded, flat) = (bare + 40.0 * FLANGE_MM, bare + 40.0 * FLAT_FLANGE_MM);
+        let ear = 2.0 * 2.0 * 8.0;
+        let middle = 2.0 * (6.0 * 8.0 - (4.0 * 6.0 - corner));
+        for (x, took) in [(2.0, ear), (6.0, middle)] {
+            let off = [-5.0, x, 32.0, 45.0];
+            for by_box in [true, false] {
+                let what = format!("{shape}, cut to x = {x}, by a box: {by_box}");
+                let cut = |s: &mut Session| if by_box { box_cut(s, off) } else { cut(s, &[off]) };
+                let mut s = wide_plate(shape, 10.0);
+                near(&mut s, folded, &format!("{shape}, before the cut"));
+                cut(&mut s);
+                near(&mut s, folded - took, &what);
+                run(&mut s, "sheet.unfold", json!({}));
+                near(&mut s, flat - took, &format!("{what}, then unfolded"));
+
+                let mut s = wide_plate(shape, 10.0);
+                run(&mut s, "sheet.unfold", json!({}));
+                cut(&mut s);
+                near(&mut s, flat - took, &format!("{what}, in the flat"));
+                run(&mut s, "sheet.refold", json!({}));
+                near(&mut s, folded - took, &format!("{what}, in the flat and folded again"));
+            }
+        }
+        // The ear first, then on to the middle: the sliver beside the bend still stays.
+        let mut s = wide_plate(shape, 10.0);
+        box_cut(&mut s, [-5.0, 2.0, 32.0, 45.0]);
+        box_cut(&mut s, [-5.0, 6.0, 32.0, 45.0]);
+        near(&mut s, folded - middle, &format!("{shape}, cut twice"));
+    }
+}
+
+/// Set back 5, the plate runs on past the bend by less than the relief's width: it is cut back to
+/// the bend's line at y = 36 there, with no relief. A cut beside the bend leaves it so, also one that
+/// takes a part of the outline that the bend had trimmed already, where there is no metal.
+#[test]
+fn a_cut_beside_a_bend_with_no_room_for_its_relief_brings_nothing_back() {
+    let folded = 2.0 * 60.0 * 36.0 + 50.0 * FLANGE_MM;
+    for (off, took) in [([-5.0, 2.0, 32.0, 45.0], 2.0 * 2.0 * 4.0), ([-5.0, 3.0, 36.5, 45.0], 0.0)] {
+        let mut s = wide_plate("obround", 5.0);
+        near(&mut s, folded, "before the cut");
+        cut(&mut s, &[off]);
+        near(&mut s, folded - took, &format!("cut {off:?}"));
+    }
+    let mut s = wide_plate("obround", 5.0);
+    box_cut(&mut s, [-5.0, 2.0, 32.0, 45.0]);
+    near(&mut s, folded - 16.0, "cut with a box");
+}

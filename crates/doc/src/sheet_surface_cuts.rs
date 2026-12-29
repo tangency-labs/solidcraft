@@ -54,7 +54,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_holes::ops::bore_copies;
-use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Rip, Surface, curve_through};
+use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Rip, Surface, Trim, curve_through};
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_boolean};
 
@@ -3741,7 +3741,7 @@ fn onto_panels(
     }
     out.sheet.cuts = cuts_with_slots(&out.sheet.cuts, known, &slots, &from_panels, &dev, tol)?;
     if strict {
-        keep_overhangs(sk, &mut out).map_err(|e| e.to_string())?;
+        keep_overhangs(sk, &mut out, tol).map_err(|e| e.to_string())?;
     }
     Ok((out, taken))
 }
@@ -3766,6 +3766,14 @@ struct Slots {
     sides: Vec<Seg2>,
 }
 
+/// What a relief's slot `trim` takes of its panel's outline `own`, in the flat `dev`. It is cut into
+/// the panel alone: where it runs on into another bend, that has its material.
+fn slot_of(dev: &Development, trim: &Trim, own: &[Region2], tol: f64) -> std::result::Result<Vec<Region2>, String> {
+    let slot = planar_regions_boolean(own, std::slice::from_ref(&trim.region), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+    let bends: Vec<Region2> = dev.zones.iter().filter(|z| z.panels.contains(&trim.panel)).map(|z| z.region.clone()).collect();
+    planar_regions_boolean(&slot, &bends, BoolOp::Cut, tol).map_err(|e| e.to_string())
+}
+
 /// What the slots of the bends' reliefs take from the panels' outlines, in the flat `dev`. The
 /// outlines run on across them, and the slots are cut when the sheet is built.
 fn slots(sk: &SurfaceSheet, dev: &Development, tol: f64) -> std::result::Result<Slots, String> {
@@ -3774,12 +3782,8 @@ fn slots(sk: &SurfaceSheet, dev: &Development, tol: f64) -> std::result::Result<
         let Some(beyond) = &trim.slot else { continue };
         let (Some(panel), Some(place)) = (sk.sheet.panels.get(trim.panel), dev.placements.get(trim.panel).copied().flatten()) else { continue };
         let own = [place.region(&panel.region)];
-        let slot = planar_regions_boolean(&own, std::slice::from_ref(&trim.region), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+        let slot = slot_of(dev, trim, &own, tol)?;
         let past = planar_regions_boolean(&own, std::slice::from_ref(beyond), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
-        // The slot is cut into the panel alone: where it runs on into another bend, that has its
-        // material.
-        let bends: Vec<Region2> = dev.zones.iter().filter(|z| z.panels.contains(&trim.panel)).map(|z| z.region.clone()).collect();
-        let slot = planar_regions_boolean(&slot, &bends, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
         let along = trim.line[1] - trim.line[0];
         out.slots.extend(slot.into_iter().map(|region| Slot { panel: trim.panel, region, past: past.clone(), along }));
     }
@@ -3888,26 +3892,65 @@ fn cuts_with_slots(
 /// end with nothing of the panel beyond the bend's band: the panel keeps it, where the layout
 /// would trim it as a corner the bend itself parts from the panel (#37295). An end whose overhang
 /// was already trimmed before the cut stays trimmed.
-pub(crate) fn keep_overhangs(sk: &SurfaceSheet, out: &mut SurfaceSheet) -> std::result::Result<(), solidcraft_feature_sheet_metal::DevelopError> {
+///
+/// So are the slivers beside an obround relief's half round, where the cut took what the panel ran
+/// on past the relief and the outline lost the relief with it: they are narrower than the relief,
+/// which the layout would trim. Where the outline still has the relief's material, keeping what runs
+/// on there would fill the relief, so it is trimmed.
+pub(crate) fn keep_overhangs(
+    sk: &SurfaceSheet,
+    out: &mut SurfaceSheet,
+    tol: f64,
+) -> std::result::Result<(), solidcraft_feature_sheet_metal::DevelopError> {
     let bends = out.sheet.joints.iter().any(|j| matches!(j.kind, JointKind::Bend(_)));
     if !bends || out.sheet.panels.iter().map(|p| &p.region.outer).eq(sk.sheet.panels.iter().map(|p| &p.region.outer)) {
         return Ok(());
     }
-    let left = out.develop()?.overhangs;
-    if left.is_empty() {
+    let left = out.develop()?;
+    if left.overhangs.is_empty() && left.narrow.is_empty() {
         return Ok(());
     }
-    let before = sk.develop()?.overhangs;
-    for (joint, side, end) in left {
-        if before.contains(&(joint, side, end)) {
-            continue;
-        }
+    let before = sk.develop()?;
+    let mut marks: Vec<((usize, usize, usize), bool)> =
+        left.overhangs.into_iter().filter(|end| !before.overhangs.contains(end)).map(|end| (end, true)).collect();
+    // An end with no slot before the cut stays as it was: trimmed, or its slivers kept already.
+    marks.extend(left.narrow.into_iter().filter_map(|end| Some((end, lost_slot(sk, &before, out, end, tol)?))));
+    for ((joint, side, end), keep) in marks {
         let Some(JointKind::Bend(bend)) = out.sheet.joints.get_mut(joint).map(|j| &mut j.kind) else { continue };
         if let Some(keeps) = bend.keeps_overhang.get_mut(side).and_then(|ends| ends.get_mut(end)) {
-            *keeps = true;
+            *keeps = keep;
         }
     }
     Ok(())
+}
+
+/// Whether the outline of `out`'s panel on `side` of `joint` has nothing left of the relief's slot
+/// that `sk`, laid out as `dev`, has at that `end` of the bend. None where `sk` has no slot there.
+fn lost_slot(sk: &SurfaceSheet, dev: &Development, out: &SurfaceSheet, (joint, side, end): (usize, usize, usize), tol: f64) -> Option<bool> {
+    let j = sk.sheet.joints.get(joint)?;
+    let JointKind::Bend(bend) = &j.kind else { return None };
+    let p = if side == 0 { j.a.panel } else { j.b.panel };
+    let (from, place) = (dev.placements.get(j.a.panel).copied().flatten()?, dev.placements.get(p).copied().flatten()?);
+    let (origin, along) = (from.point(j.a.origin), from.vector(j.a.dir));
+    let middle = (bend.ends.near.0 + bend.ends.near.1) / 2.0;
+    let at_end = |trim: &&Trim| {
+        let [a, b] = trim.line;
+        trim.slot.is_some() && trim.joint == joint && trim.panel == p && usize::from(((a + b) * 0.5 - origin).dot(along) > middle) == end
+    };
+    let trims: Vec<&Trim> = dev.trims.iter().filter(at_end).collect();
+    if trims.is_empty() {
+        return None;
+    }
+    let was = [place.region(&sk.sheet.panels.get(p)?.region)];
+    let now = [place.region(&out.sheet.panels.get(p)?.region)];
+    // A slot the booleans can't read is taken as still there, so what runs on is trimmed.
+    let gone = |trim: &&Trim| {
+        slot_of(dev, trim, &was, tol).is_ok_and(|slot| {
+            // A sliver as wide as the rounding of the cut's edge is nothing left.
+            planar_regions_boolean(&now, &slot, BoolOp::Intersect, tol).is_ok_and(|rest| area(&rest) <= perimeter(&rest) * tol * 10.0)
+        })
+    };
+    Some(trims.iter().all(gone))
 }
 
 /// What a feature gave back to a panel (see [`given_back`]): the panel's region grown by it, where
