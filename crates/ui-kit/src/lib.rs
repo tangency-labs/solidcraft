@@ -100,6 +100,8 @@ pub mod preferences_figures;
 mod preferences_layout;
 mod preferences_navigation;
 mod preferences_small;
+pub mod prefs_navigation;
+pub mod prefs_navigation_page;
 mod radial;
 pub mod recent_colors;
 mod reports;
@@ -322,6 +324,8 @@ pub mod gallery;
 mod prefs_appearance_tests;
 #[cfg(test)]
 mod prefs_appearance_themes_tests;
+#[cfg(test)]
+mod prefs_navigation_tests;
 #[cfg(test)]
 mod slider_tests;
 #[cfg(any(test, feature = "test-support"))]

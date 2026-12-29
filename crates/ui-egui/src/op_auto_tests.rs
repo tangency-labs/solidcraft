@@ -146,7 +146,7 @@ fn a_cut_that_keeps_what_it_removes_is_checked_without_an_error() {
         *distance = "4 mm".into();
     }
     checked(&mut h);
-    h.step(&json!({"widget": "Reverse Direction"})).unwrap();
+    h.step(&json!({"widget": "Reverse direction"})).unwrap();
     checked(&mut h);
     errors(&mut h, "reversed");
     pick_extrude(&mut h, CUT);
@@ -770,6 +770,38 @@ fn an_emboss_with_no_target_face_from_its_window_leaves_hidden_bodies_alone() {
     let cmds = h.app.dialog.as_ref().map(|d| crate::dialogs::apply_commands(&h.app, d));
     let targets = cmds.as_ref().and_then(|c| c.as_ref().ok()).and_then(|c| c.first()).map(|(_, p)| p["targets"].clone());
     assert_eq!(targets, Some(json!(["A"])), "a Target Face keeps its body as the one target: {cmds:?}");
+}
+
+/// With every body hidden, a new Emboss or Deboss with no Target Face has nothing to change, and
+/// its window says so above the greyed-out OK (#26199). Before a profile is picked it says
+/// nothing, and showing a body takes the message away.
+#[test]
+fn an_emboss_with_every_body_hidden_says_why_ok_is_greyed_out() {
+    let said = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.error.clone());
+    for deboss in [false, true] {
+        let mut h = cube();
+        let refusal = tr!("dialog.no_shown_body_show_one").to_string();
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Lid"})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane": "Lid"})).unwrap()["sketch"].as_u64().unwrap_or_default();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.run("browser.visibility", json!({"items": ["Base"], "visible": false})).unwrap();
+        h.app.start("solid.emboss");
+        if let Some(Kind::Emboss { deboss: mode, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *mode = deboss;
+        }
+        h.frames(3);
+        assert_eq!(said(&h), None, "deboss={deboss}: no profile yet, so nothing is refused");
+        if let Some(input) = h.app.dialog.as_mut().and_then(|d| d.inputs.first_mut()) {
+            input.items = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+        }
+        h.frames(3);
+        assert_eq!(said(&h).as_deref(), Some(refusal.as_str()), "deboss={deboss}: the window says why OK is greyed out");
+        h.app.run("browser.visibility", json!({"items": ["Base"], "visible": true})).unwrap();
+        h.frames(3);
+        assert_eq!(said(&h), None, "deboss={deboss}: with the body shown there is nothing left to say");
+    }
 }
 
 /// A saved New Body feature changed to Cut in its edit window shows Target Bodies at All, as a

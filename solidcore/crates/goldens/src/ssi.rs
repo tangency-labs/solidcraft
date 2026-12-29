@@ -506,8 +506,7 @@ pub fn run_corpus(root: &Path, opts: &CorpusOptions) -> ExitCode {
         let flags = scores
             .iter()
             .find_map(Option::as_ref)
-            .map(|s| s.detail.clone().unwrap_or_else(|| s.flags.join("; ")))
-            .unwrap_or_default();
+            .map_or_default(|s| s.detail.clone().unwrap_or_else(|| s.flags.join("; ")));
         let mut columns = String::new();
         for (e, v) in ENGINES.iter().zip(&verdicts) {
             let _ = write!(columns, " {e} {v:<14}");

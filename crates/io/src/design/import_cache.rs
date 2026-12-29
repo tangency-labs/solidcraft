@@ -156,6 +156,12 @@ impl ImportCache {
     /// incompatible or damaged entry is a miss; a write of it still pending is waited for first.
     /// Its document is read once, as an open reads a design's own model and document.
     pub fn read_design(&self, key: &str) -> Option<(solidcraft_doc::SavedModel, bool)> {
+        self.read_design_with_model(key).map(|(saved, current, _)| (saved, current))
+    }
+
+    /// Like [`Self::read_design`], also giving the caller the model used to check the entry.
+    /// An older design can use its states to resolve picks before matching the saved fingerprints.
+    pub fn read_design_with_model(&self, key: &str) -> Option<(solidcraft_doc::SavedModel, bool, solidcraft_doc::Model)> {
         let path = self.path(key)?;
         self.join_pending(Some(&path));
         if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
@@ -177,8 +183,8 @@ impl ImportCache {
         let (model, standing) = reader.cache_before_document()?;
         let doc = reader.read_document().ok()?;
         // No partial acceptance: feature fingerprints and every saved state must match too.
-        solidcraft_doc::Model::adopt(&doc, &model).ok()?;
-        Some((model, standing == native_cache::CacheStanding::Current))
+        let checked = solidcraft_doc::Model::adopt(&doc, &model).ok()?;
+        Some((model, standing == native_cache::CacheStanding::Current, checked))
     }
 
     fn path(&self, key: &str) -> Option<PathBuf> {

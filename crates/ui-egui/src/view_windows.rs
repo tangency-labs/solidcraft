@@ -1628,6 +1628,8 @@ fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome,
         let tab = std::mem::replace(&mut app.ui.tab, panel_context.tab.into());
         crate::panel_runtime::paint_pop_out_panels(app, &mut canvas);
         app.ui.tab = tab;
+    } else {
+        crate::panel_runtime::release_pop_out_keyboard(app);
     }
     if let Some(rect) = app.viewport.rect.filter(|r| r.is_positive() && r.is_finite()) {
         if crate::view_tiles::shown(app) {
@@ -1846,6 +1848,7 @@ impl Host {
     fn swap(&mut self, app: &mut SolveApp) {
         self.viewport.gpu = app.viewport.gpu;
         self.viewport.gpu_unavailable = app.viewport.gpu_unavailable;
+        self.viewport.rounded_depth = app.viewport.rounded_depth;
         std::mem::swap(&mut app.viewport, &mut self.viewport);
         std::mem::swap(&mut app.shell, &mut self.shell);
         std::mem::swap(&mut app.window_title, &mut self.title);
@@ -1861,6 +1864,13 @@ impl Host {
 #[cfg(test)]
 pub(crate) fn host_viewport_mut(app: &mut SolveApp, i: usize) -> Option<&mut crate::viewport::ViewportState> {
     app.view_windows.hosts.get_mut(i).map(|host| &mut host.viewport)
+}
+
+/// Whether a Browser of the `i`th view window's own panels has the keyboard in window `viewport`
+/// (for tests).
+#[cfg(test)]
+pub(crate) fn host_browser_focused(app: &SolveApp, i: usize, viewport: ViewportId) -> bool {
+    app.view_windows.hosts.get(i).is_some_and(|host| host.panels.browser_focused(viewport))
 }
 
 /// Called only after every child has restored its temporary root app state.
@@ -2058,6 +2068,8 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
             app.view_windows.painting_panels = true;
             if !options.panels || is_clean(app) {
                 crate::panel_runtime::hide_app_host(app);
+                // Before this window's keys are read below: the first arrow is its view's.
+                crate::panel_runtime::release_pop_out_keyboard(app);
             }
             crate::workspace::sync_context(app);
             app.view_window_logic(ui.ctx());
