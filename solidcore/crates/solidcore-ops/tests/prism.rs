@@ -14,6 +14,7 @@ mod common;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
+use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::plane_section_regions_within;
 use solidcore_ops::prism::section_measure;
@@ -24,8 +25,8 @@ use solidcore_ops::prism::{
     FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{
-    blend, make_box, make_cone, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel,
-    Corners, Error,
+    blend, make_box, make_cone, make_cylinder, make_sphere, make_torus, session, Blend, Body,
+    BooleanOp, CheckLevel, Corners, Error,
 };
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
@@ -3823,6 +3824,155 @@ fn a_plane_holding_a_face_of_the_body_sections_it_in_that_face() {
     assert!(plane_section_regions(&body, &at(5.5), 1e-6)
         .unwrap()
         .is_empty());
+}
+
+/// The plane at height `z` across Z.
+fn level(z: f64) -> Plane {
+    Plane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..Plane::XY
+    }
+}
+
+/// #43825: a plane that holds one face of a body crosses the material beside that face too, so
+/// the section is all of the body's points on the plane. A plate 24 x 16 x 6 with one more shape
+/// joined to it or cut from it, sectioned at the height of the step: the plate's rectangle,
+/// 24 x 16 = 384, and what hangs over its edge.
+#[test]
+fn a_plane_holding_a_step_of_the_body_sections_the_material_beside_it_too() {
+    all_fixes();
+    let plate = || make_box([0.0; 3], [24.0, 16.0, 6.0]).unwrap();
+    let peg = |z: f64, h: f64| make_cylinder([9.0, 7.0, z], 3.0, h).unwrap();
+    let block = |at: [f64; 3], size: [f64; 3]| make_box(at, size).unwrap();
+    let cases = [
+        ("a round boss", peg(2.0, 9.0), BooleanOp::Union, 6.0, 384.0),
+        (
+            "a round pocket",
+            peg(4.0, 5.0),
+            BooleanOp::Subtract,
+            4.0,
+            384.0,
+        ),
+        (
+            "a box boss",
+            block([4.0, 4.0, 3.0], [6.0, 5.0, 7.0]),
+            BooleanOp::Union,
+            6.0,
+            384.0,
+        ),
+        (
+            "a box flush with a side of the plate",
+            block([8.0, 0.0, 3.0], [5.0, 7.0, 8.0]),
+            BooleanOp::Union,
+            6.0,
+            384.0,
+        ),
+        // 4 x 5 of it past the plate's end
+        (
+            "a box through the plate's end",
+            block([20.0, 4.0, 3.0], [8.0, 5.0, 7.0]),
+            BooleanOp::Union,
+            6.0,
+            404.0,
+        ),
+        // the plane holds the plate's top and the underside of the overhang
+        (
+            "a box standing over the plate's end",
+            block([20.0, 4.0, 6.0], [8.0, 5.0, 4.0]),
+            BooleanOp::Union,
+            6.0,
+            404.0,
+        ),
+    ];
+    for (name, tool, op, z, expected) in cases {
+        let body = boolean(plate(), tool, op).unwrap().unwrap();
+        let cut = plane_section_regions(&body, &level(z), 1e-6)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let found = cut.iter().map(area).sum::<f64>();
+        assert!((found - expected).abs() < 1e-6, "{name}: {found}");
+    }
+}
+
+/// #43825: the same with a plate bounded by an ellipse of semi-axes 9 and 5 (area 45 pi), whose
+/// edge is no line or arc.
+#[test]
+fn a_plane_holding_a_step_of_an_elliptic_plate_sections_all_of_it() {
+    all_fixes();
+    let outline = Region2 {
+        outer: ellipse(Vec2::ZERO, 9.0, 5.0),
+        holes: vec![],
+    };
+    let plate = extrude_planar_regions(&Plane::XY, &[outline], 0.0, 4.0).unwrap();
+    let boss = make_cylinder([2.0, 0.5, 1.0], 2.5, 6.0).unwrap();
+    let body = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    let cut = plane_section_regions(&body, &level(4.0), 1e-6).unwrap();
+    let found = cut.iter().map(area).sum::<f64>();
+    assert!((found - 45.0 * PI).abs() < 1e-6, "{found}");
+}
+
+/// #43825: a plane that only touches a body, at a point or along a line, holds none of its area;
+/// where it touches the bottom of a groove, the material is on both sides and the groove takes
+/// nothing away (a block 28 x 28 is 784).
+#[test]
+fn a_plane_touching_a_body_adds_and_takes_no_area() {
+    all_fixes();
+    let side = Plane {
+        origin: Vec3::new(4.0, 0.0, 0.0),
+        ..Plane::YZ
+    };
+    let roof = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: v(0.0, 0.0),
+                    b: v(10.0, 0.0),
+                },
+                Seg2::Line {
+                    a: v(10.0, 0.0),
+                    b: v(5.0, 4.0),
+                },
+                Seg2::Line {
+                    a: v(5.0, 4.0),
+                    b: v(0.0, 0.0),
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    let across = Plane {
+        origin: Vec3::ZERO,
+        x: Vec3::X,
+        y: Vec3::Z,
+    };
+    let bodies = [
+        ("a ball", make_sphere([0.0; 3], 3.0).unwrap(), level(3.0)),
+        (
+            "a ring",
+            make_torus([0.0; 3], 8.0, 2.0).unwrap(),
+            level(2.0),
+        ),
+        (
+            "a cylinder's side",
+            make_cylinder([0.0; 3], 4.0, 9.0).unwrap(),
+            side,
+        ),
+        (
+            "a roof's ridge",
+            extrude_planar_regions(&across, &[roof], 0.0, 7.0).unwrap(),
+            level(4.0),
+        ),
+    ];
+    for (name, body, plane) in bodies {
+        let cut =
+            plane_section_regions(&body, &plane, 1e-6).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(cut.is_empty(), "{name}: {cut:?}");
+    }
+    let block = make_box([-14.0, -14.0, -6.0], [28.0, 28.0, 6.0]).unwrap();
+    let ring = make_torus([0.0; 3], 8.0, 2.0).unwrap();
+    let grooved = boolean(block, ring, BooleanOp::Subtract).unwrap().unwrap();
+    let cut = plane_section_regions(&grooved, &level(-2.0), 1e-6).unwrap();
+    let found = cut.iter().map(area).sum::<f64>();
+    assert!((found - 784.0).abs() < 1e-6, "{found}");
 }
 
 /// The plane through the Z axis that holds the direction `turn` degrees round from +X.
