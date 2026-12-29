@@ -417,6 +417,182 @@ fn an_arc_measures_from_its_ends_where_its_circle_would_reach_further() {
     assert!(close(&r["min"], at(&r, "from").dist(near), 1e-9) && close(&r["max"], at(&r, "max_from").dist(far), 1e-9), "{r}");
 }
 
+/// A curve or point drawn in a sketch of its own, on `plane`, as a pick.
+fn drawn(s: &mut Session, plane: Value, command: &str, params: Value) -> Value {
+    let sketch = run(s, "sketch.create", json!({ "plane": plane }))["sketch"].clone();
+    let made = run(s, command, params);
+    run(s, "sketch.finish", json!({}));
+    if command == "sketch.point" {
+        json!({"type": "sketch_point", "id": made["created"]["points"][0], "sketch": sketch})
+    } else {
+        json!({"type": "sketch_curve", "id": made["curves"][0], "sketch": sketch})
+    }
+}
+
+/// A picked pair measured in both orders, the second result's ends exchanged: (length, from, to) of
+/// the nearest points and of the farthest.
+fn both_ways(s: &mut Session, a: &Value, b: &Value) -> [[(f64, Vec3, Vec3); 2]; 2] {
+    let (one, other) = (measure(s, vec![a.clone(), b.clone()]), measure(s, vec![b.clone(), a.clone()]));
+    let read = |r: &Value, value: &str, from: &str, to: &str| (r[value].as_f64().unwrap_or(f64::NAN), at(r, from), at(r, to));
+    [
+        [read(&one, "min", "from", "to"), read(&other, "min", "to", "from")],
+        [read(&one, "max", "max_from", "max_to"), read(&other, "max", "max_to", "max_from")],
+    ]
+}
+
+/// A face ends, so the point of its plane nearest a circle counts only where the face is. A face at
+/// `y` from x = 1 to 2 and z = -1 to 1, and a circle of radius r about the origin, drawn flat: the
+/// nearest is the face's edge at x = 1, √(1 + y²) - r, and the farthest a corner,
+/// √((√(4 + y²) + r)² + 1). (Straight across it would be y - r and y + r.) A face from x = -5 to 5
+/// is reached straight across: y - r.
+#[test]
+fn a_circle_measures_to_a_face_where_the_face_is() {
+    for (r, y) in [(5.0, 9.0), (10.0, 12.0)] {
+        let mut s = Session::default();
+        for (name, x, length) in [("Narrow", 1, 1), ("Wide", -5, 10)] {
+            run(&mut s, "solid.box", json!({"length": length, "width": 3, "height": 2, "corner": [x, y, -1], "operation": "new", "body_name": name}));
+        }
+        let circle = drawn(&mut s, json!("XY"), "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        let face = |name: &str, x: f64| json!({"type": "face", "body": name, "point": [x, y, 0]});
+        let [near, far] = both_ways(&mut s, &circle, &face("Narrow", 1.5));
+        let (near_by, far_by) = (1f64.det_hypot(y) - r, (2f64.det_hypot(y) + r).det_hypot(1.0));
+        for (d, from, to) in near {
+            // The circle is drawn with 128 chords: its corners are up to 0.01 further off.
+            assert!((d - near_by).abs() < 0.01 && (d - from.dist(to)).abs() < 1e-9, "{d} for {near_by}");
+            assert!((to.x - 1.0).abs() < 1e-9 && (to.y - y).abs() < 1e-9, "{to:?}");
+        }
+        for (d, from, to) in far {
+            assert!((d - far_by).abs() < 0.01 && (d - from.dist(to)).abs() < 1e-9, "{d} for {far_by}");
+            assert!((to.x - 2.0).abs() < 1e-9 && (to.y - y).abs() < 1e-9 && (to.z.abs() - 1.0).abs() < 1e-9, "{to:?}");
+        }
+        let [near, _] = both_ways(&mut s, &circle, &face("Wide", 1.5));
+        for (d, from, to) in near {
+            assert!((d - (y - r)).abs() < 1e-9, "{d}");
+            assert!(from.dist(Vec3::new(0.0, r, 0.0)) < 1e-9 && to.dist(Vec3::new(0.0, y, 0.0)) < 1e-9, "{from:?} {to:?}");
+        }
+    }
+}
+
+/// A sketch profile ends too: a rectangle at y = 9, z = -1 to 1, against a circle of radius 5 about
+/// the origin, drawn flat. From x = -1 to 1 it is reached straight across, 4 away, inside its
+/// outline; from x = 1 to 2 at its near side or a corner there, √82 - 5 or more.
+#[test]
+fn a_circle_measures_to_a_profile_where_the_profile_is() {
+    for (x, want) in [([-1, 1], 4.0), ([1, 2], 82f64.sqrt() - 5.0)] {
+        let mut s = Session::default();
+        let plane = json!({"origin": [0, 9, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]});
+        let sketch = run(&mut s, "sketch.create", json!({ "plane": plane }))["sketch"].clone();
+        let corners = json!([[x[0], -1], [x[1], -1], [x[1], 1], [x[0], 1]]);
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let circle = drawn(&mut s, json!("XY"), "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        let [near, _] = both_ways(&mut s, &circle, &json!({"type": "profile", "sketch": sketch, "index": 0}));
+        for (d, from, to) in near {
+            assert!((d - want).abs() < 1e-9 || (want > 4.0 && d >= want - 1e-9 && d < 4.3), "{d} for {want}");
+            assert!((d - from.dist(to)).abs() < 1e-9, "{d} for {want}");
+            assert!(to.x >= f64::from(x[0]) - 1e-9 && (to.y - 9.0).abs() < 1e-9, "{to:?}");
+        }
+    }
+}
+
+/// A whole circle square to a datum plane is as far from it as its exact nearest and farthest
+/// points, which are no corners of the polyline drawn for it: radius 5 with its centre 40 from XZ,
+/// drawn from the direction (0.6, 0.8), gives 35 and 45 at (30, 35) and (30, 45).
+#[test]
+fn a_circle_measures_to_a_datum_plane_from_its_exact_points() {
+    let mut s = Session::default();
+    let plane = json!({"origin": [30, 40, 0], "x_dir": [0.6, 0.8, 0], "y_dir": [-0.8, 0.6, 0]});
+    let circle = drawn(&mut s, plane, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    let datum = json!({"type": "plane", "name": "XZ"});
+    let r = measure(&mut s, vec![circle.clone(), datum.clone()]);
+    assert!(r["closest_exact"].is_null() && r["closest_note"].is_null(), "{r}");
+    let [near, far] = both_ways(&mut s, &circle, &datum);
+    for (found, y) in [(near, 35.0), (far, 45.0)] {
+        for (d, from, to) in found {
+            assert!((d - y).abs() < 1e-9, "{d}");
+            assert!(from.dist(Vec3::new(30.0, y, 0.0)) < 1e-9 && to.dist(Vec3::new(30.0, 0.0, 0.0)) < 1e-9, "{from:?} {to:?}");
+        }
+    }
+}
+
+/// Circles of radius 1000 whose planes lean 0.0000005 rad: straight above each other, 1 apart, the
+/// second comes 0.0005 nearer where it leans down. Side by side, centres (2100, 2800) and 1 up, the
+/// lean moves the near side by 0.0003 only, and the exact points stay: √(1500² + 1.0003²).
+#[test]
+fn circles_in_planes_that_lean_a_little_measure_to_the_low_side() {
+    let mut s = Session::default();
+    let lean = |origin: [i32; 3]| json!({"origin": origin, "x_dir": [1, 0, -5e-7], "y_dir": [0, 1, 0]});
+    let mut circle = |plane: Value| drawn(&mut s, plane, "sketch.circle.center", json!({"center": [0, 0], "radius": 1000}));
+    let (flat, above, beside) = (circle(json!("XY")), circle(lean([0, 0, 1])), circle(lean([2100, 2800, 1])));
+    let [near, _] = both_ways(&mut s, &flat, &above);
+    for (d, from, _) in near {
+        assert!((d - 0.9995).abs() < 1e-6 && from.x > 999.0, "{d} {from:?}");
+    }
+    let [near, _] = both_ways(&mut s, &flat, &beside);
+    for (d, from, _) in near {
+        assert!((d - 1500f64.det_hypot(1.0003)).abs() < 1e-6 && from.dist(Vec3::new(600.0, 800.0, 0.0)) < 1e-3, "{d} {from:?}");
+    }
+}
+
+/// An arc of radius 1000 that leaves out 0.00025 rad on either side of the x axis is measured from
+/// its ends to a point on that axis, 2000 out, and as its whole circle where the arc runs: 1000 to
+/// a point 2000 out along (0.28, 0.96).
+#[test]
+fn an_arc_almost_all_the_way_round_has_no_point_in_its_gap() {
+    let mut s = Session::default();
+    let gap = 0.00025f64;
+    let end = Vec3::new(1000.0 * gap.det_cos(), 1000.0 * gap.det_sin(), 0.0);
+    let arc = json!({"center": [0, 0], "start": [end.x, end.y], "sweep": (TAU - 2.0 * gap).to_degrees()});
+    let arc = drawn(&mut s, json!("XY"), "sketch.arc.center_point", arc);
+    let ahead = drawn(&mut s, json!("XY"), "sketch.point", json!({"point": [2000, 0]}));
+    let aside = drawn(&mut s, json!("XY"), "sketch.point", json!({"point": [560, 1920]}));
+    let [near, _] = both_ways(&mut s, &arc, &ahead);
+    for (d, from, to) in near {
+        assert!((from.y.abs() - end.y).abs() < 1e-6 && (d - end.dist(to)).abs() < 1e-6, "{d} {from:?}");
+    }
+    let [near, _] = both_ways(&mut s, &arc, &aside);
+    for (d, from, _) in near {
+        assert!((d - 1000.0).abs() < 1e-9 && from.dist(Vec3::new(280.0, 960.0, 0.0)) < 1e-6, "{d} {from:?}");
+    }
+}
+
+/// A pin of radius 10 with a groove 2 wide along the side at y = -10: a circle of radius 5 beside
+/// that, its centre 30 from the axis, is nearest one of the groove's edges at x = ±1, not the wall
+/// that was cut away (15): √((30 - √99)² + 1) - 5. A circle of radius 3 about the pin's axis is 7
+/// from the wall, at a place outside the groove.
+#[test]
+fn a_grooved_pin_has_no_wall_in_its_groove() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 3, "height": 12, "corner": [-1, -12, -1], "operation": "cut"}));
+    let wall = hole(&s, 10.0);
+    let level = json!({"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let beside = drawn(&mut s, level.clone(), "sketch.circle.center", json!({"center": [0, -30], "radius": 5}));
+    let inside = drawn(&mut s, level, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+    let want = (30.0 - 99f64.sqrt()).det_hypot(1.0) - 5.0;
+    let [near, _] = both_ways(&mut s, &wall, &beside);
+    for (d, from, _) in near {
+        assert!((d - want).abs() < 0.01 && (from.x.abs() - 1.0).abs() < 0.01, "{d} for {want}: {from:?}");
+    }
+    let [near, _] = both_ways(&mut s, &wall, &inside);
+    for (d, from, to) in near {
+        assert!((d - 7.0).abs() < 1e-9 && (from.dist(to) - 7.0).abs() < 1e-9, "{d}");
+        assert!(from.x.abs() > 1.0 - 1e-6 || from.y > 0.0, "{from:?}");
+    }
+}
+
+/// A circle of radius 0.0001 on the edge of one of radius 10000 crosses it: 0 in both orders.
+#[test]
+fn a_tiny_circle_on_the_edge_of_a_huge_one_meets_it() {
+    let mut s = Session::default();
+    let huge = drawn(&mut s, json!("XY"), "sketch.circle.center", json!({"center": [0, 0], "radius": 10000}));
+    let tiny = drawn(&mut s, json!("XY"), "sketch.circle.center", json!({"center": [10000, 0], "radius": 0.0001}));
+    let [near, _] = both_ways(&mut s, &huge, &tiny);
+    for (d, from, to) in near {
+        assert!(d.abs() < 1e-9 && from.dist(to) < 1e-9 && (from.y.abs() - 1e-4).abs() < 1e-9, "{d} {from:?}");
+    }
+}
+
 #[test]
 fn elevated_cylinder_rims_measure_between_the_picked_circles_centres() {
     let mut s = Session::default();
@@ -1629,10 +1805,11 @@ fn a_sketch_point_measured_with_its_sketch_is_that_sketchs_point() {
     assert!(err.contains(&format!("`sketch` {first} and id `{second}:corner5` name different sketches")), "{err}");
 }
 
-/// A circle against a datum plane is measured along its drawn polyline, and says so: a sketch
-/// circle and a body's rim alike, standing off the plane or cut by it.
+/// A circle square to a datum plane it stands off is measured from its exact nearest point (centres
+/// 40 and 30 off, radius 5: 35 and 25). One the plane cuts, or that lies along it, is measured
+/// along its drawn polyline, and says so: a sketch circle and a body's rim alike.
 #[test]
-fn a_circle_measures_to_the_datum_plane_and_is_marked_approximate() {
+fn a_circle_measures_to_the_datum_plane_and_is_marked_approximate_where_it_is() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let mut circle = |centre: [f64; 2]| {
@@ -1644,9 +1821,10 @@ fn a_circle_measures_to_the_datum_plane_and_is_marked_approximate() {
     let rim = json!({"type": "edge", "body": "Pin", "point": [-25, 1, 10]});
     let mut to = |item: &Value, plane: &str| run(&mut s, "inspect.measure", json!({"items": [item, {"type": "plane", "name": plane}]}));
     let value = |r: &Value, key: &str, i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
-    for (item, plane, want) in [(&off, "XZ", 35.0), (&rim, "XY", 10.0), (&rim, "YZ", 25.0)] {
+    for (item, plane, want, exact) in [(&off, "XZ", 35.0, true), (&rim, "XY", 10.0, false), (&rim, "YZ", 25.0, true)] {
         let r = to(item, plane);
-        assert!(close(&r["distance_mm"], want, 0.05) && r["closest_exact"] == false, "{plane} {r}");
+        assert!(close(&r["distance_mm"], want, if exact { 1e-9 } else { 0.05 }), "{plane} {r}");
+        assert_eq!(r["closest_exact"], if exact { Value::Null } else { json!(false) }, "{plane} {r}");
     }
     // Cut by XZ: 0, at one point on the plane and on the circle (within the polyline's chords).
     for (item, x, y) in [(&across, 80.0, 2.0), (&rim, -30.0, 1.0)] {
@@ -1696,9 +1874,9 @@ fn a_body_or_a_curved_face_measures_to_the_datum_plane_not_to_its_origin() {
     // A face is read off the display mesh, and says so.
     let (d, r) = to(&mut s, json!({"type": "face", "body": "Ball", "point": [30, -40, 25]}), "XY");
     assert!((d - 15.0).abs() < 0.1 && r["closest_exact"] == false, "{r}");
-    // The pin's side stands 40 - 3 from the XZ plane.
+    // The pin's side stands 40 - 3 from the XZ plane: exactly, as its circle does.
     let (d, r) = to(&mut s, json!({"type": "face", "body": "Pin", "point": [-27, 40, 15]}), "XZ");
-    assert!((d - 37.0).abs() < 0.1 && r["closest_exact"] == false, "{r}");
+    assert!((d - 37.0).abs() < 1e-9 && r["closest_exact"].is_null(), "{r}");
     let (d, r) = to(&mut s, body("Pin"), "XZ");
     assert!((d - 37.0).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
     // Turned, the ball's lowest point is no corner of its display mesh.

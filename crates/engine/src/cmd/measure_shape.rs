@@ -161,7 +161,9 @@ pub(crate) struct Centre {
     pub distance: f64,
     pub from: Vec3,
     pub to: Vec3,
-    /// The closest and the farthest points worked out exactly (`None`: measure them on the mesh).
+    /// The closest and the farthest points worked out exactly (`None`: measure them on the mesh):
+    /// of the whole circle or cylinder, and of the endless plane. Whether they lie on the items,
+    /// which can end before them, is for the caller to ask.
     pub min: Option<Reach>,
     pub max: Option<Reach>,
 }
@@ -238,7 +240,7 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
                 let (p, q) = line_line(ca, na, la, dir);
                 let d = p.dist(q);
                 // The edge ends: only a point of it counts.
-                let on_edge = q.dist(la) + q.dist(lb) <= la.dist(lb) + 1e-9;
+                let on_edge = q.dist_to_segment(la, lb) <= 1e-9;
                 let min = (full_a && across && d >= ra && on_edge).then(|| round_a.towards(p, q));
                 Centre { distance: d, from: p, to: q, min, max: None }
             }
