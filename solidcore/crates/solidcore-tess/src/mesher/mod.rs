@@ -1320,7 +1320,9 @@ pub(crate) fn prepare(
         (vec![f64::INFINITY; nodes.len()], Vec::new())
     };
     let kept_strict = relax_crowded_faces(b, &jobs, &rules, &gaps, &mut nodes);
-    for (ei, e) in split_thin_loops(b, &mut nodes) {
+    let thin = split_thin_loops(b, &mut nodes);
+    let short_steps = split_half_period_steps(b, &evals, &params, &mut nodes);
+    for (ei, e) in thin.into_iter().chain(short_steps) {
         for &fi in edge_faces.get(ei).map_or(&[][..], Vec::as_slice) {
             if let (Some(slot @ None), Some(f)) = (why.get_mut(fi), faces.get(fi)) {
                 *slot = Some(unsupported(format!(
@@ -2944,6 +2946,92 @@ fn split_thin_loops(b: &brep::Brep, nodes: &mut [edges::Nodes]) -> Vec<(usize, T
                     if let Err(why) = edges::split_segments(b, e, slot, &segs) {
                         failed.push((e, why));
                     }
+                }
+            }
+        }
+    }
+    failed
+}
+
+/// Most rounds of halving the steps of [`split_half_period_steps`]: each round at least halves
+/// every step it splits, in its curve's parameter, so a pcurve whose closed parameter changes by
+/// at most a whole period over the edge needs one round per halving of that span, and 32 rounds
+/// take a step to 2^-32 of it (an edge's node budget, [`edges::MAX_EDGE_NODES`], ends any longer
+/// run first).
+const MAX_STEP_HALVINGS: usize = 32;
+
+/// Every edge whose nodes are a step of half a period or more apart in a closed parameter of a
+/// face it bounds, as that face's pcurve of it gives them, has those segments halved on the
+/// curve until none is (tangency-labs/solidcraft#43471). Whether a loop winds round a closed
+/// direction ([`seam::drift`]) and where it is cut take each step between two nodes the short
+/// way round, which is the way the pcurve runs exactly when the step is under half a period
+/// (the condition for unwrapping a sampled phase, Itoh, Applied Optics 21 (1982) 2470). An edge
+/// passing close by a pole is short in 3D and turns little, so its sag and length rules leave it
+/// a single chord, while its pcurve sweeps half the way round the pole: a ball whose pole lies
+/// 0.03 mm outside the cylinder it is joined to has such an edge, and its face was taken to wind
+/// round the sphere and left out. The nodes are on the edges' curves and shared by every face
+/// that runs them, as all edge nodes are. A step at a pole is the pcurve's own (the loop gives a
+/// pole node its neighbours' parameter later): it is split like any other.
+fn split_half_period_steps(
+    b: &brep::Brep,
+    evals: &[poles::Face],
+    params: &[surface::Params],
+    nodes: &mut [edges::Nodes],
+) -> Vec<(usize, TessError)> {
+    let mut failed: Vec<(usize, TessError)> = Vec::new();
+    for ((f, s), map) in b.faces.iter().zip(evals).zip(params) {
+        let periods: Vec<(usize, f64)> = uv::domain(s)
+            .period
+            .into_iter()
+            .enumerate()
+            .filter_map(|(d, per)| per.filter(|p| p.is_finite() && *p > 0.0).map(|p| (d, p)))
+            .collect();
+        if periods.is_empty() {
+            continue;
+        }
+        for oe in face_edges(f) {
+            let e = oe.edge as usize;
+            if failed.iter().any(|(k, _)| *k == e) {
+                continue;
+            }
+            let Some(pcurve) = solidcore_convert::curve2(&oe.pcurve).evaluator() else {
+                continue;
+            };
+            let Some([p0, p1]) = oe.pcurve.interval() else {
+                continue;
+            };
+            let at = |t: f64| pcurve.eval(t.clamp(p0, p1)).map(|q| map.to_eval(q));
+            for _ in 0..MAX_STEP_HALVINGS {
+                let Some(slot) = nodes.get_mut(e) else {
+                    break;
+                };
+                // A pcurve that does not evaluate is the boundary's to refuse, with its reason.
+                let Some(qs) = slot.params.iter().map(|&t| at(t)).collect::<Option<Vec<[f64; 2]>>>() else {
+                    break;
+                };
+                let long: Vec<u32> = qs
+                    .windows(2)
+                    .enumerate()
+                    .filter(|(_, w)| {
+                        let (Some(a), Some(c)) = (w.first(), w.get(1)) else {
+                            return false;
+                        };
+                        periods.iter().any(|&(d, per)| (comp(c, d) - comp(a, d)).abs() >= 0.5 * per)
+                    })
+                    .filter_map(|(k, _)| u32::try_from(k).ok())
+                    .collect();
+                if long.is_empty() {
+                    break;
+                }
+                let before = slot.params.len();
+                if let Err(why) = edges::split_segments(b, e, slot, &long) {
+                    failed.push((e, why));
+                    break;
+                }
+                // Segments too short to halve in floating point keep their nodes: no step is
+                // shorter for another round.
+                if slot.params.len() == before {
+                    break;
                 }
             }
         }
