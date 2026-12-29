@@ -35,11 +35,12 @@ pub fn pair_by_place(from: &[Vec3], to: &[Vec3]) -> Option<Vec<usize>> {
     }
     // Whole numbers, so that a tie stays one wherever the groups lie, and less than one in all for
     // leaving the order given.
-    let unit = if largest > 0.0 { 1e9 / largest } else { 0.0 };
     let square = (n * n) as f64;
     for (i, row) in costs.iter_mut().enumerate() {
         for (j, cost) in row.iter_mut().enumerate() {
-            *cost = (*cost * unit).round() + i.abs_diff(j) as f64 / square;
+            // Divided first: the inverse of a very small largest one is past what a number holds.
+            let share = if largest > 0.0 { *cost / largest } else { 0.0 };
+            *cost = (share * 1e9).round() + i.abs_diff(j) as f64 / square;
         }
     }
     least_assignment(&costs)
@@ -177,6 +178,15 @@ mod tests {
             pair_by_place(&points(&[[1.0, 1.0]; 5]), &points(&[[2.0, 3.0]; 5])),
             Some(vec![0, 1, 2, 3, 4])
         );
+    }
+
+    #[test]
+    fn a_group_of_any_size_is_paired_alike() {
+        for size in [1e-150, 1e-9, 1.0, 1e9, 1e150] {
+            let from = points(&[[0.0, 0.0], [size, 0.0]]);
+            let to = points(&[[size, 0.0], [0.0, 0.0]]);
+            assert_eq!(pair_by_place(&from, &to), Some(vec![1, 0]), "{size:e}");
+        }
     }
 
     #[test]
