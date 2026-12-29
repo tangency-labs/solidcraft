@@ -11079,7 +11079,7 @@ fn a_sheet_whose_end_lies_in_its_own_wall_is_not_thickened_back_from_a_ring() {
     .unwrap();
     assert!(!back, "the wall back from the moved sheet");
     thicken(&sheet, -2.5, false).unwrap();
-    let (v, want) = (volume(&sheet), 4304.709_862_995);
+    let (v, want) = (volume(&sheet), 4_304.709_862_995);
     assert!(rel(v, want) < 1e-9, "{v} vs {want}");
     assert!(sheet.is_manifold_solid().unwrap());
 }

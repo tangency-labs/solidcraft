@@ -9875,7 +9875,7 @@ mod tests {
                 c.iter().zip(c.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
             crate::backend::Solidcore.planar_faces(&sides).unwrap()
         };
-        for (last, want) in [([-1.0, -3.0], 4304.709_862_995), ([-1.0, -2.0], 4294.305_389_968)] {
+        for (last, want) in [([-1.0, -3.0], 4_304.709_862_995), ([-1.0, -2.0], 4_294.305_389_968)] {
             let p = [[0.0, 0.0], [60.0, 0.0], [50.0, -50.0], last];
             let s = stitch(&[&face(p[0], p[1]), &face(p[1], p[2]), &face(p[2], p[3])], 0.0).unwrap();
             // Wound so, the faces face the inside: the first one towards -y.
