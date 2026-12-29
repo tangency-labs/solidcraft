@@ -4,7 +4,9 @@
 //! keeping its picked side, extended to meet first when one stops short of the other.
 
 use cad_geom::plane_geom::{WallFace, WallPlanes};
+use solidcore_ops::beside::points_beside;
 use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -237,7 +239,66 @@ fn side_kept(body: &Body, split: &Body, tool: &SplitTool, p: Vec3) -> Result<Vec
     if !want.is_finite() {
         return Err(KernelError::Invalid("the side of the tool the point is on can't be told".into()));
     }
+    // A bounded tool can cut one part of a sheet and end there: the rest then lies on both sides
+    // of its surface, and a point on a piece means that piece (#42620).
+    if matches!(tool, SplitTool::Face { .. })
+        && let Some(kept) = piece_kept(split, tool, &side, p)?
+    {
+        return Ok(kept);
+    }
     Ok(face_sides(split, &side)?.into_iter().map(|x| (x >= 0.0) == (want >= 0.0)).collect())
+}
+
+/// For `p` on a piece of `split`, whether each face lies in a region on the same side of the cut
+/// as that piece's, each region's side read on its faces beside the cut's edges. `None` for a
+/// point off the sheet, or where a region's side can't be told: the side of the point says then.
+fn piece_kept(split: &Body, tool: &SplitTool, side: &ToolSide, p: Vec3) -> Result<Option<Vec<bool>>> {
+    let (region, count) = crate::splitface::regions(split, tool)?;
+    if count < 2 {
+        return Ok(None);
+    }
+    let on = touch_of(split);
+    let Some(at) = exact_nearest_faces(split, &[p])?.first().copied().flatten() else { return Ok(None) };
+    if !split.face_distances_near(p, on)?.iter().any(|(_, d)| *d <= on) {
+        return Ok(None);
+    }
+    // A step off a cut's edge, and how near its face a point there must be to be on it.
+    let step = split.size() * 1e-3;
+    let near = step * 0.1;
+    let record = split.record();
+    let mut vote = vec![0_i32; count];
+    for e in &record.edges {
+        let faces: Vec<usize> = e.uses.iter().map(|u| u.face as usize).collect();
+        let Some(first) = faces.first().and_then(|f| region.get(*f)) else { continue };
+        // The cut runs along the edges between faces of different regions.
+        if faces.iter().all(|f| region.get(*f) == Some(first)) {
+            continue;
+        }
+        let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("trim: an edge's curve: {err}")))?;
+        let [t0, t1] = e.interval;
+        for f in faces {
+            let Some(face) = record.faces.get(f) else { continue };
+            let surface = ExactSurface::new(face.parameters()).map_err(|err| KernelError::Failed(format!("trim: face {f}'s surface: {err}")))?;
+            let Some(beside) = points_beside(&surface, &curve, t0 + (t1 - t0) * 0.5, step) else { continue };
+            for q in beside {
+                if !split.face_distances_near(q, near)?.iter().any(|(g, d)| *g == f && *d <= near) {
+                    continue;
+                }
+                let x = side.at(q);
+                if let Some(v) = region.get(f).and_then(|r| vote.get_mut(*r))
+                    && x.is_finite()
+                    && x != 0.0
+                {
+                    *v += if x > 0.0 { 1 } else { -1 };
+                }
+            }
+        }
+    }
+    let Some(want) = region.get(at).and_then(|r| vote.get(*r)).copied() else { return Ok(None) };
+    if vote.contains(&0) {
+        return Ok(None);
+    }
+    Ok(Some(region.iter().map(|r| vote.get(*r).is_some_and(|v| (*v > 0) == (want > 0))).collect()))
 }
 
 /// For each face, whether its region (`region`, each face's, of `count`) holds a face of
@@ -421,6 +482,16 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
     prism.require_brep("extrude To Next")?;
     to_next("the extrude To Next", prism, bodies, |(prism, order), bodies| {
         solidcore_ops::stop::extrude_to_next(prism, order, bodies, [along.x, along.y, along.z])
+    })
+}
+
+/// [`extrude_to_next`] for the tool of a cut ([`solidcore_ops::stop::cut_to_next`]): of a
+/// profile partly inside `bodies` and partly outside, the part inside is kept.
+pub fn cut_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
+    let _span = solidcraft_profile::span("kernel", "extrude_to_next");
+    prism.require_brep("extrude To Next")?;
+    to_next("the extrude To Next", prism, bodies, |(prism, order), bodies| {
+        solidcore_ops::stop::cut_to_next(prism, order, bodies, [along.x, along.y, along.z])
     })
 }
 
@@ -656,30 +727,15 @@ fn face_sides(body: &Body, side: &ToolSide) -> Result<Vec<f64>> {
     Ok(sides)
 }
 
-/// For each point, the face of `body` nearest it (the regions are not read): by the exact
-/// distance to the trimmed faces, however far the point is ([`exact_nearest_faces`]), else (a
-/// body without solidcore form) over one tessellation, by the
-/// triangles' corners and middles. A display triangle's corners are no measure of how near its
-/// face is: two pieces of a long plane cut from one corner share that corner, and a point inside
-/// the short piece can lie as near the long one's corners.
+/// For each point, the face of `body` nearest it by exact distance to the trimmed faces, however
+/// far the point is ([`exact_nearest_faces`]). A pick the kernel can't measure fails the trim.
 fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usize>> {
-    if let Some(faces) = exact_nearest_faces(body, at)?.into_iter().collect::<Option<Vec<usize>>>() {
-        return Ok(faces);
-    }
-    let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
-    at.iter()
-        .map(|p| {
-            let mut best: Option<(f64, u32)> = None;
-            for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-                let Some([a, b, c]) = m.tri(t) else { continue };
-                let d = ((a + b + c) / 3.0).dist(*p).min(a.dist(*p)).min(b.dist(*p)).min(c.dist(*p));
-                if best.is_none_or(|(x, _)| d < x) {
-                    best = Some((d, *f));
-                }
-            }
-            best.map(|(_, f)| f as usize).ok_or_else(|| KernelError::Invalid("no face there".into()))
-        })
-        .collect()
+    exact_nearest_faces(body, at)?.into_iter().collect::<Option<_>>().ok_or_else(|| {
+        match body.ops_body_result("trim", || KernelError::Invalid("trim: a mesh body has no exact faces".into())) {
+            Err(why) => why,
+            Ok(_) => KernelError::Failed("trim: the kernel can't measure the distance from a keep point to the surface's faces".into()),
+        }
+    })
 }
 
 /// How many points one kernel pass measures: a pass holds a distance per face for each of them.
@@ -2422,6 +2478,36 @@ mod tests {
         let r = both.size().max(1.0) * 100.0;
         let p = Vec3::new(r + 8.0, -(r - 1.0), 0.0);
         assert_eq!(nearest_faces(&both, &[p], &[]).unwrap(), vec![near]);
+    }
+
+    #[test]
+    fn a_keep_pick_on_a_refused_record_reports_the_reason() {
+        // The point is on the plate's top and 1 mm from the front wall. The wall's triangle
+        // samples can be nearer than any sample of the top if the kernel refuses the record.
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 1.0)).unwrap();
+        plate.ops.refuse(crate::body::OpsRefusal { why: "surface derive failed".into(), internal: false });
+        let pick = Vec3::new(50.0, 1.0, 1.0);
+        let result = nearest_faces(&plate, &[pick], &[]);
+        assert!(matches!(&result, Err(KernelError::Failed(why)) if why.contains("surface derive failed")), "{result:?}");
+    }
+
+    #[test]
+    fn an_unmeasurable_keep_pick_refuses_the_trim() {
+        let sheet = rect(&Plane::XY, 0.0, 0.0, 100.0, 100.0);
+        let cut = SplitTool::Plane(Plane::new(Vec3::new(0.0, 1.0, 0.0), Vec3::X, Vec3::Z).unwrap());
+        let near = Vec3::new(50.0, 2.0, 0.0);
+        let kept = trim_keep(&sheet, &cut, TrimKeep::Regions(&[near])).unwrap();
+        assert_eq!((kept.face_count(), kept.edge_count(), kept.vertex_count(), kept.shell_count()), (1, 4, 4, 1));
+        assert!(kept.planar_face(0).is_some());
+        let bounds = kept.exact_bounds().unwrap();
+        assert!(bounds.min.dist(Vec3::new(0.0, 1.0, 0.0)) < 1e-6, "{bounds:?}");
+        assert!(bounds.max.dist(Vec3::new(100.0, 100.0, 0.0)) < 1e-6, "{bounds:?}");
+        assert!((area(&kept) - 9_900.0).abs() < 1e-6);
+
+        // Both coordinates are finite, but the diagonal distance to the sheet exceeds f64::MAX.
+        let far = Vec3::new(-f64::MAX, -f64::MAX, 0.0);
+        let error = trim_keep(&sheet, &cut, TrimKeep::Regions(&[near, far])).unwrap_err();
+        assert!(matches!(&error, KernelError::Failed(why) if why.contains("can't measure the distance")), "{error:?}");
     }
 
     /// One pick on each of the 40 faces of a zigzag sheet, a tenth in from a fold, measures only the
