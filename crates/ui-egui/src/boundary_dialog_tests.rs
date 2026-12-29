@@ -359,6 +359,10 @@ fn an_edge_curves_row_says_how_the_surface_meets_the_face_beside_it() {
     assert_eq!(previewed(&mut h, 2), (None, vec!["U1".to_string(), "U2".to_string()]));
     let says = "Meets the face beside it with a gap of 0.00 mm, an angle of 0.000° and a curvature difference of 0.00000 /mm.";
     assert!(painted(&h, says), "the row's line");
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_BOUNDARY_SIDES_EVIDENCE") {
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+        h.frames(2);
+    }
     for name in ["U1", "U2"] {
         click(&mut h, &format!("dialog:{name} continuity"));
         click(&mut h, &format!("dialog:{name} continuity:Position (G0)"));
