@@ -3,10 +3,47 @@
 //! moved square to itself, so the corner goes to where their moved carriers cross, nearest the
 //! old corner, and each arc is cut there.
 
-use cad_values::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2, Vec3};
 
 use crate::det::DetMath;
 use crate::prelude::*;
+
+/// The incoming end and outgoing start at a corner of two coplanar straight edges moved to
+/// their right by `moves`, about the unit `normal`. The edges run in loop order and meet at
+/// `previous[1] = next[0]`. Crossing carriers give one point twice. Edges on one line moved
+/// different distances keep both moved ends: a new straight edge must join them.
+///
+/// Two edges are on one line when each one's far end is within `tol` of the other's carrier.
+/// Exact parallelism would not do: the halves of a split side in a turned plane differ by
+/// rounding, and their moved carriers then cross nowhere near the corner. `None` for a
+/// zero-length edge or a non-finite result.
+#[must_use]
+pub fn moved_line_corner(
+    previous: [Vec3; 2],
+    next: [Vec3; 2],
+    normal: Vec3,
+    moves: [f64; 2],
+    tol: f64,
+) -> Option<[Vec3; 2]> {
+    let ([a, z], [b, w], [previous_move, next_move]) = (previous, next, moves);
+    let (u, v) = (z - a, w - b);
+    let (d, e) = (u.normalized()?, v.normalized()?);
+    let previous_shift = d.cross(normal) * previous_move;
+    let p = a + previous_shift;
+    let q = b + e.cross(normal) * next_move;
+    let c = d.cross(e);
+    let cc = c.dot(c);
+    let ends = if cc < 1e-24 || cc * u.dot(u).max(v.dot(v)) <= tol * tol {
+        if (previous_move - next_move).abs() > tol {
+            [z + previous_shift, q]
+        } else {
+            [q; 2]
+        }
+    } else {
+        [p + d * ((q - p).cross(e).dot(c) / cc); 2]
+    };
+    ends.iter().all(|p| p.is_finite()).then_some(ends)
+}
 
 /// The carrier a segment is moved onto: the circle of its moved arc, or its line moved `d` to its
 /// right (its moved end nearest the corner, and its unit direction).
@@ -275,6 +312,65 @@ pub fn past_rounds(segs: &[Seg2], a: Vec2, b: Vec2, tol: f64) -> [Option<bool>; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two consecutive halves of the bottom side of a 20 by 10 sheet, moved 3 to the right
+    /// of their +X directions. Moving only one half requires a join 3 long at the split;
+    /// moving both keeps their shared corner at (10, -3, 0).
+    #[test]
+    fn parallel_lines_moved_apart_keep_both_ends() {
+        let left = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)];
+        let right = [left[1], Vec3::new(20.0, 0.0, 0.0)];
+        for (moves, wanted) in [
+            ([3.0, 0.0], [Vec3::new(10.0, -3.0, 0.0), left[1]]),
+            ([0.0, 3.0], [left[1], Vec3::new(10.0, -3.0, 0.0)]),
+            ([3.0, 3.0], [Vec3::new(10.0, -3.0, 0.0); 2]),
+            ([0.0, 0.0], [left[1]; 2]),
+        ] {
+            assert_eq!(
+                moved_line_corner(left, right, Vec3::Z, moves, 1e-6),
+                Some(wanted),
+                "moves {moves:?}"
+            );
+        }
+    }
+
+    /// The far end of the second half is 1e-13 to either side of the first half's line, as
+    /// rounding leaves it in a turned plane: still one line, so both moved ends stay, within
+    /// that rounding. 0.01 aside is a real corner: the unmoved line y = 0.001 (x - 10) and the
+    /// line y = -3 cross at x = 10 - 3000.
+    #[test]
+    fn halves_of_a_side_off_by_rounding_are_on_one_line() {
+        let left = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)];
+        for off in [1e-13, -1e-13] {
+            let right = [left[1], Vec3::new(20.0, off, 0.0)];
+            let [end, start] = moved_line_corner(left, right, Vec3::Z, [3.0, 0.0], 1e-6).unwrap();
+            assert!((end - Vec3::new(10.0, -3.0, 0.0)).dot(Vec3::X).abs() < 1e-12);
+            assert!(
+                (end.y + 3.0).abs() < 1e-12 && start == left[1],
+                "{end:?} {start:?}"
+            );
+        }
+        let right = [left[1], Vec3::new(20.0, 0.01, 0.0)];
+        let [end, start] = moved_line_corner(left, right, Vec3::Z, [3.0, 0.0], 1e-6).unwrap();
+        assert!(end == start && (end.x + 2990.0).abs() < 1e-6, "{end:?}");
+    }
+
+    /// Unequal consecutive lengths, turned into the YZ plane, use the same construction.
+    /// A perpendicular corner still meets at one point on both moved carriers.
+    #[test]
+    fn moved_line_corners_follow_the_plane_and_keep_crossings() {
+        let incoming = [Vec3::ZERO, Vec3::new(0.0, 10.0, 0.0)];
+        let next = [incoming[1], Vec3::new(0.0, 30.0, 0.0)];
+        assert_eq!(
+            moved_line_corner(incoming, next, Vec3::X, [3.0, 0.0], 1e-6),
+            Some([Vec3::new(0.0, 10.0, -3.0), incoming[1]])
+        );
+        let next = [incoming[1], Vec3::new(0.0, 10.0, 10.0)];
+        assert_eq!(
+            moved_line_corner(incoming, next, Vec3::X, [3.0, 2.0], 1e-6),
+            Some([Vec3::new(0.0, 12.0, -3.0); 2])
+        );
+    }
 
     /// A square corner turning left, (1, 0) then (0, 1), at the origin, the walls moved 1 to the
     /// right (outwards, so they open out): the incoming end moves to (0, -1) and the outgoing start

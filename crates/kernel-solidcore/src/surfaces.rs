@@ -3437,8 +3437,10 @@ fn unless_stopped(e: KernelError) -> Result<OffsetKeptApart> {
 }
 
 /// A planar surface extended: the chosen straight edges (picked by points on them) move outward in
-/// the face's plane by `distance`, their neighbours lengthened to meet them. The result's history
-/// is over `[body]`: the face is the body's face rebuilt, each edge the one it was moved from.
+/// the face's plane by `distance`, their neighbours lengthened to meet them. Parallel neighbours
+/// moved different distances are joined across their moved ends. The result's history is over
+/// `[body]`: the face is the body's face rebuilt, each moved edge the one it was moved from,
+/// with no source edge for a new join.
 pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     body.require_brep("extend")?;
     crate::checks::extend(distance)?;
@@ -3454,37 +3456,40 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     let [b::Loop::Edges { edges: rim }] = face.loops.as_slice() else { return Err(invalid("not supported yet: extending a surface with holes")) };
     let chosen: Vec<usize> = at.iter().map(|p| edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))).collect::<Result<_>>()?;
     let m = rim.len();
-    // Each edge as a line (point, direction along the loop), moved outward when chosen.
+    // Each edge's ends along the loop and how far it moves outward.
     let mut lines = Vec::with_capacity(m);
     for u in rim {
         let e = r.edges.get(u.edge as usize).ok_or_else(|| invalid("an edge reference"))?;
         let b::Curve::Line { start, end } = e.curve else { return Err(invalid("not supported yet: extending a surface with curved edges")) };
         let at_t = |t: f64| v3(start) + (v3(end) - v3(start)) * t;
         let (a, z) = if u.forward { (at_t(e.interval[0]), at_t(e.interval[1])) } else { (at_t(e.interval[1]), at_t(e.interval[0])) };
-        let d = (z - a).normalized().ok_or_else(|| invalid("a zero-length edge"))?;
-        // Outward: right of the edge seen along the normal (the face is on its left).
         let shift = if chosen.contains(&(u.edge as usize)) { distance } else { 0.0 };
-        lines.push((a + d.cross(n) * shift, d));
+        lines.push(([a, z], shift));
     }
-    // Corners: where consecutive lines meet.
-    let meet = |(p, d): (Vec3, Vec3), (q, e): (Vec3, Vec3)| -> Option<Vec3> {
-        let c = d.cross(e);
-        let cc = c.dot(c);
-        (cc >= 1e-24).then(|| p + d * ((q - p).cross(e).dot(c) / cc))
-    };
+    // Each corner has one vertex where its carriers cross, or two where parallel carriers
+    // move apart. Sources follow outgoing edges; the join between two moved ends is new.
     let mut parts = Parts { tolerance: r.tolerance, ..Parts::default() };
+    let mut sources = Vec::new();
     for i in 0..m {
         let (Some(prev), Some(cur)) = (lines.get((i + m - 1) % m), lines.get(i)) else { continue };
-        parts.vertices.push(b::Vertex { point: a3(meet(*prev, *cur).unwrap_or(cur.0)), tolerance: r.tolerance });
+        let [end, start] = cad_geom::loop_corner::moved_line_corner(prev.0, cur.0, n, [prev.1, cur.1], r.tolerance)
+            .ok_or_else(|| invalid("a zero-length edge or non-finite extended corner"))?;
+        if end != start {
+            parts.vertices.push(b::Vertex { point: a3(end), tolerance: r.tolerance });
+            sources.push(None);
+        }
+        parts.vertices.push(b::Vertex { point: a3(start), tolerance: r.tolerance });
+        sources.push(Some(i));
     }
-    for i in 0..m {
-        let (Some(a), Some(z)) = (parts.vertices.get(i), parts.vertices.get((i + 1) % m)) else { continue };
+    let count = parts.vertices.len();
+    for i in 0..count {
+        let (Some(a), Some(z)) = (parts.vertices.get(i), parts.vertices.get((i + 1) % count)) else { continue };
         let curve = b::Curve::Line { start: a.point, end: z.point };
         parts.edges.push(b::Edge {
             nurbs: None,
             curve,
             interval: [0.0, 1.0],
-            vertices: [index(i)?, index((i + 1) % m)?],
+            vertices: [index(i)?, index((i + 1) % count)?],
             tolerance: r.tolerance,
             uses: Vec::new(),
         });
@@ -3518,7 +3523,13 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     parts.faces.push((b::Face { nurbs: None, surface, domain, loops }, forward));
     let c = parts.canonical()?;
     let h = record_history(&c.brep, 1, vec![record::from_face(0, 0, Change::Modified)], |e, _, _| {
-        c.edges.get(e).and_then(|p| rim.get(*p)).map(|u| EdgeOrigin::Edge { operand: 0, edge: u.edge as usize }).into_iter().collect()
+        c.edges
+            .get(e)
+            .and_then(|p| sources.get(*p).copied().flatten())
+            .and_then(|p| rim.get(p))
+            .map(|u| EdgeOrigin::Edge { operand: 0, edge: u.edge as usize })
+            .into_iter()
+            .collect()
     });
     let (result, same) = record_body(&c.brep)?;
     with_history(result, same, h, &record::counts(&[body]))
@@ -11018,6 +11029,78 @@ mod tests {
         let e = extend(&s, &[Vec3::new(10.0, 5.0, 0.0), Vec3::new(5.0, 10.0, 0.0)], 5.0).unwrap();
         assert!(rel(measure(&e).unwrap().area, 225.0) < 1e-9);
         assert!(extend(&s, &[Vec3::new(10.0, 5.0, 0.0)], -1.0).is_err());
+    }
+
+    /// The issue's 20 by 10 sheet has bottom edges (0, 0)..(10, 0)..(20, 0). Moving either
+    /// half out 3 adds a 10 by 3 rectangle: area 230, not the old triangular addition of 15
+    /// (area 215). Both halves add 20 by 3: 260. No pick keeps 200. The exact outline and
+    /// edge origins are checked too, on XY, a turned, reflected plane and an oblique one, with the loop's
+    /// seam both at a perpendicular corner and at the split.
+    #[test]
+    fn extend_a_split_straight_side_keeps_the_full_distance() {
+        // In a plane along no axis, rounding leaves the two halves not exactly parallel.
+        let oblique = Plane::new(Vec3::new(-31.7, 48.3, 9.1), Vec3::new(1.0, 2.0, 3.0), Vec3::new(3.0, 0.0, -1.0)).unwrap();
+        let frames = [("xy", Plane::XY), ("turned", Plane::new(Vec3::new(7.0, 11.0, 13.0), Vec3::Y, -Vec3::Z).unwrap()), ("oblique", oblique)];
+        let left = vec![[0.0, -3.0], [10.0, -3.0], [10.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]];
+        let right = vec![[0.0, 0.0], [10.0, 0.0], [10.0, -3.0], [20.0, -3.0], [20.0, 10.0], [0.0, 10.0]];
+        let both = vec![[0.0, -3.0], [10.0, -3.0], [20.0, -3.0], [20.0, 10.0], [0.0, 10.0]];
+        let neither = vec![[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]];
+        let cases = [
+            ("left", vec![[5.0, 0.0]], 230.0, left),
+            ("right", vec![[15.0, 0.0]], 230.0, right),
+            ("both", vec![[5.0, 0.0], [15.0, 0.0]], 260.0, both),
+            ("neither", vec![], 200.0, neither),
+        ];
+        for (frame, plane) in frames {
+            for (seam, outline) in [
+                ("corner", [[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]]),
+                ("split", [[10.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0], [0.0, 0.0]]),
+            ] {
+                let region = Region2 { outer: Loop2::polygon(&outline.map(Vec2::from)), holes: vec![] };
+                let sheet = patch_region(&plane, &region).unwrap_or_else(|e| panic!("{frame}/{seam} patch: {e:?}"));
+                assert_eq!(sheet.edge_count(), 5, "{frame}/{seam}: the split must be preserved");
+                for (row, picks, wanted_area, outline) in &cases {
+                    let label = format!("{frame}/{seam}/{row}");
+                    let picks: Vec<_> = picks.iter().map(|p| plane.to_world(Vec2::from(*p))).collect();
+                    let extended = extend(&sheet, &picks, 3.0).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                    let area = measure(&extended).unwrap_or_else(|e| panic!("{label} measure: {e:?}")).area;
+                    assert!((area - wanted_area).abs() < 1e-9, "{label}: area {area}, expected {wanted_area}");
+                    assert!(extended.is_surface(), "{label}");
+                    assert_eq!(extended.face_count(), 1, "{label}");
+                    assert_eq!(extended.edge_count(), outline.len(), "{label}");
+                    assert_eq!(extended.record().vertices.len(), outline.len(), "{label}");
+                    let history = extended.history().unwrap_or_else(|| panic!("{label}: missing history"));
+                    history
+                        .check_counts((extended.face_count(), extended.edge_count()), &[(sheet.face_count(), sheet.edge_count())])
+                        .unwrap_or_else(|e| panic!("{label} history: {e:?}"));
+                    let mut sources = BTreeSet::new();
+                    let mut joins = 0;
+                    for (i, edge) in extended.record().edges.iter().enumerate() {
+                        let b::Curve::Line { start, end } = edge.curve else { panic!("{label}: non-line edge {i}") };
+                        let (a, z) = (v3(start), v3(end));
+                        let expected = outline.iter().zip(outline.iter().cycle().skip(1));
+                        assert!(
+                            expected.take(outline.len()).any(|(p, q)| {
+                                let (p, q) = (plane.to_world(Vec2::from(*p)), plane.to_world(Vec2::from(*q)));
+                                (a.dist(p) < 1e-9 && z.dist(q) < 1e-9) || (a.dist(q) < 1e-9 && z.dist(p) < 1e-9)
+                            }),
+                            "{label}: unexpected edge {start:?}..{end:?}"
+                        );
+                        let origin = &history.edges[i].origins;
+                        if origin.is_empty() {
+                            joins += 1;
+                            let (p, q) = (plane.to_world(Vec2::new(10.0, -3.0)), plane.to_world(Vec2::new(10.0, 0.0)));
+                            assert!((a.dist(p) < 1e-9 && z.dist(q) < 1e-9) || (a.dist(q) < 1e-9 && z.dist(p) < 1e-9), "{label}: wrong new join");
+                        } else {
+                            let [EdgeOrigin::Edge { operand: 0, edge }] = origin.as_slice() else { panic!("{label}: {origin:?}") };
+                            assert!(sources.insert(*edge), "{label}: repeated source {edge}");
+                        }
+                    }
+                    assert_eq!(sources, (0..5).collect::<BTreeSet<_>>(), "{label}: moved edges keep all sources");
+                    assert_eq!(joins, outline.len() - 5, "{label}");
+                }
+            }
+        }
     }
 
     #[test]
