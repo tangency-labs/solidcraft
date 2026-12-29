@@ -95,15 +95,17 @@ pub fn check<R: Read + Seek + ?Sized>(source: &mut R) -> Result<(), String> {
     opens_from(source, MAX_LIST + TAIL)
 }
 
-/// Whether every ZIP64 record `zip` can use states at most `most` entries: it makes room for them
-/// before it reads the first. The other end record can't state more than 65,535.
+/// Whether every ZIP64 record `zip` can use states at most `most` entries. The other end record
+/// can't state more than 65,535.
 fn stated_within<R: Read + Seek + ?Sized>(source: &mut R, most: usize) -> Result<(), String> {
     let length = source.seek(SeekFrom::End(0)).map_err(text)?;
     // The end record is in the last `TAIL` bytes, and no program writes a ZIP64 record of 64 KiB.
     let start = length.saturating_sub(2 * TAIL);
     let tail = bytes(source, start, length - start)?;
     let field = |at: usize, size: usize| number(tail.get(at..).unwrap_or_default(), 0, size);
-    for end in memchr::memmem::find_iter(&tail, b"PK\x05\x06") {
+    // An end record farther back is an inner archive's, whose ZIP64 record can be cut off here.
+    let used = |end: &usize| (tail.len() - end) as u64 <= TAIL;
+    for end in memchr::memmem::find_iter(&tail, b"PK\x05\x06").filter(used) {
         let Some(locator) = end.checked_sub(20).filter(|&at| tail.get(at..).is_some_and(|v| v.starts_with(b"PK\x06\x07"))) else { continue };
         if tail.len() < end + RECORD || !(field(end + 10, 2)? == 0xffff || field(end + 12, 4)? == 0xffff_ffff || field(end + 16, 4)? == 0xffff_ffff) {
             continue;

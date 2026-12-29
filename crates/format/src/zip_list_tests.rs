@@ -189,6 +189,29 @@ fn every_form_of_another_programs_archive_is_let_through() {
     assert_eq!((check_bytes(b"text"), super::check(&mut Cursor::new(b"text"))), (Ok(()), Ok(())));
 }
 
+/// A ZIP64 archive stored in another one is let through wherever its end lies, also where the last
+/// part of the file that is looked at starts between its two end records.
+#[test]
+fn an_archive_in_an_archive_is_let_through_wherever_it_ends() {
+    let inner = as_zip64(&package(&[("a", b"1"), ("b", b"2")]));
+    let before = vec![0; 3 * TAIL as usize];
+    // What follows the inner archive when there is nothing after it: the list and the end record.
+    let list = package(&[("before", &before), ("inner", &inner), ("after", b"")]).len() - before.len() - inner.len();
+    for window in [1, 2] {
+        let mut cut_off = 0;
+        for past in 0..300 {
+            let after = vec![0; window * TAIL as usize - list + past];
+            let file = package(&[("before", &before), ("inner", &inner), ("after", &after)]);
+            assert_eq!(zip::ZipArchive::new(Cursor::new(&file)).unwrap().len(), 3);
+            assert_eq!((check_bytes(&file), super::check(&mut Cursor::new(&file))), (Ok(()), Ok(())), "{window} {past}");
+            let start = file.len() - window * TAIL as usize;
+            let of = |mark: &[u8]| memchr::memmem::find(&file, mark).unwrap();
+            cut_off += usize::from((of(b"PK\x06\x06") + 1..=of(b"PK\x06\x07")).contains(&start));
+        }
+        assert!(cut_off > 50, "{window}: {cut_off}");
+    }
+}
+
 /// One entry more than the most, or a list that takes more bytes than the most, is refused.
 #[test]
 fn another_programs_archive_is_bounded() {
