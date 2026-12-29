@@ -181,8 +181,24 @@ pub struct ModelDatum {
 /// The face of `b` that a model annotation's face `name` finds, as [`Document::finds_one`] reads it:
 /// none when the name finds no face or several.
 pub fn annotated_face(b: &crate::ModelBody, name: &str) -> Option<usize> {
-    match crate::drawing::dimension::faces_named(b, name).0.as_slice() {
+    match annotated_faces(b, name).as_slice() {
         [face] => Some(*face),
+        _ => None,
+    }
+}
+
+/// Every face of `b` that a model annotation's face `name` finds: the one it names, or the pieces a
+/// later change cut that face into.
+pub fn annotated_faces(b: &crate::ModelBody, name: &str) -> Vec<usize> {
+    crate::drawing::dimension::faces_named(b, name).0
+}
+
+/// The edge of `b` that a model annotation's edge `name` finds, as [`Document::finds_one`] reads it:
+/// the one with that name, else the one left between the faces it names, which a later change can
+/// have cut and named anew.
+pub fn annotated_edge(b: &crate::ModelBody, name: &str) -> Option<usize> {
+    match crate::name_lookup::BodyEdges::new(b).matching(name) {
+        Some(crate::name_lookup::EdgeMatch::Edge(edge)) => Some(edge),
         _ => None,
     }
 }

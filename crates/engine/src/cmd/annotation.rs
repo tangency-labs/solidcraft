@@ -122,7 +122,7 @@ pub(super) fn json(value: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(EngineError::from)
 }
 
-fn has_component(doc: &Document, component: u64) -> bool {
+pub(super) fn has_component(doc: &Document, component: u64) -> bool {
     component == 0 || doc.components.iter().any(|c| c.id == component)
 }
 
@@ -454,7 +454,7 @@ fn frame_inspect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The faces and edges `controls` references, by persistent name.
-fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
+pub(super) fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
     match controls {
         ModelControls::Face { face, .. } => {
             vec![ReferenceResult { kind: "face".into(), body: face.body.clone(), name: face.name.clone(), path: face.path.clone() }]
@@ -891,7 +891,7 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
 }
 
 /// The links (projected model geometry) dimension `c` of `sketch` measures.
-fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
+pub(super) fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
     let (points, curves) = c.kind.indices();
     let mut ids: Vec<&str> = curves.iter().filter_map(|i| sketch.curves.get(*i).and_then(|cu| cu.link.as_deref())).collect();
     ids.extend(points.iter().chain(sketch.constraint_points(&c.kind).iter()).filter_map(|i| sketch.points.get(*i).and_then(|p| p.link.as_deref())));
@@ -901,7 +901,7 @@ fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_ske
 }
 
 /// The face or edge `link` projects, by persistent name, when it names one.
-fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
+pub(super) fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
     use solidcraft_sketch::LinkSource;
     let (kind, body) = match &link.source {
         LinkSource::Edge { body, .. } => ("edge", body),

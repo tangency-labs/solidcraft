@@ -25,6 +25,14 @@ pub fn within(a: Vec3, b: Vec3, tol: f64) -> bool {
     (dx * dx + dy * dy + dz * dz).sqrt() <= tol
 }
 
+/// Whether two stretches, each given by its two ends, end at the same two points within `tol`,
+/// whichever way each runs. Two straight ones are then one segment. `false` where a number isn't
+/// finite.
+#[must_use]
+pub fn same_ends([p, q]: [Vec3; 2], [r, s]: [Vec3; 2], tol: f64) -> bool {
+    (within(p, r, tol) && within(q, s, tol)) || (within(p, s, tol) && within(q, r, tol))
+}
+
 /// A loop's plane: its centroid and the unit normal of Newell's method, taken about the
 /// centroid. `ring` has no repeated closing point. `None` when the loop has fewer than three
 /// points or no area.
@@ -221,6 +229,19 @@ mod tests {
         ring.iter()
             .map(|p| signed_distance(*p, c, n).abs())
             .fold(0.0, f64::max)
+    }
+
+    /// Either way round, and only where both ends meet: one end 2e-6 off is past 1e-6.
+    #[test]
+    fn two_stretches_have_the_same_ends_whichever_way_they_run() {
+        let v = Vec3::new;
+        let (a, b) = (v(0.0, 0.0, 0.0), v(3.0, 4.0, 0.0));
+        assert!(same_ends([a, b], [a, b], 0.0) && same_ends([a, b], [b, a], 0.0));
+        assert!(same_ends([a, b], [v(3.0, 4.0, 5e-7), a], 1e-6));
+        assert!(!same_ends([a, b], [a, v(3.0, 4.0, 2e-6)], 1e-6));
+        // Both ends at one of the other's isn't the same stretch, nor is a point that isn't finite.
+        assert!(!same_ends([a, b], [a, a], 1e-6) && !same_ends([a, a], [a, b], 1e-6));
+        assert!(!same_ends([a, b], [a, v(f64::NAN, 4.0, 0.0)], 1e-6));
     }
 
     #[test]
