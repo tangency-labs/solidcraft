@@ -8,10 +8,10 @@
 
 use std::collections::{HashSet, VecDeque};
 
+use cad_geom::way_out::WayOut;
 use serde_json::Value;
-use solidcraft_doc::{IDENTITY, Mat, apply_point};
-use solidcraft_geom::Vec3Geom as _;
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_doc::{IDENTITY, Mat};
+use solidcraft_geom::Aabb3;
 use solidcraft_kernel::watch::cancelled;
 
 use super::super::super::CommandSpec;
@@ -59,37 +59,12 @@ fn find_removal_path(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
-/// Whether the parts are out: all the corners of the boxes around them past `line` along `out`.
-struct Goal {
-    corners: Vec<Vec3>,
-    out: Vec3,
-    line: f64,
-}
-
-impl Goal {
-    fn of(check: &Check, out: Vec3) -> Result<Goal> {
-        let corners = |names: &[String]| -> Result<Vec<Vec3>> {
-            let names: HashSet<&str> = names.iter().map(String::as_str).collect();
-            let mut corners = Vec::with_capacity(8 * names.len());
-            for b in check.scene.world.bodies.iter().filter(|b| names.contains(b.name.as_str())) {
-                let bounds = if b.body.is_mesh() { Ok(b.mesh_bounds()) } else { b.body.exact_bounds() };
-                let bounds = bounds.map_err(|e| bad(CMD, format!("how far {} reaches cannot be told: {e}", b.name)))?;
-                let (lo, hi) = (bounds.min, bounds.max);
-                for x in [lo.x, hi.x] {
-                    for y in [lo.y, hi.y] {
-                        corners.extend([lo.z, hi.z].map(|z| Vec3::new(x, y, z)));
-                    }
-                }
-            }
-            Ok(corners)
-        };
-        let line = corners(&check.candidates)?.into_iter().map(|c| c.dot(out)).fold(f64::NEG_INFINITY, f64::max);
-        Ok(Goal { corners: corners(&check.moving)?, out, line: line + check.threshold })
-    }
-
-    fn met(&self, moved: &Mat) -> bool {
-        self.corners.iter().all(|c| apply_point(moved, *c).dot(self.out) >= self.line)
-    }
+/// The boxes around the bodies `names`, where the design has them.
+fn boxes(check: &Check, names: &[String]) -> Result<Vec<Aabb3>> {
+    let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let bodies = check.scene.world.bodies.iter().filter(|b| names.contains(b.name.as_str()));
+    let bounds = |b: &solidcraft_doc::ModelBody| if b.body.is_mesh() { Ok(b.mesh_bounds()) } else { b.body.exact_bounds() };
+    bodies.map(|b| bounds(b).map_err(|e| bad(CMD, format!("how far {} reaches cannot be told: {e}", b.name)))).collect()
 }
 
 /// `moved`, by which two places are told apart.
@@ -108,18 +83,19 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundRem
             .filter(|n| (1..=MAX_LEGS).contains(n))
             .ok_or_else(|| bad(CMD, format!("`max_legs` must be a whole number from 1 to {MAX_LEGS}")))?,
     };
-    let out = p.get("out").and_then(direction3).and_then(|out| out.normalized());
-    let out = out.ok_or_else(|| bad(CMD, "`out` must be a direction [x, y, z] that is not zero"))?;
+    let no_direction = || bad(CMD, "`out` must be a direction [x, y, z] that is not zero");
+    let out = p.get("out").and_then(direction3).ok_or_else(no_direction)?;
     let mut check = Check::read(s, p, "legs")?;
     check.reverse = false;
-    let goal = Goal::of(&check, out)?;
+    let carried = boxes(&check, &check.moving)?;
+    let goal = WayOut::past(&boxes(&check, &check.candidates)?, out, check.threshold).ok_or_else(no_direction)?;
     let until = started + check.budget;
     let mut sweep = check.sweep(until);
 
     let given = p.get("legs").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let (mut checked, mut blocked, mut unsettled, mut measurements) = (0, 0, 0, 0);
     let mut reached: HashSet<Vec<i64>> = [place(&IDENTITY)].into();
-    let mut found = goal.met(&IDENTITY).then(|| Reached { moved: IDENTITY, by: Vec::new(), least: None });
+    let mut found = goal.holds(&carried, &IDENTITY).then(|| Reached { moved: IDENTITY, by: Vec::new(), least: None });
     let mut from: VecDeque<Reached> = [Reached { moved: IDENTITY, by: Vec::new(), least: None }].into();
     let mut ended = format!("Every route of up to {max_legs} of these legs was tried");
     'search: while found.is_none() {
@@ -161,7 +137,7 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundRem
             };
             let next = Reached { moved: leg.after, by: at.by.iter().copied().chain([k]).collect(), least };
             reached.insert(to);
-            if goal.met(&next.moved) {
+            if goal.holds(&carried, &next.moved) {
                 found = Some(next);
                 break 'search;
             }

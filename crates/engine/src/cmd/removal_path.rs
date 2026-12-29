@@ -25,7 +25,6 @@ use cad_geom::rigid_way::Way;
 use serde_json::Value;
 use solidcraft_doc::joints::{Joint, SOLVED_PLACEMENT_MM, SOLVED_PLACEMENT_RAD, values_reaching_poses_at};
 use solidcraft_doc::{Document, IDENTITY, Mat, ModelState, apply_point, apply_vector, mat_inverse, mat_mul};
-use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::watch::cancelled;
 
@@ -235,15 +234,14 @@ impl Placed {
         let frame = if self.goes { mat_mul(&before, &self.frame) } else { self.frame };
         let (way, length, unit) = match (&self.point.slide, self.point.turn) {
             (Some(by), _) => {
-                let by = apply_vector(&frame, by.0);
-                let along = by.normalized().ok_or_else(|| wrong("`move` must not be zero"))?;
-                (Way::Slide(along), by.len(), LegUnit::Mm)
+                let (way, length) = Way::slide(apply_vector(&frame, by.0)).ok_or_else(|| wrong("`move` must not be zero"))?;
+                (way, length, LegUnit::Mm)
             }
             (None, Some(turn)) => {
                 let axis = apply_vector(&frame, self.point.axis.ok_or_else(|| wrong("`turn` needs an `axis`"))?.0);
-                let axis = axis.normalized().ok_or_else(|| wrong("`axis` must not be zero"))?;
                 let on_axis = apply_point(&frame, self.point.pivot.map_or(Vec3::ZERO, |pivot| pivot.0));
-                (Way::Turn { on_axis, axis, angle: 1.0_f64.to_radians() }, turn, LegUnit::Degrees)
+                let way = Way::turn_by_degrees(on_axis, axis).ok_or_else(|| wrong("`axis` must not be zero"))?;
+                (way, turn, LegUnit::Degrees)
             }
             (None, None) => return Err(wrong("give one of `move` and `turn`")),
         };

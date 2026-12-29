@@ -37,6 +37,24 @@ impl Way {
     /// The way of a body that stays where it is.
     pub const STILL: Self = Self::Slide(Vec3::ZERO);
 
+    /// The straight way `by`, a unit for each mm, and how long it is. `None` where that is nothing.
+    #[must_use]
+    pub fn slide(by: Vec3) -> Option<(Self, f64)> {
+        Some((Self::Slide(by.normalized()?), by.len()))
+    }
+
+    /// The turn about the line through `on_axis` along `axis`, a unit for each degree. `None` where
+    /// the axis has no direction.
+    #[must_use]
+    pub fn turn_by_degrees(on_axis: Vec3, axis: Vec3) -> Option<Self> {
+        let (axis, angle) = (axis.normalized()?, 1.0_f64.to_radians());
+        Some(Self::Turn {
+            on_axis,
+            axis,
+            angle,
+        })
+    }
+
     /// The move a body has made after `travel` units. `None` where a number is not finite or the
     /// axis of a turn has no length.
     #[must_use]
@@ -160,6 +178,35 @@ mod tests {
         let m = QUARTER.placement(-1.0).unwrap();
         assert!(near(at(&m, [15.0, 4.0, 8.0]), Vec3::new(4.0, -15.0, 8.0)));
         assert_eq!(Way::STILL.placement(7.0), Some(IDENTITY));
+    }
+
+    /// 3 and 4 along x and y are 5 mm, and a quarter turn about an axis of any length takes x to y.
+    #[test]
+    fn a_way_is_made_from_a_move_or_an_axis() {
+        let near = |a: Vec3, b: Vec3| a.distance(b) < 1e-12;
+        let at = |way: Way, travel: f64, [x, y, z]: [f64; 3]| {
+            let [x, y, z] = apply_point(&way.placement(travel).unwrap(), [x, y, z]);
+            Vec3::new(x, y, z)
+        };
+        let (way, length) = Way::slide(Vec3::new(3.0, 4.0, 0.0)).unwrap();
+        assert!((length - 5.0).abs() < 1e-12);
+        assert!(near(
+            at(way, length, [1.0, 0.0, 0.0]),
+            Vec3::new(4.0, 4.0, 0.0)
+        ));
+        assert!(near(at(way, 1.0, [0.0; 3]), Vec3::new(0.6, 0.8, 0.0)));
+        let on_axis = Vec3::new(1.0, 0.0, 0.0);
+        let way = Way::turn_by_degrees(on_axis, Vec3::new(0.0, 0.0, 7.0)).unwrap();
+        assert!(near(
+            at(way, 90.0, [3.0, 0.0, 0.0]),
+            Vec3::new(1.0, 2.0, 0.0)
+        ));
+        assert!(near(
+            at(way, -90.0, [3.0, 0.0, 0.0]),
+            Vec3::new(1.0, -2.0, 0.0)
+        ));
+        assert_eq!(Way::slide(Vec3::ZERO), None);
+        assert_eq!(Way::turn_by_degrees(on_axis, Vec3::ZERO), None);
     }
 
     #[test]
