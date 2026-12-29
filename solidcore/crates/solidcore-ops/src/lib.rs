@@ -235,6 +235,7 @@ pub use blend::flares_run_on;
 pub use blend::hold_line_radii;
 pub use blend::largest_that_fits;
 pub use blend::largest_that_fits_near;
+pub use blend::largest_that_serves;
 pub use blend::lost_beside;
 pub use blend::may_have_cones;
 pub use blend::plane_face_survives;
