@@ -1398,8 +1398,11 @@ mod tests {
     #[test]
     fn a_curve_off_the_faces_does_not_hide_another() {
         let mut rough = wall_loop(20.0);
-        for (p, _) in &mut rough {
-            *p = Vec3::new(p.x, p.y, p.z + 40.0) + Vec3::X * 0.02;
+        for (p, feet) in &mut rough {
+            *p = Vec3::new(p.x + 0.02, p.y, p.z + 40.0);
+            for foot in feet {
+                foot.at.z += 40.0;
+            }
         }
         let of = |p: &[(Point3, Vec<Foot>)]| Laid::new(p, Vec3::X, 1e-3).unwrap();
         let curves = [of(&wall_loop(100.0)), of(&rough)];
