@@ -224,7 +224,6 @@
     "sketch_text.italic": "Etzana",
     "sketch_text.loading_fonts": "Instalatutako letra-tipoak bilatzen…",
     "sketch_text.new_line_hint": "Shift+Sartu teklek lerro berria hasten dute; Sartu teklak testua amaitzen du.",
-    "sketch_text.no_bold": "Barneko letra-tipoak ez du lodirik: aukeratu instalatutako letra-tipo bat",
     "sketch_text.on_path": "Testuak bere bideari jarraitzen dio: kurbak kokatzen du",
     "sketch_text.path_clear": "Kendu testua kurbatik",
     "sketch_text.path_hint": "Testuak jarraitzen duen bozetoko kurba bat: egin klik hemen, gero kurban",

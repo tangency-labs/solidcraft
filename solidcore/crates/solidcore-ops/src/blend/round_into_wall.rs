@@ -80,7 +80,7 @@ use super::{
 use crate::body::Expect;
 use crate::session::with_body;
 use crate::sweep::Curve;
-use crate::{Body, BooleanOp, Error, Result, RoomReason};
+use crate::{Body, BooleanOp, Error, RefusedAt, Result, RoomReason};
 
 /// The attribute id of the faces the blends made ([`IntoWallMade`]), carried through the join
 /// that gives the walls back; below [`super::past_opening`]'s.
@@ -427,7 +427,17 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(Error::TooLarge { why, at, .. }) => return Ok(Through::TooLarge { why, at }),
-        Err(Error::NoRoom) => {
+        // no room, with its reason, and the edge where the kernel names one
+        Err(Error::NoRoomBecause { why, at, .. }) => {
+            return Ok(Through::TooLarge {
+                why: Some(why),
+                at: at.and_then(|a| match a {
+                    RefusedAt::Edge(middle) => Some(middle),
+                    RefusedAt::Point(_) => None,
+                }),
+            });
+        }
+        Err(e) if e.is_no_room() => {
             return Ok(Through::TooLarge {
                 why: None,
                 at: None,
