@@ -548,6 +548,8 @@ impl CollapsedMitre {
 
     /// Beyond the collapse, end the run on the outer runs' bisector. Change the cutter
     /// rather than the body, so the original profile still decides where material lies.
+    /// `None` where an outer run is gone already when the middle one collapses: the cut there is
+    /// that of the runs that are left.
     #[must_use]
     pub fn adjustment(&self, side: CornerSide, section: &SectionReach) -> Option<MitreAdjustment> {
         let SectionReach {
@@ -558,6 +560,7 @@ impl CollapsedMitre {
         } = *section;
         if ![inner, outer, up, down].iter().all(|x| x.is_finite())
             || inner <= self.level
+            || !self.outer_runs_last(self.level)
             || !self.outer_runs_last(inner)
         {
             return None;

@@ -1561,6 +1561,46 @@ fn a_wide_sweep_round_a_closed_path_is_the_same_wherever_the_path_starts() {
     }
 }
 
+/// Three short pieces in a zigzag between two long ones. Only the first of them, 0.4798 long, is
+/// lost from the offset within the profile's reach, at 1.1353 on the left. A run beside it that is
+/// gone by the time its neighbour collapses says nothing about the cut there.
+///
+/// The offset at the distance `d` to the left is `len - 2 d t` long, `t` the sum of the tangents of
+/// half of each left turn, and `len + 2 d t` to the right. Without the lost piece its two corners
+/// are one, which turns by the sum of both. The area is the integral of that length over `d`, and
+/// the volume is the height times as much: 1329.478448.
+#[test]
+fn a_sweep_past_three_short_pieces_loses_only_the_first() {
+    let points = [[0.0, 0.0], [20.0, 0.0], [20.239_913, -0.415_541], [20.846_481, -0.065_338], [21.761_821, -0.310_603], [35.720_901, 3.429_721]];
+    let (right, left, height) = (4.573_63, 1.741_147, 5.633_601);
+    let ways: Vec<Vec2> = points.windows(2).map(|p| Vec2::new(p[1][0] - p[0][0], p[1][1] - p[0][1])).collect();
+    let len: f64 = ways.iter().map(|w| w.len()).sum();
+    let turns: Vec<f64> = ways.windows(2).map(|w| w[0].cross(w[1]).det_atan2(w[0].dot(w[1]))).collect();
+    let tangents = |turns: &[f64]| turns.iter().map(|a| (a / 2.0).det_tan()).sum::<f64>();
+    let whole = tangents(&turns);
+    let without = tangents(&[&[turns[0] + turns[1]], &turns[2..]].concat());
+    // the first short piece has lost all of its length on the left
+    let lost = ways[1].len() / tangents(&turns[..2]);
+    assert!((lost - 1.135_277).abs() < 1e-6, "{lost}");
+    let (past, there) = (left - lost, len - 2.0 * lost * whole);
+    let area = len * right + whole * right * right + (len * lost - whole * lost * lost) + (there * past - without * past * past);
+    let want = area * height;
+    assert!((want - 1_329.478_448).abs() < 1e-6, "{want}");
+    for mirror in [1.0, -1.0] {
+        let row = format!("mirror {mirror}");
+        let path: Vec<_> = points
+            .windows(2)
+            .map(|p| crate::PathSeg::Line { a: Vec3::new(p[0][0], mirror * p[0][1], 0.0), b: Vec3::new(p[1][0], mirror * p[1][1], 0.0) })
+            .collect();
+        let plane = Plane { x: Vec3::Y * mirror, ..ACROSS_X };
+        let profile = region(Loop2::polygon(&[Vec2::new(-right, 0.0), Vec2::new(left, 0.0), Vec2::new(left, height), Vec2::new(-right, height)]));
+        let b = crate::sweep(&plane, &profile, &path).unwrap_or_else(|e| panic!("{row}: {e}"));
+        let measured = crate::measure_mass(&b).unwrap_or_else(|e| panic!("{row}: {e}"));
+        close(measured.volume, want, 1e-6, &row);
+        assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "{row}");
+    }
+}
+
 #[test]
 fn a_wide_sweep_meets_the_surviving_runs_after_a_short_offset_run_disappears() {
     // For (0,0)->(L,0)->(L,s)->(L+t,s+t), at width w the offset
