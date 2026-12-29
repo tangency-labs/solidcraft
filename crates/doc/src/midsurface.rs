@@ -9193,6 +9193,34 @@ mod tests {
     }
 
     #[test]
+    fn a_wall_is_not_blocked_by_the_sloping_sides_of_its_own_window() {
+        // A wall 80 x 100 (x 0 to 80, z -50 to 50), y = 0 to 9.54 thick at x = 0 and drafted 2.55
+        // degrees on that side alone, so its halfway plane is y = (9.54 / tan 2.55 - x) h with
+        // h = tan 1.275. The window is w = 16.0144 by 18.944545 at y = -2 and closes by
+        // t = tan 11.6 on every side: at x it reaches k(x) = t (2 + y) in from there. On the halfway plane its
+        // sides are at x = l and x = r, where x = 29.336491 + k and x = 45.350891 - k; between
+        // them its height 18.944545 - 2 k is linear in x. The sheet is (8000 - (r - l) times the
+        // mean height) / cos 1.275 = 7777.7928. Its middle lies outside that window but inside the
+        // window's wider opening, so straight across the wall from there is the window's own side.
+        let [draft, half, taper] = [2.55_f64, 1.275, 11.6].map(|d| d.to_radians().det_tan());
+        let section = Loop2::polygon(&[Vec2::ZERO, Vec2::new(80.0, 0.0), Vec2::new(80.0, 9.54 - 80.0 * draft), Vec2::new(0.0, 9.54)]);
+        let wall = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], -50.0, 50.0).unwrap().pop().unwrap();
+        let (x0, x1, z0, z1) = (29.336491, 45.350891, -0.931724, 18.012821);
+        let corners = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]].map(|[x, z]| Vec2::new(x, z));
+        let at = Plane { origin: Vec3::new(0.0, -2.0, 0.0), ..Plane::XZ };
+        let outline = Region2 { outer: Loop2::polygon(&corners), holes: vec![] };
+        let tool = solidcraft_kernel::extrude_tapered(&at, &outline, 13.54, 1.0, -11.6_f64.to_radians(), Default::default()).unwrap();
+        let (pair, built) = drafted_sheet(&cut(&wall, &tool));
+        let k = |x: f64| taper * (2.0 + (9.54 / draft - x) * half);
+        let (l, r) = ((x0 + k(0.0)) / (1.0 + taper * half), (x1 - k(0.0)) / (1.0 - taper * half));
+        let window = (r - l) * (z1 - z0 - k(l) - k(r));
+        let want = (8000.0 - window) / 1.275_f64.to_radians().det_cos();
+        assert!((want - 7777.7928).abs() < 1e-3, "{want}");
+        assert!((sheet_area(&built) - want).abs() < want * 1e-7, "{} against {want}", sheet_area(&built));
+        assert!(pair.notes.is_empty(), "{pair:?}");
+    }
+
+    #[test]
     fn a_steep_hole_through_a_drafted_wall_is_cut_out_though_its_openings_share_nothing() {
         // The wall drafted 1.5 degrees on both sides, 3.9 thick at z = 40, with a hole of radius 1
         // through (0, 0, 40) at 60 degrees from square: it opens the two sides about 3.9 tan 60 =
