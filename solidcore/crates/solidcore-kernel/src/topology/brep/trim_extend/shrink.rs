@@ -261,25 +261,64 @@ fn moved_trim(
         Ok(made) => return Ok(made),
         Err(too_far) => too_far,
     };
-    // the longest that builds: bisected on the same construction, to the body's tolerance; the
-    // bracket's low end always one that built (none past the tolerance names none)
-    let tol = b.tolerance();
+    let longest = longest_that_builds(k, b.tolerance(), distance, bound, |k, at, proof| {
+        fails_from(k, b, f, &runs, at, way, proof)
+    })?;
+    Err(SolidError::ExtendRefused {
+        operation: OP,
+        refusal,
+        distance: longest,
+    })
+}
+
+/// Whether the runs moved `way` by `at` build (`None`), and where not, the distance from which on
+/// none does: `at` itself, or a shorter one its refusal knows from the geometry. A distance whose
+/// construction fails does not build (a face left narrower than the kernel's shortest edge fails
+/// its validity check); a stop (a cancellation, fuel run out) or a port defect is passed on
+/// ([`native_failure`]).
+fn fails_from(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    runs: &[Vec<EdgeId>],
+    at: f64,
+    way: Way,
+    proof: Proof,
+) -> Result<Option<f64>> {
+    let made = native_failure(all_runs(k, b, f, runs, at, way, proof))?;
+    Ok(match made {
+        Some(Ok(_)) => None,
+        Some(Err((_, Some(from)))) => Some(from.min(at)),
+        _ => Some(at),
+    })
+}
+
+/// The longest distance under `distance`, refused, that builds, `None` where none past `tol` does:
+/// bisected on the construction itself (`tried`: what [`fails_from`] says of a distance), the
+/// bracket's low end always one that built. `bound`: the distance from which on the refusal knows
+/// that none does.
+///
+/// Not from the geometry of the refusal alone: the longest distance is where the first of several
+/// events comes (a far corner reached, another edge or loop, a fold, two moved edges meeting), and
+/// the one that refuses `distance` need not be the first. Only a fold in a plane has a proved
+/// distance ([`folds_from`]); on a curved surface a fold and a side reached are read at the
+/// geodesics shot, which bound nothing between them.
+///
+/// What it costs: each try halves the bracket at least, down to `tol` or a millionth of the
+/// distance found (after a `bound`, but for the three just short of it): `log2(distance / tol)`
+/// tries at most, never more than [`MAX_HALVINGS`], then one with its proof. Only where that proof
+/// fails is there a second search, below what the first found.
+fn longest_that_builds(
+    k: &mut Kernel,
+    tol: f64,
+    distance: f64,
+    bound: Option<f64>,
+    mut tried: impl FnMut(&mut Kernel, f64, Proof) -> Result<Option<f64>>,
+) -> Result<Option<f64>> {
     // to the body's tolerance, or a millionth of the least distance known not to build where that is
     // coarser (never of the distance asked: one far past the face would hide a small one that
     // builds): about 20 constructions from where the first builds
     let (mut lo, mut hi) = (0.0_f64, bound.unwrap_or(distance).min(distance));
-    // whether a distance builds, and where not, the one from which on none does: itself, or a
-    // shorter one its refusal knows from the geometry. A distance whose construction fails does
-    // not build (a face left narrower than the kernel's shortest edge fails its validity check);
-    // a stop (a cancellation, fuel run out) or a port defect is passed on ([`native_failure`])
-    let fails_from = |k: &mut Kernel, at: f64, proof: Proof| -> Result<Option<f64>> {
-        let made = native_failure(all_runs(k, b, f, &runs, at, way, proof))?;
-        Ok(match made {
-            Some(Ok(_)) => None,
-            Some(Err((_, Some(from)))) => Some(from.min(at)),
-            _ => Some(at),
-        })
-    };
     // where the search is done: at the body's tolerance, or at a part of the distance
     let near = |hi: f64| tol.max(SEARCH_STEP * hi);
     // a limit known from the geometry is likely the one that counts, unless the face ends first:
@@ -301,21 +340,17 @@ fn moved_trim(
                 .map(|s| hi - s * near(hi))
                 .filter(|at| *at > lo)
                 .unwrap_or(0.5 * (lo + hi));
-            match fails_from(k, at, proof)? {
+            match tried(k, at, proof)? {
                 None => lo = at,
                 Some(from) => hi = from,
             }
         }
-        if proof == Proof::Now || lo <= tol || fails_from(k, lo, Proof::Now)?.is_none() {
+        if proof == Proof::Now || lo <= tol || tried(k, lo, Proof::Now)?.is_none() {
             break;
         }
         (lo, hi) = (0.0, lo);
     }
-    Err(SolidError::ExtendRefused {
-        operation: OP,
-        refusal,
-        distance: (lo > tol).then_some(lo),
-    })
+    Ok((lo > tol).then_some(lo))
 }
 
 /// The picked `edges` as runs, in the order of each run's first pick: each the picked edges that

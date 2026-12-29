@@ -1566,55 +1566,11 @@ fn a_face_turned_over_moves_its_hole_the_same() {
 #[test]
 fn a_hole_in_a_cylinder_moves_along_it() {
     let mut k = Kernel::default();
-    let at = |deg: f64, z: f64| {
-        let t = deg * PI / 180.0;
-        [10.0 * det::cos(t), 10.0 * det::sin(t), z]
-    };
-    let round =
-        |z: f64| Curve::from(create_arc(Point3::new(0.0, 0.0, z), 10.0, 60.0, 120.0).unwrap());
-    let surface = half_cylinder(&k);
-    let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
-    let loops = vec![
-        (arc_at(0.0, 10.0), OrientType::Same),
-        (
-            line([-10.0, 0.0, 0.0], [-10.0, 0.0, 15.0]),
-            OrientType::Same,
-        ),
-        (arc_at(15.0, 10.0), OrientType::Opposite),
-        (line([10.0, 0.0, 15.0], [10.0, 0.0, 0.0]), OrientType::Same),
-        // the hole, the other way round
-        (line(at(60.0, 4.0), at(60.0, 10.0)), OrientType::Same),
-        (round(10.0), OrientType::Same),
-        (line(at(120.0, 10.0), at(120.0, 4.0)), OrientType::Same),
-        (round(4.0), OrientType::Opposite),
-    ];
-    let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
-    b.set_tolerance(TOL);
-    let g = Grown {
-        surface,
-        domain,
-        counts: vec![4, 4],
-        curves: loops
-            .into_iter()
-            .map(|(curve, orientation)| NewCurve {
-                from: None,
-                curve,
-                orientation,
-            })
-            .collect(),
-        run_on: Vec::new(),
-        tol: TOL,
-    };
-    let f = build_into(&mut k, &mut b, g).unwrap().face;
+    let (mut b, f, all) = half_cylinder_holed(&mut k);
     let a = 10.0 * PI / 3.0;
     let whole = 150.0 * PI;
     let was = area(&k, &mut b, f);
     assert!((was - (whole - 6.0 * a)).abs() < 1e-5 * whole, "{was}");
-    let right = edge_at(&k, &b, at(60.0, 7.0));
-    let left = edge_at(&k, &b, at(120.0, 7.0));
-    let top = edge_at(&k, &b, at(90.0, 10.0));
-    let bottom = edge_at(&k, &b, at(90.0, 4.0));
-    let all = [right, top, left, bottom];
     for (e, d, want, more) in [
         (&all[..], 1.0, (a - 2.0) * 4.0, 0),
         (&all[..], -1.0, (a + 2.0) * 8.0, 4),
@@ -1635,6 +1591,205 @@ fn a_hole_in_a_cylinder_moves_along_it() {
             e.len()
         );
         assert_eq!(out.added.len(), more, "{} edges by {d}", e.len());
+    }
+}
+
+/// The half cylinder of [`half_cylinder_face`] with the hole of
+/// [`a_hole_in_a_cylinder_moves_along_it`], and the hole's edges as its loop runs: the ruling at 60
+/// degrees, the arc z = 10, the ruling at 120, the arc z = 4.
+fn half_cylinder_holed(k: &mut Kernel) -> (Brep, FaceId, [EdgeId; 4]) {
+    let at = |deg: f64, z: f64| {
+        let t = deg * PI / 180.0;
+        [10.0 * det::cos(t), 10.0 * det::sin(t), z]
+    };
+    let round =
+        |z: f64| Curve::from(create_arc(Point3::new(0.0, 0.0, z), 10.0, 60.0, 120.0).unwrap());
+    let surface = half_cylinder(k);
+    let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
+    let loops = vec![
+        (arc_at(0.0, 10.0), OrientType::Same),
+        (
+            line([-10.0, 0.0, 0.0], [-10.0, 0.0, 15.0]),
+            OrientType::Same,
+        ),
+        (arc_at(15.0, 10.0), OrientType::Opposite),
+        (line([10.0, 0.0, 15.0], [10.0, 0.0, 0.0]), OrientType::Same),
+        // the hole, the other way round
+        (line(at(60.0, 4.0), at(60.0, 10.0)), OrientType::Same),
+        (round(10.0), OrientType::Same),
+        (line(at(120.0, 10.0), at(120.0, 4.0)), OrientType::Same),
+        (round(4.0), OrientType::Opposite),
+    ];
+    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    b.set_tolerance(TOL);
+    let g = Grown {
+        surface,
+        domain,
+        counts: vec![4, 4],
+        curves: loops
+            .into_iter()
+            .map(|(curve, orientation)| NewCurve {
+                from: None,
+                curve,
+                orientation,
+            })
+            .collect(),
+        run_on: Vec::new(),
+        tol: TOL,
+    };
+    let f = build_into(k, &mut b, g).unwrap().face;
+    let right = edge_at(k, &b, at(60.0, 7.0));
+    let left = edge_at(k, &b, at(120.0, 7.0));
+    let top = edge_at(k, &b, at(90.0, 10.0));
+    let bottom = edge_at(k, &b, at(90.0, 4.0));
+    (b, f, [right, top, left, bottom])
+}
+
+/// A hole's move refused: the face, the picked edges, the distance (into the hole; negative, into
+/// the face) and the longest that builds.
+struct TooFarMove {
+    name: &'static str,
+    b: Brep,
+    f: FaceId,
+    edges: Vec<EdgeId>,
+    d: f64,
+    longest: f64,
+}
+
+/// Six of them. In a plane: a round hole of radius 5 closed (a fold, its limit known); a square one
+/// of 10 closed; a round one grown over another 4 off, and past the outline 48 off. On the half
+/// cylinder ([`half_cylinder_holed`]): its hole, 6 high, closed at 3; and grown over the rim 4
+/// below it.
+fn moves_too_far(k: &mut Kernel) -> Vec<TooFarMove> {
+    let mut out = Vec::new();
+    let round = |x: f64, r: f64| vec![arc(x, 0.0, r, 0.0, 360.0)];
+    let square = rectangle(-5.0, -5.0, 5.0, 5.0);
+    let sides = [[5.0, 0.0], [0.0, 5.0], [-5.0, 0.0], [0.0, -5.0]];
+    for (name, holes, at, d, longest) in [
+        (
+            "round closed",
+            vec![round(0.0, 5.0)],
+            vec![[5.0, 0.0]],
+            8.0,
+            5.0,
+        ),
+        ("square closed", vec![square], sides.to_vec(), 8.0, 5.0),
+        (
+            "round over another",
+            vec![round(0.0, 2.0), round(8.0, 2.0)],
+            vec![[-2.0, 0.0]],
+            -4.5,
+            4.0,
+        ),
+        (
+            "round past the outline",
+            vec![round(0.0, 2.0)],
+            vec![[-2.0, 0.0]],
+            -75.0,
+            48.0,
+        ),
+    ] {
+        let (b, f) = holed(k, rectangle(-50.0, -50.0, 50.0, 50.0), holes);
+        let edges = edges_at(k, &b, &at);
+        out.push(TooFarMove {
+            name,
+            b,
+            f,
+            edges,
+            d,
+            longest,
+        });
+    }
+    for (name, d, longest) in [
+        ("on a cylinder, closed", 4.0, 3.0),
+        ("on a cylinder, over its rim", -6.0, 4.0),
+    ] {
+        let (b, f, edges) = half_cylinder_holed(k);
+        out.push(TooFarMove {
+            name,
+            b,
+            f,
+            edges: edges.to_vec(),
+            d,
+            longest,
+        });
+    }
+    out
+}
+
+/// The distance the refusal of `m` names.
+fn named(k: &mut Kernel, m: &TooFarMove) -> Option<f64> {
+    let out = if m.d > 0.0 {
+        extend_hole_trim(k, &m.b, m.f, &m.edges, m.d)
+    } else {
+        shrink_trim(k, &m.b, m.f, &m.edges, -m.d)
+    };
+    match out {
+        Err(SolidError::ExtendRefused { distance, .. }) => distance,
+        other => panic!("{}: {:?}", m.name, other.map(|_| ())),
+    }
+}
+
+/// What a refusal costs, counted: one try for each halving of the distance asked down to where the
+/// search stops (the body's tolerance, or a millionth of the distance named) and one with its
+/// proof, 22 at most here. The round hole closed knows its limit: the three just short of
+/// it, five halvings between two of them and the proof, 9.
+#[test]
+fn a_refused_hole_move_takes_a_bounded_number_of_tries() {
+    let mut k = Kernel::default();
+    for m in moves_too_far(&mut k) {
+        let name = m.name;
+        let (d, tol) = (m.d.abs(), m.b.tolerance());
+        let way = if m.d > 0.0 {
+            Way::OutOfFace
+        } else {
+            Way::IntoFace
+        };
+        let runs = runs_of(&loops_of(&k, &m.b, m.f).unwrap(), &m.edges).unwrap();
+        let bound = match all_runs(&mut k, &m.b, m.f, &runs, d, way, Proof::Now) {
+            Ok(Err((_, bound))) => bound,
+            other => panic!("{name}: {:?}", other.map(|r| r.map(|_| ()))),
+        };
+        assert_eq!(bound.is_some(), name == "round closed", "{name}");
+        let mut tries = 0;
+        let l = longest_that_builds(&mut k, tol, d, bound, |k, at, proof| {
+            tries += 1;
+            fails_from(k, &m.b, m.f, &runs, at, way, proof)
+        })
+        .unwrap();
+        assert!(just_short(l, m.longest, d), "{name}: {l:?}");
+        assert_eq!(l, named(&mut k, &m), "{name}");
+        let mut most = 9;
+        if bound.is_none() {
+            let stop = tol.max(SEARCH_STEP * l.unwrap());
+            let mut width = d;
+            most = 1;
+            while width > stop {
+                width *= 0.5;
+                most += 1;
+            }
+            assert!(most <= 22, "{name}: {most}");
+        }
+        assert!(tries <= most, "{name}: {tries} tries, {most} at most");
+    }
+}
+
+/// How long each of [`moves_too_far`] takes to be refused, the longest distance found and named.
+/// Printed, for a release build; not run with the others.
+#[test]
+#[ignore = "prints times: run it alone in a release build"]
+fn refused_hole_moves_times() {
+    let mut k = Kernel::default();
+    for m in moves_too_far(&mut k) {
+        let mut took = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let l = named(&mut k, &m);
+            took.push(start.elapsed());
+            assert!(just_short(l, m.longest, m.d), "{}: {l:?}", m.name);
+        }
+        took.sort();
+        println!("TIME hole refused, {}: {took:?}", m.name);
     }
 }
 
