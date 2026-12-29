@@ -5256,12 +5256,11 @@ fn body_scene(
                 let mut look_of: Vec<u32> = Vec::new();
                 let mut looks: Vec<(crate::gpu::PaletteIndex, crate::gpu::InstanceLook)> = Vec::new();
                 let mut look_keys: Vec<([u8; 4], crate::gpu::TriClass, crate::gpu::Material)> = Vec::new();
-                // An instance's faces share one entry, and have no cone: its outlines are guessed.
-                let cones: std::collections::HashMap<u32, solidcraft_viewport::Cone> = if instances.candidates.contains_key(&b.name) {
-                    Default::default()
-                } else {
-                    solidcraft_engine::view::face_cones(&b.body).into_iter().collect()
-                };
+                // Only a face with a palette entry of its own has its cone there: an instance's faces
+                // share one, as all do once the palette is full, and their outlines are guessed.
+                let shared = instances.candidates.contains_key(&b.name) || !slots.own_faces();
+                let cones: std::collections::HashMap<u32, solidcraft_viewport::Cone> =
+                    if shared { Default::default() } else { solidcraft_engine::view::face_cones(&b.body).into_iter().collect() };
                 for f in 0..faces {
                     let look = face_looks.get(&f);
                     let color = look.map_or(base, look_color);

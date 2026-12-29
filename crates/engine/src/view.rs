@@ -1496,16 +1496,8 @@ pub fn face_turn(body: &solidcraft_kernel::Body, face: usize) -> Option<Turn> {
 /// The cones faces of `body` lie on, by face, for their outlines: a cone seen from nearer its axis
 /// than its side is nowhere turns away from the eye, so it has none there (#1468).
 pub fn face_cones(body: &solidcraft_kernel::Body) -> Vec<(u32, Cone)> {
-    use solidcraft_kernel::{FaceKind, FaceSurface, face_kinds, face_surface};
-    // The kinds are the body's own labels, read at once: only the cones' surfaces are asked for.
-    let kinds = face_kinds(body).into_iter().enumerate();
-    kinds
-        .filter(|(_, kind)| *kind == FaceKind::Cone)
-        .filter_map(|(f, _)| {
-            let FaceSurface::Cone { axis, half_angle, .. } = face_surface(body, f)? else { return None };
-            Some((u32::try_from(f).ok()?, Cone { along: *axis, half_angle }))
-        })
-        .collect()
+    let cones = solidcraft_kernel::face_cones(body).into_iter();
+    cones.filter_map(|(f, axis, half_angle)| Some((u32::try_from(f).ok()?, Cone { along: *axis, half_angle }))).collect()
 }
 
 /// The turn axes of a body's brushed faces, for a body with finish `finish` and faces with looks
@@ -2794,6 +2786,26 @@ mod tests {
             let [(_, cone)] = tip[..] else { panic!("one conical face: {tip:?}") };
             assert!(cone.along.x.abs() > 1.0 - 1e-9, "{cone:?}");
             assert!((cone.half_angle - std::f64::consts::FRAC_PI_4).abs() < 1e-9, "{cone:?}");
+        }
+    }
+
+    /// #1468: the cones of a placed part are read from the part, its axes turned: asking moves no
+    /// record of the placed body, with a cone or without. Here x goes to y, y to -x.
+    #[test]
+    fn a_placed_bodys_cones_are_read_without_moving_its_record() {
+        use solidcraft_kernel as kernel;
+        let turned = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, 5.0, 0.0, 1.0]];
+        let cube = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let tip = kernel::revolve_about_axis(Vec3::ZERO, Vec3::X, &[[0.0, 0.0], [30.0, 0.0], [0.0, 30.0]]).pop().unwrap();
+        for (body, cones) in [(cube, 0), (tip, 1)] {
+            let placed = kernel::transform_matrix(&body, turned).unwrap();
+            let found = face_cones(&placed);
+            assert!(!placed.lazy_move_made(), "asking moved the record");
+            assert_eq!(found.len(), cones);
+            for (_, cone) in found {
+                assert!(cone.along.y.abs() > 1.0 - 1e-12, "{cone:?}");
+                assert!((cone.half_angle - std::f64::consts::FRAC_PI_4).abs() < 1e-12, "{cone:?}");
+            }
         }
     }
 

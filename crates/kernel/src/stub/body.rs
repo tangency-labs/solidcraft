@@ -2713,6 +2713,12 @@ pub fn face_kinds(b: &Body) -> Vec<FaceKind> {
     unanswered("face_kinds", vec![FaceKind::Other; b.face_count()])
 }
 
+/// The cones faces of `b` lie on: counted, since the stub reads no face's surface.
+#[must_use]
+pub fn face_cones(_b: &Body) -> Vec<(usize, cad_geom::UnitVec3, f64)> {
+    unanswered("face_cones", Vec::new())
+}
+
 /// What the kernel keeps about face `face` of `b`: counted, since the stub reads no face.
 #[must_use]
 pub fn face_debug(_b: &Body, _face: usize) -> Option<FaceDebug> {
