@@ -1851,8 +1851,8 @@ pub struct OpenParams {
     pub origin: Option<bool>,
     /// For a file of another kind that SolidCraft reads itself: the units the new design it opens as
     /// shows lengths in and reads a bare number in; the bodies keep their size. Refused for a
-    /// design or a drawing, which keeps its own, for a file an importer plugin opens, and with
-    /// `split_to_files`. Default: mm.
+    /// design, its backup or a drawing, which keep their own, for a file an importer plugin opens,
+    /// and with `split_to_files`. Default: mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub design_units: Option<super::browser::DesignUnits>,
     /// For a design: saving to its own file is refused (`file.save_as` keeps the changes

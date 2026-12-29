@@ -269,7 +269,7 @@ pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;
 pub(crate) use file::refuse_step_placement;
 pub use file::runs_plugin_exporter;
-pub use file::runs_plugin_importer;
+pub use file::{becomes_a_new_design, runs_plugin_importer};
 pub use file::staged_step_body_index;
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;

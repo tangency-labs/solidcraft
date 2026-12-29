@@ -981,10 +981,10 @@ fn default_reuse_import(app: &SolveApp, request: &mut Request) {
 /// A file of another kind that the person opens takes the units of new designs, when Preferences say
 /// so (#43384). What a program opens stays in millimetres, unless it gives `design_units`.
 fn new_design_units(app: &SolveApp, request: &mut Request) {
-    let own = solidcraft_engine::io::is_design_path(&request.path) || solidcraft_engine::io::is_drawing_path(&request.path);
+    let made = solidcraft_engine::cmd::becomes_a_new_design(&request.path);
     let person = request.reply.is_none() && request.chat_turn.is_none();
     let split = request.options.get("split_to_files").and_then(Value::as_bool) == Some(true);
-    if request.kind == Kind::Open && person && !own && !split && app.preferences.default_units_for_imports {
+    if request.kind == Kind::Open && person && made && !split && app.preferences.default_units_for_imports {
         let mut asked = request.options.clone();
         asked.insert("path".into(), json!(request.path));
         if !solidcraft_engine::cmd::runs_plugin_importer(&app.session, "doc.open", &Value::Object(asked)) {
@@ -4292,7 +4292,9 @@ M30
             assert_eq!(units(&app, path, false).as_deref(), Some("in"), "{path}");
             assert_eq!(units(&app, path, true), None, "{path} opened by a program");
         }
-        assert_eq!(units(&app, "part.sc", false), None, "a design keeps its own");
+        for path in ["part.sc", "part.sc.bak"] {
+            assert_eq!(units(&app, path, false), None, "{path}: a design keeps its own");
+        }
 
         let dir = std::env::temp_dir().join(format!("solidcraft-open-new-units-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

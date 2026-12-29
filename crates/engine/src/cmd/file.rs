@@ -2639,14 +2639,24 @@ fn read_kicad_env_name(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, del
     Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unterminated environment variable in model path"))
 }
 
+/// Whether `doc.open` makes a new design from `path` with SolidCraft's own readers. Any other name,
+/// such as a design's backup (`plate.sc.bak`), is read as a design or a drawing, which has units.
+pub fn becomes_a_new_design(path: &str) -> bool {
+    super::drawing_import_command(path).is_some()
+        || solidcraft_io::is_point_cloud_path(path)
+        || solidcraft_io::is_step_path(path)
+        || solidcraft_io::is_mesh_path(path)
+        || solidcraft_io::is_kicad_path(path)
+}
+
 /// `doc.open`'s `design_units` for the design that `path` makes, or why it can't take them.
 fn design_units<'a>(s: &Session, p: &'a Value, path: &str) -> Result<Option<&'a Value>> {
     let Some(units) = p.get("design_units").filter(|v| !v.is_null()) else { return Ok(None) };
-    if solidcraft_io::is_design_path(path) || solidcraft_io::is_drawing_path(path) {
-        return Err(bad("doc.open", "`design_units` applies to files of another kind: a design keeps its own units"));
-    }
     if runs_plugin_importer(s, "doc.open", p) {
         return Err(bad("doc.open", "`design_units` applies to files SolidCraft reads itself"));
+    }
+    if !becomes_a_new_design(path) {
+        return Err(bad("doc.open", "`design_units` applies to files of another kind: a design keeps its own units"));
     }
     if bool_(p, "split_to_files") == Some(true) {
         return Err(bad("doc.open", "`design_units` can't be given with `split_to_files`"));
@@ -10062,11 +10072,16 @@ Shape { geometry Box { size 2 2 2 } }",
             assert_eq!(inches.doc.features.len(), plain.doc.features.len(), "{name}");
         }
         let mut s = Session::default();
-        for (name, units, why) in [("block.sc", "in", "keeps its own units"), ("block.step", "furlong", "must be one of")] {
+        std::fs::copy(at("block.sc"), at("block.sc.bak")).unwrap();
+        for (name, units, why) in
+            [("block.sc", "in", "keeps its own units"), ("block.sc.bak", "in", "keeps its own units"), ("block.step", "furlong", "must be one of")]
+        {
             let refused = s.execute("doc.open", &json!({"path": at(name), "design_units": units})).unwrap_err().to_string();
             assert!(refused.contains(why), "{name}: {refused}");
         }
         assert!(s.doc.features.is_empty(), "nothing was opened");
+        s.execute("doc.open", &json!({"path": at("block.sc.bak")})).unwrap();
+        assert_eq!((s.doc.units.as_str(), s.model.state().bodies.len()), ("mm", 1), "a backup opens as the design it is");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
