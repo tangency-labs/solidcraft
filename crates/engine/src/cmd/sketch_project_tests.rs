@@ -1090,36 +1090,6 @@ fn intersect_takes_a_construction_plane_and_an_axis() {
     assert!(ends.iter().all(|p| p[0].abs() < 1e-9 && p[1].abs() < 1e-9), "{ends:?}");
 }
 
-/// #40752: Intersect crosses an axis with the sketch plane; Project projects it. On a sketch on
-/// XY, the axis through (5, 0, 10) and (15, 0, 20) runs along x = z - 5: Intersect gives the one
-/// point where it crosses z = 0, (-5, 0, 0), and Project gives a line along x. An axis parallel
-/// to XY, 10 above it, never crosses it: Intersect refuses it, and Project still gives its line.
-#[test]
-fn intersect_crosses_an_oblique_axis_and_refuses_a_parallel_one() {
-    let mut s = Session::default();
-    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [5, 0, 10]}, "b": {"point": [15, 0, 20]}, "name": "Slant"}));
-    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 10]}, "b": {"point": [10, 0, 10]}, "name": "Above"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    let world = |s: &mut Session, id: &Value| -> [f64; 3] {
-        let si = inspect(s);
-        let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == *id).unwrap();
-        let w = p["world"].as_array().unwrap();
-        [0, 1, 2].map(|i| w[i].as_f64().unwrap())
-    };
-    let r = run(&mut s, "sketch.intersect", json!({"refs": [{"axis": "Slant"}]}));
-    assert!(r["created"]["curves"].as_array().unwrap().is_empty(), "a point, not a line: {r}");
-    let points = r["created"]["points"].as_array().unwrap();
-    assert_eq!(points.len(), 1, "{r}");
-    let at = world(&mut s, &points[0]);
-    assert!((at[0] + 5.0).abs() < 1e-9 && at[1].abs() < 1e-9 && at[2].abs() < 1e-9, "{at:?}");
-    let r = run(&mut s, "sketch.project", json!({"refs": [{"axis": "Slant"}]}));
-    assert_eq!(r["created"]["curves"].as_array().unwrap().len(), 1, "Project still projects the axis: {r}");
-    let err = s.execute("sketch.intersect", &json!({"refs": [{"axis": "Above"}]})).unwrap_err().to_string();
-    assert!(err.contains("Above"), "{err}");
-    let r = run(&mut s, "sketch.project", json!({"refs": [{"axis": "Above"}]}));
-    assert_eq!(r["created"]["curves"].as_array().unwrap().len(), 1, "Project still projects it: {r}");
-}
-
 /// Four vertical R5 rounds leave four straight sides and four quarter circles at z = 5.
 /// Resolving all record faces together exercises the batched multi-face Intersect path.
 #[test]

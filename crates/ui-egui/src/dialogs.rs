@@ -275,8 +275,9 @@ const PROJECT_GEOMETRY: Accept = EDGES
     | selection::ORIGIN
     | selection::CONSTRUCTION_POINTS;
 /// What Intersect cuts with the sketch plane, picked one by one: faces, model edges, the curves
-/// of other sketches (#10484), and planes and axes (#40752); an edge, a sketch line or an axis
-/// gives the points where it crosses, a plane the line where it does.
+/// of other sketches (#10484), and planes and axes (#40752); an edge or a sketch line gives the
+/// points where it crosses, a plane the line where it does, and an axis what `sketch.intersect`
+/// gives for it.
 const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES | PLANES | AXES;
 const RIB_AXIS_PICKS: Accept = AXES | EDGES | selection::SKETCH_LINES;
 /// What Align's From and To pick: model geometry, planes and the origin, and sketch points and

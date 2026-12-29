@@ -1,1 +1,0 @@
-sketch: Intersect with an axis at a slant to the sketch gives the point where the axis crosses the sketch plane, not the axis's projected line (#40752)

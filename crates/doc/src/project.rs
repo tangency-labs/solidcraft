@@ -11,7 +11,6 @@
 //! conics. Unsupported native curves fail explicitly; mesh bodies retain polyline fitting.
 
 use cad_geom::det::DetMath;
-use cad_geom::plane_geom::LineSection;
 use cad_geom::split_curve::{self, ArcPiece, JoinedArcs};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
@@ -1437,15 +1436,11 @@ fn resolve_uncached(
                 LinkSource::Axis { name } => origin_axis_line(doc, name, frame).map_err(|_| lost(&format!("axis {name}")))?,
                 _ => return Err(lost("the axis")),
             };
-            if kind == LinkKind::Intersect {
-                intersect_axis(plane, o, d)
-            } else {
-                let o = plane.to_local(o);
-                let d2 = Vec2::new(d.dot(plane.x), d.dot(plane.y));
-                match d2.normalized() {
-                    Some(u) if d2.len() > 1e-9 => vec![LinkGeom::Line(o - u * AXIS_HALF, o + u * AXIS_HALF)],
-                    _ => vec![LinkGeom::Point(o)],
-                }
+            let o = plane.to_local(o);
+            let d2 = Vec2::new(d.dot(plane.x), d.dot(plane.y));
+            match d2.normalized() {
+                Some(u) if d2.len() > 1e-9 => vec![LinkGeom::Line(o - u * AXIS_HALF, o + u * AXIS_HALF)],
+                _ => vec![LinkGeom::Point(o)],
             }
         }
         LinkSource::SketchAxis { name } => {
@@ -1552,17 +1547,6 @@ pub fn plane_has_no_trace(
 fn off_plane(plane: &Plane, pts: &[Vec3]) -> bool {
     let size = pts.iter().fold(1.0_f64, |m, p| m.max(p.len()));
     pts.iter().any(|p| plane.height(*p).abs() > size * 1e-7)
-}
-
-/// What Intersect gives for the axis through `o` along `d` (#40752): the point where it crosses
-/// the sketch plane; the axis itself, as a line, when it lies in the plane; nothing when it runs
-/// parallel to the plane off it (the caller refuses that). Project projects the axis instead.
-fn intersect_axis(plane: &Plane, o: Vec3, d: Vec3) -> Vec<LinkGeom> {
-    match plane.line_section(o, d) {
-        Some(LineSection::Crossing(p)) => vec![LinkGeom::Point(p)],
-        Some(LineSection::InPlane { at, dir }) => vec![LinkGeom::Line(at - dir * AXIS_HALF, at + dir * AXIS_HALF)],
-        None => Vec::new(),
-    }
 }
 
 /// What a single 3D point gives a sketch: itself as a 1-point 3D wire when included off-plane (or
