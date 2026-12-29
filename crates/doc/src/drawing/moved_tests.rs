@@ -231,3 +231,25 @@ fn a_command_that_moves_no_part_looks_at_no_reference() {
     (before.drawings, after.drawings) = Default::default();
     assert!(after.drawings_following_moves(&before).is_empty());
 }
+
+/// A part put in a component that is placed many times follows to the one placement that is where it was,
+/// as long as every placement was looked at: with more than [`MAX_FOUND`] it stays as it is (#42270's
+/// review), as another one in the same place could be among the rest.
+#[test]
+fn a_reference_stays_when_there_are_more_placements_than_are_looked_at() {
+    for (placements, follows) in [(MAX_FOUND, true), (MAX_FOUND + 1, false)] {
+        let (mut doc, placed, [asm, beside]) = design();
+        for i in 1..placements {
+            let mut away = IDENTITY;
+            away[3][0] = 10.0 * i as f64;
+            doc.add_occurrence(asm, 0, away).unwrap();
+        }
+        assert_eq!(doc.occurrences.iter().filter(|o| o.component == asm).count(), placements);
+        let mut nested = doc.clone();
+        nested.occurrences.iter_mut().filter(|o| o.id == placed).for_each(|o| o.parent = asm);
+        let followed = nested.drawings_following_moves(&doc);
+        let paths: Vec<_> = followed.iter().map(|d| d.balloons[0].edge.path.clone()).collect();
+        let expected = if follows { vec![vec![beside, placed]] } else { Vec::new() };
+        assert_eq!(paths, expected, "{placements} placements");
+    }
+}
