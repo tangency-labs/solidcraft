@@ -1,0 +1,26 @@
+{
+  "en": {
+    "document.writable_again": "The file is no longer read-only on disk: Save writes to it again"
+  },
+  "ar": {
+    "document.writable_again": "لم يعد الملف للقراءة فقط على القرص: الحفظ يكتب فيه مرة أخرى"
+  },
+  "de": {
+    "document.writable_again": "Die Datei ist auf dem Datenträger nicht mehr schreibgeschützt: Speichern schreibt wieder in diese Datei"
+  },
+  "he": {
+    "document.writable_again": "הקובץ כבר אינו מוגדר לקריאה בלבד בדיסק: השמירה תכתוב אליו שוב"
+  },
+  "ja": {
+    "document.writable_again": "ディスク上のファイルは読み取り専用ではなくなりました：保存でこのファイルに再び書き込みます"
+  },
+  "ko": {
+    "document.writable_again": "디스크의 파일이 더 이상 읽기 전용이 아닙니다: 저장하면 이 파일에 다시 씁니다"
+  },
+  "vi": {
+    "document.writable_again": "Tệp trên đĩa không còn là chỉ đọc: Lưu sẽ ghi lại vào tệp"
+  },
+  "zh": {
+    "document.writable_again": "磁盘上的文件已不再是只读：保存会再次写入该文件"
+  }
+}

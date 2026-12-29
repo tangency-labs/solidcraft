@@ -2101,6 +2101,10 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 /// A cut made since #29302 (`Feature::name_kept_by`) that first splits one body puts its largest
 /// piece first, then the piece its record names, so the name stays on the main part; one that
 /// first splits several bodies, or one of several bodies one feature made, keeps the face order.
+/// The record names the piece by the least face the cut made on it and, since #43524, also by the
+/// least face the body had that only that piece holds: the cut's faces are named after the curves
+/// of its profile, so an outline drawn anew names none of them as recorded, and that face of the
+/// body (the end of a bar) still tells the piece.
 ///
 /// A join that keeps pieces of one body apart (`Touching::Separate`) follows the same rule among
 /// the pieces that hold faces of the body (#37253): the largest keeps the name, then the piece its
@@ -2207,10 +2211,19 @@ pub(crate) fn order_lumps(
             },
             several => several.len() > 1,
         },
-        // One entry for each body split: several only in a design an older build saved.
+        // One entry for each body split: several only in a design an older build saved. A cut that
+        // records a face of the body after it ([`cut_own_faces`]) has two for its body: that face
+        // is asked only where the face the cut made names no piece.
         Some(entries) => {
             for entry in entries {
                 if let Some((f, at)) = recorded_piece(bodies, &prepared, entry, origin)
+                    && let Some(slot) = chosen.get_mut(f)
+                {
+                    *slot = Some(at);
+                }
+            }
+            for entry in entries {
+                if let Some((f, at)) = piece_holding(bodies, &prepared, entry, origin, &chosen)
                     && let Some(slot) = chosen.get_mut(f)
                 {
                     *slot = Some(at);
@@ -2220,11 +2233,15 @@ pub(crate) fn order_lumps(
         }
         None => false,
     };
-    for (Prepared { members, mut keys, source, own, joined, .. }, at) in prepared.into_iter().zip(chosen) {
+    for (p, at) in prepared.into_iter().zip(chosen) {
+        // Read before any piece takes another's place.
+        let held = if at.is_some() && !p.joined { cut_own_faces(bodies, &p, origin) } else { Vec::new() };
+        let Prepared { members, mut keys, source, own, joined, .. } = p;
         if let Some((at, ahead)) = at.and_then(|at| keys.get_mut(..=at).map(|ahead| (at, ahead))) {
             ahead.rotate_right(1);
             let key = if joined { own_face(&own, at) } else { keys.first().and_then(|((_, made, _), _)| made.clone()) };
             kept_by.extend(source.zip(key));
+            kept_by.extend(source.zip(own_face(&held, at)));
         }
         // A name moves with the feature it belongs to: in a cut's family the first name is the
         // cut body's own feature's and the rest are the cut's, and `body.rename` stores a name in
@@ -2440,6 +2457,49 @@ fn faces_of_body(
 fn own_face(own: &[std::collections::BTreeSet<String>], at: usize) -> Option<String> {
     let others = |face: &String| own.iter().enumerate().any(|(k, faces)| k != at && faces.contains(face));
     own.get(at)?.iter().find(|face| !others(face)).cloned()
+}
+
+/// The family and the place in its `keys` of the piece of a cut's family that `entry` names by a
+/// face the body had, which only that piece holds ([`cut_own_faces`]). Only the families no entry
+/// found a piece of by the faces the cut made (`chosen`) are asked: the cut's faces are named after
+/// the curves of its profile, and an outline drawn anew names them after new curves. `None` where
+/// no piece holds the face, or several do.
+fn piece_holding(
+    bodies: &[crate::ModelBody],
+    families: &[Prepared],
+    (id, face): &(u64, String),
+    origin: &Arc<crate::naming::NamingOrigin>,
+    chosen: &[Option<usize>],
+) -> Option<(usize, usize)> {
+    let asked = |(f, p): &(usize, &Prepared)| {
+        p.source == Some(*id)
+            && !p.joined
+            && p.eligible()
+            && chosen.get(*f).is_some_and(Option::is_none)
+            && p.had.as_ref().is_some_and(|had| had.contains(face))
+    };
+    let mut found = families.iter().enumerate().filter(asked).filter_map(|(f, p)| {
+        let held = cut_own_faces(bodies, p, origin);
+        let mut with = held.iter().enumerate().filter(|(_, faces)| faces.contains(face)).map(|(at, _)| at);
+        match (with.next(), with.next()) {
+            (Some(at), None) => Some((f, at)),
+            _ => None,
+        }
+    });
+    match (found.next(), found.next()) {
+        (Some(one), None) => Some(one),
+        _ => None,
+    }
+}
+
+/// The names (without piece qualifiers) of the faces of the body that cut family `p` split that each
+/// of its pieces holds, as `p.keys` lists them ([`faces_of_body`]). Empty where the body is not
+/// known. A cut records the least one only its piece holds ([`own_face`]), as a join does, beside
+/// the face it made on the piece.
+fn cut_own_faces(bodies: &[crate::ModelBody], p: &Prepared, origin: &Arc<crate::naming::NamingOrigin>) -> Vec<std::collections::BTreeSet<String>> {
+    let (Some(had), Some(was)) = (p.had.as_ref(), source_body(bodies, &p.members, &origin.before)) else { return Vec::new() };
+    let body = std::collections::BTreeSet::from([was.name.clone()]);
+    p.keys.iter().map(|(_, i)| bodies.get(*i).map(|b| faces_of_body(b, had, &body, origin)).unwrap_or_default()).collect()
 }
 
 /// A body that a join of a feature split into pieces it keeps apart.

@@ -1746,7 +1746,13 @@ impl Body {
         let RecordCell::Held(cell) = &self.record else { return None };
         let numbering = cell.numbering()?;
         let Some(id) = crate::topology::Numbering::face_id(numbering, face) else { return Some(Ok(past)) };
-        crate::guard(what, || ask(&*cell.body, id).transpose().map_err(KernelError::from)).transpose()
+        crate::guard(what, || {
+            ask(&*cell.body, id).transpose().map_err(|e| match e {
+                solidcraft_kernel_api::BackendError::Cancelled(message) => KernelError::Stopped(message),
+                e => KernelError::from(e),
+            })
+        })
+        .transpose()
     }
 
     /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
@@ -3228,7 +3234,7 @@ impl Body {
         let mut out = Vec::new();
         for chunk in pts.chunks(NEAR_POINTS_PER_PASS) {
             let xyz: Vec<[f64; 3]> = chunk.iter().map(|p| [p.x, p.y, p.z]).collect();
-            let dists = ops.face_distances_within(order, &xyz, reach).map_err(|e| KernelError::Failed(format!("face at point: {e}")))?;
+            let dists = ops.face_distances_within(order, &xyz, reach).map_err(|e| ops_failure("face at point", e))?;
             let mut near = vec![Vec::new(); chunk.len()];
             for (f, row) in dists.into_iter().enumerate() {
                 for (faces, d) in near.iter_mut().zip(row) {
@@ -3643,7 +3649,11 @@ impl Body {
     /// `query`'s answer, checked as [`Body::require_brep_query`] checks before it and again
     /// after it: a held body whose record a fallback read made and failed is refused with why,
     /// not answered from the empty record that stood in.
-    pub(crate) fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a mesh body; [`KernelError::Failed`] for a held body whose
+    /// record was made and failed; `query`'s own.
+    pub fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
         self.require_brep_query(what)?;
         let answer = query()?;
         self.record_failed(what)?;
@@ -5187,14 +5197,22 @@ impl Body {
         // A body whose mesh is not its own plan's (a mesh body, one another kernel holds, a placed
         // copy, one keeping its meshes) is meshed as [`Body::mesh`] meshes it.
         let m = if self.mesh_flagged_for_itself() { self.triangles(&t)? } else { self.mesh(&t)? };
-        let mut of_face = vec![Vec::new(); self.face_count()];
-        for (triangle, face) in m.triangle_indices().iter().zip(&m.tri_face) {
-            if let Some(triangles) = of_face.get_mut(*face as usize) {
-                triangles.push(*triangle);
-            }
-        }
-        let centre = |triangles: &Vec<[u32; 3]>| cad_geom::mass::faceted_area_properties(&m.positions, triangles, || false);
-        Ok(of_face.iter().map(|triangles| centre(triangles).map_or(Vec3::ZERO, |(_, centre, _)| centre)).collect())
+        let centres = cad_geom::mass::mesh_face_centres(&m, self.face_count());
+        Ok(centres.into_iter().map(|centre| centre.unwrap_or(Vec3::ZERO)).collect())
+    }
+
+    /// Where builds before #34711 had each face's centre, in face order, for the joint origins they
+    /// saved (#39653): on the export mesh at chord `tol`, its flat faces meshed from their boundary
+    /// alone. Its edges have the points the display mesh of 0.69.0 gave them; the display mesh of
+    /// today ([`Body::mesh_face_centres`]) has more along a thin plate's rim (#33085). For where a
+    /// face is, ask [`Body::faces`]. `None` for a face without triangles.
+    ///
+    /// # Errors
+    /// Where a face can't be meshed, or the evaluation is stopped.
+    pub fn saved_joint_face_centres(&self, tol: f64) -> Result<Vec<Option<Vec3>>> {
+        let faces = FaceModes { planar: PlanarFaces::Compact, curved: CurvedFaces::Chord };
+        let (mesh, _) = self.export_mesh_with(&MeshSpec::chord(tol), faces)?;
+        Ok(cad_geom::mass::mesh_face_centres(&mesh, self.face_count()))
     }
 
     /// Index of the edge closest to `p` (by polyline distance).
@@ -5647,6 +5665,59 @@ impl Body {
             Err(solidcore_ops::Error::Unsupported(why)) => Err(KernelError::Invalid(format!("the face has no side that faces out: {why}"))),
             Err(e) => Err(KernelError::Failed(format!("face normal: {e}"))),
         }
+    }
+
+    /// Outward unit normals of faces at points, in `queries`'s order, under one lock and one
+    /// rollback snapshot of the body ([`solidcore_ops::Body::face_normals_at_points`]).
+    ///
+    /// A query that is off its face, out of range, non-finite, or has no defined outward normal
+    /// (a pole, apex, or material on both sides) yields `None` without aborting the batch.
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Stopped`] when cancelled or out of fuel; [`KernelError::Failed`] for a
+    /// kernel failure.
+    pub fn face_normals_at(&self, queries: &[(usize, Vec3)]) -> Result<Vec<Option<Vec3>>> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if matches!(self.record, RecordCell::Held(_)) {
+            let mut out = Vec::with_capacity(queries.len());
+            for &(face_index, point) in queries {
+                match self.face_normal_at(face_index, point) {
+                    Ok(normal) => out.push(normal),
+                    Err(e @ KernelError::Stopped(_)) => return Err(e),
+                    Err(_) => out.push(None),
+                }
+            }
+            return Ok(out);
+        }
+        let form = match self.ops_body_result("face normals", || KernelError::Invalid("face normals need an exact body".into())) {
+            Ok(form) => form,
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
+            Err(_) => return Ok(vec![None; queries.len()]),
+        };
+        let (body, order) = &*form;
+        let face_count = self.face_count();
+        let mut valid_indices = Vec::with_capacity(queries.len());
+        let mut ops_queries = Vec::with_capacity(queries.len());
+        for (i, &(face_index, point)) in queries.iter().enumerate() {
+            if face_index < face_count && point.x.is_finite() && point.y.is_finite() && point.z.is_finite() {
+                valid_indices.push(i);
+                ops_queries.push((face_index, [point.x, point.y, point.z]));
+            }
+        }
+        if ops_queries.is_empty() {
+            return Ok(vec![None; queries.len()]);
+        }
+        let normals = body.face_normals_at_points(order, &ops_queries).map_err(|e| ops_failure("face normals", e))?;
+        let mut out = vec![None; queries.len()];
+        for (slot, normal) in valid_indices.into_iter().zip(normals) {
+            if let Some(target) = out.get_mut(slot) {
+                *target = normal.map(|n| Vec3::from(n.value));
+            }
+        }
+        Ok(out)
     }
 
     /// The principal curvatures `[k1, k2]` (`k1 >= k2`, 1/mm) of face `face_index` at `point`, a
@@ -7557,6 +7628,20 @@ fn straight(s: solidcore_ops::measure::Straight) -> crate::Straight {
         S::Unproved { face } => Straight::Unproved { face },
         S::Undecided => Straight::Undecided,
     }
+}
+
+/// Distance to the nearest solid along a ray, zero when already in contact.
+///
+/// # Errors
+/// A solid refused the classification or the ray query.
+pub fn first_support_distance<'a>(solids: impl IntoIterator<Item = &'a Body>, origin: Vec3, direction: Vec3) -> Result<Option<f64>> {
+    solidcore_ops::measure::first_support_distance(
+        solids,
+        origin,
+        direction,
+        |body, point| body.classify_point(point).map(|class| class == PointClass::Outside),
+        |body, at, along| body.face_hits_by_ray(at, along).map(|hits| hits.into_iter().map(|hit| hit.distance)),
+    )
 }
 
 /// Whether a run supported just inside a curve leaves the part at its tip.
