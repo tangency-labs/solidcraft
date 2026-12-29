@@ -909,7 +909,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::ui_kit::row(ui, "ui.direction", |ui| {
                         let segments = crate::ui_kit::Segments {
                             targets: &["sketch_palette:project_surface:along_sketch", "sketch_palette:project_surface:along_curves"],
-                            enabled: &[!no_plane, true],
+                            // (only then: a list here keeps a narrow panel from showing the choice as a dropdown)
+                            enabled: if no_plane { &[false, true] } else { &[] },
                             small: true,
                             // Each label as wide as its text, so neither is cut short.
                             proportional: true,
