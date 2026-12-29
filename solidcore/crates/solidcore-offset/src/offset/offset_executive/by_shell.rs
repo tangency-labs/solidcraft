@@ -15,6 +15,11 @@
 //! outer shell's inset and the cavity's, and the cavity's own walls were not in the result, so
 //! the cavity came back full of material.
 //!
+//! A shell with a wall outward is taken shell by shell for the same reason (solidcraft#33622):
+//! the executive's merged offset kept every finite region and deleted the shrunk cavity's walls
+//! before `shell_difference`, so each sealed void came back filled solid instead of hollowed by
+//! the wall thickness grown inward into the void.
+//!
 //! A hollow that touches the outside at a point is a cavity too (solidcraft#38713), also in a
 //! body read from a record, which lists its walls with the outside's
 //! ([`touching_cavities_apart`]).
@@ -24,6 +29,8 @@
 //! touches go two ways, and the move of the whole body keeps the one vertex they share.
 
 use crate::boolean::api_brep::boolean;
+use crate::error::offset::OffsetFailure;
+use crate::error::{EntityRef, Reason, SolidError};
 use crate::geom::a_object::BooleanOperation;
 use crate::kernel::Kernel;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -41,11 +48,10 @@ use crate::topology::{Brep, FaceId, RegionId, VertexId};
 use crate::Result;
 
 use super::p2::{offset_brep_simple, OffsetOptions, ShellOptions};
-use crate::error::{EntityRef, SolidError};
 use crate::mass::enclosure::{volume_sign, VolumeSign};
 use crate::offset::offset_faces::OffsetFacesExecutive;
 use crate::offset::thin_features::{shell_brep_with_walls, ThickWall};
-use crate::offset::wall_room::{face_offset_room_of_proved, WallRoom};
+use crate::offset::wall_room::{face_offset_room_of_proved, shell_wall_room_of_proved, WallRoom};
 
 /// The bounded regions of `b` that are empty space.
 fn void_regions(b: &Brep) -> Result<Vec<RegionId>> {
@@ -185,26 +191,30 @@ pub fn offset_by_shell(k: &mut Kernel, b: &Brep, options: OffsetOptions) -> Resu
     Ok(Some(grown))
 }
 
-/// `b` shelled with a wall inward (`options.offset.distance` < 0) shell by shell
-/// ([module](self)), `open` its faces left open. The material that stays is what lies within
-/// the wall of a face that stays: the outer shell's solid shelled by itself, and round each
-/// cavity a skin of the wall's thickness, as far as the outer solid reaches; the cavities stay
-/// empty. `None` for a wall outward, a sheet's shell, a body without cavities or with cavities
-/// this does not take ([`cavities`]), and an open face that is a cavity's wall: those shell as
-/// before. With it, the walls the outer solid's shell left thicker than asked.
+/// `b` shelled shell by shell ([module](self)), `open` its faces left open:
+/// - **Inward (`options.offset.distance < 0`, solidcraft#32524):** the outer shell's solid shelled
+///   by itself, plus a skin of thickness `wall = -distance` grown around each cavity clipped to
+///   the outer solid, with every cavity then emptied.
+/// - **Outward (`options.offset.distance > 0`, solidcraft#33622):** the outer shell's solid
+///   shelled outward by itself, united with each cavity shelled inward by `wall = distance` (or
+///   filled solid when the cavity has no room left for a `wall`-thick inward shell).
+///
+/// `None` for a zero distance, a sheet's shell (`!options.create_offset_solid`), a body without
+/// cavities or with cavities this does not take ([`cavities`]), and an open face that is a
+/// cavity's wall: those shell as before. With it, the walls left thicker than asked.
 ///
 /// # Errors
 ///
 /// Those of the copies, the face deletion, the outer solid's shell ([`shell_brep_with_walls`]),
-/// the cavities' offsets and the booleans.
+/// the room check, the cavities' offsets/shells and the booleans.
 pub fn shell_by_shell(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
 ) -> Result<Option<(Brep, Vec<ThickWall>)>> {
-    let wall = -options.offset.distance;
-    if wall <= 0.0 || !options.create_offset_solid {
+    let distance = options.offset.distance;
+    if distance == 0.0 || !distance.is_finite() || !options.create_offset_solid {
         return Ok(None);
     }
     let parted = touching_cavities_apart(k, b)?;
@@ -241,7 +251,59 @@ pub fn shell_by_shell(
     if open_in_outer.len() != open.len() {
         return Ok(None);
     }
-    let (mut made, walls) = shell_brep_with_walls(k, &outer, options, &open_in_outer)?;
+    let (mut made, mut walls) = shell_brep_with_walls(k, &outer, options, &open_in_outer)?;
+    if distance > 0.0 {
+        let wall = distance;
+        let inward = ShellOptions {
+            offset: OffsetOptions {
+                distance: -wall,
+                ..options.offset
+            },
+            ..options
+        };
+        for i in 0..voids.len() {
+            // the cavity as a solid: every face but its walls deleted
+            let mut cavity = without_faces(k, b, |c, voids, f| {
+                Ok(!borders(c, f, voids.get(i..=i).unwrap_or_default())?)
+            })?;
+            // A wall grown outward from the solid's cavity faces grows inward into the cavity
+            // solid: try the inward shell first so a narrow valid void (down to the kernel's
+            // zone tolerance) is never skipped by the room search. Fill the cavity solid only
+            // when the inward shell proves no cavity (`ShellLeavesNoCavity`), or when it fails
+            // because the inset walls crossed past each other and the zone-tolerance sealed
+            // room check (`shell_wall_room_of_proved`, margin = zone tolerance) finds no witness.
+            let piece = match shell_brep_with_walls(k, &cavity, inward, &[]) {
+                Ok((hollow, cavity_walls)) => {
+                    walls.extend(cavity_walls);
+                    hollow
+                }
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(e)
+                    if matches!(
+                        e.failure().map(|f| &f.reason),
+                        Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { .. }))
+                    ) =>
+                {
+                    cavity
+                }
+                Err(e) => match shell_wall_room_of_proved(k, &mut cavity, &[], wall)? {
+                    WallRoom::NotShown {
+                        unproved: false, ..
+                    } => cavity,
+                    WallRoom::Room { .. }
+                    | WallRoom::NoWalls
+                    | WallRoom::NotShown { unproved: true, .. }
+                    | WallRoom::Unmeasurable { .. } => return Err(e),
+                },
+            };
+            if !faces(&piece, None)?.is_empty() {
+                made = boolean(k, made, piece, BooleanOperation::Union)?.result;
+            }
+        }
+        put_outer_shells_first(&mut made)?;
+        return Ok(Some((made, walls)));
+    }
+    let wall = -distance;
     let mut emptied = Vec::new();
     for i in 0..voids.len() {
         // the cavity as a solid: every face but its walls deleted

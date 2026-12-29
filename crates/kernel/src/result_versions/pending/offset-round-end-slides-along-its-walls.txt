@@ -1,0 +1,1 @@
+offset: Move Face and Transform Face move a half-ball end along its pin, and a slot's half-round bottom along the slot's sides, where every distance was refused (#41254)
