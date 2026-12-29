@@ -2233,6 +2233,14 @@ fn goes_when_finished(s: &Session, id: u64) -> bool {
     s.sketch_by_person == Some(id) && sketch_store::read(&s.doc, id).is_ok_and(crate::edit_start::empty_geometry)
 }
 
+/// Put the history marker back where it was before Edit Sketch rolled the timeline back to its sketch.
+pub(crate) fn restore_history_marker(s: &mut Session, marker: Option<usize>) {
+    let marker = marker.filter(|m| *m < s.doc.features.len());
+    if s.doc.marker != marker {
+        s.doc_mut().marker = marker;
+    }
+}
+
 /// Finish the model receiver even when another window has a drawing open. `fold` groups the
 /// sketch's own steps into one undo step, as Finish Sketch does. Another edit that finishes
 /// the sketch leaves them apart (#15414): one Undo then takes back one change of the sketch,
@@ -2252,10 +2260,7 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
             keep_edit_history(s, &entry, marker);
         }
         if restore {
-            let marker = marker.filter(|m| *m < s.doc.features.len());
-            if s.doc.marker != marker {
-                s.doc_mut().marker = marker;
-            }
+            restore_history_marker(s, marker);
         }
         s.selection.clear();
     } else if let Some(sketch) = id {

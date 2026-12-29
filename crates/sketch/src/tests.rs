@@ -3934,33 +3934,37 @@ fn a_plain_spline_across_a_weighted_one_that_crosses_itself_cuts_its_loop() {
     }
 }
 
-/// #34064 (review): a spline without weights has the regions it had before weighted ones had exact
-/// pieces, also beside a weighted one. The cubic above drawn without weights is 0.73.0's one region in
-/// chords, its loop: 3621.931912280 mm³ in 341 faces where that is extruded 10. The
-/// region beside it is missing, which is #41751; this test changes with that. A weighted spline in
-/// the same sketch leaves it as it is to the bit, and has its own two regions.
+/// #34064 (review), #41751: the cubic above drawn without weights bounds its loop, one piece of the
+/// curve, and the region between the crossing and the line. A weighted spline in the same sketch
+/// leaves both as they are to the bit, and has its own two regions of the same areas, its loop in
+/// two pieces as a weighted one ends apart from its start.
 #[test]
 fn a_plain_spline_that_crosses_itself_is_as_it_was_beside_a_weighted_one() {
     let ctrl = [v(0.0, 0.0), v(80.0, 40.0), v(-50.0, 40.0), v(30.0, 0.0)];
     let moved = ctrl.map(|p| p + v(200.0, 0.0));
+    let round = 3000.0 / 7.0 * (5.0f64 / 7.0).sqrt();
     let mut sk = Sketch::new();
     add_spline(&mut sk, &ctrl, 3, None);
     let alone = by_area(&sk);
-    let [plain] = &alone[..] else { panic!("{} profiles", alone.len()) };
-    assert!((plain.region.area() - 362.193191228).abs() < 1e-8, "{}", plain.region.area());
-    let chords = plain.region.outer.segs.len();
-    assert!(chords > 300, "{chords}");
-    assert!(plain.region.outer.segs.iter().all(|s| matches!(s, Seg2::Line { .. })));
+    let [beside, inside] = &alone[..] else { panic!("{} profiles", alone.len()) };
+    for (got, area, pieces) in [(beside, round - 240.0, 3), (inside, round, 1)] {
+        assert!((got.region.area() - area).abs() < 1e-6 * area, "{} against {area}", got.region.area());
+        assert_eq!(got.region.outer.segs.len(), pieces, "{area}");
+    }
 
     add_spline(&mut sk, &moved, 3, Some(spans_of(&moved, 3, 2.0)));
     let both = by_area(&sk);
-    assert_eq!(both.len(), 3);
-    let same = both.iter().find(|p| p.region.outer.segs.len() == chords).expect("the plain one's loop");
-    assert_eq!(format!("{:?}", same.region), format!("{:?}", plain.region));
-    assert_eq!(same.outer_curves, plain.outer_curves);
-    let round = 3000.0 / 7.0 * (5.0f64 / 7.0).sqrt();
-    for want in [round - 240.0, round] {
-        assert!(both.iter().any(|p| (p.region.area() - want).abs() < 1e-6 * want), "{want}");
+    assert_eq!(both.len(), 4);
+    let near = |p: &&Profile| p.region.outer.segs.iter().all(|s| s.start().x < 100.0);
+    let (plain, weighted): (Vec<&Profile>, Vec<&Profile>) = both.iter().partition(near);
+    assert_eq!(plain.len(), 2);
+    for (now, was) in plain.iter().zip(&alone) {
+        assert_eq!(format!("{:?}", now.region), format!("{:?}", was.region));
+        assert_eq!(now.outer_curves, was.outer_curves);
+    }
+    for (got, area, pieces) in [(weighted[0], round - 240.0, 3), (weighted[1], round, 2)] {
+        assert!((got.region.area() - area).abs() < 1e-6 * area, "{} against {area}", got.region.area());
+        assert_eq!(got.region.outer.segs.len(), pieces, "{area}");
     }
 }
 

@@ -271,8 +271,7 @@ fn a_weighted_profile_made_now_in_a_saved_design_is_exact() {
 
 /// `plain-splines-through-themselves-0.73.0.sc`, saved by the 0.73.0 release CLI: designs on splines
 /// without weights that cross themselves, pass their own end or only close on themselves in one
-/// span. 0.73.0 loses or joins some of their regions (#41751), and these features stand on
-/// that:
+/// span. 0.73.0 lost or joined some of their regions (#41751), and these features stand on that:
 /// - Lofted through its end, Coil: the closed quartic through its own end at t = 0.3, one profile
 ///   there, lofted to a circle and coiled a quarter turn;
 /// - Lofted crossing: an open cubic that crosses itself, closed by a line, one profile there;
@@ -284,9 +283,12 @@ fn a_weighted_profile_made_now_in_a_saved_design_is_exact() {
 /// - Plate, Edge: a drop as the hole of a plate whose side its tip touches, and one beside a
 ///   rectangle whose side its tip touches, which 0.73.0 leaves out.
 ///
-/// Weighted splines alone are read in a new way, so every body stays, and nothing is said.
+/// Now such a curve bounds each of its regions (#41751), so some of these come out differently, or
+/// are refused as a sketch of two regions. All are shown as saved, and the check on opening keeps
+/// each body it was saved with and says so. Undo shows them rebuilt, the drop in one or two walls
+/// over the cubic's own area: 0.15 · |(60, 50) × (60, 0)| = 450.
 #[test]
-fn plain_splines_through_themselves_saved_by_0_73_0_stay() {
+fn plain_splines_through_themselves_saved_by_0_73_0_are_kept() {
     let saved = [
         ("Lofted through its end", 3, 5338.582067189067),
         ("Lofted crossing", 341, 8318.98403051754),
@@ -299,27 +301,24 @@ fn plain_splines_through_themselves_saved_by_0_73_0_stay() {
         ("Plate", 7, 59500.0),
         ("Edge", 6, 8000.0),
     ];
-    let is_saved = |s: &mut Session, when: &str| {
-        let said: Vec<_> =
-            s.model.results.iter().filter_map(|r| r.error.as_ref().or(r.warning.as_ref()).map(|e| format!("{}: {e}", r.name))).collect();
-        assert!(said.is_empty(), "{when}: {said:?}");
-        let m = run(s, "inspect.measure", json!({}));
-        let bodies = m["bodies"].as_array().unwrap();
-        assert_eq!(bodies.len(), saved.len(), "{when}: {m}");
+    // Whether the design has all the bodies it was saved with, whatever a kept one is called.
+    let has_saved = |s: &mut Session, when: &str| {
+        let got = faces_and_volumes(s);
         for (name, faces, volume) in saved {
-            let b = bodies.iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{when}: no {name}"));
-            let got = b["volume_mm3"].as_f64().unwrap();
-            assert!(b["faces"] == faces && rel(got, volume) < 1e-9, "{when}: {name}: {b}");
+            assert!(got.iter().any(|(f, v)| *f == faces && rel(*v, volume) < 1e-9), "{when}: no {name}: {got:?}");
         }
+        got.len()
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plain-splines-through-themselves-0.73.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    is_saved(&mut s, "shown at first");
-    let said = s.settle_recheck(true);
-    assert!(said.is_empty() && !s.is_dirty(), "nothing came out differently: {said:?}");
-    run(&mut s, "timeline.compute_all", json!({}));
-    is_saved(&mut s, "computed again");
+    assert_eq!(has_saved(&mut s, "shown at first"), saved.len());
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Drop came out differently"), "{said}");
+    has_saved(&mut s, "after the check");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = faces_and_volumes(&mut s);
+    assert!(rebuilt.iter().any(|(faces, volume)| (3..=4).contains(faces) && rel(*volume, 4500.0) < 1e-6), "{rebuilt:?}");
 }
 
 /// Draws a sketch of these splines, one span each of its control points, with weights `2ⁱ`, which draw
