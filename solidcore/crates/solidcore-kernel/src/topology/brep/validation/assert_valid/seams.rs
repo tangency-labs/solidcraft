@@ -81,9 +81,10 @@ pub(super) fn is_inner_shell_of(
     b: &mut Brep,
     inner: ShellId,
     outer: ShellId,
+    rays: &mut crate::topology::shell::NestingRays,
 ) -> Result<bool> {
     use crate::topology::shell;
-    shell::is_inner_shell_of(k, b, inner, Some(outer)).map(|r| r == shell::SM_TRUE)
+    shell::is_inner_shell_of_kept(k, b, inner, Some(outer), rays).map(|r| r == shell::SM_TRUE)
 }
 
 /// `sm_AssertTestFace37(this)` (`== TRUE`): the face's inner loops nest inside the
