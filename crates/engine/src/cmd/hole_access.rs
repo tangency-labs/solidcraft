@@ -136,7 +136,7 @@ enum Shape {
     /// Round, with a drill point this long at its lower end (0: flat).
     Round { section: Section, point: f64 },
     /// A body of the design where it stands with the tool at its deepest.
-    Placed(Body),
+    Placed(Box<Body>),
 }
 
 struct Part {
@@ -162,7 +162,7 @@ impl Part {
             }
             Shape::Placed(body) => {
                 let raised = |body: &Body, by: f64| solidcraft_kernel::transform(body, axis.up * by, Vec3::ZERO, Vec3::Z, 0.0);
-                let at = if (end - travel.end).abs() > 0.0 { raised(body, end - travel.end)? } else { body.clone() };
+                let at = if (end - travel.end).abs() > 0.0 { raised(body, end - travel.end)? } else { Body::clone(body) };
                 if travel.end - travel.start <= 0.0 {
                     return Ok(at);
                 }
@@ -446,7 +446,7 @@ fn placed_tool(s: &Session, scene: &Scene<'_>, t: &ToolBodiesParam, axis: Axis) 
                 let [low, _] = solidcraft_kernel::levels_along_direction(&b.body, axis.start, axis.up).map_err(|e| kernel("the cutter's tip", &e))?;
                 tip = tip.min(low);
             }
-            parts.push(Part { role, index: None, body: Some(name), shape: Shape::Placed(b.body.clone()) });
+            parts.push(Part { role, index: None, body: Some(name), shape: Shape::Placed(Box::new(b.body.clone())) });
         }
     }
     if !tip.is_finite() {

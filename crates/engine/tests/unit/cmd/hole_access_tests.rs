@@ -511,6 +511,29 @@ fn a_mesh_or_a_surface_counts_only_where_the_tool_can_reach_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A pair that can't be worked out is named with its reason, and the rest of the answer stands.
+/// The kernel doesn't sweep a coil, so a coiled holder can't be checked against the rib; the 16 mm
+/// shank under it, 6 mm above the tip, still meets the rib's top 9 mm above the hole.
+#[test]
+fn a_part_of_the_tool_that_cannot_be_swept_leaves_the_rest_of_the_answer() {
+    let mut s = clamped();
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 6, "operation": "new", "body_name": "Drill"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 6], "radius": 8, "height": 6, "operation": "new", "body_name": "Neck"}));
+    let coil =
+        json!({"base": [0, 0, 12], "diameter": 16, "revolutions": 3, "height": 12, "section_size": 2, "operation": "new", "body_name": "Spring"});
+    run(&mut s, "solid.coil", coil);
+    let bodies = json!({"cutter": "Drill", "shank": "Neck", "holder": "Spring"});
+    let r = run(&mut s, CMD, json!({"feature": "Bore", "tool_bodies": bodies, "sequence": ["Clamp"]}));
+    assert_eq!((&r["clear"], r["collisions"].as_array().map(Vec::len)), (&json!(false), Some(1)), "{r}");
+    assert_eq!((&r["collisions"][0]["body"], &r["collisions"][0]["tool_body"]), (&json!("Rib"), &json!("Neck")), "{r}");
+    near("the shank", &r["collisions"][0]["depth_mm"], -9.0, 1e-3);
+    let left: Vec<_> = r["unchecked"].as_array().into_iter().flatten().map(|u| (&u["body"], &u["section"], &u["tool_body"])).collect();
+    assert_eq!(left, [(&json!("Rib"), &json!("holder"), &json!("Spring"))], "{r}");
+    assert!(r["unchecked"][0]["reason"].as_str().is_some_and(|why| why.contains("could not be worked out")), "{r}");
+    // Before the clamp goes in, the coil has nothing near it to be checked against.
+    assert_eq!((&r["sequence"][0]["clear"], &r["sequence"][1]["clear"]), (&json!(true), &json!(false)), "{r}");
+}
+
 /// Only stopping the call ends it: then there is no answer at all, not one with gaps.
 #[test]
 fn a_stopped_call_gives_no_answer() {
