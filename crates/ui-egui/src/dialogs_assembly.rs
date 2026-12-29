@@ -1161,14 +1161,10 @@ pub(crate) fn joint_window_open(app: &SolveApp) -> bool {
 /// under the pointer, or beside the parts to show everything again (#40808). False when no such
 /// window is open, or when a right-click confirms the dialog's input instead (Preferences).
 pub(crate) fn open_part_menu(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
-    use crate::viewport::Hit;
     if app.preferences.right_click_confirms || !joint_window_open(app) {
         return false;
     }
-    let body = crate::viewport::pick(app, proj, at).into_iter().find_map(|hit| match hit {
-        Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. } | Hit::CutFace { body, .. } if !body.is_empty() => Some(body),
-        _ => None,
-    });
+    let body = crate::viewport::body_under(app, proj, at);
     crate::context_menu::open_for(app, at, crate::context_menu::Target::JointPart { body });
     true
 }
