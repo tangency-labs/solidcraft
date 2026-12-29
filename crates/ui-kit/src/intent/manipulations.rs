@@ -496,7 +496,7 @@ impl Mark {
                         let clearance = dir * ((arrow.width + guide.width) * 0.5 + 2.0 * visible_width(arrow.casing));
                         let from = *end + clearance;
                         let to = back - clearance;
-                        if (to - from).dot(dir) > 0.0 {
+                        if cad_geom::vector::dot(components(to - from), components(dir)) > 0.0 {
                             round_guide(p, [from, to], guide, arrow.casing, t.space_2 * scale, t.space_3 * scale);
                         }
                     }
