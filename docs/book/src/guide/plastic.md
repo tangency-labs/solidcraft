@@ -44,6 +44,9 @@ The rim must be a plain ring, with no hole through it. A screw hole in the top o
 Lip refuse the rim ("the face must have an outer and one inner loop"), so add the lip or groove
 before such holes.
 
+The rim's edges can be lines, arcs, ellipses or splines, and the rim can be sloped, as on a tube cut
+at an angle. The band always stands square to the rim's own plane.
+
 ### Sizing
 
 - **Type** is **Lip**, a raised band, or **Groove**, a band cut into the rim.

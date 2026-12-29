@@ -6088,15 +6088,25 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
             };
             // A lip: the band raised from the rim's own faces, its walls continuing the walls below.
             if !*groove {
-                let b = solidcraft_feature_plastic::lip::raise_band(&mb.body, face.0, w, h, *outside)?;
-                let slot = st.bodies.iter_mut().find(|x| x.name == target).ok_or_else(|| DocError::Invalid("body".into()))?;
-                *slot = ModelBody::traced_new(target.clone(), Traced::step(b, &[&mb.traced()]), slot.feature);
-                return Ok(());
+                match solidcraft_feature_plastic::lip::raise_band(&mb.body, face.0, w, h, *outside) {
+                    Ok(b) => {
+                        let slot = st.bodies.iter_mut().find(|x| x.name == target).ok_or_else(|| DocError::Invalid("body".into()))?;
+                        *slot = ModelBody::traced_new(target.clone(), Traced::step(b, &[&mb.traced()]), slot.feature);
+                        return Ok(());
+                    }
+                    // Along an ellipse or a spline, as a tube cut at a slope has: a body joined on.
+                    Err(kernel::KernelError::Lip(kernel::LipRefusal::RimCurve(_))) => {
+                        let band = solidcraft_feature_plastic::lip::rim_band_solid(&mb.body, face.0, w, h, *outside)?;
+                        let tool = band.into_iter().map(|b| crate::lineage::part_tool(b, "lip")).collect();
+                        return apply_traced(doc, st, f, tool, Operation::Join, std::slice::from_ref(&target));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
             // A groove: the band along the chosen edge, inside the rim face, its gap included,
             // cut down from the face.
-            let (plane, band) = solidcraft_feature_plastic::lip::rim_band(&mb.body, face.0, w + g, 0.0, *outside)?;
-            let tool = kernel::extrude(&plane, &[band], -(h + g), 0.0)?.into_iter().map(|b| crate::lineage::part_tool(b, "groove")).collect();
+            let band = solidcraft_feature_plastic::lip::rim_band_solid(&mb.body, face.0, w + g, -(h + g), *outside)?;
+            let tool = band.into_iter().map(|b| crate::lineage::part_tool(b, "groove")).collect();
             apply_traced(doc, st, f, tool, Operation::Cut, std::slice::from_ref(&target))
         }
         FeatureKind::SnapFit { position, direction, hook, length, thickness, width, catch_depth, catch_length, base_height, new_body, body } => {

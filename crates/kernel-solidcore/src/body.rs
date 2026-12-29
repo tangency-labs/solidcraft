@@ -5310,13 +5310,18 @@ impl Body {
                             curve.point(interval[1]).ok_or_else(|| KernelError::Invalid("rim edge".into()))?,
                         )
                     }
-                    brep::Curve::Ellipse { .. } => return Err(solidcraft_kernel_api::LipRefusal::RimCurve("an ellipse").into()),
-                    brep::Curve::Polyline { .. } => return Err(solidcraft_kernel_api::LipRefusal::RimCurve("a polyline").into()),
-                    brep::Curve::Spline { .. } | brep::Curve::RationalSpline { .. } => {
-                        return Err(solidcraft_kernel_api::LipRefusal::RimCurve("a spline").into());
-                    }
-                    brep::Curve::SurfaceIntersection { .. } => {
-                        return Err(solidcraft_kernel_api::LipRefusal::RimCurve("a curve where two surfaces meet").into());
+                    // Any other curve as the pieces it is in the plane, read exactly.
+                    other => {
+                        let refused = || match other {
+                            brep::Curve::Ellipse { .. } => "an ellipse",
+                            brep::Curve::Polyline { .. } => "a polyline",
+                            brep::Curve::SurfaceIntersection { .. } => "a curve where two surfaces meet",
+                            _ => "a spline",
+                        };
+                        let pieces = rim_pieces(other, interval, plane, self.record.tolerance)
+                            .ok_or_else(|| KernelError::from(solidcraft_kernel_api::LipRefusal::RimCurve(refused())))?;
+                        curves.extend(pieces.into_iter().map(BoundaryCurve::Piece));
+                        continue;
                     }
                 };
                 curves.push(curve);
@@ -7698,6 +7703,17 @@ fn section_nearest(n: solidcore_ops::section_nearest::SectionNearest) -> Section
         Ops::OffSection => SectionNearest::OffSection,
         Ops::Unsettled => SectionNearest::Unsettled,
     }
+}
+
+/// The rim edge `curve`, run over `interval` in its own parameter (from its first value to its
+/// second), as the pieces it is in `plane` ([`crate::prism_curve::projected`]). `None` where it
+/// isn't read exactly there.
+fn rim_pieces(curve: &brep::Curve, interval: [f64; 2], plane: &solidcore_record::Plane, tolerance: f64) -> Option<Vec<solidcore_record::Seg2>> {
+    let exact = solidcore_ops::eval_curve::ExactCurve::read(curve).ok()?;
+    let [from, to] = interval;
+    let run =
+        crate::prism_curve::Run { curve, interval: [from.min(to), from.max(to)], forward: from <= to, ends: [exact.point(from)?, exact.point(to)?] };
+    crate::prism_curve::projected(&run, plane, tolerance, &mut 2_000_000)
 }
 
 /// Whether solidcore's error `e` is work that was stopped (cancelled, or out of fuel) rather than
