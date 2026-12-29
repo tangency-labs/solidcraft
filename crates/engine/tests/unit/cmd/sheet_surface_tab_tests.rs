@@ -602,8 +602,12 @@ fn an_edge_flange_on_a_tab_tip_stays_on_the_tab_when_the_tab_moves() {
     run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100, 200, 2]], "height": 60}));
     let b = bbox(&mut s);
     let (y0, top) = (b["max"][1].as_f64().unwrap_or(f64::NAN), b["max"][2].as_f64().unwrap_or(f64::NAN));
-    // 30 mm wide, 15 mm long on the wall's outer face over its free edge (issue #40861).
-    face_rectangle(&mut s, "Tab", [100.0, y0, top - 7.5], [85.0, y0, top], [115.0, y0, top + 15.0]);
+    // 30 mm wide, 15 mm past the wall's free edge, in the plane of its outer face (issue #40861). Drawn on
+    // the face itself, the sketch would hold the face's outline too, which cannot be moved.
+    let outer = json!({"origin": [0, y0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": outer, "name": "Tab"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [85.0, top - 5.0], "p1": [115.0, top + 15.0]}));
+    run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sheet.tab", json!({"sketch": "Tab"}));
     run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100.0, y0, top + 15.0]], "height": 15}));
     let before = volume(&mut s);
