@@ -9,6 +9,8 @@
 //! dialogs.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
+// The options of the export tool are one `json!`, and it takes a few steps of the compiler for each.
+#![recursion_limit = "256"]
 
 mod backend;
 mod batch_report;
