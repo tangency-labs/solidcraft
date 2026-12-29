@@ -122,7 +122,9 @@
 //!   eliminated onto the unknowns they share, at most 4000 shared scalar coordinates). A
 //!   fill that then still misses the angle tolerance or a point, or folds, is refused; one that
 //!   misses only an order above G1 is the closest the finest space holds, its jumps reported
-//!   ([`Achieved::jumps`]).
+//!   ([`Achieved::jumps`]). Bilinear patches about a centre are seldom smooth across the spokes,
+//!   but often within the tolerance on a fine enough space: where the finest isn't, they are
+//!   filled again at degree two.
 //! - **A crown** fills the middle out along the normals, on control points clear of the rows the
 //!   conditions hold, so the loop and the conditions across it do not move.
 //!
@@ -130,6 +132,7 @@
 //! Input is hostile: sizes are capped and every evaluation checked; nothing here panics.
 
 use crate::bspline::{HPoint, MAX_SPLINE_DEGREE, NurbsSurface, SplineError, SplineResult, check_knots, invalid, segment};
+use crate::compare::Stop;
 use crate::fill_general::Across;
 use crate::fill_solve::Normal;
 use crate::linkage::MAX_CONTINUITY;
@@ -266,6 +269,9 @@ pub struct IsoSpec<'a> {
     pub corner_turn: f64,
     /// Points the fill passes through.
     pub points: &'a [Vec3],
+    /// The patches' least degree; the edges, the continuity and the points may ask a higher one.
+    /// At 1, patches on lines stay bilinear on every loop where halving their spans joins them.
+    pub least_degree: usize,
 }
 
 /// What a side of a patch is, running the patch's loop counter-clockwise in (u, v) from `uv[0]`
@@ -1713,6 +1719,17 @@ pub fn iso_fill(
     across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
     spec: &IsoSpec,
 ) -> SplineResult<IsoFill> {
+    iso_fill_until(edges, across, spec, &|| false)?.ok_or_else(|| SplineError::Invalid("the fill was stopped".into()))
+}
+
+/// Like [`iso_fill`], stopping early and returning `None` once `stop()` turns true (and stays so): it
+/// is asked before and after each space's solve, and between the rounds of one.
+pub fn iso_fill_until(
+    edges: &[IsoEdge],
+    across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
+    spec: &IsoSpec,
+    stop: Stop,
+) -> SplineResult<Option<IsoFill>> {
     let n = edges.len();
     if !(1..=MAX_ISO_EDGES).contains(&n) {
         return Err(SplineError::Unsupported(format!("a patch on a loop of {n} edges (one to {MAX_ISO_EDGES})")));
@@ -1770,7 +1787,7 @@ pub fn iso_fill(
     // are constrained tangent below. A tangent-continuous piecewise-linear field is
     // still globally bilinear, so it cannot follow any off-surface guide. Quadratics
     // allow a smooth interior without changing the exact boundary rows.
-    let degree = (order + 1).max(if spec.points.is_empty() { 1 } else { 2 }).min(MAX_SPLINE_DEGREE);
+    let degree = (order + 1).max(if spec.points.is_empty() { 1 } else { 2 }).max(spec.least_degree).min(MAX_SPLINE_DEGREE);
     if !(spec.corner_turn.is_finite() && spec.corner_turn >= 0.0) {
         return invalid("the corner turn must be a finite angle");
     }
@@ -1788,10 +1805,13 @@ pub fn iso_fill(
     // The fill, its spaces refined until it holds what it must; `align` as in [`Quilt::laid`],
     // `heavier` as in [`solve`]: above one, the spaces are not refined.
     let only_folds = std::cell::Cell::new(false);
-    let mut attempt = |align: bool, heavier: f64| -> SplineResult<IsoFill> {
+    let mut attempt = |align: bool, heavier: f64| -> SplineResult<Option<IsoFill>> {
         let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         let mut spans = [1usize; 2];
         loop {
+            if stop() {
+                return Ok(None);
+            }
             let quilt = Quilt::laid(edges, &sides, !cornered, &extra, degree, align, spec.angle_tol, &leaves)?;
             if align && quilt.maps.iter().all(Vec::is_empty) {
                 return invalid("no near breaks to make one");
@@ -1816,7 +1836,10 @@ pub fn iso_fill(
                 halve(&mut extra, &mut spans, &spaces, cramped, shared);
                 continue;
             }
-            let (quilt, report, along) = solve(quilt, &stations, spec, heavier)?;
+            let (quilt, report, along) = solve(quilt, &stations, spec, heavier, stop)?;
+            if stop() {
+                return Ok(None);
+            }
             let folded = quilt.patches.iter().any(folds);
             let mut wanted = along.missing(order, size, spec.angle_tol);
             if folded || report.point_deviation > spec.tol {
@@ -1839,7 +1862,7 @@ pub fn iso_fill(
                     }
                     report
                 };
-                return finished(quilt, report);
+                return finished(quilt, report).map(Some);
             }
             if !refine || heavier > 1.0 {
                 only_folds.set(folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol));
@@ -1873,6 +1896,11 @@ pub fn iso_fill(
     let [heavier, _] = HEAVIER_FAIRING;
     if folds_only && let Ok(made) = attempt(false, heavier) {
         return Ok(made);
+    }
+    // No space is fine enough for bilinear patches about a centre: quadratic ones can be smooth
+    // across the spokes on a coarse one.
+    if degree == 1 && edges.iter().all(|e| e.degree == 1) && cornered && sides.len() > 4 {
+        return iso_fill_until(edges, across, &IsoSpec { least_degree: 2, ..*spec }, stop);
     }
     Err(first)
 }
@@ -2052,8 +2080,9 @@ fn stations(
 }
 
 /// The fill's free control points by least squares (module docs), the fairing
-/// `heavier` times its least weight (more where that is singular), and what they achieve.
-fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -> SplineResult<(Quilt, Achieved, Along)> {
+/// `heavier` times its least weight (more where that is singular), and what they achieve. Once
+/// `stop()` turns true no further round is made.
+fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64, stop: Stop) -> SplineResult<(Quilt, Achieved, Along)> {
     if quilt.unknowns == 0 {
         let located = spec.points.iter().map(|point| nearest(&quilt, *point)).collect::<Vec<_>>();
         let count = quilt.patches.iter().map(|patch| station_count(&patch.spaces[0])).max().unwrap_or(0);
@@ -2085,6 +2114,9 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -
     // the origin is the one near it moved (see [`least_squares`]).
     let origin = quilt.patches.first().and_then(|p| p.net.first()).copied().unwrap_or(Vec3::ZERO);
     for round in 0..rounds {
+        if round > 0 && stop() {
+            break;
+        }
         let mut rows: Vec<Row> = smooth.clone();
         for s in stations {
             let Some(patch) = quilt.patches.get(s.patch) else { continue };
