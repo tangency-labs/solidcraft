@@ -16302,16 +16302,16 @@ mod ui_scale_regression_tests {
         let mut h = crate::scenario::Harness::new();
         let options = |h: &crate::scenario::Harness| {
             let options = h.ctx.global_style().visuals.text_options;
-            (options.glyph_smoothing, options.subpixel_binning, options.font_hinting)
+            (options.subpixel_binning, options.font_hinting)
         };
         h.frames(2);
-        assert_eq!(options(&h), (true, true, true), "smooth to start with, as egui draws text");
+        assert_eq!(options(&h), (true, true), "smooth to start with, as egui draws text");
         h.call("ui.prefs", json!({"text_smoothing": false}));
         h.frames(2);
-        assert_eq!(options(&h), (false, false, true));
+        assert_eq!(options(&h), (false, true));
         h.call("ui.prefs", json!({"theme": "light"}));
         h.frames(2);
-        assert_eq!(options(&h), (false, false, true), "a new theme keeps it");
+        assert_eq!(options(&h), (false, true), "a new theme keeps it");
 
         let saved = h.app.prefs();
         h.app.load_prefs(&saved);
@@ -16321,7 +16321,7 @@ mod ui_scale_regression_tests {
         super::reveal_preference(&mut h, "prefs:text_smoothing");
         h.call("ui.prefs", json!({"button": "defaults"}));
         h.frames(2);
-        assert_eq!(options(&h), (true, true, true));
+        assert_eq!(options(&h), (true, true));
     }
 }
 

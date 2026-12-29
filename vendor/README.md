@@ -100,10 +100,6 @@ SolidCraft changes to egui and eframe:
   frame. The motion is still delivered with the next frame. Test:
   `pointer_motion_repaints_unless_asked_not_to` (egui). The hooks that process a winit event
   without painting are our own runner's (`crates/window-gpu`, `App::repaint_on_window_event`).
-- `crates/epaint/src/text/mod.rs`, `crates/epaint/src/text/glyph_atlas.rs`,
-  `crates/egui/src/style/visuals.rs`: `TextOptions::glyph_smoothing` (default true). Off, a
-  letter's pixels are drawn whole or not at all, for Preferences' text without smoothing (#2648);
-  egui has no such option. Test: `glyphs_without_smoothing_have_hard_edges` (epaint).
 - `crates/egui/src/context.rs`, `crates/egui/src/lib.rs`: `Context::widget_hits_at(pos)`, the
   hit test the next pass would start with, run between passes against the last pass's widgets
   (`begin_pass` and it share `prev_pass_hits`); `WidgetHits` is exported for it. Test:

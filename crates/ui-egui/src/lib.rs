@@ -460,6 +460,7 @@ pub mod semantic_content;
 pub mod settings_profiles;
 #[cfg(test)]
 mod settings_profiles_tests;
+mod sharp_text;
 pub mod sheet_rule_library;
 pub(crate) mod sheet_views;
 pub mod shell;
@@ -7260,16 +7261,7 @@ impl SolveApp {
             solidcraft_theme::apply(ctx);
             self.styled = true;
         }
-        // After the theme, whose visuals start from egui's smooth text. Letters without smoothing
-        // also start on whole pixels, or the same letter would look different from place to place.
-        let smooth = self.preferences.text_smoothing;
-        if ctx.global_style().visuals.text_options.glyph_smoothing != smooth {
-            ctx.global_style_mut(|style| {
-                style.visuals.text_options.glyph_smoothing = smooth;
-                style.visuals.text_options.subpixel_binning = smooth;
-            });
-            ctx.request_repaint();
-        }
+        crate::sharp_text::apply(ctx, !self.preferences.text_smoothing);
     }
 
     /// The preferences that set how the window looks (zoom, theme, colour vision), for the

@@ -303,11 +303,7 @@ impl GlyphAtlas {
         } = self;
         let allocation = *outline_glyphs.entry(key).or_insert_with(|| {
             face.rasterize_glyph(metrics, glyph_id, bin)
-                .and_then(|mut bitmap| {
-                    // SolidCraft: glyphs without smoothed edges.
-                    if !atlas.options().glyph_smoothing && !bitmap.is_color {
-                        Self::harden_edges(&mut bitmap);
-                    }
+                .and_then(|bitmap| {
                     let transfer = Self::transfer_function(atlas, bitmap.is_color);
                     let mut uv_rect =
                         Self::allocate_bitmap(atlas, &bitmap, metrics.pixels_per_point, transfer)?;
@@ -375,20 +371,6 @@ impl GlyphAtlas {
             FontColorTransferFunction::Off
         } else {
             atlas.options().color_transfer_function
-        }
-    }
-
-    /// SolidCraft: draw each pixel of a white coverage glyph whole or not at all.
-    ///
-    /// The limit is a little below half, so that thin strokes that fall between two pixels stay.
-    fn harden_edges(bitmap: &mut GlyphBitmap) {
-        const LIMIT: u8 = 115;
-        for pixel in bitmap.image.pixels_mut() {
-            *pixel = if pixel.a() < LIMIT {
-                ecolor::Color32::TRANSPARENT
-            } else {
-                ecolor::Color32::WHITE
-            };
         }
     }
 

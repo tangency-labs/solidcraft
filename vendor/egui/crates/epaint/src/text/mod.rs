@@ -68,15 +68,6 @@ pub struct TextOptions {
     ///
     /// Default: `true`.
     pub subpixel_binning: bool,
-
-    /// SolidCraft: whether the edges of outline glyphs are smoothed (anti-aliased).
-    ///
-    /// Off, each pixel of a glyph is drawn whole or not at all. This looks best with
-    /// [`Self::subpixel_binning`] off too, so that a letter looks the same everywhere. Color glyphs
-    /// (emojis), glyphs from a [`GlyphRasterizer`] and everything that isn't text stay smooth.
-    ///
-    /// Default: `true`.
-    pub glyph_smoothing: bool,
 }
 
 impl Default for TextOptions {
@@ -86,7 +77,6 @@ impl Default for TextOptions {
             color_transfer_function: crate::FontColorTransferFunction::default(),
             font_hinting: true,
             subpixel_binning: true,
-            glyph_smoothing: true, // SolidCraft
         }
     }
 }
