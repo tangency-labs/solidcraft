@@ -441,6 +441,41 @@ fn an_opened_plate_round_a_boss_with_a_rounded_foot_is_clear() {
     }
 }
 
+/// The block with a rounded edge beside its opened top, with a sealed hollow in it, a ball of
+/// radius `b`. The block's own walls are as without the hollow, and the hollow takes a wall too:
+/// the ball of radius `b + i` less the one of `b - o`, for walls grown `o` out and `i` in. The
+/// hollow was filled where the wall beside the round is the kernel's to make, until #33688.
+///
+/// The block is `l` by `w` by `h` with a round of radius `r` along one top edge. A corner less its
+/// round of radius `a` has an area of `q a^2`, `q = 1 - pi / 4`.
+/// - Grown by `o` it is `l + 2 o` long and its section `(w + 2 o)(h + o) + o (r + o) - q (r + o)^2`:
+///   it ends level with the opened top, but for the wall over the round, which goes up `o` more
+///   and ends in a step where the round does.
+/// - Sunk by `i` it is `l - 2 i` long and its section `(w - 2 i)(h - i) - i (r - i) - q (r - i)^2`,
+///   the same step the other way.
+#[test]
+fn a_sealed_hollow_keeps_its_wall_beside_an_opened_face() {
+    let pi = std::f64::consts::PI;
+    let q = 1.0 - pi / 4.0;
+    let (l, w, h, r) = (40.0_f64, 24.0_f64, 20.0_f64, 6.0_f64);
+    let ball = |a: f64| 4.0 / 3.0 * pi * a * a * a;
+    let grown = |o: f64| ((w + 2.0 * o) * (h + o) + o * (r + o) - q * (r + o) * (r + o)) * (l + 2.0 * o);
+    let sunk = |i: f64| ((w - 2.0 * i) * (h - i) - i * (r - i) - q * (r - i) * (r - i)) * (l - 2.0 * i);
+    for (direction, b, o, i) in [("outside", 2.8, 1.2, 0.0), ("outside", 4.8, 1.2, 0.0), ("both", 2.8, 0.6, 0.6), ("both", 4.8, 0.6, 0.6)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "body_name": "P"}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[l / 2.0, 0, h]], "radius": r}));
+        run(&mut s, "solid.sphere", json!({"center": [20, 13.2, 8.8], "radius": b, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.shell", json!({"body": "P", "faces": [[20, 16, h]], "thickness": 1.2, "direction": direction}));
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{direction}, {b}: {:?}", body.validity());
+        let want = grown(o) - sunk(i) + ball(b + i) - ball(b - o);
+        let got = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((got - want).abs() < 1e-6 * want, "{direction}, hollow of {b}: {got}, not {want}");
+    }
+}
+
 /// #42675: where metal is left over the opening, the Shell says so. A pocket with rounded corners, one of its
 /// walls opened, walls outward: the rounds beside it can't be moved out here so that they end flush, and the
 /// walls of 2 mm run on over the opened one. Direction Inside keeps it clear and says nothing.
