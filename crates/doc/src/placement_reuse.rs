@@ -1034,6 +1034,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             end_extension: _,
             k_factor: _,
             bend_allowance: _,
+            open_picks: _,
             profile,
         } => {
             // A flange from a profile sketch (#3516) is reused only with its own sketch.
@@ -1545,6 +1546,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         closed_surface_models,
         pattern_names_in_order,
         pattern_names_by_place,
+        copy_places,
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
         link_faces,
@@ -1592,6 +1594,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *closed_surface_models == b.closed_surface_models
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
+        && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
