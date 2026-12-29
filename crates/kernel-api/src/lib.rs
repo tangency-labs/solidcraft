@@ -70,8 +70,8 @@ pub use probe::{BodyProbe, PointMaterial, ProbeHit, SplineNet, WallQuery, WallRu
 pub use profiles::{ProfileCurve, ProfileRefused};
 pub use projection::ProjectionRefused;
 pub use query::{
-    AreaSample, AreaSamples, AxialExtent, BodyQueries, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, PointClass,
-    QueryRefused, SurfacePoint, TouchingFace, TrimmedFace, WallLimits, WallRelation, WallSide,
+    AreaSample, AreaSamples, AxialExtent, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, PointClass, QueryRefused,
+    SurfacePoint, TouchingFace, TrimmedFace, WallLimits, WallRelation, WallSide,
 };
 pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, SectionRegion};
 pub use runtime::{ErrorClass, FailureCode};

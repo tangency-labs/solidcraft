@@ -30,7 +30,7 @@
 //! Not upstream (main's `cad_geom::conic_segment`, #42332). Deviations: none. No recursion: at most [`MAX_LEVELS`] halvings, so at most
 //! `2^MAX_LEVELS` pieces.
 
-use solidcraft_values::Vec2;
+use solidcraft_values::{Vec2, Vec3};
 
 use crate::vec_geom::Vec2Geom as _;
 
@@ -184,7 +184,7 @@ pub fn arc(piece: &[[f64; 4]]) -> Option<([Vec3; 3], f64)> {
     if ![w0, w1, w2].iter().all(|w| w.is_finite() && *w > 0.0) {
         return None;
     }
-    let point = |[x, y, z, w]: [f64; 4]| HPoint { x, y, z, w }.project();
+    let point = |[x, y, z, w]: [f64; 4]| Some(Vec3::new(x / w, y / w, z / w)).filter(|p| p.is_finite());
     let points = [point(h0)?, point(h1)?, point(h2)?];
     // Each end's root apart, so that large weights can't overflow.
     let w = w1 / (w0.sqrt() * w2.sqrt());

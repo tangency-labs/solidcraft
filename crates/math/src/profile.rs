@@ -1276,7 +1276,7 @@ fn roots_inside([lo, hi]: [f64; 2], a: f64, b: f64, c: f64) -> [Option<f64>; 2] 
     if disc.is_nan() || disc < 0.0 {
         return [None, None];
     }
-    let q = -0.5 * (b + det::sqrt(disc).copysign(b));
+    let q = -0.5 * (b + crate::det::sqrt(disc).copysign(b));
     let inside = |t: f64| (t > lo && t < hi).then_some(t);
     [inside(q / a), inside(c / q)]
 }

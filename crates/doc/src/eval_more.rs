@@ -1081,7 +1081,7 @@ fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<
 /// One probe of a body serves a whole rib, so its exact queries are set up once, by the first.
 struct RibBodyProbe<'a> {
     body: &'a Body,
-    exact: std::cell::RefCell<Box<dyn kernel::api::BodyQueries + 'a>>,
+    exact: std::cell::RefCell<Box<dyn kernel::BodyQueries + 'a>>,
     mesh: &'a Mesh,
     fallback: std::cell::Cell<bool>,
     index: std::cell::OnceCell<solidcraft_geom::MeshIndex>,

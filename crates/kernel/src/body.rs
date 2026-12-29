@@ -33,6 +33,24 @@ impl KernelForms {
     }
 }
 
+/// One body asked many questions in a row, where each may depend on the last answer: where rays
+/// meet its faces and where points lie ([`Body::queries`]). Each answer is the one the
+/// body's own call gives; a kernel keeps what a question sets up for the next. A question that
+/// fails leaves the others as they were.
+pub trait BodyQueries {
+    /// Every point where the ray from `origin` along `direction` meets a face, nearest first.
+    ///
+    /// # Errors
+    /// Those of [`Body::face_hits_by_ray`].
+    fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<solidcraft_kernel_api::FaceHit>>;
+
+    /// Where `point` lies against the body.
+    ///
+    /// # Errors
+    /// Those of [`Body::classify_point`].
+    fn classify_point(&mut self, point: Vec3) -> Result<PointClass>;
+}
+
 /// A solid or sheet body as its kernel holds it, or a mesh body (triangles only, like an imported
 /// 3MF or STL: it renders, measures and exports, but B-rep features cannot use it). Cheap to
 /// clone; never mutated in place.
@@ -3897,9 +3915,9 @@ impl Body {
 
     /// This body asked many questions in a row, each as the body's own call answers it: scx keeps
     /// what a body's queries set up with the body itself.
-    pub fn queries(&self) -> Box<dyn solidcraft_kernel_api::BodyQueries + '_> {
+    pub fn queries(&self) -> Box<dyn BodyQueries + '_> {
         struct Queries<'a>(&'a Body);
-        impl solidcraft_kernel_api::BodyQueries for Queries<'_> {
+        impl BodyQueries for Queries<'_> {
             fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<solidcraft_kernel_api::FaceHit>> {
                 self.0.face_hits_by_ray(origin, direction)
             }

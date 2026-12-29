@@ -10,8 +10,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-mod dome;
 mod area_samples;
+mod dome;
 mod edge_rests;
 mod face_boundary;
 mod face_set;
@@ -360,6 +360,7 @@ pub use blend_variable::fillet_variable_spline_along;
 pub use blend_variable::fillet_variable_spline_chain;
 pub use blend_variable::taper;
 pub use body::Body;
+pub use body::BodyQueries;
 pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
 pub use body::ContactMeshes;
@@ -1047,6 +1048,7 @@ pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
     scx::ops::blend::within_voids(true, f)
 }
+pub use edge_rests::rounds_left_on_edges;
 pub use route::split_body;
 pub use route::split_body_by_faces;
 pub use route::split_body_by_sheet_where_it_cuts;
@@ -1082,6 +1084,7 @@ pub use step_in::LeftOut;
 pub use step_in::MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH;
 pub use step_in::MAX_BODIES as IMPORT_MAX_BODIES;
 pub use step_in::MAX_VISITS as IMPORT_MAX_VISITS;
+pub use step_in::PartShape;
 pub use step_in::StepImport;
 pub use step_in::StepMetadata;
 pub use step_in::StepNode;
@@ -1117,7 +1120,6 @@ pub use step_in::records::records_text;
 pub use step_in::records::scx_record_text;
 pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;
-pub use step_in::PartShape;
 pub use step_in::step_import;
 pub use step_in::step_import_of_design;
 pub use step_in::step_import_selection_shared;
@@ -1223,7 +1225,6 @@ pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
 pub use surface_trim::UnprovedSide;
 pub use surface_trim::extended_to_meet;
-pub use surface_trim::{extrude_to_next, wall_to_next};
 pub use surface_trim::mutual_trim;
 pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::mutual_trim_noted_telling;
@@ -1235,6 +1236,7 @@ pub use surface_trim::stop_at_bodies;
 pub use surface_trim::trim;
 pub use surface_trim::trim_dropped_keep;
 pub use surface_trim::trim_sheet_keep;
+pub use surface_trim::{extrude_to_next, wall_to_next};
 pub use surface_untrim::untrim;
 pub use surfaces::SheetFacings;
 pub use surfaces::SpaceLoftSection;
@@ -1290,13 +1292,12 @@ pub use surfaces::unstitch;
 pub use surfaces::{check_round_picks, face_pieces, faces_crossed_from, rounded_parts};
 pub use surfaces::{loft_sheet_relimited, stitch_as_surface, stitch_order, stitch_ranked, unstitch_edges};
 pub use surfaces::{sewn_along_whole_edges, sewn_seams};
-pub use edge_rests::rounds_left_on_edges;
-pub use thicken_taper::thicken_tapered;
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
 pub use sweep_path::sweep_path;
 pub use sweep_path::sweep_path_with;
+pub use thicken_taper::thicken_tapered;
 pub use tolerance_heal::CurveCuspHeal;
 pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;

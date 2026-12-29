@@ -1,7 +1,7 @@
 //! Points on a cylinder's wall, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, length, length_and_unit, scaled, sub};
+use crate::vector::{add, cross, dot, length, length_and_unit, scaled, sub, unit};
 
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
 /// through that generator and the cylinder axis. `axis` and `way` are in the same frame.

@@ -68,7 +68,7 @@ impl Rigid2 {
         let (from, to) = *pairs.first()?;
         let angle = pairs.iter().find(|(f, _)| f.dist(from) > 1e-9).map_or(0.0, |(f, t)| {
             let (df, dt) = (*f - from, *t - to);
-            det::atan2(dt.y, dt.x) - det::atan2(df.y, df.x)
+            crate::det::atan2(dt.y, dt.x) - crate::det::atan2(df.y, df.x)
         });
         let turned = Rigid2::turn(angle);
         Some(turned.then_shift(to - turned.vector(from)))
