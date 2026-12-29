@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """python3 -I scripts/kernel-compare/test_kernel_compare.py: the grading, and formulas worked out a second way."""
+import json
 import math
 import sys
 import tempfile
@@ -59,6 +60,18 @@ class Grading(unittest.TestCase):
         self.assertEqual(compare.finding(old, {**old, "mesh": {"unmeshed": 1}}), "wrong shape")
 
 
+    def test_an_outdated_case_asks_for_the_volume_of_the_whole_round(self):
+        with tempfile.TemporaryDirectory() as d:
+            base, case = Path(d) / "g" / "base", Path(d) / "g" / "top"
+            for f, recipe in ((base, {"commands": [{"command": "solid.box"}]}), (case, {"base": "../base", "commands": [{"command": "solid.fillet"}]})):
+                f.mkdir(parents=True)
+                (f / "recipe.json").write_text(json.dumps(recipe))
+            copy = compare.by_volume(case, 100.0, Path(d) / "out")
+            self.assertEqual([c["command"] for c in json.loads((copy / "recipe.json").read_text())["commands"]], ["solid.box", "solid.fillet"])
+            low, high = json.loads((copy / "expected.json").read_text())["volume_mm3"]
+            self.assertTrue(low < 100 < high)
+
+
 class Volumes(unittest.TestCase):
     def test_a_blend_is_the_inset_summed_over_the_depth(self):
         r, length, turn = 3.0, 40.0, math.pi
@@ -78,6 +91,19 @@ class Volumes(unittest.TestCase):
             self.assertEqual(len(files), 2 * len(parts.FAMILIES))
             for f in files:
                 self.assertEqual((Path(a) / f).read_bytes(), (Path(b) / f).read_bytes(), f)
+
+    def test_a_turned_outline_with_rounds_is_the_cylinder_less_its_rim(self):
+        outline = [(0, 0), (10, 0), (10, 7), (0, 7)]
+        self.assertAlmostEqual(parts.turned(outline, {2: 2}), 700 * math.pi - parts.blend("fillet", 2, 20 * math.pi, math.pi), places=9)
+        stepped = [(0, 0), (10, 0), (10, 3), (4, 3), (4, 9), (0, 9)]
+        filled = 300 * math.pi + 96 * math.pi + parts.blend("fillet", 1.5, 8 * math.pi, -math.pi)
+        self.assertAlmostEqual(parts.turned(stepped, {3: 1.5}), filled, places=9)
+
+    def test_a_cavity_is_moved_in_from_every_wall_but_the_open_one(self):
+        inner = parts.moved_in([(0, 0), (10, 0), (10, 7), (0, 7)], 1, 2)
+        for got, want in zip(inner, [(0, 1), (9, 1), (9, 7), (0, 7)]):
+            self.assertAlmostEqual(got[0], want[0])
+            self.assertAlmostEqual(got[1], want[1])
 
 
 if __name__ == "__main__":

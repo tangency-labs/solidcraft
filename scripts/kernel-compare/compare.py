@@ -16,6 +16,9 @@ another wording of a refusal the case expects. Counted apart, to be looked at on
 the right shape that fails another check (a round that doesn't meet its faces smoothly, a reading), one
 the kernel's own check could not decide, one that builds where a refusal is expected, and one that is
 within the case's tolerance on both builds with volumes that differ by more than a millionth.
+Some older cases expect a refusal, or a smaller radius, where a round or chamfer on outside edges runs
+over its neighbours. That builds now, so these are graded by the volume worked out for the whole round
+(OVERFLOW). A round in an inside corner that runs past its faces is still to be refused.
 A body that cannot be shown (no display mesh) is a wrong shape.
 
 "Common" parts use only the everyday commands, on lines, arcs and circles.
@@ -25,6 +28,7 @@ Writes DIR/results.jsonl (one line a case) and DIR/report.md. Exit 1 when someth
 import argparse
 import collections
 import json
+import math
 import os
 import subprocess
 import sys
@@ -38,6 +42,15 @@ SAME_VOLUME = 1e-6
 # How a shape is cut into faces, not what it is.
 COUNTS = {"faces", "edges", "vertices", "surface_types", "splines", "boundary_edges"}
 SHAPE = {"volume_mm3", "area_mm2", "bbox.min", "bbox.max", "center_of_mass", "body_count", "shells", "record_valid", "measure", "watertight", "mesh"}
+_R10 = 24000 - 23152.10911956762  # two R10 rounds on a 15 mm wide end, 20 high: the area under either, by Simpson
+OVERFLOW = {
+    "4782-fillet-two-end-verticals-past-a-full-round": 24000 - _R10,
+    "4782-fillet-two-end-verticals-past-a-full-round-reduce-fit": 24000 - _R10,
+    "477-fillet-cube-corner-rounds-as-wide-as-faces-refused": 4 / 3 * math.pi * 20**3 / 8,  # an eighth of a ball
+    "477-fillet-cube-corner-rounds-as-wide-as-faces-reduce-fit": 4 / 3 * math.pi * 20**3 / 8,
+    # The hole's block less a cone round the hole, cut off at the block's bottom, by Simpson.
+    "1390-chamfer-hole-rim-touching-bottom": 8000 - 500 * math.pi - 139.69549530758127,
+}
 RIGHT, WRONG, REFUSED, CRASHED, LATE, NOT_RUN = "right", "wrong", "refused", "crashed", "timed out", "not run"
 OTHER, UNDECIDED, BUILT, DIFFERS = "another check fails", "not decided", "built, not refused", "volumes differ"
 COMMON = {"solid." + c for c in ("box cylinder sphere cone torus extrude revolve hole fillet chamfer shell draft split_body press_pull combine "
@@ -66,6 +79,24 @@ def common(case, depth=0):
             return False
     base = recipe.get("base") if isinstance(recipe, dict) else None
     return common((case / base).resolve(), depth + 1) if base else True
+
+
+def commands(case):
+    """The case's commands, after those of the cases it builds on."""
+    recipe = json.loads((case / "recipe.json").read_text(encoding="utf-8"))
+    if not isinstance(recipe, dict):
+        return recipe
+    return (commands((case / recipe["base"]).resolve()) if recipe.get("base") else []) + recipe["commands"]
+
+
+def by_volume(case, volume, folder):
+    """A copy of the case in `folder` that asks for this volume and one closed body."""
+    copy = Path(folder) / case.parent.name / case.name
+    copy.mkdir(parents=True)
+    (copy / "recipe.json").write_text(json.dumps({"commands": commands(case)}))
+    (copy / "expected.json").write_text(json.dumps({"sources": ["tangency-labs/solidcraft#42580"], "what": case.name, "source": "analytic", "method": "the whole round or chamfer, by hand",
+                                                    "volume_mm3": [volume * (1 - 1e-6), volume * (1 + 1e-6)], "body_count": 1}))
+    return copy
 
 
 def verdict(r):
@@ -121,7 +152,7 @@ def run_in(cli, case, timeout, start, env):
         return {"verdict": CRASHED, "why": f"exit {p.returncode}: {lines[-1][:300] if lines else ''}", "seconds": time.monotonic() - start}
     v, why = verdict(r)
     m = r.get("measured") or {}
-    return {"verdict": v, "why": why, "seconds": r.get("seconds"), "volume_mm3": m.get("volume_mm3"), "area_mm2": m.get("area_mm2"), "mesh": r.get("mesh")}
+    return {"verdict": v, "why": why, "seconds": r.get("seconds"), "volume_mm3": m.get("volume_mm3"), "area_mm2": m.get("area_mm2"), "mesh": r.get("mesh"), "kernel": r.get("kernel")}
 
 
 def slower(old, new):
@@ -157,6 +188,14 @@ def finding(old, new):
 
 
 def one(case, clis, timeout):
+    if case.name in OVERFLOW:
+        with tempfile.TemporaryDirectory(prefix="kernel-compare-case-") as folder:
+            r = one_as_given(by_volume(case, OVERFLOW[case.name], folder), clis, timeout)
+        return {**r, "path": str(case), "outdated": True}
+    return one_as_given(case, clis, timeout)
+
+
+def one_as_given(case, clis, timeout):
     # The two builds in turn, so that a busy moment of the machine meets both.
     old, new = (run(c, case, timeout) for c in clis)
     # Any part that could be the slower one: the old build's first run may itself have been held up.
@@ -188,6 +227,9 @@ def report(rows, names):
              "refused, wrong before": f"refused on {new}, wrong on {old}", "not run": "the case itself could not be read"}
     usual = collections.Counter(r["finding"] for r in rows if r["common"])
     out += [f"| {w} | {n[k]:,} | {usual[k]:,} |" for k, w in words.items() if n[k]]
+    outdated = [f"`{r['case']}` ({new}: {r['new']['verdict']})" for r in rows if r.get("outdated")]
+    if outdated:
+        out += ["", "Our case is outdated, graded by the volume of the whole round: " + ", ".join(outdated)]
     opened = [r["case"] for r in rows if r["mesh_opened"]]
     if opened:
         out += ["", f"The display mesh is open on {new} only: " + ", ".join(f"`{c}`" for c in opened[:40])]
@@ -219,6 +261,11 @@ def report(rows, names):
             out.append(f"- `{r['case']}`{' (common)' if r['common'] else ''}: {what}")
         if len(some) > 200:
             out.append(f"- and {len(some) - 200} more, in results.jsonl")
+    out += ["", "## Which kernel answered", ""]
+    for side, name in (("old", old), ("new", new)):
+        kernels = collections.Counter(r[side].get("kernel") or f"none named ({r[side]['verdict']})" for r in rows)
+        sized = sum(1 for r in rows if r[side].get("volume_mm3") is not None)
+        out.append(f"- {name}: " + ", ".join(f"{k} {c:,}" for k, c in kernels.most_common()) + f"; a volume measured in {sized:,} of {len(rows):,}")
     return "\n".join(out) + "\n", bool(worse)
 
 

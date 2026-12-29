@@ -678,6 +678,387 @@ def part_shaft(d):
             v, bounds(-m, -m, 0, m, m, z[3]), min(key, blend("chamfer", k, 2 * PI * r[2], PI)), 1)
 
 
+# Longer parts, 5 to 15 features, where a later feature works on what earlier ones made.
+
+def upright(points):
+    """Points (x, z) drawn on the XZ plane, whose own second axis runs down (-Z) and whose normal is Y."""
+    return [(x, -z) for x, z in points]
+
+
+def corners(a, b, z):
+    return [(x, y, z) for x in (0, a) for y in (0, b)]
+
+
+def rounded(a, b, k):
+    """Area and outline length of a rectangle with corners of radius k."""
+    return a * b - 4 * Q * k * k, 2 * (a + b) - 8 * k + 2 * PI * k
+
+
+def tray(a, b, h, k, r):
+    """A block a x b x h, its upright edges rounded k and the edge round its floor r <= k."""
+    area, length = rounded(a, b, k)
+    return area * h - blend("fillet", r, length, PI)
+
+
+def strip(s, w, x0):
+    """The area of the strip |y| < w / 2 of a circle of radius s about the origin, beyond x = x0."""
+    return w / 2 * math.sqrt(s * s - w * w / 4) + s * s * math.asin(w / 2 / s) - w * x0
+
+
+def turned(points, rounds=None):
+    """The volume of an outline of (radius, height) points turned about the axis, the corners named in
+    `rounds` ({index: radius}) rounded: Pappus for the outline, the corner's kite and its circle's sector."""
+    area, cx = shoelace(points)
+    v = 2 * PI * area * abs(cx)
+    for i, r in (rounds or {}).items():
+        (x0, y0), (x, y), (x1, y1) = points[i - 1], points[i], points[(i + 1) % len(points)]
+        ux, uy, wx, wy = x0 - x, y0 - y, x1 - x, y1 - y
+        m, n = math.hypot(ux, uy), math.hypot(wx, wy)
+        ux, uy, wx, wy = ux / m, uy / m, wx / n, wy / n
+        half = math.acos(max(-1, min(1, ux * wx + uy * wy))) / 2
+        away, reach = r / math.sin(half), r / math.tan(half)
+        bx = (ux + wx) / math.hypot(ux + wx, uy + wy)
+        sweep = PI - 2 * half
+        # The kite corner, foot, centre, foot: two right triangles; the sector about the centre towards the corner.
+        centre = x + away * bx
+        kite, kx = r * reach, (x + centre + (x + reach * ux + x + reach * wx) / 2) / 3
+        sector, sx = sweep * r * r / 2, centre - bx * 4 * r * math.sin(sweep / 2) / (3 * sweep)
+        cut = 2 * PI * (kite * kx - sector * sx)
+        inside = (x - x0) * (y1 - y) - (y - y0) * (x1 - x) > 0  # A corner that points outwards, for points drawn anticlockwise.
+        v += -cut if inside else cut
+    return v
+
+
+def moved_in(points, t, open_end):
+    """The outline of a turned part's cavity: every wall moved in by t but the axis and the edge `open_end`."""
+    n, lines = len(points), []
+    for i in range(n):
+        (x0, y0), (x1, y1) = points[i], points[(i + 1) % n]
+        l = math.hypot(x1 - x0, y1 - y0)
+        dx, dy = (x1 - x0) / l, (y1 - y0) / l
+        k = 0 if i == open_end or (x0 == 0 and x1 == 0) else t
+        lines.append((x0 - dy * k, y0 + dx * k, dx, dy))
+    out = []
+    for i in range(n):
+        (ax, ay, adx, ady), (bx, by, bdx, bdy) = lines[i - 1], lines[i]
+        s = ((bx - ax) * bdy - (by - ay) * bdx) / (adx * bdy - ady * bdx)
+        out.append((ax + s * adx, ay + s * ady))
+    return out
+
+
+@family("housing: a rounded block less the same block smaller by its wall, posts with blind holes, the outer rim chamfered")
+def long_housing(d):
+    a, b, h = d.of(0.6, 1), d.of(0.4, 0.8), d.of(0.25, 0.5)
+    m = min(a, b, h)
+    k = d.of(0.15, 0.25, m)
+    r, t = d.of(0.5, 0.9, k), d.of(0.03, 0.06, m)
+    c, post, up = d.of(0.2, 0.6, t), d.of(0.05, 0.09, m), d.of(0.3, 0.7, h - t)
+    hole, deep = d.of(0.3, 0.7, post), d.of(0.3, 0.9, up)
+    x, y = d.sig(0.3 * a), d.sig(0.3 * b)
+    rim_ = blend("chamfer", c, rounded(a, b, k)[1], PI)
+    v = tray(a, b, h, k, r) - tray(a - 2 * t, b - 2 * t, h - t, k - t, r - t) - rim_ + 4 * PI * (post**2 * up - hole**2 * deep)
+    at = [(p, q) for p in (x, a - x) for q in (y, b - y)]
+    return ([box(a, b, h, **B), edge("fillet", corners(a, b, h / 2), k), edge("fillet", [(a / 2, 0, 0)], r, tangent_chain=True),
+             cmd("solid.shell", faces=[[a / 2, b / 2, h]], thickness=t, body="B"), edge("chamfer", [(a / 2, 0, h)], c, tangent_chain=True)]
+            + [cyl(post, up, (p, q, t), **JOIN) for p, q in at]
+            + [cmd("solid.hole", position=[p, q, t + up], diameter=2 * hole, depth=deep, type="simple") for p, q in at],
+            v, bounds(0, 0, 0, a, b, h), min(rim_, 4 * PI * hole**2 * deep), 1)
+
+
+@family("plate: rounded outline and top edge, a pocket with round corners and floor, a row of holes on each side, one rim chamfered")
+def long_pocket_plate(d):
+    a, b, c = d.of(0.7, 1), d.of(0.5, 0.8), d.of(0.08, 0.2)
+    k = d.of(0.08, 0.15, b)
+    r, p, q, deep = d.of(0.1, 0.35, min(k, c)), d.sig(0.5 * a), d.sig(0.4 * b), d.of(0.4, 0.8, c)
+    pk = d.of(0.1, 0.3, q)
+    pf = d.of(0.3, 0.9, min(pk, deep))
+    n, s = d.r.randint(3, 7), d.of(0.02, 0.05, b)
+    e, step = d.of(0.05, 0.25, s), d.sig(0.7 * a / (n - 1))
+    x0, y0 = (a - p) / 2, (b - q) / 2
+    area, length = rounded(a, b, k)
+    first = blend("chamfer", e, 2 * PI * s, -PI)
+    v = area * c - blend("fillet", r, length, PI) - tray(p, q, deep, pk, pf) - 2 * n * PI * s * s * c - first
+    x, y = d.sig(0.15 * a), d.sig(0.15 * b)
+    far = d.sig(b - 2 * y)
+    return ([box(a, b, c, **B), edge("fillet", corners(a, b, c / 2), k), edge("fillet", [(a / 2, 0, c)], r, tangent_chain=True),
+             box(p, q, 2 * deep, (x0, y0, c - deep), **CUT), edge("fillet", [(x0 + i * p, y0 + j * q, c - deep / 2) for i in (0, 1) for j in (0, 1)], pk),
+             edge("fillet", [(a / 2, y0, c - deep)], pf, tangent_chain=True), cyl(s, 3 * c, (x, y, -c), name="H", **CUT),
+             cmd("solid.pattern.rectangular", features=["H"], dir1=[1, 0, 0], count1=n, spacing1=step, dir2=[0, 1, 0], count2=2, spacing2=far),
+             edge("chamfer", [(x + s, y, c)], e)], v, bounds(0, 0, 0, a, b, c), first, 1)
+
+
+@family("shaft: cylinders, each shoulder filled by a round, a groove, a flat, a keyway, a drilled centre and chamfered ends")
+def long_shaft(d):
+    r1 = d.of(0.04, 0.07)
+    r2, r3 = d.sig(r1 * d.r.uniform(1.3, 1.7)), d.sig(r1 * d.r.uniform(0.75, 0.95))
+    l = [d.of(0.2, 0.35) for _ in range(3)]
+    z1, z2, z3 = l[0], l[0] + l[1], sum(l)
+    f1, f2, c = d.of(0.1, 0.6, r2 - r1), d.of(0.1, 0.6, r2 - r3), d.of(0.05, 0.2, r3)
+    g, deep = d.of(0.1, 0.3, r1), d.of(0.1, 0.3, r1)
+    w = d.of(0.4, 0.6, r2)
+    key, n = d.of(0.3, 0.5, w), d.of(0.3, 0.6, l[1])
+    drill, far = d.of(0.2, 0.4, r3), d.of(0.3, 0.8, l[2])
+    flat, m = d.of(0.75, 0.95, r3), d.of(0.2, 0.4, l[2])
+    segment = r3 * r3 * math.acos(flat / r3) - flat * math.sqrt(r3 * r3 - flat * flat)
+    zf, zg = d.sig(z2 + 0.5 * l[2]), d.sig(0.4 * l[0])
+    parts = [PI * (r1 * r1 - (r1 - deep) ** 2) * g, strip(r2, w, r2 - key) * n, PI * drill**2 * (far + drill / math.tan(math.radians(59)) / 3), segment * m,
+             blend("chamfer", c, 2 * PI * r1, PI)]
+    ring = [(r1 - deep, zg), (2 * r1, zg), (2 * r1, zg + g), (r1 - deep, zg + g)]
+    v = PI * (r1 * r1 * l[0] + r2 * r2 * l[1] + r3 * r3 * l[2]) + blend("fillet", f1, 2 * PI * r1, -PI) + blend("fillet", f2, 2 * PI * r3, -PI) - sum(parts)
+    return ([cyl(r1, l[0], **B), cyl(r2, l[1], (0, 0, z1), **JOIN), cyl(r3, l[2], (0, 0, z2), **JOIN), edge("fillet", [rim(r1, z1, 0.8)], f1), edge("fillet", [rim(r3, z2, 0.8)], f2)]
+            + sketch([poly(upright(ring))], plane="XZ") + [cmd("solid.revolve", sketch="S", axis="y", angle="360 deg", **CUT),
+               box(2 * r2, w, n, (r2 - key, -w / 2, z1 + 0.2 * l[1]), **CUT), edge("chamfer", [rim(r1, 0, 0.9)], c),
+               cmd("solid.hole", position=[0, 0, z3], diameter=2 * drill, depth=far, type="drilled", tip_angle=118),
+               box(2 * r3, 4 * r3, m, (-flat - 2 * r3, -2 * r3, zf), **CUT)],
+            v, bounds(-r2, -r2, 0, r2, r2, z3), min(parts), 1)
+
+
+@family("wheel: a turned outline with hub, web and rim (Pappus), rounds at the web's feet and the rim, a ring of holes, a keyway")
+def long_wheel(d):
+    s = d.of(0.25, 0.5)
+    bore, hub, tyre = d.of(0.08, 0.14, s), d.of(0.2, 0.3, s), d.of(0.8, 0.88, s)
+    h, web = d.of(0.25, 0.6, s), d.of(0.05, 0.12, s)
+    u = d.sig((h - web) / 2)
+    web = h - 2 * u
+    p = [(bore, 0), (hub, 0), (hub, u), (tyre, u), (tyre, 0), (s, 0), (s, h), (tyre, h), (tyre, u + web), (hub, u + web), (hub, h), (bore, h)]
+    r = d.of(0.02, 0.06, s)
+    r, o = min(r, d.sig(0.6 * u)), d.of(0.1, 0.3, s - tyre)
+    n, e = d.r.randint(3, 9), d.sig((hub + tyre) / 2)
+    hole = d.of(0.3, 0.8, min(e * math.sin(PI / n), (tyre - hub) / 2 - r))
+    w = d.of(0.5, 0.9, bore)
+    top = d.sig(bore + (hub - bore) * d.r.uniform(0.2, 0.5))
+    key = (w * top - strip(bore, w, 0)) * h
+    v = turned(p, {2: r, 3: r, 8: r, 9: r, 5: o, 6: o}) - n * PI * hole**2 * web - key
+    feet = [[x, 0, y] for x, y in ((hub, u), (tyre, u), (tyre, u + web), (hub, u + web))]
+    return (sketch([poly(upright(p))], plane="XZ") + [cmd("solid.revolve", sketch="S", axis="y", angle="360 deg", **B), edge("fillet", feet, r), edge("fillet", [(s, 0, 0), (s, 0, h)], o),
+             cyl(hole, 3 * h, (e, 0, -h), name="H", **CUT), cmd("solid.pattern.circular", features=["H"], axis="Z", count=n, angle="360 deg"),
+             box(top, w, 3 * h, (0, -w / 2, -h), **CUT)], v, bounds(-s, -s, 0, s, s, h), min(key, n * PI * hole**2 * web), 1)
+
+
+@family("bracket: two plates, two ribs as triangles, rounded free corners, holes in both plates and a slot")
+def long_ribbed_bracket(d):
+    a, b, h = d.of(0.6, 1), d.of(0.4, 0.7), d.of(0.4, 0.8)
+    t = d.of(0.05, 0.12, min(a, b, h))
+    k, w, e, f = d.of(0.05, 0.15, b), d.of(0.05, 0.1, b), d.sig(0.4 * (a - t)), d.of(0.4, 0.8, h - t)
+    s, x = d.of(0.03, 0.08, b), d.sig(t + 0.8 * (a - t))
+    q, long = d.of(0.03, 0.08, b), d.sig(0.2 * a)
+    v = (a * b * t + (h - t) * b * t - 4 * Q * k * k * t + 2 * (e * f / 2) * w - 4 * PI * s * s * t - (PI * q * q + 2 * q * long) * t)
+    tri = [(t, t), (t + e, t), (t, t + f)]
+    x0 = d.sig(t + 0.15 * a)
+    slot = [cmd("sketch.line", points=[[x0, b / 2 - q], [x0 + long, b / 2 - q]], infer=False), cmd("sketch.arc.center_point", center=[x0 + long, b / 2], start=[x0 + long, b / 2 - q], sweep=180),
+            cmd("sketch.line", points=[[x0 + long, b / 2 + q], [x0, b / 2 + q]], infer=False), cmd("sketch.arc.center_point", center=[x0, b / 2], start=[x0, b / 2 + q], sweep=180)]
+    y1 = d.sig(0.25 * b)
+    return ([box(a, b, t, **B), box(t, b, h, **JOIN), edge("fillet", [(a, 0, t / 2), (a, b, t / 2), (t / 2, 0, h), (t / 2, b, h)], k)]
+            + rib(tri, 0.1 * b, w, "R1") + rib(tri, 0.9 * b - w, w, "R2")
+            + sketch(slot, "SL", offset=t) + [cmd("solid.extrude", sketch="SL", distance=2 * t, direction="negative", **CUT)]
+            + [cmd("solid.hole", position=[x, y, t], diameter=2 * s) for y in (y1, b - y1)]
+            + [cyl(s, 3 * t, (-t, y, 0.88 * h), "X", **CUT) for y in (y1 + s, b - y1 - s)],
+            v, bounds(0, 0, 0, a, b, h), 2 * PI * s * s * t, 1)
+
+
+def rib(points, y, w, name):
+    """An upright rib: the outline (x, z) between y and y + w, joined to B."""
+    return sketch([poly(upright(points))], name, "XZ", offset=y) + [cmd("solid.extrude", sketch=name, distance=w, **JOIN)]
+
+
+@family("block with two bores that cross (by Simpson), a drop hole into them, four bolt holes, chamfered mouths and upright edges")
+def long_manifold(d):
+    a, b, c = d.of(0.6, 1), d.of(0.5, 0.9), d.of(0.3, 0.5)
+    r = d.of(0.1, 0.25, c)
+    s = r if d.pick(True, False, False) else d.of(0.4, 0.95, r)
+    up, k, m = d.of(0.3, 0.7, s), d.of(0.05, 0.1, c), d.of(0.1, 0.3, s)
+    bolt = d.of(0.03, 0.06, c)
+    cross = 8 * simpson(lambda t: (s * math.cos(t)) ** 2 * math.sqrt(max(0, r * r - (s * math.sin(t)) ** 2)), 0, PI / 2)
+    # The drop hole, above the middle of the bore along x: from the bore's top over its own circle.
+    x = d.sig(0.75 * a)
+    drop = PI * up * up * c / 2 - 4 * simpson(lambda t: (up * math.cos(t)) ** 2 * math.sqrt(r * r - (up * math.sin(t)) ** 2), 0, PI / 2)
+    mouths = 2 * blend("chamfer", m, 2 * PI * r, -PI)
+    v = a * b * c - PI * r * r * a - PI * s * s * b + cross - drop - 4 * k * k / 2 * c - 4 * PI * bolt**2 * c - mouths
+    p, q = d.sig(0.12 * a), d.sig(0.12 * b)
+    return ([box(a, b, c, **B), cyl(r, 3 * a, (-a, b / 2, c / 2), "X", **CUT), cyl(s, 3 * b, (a / 2, -b, c / 2), "Y", **CUT), cyl(up, c, (x, b / 2, c / 2), **CUT),
+             edge("chamfer", corners(a, b, c / 2), k), edge("chamfer", [(0, b / 2, c / 2 + r), (a, b / 2, c / 2 + r)], m)]
+            + [cmd("solid.hole", position=[i, j, c], diameter=2 * bolt) for i in (p, a - p) for j in (q, b - q)],
+            v, bounds(0, 0, 0, a, b, c), min(mouths, 4 * PI * bolt**2 * c), 1)
+
+
+@family("a loft between two circles on a disc, its foot and top edge rounded (Pappus), bored, a ring of holes in the disc")
+def long_loft_on_disc(d):
+    s, c = d.of(0.3, 0.5), d.of(0.05, 0.12)
+    lo, hi, h = d.of(0.4, 0.6, s), d.of(0.25, 0.38, s), d.of(0.3, 0.8, s)
+    foot, top, bore = d.of(0.03, 0.12, s), d.of(0.03, 0.1, s), d.of(0.2, 0.5, hi)
+    n, e = d.r.randint(3, 8), d.sig(0.85 * s)
+    hole = d.of(0.03, 0.08, s)
+    v = turned([(0, 0), (s, 0), (s, c), (lo, c), (hi, c + h), (0, c + h)], {3: foot, 4: top}) - PI * bore**2 * (c + h) - n * PI * hole**2 * c
+    x, z = lo * math.cos(0.7), lo * math.sin(0.7)
+    return ([cyl(s, c, **B)] + sketch([circle(0, 0, lo)], "A", offset=c) + sketch([circle(0, 0, hi)], "Z", offset=c + h)
+            + [cmd("solid.loft", sections=[{"sketch": "A"}, {"sketch": "Z"}], **JOIN), edge("fillet", [(x, z, c)], foot), edge("fillet", [rim(hi, c + h, 0.7)], top),
+               cyl(bore, 3 * (c + h), (0, 0, -c - h), **CUT), cyl(hole, 3 * c, (e, 0, -c), name="H", **CUT),
+               cmd("solid.pattern.circular", features=["H"], axis="Z", count=n, angle="360 deg")],
+            v, bounds(-s, -s, 0, s, s, c + h), n * PI * hole**2 * c, 1)
+
+
+@family("bent pipe: a ring section along line, arc and line, a flange with its foot rounded and a ring of holes, the free end's edge done")
+def long_pipe(d):
+    w, up, on = d.of(0.03, 0.06), d.of(0.25, 0.5), d.of(0.2, 0.5)
+    t = d.sig(w * d.r.uniform(2, 5))
+    q, u = t * math.sin(PI / 4), t * (1 - math.cos(PI / 4))
+    path = [cmd("sketch.line", points=[[0, 0], [0, -up]], ids=["l1"], infer=False),
+            cmd("sketch.arc.three_point", start=[0, -up], through=[u, -up - q], end=[t, -up - t], id="a1"),
+            cmd("sketch.line", points=[[t, -up - t], [t + on, -up - t]], ids=["l2"], infer=False)]
+    i = d.of(0.5, 0.85, w)
+    big, thick, foot = d.of(2.2, 3, w), d.of(0.2, 0.5, w), d.of(0.1, 0.4, w)
+    n, hole, e = d.r.randint(3, 8), d.of(0.1, 0.18, w), d.sig((big + w + foot) / 2)
+    kind, r = d.pick("fillet", "chamfer"), d.of(0.1, 0.6, w - i)
+    end = blend(kind, r, 2 * PI * w, PI)
+    v = PI * (w * w - i * i) * (up + on + PI / 2 * t) + PI * (big**2 - w * w) * thick + blend("fillet", foot, 2 * PI * w, -PI) - n * PI * hole**2 * thick - end
+    x, y, _ = rim(w, 0, 0.7)
+    steps = (sketch([circle(0, 0, w)], "S") + sketch(path, "P", "XZ") + [cmd("solid.sweep", sketch="S", path_sketch="P", path=["l1", "a1", "l2"], **B), cyl(big, thick, **JOIN),
+             edge("fillet", [(x, y, thick)], foot)] + sketch([circle(0, 0, i)], "I") + [cmd("solid.sweep", sketch="I", path_sketch="P", path=["l1", "a1", "l2"], **CUT),
+             cyl(hole, 3 * thick, (e, 0, -thick), name="H", **CUT), cmd("solid.pattern.circular", features=["H"], axis="Z", count=n, angle="360 deg"),
+             edge(kind, [(t + on, x, up + t + y)], r)])
+    return steps, v, None, min(end, n * PI * hole**2 * thick), 1
+
+
+@family("bottle: a turned outline with its corners rounded, less the same outline moved in by its wall (Pappus)")
+def long_bottle(d):
+    s, neck = d.of(0.15, 0.3), d.of(0.35, 0.6)
+    neck = d.sig(neck / d.size * s)
+    h, slope, up = d.of(0.3, 0.6), d.of(0.05, 0.2), d.of(0.05, 0.2)
+    p = [(0, 0), (s, 0), (s, h), (neck, h + slope), (neck, h + slope + up), (0, h + slope + up)]
+    # Half the corner's angle to the straight above and below the slope decides how much room a round takes.
+    turn = math.atan2(s - neck, slope)
+    room = min(slope / math.cos(turn) / 2, up, h / 2) / math.tan(turn / 2)
+    f0, f1, f2 = d.of(0.1, 0.4, min(s, h / 2)), min(d.of(0.2, 0.5, s), d.sig(0.8 * room)), min(d.of(0.1, 0.4, s), d.sig(0.8 * room))
+    t = d.of(0.1, 0.5, min(f0, f1, 0.4 * neck))
+    inner = moved_in(p, t, 4)
+    v = turned(p, {1: f0, 2: f1, 3: f2}) - turned(inner, {1: f0 - t, 2: f1 - t, 3: f2 + t})
+    top = h + slope + up
+    return (sketch([poly(upright(p))], plane="XZ") + [cmd("solid.revolve", sketch="S", axis="y", angle="360 deg", **B), edge("fillet", [(s, 0, 0)], f0), edge("fillet", [(s, 0, h)], f1),
+             edge("fillet", [(neck, 0, h + slope)], f2), cmd("solid.shell", faces=[[0, 0, top]], thickness=t, body="B")], v, bounds(-s, -s, 0, s, s, top), v, 1)
+
+
+@family("heat sink: a base with a row of fins, every fin's foot rounded, holes at the ends")
+def long_heat_sink(d):
+    n, pitch, b = d.r.randint(3, 14), d.of(0.03, 0.08), d.of(0.2, 0.8)
+    w, c, h = d.of(0.2, 0.45, pitch), d.of(0.04, 0.1), d.of(0.1, 0.4)
+    side, r = d.of(0.08, 0.15), d.of(0.1, 0.45, pitch - w)
+    a, s = d.sig(2 * side + n * pitch), d.of(0.15, 0.35, side)
+    f = 2 * n * Q * r * r * b
+    v = a * b * c + n * w * b * h + f - 4 * PI * s * s * c
+    x = d.sig(side + (pitch - w) / 2)
+    e = [(x + i * pitch + j * w, b / 2, c) for i in range(n) for j in (0, 1)]
+    return ([box(a, b, c, **B), box(w, b, h, (x, 0, c), name="F", **JOIN), cmd("solid.pattern.rectangular", features=["F"], dir1=[1, 0, 0], count1=n, spacing1=pitch), edge("fillet", e, r)]
+            + [cmd("solid.hole", position=[i, j, c], diameter=2 * s) for i in (0.45 * side, a - 0.45 * side) for j in (0.25 * b, 0.75 * b)],
+            v, bounds(0, 0, 0, a, b, c + h), min(f, 4 * PI * s * s * c), 1)
+
+
+@family("slotted wheel: a disc with slots cut in from its rim, a hub with a round foot and a chamfered rim, a bore, a ring of holes")
+def long_slotted_wheel(d):
+    s, c, n = d.of(0.25, 0.5), d.of(0.03, 0.1), d.r.randint(4, 24)
+    e, hub, h = d.of(0.78, 0.9, s), d.of(0.2, 0.3, s), d.of(0.1, 0.3, s)
+    w = min(d.of(0.2, 0.6, 2 * e * math.sin(PI / n)), d.sig(0.5 * s))
+    bore = d.of(0.3, 0.7, hub)
+    foot, k = d.of(0.1, 0.5, min(hub, h)), d.of(0.1, 0.4, min(hub - bore, h))
+    m, hole, x = d.r.randint(3, 6), d.of(0.03, 0.09, s), d.sig(0.55 * s)
+    slots, ring = n * strip(s, w, e) * c, m * PI * hole**2 * c
+    v = PI * s * s * c - slots - ring + PI * hub**2 * h - PI * bore**2 * (c + h) + blend("fillet", foot, 2 * PI * hub, -PI) - blend("chamfer", k, 2 * PI * hub, PI)
+    return ([cyl(s, c, **B), box(s, w, 3 * c, (e, -w / 2, -c), name="S1", **CUT), cmd("solid.pattern.circular", features=["S1"], axis="Z", count=n, angle="360 deg"),
+             cyl(hub, h, (0, 0, c), **JOIN), edge("fillet", [rim(hub, c, 0.7)], foot), edge("chamfer", [rim(hub, c + h, 0.7)], k), cyl(bore, 3 * (c + h), (0, 0, -c - h), **CUT),
+             cyl(hole, 3 * c, (x, 0, -c), name="H", **CUT), cmd("solid.pattern.circular", features=["H"], axis="Z", count=m, angle="360 deg")],
+            v, None, min(slots, ring), 1)
+
+
+@family("moulded cap: four sides drafted, a wall of even thickness left (the inner sides moved in by t / cos), holes through the top")
+def long_drafted_cap(d):
+    a, b, h = d.of(0.5, 1), d.of(0.4, 0.8), d.of(0.15, 0.4)
+    deg = d.sig(d.r.uniform(1, 8))
+    s = math.tan(math.radians(deg))
+    t = d.of(0.03, 0.08, min(a, b, h))
+    g, n, m = t * math.sqrt(1 + s * s), d.r.randint(2, 5), d.r.randint(2, 4)
+    hole = d.of(0.02, 0.05, min(a, b))
+    p, q = d.sig(0.5 * a / (n - 1)), d.sig(0.5 * b / (m - 1))
+
+    def cone(x, y, z):
+        return x * y * z - (x + y) * s * z * z + 4 * s * s * z**3 / 3
+
+    f = n * m * PI * hole**2 * t
+    v = cone(a, b, h) - cone(a - 2 * g, b - 2 * g, h - t) - f
+    return ([box(a, b, h, **B), cmd("solid.draft", faces=[[a, b / 2, h / 2], [0, b / 2, h / 2], [a / 2, 0, h / 2], [a / 2, b, h / 2]], angle=f"{deg} deg", neutral="XY"),
+             cmd("solid.shell", faces=[[a / 2, b / 2, 0]], thickness=t, body="B"), cyl(hole, 4 * t, (0.25 * a, 0.25 * b, h - 2 * t), name="H", **CUT),
+             cmd("solid.pattern.rectangular", features=["H"], dir1=[1, 0, 0], count1=n, spacing1=p, dir2=[0, 1, 0], count2=m, spacing2=q)],
+            v, bounds(0, 0, 0, a, b, h), f, 1)
+
+
+@family("a hollow rounded block cut in two halves: its walls, together as large as before")
+def long_split_housing(d):
+    a, b, h = d.of(0.6, 1), d.of(0.4, 0.8), d.of(0.25, 0.5)
+    m = min(a, b, h)
+    k = d.of(0.15, 0.3, m)
+    r, t = d.of(0.5, 0.95, k), d.of(0.03, 0.07, m)
+    x, y, s = d.sig(0.3 * a), d.sig(0.5 * b), d.of(0.05, 0.1, m)
+
+    def both(a, b, h, k, r):
+        area, length = rounded(a, b, k)
+        return area * h - 2 * blend("fillet", r, length, PI)
+
+    f = PI * s * s * t
+    v = both(a, b, h, k, r) - both(a - 2 * t, b - 2 * t, h - 2 * t, k - t, r - t) - f
+    return ([box(a, b, h, **B), edge("fillet", corners(a, b, h / 2), k), edge("fillet", [(a / 2, 0, 0), (a / 2, 0, h)], r, tangent_chain=True),
+             cmd("solid.shell", faces=[], thickness=t, body="B"), cyl(s, 3 * t, (x, y, h - 2 * t), **CUT),
+             cmd("solid.split_body", body="B", plane={"origin": [a / 2, b / 2, 0.45 * h], "normal": [0, 0, 1]})], v, None, f, 2)
+
+
+@family("clevis: a base with rounded corners, an ear with a round end, its mirror image, a pin hole through both, base holes")
+def long_clevis(d):
+    a, b, c = d.of(0.5, 1), d.of(0.4, 0.7), d.of(0.08, 0.15)
+    w, t, h = d.of(0.15, 0.3, a), d.of(0.08, 0.2, b), d.of(0.2, 0.5)
+    pin, k, s = d.of(0.3, 0.7, w), d.of(0.05, 0.15, b), d.of(0.03, 0.06, min(a, b))
+    gap = d.of(0.1, 0.3, b)
+    ear = (2 * w * h + PI * w * w / 2 - PI * pin**2) * t
+    v = (a * b - 4 * Q * k * k) * c + 2 * ear - 4 * PI * s * s * c
+    m = a / 2
+    outline = [cmd("sketch.line", points=upright([(m - w, c), (m + w, c), (m + w, c + h)]), infer=False),
+               cmd("sketch.arc.center_point", center=[m, -c - h], start=[m + w, -c - h], sweep=-180),
+               cmd("sketch.line", points=upright([(m - w, c + h), (m - w, c)]), infer=False)]
+    y = b / 2 + gap / 2
+    return ([box(a, b, c, **B), edge("fillet", corners(a, b, c / 2), k)] + sketch(outline, "E", "XZ", offset=y)
+            + [cmd("solid.extrude", sketch="E", distance=t, name="Ear", **JOIN),
+               cmd("solid.mirror", features=["Ear"], plane={"origin": [0, b / 2, 0], "normal": [0, 1, 0]}, combine=True),
+               cyl(pin, 3 * b, (m, -b, c + h), "Y", **CUT)]
+            + [cmd("solid.hole", position=[i, j, c], diameter=2 * s) for i in (0.12 * a, 0.88 * a) for j in (0.2 * b, 0.8 * b)],
+            v, bounds(0, 0, 0, a, b, c + h + w), 4 * PI * s * s * c, 1)
+
+
+@family("knob: a disc with its rim rounded, a post with a round foot, a ball on it less the part inside the post, bored from below")
+def long_knob(d):
+    s, c = d.of(0.2, 0.4), d.of(0.08, 0.15)
+    post, h, ball = d.of(0.2, 0.35, s), d.of(0.2, 0.5), 0
+    ball = d.sig(post * d.r.uniform(1.3, 2.2))
+    r, foot, bore = d.of(0.1, 0.45, c), d.of(0.1, 0.3, min(s - post, h)), d.of(0.3, 0.7, post)
+    z = c + h + math.sqrt(ball**2 - post**2)  # The ball meets the post's top edge.
+    cap = ball - math.sqrt(ball**2 - post**2)
+    f = blend("fillet", r, 2 * PI * s, PI)
+    v = PI * s * s * c + PI * post**2 * h + 4 / 3 * PI * ball**3 - PI * cap**2 * (3 * ball - cap) / 3 + blend("fillet", foot, 2 * PI * post, -PI) - 2 * f - PI * bore**2 * (c + 0.6 * h)
+    return ([cyl(s, c, **B), cyl(post, h + cap / 2, (0, 0, c), **JOIN), cmd("solid.sphere", radius=ball, center=[0, 0, z], **JOIN), edge("fillet", [rim(post, c, 0.7)], foot),
+             edge("fillet", [rim(s, 0, 0.7), rim(s, c, 0.7)], r), cyl(bore, c + 0.6 * h + c, (0, 0, -c), **CUT)],
+            v, bounds(-s, -s, 0, s, s, z + ball) if s > ball else None, f, 1)
+
+
+@family("plate made thicker by pulling its top: a rounded outline less holes, times the new height")
+def long_pulled_plate(d):
+    a, b, c = d.of(0.6, 1), d.of(0.4, 0.8), d.of(0.05, 0.2)
+    k, n, s = d.of(0.1, 0.3, b), d.r.randint(2, 6), d.of(0.02, 0.06, b)
+    m, w = d.sig(c * d.r.uniform(0.2, 1.5)), d.of(0.05, 0.12, b)
+    step = d.sig(0.6 * a / (n - 1))
+    e = d.of(0.1, 0.6, min(w, c))
+    base = (rounded(a, b, k)[0] - 2 * n * PI * s * s - PI * w * w) * (c + m)
+    f = blend("chamfer", e, 2 * PI * w, -PI)
+    return ([box(a, b, c, **B), edge("fillet", corners(a, b, c / 2), k), cyl(s, 3 * c, (0.2 * a, 0.25 * b, -c), name="H", **CUT),
+             cmd("solid.pattern.rectangular", features=["H"], dir1=[1, 0, 0], count1=n, spacing1=step, dir2=[0, 1, 0], count2=2, spacing2=0.5 * b),
+             cyl(w, 3 * c, (a / 2, b / 2, -c), **CUT), cmd("solid.press_pull", face=[a / 2, 0.02 * b, c], distance=m), edge("chamfer", [(a / 2 + w, b / 2, c + m)], e)],
+            base - f, bounds(0, 0, 0, a, b, c + m), min(f, abs(m) * a * b), 1)
+
+
 def write(out, per_family):
     count = 0
     for name in sorted(FAMILIES):
