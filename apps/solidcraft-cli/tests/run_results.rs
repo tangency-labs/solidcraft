@@ -671,6 +671,11 @@ fn run_writes_step_without_parameter_space_curves() {
         let text = export(&format!("{fewer}.step"), &["--step-pcurves", fewer]);
         assert!(!text.contains("PCURVE") && text.len() < default.len(), "{fewer}");
     }
+    // The mesh options go to the STL beside it, not to the STEP command, which doesn't know them.
+    for mesh in [["--quality", "fine"], ["--chord", "0.1"]] {
+        let text = export("strict.step", &[&["--step-pcurves", "needed", "--param-check", "strict"], &mesh[..]].concat());
+        assert!(!text.contains("PCURVE"), "{mesh:?}");
+    }
     let refused = |extra: &[&str]| {
         let output = cli().arg("run").arg(&script).args(extra).output().unwrap();
         assert!(!output.status.success(), "{extra:?}");

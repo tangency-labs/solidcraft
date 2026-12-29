@@ -1463,11 +1463,16 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
     for out in flags(args, "--out") {
         let mut params = json!({"path": out});
-        if let Some(q) = quality {
-            params["quality"] = json!(q);
-        }
-        if let Some(c) = chord {
-            params["chord"] = json!(c);
+        // Only the STEP command takes it; without it that command writes what file.export does.
+        let pcurves = pcurves.filter(|_| writes_step(out));
+        // The STEP command makes no mesh, so it doesn't know the mesh's keys.
+        if pcurves.is_none() {
+            if let Some(q) = quality {
+                params["quality"] = json!(q);
+            }
+            if let Some(c) = chord {
+                params["chord"] = json!(c);
+            }
         }
         if writes_mesh(out) {
             for (key, mode) in &face_modes {
@@ -1479,13 +1484,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         {
             params["purpose"] = json!(purpose);
         }
-        // Only the STEP command takes it; without it that command writes what file.export does.
         let command = match pcurves {
-            Some(pcurves) if writes_step(out) => {
+            Some(pcurves) => {
                 params["pcurves"] = json!(pcurves);
                 "file.export_step"
             }
-            _ => "file.export",
+            None => "file.export",
         };
         let reply = s.execute(command, &params).map_err(|e| e.to_string())?;
         // What the export noted (a mesh that is not a clean closed surface, a face short of its
