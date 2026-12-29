@@ -488,8 +488,9 @@ const HELD_BEFORE: f64 = 30.0;
 /// of that curve, and halfway from there to the plane, for an edge of its own can lie over a dip it
 /// lost. Where it does not stand or has lost one, the operation is done again with such crossings
 /// added too, then also with such a curve solved for its touches ([`AddedCrossings::with_touches`]).
-/// In place of a wrong answer the first of the two is taken that stands and is right at those dips: a
-/// shallower one can lie within the tolerance an edge of the result has. In place of a refusal it is
+/// In place of a wrong answer the first of the two is taken that stands and is right at those dips and
+/// halfway from there to the plane, or else the first that is right at the dips: a shallower one can
+/// lie within the tolerance an edge of the result has, and so can a lost one. In place of a refusal it is
 /// taken only where no dip is left in doubt: nothing was left out in it, and `shown` tells that it is
 /// right at every dip and halfway from there to the plane. A dip too close to the plane to be placed
 /// is in doubt: a part that lost it is off by its volume, and nothing says so.
@@ -593,6 +594,8 @@ fn settled_withheld<T>(
     if stood && there_too(&answer, deeper_than(HELD, &withheld, true)).is_none() {
         return answer;
     }
+    // (the first that is right at the dips, but not halfway from there to the plane)
+    let mut close = None;
     for more in [AddedCrossings::with_thin(), AddedCrossings::with_touches()] {
         let other = settled(&more, attempt, &stands).0;
         let mut dips = more.dips();
@@ -605,9 +608,15 @@ fn settled_withheld<T>(
             }
         };
         if stands(&other) && right() {
-            return other;
+            if !stood || there_too(&other, deeper_than(HELD, &dips, true)).is_none() {
+                return other;
+            }
+            close.get_or_insert(other);
         }
         let _ = (take_failure_detail(), take_failure_code());
+    }
+    if let Some(other) = close {
+        return other;
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
