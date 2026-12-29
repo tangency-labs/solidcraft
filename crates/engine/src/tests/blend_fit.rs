@@ -5860,9 +5860,9 @@ fn a_rods_round_saved_by_0_72_0_as_a_conic_opens_the_same() {
 /// ball that touches the wall and the flat from inside, of radius `d tan(a / 2)`, `a` the angle between
 /// them there, and the straight line between the two contacts. The turn changes none of them.
 ///
-/// Test change (decision 99): main's chamfer ends where a ball touches both faces. Here each end stands the
-/// chamfer's distance from the edge, square to it: straight along the flat and round the wall. The
-/// volumes are integrated anew, apart from the kernel, over the straight lines between the two ends.
+/// Test change (decision 99): main's chamfer ends where a ball touches both faces. Here, in the decision's
+/// words, "every chamfer foot stands `d` along its face's section from the edge, in the plane square to
+/// the edge: a turn of `d / R` round a circle". The volumes are integrated anew, apart from the kernel, over the straight lines between the two ends.
 #[test]
 fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
     let left = |base: [f64; 3], axis: [f64; 3], pick: [f64; 3], size: f64| {
@@ -5879,7 +5879,7 @@ fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
     let base = [5.393567464126528, -2.2651861937818207, 0.0];
     let axis = [0.9219889494457842, -0.3872161890983629, 0.07915986744794444];
     let pick = [6.3964271026652675, 7.686723640166154, 37.0];
-    for (size, want) in [(2.48, 19_054.703_528), (2.482, 19_054.190_543), (2.483, 19_053.933_887), (2.5, 19_049.554_051), (3.0, 18_906.587_322)] {
+    for (size, want) in [(2.48, 19_054.701_812), (2.482, 19_054.188_820), (2.483, 19_053.932_160), (2.5, 19_049.552_269), (3.0, 18_906.583_140)] {
         let got = left(base, axis, pick, size);
         assert!((got - want).abs() < 0.01, "the report's part, chamfer {size}: {got} against {want}");
     }
@@ -5889,7 +5889,7 @@ fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
     for turn in [70.9, 68.1, 63.8, 46.7, 28.2] {
         let (sin, cos) = f64::to_radians(turn).det_sin_cos();
         let turned = |[x, y, z]: [f64; 3]| [x * cos - y * sin, x * sin + y * cos, z];
-        for (size, want) in [(2.482, 19_258.086_799), (2.5, 19_253.454_041), (3.0, 19_110.571_308)] {
+        for (size, want) in [(2.482, 19_258.085_003), (2.5, 19_253.452_182), (3.0, 19_110.566_943)] {
             let got = left(turned([0.0, -6.0, 0.0]), turned([0.0, -1.0, 0.08]), turned([x, y, 37.0]), size);
             assert!((got - want).abs() < 0.01, "turned {turn}, chamfer {size}: {got} against {want}");
         }
@@ -5905,9 +5905,9 @@ fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
             [0.852607489, 0.522551883, -0.139737],
             [19.780188132, -2.957052155, 12.27771],
             5.2337,
-            39_042.798_869,
+            39_042.762_716,
         ),
-        (10.0, 32.724, 363.62, [0.0, -9.745637, 0.0], [0.0, -1.0, 0.044776], [3.910970185, -9.203494565, 12.10788], 2.9932, 9_991.409_935),
+        (10.0, 32.724, 363.62, [0.0, -9.745637, 0.0], [0.0, -1.0, 0.044776], [3.910970185, -9.203494565, 12.10788], 2.9932, 9_991.405_090),
     ] {
         let mut s = Session::default();
         run(
@@ -5927,7 +5927,7 @@ fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
 /// 19086.897. Opened, it is shown and kept as saved, the rebuild says it came out differently, and Undo
 /// shows the chamfer at its size.
 ///
-/// Test change (decision 99): that is 19049.554 here, as in the test above.
+/// Test change (decision 99): that is 19049.552 here, as in the test above.
 #[test]
 fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-across-a-seam-0.74.0.sc");
@@ -5943,7 +5943,7 @@ fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let rebuilt = volume(&mut s);
-    assert!((rebuilt - 19_049.554_051).abs() < 0.01, "rebuilt: {rebuilt}");
+    assert!((rebuilt - 19_049.552_269).abs() < 0.01, "rebuilt: {rebuilt}");
 }
 
 /// #41907: a chamfer between a cylinder and a flat that leans slightly. 0.73.0 left only the cut-off chip
@@ -5953,9 +5953,9 @@ fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
 /// the edge, the first right in 0.74.0, the others wrong in both.
 /// The volumes are integrated apart from the kernel, as for #41804's part above.
 ///
-/// Test change (decision 99): main's chamfer ends where a ball touches both faces. Here each end stands the
-/// chamfer's distance from the edge along its face, in the plane square to the edge. The volumes are
-/// integrated anew, apart from the kernel, over the straight lines between the two ends.
+/// Test change (decision 99): main's chamfer ends where a ball touches both faces. Here, in the decision's
+/// words, "every chamfer foot stands `d` along its face's section from the edge, in the plane square to
+/// the edge: a turn of `d / R` round a circle". The volumes are integrated anew, apart from the kernel, over the straight lines between the two ends.
 #[test]
 fn chamfers_beside_a_leaning_flat_that_ran_past_its_end_have_their_size() {
     // the shaft |xy| <= radius, cut by the flat y = lean z - off, turned about its axis

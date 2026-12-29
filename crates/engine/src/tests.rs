@@ -15491,6 +15491,18 @@ fn parts_of_a_ball_scaled_unevenly_by_0_75_0_say_so_when_opened() {
     assert!(rel(got, half_ball - pi * 25.0 * 40.0) < 1e-6, "with a hole: {got}");
 }
 
+/// The other side of decision 230: an M8 thread, four turns of it on a rod 5 long, scaled 1.05 times along Y
+/// alone and saved by the 0.75.0 release CLI. Its faces wind round the rod more than once, as they should: nothing
+/// is said of a wrong size, when it opens or when it is built again.
+#[test]
+fn a_thread_scaled_unevenly_by_0_75_0_opens_without_a_word_of_its_size() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thread-scaled-unevenly-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let opened = run(&mut s, "doc.open", json!({"path": path})).to_string();
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!opened.contains("wrong size") && !said.contains("wrong size"), "{opened} {said}");
+}
+
 /// #209: selecting a tangent chain must explain why no shell can remain.
 #[test]
 fn shell_tangent_chain_that_opens_every_face_explains_how_to_keep_walls() {

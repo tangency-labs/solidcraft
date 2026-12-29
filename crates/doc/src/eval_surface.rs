@@ -3453,8 +3453,8 @@ fn mutual_trim(
         // it where one cut is longer than the other: the stitch splits the longer one where the
         // shorter ends, and the sewn body then has more edges than the two had (#32972). Where
         // the stitch's history can't say which faces came from which, the count decides as before.
-        let met = match kernel::sewn_seams(&sewn) {
-            Ok(seams) => !seams.is_empty(),
+        let met = match kernel::sewn_meet(&sewn) {
+            Ok(met) => met,
             Err(_) => sewn.edge_count() < ta.body.edge_count() + tb.body.edge_count(),
         };
         if !met {
@@ -3862,7 +3862,7 @@ fn pair_with_kept_ends(kept: &mut [KeptCells], [a, b]: [usize; 2], names: &[&str
 }
 
 /// Whether the trimmed surfaces `trimmed` all join into one by their edges: two join when the
-/// stitch of those two alone has a seam between them ([`kernel::sewn_seams`]; a drop in the edge
+/// stitch of those two alone has an edge between them ([`kernel::sewn_meet`]; a drop in the edge
 /// count where its history can't say, as [`mutual_trim`] decides for two). Every surface must be
 /// reached from the first through such joins. A seam count over all of them at once can't say
 /// this: seams that meet at a corner (three sheets closing it) are one seam there, and several
@@ -3881,8 +3881,8 @@ fn all_joined(trimmed: &[Traced]) -> Result<bool> {
             }
             let (Some(a), Some(b)) = (trimmed.get(k), trimmed.get(l)) else { continue };
             let sewn = kernel::stitch(&[&a.body, &b.body], 0.0)?;
-            let met = match kernel::sewn_seams(&sewn) {
-                Ok(seams) => !seams.is_empty(),
+            let met = match kernel::sewn_meet(&sewn) {
+                Ok(met) => met,
                 Err(_) => sewn.edge_count() < a.body.edge_count() + b.body.edge_count(),
             };
             if met {

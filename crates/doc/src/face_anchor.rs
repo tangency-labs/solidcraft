@@ -184,9 +184,15 @@ pub fn plane_face_anchor(plane: &PlaneRef) -> Option<&FaceAnchor> {
 
 /// Whether `body` was split off the body called `of` (directly or through other pieces), by the
 /// lineage the split recorded ([`ModelBody::split_ancestry`]), never by its name: a body pattern's
-/// copy is called `Body1 (1)` too.
+/// copy is called `Body1 (1)` too. The record follows a rename of the whole, the piece's own name does
+/// not (#40814): what still names the whole as it was called finds a piece of the record by that name.
 pub(crate) fn split_off(body: &ModelBody, of: &str) -> bool {
-    body.definition_name() != of && body.split_ancestry.iter().any(|name| name == of)
+    let name = body.definition_name();
+    let called_after = || {
+        let number = name.strip_prefix(of).and_then(|rest| rest.strip_prefix(" (")).and_then(|rest| rest.strip_suffix(')'));
+        number.is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    };
+    name != of && !body.split_ancestry.is_empty() && (body.split_ancestry.iter().any(|whole| whole == of) || called_after())
 }
 
 /// Whether a body split off the body called `name` is in `state` ([`split_off`]): a target picked

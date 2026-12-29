@@ -4297,7 +4297,7 @@ mod tests {
         }));
         let right = 1.05 * (280_000.0 + 2.0 / 3.0 * std::f64::consts::PI * 3375.0);
         for body in [saved, rebuilt] {
-            let got = volume(body).unwrap();
+            let got = volume(body);
             assert!((got / right - 1.0).abs() < 1e-6, "{got} vs {right}");
         }
         assert_eq!(difference(saved, Some(rebuilt)), None);

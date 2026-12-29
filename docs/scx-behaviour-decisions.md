@@ -1955,4 +1955,4 @@ these ends only, where Run on was refused.
 - **How it is known:** from the saved shape alone, never from the version or the steps: the outline of a face jumps more than one whole turn between two edges that meet. No face can. A thread that winds round many times has no such jump.
 - **Existing designs:** only those with such a face say something; a block with a bore scaled the same way opens without a word.
 - **Decided:** this port, 2026-12-29 (APP-150).
-- **Tests:** kernel `only_a_jump_past_a_whole_turn_is_one`; engine `parts_of_a_ball_scaled_unevenly_by_0_75_0_say_so_when_opened`, `a_spline_face_trimmed_elsewhere_on_its_surface_is_said`.
+- **Tests:** kernel `only_a_jump_past_a_whole_turn_is_one`; engine `parts_of_a_ball_scaled_unevenly_by_0_75_0_say_so_when_opened`, `a_spline_face_trimmed_elsewhere_on_its_surface_is_said`, `a_thread_scaled_unevenly_by_0_75_0_opens_without_a_word_of_its_size`. Of the 971 old designs among the test files only the two of #42759 have such a face.

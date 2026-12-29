@@ -1412,6 +1412,38 @@ pub(crate) fn use_faces(sewn: &Body, e: usize) -> Vec<usize> {
     sewn.topology().edge_uses(e).into_iter().flatten().map(|u| u.face as usize).collect()
 }
 
+/// Which of the bodies sewn into `sewn` its face `face` came from; `None` where its history does not
+/// say, or names several.
+fn sewn_from(sewn: &Body, face: usize) -> Option<usize> {
+    let mut operands = sewn.history()?.faces.get(face)?.origins.iter().filter_map(|o| match o {
+        crate::history::FaceOrigin::Face { operand, .. } => Some(*operand),
+        _ => None,
+    });
+    let first = operands.next()?;
+    operands.all(|o| o == first).then_some(first)
+}
+
+/// Whether a surface body sewn from several (by [`stitch`], whose history it carries) has an edge that
+/// joins faces of two of them. More than two faces may share it (scx D194): two parts of one sheet and
+/// another that ends on the line between them. That edge joins them, though it is no seam a blend can
+/// run along ([`sewn_seams`]).
+///
+/// # Errors
+/// A mesh body; a body whose history does not say where the faces at an edge came from.
+pub fn sewn_meet(sewn: &Body) -> Result<bool> {
+    sewn.require_brep("sewn seams")?;
+    for e in 0..sewn.topology().edge_count() {
+        let faces = use_faces(sewn, e);
+        let from: Option<Vec<usize>> = faces.iter().map(|f| sewn_from(sewn, *f)).collect();
+        match from {
+            Some(from) if from.windows(2).any(|w| matches!(w, [a, b] if a != b)) => return Ok(true),
+            None if faces.len() > 1 => return Err(invalid("the sewn body's history does not say which surface each face was sewn from")),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 /// The seams of a surface body sewn from two (by [`stitch`], whose history it carries): each
 /// seam its edges between a face sewn from the first body and a face sewn from the second (in
 /// the body's edge order), edges that meet at a vertex, directly or through other such edges, in
@@ -1426,15 +1458,6 @@ pub(crate) fn use_faces(sewn: &Body, e: usize) -> Vec<usize> {
 pub fn sewn_seams(sewn: &Body) -> Result<Vec<Vec<usize>>> {
     sewn.require_brep("sewn seams")?;
     let topology = sewn.topology();
-    let history = sewn.history();
-    let operand = |face: usize| -> Option<usize> {
-        let mut operands = history?.faces.get(face)?.origins.iter().filter_map(|o| match o {
-            crate::history::FaceOrigin::Face { operand, .. } => Some(*operand),
-            _ => None,
-        });
-        let first = operands.next()?;
-        operands.all(|o| o == first).then_some(first)
-    };
     let two_faces = topology.face_count() == 2;
     let mut seam_edges = Vec::new();
     for e in 0..topology.edge_count() {
@@ -1442,7 +1465,7 @@ pub fn sewn_seams(sewn: &Body) -> Result<Vec<Vec<usize>>> {
         if u == v {
             continue;
         }
-        let across = match (operand(u), operand(v)) {
+        let across = match (sewn_from(sewn, u), sewn_from(sewn, v)) {
             (Some(ou), Some(ov)) => ou != ov,
             _ if two_faces => true,
             _ => {
