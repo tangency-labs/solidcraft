@@ -115,6 +115,9 @@ pub struct SheetSceneHatch {
     pub body: String,
     pub angle_deg: f64,
     pub spacing_mm: f64,
+    /// The material whose hatch it is drawn with, when the drawing gives that material one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
     pub filled: bool,
     /// How many hatch lines it drew: none when it is filled.
     pub strokes: usize,
@@ -140,6 +143,7 @@ impl From<ViewState> for SheetSceneView {
                     body: h.body,
                     angle_deg: h.angle.to_degrees(),
                     spacing_mm: h.spacing_mm,
+                    material: h.material,
                     filled: h.filled,
                     strokes: h.strokes,
                 })

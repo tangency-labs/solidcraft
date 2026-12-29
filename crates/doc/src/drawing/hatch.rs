@@ -20,6 +20,10 @@ pub const MAX_NAME_BYTES: usize = 31;
 /// The longest description, in Unicode scalar values.
 pub const MAX_DESCRIPTION_CHARS: usize = 80;
 
+/// How far [`Pattern::marks_clear`] nudges a pattern, in paper millimetres: far below a line's
+/// width, so the hatch looks the same.
+pub const NUDGES: [(f64, f64); 4] = [(0.0, 0.0), (0.0131, 0.0077), (-0.0089, 0.0163), (0.0217, -0.0119)];
+
 /// A named pattern whose definition can travel with a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +71,29 @@ impl Pattern {
     pub fn marks(&self, region: &Region2) -> Result<Vec<Mark>> {
         self.validate()?;
         clip_line_family(&self.families, region).map_err(|error| Invalid(error.0))
+    }
+
+    /// [`Pattern::marks`], except that a region with a corner or edge exactly on one of the
+    /// pattern's lines or dash ends (which the clipper refuses as an uncertain contact) gets the
+    /// pattern nudged a hair, at most [`NUDGES`]' largest, and tried again. For a section's cut
+    /// faces: a pattern is anchored at the paper's origin, so faces drawn at round sizes often sit
+    /// exactly on its lines.
+    ///
+    /// # Errors
+    /// The last refusal when every nudge is refused too.
+    pub fn marks_clear(&self, region: &Region2) -> Result<Vec<Mark>> {
+        let mut refusal = Invalid("a pattern needs 1 to 64 families");
+        for (dx, dy) in NUDGES {
+            let nudged = Pattern {
+                families: self.families.iter().map(|f| LineFamily { origin: f.origin + Vec2::new(dx, dy), ..f.clone() }).collect(),
+                ..self.clone()
+            };
+            match nudged.marks(region) {
+                Ok(marks) => return Ok(marks),
+                Err(why) => refusal = why,
+            }
+        }
+        Err(refusal)
     }
 
     /// Original continuous 45-degree lines spaced 1 mm apart in the pattern's paper frame.

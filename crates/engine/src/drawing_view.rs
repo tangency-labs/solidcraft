@@ -55,7 +55,7 @@ mod threads;
 
 pub(crate) use exact::KeptKind;
 pub use exact::{Fallback, PreparedBodies};
-pub use hatch::{BodyHatch, CutFaces, FLATTEN_MM, Hatching, hatches};
+pub use hatch::{BodyHatch, CutFaces, FLATTEN_MM, Hatching, hatches, hatches_by_material};
 pub use lines::{
     CHORD_MM, CHORD_RANGE, LineRequest, Lines, MIN_MODEL_CHORD_MM, Made, Piece, Stats, ViewLine, lines, paper_group, paper_lines, phantom_items,
 };
@@ -408,6 +408,9 @@ pub struct DrawnView {
     /// A flat pattern view's bend notes, with the drawing's lettering ([`FlatNotes`]); none for any
     /// other view, or a flat whose bends have no notes.
     pub bend_notes: Option<Arc<FlatNotes>>,
+    /// A section view's hatch for each material ([`solidcraft_doc::drawing::material_hatch`]), from
+    /// its drawing; none for any other view, or a drawing that lists none.
+    pub material_hatches: Option<Arc<Vec<solidcraft_doc::drawing::material_hatch::MaterialHatch>>>,
     /// The perforation fields of a flat pattern view's body; none for any other view. A field that
     /// isn't cut into the solid (`cut: annotate`) leaves the body as it was, so the view keeps the
     /// fields themselves: a change to one draws it again.
@@ -441,7 +444,7 @@ impl DrawnView {
     /// that shows only what the design shows takes what `s`'s browser hides.
     pub fn new(s: &Session, view: ResolvedView) -> DrawnView {
         let design = (view.shows.value == Shows::Design).then(|| s.design_hidden());
-        DrawnView { view, design, bend_notes: None, perforations: Vec::new() }
+        DrawnView { view, design, bend_notes: None, material_hatches: None, perforations: Vec::new() }
     }
 
     /// [`DrawnView::new`] for a view of `d`: a flat pattern view takes the bend notes its body has in
@@ -451,15 +454,16 @@ impl DrawnView {
             let notes = flat_bend_notes(s, d, &of.body);
             (!notes.is_empty()).then(|| Arc::new(FlatNotes { notes, font: d.font.clone(), language: d.language.clone() }))
         });
+        let material_hatches = (view.cut.is_some() && !d.material_hatches.is_empty()).then(|| Arc::new(d.material_hatches.clone()));
         let sheet = |body: &str| s.model.state().surface_sheets.iter().find(|sheet| sheet.body == body).map(|sheet| sheet.perforations.clone());
         let perforations = view.flat.as_ref().and_then(|of| sheet(&of.body)).unwrap_or_default();
-        DrawnView { bend_notes, perforations, ..DrawnView::new(s, view) }
+        DrawnView { bend_notes, material_hatches, perforations, ..DrawnView::new(s, view) }
     }
 
     /// `view` with its own choices alone, whatever the design hides: what a view is refused for
     /// leaving nothing to draw by (hiding everything in the browser gives its placeholder instead).
     pub fn own(view: ResolvedView) -> DrawnView {
-        DrawnView { view, design: None, bend_notes: None, perforations: Vec::new() }
+        DrawnView { view, design: None, bend_notes: None, material_hatches: None, perforations: Vec::new() }
     }
 }
 

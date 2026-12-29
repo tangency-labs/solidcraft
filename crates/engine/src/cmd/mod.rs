@@ -112,6 +112,9 @@ pub(crate) mod drawing_gdt;
 mod drawing_hardware_callout;
 mod drawing_image;
 mod drawing_manual_weld;
+mod drawing_material_hatch;
+/// The built-in section hatch patterns a material can take by name (`drawing.material_hatch.set`).
+pub use drawing_material_hatch::builtin_patterns as section_hatch_patterns;
 mod drawing_model_dimensions;
 mod drawing_note;
 mod drawing_object;
@@ -1189,6 +1192,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_file::COMMANDS.iter());
     v.extend(export_stamp::COMMANDS.iter());
     v.extend(drawing_fill::COMMANDS.iter());
+    v.extend(drawing_material_hatch::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());
     v.extend(drawing_table::COMMANDS.iter());
     v.extend(drawing_template_import::COMMANDS.iter());
