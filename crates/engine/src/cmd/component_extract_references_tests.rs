@@ -303,8 +303,8 @@ fn what_was_kept_on_an_outline_drawn_otherwise_is_lost_not_moved() {
     assert_eq!(read(&mut s), (vec!["lost".to_string(), "ok".to_string()], 0, 1));
 }
 
-/// Edit Gear builds the teeth again: a datum on the gear's end face stays, and so does a named selection of it, on
-/// either placement.
+/// Edit Gear builds the teeth again: a datum on the gear's end face stays, and so do its colour and a named selection
+/// of it, on either placement.
 #[test]
 fn what_is_kept_on_a_gears_faces_follows_edit_gear() {
     let mut s = Session::default();
@@ -318,17 +318,28 @@ fn what_is_kept_on_a_gears_faces_follows_edit_gear() {
     let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
     let items = json!([{"type": "face", "body": names[0], "point": end}, {"type": "face", "body": names[1], "point": [100, 0, 20]}]);
     run(&mut s, "named_selection.save", json!({"name": "Kept", "items": items}));
-    assert_eq!(read(&mut s), all_ok(2));
+    run(&mut s, "appearance.assign", json!({"body": names[0], "faces": [end], "color": "#445566"}));
+    let before = coloured(&s, &names[0]);
+    assert_eq!((read(&mut s), before.len()), (all_ok(2), 1));
     run(&mut s, "gear.edit", json!({"component": comp, "face_width": 12}));
     assert_eq!(read(&mut s), all_ok(2));
-    // Each on its own placement of the gear, whose body has another name now.
+    // The colour is on the end face, 12 mm up now, and nowhere else.
+    let now = {
+        let state = s.model.state();
+        let b = state.body(&names[0]).unwrap();
+        let i = solidcraft_doc::appearance::face_index_at(b, Vec3::new(0.0, 0.0, 12.0)).unwrap();
+        face_names(b)[i].clone()
+    };
+    assert_eq!(coloured(&s, &names[0]), std::slice::from_ref(&now));
+    assert_ne!(before, [now], "the teeth were built again");
+    // Each on its own placement of the gear.
     let world = s.world_state().unwrap();
     for (item, x) in s.doc.named_selections[0].items.iter().zip([0.0, 100.0]) {
         let bounds = world.body(item["body"].as_str().unwrap()).unwrap().body.exact_bounds().unwrap();
         assert!(((bounds.min.x + bounds.max.x) / 2.0 - x).abs() < 1e-3, "{item}: {bounds:?}");
     }
     run(&mut s, "edit.undo", json!({}));
-    assert_eq!(read(&mut s), all_ok(2), "undone");
+    assert_eq!((read(&mut s), coloured(&s, &names[0])), (all_ok(2), before), "undone");
 }
 
 /// The middle of each edge of `body`, by the name the edge has.
