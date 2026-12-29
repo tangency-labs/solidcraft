@@ -982,13 +982,13 @@ mod tests {
         assert!(d.execute("plastic.rest", &json!({"position": [10, 10, 3], "width": 4, "height": 40, "draft": 10})).is_err());
     }
 
-    /// The part of #34016: 40 x 30 at z = 0, `height` high, every wall leaning in by 1/10.
+    /// The part of #34016: 40 x 30 at z = 0, `height` high, every wall leaning in by 1/10 (atan 0.1 in degrees).
     fn leaning(height: f64) -> Session {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
         run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"distance": height, "taper": -(0.1f64.atan().to_degrees()), "name": "Pad", "body_name": "Part"}));
+        run(&mut s, "solid.extrude", json!({"distance": height, "taper": -5.710593137499643, "name": "Pad", "body_name": "Part"}));
         s
     }
 
@@ -1040,13 +1040,13 @@ mod tests {
         }
     }
 
-    /// The shrinkage makes the part's shape larger in the mold alone, and the parting line stays
+    /// The shrinkage (2 %, so 1.02³ the volume) makes the part's shape larger in the mold alone, and the parting line stays
     /// in the plane.
     #[test]
     fn a_molds_shrinkage_grows_the_shape_and_not_the_part() {
         let mut s = leaning(20.0);
         run(&mut s, "plastic.core_cavity", json!({"plane": "XY", "corners": [[-10, -10, -20], [50, 40, 40]], "shrinkage": 2}));
-        mold_is(&mut s, 60000.0, 120_000.0 - leaning_volume(20.0) * 1.02f64.powi(3));
+        mold_is(&mut s, 60000.0, 120_000.0 - leaning_volume(20.0) * 1.061208);
         assert!(rel(body_volume(&mut s, "Part"), leaning_volume(20.0)) < 1e-9);
     }
 
