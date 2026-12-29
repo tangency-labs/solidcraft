@@ -2067,6 +2067,20 @@ pub struct TextChange {
     /// The expressions the text keeps; absent when it keeps none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exprs: Option<TextExpressions>,
+    /// The size of its outlines in the sketch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<TextSize>,
+}
+
+/// The size of a text's outlines. For a text turned by an `angle`, it is measured along its lines
+/// and square to them; for a text on a path, along the sketch's x and y.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TextSize {
+    /// From the outlines' left end to their right end, in mm.
+    pub width: f64,
+    /// From the lowest point of the outlines to the highest, in mm. The `height` a text is given
+    /// is that of its capitals.
+    pub height: f64,
 }
 
 /// What `sketch.text` returns, and `sketch.edit_text` for one text.

@@ -566,3 +566,46 @@ fn missing_glyphs_are_reported_once_in_order_and_formatted_cleanly() {
         assert_eq!(missing_glyph_warning(None, &missing), None);
     }
 }
+
+/// Curves count to their farthest point, which is neither an end nor a control point.
+#[test]
+fn a_text_size_reaches_the_farthest_point_of_each_curve() {
+    let close = |size: Option<Vec2>, x: f64, y: f64| {
+        let size = size.unwrap();
+        assert!((size.x - x).abs() < 1e-12 && (size.y - y).abs() < 1e-12, "{size:?} for {x} x {y}");
+    };
+    let conic = |a, apex, b, rho| LinkGeom::Conic { a, apex, b, rho };
+    // The top of a conic with its apex at 2 is at 2 rho.
+    close(text_size(&[conic(v(0.0, 0.0), v(1.0, 2.0), v(2.0, 0.0), 0.5)], 0.0), 2.0, 1.0);
+    close(text_size(&[conic(v(0.0, 0.0), v(1.0, 2.0), v(2.0, 0.0), 0.75)], 0.0), 2.0, 1.5);
+    // Seen from the side: the slope is a line, and the apex lies outside.
+    close(text_size(&[conic(v(0.0, 0.0), v(2.0, 1.0), v(0.0, 2.0), 0.5)], 0.0), 1.0, 2.0);
+    let cubic = |pts: [Vec2; 4]| LinkGeom::Spline { pts: pts.to_vec(), control: true, degree: 3, periodic: false, nurbs: None };
+    close(text_size(&[cubic([v(0.0, 0.0), v(0.0, 4.0), v(4.0, 4.0), v(4.0, 0.0)])], 0.0), 4.0, 3.0);
+    // One that goes up and down: y = 3t(1-t)(1-2t) turns at (3 +- sqrt 3) / 6, sqrt(3) / 6 from the middle.
+    close(text_size(&[cubic([v(0.0, 0.0), v(1.0, 1.0), v(2.0, -1.0), v(3.0, 0.0)])], 0.0), 3.0, 3f64.sqrt() / 3.0);
+    // A slanted line measured along itself.
+    close(text_size(&[LinkGeom::Line(v(1.0, 1.0), v(4.0, 5.0))], 4f64.det_atan2(3.0)), 5.0, 0.0);
+    assert_eq!(text_size(&[], 0.0), None);
+    assert_eq!(text_size(&[LinkGeom::Circle(Vec2::ZERO, 1.0)], 0.0), None);
+}
+
+/// Turning a text does not change its size, and capitals are as high as the text's height.
+#[test]
+fn a_text_size_does_not_depend_on_its_angle_or_place() {
+    let size = |text: &str, at: Vec2, angle: f64| {
+        let geom = text_geometry_styled(None, text, at, 10.0, angle, &TextStyle::default(), None).unwrap();
+        text_size(&geom, angle).unwrap()
+    };
+    let h = size("H", Vec2::ZERO, 0.0);
+    assert!((h.y - 10.0).abs() < 1e-3, "{h:?}");
+    for text in ["H", "SOg&", "two\nlines"] {
+        let level = size(text, Vec2::ZERO, 0.0);
+        for (at, angle) in [(v(30.0, -12.0), 0.0), (Vec2::ZERO, 0.7), (v(-5.0, 8.0), -2.4)] {
+            let other = size(text, at, angle);
+            assert!((other.x - level.x).abs() < 1e-9 && (other.y - level.y).abs() < 1e-9, "{text}: {level:?}, {other:?} at {angle}");
+        }
+    }
+    // Round letters stand a little above and below the line.
+    assert!(size("O", Vec2::ZERO, 0.0).y > h.y);
+}

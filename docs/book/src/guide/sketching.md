@@ -325,6 +325,8 @@ that names no parameter is the number it comes to. The same two commands refuse 
 not two numbers or expressions, a `height` or `angle` that is neither (or a `height` that is not positive) and an
 expression that cannot be worked out with a message, instead of drawing the text with a default; left out, they
 keep their defaults.
+Both commands return the text's `size`, the `width` and `height` of its outlines in mm, so a script can fit
+a label into a gap. A turned text is measured along its own lines, a text on a path along the sketch's X and Y.
 
 To share a font across labels, create a text parameter called `LabelFont` and set its value to
 an installed font family such as `Liberation Sans`. Choose `=LabelFont` in **Edit Text** under

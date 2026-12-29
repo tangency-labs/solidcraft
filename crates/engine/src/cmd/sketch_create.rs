@@ -38,7 +38,7 @@ use crate::schema::sketch_create::{
     FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SegmentKind, SegmentKindParams, SegmentKindResult,
     SketchTextParams, SlotCenterPointParams, SplineControlPolygonParams, SplineHandlesParams, SplineHandlesResult, SplineInsertPointParams,
     SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineResetHandlesParams, SplineResetHandlesResult,
-    SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions, TextResult, ThreeTangentCircleParams,
+    SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions, TextResult, TextSize, ThreeTangentCircleParams,
     ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
@@ -288,7 +288,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "text: string (\\n breaks lines), or text_expression: the words built from text parameters (parameters.add with unit text), number parameters and quoted texts joined by + (\"Label + '-L'\", \"'W' + Width\"; a number parameter shows its value in the design's units, \"85 mm\", an angle in degrees, \"30°\"; number(Width) is the number alone and number(Width, 2) has 2 decimals): the text keeps it, its words follow the parameters (a parameter edit or a configuration row relabels it) and `exprs` returns it as `text`; at: baseline start [x,y], height?: capital height mm (default 5), angle?: deg; at's x and y, height and angle each take a number or an expression over the design's parameters as a string (\"plate_width / 2\", \"label_size\"): the text keeps the expression, follows the parameters, and returns it in `exprs`; an expression naming no parameter is the number it comes to, a bare number in one is in the design's units, \
          font?: =LabelFont to follow a text parameter naming an installed family (returned as `exprs.font`), an installed font's family or full name, or a .ttf/.otf file path (~ and %VAR% expand; default: the built-in Liberation Sans; returns `warnings` when characters lack glyphs in the font), ",
         text_style_doc!(),
-        text_sketch_doc!(),
+        "; returns `size` {width, height}: how large the outlines are in mm, measured along the text's lines (along the sketch's x and y for text on a path)",
+            text_sketch_doc!(),
         created_doc!()
     )),
     CommandSpec::new("sketch.edit_text", "Edit Text", crate::checked!("sketch.edit_text", edit_text))
@@ -302,6 +303,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             text_style_doc!(),
             " (each kept when left out); or edits: [{link or entity, text?, at?, …}]: several texts changed together, the design rebuilt once \
              (all or nothing; returns edits: each one's result); live?: bool: one frame of an interactive change (the sketch is solved, the features after it stay as they were until `sketch.drag_end`)",
+            "; returns `size` {width, height}: how large the outlines are in mm, measured along the text's lines (along the sketch's x and y for text on a path)",
             text_sketch_doc!(),
             created_doc!()
         )),
@@ -593,7 +595,7 @@ fn text(s: &mut Session, p: &Value) -> Result<Value> {
     let src = text_source(&s.doc, s.path.as_deref(), p, cmd, None)?;
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch is being edited"))?;
     let exprs = text_exprs(&src);
-    let (l, curves, guide, warnings) = sketch_store::update(s, id, |_, _, sk| {
+    let (change, warnings) = sketch_store::update(s, id, |_, _, sk| {
         // While a group is open for editing its contents, a new text's path must not change a
         // curve outside that group.
         if let Some(open) = sk.open_group_now()
@@ -619,11 +621,20 @@ fn text(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let warnings: Vec<String> = solidcraft_sketch::missing_glyph_warning(font, &missing).into_iter().collect();
         let guide = guide(sk, &src);
+        let size = text_size(&src, &geom);
         let l = sk.add_link(LinkKind::Text, src, &geom)?;
         let curves = ids_of(sk, &sk.link_curves(&l));
-        Ok((l, curves, guide, warnings))
+        Ok((TextChange { link: l, curves, guide, exprs, size }, warnings))
     })?;
-    reply(TextResult { change: TextChange { link: l, curves, guide, exprs }, created: None, param_warnings: Vec::new(), warnings })
+    reply(TextResult { change, created: None, param_warnings: Vec::new(), warnings })
+}
+
+/// The size of a text's outlines `geom`: along the text's own lines, or along the sketch's axes when
+/// it follows a path.
+fn text_size(src: &LinkSource, geom: &[solidcraft_sketch::LinkGeom]) -> Option<TextSize> {
+    let LinkSource::Text { angle, style, .. } = src else { return None };
+    let size = solidcraft_sketch::text_size(geom, if style.path.is_some() { 0.0 } else { *angle })?;
+    Some(TextSize { width: size.x, height: size.y })
 }
 
 /// A text's path is its guide: the curve it follows becomes construction. Left as it was, it
@@ -848,6 +859,7 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
     let warnings: Vec<String> = solidcraft_sketch::missing_glyph_warning(font, &missing).into_iter().collect();
     let guide = guide(sk, &src);
     let exprs = text_exprs(&src);
+    let size = text_size(&src, &geom);
     sk.update_link(&l, &geom)?;
     sk.set_link_source(&l, src);
     // Saving an open group closes it on load. Reject an edit that would lose the group then.
@@ -870,7 +882,7 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
         }
     }
     let curves = ids_of(sk, &sk.link_curves(&l));
-    Ok((TextChange { link: l, curves, guide, exprs }, warnings))
+    Ok((TextChange { link: l, curves, guide, exprs, size }, warnings))
 }
 
 /// The curve ending at point `pi` and the direction leaving it there. Where a normal and a

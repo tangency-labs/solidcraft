@@ -333,6 +333,7 @@ pub use text::sketch_text_font_note;
 pub use text::text_geometry;
 pub use text::text_geometry_in;
 pub use text::text_geometry_styled;
+pub use text::text_size;
 pub use text::{MAX_TEXT_CHARS, clean_text};
 pub use thin::MAX_THIN_SEGMENTS;
 pub use thin::offset_owners;

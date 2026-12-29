@@ -19,8 +19,8 @@ use std::path::PathBuf;
 
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Aabb2, Ring};
 
 use crate::fonts::fallback::{self, Han, Query};
 use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs};
@@ -1430,6 +1430,55 @@ fn map_geom_in_frame(mut geom: Vec<LinkGeom>, out_frame: Option<Rigid2>) -> Resu
         }
     }
     Ok(geom)
+}
+
+/// The width and height of a text's outlines: along the direction at `angle` (radians) and square
+/// to it. Curves count to their farthest point, not to their control points. `None` for no
+/// outlines, and for a curve that no letter is made of.
+pub fn text_size(geom: &[LinkGeom], angle: f64) -> Option<Vec2> {
+    let (sin, cos) = angle.det_sin_cos();
+    let turned = |p: Vec2| Vec2::new(p.x * cos + p.y * sin, p.y * cos - p.x * sin);
+    let mut reach = Aabb2::default();
+    for g in geom {
+        match g {
+            LinkGeom::Point(p) => reach.extend([turned(*p)]),
+            LinkGeom::Line(a, b) => reach.extend([turned(*a), turned(*b)]),
+            LinkGeom::Conic { a, apex, b, rho } => {
+                let w = rho / (1.0 - rho);
+                let (a, m, b) = (turned(*a), turned(*apex), turned(*b));
+                let at = |t: f64| {
+                    let (i, j, k) = ((1.0 - t) * (1.0 - t), 2.0 * w * t * (1.0 - t), t * t);
+                    (a * i + m * j + b * k) / (i + j + k)
+                };
+                let slope = |a: f64, m: f64, b: f64| [w * (m - a), (b - a) / 2.0, w * (b - m)];
+                reach.extend([a, b]);
+                reach.extend(turning_points(slope(a.x, m.x, b.x)).map(at));
+                reach.extend(turning_points(slope(a.y, m.y, b.y)).map(at));
+            }
+            LinkGeom::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None } => {
+                let [a, b, c, d] = <[Vec2; 4]>::try_from(pts.as_slice()).ok()?.map(turned);
+                let at = |t: f64| {
+                    let r = 1.0 - t;
+                    a * (r * r * r) + b * (3.0 * r * r * t) + c * (3.0 * r * t * t) + d * (t * t * t)
+                };
+                reach.extend([a, d]);
+                reach.extend(turning_points([b.x - a.x, c.x - b.x, d.x - c.x]).map(at));
+                reach.extend(turning_points([b.y - a.y, c.y - b.y, d.y - c.y]).map(at));
+            }
+            _ => return None,
+        }
+    }
+    (!reach.is_empty()).then_some(reach.max - reach.min)
+}
+
+/// Where in 0..=1 a curve's coordinate turns back, given its slope there as the quadratic
+/// `q0 (1-t)^2 + 2 q1 t (1-t) + q2 t^2`. Both ways of writing each root are given, as one of them
+/// divides by almost nothing when the slope is almost a line; a place given twice does no harm.
+fn turning_points([q0, q1, q2]: [f64; 3]) -> impl Iterator<Item = f64> {
+    let half = q0 - q1;
+    let root = (q1 * q1 - q0 * q2).sqrt();
+    let square = q0 - 2.0 * q1 + q2;
+    [q0 / (half + root), q0 / (half - root), (half + root) / square, (half - root) / square].into_iter().filter(|t| (0.0..=1.0).contains(t))
 }
 
 impl Sketch {
