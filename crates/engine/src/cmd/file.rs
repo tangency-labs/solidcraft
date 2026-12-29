@@ -12364,6 +12364,11 @@ Shape { geometry Box { size 2 2 2 } }",
     /// them, the file is read again and a second check of its parts starts: `file.insert_step` and
     /// `doc.open` wait for that one too (#41498). The healed part measures 8707 mm3 (#38276, whose
     /// test works it out).
+    ///
+    /// Test change (decision 11): solidcore's check failed this part and healed it. scx takes the wall's gaps as
+    /// the part's accuracy when it reads the file, so its check has nothing to heal, here or in any of the STEP
+    /// files among the tests. The ended check says so; the file is still read again and its second check waited
+    /// for, and the part measures the same 8707 mm3.
     #[test]
     fn an_import_read_again_as_its_healed_parts_are_taken_is_not_left_being_checked() {
         let step = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");
@@ -12374,7 +12379,7 @@ Shape { geometry Box { size 2 2 2 } }",
             let mut s = Session::opened(doc.clone(), None);
             let checks = s.model.result(id).and_then(|r| r.import_report.clone()).unwrap().checks.clone();
             checks.wait();
-            assert!(checks.heals().is_some() && s.model.has_pending_import_checks(), "{command}: there are healed parts to take");
+            assert!(checks.heals().is_none() && checks.issues().is_some_and(|i| i.is_empty()), "{command}: the part is sound as read");
             solidcraft_kernel::forget_recent_step_imports();
             let stop = s.stop_token();
             if command == "doc.open" {

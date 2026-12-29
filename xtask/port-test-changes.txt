@@ -123,6 +123,7 @@ crates/engine/src/cmd/file.rs::a_rebuild_that_differs_from_the_saved_model_keeps
 crates/engine/src/cmd/file.rs::a_refused_combine_saved_by_0_69_0_opens_without_the_tool_it_used_up unknown scx builds the Combine main refuses; the shape is proved from the two cones within the design's tolerance
 crates/engine/src/cmd/file.rs::a_save_run_on_a_copy_and_adopted_matches_saving_directly D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
 crates/engine/src/cmd/file.rs::a_saved_model_writes_each_tap_marking_once unknown the growth bound counts the markings' bytes in the manifest only (the written markings and each state's...
+crates/engine/src/cmd/file.rs::an_import_read_again_as_its_healed_parts_are_taken_is_not_left_being_checked D11 scx reads the part sound, so its check has nothing to heal
 crates/engine/src/cmd/file.rs::design_save_formats_reopen_and_preserve_atomic_backups D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
 crates/engine/src/cmd/file.rs::plugin_data_open_keeps_all_omissions_but_save_reports_one_summary D10 a design with no kernel stamp was built on "all solidcore", so opening it on scx adds the one kernel-route...
 crates/engine/src/cmd/file.rs::save_and_save_as_keep_the_model_unless_opted_out D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
@@ -207,6 +208,7 @@ crates/engine/src/cmd/surface.rs::mutual_trim_says_what_its_stitch_and_its_exten
 crates/engine/src/cmd/surface.rs::patch_continuity_and_points_cap_a_tube unknown the cap's height was read off a coarse display mesh; its face passes through the point to scx's resolution
 crates/engine/src/cmd/surface.rs::stitch_says_where_a_third_face_is_left_at_a_curved_edge PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/surface.rs::stitch_says_where_a_third_face_is_left_at_a_shared_edge PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
+crates/engine/src/cmd/surface_analysis.rs::a_body_with_curved_sides_has_work_for_two_rays_a_point unknown the share is the whole budget where scx draws four points more than solidcore
 crates/engine/src/cmd/surface_analysis.rs::a_plate_with_a_hole_is_as_thick_at_every_angle unknown 233 is the number of points of solidcore's display mesh; every angle measures the same points
 crates/engine/src/cmd/surface_boundary_tests.rs::a_network_of_curves_that_run_past_saved_by_0_71_0_opens_live D180 the kept body stays, one undo step from the rebuilt one
 crates/engine/src/kernel_case_tests.rs::wall PF5383 the refused fillet was the two top edges of a 30 x 2 x 10 wall at R1.5, which rule B builds as the two...

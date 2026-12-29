@@ -329,7 +329,7 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], joints: &[Joint
         cut_zones = true;
         let cuts = stage(
             &format!("joining what bend {}'s panels leave out under it", z + 1),
-            planar_union(Regions::unknown(zone.cuts.iter().map(on_grid).collect()), work),
+            planar_union(Regions::unknown(zone.cuts.iter().map(cut_on_grid).collect()), work),
         )?;
         let (inside, across): (Vec<Region2>, Vec<Region2>) = cuts.geometry.into_iter().partition(|c| holds_clear(&region, c));
         let mut left = if across.is_empty() {
@@ -370,7 +370,7 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], joints: &[Joint
     let lines: Vec<[Vec2; 2]> = dev.zones.iter().flat_map(|z| [z.near, z.far]).collect();
     let onto = |l: &Loop2| Loop2 { segs: solidcraft_math::sketch::loop_corners_onto_lines(&l.segs, &lines, ON_LINE, ON_GRID) };
     let cuts: Vec<Region2> =
-        dev.cuts.iter().map(|c| on_grid(&Region2 { outer: onto(&c.outer), holes: c.holes.iter().map(&onto).collect() })).collect();
+        dev.cuts.iter().map(|c| cut_on_grid(&Region2 { outer: onto(&c.outer), holes: c.holes.iter().map(&onto).collect() })).collect();
     let (inside, across): (Vec<&Region2>, Vec<&Region2>) = cuts.iter().partition(|c| pieces.geometry.iter().any(|(_, r)| holds_clear(r, c)));
     let mut out = cut_from(pieces, &across, work)?;
     let mut late = Vec::new();
@@ -1272,6 +1272,19 @@ fn on_grid(r: &Region2) -> Region2 {
     Region2 { outer: lp(&r.outer), holes: r.holes.iter().map(lp).collect() }
 }
 
+/// A cut on the grid ([`on_grid`]), without the lines and arcs shorter than the grid can tell: an
+/// outline read from a solid may have one where two faces' crossings end a hair apart, on the grid it
+/// has no length, and the planar booleans take none such. The segments beside it meet at the one grid
+/// point both its ends come to. A cut carries no sources, so nothing counts its segments.
+fn cut_on_grid(r: &Region2) -> Region2 {
+    let lp = |l: Loop2| {
+        let short = |s: &Seg2| s.is_line_or_arc() && s.length() < ON_GRID;
+        if l.segs.iter().all(|s| short(s)) { l } else { Loop2 { segs: l.segs.into_iter().filter(|s| !short(s)).collect() } }
+    };
+    let r = on_grid(r);
+    Region2 { outer: lp(r.outer), holes: r.holes.into_iter().map(lp).collect() }
+}
+
 /// Names the step of making the flat an error came from.
 fn stage<T>(what: &str, r: Result<T>) -> Result<T> {
     r.map_err(|e| DocError::Invalid(format!("{what}: {e}")))
@@ -1280,6 +1293,18 @@ fn stage<T>(what: &str, r: Result<T>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 4 x 3 cut whose outline has a line of 0.3 nm at one corner, as read from a solid: on the grid it
+    /// is the four sides, and joined with another cut it keeps its place.
+    #[test]
+    fn a_cut_loses_a_line_shorter_than_the_grid() {
+        let at = [(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (4.0 - 3e-10, 3.0), (0.0, 3.0)].map(|(x, y)| Vec2::new(x, y));
+        let segs = (0..5).map(|i| Seg2::Line { a: at[i], b: at[(i + 1) % 5] }).collect();
+        let cut = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        let sides = cut_on_grid(&cut).outer.segs;
+        assert_eq!(sides.len(), 4, "{sides:?}");
+        assert!(sides.iter().all(|s| s.length() > 2.9) && (0..4).all(|i| sides[i].end() == sides[(i + 1) % 4].start()), "{sides:?}");
+    }
 
     fn rect_loop(x0: f64, y0: f64, x1: f64, y1: f64) -> Loop2 {
         Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)])
