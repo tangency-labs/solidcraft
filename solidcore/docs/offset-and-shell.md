@@ -502,7 +502,9 @@ the corner is taken out for the inset, the two cylinders mated across it, and th
 from its apex on the axis down to the floor's inset is put back into the result
 (`tube_pinch/corners.rs`, as at a rounded outset's pinched rims). It is done only where no other
 face's inset can reach that piece, and the result is kept only where no wall measured in it is
-under d. A shell with no face open is still refused past r (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
+under d. With no face open the hollow is a cavity of its own: the pieces are put back into the
+cavity's region (`topology/brep/p3.rs`, `opening_region`), and the mitres, nearer than d until they
+are cut off at the apex, are not taken for excess faces (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
 `solidcore-ops/src/offset/tests.rs`).
 
 A chamfer that runs round a rounded corner has a sector of such a band there: one loop of four
@@ -911,6 +913,20 @@ refusal the control points that no part of the face depends on are laid out agai
 (`local_operation/unfold.rs`), and curves that turn too sharply are made again by the certified heal
 (`heal/curve_cusps.rs`), within the tolerances the body has. The body is then judged again by the
 same gate. No point of a face moves, and a body that passes at first is left alone.
+
+**A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
+slot, touches its walls along their common edges, so those edges cannot be found again as
+crossings. `transform_face` first asks `slide_face` (`topology/brep/slid_face.rs`), for a curved
+face moved without a turn. Where every face beside the moved one is a plane or a cylinder that the
+move runs along, and one of them at least is met smoothly, each wall's surface is the same after
+the move. The face, its edges and its vertices then move as one rigid piece, and the straight
+edges that end on it get longer or shorter; nothing is intersected. The body passes the local
+operation's own final gate, and no moved face or longer wall may run through another
+(`faces_through_others`). Any other move, a wall's straight edge used up, and a hollow or a
+separate piece whose box meets the box of the space the face passes through, is left to the local
+operation (`a_half_ball_on_a_pin_moves_along_the_pin`,
+`a_half_round_slot_bottom_moves_along_the_slots_sides` and
+`a_half_ball_does_not_move_through_another_face`, `solidcore-ops/src/offset/tests.rs`).
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the
