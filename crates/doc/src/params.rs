@@ -39,11 +39,32 @@ fn is_literal_thread_size(source: &str) -> bool {
     crate::read_thread(source).is_ok()
 }
 
+/// References in a clearance hole's bolt size (#36051): none in a size written out
+/// ([`crate::hole_clearance::is_written_size`]), as the hole reads it.
+pub(crate) fn bolt_size_references(source: &str) -> Vec<String> {
+    if crate::hole_clearance::is_written_size(source) { Vec::new() } else { crate::text_params::references(source) }
+}
+
 impl FeatureKind {
+    /// The texts a clearance hole's record keeps of its own length fields (#36051,
+    /// [`crate::HoleClearance`]): the table's diameter and the head's recess diameters. Whatever
+    /// rewrites those fields' texts (a parameter renamed, a paste, a unit written in) rewrites
+    /// these the same way, so a size still stands as it was given.
+    pub fn hole_record_texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        let bolt = match self {
+            Self::Hole { clearance: Some(bolt), .. } => Some(bolt),
+            _ => None,
+        };
+        bolt.into_iter().flat_map(|b| [&mut b.table_diameter, &mut b.head_diameter, &mut b.far_head_diameter]).flatten()
+    }
+
+    /// The size a feature's words give: a Thread's or tapped hole's designation, or a clearance
+    /// hole's bolt size (#36051), which reads text parameters as a thread's size does.
     fn thread_size(&self) -> Option<&str> {
         match self {
             Self::Thread { designation, .. } => designation.as_deref(),
-            Self::Hole { thread, .. } => thread.as_deref(),
+            Self::Hole { thread: Some(thread), .. } => Some(thread),
+            Self::Hole { clearance, .. } => clearance.as_ref().map(|bolt| bolt.size.as_str()),
             _ => None,
         }
     }
@@ -51,9 +72,34 @@ impl FeatureKind {
     fn thread_size_mut(&mut self) -> Option<&mut String> {
         match self {
             Self::Thread { designation, .. } => designation.as_mut(),
-            Self::Hole { thread, .. } => thread.as_mut(),
+            Self::Hole { thread: Some(thread), .. } => Some(thread),
+            Self::Hole { clearance, .. } => clearance.as_mut().map(|bolt| &mut bolt.size),
             _ => None,
         }
+    }
+
+    /// What [`FeatureKind::thread_size`] is called where a parameter's users are listed.
+    fn size_label(&self) -> &'static str {
+        if self.size_is_bolt() { "Bolt size" } else { "Thread size" }
+    }
+
+    /// Whether [`FeatureKind::thread_size`] is a clearance hole's bolt, which is read by its own
+    /// rule ([`bolt_size_references`]), not a thread's.
+    fn size_is_bolt(&self) -> bool {
+        matches!(self, Self::Hole { thread: None, clearance: Some(_), .. })
+    }
+
+    /// The parameters [`FeatureKind::thread_size`] reads, each by its own rule: a thread's
+    /// designation as the thread service reads it, a bolt as the clearance hole reads it.
+    pub(crate) fn size_references(&self) -> Vec<String> {
+        let Some(source) = self.thread_size() else { return Vec::new() };
+        if self.size_is_bolt() { bolt_size_references(source) } else { thread_size_references(source) }
+    }
+
+    /// Whether `size` is a literal size where [`FeatureKind::thread_size`] stands, by the rule of
+    /// [`FeatureKind::size_references`].
+    fn size_is_literal(&self, size: &str) -> bool {
+        if self.size_is_bolt() { crate::hole_clearance::is_written_size(size) } else { is_literal_thread_size(size) }
     }
 
     /// The feature's numeric inputs: (label, expression, kind), in a fixed order.
@@ -150,6 +196,7 @@ impl FeatureKind {
             inputs.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()));
             inputs.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values().map(String::as_str)));
             inputs.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions().map(String::as_str)));
+            inputs.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions().map(String::as_str)));
         }
         inputs
     }
@@ -318,7 +365,11 @@ impl Document {
         // A sketch's dimension that would depend on itself through a driven dimension of the same
         // sketch (#11138). Checked here, before a change is kept, and not on every evaluation of
         // the parameters: it solves the sketches that do this.
-        if let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self)) {
+        // Only a sketch with driven dimensions can: without one, the references of every parameter
+        // are not gathered.
+        if self.features.iter().any(|f| matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if !sketch.driven_dimensions().is_empty()))
+            && let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self))
+        {
             return Err(DocError::Expr(err));
         }
         Ok(())
@@ -417,6 +468,12 @@ impl Document {
                         }
                     }
                 }
+                for e in sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions()) {
+                    let refs = expr::references(e);
+                    if let Some(err) = first_bad(&refs, feat_idx) {
+                        first_error.get_or_insert(err);
+                    }
+                }
                 for (_, e) in sketch.text_exprs() {
                     let refs = expr::references(e);
                     if let Some(err) = first_bad(&refs, feat_idx) {
@@ -510,7 +567,7 @@ impl Document {
 
     /// Every name a parameter, a text parameter or a feature input has (the names `name_taken` refuses), to gather once:
     /// asking `name_taken` for each candidate searched the whole design once per candidate, quadratic in the named inputs.
-    fn taken_names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn taken_names(&self) -> impl Iterator<Item = &str> {
         let inputs = self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str));
         self.params
             .iter()
@@ -555,7 +612,7 @@ impl Document {
     }
 
     /// The names of the sketches' named driven dimensions (read-only parameters).
-    fn driven_names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn driven_names(&self) -> impl Iterator<Item = &str> {
         self.features
             .iter()
             .filter_map(|f| match &f.kind {
@@ -758,7 +815,7 @@ impl Document {
 
     /// How a length expression reads, with the design's parameters as they are now: the one rule
     /// of [`Document::length_inputs`] and [`Document::length_input`].
-    fn length_reader(&self) -> impl Fn(&str) -> Option<f64> {
+    pub(crate) fn length_reader(&self) -> impl Fn(&str) -> Option<f64> {
         let (vals, _) = self.param_values();
         let scale = expr::unit_info(self.units.trim()).filter(|(k, _)| *k == Kind::Length).map(|(_, s)| s).unwrap_or(1.0);
         move |e: &str| {
@@ -942,7 +999,7 @@ impl Document {
                 if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                     names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
                 }
-                names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
+                names.extend(f.kind.size_references());
                 for n in names {
                     text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
                 }
@@ -2026,6 +2083,10 @@ pub enum ParamUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
+    Weld { weld: u64, name: String, field: String },
+    /// A saved plane's distance from its support.
+    Section { section: u64, name: String, plane: u64 },
 }
 
 impl ParamUser {
@@ -2045,7 +2106,9 @@ impl ParamUser {
             ParamUser::Rule { kind, name, field } => format!("{kind} rule {name} ({field})"),
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
+            ParamUser::Section { name, plane, .. } => format!("section {name} (plane {plane})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
+            ParamUser::Weld { name, field, .. } => format!("weld {name} ({field})"),
         }
     }
 }
@@ -2079,7 +2142,7 @@ struct ParameterRename<'a> {
     numeric: &'a dyn Fn(&str) -> String,
 }
 
-fn check_rewritten_len(old: &str, new: &str, before: &str, after: &str, what: &str) -> Result<()> {
+pub(crate) fn check_rewritten_len(old: &str, new: &str, before: &str, after: &str, what: &str) -> Result<()> {
     if after != before && after.len() > 4096 {
         return Err(DocError::Invalid(format!("renaming `{old}` to `{new}` makes {what} longer than 4096 bytes")));
     }
@@ -2100,8 +2163,11 @@ fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, plan: &Pa
             *param = Some(to.to_owned());
         }
     }
-    for e in
-        sketch.patterns.iter_mut().flat_map(|p| p.count_expression.iter_mut().chain(p.expressions.values_mut()).chain(p.kind.row_expressions_mut()))
+    for e in sketch
+        .patterns
+        .iter_mut()
+        .flat_map(|p| p.count_expression.iter_mut().chain(p.expressions.values_mut()).chain(p.kind.row_expressions_mut()))
+        .chain(sketch.groups.iter_mut().flat_map(|g| g.patterns.iter_mut()).flat_map(|gp| gp.expressions_mut()))
     {
         let r = numeric(e);
         check_rewritten_len(old, new, e, &r, "sketch pattern expression")?;
@@ -2118,8 +2184,8 @@ fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, plan: &Pa
             n += 1;
         }
     }
-    // An equation curve's variable hides a parameter of its name: such a parameter is not what
-    // its formulas refer to.
+    // An equation curve's variable hides a parameter of its name from its x, y and z: such a
+    // parameter is not what those formulas refer to.
     for (variable, e) in sketch.equation_exprs_mut() {
         if variable == old {
             continue;
@@ -2271,6 +2337,28 @@ impl Document {
         vals
     }
 
+    /// The error [`Document::param_values`] gives `p`, a stored parameter whose expression reads
+    /// nothing, worked out from it alone.
+    pub(crate) fn check_constant_param(&self, p: &crate::Param) -> Result<()> {
+        let def = ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() };
+        match expr::eval_def(&def, &|n| Err(DocError::Expr(format!("unknown parameter `{n}`"))), doc_len(&self.units)) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                Err(DocError::Expr(msg.strip_prefix("expression: ").unwrap_or(&msg).to_string()))
+            }
+        }
+    }
+
+    /// The values of [`Document::param_values_with`] for a reader of `name` alone: only `name` is
+    /// sure to be among them. Without driven dimensions only what it reads is evaluated.
+    pub fn param_values_for(&self, name: &str, live_driven: Option<&BTreeMap<String, Value>>) -> BTreeMap<String, Value> {
+        if self.has_driven_params() || live_driven.is_some_and(|live| !live.is_empty()) {
+            return self.param_values_with(live_driven).0;
+        }
+        self.param_values_of(&[name])
+    }
+
     /// Evaluate all parameters: values (mm, rad, g, unit-less…) and errors by name. Errors name
     /// the problem (`circular reference: a → b → a`, `cannot add a length and an angle`).
     pub fn param_values(&self) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
@@ -2380,7 +2468,24 @@ impl Document {
     /// Everything that uses a parameter: other parameters (and feature inputs) whose
     /// expressions refer to it, and the sketch dimensions it drives.
     pub fn param_users(&self, name: &str) -> Vec<ParamUser> {
+        self.collect_param_users(name, true)
+    }
+
+    /// Uses that read the value, excluding configuration columns and motion study keys
+    /// that only assign it. Those targets still count for rename and deletion checks.
+    pub fn param_readers(&self, name: &str) -> Vec<ParamUser> {
+        self.collect_param_users(name, false)
+    }
+
+    fn collect_param_users(&self, name: &str, include_targets: bool) -> Vec<ParamUser> {
         let mut out = Vec::new();
+        for section in &self.saved_sections {
+            for plane in &section.planes {
+                if plane.attachment.as_ref().is_some_and(|a| expr::references(&a.offset).iter().any(|r| r == name)) {
+                    out.push(ParamUser::Section { section: section.id, name: section.name.clone(), plane: plane.id });
+                }
+            }
+        }
         for rule in &self.configs.rules {
             if rule.parameter_references().iter().any(|reference| reference == name) {
                 out.push(ParamUser::Configuration { row: None, column: format!("rule `{}`", rule.name) });
@@ -2389,7 +2494,7 @@ impl Document {
         for (index, column) in self.configs.columns.iter().enumerate() {
             if let crate::config::Column::Param(target) = column {
                 let key = self.config_key(column);
-                if target == name {
+                if include_targets && target == name {
                     out.push(ParamUser::Configuration { row: None, column: key.clone() });
                 }
                 // A text column's cell names parameters only when it is built from them.
@@ -2425,8 +2530,8 @@ impl Document {
                     }
                 }
             }
-            if f.kind.thread_size().is_some_and(|e| thread_size_references(e).iter().any(|r| r == name)) {
-                out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: "Thread size".into() });
+            if f.kind.size_references().iter().any(|r| r == name) {
+                out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: f.kind.size_label().into() });
             }
             // A placement expression is a point that places the feature (a length), or a
             // primitive's axis (unitless, #18822).
@@ -2452,9 +2557,12 @@ impl Document {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: format!("{} Quantity", pattern.id) });
                     }
                 }
+                let formulas = sketch.equations.iter().flat_map(|q| q.list().into_iter().filter(move |(what, _)| !q.hides(what, name)));
                 for (what, e) in sketch
                     .text_exprs()
                     .into_iter()
+                    .filter(|(what, _)| !what.starts_with("Curve "))
+                    .chain(formulas)
                     .chain(sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e)).chain(p.kind.row_inputs())))
                 {
                     if expr::references(e).iter().any(|r| r == name) {
@@ -2507,7 +2615,13 @@ impl Document {
         }
         for study in &self.assembly.studies {
             for pk in &study.params {
-                if pk.name == name || expr::references(&pk.value).iter().any(|r| r == name) {
+                // A text parameter's override names parameters only when it is built from them.
+                let references = match self.text_param(&pk.name) {
+                    Some(_) if self.builds_text(&pk.value) => crate::text_params::references(&pk.value),
+                    Some(_) => Vec::new(),
+                    None => expr::references(&pk.value),
+                };
+                if (include_targets && pk.name == name) || references.iter().any(|r| r == name) {
                     out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
                 }
             }
@@ -2561,6 +2675,11 @@ impl Document {
                 }
             });
         }
+        for w in &self.welds {
+            for (field, _) in w.settings.expressions.iter().filter(|(_, e)| uses(e)) {
+                out.push(ParamUser::Weld { weld: w.id, name: w.name(), field: field.clone() });
+            }
+        }
         out
     }
 
@@ -2593,6 +2712,20 @@ impl Document {
     /// dimension, favourite and comment that refers to it follows. Returns how many
     /// references were updated.
     pub fn rename_param(&mut self, old: &str, new: &str) -> Result<usize> {
+        // A newer feature input is restored verbatim on save. Renaming a parameter
+        // it uses would leave a dangling reference or silently bind it to a reused name.
+        let references_old = |field: &serde_json::Value| {
+            let mut used = false;
+            solidcraft_format::newer::strings_in(field, &mut |s| {
+                if !used && s.contains(old) {
+                    used = expr::references(s).iter().any(|name| name == old);
+                }
+            });
+            used
+        };
+        if old != new.trim() && self.newer_file.as_ref().is_some_and(|f| f.any_unread_field_in("features", references_old)) {
+            return Err(DocError::Invalid(format!("update SolidCraft before renaming `{old}`: an unread input may use it")));
+        }
         self.rename_param_with(old, new, &|e| expr::rename_reference(e, old, new.trim()))
     }
 
@@ -2690,10 +2823,10 @@ impl Document {
         // Check before mutating any parameter, expression or feature.
         for f in &self.features {
             if let Some(source) = f.kind.thread_size()
-                && thread_size_references(source).iter().any(|r| r == old)
+                && f.kind.size_references().iter().any(|r| r == old)
             {
                 let rewritten = crate::text_params::rename_reference(source, old, new);
-                if is_literal_thread_size(&rewritten) {
+                if f.kind.size_is_literal(&rewritten) {
                     return Err(DocError::Invalid(format!(
                         "renaming `{old}` to `{new}` would make {}'s size the literal {rewritten}; pick another name",
                         f.name
@@ -2715,6 +2848,23 @@ impl Document {
         let ParameterRename { old, new, lookup, numeric } = *plan;
         let next = self;
         let mut n = 0;
+        let renamed: BTreeMap<String, String> = next
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .chain(next.text_params.iter().map(|p| p.name.as_str()))
+            .chain(next.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)))
+            .chain([old])
+            .filter_map(|name| Some((name.to_owned(), lookup(name)?.to_owned())))
+            .collect();
+        next.note_param_renames(renamed);
+        // The sketches on the drawings' sheets and views (#39397); a drawing without the name keeps
+        // its `Arc`.
+        for d in &mut next.drawings {
+            let Some((renamed, count)) = crate::drawing::with_params_renamed(d, old, new, numeric)? else { continue };
+            *d = std::sync::Arc::new(renamed);
+            n += count;
+        }
         // Numeric configuration cells and motion overrides never read a text
         // parameter, even when an unrelated token has the same spelling.
         let renamed_texts: HashSet<_> = next.text_params.iter().filter(|p| lookup(&p.name).is_some()).map(|p| p.name.clone()).collect();
@@ -2725,6 +2875,16 @@ impl Document {
                 expr::rename_references(input, &|name| if renamed_texts.contains(name) { None } else { lookup(name) })
             }
         };
+        for section in &mut next.saved_sections {
+            for a in section.planes.iter_mut().filter_map(|p| p.attachment.as_mut()) {
+                let r = numeric_override(&a.offset);
+                check_rewritten_len(old, new, &a.offset, &r, &format!("section `{}`", section.name))?;
+                if r != a.offset {
+                    a.offset = r;
+                    n += 1;
+                }
+            }
+        }
         for p in &mut next.text_params {
             if let Some(to) = lookup(&p.name) {
                 p.name = to.to_owned();
@@ -2771,13 +2931,22 @@ impl Document {
                     n += 1;
                 }
             }
-            if let Some(e) = f.kind.thread_size_mut()
-                && thread_size_references(e).iter().any(|r| lookup(r).is_some())
-            {
+            let reads = f.kind.size_references().iter().any(|r| lookup(r).is_some());
+            if reads && let Some(e) = f.kind.thread_size_mut() {
                 let r = crate::text_params::rename_references(e, lookup);
                 check_rewritten_len(old, new, e, &r, &format!("feature `{}` thread size", f.name))?;
                 *e = r;
                 n += 1;
+            }
+            // A clearance hole's record of the texts its fields were given (#36051) follows the
+            // rename with them, so they still match.
+            for e in f.kind.hole_record_texts_mut() {
+                let r = numeric(e);
+                check_rewritten_len(old, new, e, &r, &format!("feature `{}` expression", f.name))?;
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
             }
             // A Coil's sizing record (#31021) keeps the height as typed; its parameter follows
             // the rename, as the coil's own inputs do.
@@ -2930,6 +3099,23 @@ impl Document {
                 n += 1;
             }
         }
+        // Welds sized by expressions (#24180 W35).
+        for w in &mut next.welds {
+            for (field, e) in &mut w.settings.expressions {
+                let r = numeric(e);
+                if r != *e && r.len() > crate::weld::MAX_EXPRESSION_LEN {
+                    return Err(DocError::Invalid(format!(
+                        "renaming `{old}` to `{new}` makes weld W{}'s {field} longer than {} bytes",
+                        w.number,
+                        crate::weld::MAX_EXPRESSION_LEN
+                    )));
+                }
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
+            }
+        }
         // Canvas planes, and the planes mirrored occurrences are placed across.
         let planes = next.canvases.iter_mut().map(|c| &mut c.plane).chain(next.assembly.mirrors.iter_mut().map(|m| &mut m.plane));
         let mut plane_err = None;
@@ -3020,10 +3206,11 @@ impl Document {
         // Placement coordinates get no parameter name, so no named input reads them for the
         // feature: a parameter only a hole's position read looked unused.
         names.extend(f.kind.placement_exprs().into_iter().flat_map(expr::references));
-        names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
+        names.extend(f.kind.size_references());
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
             names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
+            names.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions()).flat_map(|e| expr::references(e)));
             names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
             names.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).flat_map(expr::references));
             names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
@@ -3061,6 +3248,13 @@ impl Document {
                 readers.entry(r).or_default().push(&d.name);
             }
         }
+        // A text parameter built from others (`'M' + number(n / (1 mm), 0)`) reads them too, and
+        // a thread or bolt size names it.
+        for t in self.text_params.iter().filter(|t| t.built) {
+            for r in crate::text_params::references(&t.text) {
+                readers.entry(r).or_default().push(&t.name);
+            }
+        }
         let propagate = |affected: &mut BTreeSet<String>, mut pending: Vec<String>| {
             while let Some(changed) = pending.pop() {
                 for reader in readers.get(&changed).into_iter().flatten() {
@@ -3081,7 +3275,7 @@ impl Document {
             let mut hit = f.param_names.iter().any(|n| affected.contains(n));
             hit |= sheet || plastic;
             hit |= f.kind.expressions().iter().any(|e| expr::references(e).iter().any(|r| affected.contains(r)));
-            hit |= f.kind.thread_size().is_some_and(|e| thread_size_references(e).iter().any(|r| affected.contains(r)));
+            hit |= f.kind.size_references().iter().any(|r| affected.contains(r));
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 hit |= sketch.dimension_params().into_iter().any(|p| affected.contains(p));
                 hit |= sketch.patterns.iter().flat_map(|p| p.expressions.values()).any(|e| expr::references(e).iter().any(|r| affected.contains(r)));
@@ -3493,6 +3687,7 @@ pub(crate) mod param_rows_tests {
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
             names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
+            names.extend(sketch.groups.iter().flat_map(|g| g.patterns.iter()).flat_map(|gp| gp.expressions()).flat_map(|e| expr::references(e)));
             names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
             names.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).flat_map(expr::references));
             names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
@@ -4023,6 +4218,27 @@ pub(crate) mod param_rows_tests {
         let pks = &doc.assembly.studies[0].params;
         assert_eq!(pks[0].value, "width");
         assert_eq!(pks[1].value, "span * 2");
+    }
+
+    #[test]
+    fn a_text_study_override_uses_only_the_parameters_it_is_built_from() {
+        let mut doc = Document::new("study-param-users");
+        doc.set_param("A", "10 mm", None, None).unwrap();
+        doc.set_text_param("caption", "none", None).unwrap();
+        doc.assembly.studies.push(crate::motion::MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: Vec::new(),
+            configs: Vec::new(),
+            params: vec![crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "REV-A".into() }],
+        });
+        // The text "REV-A" is a text as typed, not parameter `A` taken from `REV`.
+        assert!(doc.param_users("A").is_empty(), "{:?}", doc.param_users("A"));
+        doc.clone().remove_param("A").unwrap();
+        doc.assembly.studies[0].params[0].value = "'REV ' + number(A)".into();
+        assert!(doc.remove_param("A").is_err(), "built from `A`");
+        assert!(doc.remove_param("caption").is_err(), "the study sets it");
     }
 }
 
