@@ -58,10 +58,16 @@ pub(crate) fn chamfer_into_square_walls(body: &Body, edges: &[Vec3], distance: f
 /// Each edge rounded at its own radius ([`crate::fillet_each`]), turning at side edges as `turn`
 /// says.
 pub(crate) fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
+    fillet_each_removing(body, edges, radii, turn).map(|(b, _)| b)
+}
+
+/// [`fillet_each`], with the picks whose edges a larger, overflowing round removed whole.
+pub(crate) fn fillet_each_removing(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     if radii.len() != edges.len() {
         return Err(KernelError::Invalid("one radius per edge".into()));
     }
-    imp::blend(body, "fillet", Kind::Round(turn), edges, radii)
+    let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, radii, false)?;
+    Ok((b, gone(edges, dropped)))
 }
 
 /// A constant-radius round whose corners at `setbacks` (a point at each corner's vertex, and the
@@ -185,6 +191,12 @@ pub(crate) fn hold_line_radii(body: &Body, edges: &[Vec3], start: Vec3, hold: &[
     imp::hold_line_radii(body, edges, start, hold, on)
 }
 
+/// Each of `chains`, the edges of one tangent chain, rounded with the radius `spline` (checked by
+/// the caller) along it, all in one blend ([`crate::fillet_variable_spline_chains`]).
+pub(crate) fn fillet_variable_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    imp::variable_chains(body, chains, start, spline)
+}
+
 /// How a pick near no edge is refused ([`picked_edges`]): the start of its message, for a caller
 /// that takes that miss as "not on this body" ([`crate::bead::edge_near`]).
 pub(crate) const NO_EDGE_NEAR: &str = "no edge near the pick";
@@ -252,6 +264,23 @@ mod imp {
 
     fn failed(what: &str, step: &str, e: impl crate::Cause) -> KernelError {
         crate::smlib_error(format!("SMLib {what}: {step}"), e)
+    }
+
+    /// Where and why a blend has no room, as its refusal says it after "larger than the faces
+    /// beside its edges allow": the edge it was refused on (`at`, a point at its middle), the
+    /// face that limits it (`face`, a point on it) and the reason in words, each where known.
+    fn room_beside(at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<&str>) -> String {
+        let mut beside = match at {
+            Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
+            None => String::new(),
+        };
+        if let Some([x, y, z]) = face {
+            beside = format!("{beside}, limited by the face containing ({x:.3}, {y:.3}, {z:.3})");
+        }
+        if let Some(why) = why {
+            beside = format!("{beside}: {why}");
+        }
+        beside
     }
 
     /// How far a pick may lie from its edge.
@@ -943,6 +972,27 @@ mod imp {
         })
     }
 
+    pub(super) fn variable_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+        body.require_brep("fillet")?;
+        let (mut edges, mut counts, mut points) = (Vec::new(), Vec::with_capacity(chains.len()), Vec::with_capacity(chains.len()));
+        for chain in chains {
+            let picked = resolve(body, chain)?;
+            counts.push(picked.edges.len());
+            edges.extend(picked.edges);
+            points.push(picked.points);
+        }
+        let tol = pick_tolerance(body);
+        run(body, "variable fillet", &edges, |b, edge_ids| match edge_ids {
+            // one index per edge, in the chains' order
+            Some(edge_ids) => {
+                let mut ids = edge_ids.iter().copied();
+                let chains: Vec<Vec<usize>> = counts.iter().map(|&n| ids.by_ref().take(n).collect()).collect();
+                b.fillet_variable_chains_edges(&chains, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii)
+            }
+            None => b.fillet_variable_chains(&points, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
+        })
+    }
+
     /// Maps `edges` (in `body`'s record edge order) into SMLib's edge order for `op` when
     /// `order` is known; `None` falls back to midpoint spatial picking.
     pub(super) fn smlib_edges_for_blend(edges: &[usize], order: Option<&solidcraft_smlib::history::Order>) -> Option<Vec<usize>> {
@@ -1102,31 +1152,37 @@ mod imp {
                     ))
                 }
                 SmError::NoRoom => KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow")),
+                // #32866: no size fits, but solidcore gives its reason: said as a size's refusal
+                // says it, where and why (in solidcore's own words where it states them), with no
+                // size after it
+                SmError::Refused(solidcore_ops::Error::NoRoomBecause { kind, why, said, at, face }) => {
+                    // a point the kernel noted is no edge's: not said as one (no edge to pick)
+                    let beside = match at {
+                        Some(solidcore_ops::RefusedAt::Point([x, y, z])) => {
+                            format!(", at ({x:.3}, {y:.3}, {z:.3}){}", room_beside(None, face, None))
+                        }
+                        Some(solidcore_ops::RefusedAt::Edge(at)) => room_beside(Some(at), face, None),
+                        None => room_beside(None, face, None),
+                    };
+                    let why = said.unwrap_or_else(|| why.words_for(kind).to_owned());
+                    KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}: {why}"))
+                }
                 // Not a size a smaller radius fixes: solidcore builds no swept turn there.
                 SmError::TurnRefused { why, at, .. } => {
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
                 SmError::TooLarge { size, kind, at, face, why, builds, below } => {
-                    let mut beside = match at {
-                        Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
-                        None => String::new(),
-                    };
                     if why == Some(solidcraft_smlib::RoomReason::ChamferOffsetsUnavailable) {
                         use solidcraft_kernel_api::fit::{CHAMFER_BUILD_LIMIT, chamfer_distance_note};
-                        let mut message = format!("{CHAMFER_BUILD_LIMIT}{beside}");
+                        let mut message = format!("{CHAMFER_BUILD_LIMIT}{}", room_beside(at, None, None));
                         if size > 0.0 {
                             let note = chamfer_distance_note(&message, size);
                             message.push_str(&format!("; {note}"));
                         }
                         return KernelError::TooLarge(message);
                     }
-                    if let Some([x, y, z]) = face {
-                        beside = format!("{beside}, limited by the face containing ({x:.3}, {y:.3}, {z:.3})");
-                    }
-                    if let Some(why) = why {
-                        beside = format!("{beside}: {}", why.words_for(kind));
-                    }
+                    let beside = room_beside(at, face, why.map(|why| why.words_for(kind)));
                     // A refused estimate is only a geometric bound. Keep it out of the fit
                     // wording parsed by the app, which offers named fits as usable sizes.
                     let fits = match kind {

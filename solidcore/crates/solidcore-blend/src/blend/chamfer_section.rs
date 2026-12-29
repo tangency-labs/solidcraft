@@ -368,6 +368,29 @@ fn feet(
     })
 }
 
+/// The requested contacts on the crossing opposite the edge's local crossing, in each
+/// support's own frame: along its tangent and towards the other support. The two circle/line
+/// offsets can cross twice. Their normals' determinant has opposite signs at those crossings;
+/// compare it with the determinant at the edge to identify the other one.
+/// Keep the existing initialization on the local crossing, including a chamfer tangent to a
+/// support at its contact: replacing that seed can lose a valid limiting section.
+/// Uses the same chord-to-arc conversion as [`offsets`], including angle and chord sizes.
+/// `None` on the local crossing or where the size has no feet; callers retain these only for
+/// [`Section::Fits`].
+pub(crate) fn contact_coordinates(
+    wedge: f64,
+    kappa: [f64; 2],
+    size: ChamferSize,
+) -> Option<[[f64; 2]; 2]> {
+    let [a, b] = supports(wedge, kappa);
+    let (fa, fb) = feet(&a, &b, wedge, size).ok()?;
+    let other_crossing = cross(a.inward(fa), b.inward(fb)) * cross(a.m, b.m) < 0.0;
+    if !other_crossing {
+        return None;
+    }
+    Some([point_along(a.kappa, fa), point_along(b.kappa, fb)])
+}
+
 /// A chamfer on the section of a convex edge, as the line that cuts it off ([`cut`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Cut {
@@ -399,6 +422,15 @@ impl Cut {
         };
         on_side(&a) && on_side(&b) && before(&a, cross(p, x), p) && before(&b, cross(x, q), q)
     }
+}
+
+/// Where a chamfer of `size` ends on the curves of supports `wedge` apart that bend towards the
+/// other face by `kappa` (as [`offsets`]), in the section's coordinates. `None` where it has no
+/// ends there.
+pub(crate) fn ends(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Option<[V; 2]> {
+    let [a, b] = supports(wedge, kappa);
+    let (fa, fb) = feet(&a, &b, wedge, size).ok()?;
+    Some([a.point(fa), b.point(fb)])
 }
 
 /// The chamfer of `size` between supports of wedge `wedge` that bend towards the other face by
@@ -1021,6 +1053,52 @@ mod tests {
             "{ra} {rb} against {want_a} {want_b}"
         );
         assert!(rb < 0.0);
+    }
+
+    /// At the bored ball's rim `E = (6, 8)`, the inward normals' determinant is `-4/5`.
+    /// At the 12 mm contacts `Q = (234/25, -88/25)` and `P = (6, -4)` it is `44/125`:
+    /// the other crossing. In the sphere's frame `(4/5, -3/5), (-3/5, -4/5)`, `Q - E`
+    /// has coordinates `(48/5, 36/5)`; on the bore `P - E` is `(12, 0)`.
+    /// Swapping supports swaps the coordinates and reverses both determinants, keeping
+    /// their product. The 4 mm neighbour has Q above the equator and uses the local seed.
+    #[test]
+    fn only_the_other_offset_crossing_replaces_the_edge_seed() {
+        let wedge = det::acos(0.6);
+        for (bends, want) in [
+            ([0.1, 0.0], [[48.0 / 5.0, 36.0 / 5.0], [12.0, 0.0]]),
+            ([0.0, 0.1], [[12.0, 0.0], [48.0 / 5.0, 36.0 / 5.0]]),
+        ] {
+            let feet =
+                contact_coordinates(wedge, bends, ChamferSize::Distances([12.0; 2])).unwrap();
+            for (got, want) in feet.into_iter().flatten().zip(want.into_iter().flatten()) {
+                assert!(close(got, want), "{got} vs {want}");
+            }
+            assert_eq!(
+                contact_coordinates(wedge, bends, ChamferSize::Distances([4.0; 2])),
+                None
+            );
+        }
+    }
+
+    /// A ring of tube radius 3 on a plate, chamfered 3 on both supports, has contacts
+    /// `(3, 0)` on the plate and `(-3/2, 3 sqrt(3)/2)` on the wall, relative to the edge.
+    /// The chord is tangent to the wall there. Its normal determinant is half the edge's,
+    /// with the same sign, so it retains the local seed, also with the supports exchanged.
+    /// Unconditional contact seeding broke this valid end section in the operation test
+    /// `a_chamfer_wider_than_the_round_wall_beside_its_edge_is_refused_at_every_size`.
+    #[test]
+    fn a_tangent_wall_contact_keeps_the_local_seed() {
+        for bends in [[0.0, -1.0 / 3.0], [-1.0 / 3.0, 0.0]] {
+            let size = ChamferSize::Distances([3.0; 2]);
+            assert!(matches!(
+                offsets(0.5 * crate::math::PI, bends, size),
+                Ok(Section::Fits(_))
+            ));
+            assert_eq!(
+                contact_coordinates(0.5 * crate::math::PI, bends, size),
+                None
+            );
+        }
     }
 
     /// Sizes the section has no chamfer for are a [`Section::NoChamfer`], not an error: a

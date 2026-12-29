@@ -505,6 +505,80 @@ fn a_session_that_keeps_failed_features_keeps_an_edit_that_fails() {
     assert_eq!(s.doc, before);
 }
 
+/// #42977: `timeline.redefine` names the later features its edit makes fail, as `timeline.edit` does
+/// with the same change. A plate hollowed to a 3 mm wall has no room for it at 2 mm high; the body
+/// beside it is not touched. An edit that breaks nothing says nothing, nor one after which the hollow
+/// still fails or works again.
+#[test]
+fn redefine_names_the_later_features_it_makes_fail() {
+    let mut s = Session::default();
+    let plate = |height: f64| json!({"length": 40, "width": 30, "height": height, "body_name": "Plate"});
+    let mut base = plate(20.0);
+    base["name"] = json!("Base");
+    run(&mut s, "solid.box", base);
+    let hollow = run(&mut s, "solid.shell", json!({"faces": [[20, 15, 20]], "thickness": 3, "name": "Hollow"}))["feature"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "name": "Beside", "body_name": "Other"}));
+
+    let edited = run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"height": "2"}}));
+    assert_eq!(edited["failing"][0]["feature"], "Hollow", "{edited}");
+    run(&mut s, "edit.undo", json!({}));
+
+    let mut redefine = |height: f64| {
+        let reply = run(&mut s, "timeline.redefine", json!({"feature": "Base", "command": "solid.box", "params": plate(height)}));
+        (reply, s.model.result(hollow).and_then(|r| r.error.clone()))
+    };
+    let (reply, error) = redefine(25.0);
+    assert!(error.is_none() && reply.get("failing").is_none(), "nothing breaks: {reply}");
+    let (reply, error) = redefine(2.0);
+    assert_eq!(reply["failing"], json!([{"feature": "Hollow", "error": error.unwrap()}]), "{reply}");
+    assert_eq!(reply["failing"], edited["failing"], "as timeline.edit says it");
+    let (reply, error) = redefine(1.5);
+    assert!(error.is_some() && reply.get("failing").is_none(), "it failed before: {reply}");
+    let (reply, error) = redefine(20.0);
+    assert!(error.is_none() && reply.get("failing").is_none(), "it works again: {reply}");
+    assert_eq!(redefine(2.0).0["failing"], edited["failing"], "and fails again");
+}
+
+/// #42977, the design of the issue: an end plate does not fit its post once the post's tube goes from
+/// 40 x 40 to 50 x 50. Both commands say so, in the same words.
+#[test]
+fn redefining_a_frame_names_the_end_plate_that_no_longer_fits() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Post"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 300]], "ids": ["p"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let member = |side: u32| {
+        let profile = json!({"kind": "rect_tube", "width": side, "height": side, "wall": 3});
+        json!({"sketch": "Post", "lines": ["p"], "profile": profile, "body_name": "P"})
+    };
+    let mut frame = member(40);
+    frame["name"] = json!("Frame");
+    run(&mut s, "frame.member", frame);
+    let end = json!({"face": [18.580127840328725, 300.0, 12.580127840328723], "body": "P", "index": 3});
+    run(&mut s, "frame.end_plate", json!({"faces": [end], "direction": "outward", "name": "Plates"}));
+    let edited = run(&mut s, "timeline.edit", json!({"feature": "Frame", "set": {"profile.profile.width": "50", "profile.profile.height": "50"}}));
+    run(&mut s, "edit.undo", json!({}));
+    let reply = run(&mut s, "timeline.redefine", json!({"feature": "Frame", "command": "frame.member", "params": member(50)}));
+    assert_eq!(reply["failing"].as_array().map(Vec::len), Some(1), "{reply}");
+    assert_eq!(reply["failing"][0]["feature"], "Plates", "{reply}");
+    assert_eq!(reply["failing"], edited["failing"], "{reply}");
+}
+
+/// #42977: a session that keeps failed features says why the edited feature fails in `error`, and does
+/// not name it among the later features the edit breaks.
+#[test]
+fn redefine_that_keeps_the_edited_feature_failing_names_only_later_features() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "name": "Pin", "body_name": "Pin"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[102.5, 0, 5]], "radius": 1, "name": "Round"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2, "name": "Last"}));
+    s.set_keep_failed_features(true);
+    let reply =
+        run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[102.5, 0, 5]], "radius": 100}}));
+    assert!(reply["error"].is_string() && reply.get("failing").is_none(), "{reply}");
+}
+
 #[test]
 fn redefining_a_blend_replaces_persistent_edge_selection_and_survives_resize() {
     let mut s = Session::default();
@@ -7927,6 +8001,74 @@ fn a_new_body_takes_nothing_recorded_for_a_deleted_body() {
         }
         assert_eq!(records(&s), before, "{command}: undo gives the deleted body its records back");
     }
+}
+
+/// The same for the piece a join leaves apart (`Body1 (1)`, whose name no feature stores until it
+/// is renamed): joined again, the block starts shown and without the old one's records (#40991).
+#[test]
+fn a_new_piece_of_a_join_takes_nothing_recorded_for_a_deleted_one() {
+    let bar = json!({"length": 20, "width": 10, "height": 10, "operation": "new", "name": "Bar", "body_name": "Body1"});
+    let block = json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]});
+    for (command, renamed) in [("timeline.delete", false), ("timeline.delete", true), ("component.delete", false), ("component.delete", true)] {
+        let mut s = Session::default();
+        let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+        if command == "timeline.delete" {
+            run(&mut s, "component.activate", json!({"component": 0}));
+        }
+        run(&mut s, "solid.box", bar.clone());
+        run(&mut s, "solid.box", block.clone());
+        let piece = if renamed { "Stopper" } else { "Body1 (1)" };
+        if renamed {
+            run(&mut s, "body.rename", json!({"body": "Body1 (1)", "name": piece}));
+        }
+        run(&mut s, "material.assign", json!({"bodies": [piece], "material": "Steel"}));
+        run(&mut s, "body.collision", json!({"body": piece, "shape": "box"}));
+        run(&mut s, "body.mass", json!({"body": piece, "include": false}));
+        run(&mut s, "config.row", json!({"name": "a"}));
+        run(&mut s, "config.column", json!({"material": piece}));
+        run(&mut s, "browser.visibility", json!({"items": [piece], "visible": false}));
+        let records = |s: &Session| {
+            let d = &s.doc;
+            (d.materials.len(), d.collision_shapes.len(), d.massless_bodies.len(), d.configs.columns.len(), s.visibility.hidden_bodies.len())
+        };
+        assert_eq!(records(&s), (1, 1, 1, 1, 1), "{command} {piece}");
+        match command {
+            "timeline.delete" => run(&mut s, command, json!({"features": ["Second"]})),
+            _ => run(&mut s, command, json!({"component": component})),
+        };
+        assert_eq!(records(&s), (0, 0, 0, 0, 0), "{command} {piece}");
+        if command == "component.delete" {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "solid.box", bar.clone());
+        }
+        run(&mut s, "solid.box", block.clone());
+        assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1", "Body1 (1)"], "{command} {piece}");
+        assert!(s.body_visible("Body1 (1)"), "{command} {piece}");
+    }
+}
+
+/// A piece of a join renamed to the old name of a used-up body keeps its material when that body
+/// is deleted (#40991).
+#[test]
+fn a_renamed_piece_of_a_join_keeps_its_material_when_an_older_body_of_its_name_is_deleted() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "operation": "new", "name": "Bar", "body_name": "Body1"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 2, "width": 2, "height": 2, "corner": [10, 4, 8], "operation": "new", "name": "T", "body_name": "Stopper"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Stopper"], "operation": "cut", "name": "Comb"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]}),
+    );
+    run(&mut s, "body.rename", json!({"body": "Body1 (1)", "name": "Stopper"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Stopper"], "material": "Steel"}));
+    run(&mut s, "timeline.delete", json!({"features": ["Comb", "T"]}));
+    assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1", "Stopper"]);
+    assert_eq!(s.doc.materials.get("Stopper").map(String::as_str), Some("Steel"));
 }
 
 /// A comment and a favourite belong to the parameter, not to its name: they go when the feature
