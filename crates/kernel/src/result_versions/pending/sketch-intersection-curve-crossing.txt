@@ -1,0 +1,1 @@
+sketch: Intersection Curve joins the piece that runs on smoothly where several meet at a point, so two curves that cross stay whole, where it returned halves of both (#40198)
