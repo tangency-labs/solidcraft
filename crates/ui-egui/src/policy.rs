@@ -851,6 +851,15 @@ pub fn enforce(app: &mut SolveApp) {
     enforce_keeping(app, false);
 }
 
+/// Put the policy read at the start in force. The person's preferences are loaded by then: which of
+/// them they chose stays known ([`load_choices`]), so a recommended value doesn't replace a saved
+/// choice that is equal to the built-in default.
+pub fn install(app: &mut SolveApp, policy: Policy) {
+    let before = std::mem::take(&mut app.policy);
+    app.policy = Policy { untouched: before.untouched, chosen: before.chosen, own: before.own, ..policy };
+    enforce(app);
+}
+
 /// [`enforce`] after the person's preferences were loaded: every loaded value of a preference the
 /// policy sets is the person's choice, the policy's own value included, so it replaces the kept one.
 pub fn enforce_loaded(app: &mut SolveApp) {
@@ -1213,6 +1222,40 @@ mod tests {
         enforce(&mut h.app);
         assert_eq!(h.app.preferences.default_units, "ft");
         assert_eq!(saved(&h.app)["default_units"], "mm");
+    }
+
+    /// The app reads the preferences first and the policy after them. A saved choice that is equal to
+    /// the built-in default stays, and is saved again; a preference the file doesn't name takes the
+    /// recommended value and stays out of the file.
+    #[test]
+    fn a_policy_installed_after_the_preferences_keeps_saved_choices() {
+        crate::i18n::install();
+        let defaults = serde_json::to_value(crate::prefs::Prefs::default()).unwrap();
+        let chosen = ["default_projection", "default_units", "part_drawing_template", "weld_symbol_standard"];
+        let recommended = serde_json::json!({"Recommended": {
+            "DrawingProjection": if defaults["default_projection"] == "first" { "third" } else { "first" },
+            "DefaultUnits": "ft",
+            "PartDrawingTemplate": "/srv/company/part.scdwgt",
+            "WeldSymbolStandard": "aws_a2_4_2020",
+            "RibbonLabels": i32::from(defaults["ribbon_labels"] == false),
+        }})
+        .to_string();
+        let file: serde_json::Map<_, _> = chosen.iter().map(|pref| ((*pref).to_string(), defaults[*pref].clone())).collect();
+        let mut h = crate::scenario::Harness::new();
+        h.app.load_prefs(&serde_json::json!({"preferences": file}).to_string());
+        install(&mut h.app, Policy::from_json(&recommended));
+        let now = serde_json::to_value(&h.app.preferences).unwrap();
+        for pref in chosen {
+            assert_eq!(now[pref], defaults[pref], "{pref}");
+            assert_eq!(saved(&h.app)[pref], defaults[pref], "{pref} is saved again");
+        }
+        assert_ne!(now["ribbon_labels"], defaults["ribbon_labels"], "not in the file: as recommended");
+        assert!(saved(&h.app).get("ribbon_labels").is_none());
+        // Without saved preferences every recommended value counts.
+        let mut new = crate::scenario::Harness::new();
+        install(&mut new.app, Policy::from_json(&recommended));
+        let now = serde_json::to_value(&new.app.preferences).unwrap();
+        assert!(chosen.iter().all(|pref| now[*pref] != defaults[*pref]), "{now}");
     }
 
     #[test]

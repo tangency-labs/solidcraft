@@ -2638,8 +2638,7 @@ pub fn run() -> eframe::Result {
             app.share_plugin_grants();
         }
         // The administrator's policy holds in safe mode too.
-        app.policy = policy;
-        solidcraft_ui_egui::policy::enforce(&mut app);
+        solidcraft_ui_egui::policy::install(&mut app, policy);
         // A person with no saved settings gets the organization's settings profile, once. Safe
         // mode keeps to the defaults, so it does not import the optional customization.
         if stored_ui.is_none() && !safe_mode {
