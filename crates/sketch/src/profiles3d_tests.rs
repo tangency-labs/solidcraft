@@ -404,6 +404,98 @@ fn nothing_without_3d_wires() {
     assert!(find_planar_3d_profiles(&sk, Plane::XY).is_empty());
 }
 
+/// A 3D sketch of open polylines and splines in z = 0: each list of points one drawn curve, a
+/// line through two points and a spline through more, `w1`, `w2`… in order.
+fn drawn_flat(curves: &[&[[f64; 2]]]) -> Sketch {
+    let mut sk = Sketch::new();
+    sk.view.three_d = true;
+    for pts in curves {
+        let pts: Vec<Vec3> = pts.iter().map(|[x, y]| Vec3 { x: *x, y: *y, z: 0.0 }).collect();
+        sk.add_drawn_wire_in(&pts, WireSpace::Component).unwrap();
+    }
+    sk
+}
+
+/// The sides of the square of half side `h` about the origin.
+fn square_sides(h: f64) -> [[[f64; 2]; 2]; 4] {
+    [[[-h, -h], [h, -h]], [[h, -h], [h, h]], [[h, h], [-h, h]], [[-h, h], [-h, -h]]]
+}
+
+/// Two splines from (−20, 0) to (12, 0), each the other's mirror image in the x axis, that cross
+/// at (4, 0): a figure eight.
+const EIGHT: [[[f64; 2]; 5]; 2] =
+    [[[-20.0, 0.0], [-8.0, 8.0], [4.0, 0.0], [8.0, -4.0], [12.0, 0.0]], [[-20.0, 0.0], [-8.0, -8.0], [4.0, 0.0], [8.0, 4.0], [12.0, 0.0]]];
+
+/// A loop says whether it runs along the whole of each of its curves (#32026: a solid loft takes
+/// the whole curves). Drawn curves that meet only at their ends do: lines, splines, arcs met
+/// tangentially, one closed spline.
+#[test]
+fn a_loop_of_curves_that_meet_at_their_ends_uses_them_whole() {
+    let whole = |sk: &Sketch, what: &str| {
+        let ps = find_planar_3d_profiles(sk, Plane::XY);
+        assert_eq!(ps.len(), 1, "{what}: {:?}", ps.iter().map(|p| (&p.outer_curves, p.area)).collect::<Vec<_>>());
+        assert!(ps[0].outer_whole && ps[0].holes_whole.is_empty(), "{what}");
+    };
+    let sides = square_sides(10.0);
+    whole(&drawn_flat(&sides.each_ref().map(|s| &s[..])), "a square of lines");
+    whole(&drawn_flat(&[&[[-10.0, 0.0], [-4.0, 7.0], [5.0, 6.0], [10.0, 0.0]], &[[10.0, 0.0], [-10.0, 0.0]]]), "a spline and its chord");
+    whole(&drawn_flat(&[&[[10.0, 0.0], [0.0, 8.0], [-10.0, 0.0], [0.0, -8.0], [10.0, 0.0]]]), "one closed spline");
+    // A slot: two half circles of radius 5 tangent to the lines between them.
+    let at = |x: f64, y: f64| Vec3 { x, y, z: 0.0 };
+    let mut slot = drawn_flat(&[&[[0.0, 5.0], [40.0, 5.0]], &[[40.0, -5.0], [0.0, -5.0]]]);
+    slot.add_drawn_arc_in(&[at(40.0, 5.0), at(45.0, 0.0), at(40.0, -5.0)], WireSpace::Component).unwrap();
+    slot.add_drawn_arc_in(&[at(0.0, -5.0), at(-5.0, 0.0), at(0.0, 5.0)], WireSpace::Component).unwrap();
+    whole(&slot, "a slot");
+}
+
+/// Curves that cross each other or themselves, or run on past the loop, are not used whole; a
+/// curve another one ends on is, where the loop goes on along it.
+#[test]
+fn a_loop_of_parts_of_curves_says_so() {
+    let sides = square_sides(10.0);
+    let with = |more: &[&[[f64; 2]]]| -> Sketch { drawn_flat(&sides.iter().map(|s| &s[..]).chain(more.iter().copied()).collect::<Vec<_>>()) };
+    let found = |sk: &Sketch| {
+        let ps = find_planar_3d_profiles(sk, Plane::XY);
+        assert!(!ps.is_empty());
+        ps
+    };
+
+    // A square halved by a line, ending on its sides or running past them: each half has half of
+    // two sides.
+    for y in [10.0, 15.0] {
+        let halves = found(&with(&[&[[0.0, -y], [0.0, y]]]));
+        assert_eq!(halves.len(), 2);
+        assert!(halves.iter().all(|p| !p.outer_whole && (p.area - 200.0).abs() < 1e-6), "a line to {y}");
+    }
+    // The figure eight's lobe, and the lobe of one spline that crosses itself.
+    let lobe = found(&drawn_flat(&EIGHT.each_ref().map(|s| &s[..])));
+    assert!(lobe.iter().all(|p| !p.outer_whole && p.outer_curves.len() == 2), "two splines that cross");
+    let own = [[12.0, 0.0], [8.0, 6.0], [0.0, 0.0], [-5.0, -4.0], [-8.0, 0.0], [-5.0, 4.0], [0.0, 0.5], [8.0, -6.0], [12.0, 0.0]];
+    assert!(found(&drawn_flat(&[&own])).iter().all(|p| !p.outer_whole), "a spline that crosses itself");
+    // A half disc cut by a line across it: the cap above the line has part of the arc and of the
+    // line, the band below it two parts of the arc.
+    let mut cap = drawn_flat(&[&[[-10.0, 0.0], [10.0, 0.0]], &[[-12.0, 5.0], [12.0, 5.0]]]);
+    let at = |x: f64, y: f64| Vec3 { x, y, z: 0.0 };
+    cap.add_drawn_arc_in(&[at(-10.0, 0.0), at(0.0, 10.0), at(10.0, 0.0)], WireSpace::Component).unwrap();
+    assert!(found(&cap).iter().all(|p| !p.outer_whole), "an arc cut by a line");
+
+    // A triangle on the middle of the square's right side: the square has all of that side, in
+    // three parts, the triangle one part of it.
+    let ps = found(&with(&[&[[10.0, -5.0], [18.0, 0.0]], &[[18.0, 0.0], [10.0, 5.0]]]));
+    assert_eq!(ps.len(), 2, "{:?}", ps.iter().map(|p| (&p.outer_curves, p.area)).collect::<Vec<_>>());
+    for p in &ps {
+        assert_eq!(p.outer_whole, (p.area - 400.0).abs() < 1e-6, "{:?} {}", p.outer_curves, p.area);
+    }
+
+    // The figure eight as the holes of a square round it: the square whole, no hole.
+    let big = square_sides(30.0);
+    let ps = found(&drawn_flat(&big.iter().map(|s| &s[..]).chain(EIGHT.iter().map(|s| &s[..])).collect::<Vec<_>>()));
+    let framed = ps.iter().find(|p| !p.hole_curves.is_empty()).expect("a square with holes");
+    assert!(framed.outer_whole);
+    assert_eq!(framed.holes_whole.len(), framed.hole_curves.len());
+    assert!(framed.holes_whole.iter().all(|w| !w), "{:?}", framed.holes_whole);
+}
+
 /// #36574: a saved Patch keeps its loops by number, so exact arcs must not move their loop ahead
 /// of the loops drawn before it.
 #[test]

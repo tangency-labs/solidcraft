@@ -2,7 +2,7 @@
 //! as the same part or as a new opposite-hand part, following their source
 //! (`solidcraft_doc::occurrence_mirror`).
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use solidcraft_doc::occurrence_mirror::{self, OccurrenceMirror};
 use solidcraft_doc::{BodyName, FeatureKind, PlaneRef};
 use solidcraft_geom::prelude::*;
@@ -175,7 +175,29 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     if let Some(e) = mirrored.iter().filter_map(|m| m.feature).find_map(|f| s.model.result(f).and_then(|r| r.error.clone())) {
         return Err(EngineError::Other(e));
     }
-    let reply = MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, param_warnings: Vec::new() };
+    // A new opposite-hand part looks like its source and keeps its print faces, as a mirrored body does.
+    for feature in mirrored.iter().filter_map(|m| m.feature) {
+        let Some(FeatureKind::Mirror { bodies, .. }) = s.doc.feature(feature).map(|f| &f.kind) else { continue };
+        let sources: Vec<String> = bodies.iter().map(|b| b.0.clone()).collect();
+        let reply = json!({"feature": feature});
+        super::super::print_face::copies_keep_print_faces(s, &reply, &sources);
+        super::super::features::copies_keep_looks(s, &reply, &sources)?;
+    }
+    // An image of a part a Combine used up a body of is a copy of the part of its own.
+    let made: Vec<u64> = mirrored.iter().filter(|m| m.feature.is_none()).map(|m| m.occurrence).collect();
+    let apart = super::super::features::place_used_parts_apart(s, cmd, &made, None)?;
+    if !apart.is_empty() {
+        for m in &mut mirrored {
+            m.occurrence = super::super::features::PlacedApart::now(&apart, m.occurrence);
+            if let Some(o) = s.doc.occurrences.iter().find(|o| o.id == m.occurrence) {
+                (m.component, m.name) = (o.component, o.name.clone());
+            }
+            m.follows &= s.doc.assembly.mirrors.iter().any(|r| r.occurrence == m.occurrence);
+        }
+    }
+    let independent = apart.into_iter().map(|a| a.said).collect();
+    let reply =
+        MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, independent, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 

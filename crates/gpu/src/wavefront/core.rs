@@ -6,7 +6,6 @@ use std::{
     },
     time::Duration,
 };
-use wgpu::util::DeviceExt;
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(super) type V3 = [f32; 3];
 /// Pop both setup scopes even when allocation failed. An invalid resource
@@ -464,16 +463,16 @@ impl Device {
             compilation_options: Default::default(),
             cache: None,
         });
-        let init = |label, contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let init = |label: &str, contents: &[u8], usage| solidcraft_viewport_gpu::buffer_init(device, label, contents, usage);
         let empty =
             |label, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes, usage, mapped_at_creation: false });
-        let c = init("camera", camera, B::UNIFORM);
-        let g = init("geometry", &geometry, B::STORAGE);
-        let n = init("nodes", &nodes, B::STORAGE);
-        let query = init("rays", &input, B::STORAGE);
+        let c = init("camera", camera, B::UNIFORM)?;
+        let g = init("geometry", &geometry, B::STORAGE)?;
+        let n = init("nodes", &nodes, B::STORAGE)?;
+        let query = init("rays", &input, B::STORAGE)?;
         let mut support_bytes = Vec::with_capacity(48);
         words(&mut support_bytes, support);
-        let witness = init("bond footprint", &support_bytes, B::UNIFORM);
+        let witness = init("bond footprint", &support_bytes, B::UNIFORM)?;
         let out = empty("receipt", B::STORAGE | B::COPY_SRC);
         let read = empty("readback", B::MAP_READ | B::COPY_DST);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -555,12 +554,12 @@ impl Device {
             compilation_options: Default::default(),
             cache: None,
         });
-        let init = |label, contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let init = |label: &str, contents: &[u8], usage| solidcraft_viewport_gpu::buffer_init(device, label, contents, usage);
         let empty =
             |label, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes, usage, mapped_at_creation: false });
-        let c = init("camera", camera, B::UNIFORM);
-        let g = init("geometry", &geometry, B::STORAGE);
-        let n = init("nodes", &nodes, B::STORAGE);
+        let c = init("camera", camera, B::UNIFORM)?;
+        let g = init("geometry", &geometry, B::STORAGE)?;
+        let n = init("nodes", &nodes, B::STORAGE)?;
         let out = empty("pinhole guide", B::STORAGE | B::COPY_SRC);
         let read = empty("pinhole readback", B::MAP_READ | B::COPY_DST);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -634,7 +633,11 @@ impl Device {
         if self.available() { Ok(()) } else { Err("experimental Render v2 device is unavailable".into()) }
     }
 }
+mod empty_tiles;
+
 pub(super) struct Run {
+    empty_bounds: Option<empty_tiles::Bounds>,
+    empty_tile: bool,
     gpu: Arc<Device>,
     params: wgpu::Buffer,
     q0: wgpu::Buffer,
@@ -684,10 +687,16 @@ impl Run {
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
+        let eligible = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_EMPTY_TILES").is_some_and(|v| v == "1")
+            && adaptive.is_none()
+            && caustic_data.is_none()
+            && geometry.iter().all(|t| t.optics_or_coat[3] == 0.0 && !t.passive_stage);
         let (geo, node) = match layout {
             Some((cache, eligible)) => cache.pack(geometry, eligible)?,
             None => pack(geometry)?,
         };
+        let empty_bounds = if eligible { empty_tiles::Bounds::root(&node) } else { None };
+        let empty_tile = empty_bounds.and_then(|b| b.empty(&camera, pixels)).is_some();
         let binding_limit = gpu.geometry_binding_limit();
         if geo.len() as u64 > binding_limit || node.len() as u64 > binding_limit {
             return Err("Penumbra geometry buffers exceed the device binding envelope".into());
@@ -790,23 +799,24 @@ impl Run {
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
         use wgpu::BufferUsages as B;
-        let init = |label, contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let init = |label: &str, contents: &[u8], usage| solidcraft_viewport_gpu::buffer_init(device, label, contents, usage);
         let empty = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
-        let params = init("camera", &camera, B::UNIFORM | B::COPY_DST);
-        let triangles = init("triangles", &geo, B::STORAGE);
-        let bvh = init("nodes", &node, B::STORAGE);
+        let params = init("camera", &camera, B::UNIFORM | B::COPY_DST)?;
+        let triangles = init("triangles", &geo, B::STORAGE)?;
+        let bvh = init("nodes", &node, B::STORAGE)?;
         let paths = empty("path states", u64::from(pixels) * 144, B::STORAGE);
         let q0 = empty("even queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let q1 = empty("odd queue", 4 + u64::from(pixels) * 4, B::STORAGE | B::COPY_DST);
         let film_bytes = u64::from(pixels) * if selected == 0 { 16 } else { 32 };
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
-        let lights = init("studio lights", &light_data, B::UNIFORM);
+        let lights = init("studio lights", &light_data, B::UNIFORM)?;
         let auxiliary = caustic_data
             .as_ref()
             .map(|data| init("fixture caustic irradiance", data, B::STORAGE))
-            .or_else(|| texture_data.as_ref().map(|data| init("immutable planar textures", data, B::STORAGE)));
-        let hdr = hdr_data.as_ref().map(|data| init("immutable HDRI table", data, B::STORAGE));
+            .or_else(|| texture_data.as_ref().map(|data| init("immutable planar textures", data, B::STORAGE)))
+            .transpose()?;
+        let hdr = hdr_data.as_ref().map(|data| init("immutable HDRI table", data, B::STORAGE)).transpose()?;
         let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some())))
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -870,6 +880,8 @@ impl Run {
             pixels,
             depth,
             adaptive,
+            empty_bounds,
+            empty_tile,
             sample: 0,
         })
     }
@@ -883,6 +895,7 @@ impl Run {
         encoder.clear_buffer(&self.film, 0, None);
         self.gpu.queue.write_buffer(&self.params, 0, camera);
         self.wait(self.gpu.queue.submit([encoder.finish()]))?;
+        self.empty_tile = self.empty_bounds.and_then(|b| b.empty(camera, pixels)).is_some();
         self.pixels = pixels;
         self.sample = 0;
         Ok(())
@@ -894,6 +907,17 @@ impl Run {
         }
         self.gpu.ensure_available()
     }
+    // Keep the first pass, the regular cancellation points and the final
+    // readback. A primary miss adds zero to all four premultiplied channels.
+    pub(super) fn tile_pass(&mut self) -> Result<()> {
+        if self.sample == 0 || !self.empty_tile {
+            return self.pass();
+        }
+        self.gpu.ensure_available()?;
+        self.sample += 1;
+        Ok(())
+    }
+
     pub(super) fn pass(&mut self) -> Result<()> {
         self.gpu.ensure_available()?;
         let block_count = self.pixels.div_ceil(64);

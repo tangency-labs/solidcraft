@@ -52,14 +52,25 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 .rect,
             );
         }
-        Accessory::FilteredChoice { label, value, placeholder, options, pending, highlighted } => {
+        Accessory::FilteredChoice { label, value, placeholder, options, pending, font_preview, highlighted } => {
             let options: Vec<_> =
                 options.into_iter().map(|(name, target)| kit::SearchOption { label: name, value: name, handle: Some(target) }).collect();
             let response = kit::row(ui, label, |ui| {
                 let state = ui.make_persistent_id(egui::IdSalt::new(id)).with("filter");
                 let mut filter = ui.data(|data| data.get_temp::<String>(state)).unwrap_or_default();
                 let current = if value.is_empty() { placeholder } else { value.as_str() };
-                if let Some(chosen) = kit::searchable_dropdown_fitting(ui, id, current, &mut filter, &options, pending, true) {
+                let chosen = match font_preview {
+                    Some(kind) => {
+                        let builtin = match kind {
+                            solidcraft_ui_intent::form::FontPreview::Sketch => crate::font_preview::BuiltinFont::Sketch,
+                            solidcraft_ui_intent::form::FontPreview::Weld => crate::font_preview::BuiltinFont::Weld,
+                        };
+                        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin);
+                        kit::searchable_dropdown_fitting_with_painter(ui, id, current, &mut filter, &options, pending, true, &mut preview)
+                    }
+                    None => kit::searchable_dropdown_fitting(ui, id, current, &mut filter, &options, pending, true),
+                };
+                if let Some(chosen) = chosen {
                     *value = chosen;
                     filter.clear();
                 } else if ui.is_enabled() {
@@ -74,7 +85,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return egui::ScrollArea::vertical()
                 .id_salt(id)
                 .max_height(kit::row_height() * visible_rows as f32)
-                .show(ui, |ui| render(ui, children))
+                .show(ui, |ui| super::render_fields(ui, children, None))
                 .inner;
         }
 
@@ -212,7 +223,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             }
         }
         Accessory::Managed { locked, children } => {
-            return kit::settings_locked_below(ui, locked, |ui| render(ui, children));
+            return kit::settings_locked_below(ui, locked, |ui| super::render_fields(ui, children, None));
         }
         Accessory::ColorWheel { label, rgb, activated } => {
             let size = egui::Vec2::splat(solidcraft_theme::Tokens::get().control_height);
@@ -356,7 +367,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             });
         }
         Accessory::CountedSection { label, expanded, count, children } => {
-            return kit::section_count(ui, id, label, expanded, Some(count), |ui| render(ui, children)).unwrap_or(false);
+            return kit::section_count(ui, id, label, expanded, Some(count), |ui| super::render_fields(ui, children, None)).unwrap_or(false);
         }
     }
     false
