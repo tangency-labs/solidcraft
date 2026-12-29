@@ -857,8 +857,6 @@ fn place_crease_end_five_edge(
         };
         let [g0, g1] = geoms;
         let rounds = [round(g0)?, round(g1)?];
-        let q0 = common_point(k, rounds[0], rounds[1], end_surface(f0)?, near, tol)?;
-        let q1 = common_point(k, rounds[0], rounds[1], end_surface(f1)?, near, tol)?;
         let mid_curve =
             edge::curve(target, mid_edge)?.ok_or_else(|| edge_without_curve(OP_PLACE, mid_edge))?;
 
@@ -875,33 +873,6 @@ fn place_crease_end_five_edge(
             }
             Ok(true)
         };
-
-        // Case 1: the crease hits `mid` directly (e.g. symmetric arms / equal radii).
-        let mut on_mid = None;
-        for cand in [q0, q1].into_iter().flatten() {
-            let dropped = mid_curve.drop_point(
-                k,
-                &mid_ivl,
-                cand.point,
-                None,
-                tol,
-                None,
-                SolverOperation::Minimize,
-            )?;
-            if dropped.success
-                && dropped.parameter > mid_ivl.min() + slack
-                && dropped.parameter < mid_ivl.max() - slack
-            {
-                let pt_mid = mid_curve.evaluate_point(k, dropped.parameter)?;
-                if pt_mid.distance(cand.point) <= mid_tol
-                    && (pt_mid - at_p).dot(near - at_p) > 0.0
-                    && on_both_rounds(pt_mid)?
-                {
-                    on_mid = Some((dropped.parameter, pt_mid));
-                    break;
-                }
-            }
-        }
 
         // Collect crossings of `mid` strictly inside `mid_ivl` and strictly inside each round.
         let collect_crossings = |r: &Surface| -> Result<Vec<(f64, Point3)>> {
@@ -922,27 +893,35 @@ fn place_crease_end_five_edge(
         let cross_r0 = collect_crossings(rounds[0])?;
         let cross_r1 = collect_crossings(rounds[1])?;
 
-        // Fallback for Case 1 when Newton missed a grazing end surface but `mid` crosses both
-        // rounds at the same point.
-        if on_mid.is_none() {
-            let mut best: Option<(f64, f64, Point3)> = None;
-            for &(t0, p0) in &cross_r0 {
-                if (p0 - at_p).dot(near - at_p) <= 0.0 {
-                    continue;
-                }
-                for &(_, p1) in &cross_r1 {
-                    if p0.distance(p1) <= mid_tol {
-                        let d = p0.distance(near);
-                        if best.is_none_or(|(bd, _, _)| d < bd) {
-                            best = Some((d, t0, p0));
-                        }
+        // Case 1: determine directly from `mid`'s crossings whether both rounds meet on `mid`
+        // (e.g. symmetric arms / equal radii), checking that the chosen point lies within
+        // `mid_tol` of both round surfaces.
+        let mut best: Option<(f64, f64, Point3)> = None;
+        for &(t0, p0) in &cross_r0 {
+            if (p0 - at_p).dot(near - at_p) <= 0.0 {
+                continue;
+            }
+            for &(_, p1) in &cross_r1 {
+                if p0.distance(p1) <= mid_tol && on_both_rounds(p0)? {
+                    let d = p0.distance(near);
+                    if best.is_none_or(|(bd, _, _)| d < bd) {
+                        best = Some((d, t0, p0));
                     }
                 }
             }
-            if let Some((_, t_mid, pt_mid)) = best {
-                on_mid = Some((t_mid, pt_mid));
-            }
         }
+        let on_mid = best.map(|(_, t_mid, pt_mid)| (t_mid, pt_mid));
+
+        // Case 2: only when the two rounds do not meet on `mid`, solve the crease's end on each
+        // end face.
+        let (q0, q1) = if on_mid.is_some() {
+            (None, None)
+        } else {
+            (
+                common_point(k, rounds[0], rounds[1], end_surface(f0)?, near, tol)?,
+                common_point(k, rounds[0], rounds[1], end_surface(f1)?, near, tol)?,
+            )
+        };
         (q0, q1, on_mid, cross_r0, cross_r1)
     };
 
