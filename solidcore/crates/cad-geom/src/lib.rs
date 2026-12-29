@@ -30,6 +30,7 @@ pub mod bands;
 pub mod bend_side;
 pub mod bezier;
 pub mod blend_groups;
+pub mod blend_handle;
 pub mod box2;
 pub mod box_parts;
 pub mod buffer;

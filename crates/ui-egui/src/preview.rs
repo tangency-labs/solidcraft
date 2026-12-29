@@ -190,6 +190,8 @@ pub struct Built {
     pub applied: Option<(f64, f64)>,
     /// The radius spline of each edge a fillet tapered (`fit: taper`), with a point on the edge.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// Where a previewed Surface Fillet or Surface Chamfer blends its surfaces, in the world.
+    pub blended_seam: Option<solidcraft_engine::doc::BlendedSeam>,
     /// The faces a previewed Delete Face deletes beyond its pick: `scene` marks them on the body
     /// as it was, and the dialog says so.
     pub grown: Option<solidcraft_engine::doc::GrownFaces>,
@@ -487,6 +489,8 @@ pub struct PreviewState {
     pub report: Option<serde_json::Value>,
     /// The radius splines the previewed fillet tapered its edges with.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// The last [`Built::blended_seam`], with the setup it is of ([`PreviewState::blended_seam`]).
+    seam: Option<(u64, solidcraft_engine::doc::BlendedSeam)>,
     /// The faces the previewed Delete Face deletes beyond its pick (see [`Built::grown`]).
     pub grown: Option<solidcraft_engine::doc::GrownFaces>,
     /// Whether the previewed Mirror's copy meets its body (see [`Built::mirror_meets`]).
@@ -608,6 +612,11 @@ impl PreviewState {
     pub(crate) fn answer(&self) -> Option<Result<(), &str>> {
         self.polled.filter(|k| self.shown_key == Some(*k))?;
         Some(self.error.as_deref().map_or(Ok(()), Err))
+    }
+
+    /// The setup of the inputs last polled ([`stream_key`]): the same while only their sizes change.
+    pub(crate) fn setup(&self) -> Option<u64> {
+        self.stream_now
     }
 
     /// The boxes the ground shadow lies under in place of the replaced bodies ([`Built::casts`]);
@@ -751,6 +760,7 @@ impl PreviewState {
         self.running_stream_key = None;
         self.stream_now = None;
         self.fit = None;
+        self.seam = None;
         self.inputs_since = None;
         self.certify_retry = None;
         self.plugin_inputs = None;
@@ -999,6 +1009,16 @@ impl PreviewState {
         if let (Some(setup), Some(fit)) = (setup, error.and_then(solidcraft_engine::kernel::named_blend_fit)) {
             self.fit = Some((setup, fit));
         }
+        if let (Some(setup), Ok(Some(seam))) = (setup, job.as_ref().map(|b| b.blended_seam)) {
+            self.seam = Some((setup, seam));
+        }
+    }
+
+    /// Where the Surface Fillet or Surface Chamfer of the current inputs blends its surfaces, once a
+    /// preview in their setup built. It does not depend on the sizes, so it stays while one that
+    /// does not fit is refused (#41264).
+    pub(crate) fn blended_seam(&self) -> Option<solidcraft_engine::doc::BlendedSeam> {
+        self.seam.filter(|(setup, _)| self.stream_now == Some(*setup)).map(|(_, seam)| seam)
     }
 
     /// The largest size that fits the blend of the current inputs, when a preview in their setup
@@ -1212,7 +1232,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     if cmds.is_empty() || as_new_body(cmds).is_some() {
         return None;
     }
-    let renames_an_edit = cmds.len() > 1;
+    let several = cmds.len() > 1;
     let mut setup = cmds.to_vec();
     for (command, params) in &mut setup {
         let (command, params) = if command == "timeline.redefine" {
@@ -1251,6 +1271,8 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.sweep" => &["twist", "scale"],
             "solid.rib" | "solid.web" => &["thickness", "depth", "draft"],
             "surface.offset" => &["distance"],
+            "surface.fillet" => &["radius"],
+            "surface.chamfer" => &["distance", "distance2", "angle"],
             // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while
             // the next computes. Its placement, axis, section shape, ends and operation are its
             // setup.
@@ -1264,7 +1286,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A
             // rename on its own has nothing to stream.
-            "timeline.rename" if renames_an_edit => &[],
+            "timeline.rename" if several => &[],
+            // The parameter a blend's handle pulls goes before the blend (#41264).
+            "parameters.change" if several => &["expression"],
             _ => return None,
         };
         let params = params.as_object_mut()?;
@@ -1985,6 +2009,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
+    b.blended_seam = blended_seam(&p, &shown);
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -2282,6 +2307,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        blended_seam: None,
         grown: None,
         stopped: None,
         mirror_meets: None,
@@ -2915,6 +2941,7 @@ fn build_scene(
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        blended_seam: None,
         grown: None,
         stopped: None,
         mirror_meets: None,
@@ -2981,6 +3008,15 @@ pub(crate) fn world_frame(doc: &solidcraft_engine::doc::Document, st: &ModelStat
         return None;
     }
     doc.body_frames(st).into_iter().find(|(name, ..)| name == body).map(|(.., frame)| frame)
+}
+
+/// Where the Surface Fillet or Surface Chamfer that `p` previews blends its surfaces, in the world
+/// as `shown` places its component.
+pub(crate) fn blended_seam(p: &solidcraft_engine::Preview, shown: &solidcraft_engine::doc::Document) -> Option<solidcraft_engine::doc::BlendedSeam> {
+    p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)).find_map(|id| {
+        let seam = p.model.result(id)?.state.blended_seam(id)?;
+        Some(feature_frame(shown, &p.doc, id).map_or(seam, |m| seam.placed(&m)))
+    })
 }
 
 /// Where feature `id` of `evaluated` is drawn in the world as `shown` places its component.
@@ -3664,6 +3700,7 @@ mod tests {
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
+            blended_seam: None,
             grown: None,
             stopped: None,
             mirror_meets: None,

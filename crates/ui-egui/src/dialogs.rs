@@ -1210,6 +1210,9 @@ pub struct Dialog {
     /// (#26900). UI state only, never saved or sent.
     pub(crate) path_plane_grip: Option<egui::Rect>,
     pub(crate) path_plane_box: Option<egui::Pos2>,
+    /// The parameter whose value a blend's handle set last (#41264): its fields then read
+    /// `name = value`, which OK and the preview run as a change of that parameter.
+    pub(crate) pulled_parameter: Option<String>,
     /// Which opening of a dialog this is, new each time one opens: where it and its value box
     /// were dragged belongs to this opening only, so the next opens docked even on the very
     /// next frame (#22388).
@@ -1363,6 +1366,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     {
         // One command for each To point (#36933), one Undo for all the copies.
         prepared.coalesce_undo("Move/Copy Sketch Entities");
+    } else if crate::canvas::blend_handles::parameter_change(app, d).is_some() {
+        // The parameter a blend's handle pulled, and the blend (#41264).
+        prepared.coalesce_undo(d.command().and_then(solidcraft_engine::find_command).map_or("Edit", |spec| spec.label));
     }
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
@@ -1704,6 +1710,7 @@ impl Dialog {
             loft_shape: Default::default(),
             path_plane_grip: None,
             path_plane_box: None,
+            pulled_parameter: None,
             opened: next_opened(),
         }
     }
@@ -9398,7 +9405,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         apply_again = false;
                     }
                     crate::ui_kit::Action::Cancel => {
-                        if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        let by_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                        let ours = !app.esc_handled && escape_routed_here;
+                        // A handle being pulled goes back to where it was pressed first; its value
+                        // box has the keyboard meanwhile (#41264).
+                        if by_key && ours && app.applying.is_none() && crate::dialog_drag_undo::cancel_pull(&mut d) {
+                            app.esc_handled = true;
+                        } else if ours || !by_key {
                             cancel = true;
                         }
                     }
@@ -9572,7 +9585,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Places the user just accumulated are cancelled first; the dialog closes on the next Esc.
         // While an apply computes, Escape belongs to that operation: this branch must not swallow
         // the press that ends it (#14205).
-        let cleared = app.applying.is_none() && d.cancel_pending_places();
+        // A handle being pulled goes back to where it was pressed, likewise (#41264).
+        let cleared = app.applying.is_none() && (d.cancel_pending_places() || crate::dialog_drag_undo::cancel_pull(&mut d));
         if !cleared {
             cancel = true;
         }
@@ -10775,7 +10789,7 @@ pub(crate) fn spline_radii(extra: &mut serde_json::Map<String, Value>, radius: &
 }
 
 /// A variable fillet's middle radii as (position, radius expression).
-fn mid_points(extra: &serde_json::Map<String, Value>) -> Vec<(f64, String)> {
+pub(crate) fn mid_points(extra: &serde_json::Map<String, Value>) -> Vec<(f64, String)> {
     extra
         .get("mid")
         .and_then(Value::as_array)
@@ -11284,7 +11298,7 @@ pub(crate) fn fillet_start(d: &Dialog, ends: Option<(Vec3, Vec3)>) -> Option<Vec
 
 /// The ends of the edge a Variable or Spline fillet starts on: the first picked edge, or with
 /// faces alone the first edge the first face rounds (#34073).
-fn first_edge_ends(st: &solidcraft_engine::doc::ModelState, picks: &[Sel]) -> Option<(Vec3, Vec3)> {
+pub(crate) fn first_edge_ends(st: &solidcraft_engine::doc::ModelState, picks: &[Sel]) -> Option<(Vec3, Vec3)> {
     let ends_of = |body: &str, index: usize| st.body(body).and_then(|b| b.mesh().edges.get(index).and_then(|e| Some((*e.first()?, *e.last()?))));
     picks
         .iter()
@@ -11986,6 +12000,13 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
 }
 
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    // A blend's handle pulled a parameter: its new value goes first, and the blend keeps the
+    // parameter's name (#41264).
+    if let Some((named, change)) = crate::canvas::blend_handles::parameter_change(app, d) {
+        let mut commands = commands_for_apply(app, &named, preview)?;
+        commands.insert(0, change);
+        return Ok(commands);
+    }
     if let Some(matches) = &d.align_matches {
         return matches.commands(app, d, preview);
     }

@@ -136,7 +136,8 @@ fn segment_length_and_unit(a: Vec3, b: Vec3) -> Segment {
     }
 }
 
-fn total_length(line: &[Vec3]) -> Option<f64> {
+/// The length of polyline `line`; `None` where it has none, or one that is not finite.
+pub(crate) fn total_length(line: &[Vec3]) -> Option<f64> {
     if !line.iter().all(|&p| is_finite(p)) {
         return None;
     }

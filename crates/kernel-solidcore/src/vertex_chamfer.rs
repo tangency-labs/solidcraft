@@ -10,12 +10,53 @@
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
 use crate::{KernelError, Result};
-use solidcore_ops::vertex_chamfer::{Corner, CornerEdge, plan};
+use solidcore_ops::vertex_chamfer::{Corner, CornerEdge, ordered, plan};
 use solidcore_record::Vec3;
 use solidcore_record::brep::Curve;
 
 /// How far from its vertex a pick may lie, as a share of the body's size.
 const REACH: f64 = 1e-3;
+
+/// The vertex of `rec` nearest `pick`: its index, its point and its edges.
+fn corner_at(rec: &solidcore_record::brep::Brep, pick: [f64; 3]) -> Result<(usize, [f64; 3], Vec<CornerEdge>)> {
+    let [x, y, z] = pick;
+    let (vertex, at) =
+        solidcore_ops::datum::nearest_vertex(rec, pick).map_err(|_| KernelError::Invalid(format!("Vertex Chamfer: no vertex at [{x}, {y}, {z}]")))?;
+    let index = u32::try_from(vertex).map_err(|_| KernelError::Invalid("Vertex Chamfer: no such vertex".into()))?;
+    let mut edges = Vec::new();
+    for (e, edge) in rec.edges.iter().enumerate() {
+        let [a, b] = edge.vertices;
+        if a != index && b != index {
+            continue;
+        }
+        // An edge that closes on itself at the vertex meets it twice, and is no line.
+        let other = if a == index { b } else { a };
+        let far = match edge.curve {
+            Curve::Line { .. } if a != b => rec.vertices.get(other as usize).map(|v| v.point),
+            _ => None,
+        };
+        edges.push(CornerEdge { edge: e, far });
+    }
+    Ok((vertex, at, edges))
+}
+
+/// The vertex of `body` nearest `at` and the far ends of its three edges, in the order
+/// [`chamfer_vertices`] takes its distances along them: where a window's arrows for them stand.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a pick at no vertex, and a vertex that is not three straight edges.
+pub fn vertex_edges(body: &Body, at: Vec3) -> Result<(Vec3, [Vec3; 3])> {
+    body.require_brep("vertex chamfer")?;
+    let (_, vertex, edges) = corner_at(body.record(), [at.x, at.y, at.z])?;
+    let far = |e: &CornerEdge| e.far.map(|far| (e.edge, far));
+    let ends = match edges.as_slice() {
+        [a, b, c] => far(a).zip(far(b)).zip(far(c)),
+        _ => None,
+    };
+    let ordered = ends.and_then(|((a, b), c)| ordered(vertex, [a, b, c]));
+    let [(_, a), (_, b), (_, c)] = ordered.ok_or_else(|| KernelError::Invalid("Vertex Chamfer: the vertex is not three straight edges".into()))?;
+    Ok((vertex.into(), [a.into(), b.into(), c.into()]))
+}
 
 /// `body` with the corner at each vertex of `vertices` (a point at each) chamfered: the corner's
 /// three straight edges are cut `distances` from the vertex (the first along the edge most along
@@ -37,23 +78,7 @@ pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> 
     let mut corners = Vec::with_capacity(vertices.len());
     for p in vertices {
         let pick = [p.x, p.y, p.z];
-        let (vertex, at) = solidcore_ops::datum::nearest_vertex(rec, pick)
-            .map_err(|_| KernelError::Invalid(format!("Vertex Chamfer: no vertex at [{}, {}, {}]", p.x, p.y, p.z)))?;
-        let index = u32::try_from(vertex).map_err(|_| KernelError::Invalid("Vertex Chamfer: no such vertex".into()))?;
-        let mut edges = Vec::new();
-        for (e, edge) in rec.edges.iter().enumerate() {
-            let [a, b] = edge.vertices;
-            if a != index && b != index {
-                continue;
-            }
-            // An edge that closes on itself at the vertex meets it twice, and is no line.
-            let other = if a == index { b } else { a };
-            let far = match edge.curve {
-                Curve::Line { .. } if a != b => rec.vertices.get(other as usize).map(|v| v.point),
-                _ => None,
-            };
-            edges.push(CornerEdge { edge: e, far });
-        }
+        let (vertex, at, edges) = corner_at(rec, pick)?;
         corners.push(Corner { vertex, pick, at, edges, distances });
     }
     let reach = (body.size() * REACH).max(1e-6);

@@ -613,7 +613,7 @@ const CHAMFER_REFERENCES: [(&str, &str, ChamferReference); 3] = [
 ];
 
 /// The cross-sections Surface Fillet's Type row offers, as Fillet names them (#32435).
-const SURFACE_FILLET_TYPES: [(&str, SurfaceFilletType); 3] = [
+pub(crate) const SURFACE_FILLET_TYPES: [(&str, SurfaceFilletType); 3] = [
     ("Constant radius", SurfaceFilletType::Constant),
     ("Chord length", SurfaceFilletType::Chord),
     ("ui.fillet_type_curvature", SurfaceFilletType::Curvature),
@@ -637,7 +637,7 @@ fn trim_params(mut p: Value, index: usize) -> Value {
 }
 
 /// Surface Fillet's hold line input: the third, after the two faces.
-const FILLET_HOLD: usize = 2;
+pub(crate) const FILLET_HOLD: usize = 2;
 
 /// Surface Fillet's hold line as the command takes it, {sketch, curves}, picked as a sweep's guide
 /// rail is (a piece in another sketch as {sketch, curve}); none when nothing is picked.

@@ -11061,6 +11061,25 @@ mod tests {
         }
     }
 
+    /// Where the handles of a seam's blend point (#41264): at the middle of the box's top right edge,
+    /// its top sewn to its right face, in along the top and down the right face, first along the
+    /// one a chamfer takes its first distance along.
+    #[test]
+    fn a_seams_sides_lead_into_its_two_surfaces() {
+        use solidcraft_kernel_api::FirstFace;
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let faces = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(10.0, 5.0, 5.0)].map(|p| sewn_box_faces(&b, &[p]));
+        let sewn = stitch(&[&faces[0], &faces[1]], 0.0).unwrap();
+        let at = Vec3::new(10.0, 5.0, 10.0);
+        let (top, right) = (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0));
+        for (surface, flip) in [(0, false), (0, true), (1, false), (1, true)] {
+            let [first, second] = crate::seam_sides(&sewn, at, FirstFace { along: None, flip, sewn_from: Some(surface) }).unwrap();
+            let want = if (surface == 0) != flip { [top, right] } else { [right, top] };
+            assert!(first.dist(want[0]) < 1e-9 && second.dist(want[1]) < 1e-9, "{surface} {flip}: {first:?} {second:?}");
+        }
+        assert!(crate::seam_sides(&sewn, Vec3::new(f64::NAN, 0.0, 0.0), FirstFace::default()).is_none());
+    }
+
     /// A chamfer's first distance along the surface it names (#32436): the box's top and front, one
     /// surface, sewn to its right face, 2 and 1. Along the first surface the top and the front end 2
     /// short of the right edge, their crease at (8, 0, 10), and the right face, square at the corner,

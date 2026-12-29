@@ -111,6 +111,14 @@ pub fn describe(r: &k::Refusal) -> String {
     }
 }
 
+/// [`k::ordered`]: a corner's edges, each with its far end, in the order its distances go to them.
+/// `None` where an edge has no length.
+#[must_use]
+pub fn ordered(at: [f64; 3], edges: [(usize, [f64; 3]); 3]) -> Option<[(usize, [f64; 3]); 3]> {
+    let edges = k::ordered(v(at), edges.map(|(edge, far)| (edge, v(far))))?;
+    Some(edges.map(|(edge, far)| (edge, a(far))))
+}
+
 /// [`k::plan`]: the cut of each corner, in order; `reach` how far a pick may lie from its vertex.
 ///
 /// # Errors

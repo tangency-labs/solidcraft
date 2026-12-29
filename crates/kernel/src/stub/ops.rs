@@ -58,6 +58,15 @@ pub fn chamfer_vertices(_body: &Body, _vertices: &[Vec3], _distances: [f64; 3]) 
     refused("chamfer vertices")
 }
 
+/// The vertex of `body` nearest `at` and the far ends of its three straight edges, in the order
+/// [`chamfer_vertices`] takes its distances along them.
+///
+/// # Errors
+/// Always, in the stub build: it reads no vertex.
+pub fn vertex_edges(_body: &Body, _at: Vec3) -> Result<(Vec3, [Vec3; 3])> {
+    refused("chamfer vertices")
+}
+
 /// Chord-length fillet: each edge rounded so that the blend is `chord` wide across, from contact
 /// to contact at every station, its radius following the face angle along the edge.
 ///
@@ -3212,6 +3221,12 @@ pub fn stitch_distance(_bodies: &[&Body], tol: f64) -> f64 {
 /// Always, in the stub build.
 pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
     refused("sewn seams")
+}
+
+/// The directions from the middle of a seam's edge of `sewn` (`at`) into its two faces, first into
+/// the face a two-sided chamfer takes its first distance along. The stub build has no seams.
+pub fn seam_sides(_sewn: &Body, _at: Vec3, _first: impl Into<FirstFace>) -> Option<[Vec3; 2]> {
+    None
 }
 
 /// The first of `seams` whose chamfer's first distance would change sides between the two sewn

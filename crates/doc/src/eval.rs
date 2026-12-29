@@ -2620,6 +2620,11 @@ impl ModelState {
         self.tapered.get(&feature).map(Vec::as_slice)
     }
 
+    /// Where Surface Fillet or Surface Chamfer `feature` blends its two surfaces.
+    pub fn blended_seam(&self, feature: u64) -> Option<BlendedSeam> {
+        self.blended_seams.get(&feature).copied()
+    }
+
     /// Each edge fillet `feature` blended (a point on it) with the radius it used, when it
     /// reduced a radius too large for some of its edges.
     pub fn fitted_edges(&self, feature: u64) -> Option<Vec<(Vec3, f64)>> {
@@ -2791,6 +2796,8 @@ pub struct ModelState {
     /// The radius spline of each edge a fillet tapered (a point on the edge with it, by feature
     /// id, see `FilletFit::Taper`).
     tapered: BTreeMap<u64, Vec<(Vec3, kernel::Taper)>>,
+    /// Where each Surface Fillet and Surface Chamfer (by feature id) blends its two surfaces.
+    blended_seams: BTreeMap<u64, BlendedSeam>,
     /// How the pieces a join split off into bodies of their own touched the others (by feature
     /// id), for its notice.
     kept_separate: BTreeMap<u64, KeptSeparate>,
@@ -2925,6 +2932,23 @@ impl PatternBodyLayout {
 /// where the source was built (see [`replay`]).
 pub type SourceStates = BTreeMap<u64, Arc<ModelState>>;
 
+/// Where a Surface Fillet or Surface Chamfer blends its two surfaces, for the handles of its sizes:
+/// the middle of their seam, and the directions from there into the two surfaces, square to the
+/// seam, first the one a chamfer's first distance runs along. In the frame of the feature's component.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlendedSeam {
+    pub at: Vec3,
+    pub into: [Vec3; 2],
+}
+
+impl BlendedSeam {
+    /// The seam moved by the rigid placement `m`.
+    #[must_use]
+    pub fn placed(&self, m: &Mat) -> BlendedSeam {
+        BlendedSeam { at: crate::apply_point(m, self.at), into: self.into.map(|way| crate::apply_vector(m, way)) }
+    }
+}
+
 /// The faces a Delete Face deleted beyond its pick, where the healer refused the pick alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrownFaces {
@@ -3035,6 +3059,7 @@ impl ModelState {
             rib_bounds,
             fitted,
             tapered,
+            blended_seams,
             kept_separate,
             split_off,
             grown_pick,
@@ -3085,6 +3110,7 @@ impl ModelState {
             rib_bounds: rib_bounds.clone(),
             fitted: fitted.clone(),
             tapered: tapered.clone(),
+            blended_seams: blended_seams.clone(),
             kept_separate: kept_separate.clone(),
             split_off: split_off.clone(),
             grown_pick: grown_pick.clone(),
@@ -10336,6 +10362,8 @@ struct ModelChange {
     blend: Option<Vec<Vec3>>,
     fitted: Option<Vec<f64>>,
     tapered: Option<Vec<(Vec3, kernel::Taper)>>,
+    /// Where a Surface Fillet or Surface Chamfer blended its surfaces.
+    blended_seam: Option<BlendedSeam>,
     /// A join's touching pieces it kept as bodies of their own.
     kept_separate: Option<KeptSeparate>,
     /// A living hinge's report.
@@ -10856,6 +10884,7 @@ impl ModelState {
             && self.blend_edges == before.blend_edges
             && self.fitted == before.fitted
             && self.tapered.keys().eq(before.tapered.keys())
+            && self.blended_seams == before.blended_seams
             && self.kept_separate == before.kept_separate
             && self.split_off == before.split_off
             && self.grown_pick == before.grown_pick
@@ -10913,6 +10942,7 @@ impl ModelState {
             && others_same(&self.blend_edges, &before.blend_edges, feature)
             && others_same(&self.fitted, &before.fitted, feature)
             && self.tapered.keys().filter(|k| **k != feature).eq(before.tapered.keys().filter(|k| **k != feature))
+            && others_same(&self.blended_seams, &before.blended_seams, feature)
             && others_same(&self.kept_separate, &before.kept_separate, feature)
             && others_same(&self.split_off, &before.split_off, feature)
             && others_same(&self.cut_splits, &before.cut_splits, feature)
@@ -10999,6 +11029,7 @@ impl ModelState {
             blend: self.blend_edges.get(&feature).cloned(),
             fitted: self.fitted.get(&feature).cloned(),
             tapered: self.tapered.get(&feature).cloned(),
+            blended_seam: self.blended_seam(feature),
             kept_separate: self.kept_separate.get(&feature).copied(),
             split_off: self.split_off.get(&feature).cloned(),
             slow_cut: self.slow_cuts.get(&feature).copied(),
@@ -11145,6 +11176,10 @@ impl ModelState {
         }
         if let Some(t) = &change.tapered {
             next.tapered.insert(feature, t.clone());
+        }
+        next.blended_seams.remove(&feature);
+        if let Some(seam) = change.blended_seam {
+            next.blended_seams.insert(feature, seam);
         }
         next.kept_separate.remove(&feature);
         if let Some(k) = change.kept_separate {

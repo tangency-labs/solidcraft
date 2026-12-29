@@ -4589,6 +4589,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
             built.bounds = crate::preview::state_bounds(&before);
         }
         built.centrelines = centrelines;
+        built.blended_seam = crate::preview::blended_seam(&preview, &preview.shown_doc);
         built
     }))
 }
