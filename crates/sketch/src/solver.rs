@@ -3263,6 +3263,38 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
         }
     }
     let old_values: Vec<Option<f64>> = sk.constraints.iter().map(|c| old.get(&c.id).copied()).collect();
+    // A fillet's new radius starts between the same lines, so they stay where they are (#33363).
+    // Only a solution that keeps every side and turn is taken from there, and from the places of
+    // fillets that something else is tied to only one that leaves every point in its place (#40731).
+    let crate::fillet_seed::AtNewRadii { in_place, start } = crate::fillet_seed::at_new_radii(sk, &old_values);
+    // The solve starts a rigid piece, as an arc with its radius is, where it fits the reference
+    // best: with the arc's old places there, it would pull the moved corner back toward them. So
+    // the reference is the moved corner too. Where links moved, it is the stored sketch with the
+    // same fillets at their new radii, and those without room there as stored: a corner of the
+    // links' new places beside their old ones could run a line backwards.
+    let positions = |s: &Sketch| s.points.iter().map(|p| p.pos).collect::<Vec<Vec2>>();
+    let links_moved = sk.points.iter().zip(&drawn).any(|(p, at)| p.pos != *at);
+    let stored_corners = (links_moved && (in_place.is_some() || start.is_some())).then(|| {
+        let mut at_drawn = sk.clone();
+        for (p, pos) in at_drawn.points.iter_mut().zip(&drawn) {
+            p.pos = *pos;
+        }
+        let moved = crate::fillet_seed::at_new_radii(&at_drawn, &old_values);
+        let start = moved.start.as_ref().map_or_else(|| drawn.clone(), positions);
+        (moved.in_place.as_ref().map_or_else(|| start.clone(), positions), start)
+    });
+    for (seed, stays) in [(in_place, true), (start, false)] {
+        let Some(mut seeded) = seed else { continue };
+        let at_seed = positions(&seeded);
+        let reference = stored_corners.as_ref().map_or(&at_seed, |(in_place, start)| if stays { in_place } else { start });
+        let mut budget = Budget::full().for_edit(edit_work());
+        let report = solve_from(&mut seeded, &Hold::default(), Some(reference), analysis, Some(&old_values), &mut budget);
+        if report.keeps_orientation() && (!stays || seeded.points.iter().zip(&at_seed).all(|(p, at)| p.pos.dist(*at) <= 1e-6)) {
+            *sk = seeded;
+            keep_sides_at_zero(sk, &drawn);
+            return report;
+        }
+    }
     let before = stored.is_none().then(|| sk.clone());
     let mut budget = Budget::full().for_edit(edit_work());
     let report = solve_from(sk, &Hold::default(), stored, analysis, Some(&old_values), &mut budget);

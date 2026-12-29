@@ -1,22 +1,14 @@
-//! Rounded corners whose radius changes: the arc grows or shrinks in its corner, and the lines
-//! beside it stay on their supports.
+//! Rounded corners asked for a larger radius than the lines beside them have room for.
 
 use std::collections::BTreeMap;
 
 use cad_values::Vec2;
-use solidcraft_geom::prelude::*;
 
 use crate::shape::intersect_infinite_lines;
 use crate::{ConstraintKind, CurveKind, Sketch};
 
 /// A radius this close (mm) to its dimension is there already.
 const SAME_RADIUS: f64 = 1e-9;
-
-/// How many radii the centre of a rounded corner may be from the point where its two lines meet for
-/// the arc to be scaled about that point: lines at 29 degrees or more. The arc's centre moves by as
-/// many times the change of the radius. The round end of a tab whose sides are nearly parallel would
-/// slide far along it, the lines meeting far away.
-const CORNER_REACH: f64 = 4.0;
 
 /// A rounded corner asked for a larger radius than the lines beside it have room for.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,55 +65,6 @@ impl Sketch {
         }
         let (arc, largest) = tight?;
         Some(TightRound { arc: self.curves.get(arc)?.id.clone(), radius, largest })
-    }
-
-    /// Puts each arc that rounds the corner of two lines, tangent to both at its ends, at the radius
-    /// its dimension gives (its own, or through Equal constraints), and the ends of the two lines
-    /// with it: the arc is scaled about the point where the lines meet, so the lines only get longer
-    /// or shorter. An arc more than [`CORNER_REACH`] radii from that point is left as it is.
-    /// Returns whether any arc changed. Where a line has no room for the new arc, or a
-    /// point that would move is held, nothing does and the answer is `false`.
-    ///
-    /// Other constraints are not looked at: solve the sketch afterwards.
-    pub fn fit_rounds_to_radii(&mut self) -> bool {
-        let radii = self.dimensioned_radii();
-        let locked = self.locked_points();
-        let mut moved: BTreeMap<usize, Vec2> = BTreeMap::new();
-        let mut lines = Vec::new();
-        for (&arc, &radius) in &radii {
-            let Some(CurveKind::Arc { c, a, b }) = self.curves.get(arc).map(|x| x.kind.clone()) else { continue };
-            let Some(now) = self.radius(arc) else { continue };
-            if (radius - now).abs() <= SAME_RADIUS || now <= SAME_RADIUS {
-                continue;
-            }
-            let (Some(first), Some(second)) = (self.tangent_line_at(arc, a), self.tangent_line_at(arc, b)) else { continue };
-            let Some(corner) = self.lines_corner(first, second) else { continue };
-            if self.point(c).is_none_or(|at| at.dist(corner) > CORNER_REACH * now) {
-                continue;
-            }
-            for p in [c, a, b] {
-                let Some(at) = self.point(p) else { return false };
-                let to = corner + (at - corner) * (radius / now);
-                if locked.get(p) != Some(&false) || !to.is_finite() || moved.insert(p, to).is_some() {
-                    return false;
-                }
-            }
-            lines.extend([first, second]);
-        }
-        let new = |p: usize| moved.get(&p).copied().or_else(|| self.point(p));
-        let room = lines.iter().all(|&l| {
-            let Some((a, b)) = self.line_points(l) else { return false };
-            matches!((self.point(a), self.point(b), new(a), new(b)), (Some(a), Some(b), Some(na), Some(nb)) if (nb - na).dot(b - a) > 0.0)
-        });
-        if moved.is_empty() || !room {
-            return false;
-        }
-        for (p, to) in moved {
-            if let Some(point) = self.points.get_mut(p) {
-                point.pos = to;
-            }
-        }
-        true
     }
 
     /// The radius of each curve a driving radius or diameter gives, directly or through Equal.
