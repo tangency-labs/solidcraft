@@ -22287,6 +22287,128 @@ fn a_cone_tip_within_the_tolerance_is_a_touch() {
     }
 }
 
+/// #32271: a cone cut by a plane along its axis, `gap` from it. The section is a hyperbola that
+/// turns at the tip with the radius `gap r / h`, a true turn however tight, which the check took
+/// for a kink below a radius of about 1e-4. The part beyond the plane is, with
+/// `s = sqrt(r^2 - gap^2)`, `h / (3 r) (r^3 acos(gap / r) - 2 gap r s + gap^3 ln((r + s) / gap))`:
+/// the circle segments summed over the height. The cut and the intersect are each checked, at
+/// both sides of the axis, and turned and moved.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_plane_a_hair_beside_a_cone_tip_cuts_it_in_its_hyperbola() {
+    all_fixes();
+    let away = [
+        [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0, 0.0],
+        [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 0.0],
+        [2.0 / 3.0, -2.0 / 3.0, -1.0 / 3.0, 0.0],
+        [100.0, -200.0, 50.0, 1.0],
+    ];
+    let mut failures = Vec::new();
+    for (r, h) in [(10.0, 10.0), (10.0, 40.0), (2.0, 4.0), (1000.0, 1000.0)] {
+        let whole = PI / 3.0 * r * r * h;
+        for gap in [3.6e-5, 6e-5, 1e-4, 1e-3] {
+            let s = (r * r - gap * gap).sqrt();
+            let beyond = h / (3.0 * r)
+                * (r.powi(3) * det::acos(gap / r) - 2.0 * gap * r * s
+                    + gap.powi(3) * det::ln((r + s) / gap));
+            for (side, turned) in [(1.0, false), (-1.0, false), (1.0, true)] {
+                for (op, volume) in [
+                    (BooleanOp::Subtract, whole - beyond),
+                    (BooleanOp::Intersect, beyond),
+                ] {
+                    let label = format!("r {r}, h {h}, gap {gap:e}, {side}, {turned}, {op:?}");
+                    let cone = make_cone([0.0; 3], r, 0.0, h).unwrap();
+                    let from = if side > 0.0 { gap } else { -gap - 2.0 * r };
+                    let block =
+                        make_box([from, -2.0 * r, -h], [2.0 * r, 4.0 * r, 3.0 * h]).unwrap();
+                    if turned {
+                        cone.transform(&away).unwrap();
+                        block.transform(&away).unwrap();
+                    }
+                    let got = match boolean(cone, block, op) {
+                        Ok(Some(body)) => body,
+                        other => {
+                            failures.push(format!("{label}: {:?}", other.err()));
+                            continue;
+                        }
+                    };
+                    let check = got.check(CheckLevel::All).unwrap();
+                    if !check.is_valid() {
+                        failures.push(format!("{label}: {}", check.text));
+                    }
+                    match got.volume(1e-9) {
+                        Ok(v) if (v - volume).abs() <= 1e-8 * volume => {}
+                        v => failures.push(format!("{label}: volume {v:?}, want {volume}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// #32271: a cone cut by a plane that leans just as its side does and passes `gap` from its tip.
+/// The section is a parabola, whose fit turns up to four times as tightly at its vertex as the
+/// exact one, of radius `gap r / h`. At every height the plane cuts a segment of the same depth
+/// `e = gap sqrt(r^2 + h^2) / h` off the cone's circle, so the part it cuts off is, with
+/// `w = sqrt(2 r e - e^2)`,
+/// `(h / r) (r^3 acos(1 - e / r) / 3 - w^5 / (12 e^2) + 2 w^3 / 9 + e^2 w / 12)`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_plane_leaning_like_a_cones_side_cuts_it_beside_its_tip_in_its_parabola() {
+    all_fixes();
+    let mut failures = Vec::new();
+    for (r, h) in [(10.0_f64, 10.0_f64), (2.0, 4.0)] {
+        let whole = PI / 3.0 * r * r * h;
+        let slant = r.hypot(h);
+        let (sin, cos) = (r / slant, h / slant);
+        for gap in [3.6e-5, 6e-5, 1e-4, 1e-3] {
+            let e = gap * slant / h;
+            let w = (2.0 * r * e - e * e).sqrt();
+            let off = h / r
+                * (r.powi(3) * det::acos(1.0 - e / r) / 3.0 - w.powi(5) / (12.0 * e * e)
+                    + 2.0 * w.powi(3) / 9.0
+                    + e * e * w / 12.0);
+            // the cone's seam is on its +x side
+            for side in [1.0, -1.0] {
+                for (op, volume) in [
+                    (BooleanOp::Subtract, whole - off),
+                    (BooleanOp::Intersect, off),
+                ] {
+                    let label = format!("r {r}, h {h}, gap {gap:e}, {side}, {op:?}");
+                    let cone = make_cone([0.0, 0.0, -h], r, 0.0, h).unwrap();
+                    let size = 8.0 * r.max(h);
+                    let from = if side > 0.0 { -gap } else { gap - 2.0 * size };
+                    let block = make_box([from, -size, -size], [2.0 * size; 3]).unwrap();
+                    let lean = [
+                        [cos, 0.0, side * sin, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [-side * sin, 0.0, cos, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ];
+                    block.transform(&lean).unwrap();
+                    let got = match boolean(cone, block, op) {
+                        Ok(Some(body)) => body,
+                        other => {
+                            failures.push(format!("{label}: {:?}", other.err()));
+                            continue;
+                        }
+                    };
+                    let check = got.check(CheckLevel::All).unwrap();
+                    if !check.is_valid() {
+                        failures.push(format!("{label}: {}", check.text));
+                    }
+                    match got.volume(1e-9) {
+                        Ok(v) if (v - volume).abs() <= 1e-10 * whole => {}
+                        v => failures.push(format!("{label}: volume {v:?}, want {volume}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Forms QA's join: a thickened Form surfaced on a box's top face (box 60 x 40 x 20 about
 /// z = 10, the Form's cage raised 10-18 mm inside, thickened 3 mm) united with the box, both as
 /// SolidCraft hands them over (records). The Form's rim is the limit curve of its cage's edge:
@@ -27061,6 +27183,240 @@ fn a_groove_that_ends_a_hair_past_a_revolved_rods_seam_gives_valid_booleans() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// solidcraft#41755 (its comment): a ball and a rod, the rod's wall a hair outside or inside the
+/// ball at one spot. Their crossing passes that spot in two arms a few hundredths of a millimetre
+/// apart, and the trace went across it on one curve and turned back before it on another: with the
+/// ball first, Intersect kept the end of the rod outside the ball (half as much again as there is)
+/// and Subtract kept what it should take, and other pairs were refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms, not ops computing geometry
+fn a_rod_whose_wall_passes_a_hair_beside_a_ball_meets_it_in_one_piece() {
+    all_fixes();
+    let unit = |a: [f64; 3]| a.map(|c| c / dot3(a, a).sqrt());
+    let along = |p: [f64; 3], d: [f64; 3], t: f64| [0, 1, 2].map(|c| p[c] + d[c] * t);
+    // the ball's centre and radius; the rod's foot, axis, radius and length; the faces, edges and
+    // vertices of the common part, of the ball less the rod and of the rod less the ball: the gap
+    // changes none of them
+    let issue = (
+        ([21.35, -56.48, 4.04], 87.111),
+        (
+            [62.67423797823463, -180.23648408453937, -33.31065333459056],
+            [
+                -0.33952632060920995,
+                0.9405757819951873,
+                0.006251074924674315,
+            ],
+        ),
+        (50.440889781397864, 261.333),
+        [[4, 5, 3], [3, 6, 5], [6, 8, 5]],
+    );
+    let mut pairs = vec![issue];
+    // a rod through a ball at the origin, its wall `gap` outside the ball on one side
+    let gaps = [-3.6e-6, -5.7e-7, -8.5e-8, 8.4e-8, 8.0e-7, 2.5e-6];
+    for (big, small, axis, to, gaps, counts) in [
+        (
+            61.635,
+            22.676,
+            [0.31, -0.52, 0.8],
+            [0.9, 0.2, 0.1],
+            &gaps[..],
+            [[5, 8, 5], [3, 9, 7], [7, 11, 7]],
+        ),
+        (
+            27.987,
+            22.536,
+            [-0.7, 0.1, 0.4],
+            [0.2, 0.5, -0.8],
+            &gaps[..],
+            [[4, 7, 5], [3, 7, 5], [6, 10, 7]],
+        ),
+        (
+            8.216,
+            7.505,
+            [0.2, 0.9, -0.3],
+            [-0.6, 0.3, 0.5],
+            &gaps[5..],
+            [[4, 7, 5], [3, 7, 5], [6, 10, 7]],
+        ),
+    ] {
+        for &gap in gaps {
+            let axis = unit(axis);
+            let side = unit(along(to, axis, -dot3(to, axis)));
+            let line = along([0.0; 3], side, big + gap - small);
+            let foot = along(line, axis, -1.5 * big);
+            pairs.push((([0.0; 3], big), (foot, axis), (small, 3.1 * big), counts));
+        }
+    }
+    for ((centre, big), (foot, axis), (small, height), [both, ball_left, rod_left]) in pairs {
+        let ball = || make_sphere(centre, big).unwrap();
+        let rod = || {
+            let rim = Curve::Arc {
+                center: foot,
+                axis,
+                reference: {
+                    let x = if axis[0].abs() < 0.6 {
+                        [1.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    unit(along(x, axis, -dot3(x, axis)))
+                },
+                radius: small,
+                start: 0.0,
+                end: TAU,
+            };
+            extrude(&[rim], axis, height, 0.0, DraftCorner::default(), true).unwrap()
+        };
+        // the common part: the ball's height over the rod's section, summed over rings
+        let off = along(foot, centre, -1.0);
+        let apart = (dot3(off, off) - dot3(off, axis).powi(2)).sqrt();
+        let (rings, steps) = (1500, 360);
+        let mut common = 0.0;
+        for i in 0..rings {
+            let out = small * (f64::from(i) + 0.5) / f64::from(rings);
+            for j in 0..steps {
+                let turn = TAU * (f64::from(j) + 0.5) / f64::from(steps);
+                let from = apart * apart + out * out + 2.0 * apart * out * turn.cos();
+                common += 2.0 * (big * big - from).max(0.0).sqrt() * out;
+            }
+        }
+        common *= small / f64::from(rings) * TAU / f64::from(steps);
+        let whole_ball = 4.0 / 3.0 * PI * big.powi(3);
+        let whole_rod = PI * small * small * height;
+        let gap = apart + small - big;
+        for (what, made, want, counts) in [
+            (
+                "ball and rod",
+                boolean(ball(), rod(), BooleanOp::Intersect),
+                common,
+                both,
+            ),
+            (
+                "rod and ball",
+                boolean(rod(), ball(), BooleanOp::Intersect),
+                common,
+                both,
+            ),
+            (
+                "ball less rod",
+                boolean(ball(), rod(), BooleanOp::Subtract),
+                whole_ball - common,
+                ball_left,
+            ),
+            (
+                "rod less ball",
+                boolean(rod(), ball(), BooleanOp::Subtract),
+                whole_rod - common,
+                rod_left,
+            ),
+        ] {
+            let on = format!("{what}, radii {big} and {small}, {gap:e} apart");
+            let made = made.unwrap_or_else(|e| panic!("{on}: {e}")).unwrap();
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{on}: {}", report.text);
+            assert_eq!(made.counts().unwrap(), counts, "{on}");
+            let got = made.volume(1e-6).unwrap();
+            assert!(
+                (got - want).abs() < 1e-4 * common,
+                "{on}: {got}, not {want}"
+            );
+        }
+    }
+}
+
+/// Two rods of nearly one radius whose walls pass within the tolerance on one side and a hair
+/// further apart on the other: 4.3e-6 and 8e-5 (the join of tangency-labs/solidcraft#39943, at 16.6
+/// degrees), and 2.5e-6 and 4.3e-5 (at 39 degrees). A trace can turn off beside the second spot and
+/// stop there in the open. With the crossing cut at the first spot, such a trace was left as an edge
+/// with a loose end over a part of another curve, and pairs that build without the cut were
+/// refused. Where the rods' seams run decides which curve is traced so.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms, not ops computing geometry
+fn rods_of_nearly_one_radius_combine_past_a_trace_that_stops_in_the_open() {
+    struct Rod {
+        foot: [f64; 3],
+        axis: [f64; 3],
+        /// Where its seam's angle is counted from.
+        from: [f64; 3],
+        radius: f64,
+        height: f64,
+    }
+    all_fixes();
+    let rod = |r: &Rod, seam: f64| {
+        let rim = Curve::Arc {
+            center: r.foot,
+            axis: r.axis,
+            reference: r.from,
+            radius: r.radius,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(&[rim], r.axis, r.height, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let lean = [0.286_542_059_953_468_15, 0.0, 0.958_067_663_517_365];
+    let issue = [
+        Rod {
+            foot: [0.0, 0.0, -10.552],
+            axis: [0.0, 0.0, 1.0],
+            from: [1.0, 0.0, 0.0],
+            radius: 2.638,
+            height: 21.104,
+        },
+        Rod {
+            foot: [
+                -3.023_591_816_628_995_7,
+                -4.277_080_436_412_776e-5,
+                -10.109_529_985_435_236,
+            ],
+            axis: lean,
+            from: [lean[2], 0.0, -lean[0]],
+            radius: 2.637_961_502_071_782,
+            height: 21.104,
+        },
+    ];
+    let (sin, cos) = 0.686_642_896_891_830_9_f64.sin_cos();
+    let (half_a, half_b) = (30.976_732_264_424_662, 35.155_814_192_939_545);
+    let wider = [
+        Rod {
+            foot: [-half_a, 0.0, 0.0],
+            axis: [1.0, 0.0, 0.0],
+            from: [0.0, 1.0, 0.0],
+            radius: 8.288_916_360_460_46,
+            height: 2.0 * half_a,
+        },
+        Rod {
+            foot: [-half_b * cos, -half_b * sin, -2.030_397_317_054_301_7e-5],
+            axis: [cos, sin, 0.0],
+            from: [-sin, cos, 0.0],
+            radius: 8.288_939_195_857_177,
+            height: 2.0 * half_b,
+        },
+    ];
+    // what is in both: the issue's figure, and the rods' sections integrated over the height
+    let (issue, wider) = ((issue, 299.954_549_84), (wider, 4_791.181_158_9));
+    for (([a, b], common), seams) in [
+        (&issue, [0.6131, 0.6131]),
+        (&issue, [0.6131, 0.6131 - 0.5 * PI]),
+        (&issue, [0.6131, 0.6131 + 0.5 * PI]),
+        (&wider, [1.172_742_277_466_861_2, 2.376_781_020_376_969]),
+    ] {
+        let whole = |r: &Rod| PI * r.radius * r.radius * r.height;
+        for (op, want) in [
+            (BooleanOp::Union, whole(a) + whole(b) - common),
+            (BooleanOp::Intersect, *common),
+            (BooleanOp::Subtract, whole(a) - common),
+        ] {
+            let on = format!("{op:?}, radius {}, seams at {seams:?}", a.radius);
+            let made = boolean(rod(a, seams[0]), rod(b, seams[1]), op);
+            let made = made.unwrap_or_else(|e| panic!("{on}: {e}")).unwrap();
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{on}: {}", report.text);
+            let got = made.volume(1e-8).unwrap();
+            assert!((got - want).abs() < 1e-5 * want, "{on}: {got}, not {want}");
         }
     }
 }

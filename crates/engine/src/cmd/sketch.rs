@@ -482,6 +482,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionTextResult>)
         .params(concat!("dimension: constraint id or parameter name; at: [x,y] text centre (sketch coordinates) | reset: true (default place)", sketch_target_doc!())),
     CommandSpec::new("sketch.dimension_tolerance", "Dimension Tolerance", crate::checked!("sketch.dimension_tolerance", dimension_tolerance))
+        .in_sketch_part()
         .icon("edit")
         .doc_only()
         .contract(&DIMENSION_TOLERANCE_CONTRACT)
@@ -703,6 +704,8 @@ impl EditSteps {
         if strict && let Some(shown) = shown_if_shrunk(s, doc, id, live_driven.as_ref(), &sk) {
             sk = shown;
         }
+        // A sketch from before offsets came to rest (#6611) would creep on with this edit.
+        sk.free_restless_offset_ends();
         // The stored sketch is solved for its stored values.
         let stored = sk.driving_values();
         // The constraints the sketch has before the edit: a conflict message must not name one the
@@ -799,11 +802,30 @@ impl EditSteps {
             // Solved for the document's values, continuing from the stored solved state.
             Left::Solved | Left::Unsolved => {
                 let (vals, _) = doc.param_values_with(live_driven.as_ref());
+                let placed = offsets.then(|| sk.clone());
                 sk.refresh_offsets()?;
-                let unsolved = sk.clone();
+                let mut unsolved = sk.clone();
                 #[cfg(test)]
                 solve_counts::record(analysis);
-                let rep = doc.solve_sketch_with_analysis(&vals, sk, &stored, None, analysis)?;
+                let mut rep = doc.solve_sketch_with_analysis(&vals, sk, &stored, None, analysis)?;
+                // An offset's end and its source's end that would push each other on for ever: the
+                // offset's ends slide instead (#6611), from where the edit left them, when the
+                // sketch solves that way.
+                let freed = placed.filter(|_| rep.keeps_orientation()).and_then(|mut placed| {
+                    let mut solved = sk.clone();
+                    solved.free_restless_offset_ends().then(|| {
+                        placed.offsets = solved.offsets;
+                        placed
+                    })
+                });
+                if let Some(mut slid) = freed {
+                    slid.refresh_offsets()?;
+                    let before = slid.clone();
+                    let again = doc.solve_sketch_with_analysis(&vals, &mut slid, &stored, None, analysis)?;
+                    if again.keeps_orientation() {
+                        (*sk, unsolved, rep) = (slid, before, again);
+                    }
+                }
                 Some(settle(strictness, rep, sk, unsolved, &pre)?)
             }
         };
@@ -4787,13 +4809,22 @@ pub(super) fn redundancy(
     // The planar sketch's freedoms, as `before` counts them (not its 3D curves', #10608).
     let after = info.get("planar_dof").or_else(|| info.get("dof")).and_then(Value::as_u64).map(|d| d as usize);
     let (Some(b), Some(a)) = (before, after) else { return Ok(None) };
-    if a < b {
+    if a < b || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) {
         return Ok(None);
     }
     if !residual.is_some_and(|r| r <= solidcraft_sketch::CONSISTENT) {
         return Err(bad(cmd, "that would over-constrain the sketch (it conflicts with what the other constraints already determine)"));
     }
     Ok(Some(determined_by(s, p, cmd, cid)))
+}
+
+/// The planar freedoms the target sketch has without constraint `cid`, when it has an offset with
+/// free ends: the edit that added `cid` may have freed them (#6611), and a count from before the
+/// edit lacks their freedoms.
+fn dof_without(s: &Session, p: &Value, cmd: &str, cid: &str) -> Option<usize> {
+    let mut sk = sketch_store::read_for_command(s, p, cmd).ok().filter(|sk| sk.offsets.iter().any(|o| o.free_ends))?;
+    sk.constraints.retain(|c| c.id != cid);
+    Some(dof_now(&sk))
 }
 
 /// The constraints that already determine constraint `cid` of the target sketch, as
@@ -7719,6 +7750,15 @@ pub(super) fn exact_curve_length(sk: &Sketch, ci: usize) -> Option<f64> {
     let pieces = exact_record_pieces(sk, ci)?;
     let length = pieces.iter().map(|(curve, interval)| solidcraft_kernel::curves::arc_length(curve, *interval).ok()).sum::<Option<f64>>()?;
     (length.is_finite() && length > 0.0).then_some(length)
+}
+
+/// Free-form sketch curve `ci` in space, as its exact pieces in order: what Measure finds its
+/// distance to another item on. `None` for a curve with no exact form.
+pub(super) fn exact_curve_path(sk: &Sketch, ci: usize, plane: &cad_values::Plane) -> Option<Vec<solidcraft_kernel::PathSeg>> {
+    match sk.exact_segs(ci) {
+        Some(segs) => Some(segs.iter().map(|seg| solidcraft_kernel::PathSeg::of_sketch(plane, seg)).collect()),
+        None => solidcraft_kernel::curve_path(&super::sketch_rational::record_in_space(sk, ci, plane)?, [0.0, 1.0]).ok(),
+    }
 }
 
 /// Compute the model-space detach offset along the exact curve `ci` starting at endpoint `pi`,

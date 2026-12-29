@@ -2707,6 +2707,72 @@ fn a_reopened_body_counts_in_the_naming_depth_as_it_stands() {
     assert!(names(&m).iter().all(|n| !n.starts_with("Last:face:")), "{:?}", names(&m));
 }
 
+/// What was picked past the naming limit by the numbers of a part's faces is still found once enough
+/// features before it are gone and its faces have names again (#26838: Extract to File takes a whole
+/// component's history out). Each number finds the face, edge or corner it found before where the
+/// pick is on it, and nothing elsewhere: the order of the faces may have changed. Past the limit a
+/// face has no other name, on a part with a coil in it.
+#[test]
+fn numbers_picked_past_the_naming_limit_still_find_their_faces_edges_and_corners() {
+    use crate::naming::{edge_names, face_names, locate_edge, locate_face, vertex_names};
+    let mut doc = Document::new("back under the limit");
+    boxed(&mut doc, 0, "Far", -500.0, &["Far"]);
+    for i in 1..crate::naming::MAX_DEPTH {
+        add_in(&mut doc, 0, &format!("Far {i}"), serde_json::json!({"type": "move", "bodies": ["Far"], "translate": ["0", "0", "0.01"]}));
+    }
+    let coil = serde_json::json!({"type": "coil", "base": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "diameter": "6", "pitch": "4", "turns": "1", "section_size": "2", "section": "square", "operation": "new_body"});
+    add_in(&mut doc, 0, "Coil", coil);
+    let id = doc.find_feature("Coil").unwrap().id;
+    doc.feature_mut(id).unwrap().body_names = vec!["Part".into()];
+    let foot = serde_json::json!({"type": "box", "corner": [-10.0, -10.0, -4.0], "length": "20", "width": "20", "height": "4", "operation": "join"});
+    add_in(&mut doc, 0, "Foot", foot);
+
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    let before = m.state();
+    let part = before.body("Part").unwrap();
+    let (faces, edges, corners) = (face_names(part), edge_names(part), vertex_names(part));
+    assert!(faces.iter().all(|n| n.starts_with("Part:face:")), "{faces:?}");
+    let mesh = part.mesh();
+    let middle = |e: usize| mesh.edges[e][mesh.edges[e].len() / 2];
+    let on = |k: usize| {
+        let t = mesh.tri_face.iter().position(|f| *f as usize == k).unwrap();
+        mesh.positions[mesh.triangles[t][0] as usize]
+    };
+
+    doc.features.retain(|f| !f.name.starts_with("Far"));
+    m.evaluate(&doc);
+    no_errors(&m);
+    let after = m.state();
+    let part = after.body("Part").unwrap();
+    assert!(face_names(part).iter().all(|n| !n.starts_with("Part:face:")), "{:?}", face_names(part));
+    let away = Vec3::new(300.0, 0.0, 0.0);
+    for (k, name) in faces.iter().enumerate() {
+        let hit = locate_face(&after, name, on(k)).unwrap_or_else(|| panic!("the face `{name}`"));
+        assert_eq!((hit.face, hit.on_point), (k, true), "{name}");
+        assert!(locate_face(&after, name, away).is_none(), "{name}");
+        // Without a point a number finds nothing, though the part lies at the origin.
+        assert!(crate::name_lookup::locate_one(&after, None, name).is_err(), "{name}");
+    }
+    for (e, name) in edges.iter().enumerate() {
+        let hit = locate_edge(part, name, middle(e)).unwrap_or_else(|why| panic!("the edge `{name}`: {why}"));
+        assert_eq!((hit.edge, hit.on_point, hit.verified), (e, true, false), "{name}");
+        assert!(locate_edge(part, name, away).is_err(), "{name}");
+    }
+    for (v, name) in corners.iter().enumerate() {
+        let at = part.body.vertex_point(v).unwrap();
+        let hit = crate::name_lookup::locate_vertex(part, name, at).unwrap_or_else(|why| panic!("the corner `{name}`: {why}"));
+        assert_eq!((hit.vertex, hit.on_point, hit.verified), (v, true, false), "{name}");
+        assert!(crate::name_lookup::locate_vertex(part, name, away).is_err(), "{name}");
+    }
+    // A number of another part, and one past the last face, find nothing.
+    for name in ["Other:face:0", "Part:face:99"] {
+        assert!((0..faces.len()).all(|k| locate_face(&after, name, on(k)).is_none()), "{name}");
+        assert!((0..edges.len()).all(|e| locate_edge(part, &format!("{name}|{}", faces[0]), middle(e)).is_err()), "{name}");
+    }
+}
+
 /// A face of a tool without roles (a coil's end) is named after whatever body it lies on, read or
 /// not: a bevel of its edge, stored by that name, is not kept once another body names the face.
 #[test]
@@ -7312,6 +7378,34 @@ fn thread_target_body_identities_follow_face_slots_and_reference_remapping() {
     assert_eq!(reopened, kind);
 }
 
+/// The base and target faces of a Morph are face picks on their own bodies (#38548), after the faces it
+/// morphs, whichever of them are picked.
+#[test]
+fn a_morphs_reference_faces_are_picks_on_their_own_bodies() {
+    let (face, base, control) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0), Vec3::new(7.0, 8.0, 9.0));
+    for (picks, points, bodies) in [
+        (
+            serde_json::json!({"faces": [[1, 2, 3]], "base_face": [4, 5, 6], "control_face": [7, 8, 9]}),
+            vec![face, base, control],
+            [None, Some("Base"), Some("Control")],
+        ),
+        (serde_json::json!({"base_face": [4, 5, 6], "control_face": [7, 8, 9]}), vec![base, control], [Some("Base"), Some("Control"), None]),
+        (serde_json::json!({"faces": [[1, 2, 3]], "control_face": [7, 8, 9]}), vec![face, control], [None, Some("Control"), None]),
+        (serde_json::json!({"base_face": [4, 5, 6]}), vec![base], [Some("Base"), None, None]),
+        (serde_json::json!({}), Vec::new(), [None, None, None]),
+    ] {
+        let mut kind = serde_json::json!({"type": "surface_morph", "body": "B", "base": "Base", "control": "Control"});
+        (kind["scale"], kind["tolerance"]) = ("1".into(), "0.01 mm".into());
+        for (key, value) in picks.as_object().unwrap() {
+            kind[key.as_str()] = value.clone();
+        }
+        let mut kind: FeatureKind = serde_json::from_value(kind).unwrap();
+        assert_eq!(kind.face_points(), points, "{kind:?}");
+        assert_eq!(kind.face_points_mut().into_iter().map(|p| *p).collect::<Vec<_>>(), points, "{kind:?}");
+        assert_eq!([0, 1, 2].map(|slot| kind.face_slot_body(slot)), bodies, "{kind:?}");
+    }
+}
+
 /// The tool face of Surface Trim, Split Face and Surface Extend is a face pick on the tool (#38548):
 /// it is moved with the other picks, after the faces a Split Face divides, and names its own body.
 #[test]
@@ -9775,7 +9869,7 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
     // Component A (owns body 1): named component look.
     doc.appearances
         .components
-        .insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None, origin: None });
+        .insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None, emissive: None, origin: None });
     // Body 2 (in comp_b): physical material fallback.
     doc.materials.insert(name2.clone(), "Copper".into());
 

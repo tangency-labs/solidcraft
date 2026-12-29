@@ -2943,14 +2943,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             } else {
                 faces.iter().map(|p| crate::dialogs::face_sel_on(s, Some(body.as_ref()), p.0)).collect::<Option<Vec<_>>>()?
             };
-            let base_sel = match base_face {
-                Some(p) => vec![crate::dialogs::face_sel_on(s, Some(base.as_ref()), p.0)?],
-                None => vec![Sel::Body { name: base.to_string() }],
+            // Each reference face as the feature finds it, by the name saved after those of `faces`
+            // (#38548). One that is gone leaves its input empty, to be picked again.
+            let reference = |body: &str, face: Option<&Position>, slot: usize| -> Option<Vec<Sel>> {
+                let Some(p) = face else { return Some(vec![Sel::Body { name: body.to_string() }]) };
+                match face_names.get(slot).filter(|name| !name.is_empty()) {
+                    Some(name) => Some(crate::dialogs::tool_face_refill(s, body, name, p.0, None).into_iter().collect()),
+                    None => Some(vec![crate::dialogs::face_sel_on(s, Some(body), p.0)?]),
+                }
             };
-            let control_sel = match control_face {
-                Some(p) => vec![crate::dialogs::face_sel_on(s, Some(control.as_ref()), p.0)?],
-                None => vec![Sel::Body { name: control.to_string() }],
-            };
+            let base_sel = reference(base.as_ref(), base_face.as_ref(), faces.len())?;
+            let control_sel = reference(control.as_ref(), control_face.as_ref(), faces.len() + usize::from(base_face.is_some()))?;
             let k = Surf::simple_restore(kind)?;
             let mut ins = inputs(&k);
             for (inp, items) in ins.iter_mut().zip([source, base_sel, control_sel]) {
