@@ -8153,6 +8153,70 @@ fn surfaces_of_extrusion_read_as_splines_or_cylinders() {
     }
 }
 
+/// A tube of radius 100 and length 1000 whose side is its bottom circle swept a hair beside its
+/// axis, in a file that states 1e-7 mm and has its seam's ends farther off the swept wall. In the
+/// first the seam starts 2.1e-12 rad beside a quarter line (#8721: the wall's NURBS form began
+/// with a knot span that short, and the kernel's trims of the wall failed); the second has its
+/// coordinates rounded to six decimals (the seam's trim ended farther off it than its tolerance).
+/// Both walls were left out and the tube came in open.
+#[test]
+fn a_swept_wall_takes_a_seam_that_lies_a_hair_off_it() {
+    struct Refuses;
+    impl Trims for Refuses {
+        fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            Err("no trims".into())
+        }
+    }
+    let (r, length) = (100.0, 1000.0);
+    for (what, tilt, [low, high], out) in [("beside a quarter line", 2e-12, [-2.1e-10, 2.6e-7], 0.0), ("six decimals", 1e-9, [0.0, 1.4e-6], 5e-7)] {
+        let mut w = W::default();
+        let centres = [[0.0; 3], [out, tilt * length, length]];
+        let ends = [[r, low, 0.0], [r + out, high, length]];
+        let v = ends.map(|p| w.vertex(p));
+        let [bottom, top] = [0, 1].map(|i| {
+            let k = w.circle(centres[i], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+            (k, w.add(format!("EDGE_CURVE('',#{0},#{0},#{k},.T.)", v[i])))
+        });
+        let seam = w.line_edge((v[0], ends[0]), (v[1], ends[1]), true, 1.0);
+        let d = w.dir([0.0, tilt, 1.0]);
+        let along = w.add(format!("VECTOR('',#{d},1.)"));
+        let surface = w.add(format!("SURFACE_OF_LINEAR_EXTRUSION('',#{},#{along})", bottom.0));
+        let wall = side(&mut w, &Cyl { circles: [bottom.1, top.1], seam, surface }, true);
+        let cap = |w: &mut W, edge: u64, at: V, up: bool| {
+            let use_ = w.oe(edge, up);
+            let bound = w.bound(&[use_], true, true);
+            let plane = w.plane(at, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            w.face(&[bound], plane, up)
+        };
+        let caps = [cap(&mut w, bottom.1, centres[0], false), cap(&mut w, top.1, centres[1], true)];
+        let shell = closed_shell(&mut w, &[caps[0], wall, caps[1]]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        // Every trim of the wall has a closed form: the kernel, which refuses here, is not asked.
+        let s = one_solid_with(&w.file(&[solid]), &Refuses);
+        assert_eq!(counts(&s.brep), [2, 1, 3, 3, 2], "{what}");
+        let knots = s.brep.faces.iter().find_map(|f| match &f.surface {
+            BSurface::RationalSpline { u_knots, .. } => Some(u_knots),
+            _ => None,
+        });
+        let knots = knots.unwrap_or_else(|| panic!("{what}: the wall is no spline"));
+        assert!(knots.windows(2).all(|k| k[1] == k[0] || k[1] - k[0] > 0.9), "{what}: {knots:?}");
+        // The seam's tolerance covers its distance from the wall with the margin of any edge off its
+        // surface, and grows no further.
+        let gap = det::hypot(out, high - tilt * length);
+        let held = s.brep.edges.iter().filter(|e| matches!(e.curve, BCurve::Line { .. })).map(|e| e.tolerance).fold(0.0, f64::max);
+        assert!((gap..11.0 * gap).contains(&held), "{what}: {held} for {gap}");
+
+        let mut k = solidcore::Kernel::default();
+        let mut body = solidcore_convert::brep::to_kernel_body(&mut k, &s.brep, true).unwrap();
+        let exact = PI * r * r * length;
+        let volume = solidcore::mass::integrator::properties::brep_mass_properties_default(&k, &mut body, 1e-6, 1.0, solidcore::math::Point3::ZERO)
+            .unwrap()
+            .properties
+            .volume;
+        assert!((volume - exact).abs() < 1e-8 * exact, "{what}: {volume} against {exact}");
+    }
+}
+
 /// The block 40 × 30 × 20 with its four vertical edges rounded by quarter ellipses (0.2 along x,
 /// 0.12 along y), its corner walls `SURFACE_OF_LINEAR_EXTRUSION`s of the ellipses, written with
 /// its least corner at `o`, uncertainty 1e-6 mm; read as one solid.

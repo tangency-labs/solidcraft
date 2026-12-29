@@ -185,6 +185,9 @@ pub(crate) const EDGE_GAP_SAMPLES: usize = 16;
 /// within which SMLib takes two of a surface's sides for one (#12757: a planar sliver face
 /// 1e-5 mm wide).
 pub(crate) const OPEN_DOMAIN_SPAN: f64 = 1e-3;
+/// Doublings of the tolerance a swept wall's straight and round edges are tried at for a closed
+/// form ([`Assembly::loose_forms`]): up to 64 times what the file states.
+const LOOSE_FORM_STEPS: u32 = 6;
 /// Most faces a refusal of failed pcurves names (`face #origin` each), so a reader can leave
 /// them out of one read again together; the rest are named by the next read's refusal.
 pub(crate) const MAX_NAMED_FAILURES: usize = 64;
@@ -1217,6 +1220,69 @@ impl<'t> Assembly<'t> {
             self.cover_edge(e, gap, pcurve::SURFACE_GAP_MARGIN)?;
         }
         Ok(())
+    }
+
+    /// The closed forms of the lines, circles and ellipses among the uses `exact` has none for, on
+    /// the swept wall `surface` ([`is_swept_wall`]), each taken at the first of a few tolerances
+    /// that finds it; whether there was one.
+    ///
+    /// On a cylinder an edge's distance from the surface is measured first and its tolerance
+    /// covers it ([`Self::measure_edges`]); a swept wall is a spline, where nothing was. A file
+    /// that rounds its coordinates coarser than the uncertainty it states then left the wall's
+    /// seam without a closed form, and the kernel's trim of it met the seam's other side or ended
+    /// farther off its edge than the edge's tolerance: the wall was left out (#8721). Only the seam
+    /// and an edge that lies off the wall are taken so: one on it has an exact trim, which may lie
+    /// beside a closed form.
+    fn loose_forms(&self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], exact: &mut [Vec<Option<Curve2>>]) -> R<bool> {
+        let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
+        let mut loose: BTreeMap<u32, bool> = BTreeMap::new();
+        for (pcs, es) in exact.iter().zip(edge_loops) {
+            for (_, &(e, _)) in pcs.iter().zip(es).filter(|(pc, _)| pc.is_none()) {
+                if let std::collections::btree_map::Entry::Vacant(slot) = loose.entry(e) {
+                    let seam = edge_loops.iter().flatten().filter(|u| u.0 == e).count() > 1;
+                    slot.insert(self.is_loose(e, seam, &on)?);
+                }
+            }
+        }
+        let simple = |e: u32| loose.get(&e).is_some_and(|x| *x);
+        let mut found = false;
+        for step in 1..=LOOSE_FORM_STEPS {
+            let wanted = exact.iter().zip(edge_loops).any(|(pcs, es)| pcs.iter().zip(es).any(|(pc, &(e, _))| pc.is_none() && simple(e)));
+            if !wanted {
+                break;
+            }
+            let at = (self.pcurve_tolerance() * f64::from(1u32 << step)).min(MAX_TOLERANCE);
+            let mut uses = uses_of(&self.edges, edge_loops, None)?;
+            for u in uses.iter_mut().flatten() {
+                u.tolerance = u.tolerance.max(at);
+            }
+            let made = pcurve::exact_pcurves(surface, &uses, self.pcurve_tolerance(), None).map_err(|e| e.to_string())?;
+            for ((pcs, made), es) in exact.iter_mut().zip(made).zip(edge_loops) {
+                for ((pc, made), &(e, _)) in pcs.iter_mut().zip(made).zip(es) {
+                    if pc.is_none() && made.is_some() && simple(e) {
+                        *pc = made;
+                        found = true;
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether edge `e` is a line, circle or ellipse that is its face's `seam` or lies off the face's
+    /// surface `on` by over half the tolerance.
+    fn is_loose(&self, e: u32, seam: bool, on: &SurfaceEval) -> R<bool> {
+        let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+        if !matches!(edge.curve, BCurve::Line { .. } | BCurve::Circle { .. } | BCurve::Ellipse { .. }) {
+            return Ok(false);
+        }
+        if seam {
+            return Ok(true);
+        }
+        let curve = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+        let near = |p: Vec3| on.project(p, None, f64::INFINITY).and_then(|q| on.point(q)).map_or(0.0, |q| q.dist(p));
+        let off = gap_samples(&edge.curve, edge.interval, false).into_iter().filter_map(|t| curve.point(t)).map(near).fold(0.0, f64::max);
+        Ok(off > 0.5 * self.pcurve_tolerance())
     }
 
     /// Edge `e`'s tolerance covers `gap` with `margin`: refused if far off.
@@ -2869,6 +2935,9 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
+        // A straight or round edge of a swept wall that the file's rounding leaves off it: its
+        // closed form is taken as far off as the edge lies, and `raise_edges` covers the gap.
+        let loosened = form.is_none() && is_swept_wall(&surface) && self.loose_forms(&surface, &edge_loops, &mut exact)?;
         // A form ends on the quarter line its face's boundary runs past by up to the tolerance,
         // so an edge that lies wholly past that line (a few µm of a tube circle beyond it) has no
         // closed form on it, and the kernel's trims are made for an edge off their surface. Its
@@ -2915,7 +2984,7 @@ impl<'t> Assembly<'t> {
             })
         });
         let made = match trims {
-            _ if (uncut_forms || took_given) && !missing => {
+            _ if (uncut_forms || took_given || loosened) && !missing => {
                 Some(exact.iter().map(|l| l.iter().cloned().collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>().ok_or("a closed form")?)
             }
             // A face that winds round its axis is on a form SMLib's trims hop sheets on.
@@ -3550,6 +3619,28 @@ fn anchoring_bound(direction: Vec3, from: Vec3, to: Vec3, t0: f64, length: f64) 
         end += far * far;
     }
     start.sqrt().max(end.sqrt()) * (1.0 + 16.0 * f64::EPSILON)
+}
+
+/// Whether a spline surface is a curve moved along a vector: of degree 1 in v, its two rows of
+/// control points one vector apart to rounding.
+fn is_swept_wall(surface: &BSurface) -> bool {
+    let swept = |v_knots: &[f64], rows: &[Vec<[f64; 4]>]| {
+        let step = |row: &Vec<[f64; 4]>| match row.as_slice() {
+            &[[x0, y0, z0, w0], [x1, y1, z1, w1]] if w0 == w1 && w0 > 0.0 => Some([(x1 - x0) / w0, (y1 - y0) / w0, (z1 - z0) / w0]),
+            _ => None,
+        };
+        let (4, Some(d)) = (v_knots.len(), rows.first().and_then(step)) else { return false };
+        let size = rows.iter().flatten().flat_map(|&[x, y, z, w]| [x, y, z].map(|c| (c / w).abs())).fold(0.0, f64::max);
+        rows.iter().all(|row| step(row).is_some_and(|s| s.iter().zip(d).all(|(a, b)| (a - b).abs() <= 1e-14 * size)))
+    };
+    match surface {
+        BSurface::RationalSpline { v_knots, homogeneous, .. } => swept(v_knots, homogeneous),
+        BSurface::Spline { v_knots, points, .. } => {
+            let rows: Vec<Vec<[f64; 4]>> = points.iter().map(|row| row.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect()).collect();
+            swept(v_knots, &rows)
+        }
+        _ => false,
+    }
 }
 
 /// A face's uses on their edges' NURBS forms, with `given` pcurves where a kernel made them.
