@@ -187,6 +187,9 @@ pub fn stop_at_bodies(
 /// nearest the edge there (sampled along the edge). A piece that runs on past a side of the body
 /// is refused, as [`stop_at_bodies`] refuses it, and so is a body that cuts the original surface
 /// itself. The bodies are unchanged.
+/// With one extended start edge and a far boundary, every discarded component must reach that
+/// boundary without crossing the kept surface: the surface must not go around a bounded
+/// contact and continue behind it, even where a fold turns its binormal toward the start.
 ///
 /// # Errors
 /// - [`Error::Argument`]: no point inside, more than [`MAX_STARTS`] of them, or a coordinate that
@@ -239,6 +242,11 @@ pub fn stop_extension(
     });
     if reached {
         return Ok(None);
+    }
+    // A single growth front has one discarded tail. With opposing growth fronts a
+    // discarded band between them can instead be a valid stop for both fronts.
+    if starts.all.len() == 1 && far.iter().any(|f| *f) {
+        runs_around(&record, &kept, &cut, &far)?;
     }
     let feet = face_cut_feet(
         &cur,
@@ -803,6 +811,50 @@ fn regions_at(
         .collect())
 }
 
+/// For one growth front with a far boundary, a discarded region must lead to that boundary
+/// without passing through the kept surface.
+/// Otherwise the surface goes around a bounded contact with the body and continues behind it.
+/// Join discarded faces across cut edges too: several contacts beyond a complete stop may
+/// divide the discarded tail, and all of those pieces still lead to the far end.
+///
+/// This is a topological check. A chord back to the start cannot identify the far side of a
+/// contact when the surface folds back toward its start.
+fn runs_around(record: &Record, kept: &[bool], cut: &[bool], far: &[bool]) -> Result<()> {
+    let touches_kept: Vec<bool> = record
+        .edges
+        .iter()
+        .map(|e| {
+            e.uses
+                .iter()
+                .any(|u| kept.get(u.face as usize).copied().unwrap_or(false))
+        })
+        .collect();
+    let mut parent = joined(record, &touches_kept);
+    let mut tails = BTreeSet::new();
+    for (edge, far) in record.edges.iter().zip(far) {
+        if *far {
+            for u in &edge.uses {
+                tails.insert(root(&mut parent, u.face as usize));
+            }
+        }
+    }
+    for (i, edge) in record.edges.iter().enumerate() {
+        if !(cut.get(i).copied().unwrap_or(false) && touches_kept.get(i).copied().unwrap_or(false))
+        {
+            continue;
+        }
+        for u in &edge.uses {
+            let f = u.face as usize;
+            if !kept.get(f).copied().unwrap_or(false) && !tails.contains(&root(&mut parent, f)) {
+                return Err(Error::Unsupported(
+                    "part of the extension runs on past the side of the body it would stop at",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Samples along one cut edge: its record index, kernel edge id, and at each of [`SIDE_SAMPLES`]
 /// `Some((sample_point, nearest_on_original))` when the sample is off `original`, or `None` when
 /// the sample lies on `original`'s boundary.
@@ -1033,7 +1085,8 @@ const BLOCKING_ANGLE: f64 = std::f64::consts::FRAC_PI_2 + CAP_ANGLE;
 
 /// What a face of a To Next prism ([`extrude_to_next`]) stands for through the booleans: the
 /// record faces of the prism it is a piece of, whether one of them is the start or the far cap,
-/// and the faces of the bodies in its way (`(body, record face)`) it is a piece of.
+/// and the faces of the bodies in its way (`(body, record face)`) it is a piece of. Of the
+/// edges only a prism's [`PrismEnds::tip`] carries one, `far` alone.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Origin {
     prism: BTreeSet<usize>,
@@ -1125,8 +1178,18 @@ pub enum ToNext {
         /// Its record face.
         face: usize,
     },
-    /// Part of the profile starts inside a body and part outside.
+    /// Part of the profile starts inside a body and part outside ([`cut_to_next`] never
+    /// returns this).
     Mixed,
+}
+
+/// Whether `bodies` and `along` are ones an extrude To Next can run with ([`extrude_to_next`]).
+fn runs(bodies: &[(&Body, &Order)], along: [f64; 3]) -> Result<()> {
+    if bodies.is_empty() || bodies.len() > MAX_BODIES || !along.iter().all(|x| x.is_finite()) {
+        return Err(Error::Argument);
+    }
+    unit_direction(Vec3::new(along[0], along[1], along[2])).map_err(|_| Error::Argument)?;
+    Ok(())
 }
 
 /// A solid extrude To Next: the straight prism `prism` (record order `order`, run along
@@ -1160,25 +1223,117 @@ pub fn extrude_to_next(
     bodies: &[(&Body, &Order)],
     along: [f64; 3],
 ) -> Result<ToNext> {
-    if bodies.is_empty() || bodies.len() > MAX_BODIES || !along.iter().all(|x| x.is_finite()) {
+    let ends = ends_by_angle(prism, order, bodies, along)?;
+    to_next(prism, order, &ends, bodies, along, false)
+}
+
+/// [`extrude_to_next`] for the tool of a cut: where the profile starts partly inside the bodies'
+/// material and partly outside, the part that starts inside runs until it leaves the material
+/// and the part in the air, which has nothing at the profile to cut, is left out. A profile that
+/// starts wholly outside is told as [`extrude_to_next`] tells it.
+///
+/// # Errors
+/// As [`extrude_to_next`].
+pub fn cut_to_next(
+    prism: &Body,
+    order: &Order,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+) -> Result<ToNext> {
+    let ends = ends_by_angle(prism, order, bodies, along)?;
+    to_next(prism, order, &ends, bodies, along, true)
+}
+
+/// The caps of a straight prism run along `along` ([`extrude_to_next`]), told by their angle to it.
+fn ends_by_angle(
+    prism: &Body,
+    order: &Order,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+) -> Result<PrismEnds> {
+    runs(bodies, along)?;
+    let mut ends = PrismEnds::default();
+    for i in 0..order.faces.len() {
+        let Some([lo, hi]) = prism.face_normal_angle_interval(order, i, along)? else {
+            continue;
+        };
+        if lo >= START_CAP_ANGLE {
+            ends.start.push(i);
+        }
+        if hi <= CAP_ANGLE {
+            ends.far.push(i);
+        }
+    }
+    Ok(ends)
+}
+
+/// Where a To Next prism starts and ends ([`prism_to_next`]), as whoever built it knows: neither
+/// an oblique cap nor a side drafted toward or against the travel shows its part by its angle.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrismEnds {
+    /// The record faces it starts from.
+    pub start: Vec<usize>,
+    /// The record faces it ends in where no body stops it.
+    pub far: Vec<usize>,
+    /// The record edges it ends in instead, where its drafted sides meet before the far cap.
+    pub tip: Vec<usize>,
+}
+
+/// [`extrude_to_next`] of a prism whose ends are given (`ends`) instead of told by their angle, so
+/// its caps may be oblique to `along` and its sides drafted. A drafted side bounds the prism as a
+/// straight one does, whichever way it leans: a kept lump still holds nothing behind a body, whose
+/// back faces are refused in it. A part that runs on to the far cap or the tip met no body
+/// ([`ToNext::Missed`]).
+///
+/// # Errors
+/// Those of [`extrude_to_next`], and [`Error::Argument`] for a face or an edge of `ends` the prism
+/// does not have.
+pub fn prism_to_next(
+    prism: &Body,
+    order: &Order,
+    ends: &PrismEnds,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+) -> Result<ToNext> {
+    to_next(prism, order, ends, bodies, along, false)
+}
+
+/// [`prism_to_next`], or with `cut` the same for the tool of a cut ([`cut_to_next`]).
+fn to_next(
+    prism: &Body,
+    order: &Order,
+    ends: &PrismEnds,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+    cut: bool,
+) -> Result<ToNext> {
+    runs(bodies, along)?;
+    let past = |of: &[usize], count: usize| of.iter().any(|&i| i >= count);
+    if past(&ends.start, order.faces.len())
+        || past(&ends.far, order.faces.len())
+        || past(&ends.tip, order.edges.len())
+    {
         return Err(Error::Argument);
     }
-    unit_direction(Vec3::new(along[0], along[1], along[2])).map_err(|_| Error::Argument)?;
     provenance::take::<Origin>()?;
     let (cur, mapped) = prism.copy_with_order(order)?;
-    let mut tags = Vec::with_capacity(mapped.faces.len());
-    for i in 0..mapped.faces.len() {
-        let angle = prism.face_normal_angle_interval(order, i, along)?;
-        tags.push((
-            Carrier::Face(i),
-            Origin {
-                prism: BTreeSet::from([i]),
-                start: angle.is_some_and(|[lo, _]| lo >= START_CAP_ANGLE),
-                far: angle.is_some_and(|[_, hi]| hi <= CAP_ANGLE),
-                ..Origin::default()
-            },
-        ));
-    }
+    let faces = (0..mapped.faces.len()).map(|i| {
+        let origin = Origin {
+            prism: BTreeSet::from([i]),
+            start: ends.start.contains(&i),
+            far: ends.far.contains(&i),
+            ..Origin::default()
+        };
+        (Carrier::Face(i), origin)
+    });
+    let tip = ends.tip.iter().map(|&i| {
+        let origin = Origin {
+            far: true,
+            ..Origin::default()
+        };
+        (Carrier::Edge(i), origin)
+    });
+    let tags = faces.chain(tip).collect();
     cur.attach(&mapped, tags)?;
     let mut tools = Vec::with_capacity(bodies.len());
     for (j, (body, border)) in bodies.iter().enumerate() {
@@ -1202,6 +1357,7 @@ pub fn extrude_to_next(
     let inside = inside.map(starting).transpose()?.flatten();
     let (kept, is_inside) =
         match (air, inside) {
+            (Some(_), Some(k)) if cut => (k, true),
             (Some(_), Some(_)) => return Ok(ToNext::Mixed),
             (Some(k), None) => (k, false),
             (None, Some(k)) => (k, true),
@@ -1217,8 +1373,11 @@ pub fn extrude_to_next(
         origins,
         regions,
         faces,
+        tip,
     } = kept;
-    // A part that runs on to the far cap met nothing: told first, as the plainest reason.
+    // A part that runs on to the far cap or the tip met nothing: told first, as the plainest
+    // reason.
+    let mut missed = tip;
     for &f in &faces {
         if origins.get(f).is_some_and(|o| o.far && !o.start) {
             let edge = record
@@ -1226,10 +1385,14 @@ pub fn extrude_to_next(
                 .iter()
                 .position(|e| e.uses.iter().any(|u| u.face as usize == f))
                 .ok_or_else(|| Error::Internal("extrude_to_next: a far cap with no edge".into()))?;
-            return Ok(ToNext::Missed {
-                near: body.edge_middle(&rorder, edge)?,
-            });
+            missed = Some(edge);
+            break;
         }
+    }
+    if let Some(edge) = missed {
+        return Ok(ToNext::Missed {
+            near: body.edge_middle(&rorder, edge)?,
+        });
     }
     let mut hit = BTreeSet::new();
     for &f in &faces {
@@ -1298,20 +1461,24 @@ struct Kept {
     regions: Vec<usize>,
     /// The record faces of the kept regions.
     faces: Vec<usize>,
+    /// A record edge of the kept regions that is a piece of the prism's tip ([`PrismEnds::tip`]).
+    tip: Option<usize>,
 }
 
 /// The lumps of `body` (a To Next prism less the bodies, or within them) that hold a piece of
 /// the start cap; `None` when none does.
 fn starting(body: Body) -> Result<Option<Kept>> {
     let (record, rorder) = body.to_record()?;
-    let origins = body
-        .carried::<Origin>(&rorder)?
+    let carried = body.carried::<Origin>(&rorder)?;
+    let origins = carried
         .faces
         .into_iter()
         .map(Option::unwrap_or_default)
         .collect::<Vec<_>>();
+    let far_edge = |e: &usize| matches!(carried.edges.get(*e), Some(Some(o)) if o.far);
     let mut regions = Vec::new();
     let mut faces = Vec::new();
+    let mut tip = None;
     for r in record.material_regions() {
         let part = record
             .part(&[r])
@@ -1323,6 +1490,7 @@ fn starting(body: Body) -> Result<Option<Kept>> {
         if starts {
             regions.push(r);
             faces.extend(part.faces.iter().map(|&f| f as usize));
+            tip = tip.or_else(|| part.edges.iter().map(|&e| e as usize).find(far_edge));
         }
     }
     if regions.is_empty() {
@@ -1335,6 +1503,7 @@ fn starting(body: Body) -> Result<Option<Kept>> {
         origins,
         regions,
         faces,
+        tip,
     }))
 }
 
@@ -1795,6 +1964,86 @@ mod tests {
         }
     }
 
+    /// The continuation is x = 5/8 s(s-6)^2, y = 2s, extruded over z = 0..20.
+    /// It enters and leaves the half-height block before reaching the full-height wall.
+    /// The kept region must not wrap around that first contact, even after two turns.
+    #[test]
+    fn a_folded_extension_cannot_resume_behind_a_partial_stop() {
+        use crate::extend::{extend_sheet, Continuation};
+
+        all_fixes();
+        for (sign, top) in [(1.0, 10.0), (-1.0, 10.0), (1.0, 20.0), (1.0, 25.0)] {
+            let points = [
+                [18.0, -2.0, 0.0, 1.0],
+                [18.0, -17.0, 0.0, 1.0],
+                [18.0, -45.0, 0.0, 1.0],
+                [-38.0, -45.0, 0.0, 1.0],
+                [-43.75, -8.0 / 3.0, 0.0, 1.0],
+                [-17.5, -4.0 / 3.0, 0.0, 1.0],
+                [-7.5, -2.0 / 3.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let short = extrude(
+                &[Curve::Nurbs {
+                    degree: 3,
+                    points: points
+                        .into_iter()
+                        .map(|[x, y, z, w]| [sign * x, y, z, w])
+                        .collect(),
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0],
+                }],
+                [0.0, 0.0, 1.0],
+                20.0,
+                0.0,
+                DraftCorner::Curvature,
+                false,
+            )
+            .unwrap();
+            let (_, order) = short.to_record().unwrap();
+            let start = (0..order.edges.len())
+                .find(|&i| {
+                    short
+                        .edge_closest_point(&order, i, [0.0, 0.0, 10.0])
+                        .unwrap()
+                        .is_some_and(|p| p.distance < 1e-6)
+                })
+                .unwrap();
+            let inside = short.face_internal_points(&order).unwrap();
+            // To s=8 the length is at most total variation in x plus y:
+            // 20+20+20+16=76. Thus 100 reaches past the wall.
+            let long = extend_sheet(&short, &order, start, 100.0, Continuation::Natural).unwrap();
+            let block_x = if sign > 0.0 { 15.0 } else { -22.0 };
+            let wall_x = if sign > 0.0 { 12.0 } else { -30.0 };
+            let target = union_all(vec![
+                make_box([block_x, 0.0, -5.0], [7.0, 9.0, top + 5.0]).unwrap(),
+                make_box([wall_x, 13.0, -5.0], [18.0, 9.0, 30.0]).unwrap(),
+                make_box([block_x, 0.0, -5.0], [7.0, 22.0, 4.0]).unwrap(),
+            ])
+            .unwrap();
+            let (_, order) = long.to_record().unwrap();
+            let result = stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &target);
+            if top < 20.0 {
+                assert!(
+                    matches!(result, Err(Error::Unsupported(m)) if m.contains("runs on past the side")),
+                    "sign={sign}, top={top}"
+                );
+            } else {
+                let stopped = result.unwrap().unwrap();
+                let (body, _) = Body::from_record(&stopped.record, false).unwrap();
+                // Both full-height neighbours stop at the first x=15 crossing.
+                // x(.93)=14.940973125 < 15 < x(.94)=15.042115, so 1.86 < y < 1.88.
+                // This arc has increasing x,y: 15 < length < 15+1.88.
+                // The added area is 20 times that length.
+                let added = body.mass_properties(1e-6).unwrap().area
+                    - short.mass_properties(1e-6).unwrap().area;
+                assert!(added > 300.0 && added < 337.6, "{added}");
+                let (_, hi) = body.bounds().unwrap();
+                assert!(hi[1] > 1.86 && hi[1] < 1.88, "{hi:?}");
+                assert!((hi[2] - 20.0).abs() < 1e-6, "{hi:?}");
+            }
+        }
+    }
+
     /// SolidCraft #41759: a hooked sheet `(16, 3) -> (16, 20) -> (-10, 20) -> (-10, 0) -> (0, 0)`,
     /// 20 high, extended from `(0, 0)` in +X past a half-height block at `x = 7..9` to a full-height
     /// wall at `x = 20`: the hook's unrelated far end at `(16, 3)` is closer in 3D to `x = 9` than
@@ -2013,6 +2262,128 @@ mod tests {
         (b.volume(1e-9).unwrap(), n.hit, n.inside)
     }
 
+    /// What [`prism_to_next`] finds for the `prism` that starts at its face through `start` and
+    /// ends at its face through `far`, or in its edge there where its sides meet.
+    fn next_between(
+        prism: &Body,
+        [start, far]: [[f64; 3]; 2],
+        bodies: &[&Body],
+        along: [f64; 3],
+    ) -> ToNext {
+        let (record, order) = prism.to_record().unwrap();
+        let tip: Vec<usize> = (0..record.edges.len())
+            .filter(|&e| points_meet(prism.edge_middle(&order, e).unwrap(), far, 1e-9).unwrap())
+            .collect();
+        let face = |p| prism.face_at(&order, p, 1e-9).unwrap().unwrap();
+        let ends = PrismEnds {
+            start: vec![face(start)],
+            far: if tip.is_empty() {
+                vec![face(far)]
+            } else {
+                Vec::new()
+            },
+            tip,
+        };
+        let orders: Vec<Order> = bodies.iter().map(|b| b.to_record().unwrap().1).collect();
+        let with: Vec<(&Body, &Order)> = bodies.iter().copied().zip(orders.iter()).collect();
+        prism_to_next(prism, &order, &ends, &with, along).unwrap()
+    }
+
+    /// Extruding a parallelogram across the wall thickness produces a prism
+    /// whose start and end are oblique to its growth. At y = 10 the run from
+    /// x = 0..20 has shifted 7.5 mm. Only the shifted span fits the support.
+    #[test]
+    fn a_prism_to_next_can_start_at_an_oblique_cap() {
+        all_fixes();
+        let a = [0.0; 3];
+        let b = [20.0, 0.0, 0.0];
+        let c = [50.0, 40.0, 0.0];
+        let d = [30.0, 40.0, 0.0];
+        let profile =
+            [(a, b), (b, c), (c, d), (d, a)].map(|(start, end)| Curve::Line { start, end });
+        let wall = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            2.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let stop = make_box([7.0, 10.0, -1.0], [24.0, 4.0, 4.0]).unwrap();
+        let ends = [[10.0, 0.0, 1.0], [40.0, 40.0, 1.0]];
+        let (volume, hit, inside) = kept(next_between(&wall, ends, &[&stop], [0.6, 0.8, 0.0]));
+        assert!(
+            (volume - 20.0 * 10.0 * 2.0).abs() < 1e-6 && hit == [0] && !inside,
+            "{volume} {hit:?}"
+        );
+    }
+
+    /// tan 2 degrees, the double nearest it (ops computes no trigonometry, its tests included).
+    const TAN_TWO: f64 = 0.034_920_769_491_747_73;
+
+    /// A wall 20 long (x), drawn at y = 0 and run to y = `end`, 2 thick (z) at y = 0. Both long
+    /// sides tilt by `slope` = tan(draft) about y = 0, so its section is |z| <= 1 + y slope: a
+    /// triangle where `end` is where they meet, y = -1 / slope.
+    fn drafted_wall(slope: f64, end: f64) -> Body {
+        let half = 1.0 + end * slope;
+        let mut corners = vec![[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, end, -half]];
+        if half > 1e-12 {
+            corners.push([0.0, end, half]);
+        }
+        let next = corners.iter().cycle().skip(1);
+        let section: Vec<Curve> = corners
+            .iter()
+            .zip(next)
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        let along_run = [1.0, 0.0, 0.0];
+        extrude(&section, along_run, 20.0, 0.0, DraftCorner::Curvature, true).unwrap()
+    }
+
+    /// The tilted sides of a drafted wall face partly along the travel or partly against it, but
+    /// are no caps. With a first support at y = 10 and a second at y = 20 only the run up to the
+    /// first is kept: 20 times the integral of 2 + 2 y slope from 0 to 10, 400 + 2000 slope. The
+    /// same where the wall narrows to an edge at y = 1 / tan 2 deg = 28.6 instead of a far cap.
+    #[test]
+    fn a_drafted_prism_to_next_keeps_nothing_behind_its_first_stop() {
+        all_fixes();
+        let stop = make_box([-1.0, 10.0, -5.0], [22.0, 4.0, 10.0]).unwrap();
+        let behind = make_box([-1.0, 20.0, -5.0], [22.0, 4.0, 10.0]).unwrap();
+        let slope = TAN_TWO;
+        for (slope, end) in [(slope, 26.0), (-slope, 26.0), (-slope, 1.0 / slope)] {
+            let wall = drafted_wall(slope, end);
+            let ends = [[10.0, 0.0, 0.0], [10.0, end, 0.0]];
+            let found = next_between(&wall, ends, &[&stop, &behind], [0.0, 1.0, 0.0]);
+            let (volume, hit, inside) = kept(found);
+            assert!(
+                (volume - (400.0 + 2000.0 * slope)).abs() < 1e-6 && hit == [0] && !inside,
+                "{slope} {end}: {volume} {hit:?}"
+            );
+        }
+    }
+
+    /// A wall narrowing to an edge at y = 1 / tan 2 deg that is not stopped all along its run
+    /// before that edge has missed, as one that runs on to its far cap has: a support behind the
+    /// edge, or one across half of the run only.
+    #[test]
+    fn a_prism_to_next_that_narrows_to_an_edge_first_has_missed() {
+        all_fixes();
+        let slope = TAN_TWO;
+        let end = 1.0 / slope;
+        let wall = drafted_wall(-slope, end);
+        let ends = [[10.0, 0.0, 0.0], [10.0, end, 0.0]];
+        let behind = make_box([-1.0, 30.0, -5.0], [22.0, 4.0, 10.0]).unwrap();
+        let half = make_box([-1.0, 10.0, -5.0], [11.0, 4.0, 10.0]).unwrap();
+        for body in [&behind, &half] {
+            let found = next_between(&wall, ends, &[body], [0.0, 1.0, 0.0]);
+            let ToNext::Missed { near } = found else {
+                panic!("not missed: {found:?}");
+            };
+            assert!((near[1] - end).abs() < 1e-9, "{near:?}");
+        }
+    }
+
     /// A 10 x 10 column from z = 0 run up To Next ends on the first face it meets: the volumes
     /// are its section times the height up to that face.
     #[test]
@@ -2132,6 +2503,15 @@ mod tests {
         // Inside a block under half of it only (x < 5): refused as mixed.
         let half_in = make_box([-1.0, -1.0, -5.0], [6.0, 12.0, 20.0]).unwrap();
         assert!(matches!(next_of(&column, &[&half_in], up), ToNext::Mixed));
+        // The same for a cut: the half inside is kept up to 15, 5 x 10 x 15; the half in air
+        // is left out.
+        let (order, border) = (
+            column.to_record().unwrap().1,
+            half_in.to_record().unwrap().1,
+        );
+        let (v, _, inside) =
+            kept(cut_to_next(&column, &order, &[(&half_in, &border)], up).unwrap());
+        assert!(close(v, 750.0) && inside, "{v}");
         // A slab over half of it only: the other half runs on to the far cap at z = 50.
         let half = make_box([-1.0, -1.0, 20.0], [6.0, 12.0, 2.0]).unwrap();
         match next_of(&column, &[&half], up) {

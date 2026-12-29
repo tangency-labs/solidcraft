@@ -1058,6 +1058,13 @@ pub trait OffsetExecutive<O> {
     fn note_dropped_end(&mut self, original: O, vertex: O) {
         let _ = (original, vertex);
     }
+    /// Not upstream (solidcraft#33240): the point where the offsets of the edges at original
+    /// vertex `vertex` end, worked out ahead, where a face there is taken out and the offsets
+    /// that would cut them only touch them; `None` unless the adapter says so.
+    fn known_end(&self, vertex: O) -> Option<Point3> {
+        let _ = vertex;
+        None
+    }
     /// Not upstream: whether original face `face` is a face of two edges whose offset is
     /// empty, its neighbours' offsets mated across it (`empty_lens`); `false` unless the
     /// adapter says so.
@@ -4500,8 +4507,8 @@ fn move_within(distance: f64, allowed: f64) -> bool {
 ///   over the remaining ones;
 /// * an edge whose exact curve cannot be found or checked keeps its marched curve rather
 ///   than fail the shell: a grown copy refused, the intersection failing, the edge's
-///   trimmed curve not built, no line or conic through its three points, or the piece
-///   failing its validity check ([`exact_edge`]).
+///   trimmed curve not built, no line or conic through its three points, a conic that cannot
+///   be cut to the edge, or the piece failing its validity check ([`exact_edge`]).
 ///
 /// # Errors
 ///
@@ -4588,7 +4595,8 @@ pub fn make_edges_on_analytics_exact(
 /// The exact curve [`make_edges_on_analytics_exact`] gives the edge `e`, or `None` where it
 /// keeps its marched curve: the edge is outside the pass, or its exact curve cannot be
 /// found or checked (a grown copy refused, the intersection or the trimmed curve failing,
-/// no line or conic through its three points, the piece failing its validity check).
+/// no line or conic through its three points, a conic that cannot be cut to the edge, the
+/// piece failing its validity check).
 ///
 /// # Errors
 ///
@@ -4678,8 +4686,18 @@ fn exact_edge(
         ) => return Err(err),
         Ok(None) | Err(_) => return Ok(None),
     };
-    let Some(mut found) = exact_piece(k, &trimmed, &exact.curves_3d, tol, None)? else {
-        return Ok(None);
+    let mut found = match exact_piece(k, &trimmed, &exact.curves_3d, tol, None) {
+        Ok(Some(found)) => found,
+        Err(
+            err @ (SolidError::Unported { .. }
+            | SolidError::Cancelled { .. }
+            | SolidError::OutOfFuel { .. }
+            | SolidError::NotConverged { .. }),
+        ) => return Err(err),
+        // (solidcraft#42394) also where the conic cannot be cut to the edge: a plane that all but
+        // runs along a cylinder's axis meets it in an ellipse hundreds of metres long, whose angles
+        // don't resolve the ends of a short edge
+        Ok(None) | Err(_) => return Ok(None),
     };
     // The piece runs as the edge does (exact_piece may give it end to start).
     run_as(k, &mut found, &trimmed, OP_ANALYTICS_EXACT)?;
@@ -8413,6 +8431,44 @@ impl OffsetGeometryCreation {
             let mut found = false;
             let mut found_dist = BIG_DOUBLE;
             let mut found_param = 0.0;
+
+            // Not upstream (solidcraft#33240): an end worked out ahead, where it is on the curve.
+            // Where the neighbours cut the curve there and nowhere else, their cuts stand (a cut
+            // along a stretch of the curve is there with both its ends).
+            let mut known_end = executive.known_end(base_vertex);
+            if let (Some(point), false) = (known_end, solutions.is_empty()) {
+                let tol_3d = self.this_approx_tol_3d * 10.0;
+                let mut cut_there = true;
+                for sol in solutions.as_slice() {
+                    let at = curve_of(brep, curve_3d)?.evaluate_point(k, sol.start.param(0)?)?;
+                    cut_there = cut_there && distance(at, point) <= tol_3d;
+                    if sol.solution_type == SolutionType::RangeOfValues {
+                        let at = curve_of(brep, curve_3d)?.evaluate_point(k, sol.end.param(0)?)?;
+                        cut_there = cut_there && distance(at, point) <= tol_3d;
+                    }
+                }
+                if cut_there {
+                    known_end = None;
+                }
+            }
+            if let Some(point) = known_end {
+                let tol_3d = self.this_approx_tol_3d * 10.0;
+                let known = Self::point_solve(
+                    k,
+                    brep,
+                    curve_3d,
+                    SolverOperation::Minimize,
+                    point,
+                    tol_3d,
+                    Some(tol_3d),
+                    SolutionRequested::All,
+                )?;
+                if !known.is_empty() {
+                    solutions = known;
+                    face_solutions.clear();
+                    crossing_surfaces.clear();
+                }
+            }
 
             // If we have no candidate TrimPoints found by intersecting the 3DCurve with other
             // geometry, get a candidate TrimPoint by dropping the Vertex->Point onto the 3DCurve

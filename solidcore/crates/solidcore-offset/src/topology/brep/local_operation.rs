@@ -2137,7 +2137,7 @@ fn attempted_once(
 }
 
 /// A cylinder's placement and radius: an analytic cylinder, or a cone of semi-angle 0.
-fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
+pub(super) fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
     match AnalyticSupport::of(s)? {
         AnalyticSupport::Cylinder { placement, radius } => Some((placement, radius)),
         AnalyticSupport::Cone {
@@ -2672,7 +2672,11 @@ fn closed_band_refusal(e: SolidError, bands: &[EliminatedBand], closes_at: &[f64
 ///
 /// [`OffsetFailure::Unsound`] naming what the body fails; those of the copy and the
 /// measurement.
-fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<()> {
+pub(super) fn refuse_unsound(
+    k: &mut Kernel,
+    b: &mut Brep,
+    input: &mut InputStanding,
+) -> Result<()> {
     use crate::error::offset::Unsoundness;
     let (mut copy, mut found, mut added) = measure_result(k, b, input)?;
     // (not upstream, #37554) a vertex that misses its tolerance by the rounding of a second
