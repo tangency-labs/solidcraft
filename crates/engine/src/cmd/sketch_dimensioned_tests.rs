@@ -607,7 +607,7 @@ fn a_typed_definition_defines_the_parameter_that_drives_the_dimension() {
     close(lengths[1], 30.0);
 }
 
-/// #NNN: a circle, a polygon, an ellipse and every slot keep the name of a size typed as `r = 5 mm`,
+/// #44118: a circle, a polygon, an ellipse and every slot keep the name of a size typed as `r = 5 mm`,
 /// as a fillet does: the parameter is made, the shape's dimension uses it and follows it. The shape
 /// was drawn and the name dropped without a word.
 #[test]
