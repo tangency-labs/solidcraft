@@ -2,6 +2,7 @@
 //! its name: with the face moved away or gone, it does not go to another face that is nearer its
 //! point (#43569). A plate holds two posts of radius 8, `A` about x = 0 and `B` about x = 30.
 
+use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -244,6 +245,123 @@ fn a_projected_curve_stays_on_its_side_when_the_face_ends_below_the_pick() {
             assert!((far - 8.0).abs() < 0.1 && near > -0.1, "side {side}, post {height} high: {near} to {far} from the middle");
         }
     }
+}
+
+/// A plate with two ribs of one size, `Rib0` and `Rib1`, its midsurface `Mid`, and in a sketch each a
+/// line on the sheets picked at `picks`.
+fn lines_on_sheets(picks: &[(&str, [f64; 3])]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 130, "width": 60, "height": 3, "body_name": "P", "name": "Plate"}));
+    for (name, x) in [("Rib0", 15), ("Rib1", 30)] {
+        let rib = json!({"corner": [x, 0, 3], "length": 2, "width": 25, "height": 20, "operation": "join", "targets": ["P"], "name": name});
+        run(&mut s, "solid.box", rib);
+    }
+    run(&mut s, "surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7}));
+    for (name, pick) in picks {
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": name}));
+        run(&mut s, "sketch.isoparametric_curve", json!({"face": pick, "direction": "u"}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    built(&s, "as drawn");
+    let wrong = off_their_sheets(&s, picks);
+    assert!(wrong.is_empty(), "as drawn: {wrong:?}");
+    s
+}
+
+/// What is wrong with the lines of [`lines_on_sheets`]: each is built, and straight along one axis
+/// through its pick, so its two other coordinates are the pick's.
+fn off_their_sheets(s: &Session, picks: &[(&str, [f64; 3])]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (name, pick) in picks {
+        if let Some(said) = s.model.results.iter().find(|r| r.name == *name).and_then(|r| r.error.clone()) {
+            wrong.push(said);
+            continue;
+        }
+        let pts = points(s, feature(s, name));
+        let held = (0..3).filter(|&i| pts.iter().all(|p| (p[i] - pick[i]).abs() < 1e-6)).count();
+        if pts.is_empty() || held != 2 {
+            wrong.push(format!("{name} from {:?} to {:?}", pts.first(), pts.last()));
+        }
+    }
+    wrong
+}
+
+/// The name of the sheet of `Mid` at `pick`.
+fn sheet(s: &Session, pick: [f64; 3]) -> String {
+    let st = s.model.state();
+    solidcraft_doc::naming::face_name_at_body(st.body("Mid").unwrap(), Vec3::new(pick[0], pick[1], pick[2])).unwrap()
+}
+
+/// The sheets of a Midsurface are named by their number in the kernel's order, which an edit can
+/// change (#39192). The number is no lasting name, so a line on a sheet goes by its point and stays
+/// where it is.
+#[test]
+fn a_line_on_a_midsurface_sheet_stays_on_it_when_the_sheets_trade_numbers() {
+    let picks = [("OnRib0", [16.0, 12.0, 14.0]), ("OnRib1", [31.0, 20.0, 14.0]), ("OnPlate", [100.0, 40.0, 1.5])];
+    let (mut wrong, mut traded) = (Vec::new(), Vec::new());
+    for (of, key, value) in [("Rib0", "height", 25), ("Rib1", "height", 25), ("Rib0", "width", 40), ("Rib1", "width", 40), ("Plate", "length", 110)] {
+        let mut s = lines_on_sheets(&picks);
+        let before = picks.map(|(_, pick)| sheet(&s, pick));
+        run(&mut s, "timeline.edit", json!({"feature": of, "set": {key: value}}));
+        built(&s, of);
+        let after = picks.map(|(_, pick)| sheet(&s, pick));
+        if after != before {
+            traded.push(format!("{of} {key} {value}: {before:?} to {after:?}"));
+        }
+        wrong.extend(off_their_sheets(&s, &picks).into_iter().map(|w| format!("{of} {key} {value}: {w}")));
+    }
+    assert!(!traded.is_empty(), "no edit gave a sheet another number");
+    assert!(wrong.is_empty(), "{wrong:#?}, numbers: {traded:#?}");
+}
+
+/// The face of an offset sheet is named after the sheet it was made from, and so by that one's
+/// number too: a line on it stays as well.
+#[test]
+fn a_line_on_an_offset_midsurface_sheet_stays_on_it_when_the_sheets_trade_numbers() {
+    let mut s = lines_on_sheets(&[]);
+    run(&mut s, "surface.offset", json!({"faces": [[16, 12, 14]], "distance": 5, "body_name": "Off"}));
+    let off = |s: &Session| {
+        let st = s.model.state();
+        let body = st.body("Off").unwrap();
+        (body.body.face_centroid(0).unwrap().unwrap().1.x, solidcraft_doc::naming::face_names(body)[0].clone())
+    };
+    let (x, before) = off(&s);
+    let picks = [("OnOff", [x, 12.0, 14.0])];
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "OnOff"}));
+    run(&mut s, "sketch.isoparametric_curve", json!({"face": picks[0].1, "direction": "u"}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(off_their_sheets(&s, &picks), Vec::<String>::new(), "as drawn");
+    run(&mut s, "timeline.edit", json!({"feature": "Rib0", "set": {"height": 25}}));
+    built(&s, "Rib0 higher");
+    let (now, after) = off(&s);
+    assert!((now - x).abs() < 1e-6 && after != before, "the offset is where it was, under another number: {x} {before}, {now} {after}");
+    assert_eq!(off_their_sheets(&s, &picks), Vec::<String>::new(), "{before} to {after}");
+}
+
+/// The faces of an imported body are named by their numbers in the file, which stay: a helix on one
+/// follows it, here to where the other post was.
+#[test]
+fn a_helix_on_an_imported_body_follows_its_face() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-curve-face-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("posts.step");
+    let mut made = crate::session();
+    posts(&mut made);
+    run(&mut made, "file.export_step", json!({"path": path.to_str().unwrap()}));
+    let mut s = crate::session();
+    run(&mut s, "file.insert_step", json!({"path": path.to_str().unwrap()}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let body = s.model.state().bodies[0].name.to_string();
+    run(&mut s, "parameters.add", json!({"name": "Shift", "value": "1"}));
+    run(&mut s, "solid.move", json!({"bodies": [body], "translate": ["Shift", 0, 0]}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    draw(&mut s, "sketch.helix", 1);
+    run(&mut s, "sketch.finish", json!({}));
+    let id = feature(&s, "S");
+    round_post(&s, id, 1.0, "as drawn");
+    run(&mut s, "parameters.change", json!({"name": "Shift", "value": "-29"}));
+    built(&s, "moved");
+    round_post(&s, id, -29.0, "moved");
 }
 
 #[test]
