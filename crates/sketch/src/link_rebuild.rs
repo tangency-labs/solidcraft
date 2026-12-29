@@ -396,8 +396,8 @@ pub(super) fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
 /// back to the start): positive where it turns anticlockwise. `None` for another curve or a point
 /// it does not have.
 pub(super) fn spline_turn(c: &LCurve, pts: &[Vec2]) -> Option<f64> {
-    let LCurve::Spline(a, _, f, n, ..) = *c else { return None };
-    let ring: Vec<Vec2> = std::iter::once(a).chain(f..f + n).map(|k| pts.get(k).copied()).collect::<Option<_>>()?;
+    let LCurve::Spline(a, b, f, n, ..) = *c else { return None };
+    let ring: Vec<Vec2> = std::iter::once(a).chain(f..f + n).chain((b != a).then_some(b)).map(|k| pts.get(k).copied()).collect::<Option<_>>()?;
     let next = ring.iter().skip(1).chain(ring.first());
     Some(ring.iter().zip(next).map(|(p, q)| p.x * q.y - q.x * p.y).sum())
 }
@@ -442,7 +442,8 @@ fn named_curve_identities(
                 // wherever its ends lie: the way its control polygon turns says whether the fresh
                 // reading runs the other way.
                 let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
-                if near(old[0], old[1]) && near(fresh[0], fresh[1]) {
+                let periodic = |c: &LCurve| matches!(c, LCurve::Spline(.., true, _));
+                if (near(old[0], old[1]) && near(fresh[0], fresh[1])) || (periodic(a) && periodic(b)) {
                     if let (Some(was), Some(now)) = (spline_turn(a, old_all), spline_turn(b, &lay.pts))
                         && (was * now).abs() > 0.0
                     {
@@ -752,7 +753,9 @@ impl Sketch {
         // already-oriented named curves (such as CCW arcs).
         if let Some(cur) = cur {
             let open_ends = |c: &LCurve| match *c {
-                LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) if a != b => Some([a, b]),
+                LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, _, _, _, _, false, _) if a != b => {
+                    Some([a, b])
+                }
                 _ => None,
             };
             let mut witnessed_pts: BTreeMap<usize, usize> = BTreeMap::new();
