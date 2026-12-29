@@ -4328,7 +4328,10 @@ fn drawn_pmi_text_survives_search_review_and_reopening() {
     assert_eq!(run(&mut s, "annotation.list", json!({}))["items"], json!([]));
     assert_eq!(saved, s.doc.to_json_checked().unwrap());
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    // A live sketch drag leaves geometry stale. The stored import text needs no rebuild.
+    reopened.model.results[0].stale = true;
     assert_eq!(run(&mut reopened, cmd, json!({"feature": feature})), all);
+    assert!(reopened.model.is_stale());
     run(&mut s, "edit.undo", json!({}));
     assert!(refused(&mut s, cmd, json!({"feature": feature})).contains("STEP import"));
 }

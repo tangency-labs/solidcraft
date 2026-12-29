@@ -20,6 +20,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(READ, "Review Drawn PMI
     .icon("list")
     .noundo()
     .read_only()
+    .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<ReviewResult>)
     .params("feature: Import id from file.insert_step, items?: [STEP callout ids] (default all), search?: substring of text, name or kind → readings with source texts, occurrences, plane and face records, semantic links, state and reasons. Linked items already have data. Check all other readings against the drawing before entering any requirement. Read-only.")];

@@ -6525,6 +6525,29 @@ M30
     }
 
     #[test]
+    fn drawn_pmi_reads_wait_for_a_reload_of_the_same_tab() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let tab = app.docs.active_tab();
+        let cmd = "annotation.graphics.read";
+        let (execute, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": cmd, "params": {"feature": 7}}));
+        let (command, _) = crate::control::ControlRequest::new("command", json!({"id": cmd, "params": {"feature": 7}}));
+        for read in [&execute, &command] {
+            assert!(crate::control_job::copy_read_for(&app.session, read).is_some());
+            for kind in [Kind::UpdateLinks, Kind::ReloadCloud] {
+                let mut reload = Request::new("", kind);
+                reload.tab = Some(tab);
+                app.file_load.queued.push_back(reload);
+                // The design read itself must wait, independent of the hold on edits.
+                assert!(app.request_must_hold(read, false, false));
+                app.file_load.queued[0].tab = Some(tab + 1);
+                assert!(!app.request_must_hold(read, app.control_waits(), false));
+                app.file_load.queued.clear();
+                assert!(!app.request_must_hold(read, app.control_waits(), false));
+            }
+        }
+    }
+
+    #[test]
     fn running_summary_tracks_and_ticket_cancel_stops_file_load() {
         let dir = std::env::temp_dir().join(format!("solidcraft-file-load-ticket-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
