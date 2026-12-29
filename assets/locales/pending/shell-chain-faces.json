@@ -1,0 +1,10 @@
+{
+  "ar": { "dialog.shell_chain_faces": "عدد الأوجه المختارة {picked}، وتفتح «سلسلة مماسية» {extra} أخرى." },
+  "de": { "dialog.shell_chain_faces": "Ausgewählte Flächen: {picked}. Die Tangentenkette öffnet {extra} weitere." },
+  "en": { "dialog.shell_chain_faces": "Faces picked: {picked}. Tangent Chain adds {extra}." },
+  "he": { "dialog.shell_chain_faces": "פאות שנבחרו: {picked}. שרשרת משיקה פותחת עוד {extra}." },
+  "ja": { "dialog.shell_chain_faces": "{picked} 面を選択中。接線チェーンでさらに {extra} 面を開口にします。" },
+  "ko": { "dialog.shell_chain_faces": "면 {picked}개를 선택했습니다. 접선 체인으로 면 {extra}개를 더 엽니다." },
+  "vi": { "dialog.shell_chain_faces": "Đã chọn {picked} mặt. Chuỗi tiếp tuyến mở thêm {extra} mặt." },
+  "zh": { "dialog.shell_chain_faces": "已选择 {picked} 个面。相切链会再打开 {extra} 个面。" }
+}

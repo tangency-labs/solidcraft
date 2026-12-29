@@ -7036,6 +7036,16 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
         let field = if let Some(tip) = inp.tip { field.with_help(solidcraft_ui_text::tr_by_id(tip)) } else { field };
         crate::tool_form::render(ui, [field]);
+        if i == 0
+            && let Some(total) = shell_count
+        {
+            // A body pick can scope the faces without opening another face.
+            let picked = inp.items.iter().filter(|item| matches!(item, Sel::Face { .. })).count();
+            if total > picked {
+                let message = tr!("dialog.shell_chain_faces", picked = &picked.to_string(), extra = &(total - picked).to_string());
+                crate::tool_form::render(ui, [crate::tool_form::Field::hint("shell_chain_faces", &message)]);
+            }
+        }
         let single = if inp.multi { None } else { inp.items.first() };
         surrender |= events.note((i, inp.label), &outcome, single, gone, |row| item_at(row).cloned());
     }

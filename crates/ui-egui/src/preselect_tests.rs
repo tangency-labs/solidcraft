@@ -3093,6 +3093,8 @@ fn shell_tangent_chain_highlights_and_counts_faces_without_saving_extra_picks() 
     };
     assert_eq!(shown(&h.app).len(), 3, "the top, round and front are one tangent chain");
     assert!(h.widget("3 selected").is_some());
+    let explanation = "Faces picked: 1. Tangent Chain adds 2.";
+    assert!(h.widget(explanation).is_some());
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs[0].items, vec![top.clone()]);
     assert_eq!(apply_commands(&h.app, d).unwrap()[0].1["faces"].as_array().unwrap().len(), 1);
@@ -3101,13 +3103,16 @@ fn shell_tangent_chain_highlights_and_counts_faces_without_saving_extra_picks() 
     h.frames(3);
     assert_eq!(shown(&h.app).len(), 1);
     assert!(h.widget("1 selected").is_some());
+    assert!(h.widget(explanation).is_none());
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![top]);
 
     h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
     h.frames(3);
     assert_eq!(shown(&h.app).len(), 3);
+    assert!(h.widget(explanation).is_some());
     h.step(&json!({"click":{"handle":"dialog:clear:Faces/Body"}})).unwrap();
     h.frames(3);
+    assert!(h.widget(explanation).is_none());
     assert!(h.app.dialog.as_ref().unwrap().highlighted(&h.app.session).is_empty(), "clear must also clear the expanded highlight");
 }
 
@@ -10393,6 +10398,7 @@ fn shell_lists_the_faces_its_chip_counts() {
     start(&mut h.app, vec![top.clone(), back.clone()], "solid.shell");
     h.frames(3);
     assert!(h.widget("4 selected").is_some(), "the top's chain of three and the back");
+    assert!(h.widget("Faces picked: 2. Tangent Chain adds 2.").is_some());
     let label = open_list(&mut h, 0);
     let rows = (0..8).take_while(|i| crate::scenario::handle_at(&format!("dialog:list:{label}:{i}:remove")).is_some()).count();
     assert_eq!(rows, 4, "a row for each face the chip counts");
@@ -10403,6 +10409,7 @@ fn shell_lists_the_faces_its_chip_counts() {
     h.frames(2);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![back]);
     assert!(h.widget("1 selected").is_some());
+    assert!(crate::scenario::handle_at("dialog:hint:shell_chain_faces").is_none());
 }
 
 /// The list of picked items shows ten rows before it scrolls, in every dialog (it is the one
