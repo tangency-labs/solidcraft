@@ -5942,7 +5942,12 @@ fn api_shell_brep_full_as(
     // (not upstream, #34749) two walls that meet at a thousandth of a radian cross in an edge
     // whose trims can turn too sharply for the check
     if mated {
-        super::step_gaps::mend_sharp_trims(kernel, &mut result)?;
+        let mut stores = NotificationStores {
+            records: &mut *notifications.records,
+            attributes: &mut *notifications.attributes,
+            key_of: notifications.result_key_of,
+        };
+        super::step_gaps::mend_sharp_trims(kernel, &mut result, &mut stores)?;
     }
     // (not upstream, #2136 / #2372: a cancel a status-ignoring helper absorbed still
     // ends the shell as `Cancelled`, never `Ok`)

@@ -4896,10 +4896,19 @@ fn tolerance_gap(b: &Brep) -> f64 {
 /// # Errors
 ///
 /// A cancellation or a kernel defect of the healing.
-pub(super) fn mend_sharp_trims(k: &mut Kernel, shell: &mut Brep) -> Result<()> {
+pub(super) fn mend_sharp_trims(
+    k: &mut Kernel,
+    shell: &mut Brep,
+    stores: &mut NotificationStores<'_>,
+) -> Result<()> {
     let most = tolerance_gap(shell);
     let owners = curve_owners(shell);
-    let mended = crate::topology::brep::p3::edit_brep(k, shell, |k, b, scope| {
+    let editing = shell.editing_enabled();
+    shell.set_editing_enabled(true);
+    // (under the caller's names of the result, and told to its stores, as every other edit of the
+    // result here: #40645 review)
+    let mended = NotifyState::from_kernel_stores(stores).with_kernel_env(k, |k, env| {
+        let b = &mut *shell;
         // the check reads the trims an edge has none of as it makes them itself: they are made
         // first, or the sharp ones among them are found only there
         crate::topology::brep::p2::create_missing_uv_trim_curves(k, b)?;
@@ -4912,8 +4921,10 @@ pub(super) fn mend_sharp_trims(k: &mut Kernel, shell: &mut Brep) -> Result<()> {
             most,
             clear: &mut clear,
         };
-        heal_trim_cusps(k, b, Some(growth), scope.env)
+        heal_trim_cusps(k, b, Some(growth), env)
     });
+    shell.set_editing_enabled(editing);
+    shell.refresh_cached_topology();
     give_back_curves(shell, &owners)?;
     match mended {
         // a defect of the kernel is no refusal of the geometry: it is passed on (#34749 review)
