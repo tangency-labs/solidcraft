@@ -697,6 +697,52 @@ fn a_flange_on_a_tab_stays_there_when_another_outline_of_the_sketch_changes() {
     assert_eq!(errors(&s).len(), 1, "the flange whose tab is gone says so, and stands on no other: {:?}", errors(&s));
 }
 
+/// What stands on the flange of a tab stays too: its faces are named after the line of the tab it stands
+/// on, not after the first of the lines in one row.
+#[test]
+fn a_flange_on_a_tabs_flange_stays_when_another_outline_of_the_sketch_goes() {
+    let mut s = crate::session();
+    three_tabs(&mut s);
+    run(&mut s, "sheet.flange", json!({"edges": [[64, 52, 20]], "height": 10, "angle": 90}));
+    let (at, was) = (flange_at(&mut s), bbox(&mut s));
+    assert!(was["max"][1].as_f64().is_some_and(|y| y > 60.0), "the second flange stands out from the first: {was}");
+    run(&mut s, "sketch.edit", json!({"sketch": "Tabs"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(errors(&s), []);
+    assert_eq!((flange_at(&mut s), bbox(&mut s)), (at, was));
+}
+
+/// A tab pasted with its sketch and its flange: the copy's walls carry the copy's number, and its flange
+/// stays on its tab when another outline of the copied sketch goes.
+#[test]
+fn a_pasted_tab_names_its_walls_after_its_own_sketch() {
+    let mut s = crate::session();
+    three_tabs(&mut s);
+    run(&mut s, "timeline.copy", json!({"features": s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>()}));
+    let reply = run(&mut s, "timeline.paste", json!({"translate": [0, 100, 0]}));
+    assert_eq!(errors(&s), [], "{reply}");
+    let tabs: Vec<u64> = s
+        .doc
+        .features
+        .iter()
+        .filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetTab { named_by_sketch: true, .. }))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(tabs.len(), 2, "{reply}");
+    let copy = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetFlange { .. })).cloned();
+    let names = copy.map(|f| f.edge_names).unwrap_or_default();
+    assert!(names.iter().all(|n| n.contains(&format!("F{}:side:l7", tabs[1]))) && !names.is_empty(), "{names:?}");
+    let before = volume(&mut s);
+    let sketch = reply["pasted"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str()).find(|n| n.contains("Tabs")).map(str::to_string);
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(errors(&s), []);
+    // The first tab stood 16 x 12 mm out of the plate, 2.5 mm thick.
+    assert!((before - volume(&mut s) - 16.0 * 12.0 * 2.5).abs() < 1e-6);
+}
+
 /// Each wall a tab adds is named after its sketch's curve, a round one too, and keeps that name when
 /// another outline goes.
 #[test]

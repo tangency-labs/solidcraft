@@ -5954,7 +5954,8 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
                     JointKind::Bend(bend) => 2.0 * (bend.radius + sk.thickness) + past,
                     _ => 0.0,
                 };
-                let (on, edge) = match before.and_then(|b| b.rim_part_along(j.a.panel, j.a.origin, j.a.dir, band)) {
+                let middle = if let JointKind::Bend(bend) = &j.kind { bend.length * 0.5 } else { 0.0 };
+                let (on, edge) = match before.and_then(|b| b.rim_part_along(j.a.panel, j.a.origin, j.a.dir, band, middle)) {
                     Some(rim @ SheetPart::Rim { edge: RimEdge::Converted { .. }, .. }) => (None, Some(rim)),
                     on => (on, None),
                 };

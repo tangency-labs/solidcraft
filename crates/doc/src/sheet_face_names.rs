@@ -678,7 +678,9 @@ impl SurfaceSheet {
     /// [`rim_edges`] tells it, read from the panel itself (no lay-out). None where no such edge
     /// is, or nothing says what made it. Where only the body the sheet was converted from does (the
     /// rim is on one edge of it and nothing cut it since), by that edge ([`RimEdge::Converted`]).
-    pub(crate) fn rim_part_along(&self, panel: usize, origin: Vec2, dir: Vec2, band: f64) -> Option<SheetPart> {
+    /// Of several edges in one line, the first in the outline; where a tab made one of them (see
+    /// [`RimEdge::Tab`]), the one the bend stands on, whose middle is `middle` along the line.
+    pub(crate) fn rim_part_along(&self, panel: usize, origin: Vec2, dir: Vec2, band: f64, middle: f64) -> Option<SheetPart> {
         let r = root(&self.sheet, &self.recipes, panel);
         let key = self.sheet.panels.get(r)?.name.clone();
         let small = (self.thickness * 1e-3).max(1e-6);
@@ -695,10 +697,21 @@ impl SurfaceSheet {
             })
             .collect();
         let off = |p: Vec2| (p - origin).cross(dir);
-        let &(at, (a, b)) = outline
-            .iter()
-            .filter(|(_, (a, b))| (off(*a) - off(*b)).abs() <= small && off(*a).abs() <= band + small)
-            .min_by(|(_, x), (_, y)| off(x.0).abs().total_cmp(&off(y.0).abs()))?;
+        let near = || outline.iter().filter(|(_, (a, b))| (off(*a) - off(*b)).abs() <= small && off(*a).abs() <= band + small);
+        let first = near().min_by(|(_, x), (_, y)| off(x.0).abs().total_cmp(&off(y.0).abs()))?;
+        let of_tab = |a: Vec2, b: Vec2| tab_edge(&self.holes, &key, [a, (a + b) * 0.5, b], self.thickness * 1e-3).map(|(edge, _)| edge);
+        let in_line = || near().filter(|(_, (a, _))| (off(*a) - off(first.1.0)).abs() <= small);
+        let picked = if in_line().any(|(_, (a, b))| of_tab(*a, *b).is_some()) {
+            let along = |p: Vec2| (p - origin).dot(dir);
+            let past = |(a, b): (Vec2, Vec2)| {
+                let (s0, s1) = (along(a).min(along(b)), along(a).max(along(b)));
+                (s0 - middle).max(middle - s1).max(0.0)
+            };
+            in_line().min_by(|(_, x), (_, y)| past(*x).total_cmp(&past(*y))).unwrap_or(first)
+        } else {
+            first
+        };
+        let &(at, (a, b)) = picked;
         let made = match bend_making(&self.sheet, r).or_else(|| contour_bend(&self.sheet, &self.recipes, r)) {
             None => sketch_line(&self.sheet, &self.sketch_curves, r, a, b),
             Some((an, span)) => {
@@ -706,10 +719,9 @@ impl SurfaceSheet {
                 edge_of_bend(&self.sheet, &outline, an, span, a, b)
             }
         };
-        let tab = || tab_edge(&self.holes, &key, [a, (a + b) * 0.5, b], self.thickness * 1e-3).map(|(edge, _)| edge);
         let made = match made {
             Some(RimEdge::Sketch { .. }) => made,
-            _ => tab().or(made),
+            _ => of_tab(a, b).or(made),
         };
         let edge = match made {
             Some(edge) => edge,
