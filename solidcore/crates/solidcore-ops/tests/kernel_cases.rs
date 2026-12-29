@@ -699,6 +699,7 @@ fn call_with_copy(
             let measure = match p["measure"].as_str() {
                 None => Measure::AllAlong,
                 Some("middle") => Measure::AtMiddle,
+                Some("target") => Measure::ToTarget,
                 Some(m) => {
                     return Err(Stop::Unsupported(format!(
                         "extend_sheet: measure {m} not ported"
@@ -1015,6 +1016,7 @@ fn call_with_copy(
             let options = LoftOptions {
                 homogeneous_spacing: p["homogeneous_spacing"].as_bool().unwrap_or(false),
                 align_circle_seams: p["align_circle_seams"].as_bool().unwrap_or(true),
+                turns_matched: p["turns_matched"].as_bool().unwrap_or(false),
                 ..LoftOptions::default()
             };
             made(loft_with(&sections, degree, cap, options))
