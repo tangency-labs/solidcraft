@@ -1037,6 +1037,36 @@ pub fn extended_to_meet(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, 
     }
 }
 
+/// `sheet` (`drawn` before it was first extended) extended to `other` at each further end by which it
+/// would come down on it, one at a time, for a sheet of several faces, which cuts only where it
+/// reaches (`solidcraft_kernel_solidcore::further_ends`): one step of a trim of several surfaces.
+/// Solidcore's always, as [`extended_to_meet`]'s.
+///
+/// # Errors
+/// The kernel's, where it can't tell how the surfaces meet.
+pub fn further_ends(sheet: &Body, drawn: &Body, other: &Body) -> Result<Vec<Body>> {
+    crate::result_versions::mark(OpKind::Split);
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::further_ends(sheet, drawn, other)),
+    }
+}
+
+/// Two surfaces of a trim of several, each given as what the cuts kept of it, the surface that was
+/// cut and the surface as drawn; each part extended at an end of its own by which it stops short of
+/// the other (`solidcraft_kernel_solidcore::kept_ends_to_meet`): `None` for one that needs no
+/// extending, or can't be extended, which is told with why. Where the `bool` is set, the surface as
+/// drawn is extended there instead, for all the cuts to be made in it. The histories are over the
+/// part, or the surface as drawn. Solidcore's always, as [`extended_to_meet`]'s.
+///
+/// # Errors
+/// The kernel's, where it can't tell how the surfaces meet.
+pub fn kept_ends_to_meet(a: [&Body; 3], b: [&Body; 3]) -> Result<([Option<(Body, bool)>; 2], Vec<FurtherSide>)> {
+    crate::result_versions::mark(OpKind::Split);
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::kept_ends_to_meet(a, b)),
+    }
+}
+
 /// [`mutual_trim`] made by the kernel the route asks for splits, when it holds both surfaces or
 /// imports the other, each result adopted over its own surface; `None` when no kernel is asked,
 /// or it does not take it (solidcore trims them then). One that may extend a surface is solidcore's,
@@ -1266,12 +1296,21 @@ pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
 /// every section on to the apex; `joins` (empty for none) say which segments go on with the drawn
 /// curve of the one before, as a joined loft's, so each drawn curve is one wall. With guide
 /// `rails` (polylines through every section on to the apex) the walls follow them, `fit` as
-/// [`loft_to_point_with_rails`] takes it.
+/// [`loft_to_point_with_rails`] takes it. `point_first`: the point was picked first and the
+/// sections run last picked first, so that a rail that misses a section names it by its number as
+/// picked (#36713).
 ///
 /// # Errors
 /// As [`loft`] and [`loft_to_point`]: sections it cannot pair, an apex on the first section's
 /// plane, sections and the apex not apart from one another, and rails that miss a section.
-pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
+pub fn loft_sections_to_point(
+    sections: &[(Plane, Loop2)],
+    joins: &[bool],
+    apex: Vec3,
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    point_first: bool,
+) -> Result<Body> {
     let op = OpKind::Loft;
     // Marked whoever makes it: a held kernel's loft is of the family too, so a saved design
     // records it and a later change of the family's results reaches it (#34991 review).
@@ -1282,9 +1321,9 @@ pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex:
         return made.and_then(adopt::made_from_nothing);
     }
     match which(op) {
-        Which::Solidcore => {
-            crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::loft_sections_to_point(sections, joins, apex, rails, fit))
-        }
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || {
+            solidcraft_kernel_solidcore::loft_sections_to_point(sections, joins, apex, rails, fit, point_first)
+        }),
     }
 }
 
