@@ -3725,6 +3725,7 @@ fn kept_cells<'a>(
             cells.push((cut_through(keep)?, keep));
         }
     }
+    let tools = tools.into_iter().map(|(_, tool, tool_picks)| (tool, tool_picks)).collect();
     Ok(KeptCells { drawn, shown, tools, cells })
 }
 
