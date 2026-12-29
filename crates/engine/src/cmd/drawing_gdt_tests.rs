@@ -4020,6 +4020,73 @@ fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_re
     assert!(refused(&mut s, "file.export_step", json!({"path": plain.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true or false"));
 }
 
+/// #43288: removing the right half of a slotted top must not move its PMI onto the left half.
+#[test]
+fn step_export_with_pmi_keeps_a_removed_faces_datum_off_the_surviving_face() {
+    let mut s = model_fixture();
+    let cut = |x: u32, length: u32| json!({"corner": [x, -1, 20], "length": length, "width": 42, "height": 11, "operation": "cut"});
+    run(&mut s, "solid.box", cut(30, 10));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [60.0, 20.0, 30.0]);
+    let [left, right] = [15, 60].map(|x| tolerance_on(&mut s, plane, json!({"face": [x, 20, 30]}), "flatness", 0.1, &[]));
+    let front = tolerance_on(&mut s, plane, json!({"face": [5, 0, 5]}), "perpendicularity", 0.1, &["A"]);
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-split-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let check = |s: &mut Session, file: &str, removed: bool| {
+        let path = dir.join(file);
+        let reply = run(s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+        let report = &reply["pmi"];
+        let text = std::fs::read_to_string(path).unwrap();
+        let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(|(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let target = |aspect: u64| {
+            let faces: Vec<_> = named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+                .into_iter()
+                .filter(|(_, u)| u.params()[2].as_ref_id() == Some(aspect))
+                .map(|(_, u)| u.params()[4].as_ref_id().unwrap())
+                .collect();
+            assert_eq!(faces.len(), 1);
+            assert_eq!(ex.get(faces[0]).unwrap().name(), "ADVANCED_FACE");
+            faces[0]
+        };
+        let flat = named("FLATNESS_TOLERANCE");
+        let face = |id: u64| {
+            let label = id.to_string();
+            let (_, frame) = flat.iter().find(|(_, f)| f.params()[0].as_str() == Some(label.as_str())).unwrap();
+            target(frame.params()[3].as_ref_id().unwrap())
+        };
+        let left_face = face(left);
+        let datums = named("DATUM_FEATURE");
+        if removed {
+            assert_eq!(flat.len(), 1);
+            assert!(datums.is_empty());
+            assert!(named("PERPENDICULARITY_TOLERANCE").is_empty());
+            assert_eq!(report["datums"].as_u64(), Some(0));
+            assert_eq!(report["tolerances"].as_u64(), Some(1));
+            let skipped = report["not_written"].as_array().unwrap();
+            assert_eq!(skipped.len(), 3);
+            for (item, why) in
+                [("datum A".to_owned(), "exact history"), (format!("frame {right} on"), "exact history"), (format!("frame {front} on"), "datum A")]
+            {
+                assert!(skipped.iter().filter_map(Value::as_str).any(|line| line.contains(&item) && line.contains(why)), "{report}");
+            }
+        } else {
+            assert!(report.get("not_written").is_none(), "{report}");
+            assert_eq!(flat.len(), 2);
+            assert_eq!(datums.len(), 1);
+            assert_eq!(named("PERPENDICULARITY_TOLERANCE").len(), 1);
+            assert_ne!(left_face, face(right));
+            assert_eq!(target(datums[0].0), face(right));
+        }
+    };
+    check(&mut s, "before.step", false);
+    run(&mut s, "solid.box", cut(35, 46));
+    check(&mut s, "after.step", true);
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, "undo.step", false);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// #34415: a STEP export with PMI writes no notes (they are personal documentation, not PMI),
 /// and its reply says how many it left out, one `not_written` line, so a manufacturing
 /// instruction kept as a note is never dropped unseen. Before the fix the reply had no

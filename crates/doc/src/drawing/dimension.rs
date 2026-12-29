@@ -1374,6 +1374,16 @@ pub enum EdgePick {
     Index { body: String, index: usize },
 }
 
+impl EdgePick {
+    /// The point picked, in the design's frame.
+    fn point(&self) -> Option<Vec3> {
+        match self {
+            EdgePick::Point(p) => Some(*p),
+            EdgePick::Index { .. } => None,
+        }
+    }
+}
+
 /// How a command names a line for a virtual sharp intersection: a straight edge (or round edge
 /// seen edge-on) or the axis of a cylinder or cone face, each with its own occurrence path.
 #[derive(Clone, Debug, PartialEq)]
@@ -1417,7 +1427,7 @@ impl Document {
     pub fn edge_reference(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<ModelEdge> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
-        let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
+        let (body, origin_feature, mut names) = picker.names(body, &[(edge, pick.point())])?;
         Ok(ModelEdge { body, origin_feature, name: names.remove(0), path: path.to_vec() })
     }
 
@@ -1432,7 +1442,7 @@ impl Document {
         let half_circle = |arc: EdgeCircle| (arc.angle - std::f64::consts::PI).abs() <= 1e-6;
         let round = picker.state.bodies.get(body).and_then(|b| edge_circle(&b.body, edge)).is_some_and(half_circle);
         require(round, || format!("edge {edge} isn't a half circle, so the slot has no centre mark"))?;
-        let (body, origin_feature, names) = picker.names(body, &[edge, other])?;
+        let (body, origin_feature, names) = picker.names(body, &[(edge, pick.point()), (other, None)])?;
         let [name, other]: [String; 2] = names.try_into().map_err(|_| DocError::Invalid("the slot's two round ends have no names".into()))?;
         Ok((ModelEdge { body, origin_feature, name, path: path.to_vec() }, other))
     }
@@ -1463,7 +1473,7 @@ impl Document {
         let mut picker = Picker::new(self, model, path);
         let (body, face) = picker.face(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
-        let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
+        let name = picker.face_name(b, face, pick);
         let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
         Ok(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.to_vec() })
     }
@@ -1644,7 +1654,7 @@ impl Document {
     /// draws it: the test `radial` reads it by ([`Lookup::whole_arc`]), one for the engine and the
     /// drawing UI alike.
     fn round_in_view(&self, model: &Model, picker: &Picker<'_>, body: usize, edge: usize, path: &[u64], basis: &Plane) -> bool {
-        let Ok((name, feature, names)) = picker.names(body, &[edge]) else { return false };
+        let Ok((name, feature, names)) = picker.names(body, &[(edge, None)]) else { return false };
         names.into_iter().next().is_some_and(|name_of_edge| {
             let edge = ModelEdge { body: name, origin_feature: feature, name: name_of_edge, path: path.to_vec() };
             Lookup::new(self, model).whole_arc(&edge, basis).is_ok()
@@ -1665,7 +1675,7 @@ impl Document {
     fn extreme_of(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Result<BodyPoint> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge])?;
+        let (body, origin_feature, edges) = picker.names(body, &[(edge, pick.point())])?;
         Ok(BodyPoint {
             body,
             origin_feature,
@@ -2349,7 +2359,7 @@ impl Document {
                         "edge {edge} of `{body_name}` isn't straight or circular: give a straight edge or a cylinder or cone axis"
                     )));
                 }
-                let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
+                let (body, origin_feature, mut names) = picker.names(body, &[(edge, pick.point())])?;
                 let name = names.drain(..).next().ok_or_else(|| DocError::Invalid(format!("edge {edge} has no name")))?;
                 Ok(ModelLine::Edge(ModelEdge { body, origin_feature, name, path: path.clone() }))
             }
@@ -2364,7 +2374,7 @@ impl Document {
                         b.name
                     )));
                 }
-                let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
+                let name = picker.face_name(b, face, pick);
                 let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
                 Ok(ModelLine::Axis(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.clone() }))
             }
@@ -2433,7 +2443,7 @@ impl Document {
                     return Ok(crossing);
                 }
                 match picker.corner_among(*p, found)? {
-                    Some(corner) => corner,
+                    Some((body, edges)) => (body, edges.into_iter().map(|e| (e, Some(*p))).collect()),
                     // No corner of the model: on a section, where an edge crosses its cut.
                     None => {
                         let no_corner = format!("no corner at {}", at(&EdgePick::Point(*p)));
@@ -2453,7 +2463,7 @@ impl Document {
                 if edges.len() != 1 {
                     picker.meeting(body, &edges)?;
                 }
-                (body, edges)
+                (body, edges.into_iter().zip(picks.iter().map(EdgePick::point)).collect())
             }
             CornerPick::Centre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
@@ -2464,17 +2474,17 @@ impl Document {
                         return Err(refused);
                     }
                 }
-                (body, vec![edge])
+                (body, vec![(edge, pick.point())])
             }
             // Its edge is checked below, as the midpoint will be read.
             CornerPick::Midpoint(pick) => {
                 let (body, edge) = picker.edge(pick)?;
-                (body, vec![edge])
+                (body, vec![(edge, pick.point())])
             }
             CornerPick::SlotCentre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
                 let other = picker.other_slot_end(body, edge)?;
-                (body, vec![edge, other])
+                (body, vec![(edge, pick.point()), (other, None)])
             }
             CornerPick::Intersection { .. } => return Err(DocError::Invalid("unexpected intersection pick".into())),
             CornerPick::Extreme { .. } => return Err(DocError::Invalid(EXTREME_NEEDS_DIRECTION.into())),
@@ -2565,7 +2575,7 @@ impl Document {
     fn extreme_at(&self, model: &Model, at: Vec3, path: &[u64], drawn: impl Fn(&str) -> bool, along: Vec3) -> Option<ModelPoint> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge_drawn(&EdgePick::Point(at), drawn).ok()?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge]).ok()?;
+        let (body, origin_feature, edges) = picker.names(body, &[(edge, Some(at))]).ok()?;
         let mut lookup = Lookup::new(self, model);
         [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
             let point = BodyPoint {
@@ -2622,7 +2632,7 @@ impl Document {
                 return Err(DocError::Invalid(format!("{} is where {} edges cross the section's cut", at(&EdgePick::Point(p)), several.len())));
             }
         };
-        let (name, origin_feature, mut names) = picker.names(body, &[e])?;
+        let (name, origin_feature, mut names) = picker.names(body, &[(e, Some(p))])?;
         let edge = ModelEdge { body: name, origin_feature, name: names.remove(0), path: path.to_vec() };
         // It must be found again from its name, as the dimension will read it.
         let point = EdgeCrossing { edge, near: p };
@@ -5531,12 +5541,29 @@ impl<'a> Picker<'a> {
     }
 
     /// Body `body`'s `edges` as a reference names them: the body's name, the feature that made
-    /// it, and each edge's persistent name.
-    fn names(&self, body: usize, edges: &[usize]) -> Result<(String, u64, Vec<String>)> {
+    /// it, and each edge's persistent name: where the point it was picked at is given, by the
+    /// sketch line under it ([`crate::merged_side_names::named_by_line_at`]).
+    fn names(&self, body: usize, edges: &[(usize, Option<Vec3>)]) -> Result<(String, u64, Vec<String>)> {
         let b = self.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let named = BodyEdges::new(b);
-        let names = edges.iter().map(|e| named.name(*e).map(str::to_string).ok_or_else(|| DocError::Invalid(format!("edge {e} has no name"))));
+        let names = edges.iter().map(|(e, at)| {
+            let name = named.name(*e).ok_or_else(|| DocError::Invalid(format!("edge {e} has no name")))?;
+            Ok(at.and_then(|at| self.on_body(b, at)).map_or_else(|| name.into(), |p| crate::merged_side_names::named_by_line_at(b, name, p)))
+        });
         Ok((b.name.clone(), b.feature, names.collect::<Result<_>>()?))
+    }
+
+    /// The name of face `face` of `b`, which `pick` picks, as [`Picker::names`] names an edge.
+    fn face_name(&self, b: &ModelBody, face: usize, pick: &EdgePick) -> Option<String> {
+        match pick.point().and_then(|at| self.on_body(b, at)) {
+            Some(p) => b.picked_face_name(face, p),
+            None => face_names(b).get(face).filter(|n| !n.is_empty()).cloned(),
+        }
+    }
+
+    /// `at`, a point in the design's frame, in the own coordinates of `b`.
+    fn on_body(&self, b: &ModelBody, at: Vec3) -> Option<Vec3> {
+        Some(apply_point(&crate::mat_inverse(&self.doc.body_frame_at(b, self.path).ok()?)?, at))
     }
 }
 

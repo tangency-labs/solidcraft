@@ -1146,8 +1146,8 @@ pub struct SolveApp {
     verifying: Option<verify_job::Verifying>,
     /// A Thickness analysis measuring beside the window ([`thickness_job`]).
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
-    /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
-    drawing_job: Option<drawing_jobs::Drawing>,
+    /// The drawing views being drawn on workers (see [`drawing_jobs`]).
+    drawing_jobs: Vec<drawing_jobs::Drawing>,
     /// Check Drawing checking beside the window ([`drawing_check_job`]).
     drawing_check: Option<drawing_check_job::Checking>,
     /// A dropped check's worker, still running.
@@ -1598,6 +1598,10 @@ pub struct SolveApp {
     pub(crate) frame_watch: frame_watch::Watch,
     /// Materials created here, persisted by the host alongside other app-wide data.
     pub(crate) personal_materials: Vec<solidcraft_engine::doc::UserMaterial>,
+    /// Unknown top-level and `preferences` keys read from storage (from a newer version), kept so
+    /// rolling back to this version never deletes them (#33554).
+    pub(crate) unknown_top_prefs: std::collections::BTreeMap<String, Value>,
+    pub(crate) unknown_inner_prefs: std::collections::BTreeMap<String, Value>,
     /// The panel layout the last portable preferences were built from, and that result: the
     /// host's auto-save (eframe's 30 s `App::save`) otherwise decodes every retained command
     /// record again on the window thread, which took ~0.9 s on a large design.
@@ -1775,7 +1779,7 @@ impl SolveApp {
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
-            drawing_job: None,
+            drawing_jobs: Vec::new(),
             drawing_check: None,
             drawing_check_dropped: None,
             insert_read: None,
@@ -1931,6 +1935,8 @@ impl SolveApp {
             frame_ms: 0.0,
             frame_rate: frame_rate::FrameRate::default(),
             personal_materials: Vec::new(),
+            unknown_top_prefs: std::collections::BTreeMap::new(),
+            unknown_inner_prefs: std::collections::BTreeMap::new(),
             portable_prefs: std::sync::Mutex::new(None),
             operations: operations::Panel::default(),
             synthetic: Vec::new(),
@@ -2304,6 +2310,18 @@ impl SolveApp {
                 obj.insert(key, value);
             }
         }
+        // Restore retained unknown keys after `held_overlay`, which replaces `preferences` with a
+        // typed snapshot that would otherwise omit them (#33554).
+        if let Some(obj) = v.get_mut("preferences").and_then(Value::as_object_mut) {
+            for (key, value) in &self.unknown_inner_prefs {
+                obj.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        if let Some(obj) = v.as_object_mut() {
+            for (key, value) in &self.unknown_top_prefs {
+                obj.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
         // A Touchpad preset borrowed while the touchpad is in use is never saved (#22442),
         // nor through the overlay's snapshot taken while it was borrowed.
         if let Some(chosen) = touchpad_auto::saved_nav(self)
@@ -2468,6 +2486,46 @@ impl SolveApp {
         // pen's check starts from, not a change the user made here: a choice made in another tab
         // comes with its own `touchscreen_navigation_set_by_user`. A change after this is the user's.
         self.touch_nav_seen = Some(self.preferences.touchscreen_navigation);
+        // Retain keys this version does not recognize (for example from a newer release) so a
+        // rollback never deletes them when saving (#33554). Replaced wholesale so loading another
+        // tab's settings converges cleanly.
+        const MAX_UNKNOWN_PREFS: usize = 256;
+        self.unknown_top_prefs.clear();
+        self.unknown_inner_prefs.clear();
+        if let Some(src) = v.as_object() {
+            let known_top = serde_json::from_str::<Value>(&self.prefs_with_panel_layout(None)).ok();
+            let known_top_obj = known_top.as_ref().and_then(Value::as_object);
+            for (k, val) in src {
+                if self.unknown_top_prefs.len() >= MAX_UNKNOWN_PREFS {
+                    break;
+                }
+                if k == panel_runtime::PREFERENCES_KEY || k == "pick_bodies" || k == "theme_default" || k == "document_library" {
+                    continue;
+                }
+                if known_top_obj.is_some_and(|o| o.contains_key(k)) {
+                    continue;
+                }
+                self.unknown_top_prefs.insert(k.clone(), val.clone());
+            }
+            if let Some(inner) = src.get("preferences").and_then(Value::as_object) {
+                let known_inner = serde_json::to_value(prefs::Prefs::default()).ok();
+                let known_inner_obj = known_inner.as_ref().and_then(Value::as_object);
+                for (k, val) in inner {
+                    if self.unknown_inner_prefs.len() >= MAX_UNKNOWN_PREFS {
+                        break;
+                    }
+                    let key = k.as_str();
+                    let gone = prefs::RETIRED_PREFERENCES.contains(&key) || prefs::DROPPED_PREFERENCES.contains(&key);
+                    if gone || prefs::is_legacy_panel_field(k) {
+                        continue;
+                    }
+                    if known_inner_obj.is_some_and(|o| o.contains_key(k)) {
+                        continue;
+                    }
+                    self.unknown_inner_prefs.insert(k.clone(), val.clone());
+                }
+            }
+        }
     }
 
     /// Keep approved plugin grants in the plugins folder's grant store, which the command line and
@@ -2900,6 +2958,7 @@ impl SolveApp {
                     | "form.surface"
                     | "form.pipe"
                     | "form.extrude"
+                    | "form.revolve"
                     | "form.blend.import"
                     | "form.edit_face"
             ) {
@@ -2965,6 +3024,14 @@ impl SolveApp {
                         use i18n::LocaleNames as _;
                         let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
                         self.set_status(language.diagnostic(w).to_string(), false);
+                    }
+                }
+                // A joint that can't move its parts (both in one import that is still locked), or that
+                // moved one to a limit, says so (#40329). One that doesn't hold says why below, as an
+                // error (`joint_conflict_status`), so its reason isn't given twice.
+                "joint.create" | "joint.as_built" if joint_conflict(v).is_none() => {
+                    for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(w.to_string(), false);
                     }
                 }
                 // A linked design that couldn't be read keeps its bodies without history, the joints
@@ -4630,7 +4697,7 @@ impl SolveApp {
         {
             self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
         }
-        if matches!(id, "form.pipe" | "form.extrude" | "form.surface") {
+        if matches!(id, "form.pipe" | "form.extrude" | "form.revolve" | "form.surface") {
             forms_prototype::start_source(self, id);
             return;
         }
@@ -4886,7 +4953,7 @@ impl SolveApp {
 
     /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
-        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.surface")
+        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
             || tools::Tool::for_command(id).is_some()
             || dialogs::Dialog::for_command(self, id).is_some()
     }
@@ -5519,6 +5586,7 @@ impl SolveApp {
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
         v.extend(sketch_text::highlighted(self));
+        v.extend(sketch_tools::highlighted(self));
         v.extend(sketch_text_move::highlighted(self));
         // Redefine Sketch Plane lights the face or plane the sketch is on now (#30297).
         v.extend(sketch_attachment_ui::highlighted(self));
@@ -6870,6 +6938,9 @@ impl SolveApp {
             self.drop_paths(&dropped);
         }
         let watch = self.design_watch;
+        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+            tool_form::adapter::expire_pending(ctx);
+        }
         control::publish_design(self, watch);
         // The end of the logic (requests followed, updates, the design published) is a step of
         // its own: a pass of logic alone ends here, and a frame held there is placed.
@@ -7281,6 +7352,7 @@ impl SolveApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
         let watch = self.design_watch;
+        tool_form::adapter::finish_paint(ui.ctx());
         control::publish_design(self, watch);
         // Last, over everything drawn: a plugin's tint over the panels, then its pass for the frame.
         #[cfg(not(target_arch = "wasm32"))]
@@ -8182,18 +8254,20 @@ fn unground_joint_status(app: &mut SolveApp, language: solidcraft_ui_text::Local
     }
 }
 
+/// The joint a command's reply `v` is about, with its conflict, when it doesn't hold.
+fn joint_conflict(v: &Value) -> Option<(u64, &Value)> {
+    let id = v.get("joint").and_then(Value::as_u64)?;
+    let conflicts = v.get("conflicts").and_then(Value::as_array)?;
+    conflicts.iter().find(|c| c.get("joint").and_then(Value::as_u64) == Some(id)).map(|c| (id, c))
+}
+
 /// A joint just made or changed that doesn't hold says why in Messages, as an error: the joint
 /// is kept, but nothing moved (#12867). Between two grounded parts, or a grounded part and the
 /// root, it says so, and how to let it place one; any other conflict gives the solver's reason.
 fn joint_conflict_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: &Value) {
     use i18n::LocaleNames;
 
-    let Some(id) = v.get("joint").and_then(Value::as_u64) else { return };
-    let Some(conflict) =
-        v.get("conflicts").and_then(Value::as_array).into_iter().flatten().find(|c| c.get("joint").and_then(Value::as_u64) == Some(id))
-    else {
-        return;
-    };
+    let Some((id, conflict)) = joint_conflict(v) else { return };
     let doc = &app.session.doc;
     let Some(joint) = doc.assembly.joints.iter().find(|j| j.id == id) else { return };
     let grounded = |o: u64| doc.occurrences.iter().find(|x| x.id == o && x.grounded).map(|x| language.given_name(&x.name));

@@ -1,0 +1,1 @@
+blend: a round only just too large for a wall ends on the wall's top edge, not beside it (#41435)

@@ -376,17 +376,65 @@ pub(crate) fn restore_draft(mut session: Session, draft: Option<&[u8]>) -> Resul
     Ok(session)
 }
 
+fn is_entry(dir: &Path, id: &str) -> bool {
+    valid_id(id) && read_entry(&file(dir, id, "json")).is_some_and(|e| e.id == id) && design_file(dir, id).is_file()
+}
+
 /// Delete an entry. Only a real one: `<id>.json` must describe entry `id` and its design must
 /// be there, so a folder and id that merely name someone's `part.sc` delete nothing.
 pub fn remove(dir: &Path, id: &str) -> Result<()> {
-    let is_entry = valid_id(id) && read_entry(&file(dir, id, "json")).is_some_and(|e| e.id == id) && design_file(dir, id).is_file();
-    if !is_entry {
+    if !is_entry(dir, id) {
         return Err(EngineError::Other(format!("no recovered design `{id}`")));
     }
     for ext in ["json", "lock", DRAWINGS_EXT].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
         let _ = fs::remove_file(file(dir, id, ext));
     }
     Ok(())
+}
+
+/// The file of the entry `id` that is still there, after [`remove`]: a locked one stays.
+pub fn left_of(dir: &Path, id: &str) -> Option<PathBuf> {
+    [design_file(dir, id), file(dir, id, "json")].into_iter().find(|path| valid_id(id) && path.is_file())
+}
+
+/// A recovery copy to delete, as it was when the design in it was opened or its deletion asked for.
+#[derive(Clone, Debug)]
+pub(crate) struct Discard {
+    dir: PathBuf,
+    id: String,
+    written: Vec<Option<(u64, std::time::SystemTime)>>,
+}
+
+impl Discard {
+    /// The entry `id` in `dir` as it is now. As in [`remove`], only a real one.
+    pub fn of(dir: &Path, id: &str) -> Result<Self> {
+        if !is_entry(dir, id) {
+            return Err(EngineError::Other(format!("no recovered design `{id}`")));
+        }
+        Ok(Self { dir: dir.to_path_buf(), id: id.to_string(), written: Self::written(dir, id) })
+    }
+
+    fn written(dir: &Path, id: &str) -> Vec<Option<(u64, std::time::SystemTime)>> {
+        let read = |path: PathBuf| fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+        vec![read(file(dir, id, "json")), read(design_file(dir, id))]
+    }
+
+    pub fn remove(&self) -> Result<()> {
+        remove(&self.dir, &self.id)
+    }
+
+    /// Delete the copy, unless it holds other work by now. Says so when it is still there after.
+    pub fn run(&self) -> Option<String> {
+        if !is_entry(&self.dir, &self.id) {
+            return None;
+        }
+        let path = design_file(&self.dir, &self.id);
+        if self.written != Self::written(&self.dir, &self.id) {
+            return Some(format!("the recovery copy {} was written again since and is kept", path.display()));
+        }
+        let _ = self.remove();
+        left_of(&self.dir, &self.id).map(|path| format!("the recovery copy {} could not be deleted", path.display()))
+    }
 }
 
 /// One run of the app, as a crash restart names it (`apps/solidcraft/src/watchdog.rs`): its
@@ -1538,6 +1586,251 @@ mod tests {
         assert!(t.execute("doc.recover", &json!({"dir": d.to_string_lossy(), "id": "part", "discard": true})).is_err());
         assert!(part.exists());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A recovery folder with `count` copies: the first of a design with one box, the next with two.
+    fn copies(tag: &str, count: usize) -> (PathBuf, Vec<String>) {
+        let d = dir(tag);
+        let mut ids = Vec::new();
+        for n in 1..=count {
+            let mut s = Session::default();
+            for _ in 0..n {
+                s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+            }
+            let mut a = Autosaver::new(&d, Duration::from_secs(3600)).unwrap();
+            assert!(a.save(&s).unwrap());
+            ids.push(a.id.clone());
+        }
+        (d, ids)
+    }
+
+    fn left(d: &Path) -> Vec<String> {
+        let mut ids: Vec<String> = orphans(d).into_iter().map(|e| e.id).collect();
+        ids.sort();
+        ids
+    }
+
+    fn sorted(ids: &[String]) -> Vec<String> {
+        let mut ids = ids.to_vec();
+        ids.sort();
+        ids
+    }
+
+    fn hold(s: &mut Session) -> serde_json::Value {
+        s.execute("edit.checkpoint", &json!({"internal": true, "held": true})).unwrap()["checkpoint"].clone()
+    }
+
+    fn forget(s: &mut Session, id: &serde_json::Value) -> serde_json::Value {
+        s.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true})).unwrap()
+    }
+
+    fn go_back(s: &mut Session, id: &serde_json::Value) {
+        s.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).unwrap();
+    }
+
+    fn recover_discarding(s: &mut Session, d: &Path, id: &str) {
+        s.execute("doc.recover", &json!({"dir": d, "id": id, "discard": true})).unwrap();
+    }
+
+    /// #43621: in batches inside each other the copy goes with the outermost one that stands, and stays
+    /// when that goes back, however the inner one ended.
+    #[test]
+    fn a_discarded_copy_goes_only_when_the_outermost_batch_stands() {
+        for (inner_stands, outer_stands) in [(true, true), (true, false), (false, true), (false, false)] {
+            // A checkpoint a step took itself, which outlives the batch, changes nothing.
+            for own in [false, true] {
+                let (d, ids) = copies("nested", 1);
+                let mut s = Session::default();
+                let outer = hold(&mut s);
+                let inner = hold(&mut s);
+                if own {
+                    s.checkpoint();
+                }
+                recover_discarding(&mut s, &d, &ids[0]);
+                assert_eq!(left(&d), ids, "while they run");
+                if inner_stands {
+                    forget(&mut s, &inner);
+                } else {
+                    go_back(&mut s, &inner);
+                }
+                assert_eq!(left(&d), ids, "the outer one still runs");
+                if outer_stands {
+                    let reply = forget(&mut s, &outer);
+                    assert!(reply.get("recovery_kept").is_none(), "{reply}");
+                } else {
+                    go_back(&mut s, &outer);
+                }
+                let gone = inner_stands && outer_stands;
+                assert_eq!((left(&d).is_empty(), s.doc.features.len()), (gone, usize::from(gone)), "{inner_stands} {outer_stands} {own}");
+                let _ = fs::remove_dir_all(&d);
+            }
+        }
+    }
+
+    /// #43621: two copies recovered in one batch are both deleted or both kept; going back to a
+    /// checkpoint between them keeps the second only.
+    #[test]
+    fn two_copies_discarded_in_one_batch_go_or_stay_together() {
+        for how in ["stands", "goes back", "goes back between"] {
+            let (d, ids) = copies("two", 2);
+            let mut s = Session::default();
+            let held = hold(&mut s);
+            recover_discarding(&mut s, &d, &ids[0]);
+            let between = json!(s.checkpoint());
+            recover_discarding(&mut s, &d, &ids[1]);
+            assert_eq!(left(&d), sorted(&ids), "{how}");
+            match how {
+                "stands" => {
+                    forget(&mut s, &held);
+                    assert!(left(&d).is_empty());
+                }
+                "goes back" => {
+                    go_back(&mut s, &held);
+                    assert_eq!(left(&d), sorted(&ids));
+                }
+                _ => {
+                    go_back(&mut s, &between);
+                    forget(&mut s, &held);
+                    assert_eq!((left(&d), s.doc.features.len()), (vec![ids[1].clone()], 1));
+                }
+            }
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    /// #43621: work written to the same copy while the batch runs is not what was recovered: it stays,
+    /// and the reply says so with its path.
+    #[test]
+    fn a_copy_written_again_during_the_batch_stays() {
+        let (d, ids) = copies("rewritten", 1);
+        let mut s = Session::default();
+        let held = hold(&mut s);
+        recover_discarding(&mut s, &d, &ids[0]);
+        let mut newer = Session::default();
+        for _ in 0..3 {
+            newer.execute("solid.box", &json!({"length": 20, "width": 10, "height": 10, "operation": "new"})).unwrap();
+        }
+        let path = design_file(&d, &ids[0]);
+        fs::write(&path, solidcraft_io::write_design(&newer.doc).unwrap()).unwrap();
+        let kept = forget(&mut s, &held)["recovery_kept"].to_string();
+        assert!(kept.contains("written again") && kept.contains(&ids[0]), "{kept}");
+        assert_eq!(load(&d, &ids[0]).unwrap().0.features.len(), 3);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #43621: a copy that cannot be deleted when the batch stands is named with its path.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_cannot_be_deleted_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, ids) = copies("locked", 1);
+        let mut s = Session::default();
+        let held = hold(&mut s);
+        recover_discarding(&mut s, &d, &ids[0]);
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o555)).unwrap();
+        // (An administrator may delete there all the same.)
+        let refused = fs::write(d.join("probe"), "x").is_err();
+        let reply = forget(&mut s, &held);
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        let kept = reply["recovery_kept"].to_string();
+        assert_eq!(refused, kept.contains("could not be deleted") && kept.contains(&ids[0]), "{reply}");
+        assert_eq!(left(&d).len(), usize::from(refused));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #43621: going back over an unsaved design brings its own work back, still unsaved, and keeps the copy.
+    #[test]
+    fn going_back_over_an_unsaved_design_keeps_its_work_and_the_copy() {
+        let (d, ids) = copies("unsaved", 1);
+        let mut s = Session::default();
+        for _ in 0..2 {
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+        }
+        let before = (s.document_id.clone(), s.doc.features.len());
+        let held = hold(&mut s);
+        recover_discarding(&mut s, &d, &ids[0]);
+        assert_ne!(s.document_id, before.0);
+        go_back(&mut s, &held);
+        assert_eq!((s.document_id.clone(), s.doc.features.len()), before);
+        assert!(s.is_dirty());
+        assert_eq!(left(&d), ids);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #43621: an app that ends while the batch runs offers the copy again at its next start.
+    #[test]
+    fn an_app_that_ends_during_the_batch_leaves_the_copy() {
+        let (d, ids) = copies("ended", 1);
+        let mut s = Session::default();
+        hold(&mut s);
+        recover_discarding(&mut s, &d, &ids[0]);
+        drop(s);
+        assert_eq!(left(&d), ids);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #43621: `doc.recovery_discard` in a batch waits for it too, and its reply does not call the
+    /// copies deleted; on its own it deletes at once.
+    #[test]
+    fn recovery_discard_in_a_batch_waits_until_it_stands() {
+        for all in [false, true] {
+            for stands in [false, true] {
+                let (d, ids) = copies("discard-batch", 1);
+                let mut s = Session::default();
+                let held = hold(&mut s);
+                let params = if all { json!({"dir": d, "all": true}) } else { json!({"dir": d, "id": ids[0]}) };
+                let reply = s.execute("doc.recovery_discard", &params).unwrap();
+                assert_eq!((&reply["discarded"], &reply["after_batch"]), (&json!([]), &json!(ids)), "{reply}");
+                assert_eq!(left(&d), ids);
+                if stands {
+                    forget(&mut s, &held);
+                } else {
+                    go_back(&mut s, &held);
+                }
+                assert_eq!(left(&d).is_empty(), stands, "all {all}");
+                if !stands {
+                    let reply = s.execute("doc.recovery_discard", &params).unwrap();
+                    assert_eq!(reply["discarded"], json!(ids), "{reply}");
+                    assert!(reply.get("after_batch").is_none() && left(&d).is_empty(), "{reply}");
+                }
+                let _ = fs::remove_dir_all(&d);
+            }
+        }
+    }
+
+    /// #43621: a client that may only read the recovery folder lists and opens copies there but deletes
+    /// none, and is refused before anything is opened. One that may write there discards as before.
+    #[test]
+    fn discarding_a_copy_needs_a_folder_that_may_be_written() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+        let (d, ids) = copies("write-scope", 1);
+        let writable = PathScope::new([d.clone()]);
+        let read_only = writable.clone().with_read_only([d.clone()]);
+        let recover = json!({"dir": d, "id": ids[0]});
+        let mut recover_discard = recover.clone();
+        recover_discard["discard"] = json!(true);
+        let calls =
+            [("doc.recovery_discard", recover.clone()), ("doc.recovery_discard", json!({"dir": d, "all": true})), ("doc.recover", recover_discard)];
+        let mut s = Session::default();
+        let before = s.document_id.clone();
+        for (command, params) in &calls {
+            let refused = scoped(Some(read_only.clone()), || s.execute(command, params));
+            assert!(refused.is_err(), "{command} {params}");
+            assert_eq!((&s.document_id, s.doc.features.len()), (&before, 0), "{command}: nothing opened");
+            assert_eq!(left(&d), ids, "{command} {params}");
+        }
+        let listed = scoped(Some(read_only.clone()), || s.execute("doc.recovery_list", &json!({"dir": d}))).unwrap();
+        assert!(listed.to_string().contains(&ids[0]), "{listed}");
+        scoped(Some(read_only), || s.execute("doc.recover", &recover)).unwrap();
+        assert_eq!((s.doc.features.len(), left(&d)), (1, ids));
+        let _ = fs::remove_dir_all(&d);
+        for (command, _) in &calls {
+            let (d, ids) = copies("write-scope-allowed", 1);
+            let params = if *command == "doc.recover" { json!({"dir": d, "id": ids[0], "discard": true}) } else { json!({"dir": d, "id": ids[0]}) };
+            scoped(Some(PathScope::new([d.clone()])), || Session::default().execute(command, &params)).unwrap();
+            assert!(left(&d).is_empty(), "{command}");
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 
     #[test]
