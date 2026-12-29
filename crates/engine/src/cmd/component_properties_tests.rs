@@ -1301,6 +1301,148 @@ fn a_body_given_a_mass_weighs_it() {
     close(&run(&mut s, "component.properties", json!({"component": component}))["total"]["mass_g"], m0);
 }
 
+/// A magnet's or a wood's own directions in the design `s`, as `inspect.measure` gives them.
+fn directions(s: &mut Session, body: &str) -> [Option<[f64; 3]>; 3] {
+    let row = run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0].clone();
+    ["1", "2", "3"].map(|axis| row["material_axes"].get(axis).map(|v| serde_json::from_value::<[f64; 3]>(v.clone()).unwrap()))
+}
+
+#[track_caller]
+fn lies(s: &mut Session, body: &str, want: [Option<[f64; 3]>; 3]) {
+    let got = directions(s, body);
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+    let same = got.iter().zip(want).all(|(a, b)| match (a, b) {
+        (Some(a), Some(b)) => near(*a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    });
+    assert!(same, "{body}: {got:?}, not {want:?}");
+}
+
+const X: Option<[f64; 3]> = Some([1.0, 0.0, 0.0]);
+const Y: Option<[f64; 3]> = Some([0.0, 1.0, 0.0]);
+const Z: Option<[f64; 3]> = Some([0.0, 0.0, 1.0]);
+const UNSAID: [Option<[f64; 3]>; 3] = [None; 3];
+
+/// `material.assign` says which way the material's own axes lie in each body (#26492): two magnets
+/// of one card along X and Z, each with its own directions, saved with the design.
+#[test]
+fn a_material_lies_in_each_body_as_it_is_told() {
+    let mut s = Session::default();
+    run(&mut s, "material.create", json!({"name": "NdFeB", "density_g_cm3": 7.5}));
+    let (_, _, a) = box_at(&mut s, "Along X", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (_, _, b) = box_at(&mut s, "Along Z", 50.0);
+    let one = run(&mut s, "material.assign", json!({"bodies": [a], "material": "NdFeB", "axes": {"3": [2, 0, 0]}}));
+    assert_eq!(one, json!({"bodies": [a], "material": "NdFeB", "axes": {"3": [1.0, 0.0, 0.0]}}));
+    let two = run(&mut s, "material.assign", json!({"bodies": [b], "material": "NdFeB", "axes": {"3": [0, 0, 1], "1": [1, 0, 0]}}));
+    assert_eq!(two["axes"], json!({"1": [1.0, 0.0, 0.0], "2": [0.0, 1.0, 0.0], "3": [0.0, 0.0, 1.0]}), "right-handed");
+    lies(&mut s, &a, [None, None, X]);
+    lies(&mut s, &b, [X, Y, Z]);
+
+    // Refused, with nothing changed.
+    let before = s.doc.to_json();
+    for (axes, why) in [
+        (json!({"4": [0, 0, 1]}), "1, 2 and 3"),
+        (json!({"3": [0, 0, 0]}), "length"),
+        (json!({"3": [0, 1]}), "direction"),
+        (json!({"3": "z"}), "direction"),
+        (json!({"3": [0, null, 1]}), "direction"),
+        (json!([0, 0, 1]), "axis number"),
+        (json!({"1": [1, 0, 0], "3": [1, 0, 1]}), "right angles"),
+        (json!({"1": [1, 0, 0], "2": [0, 1, 0], "3": [0, 1, 1]}), "right angles"),
+    ] {
+        let error = s.execute("material.assign", &json!({"bodies": [a], "material": "NdFeB", "axes": axes})).unwrap_err().to_string();
+        assert!(error.contains(why), "{axes}: {error}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+
+    // Saved with the design, and they follow the names of the body and of the material.
+    let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.material_axes, s.doc.material_axes);
+    run(&mut s, "body.rename", json!({"body": a, "name": "Magnet"}));
+    run(&mut s, "material.edit", json!({"material": "NdFeB", "name": "NdFeB N42"}));
+    lies(&mut s, "Magnet", [None, None, X]);
+
+    // Kept while the material is, gone with it, and taken away with null.
+    run(&mut s, "material.assign", json!({"bodies": ["Magnet", b], "material": "NdFeB N42"}));
+    lies(&mut s, "Magnet", [None, None, X]);
+    run(&mut s, "material.assign", json!({"bodies": ["Magnet"], "material": "Aluminum"}));
+    lies(&mut s, "Magnet", UNSAID);
+    run(&mut s, "edit.undo", json!({}));
+    lies(&mut s, "Magnet", [None, None, X]);
+    run(&mut s, "material.assign", json!({"bodies": ["Magnet"], "material": "Aluminum"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Magnet"], "material": "NdFeB N42"}));
+    lies(&mut s, "Magnet", UNSAID);
+    run(&mut s, "material.assign", json!({"bodies": [b], "material": "NdFeB N42", "axes": null}));
+    lies(&mut s, &b, UNSAID);
+    assert!(s.doc.material_axes.is_empty());
+}
+
+/// The directions turn with the body: moved in the timeline, placed turned, moved to another
+/// component, copied as a part, cut in two and with its history removed.
+#[test]
+fn a_materials_directions_turn_with_the_body() {
+    let mut s = Session::default();
+    let (part, occurrence, body) = box_at(&mut s, "Grip", 0.0);
+    // Along X; the grain across the height.
+    run(&mut s, "material.assign", json!({"bodies": [body], "material": "Steel", "axes": {"1": [1, 0, 0], "3": [0, 0, 1]}}));
+    run(&mut s, "solid.move", json!({"bodies": [body], "axis": [0, 0, 1], "angle": "90 deg"}));
+    let minus = |v: Option<[f64; 3]>| v.map(|v| v.map(|c| -c));
+    lies(&mut s, &body, [Y, minus(X), Z]);
+    run(&mut s, "body.remove_history", json!({"body": body}));
+    lies(&mut s, &body, [Y, minus(X), Z]);
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [1, 0, 0], "angle": "90 deg"}));
+    let placed = [Z, minus(X), minus(Y)];
+    lies(&mut s, &body, placed);
+
+    // Given again as it stands placed, it is the same.
+    let saved = s.doc.material_axes.clone();
+    run(&mut s, "material.assign", json!({"bodies": [body], "material": "Steel", "axes": {"1": [0, 0, 1], "2": [-1, 0, 0]}}));
+    lies(&mut s, &body, placed);
+    let turned = |axes: &std::collections::BTreeMap<String, solidcraft_doc::material_axes::BodyMaterialAxes>| axes[&body].first.unwrap();
+    assert!(turned(&saved).iter().zip(turned(&s.doc.material_axes)).all(|(a, b)| (a - b).abs() < 1e-9));
+
+    // A second placement has its own, and a separate copy of the part takes them along.
+    let copy = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}))["component"].as_u64().unwrap();
+    let state = s.model.state();
+    let copied = state.bodies.iter().find(|b| s.doc.model_body_component(b) == copy).unwrap().name.clone();
+    drop(state);
+    let own = s.doc.material_axes.get(&copied).cloned();
+    assert!(own.is_some(), "{:?}", s.doc.material_axes);
+
+    // Moved to another component it stays as it lies, and so does each piece of it.
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let home = run(&mut s, "component.create", json!({"name": "Home", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": home["occurrence"], "axis": [0, 1, 0], "angle": "30 deg"}));
+    run(&mut s, "component.move_bodies", json!({"bodies": [body], "component": home["component"]}));
+    lies(&mut s, &body, placed);
+    let split = run(&mut s, "solid.split_body", json!({"body": body, "plane": {"origin": [-5, 0, 5], "normal": [1, 0, 0]}}));
+    let piece = split["created_bodies"].as_array().unwrap().iter().filter_map(Value::as_str).find(|b| *b != body).unwrap().to_string();
+    lies(&mut s, &piece, placed);
+    lies(&mut s, &body, placed);
+}
+
+/// A copy saved without its history makes each body where it is now: its material lies as it did.
+#[test]
+fn a_materials_directions_stay_in_a_copy_without_history() {
+    let mut s = Session::default();
+    let (_, occurrence, body) = box_at(&mut s, "Grip", 0.0);
+    run(&mut s, "material.assign", json!({"bodies": [body], "material": "Brass", "axes": {"3": [1, 0, 0]}}));
+    run(&mut s, "solid.move", json!({"bodies": [body], "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [1, 0, 0], "angle": "90 deg"}));
+    lies(&mut s, &body, [None, None, Z]);
+    let (dir, _) = temp_design("axes-flat");
+    let path = dir.join("flat.sc");
+    for history in [true, false] {
+        run(&mut s, "file.package", json!({"path": path, "keep_history": history}));
+        let mut copy = Session::default();
+        run(&mut copy, "doc.open", json!({"path": path}));
+        lies(&mut copy, &body, [None, None, Z]);
+        std::fs::remove_file(&path).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The mirror image of a body weighs what the body is given, or nothing when it is left out.
 #[test]
 fn a_mirrored_copy_takes_the_mass_of_its_body() {

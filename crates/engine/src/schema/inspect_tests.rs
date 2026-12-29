@@ -407,7 +407,7 @@ fn inspect_schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
-    assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "entry", "material"]);
+    assert_keys(input_schema_for::<MaterialAssignParams>(), &["axes", "bodies", "entry", "material"]);
     assert_keys(input_schema_for::<SketchInspectParams>(), &["sketch"]);
     assert_keys(input_schema_for::<DocumentRevisionParams>(), &[]);
 }
@@ -429,6 +429,10 @@ fn strict_keeps_todays_errors_of_the_inspect_commands() {
         ("material.assign", json!({"material": "Steel"})),
         ("material.assign", json!({"bodies": ["Nope"], "material": "Steel"})),
         ("material.assign", json!({"bodies": ["Nope"], "material": "Unobtainium"})),
+        ("material.assign", json!({"bodies": ["A"], "material": "Steel", "axes": 3})),
+        ("material.assign", json!({"bodies": ["A"], "material": "Steel", "axes": [0, 0, 1]})),
+        ("material.assign", json!({"bodies": ["A"], "material": "Steel", "axes": {"z": [0, 0, 1]}})),
+        ("material.assign", json!({"bodies": ["A"], "material": "Steel", "axes": {"3": [0, 0, 0]}})),
         ("inspect.measure", json!({"bodies": 5})),
         ("inspect.measure", json!({"bodies": [5]})),
         ("inspect.measure", json!({"bodies": ["Nope"]})),
@@ -507,6 +511,8 @@ fn the_types_read_each_key_as_the_handler_does() {
     // material.assign.
     assert_eq!(issues("material.assign", json!({"bodies": ["A"], "material": "Steel"})), none);
     assert_eq!(issues("material.assign", json!({"bodies": "A", "material": " steel "})), none);
+    assert_eq!(issues("material.assign", json!({"bodies": ["A"], "material": "Steel", "axes": {"3": [0, 0, 1]}})), none);
+    assert_eq!(issues("material.assign", json!({"bodies": ["A"], "material": "Steel", "axes": null})), none);
     assert_eq!(issues("material.assign", json!({"material": "Steel"})), none);
     assert_eq!(issues("material.assign", json!({"bodies": [], "material": "Steel"})), none);
     assert_eq!(issues("material.assign", json!({"bodies": null})), none);
@@ -1167,6 +1173,9 @@ fn material_replies_match_their_schemas() {
     matches::<MaterialAssignResult>(id, &r, false);
     matches::<MaterialAssignResult>(id, &run(&mut s, id, json!({"bodies": ["Block", "Shaft"], "material": "Painted"})), false);
     matches::<MaterialAssignResult>(id, &run(&mut s, id, json!({"bodies": ["Block"], "material": "Steel"})), false);
+    let r = run(&mut s, id, json!({"bodies": ["Block"], "material": "Steel", "axes": {"1": [0, 1, 0], "2": [0, 0, 1]}}));
+    assert_eq!(r["axes"]["3"], json!([1.0, 0.0, 0.0]), "{r}");
+    matches::<MaterialAssignResult>(id, &r, false);
 
     let listed = run(&mut s, "material.list", json!({}));
     matches::<MaterialListResult>("material.list", &listed, false);

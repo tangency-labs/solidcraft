@@ -97,6 +97,7 @@ impl Document {
         self.triangle_edge_bodies.retain(|name| !gone.contains(name));
         self.massless_bodies.retain(|name| !gone.contains(name));
         self.body_masses.retain(|name, _| !gone.contains(name));
+        self.material_axes.retain(|name, _| !gone.contains(name));
         self.print_faces.retain(|name, _| !gone.contains(name));
         self.plastic.assigned.retain(|name, _| !gone.contains(name));
     }

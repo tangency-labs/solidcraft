@@ -165,6 +165,7 @@ pub(crate) fn body(doc: &Document, b: &ModelBody, tolerance: Tolerance, mass: bo
         mass,
         name: BodyName(b.name.clone()),
         material: assigned_material(doc, b).map(MaterialName),
+        material_axes: doc.material_directions(b).unwrap_or_default().map(|v| v.and_then(|v| Direction::new(v.into()))),
         closed: is_closed(&mesh.triangles),
         positions,
         faces,

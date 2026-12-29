@@ -1589,6 +1589,10 @@ pub struct MeasuredBody {
     pub measurement: BodyMeasurement,
     /// Its material's name.
     pub material: String,
+    /// Which way its material's own axes lie, in the coordinates its figures are in; absent when
+    /// none was given (`material.assign`'s `axes`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub material_axes: Option<MaterialAxes>,
     /// The material's density; only for a body with a volume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub density_g_cm3: Option<f64>,
@@ -1600,6 +1604,26 @@ pub struct MeasuredBody {
     /// shows them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sheet_metal: Option<bool>,
+}
+
+/// Directions of a material's own axes 1, 2 and 3 (a wood's longitudinal, radial and tangential),
+/// as unit vectors. One not known is absent: given one axis, the material may be turned about it.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct MaterialAxes {
+    #[serde(rename = "1", skip_serializing_if = "Option::is_none")]
+    pub first: Option<[f64; 3]>,
+    #[serde(rename = "2", skip_serializing_if = "Option::is_none")]
+    pub second: Option<[f64; 3]>,
+    #[serde(rename = "3", skip_serializing_if = "Option::is_none")]
+    pub third: Option<[f64; 3]>,
+}
+
+impl MaterialAxes {
+    /// `axes` for a reply; `None` when none is known.
+    pub fn of(axes: solidcraft_doc::material_axes::AxisDirections) -> Option<Self> {
+        let [first, second, third] = axes.map(|v| v.map(<[f64; 3]>::from));
+        (first.is_some() || second.is_some() || third.is_some()).then_some(Self { first, second, third })
+    }
 }
 
 /// The sum over the bodies measured.
@@ -1974,6 +1998,25 @@ pub struct MaterialAssignParams {
     /// One of SolidCraft's old built-in materials (Steel, ...) is named, not copied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
+    /// Which way the material's own axes lie in the bodies, by axis number: `{"3": [0, 0, 1]}` is
+    /// the third axis along Z. A card's figures given along `material123` are along 1, 2 and 3;
+    /// wood's longitudinal, radial and tangential are 1, 2 and 3 in that order. Each direction is
+    /// in world coordinates as the body stands now (the first placement of a component's body),
+    /// of any length. Give one, or two or three at right angles; of two the third follows,
+    /// right-handed. They turn with the body from then on, and end when it is given another material. Left out, a body that keeps
+    /// its material keeps them; `null` or `{}` takes them away. A body made as a copy of another
+    /// (a pattern, a mirror) starts with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "material_axes_schema")]
+    pub axes: Option<Value>,
+}
+
+fn material_axes_schema(_: &mut SchemaGenerator) -> Schema {
+    let direction = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
+    json_schema!({"anyOf": [
+        {"type": "object", "properties": {"1": direction, "2": direction, "3": direction}, "additionalProperties": false},
+        {"type": "null"}
+    ]})
 }
 
 fn material_bodies_schema(_: &mut SchemaGenerator) -> Schema {
@@ -1991,6 +2034,9 @@ pub struct MaterialAssignResult {
     pub bodies: Vec<String>,
     /// The material's name as the design has it.
     pub material: String,
+    /// The directions given (`axes`) as unit vectors, with the third where two were given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axes: Option<MaterialAxes>,
     /// The library entry given, when `entry` named the material.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,

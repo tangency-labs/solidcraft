@@ -513,11 +513,16 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     let after = t.model.state().body(&name).map(shape).transpose()?.ok_or_else(|| bad(CMD, format!("{name} is not built")))?;
     let broken = t.broken.iter().map(|(feature, error)| RemoveHistoryBroken { feature: feature.clone(), error: error.clone() }).collect();
     let base = t.base;
+    let mut doc = t.doc;
+    // The base feature makes the body where it is now: its material's directions stay as they lie.
+    if let Some(now) = t.model.state().body(&name) {
+        doc.rebase_material_axes(&name, &before.support_frame(), &now.support_frame());
+    }
     // The trial already evaluated exactly this design: keep its model, so the refresh below
     // finds every result in it and rebuilds nothing (it still walks the timeline to check them,
     // as after a timeline reorder).
     s.model = t.model;
-    s.set_doc(t.doc);
+    s.set_doc(doc);
     s.selection.clear();
     s.refresh();
     let reply = RemoveHistoryResult {

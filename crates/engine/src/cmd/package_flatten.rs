@@ -147,6 +147,8 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
             f.component = base.component;
             f.body_names = vec![base.name.clone()];
         }
+        // The copy makes the body where it is now.
+        doc.rebase_material_axes(&b.name, &b.support_frame(), &solidcraft_doc::IDENTITY);
         if base.faces.is_empty() {
             mesh_faces.extend(solidcraft_doc::naming::face_names(b).iter().filter(|n| !n.is_empty()).cloned());
         }
@@ -244,6 +246,7 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.triangle_edge_bodies.retain(keep);
     flat.massless_bodies.retain(keep);
     flat.body_masses.retain(|b, _| keep(b));
+    flat.material_axes.retain(|b, _| keep(b));
     flat.appearances.bodies.retain(|b, _| keep(b));
     flat.appearances.faces.retain(|f| keep(&f.body));
     flat.identification.bodies.retain(|b, _| keep(b));

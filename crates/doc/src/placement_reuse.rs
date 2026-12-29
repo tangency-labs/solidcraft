@@ -1392,6 +1392,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Read only where mass is worked out: no feature's geometry depends on it.
         massless_bodies: _,
         body_masses: _,
+        // Read only by reports and exports: no feature's geometry depends on it.
+        material_axes: _,
         user_materials,
         material_contacts: _,
         appearances,

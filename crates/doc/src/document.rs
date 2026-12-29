@@ -8647,6 +8647,10 @@ pub struct LinkedBodyProperties {
     /// Update Links then leaves it as it is here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mass_set_here: bool,
+    /// The directions of its material's axes the source design gave the body when last read
+    /// ([`Document::material_axes`]), under the name its material has here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_axes: Option<crate::material_axes::BodyMaterialAxes>,
 }
 
 /// The mass a linked design gives a body ([`Document::body_masses`]).
@@ -9010,6 +9014,11 @@ pub struct Document {
     /// mass; it keeps its material and its look. Every other body weighs what its material says.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub body_masses: std::collections::BTreeMap<String, f64>,
+    /// Which way the material of a body lies in it (by body name), set with `material.assign`'s
+    /// `axes`: a card's figures given by axis are along these. A body not listed has them unsaid
+    /// ([`Self::material_directions`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub material_axes: std::collections::BTreeMap<String, crate::material_axes::BodyMaterialAxes>,
     /// Physical materials defined in this design (`material.create`), next to the built-in ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_materials: Vec<UserMaterial>,
@@ -9761,6 +9770,7 @@ impl Document {
             triangle_edge_bodies: Default::default(),
             massless_bodies: Default::default(),
             body_masses: Default::default(),
+            material_axes: Default::default(),
             kept_faces: Default::default(),
             print_faces: Default::default(),
             plugin_screens: Default::default(),
@@ -9882,6 +9892,7 @@ impl Document {
         remap_body_set(&mut self.triangle_edge_bodies, pairs);
         remap_body_set(&mut self.massless_bodies, pairs);
         remap_body_map(&mut self.body_masses, pairs);
+        remap_body_map(&mut self.material_axes, pairs);
         if !self.print_faces.is_empty() {
             let mut moved = Vec::new();
             for &(old, new) in pairs {
@@ -10306,6 +10317,7 @@ impl Document {
             triangle_edge_bodies,
             massless_bodies,
             body_masses,
+            material_axes,
             user_materials,
             material_contacts,
             appearances,
@@ -10403,6 +10415,7 @@ impl Document {
             && *triangle_edge_bodies == other.triangle_edge_bodies
             && *massless_bodies == other.massless_bodies
             && *body_masses == other.body_masses
+            && *material_axes == other.material_axes
             && *user_materials == other.user_materials
             && *material_contacts == other.material_contacts
             && *body_components == other.body_components

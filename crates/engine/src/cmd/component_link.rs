@@ -1695,6 +1695,9 @@ struct SourceProperties {
     massless: bool,
     /// The mass the design gives this body with `body.mass` (kg).
     mass: Option<f64>,
+    /// The directions of its material's axes in the design's world coordinates, which are the ones
+    /// the link makes the body in.
+    material_axes: solidcraft_doc::material_axes::AxisDirections,
 }
 
 struct LruNode<K, V> {
@@ -3822,7 +3825,21 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             let folder = part.doc.model_body_group_path(source);
             let massless = !part.doc.adds_mass(key);
             let mass = part.doc.body_mass(key);
-            SourceProperties { material, definition, contact, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless, mass }
+            let material_axes = part.doc.material_directions(source).unwrap_or_default();
+            SourceProperties {
+                material,
+                definition,
+                contact,
+                appearance,
+                faces,
+                threads: Vec::new(),
+                hidden,
+                hidden_at,
+                folder,
+                massless,
+                mass,
+                material_axes,
+            }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -4103,6 +4120,12 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
         for mat in doc.materials.values_mut() {
             if let Some((canon, ..)) = remap.get(&mat.to_ascii_lowercase()) {
                 mat.clone_from(canon);
+            }
+        }
+        let inherited = doc.links.values_mut().flat_map(|link| &mut link.inherited).filter_map(|snap| snap.material_axes.as_mut());
+        for axes in doc.material_axes.values_mut().chain(inherited) {
+            if let Some((canon, ..)) = remap.get(&axes.material.to_ascii_lowercase()) {
+                axes.material.clone_from(canon);
             }
         }
         for link in doc.links.values_mut() {
@@ -4649,7 +4672,28 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
                 s.doc_mut().materials.insert(name.clone(), material.clone());
             }
             next.material_fingerprint = material_fingerprint(&s.doc, &material)?;
+            // Directions set here stay, under the name the material has now; any that came from the
+            // design follow it.
+            if let Some(axes) = s.doc.material_axes.get(name)
+                && axes.material != material
+                && previous.is_some_and(|previous| previous.eq_ignore_ascii_case(&axes.material))
+                && old.and_then(|old| old.material_axes.as_ref()) != Some(axes)
+            {
+                let axes = solidcraft_doc::material_axes::BodyMaterialAxes { material: material.clone(), ..axes.clone() };
+                s.doc_mut().material_axes.insert(name.clone(), axes);
+            }
             next.material = material;
+            if s.doc.material_axes.get(name) == old.and_then(|old| old.material_axes.as_ref()) {
+                let axes = solidcraft_doc::material_axes::BodyMaterialAxes::new(&next.material, source.material_axes);
+                if s.doc.material_axes.get(name) != axes.as_ref() {
+                    changed = true;
+                    match &axes {
+                        Some(axes) => s.doc_mut().material_axes.insert(name.clone(), axes.clone()),
+                        None => s.doc_mut().material_axes.remove(name),
+                    };
+                }
+                next.material_axes = axes;
+            }
         }
         if s.doc.appearances.bodies.get(name) == old.and_then(|old| old.appearance.as_ref()) {
             let previous_look = s.doc.appearances.bodies.get(name).cloned();
@@ -8101,6 +8145,7 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
     doc.massless_bodies.retain(|name| !stale.contains(name.as_str()));
     doc.body_masses.retain(|name, _| !stale.contains(name.as_str()));
+    doc.material_axes.retain(|name, _| !stale.contains(name.as_str()));
     doc.print_faces.retain(|name, _| !stale.contains(name.as_str()));
     doc.plastic.assigned.retain(|name, _| !stale.contains(name.as_str()));
     for g in doc.browser_groups.iter_mut().filter(|g| g.folder == "bodies") {

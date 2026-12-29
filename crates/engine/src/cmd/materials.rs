@@ -363,6 +363,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         for m in s.doc_mut().file_materials.values_mut().filter(|m| m.eq_ignore_ascii_case(&old.name)) {
             *m = name.clone();
         }
+        for axes in s.doc_mut().material_axes.values_mut().filter(|axes| axes.material.eq_ignore_ascii_case(&old.name)) {
+            axes.material.clone_from(&name);
+        }
     }
     out.bodies = Some(uses(s, &name).0);
     reply(cmd, out)

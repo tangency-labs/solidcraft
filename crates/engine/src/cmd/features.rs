@@ -2330,6 +2330,10 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
             && let Some(material) = inherited_material(doc, from)
         {
             doc.materials.insert(piece.clone(), material);
+            // It is a piece of the same stock, lying the same way.
+            if let Some(axes) = doc.body_material_axes(from).cloned() {
+                doc.material_axes.insert(piece.clone(), axes);
+            }
         }
         if let Some(tint) = doc.identification_body(from) {
             doc.identification.bodies.entry(piece.clone()).or_insert(tint);

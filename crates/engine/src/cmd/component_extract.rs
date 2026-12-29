@@ -1304,6 +1304,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.collision_shapes.retain(|b, _| property_bodies.contains(b));
     part.massless_bodies.retain(|b| property_bodies.contains(b));
     part.body_masses.retain(|b, _| property_bodies.contains(b));
+    part.material_axes.retain(|b, _| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
     part.appearances.faces.retain(|f| property_bodies.contains(&f.body));
     // The host's root colour belongs to the assembly. Only marks on objects in the new file travel with it.
@@ -2421,6 +2422,10 @@ fn history_brought_in(
                 Some(m) => d.materials.insert(old.name.clone(), m.clone()),
                 None => d.materials.remove(&old.name),
             };
+            match s.doc.material_axes.get(&old.name) {
+                Some(axes) => d.material_axes.insert(old.name.clone(), axes.clone()),
+                None => d.material_axes.remove(&old.name),
+            };
         }
         // The face looks given here are found again where they are; the design's own copies of
         // them go.
@@ -2444,7 +2449,16 @@ fn history_brought_in(
             f.certificate = None;
         }
     }
+    // The history makes the bodies in frames of their own: their materials lie in them as they did.
+    let frames: Vec<_> = old_bodies
+        .iter()
+        .filter(|old| s.doc.material_axes.contains_key(&old.name))
+        .filter_map(|old| Some((old.name.clone(), s.doc.material_frame(old), next.doc.material_frame(state.body(&old.name)?))))
+        .collect();
     drop(state);
+    for (body, was, is) in frames {
+        next.doc_mut().rebase_material_axes(&body, &was, &is);
+    }
     next.doc_mut().appearances.faces = faces;
     next.refresh();
     let own: BTreeSet<u64> = next.doc.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect();

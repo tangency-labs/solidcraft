@@ -102,6 +102,7 @@ pub mod library_origin;
 mod lineage;
 pub mod lost_edge;
 pub mod markup_image;
+pub mod material_axes;
 pub mod measured_face;
 mod merged_side_names;
 mod mesh_reconstruct;

@@ -145,7 +145,10 @@ objects (`{"type": "cylinder", …}`), each with an `other` for kinds the reader
   diagonal of its B-rep vertices' bounding box) and `shells` (boundary shells: 1 for a solid in
   one piece without voids), and with `with_mass(true)` its `mass` (`volume` in mm³, `area` in
   mm², `centroid`, bounding box `min` and `max`; a density in kg/m³ needs the volume in m³) as
-  the kernel measures it from converged tessellations. A face's `inferred` is true when its name was worked out from the geometry rather than followed through
+  the kernel measures it from converged tessellations. `material_axes`, present when the design
+  says which way the body's material lies in it, has the directions of the material's axes 1, 2 and
+  3 (a wood's L, R and T), each a unit vector or `null` when not said: a property given along
+  `axes` is along these. Of a body placed several times each has its own. A face's `inferred` is true when its name was worked out from the geometry rather than followed through
   the design's history. In an assembly every placement of a
   component's body is its own body: the first keeps the body's name, every further one adds its
   occurrence path in brackets (`Body1 [Arm:2]`).

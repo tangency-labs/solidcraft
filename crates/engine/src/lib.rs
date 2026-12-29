@@ -950,8 +950,8 @@ impl CopiedModel {
 }
 
 /// What the copied bodies `names` of `session` are made of and look like, in a design holding
-/// nothing else: each one's material (a material the design defines with its definition), the mass it
-/// is given (`body.mass`) and its look, its own or else its component's. A pasted body is made of,
+/// nothing else: each one's material (a material the design defines with its definition), the
+/// directions of its axes in the body, the mass it is given (`body.mass`) and its look, its own or else its component's. A pasted body is made of,
 /// weighs and looks like that.
 fn copied_body_properties(session: &Session, names: &[String]) -> Document {
     let mut doc = Document::new(&session.doc.name);
@@ -968,6 +968,9 @@ fn copied_body_properties(session: &Session, names: &[String]) -> Document {
         }
         if let Some(mass) = session.doc.body_mass(name) {
             doc.body_masses.insert(name.clone(), mass);
+        }
+        if let Some(axes) = session.doc.body_material_axes(name) {
+            doc.material_axes.insert(name.clone(), axes.clone());
         }
         doc.take_built_in_contact(&session.doc, session.doc.resolved_body_material(name).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL));
         let component = state.body(name).map(|body| session.doc.model_body_component(body)).filter(|c| *c != 0);
@@ -10265,6 +10268,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         triangle_edge_bodies,
         massless_bodies,
         body_masses,
+        material_axes,
         user_materials,
         material_contacts,
         appearances,
@@ -10347,6 +10351,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *triangle_edge_bodies == b.triangle_edge_bodies
         && *massless_bodies == b.massless_bodies
         && *body_masses == b.body_masses
+        && *material_axes == b.material_axes
         && *user_materials == b.user_materials
         && *material_contacts == b.material_contacts
         && *appearances == b.appearances

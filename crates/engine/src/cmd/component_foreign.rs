@@ -106,6 +106,14 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(mass) = copy.doc.body_mass(old) {
             scratch.doc_mut().body_masses.insert(new.clone(), mass);
         }
+        // Pasted, its geometry is made where it lands.
+        if let Some(axes) = copy
+            .world
+            .body(seen)
+            .and_then(|body| copy.doc.body_material_axes(old)?.carried(&solidcraft_doc::mat_mul(&into_target, &body.support_frame())))
+        {
+            scratch.doc_mut().material_axes.insert(new.clone(), axes);
+        }
         let component = copy.world.body(seen).map(|body| copy.doc.model_body_component(body)).filter(|c| *c != 0);
         let look = copy.doc.appearances.bodies.get(old).or_else(|| component.and_then(|c| copy.doc.appearances.components.get(&c)));
         if let Some(look) = look {

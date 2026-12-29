@@ -22,7 +22,7 @@ use crate::schema::inspect::{
     ColoredComponentsParams, ColoredComponentsResult, CommandEntry, CommandsParams, CurveShape, DiskStamp, DocInfoParams, DocInfoResult,
     DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam, DocumentRevisionParams, DocumentSketch, FaceCone,
     FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelEdgeCurves,
-    KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
+    KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialAxes, MaterialListParams,
     MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, MeasuredSummary, ModelBodyFeatures,
     ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, ProfilePiece, RevisionResult,
     SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SummaryBody,
@@ -206,7 +206,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("material")
         .contract(&MATERIAL_ASSIGN_CONTRACT)
         .output(output_schema_for::<MaterialAssignResult>)
-        .params("bodies: [names]; material: name (Steel, Aluminum, ABS Plastic, …, or one made with material.create; `material.list`) | entry: a library entry's id (library.entry.list), copied into the design with its receipt in the same undo step (an old built-in material is named, not copied) → entry?, reused?"),
+        .params("bodies: [names]; material: name (Steel, Aluminum, ABS Plastic, …, or one made with material.create; `material.list`) | entry: a library entry's id (library.entry.list), copied into the design with its receipt in the same undo step (an old built-in material is named, not copied); axes?: {\"1\"?, \"2\"?, \"3\"?: [x, y, z]}: which way the material's own axes (a card's `material123`, or L, R and T of wood) lie in the bodies, in world coordinates as they stand now (the first placement of a component's body), any length; one, or two or three at right angles (two give the third, right-handed). They turn with the body and end with the material; left out, a body keeping its material keeps them, null or {} takes them away; a patterned, mirrored or copied body starts with none, so list it in bodies → axes?, entry?, reused?"),
     CommandSpec::new("appearance.identification_color", "Identification Color", crate::checked!("appearance.identification_color", set_identification_color))
         .icon("colored_components")
         .contract(&IDENTIFICATION_COLOR_CONTRACT)
@@ -506,7 +506,15 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     for (measurement, body) in measurements.into_iter().zip(page.iter().copied()) {
         let source = body.definition_name();
         // Every body's material, measured or not: naming it takes no measuring.
-        let mut b = MeasuredBody { measurement, material: s.doc.body_material(source), density_g_cm3: None, mass_g: None, sheet_metal: None };
+        let mut b = MeasuredBody {
+            measurement,
+            material: s.doc.body_material(source),
+            material_axes: None,
+            density_g_cm3: None,
+            mass_g: None,
+            sheet_metal: None,
+        };
+        b.material_axes = s.doc.material_directions(body).and_then(MaterialAxes::of);
         if let Some(v) = b.measurement.volume() {
             let rho = s.doc.density(source);
             b.density_g_cm3 = Some(rho);
@@ -1491,6 +1499,19 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() || bodies.iter().any(|b| st.body(b).is_none()) {
         return Err(bad(cmd, "`bodies` must list existing bodies"));
     }
+    // Directions are given where the bodies are now: in the world, by the first placement of a
+    // body of a component, or in its component when that is placed nowhere.
+    let axes = match material_axes_param(cmd, p)? {
+        Some(axes) => {
+            let world = s.world_state()?;
+            let frame = |b: &String| {
+                let placed = world.body(b).map(|body| body.support_frame());
+                (b.clone(), placed.or_else(|| Some(s.doc.material_frame(st.body(b)?))).unwrap_or(solidcraft_doc::IDENTITY))
+            };
+            Some((axes, bodies.iter().map(frame).collect::<Vec<_>>()))
+        }
+        None => None,
+    };
     // A library entry is copied in (or, an old built-in one, named) after the bodies are checked.
     let (canonical, reused) = match (named, entry) {
         (Some(name), _) => (name, None),
@@ -1515,7 +1536,47 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
             doc.materials.insert(b.to_string(), canonical.clone());
         }
     }
-    typed_reply(cmd, MaterialAssignResult { bodies, material: canonical, entry: entry.map(str::to_string), reused, param_warnings: Vec::new() })
+    let mut given = None;
+    if let Some((axes, frames)) = axes {
+        for (body, frame) in &frames {
+            if !doc.set_material_directions(body, frame, &canonical, axes) {
+                return Err(bad(cmd, format!("the directions of the material of `{body}` can't be kept: its frame has no inverse")));
+            }
+        }
+        given = MaterialAxes::of(axes);
+    } else {
+        // Directions given for the material a body had say nothing about another.
+        for b in &bodies {
+            if doc.body_material_axes(b).is_none() {
+                doc.material_axes.remove(b);
+            }
+        }
+    }
+    let entry = entry.map(str::to_string);
+    typed_reply(cmd, MaterialAssignResult { bodies, material: canonical, axes: given, entry, reused, param_warnings: Vec::new() })
+}
+
+/// `material.assign`'s `axes`: the directions given of the material's axes 1, 2 and 3, with the
+/// third where two are. `None` when it is left out; none at all (`null` or empty) takes them away.
+fn material_axes_param(cmd: &str, p: &Value) -> Result<Option<solidcraft_doc::material_axes::AxisDirections>> {
+    let given = match p.get("axes") {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some([None; 3])),
+        Some(Value::Object(given)) => given,
+        Some(_) => return Err(bad(cmd, r#"`axes` gives directions by axis number, such as {"3": [0, 0, 1]}"#)),
+    };
+    let mut axes = [None; 3];
+    for (axis, direction) in given {
+        let slot = match axis.as_str() {
+            "1" => &mut axes[0],
+            "2" => &mut axes[1],
+            "3" => &mut axes[2],
+            _ => return Err(bad(cmd, format!("`axes` has the axes 1, 2 and 3, not `{axis}`"))),
+        };
+        let v = crate::params::vec3(direction).ok_or_else(|| bad(cmd, format!("axis {axis} of `axes` must be a direction [x, y, z]")))?;
+        *slot = Some(v);
+    }
+    solidcraft_doc::material_axes::material_axis_directions(axes).map(Some).map_err(|e| bad(cmd, format!("`axes`: {e}")))
 }
 
 /// A colour parameter: `"#rrggbb"` or `[r, g, b]` (0–255).
@@ -2299,6 +2360,7 @@ mod unmeasured_tests {
         MeasuredBody {
             measurement: measure_failed(name.to_string(), error.to_string()),
             material: "Steel".to_string(),
+            material_axes: None,
             density_g_cm3: None,
             mass_g: None,
             sheet_metal: None,
