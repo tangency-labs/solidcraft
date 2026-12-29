@@ -149,7 +149,7 @@ fn drawn_runs(of: &[usize], path: &PointPath) -> Vec<bool> {
 /// counter-clockwise in it, through the middle of its points, its x towards where the loop starts.
 /// Every point of a flat loop lies in the plane, so a polygon through points of it is square to
 /// the same normal exactly. `None` for a loop that encloses no area.
-fn plane_of(l: &[(PathSeg, usize)]) -> Result<Option<Plane>> {
+pub(crate) fn plane_of(l: &[(PathSeg, usize)]) -> Result<Option<Plane>> {
     let bad = || invalid("a 3D sketch loop of a loft section does not evaluate");
     let start = l.first().ok_or_else(|| invalid("a loft section has no curves"))?.0.start();
     let mut points = Vec::new();
@@ -185,7 +185,7 @@ fn plane_of(l: &[(PathSeg, usize)]) -> Result<Option<Plane>> {
 
 /// How far `s` may lie off `plane` (mm): the farthest of its control points, whose hull holds it;
 /// an arc's by its centre and how much its circle leans.
-fn farthest_off(s: &PathSeg, plane: &Plane) -> Result<f64> {
+pub(crate) fn farthest_off(s: &PathSeg, plane: &Plane) -> Result<f64> {
     let normal = plane.normal();
     let off = |p: Vec3| (p - plane.origin).dot(normal).abs();
     let most = |points: &[Vec3]| points.iter().map(|p| off(*p)).fold(0.0, f64::max);
@@ -215,7 +215,7 @@ fn controls(b: &SpaceBezier) -> Result<Vec<Vec3>> {
 }
 
 /// The curve `s`, which lies in `plane` ([`farthest_off`]), as the sketch segment there.
-fn in_plane(s: &PathSeg, plane: &Plane) -> Result<Seg2> {
+pub(crate) fn in_plane(s: &PathSeg, plane: &Plane) -> Result<Seg2> {
     let at = |p: Vec3| plane.to_local(p);
     let arc = |from: Vec3, center: Vec3, axis: Vec3, angle: f64| {
         let (c, p) = (at(center), at(from));

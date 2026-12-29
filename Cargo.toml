@@ -131,7 +131,6 @@ scx-sketch = { path = "../scx/crates/scx-sketch" }
 scx-ssi = { path = "../scx/crates/scx-ssi" }
 scx-stitch = { path = "../scx/crates/scx-stitch" }
 scx-surfacing = { path = "../scx/crates/scx-surfacing" }
-scx-teeth = { path = "../scx/crates/scx-teeth" }
 scx-threads = { path = "../scx/crates/scx-threads" }
 scx-weld = { path = "../scx/crates/scx-weld" }
 scx-brep = { path = "../scx/crates/scx-brep" }
@@ -550,8 +549,6 @@ opt-level = 3
 [profile.web-release.package.scx-surfacing]
 opt-level = 3
 [profile.web-release.package.scx-taper]
-opt-level = 3
-[profile.web-release.package.scx-teeth]
 opt-level = 3
 [profile.web-release.package.scx-tess]
 opt-level = 3

@@ -516,19 +516,20 @@ fn rolled_round_section(r: f64) -> f64 {
     (c + 3.0) * (r + 5.0) / 2.0 - r * r * (PI / 2.0 - u) / 2.0 - 9.0 * u / 2.0 - 15.0
 }
 
-/// The section a chamfer of distance `d` adds there: it runs between the feet of the same ball, (-c, 0)
-/// and (3 - 3 cos u, 5 + 3 sin u) from the wall's foot. The polygon from the first over (3, 0) and the
-/// axis (3, 5) to the second, less the top round's sector and the 3 x 5 under its axis.
+/// The section a chamfer of distance `d` adds there: `d` out over the floor, to (-d, 0), and `d` along
+/// the wall, 5 of it flat and the rest round the top round, to (3 - 3 cos u, 5 + 3 sin u) with
+/// u = (d - 5) / 3, both from the wall's foot. The polygon from the first over (3, 0) and the axis
+/// (3, 5) to the second, less the top round's sector and the 3 x 5 under its axis.
 fn rolled_chamfer_section(d: f64) -> f64 {
-    let (c, u) = rolled_ball(d);
+    let u = (d - 5.0) / 3.0;
     let (x, z) = (3.0 - 3.0 * u.det_cos(), 5.0 + 3.0 * u.det_sin());
-    let polygon = (15.0 + 3.0 * z - 5.0 * x + z * c) / 2.0;
+    let polygon = (15.0 + 3.0 * z - 5.0 * x + z * d) / 2.0;
     polygon - 9.0 * u / 2.0 - 15.0
 }
 
-/// The section a chord round `chord` wide adds there: the round of the ball whose feet lie that far
-/// apart, found by halving.
-fn rolled_chord_section(chord: f64) -> f64 {
+/// The radius of the ball whose feet lie `chord` apart there, found by halving: a chord round that wide is
+/// its round.
+fn rolled_chord_radius(chord: f64) -> f64 {
     let (mut low, mut high) = (5.0, 20.0);
     for _ in 0..100 {
         let r = 0.5 * (low + high);
@@ -540,7 +541,60 @@ fn rolled_chord_section(chord: f64) -> f64 {
             high = r;
         }
     }
-    rolled_round_section(low)
+    low
+}
+
+/// The section a chord round `chord` wide adds there.
+fn rolled_chord_section(chord: f64) -> f64 {
+    rolled_round_section(rolled_chord_radius(chord))
+}
+
+/// The section curve of a curvature round of radius `r` there, as points (out from the wall, up from the
+/// floor) from the floor to the top round. By its definition it runs between the feet `F` of the ball of that
+/// radius: `(1-t)^3 (F_0 + e_0 V_0 + e_0^2 K_0) + t^3 (F_1 + e_1 V_1 + e_1^2 K_1)` over `(1-t)^3 + t^3`, with
+/// `e_0 = -t / (1 - w + w t)` and `e_1 = (t - 1) / (1 - w t)`. `V` is how a foot moves as the radius grows, by
+/// `r` of it, and `K` the bend of the face under it: none on the floor, `V^2 / 6` towards the axis of the top
+/// round of 3. `w` is the weight at which the curve between two planes at the feet's angle has the
+/// area under the ball's arc (`curvature_added_area` in solidcore-ops' `tests/tangent_rollover.rs`).
+fn rolled_curvature_curve(r: f64) -> Vec<[f64; 2]> {
+    let curve = |f: [[f64; 2]; 2], v: [[f64; 2]; 2], k: [[f64; 2]; 2], w: f64, n: u32| -> Vec<[f64; 2]> {
+        let at = |i: u32| {
+            let t = f64::from(i) / f64::from(n);
+            let (p, q) = ((1.0 - t) * (1.0 - t) * (1.0 - t), t * t * t);
+            let e = [-t / (1.0 - w + w * t), (t - 1.0) / (1.0 - w * t)];
+            let end = |i: usize, j: usize| f[i][j] + e[i] * v[i][j] + e[i] * e[i] * k[i][j];
+            [0, 1].map(|j| (p * end(0, j) + q * end(1, j)) / (p + q))
+        };
+        (0..=n).map(at).collect()
+    };
+    let feet = |r: f64| {
+        let (c, u) = rolled_ball(r);
+        [[c, 0.0], [3.0 * u.det_cos() - 3.0, 5.0 + 3.0 * u.det_sin()]]
+    };
+    let (f, more, less) = (feet(r), feet(r * 1.0001), feet(r * 0.9999));
+    let v = [0, 1].map(|i| [0, 1].map(|j| (more[i][j] - less[i][j]) / 2e-4));
+    let bend = (v[1][0] * v[1][0] + v[1][1] * v[1][1]) / 18.0;
+    let k = [[0.0, 0.0], [(-3.0 - f[1][0]) * bend, (5.0 - f[1][1]) * bend]];
+    // the weight, between two planes whose feet the ball's centre sees at the same angle
+    let (_, up) = rolled_ball(r);
+    let half = (PI / 2.0 - up) / 2.0;
+    let (sin, cos) = (half.det_sin(), half.det_cos());
+    let radius = cos / sin;
+    let (under_arc, planes) = (radius - half * radius * radius, [[-cos, sin], [cos, sin]]);
+    let under = |w: f64| {
+        let points = curve(planes, planes, [[0.0; 2]; 2], w, 2000);
+        points.windows(2).map(|p| p[0][0] * p[1][1] - p[1][0] * p[0][1]).sum::<f64>().abs() / 2.0
+    };
+    let (mut low, mut high) = (-3.0, 0.999);
+    for _ in 0..60 {
+        let w = 0.5 * (low + high);
+        if under(w) > under_arc {
+            low = w;
+        } else {
+            high = w;
+        }
+    }
+    curve(f, v, k, low, 40_000)
 }
 
 /// #38792: a curvature round and a chord round at the foot of a low step, past the flat part of its
@@ -549,6 +603,10 @@ fn rolled_chord_section(chord: f64) -> f64 {
 /// They were built only as high as the flat wall, with a ledge there, 0.1 to 94 mm³ away from the shape
 /// asked for. The curvature round's sections are its curve summed up: 8.972401 mm² at 5.75 and 11.340823 at
 /// 6.75 (`curvature_added_area` in solidcore-ops' `tests/tangent_rollover.rs` has the formula).
+///
+/// Test change: main puts a chamfer's feet where the ball of that radius touches. Here its distance is
+/// measured along each face, on from the flat wall into the round (behaviour decision 99):
+/// [`rolled_chamfer_section`] times 30 is 390.0228 mm³ at 5.1 and 631.9595 at 6.75.
 #[test]
 fn blends_at_the_foot_of_a_low_step_roll_on_over_its_top_round() {
     for ends in [[0.0, 30.0], [-3.0, 33.0]] {
@@ -632,24 +690,40 @@ fn a_foot_s_blend_a_hole_stops_is_refused_however_the_part_was_made() {
 }
 
 /// A low step, its wall flat up to 5, with a hole of radius 0.4 through it 3 up. A round of the foot rolls
-/// on over the top round as it does without the hole, and is open over the hole's mouth (#39498): it adds
-/// [`rolled_round_section`] times the 30 along the foot, less the hole's column, which reaches at each
-/// height z from the wall to the ball, `c - sqrt(r^2 - (r - z)^2)`. The curvature round and the chord round
-/// past the flat are other rounds from the foot on (just past it the curvature one adds 52 mm^3 more), but
-/// came out as the plain one cut off at the end of the flat wall, with no message. They are refused.
+/// on over the top round as it does without the hole, and the hole goes on through what it adds
+/// (#39498): it adds its own section times the 30 along the foot, less the hole's column, which is as long at
+/// each height as the round's section curve stands out from the wall there. For the plain round and the
+/// chord round that curve is the ball's arc, `c - sqrt(r^2 - (r - z)^2)` out at the height z, and for the
+/// curvature round [`rolled_curvature_curve`].
+///
+/// Test change: main refuses the curvature round and the chord round here
+/// (`only_a_plain_fillet_rolls_on_over_a_hole_in_a_low_step_s_wall`), which it had built as the plain one cut
+/// off at the end of the flat wall. They are built whole, with the hole open (behaviour decision 222).
 #[test]
-fn only_a_plain_fillet_rolls_on_over_a_hole_in_a_low_step_s_wall() {
+fn every_fillet_rolls_on_over_a_hole_in_a_low_step_s_wall_and_leaves_it_open() {
+    // how wide the hole is at the height `z`
+    let wide = |z: f64| 2.0 * (0.16 - (z - 3.0) * (z - 3.0)).max(0.0).sqrt();
     let n = 200_000;
-    let by_hand = |r: f64| {
+    let ball = |r: f64| {
         let (c, _) = rolled_ball(r);
         let column: f64 = (0..n)
             .map(|i| {
                 let z = 2.6 + 0.8 * (f64::from(i) + 0.5) / f64::from(n);
-                let wide = 2.0 * (0.16 - (z - 3.0) * (z - 3.0)).max(0.0).sqrt();
-                (c - (r * r - (r - z) * (r - z)).sqrt()) * wide * 0.8 / f64::from(n)
+                (c - (r * r - (r - z) * (r - z)).sqrt()) * wide(z) * 0.8 / f64::from(n)
             })
             .sum();
         30.0 * rolled_round_section(r) - column
+    };
+    let curvature = |r: f64| {
+        // the wall stands back from its foot by this at the height `z`, on the top round
+        let back = |z: f64| if z < 5.0 { 0.0 } else { 3.0 - (9.0 - (z - 5.0) * (z - 5.0)).sqrt() };
+        rolled_curvature_curve(r)
+            .windows(2)
+            .map(|p| {
+                let (out, z, rise) = ((p[0][0] + p[1][0]) / 2.0, (p[0][1] + p[1][1]) / 2.0, p[1][1] - p[0][1]);
+                (30.0 * (out + back(z)) - out * wide(z)) * rise
+            })
+            .sum::<f64>()
     };
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [0, -14, -10], "length": 30, "width": 30, "height": 10, "body_name": "A"}));
@@ -658,15 +732,20 @@ fn only_a_plain_fillet_rolls_on_over_a_hole_in_a_low_step_s_wall() {
     run(&mut s, "solid.cylinder", json!({"radius": 0.4, "height": 30, "base": [17, -2, 3], "axis": [0, 1, 0], "operation": "cut", "targets": ["A"]}));
     let before = volume(&mut s);
     for past in [5.0015, 5.025, 5.1, 6.75] {
-        for (kind, size) in [("curvature", past), ("chord", past * 2.0_f64.sqrt())] {
-            let refused = s.execute("solid.fillet", &json!({"edges": [[5, 0, 0]], "radius": size, "type": kind})).is_err();
-            assert!(refused, "{kind} {size}: adds {}", volume(&mut s) - before);
-            assert!((volume(&mut s) - before).abs() < 1e-9, "{kind} {size}: the part is as it was");
+        let chord = past * 2.0_f64.sqrt();
+        for (params, by_hand) in [
+            (json!({"radius": past}), ball(past)),
+            (json!({"radius": chord, "type": "chord"}), ball(rolled_chord_radius(chord))),
+            (json!({"radius": past, "type": "curvature"}), curvature(past)),
+        ] {
+            let what = params.to_string();
+            let mut params = params;
+            params["edges"] = json!([[5, 0, 0]]);
+            run(&mut s, "solid.fillet", params);
+            let added = volume(&mut s) - before;
+            assert!((added - by_hand).abs() < 1e-3, "{what}: adds {added} against {by_hand}");
+            run(&mut s, "edit.undo", json!({}));
         }
-        run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 0]], "radius": past}));
-        let added = volume(&mut s) - before;
-        assert!((added - by_hand(past)).abs() < 1e-3, "{past}: adds {added} against {}", by_hand(past));
-        run(&mut s, "edit.undo", json!({}));
     }
 }
 

@@ -416,6 +416,7 @@ pub use bridge::blend_between;
 pub use bridge::bridge;
 pub use bridge::chain;
 pub use bridge::chain_closes;
+pub use bridge::closed_loft::{ClosedLoft, ClosedLoftSection, closed_loft};
 pub use bridge::curve_chain_of_edges;
 pub use bridge::frames;
 pub use bridge::frames_across;
@@ -561,7 +562,7 @@ pub use iso::IsoLine;
 pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
 pub use iso::iso_grid;
-pub use loft_blend::{ClosedLoftSection, closed_loft, loft_blend};
+pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
 pub use loft_centerline::loft_sheet_along_centerline;
@@ -618,7 +619,6 @@ pub use ops::EndChamfer;
 pub use ops::chamfer_end;
 pub use ops::mirror_symmetric;
 pub use oversize::{BeadFit, Oversize};
-pub use scx::ops::blend::CHAMFER_BUILT_AT;
 // The boolean with its operands' roles carried over (face sources, regularization protection,
 // split lines), its watch's cancel and its profiler span; it runs `route::boolean` inside.
 pub use bead::RunArc;

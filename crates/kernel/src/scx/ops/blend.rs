@@ -385,21 +385,7 @@ fn kept_edge_fails_for_test(opts: &BlendOptions) -> Option<InsertError> {
     }
 }
 
-/// The feature warning of a chamfer scx built at other sizes than asked (scx PF4823, CHS1: where
-/// the faces bend on an exact section and no chamfer of the asked sizes fits their curves, the
-/// chamfer is measured on its straight section, as the pin builds it without saying so). The
-/// English text of the interface's `diagnostic.chamfer_built_at`, which translates it where the
-/// warning is shown: `{edge}` is the edge's middle `(x, y, z)`, `{built}` and `{asked}` the sizes
-/// ([`chamfer_size`]).
-pub const CHAMFER_BUILT_AT: &str =
-    "Chamfer at {edge}: built at {built} instead of {asked}, as no chamfer of the asked size fits the curved faces there";
-
-/// [`CHAMFER_BUILT_AT`] with its values.
-fn chamfer_built_at(edge: &str, built: &str, asked: &str) -> String {
-    CHAMFER_BUILT_AT.replace("{edge}", edge).replace("{built}", built).replace("{asked}", asked)
-}
-
-/// A chamfer's sizes in a warning: two distances `a mm × b mm`, the first along the warning's
+/// A chamfer's sizes in its refusal ([`at_another_size`]): two distances `a mm × b mm`, the first along the warning's
 /// face, or a distance and an angle `d mm, a°`; millimetres and degrees to 6 decimals, trimmed.
 fn chamfer_size(size: scx_brep::op::ChamferSize) -> String {
     use crate::blend::trimmed_mm;
@@ -428,6 +414,43 @@ pub(crate) fn cut_edge(what: &str, kind: scx_brep::op::WarningKind) -> String {
     format!("the {what} cut through an edge that was not picked: the edge now stops at {stops} and starts again at {starts}")
 }
 
+/// The refusal of a chamfer that scx built at another size than asked on an edge (`before` is the
+/// body blended, `on` the same body as SolidCraft holds it), and where: the words, for
+/// [`crate::KernelError::TooLarge`], and the first such edge. scx names it `ChamferOnStraightSection`
+/// (PF11621, PF4823): no chamfer of the asked sizes fits the curved faces there, and the one it makes
+/// can be far too large. Its other notes, of a chamfer that runs on past an edge, are of right bodies
+/// (decision 225).
+fn at_another_size(before: &scx_brep::Brep, on: &Body, warnings: &[scx_brep::op::Warning]) -> Option<(String, crate::failure::location::Placed)> {
+    use crate::failure::location::Placed;
+    use scx_brep::op::{NotHonoured, WarningKind};
+    let (entity, asked, built) = warnings.iter().find_map(|w| match w.kind {
+        WarningKind::PickNotHonoured { why: NotHonoured::ChamferOnStraightSection { asked, built, .. } } => Some((w.entity, asked, built)),
+        _ => None,
+    })?;
+    let middle = match entity {
+        scx_brep::Entity::Edge(e) => scx_bodyq::edge_middle(before, e).map(|p| (e, p)),
+        _ => None,
+    };
+    let (asked, built) = (chamfer_size(asked), chamfer_size(built));
+    let refused =
+        |at: String| format!("the chamfer is larger than the faces beside its edges allow{at}: it would come out at {built} instead of {asked}");
+    Some(middle.map_or_else(
+        || (refused(String::new()), Placed::default()),
+        |(e, p)| crate::failure::location::place(refused(format!(", at the edge at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)), edge_site(on, e, p)),
+    ))
+}
+
+/// The place of edge `e`, whose middle is `p`: the point, and the edge itself on `on`.
+fn edge_site(on: &Body, e: EdgeId, p: scx_num::vector3d::Point3) -> crate::failure::location::Site {
+    let edge = on.edge_index(e);
+    crate::failure::location::Site {
+        point: Some(Vec3::new(p.x, p.y, p.z)).filter(|p| p.is_finite()),
+        edge,
+        body: edge.map(|_| on.clone()),
+        ..Default::default()
+    }
+}
+
 /// The picks a blend built without honouring (scx's `PickNotHonoured` warnings, decision 29,
 /// PF3114): the asked edges a larger round of the same request took away whole (PF3045), for
 /// the caller to name as removed, and a feature notice for each other pick, naming where it is
@@ -441,16 +464,6 @@ pub(crate) fn unhonoured(before: &scx_brep::Brep, on: &Body, what: &str, warning
             || "a corner".to_string(),
             |p| crate::validation::warned_at(format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z), crate::failure::location::Site::at([p.x, p.y, p.z])),
         )
-    };
-    // The place of edge `e` of `before`: its middle, and the edge itself on `on`.
-    let edge_site = |e: EdgeId, p: scx_num::vector3d::Point3| {
-        let edge = on.edge_index(e);
-        crate::failure::location::Site {
-            point: Some(Vec3::new(p.x, p.y, p.z)).filter(|p| p.is_finite()),
-            edge,
-            body: edge.map(|_| on.clone()),
-            ..Default::default()
-        }
     };
     let (mut taken, mut rolled_past) = (Vec::new(), Vec::new());
     for w in warnings {
@@ -485,7 +498,7 @@ pub(crate) fn unhonoured(before: &scx_brep::Brep, on: &Body, what: &str, warning
                 let edge = |e: EdgeId| {
                     scx_bodyq::edge_middle(before, e).map_or_else(
                         || "an edge".to_string(),
-                        |p| crate::validation::warned_at(format!("the edge at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z), edge_site(e, p)),
+                        |p| crate::validation::warned_at(format!("the edge at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z), edge_site(on, e, p)),
                     )
                 };
                 let picked = match w.entity {
@@ -497,14 +510,6 @@ pub(crate) fn unhonoured(before: &scx_brep::Brep, on: &Body, what: &str, warning
                     "the {what}: the {asked} mm round on {picked} meets the {built} mm round on {} across a face too narrow for both, so the corner has one {built} mm round; the {asked} mm round was not made",
                     edge(by)
                 )
-            }
-            NotHonoured::ChamferOnStraightSection { asked, built, .. } => {
-                let edge = match w.entity {
-                    scx_brep::Entity::Edge(e) => scx_bodyq::edge_middle(before, e)
-                        .map(|p| crate::validation::warned_at(format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z), edge_site(e, p))),
-                    _ => None,
-                };
-                chamfer_built_at(edge.as_deref().unwrap_or("an edge"), &chamfer_size(built), &chamfer_size(asked))
             }
             // Asked to keep the far edge, scx rolled past it itself: said as where we ask again
             // ([`blend_keeping_or_rolling_past`]), a round with its edges, all at once.
@@ -545,7 +550,6 @@ pub(crate) fn unhonoured(before: &scx_brep::Brep, on: &Body, what: &str, warning
                 | NotHonoured::SetbackAtRoundEnd { .. }
                 | NotHonoured::SetbackOnEdgeNotBlended { .. }
                 | NotHonoured::CornerAtLarger { .. }
-                | NotHonoured::ChamferOnStraightSection { .. }
                 | NotHonoured::EdgeRolledPast
                 | NotHonoured::FlatChamferCorner { .. }
         ),

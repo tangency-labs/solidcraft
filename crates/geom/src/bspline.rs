@@ -1677,14 +1677,6 @@ impl<const N: usize> CurveN<N> {
         Ok(CurveN { degree, knots: fit.knot_vector().knots().to_vec(), ctrl: fit.points().to_vec() })
     }
 
-    /// The closed curve of odd degree `degree` through `points` at `params`, back at the first
-    /// point at the last parameter (one parameter more than points), its first `degree - 1`
-    /// derivatives equal at its two ends: it runs on across its seam without a corner.
-    pub fn interpolate_closed(params: &[f64], points: &[[f64; N]], degree: usize) -> SplineResult<CurveN<N>> {
-        let fit = scx_nurbs::fit::interpolate_periodic(points, params, degree).map_err(|error| SplineError::Invalid(error.to_string()))?;
-        Ok(CurveN { degree, knots: fit.knot_vector().knots().to_vec(), ctrl: fit.points().to_vec() })
-    }
-
     /// Whether the knots are finite and in order.
     fn knots_in_order(&self) -> bool {
         self.knots.iter().all(|k| k.is_finite()) && self.knots.is_sorted()

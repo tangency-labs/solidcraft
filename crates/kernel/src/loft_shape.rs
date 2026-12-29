@@ -486,6 +486,32 @@ pub(crate) fn rail_refusal(e: &scx_make::MakeError, count: usize, reversed: bool
 pub(crate) fn refusal(r: &LoftRefusal, count: usize, reversed: bool) -> KernelError {
     let section = |s: usize| if reversed { count.saturating_sub(s) } else { s + 1 };
     let message = match *r {
+        // Refused with its place (scx PF11666): the rail sizes the loft by how far it is from the middle.
+        LoftRefusal::RailMeetsMiddle { span, place } => {
+            let between = if span + 1 < count {
+                let (a, b) = (section(span), section(span + 1));
+                format!("between sections {} and {}", a.min(b), a.max(b))
+            } else {
+                format!("after section {}", section(span))
+            };
+            let p = sp(place);
+            let (words, at) = crate::failure::location::place(
+                format!(
+                    "the guide rail crosses the middle of the loft {between}, at ({:.3}, {:.3}, {:.3}), so the loft would shrink to nothing there: bow the rail outwards, so that it stays on one side of the loft's middle",
+                    p.x, p.y, p.z
+                ),
+                crate::failure::location::Site::point(p),
+            );
+            return KernelError::Invalid(words).at(at);
+        }
+        LoftRefusal::StepAtCorner { section: s, long, shown } => {
+            let (cuts, doubt) = if shown { ("cuts", "") } else { ("may cut", ", and whether that shows could not be decided") };
+            format!(
+                "the guide rail {cuts} the corner at section {} by a step {} mm long{doubt}: place a section at each end of the step, or let the rail turn there at one point",
+                section(s),
+                crate::blend::trimmed_mm(long)
+            )
+        }
         LoftRefusal::ConnectorOffSection { connector, section: s } => format!(
             "loft connector {} has no point on section {} (no such piece, or a fraction outside 0 to 1): move the connector or remove it",
             connector + 1,

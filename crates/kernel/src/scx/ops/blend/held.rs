@@ -111,6 +111,9 @@ fn blended(b: &ScxBody, what: What, asks: &[BlendAsk], opts: &BlendOptions) -> R
     if done.made.is_empty() {
         return Err(BackendError::Failed(format!("scx: the {} made no face", what.word())));
     }
+    if let Some((why, at)) = super::at_another_size(&b.body, &b.as_body(), &done.done.report.warnings) {
+        return Err(BackendError::TooLarge { why, largest: None }.at(at.located()));
+    }
     // An asked edge a larger round took away whole, its own round adding nothing (PF3045).
     let removed = super::unhonoured(&b.body, &b.as_body(), what.word(), &done.done.report.warnings);
     let rounded = Rounded { faced: done.made.iter().map(scx_blend::MadeFace::edge).collect(), removed };

@@ -20402,6 +20402,94 @@ mod tests {
             }
         }
 
+        /// The ring's edge at `g` to a closed curve `what` whose middle lies right above its own, or
+        /// nearly: a hexagon with corners at 70, whose sides stand 60.6 out, an ellipse of 80 x 50, or
+        /// a spline. One direction for the whole edge is then square to the ring, or nearly. A hexagon's
+        /// corners are rounded, and that is said.
+        fn leaves_outward_below(g: &str, what: &str) {
+            let (mut s, edge) = ring(HOME);
+            let (section, drawn) = if what == "spline" {
+                let p = [[0.0, 60.0], [65.0, 5.0], [5.0, -70.0], [-60.0, -5.0]];
+                (spline(&mut s, HOME, &p, true), p.map(|[x, y]| [x, y, 20.0]).to_vec())
+            } else {
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(20.0), "name": "Drawn"}));
+                let drawn = if what == "hexagon" {
+                    let corners: Vec<[f64; 2]> =
+                        (0..6).map(|i| f64::from(i * 60).to_radians()).map(|a| [70.0 * a.det_cos(), 70.0 * a.det_sin()]).collect();
+                    run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+                    // the middles of its sides
+                    (0..6)
+                        .map(|i| f64::from(i * 60 + 30).to_radians())
+                        .map(|a| (a, 70.0 * 0.75f64.sqrt()))
+                        .map(|(a, r)| [r * a.det_cos(), r * a.det_sin(), 20.0])
+                        .collect()
+                } else {
+                    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [80, 0], "minor_radius": 50}));
+                    vec![[80.0, 0.0, 20.0], [0.0, 50.0, 20.0], [-80.0, 0.0, 20.0], [0.0, -50.0, 20.0]]
+                };
+                run(&mut s, "sketch.finish", json!({}));
+                (json!({"sketch": "Drawn"}), drawn)
+            };
+            let what = format!("{g}, {what}");
+            let reply = loft(&mut s, [&edge, &section], [g, "g0"]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let warned = reply["warning"].as_str().is_some_and(|w| w.contains("corners"));
+            assert_eq!(warned, what.contains("hexagon"), "{what}: {reply}");
+            check(&s, HOME, &drawn, true, &what);
+            sews(s, g);
+        }
+
+        #[test]
+        fn a_g1_end_leaves_a_round_edge_outward_below_a_hexagon_right_above_it() {
+            leaves_outward_below("g1", "hexagon");
+        }
+
+        #[test]
+        fn a_g2_end_leaves_a_round_edge_outward_below_a_hexagon_right_above_it() {
+            leaves_outward_below("g2", "hexagon");
+        }
+
+        #[test]
+        fn a_g1_end_leaves_a_round_edge_outward_below_an_ellipse_right_above_it() {
+            leaves_outward_below("g1", "ellipse");
+        }
+
+        #[test]
+        fn a_g2_end_leaves_a_round_edge_outward_below_an_ellipse_right_above_it() {
+            leaves_outward_below("g2", "ellipse");
+        }
+
+        #[test]
+        fn a_g1_end_leaves_a_round_edge_outward_below_a_spline_right_above_it() {
+            leaves_outward_below("g1", "spline");
+        }
+
+        #[test]
+        fn a_g2_end_leaves_a_round_edge_outward_below_a_spline_right_above_it() {
+            leaves_outward_below("g2", "spline");
+        }
+
+        /// `loft-to-a-round-edge-folded.sc`, saved by a build of the scx port that left the ring's edge
+        /// in one direction all the way round, is the g1 loft of
+        /// `a_tangent_end_leaves_a_round_edge_outward_all_round_at_any_size_and_place`: its sheet folds
+        /// inside the edge, to radius 39.069. It opens as it was saved, and the notice says so. The
+        /// rebuilt loft is the right one.
+        #[test]
+        fn a_folded_loft_saved_by_an_earlier_build_opens_unchanged_and_says_so() {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-to-a-round-edge-folded.sc");
+            let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+            run(&mut s, "doc.open", json!({"path": path}));
+            let least = |s: &Session| points(s, HOME, 96).iter().map(|p| p[0].det_hypot(p[1])).fold(f64::INFINITY, f64::min);
+            let (shown, saved) = (area(&s, "L"), least(&s));
+            assert!((saved - 39.069).abs() < 0.01, "as saved: radius {saved}");
+            let said = s.settle_recheck(true).join(" ");
+            assert!(said.contains("L came out differently") || said.contains("Kept L Saved Model"), "{said}");
+            assert!(!said.contains("Ring"), "{said}");
+            assert!((area(&s, "L") - shown).abs() < 1e-6 && (least(&s) - saved).abs() < 1e-6, "kept as saved: {said}");
+            run(&mut s, "timeline.use_rebuilt", json!({}));
+            let drawn = [[70.0, 10.0, 20.0], [20.0, 65.0, 20.0], [-50.0, 5.0, 20.0], [10.0, -55.0, 20.0]];
+            check(&s, HOME, &drawn, true, "rebuilt");
+        }
+
         /// Four 3D control-point splines end to end, round the ring and not flat, loft to its outer
         /// edge. They are 20 above the ring on x and 32 above it on y. The chain neither starts nor
         /// runs as the edge does. The sheet then sews to the ring with the continuity asked. Curves
@@ -20472,7 +20560,12 @@ mod tests {
 
         /// A square round the edge, its sides along the axes, lofts to the same sheet whichever
         /// corner it is drawn from and whichever way round. Two of its corners lie as near the
-        /// edge's own seam at +x, one on each side. The command says that it may round corners.
+        /// edge's own seam at +x, one on each side.
+        ///
+        /// Test change: main blends through sampled points and warns that it may round corners. The
+        /// loft is through the square's own sides here, so its four corners are on the sheet, and
+        /// nothing is said of rounding. Main's sampled sheets strayed 1e-3 from each other at most;
+        /// these are one sheet to 1e-6.
         #[test]
         fn a_square_lofts_to_a_round_edge_the_same_however_it_is_drawn() {
             let p = [[60, 60], [-60, 60], [-60, -60], [60, -60]];
@@ -20486,14 +20579,15 @@ mod tests {
                     run(&mut s, "sketch.finish", json!({}));
                     let section = json!({"sketch": "Drawn", "curves": made["created"]["curves"]});
                     let reply = loft(&mut s, [&section, &edge], ["g0", "g0"]).unwrap_or_else(|e| panic!("{drawn:?}: {e}"));
-                    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("corners")), "{drawn:?}: {reply}");
+                    assert!(reply["warning"].is_null(), "{drawn:?}: {reply}");
+                    let off = furthest(&s, HOME, &p.map(|[x, y]| [f64::from(x), f64::from(y), 20.0]));
+                    assert!(off < 1e-6, "{drawn:?}: a corner is {off} off the sheet");
                     let Some(first) = &first else {
                         first = Some(s);
                         continue;
                     };
-                    // The stations are the same points each time.
                     let apart = furthest(first, HOME, &points(&s, HOME, 24));
-                    assert!(apart < 1e-3, "{drawn:?}: {apart} from the first sheet");
+                    assert!(apart < 1e-6, "{drawn:?}: {apart} from the first sheet");
                 }
             }
         }
