@@ -523,7 +523,7 @@ fn faces_apart(s: &Session, (along, ends): (Vec3, [(End<'_>, Vec<usize>); 2]), a
 }
 
 /// The design with each part where it is shown, also after a move that isn't captured yet, and
-/// the plane of `plane`'s sketch there: what the sketch is found again on
+/// the plane of `plane`'s sketch, in its part's frame: what the sketch is found again on
 /// ([`super::sketch_project::refresh_detail`]).
 pub(super) fn shown_on<'a>(s: &'a Session, plane: &AnnotationPlane) -> Option<(Cow<'a, Document>, Plane)> {
     let shown = super::sketch_project::placed_candidate(s, &s.doc);

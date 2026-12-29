@@ -2264,6 +2264,11 @@ impl ModelState {
         self.split_off.get(&feature).map_or(&[], Vec::as_slice)
     }
 
+    /// Whether a join split body `name` off another ([`ModelState::split_off`]).
+    pub(crate) fn was_split_off(&self, name: &str) -> bool {
+        self.split_off.values().flatten().any(|piece| piece == name)
+    }
+
     /// The faces Delete Face `feature` deleted beyond its pick, when it deleted any.
     pub fn grown_faces(&self, feature: u64) -> Option<&GrownFaces> {
         self.grown_pick.get(&feature)
@@ -7494,6 +7499,13 @@ fn chain_fingerprint(
     // A Move with Copy of a body with threads gives the copy its threads (#41594), which no result
     // number covers: a saved one rebuilds once. One in a model without threads keeps its key.
     let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| move_copies_threads(f, st)) { fp ^ move_copy_threads_salt() } else { fp };
+    // A fixed unfold with connected coplanar panels now holds the picked panel (#42974).
+    // Its changed key also rebuilds everything after it through the fingerprint chain.
+    let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_has_competing_anchors(doc, f, st)) {
+        fp ^ more::unfold_held_salt()
+    } else {
+        fp
+    };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
@@ -15653,6 +15665,12 @@ impl Model {
                     for b in st.bodies.iter_mut().filter(|b| b.name == old) {
                         b.name = new.to_string();
                         b.names = b.names.renamed(old, new);
+                    }
+                    // The pieces split off it, which keep their own names, say so by its new one.
+                    for b in &mut st.bodies {
+                        for from in b.split_from.iter_mut().chain(b.separated_from.as_mut().map(|(from, _)| from)).filter(|from| *from == old) {
+                            *from = new.to_string();
+                        }
                     }
                     for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()).filter(|t| t.body == old) {
                         t.body = new.to_string();
@@ -28688,7 +28706,9 @@ pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result
         });
     }
     for contour in &path.contours {
-        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new(), holes: Vec::new() })? {
+        for region in
+            select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() })?
+        {
             found.paths.push(region.outer.segs.iter().map(|seg| kernel::PathSeg::of_sketch(&ss.plane, seg)).collect());
             found.regions.push((ss.plane, region));
         }

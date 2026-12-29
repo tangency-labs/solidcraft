@@ -103,6 +103,10 @@ not be found. Each rule also names the standards it is used for, today ISO and A
 standard it doesn't name, it answers `unchecked` too, so another family can be added rule
 by rule. The five follow from the shapes alone and quote no clause of a standard.
 
+`annotation.check` also names a plane on a face as `turned_part` when a version before the plane's sketch kept where
+its part stood (`plane_placement`) saved it on a part standing turned. Its dimensions can measure wrong
+lengths. They are not changed: make the plane and its dimensions again.
+
 Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
 dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
 

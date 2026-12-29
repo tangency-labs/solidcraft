@@ -405,24 +405,28 @@ fn a_copy_has_its_own_dimensions_and_what_is_on_them() {
     all_found(&mut s, 10);
 }
 
-/// Into a parent that stands turned: a plane for a view is the part's own and comes with its dimensions. A plane on a
-/// face stands in space, turned from the frame its dimensions are projected in: they stay, and the reply says so.
+/// Into a parent that lies on its side: the dimensions on a plane for a view and on a plane on a face measure the copy
+/// and lie on it.
 #[test]
-fn a_turned_copy_leaves_the_dimensions_of_a_face_plane() {
+fn a_turned_copy_has_its_dimensions() {
     let mut s = Session::default();
     let (part, _) = plate(&mut s, "Plate", "P", 0);
     hole(&mut s, part, "P");
     let turned = run(&mut s, "component.create", json!({"name": "Turned", "parent": 0, "grounded": false}));
     run(&mut s, "component.activate", json!({"component": 0}));
-    let turn = json!({"occurrence": turned["occurrence"], "space": "world", "axis": [0, 0, 1], "angle": "90 deg", "origin": [200, 0, 0]});
+    let turn = json!({"occurrence": turned["occurrence"], "space": "world", "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0]});
     run(&mut s, "occurrence.move", turn);
     let front = plane(&mut s, part, "Front", json!({"view": "front"}));
     let top = plane(&mut s, part, "Top", json!({"face": [50, 20, 8]}));
     dimension(&mut s, front, "horizontal", json!([{"vertex": [0, 0, 0], "body": "P"}, {"vertex": [60, 0, 0], "body": "P"}]));
     dimension(&mut s, top, "diameter", json!([{"edge": [26, 20, 8], "body": "P"}]));
+    dimension(&mut s, top, "aligned", json!([{"vertex": [0, 0, 8], "body": "P"}, {"vertex": [0, 40, 8], "body": "P"}]));
     let reply = run(&mut s, "component.paste_new", json!({"component": part, "parent": turned["component"]}));
-    let want = "the dimensions on Top stay with the original: their plane is on a face, and the copy is turned";
-    assert_eq!(reply["notices"], json!([want]), "{reply}");
-    assert_eq!(measured(&mut s, reply["component"].as_u64().unwrap()), [("Front".to_string(), "60".to_string())]);
-    all_found(&mut s, 3);
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let new = reply["component"].as_u64().unwrap();
+    let want = [("Front", "60"), ("Top", "⌀12"), ("Top", "40")].map(|(plane, text)| (plane.to_string(), text.to_string()));
+    assert_eq!((measured(&mut s, part), measured(&mut s, new)), (want.to_vec(), want.to_vec()));
+    // The turn takes (x, y, z) to (x, -z, y).
+    near(circle_at(&s, &planes(&s, new)[1]), [20.0, -8.0, 20.0]);
+    all_found(&mut s, 6);
 }
