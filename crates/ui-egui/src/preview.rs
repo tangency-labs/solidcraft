@@ -2770,9 +2770,15 @@ fn build_scene(
             }
             for w in e.windows(2) {
                 sc.line(w[0].to_f32(), w[1].to_f32(), line, 1.3, false);
-                if style.hidden_edges {
-                    sc.hidden_line(w[0].to_f32(), w[1].to_f32(), hidden_edge, 1.0);
-                }
+            }
+        }
+        // While Fillet or Chamfer is open the edges behind the model are there to be picked, and a
+        // pick takes an edge of the body as it was: that body's edges are shown, not the
+        // result's, whose new edges beside a chamfer nothing would pick.
+        let behind = old.as_ref().filter(|_| !motion).unwrap_or(&am);
+        for (_, e) in behind.edges.iter().enumerate().filter(|(ei, _)| style.hidden_edges && behind.shaded_edge_visible(*ei)) {
+            for w in e.windows(2) {
+                sc.hidden_line(w[0].to_f32(), w[1].to_f32(), hidden_edge, 1.0);
             }
         }
         if old.is_some() {
@@ -4824,6 +4830,24 @@ mod tests {
         }
         // Fillet and Chamfer with Hidden edges on keep them in sight on the body they preview (#2511).
         assert_eq!(drawn(&build(&before, &after, Colors { hidden_edges: true, ..c })), (true, true, false, true));
+    }
+
+    /// The edges Fillet and Chamfer show behind the model are the ones a pick takes: those of the
+    /// body before the chamfer (a box has 12), not the chamfered one's (15) (#2511).
+    #[test]
+    fn hidden_edges_beside_a_chamfer_are_the_edges_that_can_be_picked() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let before = s.model.state();
+        s.execute("solid.chamfer", &json!({"body": "Body1", "edges": [[5, 0, 10]], "distance": 2})).unwrap();
+        let after = s.model.state();
+        let c = Colors { hidden_edges: true, ..colors() };
+        let built = build(&before, &after, c);
+        let (edges, behind) = (c.edge, c.hidden_edge);
+        let hidden = count(&built.scene, &built.scene.hidden, crate::gpu::LINE_SIZE, behind);
+        let shown = count(&built.scene, &built.scene.lines, crate::gpu::LINE_SIZE, edges);
+        // Straight edges are one line each, so the two counts are as 12 to 15.
+        assert!(hidden > 0 && hidden * 15 == shown * 12, "{hidden} behind, {shown} in front");
     }
 
     fn plate() -> Session {
