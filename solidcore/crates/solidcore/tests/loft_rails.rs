@@ -925,6 +925,66 @@ fn a_bent_curve_against_an_arc_stays_as_drawn_under_three_rails() {
     }
 }
 
+/// Three conics on one control polygon with the middle weights 0.7, 0.7 + 1.5e-9 and 10, under
+/// three rails. The first two weights are the same to within the pairing's 1e-9 relative, but the
+/// third section's weights multiply what differs, so they must not count as one denominator. A
+/// conic's middle lies at 5 (1 + 2 w) / (1 + w) in x and in y, where the third rail passes.
+/// That rail bends, so the skin follows it to 2e-5 only; the sections it holds as drawn.
+#[test]
+fn conics_with_nearly_the_same_weight_beside_a_heavy_one_build_under_three_rails() {
+    let mut k = Kernel::default();
+    let weights = [0.7, 0.7 + 1.5e-9, 10.0];
+    let heights = [0.0, 20.0, 40.0];
+    let drawn: Vec<Curve> = (0..3)
+        .map(|i| {
+            rational(
+                2,
+                &[
+                    Point3::new(10.0, 0.0, heights[i]),
+                    Point3::new(10.0, 10.0, heights[i]),
+                    Point3::new(0.0, 10.0, heights[i]),
+                ],
+                &[1.0, weights[i], 1.0],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+        })
+        .collect();
+    let sections: Vec<RailSection<'_>> = drawn
+        .iter()
+        .zip(heights)
+        .map(|(c, z)| RailSection {
+            origin: Point3::new(0.0, 0.0, z),
+            normal: Vec3::Z,
+            curves: vec![c],
+        })
+        .collect();
+    let middles: Vec<Point3> = weights
+        .iter()
+        .zip(heights)
+        .map(|(w, z)| {
+            let at = 5.0 * (1.0 + 2.0 * w) / (1.0 + w);
+            Point3::new(at, at, z)
+        })
+        .collect();
+    let between = middles[1] * 2.0 - (middles[0] + middles[2]) * 0.5;
+    let rails = [
+        line(Point3::new(10.0, 0.0, 0.0), Point3::new(10.0, 0.0, 40.0)),
+        line(Point3::new(0.0, 10.0, 0.0), Point3::new(0.0, 10.0, 40.0)),
+        spline(
+            2,
+            &[middles[0], between, middles[2]],
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ),
+    ];
+    let refs: Vec<&Curve> = rails.iter().collect();
+    let made = loft_rails(&mut k, &sections, &refs, &RailLoftOptions::new(2e-5)).unwrap();
+    assert!(made.bounds.iter().all(|b| *b <= 2e-5), "{:?}", made.bounds);
+    for c in &drawn {
+        let off = sampled_off(&k, &made, c, 20);
+        assert!(off <= 1e-7, "{off}");
+    }
+}
+
 /// Three sections whose curves pair within solidcore's `1e-9` relative (an interior knot at 0.5
 /// in the middle one, 1e-10 above it in the others) under three rails: refining each curve alone
 /// gives the first and last one more control point than the middle one, and the loft then reads

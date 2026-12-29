@@ -494,12 +494,13 @@ fn weight_of(curve: &NurbCurve, p: &CPoint) -> f64 {
     }
 }
 
-/// Whether two curves on one knot vector have one denominator: their weights are the same as
-/// [`Plain::pairs`] tells.
+/// Whether two curves on one knot vector have one denominator: their weights are the same but for
+/// rounding. Not as loosely as [`Plain::pairs`] tells, since the other denominators multiply what
+/// differs.
 fn one_denominator(a: &NurbCurve, b: &NurbCurve) -> bool {
     a.cpts().iter().zip(b.cpts()).all(|(x, y)| {
         let (x, y) = (weight_of(a, x), weight_of(b, y));
-        (x - y).abs() <= 1e-9 * (1.0 + x.abs())
+        (x - y).abs() <= 1e-14 * (1.0 + x.abs())
     })
 }
 
