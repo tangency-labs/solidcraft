@@ -213,6 +213,7 @@ mod tests {
             x: 10.0,
             y: 5.0,
             z: 0.0,
+            text_sketch: false,
             scale: 1.0,
             angle: 0.0,
             flip_x: false,

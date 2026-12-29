@@ -1230,6 +1230,15 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
+            // The sizes of a feature dragged (#37089): what it is made on, its path, axis, type,
+            // side, thread and operation are its setup.
+            "solid.revolve" => &["angle", "angle2"],
+            "solid.hole" => &["diameter", "depth", "cb_diameter", "cb_depth", "cs_diameter", "cs_angle", "tip_angle", "thread_depth"],
+            "solid.thread" => &["length", "offset", "clearance", "chamfer_depth", "chamfer_angle"],
+            "solid.pipe" => &["diameter", "wall"],
+            "solid.sweep" => &["twist", "scale"],
+            "solid.rib" | "solid.web" => &["thickness", "depth", "draft"],
+            "surface.offset" => &["distance"],
             // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while
             // the next computes. Its placement, axis, section shape, ends and operation are its
             // setup.
@@ -1922,6 +1931,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         Ok(b) => b,
         Err(e) => return WorkerResult::settled(Err(e)),
     };
+    if let Some(error) = b.error {
+        return WorkerResult::settled(Err(error));
+    }
     b.bounds = state_bounds(&p.after);
     // The radius a previewed fillet used when it reduced the one asked for (a new
     // fillet or an edited one: the feature the replies name).
@@ -2218,20 +2230,12 @@ fn compute_mirror_outcome(s: &Session, p: &Value, colors: Colors) -> WorkerResul
     WorkerResult::settled(Ok(b))
 }
 
-/// The bodies `after` has and `before` hasn't (a Mirror's copies) as green see-through ghosts,
-/// with their outlines. A copy's triangles that lie on one of the `sources` it was made from
-/// are left out: there the copy is the body's own surface (mirrored about one of its faces, or
-/// a symmetric body about its middle), and the two meshes would fight in slivers.
-fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: Colors) -> Built {
-    let mut sc = GpuScene::default();
-    let fill = sc.color(c.mirrored);
-    let edge = sc.color([c.mirrored[0], c.mirrored[1], c.mirrored[2], 255]);
-    let kept: Vec<SurfaceIndex> = sources.iter().filter_map(|n| before.body(n)).filter_map(|b| SurfaceIndex::new(&b.mesh())).collect();
-    let was = by_name(before);
-    for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
-        let m = a.mesh();
-        ghost_mesh(&mut sc, &m, fill, edge, |corners| !kept.iter().any(|k| on_surface(k, corners)));
-    }
+/// A failed edit leaves the original bodies and their pick targets in the view.
+fn failed_mesh(body: &ModelBody, error: &solidcraft_engine::kernel::KernelError) -> Built {
+    Built { error: Some(solidcraft_engine::view::tessellation_error(body, error)), ..preview_scene(GpuScene::default()) }
+}
+
+fn preview_scene(sc: GpuScene) -> Built {
     Built {
         interaction: None,
         scene: sc,
@@ -2266,6 +2270,26 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         routes: None,
         evaluated: None,
     }
+}
+
+/// The bodies `after` has and `before` hasn't (a Mirror's copies) as green see-through ghosts,
+/// with their outlines. A copy's triangles that lie on one of the `sources` it was made from
+/// are left out: there the copy is the body's own surface (mirrored about one of its faces, or
+/// a symmetric body about its middle), and the two meshes would fight in slivers.
+fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: Colors) -> Built {
+    let mut sc = GpuScene::default();
+    let fill = sc.color(c.mirrored);
+    let edge = sc.color([c.mirrored[0], c.mirrored[1], c.mirrored[2], 255]);
+    let kept: Vec<SurfaceIndex> = sources.iter().filter_map(|n| before.body(n)).filter_map(|b| SurfaceIndex::new(&b.mesh())).collect();
+    let was = by_name(before);
+    for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
+        let m = match a.try_mesh() {
+            Ok(mesh) => mesh,
+            Err(e) => return failed_mesh(a, &e),
+        };
+        ghost_mesh(&mut sc, &m, fill, edge, |corners| !kept.iter().any(|k| on_surface(k, corners)));
+    }
+    preview_scene(sc)
 }
 
 /// Draws `m` as a see-through ghost in `fill`, its triangles `keep` passes, with its edges in
@@ -2315,7 +2339,10 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
     let edge = if op == "cut" { sc.color([c.removed[0], c.removed[1], c.removed[2], 255]) } else { sc.color(c.edge) };
     let was = by_name(before);
     for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
-        let m = a.mesh();
+        let m = match a.try_mesh() {
+            Ok(mesh) => mesh,
+            Err(e) => return failed_mesh(a, &e),
+        };
         for t in &m.triangles {
             for k in t {
                 let i = *k as usize;
@@ -2337,40 +2364,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
             }
         }
     }
-    Built {
-        interaction: None,
-        scene: sc,
-        sketches: Vec::new(),
-        replaced: Vec::new(),
-        outlines: Vec::new(),
-        error: None,
-        refused: None,
-        warning: None,
-        hole_past_body: None,
-        bounds: Aabb3::EMPTY,
-        applied: None,
-        tapered: Vec::new(),
-        grown: None,
-        stopped: None,
-        mirror_meets: None,
-        points: Vec::new(),
-        directions: Vec::new(),
-        axes: Vec::new(),
-        placed: None,
-        flange_corners: Vec::new(),
-        flange_faces: Vec::new(),
-        plates: Vec::new(),
-        members: Vec::new(),
-        report: None,
-        layer: None,
-        joints: Vec::new(),
-        plugin_view: None,
-        align_motion: None,
-        casts: None,
-        centrelines: Vec::new(),
-        routes: None,
-        evaluated: None,
-    }
+    preview_scene(sc)
 }
 
 /// The same commands making a new body instead of joining, cutting or intersecting, and the
@@ -2669,7 +2663,10 @@ fn build_scene(
             continue;
         }
         let moved = place.is_some();
-        let am = a.mesh();
+        let am = match a.try_mesh() {
+            Ok(mesh) => mesh,
+            Err(e) => return failed_mesh(a, &e),
+        };
         let old = old_body.map(|b| b.mesh());
         if old.as_ref().is_some_and(|bm| same(bm, &am)) {
             continue;
