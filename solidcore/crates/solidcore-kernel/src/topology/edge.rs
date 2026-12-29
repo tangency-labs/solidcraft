@@ -904,6 +904,11 @@ pub fn find_radial_sector_between(
     // the answer of `beyond`
     let mut beyond: Option<RadialSector> = None;
     let mut parted = None;
+    // (not upstream, tangency-labs/solidcraft#43946) a coincidence of the classified face with a
+    // face on another surface, read where the steps never parted them, is kept in `held` and
+    // gives way to the first point of the edge where the faces have parted
+    // ([`coincidence_held`])
+    let mut held: Option<RadialSector> = None;
     for ii in 0u32..10 {
         let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
 
@@ -922,7 +927,7 @@ pub fn find_radial_sector_between(
                 Ok(c) => c,
                 Err(err) if err.is_unported_or_cancelled() => return Err(err),
                 // an answer is in hand: this point has none to put in its place
-                Err(_) if beyond.is_some() => break,
+                Err(_) if beyond.is_some() || held.is_some() => break,
                 Err(err) => {
                     return Err(Failure::new(OP, TopologyFailure::EdgeUseNotClassified)
                         .caused_by(err)
@@ -933,6 +938,19 @@ pub fn find_radial_sector_between(
             let Some(sector) = sector_of_class(b, e, eu, class)? else {
                 continue;
             };
+            if held.is_some() {
+                if side == SideRead::Parted {
+                    return Ok(sector);
+                }
+                break;
+            }
+            if beyond.is_none()
+                && side == SideRead::Other
+                && coincidence_held(b, other.as_deref(), class, &sector, classify_eu)?
+            {
+                held = Some(sector);
+                break;
+            }
             match beyond {
                 None if side == SideRead::CrossedBack => beyond = Some(sector),
                 None => return Ok(sector),
@@ -951,7 +969,56 @@ pub fn find_radial_sector_between(
     // No valid answers found is a valid case.
     parted
         .or(beyond)
+        .or(held)
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoRadialSectorBetween))
+}
+
+/// Not upstream (tangency-labs/solidcraft#43946): whether [`find_radial_sector_between`] holds a
+/// coincidence read at one point of the edge, to read the edge's other points: `class` puts the
+/// classified face (of `classify_eu`, in `other` or `b`) on the face of the sector's coincident
+/// edge use, and the two do not both lie on planes.
+///
+/// The steps off the edge go on until the faces part by more than the tolerance, and they read a
+/// coincidence where the faces never do within their reach. Two faces on planes that read so lie
+/// on one plane. Faces on other surfaces can also run within the tolerance of each other for a
+/// while at one point of an edge where they cross, and part further on: a plane that cuts a cap
+/// 0.0001 deep off the top of a torus, tilted 0.0001 rad, crosses it in a loop 9 long and 0.05
+/// wide whose ends meet the torus at 4.5e-5 rad, the faces there within 1e-5 of each other over
+/// 0.4 along it, though 0.008 rad apart at its sides. An edge of that loop between two vertices
+/// on the torus's seam has its middle at an end. The sector of an edge is one along it, and two
+/// faces that part by more than the tolerance at a point of it are not coincident there, so a
+/// point where they part ([`SideRead::Parted`]) decides.
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn coincidence_held(
+    b: &Brep,
+    other: Option<&Brep>,
+    class: RadialSectorClass,
+    sector: &RadialSector,
+    classify_eu: EdgeuseId,
+) -> Result<bool> {
+    let coincident = matches!(
+        class,
+        RadialSectorClass::CoincidentSector
+            | RadialSectorClass::CoincidentSectorMate
+            | RadialSectorClass::CoincidentRadial
+            | RadialSectorClass::CoincidentRadialMate
+    );
+    let Some(eu) = sector.radial_edgeuse.filter(|_| coincident) else {
+        return Ok(false);
+    };
+    let on_plane = |brep: &Brep, eu: EdgeuseId| -> Result<bool> {
+        let Some(f) = eu1::face(brep, eu)? else {
+            return Ok(false);
+        };
+        match brep.face(f)?.surface.as_ref() {
+            Some(s) => s.is_kind_of(PLANE_TYPE),
+            None => Ok(false),
+        }
+    };
+    Ok(!(on_plane(b, eu)? && on_plane(other.unwrap_or(b), classify_eu)?))
 }
 
 /// The answer of [`find_radial_sector_between`] where the candidate `eu` of the edge `e`

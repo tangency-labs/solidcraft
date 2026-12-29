@@ -234,8 +234,15 @@ the edge's points where the two are more than the tolerance apart on the side th
 on. Faces that only touch never are, so a coil cut out of the rod it touches keeps the first
 reading. A cylinder's wall that leaves a plane at 0.0061° along the cylinder's axis crosses it in a
 hairpin, and where the crossing line's middle lay 0.013 mm from the hairpin's other branch, the
-walls within 2e-5 between them, an Intersect kept the whole cylinder. The sector's region gives the
-class: `region_keep` reads its void flag.
+walls within 2e-5 between them, an Intersect kept the whole cylinder. A coincidence read in the same
+way, where the steps never part the faces, gives way likewise to another point of the edge where they
+part by more than the tolerance (`coincidence_held`, `topology/edge.rs`), unless both faces lie on
+planes, which then lie on one plane. A plane tilted 0.0001 rad that cuts a cap 0.0001 deep off the top
+of a torus meets it in a loop 9 long and 0.05 wide, the two within 1e-5 of each other over about 0.4
+at each end of it; where the cap lies across the torus's seam, the loop is two edges between two
+vertices on the seam, each with its middle at an end, and the plane read as coincident there left the
+torus whole (`solidcore-ops` `boolean.rs`, `a_tilted_slab_cuts_a_thin_cap_off_the_top_of_a_torus`).
+The sector's region gives the class: `region_keep` reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
 
