@@ -16,6 +16,13 @@
 //! (F's edge with T now runs on from it), an ordinary end. The other way round, the first
 //! blend takes away the vertex the second must end at. [`run_on_turns`] finds such vertices
 //! among the edges of one blend and puts the edges in turns.
+//!
+//! Two edges can also run on into each other and share no face: a convex edge and a concave one,
+//! where the material past the vertex is what the open air was before it (a block's edge that
+//! runs on as the edge of a notch cut into it from the next side). Both faces of the one end at
+//! the vertex, and those of the other start there, so no corner joins their blends and each ends
+//! on the faces between them as it does alone. The concave edge goes first, though either order
+//! builds that.
 
 use crate::blend::chamfer_side::{wedge_at, SIDES_CHAIN_TURN};
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -64,9 +71,11 @@ pub fn run_on_turns(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<Option
 }
 
 /// Whether `e` is the edge to blend first of `e` and `f`, two edges at `v` that run on into
-/// each other past a step there; `None` where they do not: not a vertex of four edges and four
-/// faces, a turn of [`SIDES_CHAIN_TURN`] or more from one into the other, no one face shared,
-/// one edge convex and the other concave, or faces that turn alike along both (no step).
+/// each other past a step there, or that share no face there and are one convex, the other
+/// concave (the concave one first); `None` where they do not: a turn of [`SIDES_CHAIN_TURN`] or
+/// more from one into the other, or, of two that share a face, not a vertex of four edges and
+/// four faces, more than that one face shared, one edge convex and the other concave, or faces
+/// that turn alike along both (no step).
 fn first_at_step(
     k: &Kernel,
     b: &mut Brep,
@@ -74,15 +83,19 @@ fn first_at_step(
     f: EdgeId,
     v: VertexId,
 ) -> Result<Option<bool>> {
-    if e == f || vertex::edges(b, v, None)?.len() != 4 || vertex::faces(b, v)?.len() != 4 {
-        return Ok(None);
-    }
-    if turn_at(k, b, e, f, v)?.is_none_or(|turn| turn >= SIDES_CHAIN_TURN) {
+    if e == f || turn_at(k, b, e, f, v)?.is_none_or(|turn| turn >= SIDES_CHAIN_TURN) {
         return Ok(None);
     }
     let (of_e, of_f) = (edge::faces(b, e, None)?, edge::faces(b, f, None)?);
     let shared = of_e.iter().filter(|g| of_f.contains(g)).count();
-    if of_e.len() != 2 || of_f.len() != 2 || shared != 1 {
+    if of_e.len() != 2 || of_f.len() != 2 {
+        return Ok(None);
+    }
+    if shared == 0 {
+        let concave = is_concave_edge(k, b, e)?;
+        return Ok((concave != is_concave_edge(k, b, f)?).then_some(concave));
+    }
+    if shared != 1 || vertex::edges(b, v, None)?.len() != 4 || vertex::faces(b, v)?.len() != 4 {
         return Ok(None);
     }
     if is_concave_edge(k, b, e)? != is_concave_edge(k, b, f)? {
