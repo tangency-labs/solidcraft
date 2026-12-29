@@ -3751,6 +3751,56 @@ mod tests {
         assert_eq!(active_sheet(&h.app), Some(drawing.sheets[0].id));
     }
 
+    /// A blank sheet starts from the preferred template's first sheet, not from hard-coded ISO
+    /// defaults: choosing a GOST template in preferences offers its paper, frame and title block.
+    #[test]
+    fn blank_sheet_defaults_follow_the_preferred_gost_template() {
+        use solidcraft_engine::doc::drawing::{gost, template};
+        use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.part_drawing_template = "gost-a4-part".into();
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let sheet = &drawing.sheets[0];
+        assert_eq!(sheet.sheet.size, SheetSize::Standard(PaperSize::A4));
+        assert_eq!(sheet.sheet.orientation, Orientation::Portrait);
+        assert_eq!(sheet.border, Some(gost::border()));
+        assert_eq!(sheet.title_block, Some(template::named_block("gost-form-1").unwrap()));
+    }
+
+    /// A preferred ISO template also sets the blank sheet's paper; an ordinary part's A4 template
+    /// must not fall back to the old hard-coded A3.
+    #[test]
+    fn blank_sheet_defaults_follow_the_preferred_iso_template() {
+        use solidcraft_engine::doc::drawing::template;
+        use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.part_drawing_template = "iso-a4-part".into();
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let sheet = &drawing.sheets[0];
+        assert_eq!(sheet.sheet.size, SheetSize::Standard(PaperSize::A4));
+        assert_eq!(sheet.sheet.orientation, Orientation::Landscape);
+        assert_eq!(sheet.border, Some(solidcraft_engine::geom::drawing_sheet::DrawingBorderProfile::iso()));
+        assert_eq!(sheet.title_block, Some(template::named_block("built-in").unwrap()));
+    }
+
     /// With the app in French, the sheet the first-sheet form makes is a French drawing (#19884):
     /// its title block's built-in labels print in French, as the app shows its words.
     #[test]

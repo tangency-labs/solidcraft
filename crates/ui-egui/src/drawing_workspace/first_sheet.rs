@@ -2,7 +2,7 @@
 
 use egui::{Rect, RichText, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drawing::template;
+use solidcraft_engine::doc::drawing::{Drawing, gost, template};
 use solidcraft_engine::geom::cell::Projection;
 use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, Sheet, SheetSize};
 use solidcraft_theme::Tokens;
@@ -21,13 +21,45 @@ pub(super) struct BlankSheet {
 
 impl BlankSheet {
     fn new(app: &SolveApp) -> Self {
-        let size = if solidcraft_engine::doc::drawing::template::is_assembly(&app.session.doc) { PaperSize::A2 } else { PaperSize::A3 };
-        Self {
+        let assembly = template::is_assembly(&app.session.doc);
+        let size = if assembly { PaperSize::A2 } else { PaperSize::A3 };
+        let mut form = Self {
             paper: PaperChoice::new(Sheet { size: SheetSize::Standard(size), orientation: Orientation::Landscape }),
             name: String::new(),
             border: 0,
             title_block: 0,
+        };
+        if let Some(drawing) = preferred_template(app)
+            && let Some(sheet) = drawing.sheets.first()
+        {
+            form.paper = PaperChoice::new(sheet.sheet);
+            form.border = usize::from(sheet.border.as_ref() == Some(&gost::border()));
+            form.title_block = match sheet.title_block.as_ref() {
+                None => panels::NAMED_BLOCKS.len(),
+                Some(block) => panels::NAMED_BLOCKS.iter().position(|(_, named)| named == block).unwrap_or(0),
+            };
         }
+        form
+    }
+}
+
+/// The preferred template for new drawings, in memory: a built-in or a readable template file.
+/// Blank-sheet defaults follow its first sheet; an unreadable file leaves the built-in defaults.
+fn preferred_template(app: &SolveApp) -> Option<Drawing> {
+    let name = crate::prefs::new_drawing_template(&app.session.doc, &app.preferences);
+    if let Some(made) = template::built_in(name) {
+        return made.ok();
+    }
+    if !crate::prefs::is_template_file(name) {
+        return None;
+    }
+    let bytes = solidcraft_engine::io::vfs::read(name, solidcraft_engine::io::MAX_DESIGN_BYTES).ok()?;
+    if solidcraft_engine::io::is_design_container(&bytes) {
+        let drawing = solidcraft_engine::io::read_drawing(&bytes).ok()?;
+        template::check(&drawing).ok()?;
+        Some(drawing)
+    } else {
+        std::str::from_utf8(&bytes).ok().and_then(|text| template::read(text).ok())
     }
 }
 
