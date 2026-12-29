@@ -1329,7 +1329,7 @@ impl Follow<'_> {
         let slack = self.rounding + a.p_rad.max(b.p_rad);
         let bound = (self.chord + slack) * (1.0 + ROUNDING);
         // The line is read over [0, 1] of the curve's own parameter.
-        (bound <= self.target && t[0] < t[1]).then_some(FoldedCurve {
+        (bound <= self.target).then_some(FoldedCurve {
             curve: Curve::Line {
                 start: a.p.to_array(),
                 end: b.p.to_array(),

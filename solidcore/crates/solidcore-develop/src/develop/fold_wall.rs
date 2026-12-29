@@ -441,6 +441,7 @@ impl Wall {
         let (span, uv) = wall.nearest(near).ok_or_else(not_spline)?;
         let at_apex = || fail(DevelopFailure::AtApex);
         let here = wall.at(span, uv).ok_or_else(at_apex)?;
+        let slack = wall.fold_at(span, uv).ok_or_else(at_apex)?;
         let anchor = &mut wall.anchor;
         (anchor.span, anchor.uv) = (span, uv);
         anchor.stand.ctrl = [uv[0], uv[1], 1.0];
@@ -448,7 +449,7 @@ impl Wall {
             tangent: here.sv,
             normal: here.n,
         };
-        anchor.stand.slack = wall.fold_at(span, uv).ok_or_else(at_apex)?;
+        anchor.stand.slack = slack;
         Ok((wall, Foot::of(&here)))
     }
 
@@ -509,8 +510,8 @@ impl Wall {
             [before, tried.get(i + 1)]
         };
         let starts = tried.iter().enumerate().filter(|(i, one)| {
-            let sides = around(*i).into_iter().flatten();
-            sides.into_iter().all(|other| one.0 <= other.0)
+            let mut sides = around(*i).into_iter().flatten();
+            sides.all(|other| one.0 <= other.0)
         });
         let refined = starts.filter_map(|(_, &(_, span, uv))| self.refined(p, span, uv, ends));
         let best = refined.min_by(|a, b| a.0.total_cmp(&b.0))?;
@@ -526,7 +527,7 @@ impl Wall {
         ends: [f64; 2],
     ) -> Option<(f64, usize, [f64; 2])> {
         let (first, last) = (self.spans.first()?.u[0], self.spans.last()?.u[1]);
-        let mut best = None;
+        let mut best: Option<(f64, usize, [f64; 2])> = None;
         for _ in 0..SEEKS {
             let Some(here) = self.at(span, uv) else {
                 break;
