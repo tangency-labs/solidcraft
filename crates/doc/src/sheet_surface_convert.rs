@@ -8508,7 +8508,7 @@ mod tests {
 
     /// `body` recognized and made the sheet of a rule of its own thickness, and what it has cut in
     /// it read onto that, as Recognize Sheet Metal does.
-    fn recognized(body: &crate::ModelBody) -> crate::Result<crate::SurfaceSheet> {
+    fn sheet_of(body: &crate::ModelBody) -> crate::Result<crate::SurfaceSheet> {
         let rule = super::ConvertRule {
             thickness: 2.0,
             k_factor: 0.44,
@@ -8567,13 +8567,13 @@ mod tests {
         let body = holed_plate(4, 3);
         let never = std::time::Duration::MAX;
         let all = Asked::new(usize::MAX, never);
-        let sheet = solidcraft_kernel::watch::watching(all.clone(), || recognized(&body)).unwrap();
+        let sheet = solidcraft_kernel::watch::watching(all.clone(), || sheet_of(&body)).unwrap();
         assert_eq!((sheet.sheet.panels.len(), sheet.regions[0].holes.len()), (1, 12));
         let asked = all.count();
         assert!(asked > 216, "{asked} questions");
         for from in [0, 1, 54, 108, 216, asked / 2, asked * 3 / 4] {
             let stop = Asked::new(from, never);
-            let error = solidcraft_kernel::watch::watching(stop.clone(), || recognized(&body)).unwrap_err().to_string();
+            let error = solidcraft_kernel::watch::watching(stop.clone(), || sheet_of(&body)).unwrap_err().to_string();
             assert!(error.contains("cancel"), "stopped at {from} of {asked}: {error}");
             assert!(stop.count() < from + 54, "stopped at {from} of {asked}, but asked {} times", stop.count());
         }
@@ -8587,7 +8587,7 @@ mod tests {
         let body = holed_plate(20, 15);
         let watch = Asked::new(usize::MAX, std::time::Duration::from_millis(50));
         let start = std::time::Instant::now();
-        solidcraft_kernel::watch::watching(watch.clone(), || recognized(&body)).unwrap();
+        solidcraft_kernel::watch::watching(watch.clone(), || sheet_of(&body)).unwrap();
         println!("{:?} in all, {} questions", start.elapsed(), watch.count());
         let mut waits = watch.last.lock().unwrap().1.clone();
         waits.sort_by_key(|w| std::cmp::Reverse(w.0));
