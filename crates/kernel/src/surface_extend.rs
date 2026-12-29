@@ -3066,4 +3066,88 @@ mod tests {
         let msg = e.to_string();
         assert!(msg.contains("runs through the body") || msg.contains("cuts the surface itself"), "cylinder law: {msg}");
     }
+
+    /// A flat disc about the origin whose rim is in arcs of `sweeps`, with `holes`.
+    fn split_disc(radius: f64, sweeps: &[f64], holes: Vec<Loop2>) -> Body {
+        let mut start = 0.0;
+        let mut segs = Vec::new();
+        for &sweep in sweeps {
+            segs.push(Seg2::Arc { center: Vec2::ZERO, radius, start, sweep });
+            start += sweep;
+        }
+        patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes }).unwrap()
+    }
+
+    /// Every arc of a disc's rim of radius `r` extended by `d`, picked in either order: the disc of
+    /// radius `r + d`, however the rim was split, each arc of it from the one it was.
+    fn check_circular_rim(r: f64, d: f64, sweeps: &[f64]) {
+        let disc = split_disc(r, sweeps, vec![]);
+        assert_eq!(edges(&disc), sweeps.len());
+        let middle = |e: usize| crate::edge_middle(&disc, e).unwrap().unwrap();
+        let mut picks: Vec<Vec3> = (0..edges(&disc)).map(middle).collect();
+        let radius = r + d;
+        for neighbours in [true, false] {
+            for _ in 0..2 {
+                picks.reverse();
+                let what = format!("{sweeps:?}, {picks:?}, neighbours {neighbours}");
+                let out = extend_surface(&disc, &picks, &ExtendOptions { neighbours, ..natural(d) }).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let m = measure(&out).unwrap();
+                assert!(rel(m.area, PI * radius * radius) < 1e-6, "{what}: {}", m.area);
+                assert_eq!((m.faces, m.edges), (1, sweeps.len()), "{what}");
+                assert!((m.bbox.min.x + radius).abs() < 1e-6 && (m.bbox.max.x - radius).abs() < 1e-6, "{what}: {:?}", m.bbox);
+                let history = out.history().unwrap();
+                assert_eq!(history.faces[0].change, Change::Modified, "{what}");
+                assert_eq!(history.faces[0].origins, [crate::history::FaceOrigin::Face { operand: 0, face: 0 }], "{what}");
+                for old in 0..edges(&disc) {
+                    let moved = middle(old) * (radius / r);
+                    let new = (0..edges(&out)).find(|e| crate::edge_middle(&out, *e).unwrap().unwrap().dist(moved) < 1e-6);
+                    let new = new.unwrap_or_else(|| panic!("{what}: no edge through {moved:?}"));
+                    assert_eq!(history.edges[new].origins, [crate::history::EdgeOrigin::Edge { operand: 0, edge: old }], "{what}");
+                    let arc = crate::edge_circle(&out, new).unwrap();
+                    assert!(arc.center.dist(Vec3::ZERO) < 1e-6 && (arc.radius - radius).abs() < 1e-6, "{what}");
+                    assert!((arc.angle - crate::edge_circle(&disc, old).unwrap().angle).abs() < 1e-6, "{what}");
+                }
+            }
+        }
+    }
+
+    /// #40427: a whole circular rim stored as several arcs extends concentrically: two halves, two
+    /// arcs that are not alike, thirds, and one with an arc of 0.005 mm.
+    #[test]
+    fn a_circular_rim_in_arcs_extends_to_a_larger_disc() {
+        let short = 0.0005;
+        for (r, d, sweeps) in [
+            (10.0, 5.0, vec![PI, PI]),
+            (8.0, 3.0, vec![PI, PI]),
+            (8.0, 3.0, vec![FRAC_PI_2, 3.0 * FRAC_PI_2]),
+            (8.0, 3.0, vec![2.0 * PI / 3.0; 3]),
+            (10.0, 5.0, vec![short, PI - short, PI]),
+        ] {
+            check_circular_rim(r, d, &sweeps);
+        }
+    }
+
+    #[test]
+    fn circular_rim_keeps_the_hole() {
+        let hole = Loop2::circle(Vec2::new(2.0, 0.0), 1.0);
+        let sheet = split_disc(10.0, &[PI, PI], vec![hole]);
+        let picks = [Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, -10.0, 0.0)];
+        let full = extend_surface(&sheet, &picks, &natural(5.0)).unwrap();
+        assert!(rel(area(&full), PI * (15.0 * 15.0 - 1.0)) < 1e-6, "{}", area(&full));
+        assert_eq!(edges(&full), edges(&sheet));
+    }
+
+    #[test]
+    fn circular_rim_one_closed_edge_or_one_of_two_halves() {
+        let top = [Vec3::new(0.0, 10.0, 0.0)];
+        let whole = split_disc(10.0, &[2.0 * PI], vec![]);
+        let full = extend_surface(&whole, &top, &natural(5.0)).unwrap();
+        assert!(rel(area(&full), PI * 15.0 * 15.0) < 1e-6, "{}", area(&full));
+        let sheet = split_disc(10.0, &[PI, PI], vec![]);
+        let partial = extend_surface(&sheet, &top, &natural(5.0)).unwrap();
+        // Only the upper half grows. The two sides follow the lower half's end tangents.
+        let bb = measure(&partial).unwrap().bbox;
+        assert!((bb.min.y + 10.0).abs() < 1e-6 && (bb.max.y - 15.0).abs() < 1e-6, "{bb:?}");
+        assert_eq!(edges(&partial), edges(&sheet) + 2);
+    }
 }
