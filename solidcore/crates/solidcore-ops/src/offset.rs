@@ -49,9 +49,8 @@ use solidcore::offset::offset_executive::p1::{
     certified_offset_surface_with_joints, seam_passes_on_net, seamed_implicit_offset_faces,
 };
 use solidcore::offset::offset_executive::p2::{
-    cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
-    offset_leaves_out_a_face, seamed_faces_onto_nets_simple, shell_brep_simple, OffsetOptions,
-    ShellOptions,
+    cone_tip_on_rim, inset_cutting_necks, offset_brep_simple, offset_leaves_out_a_face,
+    seamed_faces_onto_nets_simple, shell_brep_simple, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
@@ -70,7 +69,9 @@ use solidcore::topology::brep::local_events::{
     classify_planar, Decision, EventKind as LocalKind, EventReport,
     Unclassified as LocalUnclassified,
 };
-use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+use solidcore::topology::brep::local_operation::{
+    local_operation_moved, transformed_face_surface, FaceMotion,
+};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::edit_brep;
 use solidcore::topology::brep::sheet::turn_over_sheet;
@@ -313,9 +314,12 @@ fn defect_of_its_retry(e: &SolidError) -> Option<&SolidError> {
 
 /// The offset refusal a kernel error is, the one routing [`status`] and [`refusal`] share: a
 /// refusal the kernel gives a reason for by that reason ([`offset_refused`]), its entity through
-/// `index`; one without by its kind ([`by_kind`]); `None` for any other error. A refusal whose retry
-/// met a defect of the kernel is told as that defect, in the words of both: as the refusal alone, a
-/// caller went on to look for a thinner wall that builds (#39522 review). Pinned by
+/// `index`; one without by its kind ([`by_kind`]); else the first offset reason in the chain of
+/// its causes, where a stage wrapped it in a failure of its own (the executive's "the offset
+/// could not be built" over a vertex moved past an edge's end, #27107: it read as a bare
+/// status); `None` for any other error. A refusal whose retry met a defect of the kernel is told
+/// as that defect, in the words of both: as the refusal alone, a caller went on to look for a
+/// thinner wall that builds (#39522 review). Pinned by
 /// `a_defect_met_in_a_retry_is_told_as_a_defect`.
 fn typed(e: &SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Option<Error> {
     if let Some(fault) = defect_of_its_retry(e) {
@@ -331,7 +335,17 @@ fn typed(e: &SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> O
     if let Some(Reason::Offset(o)) = e.failure().map(|f| &f.reason) {
         return Some(offset_refused(*o, e.entity(), index));
     }
-    by_kind(e.kind())
+    if let Some(r) = by_kind(e.kind()) {
+        return Some(r);
+    }
+    let mut cause = e.cause();
+    while let Some(c) = cause {
+        if let Some(Reason::Offset(o)) = c.failure().map(|f| &f.reason) {
+            return Some(offset_refused(*o, c.entity(), index));
+        }
+        cause = c.cause();
+    }
+    None
 }
 
 /// The operation's error for an offset refusal of `kind` that has one of its own: walls that
@@ -1400,7 +1414,7 @@ pub fn rounds_left_on_edges(
     with_body(CALL, &copy, |k, b| {
         let onto = match (&motion, picked.as_slice()) {
             (Some(motion), [one]) => match transformed_face_surface(k, b, *one, motion)? {
-                Some(surface) => Some(surface),
+                Some(moved) => Some(moved.surface),
                 None => return Ok(Vec::new()),
             },
             _ => None,
@@ -1532,7 +1546,7 @@ fn transform_face_once(
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
-        let surface = match transformed_face_surface(k, b, picked, &motion) {
+        let moved = match transformed_face_surface(k, b, picked, &motion) {
             Ok(Some(s)) => s,
             Ok(None) => return Ok(Ok(false)),
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
@@ -1542,9 +1556,9 @@ fn transform_face_once(
         // stood in a pit as deep as the move, or on a step as high as it, which nobody modelled.
         // A fillet that cannot be taken along leaves the move as without this, and so do a turn
         // and a move in that Offset Face has no room for, whose results designs already hold.
-        if angle == 0.0 && matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        if angle == 0.0 && matches!(moved.surface.kind(), SurfaceKind::Plane(_)) {
             let by = Vec3::from_array(translate);
-            match moved_with_fillets(k, b, picked, by, &surface, contract, expect, kept) {
+            match moved_with_fillets(k, b, picked, by, &moved.surface, contract, expect, kept) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
@@ -1563,13 +1577,13 @@ fn transform_face_once(
         // half ball on a pin or a slot's half-round bottom, touches that wall and does not cross
         // it: it is moved as it is, and the wall gets longer or shorter.
         let slid = angle == 0.0
-            && !matches!(surface.kind(), SurfaceKind::Plane(_))
+            && !matches!(moved.surface.kind(), SurfaceKind::Plane(_))
             && match slide_face(k, b, picked, Vec3::from_array(translate)) {
                 Ok(slid) => slid,
                 Err(e) => return Ok(Err(status(e, &in_order(order)))),
             };
         if !slid {
-            if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
+            if let Err(e) = local_operation_moved(k, b, picked, moved) {
                 return Ok(Err(status(e, &in_order(order))));
             }
         }

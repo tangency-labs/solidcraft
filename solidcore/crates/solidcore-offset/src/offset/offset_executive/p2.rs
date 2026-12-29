@@ -106,6 +106,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
 use crate::query::trim_onto_domain::trim_onto_domain;
 
+use crate::topology::brep::local_operation::{MovedSupport, Moves};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3 as bp3;
 use crate::topology::brep::p4::{shrink_geometry, stitch_faces_with_context};
@@ -356,7 +357,7 @@ fn thread_round_trims_in_domain(
 
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
-use crate::offset::offset_geometry_creation::make_edges_on_analytics_exact;
+use crate::offset::offset_geometry_creation::{is_faces_apart, make_edges_on_analytics_exact};
 use crate::offset::screw_reach;
 use crate::offset::shell_seams::SeamReport;
 use crate::sweep::topology_sweep::store::SweepIdentities;
@@ -5374,8 +5375,11 @@ impl OffsetExecutive {
     /// (`PeriodicEnd::Pending`). Its branch is then the one those boundaries own. A far
     /// boundary may itself be such an edge: one that waits for it is noted again while it is
     /// unmated, so the noted edges are taken again after any pass that mates one of them,
-    /// until a pass mates none, whatever their order. An edge that still cannot be mated
-    /// stays unmated, as before.
+    /// until a pass mates none, whatever their order. Then an edge with one branch left by the
+    /// way its faces cross takes it, its far corner established or not (#39008), and the noted
+    /// edges are taken again as long as that mates one. An edge that still cannot be mated
+    /// stays unmated, as before; but one whose new faces meet only elsewhere is refused, as in
+    /// the first try (#39008): nothing after a local operation's mate would find it.
     fn mate_pending_periodic_edges(
         &mut self,
         kernel: &mut Kernel,
@@ -5388,6 +5392,7 @@ impl OffsetExecutive {
         loop {
             let pending = std::mem::take(&mut self.pending_periodic_mates);
             if pending.is_empty() {
+                self.takes_lone_branch = false;
                 return Ok(());
             }
             let mut mated = false;
@@ -5425,6 +5430,7 @@ impl OffsetExecutive {
                             self.unmated_edgeuses.remove(&u);
                         }
                     }
+                    Err(e) if is_faces_apart(&e) => return Err(e),
                     // (a seam end that waits again is noted again and cuts no curve)
                     Err(e) => {
                         super::p1::ignored_unless_defect(Err::<(), _>(e))?;
@@ -5434,7 +5440,11 @@ impl OffsetExecutive {
             // a pass that mates none leaves the noted edges unmated; each pass that goes on
             // mates one more of the finitely many noted edges, which is never taken again
             if !mated {
-                return Ok(());
+                if self.takes_lone_branch || !self.far_corner_awaited {
+                    self.takes_lone_branch = false;
+                    return Ok(());
+                }
+                self.takes_lone_branch = true;
             }
         }
     }
@@ -6196,7 +6206,53 @@ pub fn local_operation_simple(
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
 ) -> Result<()> {
-    local_operation_simple_for_thread(kernel, b, faces, surfaces, false).map(drop)
+    local_operation_simple_for_thread(kernel, b, faces, surfaces, Moves::default()).map(drop)
+}
+
+/// (not upstream) [`local_operation_simple`] of one face onto its support moved
+/// ([`crate::topology::brep::local_operation::transformed_face_surface`]): onto
+/// [`MovedSupport::surface`], and where that is refused onto [`MovedSupport::as_asked`], the same
+/// points with the poles and the seam elsewhere. Each is built by the same rules and held to the
+/// same checks, and what the first builds stays as it is.
+///
+/// Only a cancellation ends it at the first. Any other error is that placement's alone, also one
+/// no fallback may hide ([`SolidError::is_unported_or_cancelled`]: a pole just outside the top
+/// leaves trims that can't be read): the second hides nothing, it is the move asked for, proved
+/// from the start.
+///
+/// # Errors
+///
+/// Those of [`local_operation_simple`]: the first's, where both are refused.
+pub fn local_operation_moved(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    onto: MovedSupport,
+) -> Result<()> {
+    let MovedSupport {
+        surface,
+        turned_over,
+        as_asked,
+    } = onto;
+    let mut onto = |surface, turned_over| {
+        let how = Moves {
+            turned_over,
+            rigid: true,
+            ..Moves::default()
+        };
+        local_operation_simple_for_thread(kernel, b, &[face], vec![surface], how).map(drop)
+    };
+    let refused = match onto(surface, turned_over) {
+        Err(e) if !e.is_cancelled() => e,
+        done => return done,
+    };
+    let Some(asked) = as_asked else {
+        return Err(refused);
+    };
+    match onto(asked, false) {
+        Err(e) if !e.is_cancelled() => Err(refused),
+        done => done,
+    }
 }
 
 /// [`local_operation_simple`], and whether it moved a skin of the body over another whole
@@ -6207,7 +6263,7 @@ pub(crate) fn local_operation_simple_swallowing(
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
 ) -> Result<bool> {
-    local_operation_simple_for_thread(kernel, b, faces, surfaces, false)
+    local_operation_simple_for_thread(kernel, b, faces, surfaces, Moves::default())
 }
 
 pub(crate) fn local_operation_simple_for_thread(
@@ -6215,7 +6271,7 @@ pub(crate) fn local_operation_simple_for_thread(
     b: &mut Brep,
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
-    rounded_seam_joined: bool,
+    how: Moves,
 ) -> Result<bool> {
     if crate::topology::brep::local_operation::contract_complete_cone(kernel, b, faces, &surfaces)?
         .is_some()
@@ -6243,7 +6299,7 @@ pub(crate) fn local_operation_simple_for_thread(
         faces,
         surfaces,
         &mut notifications,
-        rounded_seam_joined,
+        how,
     );
     b.set_key(saved_key);
     result
