@@ -883,3 +883,53 @@ fn horizontal_vertical_accepts_spline_tangent_handles_from_viewport_and_preselec
         assert!(sk.curves.iter().all(|c| c.spline_handle_of.is_none()), "undo restores preview-only spline");
     }
 }
+
+/// Ctrl+Tab with a sketch point held: the drag ends in its own design. It used to go on in the
+/// design that came in, moving its points and dropping its undo steps.
+#[test]
+fn a_point_drag_ends_with_its_design_when_another_tab_comes_in() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let design = |h: &mut Harness, x: f64| {
+        run(h, "sketch.create", json!({"plane":"XY"}));
+        run(h, "sketch.line", json!({"points":[[x,0],[x + 10.0,0]],"ids":["edge"],"infer":false}));
+        run(h, "sketch.options", json!({"snap":false}));
+    };
+    let top = |h: &mut Harness| {
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 60.0;
+        h.frames(3);
+    };
+    design(&mut h, 0.0);
+    crate::documents::new_tab(&mut h.app);
+    design(&mut h, -5.0);
+    // More undo steps than the first design has.
+    for y in [3.0, 6.0, 9.0] {
+        run(&mut h, "sketch.line", json!({"points":[[0.0,y],[8.0,y]],"infer":false}));
+    }
+    let other = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    crate::documents::switch(&mut h.app, 0);
+    top(&mut h);
+    let undo = h.app.session.undo.len();
+    let a = screen(&mut h, 10.0, 0.0);
+    let b = screen(&mut h, 10.0, 4.0);
+    press_and_move(&mut h, &[a, a + (b - a) * 0.5, b]);
+    assert!(h.app.viewport.point_drag.is_some());
+    // What Ctrl+Tab runs, with the button still down.
+    run(&mut h, "view.next_tab", json!({}));
+    assert_eq!(h.app.docs.active, 1);
+    assert!(h.app.viewport.point_drag.is_none(), "the drag went on into the other design");
+    let c = b + egui::vec2(20.0, -20.0);
+    h.app.synthetic.push(egui::Event::PointerMoved(c));
+    play(&mut h);
+    release(&mut h, c);
+    assert_eq!(h.app.session.doc.to_json(), other.0, "the other design is as it was");
+    assert_eq!(h.app.session.undo.len(), other.1, "with its undo history");
+    crate::documents::switch(&mut h.app, 0);
+    top(&mut h);
+    assert!(point(&h, "edge.end").dist(Vec2::new(10.0, 4.0)) < 1e-6, "{:?}", point(&h, "edge.end"));
+    assert!(!h.app.session.model.is_stale(), "the model followed the drag");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    run(&mut h, "edit.undo", json!({}));
+    assert!(point(&h, "edge.end").dist(Vec2::new(10.0, 0.0)) < 1e-6);
+}

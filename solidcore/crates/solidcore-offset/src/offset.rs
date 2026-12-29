@@ -4,6 +4,8 @@
 //! `SmOffsetCurve` in `source/SMLib`, and the offset/shell entry points of
 //! `SM_API/SmApiBrep`.
 
+mod boss_over_edge;
+mod broken_pocket;
 pub mod construction;
 pub mod curve_on_surfaces;
 pub mod draft;
