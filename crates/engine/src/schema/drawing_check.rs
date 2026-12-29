@@ -57,6 +57,9 @@ pub enum FindingKind {
     InvalidFrame,
     /// A datum feature whose letters another datum feature has too.
     DuplicateDatum,
+    /// A title block's mass or material, or a parts list's quantity, mass or material, that is the active
+    /// configuration's while every view on the sheet shows another one, where it differs.
+    OtherConfiguration,
 }
 
 impl FindingKind {
@@ -79,6 +82,7 @@ impl FindingKind {
         FindingKind::MissingDatum,
         FindingKind::InvalidFrame,
         FindingKind::DuplicateDatum,
+        FindingKind::OtherConfiguration,
     ];
 }
 
