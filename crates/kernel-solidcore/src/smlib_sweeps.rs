@@ -1760,6 +1760,18 @@ mod imp {
         a.boolean(b, op).map_err(|e| failed(what, e))?.ok_or_else(|| failed(what, "nothing is left"))
     }
 
+    /// `piece` less the mitre `cut` at the path's corner `at`. Where the profile reaches so far to
+    /// a side that the mitre takes all of the piece, the refusal says so, and at which corner.
+    fn cut_at_corner(piece: &Brep, cut: &Brep, at: Vec3) -> Result<Brep> {
+        piece.boolean(cut, solidcraft_smlib::BooleanOp::Subtract).map_err(|e| failed("sweep mitre", e))?.ok_or_else(|| {
+            let [x, y, z] = [at.x, at.y, at.z].map(crate::blend::trimmed_mm);
+            KernelError::Failed(format!(
+                "the profile is too wide for the path at its corner at ({x}, {y}, {z}) mm: \
+                 cut there to meet the next stretch, nothing is left of this one. Try a narrower profile"
+            ))
+        })
+    }
+
     /// The union of the runs' pieces, in a balanced tree ([`union_tree`]) of the plain union.
     fn joined_runs(parts: Vec<Brep>) -> Result<Brep> {
         let held: Vec<(Brep, usize)> = parts.into_iter().map(|b| (b, 1)).collect();
@@ -1959,7 +1971,7 @@ mod imp {
             Some(cut) => cut,
             None => mitre_cutter_solid(&run_mitre_box(corner_pose, pieces, m))?,
         };
-        combined(piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")
+        cut_at_corner(piece, &cut, m.mitre.at)
     }
 
     /// The box of [`mitre_cutter`] at the corner of `m`, where the profile stands on `corner_pose`.
@@ -3157,7 +3169,7 @@ mod imp {
                     let lead = prism(affine_moved(&first_map, t0 * -pre), t0, pre)?;
                     piece = combined(&piece, &lead, solidcraft_smlib::BooleanOp::Union, "sweep corner")?;
                     let cut = mitre_cutter_solid(&mitre_cutter(fo, fx, fy, &pieces, m.at, -t0, -m.normal, m.axis, pre, arc_spec(first)))?;
-                    piece = combined(&piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")?;
+                    piece = cut_at_corner(&piece, &cut, m.at)?;
                 }
                 if let Some(m) = exit {
                     let (eo, ex, ey) = mapped_frame(plane, &end_map);
@@ -3165,7 +3177,7 @@ mod imp {
                     let tail = prism(end_map, t1, post)?;
                     piece = combined(&piece, &tail, solidcraft_smlib::BooleanOp::Union, "sweep corner")?;
                     let cut = mitre_cutter_solid(&mitre_cutter(eo, ex, ey, &pieces, m.at, t1, m.normal, m.axis, post, arc_spec(last)))?;
-                    piece = combined(&piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")?;
+                    piece = cut_at_corner(&piece, &cut, m.at)?;
                 }
             }
             parts.push(piece);
