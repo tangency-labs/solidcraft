@@ -8,20 +8,22 @@
 //! the centre of a sphere or a torus. A coil keeps its axis, its start and its revolutions, or its
 //! pitch where the window sizes it by height and pitch.
 
+use std::sync::Arc;
+
 use cad_geom::size_walls::{Block, Rise, SizeWall, WireSection, ring_walls};
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::{Feature, FeatureKind, Mat, PointExpr, apply_point, apply_vector};
+use solidcraft_engine::doc::{Document, Feature, FeatureKind, Mat, PointExpr, apply_point, apply_vector};
 use solidcraft_engine::geom::prelude::*;
 
-use super::expr_point;
+use super::{expr_point, parameters};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::selection::SelectionExt as _;
 
 /// One size: a pull of its arrow moves its wall with the pointer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Size {
     /// Its field in the dialog ([`text`]).
     pub key: &'static str,
@@ -29,9 +31,11 @@ pub(crate) struct Size {
     pub range: Range,
     /// The size (mm); `None` while the field holds none that its wall can stand at.
     pub mm: Option<f64>,
-    /// The field is a plain number, which a pull may replace: a parameter's name or a formula
-    /// stays as written.
+    /// The field is a plain number, which a pull may replace, or the name of [`Size::parameter`]:
+    /// a formula stays as written.
     pub plain: bool,
+    /// The parameter a pull changes, where the field is a name ([`parameters::target`]).
+    pub parameter: Option<String>,
 }
 
 /// How far a pull may take a size (mm).
@@ -49,6 +53,14 @@ impl Range {
     /// Longer than `low`, along the axis or, where `way` is below zero, against it.
     fn beyond(low: f64, way: f64) -> Range {
         if way < 0.0 { Range { low: f64::NEG_INFINITY, high: -low, ends: false } } else { Range { low, ..Range::ABOVE_ZERO } }
+    }
+
+    /// No limit: the wall that would be one goes along.
+    const ANY: Range = Range { low: f64::NEG_INFINITY, high: f64::INFINITY, ends: false };
+
+    /// What both allow.
+    fn and(self, other: Range) -> Range {
+        Range { low: self.low.max(other.low), high: self.high.min(other.high), ends: self.ends && other.ends }
     }
 
     /// `v` held in the range, `gap` short of an end it may not reach, and whether it was held.
@@ -92,9 +104,39 @@ pub(crate) fn text_mut<'a>(d: &'a mut Dialog, key: &str) -> Option<&'a mut Strin
     fields.iter_mut().find(|f| f.0 == key).map(|f| &mut f.1)
 }
 
-/// The length (mm) the field `key` holds, read as OK reads it.
-fn value(app: &SolveApp, d: &Dialog, key: &str) -> Option<f64> {
-    crate::length_input::eval(&app.session.doc, text(d, key)?, ValueKind::Length).ok().filter(|v| v.is_finite())
+/// The texts of the fields OK makes the shape from: the window hides the others.
+pub(super) fn texts(d: &Dialog) -> Vec<&str> {
+    let Kind::Primitive { cmd, fields, .. } = &d.kind else { return Vec::new() };
+    let coil = *cmd == "solid.coil";
+    let by = d.extra.get("size_by").and_then(Value::as_str).filter(|_| coil);
+    let drawn = coil && crate::dialogs::sels(d, 0).profiles().first().is_some();
+    let hidden = |key: &str| match key {
+        "pitch" => by == Some("height_revolutions"),
+        "revolutions" => by == Some("height_pitch"),
+        "diameter" | "section_size" => drawn,
+        _ => false,
+    };
+    let height = by.and_then(|_| text(d, COIL_HEIGHT));
+    fields.iter().filter(|(key, _)| !hidden(key)).map(|(_, text)| text.as_str()).chain(height).collect()
+}
+
+/// The texts that place the shape.
+fn place_texts(d: &Dialog) -> Vec<&str> {
+    fn add<'a>(value: &'a Value, to: &mut Vec<&'a str>) {
+        match value {
+            Value::String(text) => to.push(text),
+            Value::Array(items) => items.iter().for_each(|item| add(item, to)),
+            Value::Object(items) => items.values().for_each(|item| add(item, to)),
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    for key in ["corner", "center", "base", "axis"] {
+        if let Some(value) = d.extra.get(key) {
+            add(value, &mut texts);
+        }
+    }
+    texts
 }
 
 /// The direction the arrow of a round size takes, for the point it stands at and the axis it is
@@ -107,8 +149,54 @@ type At = Option<(Vec3, Option<Vec3>)>;
 /// The sizes of the open base shape's dialog, for their arrows; none for any other dialog, or
 /// while its place is not known.
 pub(crate) fn sizes(app: &SolveApp, d: &Dialog, side: Side<'_>) -> Vec<Size> {
+    if !matches!(d.kind, Kind::Primitive { .. }) {
+        return Vec::new();
+    }
+    let doc = parameters::shown_document(app, d);
+    let valued = doc.is_some();
+    let mut sizes = sizes_in(app, d, side, doc.unwrap_or_else(|| app.session.doc.clone()));
+    for size in &mut sizes {
+        // A value typed for a parameter that is none yet: nothing to pull from.
+        size.plain &= valued || size.parameter.is_none();
+    }
+    let mut names: Vec<String> = sizes.iter().filter(|size| size.plain).filter_map(|size| size.parameter.clone()).collect();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        follow(app, d, side, &name, &mut sizes);
+    }
+    sizes
+}
+
+/// The walls of the parameter `name` where it is more than one size, or places the shape too: each
+/// goes as far as all that follows the parameter takes it, and only as far as every size with its
+/// name may. Such a size does not reach zero, where a formula with it may be nothing.
+fn follow(app: &SolveApp, d: &Dialog, side: Side<'_>, name: &str, sizes: &mut [Size]) {
+    /// How much larger (mm) the parameter is for the look at where the walls go.
+    const MORE: f64 = 1.0;
+    let doc = &app.session.doc;
+    let uses = texts(d).into_iter().chain(place_texts(d)).filter(|text| parameters::uses(doc, text, name)).count();
+    if uses < 2 {
+        return;
+    }
+    let named = |size: &Size| size.parameter.as_deref() == Some(name);
+    let range = sizes.iter().filter(|size| named(size)).fold(Range { ends: false, ..Range::ANY }, |all, size| all.and(size.range));
+    let Some(now) = sizes.iter().find(|size| named(size)).and_then(|size| size.mm) else { return };
+    let there = parameters::document_at(app, d, name, now + MORE).map(|doc| sizes_in(app, d, side, doc)).unwrap_or_default();
+    for size in sizes.iter_mut().filter(|size| named(size)) {
+        let moved = there.iter().find(|other| other.key == size.key).map(|other| other.wall.at(now + MORE));
+        size.range = range;
+        match moved.and_then(|there| size.wall.moving(now, size.wall.at(now), MORE, there)) {
+            Some(wall) => size.wall = wall,
+            None => size.plain = false,
+        }
+    }
+}
+
+/// [`sizes`] with the parameters as `doc` has them.
+fn sizes_in(app: &SolveApp, d: &Dialog, side: Side<'_>, doc: Arc<Document>) -> Vec<Size> {
     let Kind::Primitive { cmd, at, .. } = &d.kind else { return Vec::new() };
-    let mut shape = Shape::new(app, d, *at, side);
+    let mut shape = Shape::new(app, d, *at, side, doc);
     let done = match *cmd {
         "solid.box" => shape.box_(),
         "solid.cylinder" => shape.cylinder(),
@@ -129,6 +217,8 @@ const BLOCK: [&str; 3] = ["length", "width", "height"];
 struct Shape<'a> {
     app: &'a SolveApp,
     d: &'a Dialog,
+    /// The design the fields are read in, with the window's own values for its parameters.
+    doc: Arc<Document>,
     at: At,
     side: Side<'a>,
     /// The feature Edit Feature has open; none for a new shape.
@@ -139,7 +229,7 @@ struct Shape<'a> {
 }
 
 impl<'a> Shape<'a> {
-    fn new(app: &'a SolveApp, d: &'a Dialog, at: At, side: Side<'a>) -> Self {
+    fn new(app: &'a SolveApp, d: &'a Dialog, at: At, side: Side<'a>, doc: Arc<Document>) -> Self {
         let s = &app.session;
         let feature = d.editing.and_then(|(id, _)| s.doc.feature(id));
         let component = feature.map_or(s.active_component, |f| f.component);
@@ -148,15 +238,16 @@ impl<'a> Shape<'a> {
         } else {
             solidcraft_engine::doc::IDENTITY
         };
-        Shape { app, d, at, side, saved: feature, frame, sizes: Vec::new() }
+        Shape { app, d, doc, at, side, saved: feature, frame, sizes: Vec::new() }
     }
 
     /// Lists the wall of the field `key`; none when the dialog has no such field.
     fn add(&mut self, key: &'static str, wall: SizeWall, range: Range) {
         let Some(text) = text(self.d, key) else { return };
         let mm = self.value(key).filter(|v| *v >= range.low.min(0.0));
-        let plain = mm.is_some() && solidcraft_engine::doc::expr::is_literal(text);
-        self.sizes.push(Size { key, wall, range, mm, plain });
+        let parameter = self.parameter(key);
+        let plain = mm.is_some() && (parameter.is_some() || solidcraft_engine::doc::expr::is_literal(text));
+        self.sizes.push(Size { key, wall, range, mm, plain, parameter });
     }
 
     /// [`Shape::add`] for a round size about `axis` (a sphere has none), whose field is its
@@ -168,14 +259,19 @@ impl<'a> Shape<'a> {
         Some(())
     }
 
-    /// The length in the field `key`, none while it does not evaluate.
+    /// The length (mm) in the field `key`, read as OK reads it; none while it does not evaluate.
     fn value(&self, key: &str) -> Option<f64> {
-        value(self.app, self.d, key)
+        crate::length_input::eval(&self.doc, text(self.d, key)?, ValueKind::Length).ok().filter(|v| v.is_finite())
+    }
+
+    /// The parameter a pull of the field `key` changes.
+    fn parameter(&self, key: &str) -> Option<String> {
+        parameters::target(&self.app.session.doc, self.d, text(self.d, key)?)
     }
 
     /// The number in the field `key`, which has no unit.
     fn number(&self, key: &str) -> Option<f64> {
-        crate::length_input::eval(&self.app.session.doc, text(self.d, key)?, ValueKind::Unitless).ok().filter(|v| v.is_finite())
+        crate::length_input::eval(&self.doc, text(self.d, key)?, ValueKind::Unitless).ok().filter(|v| v.is_finite())
     }
 
     /// [`Shape::value`] without its sign, zero while there is none.
@@ -188,7 +284,7 @@ impl<'a> Shape<'a> {
     /// component's origin.
     fn placed_point(&self, key: &str, saved: Option<&PointExpr>) -> Option<Vec3> {
         let Some(v) = self.d.extra.get(key) else { return Some(apply_point(&self.frame, Vec3::ZERO)) };
-        let p = expr_point(self.app, v)?;
+        let p = expr_point(&self.doc, v)?;
         Some(if saved.is_some_and(|s| *v == crate::dialogs::pt_expr(s)) { apply_point(&self.frame, p) } else { p })
     }
 
@@ -280,8 +376,11 @@ impl<'a> Shape<'a> {
             [("top_x_min", "top_x_max", (x_min, x_max), x, z), ("top_z_min", "top_z_max", (z_min, z_max), z, x)]
         {
             let ends = across[1] - across[0] > POINT;
-            self.add(min, walls.0, Range { low: f64::NEG_INFINITY, high, ends });
-            self.add(max, walls.1, Range { low, high: f64::INFINITY, ends });
+            // Both sides at one parameter go together.
+            let together = self.parameter(min).is_some_and(|name| self.parameter(max) == Some(name));
+            let range = |low: f64, high: f64| if together { Range::ANY } else { Range { low, high, ends } };
+            self.add(min, walls.0, range(f64::NEG_INFINITY, high));
+            self.add(max, walls.1, range(low, f64::INFINITY));
         }
         Some(())
     }

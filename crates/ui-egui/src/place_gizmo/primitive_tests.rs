@@ -947,7 +947,9 @@ fn pulling_a_cylinders_side_or_a_sphere_keeps_its_axis_or_centre() {
 /// The round size as a radius or a diameter, as the window's Size choice leaves it.
 fn set_size_kind(h: &mut Harness, key: &'static str, text: &str) {
     let Some(Kind::Primitive { fields, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a primitive's window") };
-    *fields.iter_mut().find(|f| matches!(f.0, "diameter" | "radius")).expect("a round size") = (key, text.into());
+    let top = key.starts_with("top_");
+    let round = |f: &str| f.ends_with("diameter") || f.ends_with("radius");
+    *fields.iter_mut().find(|f| round(f.0) && f.0.starts_with("top_") == top).expect("a round size") = (key, text.into());
     h.settle();
 }
 
@@ -1190,12 +1192,14 @@ fn a_box_placed_by_its_centre_or_on_a_face_grows_from_there() {
     assert!(near(low, [-10.0, -15.0, -30.0], 1e-6) && near(high, [10.0, 15.0, 0.0], 1e-6), "{low:?} {high:?}");
 }
 
-/// A pull never replaces a parameter's name or a formula by a number: such a field has no arrow.
+/// A pull never replaces a formula by a number: such a field has no arrow, and neither has one that
+/// names a parameter whose value is a formula.
 #[test]
 fn a_size_that_is_a_formula_has_no_arrow_and_stays() {
     let mut h = sized("solid.box", &[("length", "40"), ("width", "30"), ("height", "20")]);
     h.app.run("parameters.add", json!({"name": "h", "expression": "40 mm"})).unwrap();
-    for text in ["h / 2", "h", "depth = 20"] {
+    h.app.run("parameters.add", json!({"name": "half", "expression": "h / 2"})).unwrap();
+    for text in ["h / 2", "half", "h + 0 mm", "depth = 20"] {
         set_size(&mut h, "height", text);
         h.settle();
         assert_eq!(arrows(&mut h), ["length", "width"], "{text}");
@@ -1214,6 +1218,351 @@ fn a_size_that_is_a_formula_has_no_arrow_and_stays() {
     set_size(&mut h, "height", "12.5 mm");
     h.settle();
     assert_eq!(arrows(&mut h), ["height", "length", "width"]);
+}
+
+/// The value of the design's parameter `name`, as written.
+fn parameter(h: &Harness, name: &str) -> String {
+    h.app.session.doc.param(name).unwrap().expr.clone()
+}
+
+/// The sizes of the open window with their walls; round shapes' to the right of the view.
+fn walls(h: &Harness) -> Vec<super::sizes::Size> {
+    let right = h.app.cam.basis().0;
+    super::sizes::sizes(&h.app, h.app.dialog.as_ref().expect("its window"), &|_, _| Some(right))
+}
+
+/// Pull the arrow of `key` until its size is `to` (mm), from where the window has its wall now.
+fn pull_to(h: &mut Harness, key: &str, to: f64) {
+    let size = walls(h).into_iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no size {key}"));
+    let at = |p: Vec3| [p.x, p.y, p.z];
+    // A coil's height has its own field and the arrow every height has.
+    let arrow = if key == "coil_height" { "height" } else { key };
+    pull(h, arrow, at(size.wall.at(size.mm.expect("a size"))), at(size.wall.at(to)));
+}
+
+/// The size (mm) the window shows for `key`, with its parameters as they are pulled.
+fn shown_mm(h: &Harness, key: &str) -> f64 {
+    walls(h).into_iter().find(|s| s.key == key).and_then(|s| s.mm).unwrap_or_else(|| panic!("no size {key}"))
+}
+
+fn edit_last(h: &mut Harness) {
+    let name = last(h).0;
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+}
+
+/// #41195: a field that only names a parameter keeps the name, and its arrow changes the
+/// parameter: in the window until OK, with the shape in one step for Undo, and not at all by
+/// Cancel. In a new box and in Edit Feature, in both window sizes.
+#[test]
+fn a_pull_on_a_parameters_name_changes_the_parameter() {
+    for size in [[1280.0, 720.0], [960.0, 600.0]] {
+        let mut h = sized("solid.box", &[("length", "40"), ("width", "30")]);
+        h.step(&json!({"call": "ui.resize", "params": {"width": size[0], "height": size[1]}})).unwrap();
+        h.app.run("parameters.add", json!({"name": "h", "expression": "20 mm"})).unwrap();
+        set_size(&mut h, "height", "h");
+        h.settle();
+        look(&mut h);
+        assert_eq!(arrows(&mut h), ["height", "length", "width"], "{size:?}");
+        pull(&mut h, "height", [20.0, 15.0, 20.0], [20.0, 15.0, 30.0]);
+        assert_eq!((size_text(&h, "height").as_str(), parameter(&h, "h").as_str()), ("h", "20 mm"), "{size:?}: held in the window");
+        assert!((shown_mm(&h, "height") - 30.0).abs() < 1e-9);
+        ok(&mut h);
+        let (volume, _, high) = measured(&mut h);
+        assert!((volume - 36_000.0).abs() < 1e-3 && near(high, [40.0, 30.0, 30.0], 1e-6), "{size:?}: {volume} {high:?}");
+        let FeatureKind::Box { height, .. } = last(&h).1 else { panic!("a Box") };
+        assert_eq!((height.to_string().as_str(), value(&h, "h")), ("h", 30.0));
+
+        // Edit Feature: Cancel leaves the parameter, OK sets it, one Undo takes it back.
+        edit_last(&mut h);
+        pull(&mut h, "height", [20.0, 15.0, 30.0], [20.0, 15.0, 10.0]);
+        assert!((shown_mm(&h, "height") - 10.0).abs() < 1e-9);
+        h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none() && value(&h, "h") == 30.0, "Cancel changes nothing");
+        edit_last(&mut h);
+        let undo = h.app.session.undo.len();
+        pull(&mut h, "height", [20.0, 15.0, 30.0], [20.0, 15.0, 10.0]);
+        ok(&mut h);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one step");
+        assert!((measured(&mut h).0 - 12_000.0).abs() < 1e-3 && value(&h, "h") == 10.0);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        assert_eq!((value(&h, "h"), h.app.session.doc.features.len(), h.app.session.doc.marker), (30.0, 1, None));
+        assert!((measured(&mut h).0 - 36_000.0).abs() < 1e-3);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!((value(&h, "h"), h.app.session.doc.features.len()), (20.0, 0), "the box and its parameter in one step");
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!((value(&h, "h"), h.app.session.doc.features.len()), (30.0, 1));
+    }
+}
+
+/// Every arrow of every shape, on a field that names a parameter, new and in Edit Feature: the
+/// parameter gets the size pulled (a diameter's wall goes half as far, a radius's all the way),
+/// the other sizes stay, and Esc puts it back.
+#[test]
+fn every_arrow_of_every_shape_changes_the_parameter_its_field_names() {
+    // The shape, its other fields, and each arrow with the size it is pulled to.
+    type Case = (&'static str, &'static [(&'static str, &'static str)], &'static [(&'static str, f64)]);
+    const CASES: [Case; 9] = [
+        ("solid.box", &[], &[("length", 30.0), ("width", 30.0), ("height", 30.0)]),
+        ("solid.cylinder", &[], &[("diameter", 30.0), ("height", 30.0)]),
+        ("solid.cylinder", &[("radius", "10")], &[("radius", 15.0)]),
+        ("solid.sphere", &[], &[("diameter", 30.0)]),
+        ("solid.cone", &[], &[("diameter", 30.0), ("top_diameter", 16.0), ("height", 30.0)]),
+        ("solid.cone", &[("radius", "10"), ("top_radius", "5")], &[("radius", 15.0), ("top_radius", 8.0)]),
+        ("solid.torus", &[], &[("major", 30.0), ("minor", 8.0)]),
+        (
+            "solid.wedge",
+            &[("length", "40"), ("width", "30"), ("height", "20"), ("top_x_min", "10"), ("top_x_max", "30"), ("top_z_min", "4"), ("top_z_max", "12")],
+            &[("length", 50.0), ("width", 40.0), ("height", 30.0), ("top_x_min", 5.0), ("top_x_max", 38.0), ("top_z_min", 2.0), ("top_z_max", 18.0)],
+        ),
+        ("solid.coil", &[], &[("diameter", 30.0), ("pitch", 10.0)]),
+    ];
+    for (cmd, fields, pulls) in CASES {
+        for (key, to) in pulls {
+            let mut h = sized(cmd, &[]);
+            for (key, text) in fields {
+                if key.ends_with("radius") { set_size_kind(&mut h, key, text) } else { set_size(&mut h, key, text) }
+            }
+            h.settle();
+            look(&mut h);
+            let was = mm(&h, key);
+            let others = |h: &Harness| walls(h).into_iter().filter(|s| s.key != *key).map(|s| (s.key, s.mm)).collect::<Vec<_>>();
+            h.app.run("parameters.add", json!({"name": "size", "expression": format!("{was} mm")})).unwrap();
+            set_size(&mut h, key, "size");
+            h.settle();
+            let kept = others(&h);
+            // Esc during the pull.
+            let wall = walls(&h).into_iter().find(|s| s.key == *key).unwrap().wall;
+            let at = |v: f64| [wall.at(v).x, wall.at(v).y, wall.at(v).z];
+            let (from, away) = pull_points(&mut h, key, at(was), at(*to));
+            pointer(&mut h, from, None);
+            pointer(&mut h, from, Some(true));
+            pointer(&mut h, away, None);
+            assert!((shown_mm(&h, key) - to).abs() < 1e-6, "{cmd} {key}: pulled to {}", shown_mm(&h, key));
+            escape(&mut h);
+            pointer(&mut h, away, Some(false));
+            h.settle();
+            assert!(h.app.dialog.is_some() && (shown_mm(&h, key) - was).abs() < 1e-9, "{cmd} {key}: put back");
+            // A new shape.
+            pull_to(&mut h, key, *to);
+            assert_eq!((size_text(&h, key).as_str(), others(&h)), ("size", kept.clone()), "{cmd} {key}");
+            ok(&mut h);
+            assert!((value(&h, "size") - to).abs() < 1e-6, "{cmd} {key}: {}", value(&h, "size"));
+            // Edit Feature, back to where it was.
+            edit_last(&mut h);
+            pull_to(&mut h, key, was.max(1.0));
+            assert_eq!(size_text(&h, key), "size", "{cmd} {key}");
+            ok(&mut h);
+            assert!((value(&h, "size") - was.max(1.0)).abs() < 1e-6, "{cmd} {key}: {} in Edit Feature", value(&h, "size"));
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!((value(&h, "size") - to).abs() < 1e-6, "{cmd} {key}: Undo of the edit");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(h.app.session.doc.features.is_empty() && (value(&h, "size") - was).abs() < 1e-9, "{cmd} {key}: Undo of the shape");
+        }
+    }
+}
+
+/// A coil sized by its height pulls the parameter of that field, and one its window hides stays.
+#[test]
+fn a_coils_height_changes_the_parameter_it_names() {
+    let mut h = sized("solid.coil", &[]);
+    h.app.run("parameters.add", json!({"name": "tall", "expression": "32 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "p", "expression": "8 mm"})).unwrap();
+    set_size(&mut h, "pitch", "p");
+    h.settle();
+    pull_to(&mut h, "pitch", 10.0);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.extra.insert("size_by".into(), json!("height_revolutions"));
+    d.extra.insert("coil_height".into(), json!("tall"));
+    h.settle();
+    pull_to(&mut h, "coil_height", 40.0);
+    ok(&mut h);
+    assert_eq!((value(&h, "tall"), value(&h, "p")), (40.0, 8.0));
+}
+
+/// A cylinder placed from an edge of a plate whose height is the same parameter: the edge is found
+/// where it was picked, before the parameter moves it, and one Undo takes back both.
+#[test]
+fn a_cylinder_placed_from_an_edge_keeps_it_when_the_parameter_moves_the_edge() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("parameters.add", json!({"name": "a", "expression": "10 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": "a", "operation": "new"})).unwrap();
+    h.app
+        .run("solid.cylinder", json!({"radius": 4, "height": "a", "base": [30, 25, 10], "axis": [0, 0, 1], "references": [{"edge": [0, 20, 10], "distance": "30 mm"}], "operation": "join"}))
+        .unwrap();
+    edit_last(&mut h);
+    look(&mut h);
+    pull_to(&mut h, "height", 15.0);
+    ok(&mut h);
+    assert_eq!(value(&h, "a"), 15.0);
+    let FeatureKind::Cylinder { height, references, .. } = last(&h).1 else { panic!("a Cylinder") };
+    assert_eq!((height.to_string().as_str(), references.len()), ("a", 1));
+    let volume = measured(&mut h).0;
+    assert!(volume > 60.0 * 40.0 * 15.0, "{volume}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert_eq!((value(&h, "a"), h.app.session.doc.features.len(), h.app.session.doc.marker), (10.0, 2, None));
+}
+
+/// A box and a wedge centred on a face stand there about their parameter's new size too.
+#[test]
+fn a_box_on_a_face_stays_centred_when_its_parameter_is_pulled() {
+    for cmd in ["solid.box", "solid.wedge"] {
+        let mut h = sized(cmd, &[]);
+        h.app.run("parameters.add", json!({"name": "a", "expression": "20 mm"})).unwrap();
+        set_size(&mut h, "length", "a");
+        let Some(Kind::Primitive { at, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a primitive") };
+        *at = Some((Vec3::ZERO, Some(Vec3::Z)));
+        h.settle();
+        look(&mut h);
+        pull_to(&mut h, "length", 30.0);
+        ok(&mut h);
+        let (_, low, high) = measured(&mut h);
+        assert!((low.x + 15.0).abs() < 1e-6 && (high.x - 15.0).abs() < 1e-6, "{cmd}: {low:?} {high:?}");
+    }
+}
+
+/// Two fields with one parameter, and a formula and a place with it: all follow, the arrows stand
+/// on the walls, and the wall pulled is under the pointer though more than its size moves it.
+#[test]
+fn fields_that_share_a_parameter_follow_together() {
+    let mut h = sized("solid.box", &[]);
+    h.app.run("parameters.add", json!({"name": "a", "expression": "20 mm"})).unwrap();
+    for (key, text) in [("length", "a"), ("width", "a"), ("height", "a / 2")] {
+        set_size(&mut h, key, text);
+    }
+    h.app.dialog.as_mut().unwrap().extra.insert("corner".into(), json!(["-a / 2", "0", "0"]));
+    h.settle();
+    look(&mut h);
+    assert_eq!(arrows(&mut h), ["length", "width"], "the formula has none");
+    // The wall at 10 goes to 15: half as far as the length, whose other half goes the other way.
+    let (from, to) = pull_points(&mut h, "length", [10.0, 10.0, 5.0], [15.0, 10.0, 5.0]);
+    pointer(&mut h, from, None);
+    pointer(&mut h, from, Some(true));
+    pointer(&mut h, to, None);
+    let at_once = shown_mm(&h, "length");
+    h.frames(3);
+    assert!((at_once - 30.0).abs() < 1e-6 && shown_mm(&h, "length") == at_once, "{at_once}: under the pointer, and it stays there");
+    pointer(&mut h, to, Some(false));
+    h.settle();
+    for size in walls(&h) {
+        let wall = match size.key {
+            "length" => [15.0, 15.0, 7.5],
+            "width" => [0.0, 30.0, 7.5],
+            _ => [0.0, 15.0, 15.0],
+        };
+        assert!(near(size.wall.at(size.mm.unwrap()), wall, 1e-6), "{size:?}");
+    }
+    ok(&mut h);
+    let (volume, low, high) = measured(&mut h);
+    assert!(
+        (volume - 13_500.0).abs() < 1e-3 && near(low, [-15.0, 0.0, 0.0], 1e-6) && near(high, [15.0, 30.0, 15.0], 1e-6),
+        "{volume} {low:?} {high:?}"
+    );
+    let FeatureKind::Box { length, width, height, .. } = last(&h).1 else { panic!("a Box") };
+    assert_eq!([length.to_string(), width.to_string(), height.to_string()], ["a", "a", "a / 2"]);
+}
+
+/// The limits are those of a number: never zero or below, but for the top of a cone, and there
+/// only while the foot does not go with it.
+#[test]
+fn a_parameter_is_pulled_no_further_than_its_size_may_go() {
+    let far = |cmd: &str, fields: &[(&str, &str)], key: &str| {
+        let mut h = sized(cmd, &[]);
+        h.app.run("parameters.add", json!({"name": "a", "expression": "20 mm"})).unwrap();
+        for (key, text) in fields {
+            set_size(&mut h, key, text);
+        }
+        h.settle();
+        look(&mut h);
+        pull_to(&mut h, key, -15.0);
+        let end = shown_mm(&h, key);
+        ok(&mut h);
+        assert!((value(&h, "a") - end).abs() < 1e-9);
+        end
+    };
+    for (cmd, key) in [("solid.box", "height"), ("solid.cylinder", "diameter"), ("solid.sphere", "diameter"), ("solid.cone", "diameter")] {
+        assert!(far(cmd, &[(key, "a")], key) > 0.0, "{cmd} {key}");
+    }
+    assert_eq!(far("solid.cone", &[("diameter", "40"), ("top_diameter", "a")], "top_diameter"), 0.0, "a point");
+    assert!(far("solid.cone", &[("diameter", "a"), ("top_diameter", "a")], "top_diameter") > 0.0);
+    assert!(far("solid.cone", &[("diameter", "a * 2"), ("top_diameter", "a")], "top_diameter") > 0.0);
+}
+
+/// A parameter keeps its unit, whatever unit the design is in; one without a unit stays a number.
+/// A name for another parameter passes the pull on.
+#[test]
+fn a_pulled_parameter_keeps_its_unit() {
+    let pulled = |units: &str, expression: &str, unit: &str, text: &str, to: f64| {
+        let mut h = sized("solid.box", &[]);
+        h.app.run("document.units", json!({"units": units})).unwrap();
+        h.app.run("parameters.add", json!({"name": "h", "expression": expression, "unit": unit})).unwrap();
+        h.app.run("parameters.add", json!({"name": "same", "expression": "h", "unit": unit})).unwrap();
+        set_size(&mut h, "height", text);
+        h.settle();
+        look(&mut h);
+        pull_to(&mut h, "height", to);
+        assert!((shown_mm(&h, "height") - to).abs() < 1e-6, "{expression}: {}", shown_mm(&h, "height"));
+        ok(&mut h);
+        let (_, low, high) = measured(&mut h);
+        assert!((high.z - low.z - to).abs() < 1e-6, "{expression}: {low:?} {high:?}");
+        assert_eq!(parameter(&h, "same"), "h");
+        parameter(&h, "h")
+    };
+    assert_eq!(pulled("mm", "1 in", "mm", "h", 50.0), "1.96850393701 in");
+    assert_eq!(pulled("mm", "2 cm", "mm", "same", 30.0), "3 cm");
+    assert_eq!(pulled("mm", "20", "", "h", 30.0), "30");
+    assert_eq!(pulled("in", "20 mm", "mm", "h", 25.4), "25.4 mm");
+    assert_eq!(pulled("in", "1", "in", "h", 50.8), "2 in");
+}
+
+/// The box beside the arrow shows the parameter with its value: another value typed there is the
+/// parameter's, and anything else is the shape's own size again.
+#[test]
+fn the_parameter_and_its_value_show_beside_the_arrow() {
+    let named = || {
+        let mut h = sized("solid.box", &[("length", "40"), ("width", "30")]);
+        h.app.run("parameters.add", json!({"name": "h", "expression": "20 mm"})).unwrap();
+        set_size(&mut h, "height", "h");
+        h.settle();
+        look(&mut h);
+        pull(&mut h, "height", [20.0, 15.0, 20.0], [20.0, 15.0, 30.0]);
+        h
+    };
+    let shown = |h: &Harness| super::parameters::shown(h.app.dialog.as_ref().unwrap(), "h").unwrap();
+    let mut h = named();
+    assert!(shown(&h).starts_with("h = 30"), "{}", shown(&h));
+    h.step(&json!({"text": "h = 25 mm"})).unwrap();
+    h.settle();
+    assert_eq!((shown(&h).as_str(), size_text(&h, "height").as_str(), shown_mm(&h, "height")), ("h = 25 mm", "h", 25.0));
+    ok(&mut h);
+    assert_eq!(value(&h, "h"), 25.0);
+    let mut h = named();
+    h.step(&json!({"text": "12"})).unwrap();
+    h.settle();
+    assert_eq!(size_text(&h, "height"), "12");
+    ok(&mut h);
+    let (_, _, high) = measured(&mut h);
+    assert_eq!((value(&h, "h"), high.z), (20.0, 12.0), "the parameter is not the box's any more");
+}
+
+/// A ring pulled wider takes a tube the ring it was before would not have: OK sets the parameter
+/// before it makes the shape.
+#[test]
+fn ok_sets_the_parameter_before_it_makes_the_shape() {
+    let mut h = sized("solid.torus", &[]);
+    h.app.run("parameters.add", json!({"name": "ring", "expression": "20 mm"})).unwrap();
+    set_size(&mut h, "major", "ring");
+    h.settle();
+    look(&mut h);
+    pull_to(&mut h, "major", 40.0);
+    set_size(&mut h, "minor", "25");
+    h.settle();
+    ok(&mut h);
+    assert_eq!((value(&h, "ring"), h.app.session.doc.features.len()), (40.0, 1));
 }
 
 #[test]
@@ -1368,7 +1717,7 @@ fn the_arrows_of_a_new_shape_in_a_turned_component_stand_where_it_is_made() {
         start(&mut h, cmd);
         h.settle();
         let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().expect("its window"), &|_, _| Some(Vec3::X));
-        let size = *sizes.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{cmd} {key}: {sizes:?}"));
+        let size = sizes.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{cmd} {key}: {sizes:?}")).clone();
         ok(&mut h);
         let (_, low, high) = measured(&mut h);
         let inside = |p: Vec3| {
@@ -1693,7 +2042,7 @@ fn the_arrows_of_a_tilted_cylinder_and_a_turned_box_follow_the_shape() {
         };
         assert!(inside(wall) && !inside(wall + s.wall.dir * 0.01) && inside(s.wall.base), "{}: {wall:?} in {low:?} {high:?}", s.key);
     }
-    let length = sizes[0];
+    let length = sizes[0].clone();
     let end = length.wall.at(40.0);
     let to = length.wall.at(50.0);
     pull(&mut h, "length", [end.x, end.y, end.z], [to.x, to.y, to.z]);

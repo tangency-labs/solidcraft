@@ -5,8 +5,9 @@
 //! place, is `place_gizmo::primitive::sizes`' to say, for every shape alike.
 //!
 //! The arrow pulled last has its value beside it, in the canvas value box, to read while it is
-//! pulled and to type over afterwards. A parameter's name or a formula is never replaced by a
-//! pull: its field has no arrow. An arrow that points at the viewer is not drawn, as it could not
+//! pulled and to type over afterwards. A pull on a field that names a parameter changes the
+//! parameter (`place_gizmo::primitive::parameters`), and a formula has no arrow: neither is
+//! replaced by a number. An arrow that points at the viewer is not drawn, as it could not
 //! be pulled. An arrow whose tip would lie on another one starts further out on its own line, so
 //! each can be taken where many stand close together ([`stands`]).
 
@@ -17,7 +18,10 @@ use solidcraft_theme::Tokens;
 use super::{ArrowLine, ArrowLook, BoxPlace, Wall};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
-use crate::place_gizmo::primitive::sizes::{Size, sizes, text_mut};
+use crate::place_gizmo::primitive::{
+    parameters,
+    sizes::{Size, sizes, text_mut},
+};
 use crate::viewport::Proj;
 
 /// An arrow shorter than this on screen (logical points) points at the viewer, or nearly.
@@ -141,7 +145,7 @@ pub(super) fn show(
             hangs = None;
         }
         if pulled.is_some_and(|p| p.arrow == id) {
-            hangs = drawn.or_else(|| proj.to_screen(wall(size, size.mm)).map(|at| (at, at))).map(|line| (*size, line));
+            hangs = drawn.or_else(|| proj.to_screen(wall(size, size.mm)).map(|at| (at, at))).map(|line| (size.clone(), line));
         }
     }
     let released = before.is_some_and(|p| p.held) && !pulled.is_some_and(|p| p.held);
@@ -165,7 +169,14 @@ pub(super) fn show(
     let place = BoxPlace { handles: Some(super::arrow_grab(tail, tip)), handle_obstacles: &obstacles, ..super::box_place(app, proj) };
     let rect = super::keep_in_view(super::past_arrow(tail, tip, super::box_size(ui, area, label, None)), place.view);
     let at = crate::place_gizmo::yield_box(ui, tip, super::clear_of_dialog(rect, place).min);
-    if let Some(text) = text_mut(d, size.key) {
+    let named = size.parameter.as_deref().and_then(|name| Some((name, parameters::shown(d, name)?)));
+    if let Some((name, before)) = named {
+        let mut text = before.clone();
+        super::value_box_with(ui, label, &mut text, at, pulled.held, false, BoxPlace { dialog: None, ..place });
+        if text != before {
+            parameters::typed(d, size.key, name, text);
+        }
+    } else if let Some(text) = text_mut(d, size.key) {
         super::value_box_with(ui, label, text, at, pulled.held, false, BoxPlace { dialog: None, ..place });
     }
     if super::boxes_shown(&ctx)
@@ -224,7 +235,8 @@ fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &
     (0..sizes.len()).map(|i| found.iter().find(|(k, _)| *k == i).map(|(_, stand)| *stand)).collect()
 }
 
-/// One size's arrow: its drag writes the field. Where it starts and its tip on the screen.
+/// One size's arrow: its drag writes the field, or the parameter the field names. Where it starts
+/// and its tip on the screen.
 #[allow(clippy::too_many_arguments)]
 fn pull(
     app: &SolveApp,
@@ -240,12 +252,19 @@ fn pull(
     let id = arrow_id(size.key);
     let half_height = app.cam.half_height();
     let rests = d.drag_undo.rests();
-    let text = text_mut(d, size.key)?;
+    // A parameter can move the shape's other sides and its place as well: the arrow keeps to the
+    // line it was taken on, or the value would run away from the pointer.
+    let taken = id.with("line");
+    let held = size.parameter.as_ref().filter(|_| crate::motion::primary_dragging(ui.ctx(), id));
+    let line_wall = held.and_then(|_| ui.data(|m| m.get_temp::<cad_geom::size_walls::SizeWall>(taken))).unwrap_or(size.wall);
+    ui.data_mut(|m| m.insert_temp(taken, line_wall));
+    // What the arrow writes, in the design's unit.
+    let mut text = String::new();
     let t = Tokens::get();
     let line = ArrowLine {
-        base: size.wall.base,
+        base: line_wall.base,
         bs: stand.wall,
-        n: size.wall.dir,
+        n: line_wall.dir,
         l,
         signed: false,
         clear_px: stand.clear,
@@ -254,12 +273,21 @@ fn pull(
         head_on_value: false,
         give_way: None,
         base_dot: false,
-        wall: Some(Wall { share: size.wall.share, range: size.range, handle: handle_name(size.key), rests }),
+        wall: Some(Wall { share: line_wall.share, range: size.range, handle: handle_name(size.key), rests }),
     };
     let decimals = app.preferences.length_decimals;
     let ink = [t.manipulator, t.accent];
-    let (tip, ..) = super::drag_arrow_to(&app.session.doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, text, ink)?;
+    let (tip, ..) = super::drag_arrow_to(&app.session.doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut text, ink)?;
     // The wall as it is now: a pull has just moved it.
-    let now = crate::length_input::eval(&app.session.doc, text, solidcraft_engine::doc::expr::Kind::Length).ok();
-    Some((super::arrow_start(proj.to_screen(wall(size, now))?, tip, stand.clear), tip))
+    let now = if text.is_empty() {
+        size.mm
+    } else {
+        let now = crate::length_input::eval(&app.session.doc, &text, solidcraft_engine::doc::expr::Kind::Length).ok();
+        match &size.parameter {
+            Some(name) => parameters::pulled(&app.session.doc, d, name, &text),
+            None => *text_mut(d, size.key)? = text,
+        }
+        now
+    };
+    Some((super::arrow_start(proj.to_screen(line_wall.at(now?))?, tip, stand.clear), tip))
 }

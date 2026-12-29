@@ -268,9 +268,11 @@ default.
 A coil sized by height and pitch keeps its pitch and changes its revolutions. A coil with a sketch
 profile has only the arrow for its pitch or height. Revolutions and Section size are typed.
 
-The value shows beside the arrow, where you can type it too, and Esc during a pull puts it back. A
-size that holds a parameter's name or a formula has no arrow, so a pull never replaces it. An arrow
-that would lie on another one stands a little further out.
+The value shows beside the arrow, where you can type it too, and Esc during a pull puts it back. If a
+size is the name of a parameter, the pull changes that parameter when you press **OK**, in its own
+unit, and every size with the same name follows. A formula has no arrow, in the size or in the
+parameter, so a pull never replaces it. An arrow that would lie on another one stands a little
+further out.
 
 A positive extrude taper slopes the side walls outward, so the profile grows along the
 extrusion direction and the far end is larger; a negative taper slopes them inward, making

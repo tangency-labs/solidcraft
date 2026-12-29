@@ -1226,6 +1226,8 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.sphere" => &["radius", "diameter"],
             "solid.torus" => &["major", "minor"],
             "solid.wedge" => &["length", "width", "height", "top_x_min", "top_x_max", "top_z_min", "top_z_max"],
+            // The parameters a base shape's arrows pull in place of its sizes (#41195).
+            "parameters.change" if renames_an_edit => &["changes"],
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A
             // rename on its own has nothing to stream.

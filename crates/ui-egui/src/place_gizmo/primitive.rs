@@ -26,6 +26,7 @@ use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
 use serde_json::Value;
+use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 
@@ -36,6 +37,7 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::viewport::Hit;
 
+pub(crate) mod parameters;
 pub(crate) mod sizes;
 
 pub(super) static SPEC: Spec = Spec {
@@ -107,10 +109,11 @@ fn coil_with_profile(d: &Dialog) -> bool {
 /// design's unit.
 fn size(app: &SolveApp, d: &Dialog, key: &str) -> f64 {
     let Kind::Primitive { fields, .. } = &d.kind else { return 0.0 };
+    let doc = parameters::document(app, d);
     fields
         .iter()
         .find(|f| f.0 == key)
-        .and_then(|f| crate::length_input::eval(&app.session.doc, &f.1, ValueKind::Length).ok())
+        .and_then(|f| crate::length_input::eval(&doc, &f.1, ValueKind::Length).ok())
         .filter(|v| v.is_finite())
         .map(f64::abs)
         .unwrap_or(0.0)
@@ -130,13 +133,13 @@ fn box_size(app: &SolveApp, d: &Dialog) -> Vec3 {
 /// A stored or typed point of expressions (numbers, or strings in the design's terms); an empty
 /// field is 0, as OK sends it. Text is read as the model reads it (`length_input::eval`): a bare
 /// number or a unitless expression such as `2 * 1` is in the design's unit.
-fn expr_point(app: &SolveApp, v: &Value) -> Option<Vec3> {
+fn expr_point(doc: &Document, v: &Value) -> Option<Vec3> {
     let c = |i: usize| -> Option<f64> {
         let x = v.as_array()?.get(i)?;
         if x.as_str().is_some_and(|t| t.trim().is_empty()) {
             return Some(0.0);
         }
-        x.as_f64().or_else(|| crate::length_input::eval(&app.session.doc, x.as_str()?, ValueKind::Length).ok()).filter(|v| v.is_finite())
+        x.as_f64().or_else(|| crate::length_input::eval(doc, x.as_str()?, ValueKind::Length).ok()).filter(|v| v.is_finite())
     };
     Some(Vec3::new(c(0)?, c(1)?, c(2)?))
 }
@@ -156,10 +159,11 @@ const ON_PLANE: f64 = 1e-3;
 /// Where a typed Box stands: the middle of its side that lies on a planar face of the model
 /// looking at it (its bottom first), else the middle of its bottom.
 fn box_frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
+    let doc = parameters::document(app, d);
     let half = box_size(app, d) * 0.5;
     let centre = match d.extra.get("center") {
-        Some(v) => expr_point(app, v)?,
-        None => d.extra.get("corner").and_then(|v| expr_point(app, v)).unwrap_or(Vec3::ZERO) + half,
+        Some(v) => expr_point(&doc, v)?,
+        None => d.extra.get("corner").and_then(|v| expr_point(&doc, v)).unwrap_or(Vec3::ZERO) + half,
     };
     let side = |n: Vec3| centre - Vec3::new(n.x * half.x, n.y * half.y, n.z * half.z);
     // The side's rectangle overlaps the face across its plane: a far face in the same plane is
@@ -215,6 +219,7 @@ fn coil_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
 
 fn frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     let Kind::Primitive { cmd, at, .. } = &d.kind else { return None };
+    let doc = parameters::document(app, d);
     let axis = || {
         d.extra
             .get("axis")
@@ -228,9 +233,9 @@ fn frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
                 .extra
                 .get("axis")
                 .and_then(|v| v.get("origin"))
-                .and_then(|v| expr_point(app, v))
+                .and_then(|v| expr_point(&doc, v))
                 .or_else(|| at.map(|(p, _)| p))
-                .unwrap_or_else(|| d.extra.get("base").and_then(|v| expr_point(app, v)).unwrap_or(Vec3::ZERO));
+                .unwrap_or_else(|| d.extra.get("base").and_then(|v| expr_point(&doc, v)).unwrap_or(Vec3::ZERO));
             let direction = if d.extra.contains_key("axis") { axis() } else { at.and_then(|(_, n)| n).unwrap_or(Vec3::Z) };
             (origin, direction)
         });
@@ -248,8 +253,8 @@ fn frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     }
     match *cmd {
         "solid.box" | "solid.wedge" => box_frame(app, d),
-        "solid.cylinder" | "solid.coil" | "solid.cone" => Some((d.extra.get("base").and_then(|v| expr_point(app, v)).unwrap_or(Vec3::ZERO), axis())),
-        _ => Some((d.extra.get("center").and_then(|v| expr_point(app, v)).unwrap_or(Vec3::ZERO), Vec3::Z)),
+        "solid.cylinder" | "solid.coil" | "solid.cone" => Some((d.extra.get("base").and_then(|v| expr_point(&doc, v)).unwrap_or(Vec3::ZERO), axis())),
+        _ => Some((d.extra.get("center").and_then(|v| expr_point(&doc, v)).unwrap_or(Vec3::ZERO), Vec3::Z)),
     }
 }
 

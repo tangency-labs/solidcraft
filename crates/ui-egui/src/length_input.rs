@@ -133,7 +133,11 @@ pub(crate) fn stored(doc: &Document, text: &str) -> String {
 /// noise ("2.8000000000000003") must not reach the field or the stored command (#15195). Snapped
 /// drag writes go through [`model_drag`] instead (#9035).
 pub(crate) fn model(doc: &Document, mm: f64) -> String {
-    let unit = unit(doc);
+    in_unit(unit(doc), mm)
+}
+
+/// [`model`] in the length unit `unit`.
+pub(crate) fn in_unit(unit: &str, mm: f64) -> String {
     let scale = unit_info(unit).map(|(_, scale)| scale).unwrap_or(1.0);
     let v = mm / scale;
     if !v.is_finite() || v == 0.0 {

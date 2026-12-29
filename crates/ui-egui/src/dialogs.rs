@@ -18,6 +18,7 @@ use solidcraft_engine::doc::{
 use solidcraft_engine::geom::Aabb3;
 
 use crate::SolveApp;
+use crate::place_gizmo::primitive::parameters as size_parameters;
 use crate::selection::{
     self, AXES, AXIS_PICKS, Accept, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PLANES, PROFILES, SelInput, SelectionExt as _, point_value as pt,
     polyline_mid,
@@ -1308,8 +1309,16 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         // One command for each To point (#36933), one Undo for all the copies.
         prepared.coalesce_undo("Move/Copy Sketch Entities");
     }
+    let before = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
+    let with_parameters = size_parameters::any(&before.0, d);
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
+    let command = if d.editing.is_some() { Some("timeline.redefine") } else { d.command() };
+    if with_parameters && let Some(command) = command.and_then(solidcraft_engine::find_command) {
+        // The parameters pulled and the shape are one step (#41195). In Edit Feature it goes back to
+        // the whole design, not to the editor's rolled back one.
+        crate::undo_merge::merge_undo(&mut app.session.undo, &before.0, &before.1, command.label);
+    }
     // Before the replies, so a notice one of them raises keeps its own Undo.
     app.drop_stale_undo(revision);
     app.big_operation = true;
@@ -9408,6 +9417,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
             crate::operations::ended(app, "apply", outcome);
         }
     }
+    if applied {
+        size_parameters::settle(&mut d);
+    }
     if applied && apply_again {
         d.preselection = None;
         d.other_hole_placement = None;
@@ -11588,6 +11600,14 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
 }
 
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    // The parameters a base shape's arrows were pulled on are set with it (#41195).
+    if let Some((own, parameters)) = size_parameters::split(&app.session.doc, d) {
+        let commands = commands_for_apply(app, &own, preview)?;
+        return Ok(match parameters {
+            Some(parameters) => size_parameters::with_parameters(commands, parameters),
+            None => commands,
+        });
+    }
     if let Some(matches) = &d.align_matches {
         return matches.commands(app, d, preview);
     }

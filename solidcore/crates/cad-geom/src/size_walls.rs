@@ -6,6 +6,8 @@ use std::f64::consts::PI;
 
 use cad_values::Vec3;
 
+use crate::vector;
+
 /// One wall a size moves. It stands `share` of the size from `base` along `dir` (unit), so moving
 /// the wall changes the size by `1 / share` of the way. `base` does not depend on the size itself.
 /// A negative `share` is a wall that goes out as its number falls.
@@ -24,6 +26,31 @@ impl SizeWall {
     #[must_use]
     pub fn at(&self, size: f64) -> Vec3 {
         self.base + self.dir * (size * self.share)
+    }
+
+    /// The wall when more than the size itself moves it, as when its shape's place or another size
+    /// changes with it: it stands at `here` for a size of `size`, and at `there` for one larger by
+    /// `more`. None when it does not move along its own direction.
+    #[must_use]
+    pub fn moving(self, size: f64, here: Vec3, more: f64, there: Vec3) -> Option<SizeWall> {
+        /// Less than this share of the way (rounding, or a wall that stays) is none.
+        const STAYS: f64 = 1e-6;
+        let (way, dir) = (there - here, self.dir);
+        let share = vector::dot([way.x, way.y, way.z], [dir.x, dir.y, dir.z]) / more;
+        if !share.is_finite() || share.abs() < STAYS {
+            return None;
+        }
+        // The size's own share, exactly, where nothing else moves the wall.
+        let share = if (share - self.share).abs() < STAYS {
+            self.share
+        } else {
+            share
+        };
+        Some(SizeWall {
+            base: here - self.dir * (size * share),
+            dir: self.dir,
+            share,
+        })
     }
 }
 
@@ -261,6 +288,28 @@ mod tests {
     fn points(block: &Block) -> [Vec3; 3] {
         let walls = block.walls();
         [0, 1, 2].map(|i| walls[i].at(block.sizes[i]))
+    }
+
+    #[test]
+    fn a_wall_that_its_place_moves_too_goes_as_far_as_both() {
+        let wall = |base: f64| SizeWall {
+            base: v(base, 5.0, 0.0),
+            dir: Vec3::X,
+            share: 1.0,
+        };
+        // A box of 20 about its middle by its corner at half its length: half to each side.
+        let half = wall(-10.0).moving(20.0, wall(-10.0).at(20.0), 2.0, wall(-11.0).at(22.0));
+        let half = half.expect("it moves");
+        assert_eq!((half.share, half.base), (0.5, v(0.0, 5.0, 0.0)));
+        assert_eq!(half.at(30.0), v(15.0, 5.0, 0.0));
+        // Nothing else moves it: the wall as it was.
+        let alone = wall(0.0).moving(20.0, wall(0.0).at(20.0), 2.0, wall(0.0).at(22.0));
+        assert_eq!(alone, Some(wall(0.0)));
+        // The corner goes back as far as the length goes out: the wall stays.
+        assert_eq!(
+            wall(-20.0).moving(20.0, wall(-20.0).at(20.0), 2.0, wall(-22.0).at(22.0)),
+            None
+        );
     }
 
     #[test]
