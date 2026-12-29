@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, PlaneRef, ProfileSel, expr::Kind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
-    Analysis, Budget, ConstraintKind, CurveKind, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support,
-    mirror_target, seed_distance, solve, solve_with,
+    Analysis, Budget, ConstraintKind, CurveKind, DrivenReadings, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports,
+    line_on_support, mirror_target, seed_distance, solve, solve_with,
 };
 
 use super::drawing_dimension::tolerance_in;
@@ -280,7 +280,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SLOT_OVERALL_CONTRACT)
         .output(output_schema_for::<crate::schema::sketch_shapes::SlotResult>)
-        .params(concat!("p0, p1: overall ends (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: a point is then added there, fixed, and follows them) (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", sketch_target_doc!(), connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: overall ends (always kept as outer end points at each cap's midpoint; a coordinate typed as an expression over the design's parameters, such as [\"-L/4\", 0], fixes that point so it follows them) (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the outer ends) and middle (the point held at its midpoint)", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.point", "Point", crate::checked!("sketch.point", draw_point)).in_sketch_part().at("SKETCH", "CREATE").icon("point").enabled(in_sketch).contract(&POINT_CONTRACT).output(output_schema_for::<PointResult>).params(concat!("point: [x,y] (each a number or an expression over the design's parameters and the sketch's other points (\"p1.x\"): the point is then fixed where it comes to and follows them; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the point) or a snap: \"mid:<line>\" (held at the line's midpoint), \"on:<curve>:x,y\" (on the curve near x,y), \"x:<a>+<b>:x,y\" (at the crossing of two curves near x,y), {vertex: [x,y,z]} or {on_edge: [x,y,z]} of the model; id? (an id naming a point already fixed or placed by expressions puts that point at `point`, keeping its id and constraints)", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.dimension", "Sketch Dimension", crate::checked!("sketch.dimension", dimension))
         .in_sketch_part()
@@ -762,8 +762,11 @@ impl EditSteps {
                 sk.refresh_offsets()?;
                 let solve = |sk: &mut Sketch| -> Result<SolveReport> {
                     let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
+                    let readings = DrivenReadings::of(sk);
                     let mut rep = counted_solve(sk, &Hold::default(), Some(&last.pos), first_analysis, None);
                     if offsets {
+                        // Only the last of the two solves is kept, and what the driven angles read there.
+                        readings.restore_angles(sk);
                         sk.refresh_offsets()?;
                         rep = counted_solve(sk, &Hold::default(), Some(&last.pos), analysis, None);
                     }
@@ -3859,6 +3862,7 @@ pub(super) struct SlotPlaced {
     pub(super) centres: [PointExprs; 2],
     pub(super) middle: PointExprs,
     pub(super) ends: [PointExprs; 2],
+    pub(super) overall: Option<[Vec2; 2]>,
 }
 
 /// Whether `e` names anything for a point to follow.
@@ -3905,14 +3909,31 @@ pub(super) fn slot_parts(
         }
         cons.push(add_c(sk, ConstraintKind::Equal { a: a0, b: a1 })?);
         let (k0, k1) = arc_centre(sk, a0).zip(arc_centre(sk, a1)).ok_or_else(|| bad(cmd, "the slot caps lost their centres"))?;
-        let axis = sk.add_line_pts(k0, k1, None)?;
+        // Points typed with expressions are fixed where they put them, and follow them (#29886).
+        let SlotPlaced { centres: [e0, e1], middle, ends, overall } = placed;
+        // An Overall Slot always keeps points at its two outer ends and spans its construction
+        // centre line between them through both arc centres (#35713); the other straight slots
+        // span between the arc centres (#7908). Allocate `mid` before the outer ends so its id
+        // stays unchanged.
+        let (axis, mid, end_pts) = if let Some([p0, p1]) = overall {
+            let mid = sk.add_point((c0 + c1) * 0.5, None)?;
+            let end0 = sk.add_point(p0, None)?;
+            let end1 = sk.add_point(p1, None)?;
+            let axis = sk.add_line_pts(end0, end1, None)?;
+            // Hold each outer end at its cap arc's midpoint (uniquely the outer extreme, so it
+            // cannot flip to the inner intersection on the supporting circle like PointOnCurve).
+            cons.push(add_c(sk, ConstraintKind::Midpoint { p: end0, l: a0 })?);
+            cons.push(add_c(sk, ConstraintKind::Midpoint { p: end1, l: a1 })?);
+            (axis, mid, Some([end0, end1]))
+        } else {
+            let axis = sk.add_line_pts(k0, k1, None)?;
+            let mid = sk.add_point((c0 + c1) * 0.5, None)?;
+            (axis, mid, None)
+        };
         if let Some(c) = sk.curves.get_mut(axis) {
             c.construction = true;
         }
-        let mid = sk.add_point((c0 + c1) * 0.5, None)?;
         cons.push(add_c(sk, ConstraintKind::Midpoint { p: mid, l: axis })?);
-        // Points typed with expressions are fixed where they put them, and follow them (#29886).
-        let SlotPlaced { centres: [e0, e1], middle, ends } = placed;
         // A middle between two fixed caps, or two fixed ends, is held there already: joined to a
         // point it lands on (the origin, for a slot drawn round it), it would only be redundant.
         let mut held = Vec::new();
@@ -3930,16 +3951,12 @@ pub(super) fn slot_parts(
         place_point(sk, Some(&k0), e0);
         place_point(sk, Some(&k1), e1);
         place_point(sk, Some(&mid), middle);
-        // An outer end is no point of the slot: one is added where the end was given, held on its
-        // cap and on the centre line (which runs on past the cap's centre), and fixed there.
-        for (exprs, (cap, at)) in ends.into_iter().zip([(a0, c0 - d * h), (a1, c1 + d * h)]) {
-            if !places(&exprs) {
-                continue;
+        if let Some([end0, end1]) = end_pts {
+            for (exprs, end) in ends.into_iter().zip([end0, end1]) {
+                if places(&exprs) {
+                    place_point(sk, Some(&end), exprs);
+                }
             }
-            let end = sk.add_point(at, None)?;
-            cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: end, c: cap })?);
-            cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: end, c: axis })?);
-            place_point(sk, Some(&end), exprs);
         }
         cons.extend(slot_width_dimension(sk, doc, a1, w, driven)?);
         extra = (sk.curves.get(axis).map(|c| c.id.clone()), sk.points.get(mid).map(|q| q.id.clone()));
@@ -3967,7 +3984,16 @@ fn slot_overall(s: &mut Session, p: &Value) -> Result<Value> {
     if a.dist(b) <= w {
         return Err(bad(cmd, "the slot must be longer than it is wide"));
     }
-    slot(s, p, cmd, a + d * (w / 2.0), b - d * (w / 2.0), w, driven.as_deref(), SlotPlaced { ends: [ea, eb], ..SlotPlaced::default() })
+    slot(
+        s,
+        p,
+        cmd,
+        a + d * (w / 2.0),
+        b - d * (w / 2.0),
+        w,
+        driven.as_deref(),
+        SlotPlaced { ends: [ea, eb], overall: Some([a, b]), ..SlotPlaced::default() },
+    )
 }
 
 fn draw_point(s: &mut Session, p: &Value) -> Result<Value> {
@@ -8037,7 +8063,14 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         };
         picked.into_iter().map(moved).collect()
     };
-    let (moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    let (mut moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    // A point of a rebuilt offset that the offset no longer needs is gone from the sketch.
+    let kept = sketch_store::read(&s.doc, id)?;
+    for row in &mut moved {
+        if row.point.as_deref().is_some_and(|point| kept.point_index(point).is_none()) {
+            *row = MovedPoint { point: None, to: row.to, at: None, reached: false };
+        }
+    }
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 

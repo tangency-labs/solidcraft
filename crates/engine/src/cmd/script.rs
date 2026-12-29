@@ -1782,8 +1782,12 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
                 arg.insert("x".into(), json!(dir(*x)));
             }
         }
-        Snap::CircleCenter { pick, end, x, .. } => {
-            arg.insert("circle".into(), json!(world(*pick)));
+        Snap::CircleCenter { pick, face, end, past_chamfer, x } => {
+            let circle = if *past_chamfer { face.as_ref().map(|name| json!(name)) } else { None };
+            arg.insert("circle".into(), circle.unwrap_or_else(|| json!(world(*pick))));
+            if *past_chamfer {
+                arg.insert("past_chamfer".into(), json!(true));
+            }
             if let Some(end) = end {
                 arg.insert("end".into(), json!(end));
             }

@@ -85,6 +85,7 @@ mod continuity_order;
 #[cfg(test)]
 mod coplanar_tests;
 mod corner_g2;
+mod crossing;
 mod curvature_comb;
 mod cylinder_clear;
 #[cfg(test)]
@@ -203,6 +204,8 @@ mod offset_curve_tests;
 pub mod ops;
 #[cfg(test)]
 mod outline_tests;
+#[cfg_attr(not(test), expect(dead_code, reason = "for the record read from a neutral model"))]
+mod own_order;
 mod par;
 mod pull_side;
 #[cfg(test)]
@@ -325,6 +328,7 @@ pub use blend::fillet_g2_with_g2_corners_removing;
 pub use blend::fillet_least_setback;
 pub use blend::fillet_max;
 pub use blend::fillet_max_each;
+pub use blend::fillet_max_each_removing;
 pub use blend::fillet_max_why;
 pub use blend::fillet_two_distances;
 pub use blend::largest_fit_note;
@@ -383,6 +387,7 @@ pub use body::SurfaceKind;
 pub use body::Unshaped;
 pub use body::colour_name;
 pub use body::display_tolerance;
+pub use body::first_support_distance;
 pub use body::leaves_support_edge;
 pub use body::open_stretches_among;
 pub use body::placed_mesh;
@@ -529,6 +534,7 @@ pub use fill::patch_edges_across;
 pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
 pub use fill::patch_edges_with;
+pub use fill::patch_path;
 pub use held::RecordReadSite;
 pub use held::RecordReads;
 pub use held::record_reads;
@@ -903,6 +909,7 @@ pub use surface_ruled::RuledMode;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
 pub use surface_ruled::ruled_surface_noted;
+pub use surface_trim::SecondTrim;
 pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
 pub use surface_trim::cut_to_next;
@@ -911,6 +918,7 @@ pub use surface_trim::extrude_to_next;
 pub use surface_trim::further_ends;
 pub use surface_trim::kept_ends_to_meet;
 pub use surface_trim::mutual_trim;
+pub use surface_trim::mutual_trim_extending_first;
 pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::mutual_trim_part;
 pub use surface_trim::split_sheet_where_it_cuts;
@@ -969,7 +977,8 @@ pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
 pub use surfaces::unstitch_edges;
 pub use surfaces::{
-    check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_beside_shared_edge, sewn_seams, stitch_distance,
+    check_round_picks, faces_crossed_from, rounded_parts, rounded_parts_land_on_faces, sewn_along_whole_edges, sewn_beside_shared_edge, sewn_seams,
+    stitch_distance,
 };
 pub use surfaces::{loft_space_paired, loft_space_shown};
 pub use sweep_path::RailFit;

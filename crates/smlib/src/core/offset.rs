@@ -158,6 +158,15 @@ pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
     ops_as(CALL, &[], offset_error, || body.curved_wall_at_four_face_corner())
 }
 
+/// The parts of the flat ends a shell opens at the faces `open` of `body` (its own order) that are
+/// not open, and whether an inward wall of `wall` can hold no lid over them
+/// ([`solidcore_ops::Body::rest_of_flat_ends`]).
+pub(crate) fn rest_of_flat_ends(body: &Body, open: &[usize], wall: f64) -> Result<(Vec<usize>, bool)> {
+    const CALL: &str = "rest_of_flat_ends";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[], offset_error, || body.rest_of_flat_ends(&body.own_order(), open, wall))
+}
+
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
 /// not a solid, or an offset refused as unsound.
 fn is_bare_failure(e: &Error) -> bool {
