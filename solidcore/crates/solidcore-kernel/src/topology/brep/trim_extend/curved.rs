@@ -204,6 +204,13 @@ pub struct Neighbours<'a> {
     /// are not both straight, and refused where they do not both meet the moved edge in the loop's
     /// order. Every reading that part was refined in since stays the one it was. Not for
     /// [`extend_trim_at_middle_on_surface`], which those releases did not have.
+    ///
+    /// `solidcore/AGENTS.md` (4b) asks for no switch that keeps an old behaviour. This one is here
+    /// because the new trims have other edges than the old: a design saved with one would change where
+    /// it is opened, rebuilt, edited or undone, and what was built on those edges with it. Its reach is
+    /// that and no more: set for an extension whose design does not say it was made the newer way,
+    /// never for a new one, and off wherever a caller says nothing. Taken out, it takes with it
+    /// [`grown_together`] and the places that read it.
     pub geodesics_only: bool,
 }
 
@@ -706,7 +713,7 @@ fn trim_moved(
         if beside.geodesics_only || !mirrored || TorusForm::read(k, &s)?.is_some() {
             return Ok(s);
         }
-        Ok(with_plain_joins(&s)?.unwrap_or(s))
+        Ok(with_plain_joins(&s, tol)?.unwrap_or(s))
     };
     own = plain(k, own)?;
     let whole = own.natural_uv_domain_with_nurb(k)?;
@@ -1510,7 +1517,7 @@ fn piece(k: &Kernel, c: &Curve, from: f64, to: f64) -> Result<Curve> {
 }
 
 /// The surface a chain of offsets is made from.
-fn base_of(s: &Surface) -> &Surface {
+pub(super) fn base_of(s: &Surface) -> &Surface {
     let mut own = s;
     while let SurfaceKind::OffsetSurface(o) = own.kind() {
         own = o.base_surface();

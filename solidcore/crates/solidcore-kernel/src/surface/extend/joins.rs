@@ -29,25 +29,32 @@ use crate::surface::surface::{Surface, SurfaceKind};
 /// doubles, one to two units each time, 1500 for a span a thousand times as long. Past what this takes
 /// in the knot stays, and with it the surface as it was. It is that measurement with some room, not a
 /// bound counted from the operations. What holds either way is how far a point may move: 9.1e-13 of
-/// the net's size a knot, so a crease lower than that goes as rounding does.
+/// the net's size a knot, so a crease lower than that goes as rounding does. The points are rounded in
+/// proportion to how far out they are, so this grows with that; the part does not, so [`SMALL`] holds it.
 const ROUNDINGS: f64 = 4096.0;
+
+/// The most a knot taken out may move a point by, as a part of the modelling tolerance, however far
+/// from the origin the net is: past 1e5 at a tolerance of 1e-6, where [`ROUNDINGS`] would say more.
+const SMALL: f64 = 0.1;
 
 /// `s` with every interior knot it has more than `max(1, p - 2)` times (`p` the degree in its
 /// direction) taken out down to that, one at a time as long as each moves the surface by no more
-/// than its rounding ([`ROUNDINGS`]): the same parameters, the same box. `None` where nothing is taken out, and for
-/// any kind but a B-spline (every other keeps its definition).
+/// than its rounding ([`ROUNDINGS`]) and than [`SMALL`] of the tolerance `tol`: the same parameters,
+/// the same box. `None` where nothing is taken out, and for any kind but a B-spline (every other keeps
+/// its definition).
 ///
 /// # Errors
 ///
 /// Those of the knot removal.
-pub(crate) fn with_plain_joins(s: &Surface) -> Result<Option<Surface>> {
+pub(crate) fn with_plain_joins(s: &Surface, tol: f64) -> Result<Option<Surface>> {
     let SurfaceKind::BSpline(spline) = s.kind() else {
         return Ok(None);
     };
     let Some(net) = spline.gw_nurb() else {
         return Ok(None);
     };
-    let within = ROUNDINGS * f64::EPSILON * net.min_max_weight_pos_vectors().pmax;
+    let rounding = ROUNDINGS * f64::EPSILON * net.min_max_weight_pos_vectors().pmax;
+    let within = rounding.min(SMALL * tol);
     let mut plain = None;
     for (dir, degree, knots) in [
         (Direction::U, net.p(), net.u_knots()),
@@ -102,6 +109,8 @@ mod tests {
     use crate::nurbs::srf_tool::p1::insert_knots;
     use crate::surface::extend::Continuity;
     use crate::surface::side::BoxSide;
+
+    const TOL: f64 = 1e-6;
 
     fn kernel() -> Kernel {
         Kernel::default()
@@ -194,7 +203,7 @@ mod tests {
         };
         let one = past(&surface(patch()), BoxSide::VMax);
         assert_eq!(times(&knots(&one)[1], 1.0), 3);
-        let plain = with_plain_joins(&one)
+        let plain = with_plain_joins(&one, TOL)
             .expect("a removal")
             .expect("a plain join");
         assert_eq!(times(&knots(&plain)[1], 1.0), 1);
@@ -213,13 +222,15 @@ mod tests {
         let net = insert_knots(&patch(), &[0.5, 0.5, 0.5], Direction::U).expect("knots");
         let net = insert_knots(&net, &[0.25], Direction::V).expect("a knot");
         let whole = surface(net.clone());
-        let plain = with_plain_joins(&whole)
+        let plain = with_plain_joins(&whole, TOL)
             .expect("a removal")
             .expect("fewer knots");
         let [u, v] = knots(&plain);
         assert_eq!((times(&u, 0.5), times(&v, 0.25)), (1, 1));
         assert!(apart(&whole, &plain) < 1e-11);
-        assert!(with_plain_joins(&plain).expect("nothing to do").is_none());
+        assert!(with_plain_joins(&plain, TOL)
+            .expect("nothing to do")
+            .is_none());
 
         // rows 0 to 6: the one on the crease is row 3
         let mut points = net.cpts();
@@ -228,7 +239,9 @@ mod tests {
         }
         let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
         let creased = surface(Net::new(points, 3, 3, u, v).expect("a creased patch"));
-        assert!(with_plain_joins(&creased).expect("a refusal").is_none());
+        assert!(with_plain_joins(&creased, TOL)
+            .expect("a refusal")
+            .is_none());
     }
 
     /// A crease a billionth high, far below the modelling tolerance and far above the rounding of a net
@@ -242,7 +255,9 @@ mod tests {
         }
         let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
         let creased = surface(Net::new(points, 3, 3, u, v).expect("a creased patch"));
-        assert!(with_plain_joins(&creased).expect("a refusal").is_none());
+        assert!(with_plain_joins(&creased, TOL)
+            .expect("a refusal")
+            .is_none());
     }
 
     /// A crease 1e-12 high on that net, less than the 3.9e-11 its rounding is taken as, is not told from
@@ -256,11 +271,30 @@ mod tests {
         }
         let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
         let creased = surface(Net::new(points, 3, 3, u, v).expect("a creased patch"));
-        let plain = with_plain_joins(&creased)
+        let plain = with_plain_joins(&creased, TOL)
             .expect("a removal")
             .expect("fewer knots");
         assert_eq!(times(&knots(&plain)[0], 0.5), 1);
         assert!(apart(&creased, &plain) < 1e-11);
+    }
+
+    /// A crease 1e-5 high, ten times the tolerance, on that net a billion from the origin, where
+    /// [`ROUNDINGS`] of its size would be 9e-4: the surface keeps it, whole.
+    #[test]
+    fn a_crease_past_the_tolerance_keeps_its_knots_far_from_the_origin() {
+        let net = insert_knots(&patch(), &[0.5, 0.5, 0.5], Direction::U).expect("knots");
+        let mut points = net.cpts();
+        for c in points.iter_mut().flatten() {
+            c.x += 1e9;
+        }
+        for c in &mut points[3] {
+            c.z += 1e-5;
+        }
+        let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
+        let creased = surface(Net::new(points, 3, 3, u, v).expect("a creased patch"));
+        assert!(with_plain_joins(&creased, TOL)
+            .expect("a refusal")
+            .is_none());
     }
 
     /// Degree 3 by 1, `x = i / 2`, `y = j`, and a height only at `j = 1` from the sixth row on, over
@@ -282,7 +316,7 @@ mod tests {
             .collect();
         let u = vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
         let whole = surface(Net::new(net, 3, 1, u, vec![0.0, 0.0, 1.0, 1.0]).expect("a net"));
-        let plain = with_plain_joins(&whole).expect("a removal");
+        let plain = with_plain_joins(&whole, TOL).expect("a removal");
         let s = plain.as_ref().unwrap_or(&whole);
         let p = s
             .evaluate_point(&kernel(), Point2::new(0.75, 0.5))
