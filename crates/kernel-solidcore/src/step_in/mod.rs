@@ -341,6 +341,17 @@ struct Within {
     placed: bool,
 }
 
+/// A planned solid with faces that could not be sewn ([`parallel::Part::unsewn`]) at a place where the
+/// file gives the part in another shape too.
+struct HeldBack {
+    slot: usize,
+    item: u64,
+    /// The meshes linked to it.
+    meshes: Vec<u64>,
+    /// What refused the solid.
+    refused: parallel::Failure,
+}
+
 /// The bit of shape `i` in [`Within::shapes`]. A part has no more shapes than there are bits.
 fn bit(i: usize) -> u64 {
     u32::try_from(i).ok().and_then(|i| 1_u64.checked_shl(i)).unwrap_or_default()
@@ -434,6 +445,15 @@ struct Reader {
     /// solid is converted and none of them gave a body, the triangles come in after all
     /// ([`Reader::plan_fallbacks`]).
     shown_exactly: HashMap<u64, Vec<u64>>,
+    /// The solids with faces that could not be sewn that wait for another shape of their part, and the
+    /// items for which none came ([`Reader::plan_held_back`]).
+    held_back: Vec<HeldBack>,
+    unsewn_wanted: HashSet<u64>,
+    /// The planned solids of [`Self::held_back`] that were refused in the end, each at its place.
+    refused_there: HashSet<usize>,
+    /// The shapes of each part that came in use because those before them gave no body
+    /// ([`Reader::next_shapes`]).
+    stand_ins: HashMap<u64, u64>,
     /// The parts the file gives alternative shapes of, in the order of their definitions.
     alternatives: Vec<alternative::Part>,
     /// The shapes of each part of `alternatives` that come in, by its definition
@@ -562,6 +582,10 @@ impl Reader {
             walk_owner: None,
             unreadable: HashMap::new(),
             shown_exactly: HashMap::new(),
+            held_back: Vec::new(),
+            unsewn_wanted: HashSet::new(),
+            refused_there: HashSet::new(),
+            stand_ins: HashMap::new(),
             alternatives: Vec::new(),
             in_use: HashMap::new(),
             shape_of: HashMap::new(),
@@ -1454,11 +1478,14 @@ impl Reader {
         }
     }
 
-    /// What each planned solid that is not set aside came in within.
-    fn came_within(&self) -> impl Iterator<Item = (&Planned, &Arc<[Within]>)> {
+    /// Whether each planned solid that is not set aside gave a body, its item being of those
+    /// `read`, and what it came in within. One held back, or refused after that, gave none at its
+    /// place, whatever its item gave at another.
+    fn came_within<'a>(&'a self, read: &'a HashSet<u64>) -> impl Iterator<Item = (bool, &'a Arc<[Within]>)> {
+        let held: HashSet<usize> = self.held_back.iter().map(|held| held.slot).chain(self.refused_there.iter().copied()).collect();
         let shown = self.shown_within.iter().filter(|(slot, _)| !self.set_aside.contains(slot));
-        let shown = shown.filter_map(|(slot, within)| Some((self.plan.get(*slot)?, within)));
-        shown.flat_map(|(p, within)| within.iter().map(move |w| (p, w))).filter(|(_, within)| self.comes_in(within))
+        let shown = shown.filter_map(move |(slot, within)| Some((read.contains(&self.plan.get(*slot)?.item) && !held.contains(slot), within)));
+        shown.flat_map(|(gave, within)| within.iter().map(move |w| (gave, w))).filter(|(_, within)| self.comes_in(within))
     }
 
     /// The shapes of each part that gave a body where the part has them in use, and, `placed`,
@@ -1466,7 +1493,7 @@ impl Reader {
     fn shapes_in(&self, placed: bool) -> HashMap<u64, u64> {
         let read = self.read_items();
         let mut came: HashMap<u64, u64> = HashMap::new();
-        for w in self.came_within().filter(|(p, _)| read.contains(&p.item)).flat_map(|(_, within)| within.iter()) {
+        for w in self.came_within(&read).filter(|(gave, _)| *gave).flat_map(|(_, within)| within.iter()) {
             let used = self.in_use.get(&w.part).copied().unwrap_or_default();
             if placed || !w.placed {
                 *came.entry(w.part).or_default() |= if w.placed { w.shapes } else { w.shapes & used };
@@ -1523,6 +1550,7 @@ impl Reader {
             let next = self.next_shapes(&read);
             for (part, shape) in &next {
                 *self.in_use.entry(*part).or_default() |= shape;
+                *self.stand_ins.entry(*part).or_default() |= shape;
             }
             let comes_in = |slot: &usize| self.shown_within.get(slot).into_iter().flatten().any(|within| self.comes_in(within));
             let aside: Vec<usize> = if next.is_empty() { Vec::new() } else { self.set_aside.iter().copied().filter(comes_in).collect() };
@@ -1538,17 +1566,89 @@ impl Reader {
                 return true;
             }
             if lost.is_empty() && next.is_empty() {
-                return false;
+                return self.plan_held_back();
             }
         }
+    }
+
+    /// The other shapes the file gives of what `item`, planned at `slot`, shows: the meshes linked to
+    /// it, and whether its part has alternatives.
+    fn other_shapes(&self, slot: usize, item: u64) -> (Vec<u64>, bool) {
+        let meshes = self.shown_exactly.iter().filter(|(_, by)| by.contains(&item)).map(|(mesh, _)| *mesh).collect();
+        (meshes, self.shown_within.contains_key(&slot))
+    }
+
+    /// Whether `item` is held back at an earlier place: `slot` then waits as well.
+    fn wait_too(&mut self, slot: usize, item: u64) -> bool {
+        let Some(refused) = self.held_back.iter().find(|held| held.item == item).map(|held| held.refused.clone()) else { return false };
+        // One planned again still stands for its first place.
+        let slot = self.again.get(&slot).copied().unwrap_or(slot);
+        let (meshes, _) = self.other_shapes(slot, item);
+        self.held_back.push(HeldBack { slot, item, meshes, refused });
+        true
+    }
+
+    /// Once no other shape is left to try, settle the solids held back for one
+    /// ([`HeldBack`]): where one came in, the solid is refused as it was; where none did, it is
+    /// planned again, to come in as it is, but of the shapes of one part only the best. Whether any
+    /// is.
+    fn plan_held_back(&mut self) -> bool {
+        if self.held_back.is_empty() {
+            return false;
+        }
+        let read = self.read_items();
+        let came = self.shapes_in(false);
+        let other_came = |within: &Arc<[Within]>| within.iter().any(|w| !w.placed && came.get(&w.part).is_some_and(|shapes| shapes & !w.shapes != 0));
+        let held_back = std::mem::take(&mut self.held_back);
+        let other: Vec<bool> = (held_back.iter())
+            .map(|held| held.meshes.iter().any(|mesh| read.contains(mesh)) || self.shown_within.get(&held.slot).into_iter().flatten().any(other_came))
+            .collect();
+        // The shapes a part had in use from the start belong together; each that stood in for them
+        // comes after those before it.
+        let rank = |w: &Within| {
+            let stand_ins = self.stand_ins.get(&w.part).copied().unwrap_or_default();
+            if w.shapes & !stand_ins == 0 { w.shapes.trailing_zeros() + 1 } else { 0 }
+        };
+        let mut best: HashMap<u64, u32> = HashMap::new();
+        for (held, _) in held_back.iter().zip(&other).filter(|(_, other)| !**other) {
+            for w in self.shown_within.get(&held.slot).into_iter().flatten().flat_map(|within| within.iter()).filter(|w| !w.placed) {
+                let rank = rank(w);
+                best.entry(w.part).and_modify(|best| *best = rank.min(*best)).or_insert(rank);
+            }
+        }
+        let is_best = |held: &HeldBack| {
+            let of_best = |within: &Arc<[Within]>| within.iter().all(|w| w.placed || best.get(&w.part) == Some(&rank(w)));
+            self.shown_within.get(&held.slot).is_none_or(|shown| shown.iter().any(of_best))
+        };
+        let refused: Vec<bool> = held_back.iter().zip(other).map(|(held, other)| other || !is_best(held)).collect();
+        let mut again = BTreeSet::new();
+        // An item that could not be read is named once, one no body was made of at each place.
+        let mut named = HashSet::new();
+        for (held, refused) in held_back.into_iter().zip(refused) {
+            if refused {
+                self.refused_there.insert(held.slot);
+                let Some(batch) = self.plan.get(held.slot).map(|p| p.batch) else { continue };
+                if !named.insert(held.item) && held.refused.read {
+                    continue;
+                }
+                let label = self.failure_label(held.item, batch);
+                let kind = if held.refused.read { IssueKind::NotImported } else { IssueKind::Refused };
+                self.note(kind, Some(held.item), 0, format!("{label}: not imported: {}", held.refused.msg));
+            } else {
+                self.unreadable.remove(&held.item);
+                self.unsewn_wanted.insert(held.item);
+                again.insert(held.slot);
+            }
+        }
+        self.plan_again(again)
     }
 
     /// The next best shape of each part that has a place where none of those in use gave a body.
     fn next_shapes(&self, read: &HashSet<u64>) -> BTreeMap<u64, u64> {
         let own = |within: &Arc<[Within]>| within.iter().filter(|w| !w.placed).map(|w| w.part).collect::<Vec<u64>>();
         let (mut wanted, mut came) = (HashSet::new(), HashSet::new());
-        for (p, within) in self.came_within() {
-            if read.contains(&p.item) { came.extend(own(within)) } else { wanted.extend(own(within)) }
+        for (gave, within) in self.came_within(read) {
+            if gave { came.extend(own(within)) } else { wanted.extend(own(within)) }
         }
         let mut next = BTreeMap::new();
         for part in self.alternatives.iter().filter(|p| wanted.contains(&p.definition) && !came.contains(&p.definition)) {
@@ -1560,7 +1660,7 @@ impl Reader {
         // Where the shape of one part maps another one, that one's next shape comes first: with it
         // the outer part has a body, and needs no other shape.
         let mut outer: HashSet<u64> = HashSet::new();
-        for (_, within) in self.came_within().filter(|_| next.len() > 1) {
+        for (_, within) in self.came_within(read).filter(|_| next.len() > 1) {
             let waiting: Vec<u64> = own(within).into_iter().filter(|part| next.contains_key(part)).collect();
             if let Some((inner, others)) = waiting.split_last() {
                 outer.extend(others.iter().filter(|part| *part != inner));
@@ -1778,15 +1878,18 @@ impl Reader {
         for i in first..last {
             self.made.push(None);
             let Some(p) = self.plan.get(i).filter(|_| !self.set_aside.contains(&i)) else { continue };
-            let (item, units) = (p.item, p.units);
-            let placement = self.batches.get(p.batch).map_or(IDENTITY, |b| b.m);
+            let (item, units, batch) = (p.item, p.units, p.batch);
+            let placement = self.batches.get(batch).map_or(IDENTITY, |b| b.m);
             if reading.contains(&item) {
                 sources.push((i, item, placement, None));
                 continue;
             }
+            if self.wait_too(i, item) {
+                continue;
+            }
             if let Some(again) = self.unreadable.get(&item) {
                 if let Some(msg) = again.clone() {
-                    let label = self.failure_label(item, p.batch);
+                    let label = self.failure_label(item, batch);
                     self.note(IssueKind::Refused, Some(item), 0, format!("{label}: not imported: {msg}"));
                 }
                 continue;
@@ -1820,6 +1923,9 @@ impl Reader {
                 // A later instance of a part read in this window: as it would be in the next
                 // window, after its first instance.
                 None => {
+                    if self.wait_too(i, item) {
+                        continue;
+                    }
                     if let Some(again) = self.unreadable.get(&item) {
                         if let Some(msg) = again.clone() {
                             self.refused(item, &msg);
@@ -1845,6 +1951,22 @@ impl Reader {
             let Some(batch) = self.batches.get(at) else { continue };
             let (m, path, product, instance) = (batch.m, batch.path.clone(), batch.product.clone(), batch.instance.clone());
             let material = self.material_of(item, batch);
+            // Another shape the file gives of the part, a mesh of it or an alternative, comes in
+            // before a solid some of whose faces could not be sewn, so that waits until the others
+            // are tried.
+            if let Ok(parallel::Made { part, .. }) = &made
+                && let Some(refused) = part.unsewn.clone()
+                && !self.unsewn_wanted.contains(&item)
+            {
+                // One planned again still stands for its first place.
+                let slot = self.again.get(&i).copied().unwrap_or(i);
+                let (meshes, alternatives) = self.other_shapes(slot, item);
+                if !meshes.is_empty() || alternatives {
+                    self.unreadable.insert(item, None);
+                    self.held_back.push(HeldBack { slot, item, meshes, refused });
+                    continue;
+                }
+            }
             match made {
                 Ok(parallel::Made { body, missing, part, read }) => {
                     // What the read of the item found, reported once.
