@@ -16,6 +16,7 @@ pub(crate) mod breaks;
 pub(crate) mod browser;
 pub(crate) mod centre_line;
 pub(crate) mod centre_mark;
+mod crop;
 pub(crate) mod detail;
 pub(crate) mod dimension;
 pub(crate) mod drawing_settings;

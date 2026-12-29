@@ -383,6 +383,18 @@ A full-size development of a member's actual end-cut profile onto its outer cyli
   axial datum, inward direction and scale check.
 - **For translators:** a printable cutting guide; it does not flatten the tube's bends.
 
+### cropped section
+
+A section view cut to a circle or a rectangle of itself, so that only that part of it is drawn.
+
+The view keeps its place, scale and letter. It may draw the outline of the region round itself.
+
+- **In SolidCraft:** `drawing.view.edit` with `set.crop` or `set.crop_mm`; Crop in the Edit View panel;
+  the drawing's `section_crops` file key.
+- **Don't use:** trimmed section, clipped view.
+- **Elsewhere:** crop view, partial section.
+- **For translators:** as a picture is cropped; the part itself is not cut.
+
 ### curve
 
 A sketch entity that is not a point: a line, an arc, a circle, an ellipse, a spline or a conic.

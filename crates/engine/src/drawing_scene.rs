@@ -2360,8 +2360,8 @@ fn draw(
         let lines = crate::drawing_view::lines(from, set, &frame, &phantom, &PreparedBodies::default(), CMD)?;
         Ok(crate::drawing_view::phantom_items(&lines, view.line_group.value))
     };
-    // A detail view shows only its region: its boundary is the region's.
-    let around = view.detail.map_or(around, |region| region.shape().bounds());
+    // A detail or cropped view shows only its region: its boundary is the region's.
+    let around = view.region().map_or(around, |region| region.shape().bounds());
     let lines = frame.boundary(&around).map_err(|e| bad(CMD, e.to_string())).and_then(|rect| {
         // A section of its cut faces alone draws their outlines and nothing behind them.
         let alone = view.cut.as_ref().filter(|cut| cut.faces_only.is_some());
@@ -2410,9 +2410,9 @@ fn draw(
                 group.items.push(item);
                 drew.push(None);
             }
-            // A detail view's lines are cut to its window, each line on its own, so each part keeps
+            // A detail or cropped view's lines are cut to its window, each line on its own, so each part keeps
             // the line's owner. Its pictures carry the window, and each writer cuts their pixels.
-            let window = view.detail.map(|region| crate::drawing_view::detail_window(&region, &frame));
+            let window = view.region().map(|region| crate::drawing_view::detail_window(&region, &frame));
             let (mut group, mut drew) = match &window {
                 Some(window) => match cut_to_window(&group, &drew, window) {
                     Ok(cut) => cut,
@@ -2493,7 +2493,7 @@ fn draw(
                 return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
             }
             // These paths have not been clipped to a detail or shortened at a break.
-            let covered_edges = if request.hidden && view.cut.is_none() && view.detail.is_none() && view.breaks.is_none() {
+            let covered_edges = if request.hidden && view.cut.is_none() && view.region().is_none() && view.breaks.is_none() {
                 lines.made.covered_edges
             } else {
                 Vec::new()

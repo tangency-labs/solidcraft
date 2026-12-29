@@ -8812,3 +8812,97 @@ fn drawing_view_duplicate_printed_labels_and_cross_form_names_are_ambiguous() {
     assert!(why.contains("ambiguous") && why.contains(&ids::encode(front)) && why.contains(&ids::encode(right)), "{why}");
     assert_eq!(inspect_view(&mut s, front)["view"], json!(ids::encode(front)));
 }
+
+/// A section view cropped to a rectangle or a circle of itself (#33382) draws its lines and its hatching
+/// inside the region only, takes the region as its boundary and keeps its place. The block's section
+/// along y = 10 is 100 by 50 at 1:2, so 50 by 25 on paper; the crop is 40 by 20 of it.
+#[test]
+fn a_section_view_is_cropped_to_a_rectangle_or_a_circle() {
+    let (mut s, [front, ..]) = three_views();
+    let cut = with_section(&mut s, front);
+    // Made by hand, it takes its letter with the first edit.
+    edit_view(&mut s, cut, json!({"name": "Bore"}));
+    let whole = inspect_view(&mut s, cut);
+    assert!(whole.get("crop").is_none() && whole.get("border").is_none(), "{whole}");
+    // The whole width of the part, which no crop below shows both ends of.
+    let wide = json!({"linear": {"a": [0, 0, 0], "b": [100, 0, 0], "direction": "horizontal", "reading": "projected"}});
+    let wide = run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(cut), "kind": wide}))["dimension"].clone();
+    let status = |s: &mut Session| run(s, "drawing.dimension.inspect", json!({"dimension": wide}))["status"].clone();
+    assert_ne!(status(&mut s), "unmeasurable");
+    let undo = s.undo.len();
+    let box_of = |view: &Value, key: &str| {
+        let at = |end: &str| point(&view[key][end]);
+        solidcraft_geom::Aabb2 { min: at("min"), max: at("max") }
+    };
+    let paper = box_of(&whole, "boundary_mm");
+    let middle = box_of(&whole, "extents").center();
+    let region = |half: Vec2| json!({"rectangle": {"min": [middle.x - half.x, middle.y - half.y], "max": [middle.x + half.x, middle.y + half.y]}});
+
+    let reply = edit_view(&mut s, cut, json!({"crop": region(Vec2::new(20.0, 10.0)), "border": true}));
+    assert_eq!(reply["changed"], json!(["crop", "border"]));
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    let cropped = inspect_view(&mut s, cut);
+    let now = box_of(&cropped, "boundary_mm");
+    assert!((now.size() - Vec2::new(20.0, 10.0)).len() < 1e-9, "{cropped}");
+    assert!((now.center() - paper.center()).len() < 1e-9, "it keeps its place: {cropped}");
+    assert_eq!((&cropped["place"], &cropped["border"]), (&whole["place"], &json!(true)));
+
+    assert_eq!(status(&mut s), "unmeasurable", "both its points are cropped away");
+
+    // What the sheet draws of it: nothing outside, hatching inside, and its outline round it.
+    let drawn = |s: &mut Session| -> Vec<(Vec2, bool)> {
+        let d = s.drawing("test").unwrap().clone();
+        let built = crate::drawing_scene::build(s, &d, d.view(cut).unwrap().sheet).unwrap();
+        let group = built.scene.groups.iter().find(|g| g.object == cut && g.kind == solidcraft_geom::paper::ObjectKind::View).unwrap();
+        let strokes = group.items.iter().filter_map(|item| match item {
+            solidcraft_geom::paper::Item::Stroke { path, closed, .. } => Some((path, *closed)),
+            _ => None,
+        });
+        strokes.flat_map(|(path, closed)| path.iter().flat_map(move |seg| [(seg.start(), closed), (seg.end(), closed)])).collect()
+    };
+    let points = drawn(&mut s);
+    assert!(points.iter().all(|(p, _)| now.inflated(1e-6).contains(*p)), "{points:?}");
+    assert!(points.iter().any(|(_, closed)| *closed), "its outline");
+    assert!(points.iter().filter(|(_, closed)| !closed).count() > 8, "its hatching: {points:?}");
+
+    // On paper, a circle: the same region wherever it is given, and no border once it is off.
+    let at = now.center();
+    let reply = edit_view(&mut s, cut, json!({"crop_mm": {"circle": {"centre": [at.x, at.y], "radius": 4}}, "border": false}));
+    assert_eq!(reply["changed"], json!(["crop", "border"]));
+    let circle = inspect_view(&mut s, cut)["crop"]["circle"].clone();
+    assert!((point(&circle["centre"]) - middle).len() < 1e-9 && (circle["radius"].as_f64().unwrap() - 8.0).abs() < 1e-9, "{circle}");
+    assert!(drawn(&mut s).iter().all(|(p, closed)| !closed && (*p - at).len() <= 4.0 + 1e-6));
+
+    // A copy keeps the crop, and null shows the whole section again.
+    let copy = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(cut), "sheet": "Sheet 1"})))[0];
+    assert_eq!(inspect_view(&mut s, copy)["crop"]["circle"], circle);
+    assert_eq!(edit_view(&mut s, cut, json!({"crop": null}))["changed"], json!(["crop"]));
+    assert_ne!(status(&mut s), "unmeasurable");
+    assert_eq!(inspect_view(&mut s, cut)["boundary_mm"], whole["boundary_mm"]);
+    assert_eq!(inspect_view(&mut s, copy)["crop"]["circle"], circle);
+}
+
+/// What a crop is refused for, the drawing left as it was: a view that isn't a section, both ways of
+/// giving it, a border with no crop, a turn, and a region that shows nothing of the view or is too small.
+#[test]
+fn a_crop_that_cannot_be_drawn_is_refused() {
+    let (mut s, [front, ..]) = three_views();
+    let cut = with_section(&mut s, front);
+    let circle = |centre: [f64; 2], radius: f64| json!({"circle": {"centre": centre, "radius": radius}});
+    let extents = inspect_view(&mut s, cut)["extents"].clone();
+    let middle = [0, 1].map(|axis| (extents["min"][axis].as_f64().unwrap() + extents["max"][axis].as_f64().unwrap()) * 0.5);
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for (view, set, why) in [
+        (front, json!({"crop": circle(middle, 5.0)}), "only a section view can be cropped"),
+        (cut, json!({"crop": circle(middle, 5.0), "crop_mm": circle([150.0, 60.0], 5.0)}), "not both"),
+        (cut, json!({"border": true}), "only while it is cropped"),
+        (cut, json!({"crop": circle(middle, 5.0), "rotation": 90}), "turned on its sheet"),
+        (cut, json!({"crop": circle([1000.0, 1000.0], 5.0)}), "would show nothing"),
+        (cut, json!({"crop": circle(middle, 0.001)}), "mm across on its paper"),
+        (cut, json!({"crop": circle(middle, -1.0)}), "a section view's crop"),
+    ] {
+        let said = edit_refused(&mut s, view, set);
+        assert!(said.contains(why), "{said}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}

@@ -65,7 +65,7 @@ use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::symbol::PlacedSymbol;
 use solidcraft_doc::drawing::thread_lines::{ThreadPiece, ThreadStroke};
 use solidcraft_doc::drawing::view::{
-    Beside, CutOnly, DetailBoundary, Diagonal, HatchedSection, ResolvedView, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace,
+    Beside, CutOnly, DetailBoundary, Diagonal, HatchedSection, ResolvedView, SectionCrop, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace,
     check_hidden_bodies, check_occurrence_paths, check_overlays, check_pose, kept_turn, turn_sin_cos,
 };
 use solidcraft_doc::drawing::weld::WeldAnnotation;
@@ -163,6 +163,8 @@ const DEFAULT_GAP_MM: f64 = 20.0;
 const ONLY_PICTORIAL: &str = "only a pictorial view has an axonometry";
 /// Why a region or a border is refused on a view that isn't a detail.
 const ONLY_DETAIL: &str = "only a detail view has a region and a border";
+/// Why a crop is refused on a view that isn't a section.
+const ONLY_SECTION: &str = "only a section view can be cropped";
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snapshot", crate::checked!("drawing.view.snapshot", snapshot))
     .icon("export")
@@ -198,7 +200,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority) → {view, sheet, kind: base|projected|flat, source, parent?, side?, axonometry? (a pictorial view's), boundary? and border? (a detail view's region on its parent's plane, and whether it draws the region's outline round itself), direction, place: {at: [x, y]} or {aligned: n}, settings: {scale, visual_style, reference_style, reference_hides_model, tangent_edges, occurrences (null: every body), exploded (\"assembled\" or {view: id}), pose (\"designed\", {joints: [...]} as saved, in radians and mm, or {study: {id, step}}; with drawn?, skipped? and study? for a position of its own), overlays (the other positions it draws over its own in phantom lines: a list of positions as pose shows one, with drawn: what each draws), configuration (\"active\" or {row: id}, with drawn: {id, name} or null, and errors?), hide: {value, from: this|parent|default, parent?, set}, hide_bodies: as hide, [{path, body}] or null, shows: as hide, all|design}, unmatched?: [the hide_bodies entries that name no body the design places there now, as {path, body}: renamed or deleted since], bodies: [{path, body, drawn}: every body its design places, before source, hide and hide_bodies, and whether the view draws it now (false for one the design hides when shows: design)], reference_shown_percent, boundary_mm: {min, max} on the sheet (a 20 x 20 mm placeholder round the view's centre when there's nothing to measure), extents: {min, max, error_mm, status: approximate|exact (a flat pattern view's, and cut faces)|placeholder, provenance (a placeholder's reason: past_walk_limit, no_bodies, not_placed, nothing_chosen, no_exploded_view, not_posed, no_configuration, not_configured, no_flat, cut_away, not_cut, no_cut_faces or tessellation_failed; a flat pattern view's: flat_pattern; a section's of its cut faces alone: cut_faces)} in model mm on the view's plane, linked? (a projected view's display settings: true, false or \"partly\"), dimensions: [its dimensions' ids, in id order], balloons: [its balloons' ids, in id order], centre_marks: [its manual marks' ids], centre_lines: [its manual lines' ids], centre_circles: [its pitch circles' ids], choices: {visual_style, scale}}. Read-only; ",
             "a view of another configuration evaluates a copy of the design; ",
             "the design is unchanged. ",
-            "A section view (kind: section) also reports hatch_thin_faces unless it is an offset section, and cut_only (revolved|removed) when it shows its cut faces alone.",
+            "A section view (kind: section) also reports hatch_thin_faces unless it is an offset section, crop and border when it is cropped, and cut_only (revolved|removed) when it shows its cut faces alone.",
         )),
     CommandSpec::new(EDIT, "Edit Drawing View", crate::checked!("drawing.view.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
@@ -208,7 +210,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .output(output_schema_for::<EditResult>)
         .params(concat!(
             "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); ",
-            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
+            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; crop?: a section view's region of itself on its own plane, {circle} or {rectangle} as `boundary` takes them, everything outside left out and the view's place kept, or crop_mm?: the same drawn on the view on its sheet, in paper mm; crop: null shows the whole section again; border?: whether a detail view or a cropped section view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
             "no model is evaluated, but to check a new source, hide or hide_bodies, a view of another configuration evaluates a copy of the design; ",
             "the design is unchanged. ",
             "Use set.hatch_thin_faces (boolean, default false) to hatch thin faces of a section view. Offset sections keep solid fill.",
@@ -355,7 +357,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "its scale and display settings follow its parent. Full, half and offset sections are supported so far; ",
             "aligned and shaded section views are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
             "drawing.view.edit's set.line moves the cut, checked for kind and shape as a new line is, but kept when it misses the part: the view then shows its placeholder (provenance cut_away, or not_cut for one of its cut faces alone) until the line crosses the part again. One undo step; ",
-            "the design is unchanged.",
+            "the design is unchanged. drawing.view.edit's set.crop crops the view to a circle or a rectangle.",
         )),
     CommandSpec::new(STANDARD, "Standard Views", crate::checked!("drawing.view.standard", standard)).begins_edit()
         .icon("new")
@@ -795,6 +797,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         kind: view.kind.name(),
         hatch_thin_faces: d.hatch_thin_faces(view.id),
         cut_only: d.cut_only(view.id).map(CutOnlyParam),
+        crop: d.section_crop(view.id).map(|crop| crop.region.into()),
         source: ids::encode(resolved.source),
         parent: view.kind.parent().map(ids::encode),
         side: view.kind.beside().map(snake_name),
@@ -812,7 +815,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         },
         border: match &view.kind {
             ViewKind::Detail { border, .. } => Some(*border),
-            _ => None,
+            _ => d.section_crop(view.id).map(|crop| crop.border),
         },
         direction: direction(&resolved.basis),
         place: PlaceParam(match d.is_revolved(view.id) {
@@ -925,12 +928,26 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let boundary = if set.boundary.is_some() || set.boundary_mm.is_some() {
         let record = s.drawing(EDIT)?.clone();
         let ViewKind::Detail { parent, .. } = find(&record, id, EDIT)?.kind else { return Err(bad(EDIT, ONLY_DETAIL)) };
-        Some(detail_region(set.boundary, set.boundary_mm, || paper_map_of(s, &record, parent, EDIT), EDIT)?)
+        Some(detail_region(set.boundary, set.boundary_mm, || paper_map_of(s, &record, parent, EDIT), DETAIL_REGION, EDIT)?)
     } else {
         None
     };
+    // A crop given on the sheet goes onto the section's own plane, as the sheet shows the view now.
+    let crop = match (&set.crop, set.crop_mm) {
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err(bad(EDIT, "give `crop` or `crop_mm`, not both")),
+        (Some(None), None) => Some(None),
+        (on_plane, on_sheet) => {
+            let record = s.drawing(EDIT)?.clone();
+            if !matches!(find(&record, id, EDIT)?.kind, ViewKind::Section { .. }) {
+                return Err(bad(EDIT, ONLY_SECTION));
+            }
+            Some(Some(detail_region(on_plane.flatten(), on_sheet, || paper_map_of(s, &record, id, EDIT), "a section view's crop", EDIT)?))
+        }
+    };
     let found = Found {
         boundary,
+        crop,
         exploded: set.exploded.as_ref().map(|chosen| chosen.as_ref().map(|chosen| exploded_of(s, chosen, EDIT)).transpose()).transpose()?,
         pose: set.pose.as_ref().map(|chosen| chosen.as_ref().map(|chosen| pose_of(s, chosen, EDIT)).transpose()).transpose()?,
         overlays: set.overlays.as_ref().map(|chosen| chosen.as_deref().map(|chosen| overlays_of(s, chosen, EDIT)).transpose()).transpose()?,
@@ -940,8 +957,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|chosen| chosen.as_ref().map(|chosen| configuration_of(s, chosen, EDIT)).transpose())
             .transpose()?,
     };
-    // A detail's new region or scale keeps the least window the sheet draws, as placing one does.
-    if found.boundary.is_some() || set.scale.is_some() {
+    // A detail's or a crop's new region or scale keeps the least window the sheet draws, as placing one does.
+    if found.boundary.is_some() || found.crop.is_some() || set.scale.is_some() {
         let mut staged = Drawing::clone(s.drawing(EDIT)?);
         change(&mut staged, id, set, &found)?;
         if let Some(ViewKind::Detail { boundary, .. }) = staged.view(id).map(|v| &v.kind) {
@@ -950,6 +967,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             if !solidcraft_geom::drawing_detail::window_fits(region, scale) {
                 return Err(bad(EDIT, format!("a detail is at least {MIN_WINDOW_MM} mm across on its paper: make the region or the scale larger")));
             }
+        }
+        if let Some(crop) = staged.section_crop(id) {
+            check_crop_shows(s, staged, id, &crop)?;
         }
     }
     let descendants: Vec<u64> = s.drawing(EDIT)?.with_projected(&BTreeSet::from([id])).into_iter().filter(|v| *v != id).collect();
@@ -973,6 +993,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         || set.reference_shown_percent.is_some()
         || set.axonometry.is_some()
         || found.boundary.is_some()
+        || found.crop.is_some()
         || apart;
     let resolve = |d: &Drawing, ids: &[u64]| ids.iter().map(|id| d.resolve_view(*id).ok()).collect::<Vec<Option<ResolvedView>>>();
     let before = resolve(s.drawing(EDIT)?, &descendants);
@@ -989,6 +1010,27 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let reply = EditResult { view: ids::encode(id), changed, followers, outside, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+}
+
+/// Whether section view `id` of `staged`, an edited copy of `s`'s drawing, still shows something once
+/// cropped to `crop`: a window the sheet draws, over a part of what the whole view shows.
+fn check_crop_shows(s: &Session, mut staged: Drawing, id: u64, crop: &SectionCrop) -> Result<()> {
+    // What the drawing refuses in the edit is said first: the crop is read on an unturned view.
+    staged.validate().map_err(|e| bad(EDIT, e.to_string()))?;
+    let region = crop.geometry().map_err(|e| bad(EDIT, e.to_string()))?;
+    staged.section_crops.remove(&HatchedSection(id));
+    let whole = staged.resolve_view(id).map_err(|e| bad(EDIT, e.to_string()))?;
+    if !solidcraft_geom::drawing_detail::window_fits(region, whole.scale.value) {
+        return Err(bad(EDIT, format!("a cropped view is at least {MIN_WINDOW_MM} mm across on its paper: make the crop or the scale larger")));
+    }
+    let on = crate::drawing_view::on_sheet(s, &staged, id, EDIT)?;
+    let centre = staged.view_centre(id).map_err(|e| bad(EDIT, e.to_string()))?;
+    let frame = crate::drawing_view::view_frame(&whole, &on.extents, centre, EDIT)?;
+    // With nothing to measure there is nothing to miss: the view shows its placeholder.
+    if on.unmeasured.is_none() && !crate::drawing_view::detail_window(&region, &frame).bounds().overlaps(&on.boundary) {
+        return Err(bad(EDIT, "the crop lies beside the view, so it would show nothing: put it over the section"));
+    }
+    Ok(())
 }
 
 /// The display settings a linked view takes from its parent: every inheritable one but the scale,
@@ -1021,6 +1063,8 @@ fn find<'a>(d: &'a Drawing, id: u64, cmd: &str) -> Result<&'a View> {
 struct Found {
     /// A detail's region, on its parent's plane ([`detail_region`]).
     boundary: Option<DetailBoundary>,
+    /// A section's crop, on its own plane; none within it takes the crop off.
+    crop: Option<Option<DetailBoundary>>,
     exploded: Option<Option<Exploded>>,
     pose: Option<Option<Pose>>,
     overlays: Option<Option<Arc<[Pose]>>>,
@@ -1125,7 +1169,9 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
         let ViewKind::Pictorial { axonometry, .. } = &mut view.kind else { return Err(bad(EDIT, ONLY_PICTORIAL)) };
         *axonometry = given.0;
     }
-    if found.boundary.is_some() || set.border.is_some() {
+    // A section view's border is its crop's, set with it below.
+    let of_crop = found.boundary.is_none() && matches!(view.kind, ViewKind::Section { .. });
+    if !of_crop && (found.boundary.is_some() || set.border.is_some()) {
         let ViewKind::Detail { boundary, border, .. } = &mut view.kind else { return Err(bad(EDIT, ONLY_DETAIL)) };
         if let Some(region) = found.boundary {
             *boundary = region;
@@ -1166,6 +1212,28 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
             }
             changed.push("hatch_thin_faces".into());
         }
+    }
+    if found.crop.is_some() || (of_crop && set.border.is_some()) {
+        let before = d.section_crop(id);
+        let mut after = match found.crop {
+            Some(region) => region.map(|region| SectionCrop { region, border: before.is_some_and(|crop| crop.border) }),
+            None => before,
+        };
+        if let Some(border) = set.border {
+            after.as_mut().ok_or_else(|| bad(EDIT, "a section view has a border only while it is cropped: give `crop` too"))?.border = border;
+        }
+        for (name, differs) in [
+            ("crop", before.map(|crop| crop.region) != after.map(|crop| crop.region)),
+            ("border", before.is_some_and(|crop| crop.border) != after.is_some_and(|crop| crop.border)),
+        ] {
+            if differs {
+                changed.push(name.into());
+            }
+        }
+        match after {
+            Some(crop) => d.section_crops.insert(HatchedSection(id), crop),
+            None => d.section_crops.remove(&HatchedSection(id)),
+        };
     }
     Ok(changed)
 }
@@ -1770,6 +1838,9 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(only) = d.cut_only(*original) {
                 d.cut_only_sections.insert(HatchedSection(*copy), only);
+            }
+            if let Some(crop) = d.section_crop(*original) {
+                d.section_crops.insert(HatchedSection(*copy), crop);
             }
             d.give_letter(*copy).map_err(|e| bad(COPY, e.to_string()))?;
         }
@@ -3020,17 +3091,22 @@ fn past_by_gap(toward: Vec2, at: &Aabb2, other: &Aabb2, gap: f64) -> f64 {
     clears(toward.x, at.min.x, at.max.x, other.min.x, other.max.x).min(clears(toward.y, at.min.y, at.max.y, other.min.y, other.max.y))
 }
 
+/// What a detail view's region is called when it is refused.
+const DETAIL_REGION: &str = "a detail view's boundary";
+
 /// The gap between a parent's boundary and its detail view placed beside it, in paper millimetres.
 const DETAIL_GAP_MM: f64 = 20.0;
 
 /// A detail's region, from `boundary` on its parent's plane or `boundary_mm` on the sheet, one of
 /// the two, checked: the one rule `drawing.view.detail` and `drawing.view.edit` share. A region on
 /// the sheet goes onto the plane through `map`, the parent's paper map, worked out only then: views
-/// never turn on their map, so it is the map's scale and offset undone.
+/// never turn on their map, so it is the map's scale and offset undone. A section view's crop is read
+/// the same way, on its own plane. `what` names the region when it is refused.
 fn detail_region(
     boundary: Option<DetailBoundaryParam>,
     boundary_mm: Option<DetailBoundaryParam>,
     map: impl FnOnce() -> Result<Similarity2>,
+    what: &str,
     cmd: &str,
 ) -> Result<DetailBoundary> {
     let region = match (boundary, boundary_mm) {
@@ -3050,7 +3126,7 @@ fn detail_region(
             }
         }
     };
-    region.geometry().map_err(|e| bad(cmd, e.to_string()))?;
+    region.geometry_of(what).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(region)
 }
 
@@ -3071,7 +3147,7 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
     let on = crate::drawing_view::on_sheet(s, &record, parent, DETAIL)?;
     let parent_centre = record.view_centre(parent).map_err(|e| bad(DETAIL, e.to_string()))?;
     let frame = crate::drawing_view::view_frame(&resolved, &on.extents, parent_centre, DETAIL)?;
-    let boundary = detail_region(request.boundary, request.boundary_mm, || Ok(frame.paper_map()), DETAIL)?;
+    let boundary = detail_region(request.boundary, request.boundary_mm, || Ok(frame.paper_map()), DETAIL_REGION, DETAIL)?;
     let region = boundary.geometry().map_err(|e| bad(DETAIL, e.to_string()))?;
     let scale = match request.scale {
         Some(scale) => scale.0,

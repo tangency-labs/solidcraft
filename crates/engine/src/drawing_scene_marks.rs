@@ -288,17 +288,18 @@ pub(super) fn groups(
     out
 }
 
-/// The windows of the detail views among `frames`, in the sheet coordinates the marks are built
-/// in: each view's region on its parent's plane, through its frame, moved as its marks are.
+/// The windows of the detail and cropped views among `frames`, in the sheet coordinates the marks
+/// are built in: each view's region on the plane it draws, through its frame, moved as its marks are.
 fn detail_windows(drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> BTreeMap<u64, solidcraft_geom::drawing_detail::Shape> {
+    use solidcraft_doc::drawing::view::ViewKind;
     use solidcraft_geom::drawing_detail::Shape;
     let mut out = BTreeMap::new();
     for (id, (frame, at)) in frames {
         let Some(region) = drawing
             .view(*id)
-            .filter(|view| matches!(view.kind, solidcraft_doc::drawing::view::ViewKind::Detail { .. }))
+            .filter(|view| matches!(view.kind, ViewKind::Detail { .. } | ViewKind::Section { .. }))
             .and_then(|_| drawing.resolve_view(*id).ok())
-            .and_then(|view| view.detail)
+            .and_then(|view| view.region())
         else {
             continue;
         };
@@ -311,7 +312,7 @@ fn detail_windows(drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) 
     out
 }
 
-/// A detail view's centre marks and lines cut to its window, as its lines are: what lies outside
+/// A detail or cropped view's centre marks and lines cut to its window, as its lines are: what lies outside
 /// is not drawn, and a mark wholly outside draws nothing. Feature frames and datum boxes are
 /// placed by their owner and kept whole.
 fn to_detail_window(windows: &BTreeMap<u64, solidcraft_geom::drawing_detail::Shape>, mark: &mut Mark) {

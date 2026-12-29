@@ -1473,7 +1473,8 @@ pub fn view_frame(view: &ResolvedView, extents: &Extents, centre: Vec2, cmd: &st
     ViewFrame::new(basis, view.scale.value, middle, centre).map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// A detail view's boundary as `frame` draws it: the window its lines are cut to, on paper.
+/// A detail view's or a cropped view's region ([`ResolvedView::region`]) as `frame` draws it: the
+/// window its lines are cut to, on paper.
 pub fn detail_window(boundary: &Boundary, frame: &ViewFrame) -> Shape {
     let map = frame.paper_map();
     match boundary.shape() {
@@ -1606,8 +1607,8 @@ pub(crate) fn unbroken_placement(
             (Extents { model, error_mm: 0.0, bodies: 0, about: None }, model, Some(why))
         }
     };
-    // A detail view's boundary is its region's: it shows nothing past it.
-    let shows = view.detail.map_or(shows, |region| region.shape().bounds());
+    // A detail view's or a cropped view's boundary is its region's: it shows nothing past it.
+    let shows = view.region().map_or(shows, |region| region.shape().bounds());
     let frame = view_frame(view, &extents, centre, cmd)?;
     let boundary = frame.boundary(&shows).map_err(|e| bad(cmd, e.to_string()))?;
     Ok((OnSheet { boundary, extents, unmeasured }, frame))

@@ -1,0 +1,52 @@
+{
+  "en": {
+    "ui.drawing_panel.crop": "Crop",
+    "ui.drawing_panel.crop_none": "Whole view",
+    "ui.drawing_panel.crop_unread": "Type the crop's center and a size above 0 as numbers."
+  },
+  "ar": {
+    "ui.drawing_panel.crop": "اقتصاص",
+    "ui.drawing_panel.crop_none": "المسقط كاملًا",
+    "ui.drawing_panel.crop_unread": "اكتب مركز الاقتصاص وحجمًا أكبر من 0 كأرقام."
+  },
+  "de": {
+    "ui.drawing_panel.crop": "Zuschnitt",
+    "ui.drawing_panel.crop_none": "Ganze Ansicht",
+    "ui.drawing_panel.crop_unread": "Mitte des Zuschnitts und eine Größe über 0 als Zahlen eingeben."
+  },
+  "es": {
+    "ui.drawing_panel.crop": "Recorte",
+    "ui.drawing_panel.crop_none": "Vista completa",
+    "ui.drawing_panel.crop_unread": "Escriba el centro del recorte y un tamaño mayor que 0 como números."
+  },
+  "fr": {
+    "ui.drawing_panel.crop": "Rognage",
+    "ui.drawing_panel.crop_none": "Vue entière",
+    "ui.drawing_panel.crop_unread": "Saisissez le centre du rognage et une taille supérieure à 0 sous forme de nombres."
+  },
+  "he": {
+    "ui.drawing_panel.crop": "חיתוך",
+    "ui.drawing_panel.crop_none": "המבט כולו",
+    "ui.drawing_panel.crop_unread": "הקלידו את מרכז החיתוך וגודל מעל 0 כמספרים."
+  },
+  "ja": {
+    "ui.drawing_panel.crop": "トリミング",
+    "ui.drawing_panel.crop_none": "ビュー全体",
+    "ui.drawing_panel.crop_unread": "トリミングの中心と 0 より大きいサイズを数値で入力してください。"
+  },
+  "ko": {
+    "ui.drawing_panel.crop": "자르기",
+    "ui.drawing_panel.crop_none": "전체 뷰",
+    "ui.drawing_panel.crop_unread": "자르기의 중심과 0보다 큰 크기를 숫자로 입력하세요."
+  },
+  "vi": {
+    "ui.drawing_panel.crop": "Cắt xén",
+    "ui.drawing_panel.crop_none": "Toàn bộ hình chiếu",
+    "ui.drawing_panel.crop_unread": "Nhập tâm của vùng cắt xén và kích thước lớn hơn 0 dưới dạng số."
+  },
+  "zh": {
+    "ui.drawing_panel.crop": "裁剪",
+    "ui.drawing_panel.crop_none": "整个视图",
+    "ui.drawing_panel.crop_unread": "请以数字输入裁剪区域的中心和大于 0 的尺寸。"
+  }
+}

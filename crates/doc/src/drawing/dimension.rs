@@ -3375,14 +3375,16 @@ impl<'a> Lookup<'a> {
                 let along = along_view(basis, *direction);
                 let a = self.point(a_ref, Some(basis), section, along)?;
                 let b = self.point(b_ref, Some(basis), section, along)?;
-                // A detail shows only its region of the parent's plane. Check the named points
+                // A detail or a cropped view shows only its region of the plane. Check the named points
                 // before scaling them onto paper, on every read in case the region or model moved.
-                if let Some(region) = view.detail
+                if let Some(region) = view.region()
                     && [a.at, b.at].into_iter().any(|point| !region.contains(basis.to_local(point)))
                 {
-                    return Err(Status::Unmeasurable(
-                        "a linear dimension point lies outside the detail view. Enlarge the detail or dimension the parent view".into(),
-                    ));
+                    let why = match view.detail {
+                        Some(_) => "a linear dimension point lies outside the detail view. Enlarge the detail or dimension the parent view",
+                        None => "a linear dimension point lies outside the view's crop. Enlarge the crop or show the whole view",
+                    };
+                    return Err(Status::Unmeasurable(why.into()));
                 }
                 if *reading == Reading::True && (!a.in_3d || !b.in_3d) {
                     return Err(Status::Unmeasurable(

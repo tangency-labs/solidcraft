@@ -2382,14 +2382,14 @@ pub struct PickedOutline {
 
 /// Which ends of edge `edge` (its index among body `body`'s edges, placed through `path`) a linear
 /// dimension on view `view` can measure from, in the order to try them: 0 its start, 1 its end. A
-/// detail view measures only from points inside its region (#37054), so an end outside is left out
+/// detail or cropped view measures only from points inside its region (#37054), so an end outside is left out
 /// when the other is inside. Both for any other view, and for one that draws the model in another
 /// state (exploded, posed, another configuration), where the edge can lie elsewhere.
 pub fn ends_to_measure(s: &Session, view: u64, body: &str, edge: usize, path: &[u64]) -> Vec<usize> {
     let inside = || {
         let d = s.drawing(ADD).ok()?;
         let resolved = d.resolve_view(view).ok()?;
-        let region = resolved.detail.as_ref()?;
+        let region = resolved.region()?;
         let mut sessions = crate::drawing_view::ViewSessions::new(s);
         if !std::ptr::eq(sessions.of_view(d, view), s) {
             return None;

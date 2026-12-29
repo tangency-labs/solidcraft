@@ -719,7 +719,16 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "DetailBoundaryParam")]
     pub boundary_mm: Option<DetailBoundaryParam>,
-    /// Whether a detail view draws its region's outline round itself, thin.
+    /// The region of itself a section view is cropped to, on its own plane, in model millimetres (give
+    /// this or `crop_mm`); null shows the whole section again.
+    #[serde(deserialize_with = "super::present")]
+    pub crop: Option<Option<DetailBoundaryParam>>,
+    /// The same region as drawn on the section view where it is on the sheet, in paper millimetres
+    /// (give this or `crop`).
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "DetailBoundaryParam")]
+    pub crop_mm: Option<DetailBoundaryParam>,
+    /// Whether a detail view or a cropped section view draws its region's outline round itself, thin.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
     pub border: Option<bool>,
@@ -962,7 +971,10 @@ pub struct InspectResult {
     /// A detail view's region on its parent's plane, in model millimetres.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boundary: Option<DetailBoundaryResult>,
-    /// Whether a detail view draws its region's outline round itself.
+    /// The region of its own plane a cropped section view shows, in model millimetres.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crop: Option<DetailBoundaryResult>,
+    /// Whether a detail view or a cropped section view draws its region's outline round itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<bool>,
     /// Whether thin faces are hatched, for section views that offer the choice.

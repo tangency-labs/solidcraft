@@ -596,7 +596,8 @@ pub struct Setting<T> {
     pub set_by: SetBy,
 }
 
-/// A section view id in [`Drawing::thin_section_hatches`] and [`Drawing::cut_only_sections`].
+/// A section view id in [`Drawing::thin_section_hatches`], [`Drawing::cut_only_sections`] and
+/// [`Drawing::section_crops`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HatchedSection(#[serde(with = "crate::ids")] pub u64);
@@ -623,6 +624,26 @@ impl CutOnly {
             CutOnly::Revolved => "revolved",
             CutOnly::Removed => "removed",
         }
+    }
+}
+
+/// A section view cut to a region of itself (#33382): what lies outside isn't drawn, and the view's
+/// boundary is the region's. The view keeps its place, so what is left stays where it was.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SectionCrop {
+    /// On the section view's own plane, in model millimetres, so it keeps to the part when the view
+    /// moves, changes scale or is cut elsewhere.
+    pub region: DetailBoundary,
+    /// Whether the region's outline is drawn round the view, thin, as a detail view's border is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub border: bool,
+}
+
+impl SectionCrop {
+    /// Its region as geometry, refused when it isn't one.
+    pub fn geometry(&self) -> Result<Boundary> {
+        self.region.geometry_of("a section view's crop")
     }
 }
 
@@ -689,7 +710,11 @@ pub struct ResolvedView {
     pub flat: Option<FlatOf>,
     /// A detail view's region of its parent, on the parent's plane: none for any other view.
     pub detail: Option<Boundary>,
-    /// Whether a detail view draws its region's outline round itself: never inherited.
+    /// A cropped section view's region of itself, on its own plane: never inherited, so a view made
+    /// from it, a detail of it too, draws what its own region or none says.
+    pub crop: Option<Boundary>,
+    /// Whether a detail view or a cropped section view draws its region's outline round itself: never
+    /// inherited.
     pub border: bool,
     /// How far the view itself is turned on its sheet, in degrees anticlockwise: never inherited.
     pub rotation: f64,
@@ -698,6 +723,12 @@ pub struct ResolvedView {
 }
 
 impl ResolvedView {
+    /// The region its lines are cut to, on the plane it draws: a detail view's or a cropped section
+    /// view's. None for a view that shows all it draws.
+    pub fn region(&self) -> Option<Boundary> {
+        self.detail.or(self.crop)
+    }
+
     /// Its basis turned anticlockwise on paper by its rotation, about the basis's normal: what its
     /// picture, its box and its place on paper are drawn through. `basis` stays the model's: its
     /// dimensions measure on it and the views made from it fold from it. Unturned, `basis` itself; a
@@ -758,14 +789,25 @@ impl DetailBoundary {
         }
     }
 
+    /// The rectangle round the middle of `shown`, half as wide and as high: what a crop starts from.
+    pub fn middle_of(shown: &solidcraft_geom::Aabb2) -> DetailBoundary {
+        let (centre, quarter) = (shown.center(), shown.size() * 0.25);
+        DetailBoundary::Rectangle { min: (centre - quarter).into(), max: (centre + quarter).into() }
+    }
+
     /// The region as geometry, refused when it isn't one ([`Boundary`]'s rules).
     pub fn geometry(&self) -> Result<Boundary> {
+        self.geometry_of("a detail view's boundary")
+    }
+
+    /// [`Self::geometry`], `what` naming the region when it is refused.
+    pub fn geometry_of(&self, what: &str) -> Result<Boundary> {
         // A design file holds no number larger than `MAX_REAL`: a region given with one was taken, and
         // the drawing then saved but did not open again.
         let held = |name: &str, x: f64| {
             if x.abs() > crate::format::MAX_REAL {
                 return Err(DocError::Invalid(format!(
-                    "a detail view's boundary: `{name}` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
+                    "{what}: `{name}` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
                     crate::format::MAX_REAL
                 )));
             }
@@ -788,7 +830,7 @@ impl DetailBoundary {
             DetailBoundary::Circle { centre, radius } => Boundary::circle(Vec2::from(centre), radius),
             DetailBoundary::Rectangle { min, max } => Boundary::rectangle(Vec2::from(min), Vec2::from(max)),
         };
-        made.map_err(|e| DocError::Invalid(format!("a detail view's boundary: {e}")))
+        made.map_err(|e| DocError::Invalid(format!("{what}: {e}")))
     }
 }
 
@@ -1006,6 +1048,20 @@ impl Drawing {
         self.cut_only_sections.get(&HatchedSection(id)).copied()
     }
 
+    /// Section view `id`'s crop, when it has one ([`SectionCrop`]).
+    pub fn section_crop(&self, id: u64) -> Option<SectionCrop> {
+        self.section_crops.get(&HatchedSection(id)).copied()
+    }
+
+    /// The rules of a cropped view.
+    fn check_crop(&self, id: u64, crop: &SectionCrop) -> Result<()> {
+        let section = self.view(id).filter(|view| matches!(view.kind, ViewKind::Section { .. }));
+        let view = section.ok_or_else(|| DocError::Invalid(format!("only a section view can be cropped, and {} is not one", ids::encode(id))))?;
+        // Its region is saved on its unturned plane, as a detail's is on its parent's.
+        require(view.rotation == 0.0, || "not supported yet: a cropped view turned on its sheet".into())?;
+        crop.geometry().map(|_| ())
+    }
+
     /// Whether view `id` is a section turned into its parent view, which it stays in.
     pub fn is_revolved(&self, id: u64) -> bool {
         self.cut_only(id) == Some(CutOnly::Revolved)
@@ -1061,6 +1117,9 @@ impl Drawing {
         }
         for (&HatchedSection(id), &only) in &self.cut_only_sections {
             self.check_cut_only(id, only)?;
+        }
+        for (&HatchedSection(id), crop) in &self.section_crops {
+            self.check_crop(id, crop)?;
         }
         let mut broken = Vec::new();
         for view in &self.views {
@@ -1339,6 +1398,8 @@ impl Drawing {
                 ViewKind::Looking { look, .. } => basis = looking_basis(&basis, *look)?,
             }
         }
+        // Its own alone, as its breaks are.
+        let crop = self.section_crop(id);
         let sheet_scale = || chain.last().and_then(|base| self.own_scale(base.sheet)).map(|value| Setting { value, set_by: SetBy::Sheet });
         let scale =
             inherited(&chain, |s| s.scale).or_else(sheet_scale).ok_or_else(|| DocError::Invalid(format!("view {} has no scale", ids::encode(id))))?;
@@ -1372,7 +1433,9 @@ impl Drawing {
             configuration: or_default(&chain, |s| s.configuration, ViewConfiguration::Active),
             flat,
             detail,
-            border: matches!(chain.first().map(|view| &view.kind), Some(ViewKind::Detail { border: true, .. })),
+            crop: crop.map(|crop| crop.geometry()).transpose()?,
+            border: crop.is_some_and(|crop| crop.border)
+                || matches!(chain.first().map(|view| &view.kind), Some(ViewKind::Detail { border: true, .. })),
             // The view's own, as its cut is: the views made from it aren't turned.
             rotation: chain.first().map_or(0.0, |view| view.rotation),
             breaks: chain.first().and_then(|view| view.breaks.clone()),

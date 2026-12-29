@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use solidcraft_engine::doc::display_units::{AlternatePlacement, AlternateUnit};
 use solidcraft_engine::doc::drawing::auto_marks::AutoKinds;
-use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
+use solidcraft_engine::doc::drawing::view::{DetailBoundary, MAX_VIEW_NAME_BYTES, SectionCrop, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::{DimensionKind, DimensionRole, DimensionTolerance, SecondUnit},
@@ -10,6 +10,7 @@ use solidcraft_engine::doc::drawing::{
 };
 use solidcraft_engine::doc::drawing_view::{Exploded, Shows, TangentEdges, ViewDirection};
 
+use super::crop::CropEdit;
 use super::view_bodies::{self, Bodies, ReadFrom, Row};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
@@ -288,6 +289,21 @@ impl ViewScale {
     }
 }
 
+/// What [`ViewEdit`]'s fields are read from.
+#[derive(Clone, PartialEq)]
+struct ViewRead {
+    scale: ViewScale,
+    style: VisualStyle,
+    tangent: TangentEdges,
+    exploded: Option<Exploded>,
+    direction: Option<ViewDirection>,
+    name: String,
+    hatch_thin_faces: Option<bool>,
+    /// None on a view that can't be cropped.
+    crop: Option<Option<SectionCrop>>,
+    marks: Option<MarksRead>,
+}
+
 pub(super) struct ViewEdit {
     view: u64,
     /// Chosen named orientation for a base view (`None` for non-base views or an unreplaced custom direction).
@@ -299,12 +315,14 @@ pub(super) struct ViewEdit {
     /// Whether it draws tangent edges, as the Tangent edges tick shows it (#26524).
     tangent: TangentEdges,
     hatch_thin_faces: Option<bool>,
+    /// A section view's crop, as its rows show it; none on any other view.
+    crop: Option<CropEdit>,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
     /// The scale, style, tangent edges, assembly state, base orientation, name, thin-face
-    /// hatching and centre marks the fields were read from. When an Apply, an undo or another command changes them, the
+    /// hatching, crop and centre marks the fields were read from. When an Apply, an undo or another command changes them, the
     /// fields are read again, so OK never writes back a value the view no longer has.
-    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String, Option<bool>, Option<MarksRead>),
+    read: ViewRead,
     /// What the person named the view, as the Name field shows it; empty: the name the app gives it.
     name: String,
     /// Its automatic centre marks as their fields show them (#32487); none on a view whose marks
@@ -603,7 +621,8 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 hide_bodies: settings.hide_bodies.value,
                 shows: settings.shows.value,
             };
-            let display = (settings.visual_style.value, settings.tangent_edges.value, drawing.hatch_thin_faces(view.id));
+            let crop = matches!(view.kind, ViewKind::Section { .. }).then(|| drawing.section_crop(view.id));
+            let display = (settings.visual_style.value, settings.tangent_edges.value, drawing.hatch_thin_faces(view.id), crop);
             let number = drawing.views.iter().filter(|other| other.sheet == view.sheet).position(|other| other.id == view.id).unwrap_or_default() + 1;
             let names = (view.name.clone(), super::browser::given_view_name(app, drawing, view, number));
             let scale = ViewScale {
@@ -619,7 +638,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let Some((
         view,
         scale,
-        (style, tangent, hatch_thin_faces),
+        (style, tangent, hatch_thin_faces, crop),
         from,
         inherited,
         flat,
@@ -642,7 +661,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut callout = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
-    let read = (scale, style, tangent, exploded, base_direction, name.clone(), hatch_thin_faces, marks);
+    let read = ViewRead { scale, style, tangent, exploded, direction: base_direction, name: name.clone(), hatch_thin_faces, crop, marks };
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
             Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
@@ -658,6 +677,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             style,
             tangent,
             hatch_thin_faces,
+            crop: crop.map(CropEdit::of),
             exploded,
             read,
             bodies: None,
@@ -711,6 +731,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         }
         if let Some(marks) = edit.marks.as_mut() {
             valid &= marks_rows(ui, marks);
+        }
+        if let Some(crop) = edit.crop.as_mut() {
+            // Half as wide and as high as the whole section, round its middle.
+            valid &= crop.show(ui, || {
+                let drawing = app.session.drawing("drawing.inspect").ok()?;
+                let on = solidcraft_engine::drawing_view::on_sheet(&app.session, drawing, view, "drawing.inspect").ok()?;
+                Some(DetailBoundary::middle_of(&on.extents.model))
+            });
         }
         // Only a design with exploded views (or a view that saves one) has a choice to make. A flat
         // pattern view draws one body, not the assembly.
@@ -800,7 +828,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         let next = ViewDirection::rotated(named, degrees);
         if current_direction != Some(next) && super::placement::apply_orientation(app, view, named, degrees) {
             current_direction = Some(next);
-            edit.read.4 = Some(next);
+            edit.read.direction = Some(next);
         }
     }
     if let Some((feature, copy)) = callout {
@@ -833,6 +861,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     }
     if edit.hatch_thin_faces != hatch_thin_faces {
         settings.insert("hatch_thin_faces".into(), json!(edit.hatch_thin_faces));
+    }
+    if let Some(crop) = &edit.crop {
+        crop.change(&mut settings);
     }
     if edit.exploded != exploded {
         let value = match edit.exploded {

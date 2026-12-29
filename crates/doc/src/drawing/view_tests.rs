@@ -1303,6 +1303,51 @@ fn cut_only_sections_round_trip_by_view_id_and_leave_with_the_section() {
     assert!(file(&d).get("cut_only_sections").is_none());
 }
 
+/// A cropped section (#33382) saves its region and border by view id, outside the views, so a file with
+/// none keeps its bytes. The section alone resolves with the region, no view made from it, and the crop
+/// leaves with the section. Only a section view that isn't turned takes one.
+#[test]
+fn section_crops_round_trip_by_view_id_and_leave_with_the_section() {
+    let (mut d, mut ids, front) = front();
+    let cut = add(&mut d, &mut ids, section(front), ViewPlace::At([320.0, 60.0]), ViewOverrides::default());
+    let boundary = DetailBoundary::Circle { centre: [1.0, 2.0], radius: 3.0 };
+    let own = ViewOverrides { scale: Some("2:1".parse().unwrap()), ..ViewOverrides::default() };
+    let detail = add(&mut d, &mut ids, ViewKind::Detail { parent: cut, boundary, border: false }, ViewPlace::At([200.0, 60.0]), own);
+    let old = file(&d);
+    assert!(old.get("section_crops").is_none());
+    assert_eq!(Drawing::from_value(old).unwrap().resolve_view(cut).unwrap().region(), None);
+
+    let region = DetailBoundary::Rectangle { min: [-10.0, 0.0], max: [30.0, 20.0] };
+    d.section_crops.insert(HatchedSection(cut), SectionCrop { region, border: true });
+    d.validate().unwrap();
+    let text = d.to_json().unwrap();
+    let saved = json!({"region": {"rectangle": {"min": [-10.0, 0.0], "max": [30.0, 20.0]}}, "border": true});
+    assert_eq!(file(&d)["section_crops"], json!({ids::encode(cut): saved}));
+    for read in [Drawing::from_json(&text).unwrap(), Drawing::from_value(file(&d)).unwrap()] {
+        let cropped = read.resolve_view(cut).unwrap();
+        assert_eq!((cropped.region(), cropped.border), (Some(region.geometry().unwrap()), true));
+        let enlarged = read.resolve_view(detail).unwrap();
+        assert_eq!((enlarged.crop, enlarged.region(), enlarged.border), (None, Some(boundary.geometry().unwrap()), false));
+        assert_eq!(read.to_json().unwrap(), text);
+    }
+
+    let why = refused(&d, |v| v["section_crops"] = json!({ids::encode(front): {"region": {"circle": {"centre": [0, 0], "radius": 5}}}}));
+    assert!(why.contains("only a section view can be cropped"), "{why}");
+    let why = refused(&d, |v| v["section_crops"] = json!({ids::encode(cut): {"region": {"circle": {"centre": [0, 0], "radius": 0}}}}));
+    assert!(why.contains("a section view's crop"), "{why}");
+    let mut turned = d.clone();
+    view_mut(&mut turned, cut).rotation = 90.0;
+    let why = turned.validate().unwrap_err().to_string();
+    assert!(why.contains("a cropped view turned on its sheet"), "{why}");
+
+    // The detail goes with the section it enlarges.
+    let mut both = vec![cut, detail];
+    both.sort_unstable();
+    d.remove_objects(&d.with_contents(both));
+    d.validate().unwrap();
+    assert!(file(&d).get("section_crops").is_none());
+}
+
 /// A revolved section is part of its parent's picture (#37702): its centre is its parent's wherever it
 /// was saved, it goes along when the parent moves and nowhere by itself, it takes no letter, and it
 /// draws the parent's parts at the parent's scale on the parent's sheet. A removed one keeps its place,

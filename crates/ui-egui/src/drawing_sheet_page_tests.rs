@@ -1822,6 +1822,55 @@ fn edit_view_applies_thin_section_hatching_in_one_undo_step() {
     assert_eq!(saved(&h), Some(false));
 }
 
+/// Edit View crops a section view to a circle or a rectangle (#33382), starting from the middle of the
+/// view, and Whole view takes the crop off, each Apply one undo step. No other view offers it.
+#[test]
+fn edit_view_crops_a_section_view() {
+    use solidcraft_engine::doc::drawing::view::DetailBoundary;
+    let (mut h, front) = plate_sheet();
+    let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"});
+    let section = h.app.run("drawing.view.section", json!({"parent": front, "line": line})).unwrap();
+    let view = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let saved = |h: &Harness| h.app.session.drawing("test").unwrap().section_crop(view);
+    let choose = |h: &mut Harness, name: &str| {
+        h.step(&json!({"click": {"handle": "drawing:edit:crop"}})).unwrap();
+        h.frames(2);
+        let row = h.widget(name).unwrap();
+        h.step(&json!({"click": row})).unwrap();
+        h.frames(2);
+    };
+    let apply = |h: &mut Harness| {
+        let apply = h.widget("Apply").unwrap();
+        h.step(&json!({"click": apply})).unwrap();
+        settle(h);
+    };
+    crate::drawing_workspace::edit_object(&mut h.app, "view", solidcraft_engine::doc::ids::decode(&front).unwrap());
+    h.frames(4);
+    assert!(h.widget("Whole view").is_none(), "a base view isn't cropped");
+    crate::drawing_workspace::edit_object(&mut h.app, "view", view);
+    h.frames(4);
+    choose(&mut h, "Circle");
+    assert_eq!(saved(&h), None, "nothing is saved before Apply");
+    let undo = h.app.session.undo.len();
+    apply(&mut h);
+    let circle = saved(&h).unwrap();
+    assert!(matches!(circle.region, DetailBoundary::Circle { .. }) && !circle.border, "{circle:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    choose(&mut h, "Rectangle");
+    let border = h.widget("Border").unwrap();
+    h.step(&json!({"click": border})).unwrap();
+    h.frames(2);
+    apply(&mut h);
+    let rectangle = saved(&h).unwrap();
+    assert!(matches!(rectangle.region, DetailBoundary::Rectangle { .. }) && rectangle.border, "{rectangle:?}");
+    choose(&mut h, "Whole view");
+    apply(&mut h);
+    assert_eq!(saved(&h), None);
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(saved(&h), Some(rectangle));
+}
+
 /// The Edit View card reads a scale typed as one number or a fraction (#29971): `3` applies as 3:1
 /// and `1/4` as 1:4. Text it can't read says how to write a scale, where Apply was only greyed out.
 #[test]
