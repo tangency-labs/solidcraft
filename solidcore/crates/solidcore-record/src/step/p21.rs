@@ -317,6 +317,11 @@ pub struct Exchange {
     pub description: String,
     /// The DATA sections' entity instances by id.
     pub entities: BTreeMap<u64, Entity>,
+    /// Geometry reads a conversion based unit's factor from the first record of a complex factor,
+    /// as it did before #33773, instead of from the record that holds its value: an inch written
+    /// so then has no size and reads as 1 mm. For the parts of a design saved with that reading,
+    /// which keep their size. [`parse`] leaves it off.
+    pub first_record_factors: bool,
     /// Ids defined more than once (the first definition is kept).
     pub duplicates: Vec<u64>,
     /// Length of the text this exchange was parsed from, in bytes, counted before a leading
@@ -1127,6 +1132,35 @@ fn read_exchange(
     limits: Limits,
     recover: bool,
 ) -> Result<(Exchange, Recovery), Error> {
+    read_counted(text, watch, limits, recover, None)
+}
+
+/// As [`parse_with_max_bytes`], charging each DATA instance to a budget shared
+/// across documents. An unreadable member still spends the instances read up
+/// to the error. The usual per-file limits apply independently.
+pub fn parse_counted(
+    text: &str,
+    watch: Option<&dyn Progress>,
+    max_bytes: usize,
+    remaining: &mut usize,
+) -> Result<Exchange, Error> {
+    read_counted(
+        text,
+        watch,
+        Limits::for_bytes(max_bytes),
+        false,
+        Some(remaining),
+    )
+    .map(|(exchange, _)| exchange)
+}
+
+fn read_counted(
+    text: &str,
+    watch: Option<&dyn Progress>,
+    limits: Limits,
+    recover: bool,
+    mut remaining: Option<&mut usize>,
+) -> Result<(Exchange, Recovery), Error> {
     let mut skipped = BTreeSet::new();
     let mut unreadable = Vec::new();
     // Before the byte order mark is stripped, so a marked file still counts those bytes.
@@ -1297,6 +1331,11 @@ fn read_exchange(
                     };
                     lx.expect(b'=')?;
                     let instances = ex.entities.len() + ex.duplicates.len() + skipped.len();
+                    if let Some(left) = remaining.as_deref_mut() {
+                        *left = left
+                            .checked_sub(1)
+                            .ok_or(Error::TooManyEntities { limit: instances })?;
+                    }
                     let start = lx.i;
                     // One hit in a skipped header record says nothing about this instance.
                     lx.limit_hit = false;
@@ -1428,6 +1467,20 @@ ENDSEC;END-ISO-10303-21;",
         for id in [2, 3, 4, 5, 6, 7, 8, 999] {
             assert_eq!(ex.common_face_name(&[1, id]), None, "face #{id}");
         }
+    }
+
+    #[test]
+    fn one_entity_budget_spans_sections_and_damaged_members() {
+        let mut left = 3;
+        let broken = "ISO-10303-21;DATA;#1=A();#2=B(";
+        assert!(parse_counted(broken, None, MAX_BYTES, &mut left).is_err());
+        assert_eq!(left, 1);
+        let next = "ISO-10303-21;DATA;#1=A();ENDSEC;DATA;#2=B();ENDSEC;END-ISO-10303-21;";
+        assert!(matches!(
+            parse_counted(next, None, MAX_BYTES, &mut left),
+            Err(Error::TooManyEntities { limit: 1 })
+        ));
+        assert_eq!(left, 0);
     }
 
     #[test]

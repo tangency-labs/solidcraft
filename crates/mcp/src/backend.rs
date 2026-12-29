@@ -37,6 +37,20 @@ impl DesignState {
     }
 }
 
+/// What the reply to the last command said of the design's revision (`revisions` beside `ok`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Revisions {
+    /// The design's revision right before and right after the command ran. No `before` when the
+    /// command was sent twice: its own first run may be what changed the design.
+    Said { before: Option<u64>, after: u64 },
+    /// A reply without them, from an app before the field or for a command it answers elsewhere;
+    /// or a command refused here, never sent.
+    Unsaid,
+    /// No reply: the app may still be running the command.
+    #[default]
+    NoReply,
+}
+
 /// Outcome error from calling `engine.batch`: distinguishes an explicit `{"ok": false}`
 /// reply (or pre-send unrun refusal) from a lost connection / bad reply where the app may have run.
 pub enum BatchCallError {
@@ -156,6 +170,11 @@ pub trait Backend {
     fn design_state(&mut self) -> Option<DesignState> {
         None
     }
+    /// The design's revisions around the last [`Backend::call`], as the app said them with its
+    /// reply. Nothing is known of a session in this process, which no one else edits.
+    fn last_revisions(&self) -> Revisions {
+        Revisions::NoReply
+    }
     /// Whether ending this process would lose work held here: a design with changes not saved,
     /// or a render still running (`solidcraft_mcp_server::Tools::holds_work`). A bridge to the app
     /// holds none: the design is the app's.
@@ -178,7 +197,13 @@ pub trait Backend {
     fn disconnect(&mut self) {}
     /// Take a temporary internal checkpoint without evicting user-created milestone checkpoints.
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        self.call("engine.execute", json!({"command": "edit.checkpoint", "params": {"internal": true}})).ok().and_then(|v| v["checkpoint"].as_u64())
+        let mut take = |params: Value| self.call("engine.execute", json!({"command": "edit.checkpoint", "params": params}));
+        let taken = match take(json!({"internal": true, "held": true})) {
+            // An older app that checks parameters strictly does not know the key and took none.
+            Err(e) if e.contains("`held`") => take(json!({"internal": true})),
+            taken => taken,
+        };
+        taken.ok().and_then(|v| v["checkpoint"].as_u64())
     }
     /// Snapshot the current camera/view before a temporary render so automatic feedback or
     /// `capture_views` does not alter the user's viewport camera.
@@ -407,6 +432,10 @@ impl Headless {
                 let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;
                 let section = s.section.clone();
                 let s = shown.as_ref().unwrap_or(s);
+                let cam = match p.get("fit").and_then(Value::as_bool) {
+                    Some(true) => solidcraft_engine::view::picture_fit(s, cam).map_err(|e| e.to_string())?,
+                    _ => cam,
+                };
                 let mut scene = solidcraft_engine::view::scene_with_thread_markings(
                     s,
                     &cam,
@@ -528,7 +557,7 @@ impl Backend for Headless {
         Some(DesignState { document_id, revision, structure: Some(DesignStructure { bodies, sketches, features }) })
     }
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        Some(self.session.internal_checkpoint())
+        Some(self.session.held_checkpoint())
     }
     fn save_camera(&mut self) -> Option<Value> {
         Some(json!({
