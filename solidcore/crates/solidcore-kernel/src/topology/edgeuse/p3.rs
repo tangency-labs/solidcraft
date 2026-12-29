@@ -5080,13 +5080,22 @@ pub(crate) fn covered_trimless_faces(
 /// longer makes (gen1108 edges 6, 9 and 15), and an edge the join itself raised
 /// (`UpdateObjectTolerance`) but no face bound did had them covered nowhere. An edge a face
 /// bound raised is covered again here, on its final trims. An edge that is gone, or whose
-/// cover fails (other than unported or cancelled), is left as it stands.
+/// cover fails (other than unported or cancelled), is left as it stands. So is an edge of more
+/// than [`SEWN_EDGE_KNOTS`] knots while a file's import sews a part that
+/// [`has_very_long_edges`]: the import holds such an edge to its trims by their sampled distance
+/// when they are set ([`trim_raise_distance`]), because proving them took hours
+/// (tangency-labs/solidcraft#37409).
 ///
 /// # Errors
 ///
 /// The kernel's unported and cancelled statuses.
 pub(crate) fn cover_joined_trims(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<()> {
     for &e in edges {
+        if k.caches.sample_long_trim_raise
+            && ignored(edge_knots(b, e))?.is_some_and(|knots| knots > SEWN_EDGE_KNOTS)
+        {
+            continue;
+        }
         ignored(cover_joined_edge_trims(k, b, e))?;
     }
     Ok(())
