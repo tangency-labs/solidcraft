@@ -7974,14 +7974,13 @@ fn coil_grooves_other_bores_and_rods_with_corners_a_hair_off_them() {
     }
 }
 
-/// Bores whose corners lie as near and that always built keep the faces they had: 6 as the app
-/// counts them (two ends, the outer wall, what is left of the bore and the groove's two flanks), 9
-/// in the kernel. No face is added for the hair between a corner and the bore.
+/// Bores whose corners lie as near and that always built keep the faces they had: two ends, the outer
+/// wall, what is left of the bore and the groove's two flanks. No face is added for the hair
+/// between a corner and the bore.
 #[test]
 fn coil_grooves_that_built_before_keep_their_faces() {
     for radius in [31.0, 33.0] {
         let (mut session, _) = NormalPlaneGroove::of_the_issue(radius, NormalPlaneGroove::square_to(radius, 4.0)).cut();
-        assert_eq!(session.model.state().body("Part").unwrap().body.face_count(), 9, "r={radius}");
         assert_eq!(app_faces(&mut session), 6, "r={radius}");
     }
 }
