@@ -413,12 +413,11 @@ fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
             if crate::watch::cancelled() {
                 return Err(crate::watch::cancelled_error("fillet"));
             }
-            or_refused(e, || {
-                attempts::run_opt("app.fillet.lone_rounds_in_turn", || {
-                    lone_blends_in_turn(body, edges, radius, |out, at, _| {
-                        attempts::run("app.fillet.lone_rounds_step", || fillet_carrying(out, at, radius, turn))
-                    })
-                })
+            let wall = breaks_through_a_wall(&e);
+            let step = |out: &Body, at: &[Vec3], _: &[usize]| attempts::run("app.fillet.lone_rounds_step", || fillet_carrying(out, at, radius, turn));
+            or_refused(e, || match attempts::run_opt("app.fillet.lone_rounds_in_turn", || lone_blends_in_turn(body, edges, radius, step))? {
+                Some(built) => Ok(Some(built)),
+                None => attempts::run_opt("app.fillet.filling_rounds_first", || filling_blends_first(wall, body, edges, step)),
             })
         }
         out => out,
@@ -672,6 +671,75 @@ fn lone_blends_in_turn(
         let Some(&mid) = middles.get(i) else { return Ok(None) };
         steps.push((vec![mid], vec![i]));
     }
+    blends_in_steps(body, edges, &steps, step)
+}
+
+/// The blends of `edges` that fill corners first and then, on the body they made, those that take
+/// material off, where the two together were refused because one of the latter would break through
+/// a wall (`refused_for_the_wall`, [`breaks_through_a_wall`]): a wall with a
+/// chamfer up its one side and one cut into its other is thick enough for the cut only with the
+/// first on it (#14977). `step` is as for [`lone_blends_in_turn`]. The picks are told apart only
+/// where every one is concave or convex at both of its ends, and no pick of the one kind has a
+/// face or an end in common with one of the other: then no blend of the one kind changes what
+/// the other's run along, and the order changes nothing but the wall between them.
+///
+/// `Ok(None)` for any other refusal or pick, where a step fails, or where a step's edge is no
+/// longer whole where it was: the caller keeps its refusal. A cancel is returned as an error.
+fn filling_blends_first(
+    refused_for_the_wall: bool,
+    body: &Body,
+    edges: &[Vec3],
+    step: impl Fn(&Body, &[Vec3], &[usize]) -> Result<(Body, Vec<Vec3>)>,
+) -> Result<Option<(Body, Vec<Vec3>)>> {
+    if !refused_for_the_wall {
+        return Ok(None);
+    }
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("blend"));
+    }
+    let Ok((picked, middles)) = crate::blend_smlib::picked_middles(body, edges) else {
+        return if cancelled() { Err(crate::watch::cancelled_error("blend")) } else { Ok(None) };
+    };
+    let rec = Faces::of(body)?;
+    let mut kinds: [(Vec<Vec3>, Vec<usize>); 2] = Default::default();
+    // the faces beside the picks of each kind, and their ends
+    let mut beside: [(BTreeSet<u32>, BTreeSet<u32>); 2] = Default::default();
+    for (i, (&e, &mid)) in picked.iter().zip(&middles).enumerate() {
+        let Some([a, b]) = rec.rec.edges.get(e).map(|x| x.vertices) else { return Ok(None) };
+        let (Some(convex), Some(there)) = (convex_at(&rec, e, a), convex_at(&rec, e, b)) else { return Ok(None) };
+        if convex != there {
+            return Ok(None);
+        }
+        let ([fills, cuts], [by_fills, by_cuts]) = (&mut kinds, &mut beside);
+        let ((at, stands_for), (faces, ends)) = if convex { (cuts, by_cuts) } else { (fills, by_fills) };
+        at.push(mid);
+        stands_for.push(i);
+        faces.extend(rec.faces_of(e));
+        ends.extend([a, b]);
+    }
+    let [(fill_faces, fill_ends), (cut_faces, cut_ends)] = &beside;
+    if kinds.iter().any(|(at, _)| at.is_empty()) || !fill_faces.is_disjoint(cut_faces) || !fill_ends.is_disjoint(cut_ends) {
+        return Ok(None);
+    }
+    blends_in_steps(body, edges, &kinds, step)
+}
+
+/// Whether a blend was refused with `e` because it would break through a wall into the hollow
+/// behind it ([`filling_blends_first`]).
+fn breaks_through_a_wall(e: &KernelError) -> bool {
+    matches!(e, KernelError::TooLarge(why) if why.contains(solidcraft_smlib::RoomReason::BreaksThrough.words()))
+}
+
+/// The blends of `edges` in `steps`, each on the body the one before made: the points it picks,
+/// and the places in `edges` of the picks they stand for ([`lone_blends_in_turn`], whose result
+/// this is). A step after the first picks its edges by their middles, which the steps before it
+/// must have left on them, else `Ok(None)`, as where a step fails.
+fn blends_in_steps(
+    body: &Body,
+    edges: &[Vec3],
+    steps: &[(Vec<Vec3>, Vec<usize>)],
+    step: impl Fn(&Body, &[Vec3], &[usize]) -> Result<(Body, Vec<Vec3>)>,
+) -> Result<Option<(Body, Vec<Vec3>)>> {
     let mut out = body.clone();
     let mut history: Option<crate::history::History> = None;
     let mut gone = Vec::new();
@@ -679,11 +747,7 @@ fn lone_blends_in_turn(
         if cancelled() {
             return Err(crate::watch::cancelled_error("blend"));
         }
-        // a lone edge is picked by its middle, which an earlier blend must have left on it
-        if let [mid] = at.as_slice()
-            && k > 0
-            && !crate::blend_smlib::edge_still_at(&out, *mid)
-        {
+        if k > 0 && !at.iter().all(|mid| crate::blend_smlib::edge_still_at(&out, *mid)) {
             return Ok(None);
         }
         let (next, step_gone) = match step(&out, at, stands_for) {
@@ -2816,7 +2880,9 @@ pub fn chamfer_end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Resu
 /// it as an operation, the concave chamfer whose contact line runs off the flat face it rolls on,
 /// built by carrying that face on ([`concave_overflow_round`]) as [`fillet_removing`] builds such
 /// a round; where SMLib refuses several edges together, the picks whose chamfer carries a face on
-/// are chamfered one at a time, after the others ([`lone_blends_in_turn`]), as the rounds are;
+/// are chamfered one at a time, after the others ([`lone_blends_in_turn`]), as the rounds are, or
+/// those that fill a corner before those that cut into the wall behind it
+/// ([`filling_blends_first`]);
 /// where none of that applies, SMLib's error. The search for the largest chamfer that
 /// fits ([`chamfer_max_why`]) uses [`chamfer`], without it. The two-distance and
 /// distance-and-angle forms are carried on by [`chamfer_sides_carrying_face`].
@@ -2832,20 +2898,29 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 /// [`chamfer_carrying_face`], each path it tries recorded ([`attempts`]).
 fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     match chamfer_in_one_go(body, edges, distance) {
-        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if edges.len() > 1 => or_refused(e, || {
-            attempts::run_opt("app.chamfer.lone_chamfers_in_turn", || {
-                let built = lone_blends_in_turn(body, edges, distance, |out, at, stands_for| {
-                    let next = chamfer_in_one_go(out, at, distance)?;
-                    if let [i] = stands_for
-                        && let Some(&pick) = edges.get(*i)
-                    {
-                        apart_from_the_others([body, &chamfer_in_one_go(body, &[pick], distance)?], [out, &next])?;
-                    }
-                    Ok((next, Vec::new()))
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if edges.len() > 1 => {
+            let wall = breaks_through_a_wall(&e);
+            or_refused(e, || {
+                let built = attempts::run_opt("app.chamfer.lone_chamfers_in_turn", || {
+                    lone_blends_in_turn(body, edges, distance, |out, at, stands_for| {
+                        let next = chamfer_in_one_go(out, at, distance)?;
+                        if let [i] = stands_for
+                            && let Some(&pick) = edges.get(*i)
+                        {
+                            apart_from_the_others([body, &chamfer_in_one_go(body, &[pick], distance)?], [out, &next])?;
+                        }
+                        Ok((next, Vec::new()))
+                    })
                 })?;
+                let built = match built {
+                    Some(built) => Some(built),
+                    None => attempts::run_opt("app.chamfer.filling_chamfers_first", || {
+                        filling_blends_first(wall, body, edges, |out, at, _| Ok((chamfer_in_one_go(out, at, distance)?, Vec::new())))
+                    })?,
+                };
                 Ok(built.map(|(b, _)| b))
             })
-        }),
+        }
         out => out,
     }
 }
@@ -5837,6 +5912,37 @@ mod tests {
                 assert!(has_vertex(&out, Vec3::new(q.0, q.1, z), 1e-6), "{d}: no vertex on the boss at z {z}");
             }
             assert_eq!(faces_from_edge(&out, &body, BOSS_EDGE), 1, "{d}");
+        }
+    }
+
+    /// A box of 104 x 64 x 42 open below, its walls 1.5 thick, with one long side cut away past
+    /// x 20 (#14977). Chamfered or rounded 8, the outside edge of that side goes through the wall
+    /// into the hollow behind it, so in one go it is refused with the inside edge behind it too. The
+    /// inside one is filled first, and both build: what the outside one takes off is its section
+    /// over 72, and the inside one adds the same over 70.5. The section is `8 * 8 / 2` for a
+    /// chamfer and `(1 - PI / 4) * 8 * 8` for a round. In either order of the picks.
+    #[test]
+    fn blends_on_both_sides_of_a_wall_fill_its_corner_first() {
+        let block = |min: [f64; 3], max: [f64; 3]| crate::box_solid(Vec3::from(min), Vec3::from(max)).unwrap();
+        let cut = |body: &Body, min, max| crate::boolean(body, &block(min, max), crate::BoolOp::Cut).unwrap().unwrap();
+        let body = cut(&block([-52.0, -32.0, 0.0], [52.0, 32.0, 42.0]), [-50.5, -30.5, -1.0], [50.5, 30.5, 40.5]);
+        let body = cut(&body, [20.0, 16.0, 10.0], [60.0, 40.0, 50.0]);
+        let before = crate::measure(&body).unwrap().volume;
+        let (inside, outside) = (Vec3::new(-15.0, 30.5, 40.5), Vec3::new(-15.0, 32.0, 42.0));
+        for refused in [crate::chamfer(&body, &[inside, outside], 8.0), crate::fillet(&body, &[inside, outside], 8.0)] {
+            assert!(refused.is_err_and(|e| breaks_through_a_wall(&e)));
+        }
+        for picks in [[inside, outside], [outside, inside]] {
+            let round = |b: &Body, d| fillet_removing(b, &picks, d, FilletTurn::default()).map(|(b, _)| b);
+            for (what, section, out) in [
+                ("chamfer", 32.0, chamfer_carrying_face(&body, &picks, 8.0)),
+                ("round", (1.0 - std::f64::consts::FRAC_PI_4) * 64.0, round(&body, 8.0)),
+            ] {
+                let out = out.unwrap_or_else(|e| panic!("{what}: {e}"));
+                let m = crate::measure(&out).unwrap();
+                assert!(m.shells == 1 && (m.volume - before - section * (70.5 - 72.0)).abs() < 1e-6, "{what}: {} from {before}", m.volume);
+                assert_eq!((faces_from_edge(&out, &body, inside), faces_from_edge(&out, &body, outside)), (1, 1), "{what}");
+            }
         }
     }
 
