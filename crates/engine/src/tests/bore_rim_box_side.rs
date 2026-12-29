@@ -219,3 +219,64 @@ fn an_answer_with_two_crossings_close_together_is_held_against_the_two_bodies() 
         assert_eq!((bodies, volume(&mut s)), (2, apart), "{made:?}");
     }
 }
+
+/// #39478. A block's slanted face passes a cylinder's rim at the rim's own start point (3e-8 above it),
+/// or 0.0004 and 0.003 mm beside it. Kept short, the run along the rim to that point leaves the first
+/// open; kept whole, it can leave the cylinder uncut, and it stops the others. Beside the point 0.76.0
+/// builds all but one, so they are built; at the point the combine is right, or refused with both
+/// bodies as they were, never the whole cylinder.
+///
+/// Below z = h + m(x - r), which stays above 0 and reaches the top only at the rim, the cylinder holds
+/// pi r² (h - m r).
+#[test]
+fn a_slanted_face_at_a_rims_start_point_never_leaves_the_cylinder_whole() {
+    for (r, h, m) in [(30.0_f64, 70.0_f64, 1.1_f64), (90.0, 130.0, 0.09)] {
+        for turned in [false, true] {
+            for (lift, beside) in [(3e-8, 0.0), (0.0, 0.0004), (0.0, -0.003)] {
+                for (operation, swapped) in [("cut", false), ("intersect", false), ("intersect", true)] {
+                    let case = format!("r {r}, turned {turned}, lift {lift:e}, beside {beside}, {operation}, swapped {swapped}");
+                    let mut s = Session::default();
+                    if turned {
+                        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+                        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [r, h]}));
+                        run(&mut s, "sketch.finish", json!({}));
+                        run(
+                            &mut s,
+                            "solid.revolve",
+                            json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "operation": "new", "body_name": "A"}),
+                        );
+                    } else {
+                        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+                        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+                        run(&mut s, "sketch.finish", json!({}));
+                        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": h, "operation": "new", "body_name": "A"}));
+                    }
+                    let angle = beside / r;
+                    let (x, y) = (angle.det_cos(), angle.det_sin());
+                    let reach = 9.0 * r;
+                    let at = |u: f64| h + lift + m * (u - r);
+                    let top = at(reach) + 6.0 * r;
+                    let plane = json!({"origin": [-3.0 * r * y, 3.0 * r * x, 0], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]});
+                    run(&mut s, "sketch.create", json!({"plane": plane, "name": "K"}));
+                    run(&mut s, "sketch.line", json!({"points": [[-reach, at(-reach)], [reach, at(reach)], [-reach, top]], "closed": true}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 6.0 * r, "operation": "new", "body_name": "B"}));
+                    let apart = volume(&mut s);
+
+                    let kept = PI * r * r * (h + lift - m * r);
+                    let expected = if operation == "cut" { kept } else { PI * r * r * h - kept };
+                    let (target, tool) = if swapped { ("B", "A") } else { ("A", "B") };
+                    let made = s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": operation}));
+                    if made.is_ok() && s.model.results.iter().all(|r| r.error.is_none()) {
+                        let got = volume(&mut s);
+                        assert!(rel(got, expected) < 1e-6, "{case}: {got}, expected {expected}");
+                    } else {
+                        let refused_before = lift > 0.0 || (!turned && r > 50.0 && beside < 0.0 && operation == "intersect");
+                        assert!(refused_before, "{case}: 0.76.0 builds it: {made:?}");
+                        assert_eq!((s.model.state().bodies.len(), volume(&mut s)), (2, apart), "{case}: {made:?}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -51,7 +51,7 @@ use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, GapClosing,
     Grazes, HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings,
-    UpstreamFixes,
+    RimRuns, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -379,7 +379,8 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     let own = CONTACTS.with(|c| c.borrow().clone());
     let readings = readings
         .with_poles(own.poles().clone())
-        .with_kept_short(own.kept_short().clone());
+        .with_kept_short(own.kept_short().clone())
+        .with_rim_runs(own.rim_runs().clone());
     with_readings(readings, f)
 }
 
@@ -1045,6 +1046,41 @@ pub fn settling_grazes<T>(
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     let second = holding_grazes(Grazes::shared(), &mut attempt);
+    if stands(&second) && holds(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// `attempt`, an operation whose booleans may be refused because a short run along a closed edge
+/// ended at the edge's own start vertex ([`RimRuns`], tangency-labs/solidcraft#39478): a slanted cut
+/// that grazes a cylinder's rim there is left open. Where such a run was met and the first answer
+/// does not stand (`stands`), the operation runs once more with such runs going on through the
+/// vertex. That answer is returned only where it stands and `holds`, what the caller knows of it
+/// without the operation; else the first is, with its failure's words and code for
+/// [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again. In a
+/// later try of the operation ([`trying_again`]) `attempt` runs once, as it is.
+pub fn settling_rim_runs<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    holds: impl Fn(&T) -> bool,
+) -> T {
+    if later_try() {
+        return attempt();
+    }
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let runs = RimRuns::default();
+    let first = with_readings(own.clone().with_rim_runs(runs.clone()), &mut attempt);
+    if !runs.met() || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let through = own.with_rim_runs(RimRuns::through());
+    let second = trying_again(|| with_readings(through, &mut attempt));
     if stands(&second) && holds(&second) {
         return second;
     }

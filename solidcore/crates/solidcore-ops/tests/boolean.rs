@@ -26792,3 +26792,185 @@ fn a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once() {
         assert!(distance <= 1e-9, "{at:?} is {distance:e} off the result");
     }
 }
+
+/// `a` op `b` as the program makes it: once more where it is refused and a run ended at a closed
+/// rim's own vertex (#39478).
+fn past_a_closed_rim(a: &Body, b: &Body, op: BooleanOp) -> solidcore_ops::Result<Option<Body>> {
+    session::settling_rim_runs(
+        || boolean(a.copy()?, b.copy()?, op),
+        |made| {
+            made.as_ref().is_ok_and(|made| {
+                made.as_ref()
+                    .is_none_or(|made| made.check(CheckLevel::All).unwrap().is_valid())
+            })
+        },
+        |_| true,
+    )
+}
+
+/// #39478: an extruded circle of radius 5 cut by a block whose lower face is z = mx + b.
+/// The wall's closed intersection with that plane passes through the cylinder's seam near
+/// its top rim. The retained height is min(H, mx + b), positive across the whole disc. Its
+/// integral is 25 pi b less the cap above H: with c = (H - b) / m and q = sqrt(25 - c²),
+/// that cap is 2 m q³ / 3 + (b - H) [25 pi / 2 - c q - 25 asin(c / 5)]. The two heights
+/// in the report therefore leave 205.41743 and 627.14218 mm³, to its five decimal places.
+/// This follows by integrating `2 (mx + b - H) sqrt(25 - x²)` from c to 5: the
+/// antiderivatives of `2x sqrt(25 - x²)` and `2 sqrt(25 - x²)` are respectively
+/// `-2 (25 - x²)^(3/2) / 3` and `x sqrt(25 - x²) + 25 asin(x / 5)`.
+/// The surface seam splits the crossing into open pieces; its two short ends must
+/// survive at the closed rim's vertex. A half turn preserves this integral and moves
+/// that vertex to the other side of the part.
+/// Lowering the tool by 0.01 puts its crossing clear of the top rim and must still cut.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn slanted_cuts_grazing_an_extruded_circles_rim_keep_the_closed_crossing() {
+    all_fixes();
+    let mut refused = Vec::new();
+    for (height, low, high) in [
+        (5.0, -6.922_721_558_607_983, 12.153_633_351_768_05),
+        (10.0, -0.074_888_744_374_366_21, 16.044_933_305_892_787),
+    ] {
+        for lower in [0.0, 0.01] {
+            let slope: f64 = (high - low) / 40.0;
+            let intercept = (high + low) / 2.0 - lower;
+            let crossing = (height - intercept) / slope;
+            let cap = if crossing < 5.0 {
+                let q = (25.0 - crossing * crossing).sqrt();
+                2.0 * slope * q * q * q / 3.0
+                    + (intercept - height)
+                        * (25.0 * PI / 2.0 - crossing * q - 25.0 * det::asin(crossing / 5.0))
+            } else {
+                0.0
+            };
+            let want = 25.0 * PI * intercept - cap;
+            for turned in [false, true] {
+                let circle = [Curve::Arc {
+                    center: [0.0; 3],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: 5.0,
+                    start: 0.0,
+                    end: TAU,
+                }];
+                let part = extrude(
+                    &circle,
+                    [0.0, 0.0, 1.0],
+                    height,
+                    0.0,
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap();
+                let points = [
+                    [-20.0, 20.0, low - lower],
+                    [20.0, 20.0, high - lower],
+                    [20.0, 20.0, high + 5.0 - lower],
+                    [-20.0, 20.0, high + 5.0 - lower],
+                ];
+                let profile: Vec<Curve> = (0..4)
+                    .map(|i| Curve::Line {
+                        start: points[i],
+                        end: points[(i + 1) % 4],
+                    })
+                    .collect();
+                let tool = extrude(
+                    &profile,
+                    [0.0, -1.0, 0.0],
+                    40.0,
+                    0.0,
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap();
+                if turned {
+                    let half_turn = [
+                        [-1.0, 0.0, 0.0, 0.0],
+                        [0.0, -1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ];
+                    part.transform(&half_turn).unwrap();
+                    tool.transform(&half_turn).unwrap();
+                }
+                let case = format!("height {height}, lowered {lower}, turned {turned}");
+                let cut = match past_a_closed_rim(&part, &tool, BooleanOp::Subtract) {
+                    Ok(Some(cut)) => cut,
+                    Ok(None) => {
+                        refused.push(format!("{case}: empty"));
+                        continue;
+                    }
+                    Err(e) => {
+                        refused.push(format!("{case}: {e}"));
+                        continue;
+                    }
+                };
+                let check = cut.check(CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "{case}: {}", check.text);
+                assert_eq!(cut.solid_count().unwrap(), 1, "{case}");
+                assert!(cut.is_manifold_solid().unwrap(), "{case}");
+                let got = volume(&cut);
+                assert!((got - want).abs() <= 1e-5, "{case}: {got} for {want}");
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// #39478: a revolved cylinder of radius r = 1.0819 about (0, a), a = 1.0818875383399367,
+/// cuts a 2.6142 x 4.3245 x 3.8637 box above z0 = 1.54548. The cylinder starts a hair outside
+/// y = 0 beside the box's corner. The box covers the cylinder's whole positive-x half except
+/// its cap below y = 0: its common area is integral[-min(a,r), r] sqrt(r² - t²) dt, whose
+/// antiderivative is [t sqrt(r² - t²) + r² asin(t/r)] / 2. The box less that area times
+/// (3.8637 - z0) has 39.41720 mm³ to the report's five decimal places. Moving a to r + 0.01
+/// puts the cylinder's rim clear of the corner and keeps the entire half-disc in the box.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_revolved_cylinder_grazing_a_box_corner_keeps_its_closed_rim() {
+    all_fixes();
+    let (r, z0, height): (f64, f64, f64) = (1.0819, 1.545_480_000_000_000_2, 3.8637);
+    for axis_y in [1.081_887_538_339_936_7, r + 0.01] {
+        let a = axis_y.min(r);
+        let common =
+            PI * r * r / 4.0 + (a * (r * r - a * a).sqrt() + r * r * det::asin(a / r)) / 2.0;
+        let want = 2.6142 * 4.3245 * height - (height - z0) * common;
+        for turned in [false, true] {
+            let part = make_box([0.0; 3], [2.6142, 4.3245, height]).unwrap();
+            // Keep the issue's almost -y sketch x direction, including its tiny x
+            // component: it also fixes the revolved cylinder's parameter seam.
+            let radial_x = r * 6.123_233_995_736_766e-17;
+            let points = [
+                [0.0, axis_y, z0],
+                [radial_x, axis_y - r, z0],
+                [radial_x, axis_y - r, z0 + 5.8637],
+                [0.0, axis_y, z0 + 5.8637],
+            ];
+            let profile: Vec<Curve> = (0..4)
+                .map(|i| Curve::Line {
+                    start: points[i],
+                    end: points[(i + 1) % 4],
+                })
+                .collect();
+            let tool = revolve(&profile, [0.0, axis_y, z0], [0.0, 0.0, 1.0], TAU, true).unwrap();
+            if turned {
+                let half_turn = [
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [0.0, -1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ];
+                part.transform(&half_turn).unwrap();
+                tool.transform(&half_turn).unwrap();
+            }
+            let case = format!("axis y {axis_y}, turned {turned}");
+            let cut = past_a_closed_rim(&part, &tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{case}: {e}"))
+                .unwrap_or_else(|| panic!("{case}: empty"));
+            let check = cut.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{case}: {}", check.text);
+            assert_eq!(cut.solid_count().unwrap(), 1, "{case}");
+            assert!(cut.is_manifold_solid().unwrap(), "{case}");
+            let got = volume(&cut);
+            assert!((got - want).abs() <= 1e-5, "{case}: {got} for {want}");
+        }
+    }
+}
