@@ -16,12 +16,17 @@
 //!
 //! Which face at a corner folds into which is read from the corner's convex and concave edges
 //! ([`faces_across`]). Two leaning steps that meet at a point can have the same corner as a fold.
-//! There the caller's own move is made too, and it stands unless it fits neither reading.
+//! There the caller's own move stands unless it fits neither reading.
 //!
 //! The strip goes round what goes on through it: holes in a wall moved out, posts on one moved in. A
 //! rib or a post on a wall moved out is only passed, also one that reaches the wall's edge. A wall
 //! whose corner slides into a rib or a post of its own needs the strip too, with no fold anywhere.
-//! In all of these the caller's own move is made first, and stands where it takes as much.
+//!
+//! The caller's own move is always made first, on a copy, and stands where it takes as much: its faces
+//! keep the names that later features know them by. The volume alone can fit while the faces run
+//! through each other, or while a corner is off by a hair. So where the body has a corner that is
+//! neither the old body's nor the strip's, it stands only if its area is the one the strip leaves, and
+//! its corners too where the areas are a hair apart.
 //!
 //! It is taken only where every face the strip has is the wall, a face that meets the wall, one
 //! that such a face folds into, or the wall's new place. Anything else in its way (a face behind, a
@@ -39,7 +44,7 @@ use crate::geom::attribute::{ids, Attribute, Behavior};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::mass::integrator::properties::brep_volume_default;
+use crate::mass::integrator::properties::{brep_area, brep_volume_default};
 use crate::math::det;
 use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::copy_local_sweep_attributes;
@@ -164,8 +169,8 @@ struct Outlines {
     mixed: Vec<Vec<EdgeId>>,
     /// The faces of ribs and slots at the wall's edge that the strip only passes.
     passed: Vec<FaceId>,
-    /// Whether the caller's own move is made too, and stands where it takes as much: the strip goes
-    /// round something round, or the wall runs into a loop of its own.
+    /// Whether the wall may need the strip without a corner of four edges: the strip goes round
+    /// something round, or the wall runs into a loop of its own.
     asks: bool,
 }
 
@@ -184,12 +189,31 @@ enum RoundLoop {
     Stands(FaceId, holes::Cylinder),
 }
 
+/// Which way a wall was moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovedBy {
+    /// By its strip.
+    Strip,
+    /// By the caller's own move, which takes as much as the strip.
+    Caller,
+}
+
+/// What [`strip_move`] finds for a wall.
+enum Found {
+    /// The strip came off, or was added.
+    Strip,
+    /// The caller's own move stands: the body it made.
+    Caller(Box<Brep>),
+}
+
 /// Moves the flat face `f` of the solid `b` by `distance` along its outward normal, by cutting off
 /// or adding the strip between its two places ([module](self)). `None`, with `b` as it was, where
 /// the wall has no corner of four edges or more, or the strip is not one this takes.
 ///
-/// `general` is the caller's own way to make this move. Where a corner of the wall can be read in
-/// two ways, it is tried on a copy of `b`, and what it makes stands (`None`) if it fits one of them.
+/// `general` is the caller's own way to make this move. It is tried on a copy of `b`, and what it
+/// makes stands ([`MovedBy::Caller`]) if it takes as much as the strip does and its faces do not run
+/// through each other; where a corner of the wall can be read in two ways, if it takes as much as one
+/// of them.
 ///
 /// # Errors
 ///
@@ -200,15 +224,29 @@ pub fn offset_by_strip(
     f: FaceId,
     distance: f64,
     general: impl FnOnce(&mut Kernel, &mut Brep) -> Result<()>,
-) -> Result<Option<()>> {
-    match strip_move(k, b, f, distance, general) {
+) -> Result<Option<MovedBy>> {
+    let found = found_or_none(strip_move(k, b, f, distance, general))?;
+    Ok(found.map(|found| match found {
+        Found::Strip => MovedBy::Strip,
+        Found::Caller(made) => {
+            *b = *made;
+            MovedBy::Caller
+        }
+    }))
+}
+
+/// Every failure but a cancellation or spent fuel is `None`.
+fn found_or_none(found: Result<Option<Found>>) -> Result<Option<Found>> {
+    match found {
         Err(e) if e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }) => Err(e),
         Err(_) => Ok(None),
-        made => made,
+        found => found,
     }
 }
 
 /// [`offset_by_strip`] for a face moved straight by `by`: only the part along its normal moves it.
+/// `None`, with `b` as it was, also where the caller's own move stands: the caller may take fillets
+/// along.
 ///
 /// # Errors
 ///
@@ -223,7 +261,8 @@ pub fn move_by_strip(
     let Some(wall) = consumed::plane(b, f)? else {
         return Ok(None);
     };
-    offset_by_strip(k, b, f, wall.normal.dot(by), general)
+    let found = found_or_none(strip_move(k, b, f, wall.normal.dot(by), general))?;
+    Ok(matches!(found, Some(Found::Strip)).then_some(()))
 }
 
 /// [`offset_by_strip`], with every failure.
@@ -233,7 +272,7 @@ fn strip_move(
     f: FaceId,
     distance: f64,
     general: impl FnOnce(&mut Kernel, &mut Brep) -> Result<()>,
-) -> Result<Option<()>> {
+) -> Result<Option<Found>> {
     let tol = b.tolerance();
     if !distance.is_finite() || distance.abs() <= tol {
         return Ok(None);
@@ -264,62 +303,104 @@ fn strip_move(
     let two_ways: Vec<usize> = (0..across.len())
         .filter(|&i| across.get(i).is_some_and(|a| a.or_with.is_some()))
         .collect();
-    if !two_ways.is_empty() || outlines.asks {
-        if two_ways.len() > MOST_TWO_WAYS {
-            return Ok(None);
+    // The caller's own move stands where it takes as much: later features name its faces.
+    if two_ways.len() > MOST_TWO_WAYS {
+        return Ok(None);
+    }
+    let mut moved = b.clone_standing_for_self()?;
+    let made = match general(k, &mut moved) {
+        Ok(()) => {
+            brep_volume_default(k, &mut moved.clone_standing_for_self()?, VOLUME_ACCURACY).ok()
         }
-        let mut made = b.clone_standing_for_self()?;
-        let made = match general(k, &mut made) {
-            Ok(()) => brep_volume_default(k, &mut made, VOLUME_ACCURACY).ok(),
-            Err(e) if e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }) => {
-                return Err(e);
-            }
-            Err(_) => None,
+        Err(e) if e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }) => {
+            return Err(e);
+        }
+        Err(_) => None,
+    };
+    // The caller's own move, its area and the body before it, where it has the right volume but corners the strip does
+    // not explain: its faces may run through each other.
+    let mut doubtful = None;
+    if let Some(made) = made {
+        // (with one reading only, a move that is a little off does not stand)
+        let fits = if two_ways.is_empty() {
+            (made - after(taken)).abs() <= VOLUME_NOISE * before.abs()
+        } else {
+            same(made, after(taken))
         };
-        if let Some(made) = made {
-            // (with one reading only, a move that is a little off does not stand)
-            let fits = if two_ways.is_empty() {
-                (made - after(taken)).abs() <= VOLUME_NOISE * before.abs()
-            } else {
-                same(made, after(taken))
-            };
-            if fits {
-                return Ok(None);
+        if fits {
+            if !two_ways.is_empty() || has_only_corners_of(&moved, b, &piece)? {
+                return Ok(Some(Found::Caller(Box::new(moved))));
             }
-            // every other way to read those corners: one with something in the strip's way is none,
-            // one whose outline is not found says nothing
-            for way in 1..1_usize << two_ways.len() {
-                let turn_over = |across: &mut Vec<Across>| {
-                    for (bit, &i) in two_ways.iter().enumerate() {
-                        if let Some(a) = across.get_mut(i).filter(|_| way >> bit & 1 == 1) {
-                            std::mem::swap(&mut a.with, &mut a.or_with);
-                        }
+            let area = brep_area(k, &mut moved.clone_standing_for_self()?, VOLUME_ACCURACY)?;
+            doubtful = Some((moved, area, b.clone_standing_for_self()?));
+        }
+        // every other way to read those corners: one with something in the strip's way is none,
+        // one whose outline is not found says nothing
+        for way in 1..1_usize << two_ways.len() {
+            let turn_over = |across: &mut Vec<Across>| {
+                for (bit, &i) in two_ways.iter().enumerate() {
+                    if let Some(a) = across.get_mut(i).filter(|_| way >> bit & 1 == 1) {
+                        std::mem::swap(&mut a.with, &mut a.or_with);
                     }
-                };
-                turn_over(&mut across);
-                let other = strip_to(k, b, f, &wall, &outlines, &across, distance)?;
-                turn_over(&mut across);
-                match other {
-                    Tried::Blocked => {}
-                    Tried::Made(_, taken) if !same(made, after(taken)) => {}
-                    Tried::Made(..) | Tried::Unknown => return Ok(None),
                 }
+            };
+            turn_over(&mut across);
+            let other = strip_to(k, b, f, &wall, &outlines, &across, distance)?;
+            turn_over(&mut across);
+            match other {
+                Tried::Blocked => {}
+                Tried::Made(_, taken) if !same(made, after(taken)) => {}
+                Tried::Made(..) | Tried::Unknown => return Ok(None),
             }
         }
     }
     let want = after(taken);
-    apply_tool(k, b, *piece, distance > 0.0, |k, made| {
+    let cut = apply_tool(k, b, *piece, distance > 0.0, |k, made| {
         let is = brep_volume_default(k, &mut made.clone_standing_for_self()?, VOLUME_ACCURACY)?;
-        if same(is, want) {
-            Ok(())
-        } else {
-            Err(SolidError::invalid_input(
+        if !same(is, want) {
+            return Err(SolidError::invalid_input(
                 OP,
                 "the volume is not the strip's",
-            ))
+            ));
         }
-    })?;
-    Ok(Some(()))
+        let Some((moved, own, old)) = &doubtful else {
+            return Ok(());
+        };
+        // Of two bodies with the same volume, one whose faces run through each other has more area.
+        // Where that is too little to be sure of, it has corners where the other has none.
+        let area = brep_area(k, &mut made.clone_standing_for_self()?, VOLUME_ACCURACY)?;
+        let more = (own - area).abs();
+        if more <= SAME_AREA * area
+            || more <= VOLUME_SLACK * area && has_only_corners_of(moved, old, made)?
+        {
+            return Err(SolidError::invalid_input(OP, "the caller's own move is it"));
+        }
+        Ok(())
+    });
+    match (cut, doubtful) {
+        (Ok(()), _) => Ok(Some(Found::Strip)),
+        (Err(e), _) if e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }) => Err(e),
+        (Err(_), Some((moved, ..))) => Ok(Some(Found::Caller(Box::new(moved)))),
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// Whether every corner of `moved` is one of the bodies `b` and `other`.
+fn has_only_corners_of(moved: &Brep, b: &Brep, other: &Brep) -> Result<bool> {
+    let tol = b.tolerance();
+    let points = |of: &Brep| -> Result<Vec<Point3>> {
+        of.vertex_list()
+            .iter()
+            .map(|&v| vertex::point(of, v))
+            .collect()
+    };
+    let bits = |p: &Point3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+    let (old, new) = (points(b)?, points(other)?);
+    // (most corners are as they were, to the bit)
+    let same: BTreeSet<[u64; 3]> = old.iter().map(bits).collect();
+    Ok(points(moved)?.iter().all(|p| {
+        same.contains(&bits(p)) || new.iter().chain(&old).any(|q| (*p - *q).length() <= tol)
+    }))
 }
 
 /// The strip for the move of the wall `f`, its corners read as `across` says.
@@ -954,6 +1035,9 @@ const VOLUME_ACCURACY: f64 = 1.0e-9;
 const VOLUME_SLACK: f64 = 1.0e-7;
 /// How far two of them may be apart by that accuracy alone.
 const VOLUME_NOISE: f64 = 4.0 * VOLUME_ACCURACY;
+/// How far two areas may be apart, as a part of one, where the bodies' faces are the same. (Faces that
+/// the move does not touch are read alike in both.)
+const SAME_AREA: f64 = 1.0e-12;
 
 /// Whether some corner of `f` has four edges or more.
 fn crowded_corner(b: &Brep, f: FaceId) -> Result<bool> {

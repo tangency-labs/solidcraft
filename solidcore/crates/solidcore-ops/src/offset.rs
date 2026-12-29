@@ -51,7 +51,7 @@ use solidcore::offset::offset_executive::p2::{
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
-use solidcore::offset::offset_faces::strip::{move_by_strip, offset_by_strip};
+use solidcore::offset::offset_faces::strip::{move_by_strip, offset_by_strip, MovedBy};
 use solidcore::offset::offset_faces::{
     may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
     slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
@@ -1132,13 +1132,20 @@ pub fn offset_faces_with(
             _ => false,
         };
         // (solidcraft#42393) a flat wall that ends at a corner with a fold, moved past it: the strip
-        // it passes over comes off, or is added, by one Boolean. Anything else moves the general way.
+        // it passes over comes off, or is added, by one Boolean. Anything else moves the general way,
+        // which is made there first and kept where it is right.
+        let mut exec = OffsetFacesExecutive::new();
         let ring = ring
             || match picked.as_slice() {
                 [f] => match offset_by_strip(k, b, *f, distance, |k, b| {
-                    OffsetFacesExecutive::new().offset_faces(k, b, &[*f], distance)
+                    exec.offset_faces(k, b, &[*f], distance)
                 }) {
-                    Ok(found) => found.is_some(),
+                    Ok(found) => {
+                        if found == Some(MovedBy::Caller) {
+                            rounds_kept.extend(kept_rounds(&exec));
+                        }
+                        found.is_some()
+                    }
                     Err(e) => return Ok(Err(status(e, &in_order(order)))),
                 },
                 _ => false,
@@ -1207,11 +1214,7 @@ pub fn offset_faces_with(
                     };
                 }
             }
-            rounds_kept.extend(
-                exec.rounds_kept()
-                    .iter()
-                    .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
-            );
+            rounds_kept.extend(kept_rounds(&exec));
         }
         let moved = std::mem::take(b);
         match contract {
@@ -1220,6 +1223,14 @@ pub fn offset_faces_with(
         }
     })??;
     Ok(rounds_kept)
+}
+
+/// Where the general move of faces kept a round's size, as [`offset_faces_with`] says it: a point and
+/// a direction each.
+fn kept_rounds(exec: &OffsetFacesExecutive) -> impl Iterator<Item = ([f64; 3], [f64; 3])> + '_ {
+    exec.rounds_kept()
+        .iter()
+        .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z]))
 }
 
 /// Gives every face of `made` the attributes face `f` of `b` carries: `made` is built in `f`'s
