@@ -11,6 +11,8 @@ use serde_json::Value;
 use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence};
 use solidcraft_kernel::{Body, BodyDistance, Members, PointClass};
 
+#[path = "component_clone_annotations.rs"]
+mod annotations;
 #[path = "component_clone_external.rs"]
 mod external;
 
@@ -727,24 +729,30 @@ struct FrozenBodyInfo {
     face_map: BTreeMap<String, Option<String>>,
 }
 
-/// What the copy of a Split Body records of the piece that keeps the name of the body `maker` made
-/// ([`Feature::name_kept_by`]). A body that came in from outside (`base`) is made by the import that
-/// stands in for it in the copy, and has that import's faces.
-fn copied_split_piece(
+/// What the copy of a feature records of the piece that keeps the name of the body `maker` made
+/// ([`Feature::name_kept_by`]). A body that came in from outside is made by the import that stands in
+/// for it in the copy, and has that import's faces: `bases` are the ones the feature may be on.
+fn copied_piece<'a>(
     maker: u64,
     piece: &str,
-    base: Option<&FrozenBodyInfo>,
+    bases: impl Iterator<Item = &'a FrozenBodyInfo>,
     features: &BTreeMap<u64, u64>,
     bodies: &BTreeMap<String, String>,
-) -> Option<(u64, String)> {
-    let Some(base) = base.filter(|base| base.maker == maker) else {
-        return Some((*features.get(&maker)?, solidcraft_doc::remap_topology(piece, features, bodies)));
+) -> Vec<(u64, String)> {
+    use solidcraft_doc::naming::strip_piece;
+    let bases: Vec<&FrozenBodyInfo> = bases.filter(|base| base.maker == maker).collect();
+    if bases.is_empty() {
+        return features.get(&maker).map(|id| (*id, solidcraft_doc::remap_topology(piece, features, bodies))).into_iter().collect();
+    }
+    let on_base = |base: &&FrozenBodyInfo| {
+        // A split and a join record a face of the body without the number of its piece. Only the
+        // piece that keeps the name has faces of that name, so any one of them tells it.
+        let of_import = base.face_map.iter().filter(|(name, _)| strip_piece(name) == piece).find_map(|(_, now)| now.clone());
+        // A cut records a face it made, which may be told from others by faces of the body.
+        let remap = |piece: &str| solidcraft_doc::remap_topology_faces(piece, features, bodies, &base.face_map).ok();
+        Some((base.import_id, of_import.or_else(|| remap(piece)).or_else(|| remap(strip_piece(piece)))?))
     };
-    // A record names a face without the number of its piece. Only the piece that keeps the name has
-    // faces of that name, so any one of them tells it.
-    let of_import = base.face_map.iter().filter(|(name, _)| solidcraft_doc::naming::strip_piece(name) == piece).find_map(|(_, now)| now.clone());
-    let piece = of_import.or_else(|| solidcraft_doc::remap_topology_faces(piece, features, bodies, &base.face_map).ok())?;
-    Some((base.import_id, piece))
+    bases.iter().filter_map(on_base).collect()
 }
 
 fn is_external_entry(f: &Feature, selected: &BTreeSet<u64>, body_name: &str, origin: &Source<'_>, source: &Document) -> bool {
@@ -1511,25 +1519,23 @@ fn build_to(
         f.component = *components.get(&src_comp).ok_or_else(|| bad(CMD, "missing component mapping"))?;
         // A copied insert made the copy of the component its original made, or nothing copied.
         f.made_component = old.made_component.and_then(|made| components.get(&made).copied());
-        // A copied cut chooses anew which piece keeps a body's name (#29302): the original's
-        // record names its bodies' features and faces after the original.
-        // The copy of a join's record (#37253) names the copies of its features, so its pieces are
-        // named as the original's.
-        // So does the copy of a split's (#39553), which names the body's own faces or a place.
-        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match &old.kind {
-            FeatureKind::Split { body, .. } => {
-                // The body's maker now, which the record names too unless the body's history was
-                // removed since. Of a component copied from another design only the record tells it.
-                let now = origin.model.state_before(old.id).body(body.as_ref()).map(|b| b.feature);
-                let base = frozen_info.get(body.as_ref());
-                let copied = |(id, piece): &(u64, String)| copied_split_piece(now.unwrap_or(*id), piece, base, &features, &bodies);
-                record.iter().filter_map(copied).collect()
-            }
-            _ if solidcraft_doc::names_pieces_by_size(old) => Vec::new(),
-            _ => {
-                let faces = |face: &str| solidcraft_doc::remap_topology(face, &features, &BTreeMap::new());
-                record.iter().filter_map(|(id, face)| Some((*features.get(id)?, faces(face)))).collect()
-            }
+        // The copy of a record of which piece keeps a body's name (a cut's, #29302, a join's, #37253,
+        // a split's, #39553) names the copies of its features and faces, so its pieces are named as
+        // the original's, also where an edit has made another the largest since.
+        f.name_kept_by = old.name_kept_by.as_ref().map(|record| {
+            let split = match &old.kind {
+                FeatureKind::Split { body, .. } => Some(body.as_ref()),
+                _ => None,
+            };
+            // The maker now of the body a split cuts, which the record names too unless the body's
+            // history was removed since. Of a component copied from another design only the record
+            // tells it.
+            let now = split.and_then(|body| origin.model.state_before(old.id).body(body).map(|b| b.feature));
+            let copied = |(id, piece): &(u64, String)| {
+                let bases = frozen_info.iter().filter(|(name, _)| split.is_none_or(|body| body == name.as_str())).map(|(_, info)| info);
+                copied_piece(now.unwrap_or(*id), piece, bases, &features, &bodies)
+            };
+            record.iter().flat_map(copied).collect()
         });
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
@@ -1861,35 +1867,29 @@ fn build_to(
     // A copied component's canvases and decals come with it, on the copied faces and sketches, as its
     // looks do: a part's decal is part of how it looks. One that cannot follow its plane into the
     // copy is left out, and said so.
+    let maps = annotations::CopyMaps {
+        source,
+        component,
+        clone_path: &clone_path,
+        into,
+        other_design: origin.other_design,
+        other_units: other_units.as_ref(),
+        source_roots: &source_roots,
+        components: &components,
+        occurrences: &occurrences,
+        features: &features,
+        bodies: &bodies,
+        parameters: &parameters,
+        frozen: &frozen_info_by_body,
+    };
     let mut left_out_images = Vec::new();
     let mut used_images: BTreeSet<String> = scratch.doc.canvases.iter().map(|c| c.name.clone()).collect();
-    for image in source.canvases.iter().filter(|c| components.get(&c.component).is_some_and(|new| into != Some(*new))) {
-        let Some(&new_component) = components.get(&image.component) else { continue };
+    for image in &source.canvases {
+        let Some(new_component) = maps.new_component(image.component) else { continue };
         let copy = (|| -> Result<_> {
-            let placements = solidcraft_doc::ClonePlacements {
-                occurrences: &occurrences,
-                source_roots: &source_roots,
-                root_path: &clone_path,
-                doc: &scratch.doc,
-                same_document: !origin.other_design,
-            };
             let mut copy = image.clone();
             copy.component = new_component;
-            // Offsets typed in another design's units keep them.
-            if let Some((units, values)) = &other_units {
-                let mut kind = FeatureKind::Sketch { plane: copy.plane, sketch: Default::default() };
-                super::clipboard_foreign::keep_length_units(&mut kind, units, values);
-                let FeatureKind::Sketch { plane, .. } = kind else { return Err(bad(CMD, "image plane")) };
-                copy.plane = plane;
-            }
-            solidcraft_doc::remap_plane_clone(&mut copy.plane, &features, &bodies, &parameters, Some(&placements))
-                .map_err(|e| bad(CMD, e.to_string()))?;
-            if let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(&mut copy.plane), super::sketch::face::anchor(&image.plane)) {
-                anchor.component =
-                    *components.get(&original.component).ok_or_else(|| bad(CMD, "anchored source component is outside copied graph"))?;
-                anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
-                anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
-            }
+            copy.plane = maps.plane(&scratch.doc, &image.plane)?;
             if let Some(follows) = &mut copy.anchor {
                 follows.sketch = *features.get(&follows.sketch).ok_or_else(|| bad(CMD, "followed sketch is outside the copy"))?;
             }
@@ -1904,6 +1904,8 @@ fn build_to(
             Err(_) => left_out_images.push(image.name.clone()),
         }
     }
+    let annotation_planes_before = scratch.doc.annotations.planes.len();
+    let left_out_annotations = annotations::copy(&mut scratch, &maps)?;
     // Typed configuration and assembly helpers preserve original targets (another design's
     // configurations stay with it: this design's table has its own targets; Break Link gives a
     // design without a table the linked one's afterwards, `with_configs`).
@@ -2030,6 +2032,7 @@ fn build_to(
             }
         }
     }
+    notices.extend(left_out_annotations);
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     notices.extend(
         left_out_face_appearances
@@ -2413,6 +2416,7 @@ fn build_to(
             return Err(bad(CMD, format!("copied feature failed: {error}")));
         }
     }
+    notices.extend(annotations::drop_lost(&mut scratch, annotation_planes_before));
     let copied = scratch.model.state();
     let copied_bodies: BTreeMap<_, _> = copied.bodies.iter().map(|body| (body.name.as_str(), body)).collect();
     // Adding placements can invalidate cached source evaluation. Compare clone effects
@@ -3023,3 +3027,7 @@ fn bring_motion_parameters(
 #[cfg(test)]
 #[path = "component_clone_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "component_clone_annotations_tests.rs"]
+mod annotations_tests;

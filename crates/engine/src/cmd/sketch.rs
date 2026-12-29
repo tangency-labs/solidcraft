@@ -7163,7 +7163,7 @@ fn keep_letter_holes(doc: &mut solidcraft_doc::Document, sk: &Sketch, sketch: u6
         } else if !whole.is_empty() {
             let loops: Vec<Vec<String>> = whole.iter().map(|(outer, _)| outer.clone()).collect();
             let holes: Vec<Vec<Vec<String>>> = whole.iter().map(|(_, holes)| holes.clone()).collect();
-            if let Some(kind) = with(&f.kind, &ProfileSel::Curves { loops, sides: Vec::new(), holes }) {
+            if let Some(kind) = with(&f.kind, &ProfileSel::Curves { loops, sides: Vec::new(), holes, beside: Vec::new() }) {
                 f.kind = kind;
             }
         }
