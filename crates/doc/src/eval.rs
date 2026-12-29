@@ -34628,8 +34628,8 @@ fn pattern_total_extent(
     if *distance1 != D::CountTotal && *distance2 != D::CountTotal {
         return Ok(resolved);
     }
-    // Only a Pattern on Path sets `closed_path`; this measures rectangular patterns.
-    let PatternSources { bodies, placements, features, seed, copier, closed_path: _ } = sources;
+    // Only a Pattern on Path sets `path_names` and `closed_path`; this measures rectangular patterns.
+    let PatternSources { bodies, placements, features, seed, path_names: _, copier, closed_path: _ } = sources;
     if seed.is_some() {
         return Err(DocError::Invalid("total length requires body or feature seeds".into()));
     }
