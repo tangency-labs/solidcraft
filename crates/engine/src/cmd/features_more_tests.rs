@@ -4459,7 +4459,10 @@ fn replace_face_puts_a_flat_face_onto_a_tilted_plane() {
     // left, 5 long, 15 high at x = 0 and 10 deep, with five faces.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 15, "body_name": "A"}));
-    run(&mut s, "solid.replace_face", json!({"faces": [[5, 5, 15]], "target": {"origin": [0, 0, 15], "normal": [3, 0, 1]}}));
+    let reply = run(&mut s, "solid.replace_face", json!({"faces": [[5, 5, 15]], "target": {"origin": [0, 0, 15], "normal": [3, 0, 1]}}));
+    // The face that went is said, not lost in silence.
+    let said = reply["warning"].as_str().unwrap_or_default();
+    assert!(said.contains("left nothing of") && said.contains("the body closes without it"), "{reply}");
     let (v, want) = (volume(&mut s), 5.0 * 15.0 / 2.0 * 10.0);
     assert!(rel(v, want) < 1e-9, "a wedge: volume {v}, want {want}");
     let m = measure(&mut s);
