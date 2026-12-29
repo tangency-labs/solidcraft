@@ -190,3 +190,45 @@ fn a_nut_picked_by_the_centre_of_a_hole_with_its_bolt_sits_under_the_plate() {
         assert!([lo, hi].iter().flatten().zip([by_rim.0, by_rim.1].iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-3), "{name}: {by_rim:?}");
     }
 }
+
+/// An M4 bolt's shank has a radius of 2 mm, the longest step the search for a hole takes from the
+/// point, so a nut picked by the centre of the hole's far rim took the bolt for the hole: it sat at
+/// an end of the bolt, as M3 where no size was given. It sits under the plate, as with the rim picked,
+/// also where the point is a little beside the axis.
+#[test]
+fn an_m4_nut_picked_by_the_centre_of_a_hole_with_its_bolt_sits_under_the_plate() {
+    for (thick, length) in [(6.0, 16), (9.0, 25), (25.0, 40)] {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Rail", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 26, "height": thick, "body_name": "Block"}));
+        for x in [17, 30, 43] {
+            run(&mut s, "solid.hole", json!({"position": [x, 11, thick], "direction": [0, 0, -1], "diameter": 4.5}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        for x in [17.0, 30.0, 43.0] {
+            run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M4", "length": length, "at": [[x + 2.25, 11.0, thick]]}));
+        }
+        // An M4 hex nut is 3.2 mm high (ISO 4032).
+        for (name, x, off, size) in [("Unsized", 17.0, 0.0, None), ("Sized", 43.0, 0.0, Some("M4")), ("Beside", 30.0, 0.05, None)] {
+            let nut = |at: Value, name: &str| json!({"family": "hex_nut", "size": size, "at": [at], "name": name});
+            let inserted = run(&mut s, "parts.insert", nut(json!([x + off, 11.0, 0.0]), name));
+            assert_eq!(inserted["size"], "M4", "{thick} mm, {name}");
+            let (lo, hi) = bounds(&s, name);
+            assert!(hi[2].abs() < 1e-3 && (lo[2] + 3.2).abs() < 1e-3, "{thick} mm, {name}: {lo:?} to {hi:?}");
+            assert!((lo[0] + hi[0] - 2.0 * x).abs() < 1e-3 && (lo[1] + hi[1] - 22.0).abs() < 1e-3, "{thick} mm, {name}: {lo:?} to {hi:?}");
+        }
+    }
+}
+
+/// A pick beside a shaft still seats the part on the shaft. Only a pick deep inside it does not.
+#[test]
+fn a_pick_beside_a_shaft_still_finds_the_shaft() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 2, "height": 20, "body_name": "Shaft"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let washer = |x: f64| json!({"family": "washer", "size": "M4", "at": [[x, 0.0, 15.0]]});
+    run(&mut s, "parts.insert", washer(2.5));
+    let refused = s.execute("parts.insert", &washer(0.0)).map_err(|e| e.to_string());
+    assert!(refused.as_ref().is_err_and(|e| e.contains("no cylindrical face there")), "{refused:?}");
+}

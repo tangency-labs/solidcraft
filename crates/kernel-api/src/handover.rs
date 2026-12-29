@@ -99,8 +99,9 @@ fn repeated(pairs: &[(u64, u64)]) -> Vec<u64> {
 
 /// A face or edge that did not cross whole: its geometry did, as a net or a curve within the
 /// tolerance the model states for it, or as itself on another parameter
-/// ([`NotKeptReason::FormParameters`]). A wire edge is an edge here like any other. A free vertex
-/// is never listed: it is its point and tolerance, and both cross.
+/// ([`NotKeptReason::FormParameters`]). The one that has no geometry of its own in the body read is
+/// a [`DefinitionKind::Whole`]. A wire edge is an edge here like any other. A free vertex is never
+/// listed: it is its point and tolerance, and both cross.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotKept {
     /// The face or edge, by its id in the original body.
@@ -162,6 +163,8 @@ pub enum DefinitionKind {
     Line,
     /// Straight segments in a row.
     Polyline,
+    /// The face or edge itself: the body read has none that is known to be it.
+    Whole,
 }
 
 impl fmt::Display for DefinitionKind {
@@ -179,6 +182,7 @@ impl fmt::Display for DefinitionKind {
             DefinitionKind::Conic => "a circle or ellipse",
             DefinitionKind::Line => "a line",
             DefinitionKind::Polyline => "a polyline",
+            DefinitionKind::Whole => "the whole of it",
         })
     }
 }

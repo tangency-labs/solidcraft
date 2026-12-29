@@ -135,28 +135,23 @@ impl BodyEdges {
     }
 }
 
-/// The point a pick of the edge `name` at `near` stands for on `b` ([`locate_edge`]), but never a
-/// corner of that edge: a change can leave the old point where two edges meet, and there it picks
-/// either (#38231), so the edge's middle stands for it.
-pub(crate) fn locate_edge_off_corners(b: &ModelBody, name: &str, near: Vec3) -> Result<Vec3, String> {
-    let hit = locate_edge(b, name, near)?;
-    let reach = pick_reach(b);
+/// The point that stands on `b` for the edge `hit`, found by its name for a pick at `near`: the hit's
+/// own, but never a corner of that edge. A change can leave the old point where two edges meet, and
+/// there it picks either (#38231), so the edge's middle stands for it.
+pub(crate) fn off_corners(b: &ModelBody, hit: &EdgeHit, near: Vec3) -> Vec3 {
+    let topology = b.body.topology();
     // Only a free edge: at a seam's end the point stands for the free edge it meets there.
-    let free = b.body.topology().edge_uses(hit.edge).into_iter().flatten().count() == 1;
-    let corner = hit.on_point
-        && free
-        && b.body
-            .topology()
-            .edge_vertices(hit.edge)
-            .and_then(|[first, last]| Some((b.body.vertex_point(first as usize)?, b.body.vertex_point(last as usize)?)))
-            .is_some_and(|(first, last)| {
-                // A closed edge's ends are its seam, which no other edge of it meets.
-                first.dist(last) > reach && (first.dist(near) < reach || last.dist(near) < reach)
-            });
-    if !corner {
-        return Ok(hit.point);
+    let free = topology.edge_uses(hit.edge).into_iter().flatten().count() == 1;
+    // A closed edge's ends are its seam, which no other edge of it meets.
+    let open = || {
+        let ends = topology.edge_vertices(hit.edge);
+        ends.and_then(|[first, last]| Some(b.body.vertex_point(first as usize)?.dist(b.body.vertex_point(last as usize)?)))
+            .is_some_and(|apart| apart > pick_reach(b))
+    };
+    if hit.on_point && free && open() && !clear_of_ends(b, hit.edge, near) {
+        return LookupEdges::of(b).middle(hit.edge).unwrap_or(hit.point);
     }
-    LookupEdges::of(b).middle(hit.edge).ok_or_else(|| "edge".into())
+    hit.point
 }
 
 /// The edge of a body a stored edge name finds: the edge with that name; else the one edge
@@ -360,6 +355,20 @@ fn named_now<'a>(faces: &'a Names, part: &'a str) -> &'a str {
         (Some((own, _)), None) => own,
         _ => part,
     }
+}
+
+/// The face of `b` called `name`, or answering to it as a synonym, as a side made from several
+/// sketch lines answers to each (#35622): a pick saves the name of the line under it.
+pub fn face_called(b: &ModelBody, name: &str) -> Option<usize> {
+    let names = naming::names(b);
+    let own = named_now(&names, name);
+    names.faces.iter().position(|n| n == own)
+}
+
+/// Whether the edge of `b` with the own name `edge` is the one `saved` names, by its faces' names
+/// or their synonyms (see [`face_called`]).
+pub fn edge_called(b: &ModelBody, edge: &str, saved: &str) -> bool {
+    same_faces_named(&naming::names(b), edge, saved)
 }
 
 /// Edge name `name` without the numbers that tell its faces apart from tied pieces of the same
@@ -1846,10 +1855,7 @@ impl<'a> LookupEdges<'a> {
                 Ok(Some(d)) => Ok(d < pick_reach(self.b)),
                 Err(e @ solidcraft_kernel::KernelError::Stopped(_)) => Err(e),
                 Ok(None) | Err(_) => {
-                    if solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled())
-                        || solidcraft_kernel::watch::cancelled()
-                        || crate::progress::cancelled()
-                    {
+                    if lookup_stopped() {
                         return Err(solidcraft_kernel::KernelError::Stopped("edge lookup cancelled".into()));
                     }
                     Ok(unmeasured_edge_near(self.b, i, near))
@@ -1868,6 +1874,11 @@ impl<'a> LookupEdges<'a> {
             None => solidcraft_kernel::edge_middle(&self.b.body, i).ok().flatten(),
         }
     }
+}
+
+/// Whether the work a lookup is part of is being stopped, so what it did not find says nothing.
+pub(crate) fn lookup_stopped() -> bool {
+    solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled()) || solidcraft_kernel::watch::cancelled() || crate::progress::cancelled()
 }
 
 /// An imported mesh body's mesh, whose edges are the body's edges; `None` for a B-rep.
@@ -1908,11 +1919,16 @@ fn edge_through(b: &ModelBody, m: &Mesh, near: Vec3) -> Option<usize> {
 /// well, so it names none. `None` too for a mesh body, a point that is not finite, or a point a
 /// pick's reach from every edge but a periodic face's seam or a pole.
 fn exact_edge_through(b: &ModelBody, near: Vec3) -> Option<usize> {
-    let reach = pick_reach(b);
     let (d, i) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
-    let ends = b.body.topology().edge_vertices(i)?;
-    let clear_of_ends = ends.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(|p| p.dist(near) > reach));
-    (d <= reach && clear_of_ends).then_some(i)
+    (d <= pick_reach(b) && clear_of_ends(b, i, near)).then_some(i)
+}
+
+/// Whether the picked point `near` is more than a pick's reach from both ends of edge `i` of body
+/// `b`, so it can't be on an edge that meets it there. `false` past the edges.
+pub(crate) fn clear_of_ends(b: &ModelBody, i: usize, near: Vec3) -> bool {
+    let reach = pick_reach(b);
+    let ends = b.body.topology().edge_vertices(i);
+    ends.is_some_and(|ends| ends.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(|p| p.dist(near) > reach)))
 }
 
 /// The edge a stored edge name `wanted` (without its number) meant when no edge's faces answer to
@@ -2511,12 +2527,16 @@ enum Miss {
 impl FaceHit {
     /// What a feature says about how it found a face by its stored name `name` (`None`: exactly).
     pub fn note(&self, name: &str) -> Option<String> {
-        if !self.verified && !self.on_point {
-            Some(format!("face `{}` was found by geometry, not exact history; check it", quoted(name)))
-        } else {
-            None
-        }
+        if !self.verified && !self.on_point { Some(found_by_geometry(name)) } else { None }
     }
+}
+
+/// What a feature says of the face or edge stored as `name` when only where it lies decided which it is.
+pub(crate) fn found_by_geometry(name: &str) -> String {
+    if split_top_level_bars(name).len() > 1 {
+        return edge_found_by_geometry(name);
+    }
+    format!("face `{}` was found by geometry, not exact history; check it", quoted(name))
 }
 
 impl FaceHit {

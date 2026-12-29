@@ -941,6 +941,53 @@ fn an_extrusion_is_read_and_its_spline_named() {
     }
 }
 
+/// How far the upper wall of [`ledged`] stands out over the lower one at its middle, mm.
+const LEDGE: f64 = 1e-3;
+
+/// A block of 10 by 10 by 4 whose wall at y = 10 is flat up to z = 2 and an arc over the same 10
+/// above that, standing out by [`LEDGE`]: the ledge between them is a face of two edges.
+fn ledged() -> Body {
+    let q = |x: f64, y: f64| Vec2::new(x, y);
+    // An arc over a chord of 10 with that height.
+    let radius = (25.0 + LEDGE * LEDGE) / (2.0 * LEDGE);
+    let half = 5.0_f64.det_atan2(radius - LEDGE);
+    let arc = Seg2::Arc { center: q(5.0, 10.0 - (radius - LEDGE)), radius, start: FRAC_PI_2 - half, sweep: 2.0 * half };
+    let line = |a, b| Seg2::Line { a, b };
+    let outer = Loop2 { segs: vec![line(q(0.0, 0.0), q(10.0, 0.0)), line(q(10.0, 0.0), q(10.0, 10.0)), arc, line(q(0.0, 10.0), q(0.0, 0.0))] };
+    let upper = crate::extrude(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 2.0, 4.0).unwrap().pop().unwrap();
+    let lower = box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 2.0)).unwrap();
+    boolean(&lower, &upper, BoolOp::Union).unwrap().unwrap()
+}
+
+#[test]
+fn a_face_left_out_within_the_tolerance_is_named_as_not_kept() {
+    let body = ledged();
+    let uses = |f: usize| -> Vec<u64> {
+        match body.record().faces[f].loops.as_slice() {
+            [solidcore_record::brep::Loop::Edges { edges }] => edges.iter().map(|u| u64::from(u.edge)).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let two: Vec<usize> = (0..body.face_count()).filter(|&f| uses(f).len() == 2).collect();
+    let [ledge] = two[..] else { panic!("one ledge: {two:?}") };
+    let mut given = to_neutral(&body).unwrap();
+    // As written its ledge is a face like any other.
+    assert_eq!(from_neutral(&given).unwrap().faces.len(), body.face_count());
+
+    given.model.tolerance = Some(2.0 * LEDGE);
+    let back = from_neutral(&given).unwrap();
+    let gone = |pairs: &[(u64, u64)], n: usize| (0..n as u64).filter(|i| pairs.iter().all(|(from, _)| from != i)).collect::<Vec<_>>();
+    let (faces, edges) = (gone(&back.faces, body.face_count()), gone(&back.edges, body.edge_count()));
+    assert_eq!(faces, [ledge as u64], "the ledge alone has no face");
+    assert!(edges.len() == 1 && uses(ledge).contains(&edges[0]), "its two edges are one: {edges:?}");
+    let whole: Vec<Item> = back.not_kept.iter().filter(|n| n.kind == DefinitionKind::Whole).map(|n| n.item).collect();
+    assert_eq!(whole, [Item::Face(faces[0]), Item::Edge(edges[0])], "{:?}", back.not_kept);
+
+    given.faces.retain(|(id, _)| *id != faces[0]);
+    let e = from_neutral(&given).map(|_| ()).expect_err("a face left out that has no name").to_string();
+    assert!(e.contains("bounds nothing at the tolerance"), "{e}");
+}
+
 #[test]
 fn what_cannot_be_read_is_refused_by_name() {
     let given = to_neutral(&block()).unwrap();

@@ -1,0 +1,1 @@
+sketch: areas divided by a line that ends at a curve drawn twice stay apart, also where the second drawing is left out of the search (#42633)
