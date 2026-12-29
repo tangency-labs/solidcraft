@@ -1,0 +1,1 @@
+offset: a body whose outside one ray misread is now decided by several clear rays, so a result refused before can stand (#43478)
