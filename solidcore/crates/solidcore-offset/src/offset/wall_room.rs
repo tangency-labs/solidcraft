@@ -751,7 +751,8 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
 /// [`CLEAR_OF_WALLS`] walls or more from every offset face, and each of them sampled still lies on
 /// `made`. The hollow behind that face was lost on the way, though what is left is a sound solid.
 /// Faces [`under_a_wide_rim`] are not judged, and points in a [`SharpCorner`] of the wall, or
-/// under the rim of one that leans ([`rims`]), show nothing.
+/// under the rim of one that leans ([`rims`]), show nothing. Nor are those of `staying`, which the
+/// hollow is proved not to reach (`closed_short`).
 ///
 /// Samples as [`shell_wall_room`]'s. `false` is no claim that the hollow is whole.
 ///
@@ -763,6 +764,7 @@ pub(crate) fn opening_lost(
     b: &Brep,
     made: &Brep,
     open: &[FaceId],
+    staying: &[FaceId],
     wall: f64,
 ) -> Result<bool> {
     if open.is_empty() || !is_manifold_solid(b)? {
@@ -808,7 +810,7 @@ pub(crate) fn opening_lost(
     let result_objects = LiveBrepObjects::new(&mut result, &result_identity, None)?;
     let mut corners: Option<Vec<SharpCorner>> = None;
     for (i, face) in open.iter().enumerate() {
-        if wide.contains(face) {
+        if wide.contains(face) || staying.contains(face) {
             continue;
         }
         let mut closed = Vec::new();
@@ -874,6 +876,46 @@ pub(crate) fn opening_lost(
         }
     }
     Ok(false)
+}
+
+/// (not upstream, solidcraft#13704) Whether the hollow `cavity` of the inset by `wall` of `b` has
+/// the point `end` on its boundary, where the inset of the faces `round` ends; or whether another
+/// face of `b` that is not in `open` is as near to that point as the wall, and may end the hollow
+/// before it. `false` where the faces cannot be measured.
+///
+/// # Errors
+/// Those of the closest-point solves but operation failures.
+pub(super) fn hollow_ends_at(
+    k: &mut Kernel,
+    b: &Brep,
+    cavity: &Brep,
+    [open, round]: [&[FaceId]; 2],
+    end: Point3,
+    wall: f64,
+) -> Result<bool> {
+    let on = RESOLUTION * cavity.tolerance().max(b.tolerance());
+    let mut clear = |b: &Brep, leave: [&[FaceId]; 2], h: f64| -> Result<Option<bool>> {
+        let mut set = FaceSet::new();
+        for f in brep_p1::faces(b, None)? {
+            k.check_cancelled(OP)?;
+            if !leave.iter().any(|l| l.contains(&f)) && !set.add(k, b, f)? {
+                return Ok(None);
+            }
+        }
+        if set.faces.is_empty() {
+            return Ok(Some(true));
+        }
+        let mut read = b.clone_standing_for_self_keeping_definitions()?;
+        let query = BrepQuery::of_brep(&read);
+        let identity = query.effective_identity();
+        let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+        set.clear_of(k, &objects, end, h, usize::MAX).map(Some)
+    };
+    Ok(match clear(b, [open, round], wall + on)? {
+        None => false,
+        Some(false) => true,
+        Some(true) => clear(cavity, [&[], &[]], on)? == Some(false),
+    })
 }
 
 /// (not upstream, solidcraft#37233) Whether the inward shell `made` of the solid `b`, the faces
