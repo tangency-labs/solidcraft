@@ -1657,7 +1657,7 @@ fn fillet_as_fitted(
     let blended = || kernel::fillet_removing(body, edges, r, turn);
     // A reduced radius is searched from the size the refusal names, and the design keeps what the
     // search ends on: the search's own size is asked for, not the size a reader is told of.
-    let made = if fit == crate::FilletFit::Reduce { kernel::with_searched_sizes(blended) } else { blended() };
+    let made = if fit == crate::FilletFit::Reduce { proved_where_refused(|| kernel::with_searched_sizes(blended)) } else { blended() };
     match made {
         Ok((b, gone)) => Ok((b, None, gone)),
         Err(e @ (kernel::KernelError::TooLarge(_) | kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))
@@ -1676,7 +1676,7 @@ fn fillet_as_fitted(
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
-            match kernel::fillet_max_each_removing(body, edges, r, turn, kernel::named_fit(&why))? {
+            match largest_rounds(body, edges, r, turn, kernel::named_fit(&why))? {
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
                 Some((used, b, gone)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
                 None => Err(kernel::KernelError::TooLarge(why)),
@@ -1685,7 +1685,7 @@ fn fillet_as_fitted(
         // A round can fail for its size without being refused as too large (it would swallow a boss
         // beside it, say), and a smaller one builds. Where none does, it keeps its own failure.
         Err(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) if fit == crate::FilletFit::Reduce => {
-            match kernel::fillet_max_each_removing(body, edges, r, turn, None) {
+            match largest_rounds(body, edges, r, turn, None) {
                 Ok(Some((used, b, gone))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
                 Err(stopped) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stopped),
                 Ok(None) | Err(_) => Err(e),
@@ -1696,6 +1696,77 @@ fn fillet_as_fitted(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Whether an error of the kernel is a refusal another size, or the proofs, may build: not of the
+/// input, and not a stopped run.
+fn refused_at_this_size(e: &kernel::KernelError) -> bool {
+    matches!(e, kernel::KernelError::TooLarge(_) | kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })
+}
+
+/// `blend`, run again with the proofs where the fast work refuses its size
+/// ([`refused_at_this_size`]); refused by both, with the fast refusal. A feature that fails is run
+/// again certified as a whole ([`kernel::rigor::CertifiedRetry`]), but a reduced round does not
+/// fail: a smaller radius would be taken for good on the fast work's word alone (#43873).
+fn proved_where_refused<T>(blend: impl Fn() -> std::result::Result<T, kernel::KernelError>) -> std::result::Result<T, kernel::KernelError> {
+    let stopped = || kernel::watch::cancelled() || crate::progress::cancelled();
+    match blend() {
+        Err(e) if kernel::rigor::rigor() == kernel::rigor::Rigor::Fast && refused_at_this_size(&e) && !stopped() => {
+            match kernel::with_rigor(kernel::rigor::Rigor::Certified, blend) {
+                Err(stop) if stopped() => Err(stop),
+                proved => proved.map_err(|_| e),
+            }
+        }
+        made => made,
+    }
+}
+
+/// How much wider than the fast search's radius the round is that the proofs are asked for
+/// ([`largest_rounds`]).
+const WIDER: f64 = 1.05;
+
+/// The largest rounds of `edges` up to `r` that fit ([`kernel::fillet_max_each_removing`]). The
+/// fast work can refuse rounds the proofs build, and its search then ends far below the largest
+/// (#43873: 0.29 mm for 10 mm). So one round a little wider than each radius it found is asked for
+/// with the proofs, and only where one builds is the search run again with them: each of its sizes
+/// can take seconds. A live preview does the same: what it builds is kept for the feature's OK.
+fn largest_rounds(
+    body: &kernel::Body,
+    edges: &[Vec3],
+    r: f64,
+    turn: kernel::FilletTurn,
+    hint: Option<f64>,
+) -> std::result::Result<Option<(Vec<f64>, kernel::Body, Vec<Vec3>)>, kernel::KernelError> {
+    let search = || kernel::fillet_max_each_removing(body, edges, r, turn, hint);
+    let found = search()?;
+    if kernel::rigor::rigor() != kernel::rigor::Rigor::Fast {
+        return Ok(found);
+    }
+    let Some((used, ..)) = &found else {
+        // The proofs may find one where the fast work found none: the certified run is to follow.
+        kernel::rigor::worded_by_rigor();
+        return Ok(found);
+    };
+    let stopped = || kernel::watch::cancelled() || crate::progress::cancelled();
+    let mut reduced: Vec<f64> = used.iter().copied().filter(|u| *u < r).collect();
+    reduced.sort_by(f64::total_cmp);
+    reduced.dedup();
+    for radius in reduced {
+        let group: Vec<Vec3> = edges.iter().zip(used).filter(|(_, u)| u.to_bits() == radius.to_bits()).map(|(e, _)| *e).collect();
+        let wider = (radius * WIDER).min(r);
+        match kernel::with_rigor(kernel::rigor::Rigor::Certified, || kernel::fillet_removing(body, &group, wider, turn)) {
+            Ok(_) => {
+                return match kernel::with_rigor(kernel::rigor::Rigor::Certified, search) {
+                    Ok(Some(proved)) if proved.0.iter().sum::<f64>() > used.iter().sum::<f64>() => Ok(Some(proved)),
+                    Err(stop) if stopped() => Err(stop),
+                    _ => Ok(found),
+                };
+            }
+            Err(stop) if stopped() => return Err(stop),
+            Err(_) => {}
+        }
+    }
+    Ok(found)
 }
 
 /// Resolve one ordered face reference against the current solid, using its persistent

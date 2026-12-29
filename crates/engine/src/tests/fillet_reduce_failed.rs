@@ -33,6 +33,77 @@ fn a_round_that_would_swallow_a_boss_is_reduced() {
     assert!((2.49..2.5).contains(&r), "rounded at {r}");
 }
 
+/// An oval tray: an ellipse of half axes `a` and `b`, `h` high, shelled `w` thick and open at the top.
+#[cfg(feature = "solidcore")]
+fn oval_tray([a, b, h, w]: [f64; 4]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "document.certify_geometry", json!({"on": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [a, 0], "minor_radius": b}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": h, "operation": "new", "body_name": "Tray"}));
+    run(&mut s, "solid.shell", json!({"body": "Tray", "faces": [[0, 0, h]], "thickness": w}));
+    s
+}
+
+/// The volume of [`oval_tray`] with the foot of its wall rounded `r` inside. The wall's inner side
+/// runs `w` inside the ellipse of length `l`: it is `l - 2 pi w` long round an area of
+/// `pi a b - l w + pi w^2`. The round fills `(1 - pi / 4) r^2` of each section across the wall, its
+/// centroid `c = r (1 - 1 / (6 - 3 pi / 2))` from the wall, where the way round is `2 pi c` shorter.
+#[cfg(feature = "solidcore")]
+fn oval_tray_rounded([a, b, h, w]: [f64; 4], r: f64) -> f64 {
+    use cad_geom::det;
+    let n = 2000;
+    let step = 2.0 * PI / f64::from(n);
+    let l: f64 = (0..n).map(|i| f64::from(i) * step).map(|t| det::hypot(a * det::sin(t), b * det::cos(t)) * step).sum();
+    let inside = PI * a * b - l * w + PI * w * w;
+    let c = r * (1.0 - 1.0 / (6.0 - 1.5 * PI));
+    PI * a * b * h - inside * (h - w) + (1.0 - PI / 4.0) * r * r * (l - 2.0 * PI * (w + c))
+}
+
+/// #43873: with Certify geometry off the fast run refuses every round of this foot over 0.071. As
+/// asked for exactly it is built by the certified run; with "reduce" it was taken as the largest
+/// that fits. It is now the round asked for where that fits, and otherwise the height of the
+/// wall inside, 5.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_round_only_the_proofs_build_is_not_reduced_to_a_sliver() {
+    let tray = [20.0, 16.0, 7.0, 2.0];
+    solidcraft_kernel::rigor::following_designs(|| {
+        for (asked, fits) in [(4.0, 4.0), (7.0, 5.0)] {
+            let mut s = oval_tray(tray);
+            run(&mut s, "solid.fillet", json!({"edges": [[-18, 0, 2]], "radius": asked, "fit": "reduce", "name": "Round"}));
+            let (got, want) = (volume(&mut s), oval_tray_rounded(tray, fits));
+            assert!((got - want).abs() < 0.01, "asked for {asked}: {got}, want {want}");
+            let warning = s.model.results.iter().find(|r| r.name == "Round").and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert_eq!(warning.contains("the radius is reduced to 5 mm"), fits < asked, "asked for {asked}: {warning}");
+        }
+    });
+}
+
+/// `oval-tray-foot-reduced-0.76.0.sc`, saved by the 0.76.0 release: the tray above with its foot
+/// rounded `foot` = 4 and "reduce", which gave 0.071. It opens as saved and keeps that radius built
+/// again; with 4.5 asked for instead it is rounded 4.5, where 0.76.0 gave 0.071 again.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_foot_reduced_to_a_sliver_by_0_76_0_keeps_it_until_another_radius_is_asked_for() {
+    let tray = [20.0, 16.0, 7.0, 2.0];
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/oval-tray-foot-reduced-0.76.0.sc");
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let sliver = oval_tray_rounded(tray, 0.071);
+        let saved = volume(&mut s);
+        assert!((saved - sliver).abs() < 0.01, "as saved: {saved}, want {sliver}");
+        let said = s.settle_recheck(true).join(" ");
+        let again = volume(&mut s);
+        assert!((again - sliver).abs() < 0.01, "built again: {again}, want {sliver}; {said}");
+        run(&mut s, "parameters.change", json!({"name": "foot", "expression": "4.5 mm"}));
+        let (now, want) = (volume(&mut s), oval_tray_rounded(tray, 4.5));
+        assert!((now - want).abs() < 0.01, "4.5 asked for: {now}, want {want}");
+    });
+}
+
 /// #43145, the part of #40184: an oval 12 high, a loft from it down to a circle of radius 10,
 /// shelled 3 thick with the loft's sides and bottom open, and a stem of radius 11 from below up to
 /// the inside of the top, which meets the inner walls in four upright edges.

@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/oval-tray-foot-reduced-0.76.0.sc` | SolidCraft | made for the test, not from anyone's model: an oval tray with the foot of its wall rounded inside, reduced to 0.071 mm, saved with SolidCraft 0.76.0 | MIT OR Apache-2.0 |
