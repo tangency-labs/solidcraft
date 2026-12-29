@@ -132,6 +132,7 @@ pub mod gears;
 pub mod generator;
 pub mod gusset;
 pub mod hole;
+pub mod hole_access;
 pub mod hole_callout;
 pub mod hole_stacks;
 pub mod holes;

@@ -139,6 +139,7 @@ mod features;
 pub(crate) use features::with_welded;
 mod features_more;
 mod help_text;
+mod hole_access;
 mod hole_stacks;
 mod holes;
 mod join_pieces;
@@ -1097,6 +1098,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(check_body::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());
     v.extend(free_occurrences::COMMANDS.iter());
+    v.extend(hole_access::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());

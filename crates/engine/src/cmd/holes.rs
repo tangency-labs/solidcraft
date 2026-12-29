@@ -189,6 +189,20 @@ impl BodyFaces {
 struct Found {
     hole: Hole,
     key: String,
+    laid: Laid,
+}
+
+/// Where a hole runs, as it was read: `hole` in the reply is rounded for reading.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Laid {
+    /// The entry point on its axis.
+    pub entry: Vec3,
+    /// The unit direction from there into the material.
+    pub into: Vec3,
+    /// Its narrowest diameter, mm.
+    pub diameter: f64,
+    /// The run of its walls from the entry, mm.
+    pub depth: f64,
 }
 
 fn arr(v: Vec3) -> [f64; 3] {
@@ -255,31 +269,7 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
     if st.bodies.len() > MAX_BODIES && only.is_none() {
         return Err(bad(cmd, format!("at most {MAX_BODIES} bodies (pass `body`)")));
     }
-    let mut body_threads: HashMap<&str, Vec<(&ThreadInfo, bool)>> = HashMap::new();
-    for t in &st.threads {
-        if t.internal {
-            body_threads.entry(t.body.as_str()).or_default().push((t, false));
-        }
-    }
-    for t in st.modelled_threads.values().flatten() {
-        if t.internal {
-            body_threads.entry(t.body.as_str()).or_default().push((t, true));
-        }
-    }
-    let starts = BoreStarts::new(&s.doc, &s.model);
-    let mut found = Vec::new();
-    let mut unchecked = Vec::new();
-    for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
-        if b.body.is_mesh() {
-            unchecked.push(Unchecked { body: b.name.clone(), reason: "mesh body: not checked".into() });
-            continue;
-        }
-        let threads = body_threads.get(b.name.as_str()).map_or(&[][..], Vec::as_slice);
-        match body_holes(&s.doc, Some(&starts), b, threads, tolerance) {
-            Ok(v) => found.extend(v),
-            Err(reason) => unchecked.push(Unchecked { body: b.name.clone(), reason }),
-        }
-    }
+    let (found, unchecked) = read(s, &st, &|b| only.is_none_or(|n| b.name == n), tolerance);
     let mut holes: Vec<Hole> = Vec::new();
     let mut groups: Vec<HoleGroup> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
@@ -315,6 +305,42 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(Holes { holes, groups, angle_tolerance_deg: tolerance, unchecked, outside_within: within.map(|_| outside) })
         .map_err(|e| crate::EngineError::Other(e.to_string()))
+}
+
+/// The holes of the bodies of `st` that `wanted` takes, and those bodies that could not be read.
+fn read(s: &Session, st: &ModelState, wanted: &dyn Fn(&ModelBody) -> bool, tolerance: f64) -> (Vec<Found>, Vec<Unchecked>) {
+    let mut body_threads: HashMap<&str, Vec<(&ThreadInfo, bool)>> = HashMap::new();
+    for t in &st.threads {
+        if t.internal {
+            body_threads.entry(t.body.as_str()).or_default().push((t, false));
+        }
+    }
+    for t in st.modelled_threads.values().flatten() {
+        if t.internal {
+            body_threads.entry(t.body.as_str()).or_default().push((t, true));
+        }
+    }
+    let starts = BoreStarts::new(&s.doc, &s.model);
+    let mut found = Vec::new();
+    let mut unchecked = Vec::new();
+    for b in st.bodies.iter().filter(|b| wanted(b)) {
+        if b.body.is_mesh() {
+            unchecked.push(Unchecked { body: b.name.clone(), reason: "mesh body: not checked".into() });
+            continue;
+        }
+        let threads = body_threads.get(b.name.as_str()).map_or(&[][..], Vec::as_slice);
+        match body_holes(&s.doc, Some(&starts), b, threads, tolerance) {
+            Ok(v) => found.extend(v),
+            Err(reason) => unchecked.push(Unchecked { body: b.name.clone(), reason }),
+        }
+    }
+    (found, unchecked)
+}
+
+/// The holes of the bodies of `st` that `wanted` takes, each with where it runs, for the commands
+/// that work on them. A body that cannot be read has none.
+pub(super) fn holes_in(s: &Session, st: &ModelState, wanted: &dyn Fn(&ModelBody) -> bool) -> Vec<(Hole, Laid)> {
+    read(s, st, wanted, DEFAULT_ANGLE_TOLERANCE_DEG).0.into_iter().map(|f| (f.hole, f.laid)).collect()
 }
 
 /// The hole stacks among `bodies` of the state `st`, as the kernel reads them, with the bore of
@@ -964,7 +990,7 @@ fn one_hole(
         hole.countersink.as_ref().map(|c| (micrometres(c.diameter), micrometres(c.angle_deg))),
         profile.key(),
     );
-    Found { hole, key }
+    Found { hole, key, laid: Laid { entry, into, diameter: dmin, depth: hi - lo } }
 }
 
 /// Whether the end of a hole at `end` (`out` the way out of the material, `radius` the wall's
