@@ -10609,7 +10609,7 @@ fn failing_part(good: &solidcraft_doc::ModelBody, failures: usize) -> (solidcraf
             self
         }
         fn export(&self) -> std::result::Result<api::Exported, api::BackendError> {
-            Ok(api::Exported { record: self.good.body.record().clone(), history: None })
+            Ok(api::Exported { record: self.good.body.try_record().unwrap().clone(), history: None })
         }
         fn tessellate(&self, _: f64, _: Option<f64>) -> Option<std::result::Result<api::HeldMesh, api::BackendError>> {
             if self.calls.fetch_add(1, Relaxed) < self.failures {

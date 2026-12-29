@@ -282,6 +282,6 @@ pub(crate) fn untessellatable_body(name: &str, model: &solidcraft_engine::doc::M
         }
     }
 
-    let broken = Body::held(Arc::new(Broken(model.body.record().clone())));
+    let broken = Body::held(Arc::new(Broken(model.body.try_record().unwrap().clone())));
     solidcraft_engine::doc::ModelBody::new(name.into(), broken, 2)
 }
