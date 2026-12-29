@@ -550,8 +550,8 @@ fn a_narrow_tread_s_round_over_a_hole_in_it_is_refused() {
     run(&mut s, "solid.cylinder", hole.clone());
     run(&mut s, "solid.fillet", front.clone());
     let before = volume(&mut s);
-    let made = s.execute("solid.fillet", &foot);
-    assert!(made.is_err(), "built with {} mm³", volume(&mut s));
+    let said = s.execute("solid.fillet", &foot).map_err(|e| e.to_string()).expect_err("the hole is closed");
+    assert!(said.contains("the hole at (15.000, 3.370, 7.831)") && said.contains("make the hole after the fillet"), "{said}");
     assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was: {}", volume(&mut s));
 
     let mut s = Session::default();
