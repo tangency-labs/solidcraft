@@ -531,11 +531,13 @@ fn picked_joint_frames_survive_direct_and_captured_free_drags() {
                     s.refresh();
                 }
             }
-            for step in 0..3 {
+            // A newly built solid can still invalidate the first drag's proof.
+            // Compare every move and require three consecutive skips once settled.
+            for step in 0..5 {
                 full.joints_settled = None;
                 assert_eq!(drag_and_count(&mut full), 1);
                 let solves = drag_and_count(&mut fast);
-                if step > 0 {
+                if step >= 2 {
                     assert_eq!(solves, 0, "{snap}, phase {phase}, step {step}");
                 }
                 assert_eq!(fast.doc.occurrences, full.doc.occurrences);
@@ -598,7 +600,10 @@ fn bench_picked_joint_drags() {
                     s.doc_mut().add_feature(sketch, None).unwrap();
                     s.refresh();
                 }
-                drag_and_count(s);
+                // Warm both sessions through the first two moves after a build.
+                for _ in 0..2 {
+                    drag_and_count(s);
+                }
             }
             for step in 0..6 {
                 full.joints_settled = None;
