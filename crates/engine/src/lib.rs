@@ -5608,7 +5608,7 @@ impl Session {
             let state = if r.is_unkept() { &last } else { &r.state };
             let mut from: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
             for b in state.bodies.iter().filter(|b| b.feature == f.id && b.split_from.is_none()) {
-                if let Some(source) = &b.copied_from {
+                if let Some((source, _)) = &b.copied_from {
                     from.insert(b.name.as_str(), source.as_str());
                 }
             }

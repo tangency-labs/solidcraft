@@ -4532,6 +4532,8 @@ impl Session {
                 } else {
                     session.path = path.map(str::to_owned);
                     protect_plugin_data_source(&mut session, path);
+                    // A Pattern's or Mirror's copies are noted from the final state (#41598).
+                    session.note_copied_bodies();
                     // `follow_design_token` reads only `Arc::downgrade(&self.doc)` (no intermediate
                     // feature results); pinning checks already ran above or fell back.
                     session.follow_design_token();

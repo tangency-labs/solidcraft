@@ -2455,17 +2455,20 @@ pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::D
     }
     let doc = s.doc_mut();
     for (body, original) in pasted {
-        let material = from.resolved_body_material(original).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL);
-        // A pasted Pattern's or Mirror's copy has its material from the body it is a copy of.
-        if let Some(material) = material.filter(|m| doc.resolved_body_material(body) != Some(*m)) {
+        // A pasted Pattern's or Mirror's copy has these from the body it is a copy of, unless the
+        // original has others of its own, or none.
+        let material = from.resolved_body_material(original).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL);
+        if doc.resolved_body_material(body).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL) != material {
             doc.materials.insert(body.clone(), material.to_string());
         }
-        if let Some(look) = from.appearances.bodies.get(original) {
-            doc.appearances.bodies.insert(body.clone(), look.clone());
-        }
-        if let Some(tint) = from.identification_body(original) {
-            doc.identification.bodies.insert(body.clone(), tint);
-        }
+        match from.appearances.bodies.get(original) {
+            Some(look) => doc.appearances.bodies.insert(body.clone(), look.clone()),
+            None => doc.appearances.bodies.remove(body),
+        };
+        match from.identification_body(original) {
+            Some(tint) => doc.identification.bodies.insert(body.clone(), tint),
+            None => doc.identification.bodies.remove(body),
+        };
         doc.set_mass_choice(body, from.mass_choice(original));
         if from.edgeless_bodies.contains(original) {
             doc.edgeless_bodies.insert(body.clone());
@@ -6102,7 +6105,7 @@ pub(crate) fn copy_pairs_for(s: &Session, id: u64, sources: &[String]) -> Option
     let state = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped).map(|r| r.state.clone()).unwrap_or_else(|| s.model.state());
     if s.doc.feature(id).is_some_and(solidcraft_doc::Feature::repeats_features) {
         let made = state.bodies.iter().filter(|b| b.feature == id && b.split_from.is_none());
-        return Some(made.map(|b| (b.name.clone(), b.copied_from.clone().unwrap_or_default())).collect());
+        return Some(made.map(|b| (b.name.clone(), b.copied_from.clone().map(|(from, _)| from).unwrap_or_default())).collect());
     }
     let left_out = state.pattern_left_out(id);
     let active_sources: Vec<&String> = sources.iter().enumerate().filter(|(i, _)| !left_out.contains(i)).map(|(_, src)| src).collect();

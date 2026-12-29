@@ -201,8 +201,9 @@ pub struct ModelBody {
     /// Parent body and join that separated this piece through separate touching.
     pub(crate) separated_from: Option<(String, u64)>,
     /// For a body a pattern or mirror of features made: the body it is a copy of, so it can take
-    /// that body's material and look (#41598). `None` where the evaluation does not tell one body.
-    pub copied_from: Option<String>,
+    /// that body's material and look (#41598), and which of that feature's copies it is (0 where its
+    /// joined copies are one). `None` where the evaluation does not tell one body.
+    pub copied_from: Option<(String, u64)>,
     /// Material a cut that keeps what it removes took from a body (`Feature::keep_removed`,
     /// #29393): its name is stored in its feature's `kept_names`, not in its `body_names`.
     pub kept_removed: bool,
@@ -15700,8 +15701,8 @@ impl Model {
                     }
                     // The pieces split off it, which keep their own names, and its copies say so by its new one.
                     for b in &mut st.bodies {
-                        let separated = b.separated_from.as_mut().map(|(from, _)| from);
-                        for from in b.split_from.iter_mut().chain(separated).chain(b.copied_from.as_mut()).filter(|from| *from == old) {
+                        let others = b.separated_from.iter_mut().chain(&mut b.copied_from).map(|(from, _)| from);
+                        for from in b.split_from.iter_mut().chain(others).filter(|from| *from == old) {
                             *from = new.to_string();
                         }
                     }
@@ -33515,6 +33516,8 @@ struct PatternPlacement {
     /// For a copy a nested pattern or mirror makes: the instance of each copy it is made within,
     /// nearest first. Empty for a source the pattern copies itself.
     outer: Vec<usize>,
+    /// For such a copy: the pattern or mirror copied, and which of its own copies this one repeats.
+    repeats: Option<(u64, usize)>,
     transform: Mat,
     slot: PatternSlot,
     skipped: Vec<PatternMemberKey>,
@@ -33548,6 +33551,8 @@ struct PatternScope {
     /// for the block of copies it is nested in.
     copies: usize,
     within: usize,
+    /// The pattern or mirror itself, for one that is copied.
+    copier: Option<u64>,
     excluded: BTreeMap<(PatternAddress, FeatureId), Vec<PatternMemberKey>>,
 }
 
@@ -33557,7 +33562,7 @@ impl PatternScope {
         for PatternMember(address, feature, member) in excluded {
             by_copy.entry((address.clone(), *feature)).or_default().push(member.clone());
         }
-        Self { first: 0, width, next: width, copies: width, within: 0, excluded: by_copy }
+        Self { first: 0, width, next: width, copies: width, within: 0, copier: None, excluded: by_copy }
     }
 
     fn instance(&self, placement: usize) -> usize {
@@ -33687,7 +33692,8 @@ fn copy_plan<'a>(
                         scope.collect_exclusions(slot, depth, *id, &mut skipped);
                     }
                     let outer = PatternScope::outer_instances(scopes, k);
-                    Some(PatternPlacement { instance, outer, transform, slot: slot.clone(), skipped, index: k, body_undo_from })
+                    let repeats = scopes.get(1).and_then(|s| Some((s.copier?, s.instance(k))));
+                    Some(PatternPlacement { instance, outer, repeats, transform, slot: slot.clone(), skipped, index: k, body_undo_from })
                 });
                 out.push((src, copies.collect(), mats.len()));
                 continue;
@@ -33741,7 +33747,7 @@ fn copy_plan<'a>(
                 })
                 .collect();
             let enclosing = previous.first().map_or(0, |(first, _)| *first);
-            scopes.push(PatternScope { within: enclosing, ..PatternScope::new(inner_mats.len(), excluded) });
+            scopes.push(PatternScope { within: enclosing, copier: Some(src.id), ..PatternScope::new(inner_mats.len(), excluded) });
             for (g, c) in parts.iter().zip(carried_parts) {
                 walk(doc, vals, st, own, std::slice::from_ref(g), &moved_by(c), scopes, depth + 1, out, remaining, index, top)?;
             }
@@ -34254,8 +34260,9 @@ fn copies_of_itself(st: &ModelState, pattern: u64, seed: &ModelBody, src: &Featu
 /// body its own line of descent starts at ([`crate::lineage::Lineage::own_sources`]), not one it
 /// was only cut by or joined to. A copy of a feature is of the body the feature made, when it
 /// made one. A piece that a pattern's Join left has every joined copy in its history: it is of
-/// a body only when all of them are.
-fn note_copied_from(st: &mut ModelState, f: &Feature) {
+/// a body only when all of them are. A copy of a pattern or mirror is of the body that one made
+/// there (`repeated`), whose material may be its own, not of the body both started from.
+fn note_copied_from(st: &mut ModelState, f: &Feature, repeated: &RepeatedCopies) {
     use crate::lineage::{Lineage, Made, Operand};
     let joined = matches!(f.kind, FeatureKind::Pattern { join: true, .. });
     // The one body each feature made, `None` for a feature that made several.
@@ -34264,10 +34271,34 @@ fn note_copied_from(st: &mut ModelState, f: &Feature) {
         made_by.entry(b.feature).and_modify(|only| *only = None).or_insert(Some(b.name.as_str()));
     }
     let source = |operand: &Operand| match operand {
-        Operand::Copy { body, .. } | Operand::Body(body) => Some(body.clone()),
-        Operand::CopiedTool { source: Some(name), .. } => Some(name.clone()),
-        Operand::CopiedTool { feature, source: None, .. } => made_by.get(feature).copied().flatten().map(str::to_string),
+        Operand::Body(body) => Some((body.clone(), 0)),
+        Operand::Copy { body, instance } => Some((body.clone(), *instance)),
+        Operand::CopiedTool { source: Some(name), instance, .. } => Some((name.clone(), *instance)),
+        Operand::CopiedTool { feature, source: None, instance, .. } => {
+            made_by.get(feature).copied().flatten().map(|name| (name.to_string(), *instance))
+        }
         _ => None,
+    };
+    // The bodies the repeated patterns and mirrors made, by which copy each is and the body its chain
+    // of copies starts at.
+    let mut copies: std::collections::HashMap<(u64, u64, &str), &str> = std::collections::HashMap::new();
+    if !repeated.is_empty() {
+        let from: std::collections::HashMap<&str, &(String, u64)> =
+            st.bodies.iter().filter_map(|b| Some((b.name.as_str(), b.copied_from.as_ref()?))).collect();
+        for b in st.bodies.iter().filter(|b| b.feature != f.id && b.split_from.is_none()) {
+            let Some((name, copy)) = &b.copied_from else { continue };
+            let mut first = name.as_str();
+            for _ in 0..MAX_NESTING {
+                let Some((name, _)) = from.get(first) else { break };
+                first = name.as_str();
+            }
+            copies.entry((b.feature, *copy, first)).or_insert(b.name.as_str());
+        }
+    }
+    let copy_of = |(name, instance): (String, usize)| {
+        let of_copy = repeated.get(&instance).and_then(|(copier, n)| copies.get(&(*copier, u64::try_from(*n).ok()?, name.as_str())));
+        let copy = u64::try_from(instance).unwrap_or_default();
+        (of_copy.map_or_else(|| name.clone(), |name| (*name).to_string()), copy)
     };
     // Every body in the history of `lineage` when they are one and the same.
     let only_source = |lineage: &Lineage| {
@@ -34279,7 +34310,7 @@ fn note_copied_from(st: &mut ModelState, f: &Feature) {
                     open.push(&stage.lineage);
                     continue;
                 }
-                let name = source(operand)?;
+                let (name, _) = source(operand)?;
                 if found.as_ref().is_some_and(|other| *other != name) {
                     return None;
                 }
@@ -34288,17 +34319,17 @@ fn note_copied_from(st: &mut ModelState, f: &Feature) {
         }
         found
     };
-    let noted: Vec<Option<String>> = st
+    let noted: Vec<Option<(String, u64)>> = st
         .bodies
         .iter()
         .map(|b| match &b.made {
-            Made::Traced(lineage) if b.feature == f.id && joined => only_source(lineage),
-            Made::Traced(lineage) if b.feature == f.id => lineage.own_sources().into_iter().find_map(source),
+            Made::Traced(lineage) if b.feature == f.id && joined => only_source(lineage).map(|name| (name, 0)),
+            Made::Traced(lineage) if b.feature == f.id => lineage.own_sources().into_iter().find_map(source).map(copy_of),
             _ => None,
         })
         .collect();
     for (b, from) in st.bodies.iter_mut().zip(noted).filter(|(b, _)| b.feature == f.id) {
-        b.copied_from = from.filter(|from| *from != b.name);
+        b.copied_from = from.filter(|(from, _)| *from != b.name);
     }
 }
 
@@ -35524,6 +35555,14 @@ fn with_tool_lineage<'s>(
     std::borrow::Cow::Owned(state)
 }
 
+/// By the number of a copy a pattern or mirror of a pattern or mirror makes: the one it copies, and
+/// the number that one gives the copy repeated there ([`PatternPlacement::repeats`]).
+type RepeatedCopies = std::collections::HashMap<usize, (u64, usize)>;
+
+fn repeated_copies(plan: &[FeatureCopies<'_>]) -> RepeatedCopies {
+    plan.iter().flat_map(|(_, placements, _)| placements).filter_map(|p| Some((p.instance, p.repeats?))).collect()
+}
+
 /// Apply transformed copies of feature tools.
 #[allow(clippy::too_many_arguments)]
 fn replay(
@@ -35537,11 +35576,12 @@ fn replay(
     history: &ReplayHistory<'_>,
     warning: &mut Option<String>,
     sources: Option<&SourceStates>,
-) -> Result<()> {
+) -> Result<RepeatedCopies> {
     let plan = copy_plan(doc, vals, st, f.component, features, mats, pattern, false, None, doc.feature_index(f.id))?;
+    let repeated = repeated_copies(&plan);
     replay_planned(doc, vals, f, st, features, plan, None, history, warning, sources)?;
     keep_stored_copy_names(st, f);
-    Ok(())
+    Ok(repeated)
 }
 
 /// Gives the bodies a pattern or mirror of features made the names stored for them, in the order
@@ -35652,8 +35692,8 @@ fn rename_made_bodies(st: &mut ModelState, renamed: &BTreeMap<String, String>) {
             body.names = body.names.renamed(&body.name, name);
             body.name.clone_from(name);
         }
-        let separated = body.separated_from.as_mut().map(|(from, _)| from);
-        for from in body.split_from.iter_mut().chain(separated).chain(body.copied_from.as_mut()) {
+        let others = body.separated_from.iter_mut().chain(&mut body.copied_from).map(|(from, _)| from);
+        for from in body.split_from.iter_mut().chain(others) {
             if let Some(name) = renamed.get(from.as_str()) {
                 from.clone_from(name);
             }
@@ -42836,7 +42876,7 @@ fn eval_feature_kind(
             };
             let before = st.bodies.len();
             if bodies.is_empty() {
-                if let Some(template) = body_name_template {
+                let repeated = if let Some(template) = body_name_template {
                     if template.trim().is_empty() || (mats.len() > 1 && !template.contains("{i}")) {
                         return Err(DocError::Invalid("body_name_template must be nonempty and contain {i} for multiple copies".into()));
                     }
@@ -42844,6 +42884,7 @@ fn eval_feature_kind(
                     // Track the outer copy that produced each body. Keep the flattened
                     // placement index for persistent face names inside nested patterns.
                     let plan = copy_plan(doc, vals, st, f.component, features, &mats, Some(pattern), false, None, doc.feature_index(f.id))?;
+                    let repeated = repeated_copies(&plan);
                     let mut produced = BTreeMap::new();
                     replay_planned(doc, vals, f, st, features, plan, Some((&mut produced, mats.len())), history, warning, sources)?;
                     let mut counts = BTreeMap::<usize, usize>::new();
@@ -42867,14 +42908,15 @@ fn eval_feature_kind(
                         renamed.insert(body.name.clone(), name);
                     }
                     rename_made_bodies(st, &renamed);
+                    repeated
                 } else {
-                    replay(doc, vals, f, st, features, &mats, Some(pattern), history, warning, sources)?;
-                }
+                    replay(doc, vals, f, st, features, &mats, Some(pattern), history, warning, sources)?
+                };
                 warn_unlisted_pattern_sources(doc, f, features, warning);
                 if *join {
                     join_pattern_copies(doc, st, f, features, bodies, before)?;
                 }
-                note_copied_from(st, f);
+                note_copied_from(st, f, &repeated);
                 return Ok(());
             }
             // Bodies: each copy is a new body named after its source. Unresolved/missing bodies
@@ -42889,9 +42931,9 @@ fn eval_feature_kind(
         FeatureKind::Mirror { features, plane, bodies, combine, placements } => {
             let m = mirror_copy(doc, vals, st, f, plane)?;
             if bodies.is_empty() {
-                replay(doc, vals, f, st, features, &[m], None, history, warning, sources)?;
+                let repeated = replay(doc, vals, f, st, features, &[m], None, history, warning, sources)?;
                 warn_unlisted_pattern_sources(doc, f, features, warning);
-                note_copied_from(st, f);
+                note_copied_from(st, f, &repeated);
                 return Ok(());
             }
             let mut output = 0;

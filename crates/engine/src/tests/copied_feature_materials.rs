@@ -289,6 +289,105 @@ fn more_copies_of_a_feature_are_what_its_body_is() {
     }
 }
 
+/// A pattern or mirror of a pattern or mirror: each new body has the material and colour of the body it
+/// repeats, set on that one alone, not of the first body of all. Without a material of its own, that body
+/// passes the first one's on.
+#[test]
+fn copies_of_a_copy_are_what_that_copy_is() {
+    let row = json!({"features": ["Seed"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"});
+    let mirror = json!({"features": ["Seed"], "plane": {"origin": [0, 20, 0], "normal": [0, 1, 0]}, "name": "Row"});
+    let rows = |of: &str| json!({"features": [of], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": format!("{of}s")});
+    let over = json!({"features": ["Row"], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}, "name": "Over"});
+    let (pattern, reflect) = ("solid.pattern.rectangular", "solid.mirror");
+    let cases = [
+        ("a pattern of a pattern", vec![(pattern, row.clone()), (pattern, rows("Row"))], 2),
+        ("a mirror of a pattern", vec![(pattern, row.clone()), (reflect, over)], 1),
+        ("a pattern of a mirror", vec![(reflect, mirror), (pattern, rows("Row"))], 2),
+        (
+            "a pattern of a pattern of a pattern",
+            vec![
+                (pattern, row),
+                (pattern, rows("Row")),
+                (pattern, {
+                    let mut higher = rows("Rows");
+                    higher["dir1"] = json!([0, 0, 1]);
+                    higher
+                }),
+            ],
+            6,
+        ),
+    ];
+    for (what, steps, copper) in cases {
+        for reopened in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rows.sc");
+            let mut s = Session::default();
+            solid_box(&mut s, "Seed", [10, 10, 10], [0, 0, 0], json!({"body_name": "Block"}));
+            run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+            let (first, more) = steps.split_first().unwrap();
+            run(&mut s, first.0, first.1.clone());
+            let second = weighed(&mut s)[1].0.clone();
+            run(&mut s, "material.assign", json!({"bodies": [second.clone()], "material": "Copper"}));
+            run(&mut s, "appearance.assign", json!({"bodies": [second.clone()], "color": "#d01c1c"}));
+            if reopened {
+                run(&mut s, "file.save_as", json!({"path": path}));
+                s = Session::default();
+                run(&mut s, "doc.open", json!({"path": path}));
+            }
+            for (command, params) in more {
+                run(&mut s, command, params.clone());
+            }
+            let count = |s: &mut Session, material: &str| weighed(s).iter().filter(|b| b.2 == material).count();
+            let found = weighed(&mut s);
+            // Copper are the second body and its copies, which stand beside it.
+            assert_eq!(count(&mut s, "Copper"), copper + 1, "{what}, reopened {reopened}: {found:?}");
+            assert_eq!(count(&mut s, "Steel"), found.len() - copper - 1, "{what}, reopened {reopened}: {found:?}");
+            for (name, _, material, _) in &found {
+                let red = s.doc.appearances.bodies.get(name) == s.doc.appearances.bodies.get(&second);
+                assert_eq!(red, material == "Copper", "{what}, reopened {reopened}, {name}");
+            }
+            let state = s.model.state();
+            let center = |name: &str| state.body(name).unwrap().body.exact_bounds().unwrap().center();
+            for (name, _, material, _) in &found {
+                let beside = (center(name).y - center(&second).y).abs() < 1e-6;
+                assert_eq!(beside, material == "Copper", "{what}, reopened {reopened}, {name}: {found:?}");
+            }
+
+            run(&mut s, "body.rename", json!({"body": "Block", "name": "Rod"}));
+            run(&mut s, "body.rename", json!({"body": second, "name": "Second"}));
+            assert_eq!(count(&mut s, "Copper"), copper + 1, "{what}, reopened {reopened}, renamed");
+            run(&mut s, "material.assign", json!({"bodies": ["Second"], "material": "Brass"}));
+            run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"length": "9"}}));
+            assert_eq!(count(&mut s, "Brass"), copper + 1, "{what}, reopened {reopened}, another material");
+        }
+    }
+}
+
+/// A copy that was given the default material and no colour, beside a Steel and red first body, is pasted so.
+#[test]
+fn a_pasted_copy_keeps_the_default_material_of_its_original() {
+    // Not the pattern with a name template: its names are taken, so it makes no bodies once pasted.
+    for (command, params) in copiers(&["Seed"]).into_iter().filter(|(_, params)| params.get("body_name_template").is_none()) {
+        let mut s = Session::default();
+        solid_box(&mut s, "Seed", [10, 10, 10], [0, 0, 0], json!({"body_name": "Block"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Block"], "color": "#d01c1c"}));
+        run(&mut s, command, params.clone());
+        let copies: Vec<String> = weighed(&mut s).into_iter().map(|b| b.0).filter(|name| name != "Block").collect();
+        run(&mut s, "material.assign", json!({"bodies": copies, "material": "Default"}));
+        run(&mut s, "appearance.assign", json!({"bodies": copies, "color": null}));
+        assert!(copies.iter().all(|name| !s.doc.appearances.bodies.contains_key(name)), "{command}");
+        run(&mut s, "timeline.copy", json!({"features": ["Copies"]}));
+        run(&mut s, "timeline.paste", json!({"translate": [40, 0, 0]}));
+        let found = weighed(&mut s);
+        assert_eq!(found.len(), 1 + 2 * copies.len(), "{command}: {found:?}");
+        for (name, _, material, _) in &found {
+            assert_eq!(material == "Steel", name == "Block", "{command} {name}: {found:?}");
+            assert_eq!(s.doc.appearances.bodies.contains_key(name), name == "Block", "{command} {name}");
+        }
+    }
+}
+
 /// Saved and opened again, and read by a design that links it.
 #[test]
 fn an_opened_design_has_the_materials_of_bodies_made_from_features() {
