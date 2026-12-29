@@ -3228,6 +3228,207 @@ fn cuts_on_a_tear_corner_sheet_far_from_origin_succeed_and_slant_across_bend_is_
     assert!((exact_volume(&s) - v).abs() < 1e-6 * v, "sheet changed after refused cut: {} vs {v}", exact_volume(&s));
 }
 
+/// A base flange 8 thick with its bends at 2, of the outline `points` on XY, z 0 to 8.
+fn thick_plate(points: &Value) -> Session {
+    let mut s = session();
+    rule(&mut s, "R", 8.0, 0.4, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    s
+}
+
+/// The 70 x 50 plate of these tests: 28000 mm³.
+fn plate_70_by_50() -> Session {
+    thick_plate(&json!([[0, 0], [70, 0], [70, 50], [0, 50]]))
+}
+
+/// A hole of `diameter` halfway through the 8 mm, from (0, 26) on the rim x = 0 along the sheet,
+/// `degrees` off square to that rim, through all with no `depth`.
+fn hole_along(s: &mut Session, degrees: f64, diameter: f64, depth: Option<f64>) {
+    let a = degrees.to_radians();
+    let mut hole = json!({"position": [0, 26, 4], "direction": [a.det_cos(), a.det_sin(), 0], "diameter": diameter});
+    if let Some(depth) = depth {
+        hole["depth"] = json!(depth);
+    }
+    run(s, "solid.hole", hole);
+}
+
+/// What the plate lost since it weighed `before`, against `want`.
+fn lost(s: &Session, before: f64, want: f64, what: &str) {
+    let took = before - exact_volume(s);
+    assert!((took - want).abs() < 1e-5 * want, "{what}: took {took}, not {want}");
+}
+
+/// #41520: a hole drilled along the sheet takes its whole width of it at a rim it meets at a
+/// slant, as in a plain plate: a slanted flat end takes as much on one side of the axis as it
+/// leaves on the other, so the hole is π r² times the length of its axis in the plate. The sheet
+/// kept a wedge at the rim. Through all at 45° the axis comes out at y = 50, 24 √2 along, and at
+/// 30° there too, 48 along: slanted rims at both ends.
+#[test]
+fn a_hole_along_the_sheet_takes_its_whole_width_at_a_slanted_rim() {
+    let through = 24.0 * SQRT_2;
+    for (degrees, diameter, depth, length) in [
+        (0.0, 4.0, Some(18.0), 18.0),
+        (15.0, 4.0, Some(18.0), 18.0),
+        (30.0, 4.0, Some(18.0), 18.0),
+        (45.0, 4.0, Some(18.0), 18.0),
+        (-45.0, 4.0, Some(18.0), 18.0),
+        (60.0, 4.0, Some(18.0), 18.0),
+        (45.0, 6.0, Some(18.0), 18.0),
+        (45.0, 2.0, Some(18.0), 18.0),
+        (45.0, 4.0, None, through),
+        (30.0, 4.0, None, 48.0),
+    ] {
+        let mut s = plate_70_by_50();
+        hole_along(&mut s, degrees, diameter, depth);
+        let r = diameter / 2.0;
+        lost(&s, 28000.0, PI * r * r * length, &format!("{degrees}°, {diameter} wide, {depth:?} deep"));
+        assert_eq!(s.model.state().surface_sheets[0].bores.len(), 1, "kept as a bore of the sheet");
+    }
+}
+
+/// A hole square to the rim is the bore it always was: from the rim, a hundredth of the thickness
+/// before it, to its floor 18 deep, 18.08 long.
+#[test]
+fn a_hole_square_to_the_rim_is_the_bore_it_was() {
+    let mut s = plate_70_by_50();
+    hole_along(&mut s, 0.0, 4.0, Some(18.0));
+    let st = s.model.state();
+    let [bore] = st.surface_sheets[0].bores.as_slice() else { panic!("one bore") };
+    assert!((bore.height - 18.08).abs() < 1e-12 && (bore.radius - 2.0).abs() < 1e-12, "{bore:?}");
+}
+
+/// The hole at 45° comes out of the rim y = 50 at 24 √2 = 33.941 along its axis, and at `v` to one
+/// side of it `v` sooner. Drilled 33 or 35 deep it ends within that slant, its axis still inside
+/// the plate or out of it: it leaves what lies past its floor. With `c` = 33.941 less the depth,
+/// that is π r² times the depth, less the integral of (v − c) over the drill's disc where v > c:
+/// 2/3 (r² − c²)^(3/2) − c (r² acos(c / r) − c √(r² − c²)).
+#[test]
+fn a_hole_that_ends_within_the_slant_of_a_rim_leaves_what_lies_past_its_floor() {
+    for depth in [33.0, 35.0] {
+        let mut s = plate_70_by_50();
+        hole_along(&mut s, 45.0, 4.0, Some(depth));
+        let (r, c) = (2.0f64, 24.0 * SQRT_2 - depth);
+        let half = (r * r - c * c).sqrt();
+        let air = 2.0 / 3.0 * half * half * half - c * (r * r * (c / r).det_acos() - c * half);
+        lost(&s, 28000.0, PI * r * r * depth - air, &format!("{depth} deep"));
+    }
+}
+
+/// A plate with a notch 10 wide, x 30 to 40, down to y = 10: a hole at 15° through all crosses it,
+/// in at x = 0 and out at x = 70, each rim and both sides of the notch at a slant. Its axis runs
+/// 60 / cos 15° in the metal.
+#[test]
+fn a_hole_along_the_sheet_across_a_notch_takes_both_sides_of_it() {
+    let mut s = thick_plate(&json!([[0, 0], [70, 0], [70, 50], [40, 50], [40, 10], [30, 10], [30, 50], [0, 50]]));
+    let before = 28000.0 - 10.0 * 40.0 * 8.0;
+    hole_along(&mut s, 15.0, 4.0, None);
+    lost(&s, before, PI * 4.0 * 60.0 / 15f64.to_radians().det_cos(), "across the notch");
+}
+
+/// A plate that ends in a half round of radius 25 about (50, 25), and a hole through it along y = 40,
+/// 15 off the round's middle: a side `v` off its axis is 50 + √(25² − (15 + v)²) long, its slice of
+/// the drill 2 √(4 − v²) high. With v = 2 sin θ the volume is the integral of 8 cos² θ times that
+/// length over θ = −π/2 to π/2.
+#[test]
+fn a_hole_along_the_sheet_out_of_a_round_rim_takes_its_whole_width() {
+    let mut s = session();
+    rule(&mut s, "R", 8.0, 0.4, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[50, 50], [0, 50], [0, 0], [50, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [50, 0], "end": [50, 50], "through": [75, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    let before = (2500.0 + PI * 625.0 / 2.0) * 8.0;
+    run(&mut s, "solid.hole", json!({"position": [0, 40, 4], "direction": [1, 0, 0], "diameter": 4}));
+    let slice = |turn: f64| {
+        let (v, c) = (2.0 * turn.det_sin(), turn.det_cos());
+        8.0 * c * c * (50.0 + (625.0 - (15.0 + v) * (15.0 + v)).sqrt())
+    };
+    lost(&s, before, simpson(slice, -PI / 2.0, PI / 2.0, 400), "out of the round rim");
+}
+
+/// A drill whose axis runs 1 beside the rim y = 50 cuts a groove into it: the segment of its disc
+/// more than 1 off its middle, r² acos(1/2) − √3 = 4 π / 3 − √3, over the plate's 70. It starts 5
+/// before the plate, where it is placed.
+#[test]
+fn a_hole_whose_axis_runs_beside_the_rim_cuts_a_groove() {
+    let mut s = plate_70_by_50();
+    run(&mut s, "solid.hole", json!({"position": [-5, 51, 4], "direction": [1, 0, 0], "diameter": 4, "depth": 90, "from_position": true}));
+    lost(&s, 28000.0, (4.0 * PI / 3.0 - 3f64.sqrt()) * 70.0, "the groove");
+}
+
+/// The hole stays as it was drilled when the sheet is bent, unfolded and folded again: a flange on
+/// the rim across the plate, and one put on the very rim the hole slants out of, its bend outside
+/// it, which keeps all its metal. π 4 · 18 less than the same sheet with no hole.
+#[test]
+fn a_hole_along_the_sheet_leaves_a_bend_put_on_its_slanted_rim_whole() {
+    let want = PI * 4.0 * 18.0;
+    for edge in [[70, 25, 8], [0, 40, 8]] {
+        let bent = |hole: bool| {
+            let mut s = plate_70_by_50();
+            if hole {
+                hole_along(&mut s, 45.0, 4.0, Some(18.0));
+            }
+            run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [edge], "height": 25, "position": "outside"}));
+            s
+        };
+        let (mut whole, mut drilled) = (bent(false), bent(true));
+        lost(&drilled, exact_volume(&whole), want, &format!("folded, {edge:?}"));
+        for s in [&mut whole, &mut drilled] {
+            run(s, "sheet.unfold", json!({}));
+        }
+        lost(&drilled, exact_volume(&whole), want, &format!("unfolded, {edge:?}"));
+        for s in [&mut whole, &mut drilled] {
+            run(s, "sheet.refold", json!({}));
+        }
+        lost(&drilled, exact_volume(&whole), want, &format!("refolded, {edge:?}"));
+    }
+}
+
+/// The same on a 4 mm sheet with a blind hole at 60° to the rim, the flange bent to either side of
+/// the sheet: the hole takes its own cylinder, π 0.605² · 15.51, and nothing of the bend.
+#[test]
+fn a_slanted_blind_hole_leaves_a_bend_to_either_side_whole() {
+    for flip in [false, true] {
+        let bent = |hole: bool| {
+            let mut s = session();
+            rule(&mut s, "R", 4.0, 0.4, 2.0, 0.5);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [62.72, 0], [62.72, 58.42], [0, 58.42]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+            if hole {
+                let direction = [-0.5, 3f64.sqrt() / 2.0, 0.0];
+                run(&mut s, "solid.hole", json!({"position": [31.67, 0, 2], "direction": direction, "diameter": 1.21, "depth": 15.51}));
+            }
+            run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 0, 4]], "height": 25, "position": "outside", "flip": flip}));
+            s
+        };
+        let whole = exact_volume(&bent(false));
+        lost(&bent(true), whole, PI * 0.605 * 0.605 * 15.51, &format!("flip {flip}"));
+    }
+}
+
+/// `sheet-hole-along-slanted-rim-0.73.0.sc` was saved by the released SolidCraft 0.73.0
+/// (`solidcraft-cli run --save`): the 70 x 50 x 8 plate with the hole at 45°, 4 wide and 18 deep.
+/// That release left a wedge of 4.843 mm³ at the rim. It opens as saved, the rebuild says that the
+/// plate came out differently, and Undo shows the whole hole, π 4 · 18.
+#[test]
+fn a_hole_along_the_sheet_saved_by_0_73_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-hole-along-slanted-rim-0.73.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = 28000.0 - exact_volume(&opened);
+    assert!((saved - 221.3512).abs() < 1e-3, "opened as saved: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    run(&mut opened, "edit.undo", json!({}));
+    lost(&opened, 28000.0, PI * 4.0 * 18.0, "rebuilt");
+}
+
 /// Issue #23743's part: a 1.6 mm rule (R 1, K 0.48), a 100 x 80 plate, a 60 mm wall on its x = 100
 /// edge and an 8 mm lip on the wall's top; two 15 x 5 slots 10 mm up, cut symmetric 300 mm from a
 /// plane through the origin square to the X axis but for a tilt, through the wall. Tilted by
