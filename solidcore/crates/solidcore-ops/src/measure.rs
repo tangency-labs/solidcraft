@@ -2087,7 +2087,9 @@ impl Body {
     }
 
     /// The tolerance of the edge or vertex of this body that `p` is on, as [`locate_points`] places
-    /// it; `None` where it is on no edge or vertex.
+    /// it, or for a point on a face the largest of its edges' that reaches as far as `p`; `None`
+    /// where it is within the tolerance of no edge or vertex. (A loose edge can run past the true
+    /// one, and the face with it: the points between the two are on the face.)
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite; the kernel's status.
@@ -2100,6 +2102,21 @@ impl Body {
             Ok(match at.object() {
                 Some(EntityRef::Edge(e)) => Some(edge::tolerance(b, e)?),
                 Some(EntityRef::Vertex(v)) => Some(vertex::tolerance(b, v)?),
+                Some(EntityRef::Face(f)) => {
+                    let mut reaches: Option<f64> = None;
+                    for e in face_p4::edges(b, f, None, false, None)? {
+                        let tolerance = edge::tolerance(b, e)?;
+                        match solidcore::query::edge::closest_point(k, b, e, p) {
+                            Ok(Some(near)) if near.distance <= tolerance => {
+                                reaches = Some(reaches.map_or(tolerance, |r| r.max(tolerance)));
+                            }
+                            Err(e) if e.is_cancelled() => return Err(e),
+                            // (an edge that is a point, or not solved for, shows nothing)
+                            _ => {}
+                        }
+                    }
+                    reaches
+                }
                 _ => None,
             })
         })
