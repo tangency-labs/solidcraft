@@ -7530,6 +7530,13 @@ fn stitch_sheet_to_offset(
 /// their normals for a `distance` above zero. With them, the spaces inside the wall at a corner
 /// ([`corner_spaces_within`]).
 ///
+/// Where two faces' walls overlap (a free end of the sheet inside another face's wall,
+/// solidcraft#43609), the space inside both is a region of its own, and the wall is the walls
+/// joined: as by winding numbers [Chen and McMains, polygon offsetting by computing winding
+/// numbers, 2005], a point inside two walls has number 2 and is kept. Every face of the shell
+/// bounds the wall on one side at least, so a region with a face whose other side is outside is
+/// inside the wall ([`inside_overlapping_walls`]): there the caps of both walls coincide.
+///
 /// `None` where that side of a face is open, or is another face's far side: the pieces don't close
 /// a wall on the sheet then. Also where they close any other space, as a pit's walls that meet over
 /// a hollow do: whether that is wall is not known here.
@@ -7567,8 +7574,49 @@ fn spaces_the_sheet_grows_into(
     if !closed || !wall.is_disjoint(&beyond) {
         return Ok(None);
     }
+    wall.extend(inside_overlapping_walls(shell, &wall, &beyond)?);
     let within = corner_spaces_within(shell, sheet_faces, &wall)?;
     Ok(within.map(|within| wall.into_iter().chain(within).collect()))
+}
+
+/// The regions of a thickened sheet's stitched `shell` where two walls overlap (solidcraft#43609):
+/// those that are neither `wall` nor `beyond` the sheet and have a face whose other side is the
+/// infinite region. Each face of the shell is a piece of a wall's boundary, with the wall on one
+/// side of it at least; outside on one side, it has the wall on the other.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn inside_overlapping_walls(
+    shell: &Brep,
+    wall: &BTreeSet<RegionId>,
+    beyond: &BTreeSet<RegionId>,
+) -> Result<BTreeSet<RegionId>> {
+    let mut inside = BTreeSet::new();
+    let Some(outside) = shell.infinite_region() else {
+        return Ok(inside);
+    };
+    for f in bp1::faces(shell, None)? {
+        let (Some(one), Some(other)) = crate::topology::face::p2::faceuses(shell, f)? else {
+            continue;
+        };
+        let sides = [
+            region_of_faceuse(shell, one)?,
+            region_of_faceuse(shell, other)?,
+        ];
+        for [here, behind] in [sides, [sides[1], sides[0]]] {
+            if let (Some(here), Some(behind)) = (here, behind) {
+                if behind == outside
+                    && here != outside
+                    && !wall.contains(&here)
+                    && !beyond.contains(&here)
+                {
+                    inside.insert(here);
+                }
+            }
+        }
+    }
+    Ok(inside)
 }
 
 /// The regions of a thickened sheet's stitched `shell` that lie inside its `wall` at a corner of
