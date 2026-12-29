@@ -3371,8 +3371,13 @@ mod tests {
     /// A 100 x 100 x 30 mm block lofted through three outlines whose sides bulge, `pieces` splines
     /// to a side.
     fn lofted_block(pieces: usize) -> Session {
+        bulging_block([10.0, 16.0], pieces)
+    }
+
+    /// [`lofted_block`] with sides that bulge by `ends` at the two ends and by `middle` between them.
+    fn bulging_block([ends, middle]: [f64; 2], pieces: usize) -> Session {
         let mut s = Session::default();
-        for (k, (z, bulge)) in [(0.0, 10.0), (15.0, 16.0), (30.0, 10.0)].into_iter().enumerate() {
+        for (k, (z, bulge)) in [(0.0, ends), (15.0, middle), (30.0, ends)].into_iter().enumerate() {
             s.execute("sketch.create", &json!({"plane": "XY", "offset": z, "name": format!("S{k}")})).unwrap();
             for side in 0..4 {
                 // `t` runs along the side, from one corner of the square to the next.
@@ -3481,21 +3486,20 @@ mod tests {
     /// may be asked, so a small one is not left incomplete while most of the work is unused; a
     /// body of flat faces takes no more than it needs (#36377).
     ///
-    /// Test change: how many points the lofted block is drawn with is the kernel's own. scx draws 1,912, four too
-    /// many for the whole second time at 262 a point and ray within the analysis's 1,000,000: its share is the
-    /// whole of that then, which is still a second time for all but four in a thousand.
+    /// Test change: the curved block bulges by 8 and 13 mm, not 10 and 16. How many points a body is drawn with
+    /// is the kernel's own; scx draws main's block with 1,912, four too many for twice the work of its 262 a
+    /// point (6 faces and the ray's 256) to stay within the analysis's 1,000,000, as the test needs.
     #[test]
     fn a_body_with_curved_sides_has_work_for_two_rays_a_point() {
         let mut flat = Session::default();
         boxed(&mut flat, 20.0);
-        for (s, queries) in [(flat, 1), (lofted_block(1), 2)] {
+        for (s, queries) in [(flat, 1), (bulging_block([8.0, 13.0], 1), 2)] {
             let st = s.world_state().unwrap();
             let b = &st.bodies[0];
             let one = b.mesh().positions.len() * (b.body.face_count() + super::THICKNESS_RAY_COST);
-            let want = (queries * one).min(THICKNESS_FACE_TESTS);
-            assert!(want as f64 > 0.99 * (queries * one) as f64, "{one}");
+            assert!(queries * one < THICKNESS_FACE_TESTS, "{one}");
             let shares = super::thickness_shares(&[b], crate::ThicknessMethod::Ray, 0.0);
-            assert_eq!(shares.iter().map(|s| s.face_tests).collect::<Vec<_>>(), [want]);
+            assert_eq!(shares.iter().map(|s| s.face_tests).collect::<Vec<_>>(), [queries * one]);
         }
     }
 

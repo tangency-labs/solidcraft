@@ -12365,10 +12365,11 @@ Shape { geometry Box { size 2 2 2 } }",
     /// `doc.open` wait for that one too (#41498). The healed part measures 8707 mm3 (#38276, whose
     /// test works it out).
     ///
-    /// Test change (decision 11): solidcore's check failed this part and healed it. scx takes the wall's gaps as
-    /// the part's accuracy when it reads the file, so its check has nothing to heal, here or in any of the STEP
-    /// files among the tests. The ended check says so; the file is still read again and its second check waited
-    /// for, and the part measures the same 8707 mm3.
+    /// Test change (decision 11): the file states an accuracy of 1e-6 mm (its `distance_accuracy_value`), and its
+    /// wavy wall lies up to 1.24e-3 mm off the curve its edges follow. solidcore's check failed the part for that
+    /// and healed it. By decision 11 such a gap is read as the edge's own accuracy, so the part is sound as read and
+    /// the check has nothing to heal. The file is still read again and its second check waited for, and the part
+    /// measures the same 8707 mm3.
     #[test]
     fn an_import_read_again_as_its_healed_parts_are_taken_is_not_left_being_checked() {
         let step = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");

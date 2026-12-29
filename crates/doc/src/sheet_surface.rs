@@ -1272,15 +1272,13 @@ fn on_grid(r: &Region2) -> Region2 {
     Region2 { outer: lp(&r.outer), holes: r.holes.iter().map(lp).collect() }
 }
 
-/// A cut on the grid ([`on_grid`]), without the lines and arcs shorter than the grid can tell: an
-/// outline read from a solid may have one where two faces' crossings end a hair apart, on the grid it
-/// has no length, and the planar booleans take none such. The segments beside it meet at the one grid
-/// point both its ends come to. A cut carries no sources, so nothing counts its segments.
+/// A cut on the grid ([`on_grid`]), without the lines whose two ends come to one grid point: an outline
+/// read from a solid may have one where two faces' crossings end a hair apart, and the planar booleans take
+/// no line without a length. The segments beside it meet at that same point, so the outline stays closed; a
+/// line one step of the grid long stays. A cut carries no sources, so nothing counts its segments.
 fn cut_on_grid(r: &Region2) -> Region2 {
-    let lp = |l: Loop2| {
-        let short = |s: &Seg2| s.is_line_or_arc() && s.length() < ON_GRID;
-        if l.segs.iter().all(|s| short(s)) { l } else { Loop2 { segs: l.segs.into_iter().filter(|s| !short(s)).collect() } }
-    };
+    let gone = |s: &Seg2| matches!(*s, Seg2::Line { a, b } if a == b);
+    let lp = |l: Loop2| if l.segs.iter().all(gone) { l } else { Loop2 { segs: l.segs.into_iter().filter(|s| !gone(s)).collect() } };
     let r = on_grid(r);
     Region2 { outer: lp(r.outer), holes: r.holes.into_iter().map(lp).collect() }
 }
@@ -1294,16 +1292,24 @@ fn stage<T>(what: &str, r: Result<T>) -> Result<T> {
 mod tests {
     use super::*;
 
-    /// A 4 x 3 cut whose outline has a line of 0.3 nm at one corner, as read from a solid: on the grid it
-    /// is the four sides, and joined with another cut it keeps its place.
+    /// A 4 x 3 cut whose outline has a line of 0.3 nm at one corner, as read from a solid: on the grid it is the
+    /// four sides, each ending where the next begins, wherever in the outline the short line comes. A line one
+    /// step of the grid long stays.
     #[test]
-    fn a_cut_loses_a_line_shorter_than_the_grid() {
-        let at = [(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (4.0 - 3e-10, 3.0), (0.0, 3.0)].map(|(x, y)| Vec2::new(x, y));
-        let segs = (0..5).map(|i| Seg2::Line { a: at[i], b: at[(i + 1) % 5] }).collect();
-        let cut = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
-        let sides = cut_on_grid(&cut).outer.segs;
-        assert_eq!(sides.len(), 4, "{sides:?}");
-        assert!(sides.iter().all(|s| s.length() > 2.9) && (0..4).all(|i| sides[i].end() == sides[(i + 1) % 4].start()), "{sides:?}");
+    fn a_cut_loses_a_line_without_a_length_on_the_grid_and_stays_closed() {
+        let sides = |short: f64, first: usize| {
+            let at = [(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (4.0 - short, 3.0), (0.0, 3.0)].map(|(x, y)| Vec2::new(x, y));
+            let segs = (0..5).map(|i| Seg2::Line { a: at[(first + i) % 5], b: at[(first + i + 1) % 5] }).collect();
+            cut_on_grid(&Region2 { outer: Loop2 { segs }, holes: Vec::new() }).outer.segs
+        };
+        // The short line runs from the third corner: first in the outline, last, and between two others.
+        for first in 0..5 {
+            for (short, left) in [(3e-10, 4), (1e-9, 5)] {
+                let s = sides(short, first);
+                assert_eq!(s.len(), left, "from {first}, {short}: {s:?}");
+                assert!((0..left).all(|i| s[i].end() == s[(i + 1) % left].start()), "from {first}, {short}: {s:?}");
+            }
+        }
     }
 
     fn rect_loop(x0: f64, y0: f64, x1: f64, y1: f64) -> Loop2 {
