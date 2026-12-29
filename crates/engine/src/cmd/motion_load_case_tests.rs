@@ -158,7 +158,7 @@ fn the_faces_a_joint_origin_names_are_listed() {
     let faces = faces_of(&origin, "near");
     assert_eq!(faces.len(), 1);
     assert_eq!((faces[0].side.as_str(), faces[0].occurrence, faces[0].face.as_str(), faces[0].role.as_str()), ("near", 7, "Face 3", "face"));
-    let hole = JointOrigin::new(8, Snap::CircleCenter { pick: Vec3::ZERO, face: face("Hole 1"), end: face("Face 9"), x: None });
+    let hole = JointOrigin::new(8, Snap::CircleCenter { pick: Vec3::ZERO, face: face("Hole 1"), end: face("Face 9"), past_chamfer: false, x: None });
     let faces = faces_of(&hole, "far");
     assert_eq!(faces.iter().map(|f| (f.face.as_str(), f.role.as_str())).collect::<Vec<_>>(), [("Hole 1", "face"), ("Face 9", "end")]);
     let edge = JointOrigin::new(9, Snap::Edge { pick: Vec3::ZERO, edge: face("Edge 2"), face: face("Face 4"), corner: None, axis: None });

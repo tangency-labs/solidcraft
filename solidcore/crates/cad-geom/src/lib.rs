@@ -79,6 +79,7 @@ pub mod junction;
 pub mod label_place;
 pub mod lay_against;
 pub mod lean_geom;
+pub mod least;
 pub mod least_width;
 pub mod line_pair;
 pub mod loop_close;
@@ -150,6 +151,7 @@ pub mod values;
 pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
+pub mod view_part;
 
 #[cfg(test)]
 mod plate_layout_tests;
