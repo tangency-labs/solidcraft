@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_color::{AnalysisColors, KernelKindColors};
-use solidcraft_geom::Aabb3;
+use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_sketch::{CurveKind, Sketch};
 use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
 
@@ -38,6 +38,88 @@ impl GridDrawContext {
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
 use crate::{EngineError, Result, SectionPlane, Sel, Session};
+
+/// One temporary Compare Bodies result, in world placement. The source meshes are the
+/// surfaces sampled by the command. No display colours are stored in the design.
+#[derive(Debug)]
+pub struct CompareReview {
+    pub report: crate::schema::compare::Comparison,
+    pub a: Arc<Mesh>,
+    pub b: Arc<Mesh>,
+    /// One display per listed region in the same order as `report.regions`.
+    pub regions: Vec<CompareRegion>,
+}
+
+/// Geometry for drawing one region. A face highlight can cover more than the change.
+#[derive(Debug)]
+pub struct CompareRegion {
+    pub meshes: Vec<Arc<Mesh>>,
+    /// True only when the display holds every piece of the measured Boolean cut.
+    /// Otherwise these are highlights of the affected source faces.
+    pub exact: bool,
+}
+
+impl CompareRegion {
+    pub(crate) fn for_display(
+        pieces: &[solidcraft_kernel::Body],
+        chord: f64,
+        sources: [&Mesh; 2],
+        highlights: impl FnOnce() -> Vec<(usize, u32)>,
+        cancelled: fn() -> bool,
+    ) -> Self {
+        let tolerance = solidcraft_kernel::MeshTolerance::chord(chord);
+        let display = |body: &solidcraft_kernel::Body| {
+            if cancelled() {
+                return None;
+            }
+            let mesh = body.mesh(&tolerance).ok()?;
+            (mesh.triangle_count() > 0 && mesh.faces_with_triangles() == body.face_count()).then(|| Arc::new(mesh))
+        };
+        if !pieces.is_empty()
+            && let Some(meshes) = pieces.iter().map(display).collect::<Option<Vec<_>>>()
+        {
+            return Self { meshes, exact: true };
+        }
+
+        // A missing piece or an incomplete tessellation must never look like the entire cut.
+        // Use the command's face highlights instead, without keeping whole copies of the bodies.
+        let faces = highlights();
+        let meshes = sources
+            .into_iter()
+            .enumerate()
+            .filter_map(|(side, source)| {
+                let selected: std::collections::HashSet<_> = faces.iter().filter_map(|&(i, f)| (side == i).then_some(f)).collect();
+                if selected.is_empty() {
+                    return None;
+                }
+                let mut patch = Mesh::default();
+                let mut vertices = std::collections::HashMap::new();
+                for (i, (triangle, &face)) in source.triangle_indices().iter().zip(&source.tri_face).enumerate() {
+                    if i.is_multiple_of(4096) && cancelled() {
+                        return None;
+                    }
+                    if !selected.contains(&face) {
+                        continue;
+                    }
+                    let mut corners = *triangle;
+                    for id in &mut corners {
+                        let position = source.positions.get(*id as usize)?;
+                        let normal = source.normals.get(*id as usize)?;
+                        let next = u32::try_from(patch.positions.len()).ok()?;
+                        *id = *vertices.entry(*id).or_insert_with(|| {
+                            patch.positions.push(*position);
+                            patch.normals.push(*normal);
+                            next
+                        });
+                    }
+                    patch.push_triangle(corners, face);
+                }
+                (patch.triangle_count() > 0).then(|| Arc::new(patch))
+            })
+            .collect();
+        Self { meshes, exact: false }
+    }
+}
 
 /// The automatic build plate for the visible model in one build direction.
 pub(crate) struct OverhangPlate {

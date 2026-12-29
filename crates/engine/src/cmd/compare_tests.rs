@@ -352,7 +352,7 @@ fn a_cancelled_cut_says_so_and_the_bodies_cut_again() {
 
     let stop = solidcraft_kernel::Stop::new();
     stop.stop();
-    let r = stop.within(|| super::cut_pieces(a, b, budget));
+    let r = stop.within(|| super::cut_pieces(a, b, budget, false));
     assert!(matches!(r, Err(super::CutFailure::Cancelled)), "{r:?}");
 
     struct Cancelled;
@@ -362,19 +362,19 @@ fn a_cancelled_cut_says_so_and_the_bodies_cut_again() {
         }
         fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
     }
-    let r = solidcraft_kernel::watch::watching(std::sync::Arc::new(Cancelled), || super::cut_pieces(a, b, budget));
+    let r = solidcraft_kernel::watch::watching(std::sync::Arc::new(Cancelled), || super::cut_pieces(a, b, budget, false));
     assert!(matches!(r, Err(super::CutFailure::Cancelled)), "{r:?}");
 
-    let r = super::cut_pieces(a, b, super::CutLimits { checks: 1, ..budget });
+    let r = super::cut_pieces(a, b, super::CutLimits { checks: 1, ..budget }, false);
     assert!(matches!(r, Err(super::CutFailure::OverBudget(1))), "{r:?}");
 
     if cfg!(not(target_arch = "wasm32")) {
-        let r = super::cut_pieces(a, b, super::CutLimits { time: Duration::ZERO, ..budget });
+        let r = super::cut_pieces(a, b, super::CutLimits { time: Duration::ZERO, ..budget }, false);
         assert!(matches!(r, Err(super::CutFailure::OverTime(t)) if t.is_zero()), "{r:?}");
     }
 
-    let pieces = match super::cut_pieces(a, b, budget) {
-        Ok(p) => p,
+    let pieces = match super::cut_pieces(a, b, budget, false) {
+        Ok(p) => p.measures,
         Err(e) => panic!("{e:?}"),
     };
     let volume: f64 = pieces.iter().map(|p| p.volume).sum();
@@ -522,7 +522,7 @@ fn a_cancelled_cut_does_not_fall_back_to_sampled() {
     assert_eq!(c.regions.len(), 2, "{:?}", c.regions);
     let stop = solidcraft_kernel::Stop::new();
     stop.stop();
-    let (measures, notes) = stop.within(|| super::exact_regions(&a.body, &b.body, &c, c.spacing.max(0.01)));
+    let (measures, notes) = stop.within(|| super::exact_regions(&a.body, &b.body, &c, c.spacing.max(0.01), None));
     assert_eq!(measures.len(), 2);
     assert!(measures.iter().all(|m| matches!(m, super::RegionMeasure::Unmeasured)), "{measures:?}");
     assert_eq!(notes.iter().filter(|n| n.contains("was cancelled: its regions' volumes are not measured")).count(), 2, "{notes:?}");
@@ -595,4 +595,67 @@ fn inspect_compare_stops_when_cancelled() {
     stop.stop();
     let err = stop.within(|| s.execute("inspect.compare", &json!({"a": "Before", "b": "After"}))).unwrap_err();
     assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
+}
+
+#[test]
+fn review_draws_the_two_moved_hole_cuts_and_keeps_the_design_untouched() {
+    use crate::schema::compare::{CompareSide, MeasuredBy};
+
+    let mut s = Session::default();
+    for (name, x) in [("Before", -5), ("After", 5)] {
+        run(&mut s, "solid.box", json!({"length":40, "width":20, "height":5, "corner":[-20,-10,0], "operation":"new", "body_name":name}));
+        run(&mut s, "solid.cylinder", json!({"diameter":6, "height":7, "base":[x,0,-1], "operation":"cut", "targets":[name]}));
+    }
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    for (a, b, removed_x) in [("Before", "After", 5.0), ("After", "Before", -5.0)] {
+        let review = s.compare_review(a, b, 0.01).unwrap();
+        let report = &review.report;
+        assert_eq!(report.regions.len(), 2);
+        assert_eq!(review.regions.len(), report.regions.len());
+        assert_eq!(review.a.triangle_count(), report.sampling.triangles_a);
+        assert_eq!(review.b.triangle_count(), report.sampling.triangles_b);
+        assert!(report.difference.volume_mm3.unwrap().abs() < 1e-6);
+        // The holes do not overlap. The original alone holds a cylinder at the new
+        // hole, and the revision alone one at the old hole. Each is π × 3² × 5 mm³.
+        assert_eq!((report.only_in_a.regions, report.only_in_b.regions), (1, 1));
+        for (region, display) in report.regions.iter().zip(&review.regions) {
+            assert!(matches!(region.measured_by, MeasuredBy::Boolean));
+            assert!(close(region.volume_mm3.unwrap(), 45.0 * std::f64::consts::PI, 1e-6));
+            let x = match region.side {
+                CompareSide::OnlyInA => removed_x,
+                CompareSide::OnlyInB => -removed_x,
+            };
+            assert!(close(region.center.unwrap()[0], x, 1e-6));
+            assert!(display.exact);
+            assert_eq!(display.meshes.len(), 1);
+            let cut = &display.meshes[0];
+            assert!(cut.triangle_count() > 0);
+            assert!(cut.positions.iter().all(|p| (p.x - x).abs() <= 3.0 + 1e-6));
+        }
+    }
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
+    assert_eq!(s.undo.len(), undo);
+}
+
+#[test]
+fn review_distinguishes_highlighted_faces_from_cut_solids() {
+    let mut s = two_boxes();
+    run(&mut s, "solid.box", json!({"length":10,"width":8,"height":0.5,"corner":[10,10,9.5],"operation":"cut","targets":["A (2)"]}));
+    let review = super::with_cut_failures([Some("test"), None], || s.compare_review("A", "A (2)", 0.01)).unwrap();
+    assert!(matches!(review.report.regions[0].measured_by, crate::schema::compare::MeasuredBy::Sampled));
+    let display = &review.regions[0];
+    assert!(!display.exact);
+    assert!(display.meshes.iter().any(|m| m.triangle_count() > 0));
+    assert!(display.meshes.iter().flat_map(|m| &m.positions).all(|p| p.z >= 9.5));
+}
+
+#[test]
+fn review_checks_tolerance_and_honours_a_stop() {
+    let mut s = two_boxes();
+    for t in [f64::NAN, f64::INFINITY, 0.0, 10.1] {
+        assert!(s.compare_review("A", "A (2)", t).is_err());
+    }
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    assert!(matches!(stop.within(|| s.compare_review("A", "A (2)", 0.01)), Err(crate::EngineError::Cancelled(_))));
 }
