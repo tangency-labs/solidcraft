@@ -112,7 +112,10 @@ pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
         return width.min(row_width * 0.6);
     }
     let t = Tokens::get();
-    let grow = ui.stack().iter().find_map(|node| node.tags().get_downcast::<super::layout::GrowLabel>(super::layout::GROW_LABEL)).copied();
+    let form_node = ui.stack().iter().find(|node| node.tags().contains(FORM));
+    // Only the row's own form grows the card: a nested `scope` card (a reference card) has its own
+    // labels, and publishing those under the outer card's key would change it on every pass.
+    let grow = form_node.and_then(|node| node.tags().get_downcast::<super::layout::GrowLabel>(super::layout::GROW_LABEL)).copied();
     // Decide narrow vs wide once from the card's width before growth so widening a card never
     // shifts its own baseline while wide dialogs keep their 104 pt column.
     let base = base_label_width(grow.map_or(row_width, |grow| grow.base_row_width));
@@ -120,7 +123,7 @@ pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
     // The widest label the form's rows above this one were given room for in this pass; None
     // for its first row of the pass.
     let mut above = None;
-    let widest = match ui.stack().iter().find(|node| node.tags().contains(FORM)).map(|node| node.unique_id) {
+    let widest = match form_node.map(|node| node.unique_id) {
         Some(form) => {
             let key = form.with("label_column");
             let pass = ui.ctx().cumulative_pass_nr();

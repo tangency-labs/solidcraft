@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use quick_xml::events::{BytesRef, BytesStart, Event};
 
-use super::{Error, Result, schema};
+use super::{Error, Result, inspection, schema};
 
 /// Most elements read, looked at or passed over.
 const MAX_ELEMENTS: usize = 20_000_000;
@@ -144,6 +144,7 @@ pub(super) struct Tree {
     nodes: Vec<Node>,
     text: String,
     pub schema: schema::Schema,
+    pub has_evaluations: bool,
     /// How many objects of each type were passed over.
     pub passed: BTreeMap<String, usize>,
     /// Steps taken from one element to another so far, of [`MAX_STEPS`].
@@ -153,6 +154,14 @@ pub(super) struct Tree {
 impl Tree {
     /// Read the XML `text`.
     pub fn read(text: &str) -> Result<Tree> {
+        Self::parse(text, None)
+    }
+
+    pub fn inspections(text: &str) -> Result<Tree> {
+        Self::parse(text, Some(inspection::Binding::default()))
+    }
+
+    fn parse(text: &str, mut inspection: Option<inspection::Binding>) -> Result<Tree> {
         let mut reader = quick_xml::Reader::from_str(text);
         let mut tree = Tree::default();
         // The kept elements that are open, then how many are open inside one passed over.
@@ -206,19 +215,32 @@ impl Tree {
             if open.len() + inside >= MAX_NESTING {
                 return Err(Error::TooDeep(MAX_NESTING));
             }
+            // The inspection view keeps every wrapper and UID, including those outside
+            // the assembly vocabulary. Limit that extra work on large files.
+            if inspection.is_some() && seen > 250_000 {
+                return Err(Error::Inspection("more than 250000 elements in this member".into()));
+            }
+            tree.has_evaluations |= element.local_name().as_ref() == b"EvaluatedCharacteristic";
             if inside > 0 {
                 inside += usize::from(!empty);
                 continue;
             }
             let node = if tree.nodes.is_empty() {
-                tree.schema = schema::of_root(&element, at)?;
+                tree.schema = match &mut inspection {
+                    Some(binding) => binding.root(&element, at)?,
+                    None => schema::of_root(&element, at)?,
+                };
                 Some(tree.push(NONE, "Uos", &element, at)?)
             } else {
                 let Some(parent) = open.last().copied() else {
                     return Err(Error::Syntax { at, why: "there is more after the end of the file's root element".into() });
                 };
                 let name = std::str::from_utf8(element.local_name().into_inner()).unwrap_or_default();
-                match KEPT.binary_search(&name).ok().and_then(|i| KEPT.get(i)) {
+                let kept = match &inspection {
+                    Some(binding) => Some(binding.element(&element, at)?),
+                    None => KEPT.binary_search(&name).ok().and_then(|i| KEPT.get(i)).copied(),
+                };
+                match kept {
                     Some(name) => Some(tree.push(parent, name, &element, at)?),
                     None => {
                         tree.pass_over(&element, name, at)?;
@@ -380,11 +402,15 @@ impl Tree {
         self.children(node).find(|c| self.name(*c) == name)
     }
 
+    pub fn parent(&self, node: usize) -> Option<usize> {
+        self.nodes.get(node).map(|n| n.parent).filter(|p| *p != NONE).map(|p| p as usize)
+    }
+
     /// The nearest element called `name` around `node`.
     pub fn around(&self, node: usize, name: &str) -> Option<usize> {
         let mut at = node;
         while self.step() {
-            at = self.nodes.get(at).map(|n| n.parent).filter(|p| *p != NONE)? as usize;
+            at = self.parent(at)?;
             if self.name(at) == name {
                 return Some(at);
             }
@@ -431,6 +457,13 @@ pub(super) fn count(kinds: &mut BTreeMap<String, usize>, kind: &str) {
 /// Hand each attribute of an element to `take`: `xsi:type` by that name whatever its prefix, with the
 /// prefix of its value left out, another by its name without a prefix.
 pub(super) fn attributes(e: &BytesStart, at: u64, mut take: impl FnMut(&str, &str) -> Result<()>) -> Result<()> {
+    raw_attributes(e, at, |key, value| match key.split_once(':') {
+        Some((_, "type")) => take("xsi:type", value.rsplit(':').next().unwrap_or_default()),
+        _ => take(key, value),
+    })
+}
+
+pub(super) fn raw_attributes(e: &BytesStart, at: u64, mut take: impl FnMut(&str, &str) -> Result<()>) -> Result<()> {
     for (i, attribute) in e.attributes().enumerate() {
         if i >= MAX_ATTRIBUTES {
             return Err(Error::Syntax { at, why: format!("an element has more than {MAX_ATTRIBUTES} attributes") });
@@ -438,10 +471,7 @@ pub(super) fn attributes(e: &BytesStart, at: u64, mut take: impl FnMut(&str, &st
         let attribute = attribute.map_err(|e| Error::Syntax { at, why: e.to_string() })?;
         let key = std::str::from_utf8(attribute.key.into_inner()).unwrap_or_default();
         let value = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0).map_err(|e| broken(&e, at))?;
-        match key.split_once(':') {
-            Some((_, "type")) => take("xsi:type", value.rsplit(':').next().unwrap_or_default())?,
-            _ => take(key, &value)?,
-        }
+        take(key, &value)?;
     }
     Ok(())
 }
