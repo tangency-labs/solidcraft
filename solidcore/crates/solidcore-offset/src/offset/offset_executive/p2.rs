@@ -100,7 +100,7 @@ use crate::heal::stitch::p1::{BorrowedStitchEdits, DefaultStitchCallback, Stitch
 use crate::heal::stitch::p2 as stitch;
 use crate::heal::stitch::p2::MinGapRequest;
 use crate::heal::tolerance_defects::collapse_short_edge_onto_within;
-use crate::kernel::Kernel;
+use crate::kernel::{GapClosing, Kernel};
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
@@ -2306,6 +2306,13 @@ impl OffsetExecutive {
                 // the sheet's faces as copied into the shell (#978, #1599: every wall goes
                 // onto its plane, WR-564)
                 let mut sheet_faces: Vec<FaceId> = Vec::new();
+                // (solidcraft#42394) the offset alone, where `do_extended_offset` left the spaces it
+                // closes for now: open, so no solid
+                let left = if closes_beside_open_faces(&shell)? {
+                    Some(bp3::brep_copy(kernel, &shell)?)
+                } else {
+                    None
+                };
                 {
                     let source: &Brep = original;
                     let original_key_of = notifications.original_key_of;
@@ -2352,48 +2359,36 @@ impl OffsetExecutive {
 
                 // Stitch lamina edges, for 4 progressively larger tolerances (or up
                 // to half the offset distance). SER_DELETE drops the shell.
-                let mut lamina = 1;
-                let mut stitch_tol_3d = tolerance / 10.0;
-                let mut ii = 0;
-                while ii < 4 && lamina > 0 {
-                    kernel.check_cancelled(OP_SHELL)?;
-                    // pBrepShell->StitchFaces(dStitchTol3d): the glues notify the shell's
-                    // own objects, whose attributes the MergeBrep above left in the
-                    // caller's stores, so the stitch runs on those (#1973)
-                    let key_of = notifications.result_key_of;
-                    let curve_ref = notifications.result_curve_ref;
-                    let (records, attributes) =
-                        (&mut *notifications.records, &mut *notifications.attributes);
-                    lamina = crate::geom::context::Context::with_notification_context(
+                let distance = options.offset.distance;
+                let lamina =
+                    stitch_sheet_to_offset(kernel, &mut shell, tolerance, distance, notifications)?;
+                if lamina > 0 {
+                    // (refused as it is: nothing that closes comes here)
+                    take_out_walls_inside(
                         kernel,
-                        |kernel, context| {
-                            let mut env = crate::topology::edge::NotifyEnv {
-                                records,
-                                attributes,
-                                context: Some(context),
-                                key_of,
-                            };
-                            let mut edits = BorrowedStitchEdits {
-                                env: &mut env,
-                                curve_identity: CurveIdentity::Legacy(curve_ref),
-                            };
-                            stitch_faces_with_context(
-                                kernel,
-                                &mut shell,
-                                stitch_tol_3d,
-                                None,
-                                false,
-                                None,
-                                Some(&mut edits),
-                            )
-                        },
-                    )??
-                    .lamina_edges;
-                    stitch_tol_3d *= 10.0;
-                    if stitch_tol_3d > options.offset.distance.abs() / 2.0 {
-                        break;
+                        &mut shell,
+                        &sheet_faces,
+                        [tolerance, distance],
+                        notifications,
+                    )?;
+                }
+                // (solidcraft#42394) with the sheet on, the wall is closed. A wall round a hollow is a
+                // solid here already, so the spaces that were left are looked at either way: one
+                // that is no wall leaves the sheet refused
+                let solid = brep_is_manifold_solid(&shell)?;
+                if left.is_some() || !solid {
+                    let wall = spaces_the_sheet_grows_into(&shell, &sheet_faces, distance)?;
+                    if let (None, Some(open)) = (&wall, left) {
+                        return Ok(open);
                     }
-                    ii += 1;
+                    if let Some(wall) = wall.filter(|_| !solid) {
+                        crate::error::ignored(crate::topology::brep::p5::make_manifold(
+                            kernel,
+                            &mut shell,
+                            Some(&wall),
+                            false,
+                        ))?;
+                    }
                 }
                 // SER_DELETE: an error drops the shell
                 merge_sheet_side_walls(
@@ -2722,6 +2717,7 @@ impl OffsetExecutive {
         // (not upstream, solidcraft#18252) the recesses the move covers, before any reach
         if self.operation() == OffsetOperation::LocalOperation {
             self.find_covered_recesses(kernel, original)?;
+            self.find_left_recesses(kernel, original)?;
         }
         let faces = bp1::faces(original, None)?;
         for id in faces {
@@ -2857,6 +2853,9 @@ impl OffsetExecutive {
                 };
 
             if self.extend_convex_edges() {
+                // (not upstream, solidcraft#39735) an inside edge whose faces' insets part ends
+                // on its rails, which its neighbours are cut at as at a tangent edge's offset
+                self.find_parted_edges(kernel, original, notifications)?;
                 for &edgeuse in &mapped {
                     kernel.check_cancelled(OP_EXTENDED)?;
                     let radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
@@ -2873,14 +2872,17 @@ impl OffsetExecutive {
                     if is_shell_tangent(kernel, original, edgeuse, radial)? {
                         continue;
                     }
-                    if eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        edgeuse,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? {
+                    let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
+                    if self.parted_edges.contains(&edge)
+                        || eu2::is_tangent_sector(
+                            kernel,
+                            original,
+                            edgeuse,
+                            self.tangency_tol_degrees(),
+                            false,
+                            true,
+                        )?
+                    {
                         self.mapped_edge_prefix(
                             kernel,
                             original,
@@ -3073,6 +3075,8 @@ impl OffsetExecutive {
                 }
             }
 
+            // Separate surviving walls before closing gaps or extracting solids.
+            self.remove_empty_attachments(kernel, original, notifications)?;
             // (not upstream) a face of two edges whose offset is empty is taken out, its
             // neighbours' offsets mated across it (the offset eliminates it)
             self.eliminate_empty_lenses(kernel, original, mark_type, &marked, notifications)?;
@@ -3084,6 +3088,7 @@ impl OffsetExecutive {
             self.rebuild_cut_open_steps(kernel, original, notifications)?;
             // (not upstream, solidcraft#18252) the recesses the move covers, closed
             self.rebuild_covered_recesses(kernel, original, notifications)?;
+            self.rebuild_left_recesses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
@@ -3092,6 +3097,11 @@ impl OffsetExecutive {
             // the edges that run past a step wall's corner or a gap segment's end (after
             // WR-531's caps below, in the fork's order)
             self.reconstruct_periodic_boundaries(kernel, original, notifications)?;
+            // (not upstream, solidcraft#40879) the ends of a flat's part that closed to no width
+            let mut offset = present(self.take_offset_brep(), OP_EXTENDED, NO_OFFSET)?;
+            let status = self.squeeze_untrimmed_ends(kernel, original, &mut offset, notifications);
+            self.set_offset_brep(offset);
+            status?;
             let gap_ends = self.close_loop_gaps(kernel, original, notifications)?;
 
             // Not upstream (WR-531; the fork's tangency-labs/smlib@d5dadaa): a vertex where
@@ -3271,6 +3281,13 @@ impl OffsetExecutive {
                 (BTreeMap::new(), BTreeMap::new())
             };
 
+            // (solidcraft#39040) the walls that turn on round their axis, while the relations tell
+            // which faces were made of them
+            let grown = if moved_skin.is_empty() {
+                Vec::new()
+            } else {
+                self.grown_walls(original)?
+            };
             // (not upstream, solidcraft#35926) where the vertices stood before the merge
             let before_merge = match self.offset_brep() {
                 Some(offset) if self.shell_cavity => Some(vertex_balls(offset)?),
@@ -3380,7 +3397,16 @@ impl OffsetExecutive {
             // adapters must still propagate Unported even though native ignores
             // ordinary errors. Do not turn that partial path into empty success.
             let left_out = self.dropped_pieces(kernel, &mut result)?;
-            let manifold_ok = if has_winding {
+            // (not upstream, solidcraft#42394) a sheet's offset is open until the sheet is stitched
+            // to it, so what closes here is only a sliver between the caps of a corner: kept alone
+            // it would cost the offset itself. `shell_brep_as` takes the wall once the sheet is there.
+            let sliver_only = self.create_offset_solid()
+                && self.operation() == OffsetOperation::SolidOffset
+                && !brep_is_manifold_solid(original)?
+                && closes_beside_open_faces(&result)?;
+            let manifold_ok = if sliver_only {
+                false
+            } else if has_winding {
                 // On the breakthrough winding path, propagate every `make_manifold` error
                 // (empty material selection as `NoRegionsToKeepGiven`, or any extraction
                 // failure on a nonempty selection) so region labelling runs only after
@@ -3421,7 +3447,11 @@ impl OffsetExecutive {
                 // (not upstream) the outer skin did not close and was dropped, and the hollows
                 // of the body or its other pieces were kept as the body: refused as the same skin
                 // alone is (not one that closed and lies inside another piece's material now)
-                if !dropped && super::breakthrough::moved_skin_lost(&result, &moved_skin)? {
+                // (solidcraft#39040) nor is a body without a wall that closed on itself
+                if !dropped
+                    && (self.closed_wall_lost(kernel, &grown, &result)?
+                        || super::breakthrough::moved_skin_lost(&result, &moved_skin)?)
+                {
                     let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                     return Err(SolidError::offset(
                         OP_EXTENDED,
@@ -3438,13 +3468,21 @@ impl OffsetExecutive {
             // of a body with a ball's zone in a round: where the round's corner stands on the
             // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
             // the sliver, and the difference gave the body back unhollowed.
+            // (solidcraft#38155) So is an inset with a face of several loops rebuilt beside its
+            // seam, one of whose loops can still cross itself: the one region the merge closed
+            // could then be a sliver outside the body, and the difference gave the body back
+            // unhollowed. Refused, the shell is tried again with the seam turned clear of the
+            // holes (`shell_trying_clearances`). `merge::leaves_doubled_edge` is not asked there:
+            // it reads the merge before `make_manifold` drops the loose pieces, and could refuse a
+            // sound cavity.
             //
             // A pocket the merge did not close leaves its pieces with one region on both sides,
             // and they are dropped: any shell that drops a piece looks behind it.
             let along_walls = self.rebuilt_with_seam
                 || self.outer_loop_cut
                 || self.inset()
-                    && (!self.round_ends.faces.is_empty()
+                    && (self.rebuilt_beside_seam
+                        || !self.round_ends.faces.is_empty()
                         || super::cavity::has_ball_zone(original)?);
             if manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
@@ -3468,7 +3506,9 @@ impl OffsetExecutive {
                 for tried in [Some(behind), Some(under), None] {
                     let look = tried
                         .as_ref()
-                        .map_or(along_walls, |points| !points.is_empty());
+                        // (the pieces dropped can all lie beside a corner, where they show
+                        // nothing, so the walls' own points are tried as well)
+                        .is_none_or(|points| !points.is_empty());
                     lost = lost
                         || look
                             && super::cavity::solid_where_hollow(
@@ -3488,6 +3528,26 @@ impl OffsetExecutive {
                         Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error()
                     );
                 }
+            }
+            // (not upstream, solidcraft#40635) The look above allows for the wall in sharp corners,
+            // where a hollow can be lost too, as between bosses that all but touch. So every shell
+            // is also asked where no wall reaches, however far it runs on.
+            if manifold_ok
+                && self.shell_cavity
+                && self.inset()
+                && self.operation() == OffsetOperation::SolidOffset
+                && brep_is_manifold_solid(original)?
+                && super::cavity::hollow_lost_beside_a_wall(
+                    kernel,
+                    original,
+                    self.shell_faces(),
+                    self.offset_distance().abs(),
+                    self.approximation_tol_3d(),
+                    &result,
+                )?
+            {
+                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
             }
             let _ = self.take_offset_brep();
             Ok(result)
@@ -3973,7 +4033,7 @@ impl OffsetExecutive {
         status
     }
 
-    fn squeeze_collapsed_end_edge_in(
+    pub(super) fn squeeze_collapsed_end_edge_in(
         &mut self,
         kernel: &mut Kernel,
         offset: &mut Brep,
@@ -4155,12 +4215,12 @@ impl OffsetExecutive {
                             None => return Ok(false),
                         },
                     };
-                    let extended = match super::reach::carried_on_by_margin(k, wall, margin, round)
-                    {
-                        Ok(extended) => extended,
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        Err(_) => return Ok(false),
-                    };
+                    let extended =
+                        match super::reach::carried_on_by_margin(k, wall, margin, round, &[]) {
+                            Ok(extended) => extended,
+                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                            Err(_) => return Ok(false),
+                        };
                     let Some(on) = nearest_on(k, &extended, foot)? else {
                         return Ok(false);
                     };
@@ -4835,6 +4895,26 @@ impl OffsetExecutive {
                 }
                 None => {}
             }
+            // Not upstream (solidcraft#33240): nor does the corner of a boss's foot round whose
+            // tube passes its axis, where the caller puts what is left of it back
+            if kernel.foot_corners.mitred() {
+                if let Some(mitred) = super::foot_corner::mitred(
+                    kernel,
+                    original,
+                    id,
+                    self.offset_distance(),
+                    &unmoved,
+                )? {
+                    self.collapsed_faces.push(id);
+                    self.eliminated_strips.insert(id, mitred.rails);
+                    for (floor, upright) in mitred.ends {
+                        self.known_ends.insert(floor, mitred.foot);
+                        self.known_ends.insert(upright, mitred.top);
+                    }
+                    self.mitre_feet.push(mitred.foot);
+                    return Ok(());
+                }
+            }
             if let Some(eliminated) = super::eliminated_strip::rails(
                 kernel,
                 original,
@@ -5417,7 +5497,7 @@ impl OffsetExecutive {
                 // Face-owned surfaces use the caller's result-arena identities.
                 let margin = self.offset_extension_margin(id);
                 let extension = self
-                    .get_create_extended_surface(kernel, key.key.0, surface, margin)?
+                    .extended_offset_face(kernel, key.key.0, id, surface, margin)?
                     .clone();
                 let extension_domain = extension.natural_uv_domain_with_nurb(kernel)?;
                 let extension_trims = if self.has_thread_reach()
@@ -5524,11 +5604,22 @@ impl OffsetExecutive {
                     }
                     None => (&trim_domain, &kept_trims),
                 };
-                let _ = choose_extended_domain(
+                // Keep EFF_ZERO when deciding whether a trim fits the original surface (so a
+                // face with a wider extension still upgrades when a trim strays past the original
+                // domain), while tolerating domain-scaled floating-point ULP rounding
+                // (`extension_domain.scaled_zero()`) before refusing TrimPastExtension (#34865).
+                // Only in an operation run again after a refusal (`Kernel::with_exact_plane_lift`).
+                let extension_tol = if kernel.lifts_exactly_onto_planes() {
+                    crate::geom::tol::ScaledZero::scaled_zero(&extension_domain)
+                } else {
+                    crate::math::EFF_ZERO
+                };
+                let _ = choose_extended_domain_with_extension_tol(
                     trim_domain,
                     &original_domain,
                     &extension_domain,
                     crate::math::EFF_ZERO,
+                    extension_tol,
                     || {
                         let restored = crate::geom::context::Context::with_notification_context(
                             kernel,
@@ -5923,6 +6014,64 @@ pub fn offset_brep_simple(
     original: &mut Brep,
     options: OffsetOptions,
 ) -> Result<Brep> {
+    let mitred = if options.extend_convex_edges {
+        with_foot_corners(kernel, &mut *original, options.distance, &[], |k, b| {
+            offset_brep_plain(k, b, options)
+        })?
+    } else {
+        None
+    };
+    match mitred {
+        Some(made) => Ok(made),
+        None => offset_brep_plain(kernel, original, options),
+    }
+}
+
+/// (not upstream, solidcraft#33240) The inward offset or shell of `original` by `distance`, the
+/// faces `open` left in place, that `make` makes, where a wall thicker than a boss's upright
+/// rounds takes the corners of its foot round past their axes (`foot_corner`): made with those
+/// corners mitred, then with the piece of each that is left put back. `None` where `original` has
+/// no such corner, or that does not go through; the caller then makes it as any other.
+///
+/// # Errors
+///
+/// A cancellation or spent fuel, from any step.
+fn with_foot_corners<B: std::borrow::Borrow<Brep>>(
+    kernel: &mut Kernel,
+    mut original: B,
+    distance: f64,
+    open: &[FaceId],
+    make: impl FnOnce(&mut Kernel, &mut B) -> Result<Brep>,
+) -> Result<Option<Brep>> {
+    // (a part of a body whose own caller puts the corners back)
+    if distance >= 0.0 || kernel.foot_corners.mitred() {
+        return Ok(None);
+    }
+    let arcs = super::foot_corner::foot_arcs(kernel, original.borrow(), -distance, open)?;
+    if arcs.is_empty() {
+        return Ok(None);
+    }
+    kernel.foot_corners.set_mitred(true);
+    let made = make(kernel, &mut original);
+    kernel.foot_corners.set_mitred(false);
+    let Some(made) = super::tube_pinch::or_none(made.map(Some))? else {
+        return Ok(None);
+    };
+    let whole =
+        super::foot_corner::restored(kernel, original.borrow(), &made, &arcs, -distance, open)?;
+    let Some(mut whole) = whole else {
+        return Ok(None);
+    };
+    let grown = update_result_tolerances(kernel, &mut whole);
+    Ok(super::tube_pinch::or_none(grown.map(Some))?.map(|()| whole))
+}
+
+/// [`offset_brep_simple`], every corner of a foot round taken as any other face.
+fn offset_brep_plain(
+    kernel: &mut Kernel,
+    original: &mut Brep,
+    options: OffsetOptions,
+) -> Result<Brep> {
     let saved_key = original.key();
     original.set_key(attributes::original_key(EntityRef::Brep(BrepId::from_index(0))).key);
     let mut records = attributes::simple_records(original);
@@ -5941,6 +6090,45 @@ pub fn offset_brep_simple(
     let result = api_offset_brep_full(kernel, Some(original), options, &mut notifications);
     original.set_key(saved_key);
     result
+}
+
+/// Whether [`offset_brep_simple`] by `distance`, its convex edges extended, leaves out a face of
+/// `original` whose surface has no offset there: a bend moved in by its radius or more. The
+/// sheet it makes no longer shows where that face was, so nothing built from it can bring
+/// the face back.
+///
+/// Reads the face use and the tolerance the offset itself reads; builds and changes nothing.
+///
+/// # Errors
+/// Those of the face-use lookup and the surface's collapse test, and a cancellation.
+pub fn offset_leaves_out_a_face(kernel: &Kernel, original: &Brep, distance: f64) -> Result<bool> {
+    let options = OffsetOptions {
+        distance,
+        extend_convex_edges: true,
+        merge_results: true,
+    };
+    let executive = configured_executive(original, options);
+    for id in bp1::faces(original, None)? {
+        kernel.check_cancelled(OP_OFFSET)?;
+        let faceuse = select_offset_faceuse(
+            original,
+            id,
+            options.extend_convex_edges,
+            executive.inset(),
+            OP_OFFSET,
+        )?;
+        let surface = face::surface(original, id)?
+            .ok_or_else(|| failed(OP_OFFSET, OffsetFailure::FaceHasNoSurface { face: id }))?;
+        let signed = if eu::faceuse_orientation(original, faceuse)? == OrientType::Opposite {
+            -executive.offset_distance()
+        } else {
+            executive.offset_distance()
+        };
+        if surface.offset_collapses(kernel, signed, executive.approximation_tol_3d() / 10.0)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// (not upstream) [`local_operation`](crate::topology::brep::local_operation::local_operation)
@@ -6093,6 +6281,11 @@ pub struct SimpleShell {
 /// cancelled; the last retry's own refusal follows its message, so a reader sees how far the
 /// retry got (#22792).
 ///
+/// (not upstream, solidcraft#43041) A closed shell whose inset the merge left open, and that the
+/// full check refuses, is made again with the seams turned clear too: where a seam's end moves off
+/// the rim of an off-centre reducer, the shell closes over what the merge left there. The first
+/// one stands where the second is refused or fails the check as well.
+///
 /// Where all of these are refused and open faces are pieces of one surface, which the shell
 /// joins (`open_splits`), they are made again with the pieces kept apart: walls whose insets
 /// meet each other before they reach the opening (a block open at a round along its edge) build
@@ -6114,6 +6307,10 @@ pub struct SimpleShell {
 /// ball's zone was taken as only touching it is made again with that face cut
 /// ([`crate::kernel::ZoneCrossings`]), and kept on the same two terms.
 ///
+/// (not upstream, solidcraft#40879) An inward shell refused with a part of a flat's inset left in
+/// that has no width, between an open face and a side that moves up to it, is made again without
+/// that part ([`crate::kernel::ClosedLedges`]), and kept on the same two terms.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6126,6 +6323,63 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.closed_ledges.leave_out(false);
+    if options.offset.extend_convex_edges {
+        let mut seams = SeamReport::default();
+        let mitred =
+            with_foot_corners(kernel, original, options.offset.distance, faces, |k, b| {
+                let made = shell_rounding_parted_edges(k, b, options, faces)?;
+                seams = made.seams;
+                Ok(made.shell)
+            })?;
+        if let Some(shell) = mitred {
+            // (the faces of the result are numbered afresh)
+            seams.not_restored.clear();
+            return Ok(SimpleShell { shell, seams });
+        }
+    }
+    kernel.closed_ledges.leave_out(false);
+    let first = shell_rounding_parted_edges(kernel, original, options, faces);
+    let met = kernel.closed_ledges.leave_out(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.closed_ledges.leave_out(true);
+    let again = shell_rounding_parted_edges(kernel, original, options, faces);
+    kernel.closed_ledges.leave_out(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the flats that close beside an open face
+/// taken as the kernel says: with sharp corners, then with the round along its parted edges.
+fn shell_rounding_parted_edges(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    kernel.parted_edges.set_rounded(false);
+    let first = shell_cutting_zone_ends(kernel, original, options, faces);
+    let met = kernel.parted_edges.set_rounded(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.parted_edges.set_rounded(true);
+    let again = shell_trying_splits(kernel, original, options, faces);
+    kernel.parted_edges.set_rounded(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with a face through the end of a ball's zone
+/// taken as touching it, then cut.
+fn shell_cutting_zone_ends(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.zone_crossings.set_cut(false);
     let first = shell_leaving_short_walls(kernel, original, options, faces);
     let met = kernel.zone_crossings.set_cut(false);
@@ -6249,6 +6503,14 @@ fn shell_trying_splits(
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
     kernel.work_counters.add_shell();
+    if faces.is_empty() && options.create_offset_solid && options.offset.merge_results {
+        if let Some(shell) = super::patch_solid::build(kernel, original, options.offset.distance)? {
+            return Ok(SimpleShell {
+                shell,
+                seams: SeamReport::default(),
+            });
+        }
+    }
     let refused =
         match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Joined) {
             Err(e) if !e.is_cancelled() => e,
@@ -6279,20 +6541,28 @@ fn shell_trying_clearances(
     splits: OpenSplits,
 ) -> Result<SimpleShell> {
     use crate::offset::shell_seams::Clearance;
-    let refused = {
-        let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
-        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
-            // (#24729) An offset face whose trims cannot be implanted refuses the shape this
-            // shell made, not the source: the retries make theirs from the source again.
-            Err(e @ SolidError::FaceTrimsUnavailable { .. }) => {
-                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
-                Failure::new(OP_SHELL, OffsetFailure::Unsound { what })
-                    .caused_by(e)
-                    .into_error()
-            }
-            Err(e) if !e.is_unported_or_cancelled() => e,
-            r => return r,
+    let _ = kernel.open_insets.take();
+    let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
+    let first = shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits);
+    let left_open = kernel.open_insets.take();
+    let refused = match first {
+        // (#24729) An offset face whose trims cannot be implanted refuses the shape this
+        // shell made, not the source: the retries make theirs from the source again.
+        Err(e @ SolidError::FaceTrimsUnavailable { .. }) => {
+            let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+            Failure::new(OP_SHELL, OffsetFailure::Unsound { what })
+                .caused_by(e)
+                .into_error()
         }
+        Err(e) if !e.is_unported_or_cancelled() => e,
+        Ok(made) if left_open && fails_the_check(kernel, original, &made.shell)? => {
+            return match shell_with_rim_clearance(kernel, original, options, faces, splits) {
+                Ok(Ok(again)) if !fails_the_check(kernel, original, &again.shell)? => Ok(again),
+                Err(e) if e.is_cancelled() => Err(e),
+                _ => Ok(made),
+            };
+        }
+        r => return r,
     };
     match shell_with_rim_clearance(kernel, original, options, faces, splits) {
         Ok(Ok(shell)) => Ok(shell),
@@ -6300,6 +6570,26 @@ fn shell_trying_clearances(
         Ok(Err(Some(retry))) => Err(refused.with_retry("with the seams turned clear", retry)),
         _ => Err(refused),
     }
+}
+
+/// Whether the full check finds faults in the shell `made` that `original` does not have. A check
+/// that cannot run finds none.
+///
+/// # Errors
+///
+/// A cancellation of a check; those of copying the bodies.
+fn fails_the_check(kernel: &mut Kernel, original: &Brep, made: &Brep) -> Result<bool> {
+    let mut check = |b: &Brep| -> Result<_> {
+        let mut copy = b.clone_standing_for_self()?;
+        match standing(kernel, &mut copy) {
+            Err(e) if e.is_cancelled() => Err(e),
+            checked => Ok(checked.ok()),
+        }
+    };
+    let Some(found) = check(made)?.filter(|s| s.check.failures().next().is_some()) else {
+        return Ok(false);
+    };
+    Ok(check(original)?.is_none_or(|had| !found.check.failures_beyond(&had.check).is_empty()))
 }
 
 /// Try the cone and cylinder rim clearance first so a shell it can already build keeps
@@ -6660,6 +6950,8 @@ fn shell_cutting_necks(
 /// sharp inward shell of a solid whose offset faces do not merge, a corner needing a tolerance
 /// that reaches another one, is offset again with the narrow gaps in their loops closed too
 /// ([`LoopGaps::PastTolerance`]). Where that does not make a solid, the first refusal stands.
+/// When that is, the kernel says ([`GapClosing`]): a caller with other ways to make the shell has
+/// them come first, as each run is a whole offset.
 ///
 /// # Errors
 ///
@@ -6672,18 +6964,30 @@ fn run_shell_offset(
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
 ) -> Result<Brep> {
-    let refused = match run_shell_offset_closing(
-        kernel,
-        original,
-        options,
-        faces,
-        notifications,
-        splits,
-        LoopGaps::default(),
-    ) {
+    let mut run = |kernel: &mut Kernel, original: &mut Brep, gaps| {
+        run_shell_offset_closing(
+            kernel,
+            original,
+            options,
+            faces,
+            notifications,
+            splits,
+            gaps,
+        )
+    };
+    let sharp_inward = options.offset.distance < 0.0 && options.offset.extend_convex_edges;
+    let closing = kernel.narrow_gaps.closing();
+    if closing == GapClosing::First && sharp_inward && brep_is_manifold_solid(original)? {
+        let made = run(kernel, original, LoopGaps::PastTolerance)?;
+        if brep_is_manifold_solid(&made)? {
+            return Ok(made);
+        }
+        let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+        return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
+    }
+    let refused = match run(kernel, original, LoopGaps::default()) {
         Err(e)
-            if options.offset.distance < 0.0
-                && options.offset.extend_convex_edges
+            if sharp_inward
                 && matches!(
                     e.boolean_failure(),
                     Some(BooleanFailure::MergedVertexReaches { .. })
@@ -6694,15 +6998,11 @@ fn run_shell_offset(
         }
         made => return made,
     };
-    match run_shell_offset_closing(
-        kernel,
-        original,
-        options,
-        faces,
-        notifications,
-        splits,
-        LoopGaps::PastTolerance,
-    ) {
+    if closing == GapClosing::Never {
+        kernel.narrow_gaps.note();
+        return Err(refused);
+    }
+    match run(kernel, original, LoopGaps::PastTolerance) {
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(made),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Err(refused),
@@ -6739,7 +7039,21 @@ fn run_shell_offset_closing(
         {
             return Ok(cavity);
         }
-        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
+        // (not upstream, solidcraft#40880) an open rim that the wall covers: its two outlines pass
+        // each other as they move
+        if let Some(cavity) =
+            super::covered_opening::cavity(kernel, &attributed, faces, options, notifications)?
+        {
+            return Ok(cavity);
+        }
+        // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
+        // cavity is its core's
+        let clipped =
+            match crate::offset::screw_reach::thread_core::rod_core(kernel, &attributed, faces, t)?
+            {
+                Some(core) => Some(core),
+                None => super::consumed::regularize(kernel, &attributed, faces, t)?,
+            };
         let was_clipped = clipped.is_some();
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
@@ -6758,6 +7072,13 @@ fn run_shell_offset_closing(
         let rim_triangles = triangles && !open.is_empty();
         // (a second run is made apart from the caller's stores, which the first one wrote to)
         let again = gaps != LoopGaps::default();
+        // (not upstream, solidcraft#41917) a hole that parts the opening's plane, whose wall
+        // the cavity lost where it came to the wall of the body's side
+        if let Some(cavity) =
+            super::lost_bores::cavity(kernel, &source, &open, options, rim_triangles, gaps)?
+        {
+            return super::isolated::adopt(cavity, notifications);
+        }
         (was_clipped || joined || sharpened || seams || triangles || again).then_some((
             source,
             open,
@@ -7145,6 +7466,275 @@ fn collapse_offset_status<T>(result: Result<T>) -> Result<T> {
     })
 }
 
+/// The stitch of a sheet and its offset, merged into `shell` (cpp:300–325): from a tenth of the
+/// input's `tolerance`, ten times as wide each pass, at most four passes and never past half the
+/// `distance`, while an edge is free. Gives the number of edges left free.
+///
+/// # Errors
+///
+/// Those of the stitch; cancellation.
+fn stitch_sheet_to_offset(
+    kernel: &mut Kernel,
+    shell: &mut Brep,
+    tolerance: f64,
+    distance: f64,
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<u32> {
+    let mut lamina = 1;
+    let mut stitch_tol_3d = tolerance / 10.0;
+    let mut ii = 0;
+    while ii < 4 && lamina > 0 {
+        kernel.check_cancelled(OP_SHELL)?;
+        // pBrepShell->StitchFaces(dStitchTol3d): the glues notify the shell's
+        // own objects, whose attributes the MergeBrep above left in the
+        // caller's stores, so the stitch runs on those (#1973)
+        let key_of = notifications.result_key_of;
+        let curve_ref = notifications.result_curve_ref;
+        let (records, attributes) = (&mut *notifications.records, &mut *notifications.attributes);
+        lamina = crate::geom::context::Context::with_notification_context(
+            kernel,
+            |kernel, context| {
+                let mut env = crate::topology::edge::NotifyEnv {
+                    records,
+                    attributes,
+                    context: Some(context),
+                    key_of,
+                };
+                let mut edits = BorrowedStitchEdits {
+                    env: &mut env,
+                    curve_identity: CurveIdentity::Legacy(curve_ref),
+                };
+                stitch_faces_with_context(
+                    kernel,
+                    shell,
+                    stitch_tol_3d,
+                    None,
+                    false,
+                    None,
+                    Some(&mut edits),
+                )
+            },
+        )??
+        .lamina_edges;
+        stitch_tol_3d *= 10.0;
+        if stitch_tol_3d > distance.abs() / 2.0 {
+            break;
+        }
+        ii += 1;
+    }
+    Ok(lamina)
+}
+
+/// The regions of a thickened sheet's stitched `shell` that are its wall (solidcraft#42394): those
+/// that lie against the sheet's own faces (`sheet_faces`) on the side it is thickened to, along
+/// their normals for a `distance` above zero. With them, the spaces inside the wall at a corner
+/// ([`corner_spaces_within`]).
+///
+/// `None` where that side of a face is open, or is another face's far side: the pieces don't close
+/// a wall on the sheet then. Also where they close any other space, as a pit's walls that meet over
+/// a hollow do: whether that is wall is not known here.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn spaces_the_sheet_grows_into(
+    shell: &Brep,
+    sheet_faces: &[FaceId],
+    distance: f64,
+) -> Result<Option<Vec<RegionId>>> {
+    let (mut wall, mut beyond) = (BTreeSet::new(), BTreeSet::new());
+    for &f in sheet_faces {
+        let (Some(along), Some(against)) = crate::topology::face::p2::faceuses(shell, f)? else {
+            return Ok(None);
+        };
+        let (into, from) = if distance > 0.0 {
+            (along, against)
+        } else {
+            (against, along)
+        };
+        let (Some(into), Some(from)) = (
+            region_of_faceuse(shell, into)?,
+            region_of_faceuse(shell, from)?,
+        ) else {
+            return Ok(None);
+        };
+        wall.insert(into);
+        beyond.insert(from);
+    }
+    let closed = shell
+        .infinite_region()
+        .is_some_and(|outside| !wall.contains(&outside));
+    if !closed || !wall.is_disjoint(&beyond) {
+        return Ok(None);
+    }
+    let within = corner_spaces_within(shell, sheet_faces, &wall)?;
+    Ok(within.map(|within| wall.into_iter().chain(within).collect()))
+}
+
+/// The regions of a thickened sheet's stitched `shell` that lie inside its `wall` at a corner of
+/// the sheet (solidcraft#42394). Where a face of the sheet ends lower than its neighbour, the ends
+/// of the two faces' walls and their offsets enclose a small space over the shared corner.
+///
+/// Such a space has only the wall around it, and touches the sheet at one point, a corner where
+/// faces of the sheet meet; each of its other vertices is the other end of an edge from that corner.
+/// A gap between two walls stays the thickness away from the sheet, so it is none.
+///
+/// `None` where a closed space is neither `wall` nor such a corner's.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn corner_spaces_within(
+    shell: &Brep,
+    sheet_faces: &[FaceId],
+    wall: &BTreeSet<RegionId>,
+) -> Result<Option<Vec<RegionId>>> {
+    use crate::topology::{edge, face, vertex};
+    // each other region's faces; `None` once one has something else than the wall behind it
+    let mut around: BTreeMap<RegionId, Option<Vec<FaceId>>> = BTreeMap::new();
+    for f in bp1::faces(shell, None)? {
+        let (Some(one), Some(other)) = face::p2::faceuses(shell, f)? else {
+            continue;
+        };
+        let sides = [
+            region_of_faceuse(shell, one)?,
+            region_of_faceuse(shell, other)?,
+        ];
+        for [here, behind] in [sides, [sides[1], sides[0]]] {
+            let Some(here) = here.filter(|r| !wall.contains(r)) else {
+                continue;
+            };
+            let faces = around.entry(here).or_insert_with(|| Some(Vec::new()));
+            if behind.is_some_and(|r| wall.contains(&r)) {
+                if let Some(faces) = faces {
+                    faces.push(f);
+                }
+            } else {
+                *faces = None;
+            }
+        }
+    }
+    let mut within = Vec::new();
+    for (region, faces) in around {
+        if Some(region) == shell.infinite_region() {
+            continue;
+        }
+        let Some(faces) = faces else {
+            return Ok(None);
+        };
+        let mut corners = BTreeSet::new();
+        for f in faces {
+            corners.extend(face::p4::vertices(shell, f, None, false, None)?);
+        }
+        let mut on_sheet = Vec::new();
+        for &v in &corners {
+            let of_sheet = vertex::faces(shell, v)?
+                .into_iter()
+                .filter(|f| sheet_faces.contains(f))
+                .collect::<BTreeSet<_>>();
+            if !of_sheet.is_empty() {
+                on_sheet.push((v, of_sheet.len()));
+            }
+        }
+        let [(corner, 2..)] = on_sheet[..] else {
+            return Ok(None);
+        };
+        let mut reached = BTreeSet::from([corner]);
+        for e in vertex::edges(shell, corner, None)? {
+            let (start, end) = edge::start_end_vertices(shell, e)?;
+            reached.extend(start.into_iter().chain(end));
+        }
+        if !corners.is_subset(&reached) {
+            return Ok(None);
+        }
+        within.push(region);
+    }
+    Ok(Some(within))
+}
+
+/// The region the face use `u` of `b` bounds.
+fn region_of_faceuse(b: &Brep, u: FaceuseId) -> Result<Option<RegionId>> {
+    let shell = b.faceuse(u)?.shell;
+    Ok(shell
+        .map(|s| b.shell(s))
+        .transpose()?
+        .and_then(|s| s.region))
+}
+
+/// Whether `b` closes a space and also has a face with one region on both its sides: that face
+/// bounds no space, so `make_manifold` would drop it.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn closes_beside_open_faces(b: &Brep) -> Result<bool> {
+    if bp1::regions(b, None)?.len() < 2 {
+        return Ok(false);
+    }
+    for f in bp1::faces(b, None)? {
+        let (Some(one), Some(other)) = crate::topology::face::p2::faceuses(b, f)? else {
+            continue;
+        };
+        if region_of_faceuse(b, one)? == region_of_faceuse(b, other)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Not upstream (solidcraft#41784): takes out the walls of a thickened sheet that lie inside
+/// it, for a `shell` its stitch leaves open.
+///
+/// Where a crease of the sheet ends partway along a straight rim (a wall on a part of a floor's
+/// side), the offsets leave the triangle between the corner and the ends of the two faces'
+/// offset rims there, and `cap_vertex_gaps` fills it. Outward the triangle bounds the solid.
+/// Inward it lies in the floor's material, and the wall's own side runs over it too: merged
+/// with that side it is left as a face with one free edge, from the corner to the crease's
+/// offset. It also holds the edge up from the corner, which the sheet's wall is then not
+/// stitched to.
+///
+/// A face with a free edge has the same region on both its sides, so it bounds nothing. All
+/// such faces but the sheet's own (`sheet_faces`) go, and the stitch runs again (at
+/// `[tolerance, distance]`, as [`stitch_sheet_to_offset`] has them), up to four times. A shell
+/// that stays open is refused by the caller as before.
+///
+/// # Errors
+///
+/// Those of the topology queries, of the faces' removal and of the stitch; cancellation.
+fn take_out_walls_inside(
+    kernel: &mut Kernel,
+    shell: &mut Brep,
+    sheet_faces: &[FaceId],
+    [tolerance, distance]: [f64; 2],
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<()> {
+    for _ in 0..4 {
+        let mut inside = Vec::new();
+        for f in bp1::faces(shell, None)? {
+            if !sheet_faces.contains(&f)
+                && crate::topology::topology_traverser::has_lamina_edge(shell, f)?
+            {
+                inside.push(f);
+            }
+        }
+        if inside.is_empty() {
+            return Ok(());
+        }
+        let mut stores = NotificationStores {
+            records: &mut *notifications.records,
+            attributes: &mut *notifications.attributes,
+            key_of: notifications.result_key_of,
+        };
+        NotifyState::from_kernel_stores(&mut stores).with_kernel_env(kernel, |kernel, env| {
+            crate::topology::brep::p5::remove_faces_notified(kernel, shell, true, &inside, env)
+        })?;
+        if stitch_sheet_to_offset(kernel, shell, tolerance, distance, notifications)? == 0 {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 /// The SolidCraft fork's sheet-thicken wall merge (`ShellBrep`'s sheet branch after the
 /// stitch, tangency-labs/solidcore#978; opt-in [`ShellOptions::merge_sheet_side_walls`]):
 /// the walls are the faces other than the sheet's own (`sheet_faces`, the sheet's copies)
@@ -7455,6 +8045,7 @@ enum ExtendedDomainChoice {
     Extension,
 }
 
+#[cfg(test)]
 fn choose_extended_domain(
     trim: &Extent2d,
     original: &Extent2d,
@@ -7462,10 +8053,28 @@ fn choose_extended_domain(
     tolerance: f64,
     restore_original: impl FnOnce() -> Result<()>,
 ) -> Result<ExtendedDomainChoice> {
-    if trim.is_contained_by(original, tolerance) {
+    choose_extended_domain_with_extension_tol(
+        trim,
+        original,
+        extension,
+        tolerance,
+        tolerance,
+        restore_original,
+    )
+}
+
+fn choose_extended_domain_with_extension_tol(
+    trim: &Extent2d,
+    original: &Extent2d,
+    extension: &Extent2d,
+    original_tolerance: f64,
+    extension_tolerance: f64,
+    restore_original: impl FnOnce() -> Result<()>,
+) -> Result<ExtendedDomainChoice> {
+    if trim.is_contained_by(original, original_tolerance) {
         restore_original()?;
         Ok(ExtendedDomainChoice::Original)
-    } else if trim.is_contained_by(extension, tolerance) {
+    } else if trim.is_contained_by(extension, extension_tolerance) {
         Ok(ExtendedDomainChoice::Extension)
     } else {
         restore_original()?;
@@ -7629,6 +8238,165 @@ mod tests {
     use crate::surface::surface::Surface;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
     use crate::topology::{Faceuse, FaceuseId, Region, Shell};
+
+    /// solidcraft#33240: a boss 24 x 16 x 15 on a plate 50 x 40 x 10, its uprights rounded by 3 and
+    /// its foot by 2 all round, and a post 3 x 3 x 12 beside it where `post` is its corner.
+    fn boss_with_a_rounded_foot(k: &mut Kernel, post: Option<crate::math::Point3>) -> Brep {
+        use crate::blend::fillet_executive::api::fillet_edges;
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::{edge, vertex};
+        let plate = create_box(k, Point3::ZERO, 50.0, 40.0, 10.0).unwrap();
+        let boss = create_box(k, Point3::new(13.0, 12.0, 5.0), 24.0, 16.0, 20.0).unwrap();
+        let mut b = boolean_union(k, plate, boss).unwrap();
+        // the edges strictly inside the plate's outline whose two ends `pick` accepts
+        let edges = |b: &Brep, pick: &dyn Fn(Point3, Point3) -> bool| -> Vec<EdgeId> {
+            b.edges()
+                .ids()
+                .filter(|&e| {
+                    let (s, t) = edge::start_end_vertices(b, e).unwrap();
+                    let [s, t] = [s, t].map(|v| vertex::point(b, v.unwrap()).unwrap());
+                    let inside = |p: Point3| p.x > 1.0 && p.x < 49.0 && p.y > 1.0 && p.y < 39.0;
+                    inside(s) && inside(t) && pick(s, t)
+                })
+                .collect()
+        };
+        let uprights = edges(&b, &|s, t| (s.z - t.z).abs() > 1.0);
+        assert_eq!(uprights.len(), 4);
+        fillet_edges(k, &mut b, &uprights, 3.0, 1, 1, 1.0).unwrap();
+        let foot = edges(&b, &|s, t| s.z.max(t.z) < 10.1);
+        assert_eq!(foot.len(), 8);
+        fillet_edges(k, &mut b, &foot, 2.0, 1, 1, 1.0).unwrap();
+        if let Some(p) = post {
+            let post = create_box(k, p, 3.0, 3.0, 15.0).unwrap();
+            b = boolean_union(k, b, post).unwrap();
+        }
+        b
+    }
+
+    /// solidcraft#33240: the foot corners an inset passes the axes of are found past the wall that
+    /// takes the uprights' rounds away (3), each as the arc of radius 3 + 2 about its upright's
+    /// axis, 2 over the plate, its tube of radius 2 + d. None is found where another face
+    /// may have an inset at one of them: a post 3 beside the first corner's foot.
+    #[test]
+    fn a_boss_foots_corners_are_found_once_the_wall_takes_its_upright_rounds() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Point3;
+        use crate::offset::offset_executive::foot_corner::foot_arcs;
+        let mut k = Kernel::default();
+        let b = boss_with_a_rounded_foot(&mut k, None);
+        for wall in [2.9, 3.0] {
+            assert!(foot_arcs(&mut k, &b, wall, &[]).unwrap().is_empty());
+        }
+        for wall in [3.1, 3.5] {
+            let found = foot_arcs(&mut k, &b, wall, &[]).unwrap();
+            assert_eq!(found.len(), 4, "wall {wall}");
+            for (x, y) in [(16.0, 15.0), (34.0, 15.0), (16.0, 25.0), (34.0, 25.0)] {
+                let c = Point3::new(x, y, 12.0);
+                let arc = found.iter().find(|a| a.centre.distance(c) < 1e-9);
+                let arc = arc.unwrap_or_else(|| panic!("wall {wall}: no corner at {x}, {y}"));
+                assert!((arc.rho - 5.0).abs() < 1e-9 && (arc.d - 2.0 - wall).abs() < 1e-9);
+                assert!(arc.out.distance(Vec3::new(0.0, 0.0, -1.0)) < 1e-9);
+            }
+        }
+        // off the axes too, where a slanted face's box is wider than the face
+        let turn = Axis2Placement::new(
+            Point3::new(11.0, 4.0, -6.0),
+            Vec3::new(0.28, 0.96, 0.0),
+            Vec3::new(-0.576, 0.168, 0.8),
+        );
+        let turned = |mut b: Brep, k: &mut Kernel| {
+            crate::topology::brep::p5::transform(k, &mut b, &turn, None, false).unwrap();
+            b
+        };
+        let leaning = turned(b, &mut k);
+        for wall in [3.2, 3.6] {
+            assert_eq!(foot_arcs(&mut k, &leaning, wall, &[]).unwrap().len(), 4);
+        }
+        let b = boss_with_a_rounded_foot(&mut k, Some(Point3::new(6.0, 5.0, 9.0)));
+        assert!(foot_arcs(&mut k, &b, 3.5, &[]).unwrap().is_empty());
+        let leaning = turned(b, &mut k);
+        assert!(foot_arcs(&mut k, &leaning, 3.6, &[]).unwrap().is_empty());
+    }
+
+    /// solidcraft#33240: how the first corner of that boss (its upright's axis at 16, 15) is taken
+    /// out for a wall of 3.5. Its tube has the radius 2 + 3.5 = 5.5 about an arc of radius 5, 12 up.
+    /// The axes of its foot's cylinders cross 5 outside the axis both ways, at (11, 10), so the
+    /// mitre ends at (11, 10, 12 - 5.5). The walls' insets stand 3.5 - 3 = 0.5 past the axis, so
+    /// it starts at (16.5, 15.5, 12).
+    #[test]
+    fn a_boss_foots_corner_is_mitred_between_its_walls_and_its_floor() {
+        use crate::math::Point3;
+        use crate::offset::offset_executive::foot_corner::mitred;
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let b = boss_with_a_rounded_foot(&mut k, None);
+        let (foot, top) = (Point3::new(11.0, 10.0, 6.5), Point3::new(16.5, 15.5, 12.0));
+        let (mut found, mut first) = (0, 0);
+        for f in crate::topology::brep::p1::faces(&b, None).unwrap() {
+            let Some(m) = mitred(&k, &b, f, 3.5, &[]).unwrap() else {
+                continue;
+            };
+            found += 1;
+            if m.foot.distance(foot) > 1e-9 {
+                continue;
+            }
+            first += 1;
+            assert!(m.top.distance(top) < 1e-9, "{:?}", m.top);
+            for (floor, upright) in m.ends {
+                let [low, high] = [floor, upright].map(|v| vertex::point(&b, v).unwrap());
+                assert!((low.z - 10.0).abs() < 1e-9 && (high.z - 12.0).abs() < 1e-9);
+            }
+        }
+        assert_eq!((found, first), (4, 1));
+    }
+
+    /// solidcraft#33240: that boss shelled by 3.5, past its uprights' radius of 3, and by 5.5,
+    /// past 3 + 2, with its bottom open and with no face open. The body has 6 faces of the plate, 8
+    /// walls, 8 foot faces and a top, 23. The hollow has no upright rounds, 19: 42 faces, one fewer
+    /// where the bottom is open. Closed, the hollow is a region of its own: the outside, the wall
+    /// and the hollow. (5.5 twice is more than the plate's 10, so that wall is asked open only.)
+    #[test]
+    fn a_boss_with_a_rounded_foot_shells_past_its_uprights_closed_too() {
+        use crate::math::Point3;
+        use crate::topology::brep::p1::{faces, regions};
+        use crate::topology::brep::p2::is_manifold_solid;
+        let mut k = Kernel::default();
+        let b = boss_with_a_rounded_foot(&mut k, None);
+        let bottom = faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let at = crate::query::api_queries::face_bounding_box(&k, &b, f, true).unwrap();
+                at.max().distance(Point3::new(50.0, 40.0, 0.0)) < 0.1
+            })
+            .unwrap();
+        for (wall, open) in [(3.5, true), (3.5, false), (5.5, true)] {
+            let options = ShellOptions {
+                offset: OffsetOptions {
+                    distance: -wall,
+                    extend_convex_edges: true,
+                    merge_results: true,
+                },
+                create_offset_solid: true,
+                merge_sheet_side_walls: true,
+            };
+            let opened = if open { vec![bottom] } else { Vec::new() };
+            let made = shell_brep_simple(&mut k, &b, options, &opened)
+                .unwrap_or_else(|e| panic!("wall {wall}, open {open}: {e:?}"));
+            assert!(
+                is_manifold_solid(&made).unwrap(),
+                "wall {wall}, open {open}"
+            );
+            let counts = (
+                faces(&made, None).unwrap().len(),
+                regions(&made, None).unwrap().len(),
+            );
+            let want = if open { (41, 2) } else { (42, 3) };
+            assert_eq!(counts, want, "wall {wall}, open {open}");
+        }
+    }
 
     /// check-once: the fold test of a face's offset is proved once. A cylinder's side offset by
     /// 0.5 passes; asked again for the same face, base and distance it reads the kept pass
@@ -8214,6 +8982,53 @@ mod tests {
             }),
             Err(SolidError::Unported { .. })
         ));
+
+        // #34865: on a large domain [0, 20000]^2 where 1 ULP (3.64e-12) exceeds EFF_ZERO, a
+        // 1-ULP overshoot past a zero-margin extension stays accepted under extension.scaled_zero(),
+        // while a genuine overshoot past extension.scaled_zero() still refuses TrimPastExtension,
+        // and a trim 9e-12 past a smaller original with a wider extension still upgrades.
+        let large = Extent2d::from_bounds(0.0, 0.0, 20_000.0, 20_000.0);
+        let large_tol = crate::geom::tol::ScaledZero::scaled_zero(&large);
+        let one_ulp_past = Extent2d::from_bounds(0.0, 0.0, 20_000.0, 20_000.0_f64.next_up());
+        assert_eq!(
+            choose_extended_domain_with_extension_tol(
+                &one_ulp_past,
+                &large,
+                &large,
+                tolerance,
+                large_tol,
+                || Ok(()),
+            )
+            .unwrap(),
+            ExtendedDomainChoice::Extension
+        );
+        let far_past = Extent2d::from_bounds(0.0, 0.0, 20_000.0, 20_000.0 + 10.0 * large_tol);
+        assert_status(
+            choose_extended_domain_with_extension_tol(
+                &far_past,
+                &large,
+                &large,
+                tolerance,
+                large_tol,
+                || Ok(()),
+            ),
+            SM_ERR,
+        );
+        let box_orig = Extent2d::from_bounds(0.0, 0.0, 60.0, 40.0);
+        let box_ext = Extent2d::from_bounds(-10.0, -10.0, 70.0, 50.0);
+        let slight_over = Extent2d::from_bounds(0.0, 0.0, 60.0 + 9e-12, 40.0);
+        assert_eq!(
+            choose_extended_domain_with_extension_tol(
+                &slight_over,
+                &box_orig,
+                &box_ext,
+                tolerance,
+                crate::geom::tol::ScaledZero::scaled_zero(&box_ext),
+                || Ok(()),
+            )
+            .unwrap(),
+            ExtendedDomainChoice::Extension
+        );
     }
 
     #[test]

@@ -845,6 +845,12 @@ impl crate::Feature {
                 }
             }
             K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => checked_geo(at, 0)?,
+            // A Form Revolve about an edge or face, as a Revolve about one.
+            K::Form { definition, .. } => {
+                if let Some(crate::AxisRef::Model { geo }) = definition.pipe.as_deref().and_then(crate::forms::Pipe::axis) {
+                    checked_geo(geo, 0)?;
+                }
+            }
             _ => {}
         }
         // Typed feature references are remapped once here. The geometry pass handles
@@ -897,23 +903,14 @@ impl crate::Feature {
         match &mut self.kind {
             // An attached side keeps its chain's edges, and its pins, by name.
             K::SurfaceTspline { attached, start, sewn, .. } => {
-                for a in attached {
-                    a.remap_names(ids, bodies);
-                }
-                // A fill keeps its rim's edges by name, and a replacement its edges and its face,
-                // as an attached chain does.
-                if let Some(start) = start {
-                    start.remap_names(ids, bodies);
-                }
-                if let Some(face) = sewn.as_mut().and_then(|s| s.face.as_mut())
-                    && !face.name.is_empty()
-                {
-                    face.name = crate::remap_topology(&face.name, ids, bodies);
-                }
+                remap_tspline_names(attached, start.as_mut(), sewn.as_mut(), ids, bodies, |_| true);
             }
             K::Form { definition, .. } => {
                 if let Some(pipe) = &mut definition.pipe {
                     pipe.source.remap_names(ids, bodies);
+                    if let Some(crate::AxisRef::Model { geo }) = pipe.axis_mut() {
+                        remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                    }
                 }
                 if let Some(profile) = &mut definition.profile {
                     profile.remap_names(ids, bodies);
@@ -1147,6 +1144,9 @@ impl crate::FeatureKind {
         for e in self.placement_exprs_mut() {
             *e = clone_expression(e, parameters).into();
         }
+        for e in self.hole_record_texts_mut() {
+            *e = clone_expression(e, parameters);
+        }
         if let Self::Sketch { sketch, .. } = self {
             for e in sketch.text_exprs_mut() {
                 *e = clone_expression(e, parameters);
@@ -1186,7 +1186,50 @@ impl crate::FeatureKind {
                 };
             }
         });
+        // The CAD edges a Form pipe, extrusion or revolve is made of are kept by their names
+        // beside their picks, as a copy into a new component remaps them.
+        if let Self::Form { definition, .. } = self
+            && let Some(pipe) = &mut definition.pipe
+        {
+            pipe.source.remap_names(ids, bodies);
+        }
+        // A T-spline's edges and faces are kept by name on the bodies it stands on, which paste has
+        // already pointed at their copies: named as the copies' are. On a body the paste left
+        // behind they keep their names.
+        if let Self::SurfaceTspline { attached, start, sewn, .. } = self {
+            let copied = |body: &str| bodies.values().any(|copy| copy == body);
+            remap_tspline_names(attached, start.as_mut(), sewn.as_mut(), ids, bodies, copied);
+        }
         result
+    }
+}
+
+/// The edge and face names a T-spline Surface keeps, as its copies' features and bodies name them:
+/// its attached sides' chains and pins, a fill's rim, a replacement's edges and its face. Only those
+/// on a body `on` takes (by the name the feature has for it now).
+fn remap_tspline_names(
+    attached: &mut [crate::tspline_surface::Attachment],
+    start: Option<&mut crate::tspline_surface::Start>,
+    sewn: Option<&mut crate::tspline_surface::Sewn>,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    on: impl Fn(&str) -> bool,
+) {
+    for a in attached {
+        if a.body().is_none_or(|b| on(b.as_ref())) {
+            a.remap_names(ids, bodies);
+        }
+    }
+    let target = start.as_ref().and_then(|s| s.target(sewn.as_deref())).is_none_or(|b| on(b.as_ref()));
+    if let Some(start) = start.filter(|_| target) {
+        start.remap_names(ids, bodies);
+    }
+    if let Some(sewn) = sewn
+        && on(sewn.body.as_ref())
+        && let Some(face) = sewn.face.as_mut()
+        && !face.name.is_empty()
+    {
+        face.name = crate::remap_topology(&face.name, ids, bodies);
     }
 }
 
