@@ -1885,7 +1885,8 @@ these ends only, where Run on was refused.
 - **Now:** carrying the face on applies only where every edge that the blend runs past is proved sharp. Else scx's refusal stands. So it is for the walls of a chamfer clipped at the outside surface.
 - **Not so:** a face whose outline turns away at a corner (solidcore#3252): as before.
 - **Ends when:** scx builds those rounds beside a hole (PF11545, PF11546).
-- **Tests:** kernel `a_low_step_s_rounds_beside_a_hole_are_right_or_refused`, `a_foot_s_round_past_a_hole_in_the_floor_s_front_is_right_or_refused`, `a_foot_s_blend_past_a_wall_that_turns_smoothly_is_right_or_refused`; engine `tube_under_a_fillet`.
+- **Curvature and chord fillets (round 50):** at the foot of a low rounded step with a hole through its flat wall they roll on over the top round too, and the hole goes on through the added material. SolidCraft on solidcore refuses these two and builds only the plain fillet.
+- **Tests:** kernel `a_low_step_s_rounds_beside_a_hole_are_right_or_refused`, `a_foot_s_round_past_a_hole_in_the_floor_s_front_is_right_or_refused`, `a_foot_s_blend_past_a_wall_that_turns_smoothly_is_right_or_refused`; engine `tube_under_a_fillet`, among them `every_fillet_rolls_on_over_a_hole_in_a_low_step_s_wall_and_leaves_it_open`.
 
 ### 223. A loft along one rail bends with its sections (D191, scx PF10908 and PF11321)
 - **SolidCraft on solidcore:** between two sections that lean to each other the loft's middle runs along the straight line between them. A quarter pipe from two circles along one rail on its outside came out about seven times too large.

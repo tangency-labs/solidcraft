@@ -646,6 +646,30 @@ fn a_blend_stitched_to_two_boxes_edges_is_one_body() {
     assert_eq!(sewn.face_count(), 13);
 }
 
+/// A blend stitched along one straight edge of each body is joined there and free only at its two
+/// ends, whether the bodies are blocks (which stay closed, so the shells are as many as before) or
+/// open sheets. Two blocks have 12 edges each and the strip between them 4, two of them shared.
+#[test]
+fn a_strip_stitched_to_one_edge_of_each_body_is_free_only_at_its_ends() {
+    let block = |y: f64, z: f64| box_solid(Vec3::new(0.0, y, z), Vec3::new(40.0, y + 10.0, z + 10.0)).unwrap();
+    for rise in [0.0, 5.0] {
+        let (a, b) = (block(0.0, 0.0), block(20.0, rise));
+        let (from, to) = (Vec3::new(20.0, 10.0, 10.0), Vec3::new(20.0, 20.0, 10.0 + rise));
+        for open in [false, true] {
+            // Open: the block without its bottom, whose four edges there are free.
+            let given = |b: &Body, middle: Vec3| {
+                let bottom = b.face_at(middle, 1e-6).unwrap();
+                if open { crate::remove_faces(b, &[bottom]).unwrap() } else { b.clone() }
+            };
+            let (a, b) = (given(&a, Vec3::new(20.0, 5.0, 0.0)), given(&b, Vec3::new(20.0, 25.0, rise)));
+            let (made, _) = blend_between(&a, &[from], &b, &[to], [Continuity::G1; 2], [0.0, 0.0], None, None, 9, true)
+                .unwrap_or_else(|e| panic!("rise {rise}, open {open}: {e}"));
+            assert_eq!(made.edge_count(), 12 + 12 + 4 - 2, "rise {rise}, open {open}");
+            assert_eq!(made.open_edge_count().unwrap(), if open { 4 + 4 + 2 } else { 2 }, "rise {rise}, open {open}");
+        }
+    }
+}
+
 /// #38505's cylinders, both 10 high: radius 4 from z = 0, and radius 18 from `gap` above it,
 /// turned by `turn` about the axis (its rims' vertices with it).
 fn coaxial_cylinders(gap: f64, turn: f64) -> (Body, Body) {
