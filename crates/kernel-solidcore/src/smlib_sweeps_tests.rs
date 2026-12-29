@@ -1510,6 +1510,50 @@ fn non_coplanar_arc_corner_trims_cleanly_along_corner_axis() {
 /// The profile's plane at the origin across a path that leaves along +x: x to the path's left, y up.
 const ACROSS_X: Plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
 
+#[test]
+fn a_wide_sweep_meets_the_surviving_runs_after_a_short_offset_run_disappears() {
+    // For (0,0)->(L,0)->(L,s)->(L+t,s+t), at width w the offset
+    // corners are (L-w,w), (L-w,s+(sqrt(2)-1)w). Their order reverses
+    // at w=s/(2-sqrt(2)). The surviving offset lines meet at
+    // (L-s+(1-sqrt(2))w,w). Shoelace on the resulting seven corners gives
+    // A=s^2/2 + (L-s+sqrt(2)(s+t))w - (sqrt(2)-1)w^2.
+    // Before collapse, A=(L+s+sqrt(2)t)w-(2-sqrt(2))w^2. Multiply by h.
+    // The issue's w=20, h=10 gives 15367.6406871193 mm^3.
+    let root = 2.0_f64.sqrt();
+    for (what, length, short, tail, height, widths) in
+        [("report", 40.0, 5.0, 30.0, 10.0, vec![5.0, 8.0, 10.0, 15.0, 20.0, 25.0]), ("comment", 50.0, 6.0, 25.0, 8.0, vec![6.0, 12.0, 18.0])]
+    {
+        for mirror in [1.0, -1.0] {
+            let at = |x: f64, y: f64| Vec3::new(x, mirror * y, 0.0);
+            let path = [
+                crate::PathSeg::Line { a: at(0.0, 0.0), b: at(length, 0.0) },
+                crate::PathSeg::Line { a: at(length, 0.0), b: at(length, short) },
+                crate::PathSeg::Line { a: at(length, short), b: at(length + tail, short + tail) },
+            ];
+            let plane = Plane { x: Vec3::Y * mirror, ..ACROSS_X };
+            for &width in &widths {
+                let row = format!("{what}, mirror {mirror}, width {width}");
+                let profile = region(Loop2::polygon(&[Vec2::ZERO, Vec2::new(width, 0.0), Vec2::new(width, height), Vec2::new(0.0, height)]));
+                let b = crate::sweep(&plane, &profile, &path).unwrap_or_else(|e| panic!("{row}: {e}"));
+                let area = if width <= short / (2.0 - root) {
+                    (length + short + root * tail) * width - (2.0 - root) * width * width
+                } else {
+                    short * short / 2.0 + (length - short + root * (short + tail)) * width - (root - 1.0) * width * width
+                };
+                let measured = crate::measure_mass(&b).unwrap_or_else(|e| panic!("{row}: {e}"));
+                close(measured.volume, area * height, 1e-8, &row);
+                assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "{row}");
+                if what == "report" && width == 20.0 {
+                    let class = b.classify_point(at(24.0, 19.5) + Vec3::Z * 5.0).unwrap_or_else(|e| panic!("{row}: {e}"));
+                    assert_eq!(class, crate::PointClass::Inside, "{row}");
+                    let class = b.classify_point(at(24.0, 20.5) + Vec3::Z * 5.0).unwrap_or_else(|e| panic!("{row}: {e}"));
+                    assert_eq!(class, crate::PointClass::Outside, "{row}");
+                }
+            }
+        }
+    }
+}
+
 /// The integral of `f` from `a` to `b` by Simpson's rule on `t` in `a + (b - a) sin^2 t`, which
 /// takes the square root at a round profile's sides away.
 fn integral(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
