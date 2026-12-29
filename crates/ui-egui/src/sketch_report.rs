@@ -70,15 +70,18 @@ fn loose_entries(v: &Value, list: &str) -> Vec<(String, String)> {
 
 /// What the window leaves out of the count and the list with the sketch panel's option on
 /// (#28954): the freedoms to show instead, and the construction curves and the points only they
-/// use, by id. None while the option is off. Copy JSON keeps the whole report.
+/// use, by id. None while the option is off, and for a sketch that doesn't solve: its whole count
+/// is shown, so its whole list is too. Copy JSON keeps the whole report.
 fn without_construction(app: &SolveApp, sketch: Option<u64>) -> Option<(usize, HashSet<String>)> {
     if !crate::sketch_freedom::without_construction(app) {
         return None;
     }
     let world = crate::open_meshing::session_world(&app.session);
-    let id = sketch?;
+    // A report opened with no sketch open reads the open one ([`read`]).
+    let id = sketch.or(app.session.active_sketch)?;
+    let solved = world.sketch(id).filter(|ss| ss.report.ok())?;
     let dof = crate::sketch_freedom::shown(app, &world, id)?;
-    let sk = &world.sketch(id)?.sketch;
+    let sk = &solved.sketch;
     let parts = sk.construction_parts();
     let curves = sk.curves.iter().enumerate().filter(|(i, _)| parts.curve(*i)).map(|(_, c)| c.id.clone());
     let points = sk.points.iter().enumerate().filter(|(i, _)| parts.point(*i)).map(|(_, p)| p.id.clone());

@@ -64,3 +64,70 @@ fn the_option_leaves_construction_geometry_out_of_the_panel_the_status_bar_and_t
     assert_eq!(bar(&h), SketchState::Under(4));
     assert!(row("free") && !row("aid"));
 }
+
+/// Whether the report's window lists curve `id`.
+fn listed(id: &str) -> bool {
+    crate::scenario::rect_of(&format!("dialog:table:sketch_loose:Curve:{id} (line)")).is_some()
+}
+
+/// A report of one sketch stays open while another is drawn: both counts are kept, so neither is
+/// solved again each frame.
+#[test]
+fn an_open_report_and_the_open_sketch_each_keep_their_count() {
+    let mut h = sketch_with_a_loose_aid();
+    h.app.preferences.sketch_dof_without_construction = true;
+    h.step(&json!({"start": "sketch.inspect"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XZ"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [9, 4]], "ids": ["other"], "construction": true, "infer": false})).unwrap();
+    h.frames(4);
+    assert!(h.app.sketch_report.is_some(), "the report is still open");
+    assert_eq!(super::counted(), 2, "one count for each sketch");
+    h.frames(4);
+    assert_eq!(super::counted(), 2);
+}
+
+/// A report opened with no sketch open reads the one opened next, and leaves out what the panel does.
+#[test]
+fn a_report_opened_first_follows_the_option_in_the_sketch_opened_next() {
+    let mut h = sketch_with_a_loose_aid();
+    let id = h.app.session.active_sketch.unwrap();
+    h.app.preferences.sketch_dof_without_construction = true;
+    h.app.run("sketch.finish", json!({})).unwrap();
+    crate::sketch_report::open(&mut h.app);
+    h.app.run("sketch.edit", json!({"sketch": id})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[40, 0], [50, 3]], "ids": ["free"], "infer": false})).unwrap();
+    h.frames(3);
+    assert!(listed("free") && !listed("aid"));
+}
+
+/// A sketch that no longer solves keeps its whole list, as it shows its whole count: the window
+/// never says that everything is constrained there.
+#[test]
+fn a_sketch_that_does_not_solve_keeps_its_whole_list() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run("parameters.add", json!({"name": "far", "expression": "10 mm"}));
+    run("sketch.create", json!({"plane": "XY", "name": "Guide"}));
+    run("sketch.line", json!({"points": [[10, -30], [10, 30]], "ids": ["guide"], "connect": false}));
+    run("sketch.constraint.horizontal_vertical", json!({"line": "guide", "mode": "vertical"}));
+    run("sketch.dimension", json!({"entities": ["origin", "guide.start"], "type": "horizontal", "value": "far"}));
+    run("sketch.finish", json!({}));
+    let id = run("sketch.create", json!({"plane": "XY", "name": "Reach"}))["sketch"].as_u64().unwrap();
+    let linked = run("sketch.project", json!({"refs": [{"sketch": "Guide", "curve": "guide"}]}));
+    let linked = linked["links"][0]["curves"][0].as_str().unwrap().to_string();
+    run("sketch.line", json!({"points": [[0, 0], [10, -(44.0_f64).sqrt()]], "ids": ["aid"], "construction": true}));
+    run("sketch.dimension", json!({"entities": ["aid"], "value": 12}));
+    run("sketch.constraint.coincident", json!({"a": "aid.end", "b": linked}));
+    h.app.preferences.sketch_dof_without_construction = true;
+    h.step(&json!({"start": "sketch.inspect"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(3);
+    let solves = |h: &Harness| crate::open_meshing::session_world(&h.app.session).sketch(id).unwrap().report.ok();
+    assert!(solves(&h) && !listed("aid"), "left out while the sketch solves");
+    // The guide moves out of the 12 mm line's reach.
+    h.app.run("parameters.change", json!({"name": "far", "expression": "20 mm"})).unwrap();
+    h.frames(3);
+    assert!(!solves(&h) && listed("aid"));
+}
