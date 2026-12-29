@@ -718,6 +718,18 @@ impl Body {
         refused(what)
     }
 
+    /// `query`'s answer: a body here is always one another kernel holds, never a mesh body.
+    ///
+    /// # Errors
+    /// In `what`'s words where its kernel gives no topology, which would answer as an empty body
+    /// does; `query`'s own.
+    pub fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.numbered().is_none() {
+            return refused(what);
+        }
+        query()
+    }
+
     /// What is wrong with the body as a solid: counted, and the stub's words, since the stub
     /// checks no body (never empty, so no caller takes the body for a sound one).
     #[must_use]
@@ -1766,6 +1778,19 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it plans no face.
     pub fn mesh_plan_and_mesh(&self, _t: &MeshTolerance) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        refused("a tessellation plan")
+    }
+
+    /// [`Body::mesh_plan_and_mesh`], finer within a box.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan_and_mesh_finer_in(
+        &self,
+        _t: &MeshTolerance,
+        _finer: &MeshTolerance,
+        _within: &cad_geom::Aabb3,
+    ) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
         refused("a tessellation plan")
     }
 
