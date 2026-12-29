@@ -3109,6 +3109,45 @@ fn centre_line_tool_makes_a_pitch_circle_from_four_picked_holes() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].holes.len(), 3, "one undo step takes back the fourth hole");
 }
 
+/// The card's Lines from center runs a pitch circle's lines out from its centre, at once for the one
+/// being made and for the next, and off again. It starts off (#33884).
+#[test]
+fn centre_line_tool_can_start_a_pitch_circles_lines_at_its_centre() {
+    let (mut h, _) = bolt_circle_plate();
+    let from_centre =
+        |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().centre_circles.iter().map(|c| c.from_centre).collect::<Vec<_>>();
+    let toggle = |h: &mut Harness| {
+        click_handle(h, "drawing:center_line:from_centre");
+        h.frames(4);
+    };
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    assert_eq!(from_centre(&h), [false], "off unless asked for");
+    toggle(&mut h);
+    assert_eq!(from_centre(&h), [true], "the circle on the sheet follows");
+    assert_eq!(crate::drawing_workspace::centre_line::picked(&h.app), 4, "still being made");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(from_centre(&h), [false], "one undo step");
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!(from_centre(&h), [true]);
+    // The next circle takes the option as the card shows it.
+    h.app.run("drawing.center_circle.remove", json!({"circle": first_circle(&h)})).unwrap();
+    h.frames(30);
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    assert_eq!(from_centre(&h), [true], "kept while the tool is in hand");
+    toggle(&mut h);
+    assert_eq!(from_centre(&h), [false]);
+}
+
+/// The open drawing's first pitch circle, by its id.
+fn first_circle(h: &Harness) -> String {
+    solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].id)
+}
+
 /// With the Dimension tool in hand, a pitch circle under the pointer is shaded, and picked, before
 /// the holes' lines when it is nearer or as near: between the holes, and where it crosses a hole's
 /// rim. Nearer a rim than the circle, the rim is the edge. The circle is picked alone, and the next

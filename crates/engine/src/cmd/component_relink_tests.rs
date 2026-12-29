@@ -6784,6 +6784,7 @@ fn relink_sync_names_cycle_renames_drawing_centre_circles_and_undoes() {
             ModelEdge { body: "Beta".into(), origin_feature: beta_body.feature, name: beta_edges[1].clone(), path: vec![occ] },
         ],
         overshoot_mm: 2.0,
+        from_centre: false,
     })]);
     s.doc_mut().put_drawing(std::sync::Arc::new(d));
 
