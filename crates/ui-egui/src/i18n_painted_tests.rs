@@ -204,3 +204,28 @@ fn the_sweep_reports_english_only_where_a_translation_exists() {
     }
     assert_eq!(english_leaks("ru", &["ASSEMBLY".to_string()].into(), &english, &BTreeSet::new()), ["ASSEMBLY"]);
 }
+
+/// #42127: a design saved as `Wedge2` keeps that name in its tab and in the Browser's top row, also
+/// where a feature `Wedge2` in it has a translated one; a design never named is still translated.
+#[test]
+fn a_design_named_like_a_feature_keeps_its_name() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for language in ["de", "fr", "en"] {
+        let feature = solidcraft_ui_text::Locale::for_language(language).given_name("Wedge2");
+        assert_eq!(feature == "Wedge2", language == "en", "{language}: {feature}");
+        h.app.preferences.language = language.into();
+        for (path, name) in [(Some("parts/Wedge2.sc"), "Untitled"), (None, "Wedge2")] {
+            h.app.session.path = path.map(str::to_owned);
+            h.app.session.doc_mut().name = name.into();
+            h.frames(2);
+            let texts = painted(&mut h);
+            assert!(texts.contains("Wedge2"), "{language}, {path:?}: {texts:?}");
+            assert!(language == "en" || !texts.contains(&feature), "{language}, {path:?}: {texts:?}");
+        }
+        h.app.session.doc_mut().name = "Untitled".into();
+        h.frames(2);
+        let untitled = solidcraft_ui_text::Locale::for_language(language).text("ui.untitled");
+        assert!(painted(&mut h).contains(untitled), "{language}: a design never named is {untitled}");
+    }
+}
