@@ -51,15 +51,16 @@ fn alike(meets: &Meets, along: Vec3, across: Vec3) -> Vec<usize> {
         .collect()
 }
 
-/// Place `index` of `meets` as it is saved; `None` past its places.
+/// Place `index` of `meets` as it is saved; `None` past its places. A zero is saved without a
+/// sign, which moving the place into another frame and back would lose.
 #[must_use]
 pub fn keep(meets: &Meets, index: usize) -> Option<KeptMeet> {
     let m = meets.points.get(index)?;
     let alike = alike(meets, m.along, m.across);
     Some(KeptMeet {
-        at: m.at,
-        along: m.along,
-        across: m.across,
+        at: m.at + Vec3::ZERO,
+        along: m.along + Vec3::ZERO,
+        across: m.across + Vec3::ZERO,
         place: alike.iter().position(|&i| i == index)?,
         of: alike.len(),
     })
@@ -137,8 +138,15 @@ mod tests {
 
     #[test]
     fn the_way_out_stays_the_way_out() {
-        let kept = keep(&through(0.0, 10.0, 6.0), 1).unwrap();
+        let mut six = through(0.0, 10.0, 6.0);
+        six.points[1].across.z = -0.0;
+        let kept = keep(&six, 1).unwrap();
         assert_eq!((kept.at.x, kept.place, kept.of), (8.0, 0, 1));
+        let signs = [kept.at, kept.along, kept.across].map(|v| [v.x, v.y, v.z].map(f64::to_bits));
+        assert!(
+            !signs.as_flattened().contains(&(-0.0_f64).to_bits()),
+            "{kept:?}"
+        );
         let x = |m: &Meets| follow(m, &kept).map(|i| m.points[i].at.x);
         assert_eq!(x(&through(0.0, 10.0, 8.0)), Some(6.0));
         assert_eq!(x(&through(0.0, 10.0, 10.0)), Some(0.0), "a touch is both");
