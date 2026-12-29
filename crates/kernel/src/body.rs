@@ -475,6 +475,8 @@ pub(crate) fn bodyq_error(what: &str, e: scx_bodyq::BodyqError) -> KernelError {
     match e {
         scx_bodyq::BodyqError::Refused(r) => KernelError::Invalid(format!("{what}: {r:?}")),
         scx_bodyq::BodyqError::Defect(d) => KernelError::Internal(format!("{what}: {d:?}")),
+        // Stopped, it says nothing of the body.
+        scx_bodyq::BodyqError::Cancelled => KernelError::Stopped(format!("{what} cancelled")),
         e => KernelError::Failed(format!("{what}: {e:?}")),
     }
 }
@@ -4038,7 +4040,7 @@ impl Body {
             }
             let c = match scx_bodyq::continuity(body, edge.id(), &tol, &mut budget, &stop) {
                 Ok(c) => c,
-                Err(scx_bodyq::BodyqError::Cancelled) => return Err(KernelError::Failed(format!("{WHAT}: stopped"))),
+                Err(scx_bodyq::BodyqError::Cancelled) => return Err(KernelError::Stopped(format!("{WHAT}: stopped"))),
                 Err(_) => {
                     out.unmeasured.push(index);
                     continue;
@@ -4482,7 +4484,7 @@ impl Body {
             let (mut free, mut point, mut touched) = (None, None, area > 0.0);
             for p in inside.into_iter().chain(tried) {
                 if crate::watch::cancelled() {
-                    return Err(crate::watch::cancelled_error(WHAT));
+                    return Err(KernelError::Stopped(format!("{WHAT}: stopped")));
                 }
                 // The exact point of the face there: a mesh point of a curved face lies off it.
                 let Some(near) = self.closest_to_point(&[face], &[], [p.x, p.y, p.z])? else { continue };

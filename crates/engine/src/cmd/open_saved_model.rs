@@ -812,28 +812,27 @@ fn sketch_moved(saved: &solidcraft_sketch::Sketch, now: &solidcraft_sketch::Sket
     (moved > SKETCH_MOVED).then(|| format!("moved by up to {shown} mm"))
 }
 
-/// The most a curve of `saved` runs beside what `now` has for it, and that beside what `saved` has,
-/// at the ends and at places along every piece of both. `curves` are those of `saved` that `now` has not in
-/// the same form. What `now` has for one are the curves with its id and those of its link; where there
-/// is none, it is not compared, as a point under another id isn't.
+/// The most a curve of `saved` runs beside what `now` has for it, and that beside what `saved` has, at
+/// the ends and the places each is drawn through ([`solidcraft_sketch::Sketch::polyline`]). `curves` are those of `saved`
+/// that `now` has not in the same form. What `now` has for one are the curves with its id and those of its
+/// link; where there is none, it is not compared, as a point under another id isn't.
 fn other_form_moved(saved: &solidcraft_sketch::Sketch, now: &solidcraft_sketch::Sketch, curves: &[usize]) -> f64 {
-    use solidcraft_math::profile::Seg2Geom as _;
-    let pieces = |sketch: &solidcraft_sketch::Sketch, id: &str, link: Option<&str>| -> Vec<solidcraft_values::Seg2> {
+    use solidcraft_geom::Seg2Geom as _;
+    let theirs = |sketch: &solidcraft_sketch::Sketch, id: &str, link: Option<&str>| -> Vec<usize> {
         let of = |c: &solidcraft_sketch::Curve| c.id == id || (link.is_some() && c.link.as_deref() == link);
-        sketch.curves.iter().enumerate().filter(|(_, c)| of(c)).flat_map(|(i, _)| sketch.exact_pieces(i)).collect()
+        sketch.curves.iter().enumerate().filter(|(_, c)| of(c)).map(|(i, _)| i).collect()
     };
-    let off = |from: &[solidcraft_values::Seg2], to: &[solidcraft_values::Seg2]| {
-        let at = from.iter().flat_map(|s| (0..=8).map(|k| s.point_at(f64::from(k) / 8.0)));
-        at.map(|p| to.iter().map(|s| s.distance_to(p)).fold(f64::INFINITY, f64::min)).fold(0.0, f64::max)
+    let off = |from: (&solidcraft_sketch::Sketch, &[usize]), to: (&solidcraft_sketch::Sketch, &[usize])| {
+        let pieces: Vec<_> = to.1.iter().flat_map(|i| to.0.exact_pieces(*i)).collect();
+        let places = from.1.iter().flat_map(|i| from.0.polyline(*i));
+        let least = |p| pieces.iter().map(|s| s.distance_to(p)).reduce(f64::min);
+        places.filter_map(least).fold(0.0, f64::max)
     };
-    let mut moved = 0.0_f64;
-    for c in curves.iter().filter_map(|i| saved.curves.get(*i)) {
-        let (was, is) = (pieces(saved, &c.id, c.link.as_deref()), pieces(now, &c.id, c.link.as_deref()));
-        if !was.is_empty() && !is.is_empty() {
-            moved = moved.max(off(&was, &is)).max(off(&is, &was));
-        }
-    }
-    moved
+    curves.iter().filter_map(|i| saved.curves.get(*i)).fold(0.0, |moved, c| {
+        let link = c.link.as_deref();
+        let (was, is) = (theirs(saved, &c.id, link), theirs(now, &c.id, link));
+        moved.max(off((saved, &was), (now, &is))).max(off((now, &is), (saved, &was)))
+    })
 }
 
 /// What kind of curve `curve` is, and by how many points it is given.

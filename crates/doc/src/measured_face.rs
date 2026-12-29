@@ -30,7 +30,7 @@ const TRIED: usize = 4;
 const CLEAR: f64 = 0.01;
 
 /// How far off the face a place still is on it, in mm.
-const TOLERANCE: f64 = 1e-6;
+const ON_THE_FACE: f64 = solidcraft_geom::LINEAR_TOL;
 
 /// A flat face to compare measured points with.
 pub struct MeasuredFace {
@@ -69,7 +69,7 @@ impl MeasuredFace {
             for ((part, _), found) in tried.iter().zip(&closest) {
                 let Some((distance, on)) = *found else { return Err(unmeasured()) };
                 if let Some(place @ None) = face.places.get_mut(*part)
-                    && (beside || distance <= TOLERANCE)
+                    && (beside || distance <= ON_THE_FACE)
                     && parts.well_inside(*part, plane.to_local(on))
                 {
                     *place = Some(on);
@@ -153,5 +153,5 @@ fn reached(alone: &Body, plane: &Plane, inside: Aabb2) -> Result<Option<Vec3>> {
     let outer = Loop2::polygon(&[min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]);
     let patch = solidcraft_kernel::patch_region(plane, &Region2 { outer, holes: Vec::new() })?;
     let nearest = solidcraft_kernel::faces_closest(alone, &[0], &patch, &[0])?.ok_or_else(unmeasured)?;
-    Ok((nearest.distance <= TOLERANCE).then_some(nearest.from))
+    Ok((nearest.distance <= ON_THE_FACE).then_some(nearest.from))
 }
