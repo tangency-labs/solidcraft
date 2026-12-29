@@ -3376,7 +3376,8 @@ fn a_sketch_on_a_flange_face_of_a_reopened_design_is_in_the_flat_patterns_frame(
 
 /// The thickness of a sheet comes from a parameter: the flange's face moves with it, and a
 /// sketch frozen on the old plane cuts a blind pocket in the thicker sheet. The attached
-/// sketch cuts the same hole as one drawn on the thicker sheet in the first place.
+/// sketch keeps its place from the bend (#39066): it cuts the same hole as one drawn as far up
+/// the thicker sheet's flange in the first place.
 #[test]
 fn a_sketch_on_a_sheet_face_follows_the_sheet_when_its_thickness_changes() {
     let build = |t: f64, then: Option<f64>| {
@@ -3385,9 +3386,9 @@ fn a_sketch_on_a_sheet_face_follows_the_sheet_when_its_thickness_changes() {
         run(&mut s, "sheet.manage_rules", json!({"name": "AL", "thickness": "T", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
         base(&mut s, 100.0, 60.0);
         run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t]], "height": 20}));
-        // The hole is drawn 10 mm up the 2 mm flange, in the flat pattern: its bend ends at
-        // y = T + R = 3 and the bend allowance is (R + T/2)·π/2 = π. The coordinates stay as they are.
-        let flat_y = 3.0 - PI - 10.0;
+        // The hole is drawn 10 mm up the flange, in the flat pattern: its bend starts at
+        // y = T + R and the bend allowance is (R + T/2)·π/2.
+        let flat_y = t + 1.0 - (1.0 + t / 2.0) * FRAC_PI_2 - 10.0;
         circle_sketch(&mut s, "Holes", json!({"face": [50, t, 12]}), [30.0, flat_y], 6.0);
         run(&mut s, "sketch.create", json!({"plane": {"face": [10, 30, t]}, "offset": "5 mm", "name": "Above"}));
         run(&mut s, "sketch.finish", json!({}));
@@ -3408,8 +3409,8 @@ fn a_sketch_on_a_sheet_face_follows_the_sheet_when_its_thickness_changes() {
     let (fg, fd) = (flat(&mut grown), flat(&mut direct));
     assert_eq!(fg["pockets"], json!([]), "a blind pocket instead of the hole: {fg}");
     assert_eq!(fg["cutouts"], fd["cutouts"]);
-    // The thicker flange's panel starts at flat y = 4 − 3.927 and z = T + R = 4, so the hole is
-    // 10.215 mm up it: through the whole 3 mm.
+    // The thicker flange's panel starts at z = T + R = 4 and the hole is 10 mm up it, at z = 14:
+    // through the whole 3 mm.
     assert!(!contains(&grown, [30.0, 1.5, 14.2]) && !contains(&grown, [30.0, 0.2, 14.2]) && contains(&grown, [30.0, 1.5, 19.0]));
     // The sketch offset from the base's top face moved up with it: 3 + 5.
     let plane = run(&mut grown, "sketch.inspect", json!({"sketch": "Above"}))["plane"]["origin"][2].as_f64().unwrap_or(f64::NAN);
@@ -3477,6 +3478,259 @@ fn a_sketch_made_on_the_unfolded_sheet_lands_on_the_flange_after_refolding() {
     run(&mut s, "sheet.refold", json!({}));
     assert!((v0 - volume(&mut s) - PI * 1.8 * 1.8 * 2.5).abs() < 0.1, "{}", v0 - volume(&mut s));
     assert!(!contains(&s, [30.0, 1.25, 12.0]) && contains(&s, [30.0, 1.25, 14.5]));
+}
+
+/// A 100 x 60 plate, its length the parameter `length`.
+fn long_plate(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(s, "sketch.dimension", json!({"entities": ["l1"], "value": "length = 100"}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"sketch": "P", "body_name": "U"}));
+}
+
+/// [`long_plate`] with a flange 20 mm down from its x = 100 edge (issue #39066). The flange's
+/// outer face is the plane x = 100.
+fn plate_with_end_flange(s: &mut Session) {
+    long_plate(s);
+    run(s, "sheet.flange", json!({"edges": [[100, 30, 0]], "height": 20}));
+}
+
+/// A 4 mm hole from a sketch `K` on the end flange's outer face, its middle at y = 30, z = -10.
+fn hole_in_end_flange(s: &mut Session) {
+    let plane = json!({"face": [100, 30, -10]});
+    run(s, "sketch.create", json!({"plane": plane, "name": "K"}));
+    let at = sketch_plane(s, "K").to_local(cad_values::Vec3::new(100.0, 30.0, -10.0));
+    run(s, "sketch.circle.center", json!({"center": [at.x, at.y], "diameter": 4}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "K", "distance": 12, "direction": "symmetric", "operation": "cut", "name": "H"}));
+}
+
+fn sketch_plane(s: &Session, name: &str) -> cad_values::Plane {
+    let id = s.doc.find_feature(name).map_or(0, |f| f.id);
+    s.model.state().sketch(id).map(|k| k.plane).unwrap_or_else(|| panic!("no sketch {name}"))
+}
+
+fn set_length(s: &mut Session, length: f64) {
+    run(s, "parameters.change", json!({"name": "length", "expression": length.to_string()}));
+}
+
+/// The end flange stands at x = `length` with a 4 mm hole through it at y = 30, z = -10, and metal
+/// just past the hole's edge on every side.
+fn assert_hole_in_end_flange(s: &Session, length: f64) {
+    let x = length - 1.25;
+    assert!(!contains(s, [x, 30.0, -10.0]), "length {length}: no hole; sketch at {:?}", sketch_plane(s, "K"));
+    for (y, z) in [(32.5, -10.0), (27.5, -10.0), (30.0, -7.5), (30.0, -12.5)] {
+        assert!(contains(s, [x, y, z]), "length {length}: the hole reaches y {y}, z {z}");
+    }
+}
+
+/// The issue's steps (#39066): a sketch on a flange at the end that moves keeps its place on the
+/// flange as the plate gets longer and shorter, and so does its hole. The hole takes
+/// π · 2² · 2.5 = 10π mm³ at every length.
+#[test]
+fn a_sketch_on_a_flange_keeps_its_place_when_the_sheet_gets_longer() {
+    let mut plain = Session::default();
+    plate_with_end_flange(&mut plain);
+    let mut s = Session::default();
+    plate_with_end_flange(&mut s);
+    hole_in_end_flange(&mut s);
+    let drawn = sketch_plane(&s, "K");
+    for length in [100.0, 120.0, 250.0, 60.0, 100.0] {
+        set_length(&mut plain, length);
+        set_length(&mut s, length);
+        assert_hole_in_end_flange(&s, length);
+        assert!((volume(&mut plain) - volume(&mut s) - 10.0 * PI).abs() < 1e-3, "length {length}: {}", volume(&mut plain) - volume(&mut s));
+        let want = drawn.origin + cad_values::Vec3::new(length - 100.0, 0.0, 0.0);
+        assert!(sketch_plane(&s, "K").origin.dist(want) < 1e-6, "length {length}: {:?}, not {want:?}", sketch_plane(&s, "K"));
+    }
+}
+
+/// The same on a flange that leans 60° from the plate, whose face moves along itself too as the
+/// plate gets longer.
+#[test]
+fn a_sketch_on_a_leaning_flange_keeps_its_place_when_the_sheet_gets_longer() {
+    let mut s = Session::default();
+    long_plate(&mut s);
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 0]], "height": 20, "angle": 60}));
+    let at = {
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        let leans = |i: &usize| body.planar_face(*i).is_some_and(|p| p.normal().x > 0.1 && p.normal().z.abs() > 0.1);
+        let face = (0..body.face_count()).find(leans).unwrap();
+        body.face_centroid(face).unwrap().unwrap().1
+    };
+    run(&mut s, "sketch.create", json!({"plane": {"face": [at.x, at.y, at.z]}, "name": "K"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let drawn = sketch_plane(&s, "K");
+    for length in [130.0, 90.0] {
+        set_length(&mut s, length);
+        let want = drawn.origin + cad_values::Vec3::new(length - 100.0, 0.0, 0.0);
+        let now = sketch_plane(&s, "K");
+        assert!(now.origin.dist(want) < 1e-6 && now.x.dist(drawn.x) < 1e-9, "length {length}: {now:?}, not {want:?}");
+    }
+}
+
+/// A design saved before #39066 has nothing of the bend in its sketch: it opens with the sketch
+/// and the hole where they were saved, unchanged by opening, and the first edit keeps them on the
+/// flange. Undo brings the design back as it was opened, and the next edit keeps them again.
+#[test]
+fn a_flange_sketch_of_an_older_design_keeps_its_place_from_its_next_edit_on() {
+    let mut s = Session::default();
+    plate_with_end_flange(&mut s);
+    hole_in_end_flange(&mut s);
+    let drawn = sketch_plane(&s, "K");
+    let mut older: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let sketch = older["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "K").unwrap();
+    assert!(sketch["plane"]["anchor"].as_object_mut().unwrap().remove("held").is_some(), "{}", sketch["plane"]);
+    let doc = solidcraft_doc::Document::from_json(&older.to_string()).unwrap();
+    let held = |s: &Session| {
+        let Some(solidcraft_doc::FeatureKind::Sketch { plane, .. }) = s.doc.find_feature("K").map(|f| &f.kind) else { panic!("no sketch K") };
+        solidcraft_doc::face_anchor::plane_face_anchor(plane).unwrap().held.is_some()
+    };
+    let mut opened = Session::new(doc);
+    assert!(!held(&opened), "opening changes nothing in the design");
+    assert!(sketch_plane(&opened, "K").origin.dist(drawn.origin) < 1e-9);
+    assert_hole_in_end_flange(&opened, 100.0);
+    set_length(&mut opened, 120.0);
+    assert!(held(&opened));
+    assert_hole_in_end_flange(&opened, 120.0);
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(!held(&opened), "undo brings back the design as it was opened");
+    assert_hole_in_end_flange(&opened, 100.0);
+    set_length(&mut opened, 80.0);
+    assert_hole_in_end_flange(&opened, 80.0);
+}
+
+/// The place of the bend that sketch `name` saves with its attachment, if any.
+fn saved_hold(design: &Value, name: &str) -> Option<Value> {
+    let sketch = design["features"].as_array()?.iter().find(|f| f["name"] == name)?;
+    sketch["plane"]["anchor"].get("held").cloned()
+}
+
+/// `flange-sketch-0.71.0.sc` is the plate with an end flange, a sketch `K` on the flange with its
+/// hole `H`, and an empty sketch `Q` on the plate, saved by the 0.71.0 release, which cannot read
+/// a sketch that saves its bend. Opening it and saving it, an edit and its undo, a sketch that is
+/// opened and closed or cancelled, and going back to a checkpoint each leave `K` as 0.71.0 wrote
+/// it; an edit of the design has `K` save its bend, and `Q` still nothing.
+#[test]
+fn a_flange_sketch_saved_by_0_71_0_is_saved_as_it_was_until_the_design_is_edited() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flange-sketch.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/flange-sketch-0.71.0.sc")).unwrap();
+    let open = || {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        s
+    };
+    let copy = dir.path().join("copy.sc");
+    let saved = |s: &mut Session| -> Value {
+        run(s, "file.save_as", json!({"path": copy}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": copy}));
+        serde_json::from_str(&again.doc.to_json()).unwrap()
+    };
+    let unheld = |s: &mut Session, what: &str| {
+        let design = saved(s);
+        assert_eq!((saved_hold(&design, "K"), saved_hold(&design, "Q")), (None, None), "{what}");
+    };
+    unheld(&mut open(), "opened");
+    let mut s = open();
+    set_length(&mut s, 120.0);
+    run(&mut s, "edit.undo", json!({}));
+    unheld(&mut s, "undone");
+    let mut s = open();
+    run(&mut s, "sketch.edit", json!({"sketch": "K"}));
+    run(&mut s, "sketch.finish", json!({}));
+    unheld(&mut s, "a sketch opened and closed");
+    let mut s = open();
+    run(&mut s, "sketch.edit", json!({"sketch": "K"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [105, 20], "diameter": 1}));
+    run(&mut s, "sketch.cancel", json!({}));
+    unheld(&mut s, "cancelled");
+    let mut s = open();
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    set_length(&mut s, 120.0);
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    unheld(&mut s, "back at a checkpoint");
+    let mut s = open();
+    run(&mut s, "timeline.rollback", json!({"feature": "P"}));
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    unheld(&mut s, "rolled back and forward");
+
+    let mut s = open();
+    set_length(&mut s, 120.0);
+    assert_hole_in_end_flange(&s, 120.0);
+    let design = saved(&mut s);
+    assert!(saved_hold(&design, "K").is_some() && saved_hold(&design, "Q").is_none(), "{design}");
+
+    // The first edit made while `K` is out of the model: in the plate's sketch, with the timeline
+    // rolled back to before `K`, and with `K` suppressed.
+    let length = |to: f64| ("parameters.change", json!({"name": "length", "expression": to.to_string()}));
+    let edit = ("sketch.edit", json!({"sketch": "P"}));
+    let finish = ("sketch.finish", json!({}));
+    let suppress = |on: bool| ("timeline.suppress", json!({"feature": "K", "suppressed": on}));
+    let free = ("sketch.delete", json!({"entities": ["k6"]}));
+    let longer = ("sketch.dimension", json!({"entities": ["l1"], "value": 120}));
+    let block = ("solid.box", json!({"corner": [200, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}));
+    let undo = ("edit.undo", json!({}));
+    let drag = |live: bool| ("sketch.drag", json!({"entity": "l2", "from": [100, 30], "to": [120, 30], "live": live}));
+    let ways = [
+        ("a dimension in the plate's sketch", vec![edit.clone(), free.clone(), longer.clone(), finish.clone()]),
+        ("a side dragged in the plate's sketch", vec![edit.clone(), free.clone(), drag(false), finish.clone()]),
+        ("a side dragged live in the plate's sketch", vec![edit.clone(), free.clone(), drag(true), finish.clone()]),
+        // The box finishes the sketch and leaves its steps in the history one by one.
+        ("another edit that finishes the sketch, undone", vec![edit.clone(), free, longer, block.clone(), undo]),
+        ("the length in the plate's sketch", vec![edit, length(120.0), finish]),
+        ("rolled back", vec![("timeline.rollback", json!({"feature": "P"})), length(120.0), ("timeline.roll_to_end", json!({}))]),
+        ("suppressed", vec![suppress(true), length(120.0), suppress(false)]),
+    ];
+    for (what, steps) in ways {
+        let mut s = open();
+        let drawn = sketch_plane(&s, "K").origin;
+        for (command, params) in &steps {
+            run(&mut s, command, params.clone());
+        }
+        // At the end of the plate, as far down the flange as before, and the hole through it.
+        let held = |s: &Session, when: &str| {
+            let at = sketch_plane(s, "K").origin;
+            assert!((at.x - 120.0).abs() < 1e-3 && (at.z - drawn.z).abs() < 1e-6, "{what}, {when}: {at:?}, drawn at {drawn:?}");
+            assert_hole_in_end_flange(s, at.x);
+        };
+        held(&s, "at once");
+        assert!(saved_hold(&saved(&mut s), "K").is_some(), "{what}");
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": copy}));
+        for (s, when) in [(&mut s, "after one more edit"), (&mut again, "saved, opened and edited")] {
+            run(s, block.0, block.1.clone());
+            held(s, when);
+        }
+    }
+}
+
+/// A sketch on a flange that stands on another flange keeps its place when the plate or the flange
+/// between them grows: the second flange runs on from the first one's lower edge.
+#[test]
+fn a_sketch_on_a_flange_of_a_flange_keeps_its_place_when_the_sheet_grows() {
+    let mut s = Session::default();
+    plate_with_end_flange(&mut s);
+    // The flange's far edge on its outer face, and the second flange standing out from it.
+    let reach_of = |s: &Session| s.model.state().bodies[0].body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap().bounds();
+    let low = reach_of(&s).min.z;
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, low]], "height": 30}));
+    let bounds = reach_of(&s);
+    // A point in the middle of the second flange's lower face.
+    let reach = if bounds.max.x > 110.0 { bounds.max.x - 10.0 } else { bounds.max.x - 20.0 };
+    let face = cad_values::Vec3::new(reach, 30.0, bounds.min.z);
+    run(&mut s, "sketch.create", json!({"plane": {"face": [face.x, face.y, face.z]}, "name": "K"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let drawn = sketch_plane(&s, "K");
+    for length in [130.0, 90.0] {
+        set_length(&mut s, length);
+        let want = drawn.origin + cad_values::Vec3::new(length - 100.0, 0.0, 0.0);
+        let now = sketch_plane(&s, "K");
+        assert!(now.origin.dist(want) < 1e-6 && now.x.dist(drawn.x) < 1e-9, "length {length}: {now:?}, not {want:?}");
+    }
 }
 
 #[test]
@@ -8673,6 +8927,109 @@ fn unfold_keeps_the_panel_at_fixed_where_it_is() {
     assert!((0..3).all(|i| (n(&b1, "min", i) - n(&b0, "min", i)).abs() < 1e-6 && (n(&b1, "max", i) - n(&b0, "max", i)).abs() < 1e-6), "{b1} vs {b0}");
     let off = s.execute("sheet.unfold", &json!({"fixed": [0, 0, 80]}));
     assert!(off.is_err_and(|e| e.to_string().contains("no flat panel")), "a point off the sheet unfolds");
+}
+
+/// A C on XY pushed 40 along z. Its lips are 18 and 12 wide, its walls 24 high,
+/// and its back 54 wide. With T=2, R=1 all four outer setbacks are 3: the straight
+/// lengths total 18+24+54+24+12 - 8*3 = 108. Each flat bend is (pi/2)*1.8 long.
+fn coplanar_lips() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name":"Lips", "thickness":2, "bend_radius":1, "k_factor":0.4, "active":true}));
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"C"}));
+    run(&mut s, "sketch.line", json!({"points":[[18,0],[0,0],[0,24],[54,24],[54,0],[42,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type":"contour", "sketch":"C", "curves":["l1","l2","l3","l4","l5"], "distance":40, "orientation":"side1", "body_name":"Lips"}),
+    );
+    s
+}
+
+#[test]
+fn unfold_holds_each_coplanar_lip_and_the_back_in_turn() {
+    // All flats have volume 40*2*(108 + 4*(pi/2)*1.8). Holding the back puts
+    // material at y=22..24; holding either lip puts material at y=0..2. The
+    // other lip unfolds past the bend chain, outside its old x interval.
+    let flat_volume = 80.0 * (108.0 + 3.6 * PI);
+    let mut s = coplanar_lips();
+    for (fixed, inside, outside) in
+        [([9, 0, 20], [9, 1, 20], [48, 1, 20]), ([48, 0, 20], [48, 1, 20], [9, 1, 20]), ([27, 24, 20], [27, 23, 20], [48, 1, 20])]
+    {
+        run(&mut s, "sheet.unfold", json!({"fixed":fixed}));
+        assert!(contains(&s, inside.map(f64::from)), "{fixed:?}");
+        assert!(!contains(&s, outside.map(f64::from)), "{fixed:?}");
+        assert!((exact_volume(&s) - flat_volume).abs() < 1e-5, "{fixed:?}: {}", exact_volume(&s));
+        run(&mut s, "sheet.refold", json!({}));
+        // Straight portions plus four annular quarters: 80*108 + 4*(pi/4)*(3²-1²)*40.
+        assert!((exact_volume(&s) - (8640.0 + 320.0 * PI)).abs() < 1e-5);
+        assert!(contains(&s, [9.0, 1.0, 20.0]) && contains(&s, [48.0, 1.0, 20.0]));
+    }
+    // No fixed point preserves the last fixed frame and hold after a refold.
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(contains(&s, [27.0, 23.0, 20.0]));
+    assert!(!contains(&s, [9.0, 1.0, 20.0]));
+}
+
+#[test]
+fn a_cut_at_the_fixed_point_refolds_into_only_the_held_lip() {
+    let mut s = coplanar_lips();
+    run(&mut s, "sheet.unfold", json!({"fixed":[48,0,20]}));
+    // A 2 by 4 rectangular hole, through y=0..2. It removes 2*4*2 = 16 mm³,
+    // at x=47..49,z=18..22 on the held lip, far from all bend tangent lines.
+    run(&mut s, "solid.box", json!({"corner":[47,-1,18], "length":2, "width":4, "height":4, "operation":"cut"}));
+    assert!(!contains(&s, [48.0, 1.0, 20.0]));
+    assert!(contains(&s, [45.0, 1.0, 20.0]));
+    assert!((exact_volume(&s) - (80.0 * (108.0 + 3.6 * PI) - 16.0)).abs() < 1e-5);
+    run(&mut s, "sheet.refold", json!({}));
+    assert!(!contains(&s, [48.0, 1.0, 20.0]));
+    assert!(contains(&s, [45.0, 1.0, 20.0]));
+    assert!(contains(&s, [9.0, 1.0, 20.0]));
+    assert!((exact_volume(&s) - (8640.0 + 320.0 * PI - 16.0)).abs() < 1e-5);
+    // The fixed point is now in the hole. Reusing the hold must still keep this lip,
+    // including when the document is rebuilt from its saved feature history.
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(!contains(&s, [48.0, 1.0, 20.0]));
+    assert!(contains(&s, [45.0, 1.0, 20.0]));
+    assert!(!contains(&s, [9.0, 1.0, 20.0]));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(!contains(&reopened, [48.0, 1.0, 20.0]));
+    assert!(contains(&reopened, [45.0, 1.0, 20.0]));
+    assert!(!contains(&reopened, [9.0, 1.0, 20.0]));
+}
+
+#[test]
+fn a_mirrored_unfolded_sheet_keeps_its_mirrored_lip() {
+    let mut s = coplanar_lips();
+    run(&mut s, "sheet.unfold", json!({"fixed":[48,0,20]}));
+    run(&mut s, "solid.mirror", json!({"bodies":["Lips"], "plane":"YZ"}));
+    let copy = s.model.state().surface_sheets.iter().find(|sh| sh.body != "Lips").unwrap().body.clone();
+    let inside = |s: &Session, p: [f64; 3]| {
+        s.model.state().bodies.iter().find(|b| b.name == copy).unwrap().body.classify_point(Vec3::new(p[0], p[1], p[2])).unwrap()
+            == solidcraft_kernel::PointClass::Inside
+    };
+    assert!(inside(&s, [-48.0, 1.0, 20.0]));
+    assert!(!inside(&s, [-9.0, 1.0, 20.0]));
+    run(&mut s, "sheet.refold", json!({"body":copy}));
+    assert!(inside(&s, [-48.0, 1.0, 20.0]) && inside(&s, [-9.0, 1.0, 20.0]));
+    run(&mut s, "sheet.unfold", json!({"body":copy}));
+    assert!(inside(&s, [-48.0, 1.0, 20.0]));
+    assert!(!inside(&s, [-9.0, 1.0, 20.0]));
+}
+
+/// [`coplanar_lips`] unfolded with the narrow lip fixed and saved by the 0.75.0 release, which held
+/// the wide one (#42974). Opened now, it stays as it was saved and says that it came out
+/// differently; Undo shows the rebuilt flat, with the narrow lip where it was picked.
+#[test]
+fn a_fixed_unfold_saved_by_0_75_0_says_that_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-unfold-held-lip-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Channel came out differently"), "{said}");
+    assert!(contains(&s, [9.0, 1.0, 20.0]) && !contains(&s, [48.0, 1.0, 20.0]), "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(contains(&s, [48.0, 1.0, 20.0]) && !contains(&s, [9.0, 1.0, 20.0]), "rebuilt");
 }
 
 /// Holes in the end panels of a contour flange (#11728) land in its flat pattern like the holes in
@@ -17839,7 +18196,8 @@ fn a_hem_clear_of_an_edge_bend_or_on_a_folds_flat_does_not_warn() {
 /// them where it comes down past 20 mm. Each tool that folds metal off an edge was silent there. It
 /// builds what was asked, as before, and says where the metal runs through: in an end wall (its y
 /// within the 0.6 mm at either end), below its top. The same metal kept short of the end walls, or
-/// turned away from them, says nothing.
+/// turned away from them, says nothing. Nor does a flange turned down through them: it is notched
+/// at both (#41347), and nothing crosses.
 #[test]
 fn metal_folded_down_through_another_wall_says_where() {
     let tray = |more: &[(&str, Value)]| {
@@ -17861,7 +18219,7 @@ fn metal_folded_down_through_another_wall_says_where() {
             run(&mut s, id, p.clone());
         }
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{more:?}: {:?}", s.model.results);
-        s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default()
+        s
     };
     let inward = ("sheet.flange", json!({"edges": [[0.6, 150, 25]], "height": 10}));
     let down = |height: f64, flip: bool| ("sheet.flange", json!({"edges": [[10, 150, 24.4]], "height": height, "angle": "45 deg", "flip": flip}));
@@ -17876,7 +18234,7 @@ fn metal_folded_down_through_another_wall_says_where() {
         ]
     };
     let cases = [
-        ("a 10 mm flange turned down 45 degrees", vec![inward.clone(), down(10.0, false)], true),
+        ("a 10 mm flange turned down 45 degrees", vec![inward.clone(), down(10.0, false)], false),
         ("a 4 mm one", vec![inward.clone(), down(4.0, false)], false),
         ("one turned up", vec![inward.clone(), down(10.0, true)], false),
         ("a 10 mm hem on the inside", vec![hem(10.0, false)], true),
@@ -17886,8 +18244,12 @@ fn metal_folded_down_through_another_wall_says_where() {
         ("a path 3 mm down", path(21.4), false),
     ];
     for (what, steps, through) in cases {
-        let said = tray(&steps);
+        let mut s = tray(&steps);
+        let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
         assert_eq!(said.contains(solidcraft_doc::RUNS_THROUGH), through, "{what}: {said:?}");
+        if what == "a 10 mm flange turned down 45 degrees" {
+            assert_eq!(face_crossings(&mut s), 0, "{what}");
+        }
         if through {
             let at = said.split_once("near (").and_then(|(_, rest)| rest.split_once(')')).map(|(at, _)| at).unwrap_or_default();
             let at: Vec<f64> = at.split(", ").filter_map(|x| x.parse().ok()).collect();
@@ -19448,4 +19810,177 @@ fn a_flange_beside_a_cut_with_a_rounded_corner_keeps_the_strip() {
             holds(&mut s, "rebuilt", expected(4.5), 2);
         }
     }
+}
+
+/// The rule of the lipped sheets below, 1.5 thick with R 1.5 (setback 3 at 90 degrees), and the gap
+/// a mitred corner keeps a flange off the wall beside it: 1.5/√2.
+const LIP_T: f64 = 1.5;
+const LIP_GAP: f64 = LIP_T * FRAC_1_SQRT_2;
+
+/// A contour flange 80 wide over `points` (y, z), its lines l1, l2, … .
+fn lipped(points: &[[f64; 2]]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S15", "thickness": LIP_T, "bend_radius": 1.5, "k_factor": 0.44, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+    let curves: Vec<String> = (1..points.len()).map(|i| format!("l{i}")).collect();
+    run(&mut s, "sketch.line", json!({"points": points, "ids": curves}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": curves, "distance": 80}));
+    s
+}
+
+/// The wall at y = -16 up to z = 70, the web over it and a lip at y = 0 down to z = 58.
+const LIP: [[f64; 2]; 4] = [[0.0, 58.0], [0.0, 70.0], [-16.0, 70.0], [-16.0, 0.0]];
+
+fn wall_end_flange(s: &mut Session, x: &[f64], height: f64, position: &str) {
+    let edges: Vec<Value> = x.iter().map(|&x| json!([x, -16, 35])).collect();
+    run(s, "sheet.flange", json!({"type": "edge", "edges": edges, "height": height, "angle": 90, "position": position}));
+}
+
+/// How often the model's faces run through each other.
+fn face_crossings(s: &mut Session) -> usize {
+    run(s, "diagnostics.validation", json!({"prove": true}))["crossings"].as_array().map_or(0, Vec::len)
+}
+
+/// The blank's area, its cut-outs left out, off the sheet's own flat.
+fn blank_area(s: &Session) -> f64 {
+    s.model.state().surface_sheets.last().map_or(f64::NAN, |sheet| sheet.regions.iter().map(|r| r.area()).sum())
+}
+
+/// What a notch round the lip of [`LIP`] takes of a flange that reaches to `y`, up to the mitre's
+/// line z = 70 - g, by hand. The lip's metal is y 0 to 1.5, z 58 to 68.5; its bend the quarter ring
+/// from 1.5 to 3 round (-1.5, 68.5). With the gap g, the notch is the rectangle y from -g to
+/// 1.5 + g over z from 58 - g to 68.5, and above it what lies between the circles of radius
+/// 1.5 - g and 3 + g round (-1.5, 68.5), up to the mitre's line: which is 1.5 - g over the centre,
+/// so it touches the inner circle there.
+#[allow(clippy::disallowed_methods, reason = "the expected area, by hand")]
+fn lip_notch(y: f64) -> f64 {
+    let (g, low) = (LIP_GAP, 1.5 - LIP_GAP);
+    let out = 3.0 + g;
+    let below = (y.min(1.5 + g) + g).max(0.0) * (10.5 + g);
+    // Over the centre's level: the strip `low` high from the centre to `y`, less the quarter disc
+    // of radius `low`, and, where `y` lies past the outer circle, less what is outside that.
+    let reach = |h: f64| (out * out - h * h).sqrt().min(y + 1.5) - (low * low - h * h).max(0.0).sqrt();
+    below + simpson(reach, 0.0, low, 20_000)
+}
+
+/// #41347: a flange `inside` on the end of a contour flange's wall ran through the lip, one bend
+/// past the web it is trimmed against. It leaves out the lip and its bend with the gap it keeps from
+/// the web, and is as it was where it doesn't reach them.
+///
+/// The flange's metal is x 78.5 to 80, y from -17.5 to h - 17.5, z 0 to 70 - g: each mm of height
+/// adds 1.5 (70 - g) mm³. The inside of the lip's bend curves back past the lip's inner face (y = 0):
+/// at the flange's top, 1.5 - g over the bend's centre, it stands at y = -0.066, which the flange
+/// reaches at h = 17.434. At 17.4 it is clear of both; at 17.5 it crosses the bend and only touches
+/// the lip, and keeps the gap from the two.
+#[test]
+fn an_inside_flange_on_a_contour_flanges_wall_keeps_clear_of_its_lip() {
+    let build = |h: f64, position: &str| {
+        let mut s = lipped(&LIP);
+        wall_end_flange(&mut s, &[80.0], h, position);
+        assert!(no_errors_or_warnings(&s), "{position} {h}: {:?}", s.model.results);
+        assert_eq!(face_crossings(&mut s), 0, "{position} {h}");
+        s
+    };
+    let per_mm = LIP_T * (70.0 - LIP_GAP);
+    let low = build(10.0, "inside");
+    let (volume_10, area_10) = (exact_volume(&low), blank_area(&low));
+    for (h, notch) in
+        [(14.0, 0.0), (17.0, 0.0), (17.4, 0.0), (17.5, lip_notch(0.0)), (18.5, lip_notch(1.0)), (20.0, lip_notch(2.5)), (25.0, lip_notch(7.5))]
+    {
+        let s = build(h, "inside");
+        let want = volume_10 + (h - 10.0) * per_mm - LIP_T * notch;
+        let got = exact_volume(&s);
+        assert!((got - want).abs() < 1e-4, "{h}: {got} vs {want}");
+        let (want, got) = (area_10 + (want - volume_10) / LIP_T, blank_area(&s));
+        assert!((got - want).abs() < 1e-4, "{h}: the blank is {got}, not {want}");
+        assert_eq!(s.model.state().surface_sheets.last().map(|x| x.regions.len()), Some(1), "{h}: one blank");
+    }
+    // Outside, the flange stands past the end of the lip and never reaches it.
+    let (a, b) = (exact_volume(&build(10.0, "outside")), exact_volume(&build(25.0, "outside")));
+    assert!((b - a - 15.0 * per_mm).abs() < 1e-4, "outside: {b} vs {a}");
+}
+
+/// The same flange elsewhere: on both ends of the wall, in one feature and in two, each notched for
+/// itself; `tangent`, which at 90 degrees stands where `inside` does; `middle` and
+/// `material_outside`, whose metal starts at x = 80 and only touches the lip's end, but beside which
+/// the lip's bend gets the rule's bend relief once the flange passes it, 1.5 past the web's end at
+/// 80 - g (a quarter ring from 1.5 to 3; in the flat, the bend's allowance π/2 (1.5 + 0.44 · 1.5)); on a wall with a
+/// lip at its foot too, two notches; and beside a lip bent the other way, which is not in its way.
+/// Each mm of height adds 1.5 mm³ for each mm of the flange's length: 70 - g, with the second web
+/// 70 - 2g, and beside the lip bent away 67, as the flange ends at that bend's tangent line, 3 in.
+#[test]
+fn a_flange_keeps_clear_of_a_lip_at_each_end_and_in_each_position() {
+    let far = |x: f64| [[x, 58.0], [x, 70.0], [-16.0, 70.0], [-16.0, 0.0]];
+    let two_lips = [[0.0, 58.0], [0.0, 70.0], [-16.0, 70.0], [-16.0, 0.0], [0.0, 0.0], [0.0, 12.0]];
+    let (near, away) = (far(0.0), far(-32.0));
+    let both: &[&[f64]] = &[&[0.0, 80.0]];
+    let in_two: &[&[f64]] = &[&[80.0], &[0.0]];
+    let one: &[&[f64]] = &[&[80.0]];
+    let web = 70.0 - LIP_GAP;
+    let cases: [(&str, &[[f64; 2]], &[&[f64]], &str, f64, f64); 7] = [
+        ("both ends", &near, both, "inside", 2.0 * web, 2.0),
+        ("both ends, two features", &near, in_two, "inside", 2.0 * web, 2.0),
+        ("tangent", &near, one, "tangent", web, 1.0),
+        ("middle", &near, one, "middle", web, 0.0),
+        ("material outside", &near, one, "material_outside", web, 0.0),
+        ("two lips", &two_lips, one, "inside", 70.0 - 2.0 * LIP_GAP, 2.0),
+        ("a lip bent away", &away, one, "inside", 67.0, 0.0),
+    ];
+    for (name, points, features, position, length, notches) in cases {
+        let build = |h: f64| {
+            let mut s = lipped(points);
+            for x in features {
+                wall_end_flange(&mut s, x, h, position);
+            }
+            assert!(no_errors_or_warnings(&s), "{name} {h}: {:?}", s.model.results);
+            assert_eq!(face_crossings(&mut s), 0, "{name} {h}");
+            (exact_volume(&s), blank_area(&s))
+        };
+        let ((v0, a0), (v1, a1)) = (build(10.0), build(25.0));
+        let added = 15.0 * length - notches * lip_notch(7.5);
+        let relief = if matches!(position, "middle" | "material_outside") { 1.5 + LIP_GAP } else { 0.0 };
+        let (area, metal) = (added - FRAC_PI_2 * 2.16 * relief, LIP_T * added - PI / 4.0 * 6.75 * relief);
+        assert!((a1 - a0 - area).abs() < 1e-4, "{name}: the blank grows by {}, not {area}", a1 - a0);
+        assert!((v1 - v0 - metal).abs() < 1e-4, "{name}: {} vs {metal}", v1 - v0);
+    }
+}
+
+/// Where a notch can't be cut the flange is built as drawn, and a warning names the wall. Leaning in
+/// at 120 degrees it meets the lip on a slant. And in a sheet 2 thick with R 0.5 the lip is so
+/// near the wall that its gap, 2/√2, reaches past y = -15.5, where the flange's bend ends: with the
+/// lip's metal at y -14.5 to -12.5 over z 20 to 30 the notch would take part of the flange off its
+/// bend; with the lip as long as the wall it would leave nothing, which is refused.
+#[test]
+fn a_flange_through_a_wall_it_cannot_clear_says_which() {
+    let mut s = lipped(&LIP);
+    let flange = |h: f64, z: f64, angle: f64| json!({"type": "edge", "edges": [[80, -16, z]], "height": h, "angle": angle, "position": "inside"});
+    run(&mut s, "sheet.flange", flange(25.0, 35.0, 120.0));
+    let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(said.contains("the flange runs through the wall"), "{said}");
+
+    let narrow = |low: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "S20", "thickness": 2, "bend_radius": 0.5, "k_factor": 0.44, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+        run(&mut s, "sketch.line", json!({"points": [[-14.5, low], [-14.5, 30], [-16, 30], [-16, 0]], "ids": ["l1", "l2", "l3"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": ["l1", "l2", "l3"], "distance": 80}));
+        s
+    };
+    // 3 high, it ends at y = -15, short of the lip; each mm more adds 2 (30 - 2/√2) mm³.
+    let build = |h: f64| {
+        let mut s = narrow(20.0);
+        run(&mut s, "sheet.flange", flange(h, 15.0, 90.0));
+        let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        (exact_volume(&s), said.contains("the flange runs through the wall"))
+    };
+    let ((low, quiet), (high, warned)) = (build(3.0), build(6.0));
+    assert!(!quiet && warned);
+    assert!((high - low - 3.0 * 2.0 * (30.0 - 2.0 * FRAC_1_SQRT_2)).abs() < 1e-3, "{high} vs {low}");
+
+    let mut s = narrow(0.0);
+    let refused = s.execute("sheet.flange", &flange(6.0, 15.0, 90.0)).err().map(|e| e.to_string());
+    let said = refused.or_else(|| s.model.results.last().and_then(|r| r.error.clone())).unwrap_or_default();
+    assert!(said.contains("leaves nothing of it past its bend"), "{said}");
 }

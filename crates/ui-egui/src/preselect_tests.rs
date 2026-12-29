@@ -1798,6 +1798,35 @@ fn press_pull_then_curved_face_offsets_it() {
     assert!(matches!(app.dialog.as_ref().unwrap().kind, Kind::Extrude { .. }));
 }
 
+/// A flat face and a fillet's round face both selected before Press Pull starts, in either order, open
+/// one offset of both; the round face alone reopens its fillet.
+#[test]
+fn a_round_face_selected_beside_a_flat_one_is_offset_with_it() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 20}},
+        {"command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 3}}
+    ]));
+    let st = app.session.model.state();
+    let index = st.body("Body1").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_none()).unwrap().index;
+    drop(st);
+    let half = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let round = Sel::Face { body: "Body1".into(), index, point: Vec3::new(20.0, 3.0 - half, 17.0 + half) };
+    let top = face(&app, Vec3::new(20.0, 16.5, 20.0));
+    for picks in [vec![top.clone(), round.clone()], vec![round.clone(), top]] {
+        let d = start(&mut app, picks, "solid.press_pull");
+        assert!(matches!(d.kind, Kind::OffsetFaces { .. }), "{:?}", d.kind);
+        assert!(d.editing.is_none(), "the fillet is not reopened");
+        assert_eq!(d.inputs[0].items.len(), 2);
+        let cmds = apply_commands(&app, &d).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].0, "solid.offset_face");
+        assert_eq!(cmds[0].1["faces"].as_array().unwrap().len(), 2);
+        crate::dialogs::cancel(&mut app);
+    }
+    let d = start(&mut app, vec![round], "solid.press_pull");
+    assert!(d.editing.is_some() && matches!(d.kind, Kind::Fillet { .. }), "{:?}", d.kind);
+}
+
 /// #20226: Press Pull on the flat along a round pin moves the flat, the round carried on beside it,
 /// rather than standing straight walls on its outline.
 #[test]
@@ -2462,16 +2491,16 @@ fn path_pattern_editor(params: serde_json::Value) -> crate::scenario::Harness {
     h
 }
 
-/// An evenly spaced pattern's window shows no Distance Type choice and no step: the pattern works
-/// its step out from the path, so there is nothing there to type. OK keeps it evenly spaced.
+/// An evenly spaced pattern's window shows no step: the pattern works its step out from the path,
+/// so there is nothing there to type. OK keeps it evenly spaced.
 #[test]
 fn path_pattern_window_shows_no_step_for_even_spacing() {
     let mut h = path_pattern_editor(json!({"bodies":["Pin"],"even_spacing":true}));
     let id = h.app.session.doc.find_feature("Copies").unwrap().id;
     h.app.edit_feature(id);
     h.frames(4);
-    assert!(h.step(&json!({"widget":"Extent"})).is_err(), "no Distance Type choice");
-    assert!(h.step(&json!({"widget":"Spacing"})).is_err(), "no step field");
+    assert!(h.app.dialog.as_mut().unwrap().primary().is_none(), "no step field");
+    assert!(h.step(&json!({"widget":"Straight"})).is_err(), "nothing to measure");
     h.step(&json!({"widget":"OK"})).unwrap();
     h.frames(3);
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
@@ -2529,6 +2558,47 @@ fn path_pattern_window_switches_between_spacing_and_extent() {
         "{:?}",
         saved.kind
     );
+}
+
+/// #42920: Even in the Distance Type choice spreads the copies over the path, without a length to
+/// type. Spacing and Extent each get their own length back, and Straight, which Even has no use
+/// for, is not in its way.
+#[test]
+fn path_pattern_window_spreads_the_copies_evenly() {
+    let mut h = path_pattern_editor(json!({"bodies":["Pin"],"spacing":"pitch","spacing_measured":"straight"}));
+    let id = h.app.session.doc.find_feature("Copies").unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(4);
+    let sent = |h: &crate::scenario::Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"].clone();
+    let choose = |h: &mut crate::scenario::Harness, label: &str| {
+        h.step(&json!({"widget": label})).unwrap();
+        h.frames(3);
+        let p = sent(h);
+        (p["spacing"].clone(), p["distance"].clone(), p["even_spacing"].clone(), p["spacing_measured"].clone())
+    };
+    let none = serde_json::Value::Null;
+    assert_eq!(choose(&mut h, "Even"), (none.clone(), none.clone(), json!(true), json!("along_path")));
+    assert!(h.app.dialog.as_mut().unwrap().primary().is_none(), "no step field");
+    assert_eq!(choose(&mut h, "Extent"), (none.clone(), json!("20 mm"), none.clone(), json!("straight")));
+    assert_eq!(choose(&mut h, "Even"), (none.clone(), none.clone(), json!(true), json!("along_path")));
+    assert_eq!(choose(&mut h, "Spacing"), (json!("pitch"), none.clone(), none.clone(), json!("straight")));
+    choose(&mut h, "Even");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    // Three 4 mm pins, spread from the middle of the first, 2 mm along the 60 mm path, to its end.
+    let ends = |h: &crate::scenario::Harness| {
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let mut ends: Vec<f64> = world.bodies.iter().map(|b| b.mesh().bounds().max.x).collect();
+        ends.sort_by(f64::total_cmp);
+        ends
+    };
+    let found = ends(&h);
+    assert!(found.len() == 3 && found.iter().zip([4.0, 33.0, 62.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{found:?}");
+    // Edited again, Spacing starts at the dialog's own length: an even pattern saves none.
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert_eq!(choose(&mut h, "Spacing"), (json!("20 mm"), none.clone(), none, json!("along_path")));
 }
 
 #[test]
@@ -4119,6 +4189,7 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
         target: BodyName::from("Target"),
         edges: vec![Position(point)],
         order: Continuity::G3,
+        turned_side: true,
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
     let cmds = if let Kind::Surface(k) = kind {
@@ -4367,6 +4438,7 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
         target: BodyName::from("Target"),
         edges: vec![edge],
         order: Continuity::G2,
+        turned_side: true,
     };
     let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &matched, &IDENTITY, &[]).unwrap();
     assert!(matches!(inputs[0].items.as_slice(), [Sel::Face { body, .. }] if body == "Target"), "{:?}", inputs[0].items);
@@ -9982,6 +10054,7 @@ fn an_unchanged_ok_keeps_the_flat_tool_face_of_a_trim_or_a_split_face() {
 /// the triangle under the pointer.
 #[test]
 fn three_point_plane_dialog_takes_points_on_a_mesh_body() {
+    let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
     let mut h = crate::scenario::Harness::new();
     let path = h.dir.join("box.stl");
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]})).unwrap();
