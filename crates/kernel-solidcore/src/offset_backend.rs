@@ -1370,3 +1370,24 @@ fn with_edge_walls(mut h: History, every_wall: bool) -> History {
     }
     h
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+    /// [`require_volume`] refuses a body that encloses nothing (#38961), here a flat 10 × 10
+    /// sheet, and passes the wall thickened from it, 10 · 10 · 2 = 200 mm³.
+    #[test]
+    fn a_thickened_body_must_enclose_a_volume() {
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(|[x, y]| Vec2::new(x, y));
+        let sheet = crate::patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&square), holes: vec![] }).unwrap();
+        let refused = require_volume(&sheet).unwrap_err().to_string();
+        assert!(refused.contains("do not enclose a volume"), "{refused}");
+
+        let wall = thicken(&sheet, 2.0, false).unwrap();
+        require_volume(&wall).unwrap();
+        let volume = crate::measure(&wall).unwrap().volume;
+        assert!((volume - 200.0).abs() < 1e-6, "{volume}");
+    }
+}
