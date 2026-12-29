@@ -1070,7 +1070,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   first flat's wall only past the round's contact, the other flat is the End under the whole
   round, and that wall runs on down to it as far as the line. The piece is planned from the planes
   before the rounds and joined on after them, where its middle is open air and nothing of its
-  faces against the walls and the cap is left over (`blend/fill_to_mitre.rs`). Constant
+  faces against the walls and the cap is left over (`blend/fill_to_mitre.rs`). Two inside edges end
+  to end at a corner in one pick (a funnel's sloping edge and its outlet's, #43921) are rounded in
+  turns, and each turn does the same; a turn whose piece cannot be joined on is refused. Constant
   rounds of an edge between two planes only; an opening in a wall there keeps the End as it is,
   and so do flats whose line does not run up into the part (an end under an overhang,
   `a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond`,

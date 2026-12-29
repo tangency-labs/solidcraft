@@ -50,6 +50,8 @@ const LEAST: f64 = 1e-4;
 /// What a round's end on one of two flats lacks up to the other.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FillToMitre {
+    /// Which of the planned edges the round is of, by its place among them.
+    pub edge: usize,
     /// The round's section, swept along the edge past both flats.
     pub section: Prism,
     /// The space between the two flats on the piece's side of the line they meet in.
@@ -243,7 +245,7 @@ pub fn plan(
         return Ok(found);
     }
     let tol = (size * 1e-9).max(1e-9);
-    for (&e, &radius) in edges.iter().zip(each) {
+    for (i, (&e, &radius)) in edges.iter().zip(each).enumerate() {
         k.check_cancelled(OP)?;
         let (Some(start), Some(end)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
             continue;
@@ -259,7 +261,11 @@ pub fn plan(
             let Some(w) = flat_wedge(k, b, e, tol)?.filter(|w| w.concave) else {
                 continue;
             };
+            let before = found.len();
             pieces(k, b, &w, v, feet, radius, tol, &mut found)?;
+            for fill in found.iter_mut().skip(before) {
+                fill.edge = i;
+            }
         }
     }
     Ok(found)
@@ -528,6 +534,7 @@ fn piece(section: Section, own: Wall, other: Wall, tol: f64) -> Option<FillToMit
     let inside = spot + out * (0.5 * (reach(over, out, spot) + reach(under, out, spot)));
     let ok = far > 0.0 && height.is_finite() && half.is_finite() && inside.is_finite();
     ok.then_some(FillToMitre {
+        edge: 0,
         section,
         between,
         inside,

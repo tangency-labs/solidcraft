@@ -28,8 +28,8 @@ pub(super) struct Planned {
     pub(super) body: Body,
     /// The caller's order on the copy, where it gave one.
     pub(super) order: Option<crate::Order>,
-    /// The pieces, at least one.
-    pub(super) fills: Vec<FillToMitre>,
+    /// The pieces, at least one, each with whether its round is refused without it.
+    fills: Vec<(FillToMitre, bool)>,
     /// How often the body had been open to change when it was copied.
     seen: u64,
 }
@@ -39,11 +39,70 @@ impl Planned {
     ///
     /// # Errors
     /// [`Error::ChangedMeanwhile`], `body` untouched, where another call changed it meanwhile.
-    pub(super) fn install(&self, body: &Body) -> Result<()> {
+    fn install(&self, body: &Body) -> Result<()> {
         if body.take_from_unchanged(&self.body, self.seen) {
             Ok(())
         } else {
             Err(Error::ChangedMeanwhile)
+        }
+    }
+
+    /// The rounds `blended` made on [`Self::body`], with the pieces they lack joined on, put in
+    /// the place of `body`. Where not all can be joined, those that must be alone; where no piece
+    /// must, the rounds as they were made.
+    ///
+    /// # Errors
+    /// A stop; why a piece that must be there cannot be joined; and [`Error::ChangedMeanwhile`]
+    /// where another call changed `body` meanwhile; `body` is untouched.
+    pub(super) fn finish(
+        &self,
+        body: &Body,
+        blended: Blended,
+        options: BlendOptions,
+    ) -> Result<Blended> {
+        let filled = if self.fills.iter().all(|(_, must)| *must) {
+            None
+        } else {
+            self.try_all(&blended, options)?
+        };
+        let made = if let Some(filled) = filled {
+            filled
+        } else if self.fills.iter().any(|(_, must)| *must) {
+            let must = self.fills.iter().filter(|(_, must)| *must);
+            join(&self.body, &blended, must.map(|(fill, _)| fill), options)?.ok_or(
+                Error::Unsupported(
+                    "a round of an inside corner ends on two faces, and its end cannot be run on to both",
+                ),
+            )?
+        } else {
+            blended
+        };
+        self.install(body)?;
+        Ok(made)
+    }
+
+    /// [`join`] of every piece, or `None` where that fails, what it failed with forgotten.
+    ///
+    /// # Errors
+    /// A stop.
+    fn try_all(&self, blended: &Blended, options: BlendOptions) -> Result<Option<Blended>> {
+        let failed = crate::session::failed_so_far();
+        match crate::attempts::run_opt("ops.blend.fill_to_mitre", || {
+            join(
+                &self.body,
+                blended,
+                self.fills.iter().map(|(fill, _)| fill),
+                options,
+            )
+        }) {
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                Err(e)
+            }
+            Ok(None) | Err(_) => {
+                crate::session::failure_back(failed);
+                Ok(None)
+            }
+            filled => filled,
         }
     }
 }
@@ -55,17 +114,20 @@ fn picked(all: &[EdgeId], edges: &[usize]) -> Option<Vec<EdgeId>> {
 
 /// The pieces the constant rounds of `body`'s edges `edges` (through `order`, or the body's own
 /// edge order) may lack at their ends, `sizes` one radius for all or one an edge. `None` where
-/// there is none, for arguments the round refuses (the refusal is its own), and where the plan
-/// fails, what it failed with forgotten: its failure refuses nothing, and the rounds stay as they
-/// are made. `body` is unchanged, and copied only where an edge's end looks like one.
+/// there is none, for arguments the round refuses (the refusal is its own), and, unless one of
+/// `must` holds, where the plan fails, what it failed with forgotten: its failure refuses
+/// nothing, and the rounds stay as they are made. `must` says of each edge whether its round is
+/// refused where it lacks a piece that cannot be joined on; empty, none is. `body` is unchanged, and copied only where an edge's end looks like one.
 ///
 /// # Errors
-/// A stop; [`Error::ChangedMeanwhile`] where another call changed `body` meanwhile.
+/// A stop; [`Error::ChangedMeanwhile`] where another call changed `body` meanwhile; where
+/// one of `must` holds, the plan's own.
 pub(super) fn plan(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
     sizes: &[f64],
+    must: &[bool],
 ) -> Result<Option<Planned>> {
     let each: Vec<f64> = match sizes {
         &[one] => vec![one; edges.len()],
@@ -78,9 +140,9 @@ pub(super) fn plan(
         return Ok(None);
     }
     let failed = crate::session::failed_so_far();
-    match plan_on_copy(body, order, edges, &each) {
+    match plan_on_copy(body, order, edges, &each, must) {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Err(_) => {
+        Err(_) if !must.contains(&true) => {
             crate::session::failure_back(failed);
             Ok(None)
         }
@@ -95,6 +157,7 @@ fn plan_on_copy(
     order: Option<&crate::Order>,
     edges: &[usize],
     each: &[f64],
+    must: &[bool],
 ) -> Result<Option<Planned>> {
     let may = read_body(CALL, body, |_, b| {
         let all = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
@@ -126,26 +189,30 @@ fn plan_on_copy(
     if seen != planned_on {
         return Err(Error::ChangedMeanwhile);
     }
+    let fills = fills.into_iter().map(|fill| {
+        let must = must.get(fill.edge).copied().unwrap_or(false);
+        (fill, must)
+    });
     Ok(Some(Planned {
         body: copy,
         order: copy_order,
-        fills,
+        fills: fills.collect(),
         seen,
     }))
 }
 
 /// The rounded `body` with each of `fills` it lacks joined on, and `blended` with its faces'
-/// indices on the result. `None`, `body` untouched, where it lacks none, where a piece does not
-/// close against the walls and the flat the round ended on (an opening in one of them), and where
+/// indices on the result, both as they are where it lacks none. `None`, `body` untouched, where a
+/// piece does not close against the walls and the flat the round ended on (an opening in one of them), and where
 /// a join makes or loses a solid.
 ///
 /// # Errors
 /// The kernel's from the joins; the contract's refusals of `options`; [`Error::ChangedMeanwhile`]
 /// where another call changed `body` meanwhile.
-pub(super) fn join(
+fn join<'a>(
     body: &Body,
     blended: &Blended,
-    fills: &[FillToMitre],
+    fills: impl Iterator<Item = &'a FillToMitre>,
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
     let (mut out, seen) = body.copy_counted()?;
@@ -157,7 +224,7 @@ pub(super) fn join(
         }
     }
     if lacking.is_empty() {
-        return Ok(None);
+        return Ok(Some(blended.clone()));
     }
     let solids = out.solid_count()?;
     let expect = with_body(CALL, &out, |k, b| {

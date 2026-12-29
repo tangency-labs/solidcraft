@@ -4633,6 +4633,68 @@ fn a_window_s_four_rounds_each_end_on_their_own_two_foot_chamfers() {
     assert_eq!(b.counts().unwrap()[0], faces + 4);
 }
 
+/// The hopper of solidcraft#43921: a 24 x 24 outlet 16 high, its walls running on into sloping
+/// ones that open to 40 x 40 at 48.
+fn hopper() -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let block = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 48.0]).unwrap();
+    let outlet = make_box([-12.0, -12.0, -1.0], [24.0, 24.0, 50.0]).unwrap();
+    let b = boolean(block, outlet, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let rim = [[12.0, 0.0], [-12.0, 0.0], [0.0, 12.0], [0.0, -12.0]]
+        .map(|[x, y]| edge_at(&b, [x, y, 48.0]));
+    // 32 down the outlet's walls and 8 along the top
+    chamfer_sides_facing(
+        &b,
+        &rim,
+        8.0,
+        ChamferSecond::Distance(32.0),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap();
+    b
+}
+
+/// SolidCraft #43921: the upright edge of a hopper's outlet and the sloping one above it, two
+/// inside edges end to end at a corner, rounded in one call as in two. In one, the upright's round
+/// stopped short on one of the two sloping walls (80.9541 of 87.9679 mm^3 at 3 in
+/// SolidCraft 0.77.0).
+///
+/// By hand: the air is the outlet's prism, run on upwards, and the pyramid above it together,
+/// each with its corner rounded by a ball of radius `r` against its own two walls. The rounds add
+/// what that air lacks of the sharp one, integrated numerically layer by layer apart from the
+/// kernel (Gauss, 20 to 60 points a piece, which agree within 3e-4 at 3 and 1e-5 at 1).
+#[test]
+fn a_hopper_s_sloping_edge_and_its_outlet_s_are_rounded_in_one_call_as_in_two() {
+    all_fixes();
+    for (r, want, close) in [(3.0, 87.9679, 4e-4), (1.0, 9.77485, 2e-5)] {
+        for together in [true, false] {
+            let b = hopper();
+            let before = b.volume(1e-12).unwrap();
+            let [upright, sloping] = [[12.0, 12.0, 8.0], [16.0, 16.0, 32.0]];
+            if together {
+                let both = [upright, sloping].map(|p| edge_at(&b, p));
+                let made = blend(&b, Blend::Round, &both, &[r], &[], Corners::Filled).unwrap();
+                assert_eq!(made.dropped, [false; 2]);
+            } else {
+                for p in [upright, sloping] {
+                    let e = [edge_at(&b, p)];
+                    blend(&b, Blend::Round, &e, &[r], &[], Corners::Filled).unwrap();
+                }
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{r} {together}: {report}");
+            let added = b.volume(1e-12).unwrap() - before;
+            assert!(
+                (added - want).abs() < close,
+                "{r}, together {together}: {added} vs {want}"
+            );
+        }
+    }
+}
+
 /// The issue's 1 and 0.8 with a small square duct through the wall `x = 0`, opening between the
 /// two chamfers' planes where the lower one runs on under the round: running it on would close
 /// the duct's mouth, so the round ends on the first chamfer alone, as it did.
