@@ -40,8 +40,8 @@ use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
 use solidcraft_kernel::FaceExact;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _};
-use solidcraft_kernel::api::record::brep::{Face as RecordFace, Loop as Bounds, Shell};
-use solidcraft_kernel::api::topology::TopoLoop;
+use solidcraft_kernel::api::record::brep::Face as RecordFace;
+use solidcraft_kernel::api::topology::{TopoLoop, TopoShell};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, RecordCurve, RecordEvaluator, RecordSurface, face_surface, planar_regions_boolean};
 
 use crate::Result as DocResult;
@@ -357,6 +357,22 @@ fn face_loops(q: &Query, f: usize) -> DocResult<Vec<TopoLoop>> {
     q.face_loops(f).ok_or(crate::DocError::Missing { what: "face", index: f, count: q.face_count() })
 }
 
+/// Per face of `body`, whether the first shell that has it uses it forward: with its normal its
+/// surface's natural normal. `None` for a face in no shell.
+fn used_forward(body: &Body) -> Vec<Option<bool>> {
+    let topology = body.topology();
+    let mut out = vec![None; topology.face_count()];
+    for shell in topology.shells() {
+        let TopoShell::Faces { faces, .. } = shell else { continue };
+        for (f, forward) in faces {
+            if let Some(used) = out.get_mut(f as usize) {
+                used.get_or_insert(forward);
+            }
+        }
+    }
+    out
+}
+
 /// Which of `folded`'s pieces the edges of `walls` lie in, by their places in its list. A wall
 /// that isn't a face of `q`'s record is [`crate::DocError::Missing`].
 pub(crate) fn reached(q: &Query, folded: &Folded, walls: &[usize], sag: f64) -> DocResult<BTreeSet<usize>> {
@@ -548,6 +564,8 @@ struct Reader<'a> {
     q: &'a Query<'a>,
     slab: &'a dyn Fibers,
     surfaces: Vec<Option<Wall>>,
+    /// Per face, whether the first shell that has it uses it forward; `None` where none does.
+    forward: Vec<Option<bool>>,
     /// Points this near are one.
     tol: f64,
     /// Edges and folds are read within this of their chords.
@@ -579,19 +597,19 @@ impl Reader<'_> {
     }
 
     /// Whether `p`, a step `step` on from a point of wall `f`, is still on it: on it as the
-    /// record tells, or else too far from all its edges to have crossed one (a seam, which the
+    /// body tells, or else too far from all its edges to have crossed one (a seam, which the
     /// wall has on both sides, it crosses staying on it).
     fn inside(&self, f: usize, p: Vec3, step: f64) -> bool {
         let seam = |e: usize| self.q.edge_faces(e).iter().all(|g| *g == f);
         self.q.face_contains(f, p, self.tol * 10.0)
-            || self.q.record().faces.get(f).is_some_and(|face| {
-                face.loops.iter().all(|l| match l {
-                    Bounds::Edges { edges } => edges
+            || self.q.face_loops(f).is_some_and(|loops| {
+                loops.iter().all(|l| match l {
+                    TopoLoop::Edges(edges) => edges
                         .iter()
-                        .map(|oe| oe.edge as usize)
+                        .map(|oe| oe.0 as usize)
                         .filter(|e| !seam(*e))
                         .all(|e| self.q.edge_distance(e, p, self.sag).is_some_and(|d| d > step * 2.0)),
-                    Bounds::Vertex { .. } => true,
+                    TopoLoop::Vertex(_) => true,
                 })
             })
     }
@@ -702,15 +720,11 @@ impl Reader<'_> {
     /// the edge on the wall, toward the wall, which lies on the left of its loop seen from its
     /// parameters' natural normal.
     fn into(&self, f: usize, edge: &Edge, t: f64, p: Vec3) -> Option<Vec3> {
-        let rec = self.q.record();
-        let forward = rec.faces.get(f)?.loops.iter().find_map(|l| match l {
-            Bounds::Edges { edges } => edges.iter().find(|oe| oe.edge as usize == edge.e).map(|oe| oe.forward),
-            Bounds::Vertex { .. } => None,
+        let forward = self.q.face_loops(f)?.iter().find_map(|l| match l {
+            TopoLoop::Edges(edges) => edges.iter().find(|oe| oe.0 as usize == edge.e).map(|oe| oe.1),
+            TopoLoop::Vertex(_) => None,
         })?;
-        let used = rec.shells.iter().find_map(|sh| match sh {
-            Shell::Faces { faces, .. } => faces.iter().find(|of| of.face as usize == f).map(|of| of.forward),
-            _ => None,
-        })?;
+        let used = (*self.forward.get(f)?)?;
         let h = 1e-6 * (edge.span[1] - edge.span[0]).abs();
         let (a, b) = (edge.curve.point((t - h).max(edge.span[0]))?, edge.curve.point((t + h).min(edge.span[1]))?);
         let along = (b - a).normalized()? * if forward { 1.0 } else { -1.0 };
@@ -930,15 +944,14 @@ pub(crate) fn shadow(
     tol: f64,
     sag: f64,
 ) -> Result<Vec<Region2>, String> {
-    let rec = q.record();
     let mine: BTreeSet<usize> = walls.iter().copied().collect();
-    let wall = |f: usize, face: &solidcraft_kernel::api::record::brep::Face| -> Option<Wall> {
-        let surface = RecordEvaluator::default().surface(&face.surface).ok()?;
-        // Its side from a point of its edges where the record's own normal is had.
-        let sign = face.loops.iter().find_map(|l| {
-            let Bounds::Edges { edges } = l else { return None };
+    let wall = |f: usize| -> Option<Wall> {
+        let surface = RecordEvaluator::default().surface(&now.face_exact(f)?.surface).ok()?;
+        // Its side from a point of its edges where the body's own normal is had.
+        let sign = q.face_loops(f)?.iter().find_map(|l| {
+            let TopoLoop::Edges(edges) = l else { return None };
             edges.iter().find_map(|oe| {
-                q.edge_points(oe.edge as usize, sag)?.into_iter().find_map(|(_, p)| {
+                q.edge_points(oe.0 as usize, sag)?.into_iter().find_map(|(_, p)| {
                     let given = q.face_normal(f, q.face_uv(f, p, tol * 10.0)?)?;
                     let uv = surface.project(p, None, tol * 10.0)?;
                     let (_, su, sv) = surface.derivs(uv[0], uv[1])?;
@@ -949,8 +962,8 @@ pub(crate) fn shadow(
         })?;
         Some(Wall { surface, sign })
     };
-    let surfaces = rec.faces.iter().enumerate().map(|(f, face)| if mine.contains(&f) { wall(f, face) } else { None }).collect();
-    let r = Reader { q, slab, surfaces, tol, sag, step: (now.size() * 0.01).min(1.0).max(sag * 10.0), name };
+    let surfaces = (0..q.face_count()).map(|f| if mine.contains(&f) { wall(f) } else { None }).collect();
+    let r = Reader { q, slab, surfaces, forward: used_forward(now), tol, sag, step: (now.size() * 0.01).min(1.0).max(sag * 10.0), name };
     let unread = || format!("a wall of the cut on {name} can't be read");
     // The walls' edges, each once, and what each is.
     let mut edges: Vec<Edge> = Vec::new();
@@ -959,10 +972,10 @@ pub(crate) fn shadow(
     let mut stops_short: Option<String> = None;
     for &f in walls {
         let (mut near, mut far, mut ends, mut depths) = (false, false, false, Vec::new());
-        for l in &nth(&rec.faces, f, "face")?.loops {
-            let Bounds::Edges { edges: used } = l else { continue };
+        for l in &face_loops(q, f).map_err(|e| e.to_string())? {
+            let TopoLoop::Edges(used) = l else { continue };
             for oe in used {
-                let e = oe.edge as usize;
+                let e = oe.0 as usize;
                 let Some(other) = q.edge_faces(e).into_iter().find(|g| *g != f) else { continue };
                 let points = q.edge_points(e, sag).ok_or_else(unread)?;
                 let ws: Vec<f64> = points.iter().map(|(_, p)| slab.depth(*p).map(|d| d.w)).collect::<Option<_>>().ok_or_else(unread)?;
@@ -980,7 +993,8 @@ pub(crate) fn shadow(
                     Kind::Boundary { wall: f }
                 };
                 if seen.insert(e) {
-                    let edge = nth(&rec.edges, e, "edge")?;
+                    let missing = || crate::DocError::Missing { what: "edge", index: e, count: now.topology().edge_count() }.to_string();
+                    let edge = now.edge_exact(e).ok_or_else(missing)?;
                     let curve = RecordEvaluator::default().curve(edge.parameters()).map_err(|_| unread())?;
                     edges.push(Edge { e, kind, curve, span: edge.interval, corners: Vec::new() });
                 }
@@ -1697,7 +1711,7 @@ mod tests {
         let rec = body.try_record().unwrap();
         let first = rec.edges.first().expect("a box has edges");
         let curve = solidcraft_kernel::RecordEvaluator::default().curve(first.parameters()).expect("a box's edge");
-        let r = Reader { q: &q, slab: &slab, surfaces: Vec::new(), tol: 1e-6, sag: 1e-3, step: 0.1, name: "the panel" };
+        let r = Reader { q: &q, slab: &slab, surfaces: Vec::new(), forward: Vec::new(), tol: 1e-6, sag: 1e-3, step: 0.1, name: "the panel" };
         let stale = Edge { e: rec.edges.len() + 3, kind: Kind::Rim { far: false, wall: 0 }, curve, span: first.interval, corners: Vec::new() };
         assert_eq!(r.crossing(&stale, 0, Vec3::ZERO), Err("an edge of the cut on the panel can't be read".to_string()));
     }
@@ -1718,14 +1732,16 @@ mod tests {
     /// face measured from it (#28830).
     #[cfg(feature = "solidcore")]
     mod sampled_once {
-        use super::super::{SAMPLED, walls};
-        use cad_values::Vec3;
-        use solidcraft_feature_sheet_metal::Query;
+        use super::super::{Reader, SAMPLED, Slab, shadow, used_forward, walls};
+        use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
+        use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface as PanelSurface};
+        use solidcraft_geom::prelude::*;
+        use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
         use solidcraft_kernel::api::query::{AxialExtent, OutlineStretch, QueryRefused};
-        use solidcraft_kernel::api::record::brep::{Brep, Surface};
+        use solidcraft_kernel::api::record::brep::{Brep, Shell, Surface};
         use solidcraft_kernel::api::topology::TopoLoop;
-        use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody, HeldQueries, HeldTopology};
-        use solidcraft_kernel::{Body, BoolOp, FaceExact, FaceSurface, boolean, box_solid, cylinder, face_surface};
+        use solidcraft_kernel::api::{BackendError, BackendId, EdgeExact, Exported, HeldBody, HeldCurve, HeldQueries, HeldTopology};
+        use solidcraft_kernel::{Body, BoolOp, FaceExact, FaceSurface, RecordEvaluator, boolean, box_solid, cylinder, extrude, face_surface};
 
         /// [`walls`] before #28830, every distance sampling its outline edge again; with how many
         /// edges it sampled.
@@ -1780,8 +1796,8 @@ mod tests {
             (made.map(|(f, _)| f).collect(), sampled.get())
         }
 
-        /// A body another kernel holds, in the record's own indices, answering each query as the
-        /// record does; with `points` false, it gives no edge points.
+        /// A body another kernel holds, in the record's own indices, answering each query, exact
+        /// surface and exact curve as the record does; with `points` false, it gives no edge points.
         #[derive(Debug)]
         struct Held {
             record: Brep,
@@ -1811,6 +1827,37 @@ mod tests {
             }
             fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
                 Some(Ok(Box::new(Asked(Query::new(&self.record), self.points))))
+            }
+            // With the edges' curves, what the body's size is measured from.
+            fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
+                Some(Ok(self.record.vertices.get(ix(vertex)?)?.point))
+            }
+            fn face_exact(&self, face: u64) -> Option<Result<FaceExact, BackendError>> {
+                let face = self.record.faces.get(ix(face)?)?;
+                Some(Ok(FaceExact { surface: face.surface.clone(), form: face.nurbs.as_deref().cloned() }))
+            }
+            fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+                let of = self.record.edges.get(ix(edge)?)?;
+                Some(Ok(Box::new(Along(EdgeExact { curve: of.curve.clone(), form: of.nurbs.as_deref().cloned(), interval: of.interval }))))
+            }
+        }
+
+        /// [`Held`]'s curve of one edge: the record's.
+        #[derive(Debug)]
+        struct Along(EdgeExact);
+
+        impl HeldCurve for Along {
+            fn interval(&self) -> [f64; 2] {
+                self.0.interval
+            }
+            fn point(&self, t: f64) -> Option<[f64; 3]> {
+                RecordEvaluator::default().curve(self.0.parameters()).ok()?.point(t).map(arr)
+            }
+            fn tangent(&self, _: f64) -> Option<[f64; 3]> {
+                None
+            }
+            fn exact(&self) -> Option<EdgeExact> {
+                Some(self.0.clone())
             }
         }
 
@@ -1927,6 +1974,67 @@ mod tests {
             assert!(sampled * 3 <= sampled_before, "sampled {sampled}, before {sampled_before}");
             assert_eq!(walls(&hold(&was, true), &hold(&now, true), tol), found, "held");
             assert_eq!(walls(&hold(&was, false), &now, tol), found, "held, with no edge points");
+        }
+
+        /// The shadow of a hole at a slant through a 2 mm plate, a round one, whose wall folds, and
+        /// a square one: its area is the one worked out by hand, and a body another kernel holds
+        /// gives the same outline to the last digit with no record made of it (#42580).
+        #[test]
+        fn a_held_bodys_shadow_is_read_without_its_record() {
+            // 3 across to 4 down: over the thickness the hole moves 1.5 mm.
+            let way = Vec3::new(0.6, 0.0, 0.8);
+            let across = Plane { origin: Vec3::ZERO, x: Vec3::new(0.8, 0.0, -0.6), y: Vec3::Y };
+            let side = Region2 {
+                outer: Loop2::polygon(&[Vec2::new(-2.0, -2.0), Vec2::new(2.0, -2.0), Vec2::new(2.0, 2.0), Vec2::new(-2.0, 2.0)]),
+                holes: Vec::new(),
+            };
+            let round = cylinder(way * -10.0, way, 2.0, 25.0).expect("a round tool");
+            let square = extrude(&across, &[side], -10.0, 15.0).expect("a square tool").remove(0);
+            // An ellipse of radii 2.5 and 2, or a rectangle of 5 by 4, drawn 1.5 mm along x.
+            // Each with a point of its wall between the plate's faces, and the way off the wall there.
+            let round = (round, 5.0 * std::f64::consts::PI + 6.0, Vec3::new(1.198, 1.92, 0.664), Vec3::new(0.224, 0.96, -0.168));
+            let square = (square, 26.0, Vec3::new(0.75, 2.0, 1.0), Vec3::Y);
+            for (what, (tool, area, on, off)) in [("round", round), ("square", square)] {
+                let was = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 2.0)).expect("plate");
+                let now = boolean(&was, &tool, BoolOp::Cut).expect("the cut").expect("a plate is left");
+                let cut = walls(&was, &now, 1e-6);
+                let read = |b: &Body| {
+                    let slab = Slab::new(&PanelSurface::Plane, Rigid3::IDENTITY, 2.0);
+                    shadow(b, &Query::of(b), &slab, &cut, "the panel", 0.0, 1e-6, 1e-3)
+                };
+                let shape = read(&now).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(shape.len(), 1, "{what}");
+                assert!((shape[0].area() - area).abs() < 1e-2, "{what}: {} mm², not {area}", shape[0].area());
+                let held = hold(&now, true);
+                assert_eq!(read(&held), Ok(shape), "{what}, held");
+                assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}: {:?}", solidcraft_kernel::record_reads().sites);
+
+                // A step that lands just off a wall is still on it when the wall's edges are far for
+                // the step, and not when it may have crossed one.
+                let stays = |b: &Body, step: f64| {
+                    let (q, slab) = (Query::of(b), Slab::new(&PanelSurface::Plane, Rigid3::IDENTITY, 2.0));
+                    let wall = cut.iter().copied().find(|f| q.face_contains(*f, on, 1e-5)).expect("the point's wall");
+                    let p = on + off * 0.01;
+                    assert!(!q.face_contains(wall, p, 1e-5), "{what}: off the wall");
+                    let r = Reader { q: &q, slab: &slab, surfaces: Vec::new(), forward: Vec::new(), tol: 1e-6, sag: 1e-3, step, name: "the panel" };
+                    r.inside(wall, p, step)
+                };
+                let held = hold(&now, true);
+                for b in [&now, &held] {
+                    assert_eq!((stays(b, 0.1), stays(b, 1.0)), (true, false), "{what}");
+                }
+                assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}, a step: {:?}", solidcraft_kernel::record_reads().sites);
+
+                // The sense of every face, as its record's first shell that has it gives it.
+                let sense = |f: usize| {
+                    now.record().shells.iter().find_map(|s| match s {
+                        Shell::Faces { faces, .. } => faces.iter().find(|of| of.face as usize == f).map(|of| of.forward),
+                        _ => None,
+                    })
+                };
+                let senses: Vec<Option<bool>> = (0..now.face_count()).map(sense).collect();
+                assert_eq!((used_forward(&now), used_forward(&held)), (senses.clone(), senses), "{what}");
+            }
         }
     }
 }
