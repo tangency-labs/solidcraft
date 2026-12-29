@@ -3718,6 +3718,11 @@ fn appearance_parent_click_opens_editor_after_hovering_quick_choices() {
     assert_eq!(dialog.inputs[0].items, vec![solidcraft_engine::Sel::Body { name }]);
 }
 
+/// The rows of a body menu's Modify submenu, where Appearance is.
+fn modify_rows(app: &SolveApp, target: &Target) -> Vec<Item> {
+    context_menu::shown(app, target).into_iter().find(|item| item.id == "ui.menu.modify").expect("the menu has Modify").children
+}
+
 #[test]
 fn appearance_hovered_quick_choice_applies_without_opening_editor() {
     use crate::scenario::Harness;
@@ -3731,6 +3736,8 @@ fn appearance_hovered_quick_choice_applies_without_opening_editor() {
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), Target::Body { name: name.clone() });
     h.frames(2);
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     h.step(&json!({"click":{"handle":format!("menu:{}:{}", swatch.id, swatch.label)}})).unwrap();
@@ -3746,10 +3753,14 @@ fn appearance_submenu_keyboard_opens_beside_parent_and_left_returns_to_it() {
     *h.app = sample_app();
     h.frames(3);
     let target = Target::Body { name: body(&h.app) };
-    let rows = context_menu::items(&h.app, &target);
+    let rows = context_menu::shown(&h.app, &target);
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), target);
-    let index = rows.iter().position(|i| i.id == "ui.appearance").unwrap();
-    crate::ui_kit::Menu::set_cursor(&h.ctx, egui::Id::unique("sc_context_menu"), 0, Some(index));
+    let modify = rows.iter().position(|i| i.id == "ui.menu.modify").unwrap();
+    let index = rows[modify].children.iter().position(|i| i.id == "ui.appearance").unwrap();
+    crate::ui_kit::Menu::set_cursor(&h.ctx, egui::Id::unique("sc_context_menu"), 0, Some(modify));
+    h.frames(2);
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    crate::ui_kit::Menu::set_cursor(&h.ctx, egui::Id::unique("sc_context_menu"), 1, Some(index));
     h.frames(2);
     h.step(&json!({"key":"ArrowRight"})).unwrap();
     let parent = rect_of("menu:ui.appearance").unwrap();
@@ -3772,11 +3783,13 @@ fn appearance_submenu_closes_when_the_pointer_moves_to_another_row() {
     *h.app = sample_app();
     h.frames(3);
     let target = Target::Body { name: body(&h.app) };
-    let rows = context_menu::items(&h.app, &target);
+    let rows = modify_rows(&h.app, &target);
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), target);
     h.frames(2);
     let flyout = "menu:appearance.assign:Aluminum - Satin";
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     assert!(rect_of(flyout).is_some(), "hovering Appearance opens its flyout");
@@ -3821,10 +3834,12 @@ fn only_one_row_is_lit_while_a_flyout_is_closing() {
     *h.app = sample_app();
     h.frames(3);
     let target = Target::Body { name: body(&h.app) };
-    let rows = context_menu::items(&h.app, &target);
+    let rows = modify_rows(&h.app, &target);
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), target);
     h.frames(2);
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     assert_eq!(lit_rows(&h, &rows), vec!["Appearance".to_string()], "the hovered parent of the open flyout is lit");

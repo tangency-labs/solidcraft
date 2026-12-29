@@ -4720,9 +4720,7 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
     let target = app.menu.target.clone();
     let mut list = shown(app, &target);
     show_current_keys(app, &mut list);
-    for item in &mut list {
-        item.submenu_action = item.id == "ui.appearance";
-    }
+    each_item(&mut list, &mut |item: &mut Item| item.submenu_action = item.id == "ui.appearance" && !item.children.is_empty());
     if target == Target::Workspace {
         list = workspace_rows(list);
     }

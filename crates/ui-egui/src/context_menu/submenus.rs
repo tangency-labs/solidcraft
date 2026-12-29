@@ -161,10 +161,10 @@ mod tests {
     fn face_edge_and_body_menus_keep_every_row_in_their_submenus() {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
-        h.app.run("solid.cylinder", json!({"center":[30,0,0],"radius":4,"height":10,"body_name":"B"})).unwrap();
+        h.app.run("solid.cylinder", json!({"base":[30,0,0],"radius":4,"height":10,"body_name":"B"})).unwrap();
         let flat = json!({"type":"face","body":"A","point":[5,5,10]});
         let other = json!({"type":"face","body":"A","point":[10,5,5]});
-        let round = json!({"type":"face","body":"B","point":[34,0,5]});
+        let round = json!({"type":"face","body":"B","point":[32.4,3.2,5]});
         let edge = json!({"type":"edge","body":"A","point":[5,0,10]});
         let (a, b) = (json!({"type":"body","name":"A"}), json!({"type":"body","name":"B"}));
         for nav in ["solidcraft", "solidworks"] {
