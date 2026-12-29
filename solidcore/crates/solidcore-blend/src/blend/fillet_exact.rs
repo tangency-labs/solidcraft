@@ -3018,6 +3018,39 @@ mod tests {
         (classify_faces(faces, &inputs), middle, major)
     }
 
+    /// #39425: only a wall that leans by a hair, or whose apex is too far off to be judged from, is
+    /// read from its axis beside the round. A wall of a real taper is read from its apex, as it was
+    /// before: read from beside, its rounds changed in their last digits, the crease between two of
+    /// them was traced with other stations, and a chamfer up that crease that had built was refused.
+    #[test]
+    fn a_wall_of_a_real_taper_is_read_from_its_apex() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let level = |foot: f64, lean: f64| {
+            let (blend, ..) = rod_rim(foot, up, lean, 0.0);
+            let cones = blend.offsets.into_iter().chain(blend.faces);
+            let mut read: Vec<bool> = cones
+                .filter(|q| q.kind == QuadricKind::Cone)
+                .map(|q| q.level.is_some())
+                .collect();
+            read.dedup();
+            assert_eq!(read.len(), 1, "foot {foot}, lean {lean:e}");
+            read[0]
+        };
+        for (foot, lean) in [
+            (25.0, 1.1e-9),
+            (25.0, 1.5e-7),
+            (1000.0, 1.2e-8),
+            (1000.0, 1e-7),
+        ] {
+            assert!(level(foot, lean), "foot {foot}, lean {lean:e}");
+        }
+        for foot in [5.0, 25.0, 1000.0] {
+            for lean in [1e-5, 1e-4, 1.0_f64.to_radians(), 7.0_f64.to_radians(), 0.35] {
+                assert!(!level(foot, lean), "foot {foot}, lean {lean:e}");
+            }
+        }
+    }
+
     /// #39425: a revolved rod's wall that leans by 1e-9 is a cone whose apex is 2.5e10 mm away.
     /// Whether its flat end is square to it was judged over that distance, where the tolerance is
     /// less than the rounding of two directions, and the circle's torus was worked out from that

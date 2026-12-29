@@ -4876,6 +4876,48 @@ fn a_circle_centre_is_dimensioned_from_a_sketch_axis() {
     }
 }
 
+#[test]
+fn create_variable_keeps_the_diameter_taper_label() {
+    let mut h = line([20., 1.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1","x"],"value":"1:10"})).unwrap();
+    h.settle();
+    crate::dim_view::edit_param(&h.app, "d1");
+    h.settle();
+    type_value(&mut h, "slope");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dim:create_variable"}})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param("slope").unwrap().expr, "atan2((1) / 2; (10))");
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper 1:10")));
+}
+
+#[test]
+fn a_diameter_taper_is_drawn_and_edited_as_a_ratio() {
+    let mut h = line([20., 20.]);
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    for p in [[5., 5., 0.], [3., 0., 0.]] {
+        h.step(&json!({"move":{"world":p}})).unwrap();
+        h.step(&json!({"click":{"world":p}})).unwrap();
+    }
+    h.step(&json!({"move":{"world":[15,7,0]}})).unwrap();
+    keys(&mut h, "1:10");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper 1:10")));
+    h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+    h.frames(5);
+    assert!(h.widget("1:10").is_some());
+    type_value(&mut h, "-1:10");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper -1:10")));
+}
+
 /// #3320: after a line or a line's end, the X axis is the second pick: an angle from the axis,
 /// and a distance from it. The line is picked off its midpoint, which is a point pick (#4872).
 #[test]
@@ -5066,6 +5108,31 @@ fn after_a_dimension_is_applied_the_status_shows_the_tool_is_still_on() {
     assert!(crate::scenario::rect_of("toast").is_some(), "the hint is shown while the tool takes picks");
     h.step(&json!({"key":"Escape"})).unwrap();
     assert!(h.app.tool.is_none(), "Esc leaves the tool");
+    crate::dim_view::cancel();
+}
+
+/// With the Show tool hints preference off, a running tool's guidance is not drawn, while the tool
+/// still runs and the hint is still the status (#27902). The default keeps showing it.
+#[test]
+fn tool_hints_can_be_turned_off_in_preferences() {
+    assert!(crate::prefs::Prefs::default().sketch_tool_hints, "the default keeps showing the hints");
+    let mut h = line([25., 0.]);
+    h.call("ui.prefs", json!({"sketch_tool_hints": false}));
+    assert!(!h.app.preferences.sketch_tool_hints);
+    h.step(&json!({"key":"D"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "the tool runs");
+    assert!(h.app.status_is_tool_hint, "its hint is still the status");
+    assert!(crate::scenario::rect_of("toast").is_none(), "the hint is not drawn");
+    // The confirmation of a dimension still shows: only the next-step guidance is a hint.
+    h.step(&json!({"click":{"world":[12.5,0,0]}})).unwrap();
+    type_value(&mut h, "30");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.status.as_ref().map(|s| (s.0.clone(), s.2)), Some((tr!("sketch.dimension_applied").to_string(), false)));
+    assert!(!h.app.status_is_tool_hint, "the confirmation is an ordinary status");
+    assert!(crate::scenario::rect_of("toast").is_some(), "the confirmation is drawn");
+    h.step(&json!({"key":"Escape"})).unwrap();
     crate::dim_view::cancel();
 }
 
