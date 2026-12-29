@@ -8652,3 +8652,149 @@ fn timeline_edit_names_the_refused_field_and_points_to_redefine() {
     let def = run(&mut s, "timeline.inspect", json!({"feature": "TROUS_D4_x6"}))["definition"].clone();
     assert!(def["to_ref"].is_object(), "{def}");
 }
+
+/// A design in inches with a Plate of 4 x 2 x 1 in; and its inputs' texts.
+fn inch_plate() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": "4", "width": "2", "height": 1, "body_name": "Plate", "name": "Plate"}));
+    s
+}
+
+fn input_texts(s: &Session, feature: &str) -> Vec<(&'static str, String)> {
+    s.doc.find_feature(feature).unwrap().kind.inputs().into_iter().map(|(label, e, _)| (label, e)).collect()
+}
+
+/// #43835: in an inch design a length with no unit given to `timeline.edit` is in inches, as text and as a
+/// number, as the feature's own command and `timeline.redefine` read it; a formula and a typed unit read
+/// as before, and a point's coordinates stay mm. In a design in mm nothing is written.
+#[test]
+fn an_edited_length_is_in_the_design_unit_as_the_features_own_command_reads_it() {
+    let mut s = inch_plate();
+    let length = |s: &Session| s.doc.eval(&input_texts(s, "Plate")[0].1, solidcraft_doc::expr::Kind::Length).unwrap();
+    for (given, text) in [(json!("0.25"), "0.25 in"), (json!(0.5), "0.5 in"), (json!("6 mm"), "6 mm"), (json!("0.25 in"), "0.25 in")] {
+        run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"length": given}}));
+        assert_eq!(input_texts(&s, "Plate")[0], ("Length", text.to_string()));
+    }
+    assert!((length(&s) - 6.35).abs() < 1e-9);
+    run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"length": "1/4"}}));
+    assert_eq!(input_texts(&s, "Plate")[0].1, "1/4", "a formula reads its numbers in inches when it is built");
+    let wide = |s: &Session| {
+        let bounds = s.model.state().body("Plate").unwrap().mesh().bounds();
+        (bounds.min.x, bounds.max.x - bounds.min.x)
+    };
+    assert!((wide(&s).1 - 6.35).abs() < 1e-6, "{:?}", wide(&s));
+    run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"corner": [10, 0, 0]}}));
+    assert!((wide(&s).0 - 10.0).abs() < 1e-6, "{:?}", wide(&s));
+
+    let mut mm = Session::default();
+    run(&mut mm, "solid.box", json!({"length": 4, "width": 2, "height": 1, "name": "Plate"}));
+    run(&mut mm, "timeline.edit", json!({"feature": "Plate", "set": {"length": 0.25}}));
+    assert_eq!(input_texts(&mm, "Plate")[0].1, "0.25");
+}
+
+/// #43835: a length saved with no unit is mm, also after the design is changed to inches. Sent back as
+/// `timeline.inspect` gives it, as text or as a number, alone or with a field that changes, it keeps its size.
+#[test]
+fn a_saved_length_sent_back_by_an_edit_keeps_its_size() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": "10", "width": "20", "height": "30", "body_name": "Plate", "name": "Plate"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let texts = |s: &Session| input_texts(s, "Plate").into_iter().map(|(_, e)| e).collect::<Vec<_>>();
+    assert_eq!(texts(&s), ["10", "20", "30"]);
+    let mut definition = run(&mut s, "timeline.inspect", json!({"feature": "Plate"}))["definition"].clone();
+    run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": definition}));
+    run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"width": 20}}));
+    assert_eq!(texts(&s), ["10", "20", "30"]);
+    definition["height"] = json!("2");
+    run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": definition}));
+    assert_eq!(texts(&s), ["10", "20", "2 in"]);
+    // The length of one field is no saved length of another.
+    run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"length": "20"}}));
+    assert_eq!(texts(&s), ["20 in", "20", "2 in"]);
+}
+
+/// #43835: the unit goes to the lengths inside a feature's parts too, and to nothing else: a pattern's
+/// spacing and not its count, a Move's distances and not its angle, a hole's sizes and not its position.
+#[test]
+fn an_edit_writes_the_unit_into_nested_lengths_only() {
+    let mut s = inch_plate();
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 12.7]], "radius": 0.1, "body": "Plate", "name": "Round"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"radius": 0.2}}));
+    assert_eq!(input_texts(&s, "Round"), [("Radius", "0.2 in".to_string())]);
+
+    run(&mut s, "solid.hole", json!({"position": [50, 25, 25.4], "diameter": 0.25, "depth": "0.5", "body": "Plate", "name": "Hole"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"diameter": "0.125", "position": [40, 25, 25.4]}}));
+    let hole = input_texts(&s, "Hole");
+    assert!(hole.contains(&("Diameter", "0.125 in".to_string())) && hole.contains(&("Depth", "0.5 in".to_string())), "{hole:?}");
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Hole"}))["definition"]["position"], json!([40.0, 25.0, 25.4]));
+
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [1, 0, 0], "axis": [0, 0, 1], "angle": 10, "name": "Shift"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Shift", "set": {"translate": ["2", "0 in", "0 in"], "angle": 20}}));
+    let shift = input_texts(&s, "Shift");
+    assert!(shift.contains(&("X distance", "2 in".to_string())), "{shift:?}");
+    assert!(shift.iter().any(|(_, e)| e == "20"), "an angle has no unit written: {shift:?}");
+
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "Row"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"count1": 3, "spacing1": 12}}}));
+    let row: Vec<String> = input_texts(&s, "Row").into_iter().map(|(_, e)| e).collect();
+    assert!(row.contains(&"3".to_string()) && row.contains(&"12 in".to_string()), "{row:?}");
+}
+
+/// A block with a fillet of `radius` on one edge, saved in mm, in a design since changed to inches.
+fn rounded_in_mm(radius: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": radius, "body": "Block", "name": "Round"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    s
+}
+
+/// #43853's review: an edit writes the unit into what it gives, and nothing else. A radius nobody gave stays
+/// in mm when a new style gives it another label, and one given with the style is in inches.
+#[test]
+fn an_edit_leaves_a_length_it_does_not_give_as_saved() {
+    let mut s = rounded_in_mm("1");
+    run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"style": {"type": "chord"}}}));
+    assert_eq!(input_texts(&s, "Round"), [("Chord length", "1".to_string())]);
+    run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"style": {"type": "constant"}, "radius": "0.125"}}));
+    assert_eq!(input_texts(&s, "Round"), [("Radius", "0.125 in".to_string())]);
+}
+
+/// #43853's review: a given length that is the number saved stays as it was saved, however it is written:
+/// `10.0` is `10`. With a unit it is what it says.
+#[test]
+fn a_given_length_equal_to_the_saved_number_stays_as_saved() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": "10.0", "width": "20", "height": "30", "name": "Plate"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    for same in [json!(10), json!(10.0), json!("10"), json!(" 10.0 ")] {
+        run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"length": same}}));
+        assert_eq!(input_texts(&s, "Plate")[0].1, "10.0", "{same}");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"length": "10 in"}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"length": 10}}));
+    assert_eq!(input_texts(&s, "Plate")[0].1, "10 in");
+    // A text that is a number and no length, a body's name, is left alone beside one that is.
+    run(&mut s, "timeline.edit", json!({"feature": "Plate", "set": {"body_names": ["2"], "height": "2"}}));
+    assert_eq!((input_texts(&s, "Plate")[2].1.as_str(), &s.doc.find_feature("Plate").unwrap().body_names[..]), ("2 in", &["2".to_string()][..]));
+}
+
+/// A list sent back with an item more keeps the sizes of the items it had, wherever they are now, and
+/// the new item is in inches.
+#[test]
+fn an_item_added_to_a_list_leaves_the_others_sizes_as_saved() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Block"}));
+    let edges = json!([[0, 0, 10], [60, 0, 10]]);
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": edges, "radius": "1", "edge_radii": ["1", "2"], "tangent_chain": false, "fit": "exact", "corner": "rolling", "body": "Block", "name": "Round"}),
+    );
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let set = json!({"edges": [[60, 40, 10], [0, 0, 10], [60, 0, 10]], "edge_radii": ["0.125", "1", "2"]});
+    run(&mut s, "timeline.edit", json!({"feature": "Round", "set": set}));
+    let definition = run(&mut s, "timeline.inspect", json!({"feature": "Round"}))["definition"].clone();
+    assert_eq!(definition["edge_radii"], json!(["0.125 in", "1", "2"]), "{definition}");
+}
