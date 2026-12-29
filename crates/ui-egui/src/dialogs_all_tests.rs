@@ -7874,6 +7874,56 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
 }
 
+/// Thicken takes a selected face of a solid in its own box (#15322), with the arrow the wall grows
+/// along; Edit Feature adds a second face to it.
+#[test]
+fn thicken_takes_a_selected_face_of_a_solid() {
+    use crate::dialogs_surface::Surf;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
+    let face = |h: &Harness, at: [f64; 3]| {
+        let point = Vec3::new(at[0], at[1], at[2]);
+        let state = h.app.session.world_state().unwrap();
+        let (_, index) = state.body("Block").unwrap().body.nearest_face(point).unwrap();
+        Sel::Face { body: "Block".into(), index, point }
+    };
+    let volume = |h: &Harness| {
+        h.app
+            .session
+            .world_state()
+            .unwrap()
+            .bodies
+            .iter()
+            .filter(|b| b.name != "Block" && !b.body.is_surface())
+            .map(|b| b.measure().unwrap().volume)
+            .sum::<f64>()
+    };
+    h.app.session.selection = vec![face(&h, [20.0, 10.0, 10.0])];
+    let mut d = Dialog::for_command(&h.app, "surface.thicken").unwrap();
+    assert!(d.inputs[0].items.is_empty() && d.inputs[1].items.len() == 1, "{:?}", d.inputs);
+    let arrows = crate::canvas::normal_arrows(&h.app, &d);
+    assert!(arrows.len() == 1 && arrows[0].1.z > 0.99, "{arrows:?}");
+    if let Kind::Surface(Surf::Thicken { operation, .. }) = &mut d.kind {
+        *operation = 0;
+    }
+    for (id, p) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+        h.app.session.execute(&id, &p).unwrap();
+    }
+    assert!((volume(&h) - 1600.0).abs() < 1e-6, "{}", volume(&h));
+
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(8);
+    let other = face(&h, [0.0, 10.0, 5.0]);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(d.inputs[0].items.len() == 1 && d.inputs[1].items.is_empty(), "the copied face shows as a surface: {:?}", d.inputs);
+    d.inputs[1].items = vec![other];
+    h.frames(2);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert!((volume(&h) - 2000.0).abs() < 1e-6, "{}", volume(&h));
+}
+
 /// #32410: Reverse Normal and Thicken show normal arrows on curved face picks too, even when the
 /// picked point lies on the display mesh slightly off the exact curved surface.
 #[test]

@@ -7550,8 +7550,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             trial.pending_joint_bases.remove(&jid);
         }
     }
-    // A face given as the profile made its sketch after the slot: the feature reads it, so it
-    // goes before (#29619).
+    // A face given as the profile made its sketch after the slot, and faces given to Thicken their
+    // sheet (#15322): the feature reads it, so it goes before (#29619).
     let made_for_it: Vec<u64> = trial
         .doc
         .feature(id)
@@ -7559,6 +7559,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .unwrap_or_default()
         .into_iter()
         .filter(|sketch| s.doc.feature(*sketch).is_none())
+        .chain(super::thicken_faces::sheets_made(&trial.doc, id, |made| s.doc.feature(made).is_none()))
         .collect();
     if !made_for_it.is_empty()
         && let Some(at) = trial.doc.feature_index(id)
@@ -7686,7 +7687,18 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_move_records = trial.pending_move_records;
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
+    // The sheet made for faces given to Thicken lies on them: hidden, as a new Thicken hides it.
+    let sheets = super::thicken_faces::sheets_made(&trial.doc, id, |made| s.doc.feature(made).is_none());
+    let on_faces: Vec<String> = if sheets.is_empty() {
+        Vec::new()
+    } else {
+        trial.model.state().bodies.iter().filter(|b| sheets.contains(&b.feature) && b.body.is_surface()).map(|b| b.name.clone()).collect()
+    };
     s.doc = trial.doc;
+    if !on_faces.is_empty() {
+        s.visibility.hidden_bodies.extend(on_faces);
+        s.refresh_display();
+    }
     if !shown_by_join.is_empty() {
         s.visibility.hidden_bodies.retain(|n| !shown_by_join.contains(n));
         s.refresh_display();

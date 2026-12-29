@@ -104,6 +104,46 @@ fn bodies_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["body_features"]}]));
 }
 
+/// Thicken's sheets: surface bodies, faces of solids or features that make surfaces.
+fn sheets_required(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["faces"]}, {"required": ["body_features"]}]));
+}
+
+/// Thicken's `faces`, read by the handler's own reader ([`crate::cmd::face_picks`]), with its message.
+fn picked_faces<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    crate::cmd::face_picks(&v).map_err(|why| D::Error::custom(whole(why)))?;
+    Ok(Some(v))
+}
+
+/// The schema of [`picked_faces`].
+fn picked_faces_schema(generator: &mut SchemaGenerator) -> Schema {
+    let point = point_schema(generator);
+    json_schema!({
+        "description": "Faces of solids: a point [x, y, z] in mm on each, or {face, body} with the name of its body where several meet.",
+        "anyOf": [
+            {"type": "null"},
+            {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": crate::cmd::MAX_FACES,
+                "items": {"anyOf": [
+                    point,
+                    {
+                        "type": "object",
+                        "properties": {"face": point, "body": {"type": ["string", "null"]}},
+                        "required": ["face"],
+                        "additionalProperties": false
+                    }
+                ]}
+            }
+        ]
+    })
+}
+
 /// Sew surface bodies into the first one along the edges they share; a solid when they close,
 /// unless `stays_surface`.
 /// Keeps the first body's name unless `body_name` is given. One undo step.
@@ -194,12 +234,19 @@ pub struct ReverseNormalParams {
 /// Give surface bodies a thickness, making solids, and combine them with other bodies. One undo
 /// step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = bodies_required)]
+#[schemars(deny_unknown_fields, transform = sheets_required)]
 pub struct ThickenParams {
-    // Required in the schema (`bodies_required`), optional in the type, as Stitch's.
+    // One of these three is required in the schema (`sheets_required`), optional in the type, as
+    // Stitch's.
     #[serde(default, deserialize_with = "surface_bodies")]
     #[schemars(schema_with = "bodies_schema")]
     pub bodies: Option<NameList>,
+    // Kept as given: the handler reads its forms.
+    /// Faces of solids to thicken, instead of `bodies` or beside them. The faces of one solid are
+    /// copied as one hidden surface that follows them, and that is thickened.
+    #[serde(default, deserialize_with = "picked_faces", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "picked_faces_schema")]
+    pub faces: Option<Value>,
     /// Upstream features whose live created surface bodies are thickened.
     #[serde(default)]
     pub body_features: Option<super::types::FeatureRefList<true>>,

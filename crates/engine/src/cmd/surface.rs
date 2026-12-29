@@ -73,7 +73,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_thicken")
         .contract(&THICKEN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [surface names]; thickness: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} (negative: against the normal; {sizes}: a thickness that varies across the sheet, a size at each of two different places, changing evenly along the line through them and on at that rate past them; the places in world coordinates, where the sheet is shown, or with frame: component beside sizes where it is modelled, as timeline.inspect has them (in an edit: the sheet the saved ones are on); never zero on the sheet; flat sheets only); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?", feature_common_doc!(all_bodies_touched))),
+        .params(concat!("bodies: [surface names]; faces?: [[x,y,z] | {face: [x,y,z], body?}] (instead of or beside bodies: points on faces of solids; those of one solid are copied as one hidden surface that follows them, Offset Surface at 0, and thickened, away from the solid with a positive thickness); thickness: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} (negative: against the normal; {sizes}: a thickness that varies across the sheet, a size at each of two different places, changing evenly along the line through them and on at that rate past them; the places in world coordinates, where the sheet is shown, or with frame: component beside sizes where it is modelled, as timeline.inspect has them (in an edit: the sheet the saved ones are on); never zero on the sheet; flat sheets only); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?", feature_common_doc!(all_bodies_touched))),
     CommandSpec::new("surface.extend", "Extend", crate::checked!("surface.extend", extend)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_extend")
@@ -976,7 +976,7 @@ fn keep_picks_on_source(s: &Session, kind: &mut FeatureKind) {
     }
 }
 
-fn offset(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.offset";
     let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if faces.is_empty() || faces.len() > 10_000 {
@@ -1777,6 +1777,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let operation = operation(p, cmd)?;
     let mut bodies = string_list(cmd, p, "bodies")?;
     let mut targets = string_list(cmd, p, "targets")?;
+    let of_faces = super::thicken_faces::sheets(s, p, cmd)?;
     // As given, which says in which placement of its part the first sheet is meant.
     let given = bodies.clone();
     // Sheets and targets are renamed together or not at all: all are of one placement. A cut, join
@@ -1787,6 +1788,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         bodies = own_names(s, bodies);
         targets = bodies.split_off(sheets);
     }
+    bodies.extend(of_faces);
     let bodies = if body_features.is_empty() {
         bodies_param(s, bodies, cmd)?
     } else {

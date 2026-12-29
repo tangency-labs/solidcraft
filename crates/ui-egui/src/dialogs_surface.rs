@@ -780,6 +780,9 @@ fn extrude_tapers(direction: usize) -> bool {
 /// The ways a ruled surface leaves its edges (labels, and the `mode` parameter).
 const RULED_MODES: [(&str, &str); 4] = [("Normal", "normal"), ("Tangent", "tangent"), ("Angle", "angle"), ("Direction", "direction")];
 
+/// Thicken's box for faces of solids.
+pub(crate) const THICKEN_FACES: &str = "Faces";
+
 fn inputs(k: &Surf) -> Vec<SelInput> {
     match k {
         Surf::Extrude { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true)],
@@ -817,6 +820,12 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
                 SelInput::new("Pass through", VERTICES | FACES | SNAP_POINTS, true),
             ]
         }
+        // Whole surfaces, and faces of solids in a box of their own (#15322): a click on a surface
+        // goes on standing for all of it in the first.
+        Surf::Thicken { .. } => vec![
+            SelInput::new("Surfaces", crate::selection::BODY_OR_FEATURE, true),
+            SelInput::new(THICKEN_FACES, FACES, true).tip("ui.thicken_faces_tip"),
+        ],
         Surf::RefinedWeld => vec![SelInput::new("forms.weld.sources", BODIES, true).tip("forms.weld.pick_help")],
         Surf::Unstitch => vec![SelInput::new("ui.unstitch_picks", BODIES | FACES | EDGES, true).tip("ui.unstitch_picks_tip")],
         Surf::ReverseNormal => vec![SelInput::new("Surface, or faces to turn over", BODIES | FACES, true)],
@@ -2187,9 +2196,19 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             ("form.refined_weld", json!({"features":features}))
         }
         Surf::Thicken { .. } => {
-            need(0, "the surfaces to thicken")?;
+            let faces = inputs.iter().find(|i| i.label == THICKEN_FACES).map(|i| i.items.as_slice()).unwrap_or_default();
+            if faces.is_empty() {
+                need(0, "the surfaces to thicken")?;
+            }
             let mut p = json!({});
             crate::dialogs::put_bodies_and_features(&mut p, items(inputs, 0), "bodies", "body_features", None);
+            let faces: Vec<Value> = faces
+                .iter()
+                .filter_map(|x| if let Sel::Face { body, point, .. } = x { Some(json!({"face": pt(*point), "body": body})) } else { None })
+                .collect();
+            if !faces.is_empty() {
+                p["faces"] = json!(faces);
+            }
             ("surface.thicken", p)
         }
         Surf::Extend { to_object, each_other, bounds, extend_target, .. } => {

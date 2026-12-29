@@ -2388,6 +2388,17 @@ impl Dialog {
                 }
                 continue;
             }
+            // A face of a solid is one of the faces Thicken thickens (#15322); a surface's stands
+            // for the whole surface.
+            if let (Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. }), Sel::Face { body, .. }) = (&d.kind, sel)
+                && crate::open_meshing::session_world(s).body(body).is_some_and(|b| !b.is_surface())
+                && let Some(inp) = d.inputs.iter_mut().find(|i| i.label == crate::dialogs_surface::THICKEN_FACES)
+            {
+                if !inp.items.iter().any(|x| selection::same_item(x, sel)) {
+                    inp.items.push(sel.clone());
+                }
+                continue;
+            }
             let as_body = match sel {
                 Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => Some(Sel::Body { name: body.to_string() }),
                 _ => None,

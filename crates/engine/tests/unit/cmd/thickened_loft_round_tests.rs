@@ -1,5 +1,5 @@
 //! A round on the short edge of a thickened loft (#37091), where the round's surface was refused at
-//! most radii.
+//! most radii; and Thicken of picked faces of a solid (#15322).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -69,4 +69,159 @@ fn the_short_edge_of_a_thickened_loft_is_rounded() {
 #[test]
 fn the_short_edge_of_a_thickened_loft_is_rounded_with_certified_geometry() {
     rounded_at(&[0.3, 0.54, 0.7, 0.9, 1.1, 1.5, 2.0]);
+}
+
+fn volume(s: &Session, body: &str) -> f64 {
+    s.world_state().unwrap().body(body).unwrap_or_else(|| panic!("no {body}")).measure().unwrap().volume
+}
+
+fn near(got: f64, want: f64) {
+    assert!((got - want).abs() <= 1e-6 * want.abs().max(1.0), "{got} instead of {want}");
+}
+
+fn reopened(s: &Session) -> Session {
+    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+/// A block of 40 x 20 x 10 mm from the origin.
+fn block() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Block"}));
+    s
+}
+
+/// The block's top, thickened with every operation: a plate of its own, one that stands on the
+/// block, a cut of 2 mm and what a wall of 2 mm shares with the block. One Undo takes it back, and
+/// the copied face is out of sight.
+#[test]
+fn a_picked_face_of_a_solid_is_thickened_with_every_operation() {
+    for (operation, thickness, body, want) in
+        [("new_body", 2.0, "Plate", 1600.0), ("join", 2.0, "Block", 9600.0), ("cut", -2.0, "Block", 6400.0), ("intersect", -2.0, "Block", 1600.0)]
+    {
+        let mut s = block();
+        let before = s.doc.to_json();
+        let mut params = json!({"faces": [[20, 10, 10]], "thickness": thickness, "operation": operation});
+        if operation == "new_body" {
+            params["body_name"] = json!("Plate");
+        } else {
+            params["targets"] = json!(["Block"]);
+        }
+        run(&mut s, "surface.thicken", params);
+        near(volume(&s, body), want);
+        near(volume(&reopened(&s), body), want);
+        let sheets: Vec<_> = s.model.state().bodies.iter().filter(|b| b.body.is_surface()).map(|b| b.name.clone()).collect();
+        assert!(sheets.len() == 1 && !s.body_visible(&sheets[0]) && s.body_visible(body), "{operation}: {sheets:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{operation}: one Undo");
+    }
+}
+
+/// The wall follows the face it was made from. A round post of 10 mm radius gets a sleeve 3 mm
+/// thick, which is as thick round a post of 12 mm, and on the saved design.
+#[test]
+fn a_thickened_face_follows_its_solid() {
+    let ring = |r: f64| std::f64::consts::PI * ((r + 3.0).powi(2) - r * r) * 20.0;
+    let mut s = crate::session();
+    let post = json!({"base": [5, 5, 0], "radius": 10, "height": 20, "body_name": "Post"});
+    run(&mut s, "solid.cylinder", post.clone());
+    run(&mut s, "surface.thicken", json!({"faces": [{"face": [15, 5, 7], "body": "Post"}], "thickness": 3, "body_name": "Sleeve"}));
+    near(volume(&s, "Sleeve"), ring(10.0));
+    let cylinder = s.doc.features[0].id;
+    let mut wider = post;
+    wider["radius"] = json!(12);
+    run(&mut s, "timeline.redefine", json!({"feature": cylinder, "command": "solid.cylinder", "params": wider}));
+    near(volume(&s, "Sleeve"), ring(12.0));
+    near(volume(&reopened(&s), "Sleeve"), ring(12.0));
+}
+
+/// Faces of one solid that meet make one wall, also round a sharp corner; faces of two solids make
+/// a wall on each.
+#[test]
+fn several_picked_faces_are_thickened_together() {
+    let mut s = block();
+    run(&mut s, "surface.thicken", json!({"faces": [[20, 10, 10], [40, 10, 5]], "thickness": 2, "body_name": "Cap"}));
+    // 40 x 20 and 10 x 20 mm, 2 mm thick, and the corner between them, 2 x 2 x 20 mm.
+    near(volume(&s, "Cap"), 1600.0 + 400.0 + 80.0);
+
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"corner": [60, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other", "operation": "new_body"}));
+    let made = run(&mut s, "surface.thicken", json!({"faces": [[20, 10, 10], [65, 5, 10]], "thickness": 1}));
+    let mut volumes: Vec<f64> = made["created_bodies"].as_array().unwrap().iter().map(|b| volume(&s, b.as_str().unwrap())).collect();
+    volumes.sort_by(f64::total_cmp);
+    assert_eq!(volumes.len(), 2, "{made}");
+    near(volumes[0], 100.0);
+    near(volumes[1], 800.0);
+}
+
+/// A face is thickened where it is shown: of a part moved 100 mm along x, from the root, from the
+/// part and from another moved part.
+#[test]
+fn a_face_of_a_moved_part_is_thickened_where_it_is_shown() {
+    for active in ["root", "Part", "Beside"] {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Beside", "grounded": false}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Beside:1", "space": "world", "translate": [0, 50, 0]}));
+        run(&mut s, "component.activate", json!({"component": active}));
+        let made = run(&mut s, "surface.thicken", json!({"faces": [[120, 10, 10]], "thickness": 2}));
+        let plate = made["created_bodies"][0].as_str().unwrap();
+        for s in [&s, &reopened(&s)] {
+            near(volume(s, plate), 1600.0);
+            let state = s.world_state().unwrap();
+            let b = state.body(plate).unwrap().body.exact_bounds().unwrap();
+            let got = [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z];
+            let want = [100.0, 0.0, 10.0, 140.0, 20.0, 12.0];
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{active}: {got:?}");
+        }
+    }
+}
+
+/// Edit Feature takes a face too: the wall moves from one face to another, the new sheet goes
+/// before it in the timeline, out of sight, and one Undo takes the edit back.
+#[test]
+fn an_edited_thicken_takes_another_face() {
+    let mut s = block();
+    run(&mut s, "surface.thicken", json!({"faces": [[20, 10, 10]], "thickness": 2, "body_name": "Plate"}));
+    let before = s.doc.to_json();
+    let feature = s.doc.features.last().unwrap().id;
+    let params = json!({"faces": [[40, 10, 5]], "thickness": 3, "body_name": "Plate"});
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.thicken", "params": params}));
+    near(volume(&s, "Plate"), 600.0);
+    near(volume(&reopened(&s), "Plate"), 600.0);
+    assert_eq!(s.doc.features.last().unwrap().id, feature, "the sheet comes first");
+    let state = s.model.state();
+    assert!(state.bodies.iter().filter(|b| b.body.is_surface()).all(|b| !s.body_visible(&b.name)));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// What can't be thickened is refused with the reason, and leaves the design as it was.
+#[test]
+fn a_picked_face_that_cannot_be_thickened_is_refused() {
+    let mut s = block();
+    // A second block that stands on the first: the two share the place [5, 5, 10].
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 10, "width": 10, "height": 10, "body_name": "Upper", "operation": "new_body"}));
+    let before = s.doc.to_json();
+    for (faces, why) in [
+        (json!([[20, 10, 30]]), "no face at [20, 10, 30]"),
+        (json!([{"face": [20, 10, 10], "body": "Nope"}]), "no face of `Nope`"),
+        (json!([[5, 5, 10]]), "several bodies"),
+        (json!([]), "`faces` must list"),
+        (json!([[1, 2]]), "`faces` must list"),
+        (json!([{"face": [20, 10, 10], "side": 1}]), "`faces` must list"),
+        (json!("top"), "`faces` must list"),
+    ] {
+        let said = s.execute("surface.thicken", &json!({"faces": faces, "thickness": 1})).unwrap_err().to_string();
+        assert!(said.contains(why), "{faces}: {said}");
+        assert_eq!(s.doc.to_json(), before, "{faces}");
+    }
+    // A thickness of nothing is refused after the sheet was made: that one goes too.
+    s.execute("surface.thicken", &json!({"faces": [[20, 10, 10]], "thickness": 0})).unwrap_err();
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "surface.thicken", json!({"faces": [{"face": [5, 5, 10], "body": "Upper"}], "thickness": -1, "body_name": "Under"}));
+    near(volume(&s, "Under"), 100.0);
 }

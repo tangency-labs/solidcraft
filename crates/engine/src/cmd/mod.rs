@@ -146,6 +146,8 @@ mod living_hinge;
 mod loft_handles;
 mod tab_slot;
 mod terminals;
+mod thicken_faces;
+pub(crate) use thicken_faces::{MAX_FACES, face_picks};
 mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
