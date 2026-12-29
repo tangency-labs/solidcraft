@@ -12701,7 +12701,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if let Some(corner) = dense::chamfer_corner_param(&d.extra, *ctype == 0) {
                     p["corner"] = json!(corner);
                 }
-                // an edited chamfer's own choice (a new one has none here)
+                // Keep Edges, or an edited chamfer's own choice (a new one has none until asked)
                 if let Some(overflow) = d.extra.get("overflow") {
                     p["overflow"] = overflow.clone();
                 }
