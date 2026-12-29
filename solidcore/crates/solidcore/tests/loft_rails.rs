@@ -532,10 +532,12 @@ fn a_rail_admitted_off_a_section_by_more_than_the_tolerance_still_builds() {
 
 /// A loft from a circle of radius `radii[0]` to one of radius `radii[1]`, `height` above it, along
 /// three S-shaped rails that start `off` outside the lower one, certified to `tolerance`: per rail
-/// the bound proved and the most the rail was found off the skin.
+/// the bound proved and the most the rail was found off the skin. A rail leaves the lower circle
+/// `lean` outward for each 0.325 of the height, and comes to the upper one so.
 fn circles_along_rails_off_the_first(
     radii: [f64; 2],
     height: f64,
+    lean: f64,
     off: f64,
     tolerance: f64,
 ) -> Vec<(f64, f64)> {
@@ -569,7 +571,7 @@ fn circles_along_rails_off_the_first(
             let out = (a - Point3::ZERO) * (1.0 / radii[0]);
             spline(
                 3,
-                &[a + out * off, a + out * 3.0 + up, b - out * 3.0 - up, b],
+                &[a + out * off, a + out * lean + up, b - out * lean - up, b],
                 &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
             )
         })
@@ -600,7 +602,7 @@ fn rails_off_a_section_by_less_than_the_tolerance_keep_it() {
     let tolerance = 4e-3;
     for part in [0.0, 0.3, 0.6, 0.95] {
         let held =
-            circles_along_rails_off_the_first([10.0, 6.0], 40.0, part * tolerance, tolerance);
+            circles_along_rails_off_the_first([10.0, 6.0], 40.0, 3.0, part * tolerance, tolerance);
         for (bound, off) in held {
             assert!(
                 bound <= tolerance && off <= tolerance,
@@ -610,16 +612,17 @@ fn rails_off_a_section_by_less_than_the_tolerance_keep_it() {
     }
 }
 
-/// A flared loft, radius 10 to 40 over a height of 10: its wall leans by atan(30/10) from the
-/// upright, so a rail that starts `d` outside the lower circle is only d / sqrt(10) from the wall. Up
-/// to about three times the tolerance the tolerance alone can hold, and then it does: the nudge is
-/// added only to a loft that is refused without it (#35707).
+/// A flared loft, radius 1 to 4 over a height of 1, its rails leaving the lower circle 1.2 outward for
+/// 0.325 up: a rail that starts `d` outside the circle is only 0.26 d from the wall
+/// (0.325 / hypot(1.2, 0.325)). Up to nearly four times the tolerance the tolerance alone can hold, and
+/// then it does: the nudge is added only to a loft that is refused without it (#35707). The rails start
+/// up to 9.6e-6 off, within the body's 1e-5 that lets them in.
 #[test]
 fn rails_off_a_flared_section_by_more_than_the_tolerance_keep_it_where_they_can() {
-    let tolerance = 1e-3;
-    for part in [1.05, 1.2, 1.5, 2.0] {
+    let tolerance = 4e-6;
+    for part in [1.05, 1.5, 2.0, 2.4] {
         let held =
-            circles_along_rails_off_the_first([10.0, 40.0], 10.0, part * tolerance, tolerance);
+            circles_along_rails_off_the_first([1.0, 4.0], 1.0, 1.2, part * tolerance, tolerance);
         for (bound, off) in held {
             assert!(
                 bound <= tolerance && off <= tolerance,
