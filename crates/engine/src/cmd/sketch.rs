@@ -3326,16 +3326,26 @@ pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
     if solidcraft_doc::expr::references(e).is_empty() { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
 }
 
+/// The size `e` of a shape as its dimension keeps it: when it names a parameter, so that the shape
+/// follows it, or defines one (`r = 5 mm`, #4071), which the design then stores. Any other text is
+/// just the number it comes to. A drawing sheet (`paper`) defines no parameters of the design.
+fn driving_size(e: String, cmd: &str, paper: bool) -> Result<Option<String>> {
+    let defines = solidcraft_doc::expr::definition(&e).is_some();
+    if defines && paper {
+        return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
+    }
+    Ok((defines || !solidcraft_doc::expr::references(&e).is_empty()).then_some(e))
+}
+
 /// A length `key` typed as an expression over the design's parameters: what it comes to, and
-/// the expression when it names a parameter (then a dimension driven by them). A bare number
-/// reads in the design's unit, and an expression naming no parameter is just the number.
+/// the expression when a dimension is to keep it ([`driving_size`]). A bare number reads in the
+/// design's unit.
 pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(f64, Option<String>)> {
     let given = req_expr(cmd, p, key)?;
     crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
     let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
     let v = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
-    let driven = !solidcraft_doc::expr::references(&e).is_empty();
-    Ok((v, driven.then_some(e)))
+    Ok((v, driving_size(e, cmd, s.sheet_sketching())?))
 }
 
 /// A slot's `width`, read as [`circle_size`] reads a circle's radius (#15857): a number, or an
@@ -3350,8 +3360,7 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
             crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("width: {e}")))?;
             let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
             let w = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("width: {e}")))?;
-            let driven = !solidcraft_doc::expr::references(&e).is_empty();
-            (w, driven.then_some(e))
+            (w, driving_size(e, cmd, s.sheet_sketching())?)
         }
         // A value that is there but is no number is not a missing one.
         Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, format!("`width` {}", number_problem(Some(v))))),
