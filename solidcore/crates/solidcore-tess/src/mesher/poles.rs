@@ -84,6 +84,12 @@ impl Face {
         }
     }
 
+    /// The kernel's answers at `q` ([`Face::pole`]) along both directions, asked without refusing
+    /// the face where it cannot tell.
+    pub(crate) fn told(&self, q: [f64; 2], reach: f64) -> Option<[bool; 2]> {
+        Some([self.classified(q, 0, reach).ok()?, self.classified(q, 1, reach).ok()?])
+    }
+
     /// Why the kernel could not classify a point of this face, if it could not.
     pub(crate) fn refusal(&self) -> Option<String> {
         self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()

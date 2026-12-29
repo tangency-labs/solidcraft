@@ -1,4 +1,6 @@
 use super::*;
+use cad_values::Vec3;
+use serde_json::json;
 
 #[test]
 fn piece_names_parse_into_stem_and_bounding_faces() {
@@ -20,6 +22,17 @@ fn piece_names_parse_into_stem_and_bounding_faces() {
         let _ = (strip_piece(n), parent_piece(n), piece_parts(n), strip_edge_piece(n));
     }
     assert_eq!(strip_piece("#[]"), "#[]");
+}
+
+/// The pieces a Split Face or a Fold makes had names told by the rims around them, and are told by
+/// their side of the cut now: those rims are no earlier name of a converted sheet's rim (#42684).
+#[test]
+fn a_cut_pieces_neighbours_are_no_rim_by_the_bend() {
+    let piece = "F2:top#[F3:end0:F1:-y]";
+    assert!(names_rim_by_bend(piece, "F2:top#[F3:side(F1:+x|F1:-y)]"));
+    assert!(!names_rim_by_bend(piece, "F2:top:split:1"));
+    assert!(!names_rim_by_bend(piece, "F2:top:fold:3"));
+    assert!(names_rim_by_bend("F3:far:F1:-y", "F3:side(F1:+z|F1:-y)"));
 }
 
 fn named(names: &[&str]) -> Vec<Named> {
@@ -182,18 +195,162 @@ fn a_name_in_the_older_form_finds_the_blend_of_a_side_split_since() {
     assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), None);
 }
 
+/// A shell's inner wall over a piece of a face that an earlier feature split names that piece inside
+/// its parentheses (`F4:inner(F1:side#[F1:top])`); the older form wrote the qualifier at the end
+/// (`F4:inner:F1:side#[F1:top]`), where it made the wall a piece of the wall over the whole face. A
+/// name saved as the wall over the whole face finds each wall over a piece, and only those (#38864).
+#[test]
+fn a_shell_wall_name_finds_the_walls_over_the_pieces_of_a_face_split_since() {
+    let names = qualify(
+        named(&[
+            "F4:inner(F1:side#[F1:top])",
+            "F4:inner(F1:side#[F1:bottom])",
+            "F4:inner(F1:side#[F1:top])#[F6:+x]",
+            "F1:side#[F1:top]",
+            "F4:inner(F2:side)",
+            "F1:top",
+        ]),
+        &[(0, 5)],
+    );
+    for face in [0, 1, 2] {
+        assert_eq!(matches(&names, face, "F4:inner(F1:side)"), Some(Match::Piece), "face {face}");
+        assert_eq!(matches(&names, face, "F4:inner:F1:side"), Some(Match::Piece), "face {face} by the older form");
+    }
+    // The face the wall offsets, the wall over another face, another shell's wall and a copy's
+    // wall are not that face.
+    assert_eq!(matches(&names, 3, "F4:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 4, "F4:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 0, "F7:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 0, "F4:inner(F1:side)@F9.1"), None);
+    // The face index answers as the comparison does.
+    let lookup = crate::name_lookup::FaceNameLookup::new(&names);
+    assert_eq!(lookup.matching_faces("F4:inner(F1:side)", names.faces.len()), [0, 1, 2]);
+}
+
+/// The other way round: a name saved as the wall over a piece (`F4:inner(F1:side#[F1:top])`) finds
+/// the wall over the face whole again since, and its pieces, when the faces that told the piece
+/// apart still bound it, as a piece of a face whole again does (#38864).
+#[test]
+fn a_shell_wall_name_over_a_piece_finds_the_wall_over_the_face_whole_again() {
+    let names = qualify(named(&["F4:inner(F1:side)", "F1:top", "F1:bottom", "F4:inner(F1:side)#[F6:+x]"]), &[(0, 1), (3, 1)]);
+    for face in [0, 3] {
+        assert_eq!(matches(&names, face, "F4:inner(F1:side#[F1:top])"), Some(Match::Piece), "face {face}");
+        assert_eq!(matches(&names, face, "F4:inner:F1:side#[F1:top]"), Some(Match::Piece), "face {face} by the older form");
+        // F1:bottom does not bound it.
+        assert_eq!(matches(&names, face, "F4:inner(F1:side#[F1:bottom])"), None, "face {face}");
+    }
+    assert_eq!(matches(&names, 1, "F4:inner(F1:side#[F1:top])"), None);
+    let lookup = crate::name_lookup::FaceNameLookup::new(&names);
+    assert_eq!(lookup.matching_faces("F4:inner(F1:side#[F1:top])", names.faces.len()), [0, 3]);
+    assert!(lookup.matching_faces("F4:inner(F1:side#[F1:bottom])", names.faces.len()).is_empty());
+}
+
+/// A name saved as the wall over a numbered piece (`F4:inner(F1:side#1)`, a piece nothing around it
+/// told apart) says nothing about which part of the face it was: whatever its number, it finds no
+/// piece of the wall over the face whole again, nor that wall.
+#[test]
+fn a_shell_wall_name_over_a_numbered_piece_finds_no_wall_over_the_face_whole_again() {
+    let pieces = qualify(named(&["F4:inner(F1:side)#[F6:+x]", "F4:inner(F1:side)#[F6:-x]", "F6:+x", "F6:-x"]), &[(0, 2), (1, 3)]);
+    let whole = qualify(named(&["F4:inner(F1:side)", "F6:+x"]), &[(0, 1)]);
+    for saved in ["F4:inner(F1:side#1)", "F4:inner(F1:side#2)"] {
+        for names in [&pieces, &whole] {
+            for face in 0..names.faces.len() {
+                assert_eq!(matches(names, face, saved), None, "{saved} on {}", names.faces[face]);
+            }
+            let lookup = crate::name_lookup::FaceNameLookup::new(names);
+            assert!(lookup.matching_faces(saved, names.faces.len()).is_empty(), "{saved}");
+        }
+    }
+}
+
 #[test]
 fn a_merged_face_takes_the_shared_stem_or_the_first_name_and_answers_to_the_others() {
-    let m = merged(named(&["top#[a]", "top#[b]"])).unwrap();
+    let m = merged(named(&["top#[a]", "top#[b]"]), 9).unwrap();
     assert_eq!(m.name, "top");
     assert_eq!(m.aliases, vec!["top#[a]".to_string(), "top#[b]".to_string()]);
-    let m = merged(named(&["top#1", "top#2"])).unwrap();
+    let m = merged(named(&["top#1", "top#2"]), 9).unwrap();
     assert_eq!(m.name, "top", "numbered pieces joined again");
-    let m = merged(named(&["F2:top", "F9:top"])).unwrap();
+    let m = merged(named(&["F2:top", "F9:top"]), 9).unwrap();
     assert_eq!(m.name, "F2:top");
     assert_eq!(m.aliases, vec!["F9:top".to_string()]);
     let names = qualify(vec![m], &[]);
     assert_eq!(matches(&names, 0, "F9:top"), Some(Match::Alias));
+}
+
+/// Two rounds one fillet made, joined into one face by a later feature, come in the kernel's face order, which
+/// round-off can turn round (#36546): the name is the first in name order either way, and both
+/// names find the face. A third face's name is still an alias.
+#[test]
+fn two_rounds_of_one_fillet_made_one_face_are_named_the_same_in_either_order() {
+    let (a, b, wall) = ("F3:blend(F2:side:l2|F2:side:l3)", "F3:blend(F2:side:l3|F2:side:l4)", "F8:side:a1");
+    for order in [[a, b, wall], [b, a, wall]] {
+        let m = merged(named(&order), 9).unwrap();
+        assert_eq!((m.name.as_str(), m.synonyms.as_slice(), m.aliases.as_slice()), (a, [b.to_string()].as_slice(), [wall.to_string()].as_slice()));
+    }
+    // A face the fillet itself makes of both (its turn at a corner) keeps the first of its edges'
+    // names and only that one, as 0.69.0 saved it: a number on that name (`#2`) finds its face.
+    let m = merged(named(&[b, a]), 3).unwrap();
+    assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (b, 0, [a.to_string()].as_slice()));
+    // The edge it shares with another face, written with the other name: the sides in order again,
+    // the number after them.
+    let edge = format!("{a}|F8:bottom~2");
+    assert_eq!(edge_written_with(&edge, a, b), Some(format!("{b}|F8:bottom~2")));
+    assert_eq!(edge_written_with(&edge, "F2:top", b), None);
+    // Rounds of two fillets are no twins: the first keeps its name, the other is an alias.
+    let other = "F5:blend(F2:side:l1|F2:side:l2)";
+    let m = merged(named(&[other, a]), 9).unwrap();
+    assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (other, 0, [a.to_string()].as_slice()));
+}
+
+/// Two rounds joined into one face, named after the first and answering to the second.
+fn twin_round() -> (Named, &'static str, &'static str) {
+    let (a, b) = ("F3:blend(F2:side:l2|F2:side:l3)", "F3:blend(F2:side:l3|F2:side:l4)");
+    (merged(named(&[b, a]), 9).unwrap(), a, b)
+}
+
+#[test]
+fn the_inside_of_a_shell_on_a_merged_round_answers_to_both_its_names() {
+    let (round, a, b) = twin_round();
+    let inside = inner_face(&round, 9);
+    assert_eq!((inside.name.as_str(), inside.synonyms.as_slice()), (format!("F9:inner({a})").as_str(), [format!("F9:inner({b})")].as_slice()));
+    let names = qualify(vec![inside], &[]);
+    assert_eq!(matches(&names, 0, &format!("F9:inner({b})")), Some(Match::Exact));
+    // The edge it shares with another face, by either name.
+    let edge = format!("F8:bottom|F9:inner({a})");
+    let other = edge_written_with(&edge, &format!("F9:inner({a})"), &format!("F9:inner({b})"));
+    assert_eq!(other, Some(format!("F8:bottom|F9:inner({b})")));
+    assert!(another_round(&format!("F9:inner({a})"), &format!("F9:inner({b})")));
+    assert!(!another_round(&format!("F9:inner({a})"), &format!("F7:inner({b})")));
+}
+
+#[test]
+fn a_piece_of_a_cut_merged_round_answers_to_both_its_names_and_to_no_other_pieces() {
+    let (round, a, b) = twin_round();
+    for outside in [round.clone(), inner_face(&round, 9)] {
+        let other = outside.synonyms[0].clone();
+        let name = outside.name.clone();
+        let mut faces = vec![outside.clone(), outside];
+        faces.extend(named(&["F8:+x", "F8:-x"]));
+        let names = qualify(faces, &[(0, 2), (1, 3)]);
+        // The pieces' own names are as before; each also answers to the other round's.
+        assert_eq!(names.faces[0], format!("{name}#[F8:+x]"));
+        assert_eq!(names.faces[1], format!("{name}#[F8:-x]"));
+        assert_eq!(matches(&names, 0, &format!("{other}#[F8:+x]")), Some(Match::Exact), "{a} {b}");
+        assert_eq!(matches(&names, 1, &format!("{other}#[F8:-x]")), Some(Match::Exact));
+        assert!(matches!(matches(&names, 1, &format!("{other}#[F8:+x]")), None | Some(Match::Stem)));
+        // A face beside a piece, told apart by it, is found by the other name too.
+        let mut faces = named(&["F1:top", "F1:top", "F8:-x"]);
+        faces.push(round.clone());
+        let beside = qualify(faces, &[(0, 3), (1, 2)]);
+        assert_eq!(beside.faces[0], format!("F1:top#[{a}]"));
+        assert_eq!(matches(&beside, 0, &format!("F1:top#[{b}]")), Some(Match::Exact));
+        assert_ne!(matches(&beside, 1, &format!("F1:top#[{b}]")), Some(Match::Exact));
+    }
+    // Pieces joined again: the face still is each round.
+    let mut pieces = named(&[&format!("{a}#[F8:+x]"), &format!("{a}#[F8:-x]")]);
+    pieces[0].synonyms.push(b.to_string());
+    let whole = merged(pieces, 12).unwrap();
+    assert_eq!((whole.name.as_str(), whole.synonyms.as_slice()), (a, [b.to_string()].as_slice()));
 }
 
 /// A side drawn in two collinear pieces is one face its feature made from both: each piece's role
@@ -206,7 +363,7 @@ fn a_face_made_from_several_roles_is_named_by_each_and_keeps_them_when_merged() 
     assert_eq!(names.faces[0], "F2:side:c1");
     assert_eq!(matches(&names, 0, "F2:side:c2"), Some(Match::Exact));
     let other = Named { name: "F9:side:a".into(), synonyms: vec!["F9:side:b".into()], verified: true, ..Named::default() };
-    let m = merged(vec![side.clone(), other]).unwrap();
+    let m = merged(vec![side.clone(), other], 9).unwrap();
     assert_eq!((m.name.as_str(), m.synonyms.as_slice()), ("F2:side:c1", ["F2:side:c2".to_string()].as_slice()));
     assert_eq!(m.aliases, vec!["F9:side:a".to_string(), "F9:side:b".to_string()]);
     let names = qualify(vec![m], &[]);
@@ -990,4 +1147,39 @@ mod one_pass_lineage {
         assert_eq!(same(&meeting, &[&nothing]), None);
         assert_eq!(same(&history(1, vec![prov(vec![face(0, 3)], Change::Kept)], Vec::new()), &[&identity]), None);
     }
+}
+
+/// The names kept without meshing (a cache entry's, and what a saved design holds of its model) are
+/// the ones naming gives: a Stitch's round wall answers to its place in the result there too
+/// (#20633), the name a design saved before the Stitch kept its history may use.
+#[test]
+fn a_stitched_wall_answers_to_its_place_in_kept_names_too() {
+    let circle = json!({
+        "points": [{"id": "origin", "pos": [0.0, 0.0], "fixed": true}, {"id": "c1.center", "pos": [0.0, 0.0], "fixed": false}],
+        "curves": [{"id": "c1", "type": "circle", "c": 1, "r": 10.0, "construction": false}],
+        "constraints": [{"id": "k1", "type": "coincident", "p": 0, "q": 1}],
+        "counters": {"c": 1, "k": 1},
+    });
+    let xy = json!({"type": "origin", "name": "XY"});
+    let doc = json!({"format": "solidcraft/102", "units": "mm", "name": "tube", "next_id": 7, "params": [], "features": [
+        {"id": 1, "name": "Low", "type": "sketch", "plane": xy, "sketch": circle},
+        {"id": 2, "name": "High", "type": "sketch", "plane": {"type": "offset", "base": xy, "distance": "10"}, "sketch": circle},
+        {"id": 3, "name": "Walls", "type": "surface_extrude", "sketch": 1, "profiles": {"type": "all"}, "body_names": ["Walls"],
+         "extent": {"convention": "total_distance", "direction": "positive", "distance": "10"}},
+        {"id": 4, "name": "Floor", "type": "patch", "sketch": 1, "profiles": {"type": "all"}, "body_names": ["Floor"]},
+        {"id": 5, "name": "Roof", "type": "patch", "sketch": 2, "profiles": {"type": "all"}, "body_names": ["Roof"]},
+        {"id": 6, "name": "Sewn", "type": "stitch", "bodies": ["Walls", "Floor", "Roof"], "tolerance": "0"},
+    ]});
+    let mut model = crate::Model::new();
+    model.evaluate(&crate::Document::from_json(&doc.to_string()).unwrap());
+    let state = model.state();
+    let body = state.body("Walls").unwrap();
+    let (o, lineage) = (body.names.origin.as_ref().unwrap(), body.names.lineage().unwrap());
+    let (named, kept) = (derive(body, o, lineage).unwrap(), derive_exact_no_mesh(body, o, lineage).unwrap());
+    let wall = (0..body.body.face_count()).find(|f| body.body.planar_face(*f).is_none()).unwrap();
+    for names in [&named, &kept] {
+        assert!(names.info[wall].verified);
+        assert_eq!(names.info[wall].synonyms, [format!("F6:face:{wall}")]);
+    }
+    assert_eq!(named.faces, kept.faces);
 }

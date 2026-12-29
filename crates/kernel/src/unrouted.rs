@@ -34,6 +34,18 @@ pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64;
     solidcraft_kernel_solidcore::loft_blend(sections, orders, crown, samples)
 }
 
+/// [`solidcraft_kernel_solidcore::closed_loft`], marking the Loft operation's family used.
+pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<(Body, bool)> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::closed_loft(sections, orders, crown, samples)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_blend_strips`], marking the Loft operation's family used.
+pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_blend_strips(strips, orders, crown, samples)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_regions_shaped`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
@@ -77,9 +89,10 @@ pub fn loft_sheet_space_with_rails_joined(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing)
+    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_connected`], marking the Loft operation's family used.
@@ -89,9 +102,10 @@ pub fn loft_sheet_space_connected(
     connectors: &[Vec<SpaceLoftPoint>],
     faced: bool,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing)
+    solidcraft_kernel_solidcore::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides`], marking the Loft operation's family used.
@@ -102,9 +116,16 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing)
+    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing, steady)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_sheet_relimited`], marking the Loft operation's family used.
+pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_relimited(body, sections, keep)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_square_ends`], marking the Loft operation's family used.
@@ -116,9 +137,11 @@ pub fn loft_sheet_square_ends(
     continuity: [crate::Continuity; 2],
     crown: [f64; 2],
     homogeneous_spacing: bool,
+    control_point_ends: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_square_ends(sections, joins, faced, continuity, crown, homogeneous_spacing)
+    solidcraft_kernel_solidcore::loft_sheet_square_ends(sections, joins, faced, continuity, crown, homogeneous_spacing, control_point_ends, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_join`], marking the Loft operation's family used.
@@ -148,6 +171,12 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
     solidcraft_kernel_solidcore::boundary_surface(u, v)
 }
 
+/// [`solidcraft_kernel_solidcore::boundary_surface_noted`], marking the Loft operation's family used.
+pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::boundary_surface_noted(u, v)
+}
+
 /// [`solidcraft_kernel_solidcore::patch_region`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
@@ -155,11 +184,11 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     solidcraft_kernel_solidcore::patch_region(plane, region)
 }
 
-/// [`solidcraft_kernel_solidcore::ruled_surface_with`], marking the Loft operation's family used.
+/// [`solidcraft_kernel_solidcore::ruled_surface_noted`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
-pub fn ruled_surface_with(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
+pub fn ruled_surface_noted(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<(Body, Vec<crate::RuledNote>)> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::ruled_surface_with(body, at, r, handles)
+    solidcraft_kernel_solidcore::ruled_surface_noted(body, at, r, handles)
 }
 
 /// [`solidcraft_kernel_solidcore::sew_touching_traced`], marking the Loft operation's family used.
@@ -188,6 +217,13 @@ pub fn extrude_sheet_tapered(
 pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Result<Option<String>> {
     let _ = which(OpKind::Split);
     solidcraft_kernel_solidcore::split_body_not_continued(body, sheet, face)
+}
+
+/// [`solidcraft_kernel_solidcore::touch_on_plane`]: where a plane crosses a place at which a
+/// body touches itself.
+pub fn touch_on_plane(body: &Body, plane: &Plane) -> Result<Option<Vec3>> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::touch_on_plane(body, plane)
 }
 
 /// [`solidcraft_kernel_solidcore::split_sheet_where_it_cuts`], marking the Split operation's family used.
@@ -228,6 +264,20 @@ pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body
 pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
     let _ = which(OpKind::Split);
     solidcraft_kernel_solidcore::extrude_to_next(prism, bodies, along)
+}
+
+/// [`solidcraft_kernel_solidcore::wall_to_next`], marking the Split operation's family used, and the
+/// Draft operation's where the wall's sides lean.
+pub fn wall_to_next(
+    wall: &cad_geom::plane_geom::WallPlanes,
+    draft: Option<(&Plane, Vec3, f64)>,
+    bodies: &[&Body],
+) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
+    let _ = which(OpKind::Split);
+    if draft.is_some() {
+        let _ = which(OpKind::Draft);
+    }
+    solidcraft_kernel_solidcore::wall_to_next(wall, draft, bodies)
 }
 
 /// [`solidcraft_kernel_solidcore::face_split_extended`], marking the Split operation's family used.
@@ -422,14 +472,23 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
     solidcraft_kernel_solidcore::fair_faces(body, faces, opts)
 }
 
-/// [`solidcraft_kernel_solidcore::match_surface`], marking the OffsetFaces operation's family used,
+/// [`solidcraft_kernel_solidcore::match_surface_with_warning`], marking the OffsetFaces operation's family used,
 /// and the split family's too: a match cuts the face's holes again with Surface Trim's
-/// dropped-curve cut (#34058), so a change to that cut must rebuild a saved match as well.
+/// dropped-curve cut (#34058), and reads a kept side cut short whole through Untrim (#34302), so
+/// a change to either must rebuild a saved match as well. The warning names a trim at the kept
+/// side the match could not keep.
 #[allow(clippy::too_many_arguments)]
-pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
+pub fn match_surface(
+    body: &Body,
+    faces: &[Vec3],
+    target: &Body,
+    target_pick: &[Vec3],
+    order: Continuity,
+    turned_side: bool,
+) -> Result<(Body, Option<String>)> {
     let _ = which(OpKind::OffsetFaces);
     crate::result_versions::mark_family(crate::result_versions::Family::Split);
-    solidcraft_kernel_solidcore::match_surface(body, faces, target, target_pick, order)
+    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, order, turned_side)
 }
 
 /// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.
@@ -437,6 +496,16 @@ pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[
 pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, History)> {
     let _ = which(OpKind::Thicken);
     solidcraft_kernel_solidcore::thicken_opposite_sides(body, thickness)
+}
+
+/// [`solidcraft_kernel_solidcore::thicken_tapered`], marking the Thicken operation's family used:
+/// a sheet thickened `from_thickness` at `from` changing at a constant rate to `to_thickness` at
+/// `to` (tangency-labs/solidcraft#34045). The Boolean operation's too: the slab is cut back by one, so
+/// a change to what a boolean makes must rebuild a saved tapered Thicken as well.
+pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64, symmetric: bool) -> Result<Body> {
+    let _ = which(OpKind::Thicken);
+    let _ = which(OpKind::Boolean);
+    solidcraft_kernel_solidcore::thicken_tapered(body, from, from_thickness, to, to_thickness, symmetric)
 }
 
 /// [`solidcraft_kernel_solidcore::draft_corners`], marking the Draft operation's family used.

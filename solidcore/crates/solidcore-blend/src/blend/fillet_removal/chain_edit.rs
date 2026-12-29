@@ -15,7 +15,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -185,14 +185,17 @@ fn side_parameter(
         let span = line.natural_interval();
         (line, span)
     } else if matches!(curve.kind(), CurveKind::Ellipse(c) if c.is_circle()) {
+        // the surface whose circle it is: a ball's or a tube's, or, where an end cap meets one, a
+        // cylinder's or a cone's
         let mut support = None;
         for f in edge::faces(b, e, None)? {
-            if matches!(
-                face_surface(b, f)?.kind(),
-                SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)
-            ) {
-                support = Some(f);
-                break;
+            match face_surface(b, f)?.kind() {
+                SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
+                    support = Some(f);
+                    break;
+                }
+                SurfaceKind::Cone(_) => support = support.or(Some(f)),
+                _ => {}
             }
         }
         RingFilletRemoval::extend_circular_seam(
@@ -254,6 +257,9 @@ fn side_edit(
             curve.edit_parameterization_exactly(k, &span)?;
         }
     }
+    // An end cap's edge along a filled corner runs back to the sharp corner, not on to it. Its
+    // trims stop there too: a loop joins its edges at the ends of their trims.
+    let shortened = low > old_span.min() + EFF_ZERO || high < old_span.max() - EFF_ZERO;
     let mut trims = Vec::new();
     for use_id in uses {
         let Some(old) = eu::uv_trim_curve_pointer(b, use_id)? else {
@@ -269,6 +275,13 @@ fn side_edit(
                     return Err(stopped(RemovalStop::CurveNotExtended));
                 };
                 uv = Curve::from(continued);
+            }
+        }
+        if shortened && bspline_part_with_nurb(&uv)?.is_some() {
+            let mut actual = span;
+            uv.trim(k, &mut actual, TrimMode::Notify)?;
+            if actual != span {
+                uv.edit_parameterization_exactly(k, &span)?;
             }
         }
         trims.push((use_id, uv));

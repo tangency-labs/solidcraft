@@ -1,1 +1,0 @@
-exchange: a ball's face with a single point among its bounds, away from its sphere's poles, reads as the side its other bounds say (#38243)

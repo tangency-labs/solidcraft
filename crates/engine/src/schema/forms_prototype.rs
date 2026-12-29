@@ -146,8 +146,36 @@ pub struct Pipe {
     pub section_density: Option<usize>,
     pub path_samples: Option<usize>,
     pub overrides: Option<Vec<PipeOverride>>,
+    /// How the free ends where a path segment starts are finished (soft). Closed loops have no
+    /// ends, and an end at a junction joins the other segments.
+    pub start: Option<PipeEnd>,
+    /// How the free ends where a path segment ends are finished (soft).
+    pub end: Option<PipeEnd>,
     #[serde(default)]
     pub regenerate: bool,
+}
+/// How a free end of a Form Pipe is finished: `soft`, a flat grid whose rim the surface rounds
+/// off; `flat`, flat behind a sharp rim; `round`, a half sphere; `point`, a cone one radius long
+/// to a creased tip; `open`, no cap, so the Form finishes to a surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeEnd {
+    Soft,
+    Flat,
+    Round,
+    Point,
+    Open,
+}
+impl From<PipeEnd> for solidcraft_feature_forms::pipe_network::EndShape {
+    fn from(end: PipeEnd) -> Self {
+        match end {
+            PipeEnd::Soft => Self::Soft,
+            PipeEnd::Flat => Self::Flat,
+            PipeEnd::Round => Self::Round,
+            PipeEnd::Point => Self::Point,
+            PipeEnd::Open => Self::Open,
+        }
+    }
 }
 /// One closed, flat profile of sketch curves or CAD edges, extruded along the normal of its plane.
 /// At most 128 curves or edges, which do not cross or touch one another: curved parts that pass
@@ -172,6 +200,50 @@ pub struct Extrude {
     /// The change of direction in degrees above which the profile has a sharp corner, 1..180 (30).
     pub corner_angle: Option<f64>,
     /// Close both ends (true).
+    pub caps: Option<bool>,
+    #[serde(default)]
+    pub regenerate: bool,
+}
+/// One profile of sketch curves or CAD edges, open or closed, turned about an axis in its plane.
+/// At most 128 curves or edges in one half-plane beside the axis. The profile may meet the axis
+/// at its ends, or along one whole side when it is closed; a curve that lies on the axis is the
+/// axis drawn beside the profile and is left out.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Revolve {
+    pub sketch: Option<u64>,
+    pub curves: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub edges: Option<Vec<usize>>,
+    /// The axis to turn about, as `solid.revolve` takes its own, a construction line of the
+    /// sketch included. A profile drawn in a sketch takes an axis in the sketch's plane. A
+    /// profile of CAD edges or 3D sketch curves has no such plane: it takes an edge or face, a
+    /// construction axis, X, Y, Z, `{sketch, curve}` or `{origin, dir}`. Without an axis, the
+    /// open Form keeps the one it has. `{origin, dir}` and the point of `{edge|face}` are read in
+    /// the world, as a new feature's geometry is, and kept in the Form's component. The reply's
+    /// `pipe` gives the picks of edges and faces in the world, and a stated line in that
+    /// component, as the design saves it: in a component placed elsewhere, send no axis to keep
+    /// the Form's rather than sending that line back.
+    pub axis: Option<super::types::RevolveAxis>,
+    /// Degrees, 0.001..360 either way (360). A positive angle turns a profile drawn in a sketch
+    /// out of the sketch plane towards the side the sketch's normal points, whichever way the
+    /// axis points, as `solid.revolve` does; a profile of CAD edges or 3D sketch curves turns
+    /// right-handed about the axis. 360 closes on itself.
+    pub angle: Option<f64>,
+    /// Half of the angle to each side of the profile (false).
+    pub symmetric: Option<bool>,
+    /// Segments along the profile, 1..256 (16), and at least 3 for a closed profile and for one
+    /// that meets the axis at both ends. Closed ends raise an odd number by one.
+    pub segments: Option<usize>,
+    /// Segments around the axis, 1..256 (16), and at least 3 for a full turn. A profile that
+    /// meets the axis takes the next multiple of 8 for a full turn, and of two for each started
+    /// quarter of a partial one. Each segment spans less than a half turn, so a profile off the
+    /// axis takes at least 2 from a half turn up. The cage has at most 1875 faces.
+    pub around: Option<usize>,
+    /// The change of direction in degrees above which the profile has a sharp corner, and above
+    /// which a profile that leaves the axis makes a pointed tip, 1..180 (30).
+    pub corner_angle: Option<f64>,
+    /// Close both ends of a partial turn of a closed profile (true).
     pub caps: Option<bool>,
     #[serde(default)]
     pub regenerate: bool,
@@ -272,6 +344,13 @@ pub struct Pull {
     /// pulled points move further out where the surface between them would come nearer.
     #[serde(default = "yes")]
     pub clearance: bool,
+}
+/// What a Weld within a distance joined: `weld` in the reply of `form.prototype.topology` and
+/// `form.prototype.weld`, and of their previews. `points` points became `into` points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct WeldReply {
+    pub points: usize,
+    pub into: usize,
 }
 /// What a Pull did: `pull` in the reply of `form.prototype.pull` and of its preview.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
@@ -463,10 +542,37 @@ pub struct Smooth {
     pub strength: f64,
     /// 1 to 100.
     #[serde(default = "one")]
+    #[schemars(range(min = 1, max = 100))]
     pub iterations: usize,
     /// Control points unless `surface` is given.
     #[serde(default = "control_points")]
     pub points: ProjectionPoints,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Interpolate {
+    /// The points the surface is to pass through, where they are now; every point when empty.
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+}
+/// What an Interpolate did: `interpolate` in the reply of `form.prototype.interpolate` and of its
+/// preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct InterpolateReply {
+    /// How many points the surface now passes through: the given ones and their symmetry
+    /// partners, without the frozen ones.
+    pub points: usize,
+    /// How many of the given points and their partners are frozen: they stay where they were, and
+    /// the surface is not solved for them.
+    pub held: usize,
+    /// How many control points moved.
+    pub moved: usize,
+    /// The farthest a control point went (mm).
+    pub largest_move: f64,
+    /// How far the surface was from the worst of the points before (mm).
+    pub before: f64,
+    /// The largest distance left between the surface and one of the points (mm), at most 1e-6.
+    pub deviation: f64,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -536,6 +642,7 @@ pub struct MakeCircular {
     /// on a body.
     pub line: Option<super::types::AxisLine>,
     /// Number of equal sectors around the axis, 2..64.
+    #[schemars(range(min = 2, max = 64))]
     pub sectors: usize,
     #[serde(default)]
     pub keep: CircularKeep,
@@ -623,6 +730,9 @@ pub struct Topology {
     /// openings, from 0 (straight lines between the openings) to 1 (the default).
     #[serde(default = "full_blend")]
     pub blend: f64,
+    /// Weld within a distance, in mm: every two points on open rims at most this far apart join
+    /// (only the picked `vertices` when there are any), instead of the picked points into one.
+    pub within: Option<f64>,
 }
 fn full_blend() -> f64 {
     1.0
@@ -665,6 +775,7 @@ fn half() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct ToolPreview {
     pub extrude: Option<Extrude>,
+    pub revolve: Option<Revolve>,
     pub pipe: Option<Pipe>,
     pub surface: Option<Surface>,
     pub matching: Option<Match>,
@@ -672,6 +783,7 @@ pub struct ToolPreview {
     pub project: Option<Project>,
     pub pull: Option<Pull>,
     pub smooth: Option<Smooth>,
+    pub interpolate: Option<Interpolate>,
     pub make_symmetric: Option<MakeSymmetric>,
     pub make_circular: Option<MakeCircular>,
     pub unweld: Option<Unweld>,
@@ -726,8 +838,12 @@ pub enum FormObject {
 #[serde(deny_unknown_fields)]
 pub struct Weld {
     pub other: FormObject,
-    pub first_edge: [usize; 2],
-    pub second_edge: [usize; 2],
+    /// A free edge of the opening on this Form and one on the other: the two equal openings join.
+    pub first_edge: Option<[usize; 2]>,
+    pub second_edge: Option<[usize; 2]>,
+    /// Instead of the openings, a distance in mm: every rim point of the other Form at most this
+    /// far from a rim point of this one joins it.
+    pub within: Option<f64>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -834,6 +950,10 @@ pub struct Reply {
     /// normal} in mm in the editor's frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry_plane: Option<serde_json::Value>,
+    /// true when this Weld or Unweld, or its preview, turned symmetry off because the result can't
+    /// keep it; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetry_off: Option<bool>,
     /// Frozen points: logical point IDs that edits leave where they are.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen: Option<Vec<usize>>,
@@ -857,6 +977,13 @@ pub struct Reply {
     /// whether the evaluated Form keeps the offset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull: Option<PullReply>,
+    /// What a Weld within a distance joined, in its own reply and in its preview's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weld: Option<WeldReply>,
+    /// What Interpolate did, in its own reply and in its preview's: how many points the surface
+    /// now passes through, how far they moved and what is left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolate: Option<InterpolateReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_creases: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -983,4 +1110,37 @@ pub struct ValidationReply {
     /// The fitted patches' seams; `None` until the fit converted.
     #[serde(default)]
     pub seams: Option<SeamContinuity>,
+}
+/// A star point of the cage check: a Form point where, in the cage the subdivision runs on, other
+/// than four edges meet, or more than three on an open rim.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct CageStarPoint {
+    /// The logical point ID.
+    pub vertex: usize,
+    /// How many cage edges meet there.
+    pub valence: usize,
+    /// Whether it lies on an open rim.
+    pub rim: bool,
+}
+/// A cage face with other than four sides.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct CageNGon {
+    /// The logical face ID.
+    pub face: usize,
+    pub sides: usize,
+}
+/// Where the active Form's cage is irregular, each list sorted by ID, for the whole Form (both
+/// sides of a mirror). Read-only.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct CageCheckReply {
+    pub star_points: Vec<CageStarPoint>,
+    /// Cage faces with other than four sides; a refined Form has none.
+    pub n_gons: Vec<CageNGon>,
+    /// Logical points on the side of a face where an edge of a finer neighbour ends; only
+    /// refined Forms have them.
+    pub t_points: Vec<usize>,
+    /// Logical edges of one face, each as its two points, the smaller first.
+    pub free_edges: Vec<[usize; 2]>,
+    /// How many separate open rims the free edges make.
+    pub open_rims: usize,
 }

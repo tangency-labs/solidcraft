@@ -7,10 +7,15 @@
 //! imported has no body: its note goes to the component that holds it, or the nearest one above
 //! it that the import made (a component whose only part failed is not made), at every place the
 //! file puts it.
+//!
+//! The import feature's own warning says the same of the parts as they were read. Once a later
+//! Repair Part has made a part sound, [`RepairedImports`] leaves that part's note out of it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use crate::{Document, Model, ModelBody, kernel};
+use crate::{Document, FeatureKind, FeatureResult, Model, ModelBody, kernel};
 use kernel::{FaceSource, ImportIssue, IssueKind};
 
 /// The import notes about the parts a body was made from (none for a body that no import made).
@@ -61,13 +66,159 @@ pub fn body_kind(kind: IssueKind) -> bool {
     !lost_kind(kind) && !matches!(kind, IssueKind::File | IssueKind::UnitAssumed | IssueKind::PositionUnitAssumed)
 }
 
+/// What the note of a body that stayed as it was says: its file, read again, gave nothing usable.
+pub(crate) const KEPT_SHAPE: &str = "keeps the shape it had";
+
+/// What the STEP reader's note of loops it could not join says: features on the body are refused,
+/// which its note says before the kernel's check has run, and also when that check is cancelled.
+const LEFT_AS_WRITTEN: &str = "are left as written";
+
+/// Whether a note leaves something to do: every kind but [`IssueKind::Repaired`], and of those a
+/// body that keeps an older shape than its file gives and loops no feature can use.
+pub fn needs_attention(issue: &ImportIssue) -> bool {
+    issue.kind != IssueKind::Repaired || [KEPT_SHAPE, LEFT_AS_WRITTEN].iter().any(|said| issue.detail.contains(said))
+}
+
 /// A note about a part that is not in the design.
 pub fn lost_kind(kind: IssueKind) -> bool {
     matches!(kind, IssueKind::NotImported | IssueKind::Refused)
 }
 
+/// A part of an import: the import feature and the part's STEP item.
+type Part = (u64, u64);
+
+/// The parts of imports that later Repair Part features made sound, and what the imports'
+/// results said before those parts' notes were left out.
+///
+/// It is worked out from the design's features and their states after each evaluation, never
+/// saved: a repair undone, suppressed or rolled back brings the import's warning back. Caches,
+/// saved models and other models take each import's result as it was read ([`Self::as_read`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RepairedImports {
+    /// The parts repaired, and whether every body made of the part is now closed.
+    parts: BTreeMap<Part, bool>,
+    /// The warning and report of each import whose result leaves notes out, as they were read.
+    read: BTreeMap<u64, (Option<String>, Option<Arc<kernel::ImportReport>>)>,
+}
+
+impl RepairedImports {
+    /// `r` with the import's warning and report as they were read.
+    pub(crate) fn as_read<'a>(&self, r: &'a FeatureResult) -> Cow<'a, FeatureResult> {
+        match self.read.get(&r.id) {
+            Some((warning, report)) => {
+                let mut r = r.clone();
+                (r.warning, r.import_report) = (warning.clone(), report.clone());
+                Cow::Owned(r)
+            }
+            None => Cow::Borrowed(r),
+        }
+    }
+
+    /// Put the imports' warnings and reports in `results` back as they were read.
+    pub(crate) fn restore(&mut self, results: &mut [FeatureResult]) {
+        let mut read = std::mem::take(&mut self.read);
+        if read.is_empty() {
+            return;
+        }
+        for r in results {
+            if let Some((warning, report)) = read.remove(&r.id) {
+                (r.warning, r.import_report) = (warning, report);
+            }
+        }
+    }
+
+    /// Find the parts `doc`'s Repair Part features made sound in `results`, its evaluation.
+    ///
+    /// A part counts when every body the import made of it that is still there was repaired and
+    /// has no defect left, and no other body has faces as they were read from it (a repair's
+    /// result has none), so a part placed as several bodies keeps its note until each of them is
+    /// repaired. None is found while a state is missing or stale: the imports then say what they
+    /// read.
+    pub(crate) fn find(&mut self, doc: &Document, results: &[FeatureResult]) {
+        self.parts.clear();
+        if results.iter().any(|r| r.is_unkept() || r.stale) {
+            return;
+        }
+        // Each repaired body's last outcome, by the part it was read from: whether it is sound
+        // and whether it is closed.
+        let mut bodies: BTreeMap<(Part, &str), (bool, bool)> = BTreeMap::new();
+        let mut before = None;
+        for (f, r) in doc.features.iter().zip(results).filter(|(_, r)| !r.skipped) {
+            let Some(source_state) = before.replace(&r.state) else { continue };
+            let FeatureKind::Repair { body: name, .. } = &f.kind else { continue };
+            let name: &str = name;
+            let (Some(source), Some(repaired)) = (source_state.body(name), r.state.body(name)) else { continue };
+            if r.error.is_some() {
+                continue;
+            }
+            let mut parts = imported_items(&source.body);
+            // A body repaired before has no face as read left: it is still those parts'.
+            parts.extend(bodies.keys().filter(|(part, n)| *n == name && part.0 == source.feature).map(|(part, _)| *part));
+            let outcome = (repaired.repair_issue.is_none(), !repaired.is_surface());
+            bodies.extend(parts.into_iter().map(|part| ((part, name), outcome)));
+        }
+        let Some(last) = before.filter(|_| !bodies.is_empty()) else { return };
+        let mut failing = BTreeSet::new();
+        // A body the import made that no repair took still says what was read, also once other
+        // features have changed every face it had.
+        let imports: BTreeSet<u64> = bodies.keys().map(|((import, _), _)| *import).collect();
+        for import in results.iter().filter(|r| imports.contains(&r.id)) {
+            for body in import.state.bodies.iter().filter(|b| b.feature == import.id && last.body(&b.name).is_some()) {
+                failing.extend(imported_items(&body.body).into_iter().filter(|part| !bodies.contains_key(&(*part, body.name.as_str()))));
+            }
+        }
+        for ((part, _), (sound, closed)) in bodies {
+            if !sound {
+                failing.insert(part);
+            }
+            let all = self.parts.entry(part).or_insert(true);
+            *all = *all && closed;
+        }
+        for body in &last.bodies {
+            failing.extend(imported_items(&body.body));
+        }
+        self.parts.retain(|part, _| !failing.contains(part));
+    }
+
+    /// Leave the notes about the parts found out of the imports' warnings and reports.
+    pub(crate) fn apply(&mut self, results: &mut [FeatureResult]) {
+        if self.parts.is_empty() {
+            return;
+        }
+        for r in results {
+            let Some(report) = r.import_report.as_ref() else { continue };
+            let id = r.id;
+            let settled = |i: &ImportIssue| {
+                let closed = i.item.and_then(|item| self.parts.get(&(id, item)));
+                closed.is_some_and(|closed| mended_by_repair(i.kind, *closed))
+            };
+            if !report.issues.iter().any(settled) {
+                continue;
+            }
+            let issues: Vec<ImportIssue> = report.issues.iter().filter(|i| !settled(i)).cloned().collect();
+            let left = kernel::ImportReport { issues, ..(**report).clone() };
+            let warning = crate::eval::import_warning(&left.issues.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>());
+            // A check still running is kept: it is settled into the import as read.
+            let left = (!left.issues.is_empty() || !left.checks.is_empty()).then(|| Arc::new(left));
+            let was = (std::mem::replace(&mut r.warning, warning), std::mem::replace(&mut r.import_report, left));
+            self.read.entry(id).or_insert(was);
+        }
+    }
+}
+
+/// Whether a repair that left a part sound (and, with `closed`, a solid) ends what a note of
+/// `kind` says: that the part must be repaired, or came in open. What the file lost (a face left
+/// out, a part not imported) stays true of the import.
+fn mended_by_repair(kind: IssueKind, closed: bool) -> bool {
+    match kind {
+        IssueKind::NeedsRepair => true,
+        IssueKind::ImportedAsSurfaces | IssueKind::OpenBody => closed,
+        _ => false,
+    }
+}
+
 /// The (import feature, STEP item) pairs a body's faces were read from.
-pub(crate) fn imported_items(body: &kernel::Body) -> BTreeSet<(u64, u64)> {
+pub(crate) fn imported_items(body: &kernel::Body) -> BTreeSet<Part> {
     body.face_sources()
         .into_iter()
         .flatten()
@@ -240,5 +391,24 @@ mod tests {
         assert!(per_lump[0].is_empty());
         assert_eq!(per_lump[1].len(), 1);
         assert_eq!(per_lump[1][0].item, Some(2));
+    }
+
+    /// A note filed as a repair still asks for attention where it says something is left to do.
+    #[test]
+    fn a_note_of_a_repair_needs_attention_only_where_something_is_left_to_do() {
+        let note = |kind, detail: &str| ImportIssue {
+            kind,
+            item: Some(1),
+            part: String::new(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: detail.into(),
+        };
+        assert!(!needs_attention(&note(IssueKind::Repaired, "solid 'T': 1 seam edges added to faces that wind around their surface")));
+        // The STEP reader's words, which its own test holds too.
+        assert!(needs_attention(&note(IssueKind::Repaired, "solid 'T': face #9: its loops touch at (10, 5, 0) mm and are left as written: ")));
+        assert!(needs_attention(&note(IssueKind::Repaired, "`T` keeps the shape it had: read again, the file gave nothing")));
+        assert!(needs_attention(&note(IssueKind::NeedsRepair, "")));
     }
 }
