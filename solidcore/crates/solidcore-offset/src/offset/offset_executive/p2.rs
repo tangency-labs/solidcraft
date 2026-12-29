@@ -6535,15 +6535,16 @@ fn shell_trying_splits(
             Err(e) if !e.is_cancelled() => e,
             r => return r,
         };
-    if options.offset.distance >= 0.0 {
+    // a fault of the kernel is the answer, also one that stands beside the refusal: no shell made
+    // another way may hide it (#35649, #39522 review)
+    if options.offset.distance >= 0.0 || ends_the_tries(&refused) {
         return Err(refused);
     }
     // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length is
     // split there (`closing_strips`), and the shell tried again; where that is refused too, as it is
     // where its cavity is not proved to keep the wall (`keeps_wall`), the first refusal stands
-    // ([`refused_beside_retry`]). A failure that is no refusal is not hidden behind such a shell
-    // (#35649 review)
-    if options.offset.extend_convex_edges && !(refused.is_defect() || refused.is_port_failure()) {
+    // ([`refused_beside_retry`])
+    if options.offset.extend_convex_edges {
         let tan_tol = tangency_tol_of(kernel, original, options, faces);
         let wall = -options.offset.distance;
         let closes = super::closing_strips::any(kernel, original, faces, wall, tan_tol);
@@ -11874,6 +11875,10 @@ mod tests {
         assert!(ends_the_tries(&SolidError::cancelled(OP_SHELL)));
         let twice = refused().with_retry("with the seams turned clear", later());
         assert!(!ends_the_tries(&refused()) && !ends_the_tries(&twice));
+        assert!(matches!(
+            super::super::past_opening::declined(Err(refused())),
+            Ok(None)
+        ));
         for fault in [defect.clone(), unported.clone()] {
             let met = faulted(Some(refused()), fault.clone());
             assert_eq!(met, Some(fault.clone()));
@@ -11881,6 +11886,9 @@ mod tests {
             let beside = later().with_retry("with the seams turned clear", fault.clone());
             assert!(!is_fault(&beside), "the refusal's own class hides it");
             assert!(ends_the_tries(&beside) && ends_the_tries(&fault));
+            // a way of its own that meets it does not decline
+            let met = super::super::past_opening::declined(Err(fault.clone()));
+            assert_eq!(met.unwrap_err(), fault);
             let left = refused_beside_retry(refused(), beside).unwrap_err();
             if fault == unported {
                 assert_eq!(left, unported);

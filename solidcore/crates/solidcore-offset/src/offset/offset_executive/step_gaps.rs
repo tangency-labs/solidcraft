@@ -2004,8 +2004,10 @@ impl OffsetExecutive {
             // along it, and the short rest of the gap, across the line, is bridged below like
             // any gap. Only within a hundredth of the gap, and only on such a line (`iso_line`,
             // which only chooses to try this; the edit is installed on its own proofs below).
+            // Not where every gap is bridged ([`OffsetEdges`](crate::kernel::OffsetEdges)).
             let near = max2(tol, 0.01 * vertex_point.distance(gap_end));
-            if !pinched && value <= near {
+            let as_traced = kernel.contact_readings().offset_edges().are_as_traced();
+            if !pinched && value <= near && !as_traced {
                 let key = (notifications.result_key_of)(EntityRef::Face(f)).key.0;
                 let margin = self
                     .offset_extension_margin(f)
@@ -2183,6 +2185,7 @@ impl OffsetExecutive {
                         // (its vertices' tolerances follow, so each still covers the edge's,
                         // #34749 review)
                         edge::set_tolerance(b, e, value, true, true)?;
+                        kernel.contact_readings().offset_edges().note_changed();
                         return Ok(GapClosed::Trimmed);
                     }
                     curve = untrimmed;
