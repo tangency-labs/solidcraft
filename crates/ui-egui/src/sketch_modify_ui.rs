@@ -1994,6 +1994,21 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             if n1.saturating_mul(n2) > MAX_COPIES as u64 {
                 return Err(format!("Quantity and Quantity 2 together must make at most {MAX_COPIES:.0} instances"));
             }
+            // The command reads a formula's bare numbers in mm; typed here they are in the design's unit.
+            // A direction's values that its distance type doesn't use are not sent, so not checked.
+            let paper = app.session.sheet_sketching();
+            let in_unit = |label: &str, text: &str| -> Result<String, String> {
+                let text = text.trim();
+                if paper {
+                    return Ok(text.to_string());
+                }
+                app.session.typed_length_text(text).ok_or_else(|| {
+                    let unit = crate::length_input::unit(&app.session.doc);
+                    format!("{label}: write the unit of each length in `{text}`, as in `1 {unit}`")
+                })
+            };
+            let spacing = if distance.uses_spacing() { in_unit("Spacing", spacing)? } else { spacing.clone() };
+            let spacing2 = if distance2.uses_spacing() { in_unit("Spacing 2", spacing2)? } else { spacing2.clone() };
             let mut p = json!({"entities": entities, "count": count, "spacing": spacing, "count2": count2, "spacing2": spacing2, "alignment": alignment, "alignment2": alignment2, "reversed": reversed, "reversed2": reversed2});
             // The distance types go with the pattern only when one is chosen, or when an edited
             // pattern has to learn it is back to Quantity and Spacing (a key left out keeps its
@@ -2016,11 +2031,13 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 }
                 p[format!("distance{k}")] = json!(distance.as_str());
                 if distance.uses_extent() {
-                    p[format!("extent{k}")] = json!(extent.trim());
+                    p[format!("extent{k}")] = json!(in_unit(if k == "1" { "Extent" } else { "Extent 2" }, extent)?);
                 }
                 if distance.uses_list() {
                     // Each gap with the design's unit made explicit, as the other lengths are sent.
-                    p[format!("spacing_list{k}")] = json!(crate::dialogs::spacing_list_values(&app.session.doc, list));
+                    let gaps = crate::dialogs::spacing_list_values(&app.session.doc, list);
+                    let gaps = gaps.iter().map(|gap| in_unit("Spacing", gap)).collect::<Result<Vec<_>, _>>()?;
+                    p[format!("spacing_list{k}")] = json!(gaps);
                 }
                 p[format!("copy_at_end{k}")] = json!(*copy_at_end && *distance == PatternDistance::SpacingExtent);
             }
