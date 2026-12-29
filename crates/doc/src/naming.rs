@@ -16,7 +16,7 @@
 //! resolve through them say so. Names are worked out lazily, on first request.
 
 use solidcraft_geom::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Vec2, Vec3};
@@ -1266,17 +1266,32 @@ pub(crate) fn mesh_adjacency(b: &ModelBody) -> Vec<(usize, usize)> {
 /// geometry: where each face's sample points lie on the input's faces. Faces sharing a name are
 /// pieces of one, told apart afterwards.
 pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec<String> {
-    geometric_names_from(b, o, nf, &face_names)
+    geometric_names_from(b, o, nf, &face_names, None).0
 }
 
-/// [`geometric_names`] with the input bodies' faces named as `named` says.
-pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>) -> Vec<String> {
+/// [`geometric_names`] after the faces of the bodies of the model before that `among` names alone,
+/// and whether that can give other names than [`geometric_names`]: whether a body it leaves out
+/// could lend a face its name.
+pub(crate) fn geometric_names_among(b: &ModelBody, o: &NamingOrigin, nf: usize, among: &BTreeSet<&str>) -> (Vec<String>, bool) {
+    geometric_names_from(b, o, nf, &face_names, Some(among))
+}
+
+/// [`geometric_names`] with the input bodies' faces named as `named` says, after the faces of the
+/// bodies `among` names alone (`None`: of any body), and whether a body it leaves out so could lend
+/// a face its name.
+pub(crate) fn geometric_names_from(
+    b: &ModelBody,
+    o: &NamingOrigin,
+    nf: usize,
+    named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>,
+    among: Option<&BTreeSet<&str>>,
+) -> (Vec<String>, bool) {
     // A rigid Move changes coordinates, not topology or face ownership. Geometric
     // overlap with the unmoved input cannot recover the names at the new position.
     if matches!(o.feature.kind, FeatureKind::Move { .. })
         && let Some(input) = o.before.body(&b.name)
     {
-        return named(input).as_ref().clone();
+        return (named(input).as_ref().clone(), false);
     }
     let m = b.mesh();
     let size = b.body.size().max(1e-6);
@@ -1309,17 +1324,21 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }
     );
+    // Whether a body lends its faces' names: never a mesh, and only one of those asked for.
+    let lends = |x: &ModelBody| !x.body.is_mesh() && among.is_none_or(|own| own.contains(x.name.as_str()));
+    let left_out = |x: &ModelBody| !x.body.is_mesh() && !lends(x);
     let inputs: Vec<(&ModelBody, FaceIndex, Arc<Vec<String>>)> = o
         .before
         .bodies
         .iter()
-        .filter(|x| !independent_solid && !x.body.is_mesh() && overlaps(x))
+        .filter(|x| !independent_solid && lends(x) && overlaps(x))
         .take(64)
         .map(|x| {
             let n = face_count(x);
             (x, FaceIndex::new(&x.mesh(), n), named(x))
         })
         .collect();
+    let mut others = !independent_solid && o.before.bodies.iter().any(|x| left_out(x) && overlaps(x));
     let fid = o.feature.id;
     let ns = normals(&m, nf);
     let mut names: Vec<Option<String>> = pts.iter().zip(&sample_ns).map(|(ps, sns)| vote_with_normals(ps, sns, &inputs, tol, None)).collect();
@@ -1327,7 +1346,8 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
     let found = names.iter().filter(|n| n.is_some()).count();
     if !o.mats.is_empty() && found * 2 < nf.max(1) {
         let all: Vec<(&ModelBody, FaceIndex, Arc<Vec<String>>)> =
-            o.before.bodies.iter().filter(|x| !x.body.is_mesh()).take(64).map(|x| (x, FaceIndex::new(&x.mesh(), face_count(x)), named(x))).collect();
+            o.before.bodies.iter().filter(|x| lends(x)).take(64).map(|x| (x, FaceIndex::new(&x.mesh(), face_count(x)), named(x))).collect();
+        others |= o.before.bodies.iter().any(left_out);
         let mut best: Option<(usize, usize, Vec<Option<String>>)> = None;
         for (k, mat) in o.mats.iter().enumerate() {
             let Some(inv) = crate::mat_inverse(mat) else { continue };
@@ -1401,7 +1421,7 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
             })
         })
         .collect();
-    names
+    (names, others)
 }
 
 /// The faces of a sheet Match Surface kept beside the face it rebuilt, by the match's history: each

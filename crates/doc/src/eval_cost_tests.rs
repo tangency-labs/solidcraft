@@ -23728,6 +23728,14 @@ fn twin_names(doc: &Document, body: &str) -> Vec<String> {
     st.body(body).map(|b| (*crate::naming::face_names(b)).clone()).unwrap_or_default()
 }
 
+/// The names builds before gave the faces of `body` where they are not its names now, by face: each
+/// face's former name and its former name for edges.
+fn twin_formers(doc: &Document, body: &str) -> Vec<(Option<String>, Option<String>)> {
+    let m = cold_model(doc);
+    let st = m.state();
+    st.body(body).map(|b| crate::naming::names(b).info.iter().map(|i| (i.former.clone(), i.edge_former.clone())).collect()).unwrap_or_default()
+}
+
 fn twin_edge(doc: &Document, p: Vec3) -> String {
     let m = cold_model(doc);
     let st = m.state();
@@ -23884,25 +23892,30 @@ fn twin_same(label: &str, d: &Document, model: &Model) {
 }
 
 /// Twin screws with the same thread in the same place, before the screw and the tube it stands in,
-/// take part in the naming of the screw's thread: its faces are named from the twin's, a later
-/// feature picks one of them by name and chamfers the screw's rims by edge name. Whatever is done
-/// to the neighbours (their order swapped, a thread changed, one removed, the screw put before
-/// them), the model kept is the model a fresh evaluation makes, also when it was saved and opened.
+/// take part in the naming of the screw's thread: its faces lie on the twin's and answer to their
+/// names as former names (builds before named them so, #44164), a later feature picks one of them
+/// by name and chamfers the screw's rims by edge name. Whatever is done to the neighbours (their
+/// order swapped, a thread changed, one removed, the screw put before them), the model kept is the
+/// model a fresh evaluation makes, also when it was saved and opened.
 #[test]
 fn a_thread_named_beside_twin_screws_matches_a_fresh_evaluation_after_each_change() {
     let g = twin_scene(2);
     let start = TwinFresh::of(&g.doc);
     let swapped_doc = twin_edit(&g, "twins swapped");
     let swapped = TwinFresh::of(&swapped_doc);
-    // The neighbours do take part: other names without them, other names in the other order.
+    // The neighbours give the thread's faces none of their names, but take part all the same: other
+    // former names without them, other former names in the other order.
     let mut bare = g.doc.clone();
     for (screw, thread) in &g.twins {
         bare.feature_mut(*screw).unwrap().suppressed = true;
         bare.feature_mut(*thread).unwrap().suppressed = true;
     }
     assert!(!start.names("Screw").is_empty(), "the screw has named faces");
-    assert_ne!(start.names("Screw"), twin_names(&bare, "Screw"), "the twins name the thread's faces");
-    assert_ne!(start.names("Screw"), swapped.names("Screw"), "the order of the twins is what names them");
+    assert_eq!(start.names("Screw"), twin_names(&bare, "Screw"), "the twins name none of the thread's faces");
+    assert_eq!(start.names("Screw"), swapped.names("Screw"), "nor does their order");
+    let formers = twin_formers(&g.doc, "Screw");
+    assert_ne!(formers, twin_formers(&bare, "Screw"), "the twins give the thread's faces former names");
+    assert_ne!(formers, twin_formers(&swapped_doc, "Screw"), "the order of the twins is what gives them");
 
     let mut model = Model::new();
     let step = |label: &str, d: &Document, fresh: &TwinFresh, model: &mut Model| {
