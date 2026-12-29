@@ -217,7 +217,7 @@ use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure};
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_line_closest_point;
@@ -282,16 +282,6 @@ const OP_DESTROY: &str = "blend::fillet_geom::p2::FilletBrep::destroy_geom";
 
 /// The "nothing found" index of `sm_SrfSrfIntersection`'s curve selection.
 const NO_CURVE: usize = 9999;
-
-/// `SER(..)` of a call whose failure upstream ignores: [`SolidError::Unported`]
-/// propagates, any other error becomes `None`.
-fn ignore_status<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
 
 /// `SrfIndex` of a rail index (`0` or `1`; anything else is out of bounds upstream).
 fn srf(i: usize, op: &'static str) -> Result<SrfIndex> {
@@ -809,9 +799,8 @@ fn rolls_only_at_mate(
     side_eu: EdgeuseId,
     target: &Brep,
 ) -> Result<bool> {
-    let Some(rail) = ignore_status(
-        fb.rail_index_of_side_eu_resolved(g, side_eu, target, &|id| solvers.solver(id)),
-    )?
+    let Some(rail) =
+        ignored(fb.rail_index_of_side_eu_resolved(g, side_eu, target, &|id| solvers.solver(id)))?
     else {
         return Ok(false);
     };
@@ -1042,9 +1031,8 @@ fn mate_on_own_face(
     let Some(mate_face) = as_face(fb.fillet_vertex(mate)?.point_class_object(), OP_RAIL_EU)? else {
         return Ok(None);
     };
-    let Some(rail) = ignore_status(
-        fb.rail_index_of_side_eu_resolved(g, side_eu, target, &|id| solvers.solver(id)),
-    )?
+    let Some(rail) =
+        ignored(fb.rail_index_of_side_eu_resolved(g, side_eu, target, &|id| solvers.solver(id)))?
     else {
         return Ok(None);
     };
@@ -1537,7 +1525,7 @@ fn rail_edgeuse_intersect(
 /// [`rail_edgeuse_intersect`] from `guess`. With `corner`, the corner's section the guess is of,
 /// the solve starts on the other face at that section's contact there, where it is known
 /// ([`CornerContact::other`]). With `own_end`, the corner's point, an end whose ball is not of this
-/// edge ([`lies_between`]) is not found, and `tsect` stays as it was.
+/// edge ([`lies_between`]) is not found, `tsect` stays as it was, and `elsewhere` is set.
 ///
 /// # Errors
 ///
@@ -1555,6 +1543,7 @@ fn own_rail_end(
     guess: f64,
     corner: Option<CornerGuess>,
     own_end: Option<Point3>,
+    elsewhere: &mut bool,
     tsect: &mut TsectPnt,
 ) -> Result<Option<f64>> {
     let before = own_end.is_some().then(|| tsect.clone());
@@ -1579,6 +1568,7 @@ fn own_rail_end(
         let other = rail_surface_point(fb, k, solvers, g, 1 - rail_index, tsect)?;
         if !lies_between(at, this, other) {
             *tsect = before;
+            *elsewhere = true;
             return Ok(None);
         }
     }
@@ -2634,7 +2624,7 @@ fn curve_past_a_side(
     }
     let [(first, domain1), (second, domain2)] = surfaces;
     let past = |surface, domain| {
-        ignore_status(past_the_sides_at_ends(k, surface, domain, ends, tol)).map(Option::flatten)
+        ignored(past_the_sides_at_ends(k, surface, domain, ends, tol)).map(Option::flatten)
     };
     let (grown1, grown2) = (past(first, domain1)?, past(second, domain2)?);
     if grown1.is_none() && grown2.is_none() {
@@ -2813,7 +2803,7 @@ fn on_across_closed_seam(
         *slot = dropped;
     }
     let [uvs1, uvs2] = &uvs;
-    let Some(pi) = ignore_status(surf1.point_based_surface_intersect(
+    let Some(pi) = ignored(surf1.point_based_surface_intersect(
         k,
         domain1,
         surf2,
@@ -3328,7 +3318,7 @@ pub fn srf_srf_intersection_with_context(
     if let SurfaceKind::Plane(plane) = surf1.kind() {
         // get planar intersection
         // (the plane override's warning was its status, so it drops the result too)
-        let r = ignore_status(
+        let r = ignored(
             surf2
                 .intersect_with_plane(
                     k,
@@ -3351,7 +3341,7 @@ pub fn srf_srf_intersection_with_context(
     } else if let SurfaceKind::Plane(plane) = surf2.kind() {
         // get planar intersection
         // (the plane override's warning was its status, so it drops the result too)
-        let r = ignore_status(
+        let r = ignored(
             surf1
                 .intersect_with_plane(
                     k,
@@ -3459,7 +3449,7 @@ pub fn srf_srf_intersection_with_context(
             // own failures still mean "no curve" and the search goes on below.
             let mut fallback_dir = *dir;
             let start_dir = *dir;
-            let r = ignore_status(two_pnts_intersection(
+            let r = ignored(two_pnts_intersection(
                 k,
                 start_pnt,
                 end,
@@ -3544,7 +3534,7 @@ pub fn srf_srf_intersection_with_context(
                     // seam, traced from the seam's other side to the end
                     if at_start {
                         // (a failure of the continuation leaves the trace a candidate)
-                        if let Some(across) = ignore_status(on_across_closed_seam(
+                        if let Some(across) = ignored(on_across_closed_seam(
                             k,
                             &curve_3d,
                             p2,
@@ -3817,7 +3807,7 @@ pub fn srf_srf_intersection_with_context(
         let pairs = wanted_heading.is_none() || opts.heading_side_only;
         if let (Some(start_pnt), Some(end_pnt), true) = (start, end, pairs) {
             // (a failure of the pairing leaves the search empty, as it was)
-            if let Some(across) = ignore_status(candidates_across_seam(
+            if let Some(across) = ignored(candidates_across_seam(
                 k,
                 &candidates,
                 start_pnt,
@@ -3851,7 +3841,7 @@ pub fn srf_srf_intersection_with_context(
         // set out, but the side between the ends is the curve
         if let (Some(start_pnt), Some(end_pnt)) = (start, end) {
             // (a failure leaves the search empty, as it was)
-            if let Some(along) = ignore_status(curve_along_a_side(
+            if let Some(along) = ignored(curve_along_a_side(
                 k,
                 [(surf1, &domain1), (surf2, &domain2)],
                 [start_pnt, end_pnt],
@@ -3871,7 +3861,7 @@ pub fn srf_srf_intersection_with_context(
             // Not upstream (tangency-labs/solidcraft#41032): an end a hair past a side the curve
             // runs up to it along. The search above ends where the curve crosses the side
             // (a failure leaves the search empty, as it was)
-            if let Some(past) = ignore_status(curve_past_a_side(
+            if let Some(past) = ignored(curve_past_a_side(
                 k,
                 [(surf1, &domain1), (surf2, &domain2)],
                 [start_pnt, end_pnt],
@@ -4339,7 +4329,7 @@ fn leaving_direction(
     param: f64,
     from_min: bool,
 ) -> Result<Option<Vec3>> {
-    Ok(ignore_status(curve.evaluate(k, param, 1, from_min, true))?
+    Ok(ignored(curve.evaluate(k, param, 1, from_min, true))?
         .and_then(|pv| pv.get(1).copied())
         .and_then(|d| d.unitize().ok())
         .map(|d1| if from_min { d1 } else { -d1 }))
@@ -4707,7 +4697,7 @@ impl FilletBrep {
                 closing,
             )?
         } else if near_tangent {
-            ignore_status(second_order_rail_guess(
+            ignored(second_order_rail_guess(
                 k,
                 target,
                 face,
@@ -4733,7 +4723,7 @@ impl FilletBrep {
         let second_guess = if past_end || near_tangent {
             None
         } else {
-            ignore_status(second_order_rail_guess(
+            ignored(second_order_rail_guess(
                 k,
                 target,
                 face,
@@ -4744,7 +4734,7 @@ impl FilletBrep {
         };
         // the crossing round the outside of a corner, for two rounds of one chord length
         let behind_guess = if solvers.holds_a_chord(s1)? && solvers.holds_a_chord(s2)? {
-            ignore_status(behind_rail_guess(
+            ignored(behind_rail_guess(
                 k,
                 target,
                 face,
@@ -4768,7 +4758,7 @@ impl FilletBrep {
         let bounded = !(solvers.planar(s1, OP)? && solvers.planar(s2, OP)?);
         let behind = if bounded {
             let common = face_surface(target, face, OP)?;
-            ignore_status(rails_at_vertex(
+            ignored(rails_at_vertex(
                 k,
                 target,
                 common,
@@ -4841,7 +4831,7 @@ impl FilletBrep {
         let found = match (second_guess, &found) {
             (Some(guess), Ok(true)) => {
                 let (mut second1, mut second2) = (start1, start2);
-                let second = ignore_status(solvers.rail_rail_intersect(
+                let second = ignored(solvers.rail_rail_intersect(
                     k,
                     target,
                     s1,
@@ -5326,6 +5316,8 @@ impl FilletBrep {
             let mut step1 = 0usize;
             let mut found = false;
             let mut edgeuse_parameter = 0.0;
+            // an end was found, but not of this edge
+            let mut elsewhere = false;
 
             loop {
                 if step1 > 0 {
@@ -5404,6 +5396,7 @@ impl FilletBrep {
                         guess,
                         first.then_some(corner_guess).flatten(),
                         own_end,
+                        &mut elsewhere,
                         &mut tsect1,
                     );
                     if r.is_err() {
@@ -5445,6 +5438,7 @@ impl FilletBrep {
                             guess,
                             first.then_some(corner_guess).flatten(),
                             own_end,
+                            &mut elsewhere,
                             &mut tsect1,
                         );
                         if r.is_err() {
@@ -5650,8 +5644,9 @@ impl FilletBrep {
                 let record = self.fillet_vertex_mut(v)?;
                 record.facing_end = facing;
                 record.set_status(FilStatus::NoIntRailEu);
-                // Sometimes the fillet can still succeed.
-                if corners.corner(corner)?.is_blending_corner() {
+                // Sometimes the fillet can still succeed. (solidcraft#41907) Not where its end was
+                // found and not taken: going on without one would build another shape.
+                if elsewhere || corners.corner(corner)?.is_blending_corner() {
                     return Err(Failure::new(
                         OP,
                         BlendFailure::RailEndMissesSideEdge { edge: curr_edge1 },
@@ -5665,9 +5660,13 @@ impl FilletBrep {
             // force solution to lie on SideEdge->Curve: the rail/base surface point
             let pnt = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
             // Not upstream (tangency-labs/solidcraft#41907): the end is taken as it is, and one on
-            // another edge's ball is noted for the attempt that takes only the edge's own
-            // (`own_end` above)
-            if crate::blend::fillet_executive::session::traces_watched()
+            // another edge's ball is noted ([`lies_between`]): for the attempt that takes only the
+            // edge's own (`own_end` above), and for the caller, who keeps no such chamfer before
+            // that attempt was made
+            let traces_watched = crate::blend::fillet_executive::session::traces_watched();
+            let ends_watched = crate::blend::fillet_executive::session::ends_watched()
+                && solvers.solver(si)?.station_size().is_some();
+            if (traces_watched || ends_watched)
                 && corners.corner(corner)?.ends_one_blend()
                 && own_section_is_told(solvers.solver(si)?)?
             {
@@ -5675,6 +5674,9 @@ impl FilletBrep {
                 if let (Some(vertex), Ok(other)) = (section_vertex, other) {
                     if !lies_between(target.vertex(vertex)?.point, pnt, other) {
                         crate::blend::fillet_executive::session::note_trace_past_the_edge();
+                        if ends_watched {
+                            crate::blend::fillet_executive::session::note_ends_elsewhere(true);
+                        }
                     }
                 }
             }

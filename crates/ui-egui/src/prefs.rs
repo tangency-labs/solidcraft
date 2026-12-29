@@ -186,6 +186,9 @@ mod design;
 #[macro_use]
 mod fields;
 pub(crate) mod figures;
+#[cfg(test)]
+#[path = "file_status_tests.rs"]
+mod file_status_tests;
 mod general;
 mod graphics;
 #[cfg(test)]
@@ -1554,10 +1557,12 @@ fn follow_theme_file(app: &mut SolveApp, ctx: &egui::Context) {
         crate::theme_files::FollowChange::None => {}
         crate::theme_files::FollowChange::Loaded(name) => {
             if had_error {
-                app.set_status(format!("Theme file loaded again: {name}"), false);
+                app.set_localized_status(tr!(app, "prefs.theme_follow_loaded", name = &name), false);
             }
         }
-        crate::theme_files::FollowChange::Failed(e) => app.set_status(format!("Theme file not applied: {e} (the last good theme stays on)"), true),
+        crate::theme_files::FollowChange::Failed(e) => {
+            app.set_localized_status(tr!(app, "prefs.theme_follow_failed", error = &crate::i18n::tr_diagnostic(&e)), true)
+        }
     }
     if !path.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(crate::theme_files::FOLLOW_INTERVAL));
@@ -2017,7 +2022,7 @@ fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, act
                 if let Some(path) = path
                     && let Err(e) = solidcraft_engine::io::vfs::write(&path, text.as_bytes())
                 {
-                    app.set_status(format!("Theme export: {e}"), true);
+                    app.set_localized_status(tr!(app, "prefs.theme_export_failed", error = &crate::i18n::tr_diagnostic(&e.to_string())), true);
                 }
             });
         }
@@ -2073,7 +2078,7 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.pick_open_for(&["json"], |app, path| {
             let Some(path) = path else { return };
             if let Err(e) = set_theme_follow(app, &serde_json::Value::String(path), FOLLOW_AVAILABLE) {
-                app.set_status(format!("Follow a theme file: {e}"), true);
+                app.set_localized_status(tr!(app, "prefs.theme_follow_refused", error = &crate::i18n::tr_diagnostic(&e)), true);
             }
         });
     }
@@ -2112,7 +2117,7 @@ fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         if name.is_empty() || crate::fonts::ui_font(&name).is_some() {
             app.preferences.ui_font = name;
         } else {
-            app.set_status(format!("The font `{name}` could not be read"), true);
+            app.set_localized_status(tr!(app, "prefs.named_font_unreadable", name = &name), true);
         }
         app.prefs_window.font_filter.clear();
     }
@@ -4147,9 +4152,9 @@ fn import_theme_text(app: &mut SolveApp, text: Result<String, String>) {
     match text.and_then(|text| import_theme(app, &serde_json::Value::String(text))) {
         Ok(id) => {
             let name = crate::theme_files::find(&id, &app.preferences.custom_themes).map(|t| t.name.clone()).unwrap_or(id);
-            app.set_status(format!("Theme imported: {name}"), false);
+            app.set_localized_status(tr!(app, "prefs.theme_imported", name = &name), false);
         }
-        Err(e) => app.set_status(format!("Theme import: {e}"), true),
+        Err(e) => app.set_localized_status(tr!(app, "prefs.theme_import_failed", error = &crate::i18n::tr_diagnostic(&e)), true),
     }
 }
 
