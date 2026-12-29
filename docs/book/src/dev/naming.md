@@ -86,6 +86,17 @@ it across Update Links exactly as it would inside the part, and says so when the
 the face. Every linked face still answers to `face:<k>`, so references made before keep finding
 their face by place; Update Links warns about joints that do.
 
+A face the part names otherwise, though it is the same face in the same place (a feature of the
+part deleted and made again as it was names its faces after its new number), is found under its new
+name. For a name no face of the body has or answers to any more, Update Links looks on the same body
+for the one face that lies on the same surface, is bounded by the same edges and covers a point
+inside the old face, facing the same way there; when there is exactly one, and the body had no face
+of its name before, the design's features, named selections and drawings that name the old face
+take the new name (`Document::follow_renamed_linked_faces`). A face that moved, grew, shrank or was
+split is not the same face: what names it still says it is lost. Joints and sketches on a linked
+face are found again by their own picks, on the same surface at the point picked; a sketch's
+projection of the face it sits on takes the name its attachment then has, when that is the same face.
+
 ### Where there is no history
 
 A body made by an operation that does not report history yet (some kernel paths return none; see

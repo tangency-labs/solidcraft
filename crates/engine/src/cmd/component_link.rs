@@ -6896,6 +6896,11 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
             for ((slot, ..), notes) in queued.iter().zip(doc.rebind_linked_faces_batch(&links)) {
                 link_warnings[*slot].extend(notes);
             }
+            // What else names a face the part names otherwise now, though it is the same face in
+            // the same place (a feature of the part made again as it was), takes its new name.
+            for &(feature, before, after) in &links {
+                doc.follow_renamed_linked_faces(feature, before, after);
+            }
             rebind_modified_doc = doc != *s.doc;
         }
         // A link that keeps its design's components follows where the design has them and what it
@@ -11418,6 +11423,108 @@ mod tests {
         let after = run(&mut s, "joint.list", json!({}));
         assert_eq!(after["errors"], json!([]), "after: {after}");
         assert_eq!(frames(&after), frames(&before), "a joint moved: {after}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A feature of a linked part deleted and made again as it was: after Update Links what this
+    /// design put on its faces and edges finds them where they were, as its joints do (#43702): a
+    /// fillet on the boss's rim, a sketch on its top, a hole in it and an extrude up to it, its rim
+    /// projected into a sketch, a drawing's dimension of its foot. Made again 5 mm taller, its top
+    /// and its wall are not those faces any more: those references are lost, as before, and Undo
+    /// brings them back.
+    #[test]
+    fn references_stay_on_a_linked_feature_made_again_as_it_was() {
+        use std::f64::consts::PI;
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-remade-references-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("base.sc");
+        let boss = |s: &mut Session, height: f64| {
+            run(s, "solid.cylinder", json!({"radius": 8, "height": height, "base": [30, 20, 10], "operation": "join", "name": "Boss"}));
+        };
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        boss(&mut part, 20.0);
+        run(&mut part, "file.save", json!({"path": path}));
+
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": path, "name": "Base"}))["component"].as_u64().unwrap();
+        let occurrence = s.doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "Rim"}));
+        run(&mut s, "sketch.project", json!({"refs": {"edge": [38, 20, 30]}}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Rim", "distance": 5, "operation": "new", "body_name": "Disc"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 30]}, "project_edges": true, "name": "OnTop"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [30, 25], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "OnTop", "distance": 2, "operation": "new", "body_name": "Knob"}));
+        let fillet = run(&mut s, "solid.fillet", json!({"edges": [[38, 20, 30]], "radius": 1}))["feature"].as_u64().unwrap();
+        run(&mut s, "solid.hole", json!({"position": [30, 20, 30], "diameter": 6, "depth": 5}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50, "name": "Above"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [35, 20], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        let to = json!({"sketch": "Above", "to": [35, 20, 30], "direction": "negative", "operation": "new", "body_name": "Post"});
+        run(&mut s, "solid.extrude", to);
+        run(&mut s, "drawing.create", json!({"name": "Drawing"}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1"}));
+        let foot = json!({"view": "Top", "kind": {"radial": {"edge": {"point": [38, 20, 10], "path": [occurrence]}, "diameter": true}}});
+        run(&mut s, "drawing.dimension.add", foot);
+        run(&mut s, "drawing.close", json!({}));
+
+        // The plate and boss (24000 + 1280 pi), less the hole (pi 3 x 3 x 5) and what the fillet
+        // takes from the rim: its section, a 1 mm square less a quarter disc (1 - pi / 4), turned
+        // about the axis at its centroid, 2 / (3 (4 - pi)) out from the round's centre at 7 mm.
+        let rounded = 2.0 * PI * (7.0 + 2.0 / (3.0 * (4.0 - PI))) * (1.0 - PI / 4.0);
+        let plate = 24000.0 + 1280.0 * PI - 45.0 * PI - rounded;
+        // The rim's disc, 5 mm thick, the knob of radius 1 and 2 mm on the top, and the post of
+        // radius 1 from 50 down to the top at 30.
+        let expected = [("Disc", 320.0 * PI), ("Knob", 2.0 * PI), ("Plate", plate), ("Post", 20.0 * PI)];
+        let volumes = |s: &mut Session| -> Vec<(String, f64)> {
+            let m = run(s, "inspect.measure", json!({}));
+            let mut all: Vec<_> =
+                m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().to_owned(), b["volume_mm3"].as_f64().unwrap())).collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all
+        };
+        let check = |got: &[(String, f64)], case: &str| {
+            assert_eq!(got.len(), expected.len(), "{case}: {got:?}");
+            for ((name, v), (want, w)) in got.iter().zip(expected) {
+                assert_eq!(name, want, "{case}: {got:?}");
+                assert!((v - w).abs() <= 1e-6 * w, "{case}: {name} is {v}, not {w}");
+            }
+        };
+        let lost = |s: &mut Session| {
+            run(s, "drawing.open", json!({"drawing": "Drawing"}));
+            let out = run(s, "drawing.check", json!({}));
+            run(s, "drawing.close", json!({}));
+            out["findings"].as_array().into_iter().flatten().filter(|f| f["kind"] == "lost").count()
+        };
+        let failing = |s: &Session| -> Vec<String> { s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.clone()).collect() };
+        check(&volumes(&mut s), "before");
+        assert_eq!(lost(&mut s), 0, "before");
+        let rim = s.doc.feature(fillet).unwrap().edge_names.clone();
+
+        run(&mut part, "timeline.delete", json!({"feature": "Boss"}));
+        boss(&mut part, 20.0);
+        run(&mut part, "file.save", json!({}));
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(update["updated"], json!(["Base"]), "{update}");
+        assert_eq!(update["warnings"], json!([]), "{update}");
+        assert_ne!(s.doc.feature(fillet).unwrap().edge_names, rim, "the boss made again has the old face names: this tests nothing");
+        assert_eq!(failing(&s), Vec::<String>::new());
+        check(&volumes(&mut s), "made again as it was");
+        assert_eq!(lost(&mut s), 0, "made again as it was");
+
+        run(&mut part, "timeline.delete", json!({"feature": "Boss"}));
+        boss(&mut part, 25.0);
+        run(&mut part, "file.save", json!({}));
+        run(&mut s, "component.update_links", json!({}));
+        assert_eq!(failing(&s), ["Rim", "Extrude1", "OnTop", "Extrude2", "Fillet1", "Hole1", "Extrude3"], "taller");
+        assert_eq!(lost(&mut s), 1, "taller");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(failing(&s), Vec::<String>::new());
+        check(&volumes(&mut s), "undone");
+        assert_eq!(lost(&mut s), 0, "undone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
