@@ -3393,11 +3393,7 @@ fn onto_panels(
                 Some(given) => {
                     let sight = with_overlaps(sk, &dev, p, &given.region, tol)?;
                     let here = within(&qb, &slab, &sight, w, tol * 100.0, sag).map_err(|e| e.to_string())?;
-                    let mut read = out.sheet.cuts.split_off(known);
-                    fill_cuts(&mut out.sheet.cuts, &dev, p, &given.material, tol)?;
-                    known = out.sheet.cuts.len();
-                    fill_cuts(&mut read, &dev, p, &given.material, tol)?;
-                    out.sheet.cuts.extend(read);
+                    known = fill_known_cuts(&mut out.sheet.cuts, known, &dev, p, &given.material, tol)?;
                     taken.gave_back = true;
                     taken.noted.over.extend(given.over);
                     (given.region, sight, given.origins, here)
@@ -4142,6 +4138,24 @@ fn fill_cuts(cuts: &mut Vec<Cut>, dev: &Development, p: usize, material: &[Regio
     Ok(())
 }
 
+/// [`fill_cuts`], where the first `known` of the `cuts` are those the sheet had before: how many of
+/// them there are now that one may have gone, or be in pieces. The others still come after them.
+fn fill_known_cuts(
+    cuts: &mut Vec<Cut>,
+    known: usize,
+    dev: &Development,
+    p: usize,
+    material: &[Region2],
+    tol: f64,
+) -> std::result::Result<usize, String> {
+    let mut read = cuts.split_off(known.min(cuts.len()));
+    fill_cuts(cuts, dev, p, material, tol)?;
+    let known = cuts.len();
+    fill_cuts(&mut read, dev, p, material, tol)?;
+    cuts.extend(read);
+    Ok(known)
+}
+
 /// Whether the panel on side `k` of a bend's `zone` (0 its `a` panel, 1 its `b` one) still holds
 /// the zone's piece `zr`, of the flat's `pieces` (both as the development `dev` lays them out),
 /// once its own reading took `gone` (each panel's, in its chart) from it. Read by region, exactly:
@@ -4416,7 +4430,10 @@ mod tests {
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
-    use super::{Left, holds, left, loop_box_in, pick_largest, ray_crossings, reaches, seg_box};
+    use super::{
+        Cut, Development, Left, Rigid2, Slot, Slots, cuts_with_slots, fill_known_cuts, holds, left, loop_box_in, pick_largest, ray_crossings,
+        reaches, seg_box,
+    };
 
     /// How near points are one, as a body reads them.
     const NEAR: f64 = 1e-6;
@@ -4440,6 +4457,37 @@ mod tests {
     fn polygon(pts: &[(f64, f64)]) -> Region2 {
         let pts: Vec<Vec2> = pts.iter().map(|(x, y)| Vec2::new(*x, *y)).collect();
         Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() }
+    }
+
+    /// A cut of 20 × 10 the sheet had, and a new one of 10 × 10 with it, each beside a bend relief's
+    /// slot of 2 × 4 whose far side it takes. Only the new one takes its slot (100 + 8 mm²), also
+    /// where the feature gave back material that fills the old cut, or parts it into two of 8 × 10:
+    /// by the number of cuts the sheet had before, the new one would get no slot in the first case,
+    /// and a piece of the old one would get one in the second.
+    #[test]
+    fn a_new_cut_alone_takes_its_slot_where_an_old_one_is_filled_or_parted() {
+        let rect = |x0: f64, x1: f64, y0: f64, y1: f64| polygon(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+        let slot = |x: f64, past: Region2| Slot {
+            panel: 0,
+            region: rect(x, x + 2.0, 2.0, 6.0),
+            outline: vec![rect(x, x + 2.0, 2.0, 6.0)],
+            past: vec![past],
+            along: Vec2::new(1.0, 0.0),
+        };
+        let slots = Slots { slots: vec![slot(20.0, rect(14.0, 16.0, 3.0, 5.0)), slot(110.0, rect(104.0, 106.0, 3.0, 5.0))], sides: Vec::new() };
+        let dev = Development { placements: vec![Some(Rigid2::IDENTITY)], ..Development::default() };
+        let untouched = (rect(50.0, 60.0, 0.0, 10.0), vec![200.0]);
+        let filled = (rect(-1.0, 21.0, -1.0, 11.0), vec![]);
+        let parted = (rect(8.0, 12.0, -1.0, 11.0), vec![80.0, 80.0]);
+        for (given, old) in [untouched, filled, parted] {
+            let mut cuts = [rect(0.0, 20.0, 0.0, 10.0), rect(100.0, 110.0, 0.0, 10.0)].map(|region| Cut { panel: 0, region }).to_vec();
+            let known = fill_known_cuts(&mut cuts, 1, &dev, 0, &[given], NEAR).unwrap();
+            assert_eq!((known, cuts.len()), (old.len(), old.len() + 1));
+            let with = cuts_with_slots(&cuts, known, &slots, &[], &dev, NEAR).unwrap();
+            let areas: Vec<f64> = with.iter().map(|c| c.region.area()).collect();
+            let want: Vec<f64> = old.into_iter().chain([108.0]).collect();
+            assert!(areas.len() == want.len() && areas.iter().zip(&want).all(|(a, w)| (a - w).abs() < 1e-6), "{areas:?} against {want:?}");
+        }
     }
 
     /// Lines: along the edge, across it, touching it at a corner, or round it whole, a region
