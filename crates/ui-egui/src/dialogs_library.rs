@@ -225,6 +225,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
         .cloned();
     let (mut open, mut load_selected, mut apply, mut copy, mut save, mut keep) = (false, false, false, false, false, kept);
     let mut chosen = None;
+    let mut activated = false;
     let material = entry.as_ref().and_then(|entry| if let Definition::Material(m) = &entry.definition { Some(m) } else { None });
     let density = material.map(|m| format!("{}: {} g/cm³", tr!("material.editor.assigned_density"), m.density_g_cm3));
     let record = material.and_then(|m| m.physical_card.as_ref());
@@ -266,12 +267,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
                     color: appearance.map(|look| look.color),
                     removable: false,
                     target: format!("library:entry:{index}"),
-                    tip: format!(
-                        "{} · {} · {}",
-                        entry.id,
-                        entry.provenance.license,
-                        entry.provenance.source_url.as_deref().unwrap_or("Local definition")
-                    ),
+                    tip: {
+                        let about = format!(
+                            "{} · {} · {}",
+                            entry.id,
+                            entry.provenance.license,
+                            entry.provenance.source_url.as_deref().unwrap_or("Local definition")
+                        );
+                        if materials { about } else { format!("{about}\n{}", tr!(app, "appearance.library_apply_tip")) }
+                    },
                 }
             })
             .collect();
@@ -283,7 +287,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
         }
         fields.push(Field::accessory(
             "local_library_entries",
-            Accessory::List { items, selected: k.local.selected.as_deref(), chosen: &mut chosen, visible_rows: 5 },
+            Accessory::List { items, selected: k.local.selected.as_deref(), chosen: &mut chosen, activated: &mut activated, visible_rows: 15 },
         ));
     }
     if materials {
@@ -329,6 +333,14 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
     {
         k.local.selected = Some(id);
         k.local.material_name = chosen.definition.name().to_owned();
+    }
+    // A double-click's first click chose the look, so the button's own way applies it on the second.
+    if activated && !materials && entry.as_ref().map(|entry| &entry.id) == k.local.selected.as_ref() {
+        if selected.is_some() {
+            apply = true;
+        } else {
+            k.note = Some(tr!(app, "appearance.library_select_first").to_string());
+        }
     }
     if open {
         open_library(app, k.local.token.clone());
