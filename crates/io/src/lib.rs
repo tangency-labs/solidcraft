@@ -7149,15 +7149,18 @@ ENDSEC;END-ISO",
     /// A body whose kernel gives its topology and exact geometry and never its record, for
     /// [`copies_are_compared_without_their_records`]: `body`'s own answers, with or without its
     /// faces' parameter boxes.
+    #[cfg(feature = "solidcore")]
     #[derive(Debug)]
     struct NoRecord {
         body: solidcraft_kernel::Body,
         boxes: bool,
     }
 
+    #[cfg(feature = "solidcore")]
     #[derive(Debug)]
     struct ExactCurve(solidcraft_kernel::api::EdgeExact);
 
+    #[cfg(feature = "solidcore")]
     impl solidcraft_kernel::api::HeldCurve for ExactCurve {
         fn interval(&self) -> [f64; 2] {
             self.0.interval
@@ -7173,6 +7176,7 @@ ENDSEC;END-ISO",
         }
     }
 
+    #[cfg(feature = "solidcore")]
     impl solidcraft_kernel::api::HeldBody for NoRecord {
         fn backend(&self) -> solidcraft_kernel::api::BackendId {
             solidcraft_kernel::api::BackendId("no record")
@@ -7211,6 +7215,7 @@ ENDSEC;END-ISO",
     /// moved, matches with that move and no other, held as solid alike; the same plate with the
     /// round grown the other way does not, and nor does a body whose kernel gives no parameter
     /// boxes.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn copies_are_compared_without_their_records() {
         let plate = |from: f64, to: f64| {
