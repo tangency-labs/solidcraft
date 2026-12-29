@@ -785,9 +785,30 @@ impl Document {
                 }
             }
         }
+        if let Some(before) = doc.filter(|_| linked) {
+            self.rename_attached_outlines(before);
+        }
         warnings.retain(|warning| !warning.starts_with(OWN_LOOK));
         warnings.extend(flat_lost);
         warnings
+    }
+
+    /// Gives the outline a sketch projected from the face it is on that face's new name, where the
+    /// sketch's attachment has another name now than in `before`: the outline is read only while
+    /// both name the same face (#43684).
+    fn rename_attached_outlines(&mut self, before: &Document) {
+        for feature in &mut self.features {
+            let FeatureKind::Sketch { plane, sketch } = &mut feature.kind else { continue };
+            let Some(now) = plane_face_anchor(plane).map(|anchor| &anchor.target) else { continue };
+            let Some(FeatureKind::Sketch { plane: was, .. }) = before.feature(feature.id).map(|f| &f.kind) else { continue };
+            let Some(was) = plane_face_anchor(was).map(|anchor| &anchor.target).filter(|was| was.name != now.name) else { continue };
+            for link in sketch.links.iter_mut().filter(|link| link.auto_face) {
+                let on_it = matches!(&link.source, solidcraft_sketch::LinkSource::Face { body, .. } if *body == was.body);
+                if on_it && link.face_name.as_deref().is_some_and(|name| crate::persistent_name::same_face(name, &was.name)) {
+                    link.face_name = Some(now.name.clone());
+                }
+            }
+        }
     }
 
     /// Compute the canonical face name and unique `FaceCertificate::Imported` for `old_face_name`
