@@ -3146,6 +3146,9 @@ fn onto_panels(
     let mut recesses: Vec<Recess> = sk.recesses.clone();
     let mut countersinks: Vec<Countersink> = sk.countersinks.clone();
     let slots = slots(sk, &dev, tol)?;
+    // How many of the sheet's cuts it had before this one: fewer, or more, where the feature gave
+    // back material they took.
+    let mut known = sk.sheet.cuts.len();
     // What the panels' own readings took of them, in the flat.
     let mut from_panels: Vec<Region2> = Vec::new();
     // A cut whose walls cross a joint is read once across every piece it reaches, its shadow in
@@ -3390,7 +3393,11 @@ fn onto_panels(
                 Some(given) => {
                     let sight = with_overlaps(sk, &dev, p, &given.region, tol)?;
                     let here = within(&qb, &slab, &sight, w, tol * 100.0, sag).map_err(|e| e.to_string())?;
+                    let mut read = out.sheet.cuts.split_off(known);
                     fill_cuts(&mut out.sheet.cuts, &dev, p, &given.material, tol)?;
+                    known = out.sheet.cuts.len();
+                    fill_cuts(&mut read, &dev, p, &given.material, tol)?;
+                    out.sheet.cuts.extend(read);
                     taken.gave_back = true;
                     taken.noted.over.extend(given.over);
                     (given.region, sight, given.origins, here)
@@ -3674,13 +3681,7 @@ fn onto_panels(
                     out.set_panel_region(p, kept, origins).map_err(|e| e.to_string())?;
                     let parted = match parted.is_empty() {
                         true => parted,
-                        false => without_cuts(
-                            parted,
-                            &cuts_with_slots(&out.sheet.cuts, sk.sheet.cuts.len(), &slots, &from_panels, &dev, tol)?,
-                            &dev,
-                            p,
-                            tol,
-                        )?,
+                        false => without_cuts(parted, &cuts_with_slots(&out.sheet.cuts, known, &slots, &from_panels, &dev, tol)?, &dev, p, tol)?,
                     };
                     out.loose.extend(parted.into_iter().map(|region| Loose { panel: p, region }));
                 }
@@ -3771,7 +3772,7 @@ fn onto_panels(
             taken.bend_gone = true;
         }
     }
-    out.sheet.cuts = cuts_with_slots(&out.sheet.cuts, sk.sheet.cuts.len(), &slots, &from_panels, &dev, tol)?;
+    out.sheet.cuts = cuts_with_slots(&out.sheet.cuts, known, &slots, &from_panels, &dev, tol)?;
     if strict {
         keep_overhangs(sk, &mut out).map_err(|e| e.to_string())?;
     }
