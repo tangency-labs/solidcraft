@@ -1158,6 +1158,10 @@ fn line_colours_are_set_by_layer_saved_and_exported() {
         assert!(own.contains(colour) && !kinds.contains(colour), "{colour}");
     }
     assert!(svg(&mut s, "black") == black, "a file in black has none of them");
+    let coloured = s.doc.drawings[0].line_colours;
+    run(&mut s, "drawing.set", json!({"line_colours": null}));
+    assert!(svg(&mut s, "kinds") == kinds, "cleared, it is as it was");
+    run(&mut s, "drawing.set", json!({"line_colours": coloured}));
 
     run(&mut s, "file.save", json!({"path": folder.path("plate.solidcraft")}));
     let mut opened = Session::default();
@@ -1172,7 +1176,6 @@ fn line_colours_are_set_by_layer_saved_and_exported() {
     assert_eq!(run(&mut s, "drawing.inspect", json!({}))["line_colours"], json!({"dimension": [0, 0, 200], "title_block": [0, 200, 0]}));
     run(&mut s, "drawing.set", json!({"line_colours": null}));
     assert_eq!(run(&mut s, "drawing.inspect", json!({}))["line_colours"], json!({}));
-    assert!(svg(&mut s, "kinds") == kinds, "and back as it was");
     for (bad, why) in [
         (json!({"border": [0, 0, 0]}), "`border` is not a layer"),
         (json!({"visible": [0, 0, 256]}), "must be [r, g, b]"),
