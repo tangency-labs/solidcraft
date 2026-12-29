@@ -1353,6 +1353,8 @@ pub struct Resolved {
     /// and for other kinds. `measured` is then the chain's overall, or how far the set's farthest
     /// target is.
     pub members: Vec<Member>,
+    /// What the origin of an ordinate set reads: 0, with the unit where the drawing shows it.
+    pub origin: String,
     /// Every name it measures was found by exact history, each as one edge.
     pub exact: bool,
     /// What it measures, in the design's frame: a linear dimension's two points, an angle's two
@@ -3306,6 +3308,7 @@ impl<'a> Lookup<'a> {
             }
             text
         };
+        let origin = format!("0{unit}");
         let bare = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, rules));
         let unit = if label == Some(LabelKind::Angle) { "" } else { unit.as_str() };
         let number = bare.as_ref().map(|bare| format!("{bare}{unit}"));
@@ -3359,6 +3362,7 @@ impl<'a> Lookup<'a> {
             second_line,
             warnings,
             members: members.into_iter().map(|m| Member { measured: m, text: length(m) }).collect(),
+            origin,
             exact,
             points,
             reach,

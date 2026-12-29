@@ -8839,6 +8839,7 @@ fn a_drawing_shows_its_unit_after_each_length_when_asked() {
     let length = added(json!({"length": {"edge": [40, 0, 30]}}));
     let angle = added(json!({"angle": {"a": [40, 0, 30], "b": [0, 0, 15]}}));
     let chain = added(json!({"chain": {"points": [[0, 0, 0], [80, 0, 0], [80, 0, 30]]}}));
+    let ordinate = added(json!({"ordinate": {"origin": [0, 0, 0], "targets": [[80, 0, 0]], "direction": "horizontal"}}));
     let texts = |s: &mut Session| {
         let mut text = |of: &Value| run(s, INSPECT, json!({"dimension": of}));
         let members: Vec<Value> = text(&chain)["members"].as_array().unwrap().iter().map(|m| m["text"].clone()).collect();
@@ -8849,7 +8850,16 @@ fn a_drawing_shows_its_unit_after_each_length_when_asked() {
     // The chain reads along the line of its two ends, 80 across and 30 up: 80²/85.44 and 30²/85.44.
     let plain = json!(["80.0", "90.0°", ["74.9", "10.5"]]);
     assert_eq!(texts(&mut s), plain, "off until asked for");
+    let origin = |s: &Session| {
+        let sheet = sheet_now(s);
+        let group = sheet.scene.groups.iter().find(|g| Some(g.object) == ordinate.as_str().and_then(ids::decode)).unwrap();
+        let text =
+            |item: &solidcraft_geom::paper::Item| if let solidcraft_geom::paper::Item::Text(run) = item { Some(run.text.clone()) } else { None };
+        group.items.iter().filter_map(text).collect::<Vec<_>>()
+    };
+    assert_eq!(origin(&s), ["0", "80.0"]);
     set(&mut s, json!({"show_units": true}));
+    assert_eq!(origin(&s), ["0 mm", "80.0 mm"], "an ordinate set's origin too");
     assert_eq!(texts(&mut s), json!(["80.0 mm", "90.0°", ["74.9 mm", "10.5 mm"]]));
     assert_eq!(run(&mut s, "drawing.inspect", json!({}))["show_units"], json!(true));
     set(&mut s, json!({"alternate_unit": {"unit": "in", "decimals": 2, "place": "brackets"}}));

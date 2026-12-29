@@ -4280,6 +4280,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 second_line: None,
                 warnings: vec![],
                 members: vec![],
+                origin: "0".into(),
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
                 reach: [Vec::new(), Vec::new()],
