@@ -633,10 +633,11 @@ Each entry says:
 
 ### 67. A chamfer built at other sizes than asked says so on the feature
 - **Before:** where a chamfer's faces bend on an exact section (a shallow distance-and-angle chamfer of a cylinder's rim onto a sphere) and no chamfer of the asked sizes fits their curves, the pin builds the chamfer measured on the straight section, at other sizes, and says nothing; scx builds the same chamfer (CHS1, closed form to 10 digits).
-- **Now:** scx names the edge with a `PickNotHonoured` warning, `NotHonoured::ChamferOnStraightSection { along, asked, built }` (PF4823), and the feature shows it: "Chamfer at (x, y, z): built at <built> instead of <asked>, as no chamfer of the asked size fits the curved faces there" (`kernel::CHAMFER_BUILT_AT`; sizes `a mm × b mm` or `d mm, a°`, the first along `along`). The interface translates it in every language (`diagnostic.chamfer_built_at`).
+- **Since decision 225:** such a chamfer is refused, with both sizes; the warning below is gone.
+- **Then:** scx names the edge with a `PickNotHonoured` warning, `NotHonoured::ChamferOnStraightSection { along, asked, built }` (PF4823), and the feature showed it: "Chamfer at (x, y, z): built at <built> instead of <asked>, as no chamfer of the asked size fits the curved faces there" (`kernel::CHAMFER_BUILT_AT`; sizes `a mm × b mm` or `d mm, a°`, the first along `along`). The interface translated it in every language.
 - **Decided:** round 26 (gate 988), per the coordinator (handoff 2026-12-16, PF4823/CHS1: no silent size change); best for users over the pin's silence (decision 29's rule: a pick not honoured is said on the feature).
 - **Why:** a size the user typed that the part does not have is a size they would otherwise find only by measuring.
-- **Tests:** kernel `chamfer_sides_curved_tests::a_chamfer_built_on_its_straight_section_warns_with_the_sizes_built_and_asked` (scx's three shallow chamfers of the sphere-ended pin; the built sizes from scx's closed form, to the 6 decimals shown); ui-egui `i18n::tests::a_chamfer_built_at_other_sizes_is_said_in_every_language`.
+- **Tests:** kernel `chamfer_sides_curved_tests::a_chamfer_built_on_its_straight_section_is_refused_with_the_sizes_built_and_asked` (scx's three shallow chamfers of the sphere-ended pin; the built sizes from scx's closed form, to the 6 decimals shown).
 - **Status:** round 26 (gate 988), branch `scx-prototype`.
 
 ### 69. An exchange snapshot's record is the body as scx's kernel-neutral model
@@ -1901,3 +1902,14 @@ these ends only, where Run on was refused.
 - **Existing designs:** a body saved the other way opens as saved, with the message that it came out differently, and Undo shows the rebuilt one.
 - **Decided:** Brett, 2026-12-28 (dashboard D195, "old", after seeing pictures of both).
 - **Tests:** engine `a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours`, `a_shell_whose_opened_round_end_grew_says_so_when_opened`.
+
+### 225. A chamfer that would come out at another size than asked is refused (#41301, scx PF11621)
+- **SolidCraft on solidcore:** refuses a chamfer longer than the round face beside its edge since #41494; before, it came out far too large with no message.
+- **Before (the port):** built, with a warning that named both sizes (decision 67). On a bar of radius 13.55 between flats, 18.3 long, a chamfer of 11.28 by 1.145 mm beside a round side of 11.279 took off 1746 mm³ instead of 270.
+- **Now:** refused, and the part stays as it is: "the chamfer is larger than the faces beside its edges allow, at the edge at (x, y, z): it would come out at <size> instead of <size asked>", with the edge marked and, where a search finds one, a size that builds. A chamfer by distance and angle whose line misses the other face is refused the same way.
+- **What decides it:** only scx's note that it built another size (`NotHonoured::ChamferOnStraightSection`), never the distance beside the face: an equal chamfer of 9.3 on a round side of 9.193 runs on through the next flat at the size asked, and is built.
+- **Compared with solidcore:** distances are measured round the face here (decision 99), so the limit is 11.279 mm, not the straight 10.955.
+- **Existing designs:** one saved with such a chamfer opens as saved, and says why the chamfer is refused now.
+- **Later:** scx is to build the size asked, cut through the next flat; then it is no longer refused.
+- **Decided:** this port, 2026-12-29 (APP-134), as SolidCraft's main does.
+- **Tests:** engine `a_chamfer_longer_than_its_round_face_is_never_built_at_another_size`, `an_equal_chamfer_a_little_longer_than_its_round_face_is_built_at_the_size_asked`, `a_chamfer_past_its_round_face_saved_too_large_opens_as_saved_and_says_so`; kernel `a_chamfer_built_on_its_straight_section_is_refused_with_the_sizes_built_and_asked`.

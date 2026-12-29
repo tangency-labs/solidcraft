@@ -619,7 +619,6 @@ pub use ops::EndChamfer;
 pub use ops::chamfer_end;
 pub use ops::mirror_symmetric;
 pub use oversize::{BeadFit, Oversize};
-pub use scx::ops::blend::CHAMFER_BUILT_AT;
 // The boolean with its operands' roles carried over (face sources, regularization protection,
 // split lines), its watch's cancel and its profiler span; it runs `route::boolean` inside.
 pub use bead::RunArc;
