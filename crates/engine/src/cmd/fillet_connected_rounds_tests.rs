@@ -257,6 +257,39 @@ fn valid_volume(s: &mut Session, body: &str) -> f64 {
     run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["volume_mm3"].as_f64().unwrap()
 }
 
+/// #40430. The two rim rounds leave a 4.5 mm upright between their mitres. The
+/// parallel sections in solidcore-ops' `upright_between_rims` give the same volume
+/// and area on either outline, with and without rounding that upright.
+#[test]
+fn rounding_the_upright_between_unequal_rims_matches_its_mirror() {
+    for sign in [1.0, -1.0] {
+        let mut s = Session::default();
+        let (x, y) = (50.0 * sign, 25.71150438746157);
+        let points = [[0.0, 0.0], [x, 0.0], [x, y], [30.64177772475912 * sign, y]];
+        run(&mut s, "sketch.create", json!({"plane":"XY", "name":"S"}));
+        run(&mut s, "sketch.line", json!({"points":points,"closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"S","distance":12,"operation":"new","body_name":"P"}));
+        for (z, radius) in [(12.0, 5.0), (0.0, 2.5)] {
+            let edges = [
+                [25.0 * sign, 0.0, z],
+                [x, 12.855752193731, z],
+                [40.32088886238 * sign, 25.711504387462, z],
+                [15.32088886238 * sign, 12.855752193731, z],
+            ];
+            run(&mut s, "solid.fillet", json!({"body":"P","edges":edges,"radius":radius,"tangent_chain":false}));
+        }
+        let before = valid_volume(&mut s, "P");
+        assert!((before - 9862.91765538943).abs() < 1e-6, "{sign}: {before}");
+        let out = run(&mut s, "solid.fillet", json!({"body":"P","edges":[[x,y,4.75]],"radius":5,"tangent_chain":true}));
+        assert_eq!(out["picks"][0]["edge"], "F2:side:l2|F2:side:l3");
+        let after = valid_volume(&mut s, "P");
+        assert!((after - 9810.03575138295).abs() < 1e-6, "{sign}: {after}");
+        let area = run(&mut s, "inspect.measure", json!({}))["total"]["area_mm2"].as_f64().unwrap();
+        assert!((area - 2918.10614659325).abs() < 1e-6, "{sign}: {area}");
+    }
+}
+
 /// The equal-area G2 section has a 2 mm footprint but a minimum curvature radius
 /// about 1.2072 mm. The top loop's rolling ball cannot fit at r2; its refusal
 /// must retain that bound without offering it as a size that builds.
