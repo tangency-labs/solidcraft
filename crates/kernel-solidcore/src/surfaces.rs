@@ -2768,6 +2768,22 @@ fn turns_too_little(body: &Body, thickness: f64, symmetric: bool) -> bool {
     body.face_count() > 1 && flat_faces(body).is_some_and(|faces| cad_geom::sheet_walls::has_shallow_crease(&faces, reach, smooth))
 }
 
+/// Whether two flat faces of `body` that turn by less than the kernel tells from smooth share an edge
+/// that lies beside the line they meet in ([`cad_geom::sheet_walls::beside_shallow_crease`]).
+fn has_misplaced_crease(body: &Body) -> bool {
+    let record = body.record();
+    let planes: Vec<Option<[[f64; 3]; 2]>> =
+        (0..body.face_count()).map(|face| body.planar_face(face).map(|plane| [a3(plane.origin), a3(plane.normal())])).collect();
+    let plane = |face: u32| planes.get(face as usize).copied().flatten();
+    record.edges.iter().any(|edge| {
+        let [one, other] = edge.uses.as_slice() else { return false };
+        let Some(planes) = plane(one.face).zip(plane(other.face)).filter(|_| one.face != other.face) else { return false };
+        let ends = edge.vertices.iter().filter_map(|&v| record.vertices.get(v as usize));
+        let smooth = solidcore::geom::tol::ANG_TOL_RAD;
+        ends.into_iter().any(|end| cad_geom::sheet_walls::beside_shallow_crease(end.point, planes.into(), smooth))
+    })
+}
+
 /// The history over the sheet of `made`, sewn by [`stitch`] from `walls` one body each: each skin
 /// its face (on the sheet: kept, or moved half way where the wall is symmetric) or that face's
 /// offset, each rim wall made from its rim edge, and a closing triangle new, from nothing. On one
@@ -3008,12 +3024,13 @@ const MOST_RUNS: usize = 64;
 /// thicken each sheet on its own and unite the walls where they overlap. `every_wall` as
 /// [`thicken_walls`] has it.
 ///
-/// A sheet with a crease SMLib takes for smooth is thickened as [`flat_walls`] does it, which puts
-/// the walls' crease where their two faces meet (#43010). SMLib leaves the faces' offsets apart
-/// there and widens the edge to cover the gap: the union with the wall that stands on it can fail
-/// on that, and where it doesn't, the crease can be left at the end of one of the offsets, beside
-/// both faces, and a fillet over it is refused. Where the walls don't unite so, or into a body
-/// their check refuses, SMLib's are united.
+/// SMLib takes a crease of less than half a degree for smooth: it leaves the faces' offsets apart
+/// there and widens the edge to cover the gap (#43010). The union with the wall that stands on it can
+/// fail on that, or leave the edge beside the line the two offsets meet in, and a fillet over it is
+/// then refused. Where the walls don't unite, or into a body its check refuses, or into one with such
+/// an edge ([`has_misplaced_crease`]), the sheets with such a crease are thickened as [`flat_walls`]
+/// does it, and the walls united again. What unites into a body with its edges in place stays as it
+/// is, in the certified run that follows a fast one's refusal too.
 fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
     let r = body.record();
     let mut groups = vec![Vec::new(); sheets.count];
@@ -3027,37 +3044,39 @@ fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetri
         wall.with_checked_history(history, &record::counts(&[body]))
     };
     let parts = groups.iter().map(|picked| taken(body, r, picked)).collect::<Result<Vec<_>>>()?;
-    let by_smlib = |part: &Body| Ok::<_, KernelError>(over_body(thicken_walls(part, thickness, symmetric, every_wall)?, part));
-    let mut shallow = false;
     let mut walls = Vec::with_capacity(parts.len());
     for part in &parts {
-        let mut flat = None;
-        if turns_too_little(part, thickness, symmetric) {
-            shallow = true;
-            flat = match flat_walls(part, thickness, symmetric).map(|flat| with_every_face(part, &|_| thickness, symmetric, flat)) {
-                Some(Err(stopped @ KernelError::Stopped(_))) => return Err(stopped),
-                Some(Ok(flat)) => Some(over_body(flat, part)),
-                Some(Err(_)) | None => None,
-            };
-        }
-        let mitred = flat.is_some();
-        walls.push((flat.map_or_else(|| by_smlib(part), Ok)?, mitred));
+        walls.push(over_body(thicken_walls(part, thickness, symmetric, every_wall)?, part));
     }
-    let checked = shallow && !crate::validation::skipped();
+    let shallow: Vec<bool> = parts.iter().map(|part| turns_too_little(part, thickness, symmetric)).collect();
+    let checked = shallow.contains(&true) && !crate::validation::skipped();
     let last = !crate::rigor::certified_retry_follows();
-    let mut made = walls_united(body, &walls, last, checked);
-    if !matches!(made, Ok((_, true)) | Err(KernelError::Stopped(_))) && walls.iter().any(|(_, mitred)| *mitred) {
-        for (part, (wall, _)) in parts.iter().zip(&mut walls).filter(|(_, (_, mitred))| *mitred) {
-            *wall = by_smlib(part)?;
-        }
-        made = walls_united(body, &walls, last, checked);
-    }
-    if matches!(made, Ok((_, true)) | Err(KernelError::Stopped(_))) {
-        return made.map(|(made, _)| made);
-    }
-    if !last {
+    let made = walls_united(body, &walls, last, checked);
+    let passes = match &made {
+        Err(KernelError::Stopped(_)) => return made.map(|(made, _)| made),
+        Ok((whole, true)) if !shallow.contains(&true) || !has_misplaced_crease(whole) => return made.map(|(made, _)| made),
+        Ok((_, passes)) => *passes,
+        Err(_) => false,
+    };
+    if !passes && !last {
         crate::rigor::worded_by_rigor();
         return Err(made.err().unwrap_or_else(|| failed("thicken: the check refuses the union of the sheets' walls")));
+    }
+    let mut mitred = false;
+    for ((part, wall), _) in parts.iter().zip(&mut walls).zip(shallow).filter(|(_, shallow)| *shallow) {
+        let Some(flat) = flat_walls(part, thickness, symmetric) else { continue };
+        match with_every_face(part, &|_| thickness, symmetric, flat) {
+            Ok(flat) => (*wall, mitred) = (over_body(flat, part), true),
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            Err(_) => {}
+        }
+    }
+    if mitred {
+        match walls_united(body, &walls, last, checked) {
+            Ok((whole, true)) if !passes || !has_misplaced_crease(&whole) => return Ok(whole),
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            Ok(_) | Err(_) => {}
+        }
     }
     // (work cancelled in one of these attempts is no refusal of the walls)
     if crate::blend::cancelled() {
@@ -3067,15 +3086,15 @@ fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetri
     made.map(|(made, _)| made)
 }
 
-/// The `walls` thickened from the sheets of `body`, each with whether [`flat_walls`] made it, united
-/// one after the other, and whether the result passes the check it is kept on, asked only where
-/// `checked` (else it is taken to pass). Which of two comes first can decide whether they unite,
-/// where one stands on the other within the tolerance (#43010): where `either_way`, two that don't
-/// are tried the other way round before the refusal stands.
-fn walls_united(body: &Body, walls: &[(Body, bool)], either_way: bool, checked: bool) -> Result<(Body, bool)> {
-    let Some(((first, _), rest)) = walls.split_first() else { return Err(invalid("thicken: no faces")) };
+/// The `walls` thickened from the sheets of `body`, united one after the other, and whether the
+/// result passes the check it is kept on, asked only where `checked` (else it is taken to pass).
+/// Which of two comes first can decide whether they unite, where one stands on the other within
+/// the tolerance (#43010): where `either_way`, two that don't are tried the other way round
+/// before the refusal stands.
+fn walls_united(body: &Body, walls: &[Body], either_way: bool, checked: bool) -> Result<(Body, bool)> {
+    let Some((first, rest)) = walls.split_first() else { return Err(invalid("thicken: no faces")) };
     let mut made = (first.clone(), true);
-    for (i, (wall, _)) in rest.iter().enumerate() {
+    for (i, wall) in rest.iter().enumerate() {
         let (so_far, _) = made;
         let unite = |one: &Body, other: &Body| -> Result<(Body, bool)> {
             let joined = united(body, one, other)?;

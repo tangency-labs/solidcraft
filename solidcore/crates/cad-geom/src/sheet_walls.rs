@@ -199,6 +199,29 @@ pub fn has_shallow_crease(faces: &[SheetFace], reach: f64, angle: f64) -> bool {
     })
 }
 
+/// Whether `point` lies beside the line that two planes meet in, each given by a point of it and
+/// its normal, where they turn by less than `angle` (radians), whichever way the normals face. Such
+/// planes run so close together that a point well off that line is still on both, to the distance
+/// at which two points are one. Two planes that are one, or parallel, meet in no line.
+#[must_use]
+pub fn beside_shallow_crease(point: [f64; 3], planes: [[[f64; 3]; 2]; 2], angle: f64) -> bool {
+    let [[p, one], [q, other]] = planes;
+    let (Some(one), Some(other)) = (direction(one), direction(other)) else {
+        return false;
+    };
+    let turn = length(cross(one, other));
+    let half = angle.clamp(0.0, 0.5 * core::f64::consts::PI);
+    if turn >= crate::det::sin(half) || turn <= f64::EPSILON {
+        return false;
+    }
+    let (above, over) = (dot(sub(point, p), one), dot(sub(point, q), other));
+    // the shortest way to the line, a sum of the two normals, with the small difference of the
+    // two heights taken before it is divided by the turn
+    let level = above - dot(one, other) * over;
+    let away = crate::det::hypot(level / turn, over);
+    away.is_finite() && away > SAME
+}
+
 /// The faces of the solid that thickening the sheet `faces` by `thickness` makes (negative:
 /// against the normals), or half of it each way when `symmetric`: flat polygons that close up,
 /// each with its corners in order (their winding is for the sewing to settle) and what it comes
@@ -637,6 +660,47 @@ mod tests {
         assert!(has_shallow_crease(&floors(0.0001, joined), 5000.0, limit));
         // one corner in common is no crease
         assert!(!has_shallow_crease(&floors(0.01, [0, 4, 5, 6]), 0.5, limit));
+    }
+
+    /// The lower faces of a sheet 1 thick whose floors turn down by a at x = 0: z = -0.5 and the plane
+    /// through (-0.5 sin a, y, -0.5 cos a) with the normal (sin a, 0, cos a). They meet at
+    /// x = -0.5 tan(a/2). At 0.05 degrees a point of the first plane twice as far out is 1.9e-7 mm
+    /// from the second, and 2.2e-4 from the line.
+    #[test]
+    fn a_point_on_two_nearly_flat_planes_can_lie_beside_the_line_they_meet_in() {
+        let limit = 0.5_f64.to_radians();
+        for degrees in [0.001_f64, 0.01, 0.05, 0.45] {
+            let a = degrees.to_radians();
+            let (sin, cos) = crate::det::sin_cos(a);
+            let meet = -0.5 * crate::det::tan(0.5 * a);
+            for (one, other) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -7.0)] {
+                let planes = [
+                    [[-50.0, 0.0, -0.5], [0.0, 0.0, one]],
+                    [
+                        [-0.5 * sin, 60.0, -0.5 * cos],
+                        [other * sin, 0.0, other * cos],
+                    ],
+                ];
+                let beside = |x: f64| beside_shallow_crease([x, 30.0, -0.5], planes, limit);
+                assert!(!beside(meet), "{degrees}");
+                assert!(
+                    beside(2.0 * meet) && beside(0.0) && beside(-meet),
+                    "{degrees}"
+                );
+                // no shallow crease for a smaller angle
+                let narrow = 0.5 * a;
+                assert!(!beside_shallow_crease([0.0, 0.0, -0.5], planes, narrow));
+            }
+        }
+        // one plane twice, and two parallel ones, meet nowhere
+        let flat = [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let above = [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+        assert!(!beside_shallow_crease([5.0, 0.0, 0.0], [flat, flat], limit));
+        assert!(!beside_shallow_crease(
+            [5.0, 0.0, 0.0],
+            [flat, above],
+            limit
+        ));
     }
 
     /// A face's normal only says which way: one whose square overflows or is far below the
