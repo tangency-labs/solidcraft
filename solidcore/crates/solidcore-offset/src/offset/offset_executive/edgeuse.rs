@@ -40,6 +40,7 @@ use crate::offset::offset_geometry_creation::{
     OffsetGeometryCreation,
 };
 use crate::query::edge::ClosestPoint;
+use crate::surface::extend::AxisRun;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p2::SurfaceIntersection;
 use crate::surface::surface::Surface;
@@ -1467,6 +1468,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.operation() == OffsetOperation::LocalOperation
     }
 
+    fn tells_directions(&self) -> bool {
+        self.is_local_operation() && !self.inner.turned_over
+    }
+
     fn moves_face_surface(&self, face: Handle) -> bool {
         match face.object {
             Object::Topology(Arena::Original, EntityRef::Face(f)) => {
@@ -1524,6 +1529,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
                 self.inner.is_collapsed_face(f)
             }
             _ => false,
+        }
+    }
+
+    fn known_end(&self, vertex: Handle) -> Option<Point3> {
+        match vertex.object {
+            Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {
+                self.inner.known_ends.get(&v).copied()
+            }
+            _ => None,
         }
     }
 
@@ -1595,6 +1609,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn is_parted(&self, edge: Handle) -> bool {
+        match edge.object {
+            Object::Topology(Arena::Original, EntityRef::Edge(e)) => {
+                self.inner.parted_edges.contains(&e)
+            }
+            _ => false,
+        }
+    }
+
     fn note_periodic_pending(&mut self) {
         self.inner.periodic_pending = true;
     }
@@ -1613,6 +1636,11 @@ impl CreatorExecutive<Handle> for Executive<'_> {
                 self.inner.pending_periodic_mates.push((u, v));
             }
         }
+    }
+
+    fn waits_for_far_corner(&mut self) -> bool {
+        self.inner.far_corner_awaited |= !self.inner.takes_lone_branch;
+        !self.inner.takes_lone_branch
     }
 
     fn note_closed_edgeuse(&mut self, original: Handle, point: Point3) {
@@ -1715,10 +1743,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
             Arena::Original => self.inner.original_extension_margin(f),
             Arena::Offset => self.inner.offset_extension_margin(f),
         };
-        let extension = self
-            .inner
-            .get_create_extended_surface(k, key, &surface, margin)?
-            .copy_for_extension_intersection();
+        let extension = match arena {
+            Arena::Original => self
+                .inner
+                .get_create_extended_surface(k, key, &surface, margin)?,
+            Arena::Offset => self
+                .inner
+                .extended_offset_face(k, key, f, &surface, margin)?,
+        }
+        .copy_for_extension_intersection();
         let domain = extension.natural_uv_domain_with_nurb(k)?;
         let handle = brep
             .insert_surface(extension)
@@ -1811,12 +1844,57 @@ pub(super) fn build(
     backend.take_output(made)
 }
 
+/// Not upstream (solidcraft#39735): [`OffsetGeometryCreation::insets_part`] of the edge of
+/// `edgeuse` and `other`, whose offsets are `offsets`.
+///
+/// # Errors
+///
+/// Those of [`OffsetGeometryCreation::insets_part`].
+pub(super) fn insets_part(
+    kernel: &Kernel,
+    executive: &mut OffsetExecutive,
+    original: &mut Brep,
+    offset: &mut Brep,
+    [edgeuse, other]: [EdgeuseId; 2],
+    offsets: [EdgeuseId; 2],
+    notifications: CapNotifications<'_>,
+) -> Result<bool> {
+    let creator = executive.geometry_creator();
+    let mut backend = EdgeBrep {
+        kernel,
+        original,
+        offset,
+        curves: Vec::new(),
+        surfaces: Vec::new(),
+        records: notifications.records,
+        attributes: notifications.attributes,
+        context: notifications.context,
+        original_key_of: notifications.original_key_of,
+        offset_key_of: notifications.offset_key_of,
+        marks: MarkSource::Records,
+    };
+    let mut exec = Executive {
+        inner: executive,
+        original_key_of: notifications.original_key_of,
+        offset_key_of: notifications.offset_key_of,
+        made: BTreeMap::new(),
+    };
+    creator.insets_part(
+        kernel,
+        &mut backend,
+        &mut exec,
+        [edgeuse, other].map(|u| Handle::topology(Arena::Original, EntityRef::Edgeuse(u))),
+        offsets.map(|u| Handle::topology(Arena::Offset, EntityRef::Edgeuse(u))),
+    )
+}
+
 /// A mate [`work_out_mates_ahead`] works out: the two offset faces, in mate order, and
 /// for each its own surface, its margin and its extension if the executive has made it.
 struct MateAhead<'a> {
     faces: [FaceId; 2],
     surfaces: [&'a Surface; 2],
     margins: [f64; 2],
+    runs: [Vec<AxisRun>; 2],
     extensions: [Option<&'a Surface>; 2],
 }
 
@@ -1875,6 +1953,7 @@ pub(super) fn work_out_mates_ahead(
             }
             let mut surfaces = Vec::new();
             let mut margins = Vec::new();
+            let mut runs = Vec::new();
             let mut extensions = Vec::new();
             for f in [f1, f2] {
                 let Some(surface) = offset.face(f)?.surface.as_ref() else {
@@ -1889,13 +1968,20 @@ pub(super) fn work_out_mates_ahead(
                 }
                 surfaces.push(surface);
                 margins.push(margin);
+                runs.push(exec.offset_extension_runs(f));
                 extensions.push(extension);
             }
-            if let ([s1, s2], [m1, m2], [e1, e2]) = (&surfaces[..], &margins[..], &extensions[..]) {
+            if let ([s1, s2], [m1, m2], Ok(runs), [e1, e2]) = (
+                &surfaces[..],
+                &margins[..],
+                <[Vec<AxisRun>; 2]>::try_from(runs),
+                &extensions[..],
+            ) {
                 mates.push(MateAhead {
                     faces: [f1, f2],
                     surfaces: [s1, s2],
                     margins: [*m1, *m2],
+                    runs,
                     extensions: [*e1, *e2],
                 });
             }
@@ -1909,21 +1995,22 @@ pub(super) fn work_out_mates_ahead(
         if solidcore_kernel::works_alone(kernel) {
             return Ok(());
         }
-        let round = exec.carries_round;
+        let round = &exec.carries_round;
         let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {
             let mate = mates.get(i)?;
             // the extensions as the mate holds them: copies of the executive's, each with
             // its domain taken on the copy
             let mut copies = Vec::new();
-            for ((extension, surface), margin) in mate
+            for (((extension, surface), margin), runs) in mate
                 .extensions
                 .into_iter()
                 .zip(mate.surfaces)
                 .zip(mate.margins)
+                .zip(&mate.runs)
             {
                 let copy = match extension {
                     Some(made) => made.clone(),
-                    None => super::p1::extension_of(wk, surface, margin, round)
+                    None => super::p1::extension_of(wk, surface, margin, round, runs)
                         .ok()?
                         .clone(),
                 };

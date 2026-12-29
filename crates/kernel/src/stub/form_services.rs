@@ -158,6 +158,63 @@ pub mod form_cage {
         refused("Form smoothing")
     }
 
+    /// Where interpolated points end.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Interpolated {
+        /// Each target's point and where it ends.
+        pub points: Vec<(usize, Vec3)>,
+        /// The largest distance left between a target and its place on the surface, in mm.
+        pub deviation: f64,
+    }
+
+    /// Refused: no kernel interpolates controls.
+    pub fn interpolate<F>(points: &[Vec3], targets: &[(usize, Vec3)], tolerance: f64, limits: F) -> Result<Interpolated>
+    where
+        F: FnMut(&[Vec3]) -> Option<Vec<Vec3>>,
+    {
+        refused("Form interpolation")
+    }
+
+    /// The most handles a curve through a chain takes.
+    pub const MAX_CURVE_HANDLES: usize = 16;
+
+    /// A chain of points on the curve that carries it.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ChainCurve {
+        /// The handles.
+        pub handles: Vec<Vec3>,
+        /// The chain point each handle sits at.
+        pub stations: Vec<usize>,
+        /// Where the chain's points go.
+        pub points: Vec<Vec3>,
+        /// The curve as a polyline.
+        pub curve: Vec<Vec3>,
+        /// How far each point of the chain is from where it was given.
+        pub moves: Vec<f64>,
+    }
+
+    /// Refused: no kernel places the handles of a chain's curve.
+    pub fn chain_curve_stations(points: usize, closed: bool, handles: usize, image: Option<&[usize]>) -> Result<Vec<usize>> {
+        refused("Form chain curve")
+    }
+
+    /// Refused: no kernel fits a curve to a chain.
+    pub fn fitted_chain_curve(chain: &[Vec3], closed: bool, handles: usize, image: Option<&[usize]>) -> Result<ChainCurve> {
+        refused("Form chain curve")
+    }
+
+    /// Refused: no kernel carries a chain on a curve.
+    pub fn chain_curve_through(
+        chain: &[Vec3],
+        closed: bool,
+        image: Option<&[usize]>,
+        rest: &[Vec3],
+        handles: &[Vec3],
+        on_curve: bool,
+    ) -> Result<ChainCurve> {
+        refused("Form chain curve")
+    }
+
     /// Refused: no kernel places the rings of a bridge.
     pub fn bridge_rings(points: &[Vec3], faces: &[Vec<usize>], strands: &[[usize; 2]], segments: usize, blend: f64) -> Result<Vec<Vec3>> {
         refused("Form bridge")
@@ -178,9 +235,19 @@ pub mod form_cage {
         refused("Form radial box")
     }
 
-    /// Refused: no kernel offsets controls.
-    pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> Result<Vec<Vec3>> {
-        refused("Form control offset")
+    /// Refused: no kernel aims a limit offset.
+    pub fn offset_aims(points: &[Vec3], faces: &[Vec<usize>], sharp: &[[usize; 2]], count: usize, distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset aims")
+    }
+
+    /// Refused: no kernel bounds the aims of a limit offset.
+    pub fn bound_aims(points: &[Vec3], faces: &[Vec<usize>], sharp: &[[usize; 2]], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset aims")
+    }
+
+    /// Refused: no kernel offsets a limit surface.
+    pub fn offset_limit(points: &[Vec3], rows: &[Vec<(usize, f64)>], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset")
     }
 
     /// Refused: no kernel measures whether a face's corners lie on one line.

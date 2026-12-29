@@ -104,6 +104,10 @@
 //!   the other base is the edge use's own UV point. Upstream reads an existing curve only and
 //!   otherwise solves globally on the base, which finds a point on a closed surface's seam
 //!   once at each end of the period and refuses the two answers.
+//! - **Exact-section contacts.** A prepared chamfer or two-distance round keeps its
+//!   dimensioned feet when they select the crossing opposite the edge's local one.
+//!   Initial values on the original supports then start at those feet. The local crossing
+//!   keeps its existing initialization, including limiting tangent contacts.
 
 use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_custom_solver::{
@@ -118,8 +122,8 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_intersector::FilletIntersector;
 use crate::blend::fillet_law::{RoundSection, RunOn};
 use crate::blend::fillet_solver::p1::{
-    seam_periods, wrap_closed_directions, FilletSolver, FilletSolverOps, FilletSphereSolveEnfo,
-    OffsetSurfaceSlot, SeamDomain,
+    period_name_nearest, seam_periods, wrap_closed_directions, FilletSolver, FilletSolverOps,
+    FilletSphereSolveEnfo, OffsetSurfaceSlot, SeamDomain,
 };
 use crate::blend::fillet_solver::p3::{law_station, StepSolveOutcome};
 use crate::blend::fillet_solver::p4::IntersectorSolver;
@@ -274,6 +278,64 @@ fn closed_loop_ts(
         }
     }
     Ok(moved.then_some(out))
+}
+
+/// The stations of an open edge's round whose feet run on along the edge, without those whose
+/// feet (`user_doubles[0]`) are on its other end; `None` where all of them run on.
+///
+/// Past the end of an edge that nearly closes on itself (a rim with a small notch) a station's
+/// nearest point is on the other end of the edge's curve, most of its interval away. Its t then
+/// jumps back by that much in the trace's order (the stations' curve parameter), against the
+/// way its other steps run, and sorted by t the stations of the two ends interleave (#29650).
+/// The stations are cut where t jumps back by more than half of the curve's interval, and the
+/// run that covers the most of `own`, the part of the curve this solver rounds, is kept. A step
+/// as long the way the others run is a wide one of the same round (a straight edge's, whose
+/// stations can be its two ends alone), and cuts nothing.
+fn stations_of_own_end(
+    leader: &BSplineCurve,
+    own: &Extent1d,
+    points: &[TsectPnt],
+) -> Option<Vec<TsectPnt>> {
+    let half = 0.5 * leader.natural_interval().length();
+    if !(half > 0.0 && half.is_finite()) {
+        return None;
+    }
+    let mut ordered = points.to_vec();
+    ordered.sort_by(|a, b| a.curve_parameter.total_cmp(&b.curve_parameter));
+    let foot = |p: &TsectPnt| p.user_doubles.first().copied().unwrap_or(f64::NAN);
+    // which way t runs: the sum of its steps, without those that may be a jump
+    let onward: f64 = ordered
+        .iter()
+        .zip(ordered.iter().skip(1))
+        .map(|(p, q)| foot(q) - foot(p))
+        .filter(|step| step.abs() <= half)
+        .sum();
+    let mut runs: Vec<Vec<TsectPnt>> = Vec::new();
+    let mut last = f64::NAN;
+    for p in ordered {
+        let t = foot(&p);
+        match runs.last_mut() {
+            // (a foot that is not a number starts no run of its own)
+            Some(run) if !((t - last).abs() > half && (t - last) * onward < 0.0) => run.push(p),
+            _ => runs.push(vec![p]),
+        }
+        last = t;
+    }
+    if runs.len() < 2 {
+        return None;
+    }
+    let covered = |run: &[TsectPnt]| {
+        let (lo, hi) = run
+            .iter()
+            .map(foot)
+            .filter(|t| t.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| {
+                (lo.min(t), hi.max(t))
+            });
+        hi.min(own.max()) - lo.max(own.min())
+    };
+    runs.into_iter()
+        .max_by(|a, b| covered(a).total_cmp(&covered(b)))
 }
 
 /// Upstream `if (status != SM_SUCCESS) return SM_ERR;` after loading the equations: any
@@ -523,8 +585,11 @@ impl ConstantRadiusOps for SurfaceSurfaceFs {
 /// lSurface1Index, rpSrf2Offset, rlSurface2Index, rIntervals, rPeriodicities, rGuessT)`
 /// of a solver of class `S`. Without `do_surf2_calcs` nothing is touched (`None`).
 /// Otherwise the point of `surface1` at the guess `rGuessT[surface1_index..+2]` is
-/// carried to the other rail: through the other edge use's UV trim curve (when it lies
-/// on that rail's base surface; made when missing, solidcore's, #2826) or a global point
+/// carried to the other rail. A prepared exact-section chamfer initializes both supports
+/// from its requested contacts when they select the other crossing; otherwise the other
+/// guess comes through its edge use's
+/// UV trim curve (when it lies on that rail's base surface; made when missing, solidcore's,
+/// #2826) or a global point
 /// solve on the base when there is none or that UV point is near a parametric
 /// degeneracy, then refined by a local point solve on the other
 /// offset surface inside its extended base domain. That domain becomes
@@ -639,6 +704,61 @@ pub(crate) fn edge_support_guess(
     Ok(Some(g))
 }
 
+/// The exact section's contacts at edge parameter `t`, converted to the original supports'
+/// UVs. Offsets alone do not identify their crossing: two components can have the same
+/// offsets but different distances from the edge along the faces. Drop the requested
+/// physical contacts, rather than an edge-near offset point, onto the base supports.
+/// Replacement supports in a corner or rollover have their own initialization.
+fn section_contact_guesses(
+    k: &Kernel,
+    b: &mut Brep,
+    solver: &FilletSolver,
+    surfaces: [&OffsetSurface; 2],
+    t: f64,
+) -> Result<Option<[Point2; 2]>> {
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+
+    let Some(feet) = solver.chamfer_section_feet else {
+        return Ok(None);
+    };
+    let [Some(u0), Some(u1)] = solver.edgeuses else {
+        return Ok(None);
+    };
+    for (u, surface) in [u0, u1].into_iter().zip(surfaces) {
+        if edgeuse::face(b, u)?.map(SurfaceId::Face) != Some(surface.base_id) {
+            return Ok(None);
+        }
+    }
+    let options = edgeuse_p3::BinormalOptions::default();
+    let e0 = edgeuse_p3::evaluate_binormal(k, b, u0, t, false, &options)?;
+    let e1 = edgeuse_p3::evaluate_binormal(k, b, u1, t, false, &options)?;
+    let mut guesses = [Point2::new(0.0, 0.0); 2];
+    for (((guess, [along, towards]), (e, other)), surface) in guesses
+        .iter_mut()
+        .zip(feet)
+        .zip([(&e0, &e1), (&e1, &e0)])
+        .zip(surfaces)
+    {
+        let tangent = e.binormal.unitize()?;
+        let inward = (other.binormal - tangent * other.binormal.dot(tangent)).unitize()?;
+        let foot = e.point + tangent * along + inward * towards;
+        let base = surface.base_surface();
+        let mut domain = base.natural_uv_domain_with_nurb(k)?;
+        solver.setup_offset_extension(k, base, &mut domain)?;
+        let dropped =
+            base.drop_point::<NoObject>(k, foot, &domain, &DropPointOptions::default())?;
+        // Without a foot the edge's own guess stands, as it did before the contacts were kept.
+        if !dropped.success {
+            return Ok(None);
+        }
+        // A drop can name either end of a periodic seam. Keep the edge use's name;
+        // moving by a full period changes no physical contact or component.
+        *guess = period_name_nearest(k, base, dropped.result_uv, e.uv)?;
+    }
+    Ok(Some(guesses))
+}
+
 /// [`constant_radius_load_initial_values`] inside the temporary change.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
@@ -664,7 +784,7 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
         at(guess_t, surface1_index, OP)?,
         at(guess_t, plus(surface1_index, 1, OP)?, OP)?,
     );
-    let pnt = offset_evaluate_point(k, surface1, uv)?;
+    let mut pnt = offset_evaluate_point(k, surface1, uv)?;
 
     let mut srf2_guess_uv = Point3::UNDEF;
 
@@ -708,11 +828,12 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
         let trimmed_eu = match other_eu {
             Some(eu) => {
                 let b = brep.as_deref().ok_or_else(need_brep)?;
-                edgeuse::uv_trim_curve(b, eu)?.0.map(|_| (b, eu))
+                edgeuse::uv_trim_curve(b, eu)?.0.map(|_| eu)
             }
             None => None,
         };
-        if let Some((b, eu)) = trimmed_eu {
+        if let Some(eu) = trimmed_eu {
+            let b = brep.as_deref_mut().ok_or_else(need_brep)?;
             // Drop pt to the filleted edge, in 3D
             let edge_id = edgeuse::edge(b, eu)?
                 .ok_or_else(|| SolidError::invalid_input(OP, "edge use without edge"))?;
@@ -767,6 +888,20 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
             let uv_curve = uv_curve
                 .ok_or_else(|| SolidError::invalid_input(OP, "edge use without UV curve"))?;
             srf2_guess_uv = uv_curve.evaluate_point(k, fillet_edge_t)?;
+            let surfaces = if other_rail == 1 {
+                [&*surface1, surface2]
+            } else {
+                [surface2, &*surface1]
+            };
+            if let Some([g0, g1]) =
+                section_contact_guesses(k, b, &fs.solver, surfaces, fillet_edge_t)?
+            {
+                let (given, other) = if other_rail == 1 { (g0, g1) } else { (g1, g0) };
+                put(guess_t, surface1_index, given.x, OP)?;
+                put(guess_t, plus(surface1_index, 1, OP)?, given.y, OP)?;
+                pnt = offset_evaluate_point(k, surface1, given)?;
+                srf2_guess_uv = Point3::new(other.x, other.y, 0.0);
+            }
             found_uv = true;
         }
 
@@ -1624,7 +1759,8 @@ fn set_law_arc_length(
             .unwrap_or(false),
         FilletLawKind::Base => true,
     };
-    if let (false, Some(reverse)) = (constant, reverse) {
+    // (a law read off the edge is one of the edge's own parameter already)
+    if let (false, Some(reverse)) = (constant || law.measured, reverse) {
         if let Some(along) = law.along_arc_length(k, curve, interval, reverse, LAW_RUN_ON)? {
             *law = along;
         }
@@ -1637,7 +1773,7 @@ fn set_law_arc_length(
 /// reaches (the solver's extension factor, at most a half).
 const LAW_RUN_ON: f64 = 0.5;
 
-/// The number of spans [`VariableRadiusFs::cap_run_on`] measures the edge's turn over.
+/// The number of spans [`turn_of`] measures an edge's turn over.
 const TURN_SPANS: usize = 64;
 
 /// The turn (radians) above which [`VariableRadiusFs::cap_run_on`] takes an edge as curved.
@@ -1646,6 +1782,80 @@ const TURN_TOL: f64 = 1.0e-9;
 /// How much of the way to a radius of 0 a falling law runs on past a curved edge's end
 /// before the trace stops that extension.
 const LAW_RUN_ON_SHARE: f64 = 0.9;
+
+/// The turn (radians) of `curve` over `ivl`: the sum of the angles between its tangents at
+/// [`TURN_SPANS`] + 1 points evenly spaced in its parameter. NaN for a curve with no evaluation
+/// of its own (a composite), which is not measured.
+fn turn_of(k: &Kernel, curve: &Curve, ivl: &Extent1d) -> Result<f64> {
+    let mut turn = 0.0;
+    let mut last: Option<Vec3> = None;
+    for i in 0..=TURN_SPANS {
+        let t = ivl.evaluate(i as f64 / TURN_SPANS as f64);
+        let derivs = match curve.evaluate(k, t, 1, true, true) {
+            Ok(derivs) => derivs,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(f64::NAN),
+        };
+        let Some(tangent) = derivs.get(1).and_then(|d| d.unitize().ok()) else {
+            continue;
+        };
+        if let Some(prev) = last {
+            // (the angle by its sine and cosine: acos of a dot a rounding under 1
+            // reads a straight edge as turning by 1e-8 a span)
+            turn += det::atan2(prev.cross(tangent).length(), prev.dot(tangent));
+        }
+        last = Some(tangent);
+    }
+    Ok(turn)
+}
+
+/// The share of an edge turning by `turn` it may run on by at each end: a quarter of the turn
+/// left to a full one, half of the way to where its two continuations meet
+/// ([`VariableRadiusFs::cap_run_on`]). `None` where the turn sets no bound.
+fn room_to_run_on(turn: f64) -> Option<f64> {
+    let left = 2.0 * PI - turn;
+    (turn > 0.0 && left > 0.0).then(|| left / (4.0 * turn))
+}
+
+/// [`room_to_run_on`] of an open edge's whole `curve`; `None` for a closed one, whose faces run
+/// on round it as periodic ones, and for one that cannot be measured.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and a cancellation from the curve's evaluation.
+pub(crate) fn curve_room_to_run_on(k: &Kernel, curve: &Curve, tol: f64) -> Result<Option<f64>> {
+    let whole = curve.natural_interval();
+    let ends = (
+        curve.evaluate_point(k, whole.min()),
+        curve.evaluate_point(k, whole.max()),
+    );
+    match ends {
+        (Ok(a), Ok(b)) if a.distance(b) > tol => {}
+        (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => return Err(e),
+        _ => return Ok(None),
+    }
+    Ok(room_to_run_on(turn_of(k, curve, &whole)?))
+}
+
+/// The other ways to run a variable round along an edge of `curve` on past its ends where the ways
+/// of any edge ([`RunOn::Held`], [`RunOn::PerEnd`]) are refused, in the order to try them
+/// (#29650). An open curve that turns through more than half of a full turn, a rim cut by a notch
+/// or a flat, nearly closes: its ends face each other across a gap that the run-on can cross, so
+/// it can stop short of that, and a point near the other end be taken as that end's. One that
+/// turns through more than a third, a rim's half between two notches, can be run on that far too,
+/// by half of its length ([`LAW_RUN_ON`]), and can stop short. Any other has no other way.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and a cancellation from the curve's evaluation.
+pub fn curve_other_run_ons(k: &Kernel, curve: &Curve, tol: f64) -> Result<&'static [RunOn]> {
+    Ok(match curve_room_to_run_on(k, curve, tol)? {
+        // the gap's turn is less than the curve's own
+        Some(room) if room < 0.25 => &[RunOn::ShortOfOtherEnd, RunOn::NearerEnd],
+        Some(room) if room < LAW_RUN_ON => &[RunOn::ShortOfOtherEnd],
+        _ => &[],
+    })
+}
 
 impl VariableRadiusFs {
     /// Pure read-only evaluation of `self.law` at `tsect`'s edge parameter (`user_doubles[0]`),
@@ -1787,39 +1997,15 @@ impl VariableRadiusFs {
         let mut factor = self.curve_based.solver.extension_factor();
         // the edge's turn
         {
-            let mut turn = 0.0;
-            let mut last: Option<Vec3> = None;
-            for i in 0..=TURN_SPANS {
-                let t = ivl.evaluate(i as f64 / TURN_SPANS as f64);
-                let derivs = match curve.evaluate(k, t, 1, true, true) {
-                    Ok(derivs) => derivs,
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    // a curve with no evaluation of its own (a composite) is not measured
-                    Err(_) => {
-                        turn = f64::NAN;
-                        break;
-                    }
-                };
-                let Some(tangent) = derivs.get(1).and_then(|d| d.unitize().ok()) else {
-                    continue;
-                };
-                if let Some(prev) = last {
-                    // (the angle by its sine and cosine: acos of a dot a rounding under 1
-                    // reads a straight edge as turning by 1e-8 a span)
-                    turn += det::atan2(prev.cross(tangent).length(), prev.dot(tangent));
-                }
-                last = Some(tangent);
-            }
-            let left = 2.0 * PI - turn;
-            if turn > 0.0 && left > 0.0 {
-                let room = left / (4.0 * turn);
+            let turn = turn_of(k, curve, &ivl)?;
+            if let Some(room) = room_to_run_on(turn) {
                 if room < factor {
                     factor = room;
                 }
             }
             // a turning edge's law: from each end where it falls outward, as far as a tenth
             // of the end's radius ([`RunOn::PerEnd`] stops each end in the trace instead)
-            if turn > TURN_TOL && self.law.run_on == RunOn::Held {
+            if turn > TURN_TOL && self.law.run_on != RunOn::PerEnd {
                 for (t, outward) in [(ivl.min(), -1.0), (ivl.max(), 1.0)] {
                     let [r, slope, _] = match self.law.evaluate(t, &ivl, self.law_orientation) {
                         Ok(values) => values,
@@ -1881,6 +2067,7 @@ impl VariableRadiusFs {
             ang_tol_rad,
             tangency_tolerance,
         )?;
+        curve_based.run_on = law.run_on;
         curve_based.solver.edgeuses = [Some(edgeuse), edgeuse::radial(brep, edgeuse)?];
         let e = edgeuse::edge(brep, edgeuse)?
             .ok_or_else(|| SolidError::invalid_input(OP, "edge use without edge"))?;
@@ -2635,6 +2822,44 @@ impl VariableRadiusFs {
         self.curve_based.solver.rail_mut(rail)
     }
 
+    /// Not upstream (#29650): the station of `pnt`, whose foot `t` is on the edge curve's
+    /// extension past one end, where the point is nearer the edge's other end: the one past
+    /// that end. `None` where it is not, or the curve is not extended, or the law does not ask for
+    /// it ([`RunOn::NearerEnd`]).
+    ///
+    /// The curve is extended past one end at a time. On an edge that nearly closes (a rim with
+    /// a notch) that extension runs on towards the other end, and a point just before the
+    /// start has its only foot there, past the end: the trace then gave the stations at the
+    /// start the parameters and the radii of the end.
+    ///
+    /// A trace that runs on through the gap between the ends gets there too, and the change of
+    /// end stops it, which can lose a round the extension builds. So this is only the last
+    /// attempt at a round (`solidcore_ops`'s variable fillets).
+    fn nearer_other_end(&self, k: &Kernel, t: f64, pnt: Point3) -> Result<Option<f64>> {
+        if self.law.run_on != RunOn::NearerEnd {
+            return Ok(None);
+        }
+        let (Some(_), Some(original)) = (&self.curve_based.extended, &self.curve_based.original)
+        else {
+            return Ok(None);
+        };
+        let own = original.natural_interval();
+        let (this, other) = if t > own.max() {
+            (own.max(), own.min())
+        } else if t < own.min() {
+            (own.min(), own.max())
+        } else {
+            return Ok(None);
+        };
+        let gap = original.evaluate_point(k, this)?.distance(pnt);
+        // (nearer by a tenth: in the middle of the gap, where the ends are as near, neighbouring
+        // stations would go to one end and the other in turn)
+        if original.evaluate_point(k, other)?.distance(pnt) < 0.9 * gap {
+            return law_station(k, original, other, pnt).map(Some);
+        }
+        Ok(None)
+    }
+
     /// `SmVariableRadiusFS::LoadInitialValues(rbDoSurf2Calcs, lRailIndex, crSurface1,
     /// lSurface1Index, pSurface2, rlSurface2Index, rIntervals, rPeriodicities, rGuessT)`:
     /// the point of `surface1` (`None`: the solver's `GetSurface(lRailIndex)`) at the
@@ -2732,7 +2957,10 @@ impl VariableRadiusFs {
         // A foot on or past the curve's end moves along the tangent there (upstream's
         // `!ivl.contains_value(fillet_edge_t, -EFF_ZERO)` block, shared with `StepSolve`).
         let drop_t = sol.start.param(0)?;
-        let fillet_edge_t = law_station(k, &curve, drop_t, pnt)?;
+        let (fillet_edge_t, seed_t) = match self.nearer_other_end(k, drop_t, pnt)? {
+            Some(other) => (other, other),
+            None => (law_station(k, &curve, drop_t, pnt)?, drop_t),
+        };
 
         let mut tsect = TsectPnt::new();
         if let Some(slot) = tsect.user_doubles.first_mut() {
@@ -2783,7 +3011,7 @@ impl VariableRadiusFs {
                 let (uv_curve, _) = edgeuse::uv_trim_curve(b, eu)?;
                 let uv_curve = uv_curve
                     .ok_or_else(|| SolidError::invalid_input(OP, "edge use without UV curve"))?;
-                s2d = uv_curve.evaluate_point(k, drop_t)?;
+                s2d = uv_curve.evaluate_point(k, seed_t)?;
                 let guess = Point2::new(s2d.x, s2d.y);
                 if let Some((sol_uv, dist)) =
                     offset_local_point_solve(k, surface2, &extended, pnt, guess)?
@@ -3984,6 +4212,12 @@ impl CircularCrossSectionFsg {
                 // its t unwrapped to the loop's end)
                 let unwrapped = closed_loop_ts(&leader, points, approx_tol_3d)?;
                 let points = unwrapped.as_deref().unwrap_or(points);
+                let own_end = if lb.law.run_on.stops_short() {
+                    stations_of_own_end(&leader, &lb.interval, points)
+                } else {
+                    None
+                };
+                let points = own_end.as_deref().unwrap_or(points);
                 // The edge's curve cut to where the stations are: an unbounded line is held as a
                 // NURB a million times the part's size, whose control points round at about
                 // 1e-9 mm, and every move of the round's frame (its recertificate is taken in its

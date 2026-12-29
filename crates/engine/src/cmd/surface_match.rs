@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), and the body keeps its name",
+            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; the rebuilt face faces as the target's surface does, and where that is against the sheet the faces joined to it are turned over with it, which the warning says: an Offset or a Thicken made on one of them goes to its other side; where the match closes the sheet, all its faces face outwards instead, the rebuilt one too, and a target turned over by surface.reverse_normal is not followed: where the rebuilt face so faces the other way than the target, the warning says it; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
         ),
 ];
 
@@ -75,8 +75,19 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
             target: BodyName::from(target),
             edges: edges.into_iter().map(Position).collect(),
             order,
+            turned_side: true,
+            keep_other_faces: keep_other_faces(p, cmd)?,
         },
     )
+}
+
+/// Whether the body's other faces stay, as they do unless `keep_other_faces` is false. An edit that
+/// doesn't name it keeps what the match has (`timeline.redefine`).
+fn keep_other_faces(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("keep_other_faces") {
+        None | Some(Value::Null) => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`keep_other_faces` must be true or false")),
+    }
 }
 
 #[cfg(test)]
@@ -205,8 +216,14 @@ mod tests {
     #[cfg(feature = "solidcore")]
     /// Body `A`'s area (mm²) and kernel edge count, as `inspect.measure` reports them.
     fn area_and_edges(s: &mut Session) -> (f64, u64) {
+        area_and_edges_of(s, "A")
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// [`area_and_edges`] of body `name`.
+    fn area_and_edges_of(s: &mut Session, name: &str) -> (f64, u64) {
         let m = run(s, "inspect.measure", json!({}));
-        let a = m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == "A")).cloned().expect("body A");
+        let a = m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == name)).cloned().expect("the body");
         (a["area_mm2"].as_f64().expect("an area"), a["kernel"]["edges"].as_u64().expect("an edge count"))
     }
 
@@ -280,5 +297,865 @@ mod tests {
         println!("#34302: matched {area} mm², {edges} kernel edges");
         assert!((area - 484.0).abs() < 1e-3, "area {area}");
         assert_eq!(edges, 8, "four sides, y = 0 in two pieces, and the notch's three");
+    }
+    #[cfg(feature = "solidcore")]
+    /// The issue's sheet with the 4 × 4 trimmed out of its corner (0, 0) instead of the middle of
+    /// its edge y = 0 (rectangle (−1, −1)–(4, 4)): 384 mm², 6 kernel edges; and the coplanar sheet
+    /// `Tg` whose edge x = 25 a match picks, from y = 0 to 20, or from −5 to 25 when `wide`.
+    fn corner_bite(s: &mut Session, wide: bool) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "S", "body_name": "A"}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "N"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [-1, -1], "p1": [4, 4]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.trim", json!({"body": "A", "curves": {"sketch": "N"}, "keep": [10, 10, 0]}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        let (y0, y1) = if wide { (-5, 25) } else { (0, 20) };
+        run(s, "sketch.rectangle.two_point", json!({"p0": [25, y0], "p1": [35, y1]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "T", "body_name": "Tg"}));
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #34302: a corner cut at the side a match keeps is kept. The sheet of [`corner_bite`] leaves
+    /// its kept side x = 0 at (0, 4), between that side's corners. The match reads that side whole
+    /// (x = 0 from y = 0 to 20), so the rebuilt surface between the two coplanar edges is the plane
+    /// over x ∈ [0, 25], y ∈ [0, 20] (500 mm²), and the bite drops onto it where it was:
+    /// 500 − 16 = 484 mm², its two cut lines (8 mm) each within the drop's tolerance (a millionth
+    /// of the ~40 mm size, 4e-5 mm), so within 8·4e-5 < 1e-3 mm²; 6 kernel edges (four sides, x = 0
+    /// and y = 0 each cut short, the bite's two), and no warning. 0.69.0 rebuilt the side y = 0
+    /// from (0, 4) to (25, 0) instead: 25·20 − ½·25·4 = 450 mm², 4 edges.
+    #[test]
+    fn surface_match_keeps_a_corner_cut_at_the_kept_side() {
+        let mut s = Session::default();
+        corner_bite(&mut s, false);
+        let (before, before_edges) = area_and_edges(&mut s);
+        assert!((before - 384.0).abs() < 1e-6, "the bitten sheet: {before} mm²");
+        assert_eq!(before_edges, 6);
+        let r = run(&mut s, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let (area, edges) = area_and_edges(&mut s);
+        println!("#34302 corner: matched {area} mm², {edges} kernel edges");
+        assert!((area - 484.0).abs() < 1e-3, "area {area}");
+        assert_eq!(edges, 6, "four sides, two cut short, and the bite's two");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #34302: a corner cut at the kept side that cannot be kept is named in the reply's warning,
+    /// and the match is built as 0.69.0 built it. The sheet of [`corner_bite`] matched to the
+    /// wider target edge x = 25 from y = −5 to 25: the rebuilt side from the kept corner (0, 0)
+    /// to (25, −5) passes below the bite's end (4, 0), so the bite has no place. 0.69.0 read the
+    /// kept side as its edge, x = 0 from y = 4 to 20, and built the plane between it and the
+    /// target's edge: the trapezoid 25·(16 + 30)/2 = 575 mm², 4 kernel edges, without the bite and
+    /// without a word. Now the same, with the warning naming the corner cut and why.
+    #[test]
+    fn surface_match_warns_of_a_corner_cut_it_cannot_keep() {
+        let mut s = Session::default();
+        corner_bite(&mut s, true);
+        let r = run(&mut s, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1"}));
+        let warning = r["warning"].as_str().unwrap_or_else(|| panic!("a warning: {r}"));
+        assert!(warning.contains("the corner cut at the kept side could not be kept"), "{warning}");
+        assert!(warning.contains("the rebuilt side no longer runs through its ends"), "{warning}");
+        let (area, edges) = area_and_edges(&mut s);
+        println!("#34302 lost corner: matched {area} mm², {edges} kernel edges, {warning}");
+        assert!((area - 575.0).abs() < 1e-3, "area {area}");
+        assert_eq!(edges, 4);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// `match-kept-corner-bite-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+    /// design of [`surface_match_keeps_a_corner_cut_at_the_kept_side`], matched. 0.69.0 lost the
+    /// bite and saved sheet `A` at 25·20 − ½·25·4 = 450 mm² (its side y = 0 rebuilt from (0, 4) to
+    /// (25, 0)). Opened now, the rebuild says the match came out differently and keeps the saved
+    /// body; Undo shows it rebuilt with the bite, 500 − 16 = 484 mm² (within 1e-3, as there).
+    #[test]
+    fn a_corner_cut_match_saved_by_0_69_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/match-kept-corner-bite-0.69.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let (saved, _) = area_and_edges(&mut opened);
+        assert!((saved - 450.0).abs() < 1e-6, "shown as 0.69.0 saved it at first: {saved}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+        let (kept, _) = area_and_edges(&mut opened);
+        assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept} vs {saved}");
+        run(&mut opened, "edit.undo", json!({}));
+        let (rebuilt, edges) = area_and_edges(&mut opened);
+        println!("#34302 fixture: saved {saved} mm², rebuilt {rebuilt} mm², {edges} edges");
+        assert!((rebuilt - 484.0).abs() < 1e-3, "rebuilt with the bite: {rebuilt}");
+        assert_eq!(edges, 6);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A plane sheet over the rectangle `p0`–`p1` of `plane`.
+    fn flat(s: &mut Session, plane: &str, name: &str, p0: [f64; 2], p1: [f64; 2]) {
+        run(s, "sketch.create", json!({"plane": plane, "name": format!("{name} sketch")}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": format!("{name} sketch"), "body_name": name}));
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #36287's design: sheet `A` of the 10 × 10 floor in XY and an upright 10 × 10 face at x =
+    /// `at`, stitched (200 mm²), and the coplanar sheet `Tg` over x 15..30 whose edge x = 15 a
+    /// match picks.
+    fn floor_and_upright(s: &mut Session, at: f64) {
+        flat(s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        run(s, "construct.plane.offset", json!({"base": "YZ", "offset": at, "name": "Up"}));
+        flat(s, "Up", "B", [0.0, 0.0], [10.0, 10.0]);
+        run(s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+        flat(s, "XY", "Tg", [15.0, 0.0], [30.0, 10.0]);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The names of `A`'s faces, sorted, each with its area to 1e-3 mm².
+    fn named_faces(s: &Session) -> Vec<(String, String)> {
+        let st = s.world_state().unwrap();
+        let a = st.body("A").unwrap();
+        let names = solidcraft_doc::naming::face_names(a);
+        let faces = a.body.faces(a.body.size() * 1e-2).unwrap();
+        let mut out: Vec<(String, String)> = names.iter().zip(&faces).map(|(n, f)| (n.clone(), format!("{:.3}", f.area))).collect();
+        out.sort();
+        out
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #36287, the issue's own design: the floor's edge x = 10 matched to x = 15. The rebuilt
+    /// floor is the plane over x 0..15 (150 mm²) and the upright face (100 mm²) stays, joined at
+    /// x = 0: 250 mm², 4 + 4 − 1 = 7 kernel edges, no warning. Both faces keep their names, so what
+    /// is picked on either later still finds it, and a cold reopen gives the same. 0.69.0 gave
+    /// 150 mm², one face.
+    #[test]
+    fn surface_match_keeps_the_sheets_other_faces() {
+        let mut s = Session::default();
+        floor_and_upright(&mut s, 0.0);
+        assert!((area_and_edges(&mut s).0 - 200.0).abs() < 1e-6);
+        let before = named_faces(&s);
+        let r = run(&mut s, "surface.match", json!({"body": "A", "faces": [[5, 5, 0]], "target": "Tg", "edges": [[15, 5, 0]], "order": "g1"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let (area, edges) = area_and_edges(&mut s);
+        assert!((area - 250.0).abs() < 1e-6, "area {area}");
+        assert_eq!(edges, 7);
+        let after = named_faces(&s);
+        println!("#36287: {before:?} -> {after:?}");
+        assert_eq!(before.iter().map(|f| &f.0).collect::<Vec<_>>(), after.iter().map(|f| &f.0).collect::<Vec<_>>(), "both faces keep their names");
+        let mut areas: Vec<&str> = after.iter().map(|f| f.1.as_str()).collect();
+        areas.sort_unstable();
+        assert_eq!(areas, ["100.000", "150.000"]);
+        // A later feature picks the kept face: offset 2 mm, a 100 mm² sheet of its own.
+        run(&mut s, "surface.offset", json!({"body": "A", "faces": [[0, 5, 5]], "distance": 2, "body_name": "Off"}));
+        assert!((area_and_edges_of(&mut s, "Off").0 - 100.0).abs() < 1e-6);
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area_and_edges(&mut cold).0 - 250.0).abs() < 1e-6, "a reopened design matches the same");
+        assert_eq!(named_faces(&cold), after);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #36287: the upright on the matched edge x = 10. The rebuilt floor leaves it, so the upright
+    /// stays in `A` on its own (150 + 100 mm²), and the reply says so and nothing else. Its corners
+    /// (10, 0) and (10, 10) lie on the floor's two long sides, which the sewing splits there: 4 + 2
+    /// edges and the upright's 4. 0.69.0 gave 150 mm² and no warning.
+    #[test]
+    fn surface_match_says_a_face_on_the_matched_edge_came_apart() {
+        let mut s = Session::default();
+        floor_and_upright(&mut s, 10.0);
+        let r = run(&mut s, "surface.match", json!({"body": "A", "faces": [[5, 5, 0]], "target": "Tg", "edges": [[15, 5, 0]], "order": "g1"}));
+        let said = r["warning"].as_str().unwrap_or_default();
+        assert!(said.contains("no longer joined to a face next to it all along the edge they shared: that face stays in the body"), "{r}");
+        assert!(!said.contains("crosses"), "{r}");
+        let (area, edges) = area_and_edges(&mut s);
+        assert!((area - 250.0).abs() < 1e-6, "area {area}");
+        assert_eq!(edges, 10);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #36287 in a component moved 100 mm along X, matched from the root with picks where the
+    /// sheet is shown: both faces are kept, 250 mm², shown over x 100..115 and up to z = 10.
+    #[test]
+    fn surface_match_keeps_the_sheets_other_faces_in_a_moved_component() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        floor_and_upright(&mut s, 0.0);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+        let r = run(&mut s, "surface.match", json!({"body": "A", "faces": [[105, 5, 0]], "target": "Tg", "edges": [[115, 5, 0]], "order": "g1"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let (area, edges) = area_and_edges(&mut s);
+        assert!((area - 250.0).abs() < 1e-6, "area {area}");
+        assert_eq!(edges, 7);
+        let b = s.world_state().unwrap().body("A").unwrap().body.outline_bounds();
+        assert!((b.min.x - 100.0).abs() < 1e-3 && (b.max.x - 115.0).abs() < 1e-3 && (b.max.z - 10.0).abs() < 1e-3, "{b:?}");
+        // The part moved again after the match, by 50 mm along Y: the picks stay on the sheet, so a
+        // cold rebuild matches the same face to the same edge, shown over y 50..60.
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [0, 50, 0]}));
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let (area, edges) = area_and_edges(&mut cold);
+        assert!((area - 250.0).abs() < 1e-6, "area {area} after the part moved again");
+        assert_eq!(edges, 7);
+        let b = cold.world_state().unwrap().body("A").unwrap().body.outline_bounds();
+        assert!((b.min.y - 50.0).abs() < 1e-3 && (b.max.y - 60.0).abs() < 1e-3 && (b.max.x - 115.0).abs() < 1e-3, "{b:?}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The fixture `file`, opened, and checked again as the app does in the background: nothing came
+    /// out differently.
+    fn opened(file: &str) -> Session {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file}: {said}");
+        s
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The design of `s` built from nothing, as a file without saved bodies is.
+    fn from_nothing(s: &Session) -> Session {
+        Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// What the match `name` saves in `keep_other_faces`, and its warning.
+    fn keeps(s: &Session, name: &str) -> (Option<bool>, String) {
+        let f = s.doc.find_feature(name).unwrap();
+        let saved = serde_json::to_value(&f.kind).unwrap().get("keep_other_faces").and_then(Value::as_bool);
+        (saved, s.model.result(f.id).and_then(|r| r.warning.clone()).unwrap_or_default())
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The parameters the match `name` is stored with, those of `surface.match`.
+    fn stored(s: &Session, name: &str) -> Value {
+        let mut params = serde_json::to_value(&s.doc.find_feature(name).unwrap().kind).unwrap();
+        params.as_object_mut().unwrap().remove("type");
+        // No parameter: an edit keeps the side the match has (#42459).
+        params.as_object_mut().unwrap().remove("turned_side");
+        params
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The match `name` sent again with the picks it has and continuity `order`, as OK in its window
+    /// does, which knows nothing of `keep_other_faces`: the match has what it had there.
+    fn press_ok(s: &mut Session, name: &str, order: &str) {
+        let was = keeps(s, name).0;
+        let mut params = stored(s, name);
+        params.as_object_mut().unwrap().remove("keep_other_faces");
+        params["order"] = json!(order);
+        run(s, "timeline.redefine", json!({"feature": name, "command": "surface.match", "params": params}));
+        assert_eq!(keeps(s, name).0, was, "{name}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The match `name` sent again as it is stored, asked to keep the other faces.
+    fn keep_others(s: &mut Session, name: &str) {
+        let mut params = stored(s, name);
+        params["keep_other_faces"] = json!(true);
+        run(s, "timeline.redefine", json!({"feature": name, "command": "surface.match", "params": params}));
+        assert_eq!(keeps(s, name).0, Some(true), "{name}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// What a match saved without the other faces says to get them back.
+    const TO_KEEP: &str = "To keep them, make the match again, or edit it with `keep_other_faces: true` in a script. An Edit Face made on the rebuilt face may then have to be made again.";
+
+    #[cfg(feature = "solidcore")]
+    /// #36287's design saved by 0.69.0 (its release CLI, the issue's repro), whose match kept
+    /// 150 mm² in one face. It keeps that: opened, checked again, built from nothing, pasted, and
+    /// with its continuity changed, by `timeline.edit` or by OK in its window. Its warning names the
+    /// lost face and the way to keep it, which works: `keep_other_faces: true` in `timeline.edit` or
+    /// `timeline.redefine` gives the sheet with both faces, 250 mm² and 7 kernel edges. An edit after
+    /// that keeps both. Undo goes back to the one face, 4 edges.
+    #[test]
+    fn a_match_on_two_faces_saved_by_0_69_0_keeps_its_one_face_until_asked() {
+        let mut s = opened("match-sheet-of-two-faces-0.69.0.sc");
+        let is = |s: &mut Session, body: &str, name: &str, both: bool, when: &str| {
+            let (area, edges) = area_and_edges_of(s, body);
+            let want = if both { (250.0, 7) } else { (150.0, 4) };
+            assert!((area - want.0).abs() < 1e-6 && edges == want.1, "{when}: {area} mm², {edges} edges");
+            assert_eq!(keeps(s, name).0, both.then_some(true), "{when}");
+        };
+        is(&mut s, "A", "Match1", false, "opened");
+        let mut cold = from_nothing(&s);
+        is(&mut cold, "A", "Match1", false, "built from nothing");
+        let said = keeps(&cold, "Match1").1;
+        assert!(said.contains("`A` loses its other faces (1)") && said.ends_with(TO_KEEP), "{said}");
+
+        let all: Vec<String> = cold.doc.features.iter().map(|f| f.name.to_string()).collect();
+        run(&mut cold, "timeline.copy", json!({"features": all}));
+        run(&mut cold, "timeline.paste", json!({"translate": [0, 200, 0]}));
+        is(&mut cold, "A (2)", "Match1 (2)", false, "a copy");
+
+        run(&mut s, "timeline.edit", json!({"feature": "Match1", "set": {"order": "g2"}}));
+        is(&mut s, "A", "Match1", false, "its continuity changed");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "timeline.edit", json!({"feature": "Match1", "set": {"keep_other_faces": true}}));
+        is(&mut s, "A", "Match1", true, "asked to keep them");
+        run(&mut s, "edit.undo", json!({}));
+        is(&mut s, "A", "Match1", false, "that undone");
+
+        press_ok(&mut s, "Match1", "g2");
+        is(&mut s, "A", "Match1", false, "OK pressed");
+        is(&mut from_nothing(&s), "A", "Match1", false, "OK pressed, built from nothing");
+        run(&mut s, "edit.undo", json!({}));
+        is(&mut s, "A", "Match1", false, "OK undone");
+
+        keep_others(&mut s, "Match1");
+        is(&mut s, "A", "Match1", true, "sent again to keep them");
+        assert_eq!(keeps(&s, "Match1").1, "", "nothing is lost");
+        is(&mut from_nothing(&s), "A", "Match1", true, "saved so");
+        press_ok(&mut s, "Match1", "g2");
+        is(&mut s, "A", "Match1", true, "OK pressed on it then");
+        for _ in 0..2 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        is(&mut s, "A", "Match1", false, "both undone");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// `keep_other_faces` as a parameter, on the sheet of [`floor_and_upright`] matched to x = 15: a new
+    /// match keeps both faces (250 mm²) without it, and with `true` or null; with `false` it leaves the
+    /// rebuilt one (150 mm²) and says so, and anything else is refused. The parameters a match is
+    /// stored with, sent back whole with the parameters checked, give the same match.
+    #[test]
+    fn keep_other_faces_can_be_given() {
+        let call = |keep: Option<Value>| {
+            let mut p = json!({"body": "A", "faces": [[5, 5, 0]], "target": "Tg", "edges": [[15, 5, 0]], "order": "g1", "name": "M"});
+            if let Some(keep) = keep {
+                p["keep_other_faces"] = keep;
+            }
+            p
+        };
+        for (keep, area) in [(None, 250.0), (Some(json!(true)), 250.0), (Some(Value::Null), 250.0), (Some(json!(false)), 150.0)] {
+            let when = format!("{keep:?}");
+            let mut s = Session::default();
+            floor_and_upright(&mut s, 0.0);
+            run(&mut s, "surface.match", call(keep));
+            let is = |s: &mut Session, when: &str| {
+                let (got, said) = (area_and_edges_of(s, "A").0, keeps(s, "M").1);
+                assert!((got - area).abs() < 1e-6, "{when}: {got} mm² for {area}");
+                assert_eq!(said.contains("loses its other faces (1)"), area < 200.0, "{when}: {said}");
+            };
+            is(&mut s, &when);
+            let params = stored(&s, "M");
+            s.param_check = crate::schema::ParamCheck::Strict;
+            run(&mut s, "timeline.redefine", json!({"feature": "M", "command": "surface.match", "params": params}));
+            s.param_check = crate::schema::ParamCheck::Off;
+            is(&mut s, &format!("{when}, sent back"));
+            assert_eq!(stored(&s, "M"), params, "{when}");
+        }
+        let mut s = Session::default();
+        floor_and_upright(&mut s, 0.0);
+        let refused = s.execute("surface.match", &call(Some(json!("yes")))).unwrap_err().to_string();
+        assert!(refused.contains("`keep_other_faces` must be true or false"), "{refused}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// `match-then-changed-0.74.0.sc`, saved by the 0.74.0 release CLI: four matches on sheets of two
+    /// faces whose design doesn't fit the whole sheet, each 5 mm longer.
+    /// - `A`: a 10 × 10 floor, an upright on its side y = 0. Edit Face then moves a point of that side,
+    ///   which the upright would share, by 1 mm along −y. The point is the third of the side's cubic
+    ///   (x: 15, 14⅙, ⅚, 0), so the face gains ∫ 3v²(1 − v)·|x′(v)| dv = 0.125 + 4 + 0.25 = 4.375 mm²,
+    ///   154.375.
+    /// - `D`: the upright on the kept edge x = 0. The Thicken after it takes the one face, 2 mm:
+    ///   300 mm³.
+    /// - `C`: a wall of radius 10 round 270° about (100, 0), on a floor along its curved kept side.
+    ///   Edit Face moves a point of one end by 1 mm along x, so the end reaches 4/9 (the cubic
+    ///   Bernstein peak) past x = 110.
+    /// - `G`: two coplanar faces, x 0..10, where the pick is, and −12..0, which came first: 0.74.0
+    ///   rebuilt that one, x −12..15, 270 mm².
+    ///
+    /// All of it is so when opened, built from nothing, and after an edit is undone. With the
+    /// continuity of each match made G2 in its window, every feature still builds, and gives what
+    /// 0.74.0 gives for the same edit (its CLI): the raised points on another rebuilt surface,
+    /// `A` 154.910714 mm² and `C` 707.614735, `D` and `G` their one face as before. Asked to keep the
+    /// other faces, `G` has the picked face rebuilt (150 mm²) beside the other (120), and `D` both
+    /// faces (250 mm²), so the Thicken takes the corner of both, 300 + 200 mm³ less or more the
+    /// 2 × 2 × 10 mm at the bend, by the side it goes to.
+    #[test]
+    fn what_was_made_on_a_match_saved_by_0_74_0_stays_as_it_was() {
+        let file = "match-then-changed-0.74.0.sc";
+        let of = |s: &mut Session, name: &str| {
+            let m = run(s, "inspect.measure", json!({}));
+            m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == name)).cloned().unwrap_or_else(|| panic!("{name}: {m}"))
+        };
+        let holds = |s: &mut Session, when: &str, a: f64, c: f64| {
+            assert_eq!(failing(s), Vec::<String>::new(), "{when}");
+            for (name, field, want, by) in [
+                ("A", "area_mm2", a, 1e-6),
+                ("C", "area_mm2", c, 1e-4),
+                ("D", "area_mm2", 150.0, 1e-6),
+                ("G", "area_mm2", 270.0, 1e-6),
+                ("Thick", "volume_mm3", 300.0, 1e-6),
+            ] {
+                let got = of(s, name)[field].as_f64().unwrap();
+                assert!((got - want).abs() < by, "{when}: {name} {got} for {want}");
+            }
+            let end = of(s, "C")["bbox"]["max"][0].as_f64().unwrap();
+            assert!((end - 110.0 - 4.0 / 9.0).abs() < 1e-6, "{when}: C reaches x = {end}");
+            for name in ["A", "D", "C", "G"] {
+                assert_eq!(of(s, name)["kernel"]["faces"], json!(1), "{when}: {name}");
+            }
+        };
+        let (a, c) = (154.375, 707.653_860);
+        let as_saved = |s: &mut Session, when: &str| holds(s, when, a, c);
+        let mut s = opened(file);
+        as_saved(&mut s, "opened");
+        let mut cold = from_nothing(&s);
+        as_saved(&mut cold, "built from nothing");
+        for name in ["A", "D", "C", "G"] {
+            let (saved, said) = keeps(&cold, &format!("Match {name}"));
+            assert!(saved.is_none() && said.contains(&format!("`{name}` loses its other faces (1)")) && said.ends_with(TO_KEEP), "{name}: {said}");
+        }
+
+        for (name, a, c) in [("A", 154.910_714_286, c), ("C", a, 707.614_735), ("D", a, c), ("G", a, c)] {
+            press_ok(&mut s, &format!("Match {name}"), "g2");
+            holds(&mut s, &format!("{name} made G2"), a, c);
+            holds(&mut from_nothing(&s), &format!("{name} made G2, built from nothing"), a, c);
+            run(&mut s, "edit.undo", json!({}));
+            as_saved(&mut s, &format!("{name} made G2, undone"));
+        }
+
+        keep_others(&mut s, "Match G");
+        let g = of(&mut s, "G");
+        assert_eq!(g["kernel"]["faces"], json!(2), "{g}");
+        assert!((g["area_mm2"].as_f64().unwrap() - 270.0).abs() < 1e-6, "{g}");
+        let mut areas: Vec<f64> = {
+            let st = s.world_state().unwrap();
+            let body = &st.body("G").unwrap().body;
+            body.faces(body.size() * 1e-2).unwrap().iter().map(|f| f.area).collect()
+        };
+        areas.sort_by(f64::total_cmp);
+        assert!((areas[0] - 120.0).abs() < 1e-3 && (areas[1] - 150.0).abs() < 1e-3, "{areas:?}");
+        run(&mut s, "edit.undo", json!({}));
+        as_saved(&mut s, "the edit of G undone");
+
+        keep_others(&mut s, "Match D");
+        assert!((of(&mut s, "D")["area_mm2"].as_f64().unwrap() - 250.0).abs() < 1e-6);
+        let thick = of(&mut s, "Thick")["volume_mm3"].as_f64().unwrap();
+        assert!((thick - 460.0).abs() < 1e-3 || (thick - 540.0).abs() < 1e-3, "both faces are thickened: {thick} mm³");
+        run(&mut s, "edit.undo", json!({}));
+        as_saved(&mut s, "the edit of D undone");
+
+        // `C`'s kept side is curved and shared, so it may be built closer, on more control points:
+        // its Edit Face then says so, in its warning or its refusal, and only then.
+        let net = |s: &mut Session| {
+            let on = std::f64::consts::FRAC_1_SQRT_2 * 10.0;
+            run(s, "model.control_net", json!({"body": "C", "face": [100.0 - on, on, 7]}))["count"].clone()
+        };
+        // The rebuilt wall has the name 0.74.0 gave it, by which Edit Face finds it, also among the
+        // kept faces; the floor has its own.
+        let names = |s: &mut Session| -> Vec<String> {
+            let faces = run(s, "model.faces", json!({"body": "C"}));
+            let mut names: Vec<String> = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+            names.sort();
+            names
+        };
+        let named = |s: &Session, name: &str| s.doc.find_feature(name).unwrap().id;
+        let wall = format!("F{}:face:0", named(&s, "Match C"));
+        assert_eq!(names(&mut s), std::slice::from_ref(&wall));
+        let was = net(&mut s);
+        keep_others(&mut s, "Match C");
+        assert_eq!(names(&mut s), ["F20:face:0".to_string(), wall], "the floor is patch F20's face");
+        let now = net(&mut s);
+        let edit = s.model.result(s.doc.find_feature("Edit C").unwrap().id).cloned().unwrap();
+        let said = edit.error.or(edit.warning).unwrap_or_default();
+        println!("C's net {was} -> {now}, Edit C: {said:?}");
+        assert!(was.is_array() || was.is_object(), "{was}");
+        assert_eq!(said.contains("its control net changed from"), was != now, "{was} -> {now}: {said}");
+        // The edit's shape is kept: the wall has the area it had (its kept side, built closer, moves by
+        // less than 1e-3 mm), and its end reaches as far; the floor under it is ¾ of a disc of radius
+        // 10 and a right triangle of 10 × 10, 75π + 50 mm².
+        assert_eq!(failing(&s), Vec::<String>::new(), "C keeps its floor");
+        let m = of(&mut s, "C");
+        assert_eq!(m["kernel"]["faces"], json!(2), "{m}");
+        let area = m["area_mm2"].as_f64().unwrap();
+        assert!((area - c - 75.0 * std::f64::consts::PI - 50.0).abs() < 0.02, "C has {area} mm²");
+        for (end, want) in [("min", [90.0, -10.0, 0.0]), ("max", [110.0 + 4.0 / 9.0, 10.0, 15.0])] {
+            for (k, want) in want.into_iter().enumerate() {
+                let at = m["bbox"][end][k].as_f64().unwrap();
+                assert!((at - want).abs() < 1e-3, "C's box {end} {k}: {at} for {want}");
+            }
+        }
+        run(&mut s, "edit.undo", json!({}));
+        as_saved(&mut s, "the edit of C undone");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// Features saved on a matched face of a sheet, by the 0.74.0 release CLI, whose match gave that
+    /// face alone. In each design three 10 × 10 floors with an upright 10 × 10 face stitched on
+    /// (`A` on the side y = 0, `D` and `E` on x = 0, 40 mm apart along y) have their edge x = 10
+    /// matched to x = 15, the target facing up in one design and down in the other. Then the matched
+    /// face of `A` and `D` is offset by 2 mm (`Off A`, `Off D`) and one inner point of its net raised
+    /// by 1 mm (Edit Face), and that of `E` is split at x = 7. 0.74.0 used the face of `A` against its
+    /// surface for the target facing up, that of `D` for the one facing down: such a face comes back
+    /// from the sewing of an edited match with its net the other way round, on which Edit Face would
+    /// refuse the saved edit, or raise another point.
+    ///
+    /// The raised face is (x(v), y, N(y)·B(v)), its area ∫∫|Sᵤ × Sᵥ| = 151.507105 mm² (N the cubic
+    /// B-spline of the point over its knots 1/32 apart, B = 3v²(1 − v), x from the four points 15,
+    /// 14⅙, ⅚, 0; Gauss quadrature); an offset plane keeps its 150 mm², 2 mm to the side the target
+    /// faces. Opened and built from nothing, all is as saved. With each match asked to keep the
+    /// other faces, each sheet has its upright too, 100 mm² more, and every feature is where it was; Undo
+    /// goes back to the faces alone.
+    #[test]
+    fn features_on_a_matched_face_saved_by_0_74_0_stay_on_it() {
+        let raised = 151.507_105;
+        for (file, side) in [("match-then-features-target-up-0.74.0.sc", 2.0), ("match-then-features-target-down-0.74.0.sc", -2.0)] {
+            let mut s = opened(file);
+            let holds = |s: &mut Session, when: &str, upright: f64| {
+                assert_eq!(failing(s), Vec::<String>::new(), "{file} {when}");
+                let m = run(s, "inspect.measure", json!({}));
+                let of =
+                    |name: &str| m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == name)).unwrap_or_else(|| panic!("{name}: {m}"));
+                let areas = [("A", raised + upright), ("D", raised + upright), ("E", 150.0 + upright), ("Off A", 150.0), ("Off D", 150.0)];
+                for (name, want) in areas {
+                    let area = of(name)["area_mm2"].as_f64().expect("an area");
+                    println!("{file} {when}: {name} {area} mm²");
+                    assert!((area - want).abs() < 1e-4, "{file} {when}: {name} has {area} mm² for {want}");
+                }
+                for name in ["Off A", "Off D"] {
+                    for end in ["min", "max"] {
+                        let z = of(name)["bbox"][end][2].as_f64().expect("a height");
+                        assert!((z - side).abs() < 1e-6, "{file} {when}: {name} lies at z = {z}");
+                    }
+                }
+                for (name, y, at) in [("A", 5.0, 8.125), ("D", 45.0, 41.875)] {
+                    let r = run(s, "model.control_net", json!({"body": name, "face": [7, y, 0]}));
+                    let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+                    let up: Vec<[f64; 3]> = rows.into_iter().flatten().filter(|p| p[2].abs() > 1e-6).collect();
+                    let [p] = up.as_slice() else { panic!("{file} {when}: {name}'s raised points: {up:?}") };
+                    let off = p.iter().zip([5.0 / 6.0, at, 1.0]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                    assert!(off < 1e-9, "{file} {when}: {name}'s raised point is {p:?}");
+                }
+            };
+            holds(&mut s, "as opened", 0.0);
+            holds(&mut from_nothing(&s), "built from nothing", 0.0);
+            for name in ["Match A", "Match D", "Match E"] {
+                keep_others(&mut s, name);
+            }
+            holds(&mut s, "edited", 100.0);
+            // Each sheet faced up as it was stitched, so the target facing down turns its upright over
+            // with the rebuilt face, and the match says so: the upright of `E`, which faced +x (the
+            // 0.74.0 CLI offsets it that way before the match), is offset the other way then.
+            for name in ["Match A", "Match D", "Match E"] {
+                let said = keeps(&s, name).1;
+                assert_eq!(said.contains("were turned over with it"), side < 0.0, "{file} {name}: {said}");
+            }
+            run(&mut s, "surface.offset", json!({"faces": [[0, 85, 5]], "distance": 1, "body_name": "Off up"}));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let up = m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == "Off up")).unwrap_or_else(|| panic!("{m}"));
+            for end in ["min", "max"] {
+                let x = up["bbox"][end][0].as_f64().expect("a place");
+                assert!((x - 0.5 * side).abs() < 1e-6, "{file}: the upright's offset lies at x = {x}");
+            }
+            run(&mut s, "edit.undo", json!({}));
+            holds(&mut from_nothing(&s), "edited and built from nothing", 100.0);
+            for _ in 0..3 {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            holds(&mut s, "the edits undone", 0.0);
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The sheet of [`sheet_and_slope`] with its Ø6 hole filled by a disc, the two stitched in the
+    /// order `bodies`, and the coplanar sheet `Next` whose edge x = 25 a match picks. The body has
+    /// the first one's name and, as the stitch numbers them, the last one's face first: its area
+    /// is `first`.
+    fn filled_hole(s: &mut Session, bodies: [&str; 2], first: f64) {
+        sheet_and_slope(s, true);
+        run(s, "surface.patch", json!({"sketch": "H", "body_name": "Disc"}));
+        run(s, "surface.stitch", json!({"bodies": bodies, "allow_open": true}));
+        flat(s, "XY", "Next", [25.0, 0.0], [35.0, 20.0]);
+        assert_eq!(area_and_edges_of(s, bodies[0]).1, 5, "the disc is sewn into the hole");
+        let st = s.world_state().unwrap();
+        let sheet = &st.body(bodies[0]).unwrap().body;
+        let area = sheet.faces(sheet.size() * 1e-2).unwrap()[0].area;
+        assert!((area - first).abs() < 1.0, "the first face: {area} mm²");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// With no pick, a match rebuilds the body's first face: here the plate (400 − 9π mm²), whose
+    /// centroid (10, 10) lies in its hole, on the disc that fills it. The plate is rebuilt to x =
+    /// 25 and the disc stays in its hole: 25 × 20 = 500 mm² in two faces, 4 + 1 kernel edges, and
+    /// nothing to warn of.
+    #[test]
+    fn surface_match_without_a_pick_rebuilds_the_first_face_round_a_filled_hole() {
+        let mut s = Session::default();
+        filled_hole(&mut s, ["Disc", "A"], 400.0 - 9.0 * std::f64::consts::PI);
+        let r = run(&mut s, "surface.match", json!({"body": "Disc", "target": "Next", "edges": [[25, 10, 0]], "order": "g1"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let (area, edges) = area_and_edges_of(&mut s, "Disc");
+        assert!((area - 500.0).abs() < 1e-3, "area {area}");
+        assert_eq!(edges, 5);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// The same sheet stitched the other way round: the disc (9π mm²) is the first face, so it is
+    /// the one a match with no pick rebuilds, as 0.69.0 did, from its far side x = 7 to x = 25: over
+    /// the plate, which stays. The reply says the two cross.
+    #[test]
+    fn surface_match_says_a_rebuilt_disc_lies_over_the_plate_round_it() {
+        let mut s = Session::default();
+        filled_hole(&mut s, ["A", "Disc"], 9.0 * std::f64::consts::PI);
+        let r = run(&mut s, "surface.match", json!({"body": "A", "target": "Next", "edges": [[25, 10, 0]], "order": "g1"}));
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains("the rebuilt face crosses or ends on another face of the body")), "{r}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A match that closes the sheet leaves a surface body, no solid (Stitch makes one). A 10 mm box
+    /// of sheets whose lid stops at x = 8: its edge matched onto the plane sheet that starts at the
+    /// box's rim x = 10 makes the lid whole, sewn to the rim all round. Six faces of 100 mm², and a
+    /// cube's 12 edges, two of them in two pieces where the short lid's corners split the rim.
+    ///
+    /// All faces of the closed sheet face outwards, whichever way the target faces: up, down (its
+    /// sketch plane facing down), or down by Reverse Normal. An Offset of the lid by 2 mm so lies at
+    /// z = 12, and the warning says that the lid faces the other way than the target in the last two.
+    /// The lid alone (`keep_other_faces: false`) faces as the target does, turned over by Reverse
+    /// Normal too (#42459): down on the last two, where its Offset lies at z = 10 − 2 = 8.
+    #[test]
+    fn surface_match_that_closes_the_sheet_leaves_a_surface_body() {
+        for (target, down, alone) in [("up", false, 12.0), ("down", true, 8.0), ("reversed", true, 8.0)] {
+            closes_the_sheet(target, down, alone);
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// [`surface_match_that_closes_the_sheet_leaves_a_surface_body`] for one target, facing `down` or
+    /// not; an Offset of the lid alone lies at z = `alone`.
+    fn closes_the_sheet(target: &str, down: bool, alone: f64) {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Rim", "distance": 10, "body_name": "A"}));
+        flat(&mut s, "XY", "Floor", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Above"}));
+        flat(&mut s, "Above", "Lid", [0.0, 0.0], [8.0, 10.0]);
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "Floor", "Lid"], "allow_open": true}));
+        if target == "down" {
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 10], "x_dir": [-1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Tg sketch"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Tg sketch", "body_name": "Tg"}));
+        } else {
+            flat(&mut s, "Above", "Tg", [10.0, 0.0], [20.0, 10.0]);
+        }
+        if target == "reversed" {
+            run(&mut s, "surface.reverse_normal", json!({"body": "Tg"}));
+        }
+        let (area, edges) = area_and_edges(&mut s);
+        assert!((area - 580.0).abs() < 1e-6, "area {area}");
+        assert_eq!(edges, 15, "a cube's 12, two split at x = 8, and the lid's free one");
+        let to_rim = json!({"body": "A", "faces": [[4, 5, 10]], "target": "Tg", "edges": [[10, 5, 10]], "order": "g1"});
+        // Where the Offset of the lid by 2 mm lies.
+        let offset = |s: &mut Session| {
+            run(s, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 2, "body_name": "Off"}));
+            let m = run(s, "inspect.measure", json!({}));
+            let off = m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == "Off")).unwrap_or_else(|| panic!("{m}"));
+            let at = ["min", "max"].map(|end| off["bbox"][end][2].as_f64().expect("a height"));
+            assert!((at[1] - at[0]).abs() < 1e-6, "flat: {at:?}");
+            run(s, "edit.undo", json!({}));
+            at[0]
+        };
+        let mut lone = to_rim.clone();
+        lone["keep_other_faces"] = json!(false);
+        run(&mut s, "surface.match", lone);
+        let z = offset(&mut s);
+        assert!((z - alone).abs() < 1e-6, "target {target}: the lid alone, offset to z = {z}");
+        run(&mut s, "edit.undo", json!({}));
+
+        let r = run(&mut s, "surface.match", to_rim);
+        assert_eq!(r["warning"].as_str().is_some_and(|w| w.contains("faces the other way than the target")), down, "target {target}: {r}");
+        assert!(down || r["warning"].is_null(), "{r}");
+        let z = offset(&mut s);
+        assert!((z - 12.0).abs() < 1e-6, "target {target}: the lid of the closed sheet, offset to z = {z}");
+        let (area, edges) = area_and_edges(&mut s);
+        assert!((area - 600.0).abs() < 1e-6, "area {area}");
+        assert_eq!(edges, 14);
+        let st = s.world_state().unwrap();
+        let a = st.body("A").unwrap();
+        assert!(!a.body.is_surface(), "its shell closes");
+        assert!(a.is_closed_sheet() && !a.is_closed(), "yet it is a surface body");
+    }
+
+    /// What `s`'s failing features say.
+    #[cfg(feature = "solidcore")]
+    fn failing(s: &Session) -> Vec<String> {
+        s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect()
+    }
+
+    /// The `[i, j]` of the point nearest (25/18, 10, 0) in the control net of `body`'s one face:
+    /// the matched sheet's point second from the kept side x = 0, halfway along it. The net can
+    /// come back with u and v the other way round, so the index is read off its points.
+    #[cfg(feature = "solidcore")]
+    fn second_from_kept(s: &mut Session, body: &str) -> [usize; 2] {
+        let r = run(s, "model.control_net", json!({"body": body, "face": {"index": 0}}));
+        let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+        let away = |p: [f64; 3]| (p[0] - 25.0 / 18.0).abs() + (p[1] - 10.0).abs() + p[2].abs();
+        let points = rows.iter().enumerate().flat_map(|(i, row)| row.iter().enumerate().map(move |(j, p)| ([i, j], *p)));
+        points.min_by(|a, b| away(a.1).total_cmp(&away(b.1))).expect("a net").0
+    }
+
+    /// #42459: a match saved before `turned_side` keeps its side when it is edited.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_match_saved_without_the_turned_side_keeps_its_side_when_edited() {
+        let mut s = Session::default();
+        for (name, x, body) in [("S", [0, 20], "A"), ("T", [25, 35], "Tg")] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x[0], 0], "p1": [x[1], 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": name, "body_name": body}));
+        }
+        run(&mut s, "surface.reverse_normal", json!({"body": "Tg"}));
+        run(&mut s, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1", "name": "Matched"}));
+        let id = s.doc.features.iter().find(|f| f.name == "Matched").unwrap().id;
+        let side = |s: &Session| match &s.doc.feature(id).unwrap().kind {
+            FeatureKind::SurfaceMatch { turned_side, .. } => *turned_side,
+            other => panic!("{other:?}"),
+        };
+        assert!(side(&s));
+        let mut old = (*s.doc).clone();
+        if let FeatureKind::SurfaceMatch { turned_side, .. } = &mut old.feature_mut(id).unwrap().kind {
+            *turned_side = false;
+        }
+        let mut s = Session::new(old);
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "Matched", "command": "surface.match", "params": {"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g2"}}),
+        );
+        assert!(!side(&s));
+    }
+
+    /// The message's way on for a sheet of one trimmed face.
+    #[cfg(feature = "solidcore")]
+    const WAY_ON: &str = "use Untrim on it with Restore outer boundary, edit the new body that makes, then cut that body again (trimmed)";
+
+    /// `match-kept-corner-bite-edited-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI:
+    /// the design of [`surface_match_keeps_a_corner_cut_at_the_kept_side`], matched, then one
+    /// inner point of the matched face moved up 0.7 mm by Edit Face. 0.72.0 lost the bite, so the
+    /// face was whole. It opens as saved: 450 mm² and what the raised point adds, 450.773 mm², 4
+    /// edges. Rebuilt now, the match keeps the bite, so the face is trimmed (and turned over), and
+    /// Edit Face says that and the way on, not to edit the face again, which is refused.
+    ///
+    /// The way on is then taken after Undo, which shows the match with its bite (484 mm²):
+    /// - Untrim gives the whole 25 × 20 plane, 500 mm².
+    /// - The same move there raises the face by 0.7·(4/9)·(2/3) = 5.6/27 mm at most: the point's
+    ///   weight is the cubic Bernstein peak 4/9 across and the uniform cubic B-spline peak 2/3
+    ///   along.
+    /// - The point's four spans along are 1/32 each, so it moves only y from 8.75 to 11.25, clear
+    ///   of the bite (y < 4): the bite cut again takes 16 mm² off, within 1e-3 (two 4 mm lines,
+    ///   each within the cut's tolerance), and leaves the 6 edges the match has.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_edit_on_a_matched_face_saved_by_0_72_0_names_a_way_on_that_works() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/match-kept-corner-bite-edited-0.72.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let (saved, edges) = area_and_edges(&mut s);
+        assert!((saved - 450.773_278_586).abs() < 1e-6, "shown as 0.72.0 saved it at first: {saved}");
+        assert_eq!(edges, 4);
+        let said = s.settle_recheck(true).join(" ");
+        println!("#34302 edited fixture: {said}");
+        assert!(said.contains("it is now trimmed") && said.contains(WAY_ON), "{said}");
+        assert!(!said.contains("it was reversed") && !said.contains("edit the face again"), "{said}");
+        let (kept, _) = area_and_edges(&mut s);
+        assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept} vs {saved}");
+
+        run(&mut s, "edit.undo", json!({}));
+        let (matched, edges) = area_and_edges(&mut s);
+        assert!((matched - 484.0).abs() < 1e-3, "rebuilt with the bite: {matched}");
+        assert_eq!(edges, 6);
+        assert!(failing(&s).iter().any(|e| e.contains(WAY_ON)), "{:?}", failing(&s));
+        // Editing the trimmed face again is refused, as the message has it.
+        let again = json!({"body": "A", "face": [15, 10, 0], "moves": [{"at": second_from_kept(&mut s, "A"), "by": [0, 0, 0.7]}]});
+        let refused = s.execute("surface.edit_face", &again).expect_err("a trimmed face").to_string();
+        assert!(refused.contains("(trimmed)"), "{refused}");
+
+        // The way on: Untrim, edit, cut.
+        run(&mut s, "surface.untrim", json!({"face": {"body": "A", "point": [15, 10, 0]}, "outer": true, "body_name": "Whole"}));
+        let at = second_from_kept(&mut s, "Whole");
+        let whole = |s: &mut Session| {
+            let m = run(s, "inspect.measure", json!({}));
+            let b = m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == "Whole")).cloned().expect("body Whole");
+            let num = |v: &Value| v.as_f64().unwrap_or_else(|| panic!("{b}"));
+            (num(&b["area_mm2"]), num(&b["bbox"]["max"][2]), b["kernel"]["edges"].as_u64().expect("an edge count"))
+        };
+        let (flat, _, edges) = whole(&mut s);
+        assert!((flat - 500.0).abs() < 1e-3, "untrimmed: {flat}");
+        assert_eq!(edges, 4);
+        run(&mut s, "surface.edit_face", json!({"body": "Whole", "face": [15, 10, 0], "moves": [{"at": at, "by": [0, 0, 0.7]}]}));
+        let (edited, top, _) = whole(&mut s);
+        assert!((top - 5.6 / 27.0).abs() < 1e-6, "the point's rise on the surface: {top}");
+        run(&mut s, "surface.trim", json!({"body": "Whole", "curves": {"sketch": "N"}, "keep": [15, 10, 0]}));
+        let (cut, top, edges) = whole(&mut s);
+        println!("#34302 way on: whole {flat} mm², edited {edited} mm², cut {cut} mm², {edges} edges, {top} mm high");
+        assert!((edited - 16.0 - cut).abs() < 1e-3, "the bite cut again: {edited} then {cut}");
+        assert!((top - 5.6 / 27.0).abs() < 1e-6, "the edit is still there: {top}");
+        assert_eq!(edges, 6);
+    }
+
+    /// What an Edit Face says of a face changed before it fits the change. The uncut sheet of
+    /// [`corner_bite`], matched to the flat edge x = 25 (stitched to its neighbour when `sewn`),
+    /// one inner point of it moved up by Edit Face, then a feature put in the timeline before the
+    /// edit:
+    /// - Reverse Normal alone: reversed, and the face takes an edit made again.
+    /// - Trim of the corner, which turns the sheet's one face over as well: trimmed, with the way
+    ///   on, where 0.72.0 said reversed and to edit it again, which is refused.
+    /// - Trim of the corner of the stitched body: trimmed, without that way, since a face copied
+    ///   out of the body and cut again would not be the body edited.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_edit_face_says_what_an_earlier_feature_did_to_its_face() {
+        let broken_by = |sewn: bool, feature: &str, params: Value| {
+            let mut s = Session::default();
+            for (name, x, body) in [("S", [0, 20], "A"), ("T", [25, 35], "Tg")] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x[0], 0], "p1": [x[1], 20]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": name, "body_name": body}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "N"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, -1], "p1": [4, 4]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1", "name": "Before"}));
+            let at = second_from_kept(&mut s, "A");
+            let mut moves = json!([{"at": at, "by": [0, 0, 0.7]}]);
+            let mut before = "Before";
+            if sewn {
+                run(&mut s, "surface.stitch", json!({"bodies": ["A", "Tg"], "name": "Sewn"}));
+                before = "Sewn";
+                let r = run(&mut s, "model.control_net", json!({"body": "A", "face": [15, 10, 0]}));
+                // The stitched face's net can be the other way round.
+                if r["count"]["u"].as_u64().is_some_and(|n| at[0] as u64 >= n) {
+                    moves = json!([{"at": [at[1], at[0]], "by": [0, 0, 0.7]}]);
+                }
+            }
+            run(&mut s, "surface.edit_face", json!({"body": "A", "face": [15, 10, 0], "moves": moves}));
+            assert_eq!(failing(&s), Vec::<String>::new());
+            run(&mut s, feature, params);
+            run(&mut s, "timeline.reorder", json!({"feature": "Earlier", "after": before, "allow_errors": true}));
+            let said = failing(&s);
+            println!("sewn {sewn}, {feature}: {said:?}");
+            assert_eq!(said.len(), 1, "{said:?}");
+            (s, said.concat())
+        };
+        let reverse = json!({"body": "A", "name": "Earlier"});
+        let trim = json!({"body": "A", "curves": {"sketch": "N"}, "keep": [15, 10, 0], "name": "Earlier"});
+
+        let (mut s, said) = broken_by(false, "surface.reverse_normal", reverse);
+        assert!(said.contains("it was reversed") && said.ends_with("edit the face again") && !said.contains("Untrim"), "{said}");
+        let at = second_from_kept(&mut s, "A");
+        run(&mut s, "surface.edit_face", json!({"body": "A", "face": [15, 10, 0], "moves": [{"at": at, "by": [0, 0, 0.7]}]}));
+
+        let (_, said) = broken_by(false, "surface.trim", trim.clone());
+        assert!(said.contains("it is now trimmed") && said.ends_with(WAY_ON) && !said.contains("reversed"), "{said}");
+
+        let (_, said) = broken_by(true, "surface.trim", trim);
+        assert!(said.contains("it is now trimmed") && said.ends_with("(trimmed)"), "{said}");
+        assert!(!said.contains("Untrim") && !said.contains("reversed"), "{said}");
     }
 }
