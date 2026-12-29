@@ -127,13 +127,10 @@ pub(super) fn eval(
                             solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed, &|off| {
                                 profiles_named(ss, &drawn, &regions, off)
                             })?;
-                        // Each piece is what the slab between the face's offsets kept of a
-                        // prism: its faces from the slab (operand 1) are its floor.
-                        let floors: Option<Vec<Vec<bool>>> = if *deboss {
-                            pieces.iter().map(|p| tool_faces(p, |o| matches!(o, FaceOrigin::Face { operand: 1, .. }))).collect()
-                        } else {
-                            None
-                        };
+                        // A piece's faces from the slab between the face's offsets are its floor, and
+                        // the one that lies just outside the picked face.
+                        let (pieces, floors): (Vec<Body>, Vec<_>) = pieces.into_iter().map(|p| (p.body, p.from_slab)).unzip();
+                        let floors: Option<Vec<Vec<bool>>> = if *deboss { floors.into_iter().collect() } else { None };
                         let (cut, floors) = apply_emboss_pieces(mb.traced(), pieces, signed, floors)?;
                         if floors.is_some_and(|floors| floor_left(&[cut.lineage.as_ref()], &floors) == Some(false)) {
                             append_warning(warning, deboss_through_note(&mb.name, d));
@@ -1576,7 +1573,12 @@ fn rib_tool(
                     // body's face that makes it, too near for the join to tell the two apart. It
                     // goes a little into the material instead, on the side of the shorter run, where
                     // that is solid across the whole thickness for as far as the longer run goes.
-                    let (short, long, end) = if h_lo < h_hi { (h_lo, h_hi, q0) } else { (h_hi, h_lo, *q) };
+                    // Where it is not (the longer run goes down a hole in that face), the step stays,
+                    // unless the rib was refused with it there: then it goes the other way, off the
+                    // hole's edge, and the shorter run a little deeper, so that it still ends in the
+                    // face and not in a notch before it (#43908).
+                    let (short, long, end, other) = if h_lo < h_hi { (h_lo, h_hi, q0, *q) } else { (h_hi, h_lo, *q, q0) };
+                    let mut deeper = 0.0;
                     let room = at.dist(end);
                     if room > tol {
                         let into = at.lerp(end, (t * 0.05 / room).min(0.5));
@@ -1586,10 +1588,14 @@ fn rib_tool(
                         }
                         if solid {
                             at = into;
+                        } else if rib_step_off_the_edge() && at.dist(other) > tol {
+                            at = at.lerp(other, (t * 0.003 / at.dist(other)).min(0.5));
+                            deeper = (t * 0.01).min(0.5 * (long - short));
                         }
                     }
-                    wall.push((at, h_lo));
-                    wall.push((at, h_hi));
+                    let (d_lo, d_hi) = if h_lo < h_hi { (deeper, 0.0) } else { (0.0, deeper) };
+                    wall.push((at, h_lo + d_lo));
+                    wall.push((at, h_hi + d_hi));
                 }
             }
             wall.push((*q, h));
@@ -2470,6 +2476,22 @@ fn convert_to_sheet(
     };
     for note in &conversion.notes {
         append_warning(warning, note.clone());
+    }
+    // Converting reads no thickness of the body's own: a solid plate that gets another one says
+    // so, as Recognize does (#42603). A body that is no plate of one thickness says nothing.
+    let measured = match faces {
+        crate::SheetFaces::Picked(points) => Some((points.first().copied(), &[][..])),
+        crate::SheetFaces::AllBut(skip) => Some((None, skip)),
+        crate::SheetFaces::Sheet { .. } => None,
+    };
+    if keep_body.is_some()
+        && !mb.is_surface()
+        && let Some((face, skip)) = measured
+        && let Ok(own) = crate::measure_sheet_body(&mb, face, skip, &to_world).map(|m| m.thickness)
+        // As close as Recognize takes two thicknesses for one.
+        && (own - sheet.thickness).abs() > 1e-6 * mb.body.size().max(1.0)
+    {
+        append_warning(warning, format!("the body is {own:.3} mm thick: the sheet is the rule's {:.3} mm", sheet.thickness));
     }
     // A rule gap wider than the body's flanges stand apart at a corner cuts them back: say where,
     // and by how much.
