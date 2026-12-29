@@ -512,6 +512,9 @@ pub struct Assembly<'t> {
     pub(crate) carried: Vec<(u64, f64)>,
     /// Edges the file gives no curve, their curve traced where their two faces' surfaces meet.
     pub(crate) curves_rebuilt: usize,
+    /// Edges (each its EDGE_CURVE) the file writes as the chord of the arc their two faces meet in,
+    /// read as that arc.
+    pub(crate) chords_rounded: Vec<u64>,
     /// Inner loops written running the way the outer loop runs, run the other way.
     pub(crate) inner_loops_turned: usize,
     /// Loops that touched another loop of their face at one vertex, made one loop with it
@@ -564,7 +567,7 @@ pub struct Assembly<'t> {
     pub(crate) beside: Option<&'t dyn crate::topology::Beside>,
     /// The faces' pcurves made ahead ([`ahead`]).
     ahead: ahead::Ahead,
-    /// Whether a cone face within the file's tolerance of its cylinder is simplified to that
+    /// Whether a cone face within a rounding of its cylinder is simplified to that
     /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
     /// ([`Assembly::cones_as_stored`]).
     pub(crate) cone_simplification: bool,
@@ -588,6 +591,7 @@ impl<'t> Assembly<'t> {
             straight_splines_between_vertices: 0,
             carried: Vec::new(),
             curves_rebuilt: 0,
+            chords_rounded: Vec::new(),
             inner_loops_turned: 0,
             loops_joined: 0,
             loops_left_touching: Vec::new(),
@@ -619,7 +623,7 @@ impl<'t> Assembly<'t> {
         self
     }
 
-    /// This assembly, keeping a cone face that is within the tolerance of its cylinder as the
+    /// This assembly, keeping a cone face that is within a rounding of its cylinder as the
     /// cone it is stored as, instead of simplifying it to that cylinder: for a reader of
     /// records, whose stored surfaces read back as stored (#33823). A cone that is nearly a
     /// plane is still read as that plane.
@@ -1667,6 +1671,7 @@ impl<'t> Assembly<'t> {
         if self.curves_rebuilt > 0 {
             notes.push(format!("{} edges with no curve rebuilt from their faces' intersection", self.curves_rebuilt));
         }
+        notes.extend(crate::topology::chords_note(&self.chords_rounded));
         if self.lines_between_vertices > 0 {
             notes.push(format!("{} line edges whose vertices lie off their LINE read as the segment between them", self.lines_between_vertices));
         }

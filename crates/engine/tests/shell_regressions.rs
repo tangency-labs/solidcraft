@@ -1562,6 +1562,38 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
     }
 }
 
+/// The hole splits the top. Opening its larger piece leaves the smaller piece solid
+/// where the enlarged bore (radius 6) meets the inset bar (radius 18).
+#[test]
+fn shell_keeps_the_wall_of_a_cross_hole_at_the_open_rim() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 30, "axis": "Z", "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-40, 12, 28], "radius": 4, "height": 80, "axis": "X", "operation": "cut", "targets": ["A"]}));
+    run(&mut s, "solid.shell", json!({"thickness": 2, "direction": "inside", "faces": [[0, -18.6, 30]]}));
+    sound(&s);
+    let m = s.execute("inspect.measure", &json!({})).unwrap();
+    let got = m["total"]["volume_mm3"].as_f64().unwrap();
+    // Integrating the two circular segments on either side of the hole, as in
+    // solidcore-ops' test of the same name, gives the cut bar less its cavity.
+    let want = 36_422.812_973 - 26_479.609_337;
+    assert!((got - want).abs() < 0.01, "shell volume {got}, want {want}");
+}
+
+/// The bore touches the top along y = 3. Only the picked side opens.
+/// Volumes from the circular segments in the corresponding solidcore-ops test.
+#[test]
+fn shell_opens_the_picked_piece_when_the_cross_hole_touches_the_end() {
+    for (y, want) in [(12, 11_819.852_144), (-6, 11_412.585_446)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 30, "axis": "Z", "operation": "new", "body_name": "A"}));
+        run(&mut s, "solid.cylinder", json!({"base": [-40, 3, 25], "radius": 5, "height": 80, "axis": "X", "operation": "cut", "targets": ["A"]}));
+        run(&mut s, "solid.shell", json!({"thickness": 2, "direction": "inside", "faces": [[0, y, 30]]}));
+        sound(&s);
+        let got = volume(&s);
+        assert!((got - want).abs() < 0.01, "pick y = {y}: shell volume {got}, want {want}");
+    }
+}
+
 /// #41917: the hole at y = 12 cuts the bar's top edge, and moved in by the wall it touches the
 /// inset of the bar's side. The shell had no wall round it, and said nothing, whether or not a
 /// second hole lay below the top. The volume is integrated level by level from the sizes, as in
