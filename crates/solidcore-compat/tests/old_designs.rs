@@ -45,7 +45,7 @@ const CACHED: [Cached; 9] = [
     // A pocket with rounded corners: rational spline edges.
     cached!("cache_pocket_corner_rounds_0_64_0_3", 102_871.552_339_868, 24_763.429_083_096, 16),
     // A large trimmed patch.
-    cached!("cache_large_patch_trimmed_0_64_0_2", 0.0, 314_159_266.615_548_909, 1),
+    cached!("cache_large_patch_trimmed_0_64_0_2", 0.0, 314_159_266.615_548_9, 1),
     // A surface blend's sheet.
     cached!("cache_surface_blend_moved_part_0_62_0_2", 0.0, 100.0, 1),
     // The two ends (radius 3) of a tube whose wall 0.69.0 could not read, one open shell in two
