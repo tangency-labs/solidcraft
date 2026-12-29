@@ -2321,7 +2321,7 @@ pub(crate) fn share_box_drag(ctx: &egui::Context) {
     if !shown_last {
         ctx.data_mut(|d| {
             d.insert_temp(box_dropped_id(), None::<Pos2>);
-            d.remove::<BoxWidth>(box_dropped_id().with("width"));
+            d.remove::<f32>(box_dropped_id().with("width"));
         });
     }
 }
@@ -2334,7 +2334,7 @@ fn own_box_drag(ctx: &egui::Context, opened: u64) {
         ctx.data_mut(|d| {
             d.insert_temp(owner, opened);
             d.insert_temp(box_dropped_id(), None::<Pos2>);
-            d.remove::<BoxWidth>(box_dropped_id().with("width"));
+            d.remove::<f32>(box_dropped_id().with("width"));
         });
     }
 }
@@ -2524,23 +2524,16 @@ fn box_grip(ui: &mut egui::Ui, area: egui::Id, view: egui::Rect) {
     }
 }
 
-/// Keep room for the label, optional note and frame when the view gets narrower.
-#[derive(Clone, Copy)]
-struct BoxWidth {
-    field: f32,
-    extra: f32,
-}
-
-/// Only the right margin resizes. The label and the rest of the frame still move the box.
+/// Only the outer edge resizes, leaving the inset frame to [`box_grip`].
 fn resize_box(ui: &mut egui::Ui, rect: egui::Rect, field: egui::Rect, view: egui::Rect, label: &str) {
     let t = Tokens::get();
     let id = box_dropped_id().with("width");
-    let (_, edge) = rect.split_left_right_at_x(rect.right() - t.space_6);
+    let (_, edge) = rect.split_left_right_at_x(rect.right() - t.space_2);
     let grip = crate::motion::primary_only(crate::ui_kit::panel_host_sash(
         ui,
         id,
         edge,
-        edge.shrink2(vec2(t.space_2, t.space_6)),
+        edge.shrink2(vec2(0.0, t.space_6)),
         solidcraft_ui_text::tr_label(label),
         crate::ui_kit::SashAxis::Vertical,
         field.width(),
@@ -2560,7 +2553,7 @@ fn resize_box(ui: &mut egui::Ui, rect: egui::Rect, field: egui::Rect, view: egui
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         let extra = rect.width() - field.width();
         let width = (p.x + offset).min(view.width() - extra).max(0.0);
-        ui.data_mut(|d| d.insert_temp(id, BoxWidth { field: width, extra }));
+        ui.data_mut(|d| d.insert_temp(id, width));
         ui.ctx().request_repaint();
     }
 }
@@ -2604,7 +2597,7 @@ fn value_box_full(
         ui.ctx().data_mut(|d| d.insert_temp(box_dropped_id().with("shown"), frame));
     }
     let view = place.view.unwrap_or_else(|| ui.clip_rect());
-    let resized = main.then(|| ui.data(|d| d.get_temp::<BoxWidth>(box_dropped_id().with("width")))).flatten();
+    let resized = main.then(|| ui.data(|d| d.get_temp::<f32>(box_dropped_id().with("width")))).flatten();
     let pinned = main.then(|| dropped(ui.ctx())).flatten().map(|p| {
         let size = box_size(ui, area, label, note);
         let mut at = p.clamp(view.min, (view.max - size).max(view.min));
@@ -2652,13 +2645,18 @@ fn value_box_full(
                 }
                 let caption =
                     egui::RichText::new(solidcraft_ui_text::tr_label(label)).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_caption);
-                if main {
+                let caption = if main {
                     // Its label drags the box rather than selecting its text.
-                    ui.add(egui::Label::new(caption).selectable(false));
+                    ui.add(egui::Label::new(caption).selectable(false))
                 } else {
-                    ui.label(caption);
-                }
-                let min_width = resized.map_or(0.0, |w| w.field.min(view.width() - w.extra));
+                    ui.label(caption)
+                };
+                let min_width = resized.map_or(0.0, |width| {
+                    // The same box can switch from Distance to Taper Angle or gain a step note.
+                    let gap = ui.spacing().item_spacing.x;
+                    let extra = frame.total_margin().sum().x + caption.rect.width() + gap + note.map_or(0.0, |text| caption_width(ui, text) + gap);
+                    width.min(view.width() - extra)
+                });
                 let r = crate::ui_kit::canvas_value_field_with_min_width(ui, id, value, keep_tab, hint, min_width);
                 crate::params_dialog::complete(ui, &r, value);
                 if select_all {
@@ -2863,6 +2861,11 @@ fn rect_at(at: Pos2, pivot: egui::Align2, size: egui::Vec2) -> egui::Rect {
     egui::Rect::from_min_size(at - egui::vec2(offset.x, offset.y), size)
 }
 
+fn caption_width(ui: &egui::Ui, text: &str) -> f32 {
+    let t = Tokens::get();
+    ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(t.font_caption), t.text_dim).size().x
+}
+
 /// The size of a value box: the one it had last frame, or measured from the fonts when it is
 /// new (its label, its field, and the margin the popup frame puts around them).
 pub(crate) fn box_size(ui: &egui::Ui, area: egui::Id, label: &str, note: Option<&str>) -> egui::Vec2 {
@@ -2874,11 +2877,10 @@ pub(crate) fn box_size(ui: &egui::Ui, area: egui::Id, label: &str, note: Option<
     }
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_caption);
-    let width = |text: String| ui.painter().layout_no_wrap(text, font.clone(), t.text_dim).size().x;
-    let mut w = width(solidcraft_ui_text::tr_label(label).to_string()) + t.space_24 * 3.0;
+    let mut w = caption_width(ui, solidcraft_ui_text::tr_label(label)) + t.space_24 * 3.0;
     let mut parts = 1;
     if let Some(note) = note {
-        w += width(note.to_string());
+        w += caption_width(ui, note);
         parts += 1;
     }
     // The gap between the row's parts, and the popup frame's margin around them.
@@ -5849,10 +5851,11 @@ mod tests {
         let id = egui::Id::unique("sc_canvas_value");
         let width = |h: &crate::scenario::Harness| h.ctx.read_response(id).unwrap().rect.width();
         let initial = width(&h);
-        let label = main_box(&h).left_center() + vec2(20.0, 0.0);
-        h.step(&serde_json::json!({"drag": [[label.x, label.y], [420, 260]], "steps": 8})).unwrap();
+        let frame = main_box(&h).right_center() - vec2(4.0, 0.0);
+        h.step(&serde_json::json!({"drag": [[frame.x, frame.y], [680, 260]], "steps": 8})).unwrap();
         h.frames(6);
-        let from = main_box(&h).right_center() - vec2(3.0, 0.0);
+        assert!((main_box(&h).right() - 684.0).abs() < 2.0, "the inset frame still moves the box");
+        let from = main_box(&h).right_center() - vec2(1.0, 0.0);
         h.step(&serde_json::json!({"drag": [[from.x, from.y], [from.x + 140.0, from.y]], "steps": 8})).unwrap();
         h.frames(6);
         assert!((width(&h) - initial - 140.0).abs() < 2.0, "the field itself grows with the drag");
