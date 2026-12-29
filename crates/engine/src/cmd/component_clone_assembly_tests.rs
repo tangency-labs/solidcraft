@@ -10,6 +10,27 @@ fn at(occurrence: u64) -> JointOrigin {
 }
 
 #[test]
+fn copied_flat_chamfer_seat_keeps_the_wall_end_and_walk() {
+    let source = JointOrigin::new(
+        1,
+        Snap::CircleCenter {
+            pick: Vec3::new(23.3, 15.0, 18.0),
+            face: Some("F10:bore:side:0".into()),
+            end: Some("F1:top".into()),
+            past_chamfer: true,
+            x: None,
+        },
+    );
+    let copied = origin(&source, &BTreeMap::from([(1, 101)]), &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new(), &Document::default()).unwrap();
+    assert_eq!(copied.occurrence, 101);
+    assert!(matches!(
+        copied.snap,
+        Snap::CircleCenter { face: Some(face), end: Some(end), past_chamfer: true, .. }
+            if face == "F110:bore:side:0" && end == "F11:top"
+    ));
+}
+
+#[test]
 fn secondary_construction_axis_clone_remaps_the_feature_identity() {
     let source = JointOrigin::new(
         1,
@@ -84,7 +105,10 @@ fn documents() -> (Document, Document) {
         },
         NamedOrigin {
             name: "Foreign geometry".into(),
-            origin: JointOrigin::new(1, Snap::CircleCenter { pick: Vec3::ZERO, face: Some("F99:end".into()), end: None, x: None }),
+            origin: JointOrigin::new(
+                1,
+                Snap::CircleCenter { pick: Vec3::ZERO, face: Some("F99:end".into()), end: None, past_chamfer: false, x: None },
+            ),
             export_frame: false,
         },
         NamedOrigin { name: "Outside".into(), origin: at(9), export_frame: false },
@@ -234,7 +258,10 @@ fn secondary_alignment_feedback_copy_remaps_construction_and_sketch_author_featu
 fn copied_gears_take_their_picked_faces_along() {
     let (mut source, _) = documents();
     let circle = |face: &str| {
-        Size::Circle(JointOrigin::new(1, Snap::CircleCenter { pick: Vec3::X, face: Some(face.into()), end: Some("F1:top".into()), x: None }))
+        Size::Circle(JointOrigin::new(
+            1,
+            Snap::CircleCenter { pick: Vec3::X, face: Some(face.into()), end: Some("F1:top".into()), past_chamfer: false, x: None },
+        ))
     };
     let gear = |ra| Coupling::Gear { ra, rb: Size::Length(5.0), internal: false, reverse: false };
     source.assembly.links = vec![

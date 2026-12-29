@@ -30,6 +30,7 @@ impl<'de> Deserialize<'de> for JointOriginParam {
         match Value::deserialize(d)? {
             v @ (Value::String(_) | Value::Object(_)) => {
                 check_secondary_axis_request(&v).map_err(D::Error::custom)?;
+                check_past_chamfer(&v).map_err(D::Error::custom)?;
                 Ok(JointOriginParam(v))
             }
             _ => Err(D::Error::custom("must be a joint origin's name or an object")),
@@ -45,10 +46,10 @@ impl JsonSchema for JointOriginParam {
         let faces = generator.subschema_for::<[WorldPoint; 2]>();
         let snap = generator.subschema_for::<Option<BetweenFacesSnap>>();
         json_schema!({
-            "description": "A joint origin, as joint.create takes a side: a joint origin's name, or an object with occurrence and face, circle, edge or point (world coordinates, or a face's name), with path?, z?, x?, end?, on?, corner?, with `faces` (two world points on one occurrence, plus optional `snap` projected onto their midplane), or with a frame {origin, z, x?}.",
+            "description": "A joint origin, as joint.create takes a side: a joint origin's name, or an object with occurrence and face, circle, edge or point (world coordinates, or a face's name), with path?, z?, x?, end?, past_chamfer?, on?, corner?, with `faces` (two world points on one occurrence, plus optional `snap` projected onto their midplane), or with a frame {origin, z, x?}.",
             "anyOf": [
                 {"type": "string", "minLength": 1},
-                {"type": "object", "allOf": [secondary_axis_origin_schema(), between_faces_origin_schema()], "properties": {"faces": faces, "snap": snap}}
+                {"type": "object", "allOf": [secondary_axis_origin_schema(), between_faces_origin_schema()], "properties": {"faces": faces, "snap": snap, "past_chamfer": {"type": "boolean", "default": false}}}
             ]
         })
     }
@@ -620,6 +621,7 @@ impl JointOriginArg {
         if let Some(m) = v.as_object() {
             check_slot_faces(m)?;
         }
+        check_past_chamfer(v)?;
         if v.is_string() {
             return Ok(JointOriginArg(v.clone()));
         }
@@ -690,6 +692,7 @@ impl JsonSchema for JointOriginArg {
                         "z": {"description": "The frame's z axis, a direction [x, y, z], where it is not the face's normal. Null is omitted.", "anyOf": [point, {"type": "null"}]},
                         "x": {"description": "The frame's turn about z: a direction [x, y, z], a face's name or {face: [x, y, z]}. Null is omitted.", "anyOf": [point, {"type": "string"}, {"type": "object"}, {"type": "null"}]},
                         "end": {"description": "A circle's end: the name of the face across its rim there.", "type": "string"},
+                        "past_chamfer": {"description": "For a circle on a hole's cylindrical wall: reach the flat end over widening internal cones. Default false.", "type": "boolean", "default": false},
                         "on": at("An edge origin: a point on the face to use."),
                         "corner": at("An edge origin: a point near one end of the edge, for the corner there."),
                         "body": {"description": "The body the origin is on, by its name as model.bodies lists it: the origin goes on that body's placement, even where another part is as near the point (a copy's name says which copy; the body's own name, its placement nearest the point). With occurrence or path: a body of that placement. Also the body a face name is on.", "type": "string"}
@@ -1495,6 +1498,7 @@ impl JsonSchema for SnapShape {
                 "sketch": {"type": "integer", "minimum": 0},
                 "x": {"description": "A direction [x, y, z], or {face, pick?}: a face the turn is taken from."},
                 "face": {"type": "string"}, "end": {"type": "string"}, "edge": {"type": "string"}, "corner": {"type": "string"},
+                "past_chamfer": {"description": "Reach the flat end over widening internal cones from the cylindrical wall.", "type": "boolean", "default": false},
                 "axis": {"type": "object"}
             },
             "required": ["type"]
@@ -2859,6 +2863,10 @@ pub struct MakeJointOriginParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub end: Option<Value>,
+    /// With `circle` on a hole's cylindrical wall: reach the flat end over widening internal
+    /// cones. Default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub past_chamfer: Option<bool>,
     /// The body the origin is on, by its name as `model.bodies` lists it: the origin goes on that
     /// body's placement, even where another part is as near the point (a copy's name says which
     /// copy; the body's own name, its placement nearest the point). With `occurrence` or `path`:
@@ -2938,6 +2946,13 @@ fn origin_z(m: &Map<String, Value>) -> Result<bool, String> {
     }
 }
 
+fn check_past_chamfer(v: &Value) -> Result<(), String> {
+    if v.get("past_chamfer").is_some_and(|value| !value.is_boolean()) {
+        return Err("`past_chamfer` must be true or false".into());
+    }
+    Ok(())
+}
+
 /// `end`, as `settle` reads it: the name of a face, and only for a round origin. (`null` is not
 /// left out: it is not a name.)
 fn origin_end(m: &Map<String, Value>, round: bool) -> Result<(), String> {
@@ -2985,6 +3000,9 @@ impl MakeJointOriginParams {
     /// The keys `origin_param` reads, in the cases it reads them, in the order it reads them.
     fn check(m: &Map<String, Value>) -> Result<(), String> {
         check_slot_faces(m)?;
+        if m.get("past_chamfer").is_some_and(|value| !value.is_boolean()) {
+            return Err("`past_chamfer` must be true or false".into());
+        }
         if !matches!(m.get("export_frame"), None | Some(Value::Null | Value::Bool(_))) {
             return Err("`export_frame` must be true or false".into());
         }
@@ -3111,6 +3129,7 @@ impl<'de> Deserialize<'de> for MakeJointOriginParams {
             z: raw("z"),
             x: raw("x"),
             end: raw("end"),
+            past_chamfer: m.get("past_chamfer").and_then(Value::as_bool),
             body: m.get("body").and_then(Value::as_str).map(str::to_string),
         })
     }
