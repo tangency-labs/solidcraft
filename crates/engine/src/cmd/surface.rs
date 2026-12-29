@@ -16456,6 +16456,36 @@ mod tests {
     }
 
     #[test]
+    fn trim_cuts_where_an_s_bend_of_two_trimmed_arcs_is_level() {
+        let strip = |s: &mut Session, name: &str, command: &str, params: Value| {
+            run(s, "sketch.create", json!({"name": name, "plane": partition_frame([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], false)}));
+            run(s, command, params);
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.extrude", json!({"sketch": name, "curves": ["q0"], "distance": -10, "body_name": name}));
+        };
+        // The arcs meet level at x=0, one above the sheet and one below it: the tool crosses
+        // there. The wall from (-5, 5) to (-30, -5) crosses at x=-17.5. Ten wide, that keeps
+        // 10*10=100 left of the bend, or 17.5*10=175 between the wall and the bend.
+        for (left, wall, keep, want) in [(-10, false, [-5, 5, 0], 100.0), (-30, true, [-9, 5, 0], 175.0)] {
+            let mut s = Session::default();
+            strip(&mut s, "Sheet", "sketch.line", json!({"points": [[left, 0], [10, 0]], "ids": ["q0"], "infer": false}));
+            strip(&mut s, "A", "sketch.arc.three_point", json!({"start": [-5, 5], "through": [0, 0], "end": [5, 5], "id": "q0"}));
+            strip(&mut s, "B", "sketch.arc.three_point", json!({"start": [-5, -5], "through": [0, 0], "end": [5, -5], "id": "q0"}));
+            for (body, pick) in [("A", [-4, 5, 2]), ("B", [4, 5, -2])] {
+                run(&mut s, "surface.trim", json!({"body": body, "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}, "keep": pick}));
+            }
+            let mut bodies = vec!["A", "B"];
+            if wall {
+                strip(&mut s, "Wall", "sketch.line", json!({"points": [[-5, 5], [-30, -5]], "ids": ["q0"], "infer": false}));
+                bodies.push("Wall");
+            }
+            run(&mut s, "surface.stitch", json!({"bodies": bodies, "allow_open": true}));
+            run(&mut s, "surface.trim", json!({"body": "Sheet", "tool": {"body": "A"}, "keep": keep}));
+            assert!((area(&s, "Sheet") - want).abs() < want * 1e-6, "{}", area(&s, "Sheet"));
+        }
+    }
+
+    #[test]
     fn trim_keeps_odd_order_crossings_and_removes_only_the_touch_in_a_mixed_cut() {
         for turned in [false, true] {
             for (heights, want) in [

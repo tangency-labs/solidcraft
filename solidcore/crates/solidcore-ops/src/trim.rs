@@ -499,11 +499,13 @@ fn sheet_regions_once(
             return Ok(Err(error));
         }
         tag_partition_boundaries(&mut a)?;
+        // The imprint takes `t`: this copy still tells where each of its faces ends.
+        let mut uncut = brep_copy(k, &t)?;
         let mut tools = Vec::new();
-        for &f in t.face_list() {
-            let f = t.face(f)?;
+        for &id in uncut.face_list() {
+            let f = uncut.face(id)?;
             if let Some(s) = &f.surface {
-                tools.push((s.clone(), f.uv_domain));
+                tools.push((s.clone(), f.uv_domain, Some(id)));
             }
         }
         let intersection = boolean_with_curves(k, a, t, BooleanOperation::Imprint)?;
@@ -518,7 +520,8 @@ fn sheet_regions_once(
         let fresh = history::untagged_edges(&cut);
         cuts.extend(&fresh);
         let candidates = new_partition_edges(&cut, &cuts);
-        let contacts = remove_partition_contacts(k, &mut cut, &candidates, &tools, None)?;
+        let contacts =
+            remove_partition_contacts(k, &mut cut, &candidates, &tools, Some(&mut uncut), None)?;
         cuts.retain(|e| !contacts.contains(e));
         clear_partition_boundaries(&mut cut)?;
         if let Err(error) = history::clear(&mut cut) {

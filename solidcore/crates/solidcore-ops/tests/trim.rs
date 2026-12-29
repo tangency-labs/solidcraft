@@ -13,6 +13,7 @@ use solidcore::math::det;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::history::{Change, FaceOrigin};
 use solidcore_ops::split::{split_faces, Tool};
+use solidcore_ops::stitch::{gather, stitch};
 use solidcore_ops::sweep::{extrude, planar_faces, project_curves, Curve, DraftCorner};
 use solidcore_ops::trim::split_sheet;
 use solidcore_ops::trim::{
@@ -299,6 +300,69 @@ fn a_tool_of_many_faces_cuts_only_where_one_of_them_crosses() {
         assert!(rel(area(&kept), want) < 1e-6, "{x}: {}", area(&kept));
         assert_eq!(kept.counts().unwrap(), [1, 4, 4], "{x}");
     }
+}
+
+/// A half pipe of radius 5 along y from 0 to 10, level at x = 0: resting on z = 0, or `over`
+/// hanging under it. Cut along x = `cut`, the part with `keep` stays.
+fn cut_half_pipe(over: bool, cut: f64, keep: [f64; 3]) -> Body {
+    let (z, start, end) = if over {
+        (-5.0, 0.0, PI)
+    } else {
+        (5.0, -PI, 0.0)
+    };
+    let half = Curve::Arc {
+        center: [0.0, 0.0, z],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start,
+        end,
+    };
+    let up = [0.0, 1.0, 0.0];
+    let pipe = extrude(&[half], up, 10.0, 0.0, DraftCorner::Round, false).unwrap();
+    let wall = folded(&[[cut, -20.0], [cut, 20.0]], -1.0, 12.0);
+    trim_sheet(&pipe, &wall, &[keep]).unwrap()
+}
+
+#[test]
+fn an_s_bend_of_two_trimmed_pipes_cuts_where_it_is_level() {
+    // The bend comes down on the upper pipe, is level at x = 0, and goes on down on the lower
+    // one. Each pipe was drawn past x = 0, so its surface alone lies on one side of the sheet.
+    let upper = cut_half_pipe(false, 0.0, [-4.0, 5.0, 2.0]);
+    let lower = cut_half_pipe(true, 0.0, [4.0, 5.0, -2.0]);
+    for piece in [&upper, &lower] {
+        // A quarter of a pipe: 2.5*pi*10.
+        assert!(rel(area(piece), 25.0 * PI) < 1e-6);
+    }
+    let bend = stitch(gather(&[&upper, &lower]).unwrap(), 1e-6).unwrap().0;
+    // The sheet from x=-10 to 10, 10 wide: 100 on either side.
+    let flat = folded(&[[-10.0, 0.0], [10.0, 0.0]], 0.0, 10.0);
+    for x in [-5.0, 5.0] {
+        let kept = trim_sheet(&flat, &bend, &[[x, 5.0, 0.0]]).unwrap();
+        assert!(rel(area(&kept), 100.0) < 1e-6, "{x}: {}", area(&kept));
+    }
+    // With a wall from (-5, 5) down to (-30, -5), which crosses at x=-17.5, on a sheet from
+    // x=-30 to 10: 125 left of it, 175 between the two crossings, 100 right of the bend.
+    let wall = folded(&[[-5.0, 5.0], [-30.0, -5.0]], 0.0, 10.0);
+    let tool = stitch(gather(&[&wall, &upper, &lower]).unwrap(), 1e-6)
+        .unwrap()
+        .0;
+    let flat = folded(&[[-30.0, 0.0], [10.0, 0.0]], 0.0, 10.0);
+    for (x, want) in [(-25.0, 125.0), (-9.0, 175.0), (5.0, 100.0)] {
+        let kept = trim_sheet(&flat, &tool, &[[x, 5.0, 0.0]]).unwrap();
+        assert!(rel(area(&kept), want) < 1e-6, "{x}: {}", area(&kept));
+    }
+}
+
+#[test]
+fn a_trimmed_pipe_that_touches_inside_its_face_cuts_nothing() {
+    // Cut at x = 2, the half pipe still has its lowest line x = 0 inside.
+    let pipe = cut_half_pipe(false, 2.0, [-4.0, 5.0, 2.0]);
+    let flat = folded(&[[-10.0, 0.0], [10.0, 0.0]], 0.0, 10.0);
+    assert_eq!(
+        trim_sheet(&flat, &pipe, &[[-5.0, 5.0, 0.0]]).err(),
+        Some(Error::CurveDoesNotCut)
+    );
 }
 
 #[test]

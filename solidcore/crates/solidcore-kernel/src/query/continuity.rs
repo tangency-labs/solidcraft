@@ -295,6 +295,12 @@ pub fn partition_reach(
 /// an unsuccessful query or an exhausted step budget leaves the edge undecided. The samples
 /// rely on the imprint's partition, rather than certifying an arbitrary unsplit curve.
 ///
+/// `trimmed` is the face `cutter` belongs to, in its own body. Its domain can still cover a
+/// part that was cut away, so a station off the trimmed face is off the cutter, and a contact
+/// needs both feet inside it: where two faces of a tool meet along the edge, each one lies on
+/// one side of it only and says nothing about the other. `None` for a cutter that fills its
+/// domain.
+///
 /// `reach` is the cutter's [`partition_reach`], worked out once for all edges. A station it
 /// shows to lie farther than the tolerance from the cutter is off it without a drop.
 ///
@@ -306,10 +312,11 @@ pub fn edge_partition(
     e: EdgeId,
     cutter: &Surface,
     domain: &Extent2d,
+    trimmed: Option<(&mut Brep, FaceId)>,
     reach: Option<&Extent3d>,
 ) -> Result<EdgePartition> {
     k.check_cancelled(OP)?;
-    match edge_partition_read(k, b, e, cutter, domain, reach) {
+    match edge_partition_read(k, b, e, cutter, domain, trimmed, reach) {
         Err(err) if err.is_cancelled() => Err(err),
         Err(_) => Ok(EdgePartition::Undecided),
         answer => answer,
@@ -322,6 +329,7 @@ fn edge_partition_read(
     e: EdgeId,
     cutter: &Surface,
     domain: &Extent2d,
+    mut trimmed: Option<(&mut Brep, FaceId)>,
     reach: Option<&Extent3d>,
 ) -> Result<EdgePartition> {
     let Some(first) = edge::primary_edgeuse(b, e)? else {
@@ -365,6 +373,17 @@ fn edge_partition_read(
             away += 1;
             continue;
         }
+        if let Some((sheet, face)) = trimmed.as_mut() {
+            match face_classify_uv(k, sheet, *face, on.uv)? {
+                PointClassType::Face | PointClassType::Edge | PointClassType::Vertex => {}
+                // Unknown is the classifier's answer for a point outside the face.
+                PointClassType::Unknown => {
+                    away += 1;
+                    continue;
+                }
+                _ => return Ok(EdgePartition::Undecided),
+            }
+        }
         let mut step = tolerance;
         let mut decided = false;
         // A bounded neighbourhood search, as in the radial sector classification. Its
@@ -372,6 +391,7 @@ fn edge_partition_read(
         'steps: for _ in 0..24 {
             k.check_cancelled(OP)?;
             let mut heights = Vec::new();
+            let mut feet = Vec::new();
             for (use_, face) in [(first, fa), (second, fb)] {
                 let at =
                     evaluate_binormal_step_off(k, b, use_, t, step, &StepOffOptions::default())?;
@@ -395,11 +415,24 @@ fn edge_partition_read(
                     return Ok(EdgePartition::Undecided);
                 }
                 heights.push(delta.dot(off.normal));
+                feet.push(off.uv);
             }
             if let [a, c] = heights.as_slice() {
                 if a.abs() > tolerance && c.abs() > tolerance {
                     if a.is_sign_positive() != c.is_sign_positive() {
                         return Ok(EdgePartition::Cut);
+                    }
+                    if let Some((sheet, face)) = trimmed.as_mut() {
+                        for &uv in &feet {
+                            match face_classify_uv(k, sheet, *face, uv)? {
+                                PointClassType::Face => {}
+                                PointClassType::Edge | PointClassType::Vertex => {
+                                    step *= 2.0;
+                                    continue 'steps;
+                                }
+                                _ => return Ok(EdgePartition::Undecided),
+                            }
+                        }
                     }
                     contacts += 1;
                     decided = true;
@@ -1241,17 +1274,16 @@ mod tests {
         let domain = b.face(f).unwrap().uv_domain;
         // A boundary edge has no target on its other side: no partition verdict.
         assert_eq!(
-            edge_partition(&k, &mut b, e, &surface, &domain, None).unwrap(),
+            edge_partition(&k, &mut b, e, &surface, &domain, None, None).unwrap(),
             EdgePartition::Undecided
         );
         let token = CancelToken::new();
         token.cancel();
         k.set_cancel_token(token);
-        assert!(
-            edge_partition(&k, &mut b, e, &surface, &domain, None).is_err_and(|e| e.is_cancelled())
-        );
+        assert!(edge_partition(&k, &mut b, e, &surface, &domain, None, None)
+            .is_err_and(|e| e.is_cancelled()));
         k.set_cancel_token(CancelToken::with_fuel(0));
-        assert!(edge_partition(&k, &mut b, e, &surface, &domain, None)
+        assert!(edge_partition(&k, &mut b, e, &surface, &domain, None, None)
             .is_err_and(|e| e.is_out_of_fuel()));
     }
 

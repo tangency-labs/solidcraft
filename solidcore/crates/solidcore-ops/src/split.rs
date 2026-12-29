@@ -206,20 +206,22 @@ pub(crate) fn clear_partition_boundaries(b: &mut Brep) -> solidcore::Result<()> 
 }
 
 /// Remove only new contact edges of a partition. An undecided relation keeps the edge;
-/// several cutting faces must all agree that it is a contact or lie away from it. Ordinary
+/// several cutting faces must all agree that it is a contact or lie away from it. A tool that
+/// names a face is trimmed by that face's boundary in `sheet`. Ordinary
 /// imprints never call this: their contact edges are part of their result.
 pub(crate) fn remove_partition_contacts(
     k: &mut Kernel,
     b: &mut Brep,
     new_edges: &[EdgeId],
-    tools: &[(Surface, Extent2d)],
+    tools: &[(Surface, Extent2d, Option<FaceId>)],
+    mut sheet: Option<&mut Brep>,
     keep_face: Option<FaceId>,
 ) -> solidcore::Result<Vec<EdgeId>> {
     let mut contacts = Vec::new();
     // A tool of many faces has only a few near each edge: their boxes leave out the rest.
     let mut reaches = Vec::new();
     if !new_edges.is_empty() {
-        for (surface, domain) in tools {
+        for (surface, domain, _) in tools {
             reaches.push(partition_reach(k, surface, domain)?);
         }
     }
@@ -229,8 +231,9 @@ pub(crate) fn remove_partition_contacts(
         }
         let mut contact = false;
         let mut keep = false;
-        for ((surface, domain), reach) in tools.iter().zip(&reaches) {
-            match edge_partition(k, b, e, surface, domain, reach.as_ref())? {
+        for ((surface, domain, face), reach) in tools.iter().zip(&reaches) {
+            let trimmed = sheet.as_deref_mut().zip(*face);
+            match edge_partition(k, b, e, surface, domain, trimmed, reach.as_ref())? {
                 EdgePartition::Contact => contact = true,
                 EdgePartition::Away => {}
                 EdgePartition::Cut | EdgePartition::Undecided => {
@@ -297,7 +300,8 @@ fn partition_face(
         k,
         b,
         &candidates,
-        &[(tool.surface.clone(), tool.domain)],
+        &[(tool.surface.clone(), tool.domain, None)],
+        None,
         Some(face),
     )?;
     cut.made.retain(|f| b.face_list().contains(f));
