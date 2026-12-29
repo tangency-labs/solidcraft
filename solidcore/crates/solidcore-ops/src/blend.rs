@@ -13492,9 +13492,14 @@ fn build_run_out(
     let mut built = None;
     // The next run is last. A fill that would weld a loose solid is put
     // back once, stopped short of it where it reaches that solid's edge.
-    let mut runs: Vec<_> = plans.into_iter().enumerate().collect();
+    // Each run goes with its extent as planned, which tells its stopped ends.
+    let mut runs: Vec<_> = plans
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| (i, [p.from, p.to], p))
+        .collect();
     runs.reverse();
-    while let Some((index, run)) = runs.pop() {
+    while let Some((index, full, run)) = runs.pop() {
         let p = &run;
         let out: &Body = built.as_ref().unwrap_or(&snapshot);
         // A connected piece may have carried the same section across two picks.
@@ -13522,6 +13527,7 @@ fn build_run_out(
             out
         };
         let mut prism = Prism::of(p);
+        prism.full = full;
         let within = if clipped_piece.is_some() {
             clipped_piece
         } else if which == RunOutPlan::ChamferFill {
@@ -13581,7 +13587,7 @@ fn build_run_out(
         // Where that section cannot be cut, the round is built as it was planned.
         match flush_past_side(p, &pieces, source, out) {
             Ok(Some(flush)) => {
-                runs.push((index, flush));
+                runs.push((index, full, flush));
                 continue;
             }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -13612,6 +13618,18 @@ fn build_run_out(
                 if pieces.is_empty() {
                     return Ok(None);
                 }
+            }
+        }
+        // Where the part does not fall away past an end of the edge, the cut would go on as a
+        // slit as far as the part does: it is ended square to the edge there instead.
+        if which == RunOutPlan::Refused && !p.concave && !p.cut_together {
+            let on = pieces_run_on(&pieces, p)?;
+            if on.any() {
+                let Some(ended) = p.ended_where(on).filter(|ended| ended != p) else {
+                    return Ok(None);
+                };
+                runs.push((index, full, ended));
+                continue;
             }
         }
         let op = if p.concave {
@@ -13681,7 +13699,7 @@ fn build_run_out(
             let Some(short) = p.short_of_loose() else {
                 return Ok(None);
             };
-            runs.push((index, short));
+            runs.push((index, full, short));
             continue;
         }
         if let Some(limits) = &limits {
@@ -14274,6 +14292,8 @@ struct Prism {
     section: solidcore_record::Loop2,
     from: f64,
     to: f64,
+    /// The extent of the full run: an end short of it is a stopped one ([`Self::body`]).
+    full: [f64; 2],
     /// A whole circular rim's run-out: its section's pieces in space and the axis they are
     /// turned a whole turn about, instead of the prism ([`solidcore::blend::run_out::RunOut::about`]).
     turned: Option<(
@@ -14361,6 +14381,7 @@ impl Prism {
             section,
             from: p.from,
             to: p.to,
+            full: [p.from, p.to],
             turned: p.about.map(|axis| (p.section_pieces(), axis)),
         }
     }
@@ -14421,8 +14442,9 @@ impl Prism {
             )?
         };
         let mut on = vec![p.face_point];
-        for ((end, full), square) in [(self.from, p.from), (self.to, p.to)]
+        for ((end, full), square) in [self.from, self.to]
             .into_iter()
+            .zip(self.full)
             .zip(p.makes_end_face())
         {
             if end != full || square {
@@ -14664,6 +14686,23 @@ fn pieces_between_ends(
     }
     let hollow = solids_and_shells(of)?.1 > 1;
     Ok(takes.are(&volumes, hollow).then_some(pieces))
+}
+
+/// Where any of `pieces` runs on along the run-out `p`'s line
+/// ([`solidcore::blend::run_out::RunOut::runs_on`]).
+///
+/// # Errors
+/// The kernel's errors from the topology walks.
+fn pieces_run_on(
+    pieces: &[Body],
+    p: &solidcore::blend::run_out::RunOut,
+) -> Result<solidcore::blend::run_out::RunsOn> {
+    let mut on = solidcore::blend::run_out::RunsOn::default();
+    for piece in pieces {
+        let piece_on = with_body("pieces_run_on", piece, |k, b| p.runs_on(k, b).map(Some))?;
+        on = on.or(piece_on.unwrap_or_default());
+    }
+    Ok(on)
 }
 
 /// `out` less run-out `p`'s `pieces` with what stands on the edge's faces within the band left
