@@ -5439,11 +5439,14 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
 /// surfaces (#6748), folded or flat, of the bodies the join takes part in (see [`takes_part`]),
 /// that touches that panel's material and no other piece of the sheet: its footprint becomes part
 /// of the panel's outline, so the flat, its DXF and a refold keep it, and it follows its sketch as
-/// a cut there does. The sheets' bodies it joined; none, and nothing changed, for any other join,
-/// which the generic path takes.
+/// a cut there does. It may lie on the panel in part, as a profile drawn over the sheet's edge does
+/// (#15191): only what it adds past the panel is new, and `tools`, the join's own solids, say whether
+/// it adds anything else, such as the metal of a pocket it fills. The sheets' bodies it joined; none,
+/// and nothing changed, for any other join, which the generic path takes.
 pub(super) fn surface_sheet_join(
     f: &Feature,
     st: &mut ModelState,
+    tools: &[Body],
     targets: &[String],
     constructor: Option<&ExtrudeConstructor>,
 ) -> Result<Vec<String>> {
@@ -5474,6 +5477,7 @@ pub(super) fn surface_sheet_join(
         // every other piece in the flat.
         let mut out = sk.clone();
         let mut placed = 0usize;
+        let mut added = 0.0;
         for region in &regions {
             let mut found = None;
             for (p, frame, own) in &panels {
@@ -5496,9 +5500,8 @@ pub(super) fn surface_sheet_join(
                 else {
                     continue;
                 };
-                if joined.len() != 1 {
-                    continue;
-                }
+                let [whole] = joined.as_slice() else { continue };
+                let grows = whole.area() - own.area();
                 let Some(Some(at)) = dev.placements.get(*p) else { continue };
                 let flat = at.region(&mapped);
                 let others: Vec<Region2> =
@@ -5508,10 +5511,11 @@ pub(super) fn surface_sheet_join(
                 if !overlap.is_ok_and(|a| a <= 1e-9) {
                     return Ok(Vec::new());
                 }
-                found = Some((*p, mapped));
+                found = Some((*p, mapped, grows));
                 break;
             }
-            let Some((p, mapped)) = found else { break };
+            let Some((p, mapped, grows)) = found else { break };
+            added += grows;
             let origins = out.panel_origins(p);
             let Some(panel) = out.sheet.panels.get(p) else { return Ok(Vec::new()) };
             let grown = crate::sheet_surface::compose_regions(
@@ -5543,9 +5547,14 @@ pub(super) fn surface_sheet_join(
         // that its zone's trim would take back).
         let area = |rs: &[Region2]| rs.iter().map(Region2::area).sum::<f64>();
         let mut built = out.clone();
-        built.build()?;
-        let added = regions.iter().map(Region2::area).sum::<f64>();
-        if ((area(&built.regions) - area(&sk.regions)) - added).abs() > 1e-6 * added.max(1.0) {
+        let solid = built.build()?;
+        let drawn = area(&regions);
+        if added <= 1e-6 * drawn || ((area(&built.regions) - area(&sk.regions)) - added).abs() > 1e-6 * added.max(1.0) {
+            return Ok(Vec::new());
+        }
+        // Where some of it lies on the sheet, it may fill a pocket or a hole there, which the outline
+        // doesn't show: the sheet built again must weigh what the two solids joined do.
+        if drawn - added > 1e-6 * drawn && !weighs_joined(st, &sk.body, tools, &solid)? {
             return Ok(Vec::new());
         }
         let body = out.body.clone();
@@ -5554,6 +5563,17 @@ pub(super) fn surface_sheet_join(
         return Ok(vec![body]);
     }
     Ok(Vec::new())
+}
+
+/// Whether `built` weighs what `body` and `tools` joined to it do.
+fn weighs_joined(st: &ModelState, body: &str, tools: &[Body], built: &Body) -> Result<bool> {
+    let Some(mut joined) = st.body(body).map(|mb| mb.body.clone()) else { return Ok(false) };
+    for tool in tools {
+        let Some(next) = kernel::boolean(&joined, tool, BoolOp::Union)? else { return Ok(false) };
+        joined = next;
+    }
+    let (want, have) = (kernel::measure_mass(&joined)?.volume, kernel::measure_mass(built)?.volume);
+    Ok((have - want).abs() <= 1e-8 * want.abs().max(1.0))
 }
 
 /// The letters `f` cut, where it is an extrude cut from a sketch with text: the sketch's plane

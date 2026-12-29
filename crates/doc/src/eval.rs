@@ -43273,13 +43273,11 @@ fn eval_feature_kind(
             // A join one sheet thick in the plane of a flat panel of a sheet made from surfaces
             // becomes part of that panel. A Join to an object (#6424) is left to the generic path
             // below, which joins the object as well.
-            if *operation == Operation::Join
-                && to_body.is_empty()
-                && matches!(f.kind, FeatureKind::Extrude { .. })
-                && !st.surface_sheets.is_empty()
-                && !more::surface_sheet_join(f, st, targets, constructor.as_ref())?.is_empty()
-            {
-                return Ok(());
+            if *operation == Operation::Join && to_body.is_empty() && matches!(f.kind, FeatureKind::Extrude { .. }) && !st.surface_sheets.is_empty() {
+                let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
+                if !more::surface_sheet_join(f, st, &bodies, targets, constructor.as_ref())?.is_empty() {
+                    return Ok(());
+                }
             }
             // A Join extrude to an object joins that object too (#6424): the tool and the body
             // it runs to are one body, not only the body the profile was sketched on.
