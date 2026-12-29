@@ -36,7 +36,7 @@ fn both_commands_describe_their_replies() {
 /// The fields of the handler's reader for one form, from serde's message for an unknown key,
 /// which lists them all.
 fn handler_fields(progressive: bool) -> BTreeSet<String> {
-    let error = crate::cmd::read_render_request(json!({"\u{1}": 0}), progressive).err().map(|e| e.to_string()).unwrap_or_default();
+    let error = crate::cmd::serde_request_refusal(json!({"\u{1}": 0}), progressive);
     let listed = error.split_once("expected one of ").map(|(_, fields)| fields).unwrap_or_default();
     let fields: BTreeSet<String> = listed.split(", ").map(|field| field.trim_matches('`').to_string()).collect();
     assert!(fields.len() > 10, "{error}");
