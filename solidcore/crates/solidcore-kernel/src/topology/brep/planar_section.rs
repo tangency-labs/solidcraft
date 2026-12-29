@@ -566,6 +566,7 @@ pub fn radial_profile(
     }
     // A flat flange can extend beyond the end of the longitudinal profile.
     // Its outer radius is attained on its boundary.
+    let mut flanges = std::collections::BTreeMap::new();
     for (face, level) in flats {
         k.check_cancelled(OP)?;
         let Some(&z) = levels.get(level) else {
@@ -591,6 +592,12 @@ pub fn radial_profile(
             )?;
             to = to.max(radius);
         }
+        flanges
+            .entry(level)
+            .and_modify(|run: &mut [f64; 3]| run[2] = run[2].max(to))
+            .or_insert([z, from, to]);
+    }
+    for [z, from, to] in flanges.into_values() {
         if to - from > tolerance {
             runs.push(vec![[z, from], [z, to]]);
         }
