@@ -1,5 +1,5 @@
 //! (not in the fork, solidcraft#38382) A flat face moved straight out together with the pieces
-//! of fillet in its inside corners, the topology as it is.
+//! of fillet in its inside corners, keeping their section.
 //!
 //! [`OffsetFacesExecutive`](super::OffsetFacesExecutive) takes such a fillet off, moves the face
 //! and puts the fillet back. A slot or a notch through the fillet can stop the first step: the
@@ -7,17 +7,23 @@
 //! which the removals do not do. Nothing has to come off, though. The faces a fillet of
 //! constant section rolls on keep their angle when the flat moves along a wall that is parallel
 //! to the move, so the fillet of the moved part is the old one moved with the flat, whatever cuts
-//! its other sides, as long as those cuts are parallel to the move too.
+//! its other sides, as long as those cuts are parallel to the move too. Leaning neighbours
+//! of the flat alone use the ordinary local operation in the travelling frame ([`continued`]),
+//! with certified bounds on the changing boundary and the trimmed sweep ([`off_sweep`]).
 //!
 //! So the flat and the fillets beside it move as one, their edges and vertices with them; each
 //! edge that runs from moved vertices along the move is drawn to their new places; and the
 //! walls those edges bound are continued where they grow. That is the part as modelled when
 //! nothing else is in the way: every other face near the space the moved faces sweep must be a
-//! wall parallel to the move ([`clear`]). Then the space swept is all empty: from a point of the
+//! wall parallel to the move or a neighbour continued exactly by the ordinary move ([`clear`]).
+//! Then the space swept is all empty: from a point of the
 //! body in it, going back against the move, the body can end only at a face that is not such a
 //! wall, and that is either a moved face, which has the body behind it and not before it, or a
 //! face near the space swept, which there is none of. Anything else is left as it is, for the
 //! caller to move in another way.
+//!
+//! Deviations: clearance subdivision stops after twelve bisections along a branch. Every
+//! unresolved cell is a refusal of this construction, never an assumed clearance.
 
 use super::{
     face_across, face_edges, holes, identify_along, rises_from, IdentifyFilletOptions, OP,
@@ -27,21 +33,28 @@ use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::leans_within;
 use crate::geom::vector3d::Vec3;
+use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::offset::offset_executive::consumed;
+use crate::offset::offset_executive::p2::local_operation_simple;
+use crate::offset::offset_executive::reach::{local_extension_reach, EdgeBounds};
 use crate::query::face::p1::proved_face_box;
+use crate::query::face::p2::{point_classify, PointClassifyOptions};
 use crate::query::same_surface::{same_surface, Analytic};
 use crate::surface::extend::{round_the_axis, Continuity};
 use crate::surface::implicit::Implicit;
 use crate::surface::recognise::analytic_of;
 use crate::surface::side::BoxSide;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::{brep_ref, replace_surface, OldSurface};
 use crate::topology::brep::p3::with_kernel_callbacks;
+use crate::topology::brep::p5::transform;
+use crate::topology::face::p2::{outer_faceuse, tolerance as face_tolerance};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 use std::collections::BTreeSet;
 
@@ -59,10 +72,11 @@ struct Slide {
 
 /// Moves the flat face `picked` of `b` out by the part of `by` along its normal, with every piece
 /// of fillet that fills an inside corner of it and is tangent to it along a whole edge, without
-/// changing the topology (module docs). `false`, with `b` as it came in, where the face is no
-/// plane or does not go out, where no such fillet is beside it, and where some other face near
-/// the space swept is not a plane or cylinder parallel to the move, or an edge cannot be drawn
-/// along it. The caller checks the body made.
+/// changing the fillet's section (module docs). Leaning planar neighbours of the flat are
+/// continued by the ordinary local operation where their corners have certified affine paths.
+/// `false`, with `b` as it came in, where no such move or clearance is proved, including a
+/// leaning wall that cuts a fillet's end, whose new exact section is unavailable here.
+/// The caller checks the body made.
 ///
 /// # Errors
 ///
@@ -84,7 +98,23 @@ pub fn slide_out_with_fillets(
         return Ok(false);
     }
     let moving = with_inside_fillets(k, b, picked, tol)?;
-    if moving.len() < 2 || !clear(k, b, &moving, along, reach, tol)? {
+    if moving.len() < 2 {
+        return Ok(false);
+    }
+    let mut leaning = BTreeSet::new();
+    for &f in &moving {
+        for e in face_edges(b, f)? {
+            for g in edge::faces(b, e, None)? {
+                if !moving.contains(&g) && !is_upright(k, b, g, along, reach, tol)? {
+                    leaning.insert(g);
+                }
+            }
+        }
+    }
+    if !leaning.is_empty() {
+        return continued(k, b, picked, &moving, &leaning, along, reach);
+    }
+    if !clear(k, b, &moving, along, reach, &[], &[])? {
         return Ok(false);
     }
     let Some(slide) = planned(k, b, &moving, along, reach, tol)? else {
@@ -211,17 +241,22 @@ fn is_upright(k: &Kernel, b: &Brep, f: FaceId, along: Vec3, reach: f64, tol: f64
         .is_some_and(|c| leans_within(c.axis.cross(along).length(), reach, tol)))
 }
 
-/// Whether every face of `b` but the faces `moving` either is parallel to the move
-/// ([`is_upright`]) or stays clear of the space they sweep: its box ([`proved_face_box`]) apart
-/// from the box of each of them over the whole move. A face with no proved box is not clear.
+/// Whether every face of `b` but the faces `moving` and their exactly continued `neighbours`
+/// either is parallel to the move ([`is_upright`]) or stays clear of the space they sweep:
+/// its box ([`proved_face_box`]) apart
+/// from the box of each of them over the whole move, or, beside continued neighbours,
+/// [`off_sweep`]'s trimmed proof. `extra` holds the strips the flat's changing boundary sweeps.
+/// A face with no proved box is not clear.
 fn clear(
     k: &Kernel,
     b: &Brep,
     moving: &[FaceId],
     along: Vec3,
     reach: f64,
-    tol: f64,
+    neighbours: &[FaceId],
+    extra: &[Extent3d],
 ) -> Result<bool> {
+    let tol = b.tolerance();
     let mut scratch = None;
     let mut swept: Vec<Extent3d> = Vec::new();
     for &f in moving {
@@ -236,16 +271,287 @@ fn clear(
     }
     for &f in b.face_list() {
         k.check_cancelled(OP)?;
-        if moving.contains(&f) || is_upright(k, b, f, along, reach, tol)? {
+        if moving.contains(&f) || neighbours.contains(&f) || is_upright(k, b, f, along, reach, tol)?
+        {
             continue;
         }
         let Some(at) = proved_face_box(k, b, f, &mut scratch)? else {
             return Ok(false);
         };
-        if !swept.iter().all(|s| s.are_disjoint(&at, tol)) {
+        if !extra.iter().all(|s| s.are_disjoint(&at, tol)) {
             return Ok(false);
         }
+        for (&m, sweep) in moving.iter().zip(&swept) {
+            if !sweep.are_disjoint(&at, tol)
+                && (neighbours.is_empty() || !off_sweep(k, b, m, at, along, reach, &mut scratch)?)
+            {
+                return Ok(false);
+            }
+        }
     }
+    Ok(true)
+}
+
+/// Proves the whole box `at` clear of the translated face's sweep. Reverse the sweep on
+/// the box instead. A curved face's certified patch boxes separate it from the reverse box.
+/// For a plane, project the box onto it: if no boundary crosses that connected rectangle,
+/// one classification outside the trimmed face proves the whole rectangle outside. This is
+/// needed for a leaning cut inside a boss: the flat's loose box also holds its inner loop.
+fn off_sweep(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    at: Extent3d,
+    along: Vec3,
+    reach: f64,
+    scratch: &mut Option<Brep>,
+) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    // Cover the same boundary zones as the broad proved face box before narrowing it.
+    let mut tol = face_tolerance(b, f)?.max(b.tolerance());
+    for e in face_edges(b, f)? {
+        tol = tol.max(edge::tolerance(b, e)?);
+        let (a, z) = edge::start_end_vertices(b, e)?;
+        for v in [a, z].into_iter().flatten() {
+            tol = tol.max(vertex::tolerance(b, v)?);
+        }
+    }
+    let tol = 2.0 * tol;
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        let mut back = at;
+        for p in at.corners() {
+            back.add_point(p - along * reach);
+        }
+        let mut cells = vec![(surface.natural_uv_domain_with_nurb(k)?, 0_u8)];
+        while let Some((cell, depth)) = cells.pop() {
+            k.check_cancelled(OP)?;
+            let Some(mut held) = surface.certified_bounding_box(k, &cell)? else {
+                return Ok(false);
+            };
+            let error = surface.procedural_definition().map_or(0.0, |d| d.bound());
+            if !error.is_finite() || error < 0.0 {
+                return Ok(false);
+            }
+            held.expand_absolute(error);
+            if held.are_disjoint(&back, tol) {
+                continue;
+            }
+            if depth == 12 {
+                return Ok(false);
+            }
+            let (lo, hi, mid) = (cell.min(), cell.max(), cell.mid());
+            let halves = if depth % 2 == 0 {
+                [
+                    Extent2d::from_bounds(lo.x, lo.y, mid.x, hi.y),
+                    Extent2d::from_bounds(mid.x, lo.y, hi.x, hi.y),
+                ]
+            } else {
+                [
+                    Extent2d::from_bounds(lo.x, lo.y, hi.x, mid.y),
+                    Extent2d::from_bounds(lo.x, mid.y, hi.x, hi.y),
+                ]
+            };
+            cells.extend(halves.into_iter().map(|half| (half, depth + 1)));
+        }
+        return Ok(true);
+    };
+    let mut projected = Extent3d::new();
+    let origin = plane.position().origin();
+    for p in at.corners() {
+        projected.add_point(p - along * (p - origin).dot(along));
+    }
+    projected.expand_absolute(tol);
+    for e in face_edges(b, f)? {
+        let Some(curve) = edge::curve(b, e)? else {
+            return Ok(false);
+        };
+        let mut pieces = vec![(edge::interval(b, e)?, 0_u8)];
+        while let Some((over, depth)) = pieces.pop() {
+            k.check_cancelled(OP)?;
+            let Some(held) = curve.certified_bounding_box(k, &over)? else {
+                return Ok(false);
+            };
+            if held.are_disjoint(&projected, edge::tolerance(b, e)?.max(tol)) {
+                continue;
+            }
+            if depth == 12 {
+                return Ok(false);
+            }
+            pieces.push((Extent1d::from_raw(over.min(), over.mid()), depth + 1));
+            pieces.push((Extent1d::from_raw(over.mid(), over.max()), depth + 1));
+        }
+    }
+    let uv = plane.project_point_to_uv_domain(projected.mid());
+    if scratch.is_none() {
+        *scratch = Some(b.clone_for_trial()?);
+    }
+    let Some(copy) = scratch.as_mut() else {
+        return Ok(false);
+    };
+    let mut pc = PointClassification::new(tol);
+    point_classify(k, copy, f, uv, &mut pc, PointClassifyOptions::default())?;
+    Ok(pc.point_class() == PointClassType::Unknown)
+}
+
+/// Continues leaning planar neighbours with the ordinary local operation. In the frame
+/// travelling with the flat and its fillets their tangent rails stay put: the other faces
+/// move back onto their original surfaces. Thus the ordinary mitres, reach certificates and
+/// exact plane/cone intersections do the work; there is no second edge or corner solver here.
+///
+/// Only planar corners of the flat may change their section in this path. A non-upright wall
+/// ending on a fillet would need the moved torus's section, not the old end curve translated.
+/// That section is not generally rational and the general SSI is not certified, so it is
+/// deliberately left to the caller, as are curved outer rounds and conical neighbours whose
+/// whole swept boundary has not been bounded here.
+fn continued(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: FaceId,
+    moving: &[FaceId],
+    leaning: &BTreeSet<FaceId>,
+    along: Vec3,
+    reach: f64,
+) -> Result<bool> {
+    let tol = b.tolerance();
+    let mut place = Axis2Placement::IDENTITY;
+    place.set_origin(along * reach);
+    let Some(flat) = b.face(picked)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let mut target = flat.copy(k)?;
+    target.transform(k, &place, None)?;
+    let mut bounds = EdgeBounds::default();
+    let mut sideways = 0.0_f64;
+    for &f in leaning {
+        if consumed::plane(b, f)?.is_none() {
+            return Ok(false);
+        }
+        let mut meets_flat = false;
+        for e in face_edges(b, f)? {
+            let faces = edge::faces(b, e, None)?;
+            if faces.iter().any(|g| moving.contains(g) && *g != picked) {
+                return Ok(false);
+            }
+            if !faces.contains(&picked) {
+                continue;
+            }
+            meets_flat = true;
+            let Some(curve) = edge::curve(b, e)? else {
+                return Ok(false);
+            };
+            if !curve.is_linear(k, tol, false)?.linear {
+                return Ok(false);
+            }
+            let (Some(a), Some(z)) = edge::start_end_vertices(b, e)? else {
+                return Ok(false);
+            };
+            for v in [a, z] {
+                let mut around = BTreeSet::new();
+                for side in vertex::edges(b, v, None)? {
+                    around.extend(edge::faces(b, side, None)?);
+                }
+                // Three fixed-normal planes meet at a point affine in the flat's height.
+                // Its whole path lies between its old and new places. In particular no
+                // fillet end, or curved rim's endpoint, is being translated off its wall.
+                if around.len() != 3 {
+                    return Ok(false);
+                }
+                for g in around {
+                    if consumed::plane(b, g)?.is_none() {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        if !meets_flat {
+            return Ok(false);
+        }
+        let Some(fu) = outer_faceuse(b, f)? else {
+            return Ok(false);
+        };
+        let Some(held) = local_extension_reach(
+            k,
+            b,
+            fu,
+            &[(picked, &target)],
+            &[],
+            TANGENCY_TOL_DEG.to_radians(),
+            &mut bounds,
+        )?
+        else {
+            return Ok(false);
+        };
+        if !held.apart.is_empty() || !held.reach.is_finite() {
+            return Ok(false);
+        }
+        sideways = sideways.max(held.reach);
+    }
+    let mut extra = Vec::new();
+    for e in face_edges(b, picked)? {
+        if !edge::faces(b, e, None)?.iter().any(|f| leaning.contains(f)) {
+            continue;
+        }
+        let Some(curve) = edge::curve(b, e)? else {
+            return Ok(false);
+        };
+        let Some(mut at) = curve.certified_bounding_box(k, &edge::interval(b, e)?)? else {
+            return Ok(false);
+        };
+        let mut zone = edge::tolerance(b, e)?
+            .max(tol)
+            .max(face_tolerance(b, picked)?);
+        let (Some(a), Some(z)) = edge::start_end_vertices(b, e)? else {
+            return Ok(false);
+        };
+        zone = zone
+            .max(vertex::tolerance(b, a)?)
+            .max(vertex::tolerance(b, z)?);
+        at.expand_absolute(zone);
+        let mut whole = at;
+        for p in at.corners() {
+            whole.add_point(p + along * reach);
+        }
+        // The changed flat boundary is straight, with affine corner paths. The strips
+        // between its old and new edges contain all the flat gains beyond its old sweep.
+        // Keep these strips separate from that sweep, so an inner loop remains a hole.
+        for axis in [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ] {
+            let padding = axis * (sideways * axis.cross(along).length());
+            let at = whole;
+            for p in at.corners() {
+                whole.add_point(p + padding);
+                whole.add_point(p - padding);
+            }
+        }
+        extra.push(whole);
+    }
+    let neighbours: Vec<_> = leaning.iter().copied().collect();
+    if !clear(k, b, moving, along, reach, &neighbours, &extra)? {
+        return Ok(false);
+    }
+    let mut rest = Vec::new();
+    let mut surfaces = Vec::new();
+    for &f in b.face_list() {
+        if moving.contains(&f) {
+            continue;
+        }
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        rest.push(f);
+        surfaces.push(surface.copy(k)?);
+    }
+    // A change of frame, not another construction: all curves and trims move together,
+    // then precisely the ordinary face move extends/cuts back the stationary neighbours.
+    // Invariant planes and cylinders are recognised by that operation as their own surfaces.
+    transform(k, b, &place, None, false)?;
+    local_operation_simple(k, b, &rest, surfaces)?;
+    b.refresh_cached_topology();
     Ok(true)
 }
 
