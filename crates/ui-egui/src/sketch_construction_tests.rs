@@ -668,6 +668,41 @@ fn the_palette_line_type_icons_set_the_construction_line_type() {
     assert!(curve.construction && curve.infinite, "{curve:?}");
 }
 
+/// The Line Type icons serve the common tangent too (#11053): Infinite draws the whole line, the
+/// others a segment of that type between its two touching points, one click each.
+#[test]
+fn a_chosen_line_type_ends_a_common_tangent_at_its_touching_points() {
+    let mut h = sketch();
+    let sid = h.app.session.active_sketch.unwrap();
+    steps(&mut h, "sketch.construction_line.tangent_two", &[[40., 5.], [60., 5.]]);
+    h.step(&json!({"move":{"sketch":[50,8]}})).unwrap();
+    h.settle();
+    assert_eq!(shown_line_type(&h), 3, "the common tangent is infinite until another type is chosen");
+    // The icon, then whether the line is construction, a centerline and infinite.
+    for (icon, expected) in [
+        ("normal", (false, false, false)),
+        ("construction", (true, false, false)),
+        ("centerline", (false, true, false)),
+        ("infinite", (true, false, true)),
+    ] {
+        let before = h.app.session.doc.sketch(sid).unwrap().curves.len();
+        click_line_type(&mut h, icon);
+        assert_eq!(h.app.tool.as_ref().unwrap().picks.len(), 2, "{icon}: the two circles stay picked");
+        h.step(&json!({"click":{"sketch":[50,8]}})).unwrap();
+        h.settle();
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert_eq!(sk.curves.len(), before + 1, "{icon}: {:?}", h.app.status);
+        let curve = sk.curves.last().unwrap();
+        assert_eq!((curve.construction, curve.centerline, curve.infinite), expected, "{icon}: {curve:?}");
+        let CurveKind::Line { a, b } = curve.kind else { panic!("line") };
+        let (a, b) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+        assert!((a.y - 5.0).abs() < 1e-6 && (b.y - 5.0).abs() < 1e-6, "{icon}: {a:?} {b:?}");
+        if !curve.infinite {
+            assert!((a.x - 40.0).abs() < 1e-6 && (b.x - 60.0).abs() < 1e-6, "{icon}: {a:?} {b:?}");
+        }
+    }
+}
+
 /// A line type other than Infinite always draws a segment, as the Line tool does: with no length
 /// typed, the first click starts it and the second ends it where the pointer is (#15066).
 #[test]

@@ -316,6 +316,7 @@ pub use sketch_construction::ConstructionLine;
 pub use sketch_construction::construction_line_choice;
 pub use sketch_construction::construction_line_mode;
 pub use sketch_construction::construction_line_solutions;
+pub use sketch_construction::construction_line_takes_bounds;
 pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
 pub use sketch_create::arc_start_toward;

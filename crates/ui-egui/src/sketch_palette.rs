@@ -745,13 +745,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut degree_text = app.ui.spline_degree.clone();
     let has_curves = !selected_curves(app).is_empty();
     let selected_types = if has_curves { selected_linetypes(app) } else { std::array::from_fn(|i| mode(app) == i as u8) };
-    // A construction line tool that takes a length has a line type of its own, which the Line
+    // A construction line tool that can draw a segment has a line type of its own, which the Line
     // Type icons show and set while it runs, in place of the drawing line type it does not use
     // (#15066).
     // With the Construction/Normal switch (`construction_line_classic`) they leave the tool alone.
     let tool_line_type = app.tool.as_ref().filter(|t| !has_curves && !t.classic).and_then(|t| {
         let mode = solidcraft_engine::cmd::construction_line_mode(t.cmd)?;
-        crate::sketch_construction::takes_length(mode).then(|| crate::sketch_construction::shown_line_type(t))
+        crate::sketch_construction::has_line_type(mode).then(|| crate::sketch_construction::shown_line_type(t))
     });
     let row_types: [bool; 4] = match tool_line_type {
         Some(kind) => std::array::from_fn(|i| i == usize::from(kind)),
