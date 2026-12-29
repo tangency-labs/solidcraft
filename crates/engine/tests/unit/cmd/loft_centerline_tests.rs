@@ -7,7 +7,6 @@
 
 use std::f64::consts::PI;
 
-use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, SweepRail};
 use solidcraft_geom::Vec3Geom;
