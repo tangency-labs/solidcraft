@@ -11169,6 +11169,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two sketches on one face of a linked feature, one with a dimension to its outline, both stay
+    /// when the feature is made again as it was. When a slot then cuts the face in two, an extruded
+    /// outline is the piece the sketch was put on, never the other one (#43684).
+    #[test]
+    fn sketches_take_the_outline_of_their_own_piece_of_a_linked_feature_made_again() {
+        use cad_values::Vec3;
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-remade-outline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("base.sc");
+        let boss = |s: &mut Session| {
+            run(s, "solid.box", json!({"length": 16, "width": 16, "height": 10, "corner": [22, 12, 10], "operation": "join", "name": "Boss"}));
+        };
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        boss(&mut part);
+        run(&mut part, "file.save", json!({"path": path}));
+
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": path, "name": "Base"}));
+        let extrude = |s: &mut Session, sketch: &str| {
+            run(s, "solid.extrude", json!({"sketch": sketch, "distance": 3, "operation": "new_body"}))["feature"].as_u64().unwrap()
+        };
+        run(&mut s, "sketch.create", json!({"plane": {"face": [30, 25, 20]}, "name": "Dimensioned"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [28, 21], "radius": 2}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1", "c1.center"], "value": "6 mm"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let dimensioned = extrude(&mut s, "Dimensioned");
+        run(&mut s, "sketch.create", json!({"plane": {"face": [30, 25, 20]}, "name": "Outline"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let outline = extrude(&mut s, "Outline");
+        let bounds = |s: &Session, feature: u64, case: &str| {
+            assert_eq!(feature_error(s, feature), None, "{case}");
+            let state = s.model.state();
+            let body = state.bodies.iter().find(|b| b.feature == feature).unwrap_or_else(|| panic!("{case}: the extruded body is gone"));
+            let bounds = body.body.exact_bounds().unwrap();
+            [bounds.min, bounds.max]
+        };
+        let same = |now: [Vec3; 2], then: [Vec3; 2], case: &str| {
+            assert!(now.iter().zip(then).all(|(a, b)| a.dist(b) < 1e-9), "{case}: {now:?}, not {then:?}");
+        };
+        let before = bounds(&s, dimensioned, "made");
+        same(bounds(&s, outline, "made"), [Vec3::new(22.0, 12.0, 20.0), Vec3::new(38.0, 28.0, 23.0)], "made");
+
+        run(&mut part, "timeline.delete", json!({"feature": "Boss"}));
+        boss(&mut part);
+        run(&mut part, "file.save", json!({}));
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(update["warnings"], json!([]), "{update}");
+        same(bounds(&s, dimensioned, "made again"), before, "made again");
+        same(bounds(&s, outline, "made again"), [Vec3::new(22.0, 12.0, 20.0), Vec3::new(38.0, 28.0, 23.0)], "made again");
+
+        run(&mut part, "timeline.delete", json!({"feature": "Boss"}));
+        boss(&mut part);
+        let slot = json!({"length": 30, "width": 4, "height": 5, "corner": [15, 18, 16], "operation": "cut", "name": "Slot"});
+        run(&mut part, "solid.box", slot);
+        run(&mut part, "file.save", json!({}));
+        run(&mut s, "component.update_links", json!({}));
+        same(bounds(&s, outline, "cut in two"), [Vec3::new(22.0, 22.0, 20.0), Vec3::new(38.0, 28.0, 23.0)], "cut in two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The plate linked in, with a sketch on its top face (away from the hole) extruded 3 mm.
     /// Returns the sketch's and the extrude's feature ids.
     fn sketched_on_plate(s: &mut Session, path: &Path) -> (u64, u64) {
