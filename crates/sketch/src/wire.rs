@@ -1231,7 +1231,7 @@ mod tests {
         let was: Vec<String> = sk.wires.iter().map(|w| w.id.clone()).collect();
         let mut held = Vec::new();
         for (wire, start) in was.iter().zip([Vec3::ZERO, Vec3::Z]) {
-            let drawn = sk.add_drawn_wire_in(&[start, start + Vec3::new(3.0, 3.0, 3.0)], WireSpace::World).unwrap();
+            let drawn = sk.add_drawn_wire_in(&[start, start + Vec3::new(3.0, 3.0, 3.0)], WireSpace::Component).unwrap();
             let kind = WireConstraintKind::Coincident { a: WirePoint { wire: drawn, index: 0 }, b: WirePoint { wire: wire.clone(), index: 0 } };
             held.push(sk.add_wire_constraint(kind).unwrap());
         }
