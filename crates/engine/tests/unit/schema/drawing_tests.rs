@@ -35,6 +35,7 @@ fn schemas_and_the_key_check_agree() {
         "projection",
         "reply",
         "source",
+        "standard",
         "standard_views",
         "tangent_edges",
         "template",
@@ -71,8 +72,14 @@ fn schemas_and_the_key_check_agree() {
 fn drawing_short_reply_matches_its_schema_with_strict_parameters() {
     let (mut s, _) = drawing_session(ParamCheck::Strict);
     let schema = output_schema_for::<DrawingShortReply>();
-    let made = s.execute("drawing.create", &json!({"name": "Short", "reply": "short"})).unwrap();
+    let mut made = s.execute("drawing.create", &json!({"name": "Short", "reply": "short"})).unwrap();
     assert!(conforms(schema.as_value(), schema.as_value(), &made), "{made}");
+    // What it starts in comes beside the reply, with a schema of its own.
+    let starts = output_schema_for::<NewDrawingStandard>();
+    assert!(conforms(starts.as_value(), starts.as_value(), &made), "{made}");
+    for key in ["standard", "source"] {
+        assert!(made.as_object_mut().unwrap().remove(key).is_some(), "{key}");
+    }
     s.execute("drawing.close", &json!({})).unwrap();
     let opened = s.execute("drawing.open", &json!({"drawing": made["id"], "reply": "short"})).unwrap();
     assert_eq!(opened, made);
@@ -107,6 +114,7 @@ fn strict_keeps_todays_errors() {
         ("drawing.create", json!({"units": "parsec"})),
         ("drawing.create", json!({"name": 7})),
         ("drawing.create", json!({"projection": "second"})),
+        ("drawing.create", json!({"standard": "jis"})),
         ("drawing.create", json!({"line_group": "0.6"})),
         ("drawing.create", json!({"font": "a.ttf"})),
         ("drawing.create", json!({"template": "iso-b2-part"})),

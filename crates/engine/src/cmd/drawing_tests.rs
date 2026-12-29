@@ -145,7 +145,8 @@ fn drawing_short_reply_counts_views_on_each_sheet() {
     let made = run(&mut s, "drawing.create", json!({"name": "Plate drawing", "standard_views": true, "reply": "short"}));
     let inspected = run(&mut s, "drawing.inspect", json!({}));
     let first = inspected["sheets"][0]["id"].clone();
-    assert_eq!(made, json!({"id": inspected["id"], "name": "Plate drawing", "sheets": [{"id": first, "name": "Sheet 1", "views": 4}]}));
+    let sheets = json!([{"id": first, "name": "Sheet 1", "views": 4}]);
+    assert_eq!(made, json!({"id": inspected["id"], "name": "Plate drawing", "sheets": sheets, "standard": "iso", "source": "units"}));
     let other = run(&mut s, "drawing.sheet.add", json!({"name": "Other"}))["sheet"].clone();
     run(&mut s, "drawing.view.base", json!({"sheet": other, "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
     let empty = run(&mut s, "drawing.sheet.add", json!({"name": "Empty"}))["sheet"].clone();
@@ -165,7 +166,10 @@ fn drawing_short_reply_counts_views_on_each_sheet() {
 fn drawing_short_reply_keeps_full_replies_by_default() {
     let mut s = design();
     for params in [json!({}), json!({"reply": "full"})] {
-        let made = run(&mut s, "drawing.create", params);
+        let mut made = run(&mut s, "drawing.create", params);
+        // What the drawing starts in, beside the inspection.
+        let made_fields = made.as_object_mut().unwrap();
+        assert_eq!((made_fields.remove("standard"), made_fields.remove("source")), (Some(json!("iso")), Some(json!("units"))));
         assert_eq!(made, run(&mut s, "drawing.inspect", json!({})));
         assert!(made["sheets"][0]["title_block_cells"].as_array().is_some_and(|cells| !cells.is_empty()));
         for reply in [None, Some("full")] {
@@ -328,6 +332,110 @@ fn an_opened_step_part_draws_from_the_part_template() {
     let mut s = design();
     run(&mut s, "file.insert_step", json!({"path": step}));
     assert_eq!(made(&mut s), assembly, "an imported part beside the design's own body");
+}
+
+/// What `drawing.create` with `p` says of its standard, and the drawing it makes, closed again.
+fn started(s: &mut Session, p: Value) -> ((String, String), Arc<Drawing>) {
+    let reply = run(s, "drawing.create", p);
+    let d = open_one(s);
+    run(s, "drawing.close", json!({}));
+    let word = |key: &str| reply[key].as_str().unwrap_or_else(|| panic!("{key}: {reply}")).to_string();
+    ((word("standard"), word("source")), d)
+}
+
+fn said(standard: &str, source: &str) -> (String, String) {
+    (standard.into(), source.into())
+}
+
+/// #40776: a drawing made without naming a template starts in its design's standard, with the numbers
+/// that go with it: ASME for a design in inches or one whose model is set to ASME, on the same A3
+/// paper in third angle. A metric design's is saved as it was, and drawings already there stay.
+#[test]
+fn a_new_drawing_takes_its_designs_standard() {
+    use solidcraft_geom::gdt::Standard::{AsmeY14_5_2018 as Asme, Iso1101_2017Iso5459_2024 as Iso};
+    let mut s = design();
+    let (words, metric) = started(&mut s, json!({"name": "Metric"}));
+    assert_eq!((words, metric.gdt_standard_in_use(), metric.drafting_profile().id.as_str()), (said("iso", "units"), Iso, "iso_decimal_point"));
+    assert!(!metric.to_json().unwrap().contains("gdt_standard"), "saved as before");
+
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let steps = s.undo.len();
+    let (words, inch) = started(&mut s, json!({"name": "Inch", "standard_views": true}));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    assert_eq!((words, inch.gdt_standard, inch.drafting_profile().id.as_str()), (said("asme", "units"), Some(Asme), "asme_y14_5"));
+    assert_eq!(inch.drafting_profile().repeat, solidcraft_doc::tolerance::Repeat::X, "4X, not 4×");
+    assert_eq!((inch.sheets[0].sheet, inch.projection), (metric.sheets[0].sheet, Projection::Third), "paper and projection stay");
+    assert!(Arc::ptr_eq(s.doc.drawing(metric.id).unwrap(), &metric), "a drawing already there stays");
+    let read = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!((read.drawing(metric.id).unwrap().gdt_standard, read.drawing(inch.id).unwrap().gdt_standard), (None, Some(Asme)));
+
+    // The plate is 40 mm long: no trailing zeros in millimetres, kept in inches (40 / 25.4 = 1.5748).
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(inch.id)}));
+    let front = ids::encode(inch.views[0].id);
+    let length = json!({"view": front, "kind": {"linear": {"a": [0, 0, 0], "b": [40, 0, 0], "direction": "horizontal"}}});
+    let id = run(&mut s, "drawing.dimension.add", length)["dimension"].clone();
+    for (units, decimals, text) in [("mm", 2, "40"), ("in", 2, "1.57"), ("in", 1, "1.6")] {
+        run(&mut s, "drawing.set", json!({"units": units}));
+        run(&mut s, "drawing.dimension.edit", json!({"dimension": id, "set": {"decimals": decimals}}));
+        assert_eq!(run(&mut s, "drawing.dimension.inspect", json!({"dimension": id}))["text"], text, "{units} {decimals}");
+    }
+    run(&mut s, "drawing.close", json!({}));
+
+    // The model's own choice comes before the units, either way.
+    run(&mut s, "annotation.standard", json!({"standard": "iso"}));
+    let (words, d) = started(&mut s, json!({}));
+    assert_eq!((words, d.gdt_standard), (said("iso", "model"), None), "an inch design set to ISO");
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    run(&mut s, "annotation.standard", json!({"standard": "asme"}));
+    let (words, d) = started(&mut s, json!({"reply": "short"}));
+    assert_eq!((words, d.gdt_standard), (said("asme", "model"), Some(Asme)), "a metric design set to ASME");
+}
+
+/// #40776: a template named keeps deciding, by its own standard or profile or else by its paper, as
+/// does the paper of a drawing of another file. `standard` sets one at once, and `follow_model` asks
+/// a named template to follow the design where it has no standard or profile of its own.
+#[test]
+fn a_named_template_or_standard_decides_a_new_drawings_standard() {
+    use solidcraft_geom::gdt::Standard::{AsmeY14_5_2018 as Asme, Iso1101_2017Iso5459_2024 as Iso};
+    let mut s = design();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let (words, d) = started(&mut s, json!({"template": "iso-a3-part"}));
+    assert_eq!((words, d.gdt_standard, d.gdt_standard_in_use()), (said("iso", "paper"), None, Iso), "as before");
+    let (words, d) = started(&mut s, json!({"template": "iso-a3-part", "standard": "follow_model"}));
+    assert_eq!((words, d.gdt_standard), (said("asme", "units"), Some(Asme)));
+    for (standard, saved) in [("iso", Iso), ("asme", Asme)] {
+        let (words, d) = started(&mut s, json!({"standard": standard}));
+        assert_eq!((words, d.gdt_standard), (said(standard, "given"), Some(saved)));
+    }
+    let steps = (s.undo.len(), s.doc.clone());
+    for wrong in [json!("jis"), json!(null), json!(1), json!("")] {
+        assert!(refused(&mut s, "drawing.create", json!({"standard": wrong})).contains("standard"), "{wrong}");
+    }
+    assert!(s.undo.len() == steps.0 && Arc::ptr_eq(&s.doc, &steps.1), "nothing changed");
+
+    // A shop's template with a profile of its own keeps it, asked to follow the design or not.
+    let folder = Folder::new("template-standard");
+    let file = folder.path("Shop.scdwgt");
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part"}));
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    run(&mut s, "drawing.template.save", json!({"path": file}));
+    run(&mut s, "drawing.close", json!({}));
+    for p in [json!({"template": file}), json!({"template": file, "standard": "follow_model"})] {
+        let (words, d) = started(&mut s, p);
+        assert_eq!((words, d.gdt_standard, d.drafting_profile().id.as_str()), (said("iso", "template"), None, "iso_129_1"));
+    }
+
+    // Metric with nothing chosen: a sheet that isn't an ISO size reads as ASME, as before.
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    let (words, d) = started(&mut s, json!({"first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"}}));
+    assert_eq!((words, d.gdt_standard, d.gdt_standard_in_use()), (said("asme", "paper"), None, Asme));
+
+    // Components set to another standard: the design's own decides, and the reply names them.
+    let part = run(&mut s, "component.create", json!({"name": "Bracket"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "annotation.standard", json!({"component": part, "standard": "asme"}));
+    let made = run(&mut s, "drawing.create", json!({"reply": "short"}));
+    assert_eq!((&made["standard"], &made["source"], &made["other_standards"]), (&json!("iso"), &json!("units"), &json!([part])), "{made}");
 }
 
 #[test]
@@ -644,7 +752,11 @@ fn a_drawing_of_the_design_is_kept_in_it_and_opened() {
     assert_eq!((s.undo.len(), s.undo.last().map(|u| u.part)), (undo + 1, Some(None)), "a step of the model");
     assert_eq!((s.evaluations, &s.doc.features), (evaluations, &features), "nothing evaluated, the model as it was");
     assert!(s.is_dirty());
-    assert_eq!(run(&mut s, "drawing.inspect", json!({})), made);
+    let mut inspected = made.clone();
+    for key in ["standard", "source"] {
+        assert!(inspected.as_object_mut().unwrap().remove(key).is_some(), "{key}: {made}");
+    }
+    assert_eq!(run(&mut s, "drawing.inspect", json!({})), inspected, "what it is, besides where its standard came from");
     let listed = run(&mut s, "drawing.list", json!({}));
     assert_eq!(listed, json!({"drawings": [{"id": made["id"], "name": "Plate drawing", "sheets": 1, "open": true}]}));
     // Its name is the design's unless given.
