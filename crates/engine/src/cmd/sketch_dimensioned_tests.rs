@@ -593,6 +593,12 @@ fn a_typed_definition_defines_the_parameter_that_drives_the_dimension() {
     draw(&mut s, "sketch.slot.overall", slot.clone(), json!({"length":"len = 2","width":"0.5"}));
     close(measure(&s, |k| matches!(k, ConstraintKind::SlotOverallLength { .. })), 50.8);
 
+    // So is one in a formula: 5/2 is 2.5 in, longer than the 10 mm width (#43711).
+    let mut s = session();
+    run(&mut s, "document.units", json!({"units":"in"}));
+    draw(&mut s, "sketch.slot.overall", slot, json!({"length":"5/2"}));
+    close(measure(&s, |k| matches!(k, ConstraintKind::SlotOverallLength { .. })), 63.5);
+
     // Both boxes of a rectangle may define a name.
     let mut s = session();
     let out = draw(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[5,5]}), json!({"width":"w = 30","height":"h=10"}));
