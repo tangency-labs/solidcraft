@@ -354,13 +354,15 @@ fn try_with_rollback_env<F>(
 where
     F: FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<bool>,
 {
-    let records = env.records.undo_point();
-    let saved_attributes = env.attributes.clone();
     // Observers hear of the candidate only once it is kept: a refused one is rolled back, and
     // a destruction already sent would name an edge the rollback restores.
     // An unwinding candidate is refused too: a caller that catches the panic and reuses the
     // context gets its enclosing scope back, not the candidate's held calls.
+    // It opens before the records' undo log: it hands on the calls of edits that have ended, and an
+    // observer that panics at one would leave the log running (#39522 review).
     let scope = env.context.as_deref_mut().map(Context::open_candidate);
+    let records = env.records.undo_point();
+    let saved_attributes = env.attributes.clone();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         try_with_rollback(
             k,
@@ -3787,7 +3789,8 @@ mod tests {
 
     /// (solidcraft#40645 review) An observer that panics as the candidate's calls are told finds its
     /// records settled: called before that, it left their undo log running, which the next
-    /// candidate then took for one around itself.
+    /// candidate then took for one around itself. So does one that panics as the candidate opens, at a
+    /// call that came with the lease of an edit ended since (#39522 review).
     #[test]
     fn an_observer_that_panics_leaves_no_undo_log_running() {
         use crate::geom::attribute::{AttributeStore, ObjectKey};
@@ -3811,39 +3814,55 @@ mod tests {
                 panic!("the observer panics");
             }
         }
-        let mut context = Context::default();
-        context.set_user_notify_callback(Some(Box::new(Panics)));
-        let mut records = NotifyRecords::new();
-        let mut attributes = AttributeStore::default();
         let key_of = |_: crate::error::EntityRef| ObjectRef {
             type_code: crate::topology::edge::TYPE,
             key: ObjectKey(7),
         };
         let edge = key_of(crate::error::EntityRef::Edge(crate::EdgeId::from_index(0)));
-        let mut env = NotifyEnv {
-            records: &mut records,
-            attributes: &mut attributes,
-            context: Some(&mut context),
-            key_of: &key_of,
+        let destroy = |context: Option<&mut Context>| {
+            notify(
+                context,
+                NotifyOperation::Destruction,
+                edge,
+                None,
+                None,
+                None,
+            );
         };
-        let mut k = Kernel::default();
-        let (mut b, _) = pin_with_wide_top_corners(&mut k);
-        let destroyed = NotifyOperation::Destruction;
-        let told = catch_unwind(AssertUnwindSafe(|| {
-            super::try_with_rollback_env(&mut k, &mut b, &mut env, 0.0, 0.0, &[], |_, _, env| {
-                notify(
-                    env.context.as_deref_mut(),
-                    destroyed,
-                    edge,
-                    None,
-                    None,
-                    None,
-                );
-                Ok(true)
-            })
-        }));
-        assert!(told.is_err(), "the observer was not called");
-        assert!(!records.logs_for_undo());
+        for at_the_opening in [false, true] {
+            let mut context = Context::default();
+            context.set_user_notify_callback(Some(Box::new(Panics)));
+            if at_the_opening {
+                let mut first = std::mem::take(&mut context);
+                let edit = first.open_candidate();
+                destroy(Some(&mut first));
+                context.install_lease(first.take_lease());
+                first.close_candidate(edit, true);
+            }
+            let mut records = NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let mut env = NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: Some(&mut context),
+                key_of: &key_of,
+            };
+            let mut k = Kernel::default();
+            let (mut b, _) = pin_with_wide_top_corners(&mut k);
+            let mut ran = false;
+            let told = catch_unwind(AssertUnwindSafe(|| {
+                let op =
+                    |_: &mut Kernel, _: &mut crate::topology::Brep, env: &mut NotifyEnv<'_>| {
+                        ran = true;
+                        destroy(env.context.as_deref_mut());
+                        Ok(true)
+                    };
+                super::try_with_rollback_env(&mut k, &mut b, &mut env, 0.0, 0.0, &[], op)
+            }));
+            assert!(told.is_err(), "the observer was not called");
+            assert_eq!(ran, !at_the_opening, "where it was called");
+            assert!(!records.logs_for_undo(), "at the opening: {at_the_opening}");
+        }
     }
 
     /// A candidate that unwinds is refused like one that fails: its observer calls are dropped,

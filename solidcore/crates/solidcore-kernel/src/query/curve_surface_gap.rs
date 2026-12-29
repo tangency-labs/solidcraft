@@ -6970,7 +6970,9 @@ fn bisected_surface_gap_bound(
             }
         }
     }
-    let first = match run(&cn, &net, net_enough, over, false)? {
+    // (up to `net_over`, as the residual comes on top: a piece whose snapped ends' bound lies between
+    // the two would be taken here and refused below, though its own ends' may do, #39522 review)
+    let first = match run(&cn, &net, net_enough, net_over, false)? {
         Some((b, used_box)) => with_surface_residual(b, used_box)?,
         None => None,
     };
@@ -6983,7 +6985,7 @@ fn bisected_surface_gap_bound(
         } else {
             moved_enough
         };
-        let Some((b, used_box)) = run(cn, net, moved_net_enough, over, false)? else {
+        let Some((b, used_box)) = run(cn, net, moved_net_enough, net_over, false)? else {
             return Ok(None);
         };
         with_surface_residual(b, used_box)

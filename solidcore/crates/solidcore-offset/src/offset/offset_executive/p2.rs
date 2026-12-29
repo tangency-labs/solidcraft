@@ -7116,9 +7116,7 @@ fn run_shell_offset(
             &mut false,
         ) {
             Ok(made) if brep_is_manifold_solid(&made)? => return Ok(made),
-            // only a refusal of the geometry leads to the next run: a stop, a kernel defect and
-            // an unported call are passed on (#35649 review)
-            Err(e) if e.is_cancelled() || e.is_defect() || e.is_unported() => return Err(e),
+            Err(e) if ends_the_tries(&e) => return Err(e),
             _ => {}
         }
     }
@@ -7128,12 +7126,16 @@ fn run_shell_offset(
     }
     match run(kernel, original, LoopGaps::PastTolerance, &mut false) {
         Ok(made) if brep_is_manifold_solid(&made)? => return Ok(made),
-        // only a refusal of the geometry leads to the next run: a stop, a kernel defect and
-        // an unported call are passed on (#35649 review)
-        Err(e) if e.is_cancelled() || e.is_defect() || e.is_unported() => return Err(e),
+        Err(e) if ends_the_tries(&e) => return Err(e),
         _ => {}
     }
     Err(refused)
+}
+
+/// Whether the failure of one more try is the answer, and no refusal of that try alone: the work was
+/// given up, or the kernel is at fault, itself or in a step it has not got (#39522, #35649 review).
+fn ends_the_tries(e: &SolidError) -> bool {
+    e.is_cancelled() || e.is_defect() || e.is_unported() || e.is_port_failure()
 }
 
 /// One run of [`run_shell_offset`], closing the `gaps` in the offset faces' loops; `grown` is set
@@ -7221,7 +7223,15 @@ fn run_shell_offset_closing(
             return super::isolated::adopt(cavity, notifications);
         }
         let split = !strips.closed.is_empty();
-        let changed = was_clipped || joined || sharpened || seams || triangles || split;
+        let mut changed = was_clipped || joined || sharpened || seams || triangles || split;
+        // (not upstream, solidcraft#39522 review) a foot in parts that the inset passes is told at
+        // points of its edges, so the wall of the cavity is proved, which is done where it is made
+        // apart
+        if !(changed || again) {
+            let tan_tol = tangency_tol_of(kernel, &source, options, &open);
+            changed = super::round_end::RoundEnds::find(kernel, &mut source, t, &open, tan_tol)?
+                .passed_a_foot;
+        }
         (changed || again).then_some((source, open, rim_triangles, strips))
     } else {
         None
@@ -7247,6 +7257,12 @@ fn run_shell_offset_closing(
             notifications,
         );
         *grown |= executive.corner_grown_over_gap;
+        // (found only once the offset had cut the source's edges, or in a body that is no solid: with
+        // no proof of its wall it is refused)
+        if made.is_ok() && executive.round_ends.passed_a_foot {
+            let near = OffsetFailure::LoopGapUncertified { face: None };
+            return Err(Failure::new(OP_SHELL, near).into_error());
+        }
         return made;
     };
     super::isolated::shell_offset(
