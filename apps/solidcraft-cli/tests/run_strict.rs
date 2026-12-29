@@ -194,10 +194,10 @@ fn fail_on_import_warnings_stops_before_scripts_exports_and_reports() {
     assert!(control.status.success() && marker.exists(), "{}", String::from_utf8_lossy(&control.stderr));
 }
 
-/// SMLib's check of the imported parts ends after the read, so the reader's reply has no warning
-/// for a part that check fails. The strict gate waits for it and stops all the same, on a first
-/// read and on a reused import alike. The reader takes this block as it is, and the check fails
-/// the corner written 0.0005 mm off its edges (tests/step-regressions/README.md).
+/// SMLib's check of the imported parts ends after the read, so the reader itself has no warning
+/// for a part that check fails. The command waits for it and says so, and the strict gate stops,
+/// on a first read and on a reused import alike. The reader takes this block as it is, and the
+/// check fails the corner written 0.0005 mm off its edges (tests/step-regressions/README.md).
 #[test]
 fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
     let dir = Scratch::new();
@@ -215,18 +215,24 @@ fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
         Err(_) => 0,
     };
 
-    // The reader has no warning for the block: its reply alone lets the import through.
+    // The reader has no warning for the block: its reply alone, given without waiting for the
+    // check, lets the import through.
     let mut session = solidcraft_engine::Session::default();
     session.set_answers_import_checks(false);
     let opened = session.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
     assert_eq!(opened["warnings"], json!([]), "{opened}");
     assert_eq!(opened["bodies"], json!(["GapVertex_b01"]), "{opened}");
 
-    // By default the command goes on with the part, and keeps the import for the next run.
+    // By default the command says so once, goes on with the part, and keeps the import for the
+    // next run, which says the same.
     let kept = dir.0.join("kept-imports");
-    let control = cli().arg("eval").arg(&part).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &kept).output().unwrap();
-    assert!(control.status.success(), "{}", String::from_utf8_lossy(&control.stderr));
-    assert_eq!(kept_imports(&kept), 1, "the import is kept for the reused case");
+    for mode in ["eval", "run", "inspect"] {
+        let control = cli().arg(mode).arg(&part).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &kept).output().unwrap();
+        let stderr = String::from_utf8_lossy(&control.stderr);
+        assert!(control.status.success(), "{mode}: {stderr}");
+        assert_eq!(stderr.matches(needs_repair).count(), 1, "{mode}: {stderr}");
+        assert_eq!(kept_imports(&kept), 1, "{mode}: the import is kept for the reused case");
+    }
 
     for mode in ["run", "eval", "inspect"] {
         for with_script in [false, true] {
@@ -581,6 +587,55 @@ fn run_update_links_saves_design_when_chamfer_loses_reference_but_refuses_step_e
     let expected_volume = std::f64::consts::PI * 100.0 * 30.0 + (1000.0 - std::f64::consts::PI * 4.0 * 10.0);
     let actual_volume = report["total"]["volume_mm3"].as_f64().unwrap();
     assert!((actual_volume - expected_volume).abs() < 1.0, "expected {expected_volume}, got {actual_volume}");
+}
+
+/// `component.update_links` goes on past a linked design it cannot read: the step succeeds, and that
+/// component keeps its old bodies. (With no link readable the step fails instead.) `run` and `eval` name it on stderr, `--quiet` included.
+#[test]
+fn a_link_update_links_could_not_update_is_named_on_stderr() {
+    let dir = Scratch::new();
+    let part = dir.0.join("part.sc");
+    let other = dir.0.join("other.sc");
+    let design = dir.0.join("asm.sc");
+    let script = |name: &str, commands: Value| {
+        let path = dir.0.join(name);
+        std::fs::write(&path, json!({ "commands": commands }).to_string()).unwrap();
+        path
+    };
+
+    let make_part = script("part.json", json!([{"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4}}]));
+    for path in [&part, &other] {
+        let output = cli().arg("run").arg(&make_part).arg("--save").arg(path).arg("--quiet").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let insert = script(
+        "asm.json",
+        json!([
+            {"command": "component.insert_design", "params": {"path": &part, "name": "Pin"}},
+            {"command": "component.insert_design", "params": {"path": &other, "name": "Cap"}},
+        ]),
+    );
+    let output = cli().arg("run").arg(&insert).arg("--save").arg(&design).arg("--quiet").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let update = script("update.json", json!([{"command": "component.update_links", "params": {}}]));
+    let note = "warning: component.update_links: Pin keeps its bodies: ";
+    let run = |extra: &[&str]| cli().arg("run").arg(&update).arg("--in").arg(&design).args(extra).output().unwrap();
+    let readable = run(&["--quiet"]);
+    assert!(readable.status.success(), "{}", String::from_utf8_lossy(&readable.stderr));
+    assert!(!String::from_utf8_lossy(&readable.stderr).contains("keeps its bodies"));
+
+    std::fs::remove_file(&part).unwrap();
+    for extra in [&["--quiet"][..], &["--results"][..]] {
+        let output = run(extra);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{extra:?}: {stderr}");
+        assert!(stderr.contains(note), "{extra:?}: {stderr}");
+    }
+    let output = cli().arg("eval").arg(&update).arg("--in").arg(&design).arg("--quiet").output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains(note), "{stderr}");
 }
 
 /// #25680: a body the kernel cannot measure is left out of every total, so the measurement reads as

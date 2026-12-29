@@ -79,6 +79,16 @@ fn defaults(vals: &BTreeMap<String, Value>, radians_trig: bool) -> Defaults {
     d
 }
 
+/// How bare numbers read in `eq`: [`defaults`] of the design, but in the curve's own unit when
+/// it was brought from a design in another one (`EquationCurve::units`).
+fn curve_defaults(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Defaults {
+    let mut d = defaults(vals, eq.radians_trig);
+    if let Some((Kind::Length, len)) = eq.units.as_deref().and_then(expr::unit_info) {
+        d = Defaults { ang: d.ang, ..Defaults::for_unit("", len) };
+    }
+    d
+}
+
 fn checked_text<'a>(what: &str, e: &'a str) -> Result<&'a str> {
     let e = e.trim();
     if e.is_empty() {
@@ -346,7 +356,7 @@ pub fn sample(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize, 
     if !(2..=MAX_SPLINE_POINTS).contains(&count) {
         return Err(DocError::Invalid(format!("an equation curve takes 2 to {MAX_SPLINE_POINTS} points")));
     }
-    let d = defaults(vals, eq.radians_trig);
+    let d = curve_defaults(vals, eq);
     let span = range(vals, eq, d)?;
     let mut points = samples(vals, eq, span, count, d)?;
     let closed = closed.unwrap_or_else(|| closes(&points)) && count >= 4;
@@ -396,7 +406,7 @@ pub fn sample3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize,
     if !(2..=MAX_SPLINE_POINTS).contains(&count) {
         return Err(DocError::Invalid(format!("an equation curve takes 2 to {MAX_SPLINE_POINTS} points")));
     }
-    let d = defaults(vals, eq.radians_trig);
+    let d = curve_defaults(vals, eq);
     let span = range(vals, eq, d)?;
     let mut points = samples3(vals, eq, span, count, d)?;
     let closed = closed.unwrap_or_else(|| closes3(&points)) && count >= 4;
@@ -522,6 +532,7 @@ mod tests {
             tolerance: DEFAULT_TOLERANCE,
             variable_unit: VariableUnit::Number,
             radians_trig: false,
+            units: None,
         }
     }
 

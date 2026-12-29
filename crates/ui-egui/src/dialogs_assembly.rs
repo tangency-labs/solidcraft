@@ -76,7 +76,9 @@ const TYPE_LABELS: [&str; 13] = [
 ];
 /// A joint type's label, as the Type box lists it ("Pin-slot", "Point on plane").
 pub(crate) fn kind_label(kind: JointKind) -> &'static str {
-    TYPES.iter().position(|t| JointKind::parse(t) == Some(kind)).and_then(|i| TYPE_LABELS.get(i)).copied().unwrap_or("")
+    // The Browser also needs these labels, once per visible joint. Parse the command spellings once.
+    static KINDS: std::sync::LazyLock<[Option<JointKind>; TYPES.len()]> = std::sync::LazyLock::new(|| TYPES.map(JointKind::parse));
+    KINDS.iter().position(|k| *k == Some(kind)).and_then(|i| TYPE_LABELS.get(i)).copied().unwrap_or("")
 }
 
 /// What a joint type does, in the language of the UI. The id matches `TYPES`.
@@ -328,6 +330,8 @@ pub struct JointForm {
     pub show_position: bool,
     /// Edit Joint Limits: open the Limits section when the dialog first draws.
     pub show_limits: bool,
+    /// First frame of this opening, independent of other dialogs and their notes.
+    pub limits_first_frame: Option<u64>,
     /// Per joint value: effort, velocity, damping, friction, as typed (empty: not set). Shown
     /// when editing: a joint being created has no id to set them on yet.
     pub dynamics: Vec<[String; 4]>,
@@ -410,6 +414,7 @@ impl JointForm {
             searched: None,
             show_position: false,
             show_limits: false,
+            limits_first_frame: None,
             dynamics: Vec::new(),
             animate: false,
             phase: 0.0,
@@ -430,6 +435,22 @@ impl JointForm {
             primary_order: [0, 1],
             whole_components: Vec::new(),
         }
+    }
+
+    /// Apply made this joint and the window stays open for the next one (#42511): the type, how the
+    /// parts are picked and the Options stay. The name, Flip, the alignments, the position, the
+    /// limits and what was found for them belong to the pair of parts just joined.
+    pub(crate) fn start_next(&mut self, doc: &solidcraft_engine::doc::Document) {
+        let mut next = JointForm {
+            kind: self.kind,
+            between_faces: self.between_faces,
+            preview_alignment_on_hover: self.preview_alignment_on_hover,
+            capture_position: self.capture_position,
+            primary_order: self.primary_order,
+            ..JointForm::new(self.as_built, doc)
+        };
+        next.fit_limits(doc);
+        *self = next;
     }
 
     fn select_kind(&mut self, kind: usize, doc: &solidcraft_engine::doc::Document) {
@@ -590,8 +611,11 @@ impl Asm {
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let s = &app.session;
     let (asm, inputs) = match id {
-        "component.from_bodies" => (Asm::FromBodies, vec![SelInput::new("Bodies", BODIES, true)]),
-        "component.create" => (Asm::NewComponent { name: String::new(), activate: true }, vec![SelInput::new("Bodies (optional)", BODIES, true)]),
+        "component.from_bodies" => (Asm::FromBodies, vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)]),
+        "component.create" => (
+            Asm::NewComponent { name: String::new(), activate: true },
+            vec![SelInput::new("Bodies (optional)", crate::selection::BODY_OR_FEATURE, true)],
+        ),
         "joint.create" => {
             let mut form = JointForm::new(false, &app.session.doc);
             let moving_first = app.preferences.joint_moving_first;
@@ -641,7 +665,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 reason: String::new(),
                 design: std::sync::Weak::new(),
             },
-            vec![SelInput::new("Bodies (all if none)", BODIES, true)],
+            vec![SelInput::new("Bodies (all if none)", crate::selection::BODY_OR_FEATURE, true)],
         ),
         "inspect.socket_reach" => (
             Asm::SocketReach {
@@ -1128,6 +1152,23 @@ fn nearest_pick(own: &[&solidcraft_engine::doc::ModelBody], p: Vec3, edges: bool
     best.map(|(_, sel)| sel)
 }
 
+/// The Joint, As-built Joint or Edit Joint window is open.
+pub(crate) fn joint_window_open(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_))))
+}
+
+/// A right-click in the 3D view while the Joint window is open: a menu to hide or isolate the part
+/// under the pointer, or beside the parts to show everything again (#40808). False when no such
+/// window is open, or when a right-click confirms the dialog's input instead (Preferences).
+pub(crate) fn open_part_menu(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
+    if app.preferences.right_click_confirms || !joint_window_open(app) {
+        return false;
+    }
+    let body = crate::viewport::body_under(app, proj, at);
+    crate::context_menu::open_for(app, at, crate::context_menu::Target::JointPart { body });
+    true
+}
+
 /// The Edit Joint dialog for a joint (by id). Its two sides show as the Joint dialog's do, each
 /// pre-filled with the pick it sits on.
 pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
@@ -1215,7 +1256,19 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     Some(dialog)
 }
 
-/// Edit Joint with its Limits section open (the browser's Edit Joint Limits).
+/// The joints Joint Limits can open: those that move, by id, named as the joint lists name them.
+/// A suppressed joint moves nothing, so it is one of them only while it is picked.
+pub(crate) fn limit_choices(app: &SolveApp) -> Vec<(u64, String)> {
+    let joints = app.session.doc.assembly.joints.iter().filter(|j| j.kind != JointKind::Rigid);
+    joints.filter(|j| !j.suppressed || app.tree.picked_joints.contains(&j.id)).map(|j| (j.id, joint_choice(&j.name, j.kind))).collect()
+}
+
+/// Whether a joint lets a part move, so that Reach Point has something to drag.
+pub(crate) fn any_joint_moves(app: &SolveApp) -> bool {
+    app.session.doc.assembly.joints.iter().any(|j| !j.suppressed && j.kind != JointKind::Rigid)
+}
+
+/// Edit Joint with its Limits section open (Joint Limits and the browser's Edit Joint Limits).
 pub fn edit_joint_limits(app: &SolveApp, id: u64) -> Option<Dialog> {
     let mut d = edit_joint(app, id)?;
     if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
@@ -1489,7 +1542,7 @@ pub(crate) fn placement_of_body(s: &Session, body: &str) -> Option<Vec<u64>> {
 
 /// The placement a joint origin's part is at: its occurrence's first placement, then the
 /// occurrences it is inside.
-fn origin_placement(s: &Session, o: &JointOrigin) -> Option<Vec<u64>> {
+pub(crate) fn origin_placement(s: &Session, o: &JointOrigin) -> Option<Vec<u64>> {
     if o.occurrence == 0 {
         return Some(Vec::new());
     }
@@ -2053,7 +2106,7 @@ fn offset_swap(m: &[[f64; 2]; 2]) -> Option<[(usize, f64); 2]> {
 }
 
 /// `text` with the sign `s`: as typed, or negated (`-(…)`, undoing one already there).
-fn signed_text(text: &str, s: f64) -> String {
+pub(crate) fn signed_text(text: &str, s: f64) -> String {
     let t = text.trim();
     if t.is_empty() {
         return "0".into();
@@ -2340,7 +2393,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         limits.push(Field::hint("limit_result", note));
                     }
                 }
-                enter |= host.show([Field::section("joint_limits", "Limits", false, limits).reveal(std::mem::take(&mut f.show_limits))]);
+                let reveal = std::mem::take(&mut f.show_limits);
+                let limits = [Field::section("joint_limits", "Limits", false, limits).reveal(reveal)];
+                enter |=
+                    if reveal || f.limits_first_frame.is_some() { host.show_in_view(limits, &mut f.limits_first_frame) } else { host.show(limits) };
                 if search_action && let Some(id) = f.editing {
                     if searching {
                         f.search = None;
@@ -2362,13 +2418,12 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     enter |= host.show([Field::section("joint_dynamics", "Dynamics", false, fields)]);
                 }
             } else {
+                f.show_limits = false;
+                f.limits_first_frame = None;
                 f.animate = false;
             }
             if f.animate {
-                let now = host.time_seconds();
-                // 48 steps over 3 s: each one a preview.
-                f.phase = ((now / 3.0).fract() * 48.0).floor() / 48.0;
-                host.request_frame_after(std::time::Duration::from_millis(30));
+                play_on(app, host, &mut f.phase, 3.0, 48.0);
             }
         }
         Asm::JointOrigin { name, frame, .. } => {
@@ -2456,14 +2511,20 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 };
                 let cur = crate::length_input::eval(&s.doc, v, unit_kind).ok().filter(|x| x.is_finite()).unwrap_or(0.0);
                 let (mut shown, scale) = if angle { (cur.to_degrees(), 1f64.to_degrees()) } else { (cur, 1.0) };
-                let mut changed = false;
-                host.show([Field::control(
-                    &format!("{key}_slider"),
-                    Control::Scrub { value: &mut shown, range: lo * scale..=hi * scale, target: &format!("drive_slider:{i}"), changed: &mut changed },
-                )]);
-                if changed {
-                    *v = if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) };
-                }
+                let slider = format!("{key}_slider");
+                host.scrub_source(&slider, v, |host| {
+                    let mut changed = false;
+                    host.show([Field::control(
+                        &slider,
+                        Control::Scrub {
+                            value: &mut shown,
+                            range: lo * scale..=hi * scale,
+                            target: &format!("drive_slider:{i}"),
+                            changed: &mut changed,
+                        },
+                    )]);
+                    changed.then(|| if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) })
+                });
                 // The slider's range: the joint's limits, or the default span when it has none.
                 let limited = j.limits.get(i).copied().flatten().is_some();
                 let fmt = |x: f64| {
@@ -2888,6 +2949,7 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
                 Some("loop") => tr!("joint.limit_loop", side = which, value = value),
                 Some("limit") => tr!("joint.limit_limit", side = which, value = value),
                 Some("turn") => tr!("joint.limit_turn", side = which, value = value),
+                Some("budget") => tr!("joint.limit_budget", side = which, value = value),
                 Some(_) => {
                     // Down to a tenth, so it never claims more than was searched.
                     let range = (v["range"].as_f64().filter(|x| x.is_finite()).unwrap_or(0.0) / scale * 10.0).floor() / 10.0;
@@ -2900,7 +2962,9 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
             });
         }
         *note = lines.join("\n");
-        // A side with nothing to meet has no limit to fill in: the row keeps what it had.
+        // A side with no confirmed limit keeps the value already in the form.
+        let min = min.filter(|_| v["min_by"] != "budget");
+        let max = max.filter(|_| v["max_by"] != "budget");
         row.0 |= min.is_some() && max.is_some();
         if let Some((lo, _)) = min {
             row.1 = lo;
@@ -2927,7 +2991,13 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
 fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
     let check =
         Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked.to_vec(), started: crate::now_ms() };
-    let names: Vec<String> = picked.body_names();
+    let names: Vec<String> = crate::dialogs::resolve_sel_body_names(&app.session.doc, &crate::open_meshing::session_world(&app.session), picked);
+    if !picked.is_empty() && names.is_empty() {
+        if let Ok(mut slot) = check.reply.lock() {
+            *slot = Some((json!({ "error": tr!("ui.components_from_bodies_required") }), Vec::new()));
+        }
+        return check;
+    }
     let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
     let reply = match crate::prefs::parse_length_mm(clearance, scale) {
         Some(v) if v >= 0.0 => {
@@ -4099,14 +4169,18 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
     let cmd = |id: &str, p: Value| vec![(id.to_string(), p)];
     Ok(match k {
         Asm::FromBodies => {
-            let bodies = sel_items(inputs, 0).body_names();
+            let bodies = crate::dialogs::resolve_sel_body_names(&s.doc, &s.model.state(), sel_items(inputs, 0));
             if bodies.is_empty() {
                 return Err(tr!("ui.components_from_bodies_required").into());
             }
             cmd("component.from_bodies", json!({ "bodies": bodies }))
         }
         Asm::NewComponent { name, activate } => {
-            let bodies: Vec<String> = sel_items(inputs, 0).body_names();
+            let picked = sel_items(inputs, 0);
+            let bodies = crate::dialogs::resolve_sel_body_names(&s.doc, &s.model.state(), picked);
+            if !picked.is_empty() && bodies.is_empty() {
+                return Err(tr!("ui.components_from_bodies_required").into());
+            }
             let mut p = json!({ "activate": activate });
             if !name.trim().is_empty() {
                 p["name"] = json!(name.trim());
@@ -4203,17 +4277,32 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     };
                     out.push(("joint.limits".into(), p));
                 }
-                let saved = app.session.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.dynamics.as_slice()).unwrap_or_default();
+                let saved = app.session.doc.assembly.joints.iter().find(|j| j.id == id);
+                let (was, saved) = saved.map_or((jk, &[][..]), |j| (j.kind, j.dynamics.as_slice()));
                 for (i, row) in f.dynamics.iter().enumerate().take(jk.dofs().len()) {
-                    if row.iter().all(|x| x.trim().is_empty()) && !saved.get(i).is_some_and(Option::is_some) {
+                    // What the joint saves for this value under the type it had: the value of the
+                    // same name, as `select_kind` finds it, never an angle's for a distance.
+                    let before = jk.dofs().get(i).and_then(|name| was.dofs().iter().position(|n| n == name));
+                    let kept = before.and_then(|k| saved.get(k).copied().flatten());
+                    if row.iter().all(|x| x.trim().is_empty()) && kept.is_none() && !saved.get(i).is_some_and(Option::is_some) {
                         continue;
                     }
                     let mut p = json!({"joint": id, "index": i});
                     for (key, text) in ["effort", "velocity", "damping", "friction"].into_iter().zip(row) {
                         if !text.trim().is_empty() {
-                            let x = text.trim().parse::<f64>().ok().filter(|x| x.is_finite());
+                            let x = crate::ui_kit::parse_number(text);
                             let x = x.ok_or_else(|| format!("{}: {text}", solidcraft_ui_text::tr_label("Not a number")))?;
                             p[key] = json!(x);
+                        }
+                    }
+                    // The armature and the drive have no fields here: what the joint saves is kept.
+                    if let Some(d) = kept {
+                        if let Some(a) = d.armature {
+                            p["armature"] = json!(a);
+                        }
+                        if let Some(drive) = d.drive {
+                            (p["drive_stiffness"], p["drive_damping"], p["drive_target"]) =
+                                (json!(drive.stiffness), json!(drive.damping), json!(drive.target));
                         }
                     }
                     out.push(("joint.dynamics".into(), p));
@@ -4335,6 +4424,18 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
     })
 }
 
+/// Moves a playing joint on to the step of its motion that is due, one round of `steps` steps
+/// taking `seconds`: each step is a preview. While the preview is refused (a minimum above the
+/// maximum), the motion stands still, so the refusal stays on screen instead of coming and going
+/// with every step. It goes on once another input is accepted.
+pub(crate) fn play_on(app: &SolveApp, host: &impl ToolBody, phase: &mut f64, seconds: f64, steps: f64) {
+    if app.preview.error.is_some() {
+        return;
+    }
+    *phase = ((host.time_seconds() / seconds).fract() * steps).floor() / steps;
+    host.request_frame_after(std::time::Duration::from_millis(30));
+}
+
 /// The preview's commands: OK's, with the joint's values playing its motion while animating.
 pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
     if let Asm::Coupling(f) = k {
@@ -4377,7 +4478,7 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
                 None
             }
             // As-built joints start at zero: drive the new one after it is made.
-            None => app.session.doc.next_item_id().ok(),
+            None => app.session.next_item_id().ok(),
         },
     };
     if let Some(id) = drive {
@@ -4445,6 +4546,9 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         WorldScene::Feature
     };
     Some(build_world_scene(&mut preview, colors, scene).map(|mut built| {
+        // As a preview of the design unplaced says it (#35111): its Combine, Pattern and Mirror run
+        // their cut here instead.
+        built.sealed = preview.model.sealed_by_cut(&preview.doc, preview.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)));
         if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
             let raw = s.model.state();
             let before_frames = s.placed_document().body_frames_with_source(&raw);
@@ -4596,6 +4700,16 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     // Offset X and Y go along side A's solved plane (Perpendicular and Angle joints turn it away
     // from Component 2's); the arrows show the same axes.
     let a_normal = matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if !f.as_built).then(|| solved_a_normal(app, d)).flatten();
+    // Unchanged Edit Joint sides keep their saved origin (corner, face normal, alignment) instead
+    // of recomputing from the lossy `side_pick` selection (#32129).
+    let saved_sides: [Option<(usize, SnapPt)>; 2] = match &d.kind {
+        Kind::Assembly(Asm::Joint(f)) if f.editing.is_some() => [0, 1].map(|row| {
+            let idx = f.side_start(row);
+            let input = d.inputs.get(idx)?;
+            saved_joint_side_snap(app, f, row, input).map(|snap| (idx, snap))
+        }),
+        _ => [None, None],
+    };
     let aligning = alignment_side(&d.kind, d.active).is_some();
     let center = matches!(&d.kind, Kind::Assembly(Asm::Constrain(f)) if f.center);
     let between_origin = matches!(&d.kind, Kind::Assembly(Asm::JointOrigin { between_faces: true, .. }));
@@ -4676,7 +4790,12 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         .filter(|(_, i)| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES)
         .filter_map(|(n, i)| {
             let color = if between_origin || n < side_0_end { t.accent } else { t.warning };
-            i.items.first().and_then(|x| snap_in(app, i, x).map(|snap| (placed_snap(app, x, snap), color)))
+            saved_sides
+                .iter()
+                .flatten()
+                .find(|(idx, _)| *idx == n)
+                .map(|(_, snap)| (snap.clone(), color))
+                .or_else(|| i.items.first().and_then(|x| snap_in(app, i, x).map(|snap| (placed_snap(app, x, snap), color))))
         })
         .collect();
     for (n, (s, c)) in picked.iter().enumerate() {
@@ -4752,6 +4871,41 @@ fn alignment_marker(app: &SolveApp, sel: &Sel, center_frame: Option<(Vec3, Vec3)
         snap.z = Vec3::new(frame[0][0], frame[0][1], frame[0][2]);
     }
     Some(placed_snap(app, &authored, snap))
+}
+
+/// Resolve an unchanged Edit Joint side from the joint's saved origin on the displayed pose, so
+/// corner and normal details omitted by `side_pick` remain accurate in the gizmo (#32129).
+fn saved_joint_side_snap(app: &SolveApp, f: &JointForm, row: usize, input: &SelInput) -> Option<SnapPt> {
+    let id = f.editing?;
+    if f.between_faces[row] || f.between_sides[row].is_some() {
+        return None;
+    }
+    let selected = input.items.first()?;
+    if Some(selected) != f.sides[row].as_ref() {
+        return None;
+    }
+    let joint = app.session.doc.assembly.joints.iter().find(|j| j.id == id)?;
+    let origin = if row == 0 { &joint.a } else { &joint.b };
+    let placed;
+    let doc = match app.preview.interaction.as_ref().filter(|_| app.preview.active && !app.preview.rolled_back) {
+        Some(interaction) => &*interaction.document,
+        None => {
+            placed = app.session.placed_document();
+            &*placed
+        }
+    };
+    let state = app.session.model.state();
+    let frame = doc.origin_world(&state, origin).ok()?;
+    let at = Vec3::new(frame[3][0], frame[3][1], frame[3][2]);
+    let z = Vec3::new(frame[2][0], frame[2][1], frame[2][2]);
+    let kind = match &origin.snap {
+        Snap::FaceCenter { .. } | Snap::Plane { .. } => SnapKind::FaceCenter,
+        Snap::CircleCenter { .. } => SnapKind::CircleCenter,
+        Snap::Edge { corner: Some(_), .. } | Snap::Point { .. } | Snap::SketchPoint { .. } | Snap::Frame { .. } => SnapKind::Vertex,
+        Snap::Edge { corner: None, .. } | Snap::Axis { .. } => SnapKind::EdgeMid,
+        Snap::BetweenFaces { .. } => SnapKind::FaceCenter,
+    };
+    Some(SnapPt { at, z, kind, param: json!({}) })
 }
 
 fn placed_snap(app: &SolveApp, sel: &Sel, mut snap: SnapPt) -> SnapPt {
@@ -4842,12 +4996,35 @@ pub(crate) fn snap_name(k: SnapKind) -> &'static str {
 
 // ---- timeline and browser ----
 
+/// Translate only an automatic name of this row's actual kind. Tree rows put their names in
+/// display order themselves, so supply reading order even for right-to-left languages.
+pub(crate) fn browser_joint_name(name: &str, kind: JointKind, rule: Option<Constraint>) -> Option<String> {
+    let locale = solidcraft_ui_text::locale();
+    if matches!(locale.catalog().id, "en" | "en-GB") {
+        return None;
+    }
+    let number = solidcraft_engine::cmd::automatic_joint_suffix(name, kind, rule)?;
+    let title = if let Some(c) = rule {
+        let rule = locale.reading(&format!("constrain.rule_{}", c.name()))?;
+        locale.reading("constrain.browser_name")?.replace("{rule}", rule)
+    } else {
+        let label = match kind {
+            JointKind::Parallel => "ui.parallel",
+            JointKind::Perpendicular => "ui.perpendicular",
+            JointKind::Angle => "ui.angle",
+            _ => kind_label(kind),
+        };
+        locale.reading("joint.browser_name")?.replace("{kind}", locale.reading(label)?)
+    };
+    Some(title.replace("{number}", number))
+}
+
 /// How a joint row shows a joint: its icon and tooltip. A constraint shows its rule's own icon and
 /// "Mate constraint" (the rule, not the joint kind it is kept as); any other joint, its kind.
 pub(crate) fn joint_look(kind: JointKind, constraint: Option<Constraint>) -> (&'static str, String) {
     match constraint {
         Some(c) => (crate::dialogs_constrain::rule_icon(c), tr!("constrain.row_tip", rule = crate::dialogs_constrain::label(c))),
-        None => ("joint", format!("{kind:?} joint")),
+        None => ("joint", tr!("joint.row_tip", kind = solidcraft_ui_text::locale().label(kind_label(kind)))),
     }
 }
 
@@ -4899,7 +5076,11 @@ pub(crate) fn worst_joint_status(app: &SolveApp, ids: &[u64]) -> (Option<crate::
         .filter_map(|j| joint_status(app, j.id, j.suppressed).map(|status| (status, j)))
         .reduce(|a, b| if b.0 > a.0 { b } else { a });
     match worst {
-        Some((status, j)) => (Some(status), joint_status_tip(app, j.id, &j.name, &joint_look(j.kind, j.constraint).1, "")),
+        Some((status, j)) => {
+            let display = browser_joint_name(&j.name, j.kind, j.constraint);
+            let name = display.as_deref().unwrap_or(&j.name);
+            (Some(status), joint_status_tip(app, j.id, name, &joint_look(j.kind, j.constraint).1, ""))
+        }
         None => (None, None),
     }
 }
@@ -5335,7 +5516,7 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
 
 /// The eye belongs to the joint even in a placement's folder. Only the root
 /// folder can hide every glyph without switching the individual eyes off.
-fn joint_eye_note(folder_shown: bool) -> Option<String> {
+pub(crate) fn joint_eye_note(folder_shown: bool) -> Option<String> {
     (!folder_shown).then(|| tr!("browser.hidden_by_folder", folder = tr!("ui.joints")))
 }
 
@@ -5391,7 +5572,23 @@ pub fn browser_routes(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     }
 }
 
-/// The Joints folder at the top of the Browser: a row per joint (double-click edits, the menu
+/// When another subassembly starts to be edited in place, open the rows down to it if it has joints
+/// of its own: its Joints row starts open while it is edited ([`assembly_joints`]), so they are in
+/// view without a search for them. Only once, so a row closed by hand stays closed.
+fn show_edited_joints(app: &mut SolveApp) {
+    let edited = edited_assembly(&app.session);
+    if app.tree.edited_assembly.as_ref() == edited.as_ref().map(|(path, _)| path) {
+        return;
+    }
+    if let Some((path, component)) = &edited
+        && !owned_joints(&app.session.doc, path, *component).is_empty()
+    {
+        crate::browser::open_placements(app, path);
+    }
+    app.tree.edited_assembly = edited.map(|(path, _)| path);
+}
+
+/// The Joints folder at the top of the Browser: a row per joint of the design itself (double-click edits, the menu
 /// edits, drives, suppresses or deletes). Returns the joint whose row is under the pointer.
 pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, depth: usize) -> Option<u64> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
@@ -5409,18 +5606,13 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     if joints.is_empty() && origins.is_empty() {
         return None;
     }
-    // Otherwise it lists the joints of the assembly being edited: the design's own, or while a
-    // subassembly is edited in place, that subassembly's. Each subassembly lists its own joints
-    // in its own row. The row stays while any joint has a glyph, for its eye, which hides them all.
+    // Otherwise it lists the design's own joints, whichever component is active (#42091). Each
+    // subassembly lists its own in its own row, which is brought into view when it is edited. The
+    // row stays while any joint has a glyph, for its eye, which hides them all.
     if !searching {
         let doc = app.session.doc.clone();
-        match edited_assembly(&app.session) {
-            Some((path, component)) => {
-                let owned: HashSet<u64> = owned_joints(&doc, &path, component).into_iter().map(|j| j.id).collect();
-                joints.retain(|j| owned.contains(&j.0));
-            }
-            None => joints.retain(|j| design_owns_joint(&doc, j.0)),
-        }
+        joints.retain(|j| design_owns_joint(&doc, j.0));
+        show_edited_joints(app);
     }
     // Drawn like every other browser node (its fold, eye and rows publish `fold:Joints`,
     // `eye:Joints`, `row:<name>`). The folder's eye is its own: hiding it hides every joint's
@@ -5458,18 +5650,33 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     }
     let mut dialog: Option<Dialog> = None;
     let mut hovered = None;
-    let hidden = joint_eye_note(folder_shown);
     // A match on an origin alone does not bring unrelated motion links into the search.
     let links = if searching && joints.is_empty() { Vec::new() } else { link_rows(&app.session) };
     for (id, name, kind, suppressed, constraint) in joints {
         let visible = app.session.joint_visible(id);
         let selected = app.tree.picked_joints.contains(&id);
         let joint_key = format!("joint:{id}");
-        let emphasis = app.tree.search.hits().and_then(|h| h.span(&name));
+        app.tree.name_row(&joint_key);
+        let display = browser_joint_name(&name, kind, constraint);
+        let hits = app.tree.search.hits();
+        let mut label = display.as_deref().unwrap_or(&name);
+        let mut emphasis = hits.and_then(|h| h.span(label));
+        // Search matches the stored name. Keep the translation when it can show the match too.
+        if display.is_some()
+            && emphasis.is_none()
+            && let Some(span) = hits.and_then(|h| h.span(&name))
+        {
+            label = &name;
+            emphasis = Some(span);
+        }
         let (icon, tip) = joint_look(kind, constraint);
-        let status_tip = joint_status_tip(app, id, &name, &tip, "");
+        let status_tip = joint_status_tip(app, id, label, &tip, "");
         // The two placements it joins, as the placements' own folders name them.
         let joined = joined_names(&app.session.doc, id);
+        // A search lists a subassembly's joints here too: that subassembly's own Joints folder
+        // can hide them as well.
+        let folder_shown = joint_folders_shown(&app.session, id);
+        let hidden = joint_eye_note(folder_shown);
         let r = node_row(
             rows,
             Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
@@ -5477,7 +5684,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
                 depth: depth + 1,
                 eye: Some(visible),
                 icon,
-                label: &name,
+                label,
+                handle: Some(&name),
                 secondary: &joined,
                 name: true,
                 rename: true,
@@ -5502,11 +5710,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            if r.keyed {
-                pick_joint_by_key(app, id);
-            } else {
-                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
-            }
+            pick_joint_row(app, id, r.how.as_ref(), r.keyed);
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
@@ -5522,7 +5726,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             crate::context_menu::open_for(app, at, crate::context_menu::Target::Joint { id });
         }
     }
-    crate::browser::joint_origin_rows(app, rows, depth + 1, origins, hidden.as_deref());
+    crate::browser::joint_origin_rows(app, rows, depth + 1, origins);
     // Then a row per motion link (Motion Link, Gear, Rack and Pinion, Screw and Cam): the links
     // were only ever in `joint.list`, so they could not be seen, changed or deleted here (#6825).
     let n = app.session.doc.assembly.links.len();
@@ -5673,7 +5877,35 @@ pub fn pick_joint(app: &mut SolveApp, id: u64, add: bool) {
     }
 }
 
-/// An arrow key moving onto a joint's Browser row: the joint becomes the pick, alone (a motion link
+/// A click or arrow key on joint `id`'s Browser row, as the Browser tells it (`how`): it alone,
+/// Ctrl adds or takes it out, Shift the joints from the anchor's row to it, as for every item row
+/// (#38098). A joint listed twice, in the design's folder and a placement's, is picked once.
+fn pick_joint_row(app: &mut SolveApp, id: u64, how: Option<&crate::ui_kit::browser::How>, keyed: bool) {
+    use crate::ui_kit::browser::How;
+    match how {
+        Some(How::Range(rows) | How::RangeAdd(rows)) => {
+            let mut ids = crate::browser::joints_of_rows(app, rows);
+            ids.retain(|id| app.session.doc.assembly.joints.iter().any(|j| j.id == *id));
+            if matches!(how, Some(How::Range(_))) {
+                // Whatever else was picked lets go, as for a plain click.
+                pick_joint_by_key(app, id);
+                app.tree.picked_joints.clear();
+            }
+            app.tree.picked_timeline_groups.clear();
+            app.tree.timeline_anchor = None;
+            for joint in ids {
+                if !app.tree.picked_joints.contains(&joint) {
+                    app.tree.picked_joints.push(joint);
+                }
+            }
+        }
+        Some(How::Toggle) => pick_joint(app, id, true),
+        Some(How::Only) | None if keyed => pick_joint_by_key(app, id),
+        Some(How::Only) | None => pick_joint(app, id, false),
+    }
+}
+
+/// An arrow key without Shift moving onto a joint's Browser row: the joint becomes the pick, alone (a motion link
 /// picked before is let go too). Unlike a plain click, it never unpicks the joint already picked
 /// alone.
 pub fn pick_joint_by_key(app: &mut SolveApp, id: u64) {
@@ -5711,7 +5943,7 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
         let label = tr!("browser.joints_in", assembly = &assembly).to_string();
         // The design's folder keeps the key it always had, so whether it is open carries over.
         let group_key = if owner == 0 { format!("{key}/joints") } else { format!("{key}/joints-in:{owner}") };
-        if let Some(joint) = joint_group(app, rows, &list, &group_key, "joint_folder", &label, depth) {
+        if let Some(joint) = joint_group(app, rows, &list, &group_key, None, "joint_folder", &label, depth, false) {
             hovered = Some(joint);
         }
     }
@@ -5722,7 +5954,9 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
 /// Origin: the joints between the parts inside it, which no part outside it takes part in. A
 /// flexible occurrence of a linked subassembly lists the linked design's joints it has for
 /// itself; a subassembly made in this design lists its joints at each of its placements. It
-/// shows the joint icon alone, as the design's own Joints row does, and starts closed.
+/// shows the joint icon alone and has an eye, as the design's own Joints row does, and starts
+/// closed, or open while the subassembly is the one edited in place. The eye hides the
+/// subassembly's own joints and leaves each joint's eye as it was (#38107).
 /// `component` is what the placement places. Returns the joint whose row is under the pointer.
 pub fn assembly_joints(
     app: &mut SolveApp,
@@ -5736,28 +5970,41 @@ pub fn assembly_joints(
         return None;
     }
     let joints = owned_joints(&app.session.doc, path, component);
-    joint_group(app, rows, &joints, &format!("{key}/own-joints"), "joint", "Joints", depth)
+    // A flexible copy of a linked subassembly has joints of its own, beside any made here between
+    // the parts of another copy, which are listed at every copy: its eye is its own folder's.
+    let own = Session::joints_folder(path);
+    let folders: Vec<String> = joints.iter().filter_map(|j| owner_folder(&app.session.doc, j.id)).collect();
+    let eye = if folders.contains(&own) { Some(own) } else { folders.into_iter().next() };
+    let edited = app.tree.edited_assembly.as_deref() == Some(path);
+    joint_group(app, rows, &joints, &format!("{key}/own-joints"), eye.as_deref(), "joint", "Joints", depth, edited)
 }
 
-/// A closed-at-first group row of `joints` under `key` with `icon` and `label`, and a row per
-/// joint when it is open. Nothing is drawn for no joints. Returns the joint whose row is under
-/// the pointer.
+/// A group row of `joints` under `key` with `icon` and `label`, open at first only when
+/// `start_open`, and a row per joint when it is open. `eye` is the key of the folder its eye hides
+/// (none: no eye). Nothing is drawn for no joints. Returns the joint whose row is under the pointer.
+#[allow(clippy::too_many_arguments)]
 fn joint_group(
     app: &mut SolveApp,
     rows: &mut crate::ui_kit::browser::Rows<'_>,
     joints: &[PlacementJoint],
     key: &str,
+    eye: Option<&str>,
     icon: &str,
     label: &str,
     depth: usize,
+    start_open: bool,
 ) -> Option<u64> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     if joints.is_empty() {
         return None;
     }
-    let open = is_open(app, key, false);
-    let folder_shown = !app.session.folder_hidden("c0/joints");
-    let hidden = joint_eye_note(folder_shown);
+    let open = is_open(app, key, start_open);
+    // The design's Joints folder hides every joint, whatever this row's own eye says.
+    let design_shown = !app.session.folder_hidden("c0/joints");
+    let eye_shown = eye.map(|key| !app.session.folder_hidden(key));
+    // One assembly owns every joint of the group: its own folder can hide them as well.
+    let shown = joints.iter().all(|j| joint_folders_shown(&app.session, j.id));
+    let hidden = joint_eye_note(if eye.is_some() { design_shown } else { shown });
     // A closed group shows the worst state of the joints in it (#27039).
     let (status, status_tip) = if open { (None, None) } else { worst_joint_status(app, &joints.iter().map(|j| j.id).collect::<Vec<_>>()) };
     let r = node_row(
@@ -5766,17 +6013,23 @@ fn joint_group(
         Row {
             depth,
             fold: Some(open),
+            eye: eye_shown,
             icon,
             label,
-            dim: !folder_shown,
-            tip: hidden.as_deref(),
+            dim: !shown,
+            tip: hidden.as_deref().filter(|_| eye.is_none()),
+            eye_note: hidden.as_deref().filter(|_| eye_shown == Some(true)),
             status,
             status_tip: status_tip.as_ref(),
             ..Default::default()
         },
     );
-    if r.fold || r.clicked {
-        toggle(app, key, false);
+    if r.eye {
+        if let Some(eye) = eye {
+            crate::browser::toggle_folder(app, eye);
+        }
+    } else if r.fold || r.clicked {
+        toggle(app, key, start_open);
     }
     if !open {
         return None;
@@ -5788,8 +6041,13 @@ fn joint_group(
         let visible = app.session.joint_visible(id);
         let selected = app.tree.picked_joints.contains(&id);
         let joint_key = format!("{key}/joint:{id}");
+        app.tree.name_row(&joint_key);
         let (icon, tip) = joint_look(j.kind, j.constraint);
-        let status_tip = joint_status_tip(app, id, &j.name, &tip, "");
+        let display = browser_joint_name(&j.name, j.kind, j.constraint);
+        let label = display.as_deref().unwrap_or(&j.name);
+        let status_tip = joint_status_tip(app, id, label, &tip, "");
+        let folder_shown = joint_folders_shown(&app.session, id);
+        let hidden = joint_eye_note(folder_shown);
         let r = node_row(
             rows,
             Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
@@ -5797,7 +6055,8 @@ fn joint_group(
                 depth: depth + 1,
                 eye: Some(visible),
                 icon,
-                label: &j.name,
+                label,
+                handle: Some(&j.name),
                 secondary: &j.other,
                 name: true,
                 rename: true,
@@ -5820,11 +6079,7 @@ fn joint_group(
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            if r.keyed {
-                pick_joint_by_key(app, id);
-            } else {
-                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
-            }
+            pick_joint_row(app, id, r.how.as_ref(), r.keyed);
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
@@ -5939,6 +6194,10 @@ struct JointIndex {
     design: std::collections::HashSet<u64>,
     /// The name of each subassembly placement that owns a joint, for its "Joints in …" folders.
     owner_names: std::collections::HashMap<u64, String>,
+    /// Per joint a subassembly owns: the key of that subassembly's Joints folder, whose eye hides
+    /// it. A subassembly placed more than once lists the same joints at each placement, so its
+    /// Joints rows share the one key, its first placement's.
+    folders: std::collections::HashMap<u64, String>,
     /// Per joint: the two placements it joins, one level below its owner ("Base:1 – Arm:1"),
     /// shown beside it in its owner's Joints row.
     joined: std::collections::HashMap<u64, String>,
@@ -5947,6 +6206,23 @@ struct JointIndex {
 /// The two placements joint `id` joins in the assembly that owns it ("Base:1 – Arm:1").
 pub(crate) fn joined_names(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, id: u64) -> String {
     with_joint_index(doc, |index| index.joined.get(&id).cloned()).unwrap_or_default()
+}
+
+/// The key of the Joints folder of the subassembly that owns joint `id`; `None` for a joint of the
+/// design itself, whose folder is `c0/joints`.
+fn owner_folder(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, id: u64) -> Option<String> {
+    with_joint_index(doc, |index| index.folders.get(&id).cloned())
+}
+
+/// Do the folders joint `id` belongs to show: the design's Joints folder, and the one of the
+/// subassembly that owns it? The same as [`Session::joint_drawn`] asks, from the joint index.
+fn joint_folders_shown(s: &Session, id: u64) -> bool {
+    !s.folder_hidden("c0/joints") && !(s.placed_joints_hidden() && owner_folder_hidden(s, id))
+}
+
+/// Is the Joints folder of the subassembly that owns joint `id` hidden (never for the design's own)?
+fn owner_folder_hidden(s: &Session, id: u64) -> bool {
+    with_joint_index(&s.doc, |index| index.folders.get(&id).map(|key| s.folder_hidden(key))).unwrap_or(false)
 }
 
 /// The name of the subassembly placed at `owner`, which owns some of the design's joints.
@@ -5993,6 +6269,9 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
         // The assembly's own rows name both placements the joint joins, as a placement's folder
         // names the one it joins that placement to.
         let joined = [name_a.as_str(), name_b.as_str()].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" – ");
+        if owner != 0 {
+            index.folders.insert(j.id, Session::joints_folder(&owned_at));
+        }
         if owner == 0 {
             index.design.insert(j.id);
         } else if linked.contains(&j.id) {
@@ -6054,6 +6333,7 @@ pub fn drawn_joints(app: &SolveApp) -> Vec<(u64, bool)> {
     // `Session::joint_drawn` for each joint, with the Joints folder looked up once: it was looked
     // up again for every joint of the design at every frame.
     let folder_shown = !app.session.folder_hidden("c0/joints");
+    let placed_hidden = app.session.placed_joints_hidden();
     let inactive = app.session.doc.inactive_pattern_occurrences();
     app.session
         .doc
@@ -6063,7 +6343,8 @@ pub fn drawn_joints(app: &SolveApp) -> Vec<(u64, bool)> {
         .filter(|j| !j.uses_any_occurrence(&inactive))
         .filter_map(|j| {
             let picked = app.tree.picked_joints.contains(&j.id);
-            (picked || (folder_shown && app.session.joint_visible(j.id))).then_some((j.id, picked))
+            let shown = folder_shown && app.session.joint_visible(j.id) && !(placed_hidden && owner_folder_hidden(&app.session, j.id));
+            (picked || shown).then_some((j.id, picked))
         })
         .collect()
 }

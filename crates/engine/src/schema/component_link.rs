@@ -29,7 +29,7 @@ use crate::schema::types::Point3;
 /// The most components `component.update_links` and `component.replace_with_link` read from a
 /// list, as the handlers do.
 const MAX_UPDATE: usize = 10_000;
-const MAX_REPLACE: usize = 1_000;
+pub(crate) const MAX_REPLACE: usize = 1_000;
 
 /// A component by its id (a number) or its name, as `component_key` reads it.
 #[derive(Clone, Debug, PartialEq)]
@@ -482,6 +482,11 @@ pub struct UpdateLinksKeys {
     /// Default `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_failing_features: Option<bool>,
+    /// A STEP part saved by a version that read an inch as 1 mm where the file writes it as a
+    /// complex instance (up to 0.73.0) keeps the size it was saved with, also where its file
+    /// changed. Default `false`: it gets its real size, with a warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_units: Option<bool>,
     /// For a linked design that was itself saved without the bodies of its linked designs: which
     /// of those files are read for them. `all` (the default): every file the caller may read.
     /// `folder`: only files in this design's folder or the linked design's own; a linked design
@@ -962,6 +967,11 @@ pub struct ExtractParams {
     #[serde(default, deserialize_with = "path_required", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "path_schema")]
     pub path: Option<String>,
+    /// Keep the component's own subcomponents as components inside it (a linked subassembly).
+    /// Default: false: every body goes into the one linked component. With true the reply names
+    /// no `copies`, which `component.replace_with_link` can't link to such a link.
+    #[serde(default)]
+    pub structure: Option<bool>,
 }
 
 /// What `component.extract` returns.
@@ -1114,7 +1124,7 @@ pub struct ReplaceWithLinkResult {
     pub name: String,
     /// The components that went, by name.
     pub replaced: Vec<String>,
-    /// Joints to check.
+    /// Joints to check, and how many entries of an overlong `components` were ignored.
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
