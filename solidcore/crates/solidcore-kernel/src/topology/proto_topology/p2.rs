@@ -5240,7 +5240,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &mut indices,
             )?;
             moved_any_ed |=
-                self.assign_split_edge(brep, which, ed, old_face, new_face, which_face)?;
+                self.assign_split_edge(k, brep, which, ed, old_face, new_face, which_face)?;
         }
 
         if !ambiguous.is_empty() {
@@ -5274,7 +5274,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     )?,
                 };
                 moved_any_ed |=
-                    self.assign_split_edge(brep, which, ed, old_face, new_face, side)?;
+                    self.assign_split_edge(k, brep, which, ed, old_face, new_face, side)?;
             }
         }
         if moved_any_ed {
@@ -5301,6 +5301,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// moved to `new_face`: the caller then compacts the old face's bucket of the index.
     fn assign_split_edge(
         &mut self,
+        k: &Kernel,
         brep: &impl ProtoBrep<O>,
         which: i32,
         ed: EdgeDefId,
@@ -5311,14 +5312,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
         // the imprinted vertices at its ends are on (`final_vertices_child`).
         if which_face == 0 && self.ed_ref(ed)?.proto_edge().is_some() {
-            let ends = [
+            let pvs = [
                 self.edge_def_start_proto_vertex(ed)?,
                 self.edge_def_end_proto_vertex(ed)?,
             ];
-            if let [Some(start), Some(end)] = ends.map(|pv| pv.and_then(|pv| self.proto_vertex(pv)))
+            if let [Some(start), Some(end)] = pvs.map(|pv| pv.and_then(|pv| self.proto_vertex(pv)))
             {
                 let ends = [start.vertex_definitions(), end.vertex_definitions()];
                 which_face = self.final_vertices_child(brep, which, &ends, old_face, new_face)?;
+            }
+            // Not upstream (tangency-labs/solidcraft#41462): with its ends on both, the
+            // child that has the edge it runs along (`existing_edge_child`).
+            if let (0, [Some(start), Some(end)]) = (which_face, pvs) {
+                which_face =
+                    self.existing_edge_child(k, brep, which, ed, (start, end), new_face)?;
             }
         }
         if which_face != 2 {
@@ -5406,6 +5413,63 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         Ok(if new_only && !old_only { 2 } else { 0 })
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#41462): which child of a split face, `old_face`
+    /// or `new_face`, already has the edge of B-rep `which` that the definition `ed` is, for a
+    /// definition that `classify_param_on_faces` finds on neither child's interior and whose
+    /// ends are on both. 2 when `new_face` has an edge between its two vertices that is proved
+    /// to be its curve ([`ProtoBrep::face_edge_proved_along`], as `face_edge_proved_to_be`
+    /// asks it) and `old_face`, still the definition's face, has none that the imprint would
+    /// take ([`Self::existing_edge_for_face_def`]); else 0 (it stays on `old_face`).
+    ///
+    /// The edge is looked up on the definition's face alone when the definition is imprinted.
+    /// A blind hole ended where its flat end touches a bore, and the bore's wall ended 1e-5
+    /// past the touch: the hole's rim had an edge between the two already, and the same piece of
+    /// the rim was a definition of its own too. A cut from both ends of that edge gave the edge
+    /// to the new child and left the definition on the old one, so the rim's piece was imprinted
+    /// a second time, beside the first, and the result had a face of no width.
+    ///
+    /// # Errors
+    ///
+    /// Those of the search; [`SolidError::InvalidInput`] for deleted objects or unknown handles.
+    fn existing_edge_child(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        which: i32,
+        ed: EdgeDefId,
+        (start_pv, end_pv): (ProtoVertexId, ProtoVertexId),
+        new_face: O,
+    ) -> Result<i32> {
+        let d = self.ed_ref(ed)?;
+        let (Some(curve), None) = (d.xsect_curve_3d(), d.final_edge(which)) else {
+            return Ok(0); // imprinted already
+        };
+        let start = self.proto_vertex_final_vertex(k, brep, start_pv, which, ed, true)?;
+        let end = self.proto_vertex_final_vertex(k, brep, end_pv, which, ed, false)?;
+        let (Some(start), Some(end)) = (start, end) else {
+            return Ok(0);
+        };
+        if start == end {
+            return Ok(0);
+        }
+        let curve = curve_of(brep, Some(curve))?;
+        let crossing = as_kind(d.src_topo(3 - which), ClassObjectKind::Face);
+        let face_tol = brep
+            .topology_tolerance(new_face)
+            .ok_or(dangling("face handle is unknown"))?;
+        let tol = max2(face_tol, d.raw_tolerance());
+        let interval = d.xsect_interval();
+        if brep
+            .face_edge_proved_along(k, new_face, start, end, curve, interval, tol, crossing)?
+            .is_none()
+        {
+            return Ok(0);
+        }
+        // The definition's face is still `old_face`: an edge the imprint would take there keeps it.
+        let on_old = self.existing_edge_for_face_def(k, brep, ed, which, (start, end))?;
+        Ok(if on_old.is_none() { 2 } else { 0 })
     }
 
     /// Not upstream (#31189): whether one of two exactly placed definitions of one proto
