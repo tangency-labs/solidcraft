@@ -1985,6 +1985,7 @@ pub struct WorkCounters {
     heal_candidate_checks: Cell<u64>,
     trim_pole_cut_plans: Cell<u64>,
     inner_shell_ray_solves: Cell<u64>,
+    reach_net_sections: Cell<u64>,
     cap_enclosure_collapsed: Cell<u64>,
     cap_enclosure_proved_crossing: Cell<u64>,
     cap_enclosure_undecided: Cell<u64>,
@@ -2879,6 +2880,14 @@ impl WorkCounters {
         self.inner_shell_ray_solves.get()
     }
 
+    /// Edge pieces a local operation's reach proof bounded where a quadric meets a net
+    /// (`offset_executive::reach::quadric_net_piece`): each one a section proof against the
+    /// net, so a test can check how finely such an edge was halved (#34959). Not the fork's.
+    #[must_use]
+    pub fn reach_net_sections(&self) -> u64 {
+        self.reach_net_sections.get()
+    }
+
     /// Crossing curves collapsed to a touch by the proved `#2412` cap enclosure
     /// (`topology::face::cap_enclosure`).
     #[must_use]
@@ -3011,6 +3020,7 @@ impl WorkCounters {
         self.heal_candidate_checks.set(0);
         self.trim_pole_cut_plans.set(0);
         self.inner_shell_ray_solves.set(0);
+        self.reach_net_sections.set(0);
         self.cap_enclosure_collapsed.set(0);
         self.cap_enclosure_proved_crossing.set(0);
         self.cap_enclosure_undecided.set(0);
@@ -3484,6 +3494,12 @@ impl WorkCounters {
             .set(self.inner_shell_ray_solves.get().saturating_add(1));
     }
 
+    /// Counts one edge piece of a local operation's reach proved where a quadric meets a net.
+    pub fn add_reach_net_section(&self) {
+        self.reach_net_sections
+            .set(self.reach_net_sections.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -3620,6 +3636,7 @@ impl WorkCounters {
             heal_candidate_checks,
             trim_pole_cut_plans,
             inner_shell_ray_solves,
+            reach_net_sections,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
             cap_enclosure_undecided,
@@ -3733,6 +3750,7 @@ impl WorkCounters {
             heal_candidate_checks,
             trim_pole_cut_plans,
             inner_shell_ray_solves,
+            reach_net_sections,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
             cap_enclosure_undecided,
