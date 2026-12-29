@@ -2027,7 +2027,7 @@ fn rib_tool_normal(
                 let (there, across) = if side > 0.0 { (&front, &back) } else { (&back, &front) };
                 if there.is_empty() && !across.is_empty() { -side } else { side }
             }
-            None if wall_faces_back(true, (front.len(), 0.), (back.len(), 0.)) => -1.0,
+            None if wall_faces_back(true, tol, (front.len(), 0.), (back.len(), 0.)) => -1.0,
             None => 1.0,
         };
         let grew = sign;
