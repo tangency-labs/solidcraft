@@ -702,11 +702,8 @@ impl SurfaceSheet {
         let of_tab = |a: Vec2, b: Vec2| tab_edge(&self.holes, &key, [a, (a + b) * 0.5, b], self.thickness * 1e-3).map(|(edge, _)| edge);
         let in_line = || near().filter(|(_, (a, _))| (off(*a) - off(first.1.0)).abs() <= small);
         let picked = if in_line().any(|(_, (a, b))| of_tab(*a, *b).is_some()) {
-            let along = |p: Vec2| (p - origin).dot(dir);
-            let past = |(a, b): (Vec2, Vec2)| {
-                let (s0, s1) = (along(a).min(along(b)), along(a).max(along(b)));
-                (s0 - middle).max(middle - s1).max(0.0)
-            };
+            let bend = origin + dir * middle;
+            let past = |(a, b): (Vec2, Vec2)| cad_geom::polyline::point_segment_distance(bend, a, b);
             in_line().min_by(|(_, x), (_, y)| past(*x).total_cmp(&past(*y))).unwrap_or(first)
         } else {
             first
