@@ -88,7 +88,7 @@ use solidcore::topology::brep::trim_extend::curved::{
 use solidcore::topology::brep::trim_extend::turn::room_to_a_turn;
 /// The room a sheet's edges have round their cylinder ([`extend_room_to_a_turn`]).
 pub use solidcore::topology::brep::trim_extend::turn::TurnRoom;
-use solidcore::topology::brep::trim_extend::{extend_trim, TrimExtension};
+use solidcore::topology::brep::trim_extend::{extend_circular_rim, extend_trim, TrimExtension};
 use solidcore::topology::face::{p1 as face_p1, p2 as face_p2, p4 as face_p4};
 use solidcore::topology::{Brep, EdgeId, FaceId};
 use solidcore::{EntityRef, SolidError};
@@ -96,6 +96,7 @@ use solidcore_convert::brep::Order;
 
 use crate::body::{copy_attributes, finish, upward, Body, Expect};
 use crate::error::status;
+use crate::history::{recorded_if_changed_in_order, History, Made};
 use crate::session::{read_body, with_body};
 use crate::{Error, Result};
 
@@ -859,7 +860,36 @@ fn trim_grown_at_middle(
     beside: Neighbours<'_>,
 ) -> solidcore::Result<Result<(Brep, bool)>> {
     let made = extend_trim_at_middle_on_surface(k, b, f, picked, distance, how, beside)?;
-    Ok(trim_finished(k, b, f, picked, made.trim)?.map(|r| (r, made.uniform)))
+    Ok(trim_finished(k, b, f, Some(picked), made.trim)?.map(|r| (r, made.uniform)))
+}
+
+/// Natural extension by a distance of the entire outer rim of a one-face sheet. Returns
+/// the record and its history, or `None` unless the rim is a circle in several pieces.
+///
+/// # Errors
+/// An invalid distance or order, or an error constructing or recording the extension.
+pub fn extend_circular_rim_with_history(
+    sheet: &Body,
+    order: &Order,
+    distance: f64,
+) -> Result<Option<(solidcore_record::brep::Brep, History)>> {
+    let (result, mapped) = sheet.copy_with_order(order)?;
+    let [f] = mapped.faces.as_slice() else {
+        return Ok(None);
+    };
+    let made = Made::Local { moved: &[0] };
+    let edit = recorded_if_changed_in_order(&result, &mapped, made, || {
+        with_body("extend_circular_rim", &result, |k, b| {
+            let Some(trim) = extend_circular_rim(k, b, *f, distance)? else {
+                return Ok(Ok(false));
+            };
+            Ok(trim_finished(k, b, *f, None, trim)?.map(|grown| {
+                *b = grown;
+                true
+            }))
+        })?
+    })?;
+    Ok(edit.map(|(history, record, _)| (record, history)))
 }
 
 /// [`one_face`] on a plane face by its trim ([`extend_trim`]): the edge, on its outer loop,
@@ -885,22 +915,25 @@ fn trim_grown(
         }
         Err(e) => return Ok(Err(refused(e))),
     };
-    trim_finished(k, b, f, picked, made)
+    trim_finished(k, b, f, Some(picked), made)
 }
 
-/// The face `f` of `b` with its trim grown past `picked`, `made`, as the new sheet: its face and
-/// edges tagged as those of `b` they continue.
+/// Tag the grown face and edges as those of `b` they continue. A whole circular rim
+/// has no single picked edge and no extra segments carrying one on.
 fn trim_finished(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
-    picked: EdgeId,
+    picked: Option<EdgeId>,
     made: TrimExtension,
 ) -> solidcore::Result<Result<Brep>> {
     let mut r = made.brep;
     copy_attributes(b, EntityRef::Face(f), &mut r, EntityRef::Face(made.face))?;
     // (the edges that carry the moved edge on are the picked edge moved out, as it is)
-    let run_on = made.run_on.into_iter().map(|to| (picked, to));
+    let run_on = made
+        .run_on
+        .into_iter()
+        .filter_map(|to| picked.map(|from| (from, to)));
     for (from, to) in made.edges.into_iter().chain(run_on) {
         copy_attributes(b, EntityRef::Edge(from), &mut r, EntityRef::Edge(to))?;
     }
@@ -956,7 +989,7 @@ fn curved_trim_finished(
         }
         Err(e) => return Ok(Err(refused(e))),
     };
-    trim_finished(k, b, f, picked, made)
+    trim_finished(k, b, f, Some(picked), made)
 }
 
 /// The side of the box `dom` of face `f`'s surface `surf` that `picked` runs along all of, the

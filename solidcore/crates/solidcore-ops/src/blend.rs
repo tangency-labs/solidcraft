@@ -6886,25 +6886,21 @@ fn blend_routes(
             return Ok(made);
         }
     }
-    // (not upstream) an equal chamfer of edges ending on a flat face narrower than the chamfer
+    // (not upstream) an equal chamfer or single inside round ending on a narrow flat face
     // that turns into a curved one: the executives would cap it with a wall in that face's
     // plane, so it is carried on past the face first ([`blend_running_out`])
-    if kind == Blend::Chamfer
-        && options.chamfer_corner == ChamferCorner::Mitre
-        && in_turn == InTurn::No
-        && setbacks.is_empty()
-    {
+    let mitred_chamfer = kind == Blend::Chamfer && options.chamfer_corner == ChamferCorner::Mitre;
+    let single_round = kind == Blend::Round
+        && edges.len() == 1
+        && corners == Corners::Filled
+        && !any_swept(turn, edge_turns);
+    if (mitred_chamfer || single_round) && in_turn == InTurn::No && setbacks.is_empty() {
         match crate::attempts::run_opt("ops.blend.running_out_narrow", || {
-            blend_running_out(
-                body,
-                order,
-                kind,
-                edges,
-                &each,
-                options.contract,
-                options.judge,
-                RunOutPlan::PastNarrowEnds,
-            )
+            let which = RunOutPlan::PastNarrowEnds;
+            let planned = planned_run_out(body, order, kind, edges, &each, which);
+            run_out_if_planned(planned, |plan| {
+                build_run_out(body, plan, kind, options.contract, options.judge, which)
+            })
         }) {
             Ok(Some(made)) => {
                 return Ok(Blended {
@@ -6916,6 +6912,11 @@ fn blend_routes(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e);
             }
+            // The single round is decided by the seam crossing. Once selected,
+            // its build or contract failure is the answer. Where the build gives nothing at all
+            // (a hole or a boss in the band can leave no piece of it), there is no failure to
+            // tell, and the executives go on: their refusal says what is in the way.
+            Err(e) if single_round && !matches!(e, Error::Empty) => return Err(e),
             Ok(None) | Err(_) => {}
         }
     }
@@ -13229,15 +13230,63 @@ fn blend_running_out(
     judge: Option<FinishJudge>,
     which: RunOutPlan,
 ) -> Result<Option<Vec<usize>>> {
+    match planned_run_out(body, order, kind, edges, each, which)? {
+        Some(plan) => build_run_out(body, plan, kind, contract, judge, which),
+        None => Ok(None),
+    }
+}
+
+/// [`blend_running_out`] where the plan decides alone: an inconclusive geometry query leaves the
+/// decision to the session. After selection a failed cut, fill or contract check is a build
+/// failure, even when a boolean completed successfully with no pieces ([`Error::Empty`]).
+fn run_out_if_planned<P>(
+    planned: Result<Option<P>>,
+    build: impl FnOnce(P) -> Result<Option<Vec<usize>>>,
+) -> Result<Option<Vec<usize>>> {
+    match planned {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(None) | Err(_) => Ok(None),
+        Ok(Some(plan)) => build(plan)?.ok_or(Error::Empty).map(Some),
+    }
+}
+
+/// What [`planned_run_out`] read off its copy of the body, for [`build_run_out`].
+struct PlannedRunOut {
+    snapshot: Body,
+    /// How often the body had been opened to change when the copy was taken.
+    seen: u64,
+    plans: Vec<solidcore::blend::run_out::RunOut>,
+    separation: Option<solidcore::blend::run_out::ChamferCutSeparation>,
+    /// For a round past a narrow end, the points beside the edge's outline that stay open if they
+    /// are ([`solidcore::blend::run_out::beside_outline`]).
+    beside: Vec<[f64; 3]>,
+}
+
+fn run_out_kind(kind: Blend) -> Option<solidcore::blend::run_out::RunOutKind> {
+    use solidcore::blend::run_out::RunOutKind;
+    match kind {
+        Blend::Chamfer => Some(RunOutKind::Chamfer),
+        Blend::Round => Some(RunOutKind::Round),
+        _ => None,
+    }
+}
+
+/// The first half of [`blend_running_out`]: the plan `which` asks for. `None` where there is none.
+fn planned_run_out(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    which: RunOutPlan,
+) -> Result<Option<PlannedRunOut>> {
     use solidcore::blend::run_out::{
-        plan, plan_chamfer_cut, plan_chamfer_through_walls, plan_past_narrow_ends,
+        beside_outline, plan, plan_chamfer_cut, plan_chamfer_through_walls, plan_past_narrow_ends,
         plan_past_narrow_side, plan_past_overlapping_strips, plan_past_swallowed_chain,
         plan_past_swallowed_strip, plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
     };
-    let kind = match kind {
-        Blend::Chamfer => RunOutKind::Chamfer,
-        Blend::Round => RunOutKind::Round,
-        _ => return Ok(None),
+    let Some(kind) = run_out_kind(kind) else {
+        return Ok(None);
     };
     // one copy, and how often `body` had been opened to change when it was taken: the plan and
     // the build read only the copy, the picks through `order` mapped onto the copy's own edges
@@ -13261,6 +13310,7 @@ fn blend_running_out(
             }
         }
         let mut separation = None;
+        let mut beside = Vec::new();
         let planned = match which {
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
             // bands that overlap on a strip are the strip plans' to hold to what they take
@@ -13293,15 +13343,51 @@ fn blend_running_out(
                 plan_past_narrow_side(k, b, &picked, kind, each, keep_edges, rims)?
             }
         };
-        let Some(plans) = planned else {
-            return Ok(Ok(None));
-        };
-        let expect = blend_expect(k, b, contract)?.judged_by(judge);
-        Ok(Ok::<_, Error>(Some((plans, expect, separation))))
+        if which == RunOutPlan::PastNarrowEnds && kind == RunOutKind::Round {
+            for (&e, p) in picked.iter().zip(planned.iter().flatten()) {
+                let points = beside_outline(k, b, e, p.reach, p.tolerance)?;
+                beside.extend(points.into_iter().map(|p| [p.x, p.y, p.z]));
+            }
+        }
+        Ok(Ok::<_, Error>(
+            planned.map(|plans| (plans, separation, beside)),
+        ))
     })??;
-    let Some((plans, expect, separation)) = planned else {
+    Ok(planned.map(|(plans, separation, beside)| PlannedRunOut {
+        snapshot,
+        seen,
+        plans,
+        separation,
+        beside,
+    }))
+}
+
+/// The second half of [`blend_running_out`]: built only on the counted copy, and `body` takes the
+/// result after all checks pass.
+fn build_run_out(
+    body: &Body,
+    plan: PlannedRunOut,
+    kind: Blend,
+    contract: Contract,
+    judge: Option<FinishJudge>,
+    which: RunOutPlan,
+) -> Result<Option<Vec<usize>>> {
+    use solidcore::blend::run_out::RunOutKind;
+    let Some(kind) = run_out_kind(kind) else {
         return Ok(None);
     };
+    let PlannedRunOut {
+        snapshot,
+        seen,
+        plans,
+        separation,
+        beside,
+    } = plan;
+    let expect = with_body("blend_running_out", &snapshot, |k, b| {
+        Ok(Ok::<_, Error>(
+            blend_expect(k, b, contract)?.judged_by(judge),
+        ))
+    })??;
     let mut clipped = if let Some(separation) = separation {
         let stop = crate::cancel::current();
         let Some(cuts) = separate_chamfer_cuts(&snapshot, &plans, separation.pairs(stop.as_ref()))?
@@ -13538,6 +13624,14 @@ fn blend_running_out(
     let Some(out) = built else {
         return Ok(None);
     };
+    // a slot open at the end of the edge, which the fill has covered and partly filled
+    for at in beside {
+        if out.classify_point(at)? == crate::PointClass::Inside
+            && snapshot.classify_point(at)? == crate::PointClass::Outside
+        {
+            return Ok(None);
+        }
+    }
     // a strip's cuts leave the part in as many pieces as it was, nothing on its own; a closed void
     // they open is one shell less, and they close none off
     if matches!(
