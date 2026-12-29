@@ -6103,6 +6103,13 @@ fn made_bodies_of(s: &Session, id: u64) -> Vec<String> {
     built.map(|r| r.state.bodies.iter().filter(|b| b.feature == id && !b.kept_removed).map(|b| b.name.clone()).collect()).unwrap_or_default()
 }
 
+/// Whether a feature after `id` makes a body called `name` too, once a step between took away the one of
+/// `id`: what is kept under the name, and the steps after it, are that body's (#43075).
+fn a_later_body_has(s: &Session, id: u64, name: &str) -> bool {
+    let after = s.doc.feature_index(id).map_or(usize::MAX, |at| at + 1);
+    s.model.state().body(name).is_some_and(|b| b.feature != id) || super::clipboard::body_names_from(s, after).contains(name)
+}
+
 /// Bodies a feature is redefined with new names for are renamed first, as `body.rename` does it, so
 /// what names one (a sketch on its face, a later cut's target, its material) follows it (#31602), and
 /// so do the selection and whether it is hidden (#42755). A rename `body.rename` refuses is left to
@@ -6147,6 +6154,9 @@ fn rename_the_bodies_first(s: &mut Session, p: &Value) -> Result<Vec<String>> {
     if let ([body], Some(name)) = (made.as_slice(), asked.first().filter(|n| !n.is_empty()))
         && body != name
     {
+        if a_later_body_has(s, id, body) {
+            return Ok(made);
+        }
         // A refused rename may have changed some names already: the document goes back as it was.
         let before = s.doc.clone();
         if super::browser::rename_one(s, cmd, body, name, false).is_err() {
@@ -6180,12 +6190,17 @@ fn rename_as_the_edit_does(s: &mut Session, p: &Value, id: u64, made: &[String])
     let removed =
         |name: &str| s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name)));
     let mut pairs: Vec<(String, usize, String)> = found.into_iter().filter(|(old, new)| old != new).map(|(old, new)| (old, 0, new)).collect();
-    // A body a later feature takes away is not there to rename. A name is free when no body has it,
-    // or one that takes another name here.
+    // A body a later feature takes away is not there to rename, also where a later body has its name
+    // now. A name is free when no body has it, or one that takes another name here.
+    pairs.retain(|(old, ..)| {
+        let there = state.body(old).is_some() && !a_later_body_has(s, id, old);
+        if !there {
+            left.push(old.clone());
+        }
+        there
+    });
     let used = |name: &String| state.body(name).is_some() || made.contains(name);
-    while let Some(at) =
-        pairs.iter().position(|(old, _, new)| state.body(old).is_none() || removed(new) || used(new) && !pairs.iter().any(|(other, ..)| other == new))
-    {
+    while let Some(at) = pairs.iter().position(|(_, _, new)| removed(new) || used(new) && !pairs.iter().any(|(other, ..)| other == new)) {
         left.push(pairs.remove(at).0);
     }
     super::browser::rename_import_bodies_batch(s, "timeline.redefine", id, &pairs, &mut Vec::new());

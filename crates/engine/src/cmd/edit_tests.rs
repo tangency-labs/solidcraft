@@ -8475,6 +8475,37 @@ fn a_body_removed_later_is_named_in_the_reply_when_its_name_changes() {
     }
 }
 
+/// #43075: once a Remove took a body away, a later one can have its name. What is set on that one and the
+/// steps after it stay with it when an edit renames the first, also with the history rolled back to there.
+#[test]
+fn a_later_body_of_the_same_name_keeps_the_steps_that_name_it() {
+    for (picks, names, taken, made) in [
+        (vec![0, 40], json!({"body_names": ["A", "B"]}), "Foot (2)", vec![("A", 0, "Default"), ("B", 40, "Default")]),
+        (vec![0], json!({"body_name": "A"}), "Foot", vec![("A", 0, "Default")]),
+    ] {
+        for rolled_back in [false, true] {
+            let mut s = feet(&picks, json!({"body_name": "Foot"}));
+            run(&mut s, "solid.remove", json!({"bodies": [taken]}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new", "body_name": taken}));
+            run(&mut s, "material.assign", json!({"bodies": [taken], "material": "Brass"}));
+            let moved = run(&mut s, "solid.move", json!({"bodies": [taken], "translate": [0, 0, 50]}))["feature"].as_u64().unwrap();
+            if rolled_back {
+                run(&mut s, "timeline.roll_to", json!({"position": 2}));
+            }
+            let reply = edit_feet(&mut s, &picks, names.clone());
+            let note = reply["note"].as_str().unwrap();
+            assert!(note.starts_with(&format!("what was set on `{taken}` ")), "{note}");
+            run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+            assert_eq!(s.model.result(moved).unwrap().error, None, "{taken}, rolled back: {rolled_back}");
+            let mut want = rows(&made);
+            want.extend(rows(&[(taken, 200, "Brass")]));
+            assert_eq!(made_of(&s), want, "{taken}, rolled back: {rolled_back}");
+            let low = s.model.state().body(taken).unwrap().body.exact_bounds().unwrap().min;
+            assert_eq!(low.z.round() as i64, 50, "{taken}, rolled back: {rolled_back}");
+        }
+    }
+}
+
 /// #42755: a pattern's renamed copies keep the material set on them.
 #[test]
 fn copies_renamed_in_their_pattern_keep_their_own_material() {
