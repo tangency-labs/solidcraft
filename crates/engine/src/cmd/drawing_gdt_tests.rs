@@ -2928,6 +2928,43 @@ fn flatness_filter_edit_keeps_the_old_check_on_its_own_frame_across_views_undo_a
 }
 
 #[test]
+fn flatness_filter_allows_one_rounding_step_only_when_converting_units() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "flatness", 0.020, &[]);
+    let points = grid(5, |x, y| [80.0 * x, 40.0 * y, 30.0]);
+    let um = 2.1_f64;
+    let mm = 0.0021_f64;
+    assert_eq!(um / 1000.0, mm.next_up());
+    let microns = flatness_filters("tolerance", json!([{"um": um}, {"count": 3}]));
+    let millimetres = flatness_filters("tolerance", json!([{"mm": mm}, {"count": 3}]));
+    let edit = |s: &mut Session, filters: &Value| run(s, "annotation.frame.edit", json!({"frame": id, "set": {"filters": filters}}));
+    let check = |filters: &Value| json!({"frame": id, "points": points, "applied_filters": filters});
+    let inspect = |s: &mut Session| read_only(s, "annotation.frame.inspect", json!({"frame": id}));
+    edit(&mut s, &microns);
+    assert_width(&read_only(&mut s, "annotation.zone.check", check(&millimetres)), "fits", 0.0);
+    assert_width(&run(&mut s, "annotation.zone.save_check", check(&millimetres)), "fits", 0.0);
+    let saved = inspect(&mut s)["record"]["checks"].clone();
+    assert_eq!(saved[0]["filters"], microns);
+    for different in [
+        flatness_filters("tolerance", json!([{"um": um.next_up()}, {"count": 3}])),
+        flatness_filters("tolerance", json!([{"mm": mm.next_down()}, {"count": 3}])),
+        flatness_filters("tolerance", json!([{"mm": mm}, {"count": 4}])),
+    ] {
+        assert_undecided(&read_only(&mut s, "annotation.zone.check", check(&different)), "filter_mismatch", "filters");
+    }
+    edit(&mut s, &millimetres);
+    assert_eq!(inspect(&mut s)["inspection"]["checks"], json!(["matches_requirement"]));
+    let adjacent = flatness_filters("tolerance", json!([{"mm": mm.next_up()}, {"count": 3}]));
+    assert_undecided(&read_only(&mut s, "annotation.zone.check", check(&adjacent)), "filter_mismatch", "filters");
+    let changed = flatness_filters("tolerance", json!([{"mm": mm.next_down()}, {"count": 3}]));
+    edit(&mut s, &changed);
+    let item = inspect(&mut s);
+    assert_eq!(item["inspection"]["checks"], json!(["historical"]));
+    assert_eq!(item["record"]["checks"], saved);
+}
+
+#[test]
 fn flatness_filter_checks_require_the_owner_order_and_parameter_kinds_and_never_assume_a_filter() {
     let mut s = model_fixture();
     let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();

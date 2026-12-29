@@ -177,17 +177,21 @@ pub enum FilterParameter {
 }
 
 impl FilterParameter {
+    const UM_PER_MM: f64 = 1000.0;
+
     fn in_mm(self) -> Option<f64> {
         match self {
             Self::Mm(mm) => Some(mm),
-            Self::Um(um) => Some(um / 1000.0),
+            Self::Um(um) => Some(um / Self::UM_PER_MM),
             Self::Count(_) => None,
         }
     }
 
     fn equivalent(self, other: Self) -> bool {
-        match (self.in_mm(), other.in_mm()) {
-            (Some(a), Some(b)) => a == b,
+        match (self, other) {
+            // Validated lengths are finite and positive, so bit distance counts representable
+            // steps. Converting 2.1 µm rounds one step above the literal 0.0021 mm.
+            (Self::Mm(mm), Self::Um(um)) | (Self::Um(um), Self::Mm(mm)) => mm.to_bits().abs_diff((um / Self::UM_PER_MM).to_bits()) <= 1,
             _ => self == other,
         }
     }
