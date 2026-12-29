@@ -64,6 +64,49 @@ fn rounds_picked_with_a_corner_over_a_hole_build_as_each_alone() {
     }
 }
 
+/// A bar 20 x 22 x `height` along x, carried on for `length` by a loft to the same section turned
+/// by `angle` degrees about the x axis and moved `shift` along y.
+fn bar_with_a_twisted_arm(height: f64, length: f64, angle: f64, shift: f64) -> Body {
+    let bar = box_solid(Vec3::ZERO, Vec3::new(20.0, 22.0, height)).unwrap();
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let section = || Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(22.0, 0.0), Vec2::new(22.0, height), Vec2::new(0.0, height)]);
+    let near = Plane { origin: Vec3::new(20.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let far = Plane { origin: Vec3::new(20.0 + length, shift, 0.0), x: Vec3::new(0.0, cos, sin), y: Vec3::new(0.0, -sin, cos) };
+    let arm = crate::loft(&[(near, section()), (far, section())]).unwrap();
+    boolean(&bar, &arm, BoolOp::Union).unwrap().unwrap()
+}
+
+/// #58's bars: the top edge where the arm starts is an inside one, whose round needs the bar's top
+/// carried on past its side, and the upright edge below it on the side is an outside one. They
+/// share no face, and SMLib refuses them together at every size. Picked together, in either
+/// order, they give what two fillets give, the inside one first. Alone, each round changes the
+/// volume by its own part of that: the two overlap in less than a hundred-thousandth of a mm3.
+#[test]
+fn an_inside_round_carried_on_past_its_face_builds_with_an_outside_one_at_its_corner() {
+    for (height, length, angle, shift, r) in [(2.5, 20.0, 18.23, 2.409, 6.249), (7.0, 8.0, 11.97, 2.32, 0.977), (7.0, 45.0, 24.58, 16.771, 9.143)] {
+        let what = format!("height {height} length {length} angle {angle} shift {shift} r {r}");
+        let body = bar_with_a_twisted_arm(height, length, angle, shift);
+        let before = measure(&body).unwrap().volume;
+        let (inside, outside) = (Vec3::new(20.0, 11.0, height), Vec3::new(20.0, 0.0, height / 2.0));
+        let round = |body: &Body, picks: &[Vec3]| {
+            let (out, gone) = fillet_removing(body, picks, r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{what}: {picks:?}: {e}"));
+            assert!(gone.is_empty(), "{what}: {gone:?}");
+            assert!(out.validity().is_empty(), "{what}: {:?}", out.validity());
+            out
+        };
+        let more = |body: &Body| measure(body).unwrap().volume - before;
+        let alone = more(&round(&body, &[inside])) + more(&round(&body, &[outside]));
+        let in_turn = more(&round(&round(&body, &[inside]), &[outside]));
+        // the last picks the inside edge twice
+        for picks in [vec![inside, outside], vec![outside, inside], vec![inside, outside, Vec3::new(20.0, 8.0, height)]] {
+            assert!(fillet(&body, &picks, r).is_err(), "{what}: SMLib refuses them together");
+            let together = more(&round(&body, &picks));
+            assert!((together - in_turn).abs() < 1e-9 * before, "{what}: {together}, in turn {in_turn}");
+            assert!((together - alone).abs() < 1e-5, "{what}: {together}, alone {alone}");
+        }
+    }
+}
+
 /// Cancelling the watch or stop token during a lone-rounds retry propagates a cancellation error
 /// instead of returning SMLib's original geometry refusal (with its failure code), while an
 /// ordinary retry failure still returns the original refusal.

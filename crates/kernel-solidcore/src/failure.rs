@@ -40,6 +40,13 @@ pub fn round_loses_a_feature(code: &ErrorCode) -> bool {
     code.kind == solidcore_ops::FailureCode::OPS && code.operation == "BandFeatureLost"
 }
 
+/// What the kernel says it does not build, whatever the size
+/// ([`solidcore::error::ErrorKind::Unsupported`]), told by its kind, never its words.
+#[must_use]
+pub fn not_supported(code: &ErrorCode) -> bool {
+    code.kind == solidcore::error::ErrorKind::Unsupported.code()
+}
+
 /// Forgets the last failed call on this thread: before the work whose failure [`code_in`] is
 /// asked about.
 pub fn clear() {
