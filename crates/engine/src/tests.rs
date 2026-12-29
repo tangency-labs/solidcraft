@@ -19982,14 +19982,39 @@ fn a_chamfer_along_a_tangent_chain_into_a_round_is_not_refused_as_overlapping_it
 }
 
 #[test]
-fn a_chamfer_whose_band_overlaps_a_chain_chamfer_is_refused_naming_a_size_that_builds() {
+fn a_chamfer_over_a_chain_chamfer_s_band_takes_what_two_features_take_and_a_larger_one_names_a_size_that_builds() {
     // Windows whose chamfer reaches past the chain's rail on the wall: by about 0.01, 3e-4 (as
-    // the band check samples it: less than the ten tolerances, 4e-4, it let through before, where
-    // the trim leaked), 0.016 and 0.029 mm. Each is refused as too large, not failed, naming a
-    // size that builds.
+    // the band check samples it), 0.016 and 0.029 mm. At 0.4 mm each was refused as too large; the
+    // chain and the window's edge, two runs of edges, are now built one after the other. By hand
+    // the window's chamfer takes a wedge, 0.4 * 0.4 / 2 across the window's 0.2: 0.016 mm3. What
+    // both take is that and the chain's chamfer, less the corner they share where they cross on
+    // the wall, counted once: at most 2.5e-6 mm3, as large as the wedge cut by an extrusion into
+    // the chain's chamfer gives it. Two features, the chain first, take the same.
+    let wedge = 0.4 * 0.4 / 2.0 * 0.2;
     for window in [(1.75, 5.10), (1.80, 5.05), (1.90, 4.98), (1.95, 4.95)] {
+        let taken = |features: &[Value]| {
+            let mut s = slot_wall_beside_a_rounded_groove(Some(window));
+            let before = volume(&mut s);
+            for feature in features {
+                run(&mut s, "solid.chamfer", feature.clone());
+            }
+            let m = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(m["bodies"][0]["closed"], json!(true), "{window:?}: {m}");
+            before - volume(&mut s)
+        };
+        let both = slot_wall_chamfer(Some(window), 0.4);
+        let chain = slot_wall_chamfer(None, 0.4);
+        let edge = json!({"edges": [both["edges"][1]], "distance": 0.4});
+        let removed = taken(std::slice::from_ref(&both));
+        let sum = taken(std::slice::from_ref(&chain)) + wedge;
+        assert!(removed < sum + 1e-7 && removed > sum - 3e-6, "{window:?}: {removed}, the two alone {sum}");
+        let in_two = taken(&[chain, edge]);
+        assert!((removed - in_two).abs() < 1e-7, "{window:?}: {removed}, as two features {in_two}");
+
+        // At 0.5 mm the window's chamfer leaves the wall over a part of its width only, across the
+        // chain's chamfer: refused as too large, not failed, naming a size that builds.
         let mut s = slot_wall_beside_a_rounded_groove(Some(window));
-        let e = s.execute("solid.chamfer", &slot_wall_chamfer(Some(window), 0.4)).unwrap_err().to_string();
+        let e = s.execute("solid.chamfer", &slot_wall_chamfer(Some(window), 0.5)).unwrap_err().to_string();
         assert!(!e.contains("1001") && !e.contains("leak"), "{window:?}: {e}");
         assert!(e.contains("larger than the faces beside its edges allow"), "{window:?}: {e}");
         let named: f64 = e
@@ -19997,7 +20022,7 @@ fn a_chamfer_whose_band_overlaps_a_chain_chamfer_is_refused_naming_a_size_that_b
             .and_then(|(_, rest)| rest.split_once(" mm"))
             .and_then(|(n, _)| n.parse().ok())
             .unwrap_or_else(|| panic!("{window:?}: no distance named: {e}"));
-        assert!(named < 0.4 && named > 0.35, "{window:?}: {named}: {e}");
+        assert!(named < 0.5 && named > 0.44, "{window:?}: {named}: {e}");
         let mut s = slot_wall_beside_a_rounded_groove(Some(window));
         if let Err(e) = s.execute("solid.chamfer", &slot_wall_chamfer(Some(window), named)) {
             panic!("{window:?}: the named distance {named} does not build: {e}");
