@@ -6,7 +6,8 @@
 //! from points on both faces' edges, which is enough to say *which* wall every side of it comes
 //! from ([`sides_of`]). The sheet's edge is then that wall's own section by the halfway plane
 //! ([`exact_outline`]): a cylinder's is an exact circle or ellipse
-//! ([`plane_meets_cylinder`]), a plane's a straight line. Two neighbouring walls' sections meet
+//! ([`plane_meets_cylinder`]), so is a cone's the plane cuts right across (a hole or a corner
+//! with a draft of its own), a plane's a straight line. Two neighbouring walls' sections meet
 //! where the straight edge the walls share crosses the plane, which is exact even where the
 //! sections are tangent (a rounded corner), and a round wall with no such neighbour ends where
 //! its section crosses the straight side beside it. A side no exact section is known for keeps
@@ -21,6 +22,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcraft_math::det;
 use solidcraft_math::prelude::*;
+use solidcraft_math::vector::length_and_unit;
 use solidcraft_values::{Loop2, Seg2, Vec2};
 
 use super::{Error, Frame, MAX_CORNERS, Near, OutwardPlane, PlaneCylinder, Result, in_frame, p3, plane_meets_cylinder, v3};
@@ -42,6 +44,14 @@ fn corner_count(question: &str, n: usize) -> Result<()> {
 /// Points of an outline nearer than this (mm) are one point: a side no longer has no direction,
 /// and none is made. As near as a sheet's corners are brought together where it is built.
 const ONE_POINT: f64 = 1e-7;
+
+/// The most one side of the polygon may turn about the curve it stands for (radians, three
+/// eighths of the way round): past that, which way it goes round the curve is a guess.
+const MOST_TURN: f64 = 0.75 * PI;
+
+/// A cone's section ([`cone_section`]) whose `D` is no more than this is no ellipse: the plane
+/// runs along a ruling. Main's `EFF_ZERO`.
+const NO_ELLIPSE: f64 = 1e-12;
 
 /// A straight piece of a face's edge as the polygon was read from it: its two ends in the
 /// sheet's frame, and the wall across that edge (an index into the caller's walls).
@@ -68,6 +78,15 @@ pub enum ClosingWall {
         axis: [f64; 3],
         /// The radius.
         radius: f64,
+    },
+    /// A cone.
+    Cone {
+        /// The apex.
+        apex: [f64; 3],
+        /// The axis, pointing from the apex into the cone (any nonzero length).
+        axis: [f64; 3],
+        /// The angle between the axis and the cone's side, radians, between 0 and a right angle.
+        half_angle: f64,
     },
 }
 
@@ -163,7 +182,7 @@ struct Section {
     centre: Vec2,
     u: Vec2,
     v: Vec2,
-    /// The cylinder's radius: the shorter semi-axis.
+    /// The shorter semi-axis: a cylinder's radius, and the circle's.
     radius: f64,
     /// Whether the section is the circle of that radius, within the zone tolerance.
     circle: bool,
@@ -324,20 +343,24 @@ pub struct SheetOutline<'a> {
 }
 
 /// The exact loop of the sheet's outline `outline` (or of a hole through it), running the same
-/// way round: every stretch of sides that comes from a cylinder of `walls` becomes that cylinder's
-/// section by the plane of `frame`, a circular arc where the plane is square to its axis (the
-/// circle within the zone tolerance of the section) and an ellipse's exact arcs elsewhere.
+/// way round: every stretch of sides that comes from a cylinder or a cone of `walls` becomes that
+/// wall's section by the plane of `frame`, a circular arc where the plane is square to its axis
+/// (the circle within the zone tolerance of the section) and an ellipse's exact arcs elsewhere.
+/// An outline of flat walls alone, all meeting their neighbours in shared edges and not placed,
+/// is the polygon through the points those edges cross the plane at: a window whose sides lean
+/// is as wide there as it is halfway through the wall, not as at its narrower opening.
 ///
 /// A stretch ends where the straight edge its wall shares with the next (of `edges`) crosses the
 /// plane, when a straight side beside it holds that point (within the zone tolerance); otherwise
 /// where the section crosses that side, no farther from the polygon's corner than the chord
 /// there is long. A stretch with an end neither gives keeps the polygon's corners, as every side
-/// from no wall does. `None` when no stretch is replaced: the polygon is all that is known.
+/// from no wall does. `None` when nothing is replaced: the polygon is all that is known, or is
+/// already the exact one.
 ///
 /// # Errors
 /// A refusal ([`Error`]) of fewer than three or too many corners, another number of sides
-/// than corners, a side or edge naming a wall not given, or input that is not finite; those of
-/// [`plane_meets_cylinder`].
+/// than corners, a side or edge naming a wall not given, a cone's angle not between 0 and a right
+/// angle, or input that is not finite; those of [`plane_meets_cylinder`].
 pub fn exact_outline(frame: &Frame, walls: &[ClosingWall], edges: &[SharedEdge], outline: &SheetOutline<'_>, near: &Near) -> Result<Option<Loop2>> {
     corner_count(OUTLINE, outline.corners.len())?;
     if outline.sides.len() != outline.corners.len() {
@@ -360,10 +383,15 @@ pub fn exact_outline(frame: &Frame, walls: &[ClosingWall], edges: &[SharedEdge],
             ClosingWall::Round { axis_point, axis, radius } if outline.sides.contains(&Some(i)) => {
                 section(frame, &plane, (axis_point, axis, radius), near)?
             }
+            ClosingWall::Cone { apex, axis, half_angle } if outline.sides.contains(&Some(i)) => {
+                cone_section(frame, &plane, (apex, axis, half_angle), zone)?
+            }
             _ => None,
         });
     }
-    if sections.iter().all(Option::is_none) {
+    // Flat walls alone, their straight sides standing where they are: nothing to put in.
+    let round = sections.iter().any(Option::is_some);
+    if !round && outline.placed {
         return Ok(None);
     }
     let section_of = |run: &Run| run.wall.and_then(|w| sections.get(w).copied().flatten());
@@ -396,7 +424,21 @@ pub fn exact_outline(frame: &Frame, walls: &[ClosingWall], edges: &[SharedEdge],
     let met: Vec<Option<Vec2>> = runs.iter().zip(nexts()).map(|(r, n)| shared(r, n)).collect();
     // Every side from a wall that meets its neighbours in known points: the outline is its walls'
     // sections all round, and the polygon says only their order.
-    let all_round = !outline.placed && met.iter().all(Option::is_some);
+    // Not where a cone's section is no ellipse: between its ends it is no straight line either.
+    let unread = |run: &Run| {
+        let cone = run.wall.and_then(|w| walls.get(w));
+        matches!(cone, Some(ClosingWall::Cone { .. })) && section_of(run).is_none()
+    };
+    let all_round = !outline.placed && met.iter().all(Option::is_some) && !runs.iter().any(unread);
+    // Flat walls alone: nothing is known better than the polygon, or it is the walls' own
+    // already (kept to the last bit).
+    let as_it_is = || {
+        let ends = runs.iter().filter_map(|r| r.points.last());
+        ends.zip(&met).all(|(corner, at)| at.is_some_and(|at| at.dist(*corner) <= ONE_POINT))
+    };
+    if !round && (!all_round || as_it_is()) {
+        return Ok(None);
+    }
     // Where each run ends and the next begins; `None` keeps the polygon's corner.
     let joins: Vec<Option<Vec2>> = runs
         .iter()
@@ -421,7 +463,12 @@ pub fn exact_outline(frame: &Frame, walls: &[ClosingWall], edges: &[SharedEdge],
             Some(s) if before.is_some() && after.is_some() => {
                 // The way round and how far, from the polygon; the ends from the walls.
                 let angles: Vec<f64> = run.points.iter().map(|p| s.angle(*p)).collect();
-                let about: f64 = angles.iter().zip(angles.iter().skip(1)).map(|(a, b)| turn(*a, *b)).sum();
+                let turns: Vec<f64> = angles.iter().zip(angles.iter().skip(1)).map(|(a, b)| turn(*a, *b)).collect();
+                // A side that spans near half the curve could go either way round it.
+                if turns.iter().any(|t| t.abs() > MOST_TURN) {
+                    return Ok(None);
+                }
+                let about: f64 = turns.iter().sum();
                 let start = s.angle(from);
                 let least = turn(start, s.angle(to));
                 let sweep = least + TAU * ((about - least) / TAU).round();
@@ -444,7 +491,7 @@ pub fn exact_outline(frame: &Frame, walls: &[ClosingWall], edges: &[SharedEdge],
         }
     }
     let exact = Loop2 { segs };
-    if !replaced || positive.is_none() || way_round(&exact) != positive {
+    if !(replaced || all_round) || positive.is_none() || way_round(&exact) != positive {
         return Ok(None);
     }
     Ok(Some(exact))
@@ -459,6 +506,65 @@ fn section(frame: &Frame, plane: &OutwardPlane, (axis_point, axis, radius): ([f6
     let read = |v: [f64; 3]| Vec2::new(v3(v).dot(v3(frame.x)), v3(v).dot(v3(frame.y)));
     let (u, v) = (read(ellipse.major), read(ellipse.minor));
     Ok(Some(Section { centre: in_frame(frame, ellipse.centre)?.into(), u, v: if u.cross(v) < 0.0 { v * -1.0 } else { v }, radius, circle: square }))
+}
+
+/// The section of a cone (its apex, its axis into it, and its half-angle) by the frame's plane:
+/// none where the plane does not cut right across the cone's own half (it passes through the apex
+/// within `zone`, behind it, or so steeply that the section is no ellipse).
+///
+/// With `n` the plane's normal on the side away from the apex, `h` the apex's distance from the
+/// plane, `c` and `s` the cosine and sine of the angle between `n` and the axis, and `k` the sine
+/// of the half-angle: the rulings in the plane of `n` and the axis lean the half-angle either side
+/// of it, so they cross the plane `h tan(axis angle ± half-angle)` from the apex's foot. Their
+/// middle is `h s c / D` along the axis's lean, half their distance `h k cos(half-angle) / D`,
+/// `D = c² - k² = (c - k)(c + k)`, and across it the section reaches `h k / √D` either way. The
+/// plane cuts every ruling when `c > k`.
+///
+/// # Errors
+/// A refusal ([`Error`]) of a cone that is not finite, an axis of zero length, or a half-angle not
+/// between 0 and a right angle.
+fn cone_section(frame: &Frame, plane: &OutwardPlane, (apex, axis, half_angle): ([f64; 3], [f64; 3], f64), zone: f64) -> Result<Option<Section>> {
+    let Some((_, axis)) = length_and_unit(axis) else {
+        return Err(bad(OUTLINE, "a cone's axis must be finite and not zero"));
+    };
+    let axis = v3(axis);
+    let outward = v3(plane.outward);
+    let depth = (p3(plane.point) - p3(apex)).dot(outward);
+    if !depth.is_finite() {
+        return Err(bad(OUTLINE, "a cone's apex must be finite"));
+    }
+    if !(half_angle > 0.0 && half_angle < FRAC_PI_2) {
+        return Err(bad(OUTLINE, "a cone's angle lies between 0 and a right angle"));
+    }
+    let (n, h) = if depth < 0.0 { (outward * -1.0, -depth) } else { (outward, depth) };
+    let (c, k) = (axis.dot(n), det::sin(half_angle));
+    let d = (c - k) * (c + k);
+    if h <= zone || c <= k || d <= NO_ELLIPSE {
+        return Ok(None);
+    }
+    // The way the axis leans in the plane, and how much: none when it is square to the plane. It
+    // is read along the frame's own directions, so that rounding never turns it out of the plane.
+    let (x, y) = (v3(frame.x), v3(frame.y));
+    let lean = x * axis.dot(x) + y * axis.dot(y);
+    let (s, e) = length_and_unit([lean.x, lean.y, lean.z]).map_or((0.0, x), |(s, e)| (s, v3(e)));
+    let root = det::sqrt(d);
+    let radius = h * k / root;
+    let major = h * k * det::cos(half_angle) / d;
+    let centre = p3(apex) + n * h + e * (h * s * c / d);
+    if !(major.is_finite() && radius.is_finite()) {
+        return Ok(None);
+    }
+    let (across, along) = (n.cross(e) * radius, e * major);
+    let (u, v) = (Vec2::new(along.dot(x), along.dot(y)), Vec2::new(across.dot(x), across.dot(y)));
+    Ok(Some(Section {
+        centre: in_frame(frame, [centre.x, centre.y, centre.z])?.into(),
+        u,
+        v: if u.cross(v) < 0.0 { v * -1.0 } else { v },
+        radius,
+        // As a cylinder's: the circle of the shorter semi-axis lies within the zone tolerance of
+        // the section, the longer one no more than `radius · s / √D` past it.
+        circle: radius * s / root <= zone,
+    }))
 }
 
 /// Where a shared edge crosses the plane, in the frame's coordinates; none when both its ends lie
@@ -697,6 +803,102 @@ mod tests {
         assert!((area(&made) - 50.0 * PI).abs() < 1e-9);
     }
 
+    /// The four leaning sides of a square window, 10 across at z = -3 and 12 at z = 3, and the
+    /// edges between them: walls 0 to 3 its bottom, right, top, and left.
+    fn window() -> ([ClosingWall; 4], [SharedEdge; 4]) {
+        let corner = |walls, x: f64, y: f64| SharedEdge { walls, ends: [[5.0 * x, 5.0 * y, -3.0], [6.0 * x, 6.0 * y, 3.0]] };
+        ([ClosingWall::Flat; 4], [corner([0, 1], 1.0, -1.0), corner([1, 2], 1.0, 1.0), corner([3, 2], -1.0, 1.0), corner([0, 3], -1.0, -1.0)])
+    }
+
+    #[test]
+    fn a_window_whose_sides_lean_is_as_wide_as_halfway_through_the_wall() {
+        // Halfway between z = -3 and 3 the window is 11 across. Its polygon is the narrower
+        // opening, 10 across, which is what both faces show open.
+        let (walls, edges) = window();
+        let square = |r: f64| [p(-r, -r), p(r, -r), p(r, r), p(-r, r)];
+        let sides = [Some(0), Some(1), Some(2), Some(3)];
+        let made = exact(&tilted(0.0), &walls, &edges, &square(5.0), &sides, false).unwrap();
+        assert_eq!(made.segs.len(), 4, "{made:?}");
+        assert!((area(&made) - 121.0).abs() < 1e-9, "{made:?}");
+        // Already the walls' own section, or its sides placed by joints: left as it is.
+        for (r, placed) in [(5.5, false), (5.0, true)] {
+            assert_eq!(exact(&tilted(0.0), &walls, &edges, &square(r), &sides, placed), None);
+        }
+        // An edge between two of them is not known: so is the polygon.
+        assert_eq!(exact(&tilted(0.0), &walls, &edges[..3], &square(5.0), &sides, false), None);
+    }
+
+    #[test]
+    fn a_conical_hole_is_its_exact_section_circle_or_ellipse() {
+        // A cone from its apex 20 below the origin, widening 1 in 10: radius 2 at z = 0. Square to
+        // it the section is that circle; on a plane leaning 9 degrees it is an ellipse, all of
+        // whose points lie on the cone (more than five shared points: the same conic).
+        let half_angle = det::atan2(1.0, 10.0);
+        let cone = |along: f64| [ClosingWall::Cone { apex: [0.0, 0.0, -20.0], axis: [0.0, 0.0, along], half_angle }];
+        let corners = chords(0.0, 0.0, 1.8, 0.0, TAU, 40);
+        let sides = vec![Some(0); 40];
+        let made = exact(&tilted(0.0), &cone(1.0), &[], &corners, &sides, false).unwrap();
+        assert_eq!(made.segs.len(), 2, "{made:?}");
+        assert!((area(&made) - 4.0 * PI).abs() < 1e-9, "{made:?}");
+        let lean = tilted(9.0_f64.to_radians());
+        let made = exact(&lean, &cone(3.0), &[], &corners, &sides, false).unwrap();
+        assert_eq!(made.segs.len(), 4, "{made:?}");
+        for t in [0.0, 0.3, 0.7] {
+            for s in &made.segs {
+                let q = s.point_at(t);
+                let [x, y, z] = [0, 1, 2].map(|k| lean.x[k] * q.x + lean.y[k] * q.y);
+                assert!((det::sqrt(x * x + y * y) - (z + 20.0) * 0.1).abs() < 1e-12, "{q:?}");
+            }
+        }
+        // The cone's other half reaches the plane, not the cone: the polygon is kept.
+        assert_eq!(exact(&tilted(0.0), &cone(-1.0), &[], &corners, &sides, false), None);
+    }
+
+    #[test]
+    fn a_cone_is_cut_the_same_however_short_its_axis_and_however_little_it_leans() {
+        let frame = tilted(0.0);
+        let plane = OutwardPlane { point: frame.origin, outward: [0.0, 0.0, 1.0] };
+        let cut = |apex, axis, half_angle| cone_section(&frame, &plane, (apex, axis, half_angle), 1e-5).unwrap().unwrap();
+        // Radius 2 where the plane cuts it, by an axis of any length.
+        let apex = [0.0, 0.0, -20.0];
+        for length in [1.0, 1e-13, 1e-200, 1e200] {
+            let made = cut(apex, [0.0, 0.0, length], det::atan2(1.0, 10.0));
+            assert!((made.radius - 2.0).abs() < 1e-12, "{length}: {}", made.radius);
+            assert!(made.circle && made.centre.dist(p(0.0, 0.0)) < 1e-12);
+        }
+        // A nearly straight hole from an apex 1e9 away: leaning 1e-13, its axis meets the plane
+        // 1e9 · 1e-13 = 1e-4 off the foot of the apex.
+        let made = cut([0.0, 0.0, -1e9], [1e-13, 0.0, 1.0], 1e-9);
+        assert!((made.radius - 1.0).abs() < 1e-9, "{}", made.radius);
+        let off = made.centre.dist(p(1e-4, 0.0));
+        assert!(off < 1e-9, "{off}");
+        // No axis at all is refused.
+        assert!(cone_section(&frame, &plane, (apex, [0.0; 3], 0.1), 1e-5).is_err());
+    }
+
+    #[test]
+    fn a_cone_cut_in_no_ellipse_keeps_its_points() {
+        // The window's right side a cone about the x axis, its apex at x = -20 and 45 degrees
+        // wide: the plane z = 0 runs along its axis, so its section there is no ellipse. The
+        // polygon is kept, never a straight side in its place.
+        let ([a, _, c, d], edges) = window();
+        let cone = ClosingWall::Cone { apex: [-20.0, 0.0, -1.0], axis: [1.0, 0.0, 0.0], half_angle: FRAC_PI_2 * 0.5 };
+        let corners = [p(-5.0, -5.0), p(5.0, -5.0), p(5.0, 5.0), p(-5.0, 5.0)];
+        let sides = [Some(0), Some(1), Some(2), Some(3)];
+        assert_eq!(exact(&tilted(0.0), &[a, cone, c, d], &edges, &corners, &sides, false), None);
+    }
+
+    #[test]
+    fn a_side_that_could_go_either_way_round_its_curve_is_not_guessed() {
+        // A slot's round end read as one straight side across it: half a turn, either way.
+        let flat = ClosingWall::Flat;
+        let walls = [flat, round(10.0, 0.0, 5.0), flat, flat];
+        let edges = [upright([0, 1], 10.0, -5.0), upright([1, 2], 10.0, 5.0), upright([2, 3], -10.0, 5.0), upright([3, 0], -10.0, -5.0)];
+        let corners = [p(-10.0, -5.0), p(10.0, -5.0), p(10.0, 5.0), p(-10.0, 5.0)];
+        let sides = [Some(0), Some(1), Some(2), Some(3)];
+        assert_eq!(exact(&tilted(0.0), &walls, &edges, &corners, &sides, false), None);
+    }
+
     #[test]
     fn an_outline_with_no_round_wall_is_left_as_it_is() {
         let corners = [p(0.0, 0.0), p(4.0, 0.0), p(4.0, 2.0), p(0.0, 2.0)];
@@ -731,5 +933,12 @@ mod tests {
         assert!(refused(&corners, &[Some(0); 2]), "a side short");
         assert!(refused(&corners, &[Some(1); 3]), "no such wall");
         assert!(refused(&[p(f64::NAN, 0.0); 3], &[Some(0); 3]), "not finite");
+        let corners = arrays(&corners);
+        for half_angle in [0.0, FRAC_PI_2, f64::NAN] {
+            let walls = [ClosingWall::Cone { apex: [0.0, 0.0, -9.0], axis: [0.0, 0.0, 1.0], half_angle }];
+            let outline = SheetOutline { corners: &corners, sides: &[Some(0); 3], placed: false };
+            let made = exact_outline(&tilted(0.0), &walls, &[], &outline, &near());
+            assert!(made.is_err(), "no cone of half-angle {half_angle}");
+        }
     }
 }
