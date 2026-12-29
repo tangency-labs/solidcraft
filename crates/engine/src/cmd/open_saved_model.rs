@@ -4152,7 +4152,7 @@ mod tests {
                 let made = bridge(&a, &b, [Continuity::G1; 2], [ca, cb]).unwrap();
                 // The original support is the infinite cylinder x² + y² = 17.59², so its
                 // exact point distance is |hypot(x,y) - 17.59|. No trimmed-face query is needed.
-                let stray: f64 = sample_grid(&made, 7, 7).unwrap().into_iter().flatten().map(|p| (p.x.det_hypot(p.y) - 17.59).powi(2)).sum();
+                let stray: f64 = sample_grid(&made, 7, 7).unwrap().into_iter().flatten().map(|p| (p.x.det_hypot(p.y) - 17.59).det_powi(2)).sum();
                 if best.as_ref().is_none_or(|(d, _)| stray < *d) {
                     best = Some((stray, made));
                 }
