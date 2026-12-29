@@ -41,7 +41,7 @@ const FACE: &str = "ui.wrap_face";
 const ANCHOR: &str = "ui.wrap_anchor";
 
 /// What the command takes of it, each in the form of the pick.
-const ANCHOR_PARAMETERS: [&str; 15] = [
+const ANCHOR_PARAMETERS: &[&str] = &[
     "anchor.vertex[]",
     "anchor.vertex.x",
     "anchor.vertex.y",
@@ -330,7 +330,7 @@ pub(crate) fn registration() -> Result<Registration, String> {
         let mut given = vec![
             group("pick_0", "wrapped", if picked_only == 1 { &["source", "curves[]"][..] } else { &["source"][..] })?,
             group("pick_1", "face", &["face[]", "face.x", "face.y", "face.z", "body"])?,
-            group("pick_2", "anchor", &ANCHOR_PARAMETERS)?,
+            group("pick_2", "anchor", ANCHOR_PARAMETERS)?,
             Input { parameter: None, route: Route::Panel(row("wrap_what")?) },
             Input { parameter: Some("flip"), route: Route::Panel(row("flip")?) },
             system("from[]", from),
