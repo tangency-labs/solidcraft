@@ -91,6 +91,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::extend::{ExtendRefusal, PastCorner};
 use solidcore_ops::measure::Toward;
 use solidcore_ops::ruled_strip::{Reach, Refused, far_tolerance, ruling_angle};
+use solidcore_ops::seam_ends::{direction_from_vertex, inward_part, seam_direction};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self};
 use solidcraft_smlib::trim::{Continuation, Measure};
@@ -2422,6 +2423,7 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
 /// extension's): only a target the extension reaches before it is too long is accepted, the
 /// target cutting it all along. Even at the longest length, a piece of the far boundary left
 /// by the split means the extension fell short. A side run on free is checked after the cut.
+/// A target that would also take a part of the surface as it was is refused ([`cuts_off_another_part`]).
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
     Ok(up_to_or_unmet(body, at, picked, tool, mode, None)?)
 }
@@ -2463,9 +2465,9 @@ fn up_to_or_unmet(
             }
             return Ok(None);
         }
-        Ok(Some((long, cut, free, tol)))
+        Ok(Some((long, cut, free, tol, grown)))
     };
-    let (long, cut, free, tol) = match searched_in_turn(lengths, first, longest, "target", attempt)? {
+    let (long, cut, free, tol, grown) = match searched_in_turn(lengths, first, longest, "target", attempt)? {
         Reach::Cut(cut) => cut,
         Reach::Missed => {
             return Err(Unmet::Short(
@@ -2481,6 +2483,10 @@ fn up_to_or_unmet(
     check_cut_coverage(&long, &cut, std::slice::from_ref(tool), reached, tol)?;
     let out = crate::record::after(cut, &long, &crate::record::counts(&[body]));
     crosses_nothing_now(&out, &free)?;
+    if cuts_off_another_part(body, &long, &grown, picked, &out, tool)? {
+        // Not one it doesn't reach ([`Unmet::Short`]): what is tried next may still meet it.
+        return Err(KernelError::Invalid(CUTS_ANOTHER_PART.into()).into());
+    }
     Ok(out)
 }
 
@@ -2491,6 +2497,72 @@ fn built(builds: Option<&Builds>, body: &Body, at: &[Vec3], picked: &[(usize, us
         Some(builds) if mode == ExtendMode::Natural => builds.continued(body, at, picked, length),
         _ => continued(body, at, picked, length, mode, false).map(|(long, grown, free, _, _)| (long, grown, free)),
     }
+}
+
+/// Why an extension up to a target that also runs through the surface somewhere else is refused
+/// ([`cuts_off_another_part`]).
+const CUTS_ANOTHER_PART: &str = "the target also cuts through another part of the surface, which would be cut off with the extension";
+
+/// Whether `out`, `body` extended to `long` past its edges `grown` and cut back to `tool`, has lost
+/// any part of the surface as it was (#43244): an L's short leg extended up to a line that also crosses
+/// its long leg loses the end of that. The parts are those `tool` cuts `body` into, each told by a
+/// point inside it. Not asked past one plain edge ([`grows_one_plain_edge`]), where the surface ends at
+/// a target that crosses it.
+fn cuts_off_another_part(body: &Body, long: &Body, grown: &GrownPast, picked: &[(usize, usize)], out: &Body, tool: &SplitTool) -> Result<bool> {
+    if grows_one_plain_edge(body, picked, grown)? {
+        return Ok(false);
+    }
+    let all: Vec<usize> = (0..body.face_count()).collect();
+    // A face is continued as [`cut_back`] continued it to cut `long`: over the surface as it was alone it
+    // may not be.
+    let apart = match tool {
+        SplitTool::Face { .. } => {
+            let ended = ended_on(body, long, grown)?;
+            parted_by_a_face(body, long, grown, &ended, &crate::surface_untrim::face_points(body)?)?
+        }
+        _ => FarPoints::default(),
+    };
+    let shells = grown_shells(long, grown)?;
+    let Some((parts, _, _)) = crate::splitface::split_as_cut_if_crossed(body, &all, tool, (long, &shells, &apart))? else { return Ok(false) };
+    let on = on_tolerance(out, body);
+    for inside in crate::surface_untrim::face_points(&parts)? {
+        if out.faces_within(inside, on)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one edge grows, the one picked, and it is plain: at each of its ends it meets one other edge,
+/// a side of its own face, that leaves the corner into the face by more than the angle that counts as
+/// smooth. So not at an inside corner, beside a round or another edge that runs on along it, or where a
+/// third edge ends. False too where any of this cannot be read.
+fn grows_one_plain_edge(body: &Body, picked: &[(usize, usize)], grown: &GrownPast) -> Result<bool> {
+    let picked: BTreeSet<_> = picked.iter().copied().collect();
+    let grown: Vec<_> = grown.iter().flat_map(|(f, edges)| edges.iter().map(|e| (*e, *f))).collect();
+    let (&[(e, f)], true) = (grown.as_slice(), picked.len() == 1) else { return Ok(false) };
+    let r = body.record();
+    let edge = record_edge(r, e)?;
+    let sides = next_to(r, f, e)?;
+    let Ok(curve) = ExactCurve::read(edge.parameters()) else { return Ok(false) };
+    if !picked.contains(&(e, f)) || sides.len() != 2 || edge.vertices[0] == edge.vertices[1] {
+        return Ok(false);
+    }
+    // Square to the edge in the face, at `fraction` of it, always to the same side of the edge.
+    let across = |fraction: f64| -> Option<Vec3> {
+        let (at, along) = curve.at(edge.interval, fraction)?;
+        seam_direction(body.face_normal_at(f, at).ok()??, along)
+    };
+    let (Some(middle), Ok(inward)) = (across(0.5), body.edge_inward(e, f)) else { return Ok(false) };
+    for (side, v) in sides {
+        let into = across(if edge.vertices[0] == v { 0.0 } else { 1.0 });
+        let (Some(into), Some(leaves)) = (into, direction_from_vertex(record_edge(r, side)?, v)) else { return Ok(false) };
+        let meeting = r.edges.iter().filter(|o| o.vertices.contains(&v)).count();
+        if meeting != 2 || inward_part(leaves, into, middle, Vec3::from(inward)) <= crate::smooth_edges::ANGLE {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// What a target face has to part of `long`, `body` with its faces `grown` continued, from the points
@@ -2513,6 +2585,19 @@ fn extension_apart(body: &Body, long: &Body, grown: &GrownPast, near: &[Vec3], s
         }
     }
     Ok(far_points(near, &far))
+}
+
+/// The faces of the shells of `long` that grew ([`continued`]), which a target is cut into.
+fn grown_shells(long: &Body, grown: &GrownPast) -> Result<Vec<usize>> {
+    let origin = face_origins(long)?;
+    let grows = |f: &usize| origin.get(*f).is_some_and(|o| grown.contains_key(o));
+    Ok(connected_faces(long.record()).into_iter().filter(|s| s.iter().any(grows)).flatten().collect())
+}
+
+/// [`extension_apart`] from the points of `body` that stay ([`staying`]; `inside`: one in each face).
+fn parted_by_a_face(body: &Body, long: &Body, grown: &GrownPast, ended: &BTreeMap<usize, BTreeSet<usize>>, inside: &[Vec3]) -> Result<FarPoints> {
+    let near = grown.keys().map(|f| staying(body, *f, grown, ended, inside)).collect::<Result<Vec<_>>>()?.concat();
+    extension_apart(body, long, grown, &near, &ended.values().flatten().copied().collect())
 }
 
 /// Points of face `was` of `body` on the piece of it a target keeps: the middle of each edge it grew
@@ -2543,7 +2628,7 @@ fn staying(body: &Body, was: usize, grown: &GrownPast, ended: &BTreeMap<usize, B
 fn cut_back(body: &Body, long: &Body, grown: &GrownPast, tool: &SplitTool) -> Result<Body> {
     let origin = face_origins(long)?;
     let grows = |f: &usize| origin.get(*f).is_some_and(|o| grown.contains_key(o));
-    let faces: Vec<usize> = connected_faces(long.record()).into_iter().filter(|s| s.iter().any(grows)).flatten().collect();
+    let faces = grown_shells(long, grown)?;
     let listed: BTreeSet<usize> = faces.iter().copied().collect();
     let missed = || KernelError::Invalid("the target never meets the extension: it doesn't cross the faces grown past the picked edges".into());
     // The points inside the faces of `body` are read once, for all of them, and only where asked for:
@@ -2553,8 +2638,7 @@ fn cut_back(body: &Body, long: &Body, grown: &GrownPast, tool: &SplitTool) -> Re
     let ended = ended_on(body, long, grown)?;
     if matches!(tool, SplitTool::Face { .. }) {
         let inside: &[Vec3] = points.insert(crate::surface_untrim::face_points(body)?);
-        let near = grown.keys().map(|f| staying(body, *f, grown, &ended, inside)).collect::<Result<Vec<_>>>()?.concat();
-        apart = extension_apart(body, long, grown, &near, &ended.values().flatten().copied().collect())?;
+        apart = parted_by_a_face(body, long, grown, &ended, inside)?;
     }
     let (split, map, made) = crate::splitface::split_apart_if_crossed(long, &faces, tool, &apart)?.ok_or_else(missed)?;
     let uncut: BTreeSet<usize> = faces.iter().zip(&made).filter(|(_, m)| **m == 0).map(|(f, _)| *f).collect();

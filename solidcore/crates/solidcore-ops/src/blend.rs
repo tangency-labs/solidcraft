@@ -15494,22 +15494,22 @@ fn held_or_one_offset<T>(
         noting_narrow_rims, open_chains_held_stationwise, watching_traces_past_the_edge,
         with_open_chains_one_offset, with_traces_ending_at_the_edge,
     };
+    // a refused attempt's narrow widths are not the result's: each attempt keeps its own only
+    // where it builds
+    let attempt = || noting_narrow_rims(&attempt);
     let before = open_chains_held_stationwise();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
     let edits = body.edits_now();
-    let again = || {
-        noting_narrow_rims(|| {
-            crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt))
-        })
-    };
+    let again =
+        || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(attempt));
     let rim_chamfers = rim_chamfers();
     if matches!(rim_chamfers, RimChamfers::Only | RimChamfers::Asked) {
         return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
     }
     let ((first, seam_to_clear), mut past_the_edge) =
-        watching_traces_past_the_edge(|| watching_seams_to_clear(&attempt));
+        watching_traces_past_the_edge(|| watching_seams_to_clear(attempt));
     let refused = match first {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -15520,7 +15520,7 @@ fn held_or_one_offset<T>(
     };
     if seam_to_clear {
         let (cleared, past) = watching_traces_past_the_edge(|| {
-            crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt))
+            crate::body::expecting_unchanged(body, edits, || with_seams_cleared(attempt))
         });
         past_the_edge |= past;
         match cleared {
@@ -15537,7 +15537,7 @@ fn held_or_one_offset<T>(
         if rim_chamfers == RimChamfers::Never {
             return Ok(None);
         }
-        crate::body::expecting_unchanged(body, edits, &round_the_rim)
+        crate::body::expecting_unchanged(body, edits, || noting_narrow_rims(&round_the_rim))
     }) {
         Ok(Some(round)) => return Ok(round),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -15561,7 +15561,7 @@ fn held_or_one_offset<T>(
                     crate::body::expecting_unchanged(body, edits, || {
                         with_traces_ending_at_the_edge(|| {
                             if clear {
-                                with_seams_cleared(&attempt)
+                                with_seams_cleared(attempt)
                             } else {
                                 attempt()
                             }
