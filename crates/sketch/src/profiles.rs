@@ -345,6 +345,7 @@ fn settled_overlaps(
     corners: Option<&[Vec2]>,
     one_course: &impl Fn(&Edge, &Edge) -> bool,
     course: &impl Fn(usize) -> Option<Seg2>,
+    close: &Close,
 ) -> (Vec<Option<usize>>, Vec<Vec<usize>>) {
     let joined = without_overlaps(edges, tol, one_course, |_, _| true);
     let is_line = |e: &Edge| matches!(e.seg, Seg2::Line { .. });
@@ -372,7 +373,7 @@ fn settled_overlaps(
     let regions = |twins: &[Option<usize>]| -> Vec<(Vec<usize>, f64, f64)> {
         let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
         prune_dangling_edges(n, edges, &mut alive);
-        closed_walks(n, edges, &alive, corners, course)
+        closed_walks(n, edges, &alive, corners, course, close)
             .into_iter()
             .filter_map(|walk| {
                 let segs: Vec<Seg2> = walk.iter().filter_map(|&h| half_edge(edges, h)).map(|(seg, _, _)| seg).collect();
@@ -505,7 +506,14 @@ fn bounds_a_region(area: f64, perimeter: f64) -> bool {
 /// region it goes round (#38165). A piece runs from node to node there: it starts up to the
 /// tolerance from its node, which between two curves that far apart is enough to turn the wrong
 /// way.
-fn closed_walks(n: usize, edges: &[Edge], alive: &[bool], corners: Option<&[Vec2]>, course: &impl Fn(usize) -> Option<Seg2>) -> Vec<Vec<usize>> {
+fn closed_walks(
+    n: usize,
+    edges: &[Edge],
+    alive: &[bool],
+    corners: Option<&[Vec2]>,
+    course: &impl Fn(usize) -> Option<Seg2>,
+    close: &Close,
+) -> Vec<Vec<usize>> {
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (ei, a) in alive.iter().enumerate() {
         if !*a {
@@ -559,7 +567,7 @@ fn closed_walks(n: usize, edges: &[Edge], alive: &[bool], corners: Option<&[Vec2
             let twin = h ^ 1;
             let back = way(twin).unwrap_or_else(|| seg.reversed());
             let leaving = outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| way(o).map(|os| (os, o)));
-            let Some(next) = first_turn(back, chord(&seg), leaving) else {
+            let Some(next) = first_turn_by(back, chord(&seg), leaving, close) else {
                 ok = false;
                 break;
             };
@@ -1710,6 +1718,29 @@ fn curvature(s: &Seg2) -> f64 {
 /// A solved tangency leaves them slightly apart either way: curvature must still order those
 /// pieces when their bend crosses them back. Of equal turns the first in `leaving` is taken.
 fn first_turn<T: Copy>(back: Seg2, reach: f64, leaving: impl IntoIterator<Item = (Seg2, T)>) -> Option<T> {
+    first_turn_by(back, reach, leaving, &Close::exact())
+}
+
+/// How [`first_turn_by`] tells apart two free-form curves that leave one point nearly the same way.
+struct Close {
+    /// By the exact sign of their directions; otherwise by their bend alone.
+    exact: bool,
+    /// Whether that sign was asked where their bend alone would have decided.
+    met: std::cell::Cell<bool>,
+}
+
+impl Close {
+    fn exact() -> Self {
+        Self { exact: true, met: std::cell::Cell::new(false) }
+    }
+
+    fn by_bend() -> Self {
+        Self { exact: false, ..Self::exact() }
+    }
+}
+
+/// [`first_turn`], with `close` for two curves that leave nearly the same way.
+fn first_turn_by<T: Copy>(back: Seg2, reach: f64, leaving: impl IntoIterator<Item = (Seg2, T)>, close: &Close) -> Option<T> {
     let kt = curvature(&back);
     let back_angle = back.start_tangent().angle();
     let departure_order = |a: &Seg2, b: &Seg2, dk: f64, shorter: f64| {
@@ -1718,7 +1749,14 @@ fn first_turn<T: Copy>(back: Seg2, reach: f64, leaving: impl IntoIterator<Item =
         let bend = dk.abs() * shorter * 0.5;
         // With no relative bend the determinant can also resolve an angle rounded to zero.
         // Otherwise a held tangency's angular residue must not overrule its curvature.
-        if bend < angle || bend == 0.0 { cad_geom::sketch::seg_departure_cross(a, b).filter(|sign| *sign != 0) } else { None }
+        if !close.exact || (bend >= angle && bend != 0.0) {
+            return None;
+        }
+        let sign = cad_geom::sketch::seg_departure_cross(a, b).filter(|sign| *sign != 0);
+        if sign.is_some() && leave_same_way(angle, dk, shorter) {
+            close.met.set(true);
+        }
+        sign
     };
     // (clockwise turn from the way back, curvature, chord, departure, tag)
     let mut turns: Vec<(f64, f64, f64, Seg2, T)> = Vec::new();
@@ -2377,8 +2415,40 @@ enum Turns {
 /// and without the curves drawn a second time a hair off the first ([`Drawings`], #38512) where
 /// that does, or leaves the same area without the crumbs between the two drawings. Regions found
 /// whole at first stay as they are.
+///
+/// Where two curves leave a point so nearly the same way that their bend alone would turn
+/// another way than their exact directions, both ways are tried. The one whose regions join into
+/// more area is taken, and of two within a strip of each other the one that joins into fewer
+/// outlines and pieces: there the regions' copies of a shared boundary are one curve.
 fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
-    let all = island_loops(sk, curves, max_edges, Turns::ByCurves);
+    let close = Close::exact();
+    let exact = island_drawn(sk, curves, max_edges, &close);
+    if !close.met.get() {
+        return exact;
+    }
+    let by_bend = island_drawn(sk, curves, max_edges, &Close::by_bend());
+    let joined = |i: &Island| {
+        let regions: Vec<Region2> = i.loops.iter().map(|l| Region2 { outer: l.lp.clone(), holes: Vec::new() }).collect();
+        let joined = merge_regions(&regions);
+        let outlines = joined.iter().map(|r| 1 + r.holes.len()).sum::<usize>();
+        let pieces = joined.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).map(|l| l.segs.len()).sum::<usize>();
+        (joined.iter().map(Region2::area).sum::<f64>(), (outlines, pieces))
+    };
+    let strip = exact.loops.iter().flat_map(|l| &l.lp.segs).map(Seg2::length).sum::<f64>() * APART;
+    let ((area, plain), (bend_area, bend_plain)) = (joined(&exact), joined(&by_bend));
+    let bend_first = if exact.incomplete != by_bend.incomplete {
+        exact.incomplete
+    } else if (area - bend_area).abs() > strip {
+        bend_area > area
+    } else {
+        bend_plain <= plain
+    };
+    if bend_first { by_bend } else { exact }
+}
+
+/// The regions of [`island_drawn_once`] with one reading of curves that leave nearly the same way.
+fn island_drawn(sk: &Sketch, curves: &[usize], max_edges: usize, close: &Close) -> Island {
+    let all = island_loops_by(sk, curves, max_edges, Turns::ByCurves, close);
     let free_form = |ci: &&usize| {
         sk.curves.get(**ci).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
     };
@@ -2394,12 +2464,12 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
         return all;
     }
     let only_crumbs = straight && !settled && area(&all) <= strip(&all);
-    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
+    let by_pieces = if all.whole || straight { None } else { Some(island_loops_by(sk, curves, max_edges, Turns::ByPieces, close)) };
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
     let Some(mut drawings) = Drawings::new(sk, curves, only_crumbs) else { return all };
     let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
-        let one = island_loops(sk, &drawings.once(leave_out)?, max_edges, Turns::ByPieces);
+        let one = island_loops_by(sk, &drawings.once(leave_out)?, max_edges, Turns::ByPieces, close);
         let strip = strip(&one);
         let found_again = area(&one) > area(&all) + strip;
         let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(&one) >= area(&all) - strip;
@@ -2943,7 +3013,13 @@ fn conic_lies_on_its_chord(sk: &Sketch, ci: usize, tol: f64) -> bool {
     a.dist(b) > MERGE_TOL && side_of(&Shape::Line { a, b }, apex).abs() <= tol
 }
 
+/// [`island_loops_by`] the exact directions.
+#[cfg(test)]
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -> Island {
+    island_loops_by(sk, curves, max_edges, turns, &Close::exact())
+}
+
+fn island_loops_by(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, close: &Close) -> Island {
     let tol = NODE_TOL;
     let mut incomplete = false;
     let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
@@ -3691,7 +3767,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                         })
                     }))
         };
-        settled_overlaps(n, &edges, tol, corners, &one_course, &course)
+        settled_overlaps(n, &edges, tol, corners, &one_course, &course, close)
     };
     let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
     // The curves of the pieces left out on each kept piece (a side drawn on a projected edge).
@@ -3743,7 +3819,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         let mut lobe_twins: HashSet<usize> = HashSet::new();
         let mut traced: Vec<(usize, Vec<usize>, bool)> = Vec::new();
         let joints = node_joints(n, &edges, &alive);
-        let walks = closed_walks(n, &edges, &alive, corners, &course);
+        let walks = closed_walks(n, &edges, &alive, corners, &course, close);
         let whole = pass == 0 && walks_every_region(n, &edges, &alive, &walks);
         let mut traces: Vec<Walk> = Vec::new();
         for mut hs in walks {
@@ -5229,10 +5305,27 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     // A region drawn again on top of another is one region (#5543): a circle drawn twice at one
     // place is two profiles, and extruded as two coincident tools a cut through a grid of holes
     // with four such circles retried with the tool nudged and took fifty times as long.
-    // So is a strip between two copies of a spline that lies inside a region drawn without it:
-    // joined to that region, it would be taken away from it or added to it a second time.
-    let distinct = cad_geom::profile::without_strips_inside(without_repeats(regions), APART, ENDPOINT_JOIN_TOL);
-    let regions = distinct.as_slice();
+    let distinct = without_repeats(regions);
+    let count = distinct.len();
+    let area = |of: &[Region2]| of.iter().map(Region2::area).sum::<f64>();
+    let all = area(&distinct);
+    let joined = merge_distinct(&distinct);
+    // So is a strip between two copies of a spline that lies inside a region drawn without it.
+    // Joined to that region, it can be taken away from it or added to it a second time.
+    let rest = cad_geom::profile::without_strips_inside(distinct, APART, ENDPOINT_JOIN_TOL);
+    if rest.len() == count {
+        return joined;
+    }
+    let want = area(&rest);
+    if (area(&joined) - want).abs() <= 0.5 * (all - want) {
+        return joined;
+    }
+    let without = merge_distinct(&rest);
+    if (area(&without) - want).abs() < (area(&joined) - want).abs() { without } else { joined }
+}
+
+/// [`merge_regions`] of regions of which none is drawn twice.
+fn merge_distinct(regions: &[Region2]) -> Vec<Region2> {
     // Curve ends this close are one corner of a profile, so two regions' copies of a boundary
     // whose corners are that close are one shared boundary: a tangent touch splits into two
     // corners a few hundredths of a micron apart, each region taking its own (#12612).
