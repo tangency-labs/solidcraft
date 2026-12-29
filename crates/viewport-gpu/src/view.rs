@@ -928,6 +928,9 @@ pub const EDGE_SEG_SIZE: usize = 32;
 #[derive(Clone, Debug, Default)]
 pub struct SharedEdges {
     pub levels: Vec<(Vec<u8>, f32)>,
+    /// The box round the edges, in the part's frame; `None` when they are none. They can go with a
+    /// part of the mesh's triangles only ([`InstancedMesh::edges`]), whose own box is smaller.
+    pub bounds: Option<[[f32; 3]; 2]>,
 }
 
 /// A level's simplified edges, each with the index of its edge in the mesh ([`SharedEdges::sided`]).
@@ -961,12 +964,15 @@ impl SharedEdges {
     ) -> SharedEdges {
         let word = |i: usize| sides.get(i).and_then(Option::as_ref).map_or(0, |s| sided_width(s, false));
         let mut full = Vec::new();
+        let mut bounds: Option<[[f32; 3]; 2]> = None;
         for (i, polyline) in mesh.edges.iter().enumerate().filter(|(i, _)| shown(*i)) {
             for w in polyline.windows(2) {
-                push_edge_seg(&mut full, w[0].to_f32(), w[1].to_f32(), word(i), u32::try_from(i).unwrap_or(u32::MAX));
+                let (a, b) = (w[0].to_f32(), w[1].to_f32());
+                push_edge_seg(&mut full, a, b, word(i), u32::try_from(i).unwrap_or(u32::MAX));
+                bounds = Some(round_both(round_both([a, a], Some([b, b])), bounds));
             }
         }
-        let mut out = SharedEdges { levels: vec![(full, 0.0)] };
+        let mut out = SharedEdges { levels: vec![(full, 0.0)], bounds };
         for (tolerance, polylines) in levels {
             let mut records = Vec::new();
             for (i, polyline) in &polylines {
@@ -2274,6 +2280,18 @@ struct InstancedDraw {
     edges_shown: Option<Vec<(u32, u8)>>,
 }
 
+/// The box round `tris` and `edges`, the triangles and the edges drawn at one placement: whether
+/// it is in view is asked once for both (#42956 review).
+fn round_both([lo, hi]: [[f32; 3]; 2], edges: Option<[[f32; 3]; 2]>) -> [[f32; 3]; 2] {
+    match edges {
+        // Not `f32::min`, which drops a NaN: triangles of no finite box are never left out.
+        Some([l, h]) => {
+            [std::array::from_fn(|i| if l[i] < lo[i] { l[i] } else { lo[i] }), std::array::from_fn(|i| if h[i] > hi[i] { h[i] } else { hi[i] })]
+        }
+        None => [lo, hi],
+    }
+}
+
 impl InstancedDraw {
     /// Draw every placement in view, from its level, with `smooth` or `flat` as the level's
     /// triangles are lit.
@@ -3343,7 +3361,7 @@ impl Batches {
                     look: m.look,
                     closed: m.closed,
                     levels,
-                    bounds: m.tris.bounds,
+                    bounds: round_both(m.tris.bounds, m.edges.as_ref().and_then(|e| e.bounds)),
                     placements,
                     shown: None,
                     edges: m.edges.clone(),
@@ -9209,6 +9227,29 @@ mod glass_tests {
         let shadow = renderer.pic.shadow.as_ref().expect("the ground shadow is drawn");
         assert!(!shadow.kept.first_is_shared(), "the quad has a buffer of its own on a fresh shadow");
         assert_eq!(shadow.kept.made, 2, "one buffer for the quad, one for the placements");
+    }
+
+    /// #42956 review: a mesh drawn in several looks has its edges drawn with one of its parts. That
+    /// part's placement is in view where any of the edges are, not only where its own triangles are.
+    #[test]
+    fn a_placement_is_in_view_where_its_edges_reach() {
+        let (a, b, c) = (Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let far = Vec3::new(40.0, -2.0, 7.0);
+        let mesh = cad_mesh::Mesh {
+            positions: vec![a, b, c],
+            normals: vec![Vec3::Z; 3],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            edges: vec![vec![a, b], vec![b, far], vec![a, Vec3::new(0.0, 0.0, 900.0)]],
+            ..Default::default()
+        };
+        let tris = SharedTris::new(&mesh).bounds;
+        let edges = SharedEdges::new(&mesh, |i| i < 2, Vec::new()).bounds;
+        assert_eq!(edges, Some([[0.0, -2.0, 0.0], [40.0, 0.0, 7.0]]), "the shown edges alone");
+        assert_eq!(round_both(tris, edges), [[0.0, -2.0, 0.0], [40.0, 1.0, 7.0]]);
+        assert_eq!(round_both(tris, SharedEdges::new(&mesh, |_| false, Vec::new()).bounds), tris);
+        let unknown = round_both([[f32::NAN; 3]; 2], edges);
+        assert!(unknown.iter().flatten().all(|x| x.is_nan()), "a box of no finite size stays one: {unknown:?}");
     }
 
     /// #25519: the eye looks down on an edge at an inner corner of a face that looks down, as where
