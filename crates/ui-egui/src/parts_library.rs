@@ -595,18 +595,15 @@ fn thumb(l: &mut LibraryState, key: &str, stamp: Stamp) -> Option<crate::ui_kit:
 }
 
 /// Where a part dropped at `pos` goes: the model point under it, else the ground plane there.
-fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> Vec3 {
+fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> Option<Vec3> {
     for h in crate::viewport::pick_3d(app, proj, pos) {
         if let crate::viewport::Hit::Face { point, .. } = h {
-            return point;
+            return Some(point);
         }
     }
     let (o, d) = proj.ray(pos);
     let up = if app.cam.up == solidcraft_viewport::UpAxis::Y { Vec3::Y } else { Vec3::Z };
-    cad_values::Plane::from_normal(Vec3::ZERO, up)
-        .and_then(|ground| ground.intersect_ray(o, d))
-        .filter(|p| proj.to_screen(*p).is_some())
-        .unwrap_or(Vec3::ZERO)
+    cad_values::Plane::from_normal(Vec3::ZERO, up).and_then(|ground| ground.intersect_ray(o, d)).filter(|p| proj.to_screen(*p).is_some())
 }
 
 /// Put the part at `path` in the open design at `at` (mm): a card the user dragged or picked, so
@@ -645,19 +642,29 @@ fn insert_allowing(app: &mut SolveApp, path: &Path, at: Vec3, hosts: &[String]) 
     }
 }
 
-/// The view: a card dropped on it inserts its part there. Returns where it will land, for
-/// [`paint_drop`] once the model is drawn.
-pub fn view_drop(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, proj: &crate::viewport::Proj) -> Option<egui::Pos2> {
+pub(crate) struct Landing {
+    pub marker: egui::Pos2,
+    pub preview: Option<crate::gpu::MovingLayer>,
+}
+
+/// Use one hit for the preview, landing marker and final insertion.
+pub(crate) fn view_drop(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, proj: &crate::viewport::Proj) -> Option<Landing> {
     let ctx = ui.ctx();
-    if !egui::DragAndDrop::has_payload_of_type::<Dragged>(ctx) {
+    let panel_drag = crate::panel_runtime::surface_dragged(ctx);
+    if !panel_drag && !egui::DragAndDrop::has_payload_of_type::<Dragged>(ctx) {
         return None;
     }
     // Over the view, not the panel lying over it: a card clicked, or let go where it was picked
     // up, inserts nothing.
     let over_panel = |p: &egui::Pos2| app.parts_library.shown.is_some_and(|r| r.contains(*p)) || crate::shell::covered(app, *p);
     let pos = ctx.pointer_hover_pos().filter(|p| rect.contains(*p) && !over_panel(p))?;
-    let at = drop_point(app, proj, pos);
-    if ctx.input(|i| i.pointer.primary_released())
+    // In an edge-on view there may be no intersection. Only native cards
+    // have a fallback to the origin. A panel needs an actual landing point.
+    let hit = drop_point(app, proj, pos);
+    let at = if panel_drag { hit? } else { hit.unwrap_or(Vec3::ZERO) };
+    if panel_drag {
+        return crate::panel_runtime::surface_drop(app, ctx, [at.x, at.y, at.z], proj.to_screen(at)?);
+    } else if ctx.input(|i| i.pointer.primary_released())
         && let Some(d) = egui::DragAndDrop::take_payload::<Dragged>(ctx)
     {
         let deferred = Kind::of(&d.0) == Some(Kind::Design);
@@ -667,7 +674,7 @@ pub fn view_drop(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, proj: &cra
             Err(e) => app.set_status(e, true),
         }
     }
-    proj.to_screen(at)
+    Some(Landing { marker: proj.to_screen(at)?, preview: None })
 }
 
 /// The status after a part is dropped on the view. The part's file name is shown as it is: the
@@ -684,7 +691,7 @@ pub fn paint_drop(painter: &egui::Painter, at: egui::Pos2) {
 
 /// While a part is dragged: its name in a chip by the pointer, so it is clear what will be
 /// inserted. Tokens: the tooltip frame.
-fn drag_chip(ui: &egui::Ui, e: &Entry) {
+pub(crate) fn drag_chip(ui: &egui::Ui, name: &str, max_width: Option<f32>) {
     let Some(at) = ui.ctx().pointer_interact_pos() else { return };
     let t = Tokens::get();
     let container = Container::new(ui.ctx(), Surface::Popup);
@@ -695,7 +702,13 @@ fn drag_chip(ui: &egui::Ui, e: &Entry) {
         .interactable(false)
         .show(ui.ctx(), |ui| {
             container.tooltip_frame(ui.ctx()).show(ui, |ui| {
-                ui.label(egui::RichText::new(&e.name).color(t.form_ink).size(t.font_small));
+                let text = egui::RichText::new(name).color(t.form_ink).size(t.font_small);
+                if let Some(width) = max_width {
+                    ui.set_max_width(width);
+                    ui.add(egui::Label::new(text).truncate());
+                } else {
+                    ui.label(text);
+                }
             });
         });
 }
@@ -1260,7 +1273,7 @@ fn list_items(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &
                 }
                 if r.dragged_by(egui::PointerButton::Primary) {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                    drag_chip(ui, e);
+                    drag_chip(ui, &e.name, None);
                 }
                 if r.double_clicked() {
                     acts.open = Some(e.path.clone());

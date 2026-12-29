@@ -3216,12 +3216,15 @@ fn panel_bins() -> Listed {
             entry("pick", "read", json!([])),
             entry("row-edit", "read", json!([])),
             entry("inspect", "read", json!([])),
+            entry("filter", "read", json!([])),
+            entry("load", "read", json!([])),
         ],
     );
     let ui: solidcraft_engine::plugin::ui::Declarations = serde_json::from_value(json!({
         "ui_version": 1,
         "panels": [{
             "id": "bins", "title": "Bins", "zones": ["right"],
+            "surface": {"bind": "/view", "actions": ["filter"], "on_show": "load"},
             "layout": {"root": 0, "nodes": [
                 {"widget": {"group": [1, 2, 3, 4, 5]}},
                 {"widget": {"button": {"label": "Refresh", "icon": null, "entry": "refresh"}}},
@@ -3250,8 +3253,8 @@ fn entries_only_a_docked_panel_runs_stay_out_of_the_plugins_group_and_menu() {
     app.plugin_menu.listed = vec![panel_bins()];
     assert_eq!(
         app.plugin_menu.listed[0].panel_entries.iter().map(String::as_str).collect::<Vec<_>>(),
-        ["bin", "panel", "pick", "quick", "refresh", "row-edit", "settings-change"],
-        "buttons, toolbar items, form changes, list picks and table edits name panel entries"
+        ["bin", "filter", "load", "panel", "pick", "quick", "refresh", "row-edit", "settings-change"],
+        "static controls, surface actions and panel initializers name panel entries"
     );
     let buttons = ribbon_buttons(&app);
     assert_eq!(
@@ -3265,7 +3268,7 @@ fn entries_only_a_docked_panel_runs_stay_out_of_the_plugins_group_and_menu() {
     app.toolbar_custom.load(&json!({"version":4,"panels":{"DESIGN/MODEL/CREATE":["bins.refresh"]}}));
     assert!(ribbon_buttons(&app).iter().any(|b| b.id == "plugin_entry:bins:refresh"), "a saved individual pin keeps its button");
     app.toolbar_custom.panels.clear();
-    let helpers = ["refresh", "quick", "settings-change", "pick", "row-edit"];
+    let helpers = ["refresh", "quick", "settings-change", "pick", "row-edit", "filter", "load"];
     app.plugin_menu.listed[0].entries.retain(|e| helpers.contains(&e.name.as_str()));
     assert!(ribbon_buttons(&app).is_empty());
     assert_eq!(rows(&app).len(), 3, "a plugin with only panel helpers adds no empty submenu");

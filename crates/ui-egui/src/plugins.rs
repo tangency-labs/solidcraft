@@ -315,11 +315,13 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     Ok((plugin, executable))
 }
 
-/// The entry names the docked panels of `ui` run: buttons, toolbar buttons, form field changes,
-/// and list, tree and table picks or edits. Workspace hooks are not panel actions.
+/// Commands used by docked controls, custom surface actions and panel initializers.
 pub(crate) fn panel_entries(ui: &solidcraft_engine::plugin::ui::Declarations) -> std::collections::BTreeSet<String> {
     use solidcraft_engine::plugin::ui::Widget;
     let mut names = std::collections::BTreeSet::new();
+    for surface in ui.panels.iter().filter_map(|panel| panel.surface.as_ref()) {
+        names.extend(surface.actions.iter().chain(&surface.on_show).cloned());
+    }
     for node in ui.panels.iter().flat_map(|panel| &panel.layout.nodes) {
         match &node.widget {
             Widget::Button(button) => {

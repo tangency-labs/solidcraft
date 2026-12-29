@@ -36,6 +36,9 @@ pub struct RunParams {
     /// Explicit panel action notification, separate from the entry's ordinary arguments.
     #[serde(default)]
     pub ui_event: Option<crate::plugin::ui::UiEvent>,
+    /// Refuse a queued drop if the displayed source has changed since release.
+    #[serde(default)]
+    pub expected_drop: Option<crate::plugin::DropBinding>,
     /// Refuse an edit unless this is still the design state the caller computed against.
     #[serde(default)]
     pub expected_design: Option<craft_plugin::DesignToken>,

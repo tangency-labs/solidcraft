@@ -287,6 +287,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(craft_plugin::HostError::StaleRevision { expected, actual }.into());
         }
     }
+    if let Some(binding) = &p.expected_drop {
+        binding.check(s, &package, &p.entry, p.ui_event.as_ref())?;
+    }
     if let Some(guard) = &p.form_guard {
         let entry = match package.manifest.runtime.as_ref() {
             // A bad entry name is a bad parameter here, as it was before the entry's name was told.

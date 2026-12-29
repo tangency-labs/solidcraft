@@ -805,8 +805,10 @@ fallback rows because the Plugins menu already lists every entry.
 The shared dialog draws the entry's input schema and supplies the package's content approval hash when invoking
 `plugin.run`. An entry without fields receives `{}`. Slot clicks alone do not execute a plugin,
 except an entry that [skips its dialog](#buttons-that-run-without-a-dialog), which runs on the click.
-Installing, enabling or discovering a plugin never runs an entry. Installation grants do not replace
-execution consent or the manifest-and-component identity checked by `plugin.run`.
+Installation and discovery run no plugin code. Enabling a plugin can make a
+[custom panel surface](#custom-panel-surfaces) visible. When it first appears, the host
+may run the read-only initializer shown in the installation review. Every `plugin.run`
+checks the approved manifest and component identity.
 
 The default is unchanged: dialog fields show required fields in `required` array order, then
 optional fields alphabetically. To use the order of `input_schema.properties` in the manifest, set
@@ -1735,10 +1737,11 @@ A panel with little content, such as a button row over a short table, can declar
 opens at: `"default_height": 160`, in points. The host uses it when it first docks the panel, at
 the bottom or in a side column. A height below one control row opens at one control row, and a
 height above 1200 opens at 1200. The value must be a positive number, or the manifest is refused.
-Once the user resizes the panel, their height wins. If a saved height came from an earlier
-plugin default rather than a user resize, a changed manifest default replaces it. Existing
-saved layouts without this distinction keep their saved height until reset. Without the key
-a panel opens 320 points tall. Changing the height keeps the panel's remembered placement.
+Once the user resizes the panel, their height wins. A changed manifest default replaces
+an earlier default the user left untouched. Older layouts without this distinction keep
+their saved height until reset. Without the key a panel opens 320 points tall except for
+[custom surfaces](#custom-panel-surfaces) docked at the side. Changing the height keeps
+the panel's remembered placement.
 
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
@@ -1775,6 +1778,142 @@ succeeds. On its next run the plugin can read that failure itself: the command
 `plugin.last_failure` answers `{"failure": {"entry", "at_ms", "message"}}`, or
 `{"failure": null}` when there is none. List it in `runtime.commands`; it needs no command group.
 The host keeps one failure per plugin, in memory only, and forgets it when the app closes.
+
+### Custom panel surfaces
+
+Use a surface to design a whole panel, for example a searchable list with a pinned filter,
+row actions and a status bar. The plugin chooses the elements, positions and commands.
+SolidCraft draws them, clips them to the panel and handles focus, scrolling and input.
+
+Omit `default_height` to fill the available side column as the window resizes. When a
+surface is alone in that column, the compass moves alongside it. Stacked
+panels share the column. Beside a panel with a saved height, a newly docked surface
+requests 320 points so its controls remain usable. A user's saved height takes priority.
+When the panel is alone in its column, use **Reset height** to restore automatic sizing.
+
+Require `panel-surface@0.1` alongside `ui@0.1` and `commands@0.2`. The existing panel WIT
+worlds stay unchanged. Return the ordinary panel and its fallback layout from `describe`.
+Only the approved manifest supplies `surface`. Here is an example `runtime.ui` declaration.
+
+```json
+{
+  "ui_version": 1,
+  "panels": [{
+    "id": "jobs", "title": "Jobs", "zones": ["right"],
+    "layout": {"root": 0, "nodes": [
+      {"widget": {"button": {"label": "Load jobs", "entry": "load-jobs"}}}
+    ]},
+    "surface": {"bind": "/view", "actions": ["filter", "pick", "inspect"], "on_show": "init-jobs"}
+  }]
+}
+```
+
+Declare all five commands in `runtime.entries`. The optional initializer
+`{"name":"init-jobs","effect":"read"}` must be separate from `actions` and cannot use
+`job` or `dialog_hook`. With a stored approval for the current package, the host can send
+it a `press` at first display of an empty panel, with `path` set to its name and `row` and
+`value` both null. Only data for that panel returns to the window. The initializer can
+use the WIT `files.read-file` import for named folders approved for reading. It cannot
+write files, change settings, open forms or run commands that require a permission
+group, including `doc.info`, even when that group is granted. Use a manual command
+for those operations.
+Until a view arrives, the ordinary layout remains usable, including the manual load button.
+Hiding and reopening a populated panel keeps its view. An ordinary command can call
+`clear-data` to return to the fallback.
+
+In either load command, call `set-data` for `jobs` with a single datum at `/view` whose
+`text` value is the following JSON, serialized as a string. Send a complete replacement
+after each change. An invalid update leaves the previous view intact.
+
+```json
+{
+  "id": "jobs", "header": 36, "height": 28, "footer": 24,
+  "elements": [
+    {"id": "filter", "zone": "header", "x": 4, "y": 4, "w": -4, "h": 28,
+     "input": true, "tip": "Filter jobs", "action": "filter"},
+    {"id": "job42", "h": 28, "text": "Pocket", "style": "selected", "row": "op/42",
+     "action": "pick", "double": "inspect", "context": [{"label": "Inspect", "action": "inspect"}]},
+    {"id": "status", "zone": "footer", "h": 24, "style": "muted", "text": "1 job"}
+  ]
+}
+```
+
+A click sends `{"panel":"jobs","event":"press","path":"pick","row":"op/42","value":null}`.
+Double-click or Enter on the focused row runs `double`. Choosing a context item also sends
+a `press` with its own action as `path`. Up and Down move between body rows sharing an
+`action`. An `input` requires an `action` and sends `change` with a value such as
+`{"text":"poc"}`. Echo that text in the next view. Inputs cannot have `double` or
+`context`, and a `line` is a divider without interaction. The host checks the action, event
+kind and optional `row` against enabled elements in the current view and the panel's
+distinct declared `actions`. Set `disabled` to prevent interaction.
+
+To accept a drag to the model, add an entry such as `"place"` to the surface actions and
+set `"drop":"place"` on a non-input element with a nonempty `row`. The host previews the
+point on the face under the pointer or on the ground plane. A primary release on the
+editable root design sends one event, for example
+
+```json
+{"panel":"jobs","event":"press","path":"place","row":"op/42","value":{"text":"{\"point_mm\":[15,10,0]}"}}
+```
+
+The three numbers are world coordinates in millimetres. Escape, releasing over a panel,
+or changing documents cancels the drop. The host also refuses a queued drop if the
+view, element, row, action or preview reference changes before the command runs.
+A normal press still has a null value. Inputs and
+dividers cannot be dragged. A drop never opens a document tab. For a parts catalog, resolve
+the row in the plugin and call `component.insert_design` with a grant-relative source path,
+`parent: 0` and the point as `translate`. This requires a declared edit entry, the approved
+command and a folder read grant. Check the target document and source again in that entry.
+A caller can supply an event directly, so its presence never establishes authorization.
+
+An installed plugin can request a translucent placement preview on a draggable row.
+For example, the following element displays the saved design at the landing point.
+
+```json
+{"id":"spacer","h":24,"text":"Spacer","row":"parts/42","drop":"place","drag_preview":"grant:library/Parts/Spacer.scprt"}
+```
+
+The source must be a native design in a named read grant. Both the installed manifest
+and the user's current approval must allow the `file` group and reading that folder.
+The desktop reads the display cache on a worker and translates it by the same point
+sent on release. It does not open a tab, follow linked designs, execute plugin code
+or use the display mesh for picking. The plugin receives no bytes or resolved path.
+Changing the binding or leaving the model hides the preview. Missing or incompatible
+cache data, unavailable permissions and meshes over 100,000 triangles leave the
+ordinary landing marker. Placement still needs its own independently authorized action.
+
+For inline editing, an input may declare `submit` and `cancel` in addition to its regular
+`action`. Enter and Escape deliver the current text to those entries as a `change` event
+with the same `row`. The plugin can validate the complete draft even if its previous
+edit has not yet been acknowledged. Leaving a field does not submit it. Put `focus` on
+the view to select the contents of an enabled input by ID. This works on a switch to a
+different view ID following a press in this panel within two seconds. The initial view
+and ordinary refreshes cannot take keyboard focus.
+
+A view can include one small picture. Set the element's `png` to hex-encoded PNG bytes,
+up to 64 KiB before encoding and 256 × 256 pixels. Use `tip` for an accessible name.
+The element can have an action but cannot also be an input, divider, icon or text label.
+The host decodes the image when checking the new data and fits it to the rectangle
+without distorting it. The picture does not grant access to paths or URLs.
+
+Use logical points and stable IDs. Omitted numbers default to zero, strings and lists to
+empty, and flags to false. Unknown fields are rejected. The encoded panel data, including
+JSON escaping, must fit in 1 MiB.
+
+| Field | Meaning and limits |
+| --- | --- |
+| `id` | Required for the view and every element. Use 1–128 ASCII letters, digits, dots, hyphens or underscores. Element IDs must be unique within the view. |
+| `elements`, `reveal` | Up to 10,000 elements. Change `reveal` to a body element's ID to scroll it into view. |
+| `focus`, `submit`, `cancel` | Optional view focus target and input actions. Each action must be on the panel's approved list. |
+| `png` | One inline PNG per view. The encoded string counts toward the 1 MiB limit. |
+| `height`, `header`, `footer` | Set the scrolling body height (0–2,000,000) and pinned heights (0–1,024 each). An element's `zone` defaults to `body` and also accepts `header` or `footer`. |
+| `x`, `w` | Both range from −4,096 to 4,096. Negative `x` counts from the right. Positive `w` gives a width. Zero extends to the right edge and negative values inset that edge. |
+| `y`, `h` | `y` is the distance from the zone's top (0–2,000,000). Required `h` is positive and at most 2,048. |
+| `style`, `icon` | Choose the default empty style or `muted`, `heading`, `accent`, `selected`, `tab`, `line`, `button` or `primary`. Consecutive, touching buttons of the same style and height form a segmented control. Use a host icon key of up to 128 ASCII letters, digits, underscores or hyphens, or a package SVG already referenced by the manifest. Only preloaded artwork is used. |
+| `drop` | An optional declared action on a row. Receives a press with `point_mm` encoded in the text value when dropped on a model. |
+| `drag_preview` | Optional `grant:<name>/<design>` on a row with a `drop` action. Shows the saved design at the proposed placement. |
+| `text`, `tip` | Up to 4,096 and 1,024 UTF-8 bytes respectively. Localize labels and hints. `tip` supplies an input placeholder or a tooltip and names icon-only controls for accessibility. |
+| `row`, `context` | Optional stable target up to 1,024 bytes, sent as null when omitted. Up to eight menu items, each with a localized nonblank `label` of at most 240 characters and an `action`. Keep all labels, hints, values and targets free of control characters. |
 
 ### Panels from the UI kit's own controls (preview)
 

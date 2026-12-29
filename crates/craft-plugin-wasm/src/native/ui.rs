@@ -10,6 +10,7 @@ pub(super) fn enabled(runtime: &craft_plugin::RuntimeManifest) -> bool {
 
 pub(super) fn validate_manifest(manifest: &Manifest, runtime: &craft_plugin::RuntimeManifest) -> Result<()> {
     craft_plugin::check_capabilities(&manifest.capabilities, "the host")?;
+    model::surface::check_capability(manifest)?;
     let requested = manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"));
     if requested != enabled(runtime) || (requested && runtime.is_importer()) {
         return Err(HostError::InvalidManifest {
@@ -169,6 +170,7 @@ fn declarations(value: wit::Declarations) -> model::Declarations {
                 zones: panel.zones.into_iter().map(zone).collect(),
                 initially_visible: true,
                 default_height: None,
+                surface: None,
                 layout: model::Layout {
                     root: panel.layout.root,
                     nodes: panel.layout.nodes.into_iter().map(|node| model::Node { widget: widget(node.widget) }).collect(),
@@ -220,12 +222,13 @@ fn event(value: &model::UiEvent) -> wit::UiEvent {
     }
 }
 fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManifest) -> Result<model::Declarations> {
-    // Whether a panel starts hidden, and its opening height, are manifest hints the WIT declarations do not carry.
+    // The WIT worlds predate these manifest-only fields. Only the approved manifest supplies them.
     if let Some(approved) = runtime.ui.as_ref() {
         for panel in &mut value.panels {
             if let Some(declared) = approved.panel(&panel.id) {
                 panel.initially_visible = declared.initially_visible;
                 panel.default_height = declared.default_height;
+                panel.surface.clone_from(&declared.surface);
             }
         }
     }

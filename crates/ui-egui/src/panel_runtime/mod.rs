@@ -4,6 +4,8 @@ mod app;
 mod fixtures;
 mod plugin;
 mod preferences;
+#[cfg(not(target_arch = "wasm32"))]
+mod preview;
 mod production;
 mod specimen;
 
@@ -13,6 +15,7 @@ pub(crate) use plugin::instance_for as plugin_instance;
 pub(crate) use plugin::queue_selection;
 #[cfg(test)]
 pub(crate) use plugin::{draw_with_images as draw_plugin_panel_with_images, resolve_icon as resolve_plugin_panel_icon};
+pub(crate) use plugin::{surface_dragged, surface_drop};
 pub(crate) use preferences::PanelLayoutSnapshot;
 pub(crate) use preferences::panel_layout_matches;
 pub(crate) use preferences::panel_layout_snapshot;

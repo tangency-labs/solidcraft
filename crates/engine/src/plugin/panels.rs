@@ -65,6 +65,16 @@ pub fn sync_panels(session: &mut Session) {
         }
     }
     session.plugin_state.panels.retain(|id, _| found.contains(id));
+    // A new document may not have read the grant store yet. Read it once at
+    // discovery, never during a paint pass. The worker rechecks before running.
+    if session
+        .plugin_state
+        .panels
+        .values()
+        .any(|p| p.declarations.panels.iter().any(|panel| panel.surface.as_ref().is_some_and(|surface| surface.on_show.is_some())))
+    {
+        session.plugin_state.refresh_stored();
+    }
 }
 
 impl Session {
@@ -82,13 +92,22 @@ impl Session {
             .iter()
             .filter(|(id, _)| !self.disabled_plugins.contains(*id))
             .flat_map(|(id, package)| {
+                let approved = self.plugin_state.grants.get(id).and_then(|g| g.package_hash.as_deref()) == Some(package.approval.as_str());
                 package.declarations.panels.iter().map(move |panel| PanelSnapshot {
                     plugin: id.clone(),
                     units: self.doc.units.clone(),
                     plugin_name: package.name.clone(),
                     approval: package.approval.clone(),
                     ui_version: package.declarations.ui_version,
-                    panel: panel.clone(),
+                    panel: {
+                        // Keep the static panel available to an unreviewed install, but never
+                        // queue an automatic command until this exact package is approved.
+                        let mut spec = panel.clone();
+                        if !approved && let Some(surface) = &mut spec.surface {
+                            surface.on_show = None;
+                        }
+                        spec
+                    },
                     data: package.data.get(&panel.id).cloned().unwrap_or_default(),
                     visible: package.visible.get(&panel.id).copied().unwrap_or(true),
                     visibility_revision: package.visibility_revision.get(&panel.id).copied().unwrap_or(0),
@@ -115,16 +134,13 @@ pub(super) fn set_data(session: Option<&mut Session>, panel: &str, updates: &[ui
     let session = session.ok_or_else(|| HostError::InvalidInput { field: "ui".into(), reason: "no active transaction".into() })?;
     let mut candidate = session.scratch();
     let package = caller(Some(&mut candidate), panel)?;
-    let layout = &package
-        .declarations
-        .panel(panel)
-        .ok_or_else(|| HostError::InvalidInput { field: "ui.panel".into(), reason: "unknown panel".into() })?
-        .layout;
+    let declaration =
+        package.declarations.panel(panel).ok_or_else(|| HostError::InvalidInput { field: "ui.panel".into(), reason: "unknown panel".into() })?;
     package
         .data
         .get_mut(panel)
         .ok_or_else(|| HostError::InvalidInput { field: "ui.panel".into(), reason: "unknown panel".into() })?
-        .set_data_for(layout, updates)?;
+        .set_data_for_panel(declaration, updates)?;
     check_retained_data(&candidate)?;
     session.plugin_state.panels = candidate.plugin_state.panels;
     Ok(())
@@ -178,8 +194,89 @@ pub(super) fn show_panel(session: Option<&mut Session>, panel: &str, visible: bo
     Ok(())
 }
 
+/// Host-only identity of the source the user released. The guest still receives
+/// only the declared row, action and landing point, even when a preview was shown.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DropBinding {
+    pub view: String,
+    pub element: String,
+    pub reference: String,
+}
+
+impl DropBinding {
+    pub fn matches(&self, view: &ui::surface::View, row: &str, entry: &str) -> bool {
+        view.id == self.view
+            && view
+                .elements
+                .iter()
+                .any(|e| e.id == self.element && e.row == row && e.drop == entry && e.drag_preview == self.reference && !e.disabled)
+    }
+
+    pub(crate) fn check(&self, session: &Session, package: &Package, entry: &str, event: Option<&ui::UiEvent>) -> Result<()> {
+        let stale = || error("this panel drop is no longer available");
+        let event = event.filter(|e| e.event == ui::EventKind::Press && e.path == entry && e.value.is_some()).ok_or_else(stale)?;
+        let row = event.row.as_deref().ok_or_else(stale)?;
+        let current = session.plugin_state.panels.get(&package.manifest.id).filter(|p| p.approval == package.approval);
+        let view = current.and_then(|p| p.data.get(&event.panel)).and_then(ui::PanelData::latest_surface).ok_or_else(stale)?;
+        if !self.matches(view, row, entry) {
+            return Err(stale());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PanelAction {
+    Invoke,
+    Initialize,
+    AlreadyLoaded,
+}
+
+/// Re-check the exact action, target and kind on the worker. A view can have changed
+/// while the click waited in the command queue. The first frame may only run the
+/// read-only initializer or one of the original static layout's actions.
+pub(super) fn panel_action(session: &Session, package: &Package, entry: &str, event: &ui::UiEvent) -> Result<PanelAction> {
+    let plugin = &package.manifest.id;
+    let declarations = package.manifest.runtime.as_ref().and_then(|r| r.ui.as_ref()).ok_or_else(|| error("unknown panel package"))?;
+    let panel = declarations.panel(&event.panel).ok_or_else(|| error("unknown panel"))?;
+    let Some(spec) = &panel.surface else { return Ok(PanelAction::Invoke) };
+    let current = session.plugin_state.panels.get(plugin).filter(|p| p.approval == package.approval);
+    let view = current.and_then(|p| p.data.get(&panel.id)).and_then(ui::PanelData::latest_surface);
+    if spec.on_show.as_deref() == Some(entry)
+        && entry == event.path
+        && event.event == ui::EventKind::Press
+        && event.row.is_none()
+        && event.value.is_none()
+    {
+        // Another command may have populated the view after this opening was queued.
+        return Ok(if view.is_some() { PanelAction::AlreadyLoaded } else { PanelAction::Initialize });
+    }
+    if let Some(view) = view {
+        if entry != event.path || !view.allows(event) {
+            return Err(error("this panel action is no longer available"));
+        }
+    } else {
+        // Static buttons may carry a selected row, but only a live surface drop
+        // sends a value with a press. A fallback button can share its entry.
+        if event.event == ui::EventKind::Press && event.value.is_some() {
+            return Err(error("this panel action is no longer available"));
+        }
+        // While empty the ordinary layout is active. Its actions are independent
+        // of which entries the surface may use once its first view arrives.
+        let mut fallback = declarations.clone();
+        if let Some(declaration) = fallback.panels.iter_mut().find(|p| p.id == panel.id) {
+            declaration.surface = None;
+        }
+        let command = format!("{plugin}.{entry}");
+        if !(0..panel.layout.nodes.len()).any(|n| fallback.action_command(plugin, n as u32, event).as_ref().ok() == Some(&command)) {
+            return Err(error("the panel has no active surface"));
+        }
+    }
+    Ok(PanelAction::Invoke)
+}
+
 /// Only the host envelope opts into event delivery; entry input remains plugin-owned.
-#[cfg(any(test, all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) fn event_for(manifest: &Manifest, entry: &str, event: Option<&ui::UiEvent>) -> Result<Option<ui::UiEvent>> {
     let Some(event) = event else { return Ok(None) };
     let declarations = manifest

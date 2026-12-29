@@ -1,5 +1,6 @@
 //! Declarative, app-independent plugin panels. Values are millimetres and degrees.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,10 @@ use crate::{Effect, EntryKind, HostError, Result, RuntimeManifest, invalid, plai
 
 #[path = "ui_controls.rs"]
 mod controls;
+#[path = "ui_surface.rs"]
+pub mod surface;
 pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
+pub use surface::SurfaceSpec;
 
 /// 2 adds the `controls` widget: a tree of the app's own UI kit controls. 3 is a tree of calls to the
 /// kit's functions. The app can draw it, but it isn't offered yet: `ui-provider.describe` can't return
@@ -53,6 +57,9 @@ pub struct PanelSpec {
     /// its own bounds, and the user's resizing wins afterwards. Without it the host's default holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_height: Option<f32>,
+    /// An approved, data-bound replacement for the static layout, which remains the initial view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SurfaceSpec>,
     pub layout: Layout,
 }
 fn shown() -> bool {
@@ -505,6 +512,9 @@ impl Declarations {
                 return Err(invalid("runtime.ui.panels.default_height", "a positive number of points required"));
             }
             panel.layout.validate(runtime)?;
+            if let Some(surface) = &panel.surface {
+                surface.validate(runtime)?;
+            }
             let controls = panel.layout.nodes.iter().filter(|node| matches!(node.widget, Widget::Controls(_))).count();
             if controls > 0 && self.ui_version < CONTROLS_SINCE {
                 return Err(invalid("runtime.ui.ui_version", "a controls widget needs ui_version 2"));
@@ -545,6 +555,12 @@ impl Declarations {
         }
         let panel = self.panel(&event.panel).ok_or_else(|| invalid("ui.event.panel", "unknown panel"))?;
         let widget = panel.layout.nodes.get(node as usize).ok_or_else(|| invalid("ui.event.node", "unknown node"))?;
+        if node == panel.layout.root
+            && let Some(surface) = &panel.surface
+            && let Some(entry) = surface.entry_for(event)
+        {
+            return Ok(format!("{plugin}.{entry}"));
+        }
         let entry = match (&widget.widget, event.event) {
             (Widget::Button(button), EventKind::Press) if event.path == button.entry => Some(button.entry.as_str()),
             (Widget::Toolbar(buttons), EventKind::Press) => {
@@ -732,9 +748,16 @@ impl Layout {
 /// Successful calls update a private pending snapshot. The renderer adopts it once per frame.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PanelData {
-    values: BTreeMap<String, UiValue>,
+    // Workers and the renderer clone snapshots frequently. Share the raw data
+    // (including the surface JSON) until an update builds a new map.
+    values: Arc<BTreeMap<String, UiValue>>,
     #[serde(skip)]
-    pending: Option<BTreeMap<String, UiValue>>,
+    pending: Option<Arc<BTreeMap<String, UiValue>>>,
+    // Derived from the bound datum. Share the checked view across worker and window snapshots.
+    #[serde(skip)]
+    surface: Option<Arc<surface::View>>,
+    #[serde(skip)]
+    pending_surface: Option<Arc<surface::View>>,
 }
 // Frame adoption changes presentation, not the logical state used to reject stale jobs.
 impl PartialEq for PanelData {
@@ -744,6 +767,17 @@ impl PartialEq for PanelData {
 }
 
 impl PanelData {
+    /// The last adopted view, matching the data currently visible to the renderer.
+    pub fn surface(&self) -> Option<&surface::View> {
+        self.surface.as_deref()
+    }
+    /// The most recent successful update, including one awaiting frame adoption.
+    pub fn latest_surface(&self) -> Option<&surface::View> {
+        self.latest_view().as_deref()
+    }
+    fn latest_view(&self) -> &Option<Arc<surface::View>> {
+        if self.pending.is_some() { &self.pending_surface } else { &self.surface }
+    }
     pub fn values(&self) -> &BTreeMap<String, UiValue> {
         &self.values
     }
@@ -766,7 +800,7 @@ impl PanelData {
                 return Err(limit("ui.data: at most 1 MiB"));
             }
         }
-        let mut next = self.pending.as_ref().unwrap_or(&self.values).clone();
+        let mut next = self.pending.as_deref().unwrap_or(self.values()).clone();
         for datum in updates {
             check_path(&datum.path)?;
             match &datum.value {
@@ -791,13 +825,29 @@ impl PanelData {
                 }
             }
         }
-        self.pending = Some(next);
+        self.pending = Some(Arc::new(next));
+        self.pending_surface = None;
         Ok(())
+    }
+    /// A bound view is one complete JSON text datum. Only decode it when the binding changes.
+    /// Invalid updates leave both the visible and the pending snapshots untouched.
+    pub fn set_data_for_panel(&mut self, panel: &PanelSpec, updates: &[Datum]) -> Result<()> {
+        self.set_panel_data(&panel.layout, panel.surface.as_ref(), updates)
     }
     /// Apply data with the layout's row and chart point limits, all or nothing.
     pub fn set_data_for(&mut self, layout: &Layout, updates: &[Datum]) -> Result<()> {
+        self.set_panel_data(layout, None, updates)
+    }
+    fn set_panel_data(&mut self, layout: &Layout, surface: Option<&SurfaceSpec>, updates: &[Datum]) -> Result<()> {
         let mut candidate = self.clone();
         candidate.set_data(updates)?;
+        if let Some(spec) = surface {
+            candidate.pending_surface = match updates.iter().rev().find(|d| d.path == spec.bind).map(|d| &d.value) {
+                Some(UiValue::Text(text)) => Some(Arc::new(surface::parse(spec, text)?)),
+                Some(_) => return Err(HostError::InvalidInput { field: spec.bind.clone(), reason: "a surface requires JSON text".into() }),
+                None => self.latest_view().clone(),
+            };
+        }
         let values = candidate.pending.as_ref().unwrap_or(&candidate.values);
         for node in &layout.nodes {
             let check_rows = |bind: &str, cap: usize| {
@@ -827,12 +877,14 @@ impl PanelData {
         Ok(())
     }
     pub fn clear_data(&mut self) {
-        self.pending = Some(BTreeMap::new());
+        self.pending = Some(Arc::default());
+        self.pending_surface = None;
     }
     pub fn merge_frame(&mut self) -> bool {
         if let Some(next) = self.pending.take() {
             let changed = self.values != next;
             self.values = next;
+            self.surface = self.pending_surface.take();
             changed
         } else {
             false
@@ -841,7 +893,7 @@ impl PanelData {
     pub fn rows(&self, bind: &str) -> Vec<(String, BTreeMap<String, UiValue>)> {
         let mut rows: BTreeMap<String, BTreeMap<String, UiValue>> = BTreeMap::new();
         let prefix = format!("{}/", bind.trim_end_matches('/'));
-        for (path, value) in &self.values {
+        for (path, value) in self.values.iter() {
             if let Some(rest) = path.strip_prefix(&prefix) {
                 let (row, key) = rest.split_once('/').unwrap_or((rest, ""));
                 rows.entry(row.into()).or_default().insert(key.into(), value.clone());

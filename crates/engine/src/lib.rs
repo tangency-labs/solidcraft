@@ -7294,6 +7294,7 @@ impl Session {
         // then leaves the design as it found it gets the design back without the raise (below), so
         // it changes nothing and keeps what can be redone. A weak handle, so an edit is not made to
         // copy the design.
+        let mut raised_saved_document = false;
         let raised = if outermost
             && live.is_none()
             && spec.undoable
@@ -7302,6 +7303,7 @@ impl Session {
         {
             // The raise is no change of the design: the copy shares the design's revision, given
             // here if it had none yet, and the design keeps it when it is put back (#35773).
+            raised_saved_document = spec.id == "plugin.run" && !self.document_differs();
             self.design_revision();
             self.doc_mut().next_id = self.issued_ids;
             self.share_design_revision(Arc::as_ptr(&before.doc));
@@ -7310,10 +7312,16 @@ impl Session {
             None
         };
         let was_raised = raised.is_some();
+        if raised_saved_document {
+            self.plugin_state.raised_saved_document = true;
+        }
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match live {
             Some(run) => run(self, params),
             None => (spec.run)(self, params).map(|v| (v, None)),
         }));
+        if raised_saved_document {
+            self.plugin_state.raised_saved_document = false;
+        }
         drop(scope);
         // Keep the candidate local across post-command checks. Even an early error drops it.
         let staged_section = self.drawing_scenes.staged_section.take();

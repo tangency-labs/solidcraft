@@ -1099,6 +1099,101 @@ fn panel_outer_cancellation_restores_published_data_and_visibility() {
 }
 
 #[test]
+fn panel_surface_only_delivers_enabled_actions_on_the_latest_target() {
+    let mut host = panel_host();
+    let session = &mut host.session;
+    let mut manifest = panel_manifest();
+    manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-surface@0.1"]);
+    manifest["runtime"]["entries"] = json!(["make", {"name":"start", "effect":"read"}]);
+    manifest["runtime"]["ui"]["panels"][0]["surface"] = json!({"bind":"/view", "actions":["make"], "on_show":"start"});
+    let package = Package {
+        requested_limits: None,
+        manifest: parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap(),
+        approval: "new-package".into(),
+        component: Vec::new(),
+    };
+    let init = ui::UiEvent { panel: "jobs".into(), event: ui::EventKind::Press, path: "start".into(), row: None, value: None };
+    let pick = ui::UiEvent { path: "make".into(), row: Some("a/b".into()), ..init.clone() };
+    assert_eq!(panels::panel_action(session, &package, "start", &init).unwrap(), panels::PanelAction::Initialize);
+    panels::register_package(session, &package).unwrap();
+    let show = |s: &Session| s.plugin_panels()[0].panel.surface.as_ref().unwrap().on_show.clone();
+    assert!(show(session).is_none());
+    for hash in ["obsolete", "new-package"] {
+        session.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some(hash.into()), ..Default::default() });
+        assert_eq!(show(session).as_deref(), (hash == "new-package").then_some("start"));
+    }
+    session.plugin_state.grants.clear();
+    assert!(show(session).is_none());
+    assert!(panels::panel_action(session, &package, "make", &pick).is_err());
+    let view = |row: &str, disabled: bool| ui::Datum {
+        path: "/view".into(),
+        value: ui::UiValue::Text(
+            json!({
+                "id":"parts", "height":28, "elements":[{"id":"one","h":28,"text":"Part","action":"make","row":row,"disabled":disabled}]
+            })
+            .to_string(),
+        ),
+    };
+    panels::set_data(Some(session), "jobs", &[view("a/b", false)]).unwrap();
+    session.merge_plugin_panel_data();
+    assert_eq!(panels::panel_action(session, &package, "make", &pick).unwrap(), panels::PanelAction::Invoke);
+    assert!(panels::panel_action(session, &package, "start", &pick).is_err());
+    assert_eq!(panels::panel_action(session, &package, "start", &init).unwrap(), panels::PanelAction::AlreadyLoaded);
+    panels::set_data(Some(session), "jobs", &[view("other", false)]).unwrap();
+    // The queued click arrived before the window adopted the new view.
+    assert!(panels::panel_action(session, &package, "make", &pick).is_err());
+    panels::set_data(Some(session), "jobs", &[view("a/b", true)]).unwrap();
+    assert!(panels::panel_action(session, &package, "make", &pick).is_err());
+    host.session.plugin_state.opening_surface = Some("another-panel".into());
+    host.session.plugin_state.listener_design = Some(None);
+    assert!(matches!(host.ui_set_data("jobs", &[view("x", false)]), Err(HostError::PermissionDenied { .. })));
+    assert!(matches!(host.ui_show_panel("jobs", false), Err(HostError::PermissionDenied { .. })));
+    assert!(matches!(host.ui_clear_data("jobs"), Err(HostError::PermissionDenied { .. })));
+}
+
+#[test]
+fn panel_surface_cleared_before_dispatch_refuses_a_drop_even_when_the_fallback_shares_its_entry() {
+    let mut manifest = panel_manifest();
+    manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-surface@0.1"]);
+    let panel = &mut manifest["runtime"]["ui"]["panels"][0];
+    panel["layout"]["nodes"][0]["widget"] = json!({"button":{"label":"Make","entry":"make"}});
+    panel["surface"] = json!({"bind":"/view","actions":["make"]});
+    let package = Package {
+        requested_limits: None,
+        manifest: parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap(),
+        approval: "approved".into(),
+        component: Vec::new(),
+    };
+    let mut session = Session::default();
+    panels::register_package(&mut session, &package).unwrap();
+    session.plugin_state.ui_caller = Some("sample".into());
+    let click = ui::UiEvent { panel: "jobs".into(), event: ui::EventKind::Press, path: "make".into(), row: Some("op1".into()), value: None };
+    let drop = ui::UiEvent { value: Some(ui::UiValue::Text(r#"{"point_mm":[1,2,3]}"#.into())), ..click.clone() };
+    let action = |s: &Session, event: &ui::UiEvent| panels::panel_action(s, &package, "make", event);
+    assert!(action(&session, &drop).is_err());
+    let view = json!({"id":"jobs","height":28,"elements":[{"id":"first","h":28,"row":"op1","drop":"make"}]});
+    panels::set_data(Some(&mut session), "jobs", &[ui::Datum { path: "/view".into(), value: ui::UiValue::Text(view.to_string()) }]).unwrap();
+    session.merge_plugin_panel_data();
+    assert_eq!(action(&session, &drop).unwrap(), panels::PanelAction::Invoke);
+    assert!(action(&session, &click).is_err());
+    let binding = DropBinding { view: "jobs".into(), element: "first".into(), reference: String::new() };
+    let check = |s: &Session| binding.check(s, &package, "make", Some(&drop));
+    check(&session).unwrap();
+    // A refresh can keep the row and action while changing what will be inserted.
+    let mut replacement = view.clone();
+    replacement["elements"][0]["drag_preview"] = json!("grant:library/Other.scprt");
+    panels::set_data(Some(&mut session), "jobs", &[ui::Datum { path: "/view".into(), value: ui::UiValue::Text(replacement.to_string()) }]).unwrap();
+    assert!(check(&session).is_err());
+    assert!(session.plugin_panels()[0].data.surface().is_some());
+    panels::clear_data(Some(&mut session), "jobs").unwrap();
+    // The old view is still on screen, but the command worker already sees the clear.
+    assert!(action(&session, &drop).is_err());
+    assert_eq!(action(&session, &click).unwrap(), panels::PanelAction::Invoke);
+    session.merge_plugin_panel_data();
+    assert!(action(&session, &drop).is_err());
+}
+
+#[test]
 fn panel_actions_resolve_only_the_declared_entry_and_binding() {
     let panel_plugin = parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap();
     let event = json!({"panel":"jobs","event":"edit","path":"/jobs","row":"op1","value":null});
@@ -1147,9 +1242,15 @@ fn panel_named_calls_keep_the_explicit_event_envelope_separate_from_entry_params
     session.plugin_state.packages.insert("sample".into(), "sample-folder".into());
     let event = json!({"panel":"jobs","event":"edit","path":"/jobs","row":"op1","value":null});
     let params = json!({"panel":"application-domain-panel","event":"rebuild"});
-    let call = resolve_call(&session, "sample.make", &json!({"approval":"reviewed","params":params,"ui_event":event})).unwrap().unwrap();
+    let request = json!({"approval":"reviewed","params":params,"ui_event":event});
+    let call = resolve_call(&session, "sample.make", &request).unwrap().unwrap();
     assert_eq!(call["params"], params);
     assert_eq!(call["ui_event"], event);
+    let mut request = request;
+    request["expected_drop"] = json!({"view":"jobs","element":"first","reference":"grant:library/Plate.scprt"});
+    let call = resolve_call(&session, "sample.make", &request).unwrap().unwrap();
+    assert_eq!(call["expected_drop"], request["expected_drop"]);
+    assert_eq!(call["params"], params, "the source guard must not reach the guest");
 }
 
 #[test]
@@ -2645,6 +2746,35 @@ mod native {
         session.merge_plugin_panel_data();
         assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&ui::UiValue::Text("ready".into())));
         assert_eq!(session.design_token(), token);
+    }
+
+    #[test]
+    fn panel_surface_initialization_requires_live_approval_and_adopts_only_the_target_panel() {
+        // The fixture writes "posted" only when it receives a real WIT event. Keep its
+        // ordinary data binding to test that adoption also works before a view is ready.
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-surface@0.1"]);
+        manifest["runtime"]["ui"]["panels"][0]["surface"] = json!({"bind":"/view", "actions":[], "on_show":"make"});
+        std::fs::write(path, manifest.to_string()).unwrap();
+        let mut session = Session::default();
+        let approval = read_package(&fixture.path()).unwrap().approval;
+        let init = ui::UiEvent { panel: "jobs".into(), event: ui::EventKind::Press, path: "make".into(), row: None, value: None };
+        let invoke = |session: &mut Session| run_package(session, read_package(&fixture.path()).unwrap(), "make", &json!({}), Some(&init), false);
+        assert!(invoke(&mut session).is_err());
+        session.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some("previous".into()), ..Default::default() });
+        assert!(invoke(&mut session).is_err());
+        assert!(session.plugin_panels().is_empty());
+        session.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some(approval), ..Default::default() });
+        let token = session.design_token();
+        invoke(&mut session).unwrap();
+        session.merge_plugin_panel_data();
+        assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&ui::UiValue::Text("posted".into())));
+        assert_eq!(session.design_token(), token);
+        assert!(session.plugin_state.opening_surface.is_none());
+        session.plugin_state.grants.clear();
+        assert!(invoke(&mut session).is_err());
     }
 
     #[test]
@@ -4705,6 +4835,71 @@ mod native {
         assert_eq!(replies[0].1["result"], now, "{replies:?}");
         assert_eq!(s.doc.features.len(), 2);
         assert_eq!((s.plugin_state.caller_design.as_ref(), s.source_path.as_deref()), (None, None));
+        // A plugin invoked after undoing back to disk sees the same save state as the window.
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.next_id < s.issued_ids);
+        assert!(!s.doc_info().unsaved);
+        let params = json!({"path": f.path(), "approval": approval, "entry": "make", "params": {}});
+        let prepared = s.scratch().compute_commands(&[("plugin.run".into(), params)], None).unwrap();
+        assert_eq!(s.accept_commands(prepared).unwrap()[0].1["result"], before);
+        assert!(s.plugin_state.caller_design.is_none());
+        assert!(s.doc_info().unsaved);
+        // Direct runs must clear the id-raise marker on refusal as well as success.
+        s.execute("edit.undo", &json!({})).unwrap();
+        let grant = s.plugin_state.grants.remove("sample").unwrap();
+        let error = f.run(&mut s).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { .. })));
+        assert!(s.plugin_state.caller_design.is_none() && !s.plugin_state.raised_saved_document);
+        s.plugin_state.grants.insert("sample".into(), grant);
+        assert_eq!(f.run(&mut s).unwrap()["result"], before);
+        assert!(s.plugin_state.caller_design.is_none() && !s.plugin_state.raised_saved_document);
+    }
+
+    #[test]
+    fn nested_plugin_doc_info_uses_the_design_at_each_runs_start_even_after_undo() {
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        let mut inner = manifest();
+        inner["id"] = json!("inner");
+        inner["runtime"]["commands"] = json!(["doc.info"]);
+        inner["runtime"]["permissions"] = json!({"command_groups":["doc"]});
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      i32.const 512 i32.const 8 local.get 2 local.get 3 i32.const 0 call $run\n")
+            .replace("solid.box", "doc.info");
+        std::fs::write(f.0.join("sample/plugin.json"), inner.to_string()).unwrap();
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let path = f.install(&mut s, json!({"command_groups":["doc"]}));
+        let args = json!({"path":path,"approval":read_package(&path).unwrap().approval,"entry":"make","named":true,"params":{}});
+
+        // Both entries forward the nested run's reply. Only "make" adds a box before it.
+        let mut outer = manifest();
+        outer["runtime"]["entries"] = json!(["make", "check"]);
+        outer["runtime"]["commands"] = json!(["solid.box", "plugin.run", "doc.info"]);
+        outer["runtime"]["permissions"] = json!({"command_groups":["doc","plugin"]});
+        let source = component_template()
+            .replace("file.export", "plugin.run")
+            .replace(
+                "      call $box\n      call $box\n",
+                "      local.get 1 i32.const 4 i32.eq if call $box end\n      i32.const 2048 i32.const 10 local.get 2 local.get 3 i32.const 0 call $run\n",
+            );
+        std::fs::write(f.0.join("sample/plugin.json"), outer.to_string()).unwrap();
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let path = f.install(&mut s, json!({"command_groups":["doc","plugin"]}));
+        let approval = read_package(&path).unwrap().approval;
+        let run = |s: &mut Session, entry: &str| {
+            s.execute("plugin.run", &json!({"path":path,"approval":approval,"entry":entry,"params":args})).unwrap()["result"]["result"].clone()
+        };
+        s.execute("file.save_as", &json!({"path":f.0.join("Bracket.sc")})).unwrap();
+        let saved = s.execute("doc.info", &json!({})).unwrap();
+        assert_eq!(saved["unsaved"], false);
+        assert_eq!(run(&mut s, "make")["unsaved"], true);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.next_id < s.issued_ids);
+        assert_eq!(run(&mut s, "check"), saved);
+        assert!(!s.is_dirty());
+        assert_eq!(run(&mut s, "make")["unsaved"], true);
+        assert!(s.plugin_state.caller_design.is_none() && !s.plugin_state.raised_saved_document);
     }
 
     #[test]

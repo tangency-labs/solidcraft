@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub mod legacy;
+pub mod surface;
 #[cfg(test)]
 #[path = "plugin_ui_tests.rs"]
 mod tests;
