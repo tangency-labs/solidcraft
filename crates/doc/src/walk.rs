@@ -208,6 +208,7 @@ impl Walk for crate::thread_forms::ThreadHand {}
 impl Walk for crate::thread_forms::ThreadTip {}
 impl Walk for crate::thread_forms::SteepFlank {}
 impl Walk for crate::MoveSpace {}
+impl Walk for crate::PipeSection {}
 // An Align frame's joint origin: picks in its component's coordinates, found by their names.
 /// A joint origin's expressions: those of the plane it is on (an offset plane's distance
 /// can name a parameter), so a rename reaches a Combine's placement references and a joint origin

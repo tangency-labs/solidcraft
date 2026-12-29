@@ -989,8 +989,9 @@ fn round_primitive_tool(body: Body, profile_roles: &[&str]) -> Traced {
 /// A pipe swept from its circle (and, when hollow, the hole inside it), whose first
 /// `outer_segments` profile segments are the circle: its end faces `start` and `end`, as a
 /// sweep's caps are, its outside wall `side`, as a cylinder's is, and a hollow pipe's inside wall
-/// `inner` (#14897).
-pub(crate) fn pipe_tool(body: Body, outer_segments: usize) -> Traced {
+/// `inner` (#14897). One that isn't `round` has a wall for each side of its outline, numbered from
+/// the one below: `side:1`, `inner:1`.
+pub(crate) fn pipe_tool(body: Body, outer_segments: usize, round: bool) -> Traced {
     let roles = body.history().filter(|h| h.operands == 0).map(|h| {
         h.faces
             .iter()
@@ -998,20 +999,17 @@ pub(crate) fn pipe_tool(body: Body, outer_segments: usize) -> Traced {
                 let mut roles: Vec<String> = Vec::new();
                 for origin in &f.origins {
                     let role = match *origin {
-                        FaceOrigin::Cap { end } => {
-                            if end {
-                                "end"
-                            } else {
-                                "start"
-                            }
+                        FaceOrigin::Cap { end: true } => "end".to_string(),
+                        FaceOrigin::Cap { end: false } => "start".to_string(),
+                        FaceOrigin::Profile { segment } => {
+                            let (wall, k) = if segment < outer_segments { ("side", segment) } else { ("inner", segment - outer_segments) };
+                            if round { wall.to_string() } else { format!("{wall}:{}", k + 1) }
                         }
-                        FaceOrigin::Profile { segment } if segment < outer_segments => "side",
-                        FaceOrigin::Profile { .. } => "inner",
                         // One unknown origin leaves the face unknown: never a partial guess.
                         _ => return Vec::new(),
                     };
-                    if !roles.iter().any(|r| r == role) {
-                        roles.push(role.to_string());
+                    if !roles.contains(&role) {
+                        roles.push(role);
                     }
                 }
                 roles

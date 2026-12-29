@@ -5,7 +5,7 @@ Drag a sketched profile along a path to make a solid of the same section all the
 - You need a profile sketch (a closed shape) and a path: either a second sketch of connected curves, or a chain of a part's edges. An edge path needs no second sketch.
 - You can also select a planar face of an existing body instead of a sketch.
 - Draw the profile on a plane square to the start of the path, touching the path. The profile then runs along the path from there.
-- For a plain round tube or rod, {{#command solid.pipe}} is quicker: it needs only the path and a diameter, plus a wall thickness for a hollow tube. Without a wall it makes a solid rod.
+- For a plain round, square or triangular tube or rod, {{#command solid.pipe}} is quicker: it needs only the path and a size, plus a wall thickness for a hollow tube. Without a wall it makes a solid rod.
 
 #### Options
 
@@ -37,4 +37,4 @@ Drag a sketched profile along a path to make a solid of the same section all the
 
 #### See also
 
-{{#command solid.pipe}} sweeps a round section with only a diameter. {{#command solid.extrude}} sweeps a profile along a straight line. {{#command solid.revolve}} sweeps it around an axis.
+{{#command solid.pipe}} sweeps a round, square or triangular section with only a size. {{#command solid.extrude}} sweeps a profile along a straight line. {{#command solid.revolve}} sweeps it around an axis.

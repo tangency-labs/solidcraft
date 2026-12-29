@@ -8721,6 +8721,58 @@ fn holes_at_sketch_points_threads_and_components() {
     assert_eq!(reopened.world_state().unwrap().threads.len(), s.world_state().unwrap().threads.len());
 }
 
+/// #3790: a pipe's section may be a square or a triangle. Its centre runs along the path, so that a
+/// bend holds as much as a straight piece as long; the sides stand square to the path's plane.
+#[test]
+fn a_pipe_s_section_may_be_a_square_or_a_triangle() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [30, 10], "start": "l1.end", "end": [40, 10], "id": "a1"}));
+    run(&mut s, "sketch.line", json!({"points": ["a1.end", [40, 40]], "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = |section: &str, wall: Value| json!({"path_sketch": "Path", "path": ["l1", "a1", "l2"], "diameter": 6, "wall": wall, "section": section, "body_name": "Tube"});
+    let len = 60.0 + PI * 5.0;
+    let inner = 3.0_f64.sqrt() * 6.0 / 6.0; // from a triangle's centre to its sides
+    for (section, wall, area, low, high) in [
+        ("square", Value::Null, 36.0, -3.0, 3.0),
+        ("square", json!(1), 36.0 - 16.0, -3.0, 3.0),
+        ("triangle", Value::Null, 9.0 * 3.0_f64.sqrt(), -inner, 2.0 * inner),
+        ("triangle", json!("0.5 mm"), 3.0 * 3.0_f64.sqrt() * (inner.powi(2) - (inner - 0.5).powi(2)), -inner, 2.0 * inner),
+    ] {
+        let made = run(&mut s, "solid.pipe", path(section, wall.clone()));
+        let v = volume(&mut s);
+        assert!(rel(v, area * len) < 1e-6, "{section} {wall}: {v} vs {}", area * len);
+        let bb = s.world_state().unwrap().body("Tube").unwrap().mesh().bounds();
+        assert!((bb.min.z - low).abs() < 1e-6 && (bb.max.z - high).abs() < 1e-6, "{section}: {bb:?}");
+        // Saved, and opened again as it was.
+        let id = made["feature"].as_u64().unwrap();
+        let kind = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().feature(id).unwrap().kind.clone();
+        assert!(matches!(&kind, solidcraft_doc::FeatureKind::Pipe { section: kept, .. } if kept.name() == section), "{kind:?}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    // A wall as thick as the way to the sides, and a section there is not, are refused.
+    for (p, says) in [
+        (path("square", json!(3)), "thinner than 3 mm"),
+        (path("triangle", json!(2)), "thinner than 1.73"),
+        (path("oval", Value::Null), "`section` must be"),
+    ] {
+        let e = s.execute("solid.pipe", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
+    // Along a body's edge, and changed back to a round one: that saves no section.
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 5, "body_name": "Block"}));
+    let edge = json!({"path_body": "Block", "path_edges": [[110, 0, 5]], "diameter": 2, "section": "square", "body_name": "Bar"});
+    let made = run(&mut s, "solid.pipe", edge.clone());
+    let bar = |s: &mut Session| run(s, "inspect.center_of_mass", json!({"bodies": ["Bar"]}))["volume"].as_f64().unwrap();
+    assert!(rel(bar(&mut s), 4.0 * 20.0) < 1e-9);
+    let mut round = edge;
+    round.as_object_mut().unwrap().remove("section");
+    run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.pipe", "params": round}));
+    assert!(rel(bar(&mut s), PI * 20.0) < 1e-6);
+    assert!(!s.doc.to_json().contains("\"section\""));
+}
+
 #[test]
 fn pipe_scale_offset_bounding_and_materials() {
     let mut s = Session::default();

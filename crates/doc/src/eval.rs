@@ -28746,18 +28746,30 @@ fn feature_tools_with_constructor(
                 regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
             })
         }
-        FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, .. } => {
-            let r = val(vals, diameter, Kind::Length)? / 2.0;
+        FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, section, .. } => {
+            let size = val(vals, diameter, Kind::Length)?;
+            // From the path to the section's sides.
+            let r = section.flat_sided().map_or(size / 2.0, |flat| flat.half_width(size));
             if !(r > 1e-6) {
-                return Err(DocError::Invalid("pipe diameter must be positive".into()));
+                return Err(DocError::Invalid(
+                    if section.is_round() { "pipe diameter must be positive" } else { "the pipe's side length must be positive" }.into(),
+                ));
             }
-            let region = pipe_region(vals, r, wall)?;
+            let region = pipe_region(vals, size, r, wall, *section)?;
+            let start_plane = |at: Vec3, along: Vec3, normal: Option<Vec3>| {
+                match section {
+                    crate::PipeSection::Round => Plane::from_normal(at, along),
+                    _ => cad_geom::pipe_section::start_plane(at, along, normal),
+                }
+                .ok_or_else(|| DocError::Invalid("pipe profile plane".into()))
+            };
+            let mut drawn_on = None;
             let bore = match wall {
-                Some(w) => Some(r - val(vals, w, Kind::Length)?),
-                None => None,
+                Some(w) if section.is_round() => Some(r - val(vals, w, Kind::Length)?),
+                _ => None,
             };
             // Its faces are named as a sweep's caps and a cylinder's wall are (#14897).
-            let tool = |body: Body| crate::lineage::pipe_tool(body, region.outer.segs.len());
+            let tool = |body: Body| crate::lineage::pipe_tool(body, region.outer.segs.len(), section.is_round());
             // The path is a chain of a body's edges (#16084), in the chain's own order, or the
             // curves of a sketch.
             let segs = match path_body {
@@ -28778,17 +28790,18 @@ fn feature_tools_with_constructor(
                     if let Some(along) = path_points(&curves_in(ps, path), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
                         let (a, leaving) = start_of_path(&along)?;
                         let t = leaving.normalized().ok_or_else(|| DocError::Invalid("path direction".into()))?;
-                        let plane = Plane::from_normal(a, t).ok_or_else(|| DocError::Invalid("pipe profile plane".into()))?;
+                        let plane = start_plane(a, t, None)?;
                         let swept = kernel::sweep_point_path_with(&plane, &region, &along, &kernel::SweepOptions::default());
                         return Ok(vec![tool(swept.map_err(|e| pipe_sweep_error(e, bore))?)]);
                     }
+                    drawn_on = Some(ps.plane.normal());
                     path_segments(ps, path, Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
                 }
             };
             let first = segs.first().ok_or_else(|| DocError::Invalid("empty path".into()))?;
             let start = first.start();
             let (t, _) = first.tangents().ok_or_else(|| DocError::Invalid("path direction".into()))?;
-            let plane = Plane::from_normal(start, t).ok_or_else(|| DocError::Invalid("pipe profile plane".into()))?;
+            let plane = start_plane(start, t, drawn_on)?;
             Ok(vec![tool(kernel::sweep(&plane, &region, &segs).map_err(|e| pipe_sweep_error(e, bore))?)])
         }
         FeatureKind::SolidSweep { .. } => Ok(unnamed(vec![solid_sweep::tool(doc, vals, f, st)?])),
@@ -29104,22 +29117,33 @@ fn start_of_path(path: &kernel::PointPath) -> Result<(Vec3, Vec3)> {
     Ok((a, b - a))
 }
 
-/// A pipe's section: a circle of radius `r`, hollow when it has a wall.
-fn pipe_region(vals: &BTreeMap<String, Value>, r: f64, wall: &Option<crate::Expr>) -> Result<Region2> {
-    let holes = match wall {
+/// A pipe's section, hollow when it has a wall: a circle of diameter `size`, or a square or a triangle
+/// with sides that long. `r`: from its centre to its sides.
+fn pipe_region(vals: &BTreeMap<String, Value>, size: f64, r: f64, wall: &Option<crate::Expr>, section: crate::PipeSection) -> Result<Region2> {
+    let thickness = match wall {
         Some(w) => {
             let wt = val(vals, w, Kind::Length)?;
             if !(wt > 0.0) {
                 return Err(DocError::Invalid("the wall must be a positive thickness (leave `wall` out for a solid pipe)".into()));
             }
             if wt >= r {
-                return Err(DocError::Invalid("the wall must be thinner than the radius".into()));
+                return Err(DocError::Invalid(if section.is_round() {
+                    "the wall must be thinner than the radius".into()
+                } else {
+                    format!("the wall must be thinner than {} mm: it fills the pipe", show_mm(r))
+                }));
             }
-            vec![Loop2::circle(Vec2::ZERO, r - wt).reversed()]
+            Some(wt)
         }
-        None => Vec::new(),
+        None => None,
     };
-    Ok(Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes })
+    let Some(flat) = section.flat_sided() else {
+        let holes = thickness.map(|wt| Loop2::circle(Vec2::ZERO, r - wt).reversed()).into_iter().collect();
+        return Ok(Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes });
+    };
+    let outline = |wall: f64| flat.outline(size, wall).ok_or_else(|| DocError::Invalid("pipe profile".into()));
+    let holes = thickness.map(|wt| outline(wt).map(|l| l.reversed())).transpose()?.into_iter().collect();
+    Ok(Region2 { outer: outline(0.0)?, holes })
 }
 
 /// A pipe's failed sweep. A bore of radius 1e-6 mm or less fails along lines and arcs with a bare status, so the refusal names the

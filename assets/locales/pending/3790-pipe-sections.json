@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.pipe_side": "Side length"
+  },
+  "ar": {
+    "ui.pipe_side": "طول الضلع"
+  },
+  "de": {
+    "ui.pipe_side": "Seitenlänge"
+  },
+  "fr": {
+    "ui.pipe_side": "Longueur du côté"
+  },
+  "he": {
+    "ui.pipe_side": "אורך הצלע"
+  },
+  "ja": {
+    "ui.pipe_side": "辺の長さ"
+  },
+  "vi": {
+    "ui.pipe_side": "Chiều dài cạnh"
+  },
+  "zh": {
+    "ui.pipe_side": "边长"
+  }
+}

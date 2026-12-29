@@ -79,7 +79,7 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64, corner_radius: Optio
             body
         }
     };
-    Ok(crate::lineage::pipe_tool(body, Loop2::circle(Vec2::ZERO, radius).segs.len()))
+    Ok(crate::lineage::pipe_tool(body, Loop2::circle(Vec2::ZERO, radius).segs.len(), true))
 }
 
 /// The cable's body: a round section of `radius` swept along `segs`, starting square to the path
@@ -146,7 +146,7 @@ fn ribbon_tool(
     let normals = route.anchors.iter().map(|a| placed_normal(doc, a)).collect::<Vec<_>>();
     let (path, lay) = laid_ribbon(route, &placed, &normals, corner_radius, warning)?;
     let body = swept_ribbon_body(&path, &lay, width, thickness).map_err(|e| invalid(format!("the flat cable of route `{name}`: {e}")))?;
-    Ok(crate::lineage::pipe_tool(body, 4))
+    Ok(crate::lineage::pipe_tool(body, 4, true))
 }
 
 /// A flat cable along `route` through its placed anchors, its face held by `normals` (world),

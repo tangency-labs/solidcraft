@@ -103,6 +103,7 @@ pub mod parted;
 pub mod passing;
 pub mod path;
 pub mod path_corner;
+pub mod pipe_section;
 pub mod placed_copy;
 pub mod placement3;
 pub mod placement_chain;

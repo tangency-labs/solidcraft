@@ -424,7 +424,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("pipe")
         .contract(&PIPE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("path_sketch: sketch; path: [curve ids in order]; path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); diameter: expr; wall?: expr (hollow); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false), targets?", feature_common_doc!(all_bodies_touched))),
+        .params(concat!("path_sketch: sketch; path: [curve ids in order]; path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); diameter: expr (with section square or triangle: the length of its sides); wall?: expr (hollow); section?: round|square|triangle (default round; a square or an equilateral triangle on its side, its centre along the path); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false), targets?", feature_common_doc!(all_bodies_touched))),
     CommandSpec::new("solid.bounding_solid", "Bounding Solid", crate::checked!("solid.bounding_solid", bounding_solid)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("bounding_solid")
@@ -11706,6 +11706,13 @@ fn pipe_body(s: &mut Session, p: &Value) -> Result<Value> {
         // instead of naming an unknown parameter (#18344).
         check_expr(s, w, Kind::Length, cmd, "wall").map_err(|_| bad(cmd, "the wall must be a thickness, such as 2 mm"))?;
     }
+    let section = match p.get("section").filter(|v| !v.is_null()) {
+        None => solidcraft_doc::PipeSection::Round,
+        Some(v) => v
+            .as_str()
+            .and_then(solidcraft_doc::PipeSection::parse)
+            .ok_or_else(|| bad(cmd, "`section` must be \"round\", \"square\" or \"triangle\""))?,
+    };
     let target_features = feature_body_refs(s, p, "target_features", cmd)?;
     add_feature(
         s,
@@ -11717,6 +11724,7 @@ fn pipe_body(s: &mut Session, p: &Value) -> Result<Value> {
             path_edges,
             diameter,
             wall,
+            section,
             operation: operation(p, cmd)?,
             targets: string_list(cmd, p, "targets")?.into_iter().map(BodyName).collect(),
             target_features,

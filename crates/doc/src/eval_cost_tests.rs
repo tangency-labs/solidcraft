@@ -1796,6 +1796,7 @@ fn a_pipe_keeps_its_result_when_a_feature_before_it_changes() {
                 path_edges: Vec::new(),
                 diameter: "4".into(),
                 wall: Some("1".into()),
+                section: crate::PipeSection::Round,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
                 target_features: Vec::new(),

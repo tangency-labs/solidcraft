@@ -472,6 +472,47 @@ pub enum Operation {
     Intersect,
 }
 
+/// The section of a Pipe (#3790). Its centre runs along the path: a circle's, a square's, or that of
+/// the circle inside an equilateral triangle, which stands on a side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeSection {
+    #[default]
+    Round,
+    Square,
+    Triangle,
+}
+
+impl PipeSection {
+    pub const ALL: [Self; 3] = [Self::Round, Self::Square, Self::Triangle];
+
+    pub fn is_round(&self) -> bool {
+        *self == Self::Round
+    }
+
+    /// The word it is saved and asked by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Round => "round",
+            Self::Square => "square",
+            Self::Triangle => "triangle",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|section| section.name() == s)
+    }
+
+    /// Its outline with flat sides; `None` for a round one.
+    pub(crate) fn flat_sided(self) -> Option<cad_geom::pipe_section::FlatSided> {
+        match self {
+            Self::Round => None,
+            Self::Square => Some(cad_geom::pipe_section::FlatSided::Square),
+            Self::Triangle => Some(cad_geom::pipe_section::FlatSided::Triangle),
+        }
+    }
+}
+
 impl Operation {
     /// Whether `s` spells New Component: a New Body that goes into a component of its own, which
     /// `solid.extrude` makes. [`Self::parse`] reads it as New Body.
@@ -2783,11 +2824,15 @@ pub enum FeatureKind {
         path_body: Option<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         path_edges: Vec<Position>,
+        /// The section's size: a round pipe's diameter, the length of a side of a square or a
+        /// triangular one.
         #[walk(length = "Diameter")]
         diameter: Expr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Wall")]
         wall: Option<Expr>,
+        #[serde(default, skip_serializing_if = "PipeSection::is_round")]
+        section: PipeSection,
         #[serde(default)]
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

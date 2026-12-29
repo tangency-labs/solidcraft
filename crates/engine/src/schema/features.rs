@@ -749,6 +749,24 @@ pub struct ConeParams {
     pub common: FeatureCommon,
 }
 
+/// A pipe's `section`.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeSectionParam {
+    Round,
+    Square,
+    Triangle,
+}
+
+/// The `section`, with the command's own message; `null` is read as left out.
+fn pipe_section<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PipeSectionParam>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(v).map(Some).map_err(|_| D::Error::custom("`section` must be \"round\", \"square\" or \"triangle\""))
+}
+
 /// Add a solid tube along a path of sketch curves, or along a chain of a body's edges.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -768,12 +786,17 @@ pub struct PipeParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PathEdgePoints")]
     pub path_edges: Option<PathEdgePoints>,
-    /// The tube's outside diameter.
+    /// The tube's outside diameter; with a square or triangular `section`, the length of its sides.
     pub diameter: LengthExpr,
-    /// The wall thickness, for a hollow tube: above 0 and less than half `diameter`. Default:
-    /// solid.
+    /// The wall thickness, for a hollow tube: above 0 and less than the distance from the section's
+    /// centre to its sides (half `diameter` for a round or square one, 0.2887 of it for a triangle).
+    /// Default: solid.
     #[serde(default)]
     pub wall: Option<LengthExpr>,
+    /// The tube's section: round, a square, or an equilateral triangle on its side, each with its
+    /// centre along the path. Default: round.
+    #[serde(default, deserialize_with = "pipe_section")]
+    pub section: Option<PipeSectionParam>,
     /// How the pipe combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
