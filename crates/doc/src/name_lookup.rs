@@ -1131,6 +1131,82 @@ pub(crate) fn recover_complete_round_rim(b: &ModelBody, name: &str, near: Vec3, 
     Some(hit)
 }
 
+/// A round edge that builds before format 14 kept in several arcs, each named by a numbered or
+/// neighbour-qualified piece of its wall (`F14:side:c1#[F14:side:l8]#2`, `F4:inner:F3:side#1`),
+/// where the wall is one face now and so has one edge there: that whole edge, when the arcs in
+/// `saved` (a blend's saved names with their picks) are all of it. A saved pick is the middle of
+/// its arc, so the picks tell exactly whether the arcs fill the edge from end to end
+/// ([`cad_geom::arc_middles::middles_fill_arc`]). Where one is missing, the feature need not have
+/// covered the whole edge, and each name asks for its edge again.
+///
+/// The face on the other side keeps its own name, a number included, where a face still has it.
+/// The picks lie on the edge, or, where it is a whole circle and the only edge between the two
+/// faces, on one other circle about its axis: a radius edited since moves the edge off them.
+pub(crate) fn recover_edge_of_all_arcs(b: &ModelBody, name: &str, near: Vec3, saved: &[(&str, Vec3)]) -> Option<EdgeHit> {
+    if b.body.is_mesh() || !near.is_finite() || saved.len() > MAX_ARCS {
+        return None;
+    }
+    let faces = naming::names(b);
+    let (pair, true) = arc_faces(b, &faces, name)? else { return None };
+    let arcs: Vec<Vec3> =
+        saved.iter().filter(|(n, _)| arc_faces(b, &faces, n).is_some_and(|(other, piece)| piece && other == pair)).map(|(_, p)| *p).collect();
+    let topology = b.body.topology();
+    let between = |i: &usize| topology.edge_face_pair(*i).is_some_and(|[p, q]| pair == sorted_pair(p as usize, q as usize));
+    let edges: Vec<usize> = (0..topology.edge_count()).filter(between).collect();
+    let reach = pick_reach(b);
+    let on = |i: usize, p: Vec3| solidcraft_kernel::edge_distance(&b.body, i, p).ok().flatten().is_some_and(|d| d <= reach);
+    let filled = |i: usize, arcs: &[Vec3]| {
+        solidcraft_kernel::edge_circle(&b.body, i)
+            .is_some_and(|c| cad_geom::arc_middles::middles_fill_arc(c.center, c.axis.into(), c.start, c.angle, arcs, reach))
+    };
+    let mut through = edges.iter().copied().filter(|&i| on(i, near));
+    if let Some(edge) = through.next() {
+        let here: Vec<Vec3> = arcs.iter().copied().filter(|p| on(edge, *p)).collect();
+        return (through.next().is_none() && filled(edge, &here)).then_some(EdgeHit { edge, point: near, verified: true, on_point: true });
+    }
+    let &[edge] = edges.as_slice() else { return None };
+    if solidcraft_kernel::edge_circle(&b.body, edge)?.angle < std::f64::consts::TAU - 1e-9 || !filled(edge, &arcs) {
+        return None;
+    }
+    let point = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten()?;
+    Some(EdgeHit { edge, point, verified: true, on_point: false })
+}
+
+/// The most saved edges [`recover_edge_of_all_arcs`] looks through for the arcs of one edge.
+const MAX_ARCS: usize = 4096;
+
+fn sorted_pair(p: usize, q: usize) -> [usize; 2] {
+    [p.min(q), p.max(q)]
+}
+
+/// The two faces of today a saved edge name separates, in order of their index, and whether it
+/// named a piece of one that is whole now. A face with the very name is that face. Else the name
+/// has to be a piece's, and the face the only one of its stem, named exactly.
+fn arc_faces(b: &ModelBody, faces: &Names, name: &str) -> Option<([usize; 2], bool)> {
+    let face = |part: &str| -> Option<(usize, bool)> {
+        let written = crate::persistent_name::written_now(part);
+        let mut own = (0..faces.faces.len()).filter(|&i| faces.faces.get(i).is_some_and(|n| crate::persistent_name::same_face(n, &written)));
+        if let Some(i) = own.next() {
+            return own.next().is_none().then_some((i, false));
+        }
+        let numbered = numbered_name_now(part);
+        let mut whole = FaceName::parse(numbered.as_deref().unwrap_or(part)).ok()?;
+        let suffixes = whole.suffixes.len();
+        whole.suffixes.retain(|s| matches!(s, Suffix::Copy { .. }));
+        if whole.suffixes.len() == suffixes {
+            return None;
+        }
+        let whole = whole.to_string();
+        let &[i] = faces_with_stem(b, &whole).as_slice() else { return None };
+        let same = faces.verified(i) && faces.faces.get(i).is_some_and(|n| crate::persistent_name::same_face(n, &whole));
+        same.then_some((i, true))
+    };
+    let parts = split_top_level_bars(name);
+    let &[x, y] = parts.as_slice() else { return None };
+    let ((p, a), (q, c)) = (face(x)?, face(y)?);
+    (p != q).then_some((sorted_pair(p, q), a || c))
+}
+
 /// Pre-format-14 round walls were split into numbered halves, including in the
 /// edge a chamfer names. Read the nesting before removing those obsolete numbers:
 /// splitting on `|` cannot distinguish the chamfer's edge from the projected edge.

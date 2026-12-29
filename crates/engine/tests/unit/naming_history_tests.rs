@@ -4070,6 +4070,75 @@ fn numbered_round_wall_rim_keeps_its_qualified_cap_on_reopen() {
     assert!(reselect(&reopen(&saved), "Rim").is_some());
 }
 
+/// `s` opened again with its chamfer `Rim` saved on `edges` (names with their picks), as an older
+/// build that kept those edges in pieces saved it.
+fn with_rim_saved_on(s: &Session, edges: &[(String, [f64; 3])]) -> Session {
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
+    rim["edge_names"] = json!(edges.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    rim["edges"] = json!(edges.iter().map(|(_, pick)| pick).collect::<Vec<_>>());
+    rim["edge_refs"] = json!([]);
+    crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap())
+}
+
+/// All of `edges` together find the edge the chamfer `Rim` of `s` is on, and the part comes out the
+/// same. With any one of them missing the chamfer asks for its edge again.
+fn only_all_arcs_find_the_rim(s: &Session, edges: &[(String, [f64; 3])]) {
+    assert_eq!(error(s, "Rim"), None);
+    let whole = with_rim_saved_on(s, edges);
+    assert_eq!(error(&whole, "Rim"), None);
+    assert!(has_volume(&whole, "Body1", volume_of(s, "Body1")));
+    for left_out in 0..edges.len() {
+        let mut some = edges.to_vec();
+        some.remove(left_out);
+        assert!(reselect(&with_rim_saved_on(s, &some), "Rim").is_some(), "without {:?}", edges[left_out]);
+    }
+}
+
+/// #5553, #6105: older builds kept a round wall in several faces and so its rim in several arcs,
+/// each saved by its middle. The wall is one face now and the rim one edge: found where the
+/// arcs saved are all of it, on an open rim, on one inside a shelled wall, and on one whose radius
+/// was edited since.
+#[test]
+fn a_rim_saved_as_arcs_is_found_whole_only_with_all_of_them() {
+    let cylinder = |radius: f64| {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 10, "axis": "Z", "name": "Rod"}));
+        let rod = id(&s, "Rod");
+        (s, rod)
+    };
+    // The two halves of the wall inside a shelled rod.
+    let (mut s, rod) = cylinder(8.0);
+    run(&mut s, "solid.shell", json!({"faces": [[0, 0, 10]], "thickness": 2, "name": "Hollow"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[6, 0, 10]], "distance": 0.5, "name": "Rim"}));
+    let hollow = id(&s, "Hollow");
+    let half = |k: usize| format!("F{rod}:top|F{hollow}:inner:F{rod}:side#{k}");
+    only_all_arcs_find_the_rim(&s, &[(half(1), [0.0, 6.0, 10.0]), (half(2), [0.0, -6.0, 10.0])]);
+
+    // A flat at x = 4 leaves the wall inside it open: halves of what is left of that rim, their
+    // middles at a cosine of -1/sqrt(3), as the inner flat at x = 2 ends the rim at a cosine of 1/3.
+    let (mut s, rod) = cylinder(8.0);
+    run(&mut s, "solid.box", json!({"length": 16, "width": 40, "height": 12, "corner": [4, -20, -1], "operation": "cut", "name": "Flat"}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 0, 10]], "thickness": 2, "name": "Hollow"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[-6, 0, 10]], "distance": 0.5, "name": "Rim"}));
+    let hollow = id(&s, "Hollow");
+    let half = |k: usize| format!("F{rod}:top|F{hollow}:inner:F{rod}:side#{k}");
+    let (x, y) = (-12f64.sqrt(), 24f64.sqrt());
+    only_all_arcs_find_the_rim(&s, &[(half(1), [x, y, 10.0]), (half(2), [x, -y, 10.0])]);
+
+    // Thirds of a rim, saved when the rod was a millimetre thicker.
+    let (mut s, rod) = cylinder(8.0);
+    run(&mut s, "solid.chamfer", json!({"edges": [[8, 0, 10]], "distance": 1, "name": "Rim"}));
+    let (x, y) = (4.5, 4.5 * 3f64.sqrt());
+    let thirds = [[x, y, 10.0], [-9.0, 0.0, 10.0], [x, -y, 10.0]];
+    let arcs: Vec<(String, [f64; 3])> = (1..).map(|k| format!("F{rod}:side#{k}|F{rod}:top")).zip(thirds).collect();
+    only_all_arcs_find_the_rim(&s, &arcs);
+    // Picks that lie on no one circle about the rod say nothing of its rim.
+    let mut astray = arcs;
+    astray[1].1 = [-8.0, 0.0, 10.0];
+    assert!(reselect(&with_rim_saved_on(&s, &astray), "Rim").is_some());
+}
+
 /// A chamfer or round saved on the edge right of a slot stays on that side. The slot moves past
 /// the pick and a second slot splits the right side: the pick now lies only on the left side,
 /// which the saved name's faces do not border, so the edge is asked for again.

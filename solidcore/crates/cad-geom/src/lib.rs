@@ -22,6 +22,7 @@ pub mod analytic;
 pub mod annotation;
 pub mod arc_bands;
 pub mod arc_fit;
+pub mod arc_middles;
 pub mod arc_plane;
 pub mod arc_start;
 pub mod axis_geom;
