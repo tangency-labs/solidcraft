@@ -308,6 +308,7 @@ crates/engine/src/tests/join_touching_cylinders_saved.rs::a_join_that_lost_a_cyl
 crates/engine/src/tests/leaning_round_walls_saved.rs::a_plug_a_hair_thinner_than_its_hole_is_refused_for_its_walls unknown main can't hold the body and refuses; built with the gap kept, volume by hand
 crates/engine/src/tests/lid_block_cavity_saved.rs::an_inside_out_cavity_saved_by_0_69_0_is_taken_away_when_opened unknown scx takes a shell inside another for a cavity however its faces were written, so the volume is right from the start
 crates/engine/src/tests/loft_between_sizes_saved.rs::a_loft_whose_walls_cross_however_they_are_made_is_refused unknown scx's words for the same refusal
+crates/engine/src/tests/loft_spacing.rs::a_quarter_turn_loft_saved_by_0_75_0_is_said_and_made_again D97 the message says too that the saved body, whose walls cross, could not be verified
 crates/engine/src/tests/lost_piece_beside_rounded_bore_saved.rs::an_intersection_0_71_0_saved_with_a_lost_piece_is_shown_as_saved_and_reported D97 the step builds both pieces; the saved one is kept and said, Undo shows both
 crates/engine/src/tests/nudge_slivers.rs::rounds_that_overlap_are_still_refused D39 the rounds were the slab's two long top edges at 2, over half its 3.5 mm thickness, which rule B now...
 crates/engine/src/tests/offset_blunt_rounds_saved.rs::a_shell_beside_a_short_flat_saved_by_0_70_0_is_kept_and_refused_on_undo unknown the refusal names the wall at which the flat closes, 0.963
