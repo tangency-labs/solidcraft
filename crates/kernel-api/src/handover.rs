@@ -34,7 +34,8 @@ pub struct NeutralBody {
     /// Each edge of the body, wire edges too, by its id in [`HeldBody::topology`], with the id of
     /// the model edge it is written as. One to one.
     pub edges: Vec<(u64, String)>,
-    /// What the model does not hold of the body, by the body's own ids.
+    /// What the model does not hold of the body, by the body's own ids: a face or an edge of a body
+    /// read ([`Item::MadeFace`], [`Item::MadeEdge`]) has no place here.
     pub not_kept: Vec<NotKept>,
 }
 
