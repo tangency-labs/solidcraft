@@ -427,6 +427,13 @@ A file in which SolidCraft saves one design, with the `.sc` extension (`.solidcr
 - **For translators:** "file" is only for what is on disk: opening, saving, importing and
   exporting.
 
+### diametral taper
+
+The change in diameter divided by the distance along the axis of a turned part.
+A 1:10 taper changes the diameter by 1 mm and the radius by 0.5 mm over 10 mm.
+
+- **In SolidCraft:** Sketch Dimension (`sketch.dimension`) between a profile line and its axis.
+
 ### dimension
 
 A constraint that sets a size, such as a length, a distance, an angle or a radius, by its value.
@@ -483,6 +490,24 @@ edge.
 - **Elsewhere:** edge ring, ring selection.
 - **For translators:** not an edge loop and not a ring-shaped body or sketch; a different word from
   the edge loop's.
+
+### Edit by Curve
+
+A Form edit that lays a smooth curve with a few handles through a chain of cage edges; dragging a
+handle moves the curve, and the chain's points move with it.
+
+The curve passes through its handles. Each point of the chain keeps its place along the curve (its
+share of the chain's length, measured when the tool opens) and its offset from the curve, so
+nothing moves before a handle does; on request the points go onto the curve instead. Compare
+*Smooth, Even out*, which step points toward their neighbours with no curve to steer them.
+
+- **In SolidCraft:** `form.prototype.edit_curve` with `edges`, `handles` or `positions`, `points`
+  and `on_curve`; **Handles**, **Put the points on the curve** and **Reset curve** in its panel.
+- **Don't use:** curve deform, lattice; control point for a handle (a control point is a point of
+  the cage).
+- **Elsewhere:** edit by curve, curve editing of an edge loop, deform along a curve.
+- **For translators:** a handle is the point on the curve that is dragged, the word used for the
+  handles of a spline; a chain is a run of edges joined end to end, not a chain drive.
 
 ### end cap
 
@@ -725,6 +750,21 @@ cage whose surface passes through them, and tells the largest deviation that rem
 - **Elsewhere:** interpolating subdivision, limit-point fitting, pass through points, cage fitting.
 - **For translators:** the mathematical term, as in "the curve interpolates its points": the
   surface passes through them. Not a blend between two shapes or two values.
+
+### isophote
+
+A line on a surface along which the angle between the surface and a light direction is the same.
+
+It follows the surface alone, so it stays where it is on the model as the view turns. Where two
+faces meet, a line broken at the edge shows that only their positions fit, a line with a corner
+that their directions fit too, and a smooth line that their curvature fits as well.
+
+- **In SolidCraft:** the Isophotes stripe pattern in Zebra Analysis's details; `inspect.zebra`
+  takes it as `pattern: isophote`, with the light's direction as `light.direction`.
+- **Don't use:** contour, light line.
+- **Elsewhere:** line of equal brightness.
+- **For translators:** a line of equal lighting, not an isocurve (a curve along which one of a
+  face's own parameters is constant) and not a contour at one height.
 
 ### item number
 

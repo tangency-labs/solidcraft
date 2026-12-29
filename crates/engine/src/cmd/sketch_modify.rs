@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::ProfileSel;
 use solidcraft_kernel::planar;
 use solidcraft_sketch::{
-    ConstraintKind, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections, intersections_within,
-    touches_by_corner,
+    ConstraintKind, ConvexOffsetFit, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections,
+    intersections_within, touches_by_corner,
 };
 
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, measured_now, solve_current, unsolved};
@@ -2603,23 +2603,21 @@ fn grow_arc(sk: &mut Sketch, ci: usize, aim: ArcAim) -> Result<String> {
     if stop.is_some_and(|p| p == aim.far) || arc_end_held(sk, ci, aim.end) {
         return add_arc_extension(sk, ci, &aim, stop);
     }
-    // A free end moves along instead, if the solver lets it.
-    let original = sk.point(aim.end).unwrap_or_default();
-    if let Some(pt) = sk.points.get_mut(aim.end) {
+    // A free end moves along instead, if the solver lets it. It is tried on a copy: what the
+    // driven dimensions read in a place that is not kept goes with it.
+    let mut attempt = sk.clone();
+    if let Some(pt) = attempt.points.get_mut(aim.end) {
         pt.pos = aim.hit;
     }
-    let before = sk.points.iter().map(|p| p.pos).collect::<Vec<_>>();
     let hold = solidcraft_sketch::Hold { points: (0..sk.points.len()).filter(|i| *i != aim.end).collect(), radii: (0..sk.curves.len()).collect() };
-    let moved = solidcraft_sketch::solve_with(sk, &hold, None, solidcraft_sketch::Analysis::StatusOnly, None).ok()
-        && sk.point(aim.end).is_some_and(|point| point.dist(aim.hit) <= TOL)
-        && sk.points.iter().enumerate().all(|(i, point)| i == aim.end || point.pos.dist(before[i]) <= TOL);
+    let moved = solidcraft_sketch::solve_with(&mut attempt, &hold, None, solidcraft_sketch::Analysis::StatusOnly, None).ok()
+        && attempt.point(aim.end).is_some_and(|point| point.dist(aim.hit) <= TOL)
+        && attempt.points.iter().zip(&sk.points).enumerate().all(|(i, (point, was))| i == aim.end || point.pos.dist(was.pos) <= TOL);
     if !moved {
         // The solve could not put the end where it belongs: the extension is a new arc instead.
-        if let Some(pt) = sk.points.get_mut(aim.end) {
-            pt.pos = original;
-        }
         return add_arc_extension(sk, ci, &aim, stop);
     }
+    *sk = attempt;
     // Held to the point that is already there or to what else stopped it, the end stays on the
     // geometry it reached.
     if let Some(stop) = stop {
@@ -5937,10 +5935,11 @@ fn without_overrun_lines(sk: &Sketch, order: &[(usize, bool)], sources: &[(Strin
 /// Build one side of a chain offset at the signed distance `d`. `order` and `sources` are the
 /// walked chain, computed once before anything is created so a second side walks the same
 /// curves rather than a pool the first side has already grown.
-fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, convex: bool, d: f64) -> Result<Side> {
+fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, d: f64) -> Result<Side> {
     let mut made = Vec::new();
     let mut cons = Vec::new();
-    if convex {
+    let fit = if closed { sk.convex_offset_fit(sources, d)? } else { ConvexOffsetFit::Unsuitable };
+    if fit == ConvexOffsetFit::Certified {
         let created = sk.add_convex_offset(sources.to_vec(), d)?;
         let roles = sk
             .offsets
@@ -6015,6 +6014,8 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
         let meet = found.into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
         Some(match (meet, touch(k, l)) {
             (Some(p), _) => (p, p, None),
+            // Tangent joints, whose copies touch where rounding hid it: no round goes between them.
+            (None, Some(_)) if fit == ConvexOffsetFit::Uncertified => (guess, guess, None),
             (None, Some(t)) => (e, s0, Some(t)),
             (None, None) => (guess, guess, None),
         })
@@ -6513,7 +6514,6 @@ fn offset_group(
             sk.curves.get(*index).map(|curve| (curve.id.clone(), *forward)).ok_or_else(|| bad(cmd, "offset chain source vanished"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let convex = closed && sk.convex_offset_supported(&sources)?;
     if let ([(arc, forward)], [d]) = (order.as_slice(), runs.as_slice())
         && sk.curves.get(*arc).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }))
         && offset_piece(sk, *arc, *forward, *d).is_none()
@@ -6521,7 +6521,7 @@ fn offset_group(
         return Err(bad(cmd, format!("the offset collapses an arc{}", too_small_inward(true))));
     }
     for dd in runs {
-        sides.push(offset_side(sk, cmd, &order, &sources, closed, convex, dd)?);
+        sides.push(offset_side(sk, cmd, &order, &sources, closed, dd)?);
     }
     // Every curve of the walk is spoken for, a short line or an arc the offset left out too (#32535, #11251): the
     // offset keeps only the curves it copied as its sources, and a left-out one that was picked

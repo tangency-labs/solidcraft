@@ -39,6 +39,43 @@ impl Document {
         self.assembly.rigid_groups.iter().find(|g| g.members.contains(&occ))
     }
 
+    /// Why no joint moves occurrences `a` and `b` against each other, when rigid groups hold both
+    /// in one place (`None` otherwise): both are parts of one import, or one is the import's own
+    /// component. Names the component to unlock.
+    pub fn locked_together(&self, a: u64, b: u64) -> Option<String> {
+        if a == b || self.assembly.rigid_groups.is_empty() {
+            return None;
+        }
+        // What an occurrence is held in, step by step outward: a group holds it at the first
+        // placement of the component it sits in, as `rigid_group_joints` has it.
+        let holders = |from: u64| {
+            let mut out = vec![from];
+            let mut at = from;
+            while self.rigid_group_holding(at).is_some()
+                && let Some(parent) = self.occurrences.iter().find(|o| o.id == at).map(|o| o.parent).filter(|p| *p != 0)
+                && let Some(next) = self.occurrences.iter().find(|o| o.component == parent).map(|o| o.id)
+                && !out.contains(&next)
+            {
+                out.push(next);
+                at = next;
+            }
+            out
+        };
+        let (of_a, of_b) = (holders(a), holders(b));
+        if !of_a.iter().any(|o| of_b.contains(o)) {
+            return None;
+        }
+        // `a` is held in the component `b` is a placement of, or the other way round, or both are held.
+        let group = if of_b.contains(&a) { self.rigid_group_holding(b) } else { self.rigid_group_holding(a) }?;
+        let name = |id: u64| self.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
+        let holder = self.components.iter().find(|c| c.id == group.component).map_or(group.name.as_str(), |c| c.name.as_str());
+        Some(format!(
+            "{} and {} are locked together in {holder} by a rigid group, so no joint moves them against each other: right-click {holder} in the Browser and choose Placement > Unlock Contents (component.unlock) first",
+            name(a),
+            name(b)
+        ))
+    }
+
     /// The occurrences a rigid group holds that are still in the design.
     pub fn rigid_group_members(&self, group: &RigidGroup) -> Vec<u64> {
         let live: BTreeSet<u64> = self.occurrences.iter().filter(|o| o.parent != 0).map(|o| o.id).collect();

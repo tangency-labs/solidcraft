@@ -226,9 +226,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
                 None => ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending),
             });
         }
-        Control::Emphasis { label, bold, italic, bold_enabled, names: [bold_name, italic_name, no_bold] } => {
-            let names = ui_kit::EmphasisLabels { bold: bold_name, italic: italic_name, no_bold };
-            ui_kit::row(ui, label, |ui| ui_kit::text_emphasis(ui, bold, italic, bold_enabled, &names));
+        Control::Emphasis { label, bold, italic, names: [bold_name, italic_name] } => {
+            let names = ui_kit::EmphasisLabels { bold: bold_name, italic: italic_name };
+            ui_kit::row(ui, label, |ui| ui_kit::text_emphasis(ui, bold, italic, &names));
         }
         Control::TextAlignment { label, vertical, selected, names, targets } => {
             let glyph = if vertical { vertical_glyph } else { paragraph_glyph };

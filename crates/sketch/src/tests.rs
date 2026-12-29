@@ -872,6 +872,95 @@ fn line_tangent_to_circle_and_angles() {
     assert!(((q2 - p2).angle() - (PI / 6.0 + FRAC_PI_2)).abs() < 1e-6 || ((q2 - p2).angle() - (PI / 6.0 - FRAC_PI_2)).abs() < 1e-6);
 }
 
+/// Line `a` along x from the origin and line `b` from it at `at` degrees, every point fixed, with
+/// an angle between them. `inwards` draws `b` towards the corner, so the angle takes its flip.
+fn fixed_corner(at: f64, value: f64, driven: bool, inwards: bool) -> Sketch {
+    let mut sk = Sketch::new();
+    let corner = 0;
+    let (x, end) = (sk.add_point(v(10.0, 0.0), None).unwrap(), sk.add_point(v(7.0, 0.0), None).unwrap());
+    let a = sk.add_line_pts(corner, x, None).unwrap();
+    let b = if inwards { sk.add_line_pts(end, corner, None) } else { sk.add_line_pts(corner, end, None) }.unwrap();
+    sk.points.iter_mut().for_each(|p| p.fixed = true);
+    sk.add_constraint(ConstraintKind::Angle { a, b, value: value.to_radians(), flip: inwards }, None).unwrap();
+    sk.constraints[0].driven = driven;
+    turn_corner(&mut sk, at);
+    sk
+}
+
+/// Points line `b` of a [`fixed_corner`] at `at` degrees and solves.
+fn turn_corner(sk: &mut Sketch, at: f64) {
+    sk.points.last_mut().unwrap().pos = Vec2::from_angle(at.to_radians()) * 7.0;
+    let report = solve(sk);
+    assert!(report.ok(), "at {at}: {report:?}");
+}
+
+/// What the corner's angle is stored with, measures and is drawn over, in degrees: all the same.
+fn corner_reads(sk: &Sketch) -> f64 {
+    let k = &sk.constraints[0].kind;
+    let Some(DimFrame::Angular { sweep, .. }) = dim_frame(sk, k) else { panic!("no arc for {k:?}") };
+    let stored = k.value().unwrap();
+    let apart = (stored - measure_dimension(sk, k).unwrap()).abs().max((stored - sweep).abs());
+    assert!(apart < 1e-9, "stored {stored}, arc {sweep}: {k:?}");
+    stored.to_degrees()
+}
+
+/// #39568: a driven angle that reads the angle between its lines goes on doing so when they pass
+/// each other, either way, in line with each other and opposite: never 360° less it.
+#[test]
+fn a_driven_angle_reads_the_angle_between_its_lines_after_they_pass_each_other() {
+    for inwards in [false, true] {
+        let mut sk = fixed_corner(33.7, 33.7, true, inwards);
+        for (at, want) in [
+            (33.7, 33.7),
+            (-33.7, 33.7),
+            (33.7, 33.7),
+            (0.0, 0.0),
+            (-20.0, 20.0),
+            (-100.0, 100.0),
+            (100.0, 100.0),
+            (170.0, 170.0),
+            (190.0, 170.0),
+            (180.0, 180.0),
+            (170.0, 170.0),
+        ] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - want).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+            // A second solve of the same lines changes nothing, also where rounding could.
+            let settled = sk.constraints.clone();
+            assert!(solve(&mut sk).ok());
+            assert_eq!(sk.constraints, settled, "inwards {inwards}, at {at}");
+        }
+        // Made driving after they passed, it holds the lines where they are.
+        turn_corner(&mut sk, -33.7);
+        sk.constraints[0].driven = false;
+        assert!(solve(&mut sk).ok());
+        assert!((corner_reads(&sk) - 33.7).abs() < 1e-9);
+    }
+}
+
+/// #39568: an angle above 180° is only ever asked for. Typed, it keeps its lines and its value,
+/// and made driven it goes on reading the outside of the corner while that is above 180°. Once an
+/// edit brings it to 180° or less it is a driven angle like any other.
+#[test]
+fn an_angle_above_half_a_turn_stays_when_it_drives_and_when_it_is_made_driven() {
+    for inwards in [false, true] {
+        let mut sk = fixed_corner(270.0, 270.0, false, inwards);
+        let typed = sk.constraints.clone();
+        assert!((corner_reads(&sk) - 270.0).abs() < 1e-9);
+        assert_eq!(typed[0].kind, ConstraintKind::Angle { a: 0, b: 1, value: 270f64.to_radians(), flip: inwards }, "it stays as typed");
+        sk.constraints[0].driven = true;
+        for at in [270.0, 200.0, 326.3] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - at).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+        }
+        assert_eq!(sk.constraints[0].kind.indices(), typed[0].kind.indices(), "its lines keep their order");
+        for (at, want) in [(170.0, 170.0), (200.0, 160.0)] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - want).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+        }
+    }
+}
+
 #[test]
 fn midpoint_symmetry_point_on_curve_arc() {
     let mut sk = Sketch::new();
@@ -3106,6 +3195,40 @@ fn a_fillet_follows_its_corner_when_the_corner_mirrors() {
     assert!((sweep_deg(&sk, arc) - 90.0).abs() < 1e-6, "sweep {}", sweep_deg(&sk, arc));
     assert!(lines_leave_the_arc(&sk, arc, [l1, l2]));
     assert!(sk.center(arc).unwrap().dist(v(35.0, 15.0)) < 1e-6, "{:?}", sk.center(arc));
+}
+
+/// #39568: the corner above mirrors in two solves, and the first is given up. A driven angle is
+/// read from a line at the end of the arc (from (60, 10)) to one at the far end of the vertical
+/// line (from (60, -20)). Before, the lines point at 166.0° and 111.8°, so it reads 305.8°, chosen
+/// that way round. The first solve moves only the far end, to (40, -20): 180° - 166.0° = 14.0°. The
+/// second has the arc's end at (40, 5) as well: 180° - 194.0° = 346.0°. An angle left at the 14.0°
+/// that was given up would have its lines swapped there and read 14.0°.
+#[test]
+fn a_driven_angle_above_half_a_turn_stays_when_a_corner_mirrors_in_two_solves() {
+    let (mut sk, _, arc, _, _, far2) = filleted_corner();
+    let CurveKind::Arc { b: tb, .. } = sk.curves[arc].kind else { panic!() };
+    let [a, b] = [(v(60.0, 10.0), tb), (v(60.0, -20.0), far2)].map(|(from, to)| {
+        let p = sk.add_point(from, None).unwrap();
+        sk.points[p].fixed = true;
+        sk.add_line_pts(p, to, None).unwrap()
+    });
+    let k = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Angle { a, b, value: 305.8f64.to_radians(), flip: false }, None).unwrap();
+    sk.constraints[k].driven = true;
+    let reads = |sk: &Sketch| match sk.constraints[k].kind {
+        ConstraintKind::Angle { a, b, value, .. } => (a, b, value.to_degrees()),
+        _ => panic!("{:?}", sk.constraints[k]),
+    };
+    assert!(solve(&mut sk).ok());
+    assert!((reads(&sk).2 - 305.838).abs() < 1e-3, "{:?}", reads(&sk));
+    let q = sk.add_point(v(40.0, -20.0), None).unwrap();
+    sk.points[q].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: far2, q }, None).unwrap();
+    assert!(solve(&mut sk).ok());
+    assert!(sk.points[tb].pos.dist(v(40.0, 5.0)) < 1e-6, "the corner mirrored: {:?}", sk.points[tb].pos);
+    let (first, second, degrees) = reads(&sk);
+    assert_eq!((first, second), (a, b), "its lines keep their order");
+    assert!((degrees - 345.964).abs() < 1e-3, "{degrees}");
 }
 
 #[test]
@@ -8368,6 +8491,14 @@ fn an_outline_drawn_twice_a_hair_apart_is_one_area() {
     assert_eq!(pick_drawn_twice(&ps, &[4, 5, 2, 3].map(name)), Some(DrawnTwicePick::Profile(0)));
     assert_eq!(pick_drawn_twice(&ps, &[1, 5].map(name)), Some(DrawnTwicePick::Crumb));
     assert_eq!(pick_drawn_twice(&ps, &[1].map(name)), None, "the first drawing's own curves");
+    // A round hole that is in the sketch twice as well changes nothing about that (#42633).
+    for _ in 0..2 {
+        sk.add_circle(v(1.0, 0.0), 2.5, None, None).unwrap();
+    }
+    let hole = PI * 2.5 * 2.5;
+    let areas = sorted_areas(&find_profiles(&sk));
+    let near = |want: &[f64]| areas.len() == want.len() && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    assert!(near(&[hole, hole, cubic_area(&first) - hole]), "{areas:?}");
 }
 
 /// Letters drawn twice a tenth of a micron apart: the `d` and the `h` have a side too short to run
@@ -8503,6 +8634,211 @@ fn outlines_drawn_twice_up_to_five_thousandths_apart_keep_their_area() {
         }
     }
     assert!(lost.is_empty(), "{} lost:\n{}", lost.len(), lost.join("\n"));
+}
+
+/// #42633: a plate with a small block on its top edge and a curved side beside it, the block's top
+/// and the curved side drawn again `gap` lower. The line down the block's side ends at the second
+/// drawing, so without that one it stops short of the first. The block, the plate and the area
+/// under the second curve are areas of their own.
+#[test]
+fn areas_divided_by_a_line_that_ends_at_a_second_drawing_stay_apart() {
+    // The block's top once more from each side: with one of the two the plate itself was lost at first.
+    let cases = [0.000_06, 0.0005, 0.0011, 0.003]
+        .into_iter()
+        .flat_map(|gap| [(false, false), (true, false), (false, true), (true, true)].map(|again| (gap, again)));
+    for (gap, (there, back)) in cases {
+        let mut sk = Sketch::new();
+        let line = |sk: &mut Sketch, a: (f64, f64), b: (f64, f64)| {
+            sk.add_line(v(a.0, a.1), v(b.0, b.1), None, None, None).unwrap();
+        };
+        let curve = |sk: &mut Sketch, right: f64, down: f64| {
+            let through = [
+                (73.0, 15.0),
+                (73.0, 20.0),
+                (70.0, 28.0),
+                (66.0, 29.0),
+                (63.0, 29.6),
+                (61.0, 28.0),
+                (60.0, 26.0),
+                (59.0, 24.0),
+                (56.0, 22.99),
+                (51.9994, 23.0),
+            ];
+            let pts = through.map(|(x, y)| sk.add_point(v(x - right, y - down), None).unwrap()).to_vec();
+            let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0].to_vec();
+            let nurbs = Some(crate::Nurbs { knots, weights: Vec::new() });
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs, handles: Vec::new() }, None).unwrap();
+        };
+        let (side, top) = (51.999385, 23.0 - gap);
+        for (a, b) in [((40.0, 19.0), (5.0, 19.0)), ((5.0, 19.0), (5.0, 0.0)), ((5.0, 0.0), (73.0, 0.0)), ((40.0, 23.0), (40.0, 19.0))] {
+            line(&mut sk, a, b);
+        }
+        // Ends of splines join only when much closer than ends of lines (0.00001 for 0.0001).
+        let spline_top = gap < 1e-4;
+        if spline_top {
+            cubic_outline(&mut sk, &[[v(51.9994, 23.0), v(48.0, 23.0), v(44.0, 23.0), v(40.0, 23.0)]]);
+        } else {
+            line(&mut sk, (51.9994, 23.0), (40.0, 23.0));
+        }
+        curve(&mut sk, 0.0, 0.0);
+        line(&mut sk, (73.0, 0.0), (73.0, 15.0));
+        line(&mut sk, (side, top), (side, 20.003));
+        line(&mut sk, (72.0, 15.0 - gap), (66.0, 20.003));
+        line(&mut sk, (side, 20.003003), (66.0, 20.003003));
+        line(&mut sk, (72.999985, 15.0 - gap), (72.0, 15.0 - gap));
+        curve(&mut sk, 0.000015, gap);
+        line(&mut sk, (side, top), (40.0, 23.0));
+        line(&mut sk, (side, 20.003), (39.999385, 20.003));
+        if there {
+            line(&mut sk, (40.0, 23.0), (52.0, 23.0));
+        }
+        if back {
+            line(&mut sk, (52.0, 23.0), (40.0, 23.0));
+        }
+        let areas: Vec<f64> = sorted_areas(&find_profiles(&sk)).into_iter().filter(|a| *a > 1.0).collect();
+        // The block is 11.999385 wide, and its top falls by `gap` from one side to the other.
+        let block = 11.999385 * (2.997 - gap / 2.0);
+        let case = format!("{gap} {there} {back}: {areas:?}");
+        assert!((areas[0] - block).abs() < 1e-3, "{case} for {block}");
+        if spline_top {
+            // The area under the curve is not always found here, but it is never part of another.
+            assert!((areas[areas.len() - 1] - 1_305.087).abs() < 0.02, "{case}");
+            continue;
+        }
+        assert_eq!(areas.len(), 3, "{case}");
+        // Together they fill the outline with the first curve, worked out from its control points.
+        assert!((areas.iter().sum::<f64>() - 1_477.367_68).abs() < 1e-3, "{case}");
+    }
+}
+
+/// #42633: a divider drawn twice, or a side drawn twice that a line ends at, where the search without
+/// the second drawing has a gap no corner of the curve left out shows: the line ends at the middle of
+/// it, the divider that stays stops short of the side, or it is two halves with a step between them.
+#[test]
+fn areas_divided_beside_a_gap_in_one_drawing_stay_apart() {
+    let square = |sk: &mut Sketch, open_top: bool| {
+        let corners = [(0.0, 20.0), (0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)];
+        for w in corners.windows(2).take(if open_top { 3 } else { 4 }) {
+            sk.add_line(v(w[0].0, w[0].1), v(w[1].0, w[1].1), None, None, None).unwrap();
+        }
+    };
+    let areas = |sk: &Sketch| -> Vec<f64> { sorted_areas(&find_profiles(sk)).into_iter().filter(|a| *a > 1.0).collect() };
+    let apart = |sk: &Sketch, want: [f64; 2], case: &str| {
+        let found = areas(sk);
+        assert!(found.len() == 2 && found.iter().zip(want).all(|(a, w)| (a - w).abs() < 0.1), "{case}: {found:?} for {want:?}");
+    };
+
+    let mut sk = Sketch::new();
+    square(&mut sk, true);
+    let top = |up: f64| [v(0.0, 20.0), v(13.0, 24.0 + up), v(27.0, 16.0 - 3.0 * up), v(40.0, 20.0)];
+    cubic_outline(&mut sk, &[top(0.0), top(0.002)]);
+    sk.add_line(v(20.0, 0.0), v(20.0, 19.9985), None, None, None).unwrap();
+    // Half of the top's wave, 15 mm², is above 20 on the left and below it on the right.
+    apart(&sk, [385.0, 415.0], "a line up to the middle of the second top");
+
+    let mut sk = Sketch::new();
+    square(&mut sk, false);
+    let short = [v(0.0, 10.0), v(13.0, 14.006), v(27.0, 5.994), v(39.998, 10.0)];
+    let divider = [v(0.0, 10.0), v(13.0, 14.0), v(27.0, 6.0), v(40.0, 10.0)];
+    cubic_outline(&mut sk, &[short, divider]);
+    apart(&sk, [400.0, 400.0], "the first divider stops short of the side");
+
+    let mut sk = Sketch::new();
+    square(&mut sk, false);
+    let [mut left, mut right] = cubic_split(divider, 0.5);
+    left.iter_mut().for_each(|p| p.y -= 0.00025);
+    right.iter_mut().for_each(|p| p.y += 0.00025);
+    cubic_outline(&mut sk, &[left, right, divider]);
+    apart(&sk, [400.0, 400.0], "the first divider is two halves with a step");
+}
+
+/// #42633: what stands on the second drawing alone. A tab at the middle of a side is open without
+/// that side, and the areas are found with it; the two triangles that touch a corner each stay, and
+/// the outline is one area.
+#[test]
+fn a_shape_on_the_second_drawing_stays_beside_the_outline() {
+    let point = |(x, y): (f64, f64)| v(x, y);
+    let found = |curves: &[[(f64, f64); 4]], lines: &[[(f64, f64); 2]]| -> Vec<f64> {
+        let mut sk = Sketch::new();
+        cubic_outline(&mut sk, &curves.iter().map(|c| c.map(point)).collect::<Vec<_>>());
+        for [a, b] in lines {
+            sk.add_line(point(*a), point(*b), None, None, None).unwrap();
+        }
+        sorted_areas(&find_profiles(&sk)).into_iter().filter(|a| *a > 0.3).collect()
+    };
+    let near = |found: &[f64], want: &[f64], within: f64| found.len() == want.len() && found.iter().zip(want).all(|(a, b)| (a - b).abs() < within);
+    let tab = found(
+        &[
+            [(44.8514, 10.2702), (40.7838, 28.0339), (50.2618, 50.716), (34.4728, 59.8155)],
+            [(34.4728, 59.8155), (4.889, 76.8652), (-39.325, 61.0992), (-55.9852, 31.2943)],
+            [(-55.9852, 31.2943), (-67.0353, 11.5258), (-65.1383, -12.0528), (-53.6527, -31.5715)],
+            [(-53.6527, -31.5715), (-39.036, -56.4111), (-4.7699, -67.7698), (22.1232, -57.4056)],
+            [(22.1232, -57.4056), (46.1046, -48.1636), (50.5879, -14.7819), (44.8514, 10.2702)],
+            [(44.8506, 10.2705), (43.3731, 16.7227), (43.6848, 23.8282), (43.9201, 30.6944)],
+            [(43.9201, 30.6944), (44.3357, 42.7239), (44.5242, 54.0224), (34.4715, 59.8167)],
+            [(34.4715, 59.8167), (4.8879, 76.865), (-39.325, 61.0993), (-55.9854, 31.2945)],
+            [(-55.9854, 31.2945), (-67.0373, 11.5257), (-65.1384, -12.0531), (-53.6514, -31.5725)],
+            [(-53.6514, -31.5725), (-39.0361, -56.4129), (-4.7698, -67.7714), (22.1221, -57.4041)],
+            [(22.1221, -57.4041), (46.1049, -48.1637), (50.5879, -14.7834), (44.8506, 10.2705)],
+        ],
+        &[[(44.6314, -29.4968), (45.5986, -29.7508)], [(45.5986, -29.7508), (45.7982, -28.9906)], [(45.7982, -28.9906), (44.831, -28.7366)]],
+    );
+    // The areas inside the first and the second drawing are 11507.90 and 11507.94.
+    assert!(near(&tab, &[0.7855, 11_507.92], 0.1), "{tab:?}");
+    let triangles = found(
+        &[
+            [(10.6764, 1.9319), (9.8083, 6.7292), (4.8016, 10.2031), (-0.0734, 10.1679)],
+            [(-0.0734, 10.1679), (-5.8151, 10.1264), (-10.9078, 2.5134), (-9.1444, -2.951)],
+            [(-9.1444, -2.951), (-8.0991, -6.1902), (-5.3939, -8.4808), (-2.073, -9.2269)],
+            [(-2.073, -9.2269), (3.8781, -10.5639), (11.7625, -4.0701), (10.6764, 1.9319)],
+            [(10.6759, 1.9329), (11.7621, -4.0698), (3.8777, -10.5671), (-2.0728, -9.2247)],
+            [(-2.0728, -9.2247), (-5.3929, -8.4844), (-8.0962, -6.1919), (-9.1451, -2.952)],
+            [(-9.1451, -2.952), (-10.9078, 2.5118), (-5.8127, 10.1281), (-0.0729, 10.1663)],
+            [(-0.0729, 10.1663), (2.829, 10.1908), (5.7833, 8.9662), (7.8776, 6.9561)],
+            [(7.8776, 6.9561), (9.2978, 5.5957), (10.3266, 3.8717), (10.6759, 1.9329)],
+        ],
+        &[
+            [(-9.1444, -2.951), (-12.3369, -6.0828)],
+            [(-12.3369, -6.0828), (-13.5653, -2.2761)],
+            [(-13.5653, -2.2761), (-9.1444, -2.951)],
+            [(-0.0729, 10.1663), (-2.1015, 14.1519)],
+            [(-2.1015, 14.1519), (1.8984, 14.1806)],
+            [(1.8984, 14.1806), (-0.0729, 10.1663)],
+        ],
+    );
+    assert!(near(&triangles, &[8.0, 8.0, 303.4434], 1e-2), "{triangles:?}");
+}
+
+/// #42633: a triangle inside the outline that touches it at a corner is a loop in it for one search
+/// and a part of the outline for the other. That is no reason to keep the crumbs.
+#[test]
+fn a_triangle_at_a_corner_inside_an_outline_drawn_twice_leaves_no_crumbs() {
+    let point = |(x, y): (f64, f64)| v(x, y);
+    let mut sk = Sketch::new();
+    let curves: [[(f64, f64); 4]; 7] = [
+        [(7.1624, 0.2655), (6.9829, 5.1073), (-0.7025, 9.4533), (-4.6719, 6.6751)],
+        [(-4.6719, 6.6751), (-7.7209, 4.5411), (-6.8474, -0.775), (-4.498, -3.6613)],
+        [(-4.498, -3.6613), (-1.7018, -7.0965), (7.3265, -4.1608), (7.1624, 0.2655)],
+        [(7.1623, 0.2664), (7.3256, -4.1644), (-1.7025, -7.1), (-4.4967, -3.6628)],
+        [(-4.4967, -3.6628), (-6.8475, -0.7749), (-7.7208, 4.5387), (-4.672, 6.6749)],
+        [(-4.672, 6.6749), (-3.2259, 7.6888), (-1.2813, 7.7515), (0.6139, 7.1917)],
+        [(0.6139, 7.1917), (3.909, 6.2129), (7.0503, 3.3399), (7.1623, 0.2664)],
+    ];
+    cubic_outline(&mut sk, &curves.map(|c| c.map(point)));
+    let lines: [[(f64, f64); 2]; 6] = [
+        [(-4.498, -3.6613), (-6.3376, -7.7376)],
+        [(-6.3376, -7.7376), (-8.8628, -4.6354)],
+        [(-8.8628, -4.6354), (-4.498, -3.6613)],
+        [(-4.672, 6.6749), (-0.7398, 4.5447)],
+        [(-0.7398, 4.5447), (-4.0168, 2.251)],
+        [(-4.0168, 2.251), (-4.672, 6.6749)],
+    ];
+    for [a, b] in lines {
+        sk.add_line(point(a), point(b), None, None, None).unwrap();
+    }
+    let areas = sorted_areas(&find_profiles(&sk));
+    let near = |want: &[f64]| areas.len() == want.len() && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-2);
+    assert!(near(&[8.0, 8.0, 127.8323]), "{areas:?}");
 }
 
 /// #38512: a layer 0.004 mm thick under a free-form top, drawn as a second curve that never
