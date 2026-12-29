@@ -2321,12 +2321,8 @@ impl Document {
             LinePick::Edge { pick, path } => {
                 let mut picker = Picker::new(self, model, path);
                 let (body, edge) = picker.edge(pick)?;
-                let straight = picker
-                    .state
-                    .bodies
-                    .get(body)
-                    .and_then(|b| b.body.try_record().ok()?.edges.get(edge).map(|e| matches!(e.curve, Curve::Line { .. })))
-                    .unwrap_or(false);
+                let straight =
+                    picker.state.bodies.get(body).and_then(|b| b.body.edge_exact(edge)).is_some_and(|e| matches!(e.curve, Curve::Line { .. }));
                 if !straight && picker.round(body, edge).is_err() {
                     let body_name = picker.state.bodies.get(body).map_or("", |b| b.name.as_str());
                     return Err(DocError::Invalid(format!(
@@ -4280,7 +4276,7 @@ impl<'a> Lookup<'a> {
     }
 
     /// The midpoint `point` names (#32542): halfway between the ends of its one named straight edge,
-    /// read exactly from the body's record, never its mesh, so it moves with the edge. A split edge
+    /// read exactly from the body, never its mesh, so it moves with the edge. A split edge
     /// has no one middle: its pieces are listed, and none is chosen.
     fn midpoint(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
         let name = point.edges.first().ok_or_else(|| Status::lost("its midpoint names no edge"))?;
@@ -4738,13 +4734,12 @@ fn surface_tolerance(b: &ModelBody) -> f64 {
     (b.body.size() * 1e-7).max(1e-9) * 10.0
 }
 
-/// The two ends of edge `e` of `b`, placed by `frame`, when it is a line: exactly, its record's two
-/// vertices, never its mesh. A line of a virtual sharp and a midpoint read it alike.
+/// The two ends of edge `e` of `b`, placed by `frame`, when it is a line: exactly, its two vertices
+/// from start to end, never its mesh. A line of a virtual sharp and a midpoint read it alike.
 fn straight_ends(b: &ModelBody, e: usize, frame: &Mat) -> Option<[Vec3; 2]> {
-    let record = b.body.try_record().ok()?;
-    let edge = record.edges.get(e).filter(|edge| matches!(edge.curve, Curve::Line { .. }))?;
-    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| record.vertices.get(v)).map(|v| apply_point(frame, Vec3::from(v.point)));
-    let [Some(start), Some(end)] = edge.vertices.map(vertex) else { return None };
+    b.body.edge_exact(e).filter(|edge| matches!(edge.curve, Curve::Line { .. }))?;
+    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v)).map(|p| apply_point(frame, p));
+    let [Some(start), Some(end)] = b.body.topology().edge_vertices(e)?.map(vertex) else { return None };
     Some([start, end])
 }
 
