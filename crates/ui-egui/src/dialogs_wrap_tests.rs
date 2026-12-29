@@ -87,7 +87,7 @@ fn press(h: &mut Harness, handle: &str) {
 fn wraps(h: &Harness) -> Vec<(String, Vec<String>, WrapPlace)> {
     let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
     let wrap = |s: &LinkSource| match s {
-        LinkSource::WrappedOnFace { curves, place, .. } => Some((curves.clone(), (**place).clone())),
+        LinkSource::WrappedOnFace { curves, place, .. } => Some((curves.clone(), **place)),
         _ => None,
     };
     sketch.links.iter().filter_map(|l| wrap(&l.source).map(|(curves, place)| (l.id.clone(), curves, place))).collect()
