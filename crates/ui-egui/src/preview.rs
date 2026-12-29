@@ -176,7 +176,9 @@ pub struct Built {
     /// What the feature says about itself when it builds without failing (a warning of its
     /// reply): the sheet metal hardware dialog shows it.
     pub warning: Option<String>,
-    /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
+    /// What a previewed blind hole says of its depth: that it goes right through
+    /// ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]), or how deep its rear recess comes out
+    /// ([`solidcraft_engine::doc::FeatureResult::hole_recess_note`]):
     /// the Hole window shows it.
     pub hole_past_body: Option<String>,
     /// Extent of what the preview shows (the view's depth range must cover it).
@@ -1947,7 +1949,12 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
     // Read from the result, as a timeline edit's reply carries no warning.
-    let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
+    let past: Vec<&str> = features()
+        .filter_map(|id| {
+            let result = p.model.result(id)?;
+            result.hole_past_body_note().or_else(|| result.hole_recess_note())
+        })
+        .collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))

@@ -197,6 +197,24 @@ fn a_counterbore_whose_wall_leans_out_shows_its_angle_and_its_mouth() {
     }
 }
 
+/// #37693: a blind hole's callout gives its own diameter and depth with a recess behind it, as without:
+/// never through, never the recess's size, and each copy of a pattern counted once.
+#[test]
+fn a_blind_hole_with_a_rear_recess_keeps_its_callout() {
+    let mut s = crate::session();
+    bearing_block(&mut s);
+    let blind = |x: f64, name: &str| json!({"position": [x, 30, 40], "diameter": 6.6, "depth": 12, "name": name});
+    run(&mut s, "solid.hole", blind(90.0, "Plain"));
+    let mut p = blind(10.0, "Recessed");
+    p["far"] = json!({"type": "recess", "diameter": 11, "wall": 3});
+    run(&mut s, "solid.hole", p);
+    assert_eq!(lines(&callout(&mut s, "Plain")), ["⌀6.60 ↧ 12.00"]);
+    let c = callout(&mut s, "Recessed");
+    assert_eq!((lines(&c), &c["status"]), (vec!["⌀6.60 ↧ 12.00".to_string()], &json!("resolved")), "{c}");
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Recessed"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}));
+    assert_eq!(lines(&callout(&mut s, "Recessed")), ["2× ⌀6.60 ↧ 12.00"]);
+}
+
 /// The flange's 6 points, 60° apart on a Ø95 circle from (47.5, 0): 47.5 · √3/2 = 41.13620667976083.
 const POINTS: [(f64, f64); 6] =
     [(47.5, 0.0), (23.75, 41.13620667976083), (-23.75, 41.13620667976083), (-47.5, 0.0), (-23.75, -41.13620667976083), (23.75, -41.13620667976083)];

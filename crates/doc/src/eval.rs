@@ -2843,8 +2843,9 @@ pub struct ModelState {
     slow_cuts: BTreeMap<u64, usize>,
     /// What each blind Hole deeper than its body said when this evaluation cut it (by feature id), absent for
     /// any other hole ([`hole_past_body_note`]). Said by the command that made the hole and in the Hole window,
-    /// not kept as the feature's warning: a depth typed well past the part is often meant.
-    past_holes: BTreeMap<u64, String>,
+    /// not kept as the feature's warning: a depth typed well past the part is often meant. A blind Hole
+    /// with a rear recess (#37693) says here how deep that came out ([`rear_recess_note`]).
+    past_holes: BTreeMap<u64, HoleDepthNote>,
     /// Each sheet-metal Fold that ran, as it resolved against its sheet (by feature id): the sheet
     /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
     /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
@@ -5590,7 +5591,22 @@ impl FeatureResult {
         if self.skipped || self.error.is_some() {
             return None;
         }
-        self.state.past_holes.get(&self.id).map(String::as_str)
+        match self.state.past_holes.get(&self.id)? {
+            HoleDepthNote::PastBody(note) => Some(note),
+            HoleDepthNote::Recess(_) => None,
+        }
+    }
+
+    /// What the Hole window and the command that made a blind Hole with a rear recess (#37693) say of it: how
+    /// deep the recess came out, and from where the material left behind the hole is measured.
+    pub fn hole_recess_note(&self) -> Option<&str> {
+        if self.skipped || self.error.is_some() {
+            return None;
+        }
+        match self.state.past_holes.get(&self.id)? {
+            HoleDepthNote::Recess(note) => Some(note),
+            HoleDepthNote::PastBody(_) => None,
+        }
     }
 
     /// Informational message for a Parting Draft that left holes or inside rounds as drawn
@@ -9503,7 +9519,8 @@ struct Reads {
 /// reads are envelopes or meshes, are in [`Reads::extra`]. A body it does not read and its cut would change makes no reusable change
 /// anyway ([`ModelState::change_from`] refuses it).
 fn hole_reads(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Option<Reads> {
-    let FeatureKind::Hole { position, at, direction: d, diameter, hole, points: None, to: None, references, position_in_component, .. } = &f.kind
+    let FeatureKind::Hole { position, at, direction: d, diameter, hole, far, points: None, to: None, references, position_in_component, .. } =
+        &f.kind
     else {
         return None;
     };
@@ -9531,6 +9548,14 @@ fn hole_reads(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &
     let r = match hole_mouth(vals, hole).ok()? {
         Some(mouth) => bore.max(half(mouth)?),
         None => bore,
+    };
+    // A rear recess (#37693) is as wide as it is on the other side, and what lies within its wall's
+    // thickness of the hole's bottom decides whether it can be cut.
+    let r = match far {
+        Some(crate::HoleSeat::Recess { diameter, wall }) => {
+            r.max(half(val(vals, diameter, Kind::Length).ok()?)?).max(bore + val(vals, wall, Kind::Length).ok().filter(|w| w.is_finite())?)
+        }
+        _ => r,
     };
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let reach = st.bodies.iter().map(ModelBody::display_tol).fold(0.0, f64::max);
@@ -10267,7 +10292,7 @@ struct ModelChange {
     split_off: Option<Vec<String>>,
     /// The cell count of a Cell Grid large enough to take a while.
     slow_cut: Option<usize>,
-    past_hole: Option<String>,
+    past_hole: Option<HoleDepthNote>,
     /// A Delete Face's faces deleted beyond its pick.
     grown: Option<GrownFaces>,
     /// A Tab and Slot's joints and tool faces.
@@ -23937,6 +23962,8 @@ pub(crate) struct StartReport {
     /// Whether each spot's drill ends on the face it leaves, in spot order. A depth equal to
     /// the plate is a through hole (#34136). Filled when the tools are built, before the cut.
     exits: Vec<bool>,
+    /// The rear recess (#37693) of each spot that has one, in spot order. Filled with `exits`.
+    recesses: Vec<RearRecess>,
 }
 
 /// Whether a hole's spots that lie inside a body move back to its surface: not for the points
@@ -24179,7 +24206,7 @@ fn hole_mouth(vals: &BTreeMap<String, Value>, hole: &HoleKind) -> Result<Option<
 fn seat_mouth(vals: &BTreeMap<String, Value>, seat: &crate::HoleSeat) -> Result<f64> {
     match seat {
         crate::HoleSeat::Counterbore { cb_diameter, cb_depth, cb_angle } => counterbore_mouth(vals, cb_diameter, cb_depth, cb_angle.as_ref()),
-        crate::HoleSeat::Countersink { cs_diameter: w, .. } => val(vals, w, Kind::Length),
+        crate::HoleSeat::Countersink { cs_diameter: w, .. } | crate::HoleSeat::Recess { diameter: w, .. } => val(vals, w, Kind::Length),
     }
 }
 
@@ -24611,6 +24638,7 @@ pub(crate) fn hole_far_seat(vals: &BTreeMap<String, Value>, f: &Feature, far: Op
         crate::HoleSeat::Countersink { cs_diameter, cs_angle } => {
             crate::HoleSeat::Countersink { cs_diameter: grown(cs_diameter)?, cs_angle: cs_angle.clone() }
         }
+        recess @ crate::HoleSeat::Recess { .. } => recess.clone(),
     }))
 }
 
@@ -24819,6 +24847,7 @@ fn hole_feature_tools(
         let free = from_position.then_some(targets.as_slice());
         let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope, free, starts_inside, bore, &cut)?;
         report.exits.push(reach.exits);
+        report.recesses.extend(reach.far.as_ref().and_then(|far| far.recess));
         // A depth under the kernel's resolution cuts nothing, whatever the tools' run-on above the
         // face: judged on the hole itself (its radius), never on the size of the bodies about it.
         if depth.is_some() && reach.bottom.abs() <= shallow {
@@ -24956,6 +24985,10 @@ fn hole_axis_reads(f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState)
     }
     if let Some(seat) = far {
         wide = wide.max(mouth(seat_mouth(vals, seat).ok()?)?);
+        // What lies within a rear recess's wall of the hole's bottom decides whether it can be cut (#37693).
+        if let crate::HoleSeat::Recess { wall, .. } = seat {
+            wide = wide.max(width(diameter)? + 2.0 * val(vals, wall, Kind::Length).ok().filter(|w| w.is_finite())?);
+        }
     }
     Some(
         st.bodies
@@ -25201,6 +25234,19 @@ struct FarReach {
     top: f64,
     rise: f64,
     above: Vec<(Body, f64)>,
+    /// A blind hole's rear recess (#37693), cut from that face: how deep it is.
+    recess: Option<RearRecess>,
+}
+
+/// A blind hole's rear recess (#37693) as the part's thickness makes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RearRecess {
+    /// How deep it is, along the hole's axis.
+    depth: f64,
+    /// The material it leaves behind the hole's deepest point.
+    wall: f64,
+    /// Whether that point is the tip of a drill point, not a flat bottom.
+    pointed: bool,
 }
 
 impl HoleReach {
@@ -25220,7 +25266,7 @@ impl HoleReach {
             // A copy through a thicker or thinner wall has its far seat elsewhere.
             && match (&self.far, &other.far) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.above.is_empty() && b.above.is_empty() && a.exit == b.exit && a.top == b.top,
+                (Some(a), Some(b)) => a.above.is_empty() && b.above.is_empty() && a.exit == b.exit && a.top == b.top && a.recess == b.recess,
                 _ => false,
             }
     }
@@ -25257,6 +25303,7 @@ fn hole_reach(
         // A diameter of 1e-9 is positive: the floor is the limit to name (the tools are built on it).
         return Err(DocError::Invalid(format!("the hole diameter must be more than {} mm, not {} mm", show_mm(2e-6), 2.0 * r)));
     }
+    let drill = r;
     // The bore's radius, where it is cut wider than the drill (#28931): material within it is
     // the bore's to cut, so the run-on keeps clear of it there too.
     let r = bore.map_or(r, |rb| r.max(rb));
@@ -25335,8 +25382,15 @@ fn hole_reach(
         }
         None => bottom,
     };
+    let mut recess = None;
     let exit = match far {
         None => None,
+        Some(FarSeat { seat: crate::HoleSeat::Recess { diameter, wall }, cut }) => {
+            let bottom = HoleBottom { at: depth.is_some().then_some(-bottom), tip: drill_point(vals, hole, drill)?, radius: r };
+            let found = rear_recess(st, position, dir, bottom, [val(vals, diameter, Kind::Length)?, val(vals, wall, Kind::Length)?], cut)?;
+            recess = found.map(|(_, recess)| recess);
+            found.map(|(exit, _)| exit)
+        }
         // A depth that ends on the face the hole comes out of seats there; otherwise the seat goes
         // on the last face the hole comes out of within its reach.
         Some(_) if exits => Some(-bottom),
@@ -25347,7 +25401,7 @@ fn hole_reach(
             FarExit::NoMaterial => None,
             FarExit::Blind => {
                 return Err(DocError::Invalid(
-                    "a far-side seat needs a hole that comes out of the part: Through All, or a depth or To Object that ends on the far face".into(),
+                    "a far-side seat needs a hole that comes out of the part: Through All, or a depth or To Object that ends on the far face. A blind hole takes a far-side recess, which leaves a given thickness of material behind it".into(),
                 ));
             }
         },
@@ -25362,7 +25416,7 @@ fn hole_reach(
             let far_rise = entry_face_rise(st, &exit_at, &exit_plane, wide);
             let column = (size * 0.01).max(0.1) + far_rise;
             let (top, above) = hole_run_on_clearing(st, &exit_plane, wide, column, far_rise, cut);
-            Some(FarReach { exit, top, rise: far_rise, above })
+            Some(FarReach { exit, top, rise: far_rise, above, recess })
         }
         _ => None,
     };
@@ -25405,6 +25459,12 @@ enum FarExit {
 /// points. A body the hole leaves alone, such as one of another component further along, is not
 /// where it comes out.
 fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: &[String]) -> FarExit {
+    hole_exit(st, position, dir, [0.0, reach], cut, true)
+}
+
+/// [`hole_last_exit`] over the stretch of the axis from `from` to `reach`: the last face of it, or
+/// the first one (`last` false).
+fn hole_exit(st: &ModelState, position: &Vec3, dir: Vec3, [from, reach]: [f64; 2], cut: &[String], last: bool) -> FarExit {
     let size = hole_axis_size(st, position, dir);
     let eps = size * 1e-6;
     let cuts = |b: &&ModelBody| !b.body.is_mesh() && (cut.is_empty() || cut.contains(&b.name));
@@ -25420,7 +25480,7 @@ fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: 
             continue;
         }
         let Ok(hits) = b.body.face_hits_by_ray(origin, along) else { continue };
-        candidates.extend(hits.into_iter().map(|h| h.distance).filter(|t| *t > eps && *t <= reach));
+        candidates.extend(hits.into_iter().map(|h| h.distance).filter(|t| *t > eps && *t >= from && *t <= reach));
     }
     let classes = |t: f64| {
         let p = *position + dir * t;
@@ -25428,12 +25488,160 @@ fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: 
     };
     let inside = |t: f64| classes(t).is_ok_and(|c| c.contains(&kernel::PointClass::Inside));
     let outside = |t: f64| classes(t).is_ok_and(|c| c.iter().all(|c| *c == kernel::PointClass::Outside));
-    candidates.sort_by(|a, b| b.total_cmp(a));
+    candidates.sort_by(|a, b| if last { b.total_cmp(a) } else { a.total_cmp(b) });
     candidates.dedup();
     if let Some(t) = candidates.iter().copied().find(|t| inside(t - probe) && outside(t + probe)) {
         return FarExit::At(t);
     }
     if candidates.is_empty() && !inside(probe) { FarExit::NoMaterial } else { FarExit::Blind }
+}
+
+/// How far a hole's drill point reaches past its shoulder, for a drill of radius `r`: 0 for a flat
+/// bottom, and for an angle the hole is drilled flat at.
+fn drill_point(vals: &BTreeMap<String, Value>, hole: &HoleKind, r: f64) -> Result<f64> {
+    let angle = match hole {
+        HoleKind::Drilled { tip_angle } => Some(tip_angle),
+        HoleKind::Counterbore { tip_angle, .. } | HoleKind::Countersink { tip_angle, .. } => tip_angle.as_ref(),
+        HoleKind::Simple => None,
+    };
+    let half = angle.map(|a| val(vals, a, Kind::Angle)).transpose()?.map_or(0.0, |a| a / 2.0);
+    Ok(if half > 1e-3 && half < std::f64::consts::FRAC_PI_2 { r / half.det_tan() } else { 0.0 })
+}
+
+/// The bottom of a hole, as a rear recess (#37693) is measured from it.
+#[derive(Clone, Copy)]
+struct HoleBottom {
+    /// Where its shoulder lies along its axis from the entry point; `None` for a hole through all.
+    at: Option<f64>,
+    /// How far its drill point reaches past that, 0 for a flat bottom.
+    tip: f64,
+    radius: f64,
+}
+
+/// Where a blind hole's rear recess (#37693) goes, `diameter` wide and `wall` of material behind the
+/// hole's `bottom`: how far along `dir` from `position` it opens, on the first face the material of
+/// the bodies in `cut` ends at behind the hole, and how deep it is from there. The material is
+/// counted from the hole's deepest point, the tip of its drill point where it has one, so no place
+/// between the two bottoms is thinner than it says. `None` for a copy whose axis meets none of the
+/// material, which is a miss. Refused with the sizes when the hole breaks through, when nothing is
+/// left for the recess, and when the material about the bottom isn't there ([`solid_behind_hole`]).
+fn rear_recess(
+    st: &ModelState,
+    position: &Vec3,
+    dir: Vec3,
+    bottom: HoleBottom,
+    [diameter, wall]: [f64; 2],
+    cut: &[String],
+) -> Result<Option<(f64, RearRecess)>> {
+    let refused = |why: String| Err(DocError::Invalid(why));
+    let Some(floor) = bottom.at else {
+        return refused("a far-side recess needs a blind hole: Through All has no bottom to leave material behind. Give the hole a depth, or use a far-side counterbore".into());
+    };
+    if !(diameter > 2e-6 && diameter.is_finite()) {
+        return refused(format!("the recess diameter must be more than 0 mm, not {} mm", show_mm(diameter)));
+    }
+    if !(wall > 0.0 && wall.is_finite()) {
+        return refused(format!("the material left between the hole and its recess must be more than 0 mm thick, not {} mm", show_mm(wall)));
+    }
+    let in_cut = |b: &&ModelBody| cut.is_empty() || cut.contains(&b.name);
+    if let Some(mesh) = st.bodies.iter().filter(in_cut).find(|b| b.body.is_mesh() && may_hold(b, *position + dir * floor)) {
+        return refused(format!("a far-side recess can't be measured on `{}`: it is a mesh, which has no exact opposite face", mesh.name));
+    }
+    let exit = match hole_exit(st, position, dir, [floor - floor * HOLE_ROUNDING, f64::INFINITY], cut, false) {
+        FarExit::At(t) => t,
+        FarExit::NoMaterial | FarExit::Blind => match hole_last_exit(st, position, dir, floor, cut) {
+            FarExit::At(t) => t,
+            FarExit::NoMaterial => return Ok(None),
+            FarExit::Blind => return refused("a far-side recess needs a face opposite the hole, and none was found along its axis".into()),
+        },
+    };
+    let pointed = bottom.tip > 0.0;
+    let deepest = floor + bottom.tip;
+    let deep = format!("{} mm deep{}", show_mm(deepest), if pointed { " at the tip of its drill point" } else { "" });
+    if exit <= deepest + 1e-6 {
+        return refused(format!(
+            "the hole breaks through, so no material is left behind it for a far-side recess: it is {deep}, and the part ends {} mm along its axis. Make the hole shallower",
+            show_mm(exit)
+        ));
+    }
+    let depth = exit - deepest - wall;
+    if depth <= 1e-6 {
+        return refused(format!(
+            "there is no room for the far-side recess: the hole is {deep}, and with {} mm of material behind it reaches {} mm, but the part ends {} mm along its axis. Make the hole shallower or leave less material",
+            show_mm(wall),
+            show_mm(deepest + wall),
+            show_mm(exit)
+        ));
+    }
+    if !solid_behind_hole(st, *position + dir * floor, dir, bottom, wall, cut)? {
+        return refused(format!(
+            "less than {} mm of material would be left behind the hole, which is {deep}: the opposite face slants, curves or steps, or another cut lies, nearer to its bottom than that. Make the hole shallower or leave less material",
+            show_mm(wall)
+        ));
+    }
+    Ok(Some((exit, RearRecess { depth, wall, pointed })))
+}
+
+/// Whether all the material nearer than `wall` to a hole's bottom is there, behind its shoulder at
+/// `shoulder` and drilling along `dir`, in the bodies of `cut` (every body when empty). A side of the
+/// part or a slot that runs past the hole along its axis is no opposite face, however near: only the
+/// hole's own width must then be solid. Exact: the bodies are cut from that room.
+fn solid_behind_hole(st: &ModelState, shoulder: Vec3, dir: Vec3, bottom: HoleBottom, wall: f64, cut: &[String]) -> Result<bool> {
+    let HoleBottom { tip, radius, .. } = bottom;
+    let bodies = || st.bodies.iter().filter(|b| !b.body.is_mesh() && (cut.is_empty() || cut.contains(&b.name)));
+    let deep = tip + wall;
+    // Most holes have no other face about their bottom, which one distance tells.
+    let middle = shoulder + dir * (deep / 2.0);
+    let about = Vec2::new(radius + wall, deep / 2.0).length();
+    if bodies().filter(|b| may_hold(b, middle)).any(|b| {
+        matches!(b.body.classify_point(middle), Ok(kernel::PointClass::Inside))
+            && b.body.faces_within(middle, about).is_ok_and(|near| near.is_empty())
+    }) {
+        return Ok(true);
+    }
+    let up = -dir;
+    let axis = || DocError::Invalid("hole axis".into());
+    let plane = Plane::from_normal(shoulder, up).ok_or_else(axis)?;
+    let missing_of = |room: Vec<Body>| -> Result<Option<Body>> {
+        let mut left = room.into_iter().next();
+        for b in bodies() {
+            let Some(room) = left else { break };
+            left = kernel::boolean(&room, &b.body, BoolOp::Cut)?;
+        }
+        Ok(left)
+    };
+    let column = |r: f64| kernel::extrude(&plane, &[Region2 { outer: Loop2::circle_from(Vec2::ZERO, r, 0.4), holes: vec![] }], -deep, 0.0);
+    let Some(missing) = missing_of(column(radius + wall)?)? else { return Ok(true) };
+    // The column's far corner is farther away than the wall is thick: a slanted face may cross it.
+    let section = cad_geom::axis_geom::hole_bottom_surroundings(radius, tip, wall).ok_or_else(axis)?;
+    let turned = Plane::new(shoulder, up.any_perp(), up).ok_or_else(axis)?;
+    let near = kernel::revolve(&turned, &[Region2 { outer: section, holes: vec![] }], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?;
+    if missing_of(near)?.is_none() {
+        return Ok(true);
+    }
+    Ok(runs_past(&missing, &plane, deep) && missing_of(column(radius)?)?.is_none())
+}
+
+/// Whether every piece of `missing`, cut out of a column `deep` long down from `plane`, runs its whole
+/// length with straight sides along it.
+fn runs_past(missing: &Body, plane: &Plane, deep: f64) -> bool {
+    let n = plane.normal();
+    let slack = missing.tolerance().max(1e-9);
+    let ends_at = |face: usize, depth: f64| {
+        missing.planar_face(face).is_some_and(|p| {
+            let on = plane.origin - n * depth;
+            1.0 - p.normal().dot(n).abs() <= 1e-12 && (p.origin - on).dot(n).abs() <= slack
+        })
+    };
+    let faces = 0..missing.face_count();
+    let mut sides = std::collections::BTreeSet::new();
+    for top in faces.clone().filter(|f| ends_at(*f, 0.0)) {
+        if !kernel::walls_draft_to(missing, top).flatten().is_some_and(|lean| lean.abs() <= 1e-9) {
+            return false;
+        }
+        sides.extend(kernel::face_neighbours(missing, top));
+    }
+    faces.into_iter().all(|f| sides.contains(&f) || ends_at(f, 0.0) || ends_at(f, deep))
 }
 
 /// How far two lengths of a hole may differ, relative to their size, and still be the same length:
@@ -25706,14 +25914,19 @@ fn hole_tools_reaching(
             HoleKind::Simple | HoleKind::Drilled { .. } => 0.0,
         };
         let far_depth = match seat {
-            crate::HoleSeat::Counterbore { cb_depth, .. } => val(vals, cb_depth, Kind::Length)?,
+            crate::HoleSeat::Counterbore { cb_depth, .. } => Some(val(vals, cb_depth, Kind::Length)?),
             crate::HoleSeat::Countersink { cs_diameter, cs_angle } => {
-                cone(val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0)
+                Some(cone(val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0))
             }
+            // A rear recess (#37693) ends behind the hole's bottom, which its entry's seat never passes.
+            crate::HoleSeat::Recess { .. } => None,
         };
         // Seats that only touch (within a micrometre, the exit being found on the faces) leave no
         // bore either. A far seat that cuts nothing meets none.
-        if !far_tools.is_empty() && !(near + far_depth < fr.exit - 1e-3) {
+        if let Some(far_depth) = far_depth
+            && !far_tools.is_empty()
+            && !(near + far_depth < fr.exit - 1e-3)
+        {
             return Err(DocError::Invalid(format!(
                 "the hole's two seats meet: {} mm deep at its entry and {} mm at its far side, in a hole {} mm long; together they must be shorter than the hole",
                 show_mm(near),
@@ -25823,7 +26036,8 @@ fn leaning_counterbore(
 
 /// The tools of a far-side seat (#17908) at `exit_at`, where a hole of radius `r` drilling along
 /// `dir` comes out of the part, `fr.exit` from its entry: a counterbore or a countersink cut back
-/// into the material from that face, running on `fr.top` past it. Their faces are named
+/// into the material from that face, running on `fr.top` past it. A blind hole's recess (#37693)
+/// is cut as a straight counterbore, as deep as `fr.recess` says. Their faces are named
 /// `far_cbore` and `far_csink`, apart from the entry's seat.
 fn far_seat_tools(
     vals: &BTreeMap<String, Value>,
@@ -25834,7 +26048,27 @@ fn far_seat_tools(
     seat: &crate::HoleSeat,
     fr: &FarReach,
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
+    let straight = |rc: f64, dc: f64| -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
+        // The frame turned about: its normal out of the material at the far face.
+        let plane = Plane::from_normal(*exit_at, dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
+        let disc = Region2 { outer: Loop2::circle_from(Vec2::ZERO, rc, 1.9), holes: vec![] };
+        let tool = kernel::extrude(&plane, &[disc], -dc, fr.top)?.pop().ok_or_else(|| DocError::Invalid("hole tool".into()))?;
+        let axis = plane.normal();
+        let prism = more::PrimitivePrism::Cylinder {
+            base: *exit_at - axis * dc,
+            axis,
+            radius: rc,
+            height: dc + fr.top,
+            reach: dc + fr.top,
+            part: "far_cbore",
+        };
+        Ok(vec![(crate::lineage::part_tool(tool, "far_cbore"), Some(prism))])
+    };
     match seat {
+        crate::HoleSeat::Recess { diameter, .. } => {
+            let depth = fr.recess.map(|r| r.depth).ok_or_else(|| DocError::Invalid("the far-side recess has no depth".into()))?;
+            straight(val(vals, diameter, Kind::Length)? / 2.0, depth)
+        }
         crate::HoleSeat::Counterbore { cb_diameter, cb_depth, cb_angle } => {
             let (rc, dc) = (val(vals, cb_diameter, Kind::Length)? / 2.0, val(vals, cb_depth, Kind::Length)?);
             let lean = counterbore_angle(vals, cb_angle.as_ref())?;
@@ -25844,20 +26078,7 @@ fn far_seat_tools(
             if let Some(tool) = leaning_counterbore(exit_at, dir, [rc, dc, lean], [dc, fr.top], "far_cbore")? {
                 return Ok(vec![(tool, None)]);
             }
-            // The frame turned about: its normal out of the material at the far face.
-            let plane = Plane::from_normal(*exit_at, dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-            let disc = Region2 { outer: Loop2::circle_from(Vec2::ZERO, rc, 1.9), holes: vec![] };
-            let tool = kernel::extrude(&plane, &[disc], -dc, fr.top)?.pop().ok_or_else(|| DocError::Invalid("hole tool".into()))?;
-            let axis = plane.normal();
-            let prism = more::PrimitivePrism::Cylinder {
-                base: *exit_at - axis * dc,
-                axis,
-                radius: rc,
-                height: dc + fr.top,
-                reach: dc + fr.top,
-                part: "far_cbore",
-            };
-            Ok(vec![(crate::lineage::part_tool(tool, "far_cbore"), Some(prism))])
+            straight(rc, dc)
         }
         crate::HoleSeat::Countersink { cs_diameter, cs_angle } => {
             let (rc, half) = (val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0);
@@ -33678,6 +33899,30 @@ mod cut_left_tests {
         assert!(warning.contains("the cut removes no material; check where"), "{warning}");
         assert!(!warning.contains("from `A`"), "{warning}");
     }
+}
+
+/// What a Hole says of its depth when it is cut ([`ModelState::past_holes`]).
+#[derive(Clone, Debug, PartialEq)]
+enum HoleDepthNote {
+    /// It goes right through ([`hole_past_body_note`]).
+    PastBody(String),
+    /// How deep its rear recess is ([`rear_recess_note`]).
+    Recess(String),
+}
+
+/// What a hole with a rear recess (#37693) says of it, from the recess of each spot that has one:
+/// how deep it is, from the shallowest to the deepest where the spots differ, and what the material
+/// left behind the hole is measured from. `None` for a hole with no recess.
+fn rear_recess_note(recesses: &[RearRecess]) -> Option<String> {
+    let first = recesses.first()?;
+    let (least, most) = recesses.iter().fold((first.depth, first.depth), |(a, b), r| (a.min(r.depth), b.max(r.depth)));
+    let from = if first.pointed { "the tip of the drill point" } else { "the hole's flat bottom" };
+    let wall = show_mm(first.wall);
+    Some(if show_mm(least) == show_mm(most) {
+        format!("the recess is {} mm deep and leaves {wall} mm of material behind {from}", show_mm(least))
+    } else {
+        format!("the recesses are {} to {} mm deep and leave {wall} mm of material behind {from}", show_mm(least), show_mm(most))
+    })
 }
 
 /// What a blind hole says when its depth runs past the far side of the body it cuts: it is a
@@ -43164,6 +43409,7 @@ fn eval_feature_kind(
                 st.past_holes.remove(&f.id);
                 let past_body =
                     if missed == 0 && spotted && !*position_in_component { hole_past_body_note(doc, vals, st, f, &spots, dir) } else { None };
+                let depth_note = past_body.map(HoleDepthNote::PastBody).or_else(|| rear_recess_note(&report.recesses).map(HoleDepthNote::Recess));
                 let mesh = mesh_left_alone(st, f, &[], &tools);
                 apply_traced_slotted(doc, st, f, tools, Operation::Cut, &[], &[], cut_slots)?;
                 removed_nothing = cut_left_bodies_unchanged(&before, st);
@@ -43188,7 +43434,7 @@ fn eval_feature_kind(
                 let gone: Vec<&str> = targets.iter().map(String::as_str).filter(|n| st.body(n).is_none()).collect();
                 if !gone.is_empty() {
                     append_warning(warning, format!("the hole removes all of {}", gone.join(", ")));
-                } else if let Some(note) = past_body.filter(|_| !removed_nothing) {
+                } else if let Some(note) = depth_note.filter(|_| !removed_nothing) {
                     st.past_holes.insert(f.id, note);
                 }
             } else {

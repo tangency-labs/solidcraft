@@ -285,12 +285,27 @@ pub(crate) fn clearance_rows(host: &mut impl ToolBody, opts: &mut HoleOpts) -> b
     enter
 }
 
-/// Whether the Hole window offers a far-side seat (#17908): for a hole that comes out of the part
-/// (Through All, To Object), and for one that already has a seat, such as a hole whose depth ends
-/// on its far face, so an edit keeps that seat. The engine refuses a seat on a hole that doesn't
-/// come out.
-pub(crate) fn far_side_offered(opts: &HoleOpts, to_object: bool) -> bool {
-    opts.all || to_object || opts.far != 0
+/// The Far Side choices the Hole window offers, as indices into [`crate::dialogs::FAR_SEAT_LABELS`]:
+/// a counterbore or countersink (#17908) for a hole that comes out of the part (Through All), a
+/// recess (#37693) behind one of a set depth, and either for To Object, which may do both. The one
+/// a hole has is offered too, such as the seat of a hole whose depth ends on its far face, so an
+/// edit keeps it. The engine refuses one the hole can't have.
+pub(crate) fn far_side_choices(opts: &HoleOpts, to_object: bool) -> Vec<usize> {
+    let fits = |far: usize| match far {
+        0 => true,
+        3 => to_object || !opts.all,
+        _ => to_object || opts.all,
+    };
+    (0..crate::dialogs::FAR_SEAT_LABELS.len()).filter(|far| fits(*far) || *far == opts.far).collect()
+}
+
+/// The Far Side row: what the hole has on the side opposite the one it enters by.
+pub(crate) fn far_side_row(host: &mut impl ToolBody, opts: &mut HoleOpts, to_object: bool) {
+    let choices = far_side_choices(opts, to_object);
+    let labels: Vec<&str> = choices.iter().filter_map(|far| crate::dialogs::FAR_SEAT_LABELS.get(*far).copied()).collect();
+    let mut chosen = choices.iter().position(|far| *far == opts.far).unwrap_or(0);
+    render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut chosen, &labels)]);
+    opts.far = choices.get(chosen).copied().unwrap_or(0);
 }
 
 /// The sizes a hole of type `kind` takes, top to bottom: a depth unless it goes through all or
@@ -314,13 +329,12 @@ pub(crate) fn dims(kind: usize, opts: &HoleOpts, to_object: bool) -> Vec<Dim> {
     if opts.angled && !opts.all {
         v.push(Dim::TipAngle);
     }
-    // The far-side seat, where a hole that comes out of the part comes out (#17908).
-    if far_side_offered(opts, to_object) {
-        match opts.far {
-            1 => v.extend([Dim::FarDepth, Dim::FarDiameter]),
-            2 => v.extend([Dim::FarAngle, Dim::FarDiameter]),
-            _ => {}
-        }
+    // The far-side seat, where a hole that comes out of the part comes out (#17908), or the recess
+    // behind a blind one (#37693), whose depth is the material it leaves.
+    match opts.far {
+        1 | 3 => v.extend([Dim::FarDepth, Dim::FarDiameter]),
+        2 => v.extend([Dim::FarAngle, Dim::FarDiameter]),
+        _ => {}
     }
     v
 }
@@ -388,7 +402,7 @@ pub(crate) fn rim_diameter(
 
 /// The wall angle of the near and the far counterbore (#37694), empty for a straight wall, each
 /// with the diameter its mouth then has on the face. Returns whether Enter was accepted in one.
-pub(crate) fn wall_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Kind, to_object: bool) -> bool {
+pub(crate) fn wall_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Kind) -> bool {
     let Kind::Hole { kind, cb_diameter, cb_depth, opts, .. } = k else { return false };
     let doc = &app.session.doc;
     let eval = |e: &str, k| doc.eval(e, k).ok();
@@ -405,7 +419,7 @@ pub(crate) fn wall_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Kind, 
         let seat = recess_diameter(doc, opts, 1, cb_diameter, &eval);
         row(["cb_angle", "ui.hole_cb_angle", "cb_mouth", "ui.hole_cb_mouth"], &mut opts.cb_angle, seat, cb_depth);
     }
-    if far_side_offered(opts, to_object) && opts.far == 1 {
+    if opts.far == 1 {
         let seat = length_as_cut(doc, &opts.far_diameter).filter(|d| *d > 0.0);
         row(["far_cb_angle", "ui.hole_far_cb_angle", "far_cb_mouth", "ui.hole_far_cb_mouth"], &mut opts.far_cb_angle, seat, &opts.far_depth);
     }
@@ -508,11 +522,11 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
         Some(d) if kind == 2 && hc > 0.0 => (hc / d).clamp(0.1, 2.0) as f32,
         _ => 0.0,
     };
-    // A far seat is only sent for a hole that comes out of the part; drawn, the hole then runs
-    // through the block to it.
-    let far = if far_side_offered(opts, to_object) { opts.far } else { 0 };
+    // A hole with a far seat comes out of the part: drawn, it runs through the block to the seat. A
+    // rear recess (#37693) stays apart from its hole, and may be the narrower of the two.
+    let far = opts.far;
     let far_ratio = match (bore, len(opts.far_diameter.as_str())) {
-        (Some(d), Some(f)) => (d / f).clamp(0.3, 0.8) as f32,
+        (Some(d), Some(f)) => (d / f).clamp(0.3, if far == 3 { 2.0 } else { 0.8 }) as f32,
         _ => 0.55,
     };
     // A wall that leans out is drawn at least 10° off the axis, or a usual draft would not show.
@@ -528,7 +542,7 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
         far_ratio,
         far_half: angle(opts.far_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4) as f32,
         kind,
-        through: opts.all || far != 0,
+        through: opts.all || matches!(far, 1 | 2),
         to_object,
         angled: opts.angled,
         tapped: opts.tapped,
@@ -601,7 +615,7 @@ pub(crate) fn rows(
     }
     let far = opts.far;
     if dims.contains(&Dim::FarDepth) {
-        fields.push((Dim::FarDepth.label(far), &mut opts.far_depth));
+        fields.push((Dim::FarDepth.label(far), if far == 3 { &mut opts.far_wall } else { &mut opts.far_depth }));
     }
     if dims.contains(&Dim::FarAngle) {
         fields.push((Dim::FarAngle.label(far), &mut opts.far_angle));
@@ -716,6 +730,51 @@ mod tests {
         assert!(leaning[0].x > straight[0].x + 1.0 && leaning[0].y == straight[0].y, "{leaning:?}");
         assert!(leaning[5].x > straight[5].x + 1.0, "a small draft shows as well: {leaning:?}");
         assert_eq!(wall("90 deg", "-5 deg"), straight);
+    }
+
+    /// #37693: the section draws a blind hole and the recess behind it with material between them, the
+    /// recess open at the bottom of the block and as wide against the hole as their sizes say, and
+    /// lines the material left up with its field. A hole through all is drawn without one.
+    #[test]
+    fn a_rear_recess_is_drawn_apart_from_its_hole() {
+        let doc = solidcraft_engine::doc::Document::new("preview");
+        let eval = |e: &str, k: ValueKind| doc.eval(e, k).ok();
+        let drawn = |all: bool, angled: bool, across: &str| {
+            let app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+            let mut form = crate::dialogs::Dialog::for_command(&app, "solid.hole").unwrap().kind;
+            let Kind::Hole { diameter, opts, .. } = &mut form else { panic!("not a hole") };
+            *diameter = "4 mm".into();
+            (opts.all, opts.angled, opts.far, opts.far_diameter) = (all, angled, 3, across.into());
+            let section = section(&doc, &form, false, &eval).unwrap();
+            let pic = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 200.0));
+            let slots = [(Dim::Depth, 40.0), (Dim::FarDepth, 130.0), (Dim::FarDiameter, 158.0)]
+                .map(|(dim, y)| (dim, Rect::from_min_size(pos2(120.0, y - 10.0), vec2(80.0, 20.0)), false));
+            let mut output = crate::fonts::test_context().run_ui(egui::RawInput::default(), |ui| paint(ui.painter(), pic, &section, &slots));
+            output.textures_delta.clear();
+            let paths = |n: usize| {
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Path(p) if !p.closed && p.points.len() == n => Some(p.points.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // The hole's right wall, and the bottom of the block with the recess in it.
+            (paths(2).into_iter().find(|w| w[0].x == w[1].x && w[0].x > 40.0).expect("the wall"), paths(6).pop())
+        };
+        for angled in [false, true] {
+            let (wall, bottom) = drawn(false, angled, "8 mm");
+            let bottom = bottom.expect("a recess");
+            let (end, floor) = (wall[1].y, bottom[2].y);
+            assert!(end + 8.0 < floor && floor + 6.0 < bottom[0].y, "{end}, then {floor} in {}", bottom[0].y);
+            assert!((end..floor).contains(&130.0) || angled, "the material left is at its field: {end} to {floor}");
+            assert!(((bottom[3].x - 40.0) / (wall[0].x - 40.0) - 2.0).abs() < 1e-3, "twice as wide: {bottom:?}, {wall:?}");
+        }
+        let (wall, bottom) = drawn(false, false, "3 mm");
+        assert!(bottom.expect("a recess")[3].x < wall[0].x, "narrower than its hole");
+        assert_eq!(drawn(true, false, "8 mm").1, None);
     }
 
     #[test]

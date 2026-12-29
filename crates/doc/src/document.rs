@@ -2231,7 +2231,8 @@ pub enum FeatureKind {
         hardware: Option<Hardware>,
         /// A seat on the far side (#17908): a countersink or counterbore where the hole leaves
         /// the material for the last time along its axis. The hole must come out there: Through
-        /// All, or a depth or To Object that ends on the far face. None: no far seat.
+        /// All, or a depth or To Object that ends on the far face; a recess (#37693) needs one
+        /// that stays blind. None: no far seat.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         far: Option<HoleSeat>,
         /// The bolt a clearance hole was made for (#17948): the size, fit and screw head
@@ -6425,7 +6426,8 @@ pub enum HoleKind {
 }
 
 /// A seat on the far side of a hole (#17908), cut into the face the hole comes out of: the same
-/// shapes as a near-side counterbore or countersink, sized and measured from that face.
+/// shapes as a near-side counterbore or countersink, sized and measured from that face. A blind
+/// hole, which comes out nowhere, takes a [`HoleSeat::Recess`] there instead.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HoleSeat {
@@ -6445,6 +6447,17 @@ pub enum HoleSeat {
         cs_diameter: Expr,
         #[walk(angle = "Far countersink angle")]
         cs_angle: Expr,
+    },
+    /// A flat-bottomed round recess on the axis of a blind hole, cut from the opposite face
+    /// (#37693). It is as deep as leaves `wall` of material behind the hole, so it follows the
+    /// part's thickness.
+    Recess {
+        #[walk(length = "Recess diameter")]
+        diameter: Expr,
+        /// The material between the hole's deepest point (its flat bottom, or the tip of its drill
+        /// point) and the recess's floor.
+        #[walk(length = "Recess wall thickness")]
+        wall: Expr,
     },
 }
 

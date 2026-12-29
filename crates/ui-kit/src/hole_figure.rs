@@ -105,8 +105,11 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     let far_step = match s.far {
         1 => y_of(Dim::FarDepth).map_or(bottom - 16.0, |y| y - 9.0).min(bottom - 12.0),
         2 => bottom - ((far_r - bore_r) / s.far_half.tan().max(0.2)).clamp(6.0, 28.0),
+        // A recess behind a blind hole (#37693), the material left between them at its field.
+        3 => y_of(Dim::FarDepth).map_or(bottom - 14.0, |y| y + 5.0).min(bottom - 8.0),
         _ => bottom,
     };
+    let recess = s.far == 3 && !s.through;
     // Down: the top face, the counterbore's floor or the countersink's end, the bore's bottom.
     let top = y_of(Dim::TopDiameter).map_or(pic.top() + 14.0, |y| y + 14.0);
     let tip_h = if s.angled { (bore_r / s.tip_half.tan().max(0.2)).clamp(4.0, 16.0) } else { 0.0 };
@@ -135,7 +138,7 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
         if let Some(v) = y_of(Dim::TipAngle) {
             y = y.max(v - tip_h - 2.0);
         }
-        y.min(bottom - tip_h - 10.0).max(step + 8.0)
+        y.min(if recess { far_step - 12.0 } else { bottom - 10.0 } - tip_h).max(step + 8.0)
     };
     // The material, cut: hatched, with the hole's room cleared out of it.
     let block = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
@@ -151,7 +154,7 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     if s.through
         && let Some(last) = half.last_mut()
     {
-        last.1 = if s.far == 0 { bottom + 1.0 } else { far_step };
+        last.1 = if matches!(s.far, 1 | 2) { far_step } else { bottom + 1.0 };
     }
     match s.far {
         1 => half.extend([(far_r, far_step), (mouth(far_r, bottom - far_step, s.far_lean), bottom + 1.0)]),
@@ -161,6 +164,9 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     // Where the bore ends at the bottom: the block's face, or the far seat's floor or cone.
     let bore_end = if s.through { far_step } else { shoulder };
     let clear = t.dialog_body;
+    if recess {
+        p.rect_filled(Rect::from_min_max(pos2(cx - far_r, far_step), pos2(cx + far_r, bottom + 1.0)), 0.0, clear);
+    }
     for w in half.windows(2) {
         let &[(a, ya), (b, yb)] = w else { continue };
         if yb > ya {
@@ -203,7 +209,21 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
         p.line_segment([pos2(left, bottom), pos2(cx - exit, bottom)], edge);
         p.line_segment([pos2(cx + exit, bottom), pos2(right, bottom)], edge);
     } else {
-        p.line_segment([pos2(left, bottom), pos2(right, bottom)], edge);
+        if recess {
+            p.add(Shape::line(
+                vec![
+                    pos2(left, bottom),
+                    pos2(cx - far_r, bottom),
+                    pos2(cx - far_r, far_step),
+                    pos2(cx + far_r, far_step),
+                    pos2(cx + far_r, bottom),
+                    pos2(right, bottom),
+                ],
+                edge,
+            ));
+        } else {
+            p.line_segment([pos2(left, bottom), pos2(right, bottom)], edge);
+        }
         if s.angled {
             p.add(Shape::line(vec![pos2(cx - bore_r, shoulder), apex, pos2(cx + bore_r, shoulder)], edge));
         } else {
@@ -216,7 +236,8 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
         p.add(Shape::dashed_line(&[pos2(left - 2.0, y), pos2(right + 2.0, y)], Stroke::new(1.2, t.form_primary), 4.0, 3.0));
     }
     // The hole's axis.
-    p.add(Shape::dashed_line(&[pos2(cx, top - 6.0), pos2(cx, (shoulder + tip_h + 6.0).min(pic.bottom()))], Stroke::new(0.8, t.form_dim), 6.0, 3.0));
+    let axis_end = if recess { bottom } else { shoulder + tip_h };
+    p.add(Shape::dashed_line(&[pos2(cx, top - 6.0), pos2(cx, (axis_end + 6.0).min(pic.bottom()))], Stroke::new(0.8, t.form_dim), 6.0, 3.0));
 
     // Dimensions, each lined up with its field.
     let thin = |d: Dim| {
@@ -281,7 +302,17 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     }
     // The far seat's sizes (#17908), mirroring the near seat's: its depth right of the material,
     // its angle between the cone's sides, its diameter under the block.
-    if let Some(y) = y_of(Dim::FarDepth) {
+    if let Some(y) = y_of(Dim::FarDepth)
+        && recess
+    {
+        // The material left (#37693): from the hole's deepest point, its drill point's tip where it
+        // has one, to the recess's floor.
+        let deepest = shoulder + tip_h;
+        p.line_segment([pos2(if s.angled { cx } else { cx + bore_r }, deepest), pos2(x + 3.0, deepest)], thin(Dim::FarDepth));
+        p.line_segment([pos2(cx + far_r, far_step), pos2(x + 3.0, far_step)], thin(Dim::FarDepth));
+        dimension(p, pos2(x, deepest), pos2(x, far_step), ink(Dim::FarDepth));
+        leader(Dim::FarDepth, pos2(x, y.clamp(deepest, far_step.max(deepest))));
+    } else if let Some(y) = y_of(Dim::FarDepth) {
         p.line_segment([pos2(cx + far_r, far_step), pos2(x + 3.0, far_step)], thin(Dim::FarDepth));
         p.line_segment([pos2(right, bottom), pos2(x + 3.0, bottom)], thin(Dim::FarDepth));
         dimension(p, pos2(x, far_step), pos2(x, bottom), ink(Dim::FarDepth));

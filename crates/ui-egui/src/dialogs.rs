@@ -961,12 +961,14 @@ pub struct HoleOpts {
     /// Countersink: cylindrical access pocket depth above the cone; empty for none.
     pub head_clearance: String,
     /// The seat on the far side, where the hole comes out (#17908): an index into
-    /// [`FAR_SEAT_LABELS`] (none, counterbore, countersink). Sent with Through All or To Object.
+    /// [`FAR_SEAT_LABELS`] (none, counterbore, countersink, or a recess behind a blind hole, #37693).
     pub far: usize,
     /// The far seat's diameter.
     pub far_diameter: String,
     /// The far counterbore's depth.
     pub far_depth: String,
+    /// The material a rear recess leaves behind the hole (#37693).
+    pub far_wall: String,
     /// The far counterbore's wall angle, as `cb_angle`.
     pub far_cb_angle: String,
     /// The far countersink's angle.
@@ -976,8 +978,8 @@ pub struct HoleOpts {
     pub allowance: String,
 }
 
-/// The Hole window's choices for the seat on the far side (#17908).
-pub(crate) const FAR_SEAT_LABELS: [&str; 3] = ["None", "Counterbore", "Countersink"];
+/// The Hole window's choices for the seat on the far side (#17908) and the recess there (#37693).
+pub(crate) const FAR_SEAT_LABELS: [&str; 4] = ["None", "Counterbore", "Countersink", "ui.hole_far_recess"];
 
 impl Default for HoleOpts {
     fn default() -> Self {
@@ -1016,6 +1018,7 @@ impl Default for HoleOpts {
             far: 0,
             far_diameter: "10 mm".into(),
             far_depth: "3 mm".into(),
+            far_wall: "2 mm".into(),
             far_cb_angle: String::new(),
             far_angle: "90 deg".into(),
             allowance: String::new(),
@@ -10893,7 +10896,13 @@ fn hole_defaults(s: &Session) -> Kind {
         cs_diameter: length_default(s, "10"),
         cs_angle: "90 deg".into(),
         // The far seat's sizes in the design's units, as the near seat's (#17908).
-        opts: Box::new(HoleOpts { head: 1, far_diameter: length_default(s, "10"), far_depth: length_default(s, "3"), ..HoleOpts::default() }),
+        opts: Box::new(HoleOpts {
+            head: 1,
+            far_diameter: length_default(s, "10"),
+            far_depth: length_default(s, "3"),
+            far_wall: length_default(s, "2"),
+            ..HoleOpts::default()
+        }),
     }
 }
 
@@ -13861,22 +13870,18 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 } else if !opts.all {
                     params["depth"] = json!(depth);
                 }
-                // The seat where the hole comes out (#17908), for a hole that comes out or already has one.
-                if crate::dialogs_hole::far_side_offered(opts, to_object_on(&d.inputs)) {
-                    match opts.far {
-                        1 => {
-                            params["far"] =
-                                json!({"type": "counterbore", "cb_diameter": opts.far_diameter.trim(), "cb_depth": opts.far_depth.trim()});
-                            let lean = opts.far_cb_angle.trim();
-                            if !lean.is_empty() {
-                                params["far"]["cb_angle"] = json!(lean);
-                            }
+                // The seat where the hole comes out (#17908), or the recess behind a blind one (#37693).
+                match opts.far {
+                    1 => {
+                        params["far"] = json!({"type": "counterbore", "cb_diameter": opts.far_diameter.trim(), "cb_depth": opts.far_depth.trim()});
+                        let lean = opts.far_cb_angle.trim();
+                        if !lean.is_empty() {
+                            params["far"]["cb_angle"] = json!(lean);
                         }
-                        2 => {
-                            params["far"] = json!({"type": "countersink", "cs_diameter": opts.far_diameter.trim(), "cs_angle": opts.far_angle.trim()})
-                        }
-                        _ => {}
                     }
+                    2 => params["far"] = json!({"type": "countersink", "cs_diameter": opts.far_diameter.trim(), "cs_angle": opts.far_angle.trim()}),
+                    3 => params["far"] = json!({"type": "recess", "diameter": opts.far_diameter.trim(), "wall": opts.far_wall.trim()}),
+                    _ => {}
                 }
                 if ty == "drilled" || (opts.angled && !opts.all) {
                     params["tip_angle"] = json!(opts.tip_angle);
@@ -16770,6 +16775,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         opts.far_diameter = a.to_string();
                         opts.far_angle = b.to_string();
                     }
+                    Some(solidcraft_engine::doc::HoleSeat::Recess { diameter: a, wall }) => {
+                        opts.far = 3;
+                        opts.far_diameter = a.to_string();
+                        opts.far_wall = wall.to_string();
+                    }
                     None => {}
                 }
                 opts.all = depth.is_none();
@@ -19412,13 +19422,13 @@ mod refused_ok_tests {
         }
     }
 
-    /// #17908: the Far Side row shows for a hole that comes out of the part, sends its seat, and
-    /// an edited hole opens with the seat it has.
+    /// #17908: the Far Side row sends the seat of a hole that comes out of the part, and an edited
+    /// hole opens with the seat it has.
     #[test]
     fn far_side_seat_row_sends_its_seat_and_edits_keep_it() {
         let mut h = hole_dialog();
         h.frames(2);
-        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_none(), "a blind hole has no far side");
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("far").is_none(), "None by default");
         if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
             opts.all = true;
             opts.far = 2;
@@ -19432,7 +19442,7 @@ mod refused_ok_tests {
         let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         assert_eq!(commands[0].1["far"], json!({"type": "countersink", "cs_diameter": "12 mm", "cs_angle": "90 deg"}));
         // Distance: a seat already chosen is kept and sent (the engine refuses it on a hole that
-        // doesn't come out); with none chosen, the row goes and nothing is sent.
+        // doesn't come out); with none chosen, nothing is sent.
         if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
             opts.all = false;
         }
@@ -19441,7 +19451,6 @@ mod refused_ok_tests {
             opts.far = 0;
         }
         h.frames(2);
-        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_none(), "a blind hole without a seat has no Far Side row");
         assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("far").is_none());
 
         let mut h = Harness::new();
@@ -19467,6 +19476,81 @@ mod refused_ok_tests {
         h.frames(2);
         assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_some(), "a fixed-depth hole with a far seat shows it");
         assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["far"], far);
+    }
+
+    /// #37693: a blind hole's Far Side offers None and Recess, a hole through the part None and its
+    /// two seats, and To Object all of them; what the hole has is offered as well. The recess's two
+    /// fields show with it only, and the window stays as wide as it was. It says how deep the recess
+    /// comes out and what its wall counts from: in the 20 mm block an 8 mm deep ⌀4 hole with a flat
+    /// bottom leaves 20 − 8 − 3 = 9, and one with a 118° drill point 2 / tan 59° = 1.201721 less. A
+    /// refusal shows its reason, and Edit Feature opens with the recess and sends it again.
+    #[test]
+    fn a_blind_holes_far_side_is_a_recess_that_says_how_deep_it_is() {
+        let fields = || {
+            ["ui.hole_recess_wall", "ui.hole_recess_diameter", "ui.hole_far_cb_depth", "ui.hole_far_cb_diameter"]
+                .map(|id| crate::scenario::rect_of(&format!("dialog:widget:{id}")).is_some())
+        };
+        let sent = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+        let set = |h: &mut Harness, change: &dyn Fn(&mut HoleOpts)| {
+            if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+                change(opts);
+            }
+            h.frames(2);
+        };
+        let choices =
+            |all: bool, to_object: bool, far: usize| crate::dialogs_hole::far_side_choices(&HoleOpts { all, far, ..HoleOpts::default() }, to_object);
+        assert_eq!((choices(false, false, 0), choices(true, false, 0), choices(false, true, 0)), (vec![0, 3], vec![0, 1, 2], vec![0, 1, 2, 3]));
+        assert_eq!((choices(false, false, 1), choices(true, false, 3)), (vec![0, 1, 3], vec![0, 1, 2, 3]), "the one it has");
+
+        let mut h = hole_dialog();
+        if let Kind::Hole { diameter, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *diameter = "4 mm".into();
+        }
+        set_depth(&mut h, "8 mm");
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_some());
+        assert_eq!(fields(), [false; 4], "no new field until a recess is chosen");
+        assert!(sent(&h).get("far").is_none());
+        let width = crate::scenario::rect_of("dialog:window").unwrap().width();
+        set(&mut h, &|opts| {
+            opts.angled = false;
+            (opts.far, opts.far_diameter) = (3, "7 mm".into());
+        });
+        assert_eq!(fields(), [true, true, false, false]);
+        assert_eq!(crate::scenario::rect_of("dialog:window").unwrap().width(), width);
+        steps(&mut h, &[json!({"click": {"handle": "dialog:ui.hole_recess_wall"}}), json!({"key": "A", "cmd": true}), json!({"text": "3 mm"})]);
+        h.frames(2);
+        let far = json!({"type": "recess", "diameter": "7 mm", "wall": "3 mm"});
+        assert_eq!(sent(&h)["far"], far, "typed in the field");
+        assert_eq!(shown(&mut h), None);
+        assert!(paints(&mut h, "the recess is 9 mm deep and leaves 3 mm of material behind the hole's flat bottom"));
+        set(&mut h, &|opts| opts.angled = true);
+        assert_eq!(shown(&mut h), None);
+        assert!(paints(&mut h, "the recess is 7.798279 mm deep and leaves 3 mm of material behind the tip of the drill point"));
+        set_depth(&mut h, "18 mm");
+        h.frames(2);
+        let why = shown(&mut h).unwrap_or_default();
+        assert!(why.contains("no room for the far-side recess") && why.contains("ends 20 mm"), "{why}");
+        assert!(!paints(&mut h, "the recess is"));
+
+        set_depth(&mut h, "8 mm");
+        h.frames(2);
+        assert_eq!(shown(&mut h), None);
+        steps(&mut h, &[json!({"key": "Enter"})]);
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let id = h.app.session.doc.features.last().unwrap().id;
+        assert_eq!(h.app.session.model.result(id).and_then(|r| r.warning.clone()), None, "nothing is wrong with it");
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert_eq!(fields(), [true, true, false, false]);
+        assert_eq!(sent(&h)["params"]["far"], far);
+        assert_eq!(shown(&mut h), None);
+        assert!(paints(&mut h, "the recess is 7.798279 mm deep"));
+        set(&mut h, &|opts| opts.far = 0);
+        for (cmd, p) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+            h.app.run(&cmd, p).unwrap();
+        }
+        assert!(matches!(h.app.session.doc.feature(id).unwrap().kind, FeatureKind::Hole { far: None, .. }));
     }
 
     /// #36051: the Allowance row, a row like Bridge's, sends what is typed in it as `allowance`

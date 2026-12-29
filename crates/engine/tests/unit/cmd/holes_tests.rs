@@ -871,6 +871,46 @@ fn leaning_counterbores_at_both_ends_and_their_copies_are_one_group() {
     assert_eq!(r["groups"][0]["quantity"], 3, "{r}");
 }
 
+/// #37693: a blind hole and the recess behind it are two blind holes in the list, each entered from
+/// its own side and with its own diameter and depth, as the two holes drilled from both sides are.
+/// The copies of a pattern are counted with them.
+#[test]
+fn a_blind_hole_and_its_rear_recess_are_reported_from_their_own_sides() {
+    let far = json!({"type": "recess", "diameter": 8, "wall": 2});
+    let list = |recessed: bool| {
+        let mut s = crate::session();
+        plate(&mut s);
+        let mut p = json!({"position": [15, 20, 10], "diameter": 4, "depth": 5, "name": "Blind"});
+        if recessed {
+            p["far"] = far.clone();
+        }
+        run(&mut s, "solid.hole", p);
+        if !recessed {
+            run(&mut s, "solid.hole", json!({"position": [15, 20, 0], "direction": [0, 0, 1], "diameter": 8, "depth": 3, "name": "Rear"}));
+        }
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": if recessed { json!(["Blind"]) } else { json!(["Blind", "Rear"]) }, "dir1": [1, 0, 0], "count1": 2, "spacing1": 25}),
+        );
+        run(&mut s, "inspect.holes", json!({}))
+    };
+    let (own, drilled) = (list(true), list(false));
+    assert_eq!(holes(&own).len(), 4, "{own}");
+    for (z, diameter, depth) in [(10.0, 4.0, 5.0), (0.0, 8.0, 3.0)] {
+        let of = |r: &Value| holes(r).into_iter().filter(|h| close(&h["center"][2], z)).collect::<Vec<_>>();
+        let (own, drilled) = (of(&own), of(&drilled));
+        assert_eq!((own.len(), drilled.len()), (2, 2), "{own:?}");
+        for h in &own {
+            assert!(close(&h["diameter"], diameter) && close(&h["depth"], depth) && h["through"] == false, "{h}");
+            assert!(h.get("counterbore").is_none() && h.get("stages").is_none(), "{h}");
+        }
+    }
+    let quantities = |r: &Value| r["groups"].as_array().unwrap().iter().map(|g| g["quantity"].clone()).collect::<Vec<_>>();
+    assert_eq!(quantities(&own), [json!(2), json!(2)], "{own}");
+    assert_eq!(quantities(&own), quantities(&drilled));
+}
+
 /// A countersink with head clearance: the pocket over it reads as a counterbore as wide as the
 /// countersink's rim, and the countersink is found at the pocket's floor, not lost.
 #[test]

@@ -1,14 +1,15 @@
 //! An axis (a line through a point along a direction) and what is seen about it: whether a
 //! direction is square to it, the way it runs in a plane, how far a run of points turns round it
 //! and reaches along it, whether a direction at a point points to it, how wide a cone about it is
-//! within a box, and the section of a round pocket whose wall leans out from it.
+//! within a box, the section of a round pocket whose wall leans out from it, and that of the material
+//! about the bottom of a drilled hole.
 //!
 //! Each function writes its formula out operation for operation, so a caller that had the same
 //! formula inline gets the same bits.
 
 use std::f64::consts::{PI, TAU};
 
-use cad_values::{Plane, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
 
 use crate::det::DetMath;
 use crate::vec_geom::{Vec2Geom, Vec3Geom, span_along};
@@ -167,6 +168,47 @@ pub fn leaning_pocket_section(
         section.push(Vec2::new(mouth, top));
     }
     Some(section)
+}
+
+/// Half the section, as a closed loop (distance from the axis, height), of everything nearer than
+/// `wall` to the bottom of a round hole and no higher than its shoulder. The hole is `radius` in
+/// radius down to its shoulder, at height 0, and ends there in a flat floor (`tip` 0) or in a drill
+/// point `tip` further down. The sides, in order: out along the shoulder from the hole's rim, round
+/// the rim, along the bottom `wall` away from it, round the drill point's tip, up the axis to the
+/// bottom, and back along it to the rim.
+///
+/// `None` for a `radius` or `wall` that is not above 0, a `tip` below 0, or a size that is not
+/// finite.
+#[must_use]
+pub fn hole_bottom_surroundings(radius: f64, tip: f64, wall: f64) -> Option<Loop2> {
+    if !(radius > 0.0 && wall > 0.0 && tip >= 0.0)
+        || ![radius, wall, tip].iter().all(|x| x.is_finite())
+    {
+        return None;
+    }
+    // How far the bottom's normal, straight down from a flat floor, is turned from level.
+    let down = radius.det_atan2(tip);
+    let slant = (radius * radius + tip * tip).sqrt();
+    let out = Vec2::new(tip / slant * wall, -radius / slant * wall);
+    let (rim, end) = (Vec2::new(radius, 0.0), Vec2::new(0.0, -tip));
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let round = |center: Vec2, start: f64, sweep: f64| Seg2::Arc {
+        center,
+        radius: wall,
+        start,
+        sweep,
+    };
+    let mut segs = vec![
+        line(rim, Vec2::new(radius + wall, 0.0)),
+        round(rim, 0.0, -down),
+        line(rim + out, end + out),
+    ];
+    if tip > 0.0 {
+        segs.push(round(end, -down, down - PI / 2.0));
+    }
+    segs.push(line(Vec2::new(0.0, -tip - wall), end));
+    segs.push(line(end, rim));
+    Some(Loop2 { segs })
 }
 
 #[cfg(test)]
@@ -349,6 +391,52 @@ mod tests {
             Some((Vec3::new(5.0, 5.0, -7.0), Vec3::new(5.0, 5.0, 13.0)))
         );
         assert_eq!(segment_past_box(on_axis, Vec3::ZERO, Vec3::ZERO, max), None);
+    }
+
+    /// Under a flat floor of radius 3 the material nearer than 2 reaches 2 down and 2 out, its
+    /// corner a quarter round about the rim. Under a drill point 4 long on radius 3 (a 3-4-5
+    /// triangle) the bottom's normal is (4, -3) / 5, so the side runs from the rim (3, 0) and the
+    /// tip (0, -4), each moved by (1.6, -1.2), and ends 2 below the tip. Each side starts where
+    /// the one before it ends.
+    #[test]
+    fn what_is_near_a_holes_bottom_follows_its_floor_and_its_drill_point() {
+        let near = |a: Vec2, x: f64, y: f64| (a.x - x).abs() < 1e-12 && (a.y - y).abs() < 1e-12;
+        let ends = |s: &Seg2| match *s {
+            Seg2::Line { a, b } => (a, b),
+            Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => {
+                let at = |t: f64| center + Vec2::new(t.det_cos(), t.det_sin()) * radius;
+                (at(start), at(start + sweep))
+            }
+            _ => panic!("a line or an arc"),
+        };
+        for (tip, corner, foot, count) in [
+            (0.0, (3.0, -2.0), (0.0, -2.0), 5),
+            (4.0, (4.6, -1.2), (1.6, -5.2), 6),
+        ] {
+            let section = hole_bottom_surroundings(3.0, tip, 2.0).unwrap();
+            assert_eq!(section.segs.len(), count);
+            for (i, s) in section.segs.iter().enumerate() {
+                let next = ends(&section.segs[(i + 1) % count]).0;
+                assert!(near(ends(s).1, next.x, next.y), "side {i} of {section:?}");
+            }
+            let (a, b) = ends(&section.segs[2]);
+            assert!(near(a, corner.0, corner.1) && near(b, foot.0, foot.1));
+            assert!(near(ends(&section.segs[count - 2]).0, 0.0, -tip - 2.0));
+        }
+        for (r, tip, wall) in [
+            (0.0, 0.0, 2.0),
+            (3.0, -1.0, 2.0),
+            (3.0, 0.0, 0.0),
+            (3.0, f64::NAN, 2.0),
+            (f64::INFINITY, 0.0, 2.0),
+        ] {
+            assert!(hole_bottom_surroundings(r, tip, wall).is_none());
+        }
     }
 
     /// A pocket 4 deep and 4 in radius at its floor whose wall leans out 45° is 8 at its mouth.

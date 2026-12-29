@@ -151,6 +151,7 @@ fn every_key_drills_and_replies_with_feature_result() {
         json!({"position": [20, 30, 20], "diameter": 4, "type": "counterbore", "cb_diameter": 7, "cb_depth": 2, "cb_angle": "2 deg",
                "far": {"type": "counterbore", "cb_diameter": 7, "cb_depth": 2, "cb_angle": 3}}),
         json!({"position": [40, 30, 20], "diameter": 4, "far": {"type": "countersink", "cs_diameter": 7, "cs_angle": "90 deg"}}),
+        json!({"position": [40, 10, 20], "diameter": 4, "depth": 8, "far": {"type": "recess", "diameter": "7 mm", "wall": 3}}),
         json!({"position": [15, 25, 20], "thread": "M6", "series": "iso_metric_coarse", "hand": "left", "thread_class": "6H",
                "thread_depth": 5, "depth": 8}),
         json!({"position": [45, 20, 20], "thread": "M10", "modeled": true, "ease_out": "short", "depth": 15, "thread_depth": 10}),

@@ -406,7 +406,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "tip_angle?; ",
             "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), cb_angle?: angle (counterbore: how far its wall leans out from the hole's axis, 0 to 89 deg, default 0: `cb_diameter` is then the seat's at the floor, which stays flat, and the mouth is 2 * cb_depth * tan(cb_angle) wider), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
             "cs_diameter?, cs_angle?, head_clearance?: length (countersink: cylindrical access pocket above the cone, from where the hole starts; e.g. 1 mm); ",
-            "far?: {type: counterbore, cb_diameter, cb_depth, cb_angle?} | {type: countersink, cs_diameter, cs_angle? (default 90°)} | \"same\" (the type's own counterbore or countersink) (a seat on the far side, cut into the face where the hole comes out of the part for the last time along its axis; needs Through All, or a depth or `to` that ends on that face); ",
+            "far?: {type: counterbore, cb_diameter, cb_depth, cb_angle?} | {type: countersink, cs_diameter, cs_angle? (default 90°)} | \"same\" (the type's own counterbore or countersink) (a seat on the far side, cut into the face where the hole comes out of the part for the last time along its axis; needs Through All, or a depth or `to` that ends on that face) | {type: recess, diameter, wall} (for a blind hole: a flat-bottomed recess on its axis, `diameter` wide, cut from the opposite face as deep as leaves `wall` of material behind the hole's deepest point, its flat bottom or the tip of its drill point, so it follows the part's thickness; refused when the hole breaks through, no room is left for it, or the opposite face comes nearer than `wall`); ",
             "thread?: the tapped thread's designation as the thread service reads it, of any of its series: \"M6\", \"M7x0.9\", \"1/4-20 UNC\", \"1/4-32 UNEF\", \"1/4-20 BSW\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\", \"1/4-18 NPT\", \"Pg 9\", \"Tr20x4\", \"1/2-10 ACME\", or a custom thread off the standards' lists, \"Custom <d>x<P>x<angle>\" for a V (20 to 90 degrees) or \"Custom <symbol><d>x<P>\" for Tr, Acme, S, Butt or Square, in mm (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\"), drilled to its basic minor diameter (cosmetic unless modeled; a designation without a class suffix: the class is `thread_class`); ",
             "series?: the series the thread is of, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, camera_filter, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Custom\"); with it the designation must name a thread of that series; needs thread; ",
             "hand?: right|left (the tapped thread's hand; default right; needs thread); ",
@@ -10181,8 +10181,8 @@ fn hole_body(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
 
 /// A hole's seat on its far side, where it comes out of the part (#17908): `far` as
 /// `{type: counterbore, cb_diameter, cb_depth, cb_angle?}` or `{type: countersink, cs_diameter, cs_angle?}`
-/// (90° unless given), or `"same"` for the entry's own counterbore or countersink. None: no far
-/// seat.
+/// (90° unless given), or `"same"` for the entry's own counterbore or countersink; behind a blind
+/// hole a recess (#37693), `{type: recess, diameter, wall}`. None: no far seat.
 fn hole_far_seat(s: &Session, cmd: &str, p: &Value, near: &solidcraft_doc::HoleKind) -> Result<Option<solidcraft_doc::HoleSeat>> {
     use solidcraft_doc::{HoleKind, HoleSeat};
     let seat = match p.get("far") {
@@ -10209,9 +10209,10 @@ fn hole_far_seat(s: &Session, cmd: &str, p: &Value, near: &solidcraft_doc::HoleK
                     Some(_) => req_expr(cmd, f, "cs_angle")?,
                 },
             },
-            _ => return Err(bad(cmd, "`far.type` must be counterbore or countersink")),
+            Some("recess") => HoleSeat::Recess { diameter: req_expr(cmd, f, "diameter")?, wall: req_expr(cmd, f, "wall")? },
+            _ => return Err(bad(cmd, "`far.type` must be counterbore, countersink or recess")),
         },
-        Some(_) => return Err(bad(cmd, "`far` must be \"same\" or {type: counterbore|countersink, …}")),
+        Some(_) => return Err(bad(cmd, "`far` must be \"same\" or {type: counterbore|countersink|recess, …}")),
     };
     match &seat {
         HoleSeat::Counterbore { cb_diameter, cb_depth, cb_angle } => {
@@ -10224,6 +10225,10 @@ fn hole_far_seat(s: &Session, cmd: &str, p: &Value, near: &solidcraft_doc::HoleK
         HoleSeat::Countersink { cs_diameter, cs_angle } => {
             check_expr(s, cs_diameter, Kind::Length, cmd, "far.cs_diameter")?;
             check_expr(s, cs_angle, Kind::Angle, cmd, "far.cs_angle")?;
+        }
+        HoleSeat::Recess { diameter, wall } => {
+            check_expr(s, diameter, Kind::Length, cmd, "far.diameter")?;
+            check_expr(s, wall, Kind::Length, cmd, "far.wall")?;
         }
     }
     Ok(Some(seat))

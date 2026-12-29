@@ -10,7 +10,8 @@ pub enum HoleDimension {
     Diameter,
     TipAngle,
     /// The far-side seat's sizes (#17908), at the bottom: its depth or angle, then its diameter
-    /// across the face the hole comes out of.
+    /// across the face the hole comes out of. A rear recess (#37693) has the material left between
+    /// it and the hole in place of the depth.
     FarDepth,
     FarAngle,
     FarDiameter,
@@ -22,6 +23,8 @@ impl HoleDimension {
     pub fn label(self, kind: usize) -> &'static str {
         match self {
             HoleDimension::FarDiameter if kind == 2 => "ui.hole_far_cs_diameter",
+            HoleDimension::FarDiameter if kind == 3 => "ui.hole_recess_diameter",
+            HoleDimension::FarDepth if kind == 3 => "ui.hole_recess_wall",
             HoleDimension::FarDiameter => "ui.hole_far_cb_diameter",
             HoleDimension::FarDepth => "ui.hole_far_cb_depth",
             HoleDimension::FarAngle => "ui.hole_far_cs_angle",
@@ -60,7 +63,8 @@ pub struct HoleSection {
     /// Half the countersink's and the tip's angles (radians).
     pub cs_half: f32,
     pub tip_half: f32,
-    /// The far-side seat (#17908): 0 none, 1 counterbore, 2 countersink; the bore's diameter over
+    /// The far-side seat (#17908): 0 none, 1 counterbore, 2 countersink, 3 a recess behind a blind
+    /// hole (#37693), drawn when the hole isn't `through`; the bore's diameter over
     /// the seat's, and half the far countersink's angle (radians).
     pub far: usize,
     pub far_ratio: f32,

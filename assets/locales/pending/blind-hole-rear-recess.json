@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.hole_far_recess": "Recess",
+    "ui.hole_recess_diameter": "Recess ⌀",
+    "ui.hole_recess_wall": "Material left"
+  },
+  "ar": {
+    "ui.hole_far_recess": "تجويف",
+    "ui.hole_recess_diameter": "قطر التجويف ⌀",
+    "ui.hole_recess_wall": "المادة المتبقية"
+  },
+  "de": {
+    "ui.hole_far_recess": "Vertiefung",
+    "ui.hole_recess_diameter": "Vertiefung ⌀",
+    "ui.hole_recess_wall": "Verbleibendes Material"
+  },
+  "he": {
+    "ui.hole_far_recess": "שקע",
+    "ui.hole_recess_diameter": "⌀ שקע",
+    "ui.hole_recess_wall": "חומר שנותר"
+  },
+  "ja": {
+    "ui.hole_far_recess": "くぼみ",
+    "ui.hole_recess_diameter": "くぼみ ⌀",
+    "ui.hole_recess_wall": "残す肉厚"
+  },
+  "ko": {
+    "ui.hole_far_recess": "오목부",
+    "ui.hole_recess_diameter": "오목부 ⌀",
+    "ui.hole_recess_wall": "남는 두께"
+  },
+  "vi": {
+    "ui.hole_far_recess": "Hốc lõm",
+    "ui.hole_recess_diameter": "⌀ hốc lõm",
+    "ui.hole_recess_wall": "Vật liệu còn lại"
+  },
+  "zh": {
+    "ui.hole_far_recess": "凹槽",
+    "ui.hole_recess_diameter": "凹槽 ⌀",
+    "ui.hole_recess_wall": "保留厚度"
+  }
+}

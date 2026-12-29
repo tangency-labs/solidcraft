@@ -18,7 +18,7 @@
     "ui.hole_far_cb_diameter": "Zylindersenkung ⌀, Austrittsseite",
     "ui.hole_far_cs_angle": "Winkel der Kegelsenkung, Austrittsseite",
     "ui.hole_far_cs_diameter": "Senkung ⌀, Austrittsseite",
-    "ui.hole_far_side": "Austrittsseite"
+    "ui.hole_far_side": "Gegenseite"
   },
   "he": {
     "ui.hole_far_cb_depth": "עומק שקע גלילי בצד הרחוק",
