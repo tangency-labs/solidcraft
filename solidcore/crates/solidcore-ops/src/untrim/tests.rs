@@ -64,6 +64,183 @@ fn a_sheets_outer_boundary_goes_back() {
     assert_eq!(gone.counts().unwrap(), [1, 4, 4]);
 }
 
+/// Two slots from the bottom of a vertical sheet. Reproduce the offset's independent
+/// rounding of the U minimum: the trim starts one spacing of the width below zero,
+/// while the underlying plane starts at zero.
+#[test]
+fn two_notches_with_a_rounded_outer_trim() {
+    use crate::trim::{trim_sheet_by_solid, SolidKeep};
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::math::{Vec2, Vec3};
+    use solidcore::surface::plane::Plane;
+    use solidcore::topology::brep::sheet::sheet_on;
+
+    rig_fixes();
+    for width in [8100.0_f64, 9000.0, 9900.0] {
+        let scale = width / 9000.0;
+        let mut k = Kernel::default();
+        let bounds = |u| Extent2d::from_bounds(u, 400.0 * scale, width, 2400.0 * scale);
+        let plane = Plane::new(
+            Point3::new(0.0, 3000.0 * scale, 0.0),
+            Vec3::X,
+            Vec3::Z,
+            Vec2::new(1.0, 1.0),
+            &bounds(width - width.next_up()),
+        );
+        let mut wall = Body::new(sheet_on(&mut k, Surface::from(plane), 1e-5).unwrap().0);
+        for x in [2800.0, 5800.0] {
+            let tool = make_box(
+                [x * scale, 0.0, 0.0],
+                [400.0 * scale, width, 1800.0 * scale],
+            )
+            .unwrap();
+            wall = trim_sheet_by_solid(&wall, &tool, SolidKeep::Side([0.0; 3])).unwrap();
+        }
+        let order = wall.own_order();
+        let face = *order.faces.first().unwrap();
+        let set_min = |u| {
+            let mut b = wall.lock();
+            let f = b.face_mut(face).unwrap();
+            f.uv_domain = bounds(u);
+            let surface = f.surface.as_mut().unwrap();
+            surface.adjust_step_uv_domain(&k, &f.uv_domain).unwrap();
+        };
+        set_min(0.0);
+        one_face("notched", &wall, 16_880_000.0 * scale * scale);
+        for in_place in [true, false] {
+            let whole = untrim_face(&wall, &order, 0, Holes::All, Outer::Span, in_place).unwrap();
+            one_face("restored", &whole, 18_000_000.0 * scale * scale);
+            assert_eq!(whole.counts().unwrap(), [1, 4, 4]);
+        }
+        // A trim a millimetre outside the plane is genuinely invalid.
+        set_min(1.0);
+        for in_place in [true, false] {
+            assert_outside_surface(&wall, &order, in_place);
+        }
+    }
+}
+
+/// Ops maps topology failures to a shared status. Check the kernel's exact
+/// refusal retained by the session as well.
+fn assert_outside_surface(wall: &Body, order: &Order, in_place: bool) {
+    use solidcore::error::topology::TopologyFailure;
+
+    let error = untrim_face(wall, order, 0, Holes::All, Outer::Span, in_place).unwrap_err();
+    assert!(error.is_generic_kernel_failure());
+    let expected = solidcore::SolidError::topology(
+        "topology::brep::p8",
+        TopologyFailure::UvDomainOutsideSurface,
+    );
+    assert_eq!(
+        crate::session::take_failure_detail(),
+        Some(expected.to_string())
+    );
+}
+
+/// Reproject a turned wall from its edges a kilometre away. Moving the
+/// plane's lower bound by even a nanometre is a real cut.
+#[test]
+fn untrim_distant_plane_distinguishes_projection_from_a_cut() {
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::math::{Vec2, Vec3};
+    use solidcore::surface::plane::Plane;
+    use solidcore::topology::brep::sheet::sheet_on;
+    use solidcore::topology::trimming_tools::clear_uv_trim_curves;
+
+    rig_fixes();
+    let mut k = Kernel::default();
+    let bounds = |u| Extent2d::from_bounds(u, 0.0, 90.0, 20.0);
+    let (sin, cos) = solidcore::math::det::sin_cos(17.0_f64.to_radians());
+    let plane = Plane::new(
+        Point3::new(1_000_000.0, -2222.2, 777.7),
+        Vec3::new(cos, sin, 0.0),
+        Vec3::Z,
+        Vec2::new(1.0, 1.0),
+        &bounds(0.0),
+    );
+    let (mut b, f) = sheet_on(&mut k, Surface::from(plane), 1e-5).unwrap();
+    clear_uv_trim_curves(&mut b, f).unwrap();
+    let wall = Body::new(b);
+    let order = wall.own_order();
+    for in_place in [true, false] {
+        let whole = untrim_face(&wall, &order, 0, Holes::All, Outer::Span, in_place).unwrap();
+        one_face("distant wall", &whole, 90.0 * 20.0);
+    }
+    for cut in [1e-6, 1e-4, 1e-2, 1.0] {
+        {
+            let mut b = wall.lock();
+            let face = b.face_mut(f).unwrap();
+            face.uv_domain = bounds(cut);
+            face.surface
+                .as_mut()
+                .unwrap()
+                .adjust_step_uv_domain(&k, &face.uv_domain)
+                .unwrap();
+        }
+        for in_place in [true, false] {
+            assert_outside_surface(&wall, &order, in_place);
+        }
+    }
+
+    // Translating an XY plane along its normal adds no rounding to X or Y
+    // projection, so a real cut in U must still be rejected.
+    let shifted = Plane::new(
+        Point3::new(0.0, 0.0, 1e12),
+        Vec3::X,
+        Vec3::Y,
+        Vec2::new(1.0, 1.0),
+        &bounds(0.0),
+    );
+    let (mut b, f) = sheet_on(&mut k, Surface::from(shifted), 1e-5).unwrap();
+    clear_uv_trim_curves(&mut b, f).unwrap();
+    let shifted_wall = Body::new(b);
+    let shifted_order = shifted_wall.own_order();
+    for in_place in [true, false] {
+        let whole = untrim_face(
+            &shifted_wall,
+            &shifted_order,
+            0,
+            Holes::All,
+            Outer::Span,
+            in_place,
+        )
+        .unwrap();
+        one_face("normal-shifted wall", &whole, 90.0 * 20.0);
+    }
+    {
+        let mut b = shifted_wall.lock();
+        let face = b.face_mut(f).unwrap();
+        face.uv_domain = bounds(1e-3);
+        face.surface
+            .as_mut()
+            .unwrap()
+            .adjust_step_uv_domain(&k, &face.uv_domain)
+            .unwrap();
+    }
+    for in_place in [true, false] {
+        assert_outside_surface(&shifted_wall, &shifted_order, in_place);
+    }
+}
+
+/// A box across the bottom of a quarter cylinder removes a notch but leaves both
+/// angular ends and both heights. The restored area is a quarter turn times r × h.
+#[test]
+fn a_notched_cylinder_keeps_its_angular_span() {
+    use crate::trim::{trim_sheet_by_solid, SolidKeep};
+
+    let (b, o) = operand(QUARTER, "b10");
+    let quarter = untrim_face(&b, &o, 0, Holes::All, Outer::Span, false).unwrap();
+    let cutter = make_box([3.0, -11.0, -1.0], [3.0, 22.0, 6.0]).unwrap();
+    let cut = trim_sheet_by_solid(&quarter, &cutter, SolidKeep::Side([0.0; 3])).unwrap();
+    let removed = 5.0 * 10.0 * (0.3_f64.acos() - 0.6_f64.acos());
+    one_face("notched cylinder", &cut, 100.0 * PI - removed);
+    for in_place in [true, false] {
+        let whole =
+            untrim_face(&cut, &cut.own_order(), 0, Holes::All, Outer::Span, in_place).unwrap();
+        one_face("quarter cylinder", &whole, 100.0 * PI);
+    }
+}
+
 /// A solid's top face copied out, its hole taken away or its outer boundary put back.
 #[test]
 fn a_solids_face_comes_out() {

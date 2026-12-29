@@ -807,6 +807,41 @@ pub fn is_direction(v: [f64; 3]) -> bool {
     v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0)
 }
 
+/// One piece of a feature's world geometry moved by `m`.
+fn map_geometry(m: &Mat, g: crate::walk::GeoItemMut<'_>) {
+    use crate::feature_geometry::Geo;
+    match g {
+        Geo::Pick(p) | Geo::Pos(p) => *p = apply_point(m, *p),
+        Geo::Dir(v) => *v = apply_vector(m, *v),
+        Geo::Plane(p) => map_plane_ref(m, p),
+        Geo::Construct(r) => map_geo_ref(m, r),
+        Geo::Placement(e) => map_point_expr(m, e),
+        Geo::DirExpr(d) => map_dir_expr(m, d),
+        // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
+        Geo::Pinned(_) | Geo::Profiles(..) => {}
+    }
+}
+
+impl crate::AxisRef {
+    /// Map the axis's world geometry by `m`, as [`FeatureKind::transform_geometry`] maps that of
+    /// a Revolve which has it: the pick of an edge or face, the origin and direction of a stated
+    /// line. A sketch's line or axis, a construction axis and X, Y or Z are the component's own.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        use crate::walk::Walk;
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+    }
+}
+
+impl crate::forms::Pipe {
+    /// Map the record's world geometry by `m`, as [`FeatureKind::transform_geometry`] maps that
+    /// of the Form which has it: the picks of its source's edges and its revolve axis's
+    /// geometry.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        use crate::walk::Walk;
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+    }
+}
+
 impl FeatureKind {
     /// Whether this is a Surface Chamfer by two sizes that chooses their surfaces by its "up".
     pub fn chamfers_by_up(&self) -> bool {
@@ -837,6 +872,7 @@ impl FeatureKind {
                 | FeatureKind::SurfaceOffset { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceRuled { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
+                | FeatureKind::Thicken { varying: Some(_), .. }
         )
     }
 
@@ -855,7 +891,7 @@ impl FeatureKind {
             }
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
             FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
-            _ => Vec::new(),
+            kind => crate::sheet_of_places(kind).into_iter().map(|sheet| &**sheet).collect(),
         }
     }
 
@@ -893,8 +929,13 @@ impl FeatureKind {
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
-    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`).
+    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`). So are the
+    /// places of a Thicken's varying thickness (#34045), all on one sheet; a Thicken has no other
+    /// point.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        if crate::pick_distances::move_places(self, moved) {
+            return;
+        }
         if let Some((body, kept)) = self.picks_on_source() {
             let delta = moved(&body);
             self.transform_geometry(m);
@@ -960,18 +1001,8 @@ impl FeatureKind {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
             return;
         }
-        use crate::feature_geometry::Geo;
         use crate::walk::Walk;
-        self.walk_geometry_mut(&mut |g| match g {
-            Geo::Pick(p) | Geo::Pos(p) => *p = apply_point(m, *p),
-            Geo::Dir(v) => *v = apply_vector(m, *v),
-            Geo::Plane(p) => map_plane_ref(m, p),
-            Geo::Construct(r) => map_geo_ref(m, r),
-            Geo::Placement(e) => map_point_expr(m, e),
-            Geo::DirExpr(d) => map_dir_expr(m, d),
-            // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
-            Geo::Pinned(_) | Geo::Profiles(..) => {}
-        });
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
         // A given net's control points move with the frame, its weights stay: a B-spline surface
         // is invariant under an affine map of its points, so the face is the net's surface moved.
         if let FeatureKind::SurfaceFromNet { net } = self
@@ -1297,6 +1328,53 @@ impl Document {
         picked.nth(before).or_else(|| if before == 0 { self.occurrence_of(component) } else { None })
     }
 
+    /// The pattern of components that placed each copy, by the copy's id.
+    pub(crate) fn pattern_copy_owners(&self) -> std::collections::HashMap<u64, u64> {
+        self.features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                crate::FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().map(move |copy| (*copy, f.id))),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// For each component the pattern `feature` lists, whether the placement it copied it from is gone
+    /// (#41887). [`Document::pattern_seed_at`] then gives a copy: the component's first placement is
+    /// one a pattern made, or the pattern's `seeds` name one of its own copies or a copy made from
+    /// those. Copying that would move the copies on at every rebuild. A copy another pattern made can
+    /// be named, as by an edit of `seeds`. `owners`: [`Document::pattern_copy_owners`]. Empty for a
+    /// pattern that lists no component.
+    pub(crate) fn pattern_seeds_lost(&self, feature: &crate::Feature, owners: &std::collections::HashMap<u64, u64>) -> Vec<bool> {
+        let crate::FeatureKind::Pattern { components, seeds, .. } = &feature.kind else { return Vec::new() };
+        (0..components.len())
+            .map(|listing| {
+                let Some(seed) = self.pattern_seed_at(components, seeds, listing) else { return false };
+                let Some(maker) = owners.get(&seed.id) else { return false };
+                !seeds.contains(&seed.id) || self.pattern_copies_from(*maker, feature.id, owners)
+            })
+            .collect()
+    }
+
+    /// Whether the pattern `id` is `from` or copies, directly or through other patterns, what it placed.
+    fn pattern_copies_from(&self, id: u64, from: u64, owners: &std::collections::HashMap<u64, u64>) -> bool {
+        let mut stack = vec![id];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if id == from {
+                return true;
+            }
+            if visited.insert(id)
+                && let Some(crate::FeatureKind::Pattern { features, seeds, .. }) = self.feature(id).map(|f| &f.kind)
+            {
+                stack.extend(features.iter().map(|f| f.0));
+                stack.extend(seeds.iter().filter_map(|seed| owners.get(seed)));
+            }
+        }
+        false
+    }
+
     /// Whether a pattern of `components` lists one of them more than once (#34451): its copies are
     /// then told apart by their block, not by their component.
     pub fn lists_a_component_twice(components: &[u64]) -> bool {
@@ -1335,7 +1413,8 @@ impl Document {
     /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
     /// component; for a chained pattern (no `components`, so no `seeds`), the one the placement it
     /// copies follows (else the one the component pattern it copies names); else the first
-    /// placement of its component.
+    /// placement of its component. Copies whose seed is gone, and those a chained pattern
+    /// made of them, follow nothing and are left out.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
@@ -1347,17 +1426,27 @@ impl Document {
             by_id.insert(o.id, o.component);
             first_of.entry(o.component).or_insert(o.id);
         }
+        let owners = self.pattern_copy_owners();
+        if owners.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        // The patterns that lost a seed, and the ones that copy them.
+        let mut stopped = std::collections::HashSet::new();
         let mut out = std::collections::BTreeMap::new();
         // Each component pattern's placements, its seeds and its copies, in the order
         // `reconcile_component_patterns` gathers them: a chained pattern copies them in this order.
         let mut placed_by: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
         for (index, feature) in self.features.iter().enumerate() {
-            if index >= marker || feature.suppressed {
-                continue;
-            }
             let crate::FeatureKind::Pattern { occurrences, seeds, components, features, .. } = &feature.kind else {
                 continue;
             };
+            let lost = self.pattern_seeds_lost(feature, &owners);
+            if lost.contains(&true) || features.iter().any(|f| stopped.contains(&f.0)) {
+                stopped.insert(feature.id);
+            }
+            if index >= marker || feature.suppressed || (components.is_empty() && stopped.contains(&feature.id)) {
+                continue;
+            }
             if !self.is_component_pattern(feature.id) {
                 continue;
             }
@@ -1427,6 +1516,9 @@ impl Document {
                     (0..components.len()).map(|l| self.pattern_seed_at(components, seeds, l).map(|o| (o.id, o.component))).collect();
                 for (i, &copy_id) in occurrences.iter().enumerate() {
                     let Some(&Some((seed_id, component))) = i.checked_div(per).and_then(|listing| listed.get(listing)) else { continue };
+                    if i.checked_div(per).and_then(|listing| lost.get(listing)) == Some(&true) {
+                        continue;
+                    }
                     if seed_id != copy_id && by_id.get(&copy_id) == Some(&component) {
                         out.entry(copy_id).or_insert(seed_id);
                     }
@@ -1435,7 +1527,10 @@ impl Document {
             }
             // A chained pattern's lineage is walked once per component, not once per copy.
             let mut chained = std::collections::HashMap::new();
-            for &copy_id in occurrences {
+            for (i, &copy_id) in occurrences.iter().enumerate() {
+                if i.checked_div(per).and_then(|listing| lost.get(listing)) == Some(&true) {
+                    continue;
+                }
                 let Some(&comp) = by_id.get(&copy_id) else { continue };
                 let named = seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp));
                 // A chained pattern's copies follow the placement its source pattern copies.

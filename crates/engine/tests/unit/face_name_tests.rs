@@ -134,6 +134,23 @@ fn delete_face_takes_the_faces_of_the_hole_by_name() {
     assert_eq!(s.doc.features.last().map(|f| f.face_names.clone()), Some(walls));
 }
 
+/// A saved point-only pick predates face-name capture. Rebuilding it still finds the same cap.
+#[test]
+fn a_saved_delete_face_point_rebuilds_on_the_exact_cap() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 9, "body_name": "Part"}));
+    run(&mut s, "face.delete", json!({"body": "Part", "faces": [[1, 0, 9]], "heal": false}));
+    let mut saved = (*s.doc).clone();
+    saved.features.last_mut().unwrap().face_names.clear();
+    let doc = solidcraft_doc::Document::from_json(&saved.to_json()).unwrap();
+    let mut reopened = crate::session_new(doc);
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+    let all = faces(&mut reopened, "Part");
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all.iter().all(|f| !f["point"].is_null()), "{all:?}");
+    assert!(all.iter().all(|f| f["centroid"][2].as_f64().unwrap() < 9.0), "the top cap stays deleted: {all:?}");
+}
+
 #[test]
 fn convert_to_sheet_metal_takes_the_plates_face_by_name() {
     // A 100 x 60 x 2.5 plate with a hole in the middle: the centroid of its large face is in the
