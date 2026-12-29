@@ -6422,7 +6422,7 @@ fn shell_cutting_zone_ends(
     let first = shell_leaving_short_walls(kernel, original, options, faces);
     let met = kernel.zone_crossings.set_cut(false);
     let refused = match first {
-        Err(e) if met && !e.is_cancelled() => e,
+        Err(e) if met && !ends_the_tries(&e) => e,
         r => return r,
     };
     kernel.zone_crossings.set_cut(true);
@@ -6472,7 +6472,7 @@ fn shell_leaving_short_walls(
     let first = shell_cutting_again(kernel, original, options, faces);
     let met = kernel.short_walls.leave_alone(false);
     let refused = match first {
-        Err(e) if met && !e.is_cancelled() => e,
+        Err(e) if met && !ends_the_tries(&e) => e,
         r => return r,
     };
     kernel.short_walls.leave_alone(true);
@@ -6505,7 +6505,7 @@ fn shell_cutting_again(
         {
             return Ok(made)
         }
-        Err(e) if e.is_cancelled() => return Err(e),
+        Err(e) if ends_the_tries(&e) => return Err(e),
         Ok(_) => None,
         Err(e) => Some(e),
     };
@@ -6670,6 +6670,16 @@ fn shell_trying_clearances(
 /// ported or asks its caller to prepare geometry.
 fn is_fault(e: &SolidError) -> bool {
     e.is_defect() || e.is_port_failure()
+}
+
+/// Whether the shell that failed with `e` is not tried again another way: it was stopped, or the
+/// kernel is at fault in it, itself or in a step it has not got (#39522 review), also in a
+/// retry whose failure only stands beside the refusal. A later way that builds would hide that
+/// fault (#35649 review). Pinned by
+/// `a_fault_among_the_tries_with_seams_turned_is_kept`.
+fn ends_the_tries(e: &SolidError) -> bool {
+    let beside = e.failure().and_then(|f| f.retry.as_ref());
+    e.is_cancelled() || is_fault(e) || beside.is_some_and(|(_, fault)| is_fault(fault))
 }
 
 /// `refusal`, the last of the tries with the seams turned clear, after another one failed with `e`: a
@@ -7150,12 +7160,6 @@ fn run_shell_offset(
         _ => {}
     }
     Err(refused)
-}
-
-/// Whether the failure of one more try is the answer, and no refusal of that try alone: the work was
-/// given up, or the kernel is at fault, itself or in a step it has not got (#39522 review).
-fn ends_the_tries(e: &SolidError) -> bool {
-    e.is_cancelled() || e.is_defect() || e.is_port_failure()
 }
 
 /// One run of [`run_shell_offset`], closing the `gaps` in the offset faces' loops.
@@ -11832,10 +11836,16 @@ mod tests {
         let unported = SolidError::unported("a_call", "not ported");
         assert_eq!(last_refusal(Some(refused()), later()), Some(later()));
         assert_eq!(faulted(Some(refused()), later()), Some(refused()));
-        for fault in [defect, unported] {
+        assert!(ends_the_tries(&SolidError::cancelled(OP_SHELL)));
+        let twice = refused().with_retry("with the seams turned clear", later());
+        assert!(!ends_the_tries(&refused()) && !ends_the_tries(&twice));
+        for fault in [defect.clone(), unported.clone()] {
             let met = faulted(Some(refused()), fault.clone());
             assert_eq!(met, Some(fault.clone()));
-            assert_eq!(last_refusal(met, later()), Some(fault));
+            assert_eq!(last_refusal(met, later()), Some(fault.clone()));
+            let beside = later().with_retry("with the seams turned clear", fault.clone());
+            assert!(!is_fault(&beside), "the refusal's own class hides it");
+            assert!(ends_the_tries(&beside) && ends_the_tries(&fault));
         }
     }
 

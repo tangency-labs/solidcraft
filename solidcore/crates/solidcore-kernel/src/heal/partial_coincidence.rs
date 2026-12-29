@@ -360,9 +360,11 @@ where
     // context gets its enclosing scope back, not the candidate's held calls.
     // It opens before the records' undo log: it hands on the calls of edits that have ended, and an
     // observer that panics at one would leave the log running (#39522 review).
+    // The attributes are copied before it opens: an application's value may panic as it is cloned,
+    // and the scope would be left open (#39522 review).
+    let saved_attributes = env.attributes.clone();
     let scope = env.context.as_deref_mut().map(Context::open_candidate);
     let records = env.records.undo_point();
-    let saved_attributes = env.attributes.clone();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         try_with_rollback(
             k,
@@ -378,12 +380,17 @@ where
     // too (calls of an edit that ended elsewhere may wait there), would leave them half undone
     let copied = env.records.settle_undo(records, keep);
     k.work_counters.add_heal_undo_records(copied);
-    if !keep {
-        *env.attributes = saved_attributes;
-    }
+    // (the store that is not kept is dropped once the scope has closed: an application's value may
+    // panic in its `Drop`. Pinned by `an_attribute_that_panics_leaves_no_candidate_open`)
+    let not_kept = if keep {
+        saved_attributes
+    } else {
+        core::mem::replace(env.attributes, saved_attributes)
+    };
     if let (Some(scope), Some(context)) = (scope, env.context.as_deref_mut()) {
         context.close_candidate(scope, keep);
     }
+    drop(not_kept);
     match outcome {
         Ok(out) => out,
         Err(panic) => resume_unwind(panic),
@@ -3938,6 +3945,102 @@ mod tests {
             !events.lock().unwrap().is_empty(),
             "the context still holds calls back after the unwind"
         );
+    }
+
+    /// #39522 (review): an application's attribute value that panics as the store is copied for a
+    /// candidate, or as the refused candidate's store is dropped, leaves no scope open: the next call
+    /// goes straight to the observers.
+    #[test]
+    fn an_attribute_that_panics_leaves_no_candidate_open() {
+        use crate::geom::attribute::{
+            ApplicationValue, Attribute, AttributeHandlers, AttributeStore, AttributeValue,
+            Behavior, ObjectKey,
+        };
+        use crate::geom::context::Context;
+        use crate::geom::object::{notify, NotifyOperation, ObjectRef};
+        use crate::topology::edge::notification_test_support as callbacks;
+        use crate::topology::edge::NotifyEnv;
+        use crate::topology::topology::NotifyRecords;
+        use crate::topology::Brep;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Arc;
+
+        const CLONED: u8 = 1;
+        const DROPPED: u8 = 2;
+        /// Panics once, at what the shared number says.
+        #[derive(Debug)]
+        struct Fails(Arc<AtomicU8>);
+        impl Fails {
+            fn at(&self, what: u8) {
+                let now = self
+                    .0
+                    .compare_exchange(what, 0, Ordering::SeqCst, Ordering::SeqCst);
+                assert!(now.is_err(), "the application's value panics");
+            }
+        }
+        impl Clone for Fails {
+            fn clone(&self) -> Self {
+                self.at(CLONED);
+                Self(self.0.clone())
+            }
+        }
+        impl Drop for Fails {
+            fn drop(&mut self) {
+                self.at(DROPPED);
+            }
+        }
+        impl PartialEq for Fails {
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(&self.0, &other.0)
+            }
+        }
+        impl AttributeHandlers for Fails {}
+
+        let key_of = |_: crate::error::EntityRef| ObjectRef {
+            type_code: crate::topology::edge::TYPE,
+            key: ObjectKey(7),
+        };
+        let edge_ref = key_of(crate::error::EntityRef::Edge(crate::EdgeId::from_index(0)));
+        for at in [CLONED, DROPPED] {
+            let mut k = Kernel::default();
+            let mut b = Brep::new();
+            let mut context = Context::default();
+            let events = callbacks::install(&mut context);
+            let mut records = NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let fails = Arc::new(AtomicU8::new(0));
+            let value = AttributeValue::Application(ApplicationValue::new(Fails(fails.clone())));
+            attributes
+                .insert(Attribute::with_value(1, Behavior::Copy, value))
+                .unwrap();
+            fails.store(at, Ordering::SeqCst);
+            let mut env = NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: Some(&mut context),
+                key_of: &key_of,
+            };
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                super::try_with_rollback_env(&mut k, &mut b, &mut env, 0.0, 0.0, &[], |_, _, _| {
+                    Ok(false)
+                })
+            }));
+            assert!(caught.is_err(), "nothing panicked at {at}");
+            assert_eq!(fails.load(Ordering::SeqCst), 0);
+            notify(
+                Some(&mut context),
+                NotifyOperation::Destruction,
+                edge_ref,
+                None,
+                None,
+                None,
+            );
+            assert!(
+                !events.lock().unwrap().is_empty(),
+                "the context holds calls back after a panic at {at}"
+            );
+        }
     }
 
     /// A degree-1 span from one side of a closed surface's seam to the other has coincident

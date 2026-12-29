@@ -426,7 +426,7 @@ impl FaceClearance {
         };
         // whether this face is the one the inset lies over, to the room the gap leaves: 6
         let own_base = match lines {
-            Some(lines) if *above > 0.0 => apart_at_most(k, from, to, binomials)?
+            Some(lines) if *above > 0.0 => apart_at_most(k, from, to, binomials, MAX_PAIRS)?
                 .filter(|off| round_down(above - off) > gap)
                 .map(|_| lines),
             _ => None,
@@ -1793,9 +1793,17 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        let apart = |a: &Rc<Part>, b: &Part| apart_at_most(&k, a, b, &Binomials::new()).unwrap();
+        let within = |a: &Rc<Part>, b: &Part, budget: usize| {
+            apart_at_most(&k, a, b, &Binomials::new(), budget).unwrap()
+        };
+        let apart = |a: &Rc<Part>, b: &Part| within(a, b, MAX_PAIRS);
         let (whole, cut) = (of(0.0, 1.0), of(0.0, 0.7));
         let off = apart(&whole, &cut);
+        // the strips along `v` are the same in both, so each is compared with one other
+        let strips = cut.leaves.len();
+        assert!(strips > 1);
+        assert_eq!(within(&whole, &cut, strips), off);
+        assert_eq!(within(&whole, &cut, strips - 1), None);
         assert!(off.is_some_and(|off| off < 1e-8), "{off:?}");
         assert_eq!(apart(&of(1e-5, 1.0), &cut), None);
     }

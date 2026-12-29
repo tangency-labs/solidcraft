@@ -1802,12 +1802,12 @@ impl Context {
     /// were replaced there, and those observers, come along, as nobody could tell them later (#40645
     /// review). Pinned by `an_observer_replaced_in_a_stand_in_that_unwinds_is_told_its_calls`.
     fn take_everything(&mut self) -> NotifyLease {
+        // (all of them at once, not first those of the observers here: the queues stay as they stand,
+        // so the user's and the system's observer are told each event as they are where none was
+        // replaced)
+        let late = core::mem::take(&mut self.late_notifications);
         let mut lease = self.take_lease();
         lease.replaced = core::mem::take(&mut self.replaced_observers);
-        // (each observer's calls stay in their order, and the two observers of one setting are told
-        // the older event first: those of a replaced one were made before those of the one after it)
-        let mut late = core::mem::take(&mut self.late_notifications);
-        late.append(&mut lease.late);
         lease.late = late;
         lease
     }
@@ -3566,6 +3566,9 @@ mod tests {
             assert!(log.lock().unwrap().is_empty(), "told in the unwinding");
             relay_event(&mut k.context, 3);
             let told = log.lock().unwrap().clone();
+            // each event of the edit goes to the user's observer and then to the system's
+            let both = [("user", 1), ("system", 1), ("user", 2), ("system", 2)];
+            assert_eq!(told.get(..4), Some(&both[..]), "{told:?}");
             let of = |name| -> Vec<u64> {
                 let its = told.iter().filter(|(by, _)| *by == name);
                 its.map(|(_, event)| *event).collect()

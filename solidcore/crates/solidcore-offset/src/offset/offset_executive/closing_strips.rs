@@ -1324,8 +1324,9 @@ const THINNER: f64 = 1e-3;
 ///   where one passes the other. The face it is the inset of is no exception, nor one that runs on
 ///   smoothly from that.
 /// - A face proved so up to its edges and with them leaves nothing to ask of its edges, but for one
-///   whose curve may lie farther from it than [`THINNER`] of the wall, as a seam that was mended:
-///   that one is proved by itself.
+///   whose curve may lie farther from it than the body's tolerance, as a seam that was mended: that
+///   one is proved by itself, since the face's proof has spent all that a wall may be thinner by
+///   (#35649 review). Pinned by `a_mended_seam_nearer_than_the_wall_is_told`.
 ///
 /// The wall is proved to [`THINNER`], and less `body`, the tolerance of the body the cavity was made
 /// in. No more is allowed for, however much more an edge of the cavity states for itself: its
@@ -1367,6 +1368,7 @@ pub(super) fn keeps_wall(
         None => Point3::ZERO,
     };
     let gap = wall * (1.0 - THINNER) - source.tolerance();
+    let on_its_face = source.tolerance().max(cavity.tolerance());
     let mut insides = Vec::new();
     for &f in cavity.face_list() {
         match ignored_unless_defect(FaceInside::of(k, cavity, f, origin))? {
@@ -1406,8 +1408,8 @@ pub(super) fn keeps_wall(
         }
         for (e, curve, part) in &edges {
             // (one face it bounds proved with its edges is proof for it too, where its curve lies on
-            // that face to what a wall may be thinner by: one off it by more is proved itself)
-            if edge::tolerance(cavity, *e)? <= wall * THINNER
+            // that face to the body's tolerance: one that may lie off it by more is proved itself)
+            if edge::tolerance(cavity, *e)? <= on_its_face
                 && edge::faces(cavity, *e, None)?
                     .iter()
                     .any(|f| wholes.contains(f))
@@ -1575,6 +1577,36 @@ pub(super) mod tests {
         assert!(!keeps(5.0, 5.0, 8.0), "a hole through the floor");
         assert!(!keeps(5.0, 5.0, 0.03), "a hole 4.97 from the floor");
         assert!(keeps(5.0, 5.1, 0.03), "and 5.07 from a higher one");
+    }
+
+    /// #35649 (review): a seam that was mended counts by where its curve is. The block of 40 x 30 x 30,
+    /// open at `z = 30`, with a box for its cavity 4.997 above the bottom, within what a wall of 5 may be
+    /// thinner by. One edge of its floor is then 0.004 lower, 4.993 from the bottom, with a tolerance of
+    /// 0.004 that says so: too thin. The same tolerance alone, its curve in place, is no reason to
+    /// refuse.
+    #[test]
+    fn a_mended_seam_nearer_than_the_wall_is_told() {
+        let keeps = |lower: f64| {
+            let mut k = Kernel::default();
+            let mut block = create_box(&mut k, Point3::ZERO, 40.0, 30.0, 30.0).unwrap();
+            let open = [face_at(&block, 30.0)];
+            let corner = Point3::new(5.0, 5.0, 4.997);
+            let mut cavity = create_box(&mut k, corner, 30.0, 20.0, 25.003).unwrap();
+            let floor = face_at(&cavity, 4.997);
+            let seam = face4::edges(&cavity, floor, None, false, None).unwrap()[0];
+            let (from, to) = edge::start_end_vertices(&cavity, seam).unwrap();
+            let [from, to] = [from, to].map(|v| {
+                let at = cavity.vertex(v.unwrap()).unwrap().point;
+                Point3::new(at.x, at.y, at.z - lower)
+            });
+            let line = Curve::from(create_line_segment(from, to).unwrap());
+            let part = line.natural_interval();
+            let edge = cavity.edge_mut(seam).unwrap();
+            (edge.curve, edge.interval, edge.tolerance) = (Some(line), part, 0.004);
+            keeps_wall(&k, &mut block, &mut cavity, &open, 5.0).unwrap()
+        };
+        assert!(keeps(0.0), "in its place");
+        assert!(!keeps(0.004), "4.993 from the bottom");
     }
 
     /// (#34749 review) A nearest point inside no face is told: the block of 40 x 30 x 30, open at

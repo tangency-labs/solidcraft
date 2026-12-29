@@ -456,14 +456,18 @@ fn apart(a: &Leaf, b: &Leaf, binomials: &Binomials) -> Result<f64> {
 }
 
 /// How far the parts of the surfaces `all` and `face` over the same parameters lie apart at most;
-/// `None` where they are not one surface, or share no parameters.
+/// `None` where they are not one surface, share no parameters, or are in so many patches that
+/// `budget` comparisons do not reach over them all (two nets cut into strips across each other have
+/// one for every pair of strips; #39522 review). Pinned by
+/// `a_net_cut_down_along_u_is_the_same_surface_over_its_narrowest_strip`.
 pub(super) fn apart_at_most(
     k: &Kernel,
     all: &Rc<Part>,
     face: &Part,
     binomials: &Binomials,
+    budget: usize,
 ) -> Result<Option<f64>> {
-    let mut most = None;
+    let (mut most, mut compared) = (None, 0_usize);
     for leaf in &face.leaves {
         let mut work = vec![Rc::clone(all)];
         while let Some(part) = work.pop() {
@@ -472,6 +476,10 @@ pub(super) fn apart_at_most(
                 continue;
             }
             if let [other] = part.leaves.as_slice() {
+                if compared == budget {
+                    return Ok(None);
+                }
+                compared += 1;
                 let by = apart(leaf, other, binomials)?;
                 if by.is_nan() || by > SAME {
                     return Ok(None);

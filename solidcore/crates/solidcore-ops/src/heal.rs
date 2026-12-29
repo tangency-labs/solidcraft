@@ -953,6 +953,13 @@ pub fn heal_curve_cusps(
     heal_curve_cusps_beside(body, order, None)
 }
 
+/// Whether the failure `e` of the cusp heal's edit is the caller's to know as it is: a stop, or a
+/// fault of the kernel, which said in words alone read as a body that the heal could not better
+/// (#39522 review). Pinned by `a_defect_of_the_cusp_heals_edit_goes_out`.
+fn goes_out(e: &solidcore::SolidError) -> bool {
+    e.is_cancelled() || e.is_defect()
+}
+
 /// [`heal_curve_cusps`], with the body's check and the proof of what its result must be worked
 /// out beside the heal's own edit, as [`heal_tolerance_defects_beside`] works them out.
 ///
@@ -1019,7 +1026,7 @@ pub fn heal_curve_cusps_beside(
                 kernel_heal_curve_cusps(k, b, scope.env)
             }) {
                 Ok(h) => h,
-                Err(e) if e.is_cancelled() => return Err(e),
+                Err(e) if goes_out(&e) => return Err(e),
                 Err(e) => return Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
             };
             Ok(Ok(Ok((
@@ -1618,6 +1625,22 @@ mod tests {
     use solidcore::primitive::api_primitives::create_box;
     use solidcore::topology::edgeuse::p1 as eu1;
     use solidcore::{Kernel, Point3, Vec3};
+
+    /// #39522 (review): an invariant of the kernel that did not hold in the edit of the cusp heal
+    /// reaches the caller, and as a defect; a refusal of the body does not.
+    #[test]
+    fn a_defect_of_the_cusp_heals_edit_goes_out() {
+        use solidcore::SolidError;
+        let (operation, reason) = ("test", "a trim lost its edge");
+        let defect = SolidError::PortInvariant { operation, reason };
+        assert!(super::goes_out(&defect));
+        assert!(crate::error::status(defect).is_own_defect());
+        assert!(super::goes_out(&SolidError::cancelled("test")));
+        assert!(!super::goes_out(&SolidError::InvalidInput {
+            operation,
+            reason
+        }));
+    }
 
     #[test]
     fn missing_trim_on_unrelated_edge_does_not_reject_heal_as_grown_tolerance() {
