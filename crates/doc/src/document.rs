@@ -12598,6 +12598,12 @@ impl Document {
                 if exprs.letter_spacing.is_some() && !style.letter_spacing.is_finite() {
                     return Err(DocError::Invalid("a text's letter spacing must be a finite length".into()));
                 }
+                if let Some(v) = number(&exprs.width, Kind::Length, "text width")? {
+                    style.width = v;
+                }
+                if exprs.width.is_some() && !(style.width.is_finite() && style.width >= 0.0) {
+                    return Err(DocError::Invalid("a text's width must be positive, or 0 for none".into()));
+                }
             }
             if let Some(v) = number(&exprs.line_spacing, Kind::Unitless, "text line spacing")? {
                 style.line_spacing = v;

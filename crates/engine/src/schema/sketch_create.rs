@@ -1763,6 +1763,15 @@ fn text_line_spacing_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf": [{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1e9}, expression_string()]})
 }
 
+/// A text's `width`: a number of mm, 0 for none, or an expression.
+fn text_width<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    nullable(d, |v| if text_number_form(&v) && v.as_f64().is_none_or(|w| w >= 0.0) { Ok(v) } else { refuse(crate::cmd::WIDTH_MUST) })
+}
+
+fn text_width_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"anyOf": [{"type": "number", "minimum": 0, "maximum": 1e6}, expression_string()]})
+}
+
 fn text_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     nullable(d, |v| match v {
         Value::String(c) => Ok(c),
@@ -1850,6 +1859,13 @@ pub struct TextKeys {
     #[serde(default, deserialize_with = "text_line_spacing", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_line_spacing_schema")]
     pub line_spacing: Option<Value>,
+    /// The width of a box, from `at` along the baseline, to lay the text out in: lines break
+    /// between words to fit it, a word wider than it stays whole, and `align` sets the lines
+    /// inside it. A number of mm or an expression; 0: no box. Default: 0. When editing, kept when
+    /// left out. Not used on a `path`.
+    #[serde(default, deserialize_with = "text_width", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "text_width_schema")]
+    pub width: Option<Value>,
     /// A curve id of the sketch the baseline follows; empty: none. `at` and `angle` then do not
     /// place the text, and the curve becomes construction, a guide the letters stand on. When
     /// editing, kept when left out.
@@ -2046,6 +2062,9 @@ pub struct TextExpressions {
     /// The line spacing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_spacing: Option<String>,
+    /// The width of the text's box.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<String>,
     /// The words (`text_expression`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,

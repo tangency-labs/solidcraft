@@ -67,6 +67,9 @@ pub struct GroupText {
     /// The text's letter spacing at capture, in units of L0 (when nonzero).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub letter_spacing: f64,
+    /// The width of the text's box at capture, in units of L0 (when it has one).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub width: f64,
 }
 
 /// A sketch pattern carried by a sketch group: its pose- and scale-dependent parameters captured
@@ -339,6 +342,8 @@ fn check_group(b: &SketchGroup) -> Result<()> {
                 || !t.angle.is_finite()
                 || !(t.height.is_finite() && t.height > 0.0 && t.height < crate::MAX_COORD)
                 || !bounded(t.letter_spacing)
+                || !bounded(t.width)
+                || t.width < 0.0
         })
         || b.patterns.iter().any(|p| !p.is_valid_shape())
     {
@@ -647,7 +652,7 @@ impl Sketch {
 
     /// Update each closed group's member text sources from its current axis pose so `LinkSource::Text`
     /// stays in step with where the group moved, turned and, in free scale, scaled. Pose expressions
-    /// (`x`, `y`, `angle`, `height`, `letter_spacing`) are cleared only when the group actually
+    /// (`x`, `y`, `angle`, `height`, `letter_spacing`, `width`) are cleared only when the group actually
     /// changed that value. Returns `false` (leaving text sources untouched) if any closed group's
     /// resulting text pose or size would be out of range.
     pub fn sync_group_texts(&mut self) -> bool {
@@ -684,13 +689,17 @@ impl Sketch {
                 } else {
                     None
                 };
+                let new_width = gt.width * scale_len;
+                if !crate::text::valid_box_width(new_width) {
+                    return false;
+                }
                 let Some((index, link)) = self.links.iter().enumerate().find(|(_, link)| link.id == gt.link) else { continue };
                 let LinkSource::Text { style, angle, .. } = &link.source else { continue };
                 let flip = style.path.as_deref().is_some_and(|path| self.text_path_swaps_ends(path, new_angle - angle));
-                updates.push((index, new_at, new_angle, new_height, new_ls, flip));
+                updates.push((index, new_at, new_angle, new_height, new_ls, new_width, flip));
             }
         }
-        for (index, new_at, new_angle, new_height, new_ls, flip) in updates {
+        for (index, new_at, new_angle, new_height, new_ls, new_width, flip) in updates {
             if let Some(LinkSource::Text { at, height, angle, style, exprs, .. }) = self.links.get_mut(index).map(|l| &mut l.source) {
                 let delta = new_at - *at;
                 if delta.x.abs() > 1e-9 {
@@ -714,6 +723,12 @@ impl Sketch {
                         exprs.letter_spacing = None;
                     }
                     style.letter_spacing = ls;
+                }
+                if new_width > 0.0 {
+                    if (new_width - style.width).abs() > 1e-9 {
+                        exprs.width = None;
+                    }
+                    style.width = new_width;
                 }
             }
         }
@@ -1529,7 +1544,8 @@ impl Sketch {
             for gt in &b.texts {
                 let new_height = gt.height * text_len;
                 let new_ls = gt.letter_spacing * text_len;
-                if !(valid_text_height(new_height) && new_ls.is_finite() && new_ls.abs() <= 1e5) {
+                if !(valid_text_height(new_height) && new_ls.is_finite() && new_ls.abs() <= 1e5 && crate::text::valid_box_width(gt.width * text_len))
+                {
                     return Err(SketchError::Invalid(format!("group `{}` text size would be out of range", b.id)));
                 }
             }
@@ -1712,6 +1728,7 @@ impl Sketch {
                 angle: *angle - axis_angle,
                 height: *height / l,
                 letter_spacing: style.letter_spacing / l,
+                width: style.width / l,
             });
         }
         out

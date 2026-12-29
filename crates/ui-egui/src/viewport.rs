@@ -253,6 +253,9 @@ pub struct ViewportState {
     /// and the click lands at the press, the place it aimed at (an existing point, say); let go
     /// further, it lands where it is let go.
     pub(crate) tool_click: Option<Pos2>,
+    /// Where the Text tool's press now dragged ([`Self::tool_click`]) went down in the sketch: let
+    /// go further than a click drifts, it draws the box the text goes in (#16738).
+    pub(crate) text_box_from: Option<Vec2>,
     /// Where the primary button last went down (`tool_click_at` takes it only inside the view and
     /// close to the release). A tool's click lands there, not where the button came up a few
     /// points away (#35751).
@@ -14670,7 +14673,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             let p = press.filter(|a| rect.contains(*a) && drifted(*a, release)).unwrap_or(release);
             crate::tools::on_hover(app, &proj, p, mods.shift);
-            if crate::pencil::tap_ends_chain(app, &proj, release, p) {
+            let corner = app.viewport.text_box_from.take().filter(|_| p == release);
+            if corner.is_some_and(|from| crate::sketch_tools::end_text_box(app, from)) {
+                // A box for a text, not a click.
+            } else if crate::pencil::tap_ends_chain(app, &proj, release, p) {
                 crate::tools::finish(app);
             } else {
                 crate::tools::on_click(app, &proj, p, mods.shift);
@@ -14917,6 +14923,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // Any other press of a tool that turns into a drag is a click that moved on the way
             // (#2448): its release clicks, at the press when it was let go close to it.
             app.viewport.tool_click = app.viewport.press_at.or(Some(p));
+            app.viewport.text_box_from = app
+                .viewport
+                .tool_click
+                .filter(|_| app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.text"))
+                .and_then(|a| sketch_point_at(app, &proj, a))
+                .map(|(at, _)| at);
         }
         // While acquiring a midpoint dimension's second entity, geometry takes precedence
         // over existing dimension lines ending on it. Dimension text can still supply a value.
@@ -16082,6 +16094,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::dim_view::tap_size::show(app, ui, &proj);
     crate::dim_view::show(app, ui, &painter, &proj);
+    crate::sketch_text_handles::show_box(app, &painter, &proj);
     crate::sketch_text_handles::show(app, ui, &painter, &proj, hover);
     crate::plane_resize::show(app, ui, &painter, &proj, hover);
     crate::feature_dims::show(app, ui, &painter, &proj, hover);
