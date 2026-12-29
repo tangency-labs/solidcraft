@@ -1275,7 +1275,9 @@ fn measure_summary_keeps_only_the_check_fields() {
     let m = tool(&mut s, "measure", json!({"summary": true}));
     let keys = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
     assert_eq!(keys(&m), ["bodies", "body_count", "total"], "{m}");
-    assert_eq!(keys(&m["total"]), ["volume_mm3"], "{m}");
+    assert_eq!(keys(&m["total"]), ["bbox", "volume_mm3"], "{m}");
+    assert_eq!(m["total"]["bbox"], full["total"]["bbox"], "{m}");
+    assert_eq!(m["total"]["bbox"], full["bodies"][0]["bbox"], "{m}");
     assert_eq!(m["body_count"], 1, "{m}");
     let b = &m["bodies"][0];
     assert_eq!(keys(b), ["bbox", "closed", "faces", "name", "volume_mm3"], "{m}");
@@ -3552,6 +3554,69 @@ fn save_overwrite_replaces_a_design_file_changed_on_disk() {
     tool(&mut s, "save", json!({"overwrite": true}));
     assert_eq!(solidcraft_engine::io::read_design(&std::fs::read(&path).unwrap()).unwrap().features.len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #40683: on Windows no file could be saved in the scratch folder while the server held it open,
+/// so every screenshot without a `path` failed. Each picture has a folder of its own inside it,
+/// which goes with the picture.
+#[test]
+fn a_scratch_picture_can_be_saved_and_leaves_nothing_behind() {
+    use solidcraft_engine::io::vfs;
+    let picture = crate::ScratchPicture::new("test-picture").unwrap();
+    let path = std::path::PathBuf::from(picture.path());
+    let folder = path.parent().unwrap().to_path_buf();
+    assert_eq!(folder.parent(), crate::scratch_dir().as_deref());
+    // As an agent's screenshot does it: within the server's folders, a second one over the first.
+    vfs::scoped(Some(crate::agent_scope([])), || {
+        for bytes in [&b"first"[..], b"second"] {
+            vfs::write(picture.path(), bytes).unwrap();
+            assert_eq!(vfs::read(picture.path(), 100).unwrap(), bytes);
+        }
+        drop(picture);
+    });
+    assert!(!folder.exists(), "{}", folder.display());
+}
+
+/// A picture the app is still drawing when its call returns keeps its folder: the app saves it
+/// there when it finishes, and `pending` gives that result (#40683). It goes with the next picture
+/// that succeeds; one whose call failed for good goes at once.
+#[test]
+fn a_picture_still_being_drawn_keeps_its_folder_until_a_later_one_succeeds() {
+    solidcraft_engine_app::install();
+    use crate::backend::STILL_RUNNING;
+    use solidcraft_engine::io::vfs;
+    let app = |answer: fn(&str) -> Result<Value, String>| Answers {
+        calls: Vec::new(),
+        answer: Box::new(move |method, p| match method {
+            "ui.render" => answer(p["path"].as_str().unwrap()),
+            "engine.execute" => answer(p["params"]["overlay"].as_str().unwrap()),
+            _ => Ok(json!({})),
+        }),
+    };
+    let path = |b: &Answers| {
+        let (_, p) = b.calls.last().unwrap();
+        p["path"].as_str().or(p["params"]["overlay"].as_str()).unwrap().to_string()
+    };
+    let shot = ("screenshot", json!({"source": "model"}));
+    let compared = ("compare_picture", json!({"reference": "target.png"}));
+    let mut late = Vec::new();
+    for (tool, args) in [&shot, &compared] {
+        let mut b = app(|_| Err(format!("{STILL_RUNNING} it is still running in the app")));
+        assert_eq!(crate::call_tool(&mut b, tool, args)["isError"], true, "{tool}");
+        vfs::write(&path(&b), b"late").unwrap_or_else(|e| panic!("{tool}: {e}"));
+        late.push(path(&b));
+
+        let mut b = app(|_| Err("render failed: no".into()));
+        assert_eq!(crate::call_tool(&mut b, tool, args)["isError"], true, "{tool}");
+        assert!(!std::path::Path::new(&path(&b)).parent().unwrap().exists(), "{tool}");
+        assert!(late.iter().all(|p| vfs::is_file(p)), "{tool}: {late:?}");
+    }
+    let mut b = app(|path| vfs::write(path, b"picture").map(|()| json!({})).map_err(|e| e.to_string()));
+    let r = crate::call_tool(&mut b, shot.0, &shot.1);
+    assert_ne!(r["isError"], true, "{r}");
+    for p in late.iter().chain([&path(&b)]) {
+        assert!(!std::path::Path::new(p).parent().unwrap().exists(), "{p}");
+    }
 }
 
 /// `compare_picture` (#1486): the overlay comes back as an image block and the numbers as text.
@@ -12269,6 +12334,26 @@ fn run_script_builds_with_checked_steps_and_keeps_the_design() {
     assert!(rel(m["total"]["volume_mm3"].as_f64().unwrap(), 100.0 * 60.0 * 8.0 - 4.0 * PI * 9.0 * 8.0) < 1e-9, "{m}");
 }
 
+#[test]
+fn run_script_inspect_measure_summary_and_total_bbox() {
+    let mut s = Server::new(Box::new(plain_headless()));
+    let source = "\
+        solid.box({ length: 10, width: 10, height: 10, corner: [0, 0, 0], body_name: 'A' });\n\
+        solid.box({ length: 10, width: 10, height: 15, corner: [20, -5, 0], body_name: 'B' });\n\
+        inspect.measure({ summary: true })";
+    let r = tool(&mut s, "run_script", json!({"source": source}));
+    assert_eq!(r["ok"], true, "{r}");
+    let m = &r["value"];
+    assert_eq!(m["body_count"], 2, "{m}");
+    assert_eq!(m["total"]["volume_mm3"].as_f64().map(f64::round), Some(2500.0), "{m}");
+    let min = m["total"]["bbox"]["min"].as_array().unwrap();
+    let max = m["total"]["bbox"]["max"].as_array().unwrap();
+    for (got, want) in min.iter().zip([0.0, -5.0, 0.0]).chain(max.iter().zip([30.0, 10.0, 15.0])) {
+        assert!((got.as_f64().unwrap() - want).abs() < 1e-6, "{m}");
+    }
+    assert!(m["bodies"][0].get("material").is_none(), "{m}");
+}
+
 fn failed_script(s: &mut Server, args: Value) -> Value {
     let r = raw_tool(s, "run_script", args);
     assert_eq!(r["result"]["isError"], json!(true), "{r}");
@@ -12557,6 +12642,22 @@ fn run_script_readonly_failure_and_dry_run_do_not_restore_checkpoint() {
     let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
     assert_eq!(m["body_count"], 0, "{m}");
 
+    // A check that only reads is no undone step, whether it is declared read-only or not (#41688).
+    let change = "solid.box({ length: 10, width: 10, height: 10 });";
+    for (source, commands) in [
+        (format!("{change}\ninspect.interference({{}});"), 1),
+        (format!("{change}\ninspect.clearance({{}});"), 1),
+        (format!("{change}\ninspect.center_of_mass({{}});"), 1),
+        ("inspect.interference({});".to_owned(), 0),
+    ] {
+        let (is_error, r) = run(&mut spy, json!({"dry_run": true, "source": source}));
+        assert!(!is_error, "{source}: {r}");
+        assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(commands), Some(1)), "{source}: {r}");
+        assert_eq!(r["undone"], commands, "{source}: {r}");
+        let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
+        assert_eq!(m["body_count"], 0, "{source}: {m}");
+    }
+
     // Non-undoable mutating commands (edit.undo, sketch.edit) still count as requiring rollback even with commands == 0.
     crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}))
         .unwrap();
@@ -12765,6 +12866,16 @@ fn run_script_failed_non_read_command_restores_checkpoint() {
     let (is_error, r) = run(&mut spy, json!({"source": "sketch.edit({ sketch: 'missing' });"}));
     assert!(is_error, "{r}");
     assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert_eq!(spy.headless.session.active_sketch, None);
+
+    // Nor does a check before it, which is no undone step, make it say the design went back (#41688).
+    spy.no_undo = false;
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.edit", "params": {"sketch": "Active"}})).unwrap();
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+    spy.no_undo = true;
+    let (is_error, r) = run(&mut spy, json!({"source": "inspect.interference({});\nsketch.edit({ sketch: 'missing' });"}));
+    assert!(is_error && ran_command(&spy.calls, "sketch.edit"), "{r}");
     assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
     assert_eq!(spy.headless.session.active_sketch, None);
 }
