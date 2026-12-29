@@ -189,6 +189,40 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     None
 }
 
+/// The other side `settings` ask for that the builder would drop, in words ([`not_built`]). Asked
+/// once a seam's clicks gave it its path.
+fn other_side_dropped(settings: &WeldSettings) -> Option<String> {
+    let kind = settings.weld_type.as_str();
+    // a seam guided by a sketch is one weld that joins its sheets, with no other side to weld
+    let own = settings.other_side.is_some();
+    if settings.path.is_some() && kind == "seam" && own {
+        return Some("`other_side`: a seam weld along a sketch is one weld that joins its sheets: leave `other_side` out".into());
+    }
+    // along a sketch the types that float are laid on one side; a double groove is prepared, and
+    // built, from both faces as it is
+    let floats = settings.path.is_some() && matches!(kind, "fillet" | "butt" | "edge" | "tack" | "surfacing");
+    let double = kind == "butt" && matches!(settings.groove.as_str(), "x" | "k" | "uu" | "jj");
+    if floats && double && own {
+        return Some(format!(
+            "`other_side`: a groove {} along a sketch is built with the same shape on both faces: leave `other_side` out, or add each side's weld as a weld of its own",
+            settings.groove
+        ));
+    }
+    if floats && !double && (own || settings.both_sides) {
+        let key = if own { "other_side" } else { "both_sides" };
+        let same = match kind {
+            "butt" if own => ", or take groove x, k, uu or jj, without `other_side`, for the same shape on both sides",
+            "butt" => ", or take groove x, k, uu or jj for the same shape on both sides",
+            _ => "",
+        };
+        return Some(format!("`{key}`: a weld along a sketch is built on one side only: add the other side's weld as a weld of its own{same}"));
+    }
+    if own && !settings.both_sides {
+        return Some("`other_side`: the other side's own weld is built only on a weld with `both_sides` on: this one has it off".into());
+    }
+    None
+}
+
 /// Keeps `expr` under `field` when it names a parameter, so the weld follows it (#24180 W35).
 fn keep(expressions: &mut serde_json::Map<String, Value>, field: String, expr: &solidcraft_doc::Expr) {
     if !solidcraft_doc::expr::references(expr.as_str()).is_empty() {
@@ -358,6 +392,9 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, repla
     if let Some(saved) = stands.and_then(|old| s.doc.welds.iter().find(|w| w.id == old)) {
         *settings = crate::weld_beads::look_of(&saved.settings, settings);
         return Ok((BuiltToPlace::Stands, notes));
+    }
+    if let Some(why) = other_side_dropped(settings) {
+        return Err(bad(cmd, why));
     }
     // the bead the weld tool previewed for exactly this weld on this model is placed as it
     // is: building it again here would hold the window for as long as the preview took

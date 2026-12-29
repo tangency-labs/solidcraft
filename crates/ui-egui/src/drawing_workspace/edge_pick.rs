@@ -40,6 +40,13 @@ pub(super) struct Hover {
     hit: Option<(u64, Picked)>,
 }
 
+impl Hover {
+    /// Whether a line is under the pointer, for the Dimension tool's Tab ([super::dimension::cycle_pick]).
+    pub(super) fn has_line(&self) -> bool {
+        self.hit.is_some()
+    }
+}
+
 /// Which of the strokes within the pick band a pick takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Want {
