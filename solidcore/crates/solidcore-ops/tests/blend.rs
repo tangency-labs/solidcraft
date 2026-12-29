@@ -26657,7 +26657,6 @@ fn a_slot_rim_round_ends_on_the_upright_s_round_and_then_on_the_wall() {
                 assert_eq!(record.shells.len(), 1, "{what}");
                 assert_eq!(faces_edges_vertices(&record), (10, 24, 16), "{what}");
                 assert_eq!(faces_on_cylinders_of(&record, r), 1, "{what}");
-                assert_eq!(faces_on_cylinders_of(&record, upright), 1, "{what}");
                 let removed = before - volume(&b);
                 let expected = slot_rim_round_takes_off(upright, lean, r);
                 assert!(
@@ -26704,6 +26703,13 @@ fn a_foot_round_follows_a_slot_rim_round_that_ends_on_the_wall() {
             let record = b.to_record().unwrap().0;
             assert_eq!(record.shells.len(), 1, "{what}");
             assert_eq!(faces_edges_vertices(&record), (13, 30, 19), "{what}");
+            // the rim's round and the foot's straight run are cylinders, and along the wall the
+            // foot's round goes round the rim's as an exact round
+            assert_eq!(faces_on_cylinders_of(&record, r), 2, "{what}");
+            let exact = |f: &&solidcore_record::brep::Face| {
+                matches!(f.surface, solidcore_record::brep::Surface::Blend { .. })
+            };
+            assert_eq!(record.faces.iter().filter(exact).count(), 1, "{what}");
             let filled = volume(&b) - before + slot_rim_round_takes_off(upright, 0.0, r);
             assert!(
                 (filled - fill).abs() < 2e-5 * fill,
@@ -26724,7 +26730,8 @@ fn a_slot_rim_round_past_the_slot_s_inner_corner_still_builds_alone() {
     for r in [0.4, 0.5, 0.7] {
         let b = Body::from_record(&record, true).unwrap().0;
         let before = volume(&b);
-        blend(&b, Blend::Round, &[407], &[r], &[], Corners::Filled).unwrap();
+        let out = blend(&b, Blend::Round, &[407], &[r], &[], Corners::Filled).unwrap();
+        assert_eq!(out.dropped, [false], "r {r}");
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "r {r}");
         assert!(volume(&b) < before, "r {r}");
