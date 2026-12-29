@@ -27449,7 +27449,12 @@ fn a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once() {
 /// ring's wall and the flange's are then taken for one wall, and their rims have to be found on
 /// each other at the distance they really are apart. Left is the cone inside the ring's bore: its
 /// foot `pi b^2 (80 - h)` and above it the tip `pi b^2 h / 3`, `h = 70 b / 29` high.
+///
+/// The counts by hand: the foot, the bore's wall and the cone are 3 faces; two circles and the two
+/// seams are 4 edges; the tip and a vertex on each circle are 3 vertices. Where the bore's seam is
+/// turned away from the cone's, both end on the upper circle, which is then in two: 5 and 4.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's expected points, not ops computing geometry
 fn a_flange_is_cut_off_by_a_ring_a_hair_off_its_wall() {
     all_fixes();
     let (wide, bore, neck, thick, high) = (40.0, 25.0, 29.0, 10.0, 80.0);
@@ -27489,8 +27494,27 @@ fn a_flange_is_cut_off_by_a_ring_a_hair_off_its_wall() {
             let report = left.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "{case}: {}", report.text);
             assert_eq!(left.solid_count().unwrap(), 1, "{case}");
+            let counts = if seam == 0.0 { [3, 4, 3] } else { [3, 5, 4] };
+            assert_eq!(left.counts().unwrap(), counts, "{case}");
             let v = volume(&left);
             assert!((v - want).abs() < 1e-3, "{case}: {v} where it is {want}");
+            let (_, order) = left.to_record().unwrap();
+            for turn in [0.3, 2.0, 4.0] {
+                let at = |r: f64, z: f64| [r * f64::cos(turn), r * f64::sin(turn), z];
+                // the foot, the bore's wall and the cone, half way up its tip
+                for at in [
+                    at(10.0, 0.0),
+                    at(bore, 5.0),
+                    at(0.5 * bore, high - 0.5 * tip),
+                ] {
+                    let closest = left.closest_to_point(&order, &[0, 1, 2], &[], at);
+                    let distance = closest.unwrap().unwrap().distance;
+                    assert!(
+                        distance <= 1e-9,
+                        "{case}: {at:?} is {distance:e} off the result"
+                    );
+                }
+            }
         }
     }
 }
