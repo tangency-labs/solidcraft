@@ -721,6 +721,11 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         if s.doc.apply_dimension_values(&vals, &mut trial).is_err() {
             continue;
         }
+        // The solve holds every curve a released offset follows; the one this dimension names is
+        // not enough (#10658).
+        if trial.moves_released_offsets_only(&stored.driving_values()) {
+            continue;
+        }
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
         let offsets = !(trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty());
         let hold = Hold { points, radii: Vec::new() };

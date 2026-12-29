@@ -8711,6 +8711,41 @@ fn fillets_at_a_corner_and_an_end_of_a_closed_u_keep_its_ends_square() {
     }
 }
 
+/// #10658: a 40 x 30 rectangle with nothing that holds its size, its offset 5 mm outward, and a
+/// 2 mm fillet or chamfer on a corner of the offset. A new distance moves the offset alone, as it
+/// does while the offset is whole, twice in a row. A distance d leaves a (40 + 2d) x (30 + 2d) outline less what the corner lost.
+#[test]
+fn a_released_offset_s_distance_leaves_the_curves_it_follows_in_place() {
+    let round = 4.0 - std::f64::consts::PI;
+    for (cut, size, lost) in [("sketch.fillet", "radius", round), ("sketch.chamfer.equal_distance", "distance", 2.0)] {
+        let mut s = new_sketch();
+        let sides = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}))["curves"]);
+        let offset = run(&mut s, "sketch.offset", json!({"curves": sides, "distance": "5 mm", "side": [-10, 10], "param": "gap"}));
+        let copies = ids(&offset["curves"]);
+        let drawn: Vec<_> = sides.iter().map(|id| both_ends(&s, id)).collect();
+        let free = dof(&mut s);
+        run(&mut s, cut, json!({"point": format!("{}.end", copies[0]), size: 2}));
+        assert_eq!(dof(&mut s), free, "{cut}");
+        for (value, d) in [("8 mm", 8.0), ("3 mm", 3.0)] {
+            run(&mut s, "parameters.change", json!({"name": "gap", "expression": value}));
+            for (id, (a, b)) in sides.iter().zip(&drawn) {
+                let now = both_ends(&s, id);
+                assert!(now.0.dist(*a) < 1e-9 && now.1.dist(*b) < 1e-9, "{cut} {value}: {id} moved from {a:?} {b:?} to {now:?}");
+            }
+            let outline = (40.0 + 2.0 * d) * (30.0 + 2.0 * d) - lost;
+            let found = profiles(&s);
+            assert!(found.iter().any(|a| (a - (outline - 1200.0)).abs() < 1e-5), "{cut} {value}: {found:?}, expected a ring of {}", outline - 1200.0);
+            assert_eq!(dof(&mut s), free, "{cut} {value}");
+        }
+        // The offset still follows the rectangle: a side moved 10 mm out takes its copy along.
+        run(&mut s, "sketch.move_point", json!({"point": format!("{}.start", sides[0]), "to": [-10, 0]}));
+        let outer: Vec<f64> = copies.iter().flat_map(|id| [both_ends(&s, id).0.x, both_ends(&s, id).1.x]).collect();
+        let inner: Vec<f64> = sides.iter().flat_map(|id| [both_ends(&s, id).0.x, both_ends(&s, id).1.x]).collect();
+        let left = |xs: &[f64]| xs.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!((left(&inner) - left(&outer) - 3.0).abs() < 1e-6, "{cut}: {inner:?} {outer:?}");
+    }
+}
+
 /// #34674: an outline with rounded corners, offset inward by more than its corner radius, has
 /// sharp corners: the rounds are used up (retired roles of the offset's topology). Such an offset
 /// of a smooth convex outline keeps a topology, and `release_corner_offsets` released only
