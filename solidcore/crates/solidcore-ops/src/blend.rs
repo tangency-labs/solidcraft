@@ -16142,6 +16142,11 @@ fn chamfer_sides_impl_in(
 /// the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out `round_the_rim` or
 /// all the others.
 ///
+/// These two come first where `attempt` itself, or with the seams cleared, builds a chamfer that
+/// ends on that other edge: its mirror image there, of which only the cut-off strip can be left.
+/// Refused, they leave it standing, and are not run again. For a size only tried to see what fits it
+/// stands at once: the size named builds, and asked for itself it is built as here.
+///
 /// [`watching_traces_past_the_edge`]: solidcore::blend::fillet_executive::session::watching_traces_past_the_edge
 fn held_or_one_offset<T>(
     body: &Body,
@@ -16167,8 +16172,74 @@ fn held_or_one_offset<T>(
     if matches!(rim_chamfers, RimChamfers::Only | RimChamfers::Asked) {
         return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
     }
+    // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
+    // seams cleared, where one was met: `seams` says so of a run before. `None` where refused, and
+    // where they were run already
+    let cleared = || with_seams_cleared(attempt);
+    let ended_run = std::cell::Cell::new(false);
+    let ended = |mut seams: bool| -> Result<Option<T>> {
+        if ended_run.replace(true) {
+            return Ok(None);
+        }
+        let note = crate::session::note();
+        let code = crate::session::code_now();
+        let held: [&dyn Fn() -> Result<T>; 2] = [&attempt, &cleared];
+        for (held, clears) in held.into_iter().zip([false, true]) {
+            if clears && !seams {
+                break;
+            }
+            let (made, met) = watching_seams_to_clear(|| {
+                crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
+                    crate::body::expecting_unchanged(body, edits, || {
+                        crate::body::keeping_ends_elsewhere(|| with_traces_ending_at_the_edge(held))
+                    })
+                })
+            });
+            seams |= met;
+            match made {
+                Ok(built) => return Ok(Some(built)),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e);
+                }
+                Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::code_back(code);
+                }
+            }
+        }
+        Ok(None)
+    };
+    // `attempt` as it is, but where what it builds ends on another edge that the same two faces
+    // meet along (the mirror image of the edge's own end), the attempt that ends on the edge's own
+    // comes first. Where that is refused, what `attempt` builds stands; and at once for a size only
+    // tried to see what fits: up to three builds more for each would make a refusal wait
+    let own_ends_first = |attempt: &dyn Fn() -> Result<T>| -> Result<T> {
+        if estimated_sizes() || ended_run.get() {
+            return attempt();
+        }
+        let note = crate::session::note();
+        let code = crate::session::code_now();
+        let ((made, elsewhere), seams) =
+            watching_seams_to_clear(|| crate::body::refusing_ends_elsewhere(body, edits, attempt));
+        if !elsewhere
+            || matches!(
+                made,
+                Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. })
+            )
+        {
+            return made;
+        }
+        crate::session::note_back(note);
+        crate::session::code_back(code);
+        if let Some(built) = ended(seams)? {
+            return Ok(built);
+        }
+        crate::body::expecting_unchanged(body, edits, || {
+            crate::body::keeping_ends_elsewhere(attempt)
+        })
+    };
     let ((first, seam_to_clear), mut past_the_edge) =
-        watching_traces_past_the_edge(|| watching_seams_to_clear(attempt));
+        watching_traces_past_the_edge(|| watching_seams_to_clear(|| own_ends_first(&attempt)));
     let refused = match first {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -16179,7 +16250,7 @@ fn held_or_one_offset<T>(
     };
     if seam_to_clear {
         let (cleared, past) = watching_traces_past_the_edge(|| {
-            crate::body::expecting_unchanged(body, edits, || with_seams_cleared(attempt))
+            crate::body::expecting_unchanged(body, edits, || own_ends_first(&cleared))
         });
         past_the_edge |= past;
         match cleared {
@@ -16207,38 +16278,10 @@ fn held_or_one_offset<T>(
             crate::session::code_back(code);
         }
     }
-    // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
-    // seams cleared
+    // (solidcraft#41907) ended at the edge's end
     if past_the_edge && first_asked && !estimated_sizes() {
-        let mut seams = seam_to_clear;
-        for clear in [false, true] {
-            if clear && !seams {
-                break;
-            }
-            let (held, seam) = watching_seams_to_clear(|| {
-                crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
-                    crate::body::expecting_unchanged(body, edits, || {
-                        with_traces_ending_at_the_edge(|| {
-                            if clear {
-                                with_seams_cleared(attempt)
-                            } else {
-                                attempt()
-                            }
-                        })
-                    })
-                })
-            });
-            seams |= seam;
-            match held {
-                Ok(built) => return Ok(built),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    return Err(e);
-                }
-                Err(_) => {
-                    crate::session::note_back(note);
-                    crate::session::code_back(code);
-                }
-            }
+        if let Some(built) = ended(seam_to_clear)? {
+            return Ok(built);
         }
     }
     match refused {

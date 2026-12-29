@@ -4836,8 +4836,8 @@ fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
 
 /// #41907: a chamfer between a cylinder and a flat that leans slightly. 0.73.0 left only the cut-off chip
 /// at the first four sizes and 0.74.0 took far too much off, neither with a message; 3.513 mm was right in 0.73.0 and
-/// refused in 0.74.0. Then the same turned, and 3.513 mm on the flat's other edge, where 0.73.0 left only the
-/// chip (1.9 mm there still leaves it: #41907 stays open); three parts from which both took too much; and three with the cylinder's seam on
+/// refused in 0.74.0. Then the same turned, and two sizes on the flat's other edge: 1.9 mm, of which 0.74.0 left
+/// only the chip there, and 3.513 mm, of which 0.73.0 did; three parts from which both took too much; and three with the cylinder's seam on
 /// the edge, the first right in 0.74.0, the others wrong in both.
 /// The volumes are integrated apart from the kernel, as for #41804's part above.
 #[test]
@@ -4868,6 +4868,7 @@ fn chamfers_beside_a_leaning_flat_that_ran_past_its_end_have_their_size() {
         (report, 0.0, 1.0, 1.9, 21_009.535_470),
         (report, 0.0, 1.0, 3.513, 20_975.426_463),
         (report, 90.0, 1.0, 1.9, 21_009.535_470),
+        (report, 0.0, -1.0, 1.9, 21_009.535_470),
         ([5.0, 4.41, 4.5725, 0.02], 0.0, 1.0, 0.524, 340.124_169),
         (report, 0.0, -1.0, 3.513, 20_975.426_463),
         (report, 100.175_9, 1.0, 3.513, 20_975.426_463),
@@ -4879,6 +4880,31 @@ fn chamfers_beside_a_leaning_flat_that_ran_past_its_end_have_their_size() {
     ] {
         let got = left(part, turn, side, size);
         assert!((got - want).abs() < 1e-7 * want, "{part:?} turned {turn}, side {side}, chamfer {size}: {got} against {want}");
+    }
+}
+
+/// #41907: two parts whose flat leans more, of which 0.74.0 left only the strip the chamfer cuts off (70.4445 and
+/// 65.8205), with no message. Each is right or refused, never the strip.
+#[test]
+fn chamfers_beside_a_flat_that_leans_more_never_leave_the_strip() {
+    for (height, base, axis, z, size, want) in [
+        (31.174, [-5.382_132_512, -6.504_070_617, 0.0], [-0.637_529_284, -0.770_426_123, 0.179_193], 11.534_38, 2.2975, 8_093.897_264),
+        (28.897, [-7.183_924_697, -6.051_135_195, 0.0], [-0.764_831_754, -0.644_230_074, 0.163_161], 10.691_89, 2.4179, 8_118.086_111),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "radius": 10, "height": height, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": 400, "height": 400, "axis": axis, "operation": "cut", "targets": ["P"]}));
+        let whole = volume(&mut s);
+        let made = s.execute("solid.chamfer", &json!({"body": "P", "edges": [[-10.0, 0.0, z]], "distance": size}));
+        let got = volume(&mut s);
+        let refused = made.is_err() || s.model.results.iter().any(|r| r.error.is_some());
+        let expected = if refused { whole } else { want };
+        println!("height {height}: {}", if refused { "refused" } else { "built" });
+        assert!((got - expected).abs() < 1e-7 * expected, "height {height}, refused {refused}: {got} against {expected}");
     }
 }
 
