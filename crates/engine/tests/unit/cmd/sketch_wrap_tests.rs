@@ -469,7 +469,7 @@ fn a_wrap_that_does_not_fit_the_sketch_is_lost() {
     });
     let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
     run(&mut s, "sketch.finish", json!({}));
-    let mut doc = s.doc.clone();
+    let mut doc = (*s.doc).clone();
     let marks = doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
     let sk = doc.sketch_mut(marks).unwrap();
     let id = sk.add_drawn_wire_in(&[Vec3::ZERO], solidcraft_sketch::WireSpace::Component).unwrap();
