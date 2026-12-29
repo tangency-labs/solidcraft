@@ -111,13 +111,16 @@ impl HeldCell {
 }
 
 /// A body brought into a kernel the route asks for an operation on it, a kernel that did not make
-/// it ([`solidcraft_kernel_api::HeldKernel::import`]): the body as that kernel holds it, and the
-/// operand's own index (its record's, as the router numbers it) of each of that kernel's face and
-/// edge ids, so an operation's history renumbers over the operand exactly.
+/// it ([`solidcraft_kernel_api::HeldKernel::import`], or [`crate::crossing`]): the body as that
+/// kernel holds it, and the operand's own index (its record's, as the router numbers it) of each of
+/// that kernel's face and edge ids, so an operation's history renumbers over the operand exactly.
 #[derive(Debug)]
 pub(crate) struct Exchanged {
     pub(crate) cell: HeldCell,
     pub(crate) numbering: crate::topology::Numbering,
+    /// What did not cross whole, by the operand's own indices. Nothing for a record: it is all
+    /// there is of the body.
+    pub(crate) not_kept: Vec<solidcraft_kernel_api::NotKept>,
 }
 
 impl Exchanged {
@@ -125,12 +128,17 @@ impl Exchanged {
     /// record, none twice, each one the imported body's topology has. An error says what does
     /// not hold; a face is never matched by guessing.
     pub(crate) fn of(imported: solidcraft_kernel_api::Imported, record: &Brep) -> crate::Result<Exchanged> {
+        Exchanged::numbered(imported, record.faces.len(), record.edges.len())
+    }
+
+    /// [`Exchanged::of`] a body of so many `faces` and `edges`.
+    pub(crate) fn numbered(imported: solidcraft_kernel_api::Imported, faces: usize, edges: usize) -> crate::Result<Exchanged> {
         let bad = |why: String| crate::KernelError::Invalid(format!("the kernel {} imported a body {why}", imported.body.backend()));
         let cell = HeldCell::new(imported.body.clone());
         let Some(own) = cell.numbering() else { return Err(bad("whose topology it does not give".into())) };
         let index = |ids: &[u64], count: usize, has: &std::collections::HashMap<u64, u32>, what: &str| {
             if ids.len() != count {
-                return Err(bad(format!("with {} {what} ids for the record's {count}", ids.len())));
+                return Err(bad(format!("with {} {what} ids for the original's {count}", ids.len())));
             }
             let mut map = std::collections::HashMap::with_capacity(ids.len());
             for (i, &id) in ids.iter().enumerate() {
@@ -144,10 +152,10 @@ impl Exchanged {
             }
             Ok(map)
         };
-        let faces = index(&imported.faces, record.faces.len(), &own.faces, "face")?;
-        let edges = index(&imported.edges, record.edges.len(), &own.edges, "edge")?;
+        let faces = index(&imported.faces, faces, &own.faces, "face")?;
+        let edges = index(&imported.edges, edges, &own.edges, "edge")?;
         let numbering = crate::topology::Numbering { faces, edges, face_ids: imported.faces, edge_ids: imported.edges, ..Default::default() };
-        Ok(Exchanged { cell, numbering })
+        Ok(Exchanged { cell, numbering, not_kept: Vec::new() })
     }
 }
 
@@ -242,6 +250,16 @@ pub(crate) mod imports {
             })
             .clone();
         (got, made)
+    }
+
+    /// Forgets what `kernel` made of `record`, so that the next operation asks it again: for an
+    /// import that was stopped, which says nothing of the body.
+    pub(crate) fn forget(kernel: &str, record: &RecordCell) {
+        let (at, _) = Record::of(record);
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(here) = kept.as_mut().and_then(|store| store.get_mut(&at)) {
+            here.retain(|(r, k, _)| *k != kernel || !r.is(record));
+        }
     }
 
     /// What `kernel` made of `record` before, if it was asked.
