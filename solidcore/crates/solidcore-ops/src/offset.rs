@@ -302,8 +302,22 @@ pub fn diagnostic(e: &SolidError) -> Diagnostic {
 
 /// The offset refusal a kernel error is, the one routing [`status`] and [`refusal`] share: a
 /// refusal the kernel gives a reason for by that reason ([`offset_refused`]), its entity through
-/// `index`; one without by its kind ([`by_kind`]); `None` for any other error.
+/// `index`; one without by its kind ([`by_kind`]); `None` for any other error. A refusal whose retry
+/// met a defect of the kernel is told as that defect, in the words of both: as the refusal alone, a
+/// caller went on to look for a thinner wall that builds (#39522 review). Pinned by
+/// `a_defect_met_in_a_retry_is_told_as_a_defect`.
 fn typed(e: &SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Option<Error> {
+    let retry = e.failure().and_then(|f| f.retry.as_ref());
+    if let Some((_, fault)) = retry.filter(|(_, fault)| fault.is_defect()) {
+        return Some(Error::OffsetRefused {
+            face: None,
+            why: OffsetRefusal::Phrase {
+                class: fault.kind(),
+                defect: true,
+                phrase: e.to_string(),
+            },
+        });
+    }
     if let Some(Reason::Offset(o)) = e.failure().map(|f| &f.reason) {
         return Some(offset_refused(*o, e.entity(), index));
     }
