@@ -2972,6 +2972,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         end_cells.entry(grid.cell(*p)).or_default().push(k);
     }
     let all_ends: Vec<usize> = (0..ends.len()).collect();
+    // The corners where a side drawn twice is not cut ([`ends_beside_double`]).
+    let mut beside_double: HashSet<usize> = HashSet::new();
     for (i, (_, sh)) in shapes.iter().enumerate() {
         let Some(b) = boxes.get(i) else { continue };
         let cand: Vec<usize> = match grid.cells(b) {
@@ -2986,7 +2988,15 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             // corner, and no loop gets past it. An end that merely lies near stays a cut, so a
             // line overshooting a corner keeps the short piece open.
             let end = end_corners.get(k).copied().flatten();
-            if touches_own_end(end, own) || ends_beside_double(end, own) {
+            if touches_own_end(end, own) {
+                continue;
+            }
+            if let Some((corner, ..)) = end
+                && ends_beside_double(end, own)
+            {
+                if ends.get(k).is_some_and(|p| sh.param_on(*p, tol).is_some()) {
+                    beside_double.insert(corner);
+                }
                 continue;
             }
             if let Some(p) = ends.get(k)
@@ -3375,6 +3385,22 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         union(&mut short, e.u, e.v);
         false
     });
+    // The longer of a side drawn twice, left uncut at the corner, runs to its own end, and the
+    // corner may take its place there. A line cut where another end of the corner lies on it
+    // would then stop at a node of its own, a hair beside the corner, with nothing between the
+    // two: it meets the corner.
+    for &(point, _) in &curve_endpoints {
+        let Some(corner) = endpoint_groups.get(point).filter(|c| beside_double.contains(*c)) else { continue };
+        let (Some(&at), Some(p)) = (endpoint_nodes.get(corner), sk.point(point)) else { continue };
+        let (cx, cy) = cell(p);
+        for (dx, dy) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (dx, dy))) {
+            for &i in grid.get(&(cx + dx, cy + dy)).map(Vec::as_slice).unwrap_or(&[]) {
+                if nodes.get(i).is_some_and(|q| q.dist(p) <= tol) {
+                    union(&mut short, at, i);
+                }
+            }
+        }
+    }
     for e in &mut edges {
         e.u = find(&mut short, e.u);
         e.v = find(&mut short, e.v);
@@ -6077,6 +6103,55 @@ mod tests {
                 found.sort_by(f64::total_cmp);
                 if found.len() != 2 || found.iter().zip(areas).any(|(f, a)| (f - a).abs() > 0.02) {
                     lost.push(format!("{name}, turned {turn}: {found:?}"));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{} lost an area:\n{}", lost.len(), lost.join("\n"));
+    }
+
+    /// The side between two rectangles ends at the corner of a side drawn twice, a hair past it: both
+    /// areas are found, whichever line comes first. Lines that end at one place share its point, as
+    /// drawn in the app, so the middle line's own end joins no corner and only its cut there meets it.
+    /// The two rectangles are 30 x 20 and 40 x 20.
+    #[test]
+    fn a_line_past_the_corner_of_a_side_drawn_twice_keeps_both_areas_in_any_order() {
+        let (w, l, h) = (30.0, 70.0, 20.0);
+        let mut lost = Vec::new();
+        for (longer, past) in [(1.2e-5, 1.2e-5), (1.2e-5, 9.5e-5), (3e-5, 5e-5), (5e-5, 5e-5), (5e-5, 9.5e-5), (9.5e-5, 9.5e-5)] {
+            let lines = [
+                ((0.0, h), (w + longer, h)),
+                ((0.0, 0.0), (w, 0.0)),
+                ((w, 0.0), (l, 0.0)),
+                ((l, 0.0), (l, h)),
+                ((0.0, h), (0.0, 0.0)),
+                ((0.0, h), (w, h)),
+                ((w, h), (l, h)),
+                ((w, 0.0), (w, h + past)),
+            ];
+            for (first, backwards, turn) in (0..lines.len()).flat_map(|k| [(k, false, 0.0), (k, true, 0.0), (k, false, 0.3), (k, true, 2.1)]) {
+                let mut order = lines;
+                order.rotate_left(first);
+                if backwards {
+                    order.reverse();
+                }
+                let d = Vec2::from_angle(turn);
+                let mut sk = Sketch::new();
+                let mut placed: Vec<((f64, f64), usize)> = Vec::new();
+                for (from, to) in order {
+                    let [a, b] = [from, to].map(|at: (f64, f64)| {
+                        let there = placed.iter().find(|(q, _)| (q.0 - at.0).abs() + (q.1 - at.1).abs() < 1e-9).map(|(_, i)| *i);
+                        there.unwrap_or_else(|| {
+                            let i = sk.add_point(Vec2::new(at.0 * d.x - at.1 * d.y, at.0 * d.y + at.1 * d.x), None).unwrap();
+                            placed.push((at, i));
+                            i
+                        })
+                    });
+                    sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+                }
+                let mut found: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+                found.sort_by(f64::total_cmp);
+                if found.len() != 2 || (found[0] - 600.0).abs() > 0.02 || (found[1] - 800.0).abs() > 0.02 {
+                    lost.push(format!("{longer:e}, {past:e}, from line {first}, backwards {backwards}, turned {turn}: {found:?}"));
                 }
             }
         }
