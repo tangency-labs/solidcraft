@@ -1612,21 +1612,24 @@ const JOG_START_MM: f64 = 8.0;
 /// Jogs a radius's line (#33719): from near the arc, parallel to its radius, then across to the radius
 /// and on to the arc, so it doesn't run to a centre far away. Its text stays where it is: past the arc,
 /// on the radius; inside with room for the jog, on the part before it, the arrow then a little to the
-/// side; else on the last part, the jog past the text. The jogged side is away from the arc's middle.
+/// side where that is still on the arc; else on the last part, the jog past the text. The jogged side is away from the arc's middle.
 /// A line no longer than the jogged one stays as it is.
 fn jog(frame: DimFrame, layout: &mut DimLayout, half: Vec2) {
     let DimFrame::Radial { center, radius, diameter: false, arc } = frame else { return };
     let [(tip, dir)] = layout.arrows.as_mut_slice() else { return };
     let to_text = layout.text - center;
-    let mid = arc.map(|(start, sweep)| Seg2::Arc { center, radius, start, sweep }.mid());
-    let across = if mid.is_some_and(|mid| off_line(center, *dir, mid) > SAME_POINT_MM) { -JOG_ACROSS_MM } else { JOG_ACROSS_MM };
+    let arc = arc.map(|(start, sweep)| Seg2::Arc { center, radius, start, sweep });
+    let across = if arc.as_ref().is_some_and(|arc| off_line(center, *dir, arc.mid()) > SAME_POINT_MM) { -JOG_ACROSS_MM } else { JOG_ACROSS_MM };
     // The text's box is within this of its centre, whichever way the line runs.
     let clear = half.len() + GAP_MM;
     let inside = radius - to_text.len();
     let jogged = |dir: Vec2, from_arc: f64| jogged_radius(center, dir * radius, across, [from_arc, JOG_ALONG_MM, JOG_START_MM]);
     let rect = text_box(layout.text, layout.text_dir, half);
-    let lines = if inside > clear + JOG_FROM_ARC_MM + JOG_ALONG_MM {
-        let Some(way) = radius_beside(to_text, across) else { return };
+    // An arrow turned off a narrow arc, or already past its end, would point at nothing.
+    let on_arc = |p: Vec2| arc.as_ref().is_none_or(|arc| arc.point_at(arc.closest_param(p)).dist(p) <= SAME_POINT_MM);
+    let room = inside > clear + JOG_FROM_ARC_MM + JOG_ALONG_MM && layout.extensions == 0;
+    let beside = radius_beside(to_text, across).filter(|way| room && on_arc(center + *way * radius));
+    let lines = if let Some(way) = beside {
         let Some([_, bend, back, end]) = jogged(way, JOG_FROM_ARC_MM) else { return };
         (*tip, *dir) = (end, way);
         polyline_outside_rect(&[layout.text, bend, back, end], rect, GAP_MM)

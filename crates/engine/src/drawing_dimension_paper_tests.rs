@@ -520,6 +520,43 @@ fn a_jogged_radius_starts_near_its_arc() {
     }
 }
 
+/// A jogged radius (#33719) never turns its arrow off a narrow arc, however far inside its text is: it
+/// then keeps the straight one's and jogs past the text. So it does with its text beside the arc, where
+/// the straight one's arrow is on the arc's extension.
+#[test]
+fn a_jogged_radius_keeps_its_arrow_on_a_narrow_arc() {
+    let mut d = dimension(DimensionKind::Radial { edge: edge(), diameter: false }, 10.0, TextPlace::Centred);
+    for (radius, wide, far) in [(150.0_f64, 9.2_f64, 120.0_f64), (150.0, 13.1, 60.0), (80.0, 11.2, 50.0), (150.0, 40.0, 60.0)] {
+        let half = wide / 2.0 / radius;
+        let at = |angle: f64| [radius * angle.cos(), radius * angle.sin()];
+        let resolved = read(&[[0.0, 0.0], at(-half), at(0.0), at(half)], "R150.00");
+        for (angle, on_arc) in [(0.0, true), (half * 0.9, true), (-half * 0.9, true), (half + 0.02, false)] {
+            let way = Vec2::from_angle(angle);
+            d.text = TextPlace::At([way.x * far, way.y * far]);
+            d.offset_mm = far - radius;
+            d.jogged = false;
+            let straight = laid(&d, &resolved, &view_at("1:1")).unwrap().layout;
+            d.jogged = true;
+            let on = laid(&d, &resolved, &view_at("1:1")).unwrap().layout;
+            let at = format!("R{radius}, {wide} mm wide, text at {far} mm and {angle}");
+            let [(tip, _)] = on.arrows[..] else { panic!("{at}: one arrow") };
+            // It may turn along the arc where there is enough of it, never off it.
+            let kept = same_points(&[tip], &[straight.arrows[0].0]);
+            assert!(kept || on_arc && (angle != 0.0 || wide == 40.0), "{at}: {tip:?}");
+            assert_eq!(tip.y.atan2(tip.x).abs() <= half + 1e-9, on_arc, "{at}: {tip:?}");
+            assert_eq!(on.text_boxes, straight.text_boxes, "{at}");
+            assert_eq!(lines_as(&on, LineRole::Extension), lines_as(&straight, LineRole::Extension), "{at}");
+            let lines = lines_as(&on, LineRole::Dimension);
+            let nearest = lines.iter().flat_map(|line| line.iter()).map(|p| p.len()).fold(f64::INFINITY, f64::min);
+            assert!(nearest > far - 35.0, "{at}: the line comes within {nearest} mm of the centre");
+            let text = on.text_boxes[0].iter().copied().collect::<Aabb2>();
+            for p in lines.iter().flat_map(|line| line.iter()) {
+                assert!(text.distance_to(*p) >= GAP_MM - 1e-9, "{at}: {p:?} is in the text");
+            }
+        }
+    }
+}
+
 /// A hole's diameter has an arrow on each side of its rim; a radius one, on the arc's middle.
 #[test]
 fn a_radial_dimensions_arrows_sit_on_its_rim() {
