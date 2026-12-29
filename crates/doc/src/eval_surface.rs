@@ -2125,7 +2125,7 @@ fn sheet_to_object(
     let plane = &ss.plane;
     let n = plane.normal();
     // The target is measured where it stood when it was picked, as a solid extrude's is.
-    let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?;
+    let tst = super::object_state(doc, st, f, &extent.picked_placements)?;
     let face =
         object_face_at_level(&tst, f.face_names.first().map(String::as_str), to, plane).filter(|face| !on_edge_without_cap(&tst, *face, to, n));
     let to_offset = extent.to_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
@@ -2217,7 +2217,7 @@ fn sheet_to_next(
     let toward = if extent.direction == crate::Direction::Negative { -1.0 } else { 1.0 };
     // The bodies as this feature's component sees them, as To Object measures its target. A
     // component's envelope only stands in for its contents: it stops nothing.
-    let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?;
+    let tst = super::object_state(doc, st, f, &extent.picked_placements)?;
     let bodies: Vec<&kernel::Body> = super::to_next_bodies(&tst).into_iter().filter_map(|i| tst.bodies.get(i)).map(|b| &b.body).collect();
     if bodies.is_empty() {
         return Err(DocError::Invalid("a surface extrude To Next needs a body in its way, and the model has none".into()));

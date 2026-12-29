@@ -6632,6 +6632,55 @@ fn an_extrude_to_the_construction_plane_of_another_component_ends_on_it() {
     assert!(rel(measure(&body.body).unwrap().volume, 1200.0 * 15.0) < 1e-9, "{}", measure(&body.body).unwrap().volume);
 }
 
+/// #12040: an extrude drawn on another component's sketch, To Object on that component's plane or
+/// point, is as long after its own component moved as before: both ends are read from where the
+/// component stood beside the sketch. The end was read from where the component stands now, so a
+/// 25 mm block moved 30 mm up came out 5 mm. When the plane's own component changes the plane,
+/// the block follows.
+#[test]
+fn an_extrude_to_another_components_plane_keeps_its_length_when_it_moves() {
+    use crate::construct::GeoRef;
+    let (mut doc, sketch) = plate_doc();
+    let owner = doc.add_component(Some("Owner"), 0).unwrap();
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let offset = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "25 mm".into() };
+    let plane = doc.add_feature(FeatureKind::ConstructionPlane { plane: offset }, Some("Target")).unwrap();
+    doc.feature_mut(plane).unwrap().component = owner;
+    let at = doc.features.iter().position(|f| f.id == plane).unwrap();
+    let first = doc.features.remove(at);
+    doc.features.insert(0, first);
+    let extrude = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Extrude { .. })).unwrap().id;
+    doc.feature_mut(sketch).unwrap().component = owner;
+    let f = doc.feature_mut(extrude).unwrap();
+    f.component = part;
+    f.profile_frame = Some(crate::IDENTITY);
+    let FeatureKind::Extrude { extent, .. } = &mut f.kind else { panic!("an extrude") };
+    extent.to = Some(crate::FacePick(Vec3::new(0.0, 0.0, 25.0)));
+    extent.to_ref = Some(crate::ObjectRef(GeoRef::Plane { plane: PlaneRef::Construction { feature: plane.into(), placement: None } }));
+
+    let volume = |doc: &Document| {
+        let mut model = Model::new();
+        model.evaluate(doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        measure(&model.state().bodies[0].body).unwrap().volume
+    };
+    assert!(rel(volume(&doc), 1200.0 * 25.0) < 1e-9, "{}", volume(&doc));
+    let place = |doc: &mut Document, component: u64, m: crate::Mat| {
+        doc.occurrences.iter_mut().find(|o| o.component == component).unwrap().transform = m;
+    };
+    place(&mut doc, part, rigid(Vec3::new(50.0, 20.0, 30.0), Vec3::ZERO, Vec3::Z, 0.0));
+    assert!(rel(volume(&doc), 1200.0 * 25.0) < 1e-9, "moved: {}", volume(&doc));
+    place(&mut doc, part, rigid(Vec3::new(50.0, 20.0, 30.0), Vec3::ZERO, Vec3::X, 1.0));
+    assert!(rel(volume(&doc), 1200.0 * 25.0) < 1e-9, "turned: {}", volume(&doc));
+    place(&mut doc, owner, rigid(Vec3::new(0.0, 0.0, 7.0), Vec3::ZERO, Vec3::Z, 0.0));
+    assert!(rel(volume(&doc), 1200.0 * 25.0) < 1e-9, "both moved: {}", volume(&doc));
+    let FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { distance, .. } } = &mut doc.feature_mut(plane).unwrap().kind else {
+        panic!("an offset plane")
+    };
+    *distance = "10 mm".into();
+    assert!(rel(volume(&doc), 1200.0 * 10.0) < 1e-9, "a nearer plane: {}", volume(&doc));
+}
+
 /// An extrude To Object on the construction point of another component ends where that component
 /// puts the point, not where the point's numbers fall in the extrude's own, placed component.
 #[test]

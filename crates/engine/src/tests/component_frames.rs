@@ -1136,3 +1136,83 @@ fn redefine_warns_where_the_two_readings_differ() {
         assert_eq!(redefine(&mut s, &moved, json!({"bodies": ["Home"], "translate": [x, 0, 0]})), serde_json::Value::Null);
     }
 }
+
+/// The Skeleton holds a 40 by 30 sketch and a plane 25 above it. The Case is drawn on the sketch up
+/// to the plane, and shelled.
+fn case_drawn_on_a_skeleton() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Skeleton", "parent": "root"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "End"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Case", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "profiles": [0], "operation": "new", "body_name": "Case", "to": {"plane": "End"}}));
+    run(&mut s, "solid.shell", json!({"faces": [[20, 15, 25]], "thickness": 2}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    s
+}
+
+/// The design as a release saved it before the place of a body beside its sketch was kept.
+fn without_profile_frames(s: &Session) -> String {
+    let mut saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    saved["format"] = json!("solidcraft/107");
+    saved.as_object_mut().unwrap().remove("format_pending");
+    let mut taken = 0;
+    for f in saved["features"].as_array_mut().unwrap() {
+        taken += usize::from(f.as_object_mut().unwrap().remove("profile_frame").is_some());
+    }
+    assert_eq!(taken, 1, "the Case's extrude");
+    saved.to_string()
+}
+
+/// A part drawn on another component's sketch, up to that component's plane, keeps its shape when it
+/// is moved, turned or joined: the sketch and the plane are both read from where it was made. Before,
+/// the plane was read from where the part stood, so a joint changed its height and its Shell failed
+/// (#12040). An older design, saved without that place, opens as it was and then behaves the same.
+#[test]
+fn a_part_drawn_up_to_another_components_plane_keeps_its_shape_when_it_moves() {
+    let older_text = without_profile_frames(&case_drawn_on_a_skeleton());
+    let volume = 40.0 * 30.0 * 25.0 - 36.0 * 26.0 * 23.0;
+    for older in [false, true] {
+        let open = || if older { Session::new(solidcraft_doc::Document::from_json(&older_text).unwrap()) } else { case_drawn_on_a_skeleton() };
+        let check = |s: &mut Session, what: &str| {
+            let m = run(s, "inspect.measure", json!({"bodies": ["Case"]}));
+            let v = m["total"]["volume_mm3"].as_f64().unwrap();
+            assert!(rel(v, volume) < 1e-9, "older {older}, {what}: {v}");
+        };
+        let mut s = open();
+        check(&mut s, "as made");
+        run(&mut s, "occurrence.move", json!({"occurrence": "Case:1", "translate": [50, 20, 20]}));
+        check(&mut s, "moved");
+        run(&mut s, "occurrence.move", json!({"occurrence": "Case:1", "translate": [0, 0, 5], "axis": [1, 0, 0], "angle": "180 deg"}));
+        check(&mut s, "turned");
+
+        let mut s = open();
+        run(&mut s, "component.create", json!({"name": "Pin", "parent": "root", "grounded": false}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 20, "base": [80, 0, 0], "axis": "Z", "operation": "new", "body_name": "Pin"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let (pin, case) = (json!({"occurrence": "Pin:1", "face": [80, 0, 20]}), json!({"occurrence": "Case:1", "face": [20, 15, 0]}));
+        run(&mut s, "joint.create", json!({"type": "rigid", "a": pin, "b": case}));
+        check(&mut s, "joined");
+    }
+}
+
+/// Such an older design opens however large it is: 18 sketches of 5,000 lines take more memory as
+/// JSON values than an older design may.
+#[test]
+fn a_large_older_design_with_a_part_drawn_on_another_components_sketch_opens() {
+    use super::patch_half_discs_saved::with_large_sketches;
+    use solidcraft_doc::{format::read, json_budget};
+    let made = case_drawn_on_a_skeleton();
+    let text = without_profile_frames(&made);
+    let large = with_large_sketches(&text);
+    assert!(json_budget::from_str_bounded(&large, json_budget::MAX_VALUE_MEMORY_BYTES).is_err(), "larger than an older design may be");
+    let (small, opened) = (read(&text).unwrap(), read(&large).unwrap());
+    let own = small.features.len();
+    assert_eq!(opened.features.len(), own + 18);
+    assert_eq!(opened.features[..own], small.features[..]);
+    let framed: Vec<_> = opened.features.iter().filter_map(|f| f.profile_frame).collect();
+    assert_eq!(framed, made.doc.features.iter().filter_map(|f| f.profile_frame).collect::<Vec<_>>());
+}

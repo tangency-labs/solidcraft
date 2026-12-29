@@ -45,7 +45,7 @@ pub fn fill_tools(st: &ModelState, kind: &FeatureKind) -> Vec<String> {
 
 /// The component a plane is kept in, for a plane found again in its owner's frame. `None` for one
 /// given in the frame of the feature that reads it.
-fn plane_source(doc: &Document, plane: &PlaneRef) -> Option<FrameSource> {
+pub(crate) fn plane_source(doc: &Document, plane: &PlaneRef) -> Option<FrameSource> {
     match plane {
         PlaneRef::Construction { feature, placement: None } => {
             doc.feature(feature.0).map(|f| FrameSource { feature: Some(feature.0), component: f.component })
