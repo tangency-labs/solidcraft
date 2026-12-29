@@ -157,6 +157,24 @@ pub fn arc_bounds(center: Vec2, radius: f64, start: f64, sweep: f64) -> crate::A
 /// `None` for a Bézier curve of its own degree, a conic without a positive weight, and a segment
 /// that is not finite.
 pub fn seg_bounds(s: &Seg2) -> Option<crate::Aabb2> {
+    // (a box leaves out points that are not finite, so they are looked for first)
+    let finite = match *s {
+        Seg2::Line { a, b } => a.is_finite() && b.is_finite(),
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => center.is_finite() && [radius, start, sweep].iter().all(|v| v.is_finite()),
+        Seg2::Conic { a, apex, b, w } => {
+            [a, apex, b].iter().all(|p| p.is_finite()) && w.is_finite()
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].iter().all(|p| p.is_finite()),
+        Seg2::Bezier { .. } => false,
+    };
+    if !finite {
+        return None;
+    }
     let turns = |x: [f64; 3], y: [f64; 3]| turning_points(x).into_iter().chain(turning_points(y));
     let mut bounds: crate::Aabb2 = [seg_start(s), seg_end(s)].into_iter().collect();
     match *s {
@@ -2625,6 +2643,46 @@ mod tests {
 
     /// Curves count to their farthest point, which is neither an end nor a control point. The
     /// box of every kind of segment holds the points along it and touches some on each side.
+    #[test]
+    fn a_segment_that_is_not_finite_has_no_box() {
+        let v = Vec2::new;
+        let (o, p) = (v(0.0, 0.0), v(2.0, 1.0));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let q = v(bad, 0.0);
+            let conic = |a, apex, b, w| Seg2::Conic { a, apex, b, w };
+            let cubic = |p0, p1, p2, p3| Seg2::Cubic { p0, p1, p2, p3 };
+            let arc = |center, radius, start, sweep| Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            };
+            for s in [
+                Seg2::Line { a: q, b: p },
+                Seg2::Line {
+                    a: p,
+                    b: v(0.0, bad),
+                },
+                conic(q, o, p, 1.0),
+                conic(o, q, p, 1.0),
+                conic(o, p, q, 1.0),
+                conic(o, v(1.0, 2.0), p, bad),
+                cubic(q, o, p, p),
+                cubic(o, q, p, p),
+                cubic(o, p, q, p),
+                cubic(o, p, p, q),
+                arc(q, 1.0, 0.0, 1.0),
+                arc(o, bad, 0.0, 1.0),
+                arc(o, 1.0, bad, 1.0),
+                arc(o, 1.0, 0.0, bad),
+            ] {
+                assert!(seg_bounds(&s).is_none(), "{s:?}");
+                assert!(segs_size(&[Seg2::Line { a: o, b: p }, s], 0.3).is_none());
+            }
+            assert!(segs_size(&[Seg2::Line { a: o, b: p }], bad).is_none());
+        }
+    }
+
     #[test]
     fn a_segments_box_is_exact() {
         let v = Vec2::new;
