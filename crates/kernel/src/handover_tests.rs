@@ -2,13 +2,14 @@
 //! loopback stands in for it, with its reader of records taken away.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use cad_geom::vec_geom::Vec3Geom;
 use solidcraft_kernel_api::history::FaceOrigin;
 use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::{
-    BackendError, BackendId, DefinitionKind, FilletTurn, HandedOver, HeldBody, HeldKernel, Item, NeutralBody, NotKept, NotKeptReason,
+    BackendError, BackendId, DefinitionKind, Exported, FilletTurn, HandedOver, HeldBody, HeldKernel, HeldTopology, Imported, Item, NeutralBody,
+    NotKept, NotKeptReason,
 };
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
@@ -144,4 +145,81 @@ fn a_hand_over_that_was_stopped_is_tried_again_and_one_that_failed_is_not() {
     };
     assert_eq!(twice(|nth, read| if nth == 0 { Err(BackendError::Cancelled("reading".into())) } else { Ok(read) }), ([false, true], 2));
     assert_eq!(twice(|nth, read| if nth == 0 { Err(BackendError::Failed("no".into())) } else { Ok(read) }), ([false, false], 1));
+}
+
+/// A body whose kernel is stopped the next time it is asked for its topology, and not after that.
+#[derive(Debug)]
+struct StoppedOnce {
+    body: Arc<dyn HeldBody>,
+    stop: AtomicBool,
+}
+
+impl StoppedOnce {
+    fn new(body: Arc<dyn HeldBody>) -> Arc<StoppedOnce> {
+        Arc::new(StoppedOnce { body, stop: AtomicBool::new(true) })
+    }
+}
+
+impl HeldBody for StoppedOnce {
+    fn backend(&self) -> BackendId {
+        self.body.backend()
+    }
+
+    fn export(&self) -> Result<Exported, BackendError> {
+        self.body.export()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.body.as_any()
+    }
+
+    fn to_neutral(&self) -> Option<Result<NeutralBody, BackendError>> {
+        self.body.to_neutral()
+    }
+
+    fn counts(&self) -> Option<(usize, usize)> {
+        self.body.counts()
+    }
+
+    fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+        if self.stop.swap(false, Ordering::Relaxed) {
+            return Some(Err(BackendError::Cancelled("its topology".into())));
+        }
+        self.body.topology()
+    }
+}
+
+/// A kernel that takes a body from its record, and is stopped giving the first one's topology.
+#[derive(Debug, Default)]
+struct RecordReader(AtomicU32);
+
+impl HeldKernel for RecordReader {
+    fn backend(&self) -> BackendId {
+        BackendId(NAME)
+    }
+
+    fn import(&self, exported: &Exported) -> Option<Result<Imported, BackendError>> {
+        let nth = self.0.fetch_add(1, Ordering::Relaxed);
+        let read = LoopbackKernel.import(exported)?;
+        Some(read.map(|read| if nth == 0 { Imported { body: StoppedOnce::new(read.body), ..read } } else { read }))
+    }
+}
+
+/// The stop may come after the kernel took the body, from the model or from the record, when it is
+/// asked for the topology of what it read.
+#[test]
+fn a_hand_over_stopped_at_the_topology_is_tried_again() {
+    let from_model = reader(|nth, read| Ok(if nth == 0 { HandedOver { body: StoppedOnce::new(read.body), ..read } } else { read }));
+    let from_record = Arc::new(RecordReader::default());
+    let cases: [(&str, Body, Arc<dyn HeldKernel>); 2] =
+        [("read from the model", block().0, from_model), ("read from the record", block().0, from_record)];
+    for (what, body, kernel) in &cases {
+        let kernel = &**kernel;
+        let (stopped, _) = adopt::import(body, kernel);
+        assert!(stopped.is_err_and(|why| why.contains("its topology")), "{what}: stopped");
+        assert!(adopt::kept_import(body, NAME).is_none(), "{what}: nothing is kept");
+        let (again, asked) = adopt::import(body, kernel);
+        assert!(again.unwrap_or_else(|e| panic!("{what}: {e}")).is_some() && asked, "{what}: asked again");
+        assert!(adopt::kept_import(body, NAME).is_some(), "{what}: kept");
+    }
 }
