@@ -293,6 +293,147 @@ fn a_sketch_whose_projected_faces_are_gone_names_each_projection_as_the_user_see
     }
 }
 
+/// A projection the design was saved with as lost already keeps the outline it was saved with, and
+/// says so: the features after the sketch were built from it, and all failed when the design was
+/// opened (#11675, #11645, #11781). Found again, it follows its face and is lost no more; one that
+/// is lost only now still fails the sketch.
+#[test]
+fn a_projection_saved_as_lost_keeps_its_outline() {
+    let doc = Document::default();
+    let mut initial = ModelState::default();
+    initial.bodies.push(named_box("Source", 20., 10.));
+    let plane = Plane::XY.offset(20.);
+    let source = LinkSource::Face { body: "Source".into(), at: Vec3::new(1., 1., 10.) };
+    let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &initial, &plane, LinkKind::Project, &source).unwrap();
+    let mut sketch = Sketch::default();
+    for _ in 0..2 {
+        sketch.add_link(LinkKind::Project, source.clone(), &resolved.geom).unwrap();
+    }
+    for link in &mut sketch.links {
+        link.face_name = Some("shared:top".into());
+        link.lost = true;
+    }
+    let saved = sketch.clone();
+    let gone = ModelState::default();
+
+    let warnings = crate::project::refresh_links(&doc, &BTreeMap::new(), &gone, &plane, &mut sketch).unwrap();
+    assert_eq!(sketch, saved, "still lost, with the same geometry");
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(warnings[0], "projected face of Source (curves l1, l2, l3, l4) was lost already when the design was saved; last geometry retained");
+
+    // Its face is there again.
+    let mut found = saved.clone();
+    let warnings = crate::project::refresh_links(&doc, &BTreeMap::new(), &initial, &plane, &mut found).unwrap();
+    assert!(warnings.is_empty() && found.links.iter().all(|l| !l.lost), "{warnings:?}");
+    assert_eq!(found.curves, saved.curves);
+
+    // Only the second one was lost when it was saved.
+    let mut one = saved.clone();
+    one.links[0].lost = false;
+    let error = crate::project::refresh_links(&doc, &BTreeMap::new(), &gone, &plane, &mut one).unwrap_err();
+    assert!(lost_one(&error, "shared:top"), "{error}");
+}
+
+/// The face of a projection saved as lost is found again with another outline: a feature whose
+/// profile is picked by the saved curves keeps them, as they would be gone (#9011). A sketch no
+/// feature picks curves of follows the face, and so does a projection that wasn't saved as lost.
+#[test]
+fn a_projection_saved_as_lost_keeps_the_curves_a_profile_is_picked_by() {
+    let plane = Plane::XY.offset(20.);
+    let source = LinkSource::Face { body: "Source".into(), at: Vec3::new(1., 1., 10.) };
+    let mut square = ModelState::default();
+    square.bodies.push(named_box("Source", 20., 10.));
+    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 9., 10.).unwrap();
+    let faces = body.faces(0.01).unwrap();
+    let mut names = vec!["unrelated".to_string(); faces.len()];
+    names[faces.iter().find(|face| face.plane_normal.is_some_and(|normal| normal.z > 0.99)).unwrap().index] = "shared:top".into();
+    let mut round_body = ModelBody::new("Source".into(), body, 1);
+    round_body.names = crate::naming::NameCell::known(Arc::new(names));
+    let mut round = ModelState::default();
+    round.bodies.push(round_body);
+
+    let outline = crate::project::resolve(&Document::default(), &BTreeMap::new(), &square, &plane, LinkKind::Project, &source).unwrap();
+    let mut saved = Sketch::default();
+    saved.add_link(LinkKind::Project, source, &outline.geom).unwrap();
+    saved.links[0].face_name = Some("shared:top".into());
+    saved.links[0].lost = true;
+    let mut doc = Document::default();
+    let on = PlaneRef::Custom { plane };
+    let id = doc.add_feature(crate::FeatureKind::Sketch { plane: on, sketch: saved.clone() }, Some("Outline")).unwrap();
+    let refresh = |doc: &Document, lost: bool| {
+        let mut sketch = saved.clone();
+        sketch.links[0].lost = lost;
+        let placed = crate::project::Placed { component: 0, raw: &round };
+        let warnings =
+            crate::project::refresh_sketch_links(doc, &BTreeMap::new(), placed, &round, &plane, &mut sketch, None, None, Some(id)).unwrap();
+        (sketch, warnings)
+    };
+    let (followed, _) = refresh(&doc, true);
+    assert!(!followed.links[0].lost);
+    assert_eq!(followed.curves.len(), 1, "the circle");
+
+    let curves: Vec<&str> = saved.curves.iter().map(|curve| curve.id.as_str()).collect();
+    let extrude = serde_json::json!({
+        "type": "extrude", "sketch": id, "profiles": {"type": "curves", "loops": [curves]}, "extent": {"distance": "5"}
+    });
+    doc.add_feature(serde_json::from_value(extrude).unwrap(), None).unwrap();
+    let (kept, warnings) = refresh(&doc, true);
+    assert_eq!(kept, saved);
+    let [warning] = &warnings[..] else { panic!("{warnings:?}") };
+    assert!(warning.contains("was lost when the design was saved and has another shape now"), "{warning}");
+    assert_eq!(refresh(&doc, false).0.curves, followed.curves);
+}
+
+/// A projected corner is found by its place, and lies a hair away once the design is opened. Held
+/// on the outline of a projection that was saved as lost, it stays on that outline (#11675); held
+/// on nothing, or on an outline that is found, it follows its corner.
+#[test]
+fn a_projected_corner_stays_on_the_outline_saved_as_lost() {
+    let doc = Document::default();
+    let plane = Plane::XY.offset(20.);
+    let with_box = |width: f64, top: bool| {
+        let mut body = named_box("Source", width, 10.);
+        if !top {
+            body.names = crate::naming::NameCell::known(Arc::new(vec!["unrelated".to_string(); 6]));
+        }
+        let mut state = ModelState::default();
+        state.bodies.push(body);
+        state
+    };
+    let square = with_box(20., true);
+    let face = LinkSource::Face { body: "Source".into(), at: Vec3::new(1., 1., 10.) };
+    let corner = LinkSource::Vertex { body: "Source".into(), at: Vec3::new(20., 20., 10.) };
+    let read = |source: &LinkSource| crate::project::resolve(&doc, &BTreeMap::new(), &square, &plane, LinkKind::Project, source).unwrap().geom;
+    let mut sketch = Sketch::default();
+    sketch.add_link(LinkKind::Project, face.clone(), &read(&face)).unwrap();
+    sketch.add_link(LinkKind::Project, corner.clone(), &read(&corner)).unwrap();
+    sketch.links[0].face_name = Some("shared:top".into());
+    let place = |sketch: &Sketch| sketch.points.iter().rposition(|point| point.link.as_deref() == Some(sketch.links[1].id.as_str())).unwrap();
+    let p = place(&sketch);
+    let on = sketch.points[p].pos;
+    let q = sketch.points.iter().position(|point| point.pos == on).unwrap();
+    assert_ne!(p, q);
+
+    let refreshed = |lost: bool, held: bool, top: bool| {
+        let mut sketch = sketch.clone();
+        sketch.links[0].lost = lost;
+        if held {
+            sketch.add_constraint(solidcraft_sketch::ConstraintKind::Coincident { p, q }, None).unwrap();
+        }
+        let warnings = crate::project::refresh_links(&doc, &BTreeMap::new(), &with_box(20.0002, top), &plane, &mut sketch).unwrap();
+        (sketch.points[place(&sketch)].pos, sketch.points[q].pos, warnings)
+    };
+    let (kept, outline, warnings) = refreshed(true, true, false);
+    assert_eq!((kept, outline), (on, on));
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[1].contains("is kept where it was saved"), "{warnings:?}");
+    let moved = |pos: cad_values::Vec2| (pos.dist(on) - 0.0002 * std::f64::consts::SQRT_2).abs() < 1e-9;
+    let (free, outline, _) = refreshed(true, false, false);
+    assert!(moved(free) && outline == on, "{free:?} {outline:?}");
+    let (both, outline, _) = refreshed(true, true, true);
+    assert!(moved(both) && moved(outline), "{both:?} {outline:?}");
+}
+
 /// A face projected by a name worked out from geometry when it was saved (an Align that kept no
 /// history guessed it, #20308) finds nothing once the same face has its exact name (#22919). The
 /// face under the saved point projects to exactly the curves the link holds, so it is that face:

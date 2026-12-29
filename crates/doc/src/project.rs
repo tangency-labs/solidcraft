@@ -3711,6 +3711,17 @@ pub(crate) fn sketch_curves_unnamed(doc: &Document, id: u64) -> bool {
     })
 }
 
+/// Whether a feature's profile is picked by a curve that sketch `id` had `before` and has no more
+/// in `now`.
+fn profile_curves_dropped(doc: &Document, id: u64, before: &Sketch, now: &Sketch) -> bool {
+    let kept: std::collections::BTreeSet<&str> = now.curves.iter().map(|curve| curve.id.as_str()).collect();
+    let dropped: Vec<&str> = before.curves.iter().map(|curve| curve.id.as_str()).filter(|curve| !kept.contains(curve)).collect();
+    !dropped.is_empty() && doc.features.iter().flat_map(|feature| feature.kind.profile_sels()).any(|(sketch, profiles)| {
+        sketch == id
+            && matches!(profiles, crate::ProfileSel::Curves { loops, .. } if loops.iter().flatten().any(|curve| dropped.contains(&curve.as_str())))
+    })
+}
+
 /// [`refresh_links`] for a sketch attached to a face by `anchor`.
 pub fn refresh_face_anchor_links(
     doc: &Document,
@@ -3726,7 +3737,9 @@ pub fn refresh_face_anchor_links(
 /// What a link kept by the name of a face or edge does when the name finds nothing any more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LostNames {
-    /// The sketch fails, naming every such link ([`DocError::LostProjections`]).
+    /// The sketch fails, naming every such link ([`DocError::LostProjections`]). Only a link the
+    /// design was saved with as lost already keeps the geometry it was saved with, and says so:
+    /// the features after it were built from that geometry (#11675).
     Fail,
     /// The link is marked lost and keeps its last geometry, with a warning naming it.
     /// No other face or edge is taken for it. Only for a failed sketch built to be shown, or to
@@ -4245,6 +4258,7 @@ pub(crate) fn refresh_sketch_links_with(
     let mut warn = Vec::new();
     let mut lost_by_name = Vec::new();
     let links = sk.links.clone();
+    let as_saved = links.iter().any(|l| l.lost).then(|| sk.clone());
     let sketch_plane = plane;
     for l in &links {
         if l.frozen {
@@ -4288,7 +4302,7 @@ pub(crate) fn refresh_sketch_links_with(
                 Some(hit)
             });
             let Some((index, p)) = found else {
-                lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
+                lost_by_name.extend(lose_named(doc, sk, l, name, lost_names, &mut warn));
                 continue;
             };
             *at = p;
@@ -4330,7 +4344,7 @@ pub(crate) fn refresh_sketch_links_with(
                         warn.push(format!("projected edge `{name}` now lies inside face `{face}`; last geometry retained"));
                         continue;
                     }
-                    lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
+                    lost_by_name.extend(lose_named(doc, sk, l, name, lost_names, &mut warn));
                     continue;
                 };
                 if relative.is_none()
@@ -4374,7 +4388,7 @@ pub(crate) fn refresh_sketch_links_with(
                 warn.push(format!("projected vertex `{name}` now lies inside edge `{edge}`; its saved point is kept"));
                 named_vertex = Some((body.clone(), None, *at));
             } else {
-                lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
+                lost_by_name.extend(lose_named(doc, sk, l, name, lost_names, &mut warn));
                 continue;
             }
         }
@@ -4553,15 +4567,29 @@ pub(crate) fn refresh_sketch_links_with(
                 };
                 // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
                 // find its loops too changed to tell apart) is still the face its anchor finds.
-                let before = (l.auto_face && anchor.is_some()).then(|| sk.clone());
+                let before = (l.lost || (l.auto_face && anchor.is_some())).then(|| sk.clone());
                 let mut updated = read_into(sk, &r, &mut warn, false);
+                // A link the design was saved with as lost is found again, but as another outline,
+                // with curves of its own: what was picked by the saved ones would lose them, so it
+                // stays as it was saved until it is projected again (#9011).
+                if let Some(saved) = before.as_ref().filter(|_| l.lost)
+                    && updated.as_ref().is_ok_and(|update| update.rebuilt)
+                    && sketch_id.is_some_and(|id| profile_curves_dropped(doc, id, saved, sk))
+                {
+                    sk.clone_from(saved);
+                    warn.push(format!(
+                        "projected {} was lost when the design was saved and has another shape now; last geometry retained (project it again to update it)",
+                        l.source.describe_with(&|id| doc.feature_label(id))
+                    ));
+                    continue;
+                }
                 // Both readings below make the link from another outline than the one it was
                 // matched to, so its curves may change: they are taken only while nothing outside
                 // the sketch names them (the features built from the sketch take the face its link
                 // outlines, and no sketch projects its curves). Otherwise the link keeps its last
                 // outline, as a profile picked by its curves needs.
                 if updated.is_err()
-                    && let Some(before) = before
+                    && let Some(before) = before.filter(|_| l.auto_face && anchor.is_some())
                     && sketch_id.is_some_and(|id| sketch_curves_unnamed(doc, id))
                 {
                     // Read as several pieces (a cut split it, and each piece keeps its name and
@@ -4642,7 +4670,7 @@ pub(crate) fn refresh_sketch_links_with(
             // its attachment (a design from before attachments) keeps its last outline as before.
             Err(_) if l.auto_face && anchor.is_some() => {
                 let name = l.face_name.clone().or_else(|| anchor.map(|anchor| anchor.target.name.clone())).unwrap_or_default();
-                lost_by_name.push(lose_named(doc, sk, l, &name, lost_names, &mut warn));
+                lost_by_name.extend(lose_named(doc, sk, l, &name, lost_names, &mut warn));
             }
             Err(e) => {
                 sk.set_link_lost(&l.id, true);
@@ -4653,12 +4681,50 @@ pub(crate) fn refresh_sketch_links_with(
     if lost_names == LostNames::Fail && !lost_by_name.is_empty() {
         return Err(DocError::LostProjections { feature: String::new(), links: lost_by_name });
     }
+    if let Some(as_saved) = &as_saved {
+        keep_points_on_lost_outlines(doc, as_saved, sk, &mut warn);
+    }
     warn.extend(refresh_wire_targets(doc, vals, st, plane, sk, frame));
     // Pierce constraints follow their curve, read from the model in each sketch's own frame
     // (`placed.raw`) and placed in this one.
     let author = frame.map_or((placed.component, crate::IDENTITY), |(c, m)| (*c, *m));
     warn.extend(pierce::refresh_pierces(doc, placed.raw, (author.0, &author.1), sketch_plane, sk));
     Ok(warn)
+}
+
+/// A projected vertex without a name is found by its place, so it can move a hair when the design
+/// is opened. One held on a point of an outline that stays as it was saved, the design having been
+/// saved with that projection lost, stays there with it: moved on its own it leaves a sliver of a
+/// face, or none, where the saved profile was closed (#11675, #9011).
+fn keep_points_on_lost_outlines(doc: &Document, saved: &Sketch, sk: &mut Sketch, warn: &mut Vec<String>) {
+    let kept_lost = |link: &str| saved.link(link).is_some_and(|l| l.lost) && sk.link(link).is_some_and(|l| l.lost);
+    let on_kept_outline = |l: &Link| {
+        saved.constraints.iter().any(|constraint| {
+            let solidcraft_sketch::ConstraintKind::Coincident { p, q } = constraint.kind else { return false };
+            let (Some(p), Some(q)) = (saved.points.get(p), saved.points.get(q)) else { return false };
+            let own = |link: &Option<String>| link.as_deref() == Some(l.id.as_str());
+            let outline = |link: &Option<String>| link.as_deref().is_some_and(kept_lost);
+            p.pos == q.pos && ((own(&p.link) && outline(&q.link)) || (own(&q.link) && outline(&p.link)))
+        })
+    };
+    let by_place = |l: &&Link| matches!(l.source, LinkSource::Vertex { .. }) && l.vertex_name.is_none() && !l.lost && !l.frozen;
+    let held: Vec<&Link> = saved.links.iter().filter(by_place).filter(|l| on_kept_outline(l)).collect();
+    for l in held {
+        let mut moved = false;
+        for was in saved.points.iter().filter(|point| point.link.as_deref() == Some(l.id.as_str())) {
+            if let Some(point) = sk.points.iter_mut().find(|point| point.id == was.id && point.pos != was.pos) {
+                point.pos = was.pos;
+                moved = true;
+            }
+        }
+        if moved {
+            if let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id) {
+                link.clone_from(l);
+            }
+            let what = l.source.describe_with(&|id| doc.feature_label(id));
+            warn.push(format!("projected {what} is kept where it was saved, on an outline whose projection was lost already"));
+        }
+    }
 }
 
 /// A face link whose stored `name` finds no face of `body` now, found again as the one face its
@@ -4719,8 +4785,10 @@ fn holds_geometry(sk: &Sketch, l: &Link, geom: &[LinkGeom], tolerance: f64) -> b
 }
 
 /// A link whose face or edge `name` finds nothing, keeping its geometry. The sketch fails naming
-/// every such link; or, built to be shown, the link is marked lost and gets a warning.
-fn lose_named(doc: &Document, sk: &mut Sketch, l: &Link, name: &str, lost_names: LostNames, warn: &mut Vec<String>) -> crate::LostProjection {
+/// every such link; or, built to be shown, the link is marked lost and gets a warning. `None` for a
+/// link saved as lost already: it keeps the geometry it was saved with, with a warning
+/// ([`LostNames::Fail`]). The outline of the face the sketch is attached to always fails the sketch.
+fn lose_named(doc: &Document, sk: &mut Sketch, l: &Link, name: &str, lost_names: LostNames, warn: &mut Vec<String>) -> Option<crate::LostProjection> {
     let what = match l.kind {
         LinkKind::Intersect => format!("intersected {}", l.source.describe_with(&|id| doc.feature_label(id))),
         LinkKind::Include => format!("included {}", l.source.describe_with(&|id| doc.feature_label(id))),
@@ -4737,8 +4805,11 @@ fn lose_named(doc: &Document, sk: &mut Sketch, l: &Link, name: &str, lost_names:
     if lost_names == LostNames::Mark {
         sk.set_link_lost(&l.id, true);
         warn.push(lost.warning());
+    } else if l.lost && !l.auto_face {
+        warn.push(format!("{} was lost already when the design was saved; last geometry retained", lost.label()));
+        return None;
     }
-    lost
+    Some(lost)
 }
 
 /// The names of the design's features that a face, edge or vertex name `name` refers to, each
