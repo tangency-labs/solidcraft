@@ -5701,13 +5701,13 @@ fn exact_silhouette(body: &crate::ModelBody, plane: &Plane) -> Option<Vec<LinkGe
     outline
 }
 
-/// Whether face `f` of `rec` is a straight extrusion along `n`: a B-spline or NURBS surface of
+/// Whether face `f` of `body` is a straight extrusion along `n`: a B-spline or NURBS surface of
 /// degree 1 one way with two rows of controls, each control of the second row its partner of the
 /// first moved by one vector parallel to `n` (with the same weight). Seen along `n`, such a face
 /// is edge-on everywhere and shows only its edges.
-fn extruded_along(rec: &solidcraft_kernel::api::record::brep::Brep, f: usize, n: Vec3) -> bool {
+fn extruded_along(body: &solidcraft_kernel::Body, f: usize, n: Vec3) -> bool {
     use solidcraft_kernel::api::record::brep::Surface;
-    let Some(face) = rec.faces.get(f) else { return false };
+    let Some(face) = body.face_exact(f) else { return false };
     // Each control as a point and its weight, by rows along u.
     let (u_knots, v_knots, rows): (&[f64], &[f64], Vec<Vec<(Vec3, f64)>>) = match &face.surface {
         Surface::Spline { u_knots, v_knots, points } => {
@@ -5764,9 +5764,9 @@ const OUTLINE_HLR_THREADS: usize = 1;
 /// ran to hundreds of curves on a sketch at 45 degrees).
 ///
 /// `None` for a mesh body, a body hidden lines leave out (a freeform face that is not a straight
-/// extrusion along the normal, [`extruded_along`]; a trim they cannot read), or an edge or face
-/// the kernel cannot read exactly here: the mesh's outline is traced
-/// then ([`silhouette`]).
+/// extrusion along the normal, [`extruded_along`]; a trim they cannot read), an edge or face
+/// the kernel cannot read exactly here, or a body whose kernel gives no record to prepare the
+/// hidden lines from: the mesh's outline is traced then ([`silhouette`]).
 ///
 /// [`hlr::silhouettes`]: solidcraft_kernel::hlr::silhouettes
 fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec<LinkGeom>> {
@@ -5775,12 +5775,14 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
         return None;
     }
     let q = solidcraft_kernel::query::Query::of(&body.body);
-    let rec = q.record();
     let n = plane.normal();
     let size = body.body.size().max(1e-9);
     // The silhouettes of the curved faces, traced where they lie inside them.
     // Prepared once per body: every sketch that projects it, on any plane, shares it.
-    let def = body.body.outline_prepared()?;
+    // The kernel prepares it from the body's record. Where the kernel holding the body gives none,
+    // an empty one stands in, which has no silhouettes: that is refused here, not taken for a body
+    // without any.
+    let def = body.body.brep_query("the outline of a body", || Ok(body.body.outline_prepared())).ok()??;
     let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, ..hlr::Options::default() };
     // A free-form face hidden lines leave out is no matter when it is a straight extrusion along
     // the sketch normal (the walls of an extruded letter or spline profile): seen edge-on all
@@ -5791,7 +5793,7 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     // exact spline (a revolved spline's turned profile) it is read exactly. The mesh's outline
     // was lines between its vertices: a revolved spline's outline came out as hundreds of short
     // lines (#27331).
-    let freeform_matters = def.report.freeform_faces.iter().any(|f| !extruded_along(rec, *f, n));
+    let freeform_matters = def.report.freeform_faces.iter().any(|f| !extruded_along(&body.body, *f, n));
     if !def.report.unsupported_trims.is_empty() {
         return None;
     }
@@ -5821,12 +5823,12 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     // The stretches of the edges on the outline, each projected as an edge link projects it.
     for stretch in stretches {
         let e = stretch.edge;
-        let edge = rec.edges.get(e)?;
         let geom = if stretch.whole {
             let mut g = whole_read.next()??;
             at_vertices(body, plane, e, &mut g);
             g
         } else {
+            let edge = body.body.edge_exact(e)?;
             let pieces = solidcraft_kernel::projection::project_curve_within(
                 edge.parameters(),
                 stretch.range,
@@ -9022,7 +9024,10 @@ mod projection_cache_tests {
         // Looked at against (0, 0.6, 0.8).
         let slant = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::new(0.0, 0.8, -0.6) };
         let arch = Loop2 {
-            segs: vec![Seg2::Cubic { p0: at(5.0, 0.0), p1: at(4.0, 9.0), p2: at(-7.0, 12.0), p3: at(-5.0, 0.0) }, Seg2::Line { a: at(-5.0, 0.0), b: at(5.0, 0.0) }],
+            segs: vec![
+                Seg2::Cubic { p0: at(5.0, 0.0), p1: at(4.0, 9.0), p2: at(-7.0, 12.0), p3: at(-5.0, 0.0) },
+                Seg2::Line { a: at(-5.0, 0.0), b: at(5.0, 0.0) },
+            ],
         };
         let arch = extrude(&Plane::XY, &[Region2 { outer: arch, holes: Vec::new() }], 0.0, 20.0).unwrap().remove(0);
         let vase = Loop2 {
