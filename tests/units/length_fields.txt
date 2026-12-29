@@ -1330,8 +1330,8 @@ solid.cell_grid .size LengthExpr
 solid.cell_grid .web LengthExpr
 solid.chamfer .distance LengthExpr
 solid.chamfer .distance2 LengthExpr
-solid.chamfer .edges<EdgeRefs>[]<EdgeRef> Point3
-solid.chamfer .edges<EdgeRefs>[]<EdgeRef>.point Point3
+solid.chamfer .edges<BlendEdges><EdgeRefs>[]<EdgeRef> Point3
+solid.chamfer .edges<BlendEdges><EdgeRefs>[]<EdgeRef>.point Point3
 solid.coil .axis<CoilAxis>.at Point3
 solid.coil .axis<CoilAxis><RevolveAxis>.edge Point3
 solid.coil .axis<CoilAxis><RevolveAxis>.face Point3
@@ -1426,8 +1426,8 @@ solid.fillet .between_faces[]<FaceRef>.point Point3
 solid.fillet .distance LengthExpr
 solid.fillet .distance2 LengthExpr
 solid.fillet .edge_radii[] LengthExpr
-solid.fillet .edges<EdgeRefs>[]<EdgeRef> Point3
-solid.fillet .edges<EdgeRefs>[]<EdgeRef>.point Point3
+solid.fillet .edges<BlendEdges><EdgeRefs>[]<EdgeRef> Point3
+solid.fillet .edges<BlendEdges><EdgeRefs>[]<EdgeRef>.point Point3
 solid.fillet .faces<FaceRefs>[]<FaceRef> Point3
 solid.fillet .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.fillet .mid[] LengthExpr
