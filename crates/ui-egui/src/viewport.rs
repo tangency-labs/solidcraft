@@ -4574,7 +4574,7 @@ fn queue_blocks(app: &SolveApp, published: &mut PublishedBlocks, changed: &[usiz
     if thin != published.thin {
         for (index, draws) in published.blocks.iter_mut().enumerate() {
             for d in draws.iter_mut() {
-                let now = !d.wire && thin_bodies.contains(&d.name);
+                let now = !d.wire && d.style.is_none() && thin_bodies.contains(&d.name);
                 if d.thin != now {
                     // An instance takes the colours of its edges from its placement, and a thread's
                     // markings are the scene's own lines, not a block's: a build.
@@ -4613,7 +4613,8 @@ fn patch_blocks(app: &mut SolveApp, published: &mut PublishedBlocks, key: u64) -
     while let Some(index) = published.pending.pop_first() {
         let Some(draws) = published.blocks.get_mut(index) else { continue };
         if let Ok(lod) = app.viewport.lod.lock() {
-            for d in draws.iter_mut().filter(|d| (edges && !d.no_edges) || d.wire) {
+            // A body with a style of its own draws edges by that style, not the view's.
+            for d in draws.iter_mut().filter(|d| (d.style.map_or(edges, |own| style_flags(own).1) && !d.no_edges) || d.wire) {
                 d.edge_tol = lod.edge_tolerance_of(d.id);
             }
         }
@@ -5224,11 +5225,11 @@ fn body_scene(
         }
         // Cosmetic thread markings are always shown (no setting since 2026-12-14). They fade as they
         // get small on the screen (`hatch_fade` in the shader), and have gone where a body is too
-        // small for its edges.
+        // small for its edges (one with a style of its own keeps both at any size).
         if body_shaded
             && !faded
             && thread_markings.marks(&b.name)
-            && !thin_bodies.contains(&b.name)
+            && (style.is_some() || !thin_bodies.contains(&b.name))
             && resolved.opacity * display >= 0.999
             && resolved.face_looks.values().all(|l| l.opacity >= 0.999)
         {
