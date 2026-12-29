@@ -2662,14 +2662,32 @@ fn side_of(shape: &Shape, q: Vec2) -> f64 {
 /// The part of the free-form segment `seg` from `from` to `to` (two points on it), in that
 /// direction; `None` when either point lies further than `tol` from the segment or the two are
 /// one point of it.
-fn exact_between(seg: &Seg2, from: Vec2, to: Vec2, tol: f64) -> Option<Seg2> {
-    let (t0, t1) = (seg.closest_param(from), seg.closest_param(to));
+fn part_between(seg: &Seg2, (t0, t1): (f64, f64), (from, to): (Vec2, Vec2), tol: f64) -> Option<Seg2> {
     if seg.point_at(t0).dist(from) > tol || seg.point_at(t1).dist(to) > tol || (t1 - t0).abs() < 1e-12 {
         return None;
     }
     // `part` carries `hi` into the tail, whose parameter a conic's split re-normalises.
     let part = seg.part(t0.min(t1), t0.max(t1));
     Some(if t0 <= t1 { part } else { part.reversed() })
+}
+
+/// [`part_between`] for a chord, or a part of one, with the two ends looked for on the stretch of
+/// the segment the chord was sampled from: where the segment crosses itself, its nearest point to
+/// an end can be on the other pass (#43806). Half a sample either side allows for a crossing that
+/// lies just past the chord's own samples.
+fn exact_under(
+    exact: &std::collections::HashMap<usize, Vec<Seg2>>,
+    places: &Places,
+    (ci, k, j, _): Piece,
+    (from, to): (Vec2, Vec2),
+    tol: f64,
+) -> Option<Seg2> {
+    let seg = exact.get(&ci)?.get(k)?;
+    let at = places.get(&(ci, k))?;
+    let (lo, hi) = (*at.get(j)?, *at.get(j + 1)?);
+    let half = (hi - lo) / 2.0;
+    let range = ((lo - half).max(0.0), (hi + half).min(1.0));
+    part_between(seg, (place_on(seg, from, range), place_on(seg, to, range)), (from, to), tol)
 }
 
 /// Samples of the free-form curve between a chord's ends that a crossing check looks at.
@@ -3799,10 +3817,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // the arc's outside, starts off on its inside).
     let course_of = |h: usize| -> Option<Seg2> {
         let (seg, _, _) = half_edge(&edges, h)?;
-        let Some((ci, k, _, _)) = edges.get(h / 2).and_then(|e| e.tag) else { return Some(seg) };
+        let Some(tag) = edges.get(h / 2).and_then(|e| e.tag) else { return Some(seg) };
         #[cfg(test)]
         tests::island_course::SPLITS.with(|n| n.set(n.get() + 1));
-        Some(exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|ex| exact_between(ex, seg.start(), seg.end(), tol)).unwrap_or(seg))
+        Some(exact_under(&exact, &places, tag, (seg.start(), seg.end()), tol).unwrap_or(seg))
     };
     // The walk asks for a half-edge's course when it takes it, at its twin, and at each corner
     // it turns past it. It depends only on the edge, which no pass changes: worked out once.
@@ -3824,10 +3842,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         // they turn one way at one end and the other way at the other (#38165). So are two whose
         // curves stay within the tolerance of each other all the way, as near the ends of a side
         // drawn twice.
-        let part = |e: &Edge| {
-            let (ci, k, _, _) = e.tag?;
-            exact_between(exact.get(&ci)?.get(k)?, e.seg.start(), e.seg.end(), tol)
-        };
+        let part = |e: &Edge| exact_under(&exact, &places, e.tag?, (e.seg.start(), e.seg.end()), tol);
         let one_course = |a: &Edge, b: &Edge| {
             turns == Turns::ByPieces
                 && (a.cut
@@ -5951,12 +5966,12 @@ mod tests {
     /// The part of a conic between two of its points ends at the second one: a conic's tail
     /// after a split has its parameter re-normalised, so the end is not at the old fraction.
     #[test]
-    fn exact_between_ends_a_conic_part_at_its_given_point() {
+    fn part_between_ends_a_conic_part_at_its_given_point() {
         let conic = Seg2::Conic { a: Vec2::new(0.0, 0.0), apex: Vec2::new(1.0, 1.0), b: Vec2::new(2.0, 0.0), w: 0.5 };
         let (from, to) = (conic.point_at(0.5), conic.point_at(0.75));
-        let part = exact_between(&conic, from, to, 1e-9).expect("both points lie on the conic");
+        let part = part_between(&conic, (0.5, 0.75), (from, to), 1e-9).expect("both points lie on the conic");
         assert!(part.start().dist(from) < 1e-9 && part.end().dist(to) < 1e-9, "{part:?}");
-        let back = exact_between(&conic, to, from, 1e-9).expect("both points lie on the conic");
+        let back = part_between(&conic, (0.75, 0.5), (to, from), 1e-9).expect("both points lie on the conic");
         assert!(back.start().dist(to) < 1e-9 && back.end().dist(from) < 1e-9, "{back:?}");
     }
 
@@ -6073,6 +6088,20 @@ mod tests {
             let right = found.len() == 2 && lobes.iter().all(|l| found.iter().any(|(a, _)| (a - l).abs() < 1e-3));
             assert!(right || (!found.is_empty() && found.iter().all(|(_, pieces)| *pieces > 100)), "{scale}: {found:?}");
         }
+    }
+
+    /// The chords of this cubic cross within the tolerance of both its passes there, so the point
+    /// nearest a chord's end can be on the other pass: the walk turned by the wrong one and gave the
+    /// loop as the whole outline, short by the region under the crossing (#43806). The areas are the
+    /// curve's integrals.
+    #[test]
+    fn a_chord_at_a_splines_own_crossing_is_turned_by_its_own_pass() {
+        let spline = vec![(56.668, -44.786), (84.977, 35.59), (29.954, 29.862), (70.141, -61.971)];
+        let sk = with_double_points(&[spline], &[vec![(70.141, -61.971), (56.668, -44.786)]]);
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        let [under, above] = areas[..] else { panic!("{areas:?}") };
+        assert!((under - 88.4978).abs() < 1e-3 && (above - 328.1489).abs() < 1e-3, "{areas:?}");
     }
 
     /// A closed spline of one span is one piece whichever way round it is drawn: drawn clockwise it
