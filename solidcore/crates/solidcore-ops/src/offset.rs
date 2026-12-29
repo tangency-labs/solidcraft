@@ -54,7 +54,8 @@ use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{
     may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
-    slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
+    slide_out_with_fillets, FollowedBlendMark, OffsetFacesExecutive, OffsetFacesRefusal,
+    MARK_FILLET,
 };
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
@@ -1044,12 +1045,37 @@ pub fn offset_faces_with(
     distance: f64,
     contract: Contract,
 ) -> Result<Vec<RoundAxis>> {
+    offset_faces_beside_fillets(body, order, faces, &[], distance, contract)
+}
+
+/// [`offset_faces_with`], the faces `fillets` (indices as `faces` are) being those the caller knows a
+/// fillet made. The shape does not tell a fillet's round from the same arc drawn in a profile, and
+/// the two part where the edge of a moved face passes them (solidcraft#39445): a rib drawn with a
+/// curved foot stays whole, while the filleted foot of a square boss is refused, as it would hang
+/// past the edge and thin to nothing. With none named every round is taken as drawn
+/// ([`MARK_FILLET`]).
+///
+/// # Errors
+/// Those of [`offset_faces_with`]; [`Error::Argument`] for `fillets` naming a face past the faces,
+/// twice, or one the body does not have.
+pub fn offset_faces_beside_fillets(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    fillets: &[usize],
+    distance: f64,
+    contract: Contract,
+) -> Result<Vec<RoundAxis>> {
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
     let mut rounds_kept = Vec::new();
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
+        let filleted = match faces_of(b, order, fillets) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
@@ -1148,6 +1174,10 @@ pub fn offset_faces_with(
             // (the general move leaves its B-rep unspecified where it fails: the retries below
             // start from this copy of the body as it was)
             let before = b.clone_standing_for_self()?;
+            // (marked after that copy, so the retries start from a body without marks)
+            for &f in &filleted {
+                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_FILLET)?;
+            }
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
@@ -1202,6 +1232,9 @@ pub fn offset_faces_with(
                     .iter()
                     .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
             );
+            if !filleted.is_empty() {
+                FollowedBlendMark::remove_from_topology(b)?;
+            }
         }
         let moved = std::mem::take(b);
         match contract {
@@ -1365,7 +1398,25 @@ pub fn transform_face_with(
     motion: Motion,
     contract: Contract,
 ) -> Result<bool> {
-    match transform_face_once(body, order, face, motion, contract) {
+    transform_face_telling(body, order, face, motion, &[], contract)
+}
+
+/// [`transform_face_with`] of a body whose faces `fillets` the caller knows a fillet made: past
+/// the edge of the moved face such a round at a square boss's foot is refused, where the same arc
+/// drawn in a rib's profile stays whole, as in [`offset_faces_beside_fillets`] (solidcraft#41279).
+///
+/// # Errors
+/// Those of [`transform_face_with`]; [`Error::Argument`] for `fillets` naming a face past the
+/// faces, twice, or one the body does not have.
+pub fn transform_face_telling(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    motion: Motion,
+    fillets: &[usize],
+    contract: Contract,
+) -> Result<bool> {
+    match transform_face_once(body, order, face, motion, fillets, contract) {
         Err(Error::OffsetRefused {
             face: named,
             why: OffsetRefusal::EdgeVanishes { closes: None },
@@ -1437,12 +1488,13 @@ fn edge_closes_read(body: &Body, order: &Order, face: usize, motion: Motion) -> 
     })
 }
 
-/// [`transform_face_with`] as built, its refusal as the local operation gives it.
+/// [`transform_face_telling`] as built, its refusal as the local operation gives it.
 fn transform_face_once(
     body: &Body,
     order: &Order,
     face: usize,
     motion: Motion,
+    fillets: &[usize],
     contract: Contract,
 ) -> Result<bool> {
     let Motion {
@@ -1463,6 +1515,10 @@ fn transform_face_once(
         if !b.face_list().contains(&picked) {
             return Ok(Err(Error::Argument));
         }
+        let filleted = match faces_of(b, order, fillets) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
         let expect = Expect::under(k, b, proof, contract)?;
         if !expect.solid() {
             return Ok(Err(Error::Argument));
@@ -1479,7 +1535,9 @@ fn transform_face_once(
         // and a move in that Offset Face has no room for, whose results designs already hold.
         if angle == 0.0 && matches!(surface.kind(), SurfaceKind::Plane(_)) {
             let by = Vec3::from_array(translate);
-            match moved_with_fillets(k, b, picked, by, &surface, contract, expect, kept) {
+            match moved_with_fillets(
+                k, b, picked, by, &surface, &filleted, contract, expect, kept,
+            ) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
@@ -1504,8 +1562,14 @@ fn transform_face_once(
                 Err(e) => return Ok(Err(status(e, &in_order(order)))),
             };
         if !slid {
+            for &f in &filleted {
+                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_FILLET)?;
+            }
             if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
                 return Ok(Err(status(e, &in_order(order))));
+            }
+            if !filleted.is_empty() {
+                FollowedBlendMark::remove_from_topology(b)?;
             }
         }
         let moved = std::mem::take(b);
@@ -1522,7 +1586,9 @@ fn transform_face_once(
 /// taken off, the face moved, put back at their sizes. Into the body only where it reaches deeper
 /// behind the face than the move, as [`offset_faces`] asks before it moves a face in
 /// ([`face_offset_room_of_proved`]): a pocket's floor moved onto or through the underside is no
-/// face offset, and moves as without this, to a through hole (solidcraft#36367). `false`, with `b`
+/// face offset, and moves as without this, to a through hole (solidcraft#36367). A round of
+/// `filleted`, faces the caller says a fillet made, is not left hanging past the moved face's edge
+/// here either: the move alone then refuses it (solidcraft#41279). `false`, with `b`
 /// as it came in, where the move does not take the face off its plane, no such fillet is beside
 /// the face, a move in has no such room, or the body made does not meet `expect` under `contract`;
 /// the operation's error only where the check of the body made was cancelled or ran out of fuel.
@@ -1537,6 +1603,7 @@ fn moved_with_fillets(
     picked: FaceId,
     by: Vec3,
     surface: &Surface,
+    filleted: &[FaceId],
     contract: Contract,
     expect: Expect,
     kept: &mut Proof,
@@ -1559,7 +1626,13 @@ fn moved_with_fillets(
                     return Ok(Ok(false));
                 }
             }
+            for &f in filleted {
+                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_FILLET)?;
+            }
             exec.move_onto(k, b, &[picked], vec![surface.copy(k)?])?;
+            if !filleted.is_empty() {
+                FollowedBlendMark::remove_from_topology(b)?;
+            }
             let moved = std::mem::take(b);
             let made = match contract {
                 Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,

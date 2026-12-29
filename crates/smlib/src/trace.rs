@@ -346,7 +346,7 @@ mod tests {
         let angle = std::f64::consts::FRAC_PI_4;
         let translate = [0.0, 0.0, 2.0];
         let run = Run::new();
-        let (roof, changed) = run.within(|| block.transform_face(face, translate, origin, axis, angle)).unwrap();
+        let (roof, changed) = run.within(|| block.transform_face(face, translate, origin, axis, angle, &[])).unwrap();
         assert!(changed);
         let events = run.take();
         let (params, outputs) = events

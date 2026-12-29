@@ -10,8 +10,9 @@ use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
 use super::{local_events, Decided, EventKind, LocalEvents, Unclassified};
 use super::{
-    offset_faces, offset_faces_with, offset_sheet, offset_sheet_with, offset_solid, shell,
-    shell_with, thicken, thicken_closed, transform_face, transform_face_with, Motion,
+    offset_faces, offset_faces_beside_fillets, offset_faces_with, offset_sheet, offset_sheet_with,
+    offset_solid, shell, shell_with, thicken, thicken_closed, transform_face,
+    transform_face_telling, transform_face_with, Motion,
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
@@ -25,6 +26,173 @@ fn all_fixes() {
 /// The 30 x 20 x 10 block at the origin.
 fn block() -> Body {
     make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap()
+}
+
+/// solidcraft#39445: a square boss 6 x 10 x 12 on a block 40.3 x 37 x 20, its foot towards the
+/// block's side rounded 4 out to x = 38.1, and that side moved in 4 to x = 36.3, under the round. The
+/// same body is a rib drawn with that arc: with no face named a fillet's it stays whole, the block's
+/// 36.3 x 37 x 20 and the rib's 720 + 10 (4^2) (1 - pi/4), and with the round named the move is
+/// refused and the body is as it was. Named rounds the moved edge does not pass change nothing.
+#[test]
+fn a_round_past_the_moved_edge_is_refused_where_it_is_named_a_fillet() {
+    all_fixes();
+    let filleted = || {
+        let b = crate::boolean::boolean(
+            make_box([0.0; 3], [40.3, 37.0, 20.0]).unwrap(),
+            make_box([28.1, 16.0, 20.0], [6.0, 10.0, 12.0]).unwrap(),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let foot = edge_at(&b, [34.1, 21.0, 20.0]);
+        blend(&b, Blend::Round, &[foot], &[4.0], &[], Corners::Filled).unwrap();
+        b
+    };
+    let round = 720.0 + 160.0 * (1.0 - PI / 4.0);
+    // the round's middle, at 45 degrees round its axis (38.1, 24)
+    let off = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let on_round = [38.1 - off, 21.0, 24.0 - off];
+    for (named, by, refused) in [
+        (false, 4.0, false),
+        (true, 4.0, true),
+        (true, 2.0, false),
+        (true, 7.0, true),
+    ] {
+        let b = filleted();
+        let o = order(&b);
+        let side = through(&b, &o, [40.3, 3.0, 3.0]);
+        let told = if named {
+            vec![through(&b, &o, on_round)]
+        } else {
+            Vec::new()
+        };
+        let r = offset_faces_beside_fillets(&b, &o, &[side], &told, -by, Contract::Proved);
+        assert_eq!(r.is_err(), refused, "named {named}, by {by}: {r:?}");
+        let length = if refused { 40.3 } else { 40.3 - by };
+        let (got, want) = (volume(&b), length * 740.0 + round);
+        assert!(
+            rel(got, want) < 1e-9,
+            "named {named}, by {by}: {got} vs {want}"
+        );
+        b.check_solid().unwrap();
+    }
+    // Transform Face the same (solidcraft#41279), with the side moved, turned about the upright edge
+    // at (40.3, 0) until it passes y = 21 at x = 36.3, or leaned out about its top edge as it moves in:
+    // the block then ends `36.3` long at its top and 2 less at its bottom
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let still = Motion {
+        translate: [0.0; 3],
+        origin: [40.3, 0.0, 0.0],
+        axis: x,
+        angle: 0.0,
+    };
+    let by = |d: f64| Motion {
+        translate: [-d, 0.0, 0.0],
+        ..still
+    };
+    #[allow(clippy::disallowed_methods)] // (the turn the test asks for)
+    let turned = Motion {
+        axis: z,
+        angle: det::atan2(4.0, 21.0),
+        ..still
+    };
+    #[allow(clippy::disallowed_methods)] // (the turn the test asks for)
+    let leaned = Motion {
+        origin: [40.3, 0.0, 20.0],
+        axis: y,
+        angle: det::atan2(2.0, 20.0),
+        ..by(4.0)
+    };
+    for (motion, off, passes) in [
+        (by(2.0), 1480.0, false),
+        (by(4.0), 2960.0, true),
+        (by(7.0), 5180.0, true),
+        (turned, 37.0 * 37.0 / 2.0 * 4.0 / 21.0 * 20.0, true),
+        (leaned, 2960.0 + 37.0 * 20.0, true),
+    ] {
+        for named in [false, true] {
+            let b = filleted();
+            let o = order(&b);
+            let side = through(&b, &o, [40.3, 3.0, 3.0]);
+            let told: Vec<usize> = named
+                .then(|| through(&b, &o, on_round))
+                .into_iter()
+                .collect();
+            let r = transform_face_telling(&b, &o, side, motion, &told, Contract::Proved);
+            assert_eq!(
+                r.is_err(),
+                named && passes,
+                "named {named}, {motion:?}: {r:?}"
+            );
+            let off = if r.is_err() { 0.0 } else { off };
+            let (got, want) = (volume(&b), 40.3 * 740.0 + round - off);
+            assert!(
+                rel(got, want) < 1e-9,
+                "named {named}, {motion:?}: {got} vs {want}"
+            );
+            b.check_solid().unwrap();
+        }
+    }
+    // a number past the faces, or one given twice
+    let b = filleted();
+    let o = order(&b);
+    let side = through(&b, &o, [40.3, 3.0, 3.0]);
+    for told in [vec![o.faces.len()], vec![0, 0]] {
+        let r = offset_faces_beside_fillets(&b, &o, &[side], &told, -1.0, Contract::Proved);
+        assert!(matches!(r, Err(Error::Argument)), "{told:?}: {r:?}");
+        let r = transform_face_telling(&b, &o, side, by(1.0), &told, Contract::Proved);
+        assert!(matches!(r, Err(Error::Argument)), "{told:?}: {r:?}");
+    }
+}
+
+/// solidcraft#41279 beside solidcraft#41254: a plate 40 x 20 x 8 with a half-round end of radius 10,
+/// which slides along the plate's sides, and near it a round boss of radius 3 with a filleted foot of
+/// radius 2. The end moved in by 5 stays clear of the foot and takes 5 x 20 x 8 off. Moved in by 12
+/// its edge passes under the round, and by 30 past the whole boss: both are refused, and the body is
+/// as it was.
+#[test]
+fn a_round_end_that_slides_under_a_filleted_foot_is_refused() {
+    all_fixes();
+    let union = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    // (turned half round, its seam inside the plate, so the end is one face)
+    let end = make_cylinder([0.0; 3], 10.0, 8.0).unwrap();
+    end.transform(&[
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [40.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let plate = union(make_box([0.0, -10.0, 0.0], [40.0, 20.0, 8.0]).unwrap(), end);
+    let b = union(plate, make_cylinder([34.0, 0.0, 8.0], 3.0, 12.0).unwrap());
+    let foot = edge_at(&b, [34.0, 3.0, 8.0]);
+    blend(&b, Blend::Round, &[foot], &[2.0], &[], Corners::Filled).unwrap();
+    let before = volume(&b);
+    // the foot's middle, at 45 degrees round its section's centre, 5 from the boss's axis and 2 up
+    let off = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let on_foot = [34.0, 5.0 - off, 10.0 - off];
+    for (d, refused) in [(5.0, false), (12.0, true), (30.0, true)] {
+        let b = b.copy().unwrap();
+        let o = order(&b);
+        let round_end = through(&b, &o, [50.0, 0.0, 4.0]);
+        let told = [through(&b, &o, on_foot)];
+        let motion = Motion {
+            translate: [-d, 0.0, 0.0],
+            origin: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 0.0,
+        };
+        let r = transform_face_telling(&b, &o, round_end, motion, &told, Contract::Proved);
+        assert_eq!(r.is_err(), refused, "by {d}: {r:?}");
+        let want = before - if refused { 0.0 } else { 160.0 * d };
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "by {d}: {got} vs {want}");
+        b.check_solid().unwrap();
+    }
 }
 
 const ABC: f64 = 6000.0;

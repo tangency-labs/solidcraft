@@ -119,6 +119,12 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
                 },
             ..
         } if op == "offset faces" => KernelError::Invalid(format!("{op}: {why}; a smaller distance may work")),
+        // A round a Fillet made, left past the moved edge (#41279), or another crossing.
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: why @ solidcore_ops::OffsetRefusal::LoopsCross { .. }, .. })
+        | SmError::RefusedWithDiagnostic {
+            refusal: solidcore_ops::Error::OffsetRefused { why: why @ solidcore_ops::OffsetRefusal::LoopsCross { .. }, .. },
+            ..
+        } if op == "transform face" => KernelError::Invalid(format!("{op}: {why}")),
         // The faces beside the moved one could not be carried on to meet it, or not to make a sound
         // solid: some of a ring's flat's moves after earlier ones (#36429).
         SmError::Refused(solidcore_ops::Error::OffsetRefused {
@@ -730,6 +736,49 @@ fn shell_refusal_cause(failure: &SmError) -> String {
     }
 }
 
+thread_local! {
+    /// The faces a Fillet made.
+    static FILLET_FACES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The faces [`fillet_faces_scope`] named, until it is dropped, when those before it are back.
+#[must_use = "the faces are named only while the scope is kept"]
+#[derive(Debug)]
+pub struct FilletFaces {
+    before: Vec<usize>,
+}
+
+impl Drop for FilletFaces {
+    fn drop(&mut self) {
+        FILLET_FACES.with(|r| r.replace(std::mem::take(&mut self.before)));
+    }
+}
+
+/// Every Offset Face and Transform Face this thread makes until the returned scope is dropped is told
+/// that a Fillet made the faces `faces` of its body (in the body's face order): past the edge of a
+/// moved face such a round at a square boss's foot is refused, where the same arc drawn in a rib's
+/// profile stays whole (#39445, #41279). The caller knows how each round was made; the face does not
+/// say. With none held, every round counts as drawn. A number past the faces is passed over.
+pub fn fillet_faces_scope(faces: Vec<usize>) -> FilletFaces {
+    FilletFaces { before: FILLET_FACES.with(|r| r.replace(faces)) }
+}
+
+/// The faces [`fillet_faces_scope`] names on a body, named on `healed`, that body healed
+/// ([`crate::boolean_record::healed`]), until the returned scope is dropped: healing joins faces
+/// and numbers them again. A face joined from one that is named and one that is not is not named,
+/// nor is any where the healing has no history.
+pub(crate) fn fillet_faces_on(healed: &Body) -> FilletFaces {
+    let named = FILLET_FACES.with(|r| r.borrow().clone());
+    let on = match healed.history().filter(|_| !named.is_empty()) {
+        Some(h) => {
+            let one = |o: &FaceOrigin| matches!(o, FaceOrigin::Face { operand: 0, face } if named.contains(face));
+            h.faces.iter().enumerate().filter(|(_, f)| !f.origins.is_empty() && f.origins.iter().all(one)).map(|(i, _)| i).collect()
+        }
+        None => Vec::new(),
+    };
+    fillet_faces_scope(on)
+}
+
 /// Whether the kernel refused a move because an edge beside the face closes to nothing on the way or
 /// crosses another, or because the faces beside it came to no solid: what it says also where the
 /// face goes past one of them.
@@ -803,7 +852,13 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
         true => Ok(()),
         false => crate::swept_face::one_meant(NAME, b, &picked.input, at, [distance; 2], moved),
     };
-    let run = tagged.offset_faces_by_index(&picked.smlib, distance);
+    let fillets = match order.as_ref() {
+        Some(order) => fillets_named(NAME, b, order)?,
+        // An import whose topology was shared again has no numbering to name them by: they count as
+        // drawn.
+        None => Vec::new(),
+    };
+    let run = tagged.offset_faces_beside_fillets(&picked.smlib, &fillets, distance);
     let past = run.as_ref().is_err_and(went_past);
     let (r, extended) = match run.map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
@@ -818,7 +873,10 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
                 && past
                 && let &[face] = picked.input.as_slice()
                 && let Some(healed) = crate::swept_face::without_walls_taken_in(b, face, distance)?
-                && let Some((moved, _)) = crate::swept_face::unless_stopped(offset_faces(&healed, at, distance))?
+                && let Some((moved, _)) = crate::swept_face::unless_stopped({
+                    let _named = fillet_faces_on(&healed);
+                    offset_faces(&healed, at, distance)
+                })?
                 && crate::swept_face::corners_stay_on_faces(&healed, face, distance, &moved)?
             {
                 return Ok((record::after(moved, &healed, &record::counts(&[b])), picked.input));
@@ -839,6 +897,14 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
     Ok((moved, picked.input))
 }
 
+/// The faces a Fillet made ([`fillet_faces_scope`]) of `b`, in SMLib's order. One without a number
+/// there counts as drawn.
+fn fillets_named(op: &str, b: &Body, order: &Order) -> Result<Vec<usize>> {
+    let mut fillets = FILLET_FACES.with(|r| r.borrow().clone());
+    fillets.retain(|f| *f < b.face_count() && (order.faces.is_empty() || order.faces.contains(f)));
+    in_smlib_order(op, &fillets, order)
+}
+
 /// `r` with `history`, the picked faces recorded as moved (Modified).
 pub(crate) fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]) -> Body {
     let h = history.map(|mut h| {
@@ -853,7 +919,8 @@ pub(crate) fn moved_faces(r: Body, history: Option<History>, input: &Body, chose
 }
 
 /// Retrim a single support. Resolve the pick on the original body, without healing away
-/// split faces, and carry that exact face into the tagged copy in its native order.
+/// split faces, and carry that exact face into the tagged copy in its native order. The faces a
+/// Fillet made are told as in [`crate::offset_faces`] ([`fillet_faces_scope`]).
 pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
     const NAME: &str = "transform face";
     let _span = solidcraft_profile::span("kernel", "transform_face");
@@ -869,9 +936,10 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     };
     let pick = solidcraft_smlib::PickedFace { index, at: at.into(), tolerance };
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
+    let fillets = fillets_named(NAME, b, &order)?;
     // Not turned, a flat face moves by the part of the motion along its normal.
     let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
-    let (r, changed) = match tagged.transform_face(pick, translate.into(), origin.into(), axis.into(), angle) {
+    let (r, changed) = match tagged.transform_face(pick, translate.into(), origin.into(), axis.into(), angle, &fillets) {
         Ok(r) => r,
         Err(e) if stopped() => return Err(refused(NAME, None, e)),
         Err(e) => {
@@ -883,7 +951,10 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
                 && went_past(&e)
                 && let Some(along) = along
                 && let Some(healed) = crate::swept_face::without_walls_taken_in(b, chosen, along)?
-                && let Some(moved) = crate::swept_face::unless_stopped(transform_face(&healed, at, translate, origin, axis, angle))?
+                && let Some(moved) = crate::swept_face::unless_stopped({
+                    let _named = fillet_faces_on(&healed);
+                    transform_face(&healed, at, translate, origin, axis, angle)
+                })?
                 && crate::swept_face::corners_stay_on_faces(&healed, chosen, along, &moved)?
             {
                 let moved = record::after(moved, &healed, &record::counts(&[b]));

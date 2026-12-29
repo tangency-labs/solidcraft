@@ -176,14 +176,19 @@ pub(crate) fn offset_faces(body: &Body, points: &[[f64; 3]], tolerance: f64, dis
         return Err(Error::Argument);
     }
     let picked = picked_faces("smlib_offset_faces", body, points, tolerance)?;
-    offset_faces_by_index(body, &picked, distance).map(|(moved, _)| moved)
+    offset_faces_by_index(body, &picked, &[], distance).map(|(moved, _)| moved)
 }
 
 /// [`offset_faces`] of `faces`, indices in the body's own order carried through the copy, for an
 /// application that already knows which faces it means: no point is picked again. Also the
 /// axes of the cylinders, cones, spheres and tori beside them that were extended and are on their
-/// own surface again.
-pub(crate) fn offset_faces_by_index(body: &Body, faces: &[usize], distance: f64) -> Result<(Body, Vec<solidcore_ops::offset::RoundAxis>)> {
+/// own surface again. `fillets`: [`solidcore_ops::offset::offset_faces_beside_fillets`]'s.
+pub(crate) fn offset_faces_by_index(
+    body: &Body,
+    faces: &[usize],
+    fillets: &[usize],
+    distance: f64,
+) -> Result<(Body, Vec<solidcore_ops::offset::RoundAxis>)> {
     if faces.len() > crate::MAX_POINTS || !distance_ok(distance) {
         return Err(Error::Argument);
     }
@@ -192,20 +197,29 @@ pub(crate) fn offset_faces_by_index(body: &Body, faces: &[usize], distance: f64)
     // Closed: the input's orientation taken as given and the result tested by topology alone;
     // SolidCraft checks the feature's body itself, so neither is proved here as well
     let rounds_kept = ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::offset_faces_with(&w, &order, faces, distance, solidcore_ops::Contract::Closed)
+        solidcore_ops::offset::offset_faces_beside_fillets(&w, &order, faces, fillets, distance, solidcore_ops::Contract::Closed)
     })?;
     Ok((w, rounds_kept))
 }
 
 /// Retrim the face numbered `face` in the tagged operand, carrying that order through the copy.
-pub(crate) fn transform_face(body: &Body, face: usize, translate: [f64; 3], origin: [f64; 3], axis: [f64; 3], angle: f64) -> Result<(Body, bool)> {
+/// `fillets`: [`solidcore_ops::offset::transform_face_telling`]'s.
+pub(crate) fn transform_face(
+    body: &Body,
+    face: usize,
+    translate: [f64; 3],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    angle: f64,
+    fillets: &[usize],
+) -> Result<(Body, bool)> {
     const CALL: &str = "smlib_transform_face";
     require_finished(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || {
         let (w, order) = body.copy_with_order(&body.own_order())?;
         // Closed, as offset_faces: the feature's body is checked by SolidCraft, not proved here too
         let motion = solidcore_ops::offset::Motion { translate, origin, axis, angle };
-        let changed = solidcore_ops::offset::transform_face_with(&w, &order, face, motion, solidcore_ops::Contract::Closed)?;
+        let changed = solidcore_ops::offset::transform_face_telling(&w, &order, face, motion, fillets, solidcore_ops::Contract::Closed)?;
         Ok((w, changed))
     })
 }

@@ -445,6 +445,31 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
         FilletOverflowScope
     }
 }
+/// What [`fillet_faces_scope`] holds: the faces it named, until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type FilletFacesScope = solidcraft_kernel_solidcore::FilletFaces;
+/// What [`fillet_faces_scope`] holds (the stub build moves no face beside a round).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct FilletFacesScope;
+
+/// Every Offset Face and Transform Face this thread makes until the returned scope is dropped is told
+/// that a Fillet made the faces `faces` of its body (in the body's face order), as the design's
+/// history says: a move whose edge passes such a round at a square boss's foot is refused, where a
+/// rib drawn with the same arc stays whole (#39445, #41279). With none held, every round counts as
+/// drawn.
+#[must_use = "the faces are named only while the scope is kept"]
+pub fn fillet_faces_scope(faces: Vec<usize>) -> FilletFacesScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::fillet_faces_scope(faces)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = faces;
+        FilletFacesScope
+    }
+}
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 /// What splits faces or bodies (a plane, a face, a body, curves swept), over this build's body.
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;

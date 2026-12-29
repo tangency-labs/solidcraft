@@ -39,7 +39,7 @@ fn transform_face_maps_a_reordered_pick_and_preserves_its_original_tag() {
     }
     let selected = pick(&body, top);
     assert_ne!(selected, top_tag, "a pick in the new order must not be used as a history tag");
-    let (raised, changed) = super::offset::transform_face(&body, selected, [0., 0., 2.], top, [0., 0., 1.], 0.).unwrap();
+    let (raised, changed) = super::offset::transform_face(&body, selected, [0., 0., 2.], top, [0., 0., 1.], 0., &[]).unwrap();
     assert!(changed);
     let history = super::history::read(&raised).unwrap();
     assert_eq!(history.faces[pick(&raised, [5., 5., 12.])].origins, [(0, top_tag)]);

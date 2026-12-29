@@ -1038,8 +1038,27 @@ impl Brep {
     /// With it the axes, each a point on it and its direction, of the cylinders, cones, spheres and
     /// tori beside them that were extended and are on their own surface again.
     pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
-        let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(|(b, kept)| (Brep::made_core(b), kept));
-        trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], || json!({"faces": traced_face_indices(faces), "distance": distance}));
+        self.offset_faces_beside_fillets(faces, &[], distance)
+    }
+
+    /// [`Brep::offset_faces_by_index`], the faces at `fillets` being those a Fillet made: past the
+    /// moved face's edge such a round at a boss's foot is refused, where the same arc drawn in a
+    /// rib's profile stays whole (solidcraft#39445).
+    pub fn offset_faces_beside_fillets(
+        &self,
+        faces: &[usize],
+        fillets: &[usize],
+        distance: f64,
+    ) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
+        let r = core::offset::offset_faces_by_index(self.core(), faces, fillets, distance).map(|(b, kept)| (Brep::made_core(b), kept));
+        let told = || {
+            let mut told = json!({"faces": traced_face_indices(faces), "distance": distance});
+            if !fillets.is_empty() {
+                told["fillets"] = traced_face_indices(fillets);
+            }
+            told
+        };
+        trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], told);
         r
     }
 
@@ -1052,18 +1071,32 @@ impl Brep {
     }
 
     /// Rotate the selected support about `axis` through `origin`, then translate it. The
-    /// boolean is false if the support was unchanged; no retrim took place in that case.
-    pub fn transform_face(&self, face: PickedFace, translate: [f64; 3], origin: [f64; 3], axis: [f64; 3], angle: f64) -> Result<(Brep, bool)> {
-        let r =
-            core::offset::transform_face(self.core(), face.index, translate, origin, axis, angle).map(|(b, changed)| (Brep::made_core(b), changed));
+    /// boolean is false if the support was unchanged; no retrim took place in that case. The faces
+    /// at `fillets` are those a Fillet made, as in [`Brep::offset_faces_beside_fillets`]
+    /// (solidcraft#41279).
+    pub fn transform_face(
+        &self,
+        face: PickedFace,
+        translate: [f64; 3],
+        origin: [f64; 3],
+        axis: [f64; 3],
+        angle: f64,
+        fillets: &[usize],
+    ) -> Result<(Brep, bool)> {
+        let r = core::offset::transform_face(self.core(), face.index, translate, origin, axis, angle, fillets)
+            .map(|(b, changed)| (Brep::made_core(b), changed));
         trace::call(
             "transform_face",
             &[self],
             &r,
             |(b, _)| vec![b.id],
             || {
-                json!({"face": {"kind": "face", "points": [face.at], "tolerance": face.tolerance, "picked": [{"index": face.index, "at": []}]},
-                "translate": translate, "origin": origin, "axis": axis, "angle": angle})
+                let mut told = json!({"face": {"kind": "face", "points": [face.at], "tolerance": face.tolerance, "picked": [{"index": face.index, "at": []}]},
+                "translate": translate, "origin": origin, "axis": axis, "angle": angle});
+                if !fillets.is_empty() {
+                    told["fillets"] = traced_face_indices(fillets);
+                }
+                told
             },
         );
         r

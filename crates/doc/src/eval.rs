@@ -2043,7 +2043,8 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
 /// feature itself and by a pattern or mirror that repeats it. A thread's flank is moved exactly,
 /// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
 /// (#14683). Any other swept face is moved as a spline fitted to its offset, and so fewer faces are
-/// sweeps: `warning` then says so, once.
+/// sweeps: `warning` then says so, once. The kernel is told which faces a Fillet made
+/// ([`crate::naming::fillet_faces`]).
 /// `before` is [`before_this`] of `mb`.
 fn offset_faces_noting(
     by: (&Document, &Feature),
@@ -2055,6 +2056,7 @@ fn offset_faces_noting(
 ) -> Result<Body> {
     let body = &mb.body;
     refuse_round_left_on_edge(by, before.unwrap_or(mb), before.map(|_| mb.traced()).as_ref(), faces, None)?;
+    let _named = kernel::fillet_faces_scope(crate::naming::fillet_faces(by.0, mb));
     let moved = kernel::offset_faces(body, faces, d)?;
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
         append_warning(
@@ -34495,10 +34497,13 @@ impl FaceMotion {
         }
     }
 
+    /// Moves the face of `owner`. The kernel is told which faces a Fillet made, as Offset Face tells it
+    /// ([`offset_faces_noting`]): past the moved edge such a round is refused (#41279).
     /// `before` is [`before_this`] of `owner`.
     fn apply(self, by: (&Document, &Feature), owner: &mut ModelBody, before: Option<&ModelBody>) -> Result<()> {
         let motion = (self.translate, self.origin, self.axis, self.angle);
         refuse_round_left_on_edge(by, before.unwrap_or(owner), before.map(|_| owner.traced()).as_ref(), &[self.at], Some(motion))?;
+        let _told = kernel::fillet_faces_scope(crate::naming::fillet_faces(by.0, owner));
         let result = kernel::transform_face(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle)?;
         if !result.same_shape(&owner.body) {
             *owner = owner.remade(Traced::step(result, &[&owner.traced()]));

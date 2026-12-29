@@ -1,0 +1,1 @@
+offset: Transform Face with a side moved in under the foot edge of a boss that a Fillet rounded, or past it, is refused where the round was left whole past the moved edge (#41279)
