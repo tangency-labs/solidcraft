@@ -652,6 +652,28 @@ mod weld_tests {
         let (low, high) = one_bead(&s);
         assert!((low[0] - -50.0).abs() < 1e-3 && (high[0] - 30.0).abs() < 1e-3, "{low:?} {high:?}");
     }
+    /// A design saved with a fillet beside a round hole that reaches 0.15 mm under the stem (radius 12 at
+    /// y -15.85, the foot edge on y -4) opens with its weld built, on both sides of the hole and not over
+    /// it.
+    #[test]
+    fn a_saved_fillet_beside_a_hole_that_reaches_a_little_under_the_stem_opens_built() {
+        let mut s = stem_on_plate_welded();
+        s.execute("solid.cylinder", &json!({"base":[0,-15.85,-9],"radius":12,"height":10,"operation":"cut","targets":["Plate"],"name":"hole"}))
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("solidcraft-beside-a-hole-{}.scraft", std::process::id()));
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let r = opened.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+        let (low, high) = one_bead(&opened);
+        assert!((low[0] - -50.0).abs() < 1e-3 && (high[0] - 50.0).abs() < 1e-3, "{low:?} {high:?}");
+        let world = opened.world_state().unwrap();
+        let shown = opened.with_weld_beads(world.clone());
+        let bead = &shown.bodies[world.bodies.len()].body;
+        assert!(bead.contains([30.0, -4.5, 0.5].into()) && !bead.contains([0.0, -4.5, 0.5].into()), "over the hole");
+    }
     /// SY21 (weld test guide; his ruling, 18 Dec): the plate made 4 mm thicker under the stem, which
     /// is left sunk into it: the fillet is built where the stem comes out of the plate's new top
     /// (z 4), the overlap told, not refused as parts "4.0 mm apart" (weldsunkweb).

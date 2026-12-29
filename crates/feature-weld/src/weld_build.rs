@@ -8617,18 +8617,22 @@ fn corner_with_openings(
         })
     };
     let middle = |[a, b]: [f64; 2]| (a + b) / 2.0;
-    // (an opening wider under a toe than at the joint: the stretch stops where the leg does)
+    // (an opening wider under a toe than at the joint: the stretch stops where the leg does, and one
+    // with no room for the leg is left out)
     let count = runs.len();
-    for (k, run) in runs.iter_mut().enumerate() {
-        let mid = middle(*run);
-        if k > 0 {
-            run[0] = pulled_in(run[0], 1.0, mid, holds)?;
-        }
-        if k + 1 < count {
-            run[1] = pulled_in(run[1], -1.0, mid, holds)?;
-        }
-    }
+    let mut k = 0;
+    runs.retain_mut(|run| {
+        k += 1;
+        let ([a, b], mid) = (*run, middle(*run));
+        let end = |at: f64, way: f64, far: f64| pulled_in(at, way, mid, holds).or_else(|| pulled_far_in(at, way, far, holds));
+        let from = if k > 1 { end(a, 1.0, b) } else { Some(a) };
+        let to = if k < count { end(b, -1.0, a) } else { Some(b) };
+        let (Some(from), Some(to)) = (from, to) else { return false };
+        *run = [from, to];
+        to - from > 2.0 * PULL_IN[0]
+    });
     let (first, last) = (runs.first().copied()?, runs.last().copied()?);
+    let (from, to) = (first[0], last[1]);
     let (from, to) = if cut_back && holds(middle(first)) && holds(middle(last)) {
         (pulled_in(from, 1.0, middle(first), holds)?, pulled_in(to, -1.0, middle(last), holds)?)
     } else if all_hold(&runs.iter().flat_map(|&[a, b]| [a + 0.05, middle([a, b]), b - 0.05]).collect::<Vec<f64>>()) {
@@ -9086,6 +9090,20 @@ fn pulled_in(at: f64, way: f64, middle: f64, holds: impl Fn(f64) -> bool) -> Opt
     }
     // (checked PULL_IN[0] in from the bead's end)
     Some(at + way * (good - PULL_IN[0]))
+}
+
+/// [`pulled_in`] where the legs first lie on their faces farther in than it looks, up to the stretch's
+/// other end `far`: beside a hole much wider under a toe than at the joint.
+/// shortcut: a place for the legs shorter than 1/64 of the stretch may be missed.
+fn pulled_far_in(at: f64, way: f64, far: f64, holds: impl Fn(f64) -> bool) -> Option<f64> {
+    let step = (far - at) * way / 64.0;
+    let k = (1..64).map(f64::from).find(|k| holds(at + way * k * step))?;
+    let (mut bad, mut good) = ((k - 1.0) * step, k * step);
+    while good - bad > END_FIT {
+        let mid = (bad + good) / 2.0;
+        if holds(at + way * mid) { good = mid } else { bad = mid }
+    }
+    Some(at + way * (good - PULL_IN[0]).max(0.0))
 }
 
 /// How far a fillet's leg may reach on the lower of a straight joint's two flat faces ([`leg_room`]).
