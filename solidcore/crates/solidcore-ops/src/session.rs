@@ -504,14 +504,14 @@ fn settling_crossed<T>(
     shown: impl Fn(&T, &[[f64; 3]]) -> bool,
     held: bool,
 ) -> T {
-    let mut settle = |crossings: AddedCrossings, refuted: Refuted<'_, T>| {
+    let mut settle = |crossings: AddedCrossings, deep: &[[f64; 3]]| {
         let (first, stood) = settled(&crossings, &mut attempt, &stands);
         if crossings.any_further() {
             return (first, stood, crossings);
         }
         let answer = settled_withheld(
             (first, stood),
-            &crossings,
+            (&crossings, deep),
             &mut attempt,
             (&stands, &refuted, &shown),
             held,
@@ -519,9 +519,9 @@ fn settling_crossed<T>(
         (answer, None, crossings)
     };
     if second_try() {
-        return settle(AddedCrossings::noting_every_dip(), &refuted).0;
+        return settle(AddedCrossings::noting_every_dip(), &[]).0;
     }
-    let (first, stood, further) = settle(AddedCrossings::further(), &refuted);
+    let (first, stood, further) = settle(AddedCrossings::further(), &[]);
     if !further.any_further() {
         return first;
     }
@@ -535,33 +535,33 @@ fn settling_crossed<T>(
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
     let deep = deeper_than(HELD_WITHOUT, &dips, false);
-    let there_too = |answer: &T, points: &[[f64; 3]]| refuted(answer, &[points, &deep].concat());
-    let answer = settle(AddedCrossings::default(), &there_too).0;
-    if right
-        && !(stands(&answer) && refuted(&answer, &deeper_than(HELD_BEFORE, &dips, false)).is_none())
-    {
+    let answer = settle(AddedCrossings::default(), &deep).0;
+    let there = stands(&answer);
+    if right && !(there && refuted(&answer, &deeper_than(HELD_BEFORE, &dips, false)).is_none()) {
         let _ = (take_failure_detail(), take_failure_code());
         return first;
     }
-    there_too(&answer, &[]).unwrap_or(answer)
+    if !there {
+        // (the check refuses it: what is done then stays as it was, a second try too)
+        return answer;
+    }
+    refuted(&answer, &deep).unwrap_or(answer)
 }
-
-/// The refusal of an answer that one of the points given shows is wrong ([`settling_contacts_held`]).
-type Refuted<'a, T> = &'a dyn Fn(&T, &[[f64; 3]]) -> Option<T>;
 
 /// What an answer is asked in [`settling_crossed`]: whether it stands, its refusal where one of the
 /// points given shows it is wrong, and whether each of them shows it is right.
 type Asked<'a, T> = (
     &'a dyn Fn(&T) -> bool,
-    Refuted<'a, T>,
+    &'a dyn Fn(&T, &[[f64; 3]]) -> Option<T>,
     &'a dyn Fn(&T, &[[f64; 3]]) -> bool,
 );
 
 /// [`settling_crossed`] from `first`, the answer with the crossings `crossings` adds, and `stood`,
-/// whether it stands where that was asked.
+/// whether it stands where that was asked. An answer that is wrong at one of `deep` is none to stay
+/// with, as one that lost a dip withheld.
 fn settled_withheld<T>(
     (first, stood): (T, Option<bool>),
-    crossings: &AddedCrossings,
+    (crossings, deep): (&AddedCrossings, &[[f64; 3]]),
     attempt: &mut impl FnMut() -> T,
     (stands, refuted, shown): Asked<'_, T>,
     held: bool,
@@ -574,8 +574,9 @@ fn settled_withheld<T>(
     }
     // (its failure's words and code are put back where it stays the answer)
     let (words, code) = (take_failure_detail(), take_failure_code());
+    let there_too = |answer: &T, points: Vec<[f64; 3]>| refuted(answer, &[&points, deep].concat());
     let stood = stands(&answer);
-    if stood && refuted(&answer, &deeper_than(HELD, &withheld, true)).is_none() {
+    if stood && there_too(&answer, deeper_than(HELD, &withheld, true)).is_none() {
         return answer;
     }
     for more in [AddedCrossings::with_thin(), AddedCrossings::with_touches()] {
@@ -584,7 +585,7 @@ fn settled_withheld<T>(
         dips.extend_from_slice(&withheld);
         let right = || {
             if stood {
-                refuted(&other, &deeper_than(HELD, &dips, second)).is_none()
+                there_too(&other, deeper_than(HELD, &dips, second)).is_none()
             } else {
                 more.withheld().is_empty() && shown(&other, &deeper_than(0.0, &dips, true))
             }
