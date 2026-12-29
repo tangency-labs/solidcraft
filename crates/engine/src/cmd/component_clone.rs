@@ -2004,6 +2004,7 @@ fn build_to(
         }
     }
     let annotation_planes_before = scratch.doc.annotations.planes.len();
+    let notes_before = scratch.doc.notes.len();
     let left_out_annotations = annotations::copy(&mut scratch, &maps)?;
     // Typed configuration and assembly helpers preserve original targets (another design's
     // configurations stay with it: this design's table has its own targets; Break Link gives a
@@ -2516,6 +2517,7 @@ fn build_to(
         }
     }
     notices.extend(annotations::drop_lost(&mut scratch, annotation_planes_before, source, &components));
+    notices.extend(annotations::settle_links(&mut scratch, notes_before));
     let copied = scratch.model.state();
     let copied_bodies: BTreeMap<_, _> = copied.bodies.iter().map(|body| (body.name.as_str(), body)).collect();
     // Adding placements can invalidate cached source evaluation. Compare clone effects

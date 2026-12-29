@@ -4,8 +4,8 @@ use super::{CMD, FrozenBodyInfo, Mat, Result, Session, bad, cloned_path};
 use crate::cmd::annotation_check::measures_askew;
 use crate::cmd::notes::MAX_NOTES;
 use solidcraft_doc::annotations::{AnnotationPlane, MAX_PLANES, ModelControls, ModelDatum, ModelFrame, PlaneSource};
-use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
-use solidcraft_doc::notes::Note;
+use solidcraft_doc::model_ref::{BodyPoint, ModelEdge, ModelFace, Status};
+use solidcraft_doc::notes::{Note, NoteLink};
 use solidcraft_doc::{Document, FeatureKind, ModelState, PlaneRef};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -116,6 +116,55 @@ impl CopyMaps<'_> {
             ModelControls::Dimension { .. } => None,
         }
     }
+
+    /// The component that what a note is linked to is in.
+    fn link_component(&self, link: &NoteLink) -> Option<u64> {
+        match (link.body(), link.body_maker()) {
+            (Some(body), Some(maker)) => Some(self.source.body_component(body, maker)),
+            _ => self.source.feature(link.feature()?).map(|f| f.component),
+        }
+    }
+
+    /// The copy of what a note is linked to, where that was copied too. Its place on the body is settled once the
+    /// copy is evaluated ([`settle_links`]).
+    fn link(&self, link: &NoteLink) -> Option<NoteLink> {
+        let path_of = |path: &[u64]| if path.is_empty() { Some(Vec::new()) } else { self.path(path).ok() };
+        Some(match link {
+            NoteLink::Face { face, at } => {
+                let (body, origin_feature, name, path) = self.topology(&face.body, face.origin_feature, &face.name, &face.path)?;
+                NoteLink::Face { face: ModelFace { body, origin_feature, name, path }, at: *at }
+            }
+            NoteLink::Edge { edge, along, at } => {
+                let (body, origin_feature, name, path) = self.topology(&edge.body, edge.origin_feature, &edge.name, &edge.path)?;
+                NoteLink::Edge { edge: ModelEdge { body, origin_feature, name, path }, along: *along, at: *at }
+            }
+            NoteLink::Corner { point, at } => {
+                let copy = |name: &String| self.topology(&point.body, point.origin_feature, name, &point.path);
+                let edges = point.edges.iter().map(|name| copy(name).map(|(.., name, _)| name)).collect::<Option<Vec<_>>>()?;
+                let (body, origin_feature, _, path) = copy(point.edges.first()?)?;
+                NoteLink::Corner { point: BodyPoint { body, origin_feature, edges, path, ..point.clone() }, at: *at }
+            }
+            NoteLink::Body { body, origin_feature, path, offset } => {
+                let maker = match self.frozen.get(body).filter(|base| base.maker == *origin_feature) {
+                    Some(base) => base.import_id,
+                    None => *self.features.get(origin_feature)?,
+                };
+                NoteLink::Body { body: self.bodies.get(body)?.clone(), origin_feature: maker, path: path_of(path)?, offset: *offset }
+            }
+            NoteLink::Plane { feature, path, offset } => {
+                NoteLink::Plane { feature: *self.features.get(feature)?, path: path_of(path)?, offset: *offset }
+            }
+            NoteLink::Feature { feature, path, offset } => {
+                NoteLink::Feature { feature: *self.features.get(feature)?, path: path_of(path)?, offset: *offset }
+            }
+        })
+    }
+}
+
+/// The start of a note's text, to name it by.
+fn note_name(note: &Note) -> String {
+    let text: String = note.text.lines().next().unwrap_or_default().chars().take(40).collect();
+    format!("the note \"{text}\"")
 }
 
 fn stays(what: &str) -> String {
@@ -211,14 +260,19 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
     }
     for note in &source.notes {
         let Some(component) = maps.new_component(note.component) else { continue };
-        let Some(motion) = maps.motion(&scratch.doc, &places, note.component, &[]) else {
-            let text: String = note.text.lines().next().unwrap_or_default().chars().take(40).collect();
-            left.push(stays(&format!("the note \"{text}\"")));
+        // A linked note stands on the placement it is linked through.
+        let linked = note.link.as_ref().and_then(|link| maps.motion(&scratch.doc, &places, maps.link_component(link)?, link.path()));
+        let Some(motion) = linked.or_else(|| maps.motion(&scratch.doc, &places, note.component, &[])) else {
+            left.push(stays(&note_name(note)));
             continue;
         };
         if scratch.doc.notes.len() >= MAX_NOTES {
             notes_past_limit += 1;
             continue;
+        }
+        let link = note.link.as_ref().and_then(|link| maps.link(link));
+        if note.link.is_some() && link.is_none() {
+            left.push(stays(&format!("the link of {}", note_name(note))));
         }
         let copy = Note {
             id: scratch.doc_mut().new_object_id()?,
@@ -229,7 +283,7 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
             component,
             // A note whose plane stays is the component's.
             plane: note.plane.and_then(|id| planes.get(&id).copied()),
-            link: None,
+            link,
         };
         scratch.doc_mut().notes.push(copy);
     }
@@ -247,6 +301,33 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
 fn past_limit(count: usize, what: &str, most: usize) -> String {
     let (what_stays, stay) = if count == 1 { (what.to_string(), "stays") } else { (format!("{what}s"), "stay") };
     format!("{count} {what_stays} {stay} with the original: a design has at most {most} {what}s")
+}
+
+/// Put the links of the notes copied, from place `from` on, where the notes are on the copy's own bodies, evaluated now:
+/// one that an import stands in for was made in another frame. A link that is not found is let go and returned as a
+/// notice, the note a point in space.
+pub(super) fn settle_links(scratch: &mut Session, from: usize) -> Vec<String> {
+    let mut left = Vec::new();
+    let mut settled = Vec::new();
+    for (i, note) in scratch.doc.notes.iter().enumerate().skip(from) {
+        if note.link.is_none() {
+            continue;
+        }
+        let link = scratch.doc.note_link_at_anchor(&scratch.model, note);
+        if link.is_none() {
+            left.push(stays(&format!("the link of {}", note_name(note))));
+        }
+        settled.push((i, link));
+    }
+    if !settled.is_empty() {
+        let notes = &mut scratch.doc_mut().notes;
+        for (i, link) in settled {
+            if let Some(note) = notes.get_mut(i) {
+                note.link = link;
+            }
+        }
+    }
+    left
 }
 
 /// Take away what the copy, evaluated now, does not have a face or an edge for, on its planes from place `from` on, and

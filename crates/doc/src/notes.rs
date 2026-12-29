@@ -406,6 +406,23 @@ impl Document {
             .collect()
     }
 
+    /// The link of `note` with its place on its body, or its offset, where the note's anchor is. None
+    /// when what it names is not found in `model` (this design's).
+    pub fn note_link_at_anchor(&self, model: &Model, note: &Note) -> Option<NoteLink> {
+        let mut note = note.clone();
+        let link = note.link.as_mut()?;
+        if let (Some(body), Some(feature)) = (link.body(), link.body_maker()) {
+            let on = self.on_body(model, body, feature, link.path(), note.anchor)?;
+            match link {
+                NoteLink::Face { at, .. } | NoteLink::Edge { at, .. } | NoteLink::Corner { at, .. } => *at = on,
+                NoteLink::Body { offset, .. } => *offset = on,
+                NoteLink::Plane { .. } | NoteLink::Feature { .. } => {}
+            }
+        }
+        let found = !matches!(self.note_place(model, &note).state, LinkState::Lost(_));
+        note.link.filter(|_| found)
+    }
+
     /// Body `body`, made by `feature`, was just moved to another component, where it is placed
     /// through `path`: the links to it are through that placement now. Their places on the body stay.
     pub fn move_note_links(&mut self, body: &str, feature: u64, path: &[u64]) {

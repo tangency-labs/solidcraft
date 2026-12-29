@@ -309,3 +309,62 @@ fn break_link_brings_the_history_in_where_a_note_has_no_room() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #34414: a copied note is linked to the copy's own body, and follows it: also to a body that came into the part from
+/// outside, moved there, which an import stands in for in the copy.
+#[test]
+fn a_copied_note_is_linked_to_the_copy_and_follows_it() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, "Plate", "P", 100);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 50], "body_name": "Cube", "operation": "new"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Cube"], "translate": [100, 0, 0]}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Cube"], "component": part}));
+    let on = [[130, 20, 8], [130, 0, 8], [100, 0, 8], [104, 5, 60]];
+    for at in on {
+        run(&mut s, "note.add", json!({"anchor": at, "text": "x", "component": part, "link": true}));
+    }
+    run(&mut s, "note.add", json!({"text": "x", "component": part, "link": {"body": "P", "offset": [1, 2, 3]}}));
+    let plate = s.doc.features[0].id;
+    run(&mut s, "note.add", json!({"text": "x", "component": part, "link": {"feature": plate, "offset": [5, 5, 5]}}));
+    let of = |s: &mut Session, component: u64| -> Vec<Value> {
+        let listed = run(s, "note.list", json!({}));
+        listed["notes"].as_array().unwrap().iter().filter(|n| n["component"].as_u64().unwrap_or(0) == component).cloned().collect()
+    };
+    let kinds = |notes: &[Value]| notes.iter().map(|n| n["link"]["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let at = |note: &Value, want: [f64; 3]| {
+        let p: Vec<f64> = note["anchor"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert_eq!(note["link"]["status"], "ok", "{note}");
+        near(Vec3::new(p[0], p[1], p[2]), want);
+    };
+    let original = of(&mut s, part);
+    assert_eq!(kinds(&original), ["face", "edge", "corner", "face", "body", "feature"]);
+
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let new = reply["component"].as_u64().unwrap();
+    let copy = of(&mut s, new);
+    assert_eq!(kinds(&copy), kinds(&original));
+    let want = [[130., 80., 8.], [130., 60., 8.], [100., 60., 8.], [104., 65., 60.], [101., 62., 3.], [105., 65., 5.]];
+    for ((note, was), want) in copy.iter().zip(&original).zip(want) {
+        assert_ne!((&note["link"]["body"], &note["link"]["feature"]), (&was["link"]["body"], &was["link"]["feature"]));
+        at(note, want);
+    }
+    let boxed = s.doc.features.iter().rfind(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": boxed, "set": {"height": "12"}}));
+    at(&of(&mut s, new)[0], [130.0, 80.0, 12.0]);
+    at(&of(&mut s, part)[0], [130.0, 20.0, 8.0]);
+}
+
+/// #34414: a note of the part linked to a body that is not copied is a point in space in the copy, and the reply says so.
+#[test]
+fn a_copied_note_linked_to_what_stays_is_a_point_in_space() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Outside", "operation": "new"}));
+    let (part, _) = plate(&mut s, "Plate", "P", 100);
+    run(&mut s, "note.add", json!({"anchor": [5, 5, 10], "text": "Beside", "component": part, "link": true}));
+    let link = s.doc.notes[0].link.clone();
+    assert!(link.is_some());
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+    assert!(reply["notices"].to_string().contains("the link of the note \\\"Beside\\\""), "{reply}");
+    assert_eq!((&s.doc.notes[0].link, &s.doc.notes[1].link), (&link, &None));
+}
