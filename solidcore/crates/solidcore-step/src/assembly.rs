@@ -564,7 +564,7 @@ pub struct Assembly<'t> {
     pub(crate) beside: Option<&'t dyn crate::topology::Beside>,
     /// The faces' pcurves made ahead ([`ahead`]).
     ahead: ahead::Ahead,
-    /// Whether a cone face within the file's tolerance of its cylinder is simplified to that
+    /// Whether a cone face within a rounding of its cylinder is simplified to that
     /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
     /// ([`Assembly::cones_as_stored`]).
     pub(crate) cone_simplification: bool,
@@ -619,7 +619,7 @@ impl<'t> Assembly<'t> {
         self
     }
 
-    /// This assembly, keeping a cone face that is within the tolerance of its cylinder as the
+    /// This assembly, keeping a cone face that is within a rounding of its cylinder as the
     /// cone it is stored as, instead of simplifying it to that cylinder: for a reader of
     /// records, whose stored surfaces read back as stored (#33823). A cone that is nearly a
     /// plane is still read as that plane.

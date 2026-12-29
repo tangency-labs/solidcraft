@@ -11879,7 +11879,7 @@ fn a_shoulder_cone_flatter_than_smlib_names_a_cone_imports_closed() {
 
 /// A shoulder whose cone's semi-angle is a rounding error from zero — the 3.49E-14 rad a
 /// leadscrew file writes, and the 6.9e-13 of SolidCraft's own export (#33823) — is read as the
-/// cylinder it is within the file's tolerance, and the shaft closes with its volume of
+/// cylinder it is but for that rounding, and the shaft closes with its volume of
 /// revolution.
 #[test]
 fn a_shaft_shoulder_cone_rounding_error_from_a_cylinder_imports_closed() {
@@ -11918,7 +11918,7 @@ fn a_shaft_shoulder_cone_rounding_error_from_a_cylinder_imports_closed() {
 /// The same shoulder written as two faces instead of one band: each half wall is a face of one
 /// loop — the lower half circle, the ruling up at one split, the upper half circle back and the
 /// ruling down at the other — so the cone is two one-loop faces that wind nothing round the
-/// axis. Both read as the cylinders they are within the file's tolerance, and the shaft closes
+/// axis. Both read as the cylinders they are but for a rounding, and the shaft closes
 /// with its volume of revolution (#33823).
 #[test]
 fn a_shaft_shoulder_cone_split_in_two_imports_closed() {
@@ -16442,5 +16442,65 @@ fn each_narrow_side_goes_whatever_else_the_part_fails() {
         assert!(issues.iter().any(|i| i.kind == IssueKind::Repaired && i.detail.contains("made one edge")), "{off}: {issues:?}");
         assert_eq!(bodies[0].body.face_count(), faces, "{off}");
         assert_eq!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), faces == 7, "{off}: {issues:?}");
+    }
+}
+
+/// A pin on z: radius `r` at z = 0, its side a cone of `degrees` half angle, `h` mm long, in a
+/// file stating `accuracy`; and its true volume.
+fn conical_pin(r: f64, degrees: f64, h: f64, accuracy: f64) -> (String, f64) {
+    let angle = degrees.to_radians();
+    let top = r + h * angle.det_tan();
+    let mut w = Entities::default();
+    let ring = |w: &mut Entities, r: f64, z: f64| {
+        let v = w.vertex([r, 0.0, z]);
+        let a = w.axis([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let c = w.add(format!("CIRCLE('',#{a},{r:?})"));
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{c},.T.)"))
+    };
+    let (low, high) = (ring(&mut w, r, 0.0), ring(&mut w, top, h));
+    let down = w.axis([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let (start, end) = (w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), w.axis([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]));
+    let (bottom, side, lid) =
+        (w.add(format!("PLANE('',#{down})")), w.add(format!("CONICAL_SURFACE('',#{start},{r:?},{angle:?})")), w.add(format!("PLANE('',#{end})")));
+    let faces = [
+        step_face_with_bounds(&mut w, &[&[(low, false)]], bottom, true),
+        step_face_with_bounds(&mut w, &[&[(low, true)], &[(high, false)]], side, true),
+        step_face_with_bounds(&mut w, &[&[(high, true)]], lid, true),
+    ];
+    (
+        w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", &format!("LENGTH_MEASURE({accuracy:?})")),
+        std::f64::consts::PI * h / 3.0 * (r * r + r * top + top * top),
+    )
+}
+
+/// #42542: a cone stays a cone however coarse the accuracy its file states, and so does it through
+/// our own export, which goes on stating that accuracy: read as the cylinder within it,
+/// the pin lost 3.6 % of its volume, and its export stated five times the accuracy.
+#[test]
+fn a_shallow_cone_stays_a_cone_whatever_accuracy_its_file_states() {
+    let cones = |body: &Body| body.record().faces.iter().filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Cone { .. })).count();
+    for (r, degrees, h) in [(1.0, 0.107, 5.0), (1.0, 0.107, 20.0), (1.0, 0.107, 50.0), (1.0, 1.0, 1.0)] {
+        for accuracy in [1e-3, 0.01, 0.045] {
+            let (mut text, volume) = conical_pin(r, degrees, h, accuracy);
+            for trip in 0..2 {
+                let imp = step_import(&text).unwrap();
+                let what = format!("{degrees} deg, {h} mm, {accuracy}, trip {trip}");
+                assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+                let body = &imp.bodies[0].body;
+                assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+                assert_eq!(cones(body), 1, "{what}");
+                let measured = measure(body).unwrap().volume;
+                assert!((measured / volume - 1.0).abs() < 1e-6, "{what}: {measured} for {volume}");
+                text = crate::step_export(&[body], "pin").unwrap();
+                let stated = p21::parse(&text)
+                    .unwrap()
+                    .entities
+                    .values()
+                    .filter(|e| e.name() == "UNCERTAINTY_MEASURE_WITH_UNIT")
+                    .filter_map(|e| e.params().first().and_then(p21::Param::as_f64))
+                    .fold(0.0, f64::max);
+                assert!(stated <= accuracy * (1.0 + 1e-9), "{what}: the export states {stated}");
+            }
+        }
     }
 }
