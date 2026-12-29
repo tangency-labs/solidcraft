@@ -19826,13 +19826,29 @@ fn a_round_refused_with_no_size_that_fits_says_why_and_where() {
     // #29651: a 4.8 mm square slot cut down into a block's back edge, its three top edges rounded
     // with a variable radius of 0.28 at both ends. The round's contact line on the top beside the
     // slot's front edge (y = 17.6 - 0.28) reaches the slot's side (x = -2.4), where the top face
-    // between the side and the round comes to a point.
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "body_name": "Part"}));
-    run(&mut s, "solid.box", json!({"length": 4.8, "width": 4.8, "height": 12.5, "corner": [-2.4, 17.6, 12.5], "operation": "cut"}));
-    let round = json!({"edges": [[0, 17.6, 25], [-2.4, 18.8, 25], [2.4, 18.8, 25]], "radius": 0.28, "type": "variable", "radius2": 0.28, "start": [-2.4, 20, 25]});
-    let e = s.execute("solid.fillet", &round).unwrap_err().to_string();
-    let said = "the variable fillet is larger than the faces beside its edges allow, at (-2.400, 17.320, 25.000): the blend's band runs \
+    // between the side and the round comes to a point. The rounds of the two corners meet in a mitre.
+    // They take (1 - pi/4) r^2 off along the 4.8 + 2.4 + 2.4 = 9.6 mm of edge, and
+    // 2 r^3 (5/6 - pi/4) more at each corner, in the square past the ends of both its edges.
+    let slot = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 4.8, "width": 4.8, "height": 12.5, "corner": [-2.4, 17.6, 12.5], "operation": "cut"}));
+        s
+    };
+    let round = |from: f64, to: f64| json!({"edges": [[0, 17.6, 25], [-2.4, 18.8, 25], [2.4, 18.8, 25]], "radius": from, "type": "variable", "radius2": to, "start": [-2.4, 20, 25]});
+    let mut s = slot();
+    run(&mut s, "solid.fillet", round(0.28, 0.28));
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let r = 0.28;
+    let off = (1.0 - quarter) * r * r * 9.6 + 4.0 * r * r * r * (5.0 / 6.0 - quarter);
+    let want = 60.0 * 40.0 * 25.0 - 4.8 * 2.4 * 12.5 - off;
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"].as_array().map(Vec::len), Some(1), "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    assert!((volume(&mut s) - want).abs() < 1e-5, "{} vs {want}", volume(&mut s));
+    // From 0.1 to 1 it is still refused, at the slot's corner by the radius there (y = 17.6 - 0.1).
+    let e = slot().execute("solid.fillet", &round(0.1, 1.0)).unwrap_err().to_string();
+    let said = "the variable fillet is larger than the faces beside its edges allow, at (-2.400, 17.500, 25.000): the blend's band runs \
                 off its face, which comes to a point at the vertex (a side edge leaves it along the blended edge)";
     assert!(e.contains(said), "{e}");
 }
