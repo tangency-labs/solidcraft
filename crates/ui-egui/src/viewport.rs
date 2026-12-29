@@ -5225,9 +5225,15 @@ const THIN_BODY_PX: f32 = 2.0;
 struct ThinEdges {
     world: Option<std::sync::Arc<solidcraft_engine::doc::ModelState>>,
     bounds: Vec<(String, solidcraft_viewport::vec::Bounds, Mat4)>,
+    /// Indices in `world.bodies` of the bodies with no display of their own when their bound was
+    /// cached (not drawn, or drawn from their last picture), and whether each was shown then.
+    cold: Vec<(usize, bool)>,
     view: Option<u64>,
     mask_key: u64,
     bodies: std::sync::Arc<std::collections::BTreeSet<String>>,
+    /// How often every body's bound was worked out.
+    #[cfg(test)]
+    walks: usize,
 }
 
 fn thin_mask_key<T: Hash>(bodies: &std::collections::BTreeSet<T>) -> u64 {
@@ -5237,6 +5243,11 @@ fn thin_mask_key<T: Hash>(bodies: &std::collections::BTreeSet<T>) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bodies.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Whether `b` has a display of its own to be drawn from now ([`Shown::Current`]). Asking makes none.
+fn own_display_ready(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, q: solidcraft_engine::doc::display_quality::DisplayQuality) -> bool {
+    sampled_drawing(app, b).is_some() || refined(app, b).is_some() || thickness_of(app, b).is_some() || b.drawing_mesh_made(q).is_some()
 }
 
 /// Compute the ordinary shaded edge mask only when the projection or its bodies
@@ -5255,20 +5266,27 @@ fn thin_edges(
     let pixels_per_point = app.viewport.pixels_per_point().max(1e-3);
     let key = crate::sketch_display::projection_key(&proj, pixels_per_point);
     let Ok(mut cache) = app.viewport.thin_edges.lock() else { return (0, Default::default()) };
-    if !cache.world.as_ref().is_some_and(|cached| std::sync::Arc::ptr_eq(cached, world)) {
-        // A body not drawn yet has no box: worked out again next frame, until every body has one.
-        let undrawn = std::cell::Cell::new(false);
+    let q = crate::prefs::drawn_quality(app);
+    let shows = |b: &solidcraft_engine::doc::ModelBody| app.body_drawn(&b.name) || isolate_ghost(app, &b.name).is_some();
+    // The bounds stay while the bodies with no display have none, however long: one the kernel
+    // refuses never gets one, and the bounds of a large assembly take tens of milliseconds
+    // (APP-140). They are worked out again once such a body gets its display, or is shown or hidden.
+    let fresh = cache.world.as_ref().is_some_and(|cached| std::sync::Arc::ptr_eq(cached, world))
+        && cache.cold.iter().all(|&(i, shown)| world.bodies.get(i).is_none_or(|b| shows(b) == shown && !own_display_ready(app, b, q)));
+    if !fresh {
+        let mut cold = Vec::new();
         cache.bounds = world
             .bodies
             .iter()
-            .map(|body| {
+            .enumerate()
+            .map(|(i, body)| {
                 // The mesh it is drawn from, in the world ([`drawn_mesh`]: its sampled display,
                 // else its own display or its last picture; PF5448: never the proved mesh).
                 // Either way it is bounded in the body's support frame below, so a turned stroke
                 // drawn from its sampled display stays as thin as it is (PF5570).
-                let mesh = drawn_mesh(app, body);
-                if mesh.positions.is_empty() {
-                    undrawn.set(true);
+                let (mesh, shown) = drawn_mesh_shown(app, body);
+                if shown != Shown::Current {
+                    cold.push((i, shows(body)));
                 }
                 let (support_frame, placement) = (body.support_frame(), solidcraft_engine::doc::IDENTITY);
                 let (bounds, frame) = if placement == support_frame {
@@ -5288,8 +5306,13 @@ fn thin_edges(
                 (body.name.clone(), bounds, Mat4(frame))
             })
             .collect();
-        cache.world = (!undrawn.get()).then(|| world.clone());
+        cache.cold = cold;
+        cache.world = Some(world.clone());
         cache.view = None;
+        #[cfg(test)]
+        {
+            cache.walks += 1;
+        }
     }
     // A moving camera keeps the mask it had: a body crossing the thin-edge size changes the scene
     // key, and its block is rebuilt for it (the whole scene for an instance), which in a large
@@ -27309,6 +27332,124 @@ mod tests {
         assert!(app.viewport.body_lines.lock().unwrap().contains_key("Ink"), "up close it draws its edges");
         let patched = app.viewport.last_scene.lock().unwrap().clone().unwrap();
         assert_built_blocks(&app, &patched);
+    }
+
+    /// How often [`thin_edges`] worked out every body's bound.
+    fn thin_walks(app: &SolveApp) -> usize {
+        app.viewport.thin_edges.lock().unwrap().walks
+    }
+
+    /// The bodies [`thin_edges`] marks now.
+    fn thin_now(app: &SolveApp) -> Vec<String> {
+        thin_edges(app, &crate::open_meshing::drawn_world(app)).1.iter().cloned().collect()
+    }
+
+    /// [`thin_strokes`] with `Ink`'s sampled display left running past its budget, its picture
+    /// not drawn yet: a body with no mesh. Dropping the guard lets the display end.
+    fn with_ink_not_drawn(n: usize) -> (SolveApp, solidcraft_engine::doc::HeldSampled) {
+        let app = thin_strokes(n);
+        let ink = crate::open_meshing::session_world(&app.session).body("Ink").cloned().unwrap();
+        let held = solidcraft_engine::doc::hold_sampled_display_for_tests(&ink);
+        let _ = ink.sampled_display_within(crate::prefs::drawn_quality(&app), std::time::Duration::from_millis(50));
+        assert!(ink.not_drawn(crate::prefs::drawn_quality(&app)), "Ink has no mesh");
+        (app, held)
+    }
+
+    /// Wait until `Ink`'s display, let go, is made.
+    fn ink_made(app: &SolveApp) {
+        let ink = crate::open_meshing::session_world(&app.session).body("Ink").cloned().unwrap();
+        let began = std::time::Instant::now();
+        while ink.drawing_mesh_made(crate::prefs::drawn_quality(app)).is_none() {
+            assert!(began.elapsed().as_secs() < 60, "its late display ends once let go");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// APP-140: one body with no mesh among many made every body's box be worked out again at
+    /// every call, and the mask follow a moving camera, which built the scene again.
+    #[test]
+    fn a_body_with_no_mesh_does_not_cost_every_box_at_every_call() {
+        let _room = sampled_room_for_tests();
+        let (mut app, _held) = with_ink_not_drawn(40);
+        let first = scene_key(&app);
+        assert_eq!(thin_walks(&app), 1);
+        assert_eq!(thin_now(&app).len(), 39, "every stroke but the one not drawn");
+        for step in 1..10 {
+            // Turning, zoomed close enough for every stroke to draw its edges once at rest.
+            app.cam.distance = 7.5 + 0.01 * f64::from(step);
+            app.viewport.lod_rest.moved_at = crate::now_ms();
+            assert_eq!(scene_key(&app), first, "a moving camera keeps the mask, so the scene");
+        }
+        assert_eq!(thin_walks(&app), 1, "no box worked out again");
+        rested_at(&mut app, 7.5);
+        assert_ne!(scene_key(&app), first, "at rest the mask follows");
+        assert!(thin_now(&app).is_empty());
+        assert_eq!(thin_walks(&app), 1);
+    }
+
+    /// A body whose mesh comes later: its box and its edges then count, and the bounds stay again.
+    #[test]
+    fn a_body_drawn_late_gets_its_box_and_its_edges() {
+        let _room = sampled_room_for_tests();
+        let (mut app, held) = with_ink_not_drawn(3);
+        let key = scene_key(&app);
+        publish_model_scene(&mut app, key);
+        assert_eq!(thin_now(&app), ["Ink1", "Ink2"]);
+        drop(held);
+        ink_made(&app);
+        // Also while the camera moves: the body comes into the picture now.
+        app.viewport.lod_rest.moved_at = crate::now_ms();
+        assert_eq!(thin_now(&app), ["Ink", "Ink1", "Ink2"], "too thin far off for its edges");
+        assert_eq!(thin_walks(&app), 2, "once, for its bound");
+        let key = scene_key(&app);
+        publish_model_scene(&mut app, key);
+        assert!(!app.viewport.body_lines.lock().unwrap().contains_key("Ink"), "no edges far off");
+        rested_at(&mut app, 7.5);
+        assert!(thin_now(&app).is_empty());
+        let key = scene_key(&app);
+        publish_model_scene(&mut app, key);
+        assert!(app.viewport.body_lines.lock().unwrap().contains_key("Ink"), "its edges close up");
+        assert_eq!(thin_walks(&app), 2, "drawn: the bounds stay");
+    }
+
+    /// The bodies with no mesh stay right over what changes them: hidden and shown, another
+    /// display quality, a body moved, replaced and deleted.
+    #[test]
+    fn the_boxes_follow_a_body_hidden_moved_replaced_or_deleted() {
+        let _room = sampled_room_for_tests();
+        let (mut app, held) = with_ink_not_drawn(3);
+        assert_eq!(thin_now(&app), ["Ink1", "Ink2"]);
+        let show = |app: &mut SolveApp, visible: bool| {
+            app.run("browser.visibility", json!({"items": ["Ink"], "visible": visible})).unwrap();
+        };
+        // Hidden while its mesh is made, then shown.
+        show(&mut app, false);
+        assert_eq!(thin_now(&app), ["Ink1", "Ink2"]);
+        drop(held);
+        ink_made(&app);
+        show(&mut app, true);
+        assert_eq!(thin_now(&app), ["Ink", "Ink1", "Ink2"]);
+        // At another display quality the same bodies are thin, and no box is worked out again.
+        let walks = thin_walks(&app);
+        app.preferences.display_quality = "fine".into();
+        assert_eq!(thin_now(&app), ["Ink", "Ink1", "Ink2"]);
+        assert_eq!(thin_walks(&app), walks);
+        // Moved: a new world, its box where it stands now.
+        app.run("solid.move", json!({"bodies": ["Ink1"], "translate": [0, 0, 74]})).unwrap();
+        assert_eq!(thin_now(&app), ["Ink", "Ink1", "Ink2"]);
+        let height = |name: &str| {
+            let cache = app.viewport.thin_edges.lock().unwrap();
+            let (_, bounds, frame) = cache.bounds.iter().find(|(n, ..)| n == name).unwrap();
+            frame.apply(bounds.min)[2]
+        };
+        assert!((height("Ink1") - 75.62).abs() < 1e-3 && (height("Ink2") - 1.64).abs() < 1e-3);
+        // Deleted, the others stay in their places.
+        app.run("solid.remove", json!({"bodies": ["Ink2"]})).unwrap();
+        assert_eq!(thin_now(&app), ["Ink"]);
+        // Replaced under its name by a wide body.
+        app.run("solid.remove", json!({"bodies": ["Ink"]})).unwrap();
+        app.run("solid.box", json!({"length": 20, "width": 9, "height": 1, "corner": [15, 12, 3], "body_name": "Ink", "operation": "new"})).unwrap();
+        assert!(thin_now(&app).is_empty());
     }
 
     /// A zoom back before a zoom's blocks are all rebuilt brings the scene key back to the
