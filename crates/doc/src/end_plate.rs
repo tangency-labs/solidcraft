@@ -799,7 +799,8 @@ pub fn next_mark(doc: &Document) -> String {
     next_mark_beside(doc, &[])
 }
 
-/// [`next_mark`] for one of the connectors `ids`, whose own plates' names don't count.
+/// [`next_mark`] for one of the features `ids`, copied together: the names of its connectors' own plates don't
+/// count, those of the other bodies copied with them do.
 fn next_mark_beside(doc: &Document, ids: &[u64]) -> String {
     let mut taken: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for f in &doc.features {
@@ -811,7 +812,7 @@ fn next_mark_beside(doc: &Document, ids: &[u64]) -> String {
             FeatureKind::FrameMember { names: members, .. } => names.extend(members.values()),
             _ => {}
         }
-        if !ids.contains(&f.id) {
+        if !ids.contains(&f.id) || !matches!(f.kind, FeatureKind::FrameEndPlate { .. }) {
             taken.extend(names.into_iter().filter_map(|name| mark_of_plate(name)));
         }
     }
@@ -1845,6 +1846,22 @@ pub(crate) mod tests {
             doc.feature_mut(other).unwrap().body_names = vec![name.to_string()];
             assert_eq!(next_mark(&doc), next, "{name}");
         }
+        // Copied together with a connector, such a body still counts; the connector's own plates don't.
+        let mut fresh = |plate: &str, body: &str| {
+            for (id, name) in [(copies[0], plate), (other, body)] {
+                doc.feature_mut(id).unwrap().body_names = vec![name.to_string()];
+            }
+            if let FeatureKind::FrameEndPlate { mark, .. } = &mut doc.feature_mut(copies[0]).unwrap().kind {
+                *mark = "EP-1".into();
+            }
+            fresh_marks(&mut doc, &[copies[0], other]);
+            match &doc.feature(copies[0]).unwrap().kind {
+                FeatureKind::FrameEndPlate { mark, .. } => mark.clone(),
+                k => panic!("{k:?}"),
+            }
+        };
+        assert_eq!(fresh("EP-2.1", "Box"), "EP-2");
+        assert_eq!(fresh("EP-2.1", "EP-2.3"), "EP-4");
     }
 
     #[test]
