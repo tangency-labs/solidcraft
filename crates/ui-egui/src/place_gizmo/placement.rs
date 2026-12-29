@@ -84,6 +84,8 @@ pub(super) trait Tool {
         location: Option<&surface::Location>,
         drag: Option<(bool, f64)>,
     ) -> Result<(), String>;
+    /// Read live values from the published preview, not the capture-start nodes.
+    fn reading(&self, app: &SolveApp, dialog: &Dialog, operation: &str) -> Option<String>;
     fn footprint(&self, app: &SolveApp, dialog: &Dialog) -> Vec<Vec3>;
 }
 
@@ -429,7 +431,7 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &mut Ui, painter: &Painter, proj: &P
     if !app.viewport.surface_placement.as_ref().is_some_and(|state| state.view == view && state.same_opening(app)) {
         return;
     }
-    let Some(mut state) = app.viewport.surface_placement.take() else { return };
+    let Some(state) = app.viewport.surface_placement.take() else { return };
     let drag = state.router.drag();
     let hovered = ui.input(|i| i.pointer.hover_pos()).and_then(|point| {
         state.index.hits(Press { view: state.view, point, precision: PointerPrecision::Fine, owner: Owner::Primary }, |_| true).into_iter().next()
@@ -449,26 +451,58 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &mut Ui, painter: &Painter, proj: &P
             crate::scenario::publish_handle(&name, grip);
         }
     }
-    let turn_points = state.tool.controls().turn.as_ref().and_then(|turn| {
-        let (key, mark) = state.index.marks().find(|(key, _)| key.operation.as_str() == turn.operation)?;
+    app.viewport.surface_placement = Some(state);
+}
+
+/// Called after the canvas field is laid out. A pinned or focused primary
+/// editor owns its actual rectangle, even on the first frame after a resize.
+pub(crate) fn readings(app: &mut SolveApp, ui: &mut Ui, proj: &Proj, primary: Option<Rect>) {
+    let Some(dialog) = app.dialog.as_ref() else { return };
+    if !app.viewport.surface_placement.as_ref().is_some_and(|s| s.same_opening(app)) {
+        return;
+    }
+    let Some(mut state) = app.viewport.surface_placement.take() else { return };
+    let view = state.view;
+    let drag = state.router.drag();
+    let controls = state.tool.controls();
+    let mut items = Vec::new();
+    for (key, mark) in state.index.marks() {
+        let operation = key.operation.as_str();
+        let path = if operation == controls.position {
+            controls.surface.binding.support.as_str()
+        } else if let Some(turn) = controls.turn.as_ref().filter(|turn| turn.operation == operation) {
+            turn.field
+        } else if let Some(span) = controls.span.as_ref().filter(|span| span.operation == operation) {
+            if span.replaces_primary && primary.is_some() {
+                continue;
+            }
+            span.field
+        } else {
+            continue;
+        };
         let mark = drag.filter(|d| d.active_key() == Some(key)).map_or(mark, |d| d.mark());
-        Some((mark.pivot(), mark.grip()?))
-    });
-    if crate::canvas::boxes_shown(ui.ctx())
-        && let Some(turn) = state.tool.controls().turn.as_ref()
-        && let Some((pivot, anchor)) = turn_points
-        && let Some(field) = state.tool.controls().field(turn.field)
-        && let NodeKind::Value(value) = &field.kind
-        && let ValueData::Angle(radians) = value.value
-        && (state.turn_editor.is_some() || hovered.is_some_and(|key| key.operation.as_str() == turn.operation))
-    {
-        let text = format!("{:.1}°", radians.to_degrees());
-        let label = Label { field, pivot, anchor, text: &text };
-        let mut layout = LabelLayout::new(ui.clip_rect(), solidcraft_theme::Tokens::get().space_2);
-        for bounds in state.index.obstacles(drag, PointerPrecision::Coarse) {
-            layout.reserve(bounds);
+        if let (Some(anchor), Some(field), Some(text)) = (mark.grip(), controls.field(path), state.tool.reading(app, dialog, operation)) {
+            items.push((field, mark.pivot(), anchor, text));
         }
-        let response = state.overlay.show_with_layout(ui, &state.tool.controls().instance, None, &[label], state.turn_editor.as_mut(), &mut layout);
+    }
+    let labels: Vec<_> = items.iter().map(|(field, pivot, anchor, text)| Label { field, pivot: *pivot, anchor: *anchor, text }).collect();
+    let mut layout = LabelLayout::new(ui.clip_rect(), solidcraft_theme::Tokens::get().space_2);
+    for bounds in state.index.obstacles(drag, PointerPrecision::Coarse) {
+        layout.reserve(bounds);
+    }
+    for rect in primary.into_iter().chain(app.viewport.dialog_rect) {
+        layout.reserve(rect);
+    }
+    if let Some(usable) = app.viewport.layout.as_ref().and_then(|l| l.usable.as_ref()) {
+        for obstacle in &usable.obstacles {
+            layout.reserve(crate::panel_runtime::egui_rect(*obstacle));
+        }
+    }
+    let response = state.overlay.show_with_layout(ui, &controls.instance, None, &labels, state.turn_editor.as_mut(), &mut layout);
+    for (field, value) in &response.values {
+        crate::scenario::publish_handle(&field.as_str().replace('/', ":"), value.rect.center());
+    }
+    if drag.is_none() {
         if let Some(editor) = state.turn_editor.as_ref() {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 state.turn_editor = None;
@@ -488,8 +522,15 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &mut Ui, painter: &Painter, proj: &P
                     state.turn_editor = None;
                 }
             }
-        } else if response.values.iter().any(|(_, response)| response.clicked()) {
-            state.turn_editor = Editor::open(&state.tool.controls().instance, field);
+        } else if let Some((id, _)) = response.values.iter().find(|(_, response)| response.clicked()) {
+            if controls.span.as_ref().is_some_and(|span| span.field == id.as_str() && span.replaces_primary) {
+                if let Some(dialog) = app.dialog.as_mut() {
+                    dialog.focus = true;
+                }
+            } else if let Some(field) = controls.field(id.as_str()) {
+                state.turn_editor = Editor::open(&controls.instance, field);
+            }
+            ui.ctx().request_repaint();
         }
     }
     app.viewport.surface_placement = Some(state);

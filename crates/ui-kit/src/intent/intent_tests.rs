@@ -1377,6 +1377,45 @@ fn viewport_manipulation_labels_clamp_in_their_own_pane() {
 }
 
 #[test]
+fn viewport_manipulation_readings_share_space_with_a_pinned_editor() {
+    use egui::{Rect, pos2, vec2};
+    use manipulations::{Label, LabelLayout, Overlay};
+    let ctx = context();
+    let module = description(
+        json!({"value":{"label":{"user":"Angle"},"ty":"angle","value":{"angle":0.5},"revision":0,"availability":"enabled","commit":"on_submit"}}),
+    );
+    let mut height = module.root.clone();
+    height.id = NodeId::new("test/height").unwrap();
+    let mut overlay = Overlay::default();
+    let pane = Rect::from_min_size(pos2(40., 20.), vec2(380., 220.));
+    let pivot = pane.center();
+    let pin = Rect::from_min_size(pivot + vec2(24., -50.), vec2(130., 34.));
+    let mut last: Option<Rect> = None;
+    for offset in [0., 1., 0.] {
+        let anchor = pivot + vec2(32., offset);
+        let grip = Rect::from_center_size(anchor, vec2(48., 48.));
+        let labels = [Label { field: &height, pivot, anchor, text: "18 mm" }, Label { field: &module.root, pivot, anchor, text: "135.0°" }];
+        raw_frame(&ctx, egui::RawInput { screen_rect: Some(pane), focused: true, ..Default::default() }, |ui| {
+            let mut layout = LabelLayout::new(pane, 2.);
+            layout.reserve(pin);
+            layout.reserve(grip);
+            let result = overlay.show_with_layout(ui, &module.instance, None, &labels, None, &mut layout);
+            assert_eq!(result.values.len(), 2);
+            let angle = result.values[1].1.rect;
+            assert!(!angle.intersects(result.values[0].1.rect));
+            for (_, response) in result.values {
+                assert!(pane.contains_rect(response.rect));
+                assert!(!pin.intersects(response.rect) && !grip.intersects(response.rect));
+            }
+            if let Some(old) = last {
+                assert!(old.center().distance(angle.center()) < 2.);
+            }
+            last = Some(angle);
+        });
+    }
+}
+
+#[test]
 fn viewport_manipulation_overlay_prioritizes_grip_then_editor_and_falls_back_to_panel() {
     use egui::{Rect, pos2, vec2};
     use manipulations::{Editor, Label, Overlay};

@@ -820,6 +820,7 @@ impl Mark {
 #[derive(Default)]
 pub struct Placement {
     quadrant: usize,
+    side: Option<usize>,
 }
 
 impl Placement {
@@ -1034,14 +1035,43 @@ impl Overlay {
                 result.panel.push(edit.field.clone());
             }
         }
+        let t = Tokens::get();
+        let pad = vec2(t.space_6, t.space_3);
+        let mut rows = Vec::new();
         for label in labels {
             let field = label.field;
             let std::collections::btree_map::Entry::Vacant(slot) = self.placements.entry(field.id.clone()) else { continue };
             let placement = slot.insert(previous.remove(&field.id).unwrap_or_default());
-            let Some(rect) = placement.hint(ui.painter(), label.pivot, label.anchor, label.text.into(), occupied) else {
+            let text = ui.painter().layout_no_wrap(label.text.into(), egui::FontId::proportional(t.font_body), t.text);
+            let options = layout::readings(ui.clip_rect(), label, text.size() + pad * 2.0, occupied, placement.side);
+            rows.push((label, text, options));
+        }
+        // Give constrained readings first choice. Keep the semantic order for
+        // interaction and accessibility, independent of the order of placement.
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        order.sort_by_key(|&i| rows[i].2.len());
+        let mut placed = vec![None; rows.len()];
+        let fixed = occupied.len();
+        for i in order {
+            let (label, _, options) = &rows[i];
+            if let Some(&(rect, side)) = options.iter().find(|(rect, _)| !occupied[fixed..].iter().any(|b| b.expand(t.space_2).intersects(*rect))) {
+                if let Some(placement) = self.placements.get_mut(&label.field.id) {
+                    placement.side = Some(side);
+                }
+                occupied.push(rect);
+                placed[i] = Some(rect);
+            }
+        }
+        for ((label, text, _), rect) in rows.into_iter().zip(placed) {
+            let field = label.field;
+            let Some(rect) = rect else {
                 result.panel.push(field.id.clone());
                 continue;
             };
+            let painter = ui.painter();
+            leader(painter, rect, label.anchor, &occupied[..fixed]);
+            painter.rect_filled(rect, t.radius_sm, t.input_fill());
+            painter.galley(rect.min + pad, text, t.text);
             if let NodeKind::Value(v) = &field.kind
                 && editable(v)
             {
@@ -1063,7 +1093,10 @@ impl Editor {
         // margins and its cap on growth for long expressions.
         let width = crate::fields::canvas_value_width(ui, &self.text);
         let height = (ui.text_style_height(&egui::TextStyle::Body) + t.space_12).max(ui.spacing().interact_size.y);
-        let rect = placement.place(ui.clip_rect(), label.pivot, label.anchor, vec2(width, height), occupied)?;
+        let size = vec2(width, height);
+        let rect = placement
+            .place(ui.clip_rect(), label.pivot, label.anchor, size, occupied)
+            .or_else(|| layout::readings(ui.clip_rect(), label, size, occupied, placement.side).first().map(|(rect, _)| *rect))?;
         leader(ui.painter(), rect, label.anchor, occupied);
         let mut child =
             ui.new_child(egui::UiBuilder::new().id_salt(&self.field).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));

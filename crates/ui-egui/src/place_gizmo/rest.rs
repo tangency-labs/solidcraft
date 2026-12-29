@@ -481,6 +481,23 @@ impl Tool for Description {
         Ok(())
     }
 
+    fn reading(&self, app: &SolveApp, dialog: &Dialog, operation: &str) -> Option<String> {
+        let Sel::Face { body, index, point } = dialog.inputs.first()?.items.first()? else { return None };
+        let length = |n| crate::canvas::format_len(&app.session.doc, n);
+        match operation {
+            POSITION => Some([point.x, point.y, point.z].map(length).join(", ")),
+            HEIGHT => {
+                let Kind::Plastic(Pl::Rest { height, .. }) = &dialog.kind else { return None };
+                crate::length_input::eval(&app.session.doc, height, ValueKind::Length).ok().map(length)
+            }
+            ROTATE if !self.round => {
+                let (_, normal) = crate::dialogs::planar_face(&app.session, body, *index)?;
+                Some(format!("{:.1}°", angle(dialog, normal).to_degrees()))
+            }
+            _ => None,
+        }
+    }
+
     fn footprint(&self, app: &SolveApp, dialog: &Dialog) -> Vec<Vec3> {
         let Some(Sel::Face { body, index, point }) = dialog.inputs.first().and_then(|input| input.items.first()) else { return vec![] };
         let Some((_, normal)) = crate::dialogs::planar_face(&app.session, body, *index) else { return vec![] };

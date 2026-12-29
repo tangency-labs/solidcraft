@@ -216,6 +216,8 @@ fn pinned_rest_height_clears_the_turn_arc_and_keeps_keyboard_focus() {
     let obstacles = super::placement::obstacles(&h.app, h.app.dialog.as_ref().unwrap());
     assert!(obstacles.iter().any(|bounds| bounds.contains(point)));
     assert!(obstacles.iter().all(|bounds| !shown.intersects(*bounds)), "{shown:?}");
+    let angle = h.at(&json!({"handle":"rest:along"})).expect("angle beside the pinned Height editor");
+    assert!(!shown.contains(egui::pos2(angle[0] as f32, angle[1] as f32)));
     assert_eq!(h.ctx.data(|d| d.get_temp::<Option<egui::Pos2>>(dropped)), Some(Some(pinned)));
     assert!(h.ctx.memory(|m| m.has_focus(value)));
 }

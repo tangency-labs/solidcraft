@@ -246,3 +246,52 @@ impl Pass {
         None
     }
 }
+
+/// Prefer nearby outward readings. Keep several rings available so two
+/// values sharing a tip can take different directions even at a pane edge.
+pub(super) fn readings(view: Rect, label: &super::Label<'_>, size: Vec2, blocked: &[Rect], previous: Option<usize>) -> Vec<(Rect, usize)> {
+    let t = Tokens::get();
+    let mut options = Vec::new();
+    if !view.is_finite() || !size.is_finite() || !view.contains(label.anchor) || size.x > view.width() || size.y > view.height() {
+        return options;
+    }
+    let away = super::direction(label.anchor - label.pivot).unwrap_or(Vec2::UP);
+    let half = size * 0.5;
+    let mut ranked = Vec::with_capacity(16);
+    let pivot = Rect::from_center_size(label.pivot, Vec2::splat(t.space_10 * 2.0));
+    // Screen-space compass directions at 22.5 degree intervals.
+    let octants = [vec2(1., 0.), vec2(0.92388, 0.382683), Vec2::splat(std::f32::consts::FRAC_1_SQRT_2), vec2(0.382683, 0.92388)];
+    for ring in 0..12 {
+        let gap = t.space_12 + ring as f32 * t.font_body * 0.72;
+        for side in 0..16 {
+            let v = octants[side % 4];
+            let dir = match side / 4 {
+                0 => v,
+                1 => vec2(-v.y, v.x),
+                2 => -v,
+                _ => vec2(v.y, -v.x),
+            };
+            let offset = dir.round() * half + dir * gap;
+            let min = (label.anchor + offset - half).min(view.max - size).max(view.min);
+            let rect = Rect::from_min_size(min, size);
+            if rect.distance_to_pos(label.anchor) < t.space_10
+                || rect.intersects(pivot)
+                || blocked.iter().any(|b| b.expand(t.space_2).intersects(rect))
+            {
+                continue;
+            }
+            let delta = rect.center() - label.anchor;
+            let retention = if previous == Some(side) { 0.65 } else { 0.0 };
+            let Some((distance, unit)) = cad_geom::vector::length_and_unit(super::components(delta)) else { continue };
+            let alignment = cad_geom::vector::dot(super::components(away), unit);
+            let cost = distance as f32 / t.font_body - 0.75 * alignment as f32 - retention;
+            ranked.push((cost, rect, side));
+        }
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        options.extend(ranked.drain(..).map(|(_, rect, side)| (rect, side)));
+        if options.len() >= 32 {
+            break;
+        }
+    }
+    options
+}

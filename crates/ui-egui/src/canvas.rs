@@ -989,17 +989,31 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
         }
     }
+    let mut primary = None;
     if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
     {
-        let dir = if crate::place_gizmo::placement::replaces_primary(app, &d) { None } else { dir };
-        draw(app, ui, painter, proj, &mut d, base, bs, dir);
+        let shared = crate::place_gizmo::placement::replaces_primary(app, &d);
+        // Keep the native expression editor and all of its keyboard, stepping
+        // and docking behavior. Unfocused values join the shared readings.
+        if !shared
+            || d.focus
+            || dropped(ui.ctx()).is_some()
+            || box_dock(ui.ctx()).is_some()
+            || ui.memory(|m| m.has_focus(egui::Id::unique("sc_canvas_value")))
+        {
+            draw(app, ui, painter, proj, &mut d, base, bs, if shared { None } else { dir });
+            primary = ui.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area")));
+        }
     } else if matches!(d.kind, Kind::PathPlane { .. }) {
         // A path the box has no anchor for (a 3D sketch wire) still gets its handle (#26900).
         let focus = take_focus(ui.ctx(), &mut d);
         draw_path_plane(app, ui, painter, proj, &mut d, None, focus);
     }
     app.dialog = Some(d);
+    if boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
+        crate::place_gizmo::placement::readings(app, ui, proj, primary);
+    }
     // The placement handles (a Single hole's among them), over the depth arrow's stem: a press
     // on a marker moves the feature.
     crate::place_gizmo::show(app, ui, painter, proj);
