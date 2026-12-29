@@ -3117,7 +3117,9 @@ fn centre_line_tool_can_start_a_pitch_circles_lines_at_its_centre() {
     let from_centre =
         |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().centre_circles.iter().map(|c| c.from_centre).collect::<Vec<_>>();
     let toggle = |h: &mut Harness| {
-        click_handle(h, "drawing:center_line:from_centre");
+        let at = h.widget("Lines from center").unwrap();
+        h.step(&json!({"click": at})).unwrap();
+        settle(h);
         h.frames(4);
     };
     for (x, y) in RIMS {
