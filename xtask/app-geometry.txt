@@ -3960,11 +3960,6 @@ crates/sketch/src/wire_solve.rs:Sketch::join_drawn_ends components=2
 crates/sketch/src/wire_solve.rs:WireConstraintKind::measure_at cross=2,dot=1
 crates/sketch/src/wire_solve.rs:WireConstraintKind::residuals atan2=1,cross=6,dot=3,unit=11
 crates/sketch/src/wire_solve.rs:lm_with_threshold solve=1
-crates/solidcore-compat/src/build/geom.rs:frame cross=1
-crates/solidcore-compat/src/build/geom.rs:plane cross=1
-crates/solidcore-compat/src/record/validate/geometry.rs:interval components=1
-crates/solidcore-compat/src/record/validate/geometry.rs:sweep dot=1,unit=2
-crates/solidcore-compat/src/record/validate/topology.rs:pcurve_interval components=2
 crates/space-mouse/src/calibration.rs:Wizard::result solve=1
 crates/theme/src/accent.rs:to_oklch atan2=1,hypot=1
 crates/theme/src/lib.rs:Bevel::paint components=1
