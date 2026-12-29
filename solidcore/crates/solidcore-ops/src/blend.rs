@@ -1918,7 +1918,15 @@ fn pass(
     p: Pass<'_>,
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
-    as_this_try_asks(k, |k| pass_as_asked(k, b, p, stopped))
+    as_this_try_asks(k, |k| {
+        Ok(match pass_as_asked(k, b, p, stopped)? {
+            Ok(made) => Ok(Made {
+                faces: solidcore::blend::end_past_corner::carry_on_past_corners(k, b, &made.faces)?,
+                ..made
+            }),
+            refused => refused,
+        })
+    })
 }
 
 /// [`pass`], with the kernel's traces set.
@@ -7932,8 +7940,7 @@ fn blend_routes(
                 options,
                 no_room,
                 split,
-                false,
-                false,
+                round_into_wall::LastWalls::No,
                 round_into_wall::Pieces::WhereSharp(&pieces_missed),
             ) {
                 Ok(Some(round_into_wall::IntoWalls::Made(made))) => {
@@ -8455,8 +8462,7 @@ fn blend_routes(
                             options,
                             no_room,
                             split,
-                            false,
-                            false,
+                            round_into_wall::LastWalls::No,
                             round_into_wall::Pieces::All,
                         )? {
                             Some(round_into_wall::IntoWalls::Made(made)) => Some(made),
@@ -8475,6 +8481,60 @@ fn blend_routes(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
                     Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
+            // (not upstream) after every other answer too, a blend running into a round wall
+            // whose axis lies along its face (a hub), cut off by the whole cylinder: whatever
+            // builds without it keeps its result
+            if matches!(kind, Blend::Round | Blend::Chamfer)
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && matches!(
+                    refused,
+                    Error::FaceClosesToPoint { .. }
+                        | Error::TooLarge {
+                            why: Some(RoomReason::RunsIntoMaterial),
+                            ..
+                        }
+                )
+            {
+                let note = crate::session::note();
+                let failed = crate::session::failed_so_far();
+                match crate::attempts::run_opt("ops.blend.into_round_walls", || {
+                    Ok(
+                        match round_into_wall::blend_into_walls(
+                            body,
+                            order,
+                            kind,
+                            edges,
+                            &each,
+                            options,
+                            false,
+                            split,
+                            round_into_wall::LastWalls::Round,
+                            round_into_wall::Pieces::Either,
+                        )? {
+                            Some(round_into_wall::IntoWalls::Made(made)) => Some(made),
+                            _ => None,
+                        },
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
                 }
             }
             Err(refused)
@@ -10888,7 +10948,7 @@ fn full_round_in_turns(
 /// blend of its own on what the ones before it left, so the result is that of a feature per run:
 /// in the body's own edge order, whatever order they were picked in, else the other way round.
 /// `body` takes the result. `None`, `body` untouched, where no such walls are planned or a run
-/// is refused both ways. `square_only`: as [`round_into_wall::blend_into_walls`]'s.
+/// is refused both ways. `square_only`: as [`round_into_wall::LastWalls::SquareRuns`]'s `only`.
 ///
 /// # Errors
 /// A blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -10926,8 +10986,7 @@ fn square_walls(
                 options,
                 false,
                 split,
-                true,
-                square_only,
+                round_into_wall::LastWalls::SquareRuns { only: square_only },
                 round_into_wall::Pieces::Either,
             )? {
                 Some(round_into_wall::IntoWalls::Made(made)) => Some(blended(made)),

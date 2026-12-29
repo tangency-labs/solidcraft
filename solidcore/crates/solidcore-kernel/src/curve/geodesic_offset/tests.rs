@@ -7,7 +7,7 @@
 use super::*;
 use crate::math::det;
 use crate::math::Vec3;
-use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::primitive::api_primitives::{create_cylinder, create_plane, create_sphere};
 use crate::topology::Brep;
 
@@ -130,6 +130,58 @@ fn a_circle_round_a_cylinder_offsets_to_the_circles_above_and_below() {
         (zs[0] - 3.0).abs() <= 1e-5 && (zs[1] - 7.0).abs() <= 1e-5,
         "{zs:?}"
     );
+}
+
+/// A line running on into an arc in one spline, on a plane: the line's offset is as long as the
+/// line and the arc's shorter than the arc, so the offset's own speed jumps where they meet. It
+/// is fitted apart either side of there, to one direction (#41333).
+#[test]
+fn a_line_running_on_into_an_arc_offsets_to_the_parallel_line_and_arc() {
+    let mut k = Kernel::default();
+    let b = create_plane(&mut k, Point3::ZERO, 40.0, 40.0).unwrap();
+    let (s, dom) = face_of(&b, |_, _| true);
+    // along y = 10 to (15, 10), then the quarter about (15, 20) to (25, 20)
+    let source = Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &[
+                Vec3::new(5.0, 10.0, 0.0),
+                Vec3::new(10.0, 10.0, 0.0),
+                Vec3::new(15.0, 10.0, 0.0),
+                Vec3::new(25.0, 10.0, 0.0),
+                Vec3::new(25.0, 20.0, 0.0),
+            ],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 2, 3],
+            knots: &[0.0, 0.7, 2.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0, 1.0, 1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0]),
+            trim: None,
+        })
+        .unwrap(),
+    );
+    let ivl = source.natural_interval();
+    let tol = 1e-6;
+    for (side, radius) in [(Side::Left, 7.0), (Side::Right, 13.0)] {
+        let o = geodesic_offset(&k, &s, &dom, &source, &ivl, 3.0, side, tol).unwrap();
+        assert!(o.worst <= tol, "{side:?}: {}", o.worst);
+        assert!(geodesic_offset_between(&k, &s, &dom, &source, &o, 3.0, side, tol).unwrap() <= tol);
+        for p in along(&k, &o.curve) {
+            let off = if p.x < 15.0 {
+                p.y - (20.0 - radius)
+            } else {
+                det::hypot(p.x - 15.0, p.y - 20.0) - radius
+            };
+            assert!(off.abs() <= tol, "{side:?}: {off} at {p:?}");
+        }
+        // one direction where they meet
+        let at = |from_left| {
+            let d = o.curve.evaluate(&k, 0.7, 1, from_left, false).unwrap();
+            d[1].unitize().unwrap()
+        };
+        assert!(at(true).distance(at(false)) <= 1e-9);
+    }
 }
 
 /// On a sphere of radius 10 the equator offset 3 along the surface is the latitude 0.3 rad
