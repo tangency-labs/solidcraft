@@ -5,6 +5,10 @@
 file	fn	pattern	n	status	code	reason
 crates/solidcore-cadir/src/lib.rs	Model::region_tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-cadir/src/lib.rs	tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	CylindricalCornerOffsets::smooth_patch	chunks	1	proven	chunks_exact_mut(ROW)	ROW is the constant 11, so the chunk size is never zero.
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	CylindricalCornerOffsets::smooth_patch	chunks	2	proven	chunks_exact_mut(ROW)	ROW is the constant 11, so the chunk size is never zero.
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	fan_net	chunks	1	proven	chunks_exact(ROW)	ROW is the constant 11, so the chunk size is never zero.
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	fan_net	chunks	2	proven	chunks_exact(ROW)	ROW is the constant 11, so the chunk size is never zero.
 crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	1	proven	chunks_exact(unknowns)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
 crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	2	proven	chunks_exact_mut(free)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
 crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	3	proven	chunks_exact(unknowns)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
@@ -672,7 +676,7 @@ crates/solidcore-kernel/src/intersect/curve_class/p1.rs	get_winding_count	chunks
 crates/solidcore-kernel/src/intersect/curve_class/p1.rs	get_winding_count	int-rem	1	proven	touches.len() % 2	constant non-zero divisor
 crates/solidcore-kernel/src/intersect/curve_class/p1.rs	remove_non_crossings	int-rem	1	proven	count % 2	constant non-zero divisor
 crates/solidcore-kernel/src/intersect/curve_class/p3.rs	radial_deviation	f64::clamp	1	proven	clamp(ka, kb)	ka < kb is checked just above with partial_cmp (NaN or crossed bounds return None), so the bounds are ordered and finite-comparable
-crates/solidcore-kernel/src/intersect/curve_class/p3.rs	run_along_gap_bound	Vec::swap_remove	1	proven	swap_remove(i)	i comes from pairs.iter().enumerate(), with no intervening Vec mutation
+crates/solidcore-kernel/src/intersect/curve_class/p3.rs	run_along_gap_bound_up_to	Vec::swap_remove	1	proven	swap_remove(i)	i comes from pairs.iter().enumerate(), with no intervening Vec mutation
 crates/solidcore-kernel/src/intersect/curve_class/p4.rs	CurveClassification::classify_touch	int-rem	1	proven	(next + c.ivl_cnt - 1) % c.ivl_cnt	preceding checked_rem(c.ivl_cnt)? returns Err for zero divisor
 crates/solidcore-kernel/src/intersect/curve_class/p4.rs	CurveClassification::classify_touch	with_capacity	1	proven	Vec::with_capacity(vertexuses.len())	n = vertexuses.len(), an existing Vec of the same vertexuse handle type
 crates/solidcore-kernel/src/intersect/curve_class/p4.rs	CurveClassification::crossings_from_touches	int-div	1	proven	get_connected_touches(Some(lp), &crossings).len() as u64 / 2	constant non-zero divisor
@@ -1016,6 +1020,9 @@ crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	3	proven	remove(j)	a Vec checked above to curves_3d's length; each removal takes one from all five
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	4	proven	remove(j)	a Vec checked above to curves_3d's length; each removal takes one from all five
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	5	proven	remove(j)	a Vec checked above to curves_3d's length; each removal takes one from all five
+crates/solidcore-kernel/src/surface/extend.rs	Local::ruled_leg	step_by	1	proven	step_by(q)	q == 0 returned at the top of the function
+crates/solidcore-kernel/src/surface/extend.rs	Local::ruled_leg	step_by	2	proven	step_by(q)	q == 0 returned at the top of the function
+crates/solidcore-kernel/src/surface/extend.rs	Local::ruled_leg	windows	1	proven	windows(q + 1)	q + 1 >= 1, q at most MAX_DEGREE / 2
 crates/solidcore-kernel/src/surface/extend/ball.rs	certify_circle	int-div	1	proven	n / 2	constant non-zero divisor
 crates/solidcore-kernel/src/surface/extend/ball.rs	certify_circle	int-div	2	proven	n / 2	constant non-zero divisor
 crates/solidcore-kernel/src/surface/implicit.rs	lies_on_canal	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max

@@ -22,9 +22,9 @@
     "forms.insert.unrefined_moves": "Bei einer nicht verfeinerten Form verschiebt die neue Kantenschleife die Fläche. Sie liegt deshalb dort, wo die Vorschau sie zeigt, und nicht genau im eingegebenen Abstand. Soll der Abstand genau stimmen, verfeinern Sie zuerst alle Flächen entlang der Schleife gleich stark. Die Fläche verschiebt sich dann nur wenig, aber eine Kante über die Spiegelebene hinweg nimmt eine Schleife nur in ihrer Mitte auf."
   },
   "ar": {
-    "forms.insert.cursor_help": "انقر على حافة لإدراج حلقة حواف عبرها عند تلك النقطة. تحدد المسافة، مثل 25% أو 12 mm، الموضع من الطرف الأقرب إلى المؤشر.",
+    "forms.insert.cursor_help": "انقر على حافة لإدراج حلقة حواف عبرها عند تلك النقطة. تحدد المسافة، مثل 25% أو ‎12 mm‎، الموضع من الطرف الأقرب إلى المؤشر.",
     "forms.insert.distance": "المسافة",
-    "forms.insert.distance_invalid": "أدخل مسافة مثل 25% أو 12 mm.",
+    "forms.insert.distance_invalid": "أدخل مسافة مثل 25% أو ‎12 mm‎.",
     "forms.insert.distance_range": "اختر مسافة بين 1% و99% من الحافة.",
     "forms.insert.lands_at": "{aim}، تقع عند {place}",
     "forms.insert.position": "الموضع",
