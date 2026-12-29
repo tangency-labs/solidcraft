@@ -853,6 +853,29 @@ fn a_nested_subassembly_lists_joints_one_level_deep() {
     h.app.run("component.activate", json!({"component": "root"})).unwrap();
     h.frames(3);
     assert_eq!((rows("Hinge"), rows("XY")), (1, 0), "back in the design");
+
+    // In a group of components that is closed, the rows down to A2 show only with the group open: by
+    // editing A2 in place, and by a link to its joint.
+    let group = h.app.run("browser.group", json!({"folder": "components", "name": "Units", "items": [a1.to_string()]})).unwrap();
+    let group = format!("c0/g{}", group["group"].as_u64().unwrap());
+    let xy = id(&h, "XY");
+    for by_link in [false, true] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(3);
+        for key in keys.iter().chain([&group]) {
+            h.app.tree.expanded.remove(key);
+            h.app.tree.collapsed.insert(key.clone());
+        }
+        h.frames(3);
+        assert_eq!((rows("Units"), rows("A1:1"), rows("XY")), (1, 0, 0), "the group is closed");
+        if by_link {
+            crate::browser::reveal_joint(&mut h.app, xy);
+        } else {
+            h.app.run("component.activate", json!({"component": "A2", "occurrence": a2, "path": [a1, a2]})).unwrap();
+        }
+        h.frames(3);
+        assert_eq!((rows("A2:1"), rows("XY")), (1, 1), "in the group, by a link: {by_link}");
+    }
 }
 
 /// A joint lights the faces it was picked on (#27919): each side's face on its own placement's
@@ -1161,6 +1184,39 @@ mod delete {
             assert!(h.app.session.doc.assembly.joints.iter().any(|j| j.id == glue));
             assert_eq!(features(&h), before);
         }
+    }
+
+    /// A joint between two parts of an imported assembly says on the status line that they are
+    /// locked together, and what to unlock, as it is made and as it is driven (#40329).
+    #[test]
+    fn a_joint_between_locked_parts_says_so_on_the_status_line() {
+        let path = std::env::temp_dir().join(format!("solidcraft-locked-joint-{}.step", std::process::id()));
+        assembly().app.run("file.export", json!({"path": path.to_string_lossy()})).unwrap();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("file.insert_step", json!({"path": path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let part = |h: &Harness, name: &str| h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with(name)).unwrap().id;
+        let (a, b) = (part(&h, "A"), part(&h, "B"));
+        let told = |h: &Harness| h.app.status.as_ref().is_some_and(|s| s.0.contains("locked together") && s.0.contains("Unlock Contents"));
+        assert!(!told(&h));
+        h.app.run("joint.as_built", json!({"type": "revolute", "a": a, "b": b, "name": "Turn"})).unwrap();
+        assert!(told(&h), "{:?}", h.app.status);
+        // The place it names is there: Placement > Unlock Contents, on the menu of what holds both.
+        let holder = h.app.session.doc.occurrences.iter().find(|o| o.id == a).unwrap().parent;
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Component { id: holder });
+        let placement = menu.iter().find(|i| i.label == "Placement").unwrap();
+        assert!(placement.children.iter().any(|i| i.id == "component.unlock" && i.label == "Unlock Contents"));
+        let reply = h.app.run("joint.drive", json!({"joint": "Turn", "value": 30})).unwrap();
+        assert!(crate::dialogs_assembly::drive_stop(&reply).is_some_and(|why| why.contains("Unlock Contents")), "{reply}");
+
+        // A joint that would also have to pull the parts apart doesn't hold: an error, said once.
+        h.app.messages.clear();
+        // A's underside is 10 mm below B's, which stands on A.
+        let (a, b) = (json!({"occurrence": a, "face": [10, 10, 0]}), json!({"occurrence": b, "face": [10, 10, 10]}));
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": b, "name": "Pin"})).unwrap();
+        assert!(told(&h) && h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+        assert_eq!(h.app.messages.iter().filter(|m| m.text.contains("locked together")).count(), 1);
     }
 
     #[test]

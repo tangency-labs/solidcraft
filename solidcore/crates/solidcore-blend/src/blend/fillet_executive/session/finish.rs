@@ -51,7 +51,7 @@ use crate::blend::fillet_executive::p3::{
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::law_corners::corners_after_the_trim;
 use crate::error::blend::BlendFailure;
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior, TagData};
 use crate::geom::object::NotifyOperation;
 use crate::geom::tol::approx_tol3d;
@@ -152,15 +152,6 @@ fn step_failed_in(stage: &SolidError) -> SolidError {
         }
     }
     step_failed()
-}
-
-/// Ordinary statuses become `None`; deferrals propagate.
-fn ignore<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_unported_or_cancelled() => Err(error),
-        Err(_) => Ok(None),
-    }
 }
 
 fn target_edge(object: FilletObject) -> Result<EdgeId> {
@@ -946,7 +937,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         for id in faces {
             let this = key_of(EntityRef::Face(id));
             // SmTypes.h:659: SM_NO_GET_BREP(face) expands to a null object.
-            ignore(
+            ignored(
                 crate::geom::context::Context::with_notification_context(k, |_, context| {
                     let mut env = crate::topology::edge::NotifyEnv {
                         records: &mut *notification_records,
@@ -1668,8 +1659,10 @@ impl FilletSession<'_> {
                 output.assign(&session.executive.error);
             }
             Ok(())
-        })?;
-        self.refuse_edges_left(&blended)
+        })
+        .and_then(|()| self.refuse_edges_left(&blended))
+        // (solidcraft#41907) a blend given up after it was made has no ends
+        .inspect_err(|_| super::forget_ends_elsewhere())
     }
 
     /// The edges blended, each with its interval and its end vertices.
@@ -2144,7 +2137,7 @@ mod pre_edit_tests {
 /// face y = 40 at a radius over 3 is refused before the corners (`BallDoesNotFit`, naming <= 3),
 /// while rounding the full 3-edge tangent chain (end arc plus its two perpendicular straight
 /// flanking edges on y = 40) at R = 3.1 or 7.0 now builds an exact `TightCorner` bridge
-/// (#17346 / solidcore#2546) with closed-form removed volume.
+/// (#17346 / solidcore#2546) with the removed volume worked out by hand.
 /// (The box's earlier case, an r5 round on the top edge at y = 40 then the r3 round into
 /// it, rounded the seam the old corner made between the two rounds; the blend corner ends
 /// the r3 round at its smooth vertex instead, so that seam is gone, #2400.)
@@ -2269,7 +2262,9 @@ mod ball_fit_tests {
             store: &store,
             key_of: &|_| ObjectKey(0),
         };
-        for radius in [3.1, 7.0] {
+        // the corner's volume under the ball's surface, by Simpson's rule over its stations
+        // (`ball_corner` in solidcore's tests/issue_2403_chain_over_end_curve.rs)
+        for (radius, corner) in [(3.1, 7.927_458_563_129_93), (7.0, 109.543_587_172_692_65)] {
             let (code, result, mut k, mut body) = end_round_body(radius);
             result.unwrap_or_else(|e| panic!("r{radius}: {e:?}"));
             assert_ne!(code, NO_ROOM, "r{radius}");
@@ -2282,8 +2277,7 @@ mod ball_fit_tests {
             );
             assert!(is_manifold_solid(&body).unwrap(), "r{radius}: not manifold");
             let removed = vol_before - brep_volume(&k, &mut body, 1e-10, &attrs).unwrap();
-            let want = (80.0 - 2.0 * radius) * (1.0 - 0.25 * PI) * radius * radius
-                + (radius / 3.0) * (radius * radius - 9.0 * (1.0 - 0.25 * PI));
+            let want = (80.0 - 2.0 * radius) * (1.0 - 0.25 * PI) * radius * radius + corner;
             assert!(
                 (removed - want).abs() <= 1e-9 * want,
                 "r{radius}: removed {removed:.12} want {want:.12}"
