@@ -43,7 +43,7 @@ use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
 use solidcraft_kernel::FaceExact;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _};
-use solidcraft_kernel::api::record::brep::{Face as RecordFace, Loop as Bounds, Shell};
+use solidcraft_kernel::api::record::brep::{Loop as Bounds, Shell};
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, RecordCurve, RecordEvaluator, RecordSurface, face_surface, planar_regions_boolean};
 
@@ -377,24 +377,6 @@ pub(crate) fn reached(q: &Query, folded: &Folded, walls: &[usize], sag: f64) -> 
         }
     }
     Ok(out)
-}
-
-/// Whether faces `a` and `b` lie on one surface within `tol` inside `region`
-/// ([`solidcraft_kernel::same_surface`] for analytic surfaces,
-/// [`solidcraft_kernel::same_face_record_surface`] for spline and blend surfaces): a cut leaves
-/// the faces it didn't make on the surfaces they had, even when a boolean shifts operands far from
-/// the origin and back to the last few units of floating-point rounding.
-pub(crate) fn same_surface(
-    a: (Option<FaceSurface>, &RecordFace),
-    b: (Option<FaceSurface>, &RecordFace),
-    tol: f64,
-    region: &solidcraft_geom::Aabb3,
-) -> bool {
-    match (a.0, b.0) {
-        (Some(x), Some(y)) => solidcraft_kernel::same_surface(&x, &y, tol, region),
-        (None, None) => solidcraft_kernel::same_face_record_surface(a.1, b.1, tol),
-        _ => false,
-    }
 }
 
 #[cfg(test)]

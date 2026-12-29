@@ -36,7 +36,7 @@ use cad_geom::stepped_lines::{
 use cad_geom::vector::distance_along;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::brep::Loop as Bounds;
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::api::{OffsetWall, WallLimits, WallRelation};
 pub use solidcraft_kernel::midsurface::WallsMeet;
 use solidcraft_kernel::midsurface::{
@@ -841,13 +841,14 @@ fn stopped(e: &DocError) -> bool {
 
 /// The faces' edges of face `f`, in its loops' order.
 fn face_edges(q: &Query, f: usize) -> Vec<usize> {
-    let Some(face) = q.record().faces.get(f) else { return Vec::new() };
-    face.loops
-        .iter()
+    q.face_loops(f)
+        .into_iter()
+        .flatten()
         .flat_map(|l| match l {
-            Bounds::Edges { edges } => edges.iter().map(|u| u.edge as usize).collect::<Vec<_>>(),
-            Bounds::Vertex { .. } => Vec::new(),
+            TopoLoop::Edges(edges) => edges,
+            TopoLoop::Vertex(_) => Vec::new(),
         })
+        .map(|(e, _)| e as usize)
         .collect()
 }
 
@@ -905,20 +906,18 @@ type RimOn = (usize, [f64; 2], [f64; 2]);
 /// none: never a loop left out, nor one kept with no area. Also each side of the polygons with
 /// the edge it was read from.
 fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<(Region2, Vec<RimOn>)> {
-    let face = q.record().faces.get(f)?;
-    let read_loop = |l: &Bounds, sag: f64| -> Option<Vec<(Vec2, usize)>> {
+    let read_loop = |edges: &[(u32, bool)], sag: f64| -> Option<Vec<(Vec2, usize)>> {
         let mut points: Vec<(Vec2, usize)> = Vec::new();
-        let Bounds::Edges { edges } = l else { return Some(points) };
-        for u in edges {
-            let mut read = q.edge_points(u.edge as usize, sag)?;
-            if !u.forward {
+        for &(e, forward) in edges {
+            let mut read = q.edge_points(e as usize, sag)?;
+            if !forward {
                 read.reverse();
             }
             // Each edge's last point is the next one's first (a closed edge's, its own first).
             let n = read.len().saturating_sub(1);
             for (_, p) in read.into_iter().take(n) {
                 let [x, y] = ms::in_frame(frame, array(p)).ok()?;
-                points.push((Vec2::new(x, y), u.edge as usize));
+                points.push((Vec2::new(x, y), e as usize));
             }
         }
         Some(points)
@@ -926,13 +925,11 @@ fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<(Regio
     let polygon = |points: &[(Vec2, usize)]| Loop2::polygon(&points.iter().map(|(p, _)| *p).collect::<Vec<_>>());
     let mut loops: Vec<Loop2> = Vec::new();
     let mut rims: Vec<RimOn> = Vec::new();
-    for l in &face.loops {
-        if !matches!(l, Bounds::Edges { .. }) {
-            continue;
-        }
+    for l in q.face_loops(f)? {
+        let TopoLoop::Edges(edges) = l else { continue };
         let points = std::iter::successors(Some(sag), |s| Some(s * 0.25))
             .take(12)
-            .map(|s| read_loop(l, s))
+            .map(|s| read_loop(&edges, s))
             .find(|p| p.as_ref().is_none_or(|p| p.len() >= 3 && polygon(p).signed_area().abs() > sag * sag * 1e-6))??;
         rims.extend(points.iter().zip(points.iter().cycle().skip(1)).map(|((p, e), (next, _))| (*e, [p.x, p.y], [next.x, next.y])));
         loops.push(polygon(&points));
@@ -1004,13 +1001,13 @@ fn openings_match(look: &Look, faces: [usize; 2], axis_point: [f64; 3], axis: [f
     let q = look.q;
     let borders = |g: usize, other: usize| face_edges(q, g).into_iter().any(|e| q.edge_faces(e).contains(&other));
     let reaches = |f: usize, other: usize| {
-        let Some(face) = q.record().faces.get(f) else { return false };
-        face.loops.iter().all(|l| match l {
-            Bounds::Edges { edges } => {
-                edges.iter().any(|u| q.edge_faces(u.edge as usize).into_iter().any(|g| g == other || (g != f && borders(g, other))))
-                    || edges.iter().all(|u| q.edge_faces(u.edge as usize).into_iter().any(|g| g != f && square_plane(look, g, axis_point, axis)))
+        let Some(loops) = q.face_loops(f) else { return false };
+        loops.iter().all(|l| match l {
+            TopoLoop::Edges(edges) => {
+                edges.iter().any(|&(e, _)| q.edge_faces(e as usize).into_iter().any(|g| g == other || (g != f && borders(g, other))))
+                    || edges.iter().all(|&(e, _)| q.edge_faces(e as usize).into_iter().any(|g| g != f && square_plane(look, g, axis_point, axis)))
             }
-            Bounds::Vertex { .. } => true,
+            TopoLoop::Vertex(_) => true,
         })
     };
     reaches(faces[0], faces[1]) && reaches(faces[1], faces[0])
@@ -3753,15 +3750,14 @@ fn hole_size(h: &Loop2, tol: f64) -> f64 {
 /// every loop is wider than the size, so is every hole, and none is filled. Otherwise, or when a
 /// loop cannot be read, true: the build refuses rather than carry a hole it was asked to fill.
 fn round_hole_filled(body: &Body, outer_face: usize, build: &Build) -> bool {
-    let Ok(record) = body.try_record() else { return true };
-    let q = Query::new(record);
-    let Some(face) = q.record().faces.get(outer_face) else { return true };
+    let q = Query::of(body);
+    let Some(loops) = q.face_loops(outer_face) else { return true };
     let below = build.suppress_holes_below;
-    face.loops.iter().any(|l| {
-        let Bounds::Edges { edges } = l else { return true };
+    loops.iter().any(|l| {
+        let TopoLoop::Edges(edges) = l else { return true };
         let mut points: Vec<Vec3> = Vec::new();
-        for u in edges {
-            let e = u.edge as usize;
+        for &(e, _) in edges {
+            let e = e as usize;
             let Some([t0, t1]) = q.edge_interval(e) else { return true };
             for k in 0..=8 {
                 let Some((p, _)) = q.edge_at(e, t0 + (t1 - t0) * (f64::from(k) / 8.0)) else { return true };

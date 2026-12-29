@@ -53,7 +53,6 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Rip, Surface, curve_through};
-use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_boolean};
 
 use crate::sheet::FlatWork;
@@ -61,7 +60,7 @@ use crate::sheet_surface::{Piece, holds_clear};
 use crate::sheet_surface_convert::{COUNTERSINK_IN_BEND, reaches_bend};
 use crate::sheet_surface_fold::face_to_face;
 use crate::sheet_surface_shadow::{
-    Carrier, Fibers, Folded, Slab, Unread, around, components, opens, reached, read_shadow, same_surface, shadow, walls as made, within,
+    Carrier, Fibers, Folded, Slab, Unread, around, components, opens, reached, read_shadow, shadow, walls as made, within,
 };
 use crate::sheet_surface_sides::MovedSides;
 use crate::{DocError, Feature, FeatureKind, ModelState, Result, SurfaceSheet};
@@ -556,32 +555,32 @@ fn coplanar_flat_panel_wall(
     let region_bounds = bounds(was).union(&bounds(now));
     let (near, accept) = (tol * 100.0, tol * 10.0);
     let old_tol = sag.max(accept);
-    let edges_of = |loops: &[Bounds]| -> Vec<usize> {
+    let edges_of = |loops: &[TopoLoop]| -> Vec<usize> {
         loops
             .iter()
             .filter_map(|l| match l {
-                Bounds::Edges { edges } => Some(edges),
-                _ => None,
+                TopoLoop::Edges(edges) => Some(edges),
+                TopoLoop::Vertex(_) => None,
             })
             .flatten()
-            .map(|oe| oe.edge as usize)
+            .map(|&(e, _)| e as usize)
             .collect()
     };
-    let was_faces: Vec<(usize, _, Vec<usize>)> =
-        qa.record().faces.iter().enumerate().map(|(o, face)| (o, (face_surface(was, o), face), edges_of(&face.loops))).collect();
+    let was_faces: Vec<(usize, Option<FaceSurface>, Vec<usize>)> =
+        (0..qa.face_count()).map(|o| (o, face_surface(was, o), edges_of(&qa.face_loops(o).unwrap_or_default()))).collect();
 
     let mut wall_info = Vec::with_capacity(group.len());
     for &wall in group {
-        let Some(face) = qb.record().faces.get(wall) else {
+        let Some(loops) = qb.face_loops(wall) else {
             return false;
         };
         let mut pts = Vec::new();
-        for bound in &face.loops {
-            let Bounds::Edges { edges } = bound else {
+        for bound in &loops {
+            let TopoLoop::Edges(edges) = bound else {
                 return false;
             };
-            for oe in edges {
-                let e = oe.edge as usize;
+            for &(e, _) in edges {
+                let e = e as usize;
                 let Some(edge_pts) = qb.edge_points(e, sag) else {
                     return false;
                 };
@@ -596,13 +595,14 @@ fn coplanar_flat_panel_wall(
         if pts.is_empty() {
             return false;
         }
-        let under: Vec<(usize, Vec<usize>)> = if let Some(FaceSurface::Plane { normal: wall_n, .. }) = face_surface(now, wall) {
-            let here = (face_surface(now, wall), face);
+        let under: Vec<(usize, Vec<usize>)> = if let Some(here @ FaceSurface::Plane { normal: wall_n, .. }) = face_surface(now, wall) {
             was_faces
                 .iter()
                 .filter(|(_, old, _)| {
-                    same_surface(here, *old, accept, &region_bounds)
-                        && matches!(old.0, Some(FaceSurface::Plane { normal: old_n, .. }) if wall_n.dot(old_n) > 0.5)
+                    old.as_ref().is_some_and(|old| {
+                        solidcraft_kernel::same_surface(&here, old, accept, &region_bounds)
+                            && matches!(*old, FaceSurface::Plane { normal: old_n, .. } if wall_n.dot(old_n) > 0.5)
+                    })
                 })
                 .map(|(o, _, edges)| (*o, edges.clone()))
                 .collect()
