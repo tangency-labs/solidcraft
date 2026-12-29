@@ -13433,7 +13433,7 @@ mod tests {
 
     #[test]
     fn update_links_in_a_scope_reads_no_nested_link_outside_it() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-par-links-scope-update-{}", std::process::id()));
+        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-par-links-scope-update-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let subs = save_scoped_subs(&dir, 10.0);
         let assembly = || {
@@ -16998,7 +16998,7 @@ mod tests {
     /// its folder is allowed, judged against the open design (not the subassembly's folder).
     #[test]
     fn stale_nested_importer_outside_open_design_is_not_hashed() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
+        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sub_dir = dir.join("sub");
         let host_dir = dir.join("host");
