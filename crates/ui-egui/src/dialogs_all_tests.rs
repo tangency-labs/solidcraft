@@ -1798,6 +1798,58 @@ fn scale_face_grips_pull_one_factor_each() {
     assert_scaled(&h, 0, 8_000.0, [0.0; 3], [40.0, 20.0, 10.0]);
 }
 
+/// #41269: the issue's three examples, pulled in the window of a new Scale and in Edit Feature of
+/// one whose factors are 1, in both window sizes.
+#[test]
+fn scale_pull_gives_the_same_numbers_new_and_edited() {
+    let x_face = Vec3::new(20.0, 10.0, 10.0);
+    // About a corner or the centre, the grip, how far it is pulled, the volume and the box.
+    let examples = [
+        (Some(Vec3::ZERO), "corner", FAR, FAR * 1.5, 27_000.0, [0.0; 3], [30.0; 3]),
+        (Some(Vec3::ZERO), "x", x_face, x_face + Vec3::X * 20.0, 16_000.0, [0.0; 3], [40.0, 20.0, 20.0]),
+        (None, "corner", FAR, Vec3::new(15.0, 15.0, 15.0), 1_000.0, [5.0; 3], [15.0; 3]),
+    ];
+    for size in [(1280.0, 720.0), (960.0, 600.0)] {
+        for (base, grip, from, to, volume, min, max) in examples {
+            for edited in [false, true] {
+                let mut h = scale_window(&[[0.0; 3]], base, size);
+                if grip == "x" {
+                    set_per_axis(&mut h);
+                }
+                if edited {
+                    press_ok(&mut h);
+                    assert_scaled(&h, 0, 8_000.0, [0.0; 3], [20.0; 3]);
+                    let id = h.app.session.doc.features.last().unwrap().id;
+                    h.app.dialog = Some(crate::dialogs::for_feature(&h.app, id, None).unwrap());
+                    h.frames_after_preview(4);
+                }
+                drag_grip(&mut h, grip, from, to);
+                press_ok(&mut h);
+                assert_scaled(&h, 0, volume, min, max);
+            }
+        }
+    }
+}
+
+/// #41269: with the base point on the corner where the grips would be, they stand on the opposite
+/// sides, and the corner stays.
+#[test]
+fn scale_grips_stand_opposite_a_base_point_on_their_corner() {
+    let mut h = scale_window(&[[0.0; 3]], Some(FAR), (1280.0, 720.0));
+    let shown = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert!(grip_at(&mut h, "corner").distance(shown.to_screen(Vec3::ZERO).unwrap()) < 0.5);
+    set_per_axis(&mut h);
+    let faces = [("x", Vec3::new(0.0, 10.0, 10.0)), ("y", Vec3::new(10.0, 0.0, 10.0)), ("z", Vec3::new(10.0, 10.0, 0.0))];
+    for (name, middle) in faces {
+        assert!(grip_at(&mut h, name).distance(shown.to_screen(middle).unwrap()) < 0.5, "{name}");
+    }
+    let (_, middle) = faces[0];
+    drag_grip(&mut h, "x", middle, middle - Vec3::X * 10.0);
+    assert_eq!(scale_texts(&h)[1..], ["1.5", "1", "1"]);
+    press_ok(&mut h);
+    assert_scaled(&h, 0, 12_000.0, [-10.0, 0.0, 0.0], [20.0; 3]);
+}
+
 /// #41269: about the centre, which stays; and no pull reaches zero or the mirror side.
 #[test]
 fn scale_grip_stops_above_zero_and_keeps_the_centre() {
