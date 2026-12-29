@@ -378,7 +378,7 @@ impl Overlap {
 }
 
 /// What a joint drive has used of its budgets for exact checks.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Spent {
     intersections: usize,
     compared: usize,
@@ -392,12 +392,37 @@ pub(super) struct ContactGeometry {
     step: f64,
     /// What [`ContactGeometry::depth`] last measured for each pair of bodies, and where.
     measured: Measured,
+    /// Where [`ContactGeometry::overlaps`] last decided each pair of bodies and found it clear.
+    cleared: Cleared,
 }
 
 /// How deep two bodies (by index) were last measured passing into each other, with the frames
 /// that placed them then. A geometry's bodies never change, so the same frames, to the bit, place
 /// the same solids and give the same answer again.
 type Measured = RefCell<HashMap<(usize, usize), (Mat, Mat, ContactDepth, usize)>>;
+
+/// For pairs of bodies (by index) decided and found clear, where they were last.
+type Cleared = RefCell<HashMap<(usize, usize), ClearAt>>;
+
+/// Where a pair of bodies was decided and found clear.
+#[derive(Clone)]
+struct ClearAt {
+    /// The frames that placed the two bodies.
+    frames: (Mat, Mat),
+    /// What deciding it took of the drive's budgets.
+    took: Spent,
+}
+
+/// The pairs of bodies a session's drives last found clear, kept from one drive to the next
+/// ([`ContactGeometry::recall`]), with what they are known by.
+#[derive(Default)]
+pub(crate) struct ClearPairs {
+    /// The undo and redo steps the session had taken.
+    traversals: u64,
+    /// The bodies of the drive's contact sets, in its order: the pairs' indices are into these.
+    bodies: Vec<solidcraft_kernel::WeakBodyIdentity>,
+    pairs: HashMap<(usize, usize), ClearAt>,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ContactDepth {
@@ -715,11 +740,17 @@ impl ContactGeometry {
     /// them: bodies under different members of one set.
     pub(super) fn of_sets(s: &Session, sets: &[Vec<u64>]) -> Result<Self> {
         if sets.is_empty() {
-            return Ok(Self { bodies: Vec::new(), pairs: Vec::new(), step: f64::INFINITY, measured: Measured::default() });
+            return Ok(Self {
+                bodies: Vec::new(),
+                pairs: Vec::new(),
+                step: f64::INFINITY,
+                measured: Measured::default(),
+                cleared: Cleared::default(),
+            });
         }
         let mut step = f64::INFINITY;
         let bodies = bodies_under(s, &sets.iter().flatten().copied().collect(), &mut step, BodySetup::Sweep)?;
-        let mut out = Self { bodies, pairs: Vec::new(), step, measured: Measured::default() };
+        let mut out = Self { bodies, pairs: Vec::new(), step, measured: Measured::default(), cleared: Cleared::default() };
         let name = |id| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
         let mut pairs = BTreeSet::new();
         for set in sets {
@@ -829,7 +860,7 @@ impl ContactGeometry {
     pub(super) fn take_pairs(&mut self, take: impl Fn(&MemberKey, &MemberKey) -> bool) -> ContactGeometry {
         let (taken, kept) = std::mem::take(&mut self.pairs).into_iter().partition(|(_, _, a, b)| take(&a.0, &b.0));
         self.pairs = kept;
-        ContactGeometry { bodies: self.bodies.clone(), pairs: taken, step: self.step, measured: Measured::default() }
+        ContactGeometry { bodies: self.bodies.clone(), pairs: taken, step: self.step, measured: Measured::default(), cleared: Cleared::default() }
     }
 
     /// The diagonal of the box the bodies fill in `s`: past it, a part moving in a straight
@@ -871,6 +902,67 @@ impl ContactGeometry {
         let relative = |f: &[Mat]| Some(mat_mul(&mat_inverse(f.get(a)?)?, f.get(b)?));
         let (Some(p), Some(q)) = (relative(from), relative(to)) else { return true };
         placed_otherwise(&p, &q)
+    }
+
+    /// Takes up the pairs the session's last drive found clear, where these are the very bodies it had,
+    /// with no undo or redo since. Whether a pair is clear follows from the bodies and the frames that
+    /// place its two ([`ContactGeometry::still_clear`] compares those): a body made anew, added or taken
+    /// away leaves all of them behind. [`ContactGeometry::keep`] puts this drive's back; a drive that
+    /// fails in its contact checks keeps none.
+    pub(super) fn recall(&self, s: &Session) {
+        let Some(kept) = s.contact_clear.lock().ok().map(|mut kept| std::mem::take(&mut *kept)) else { return };
+        if kept.traversals == s.history_traversals()
+            && kept.bodies.len() == self.bodies.len()
+            && kept.bodies.iter().zip(&self.bodies).all(|(was, is)| was.matches(&is.body))
+        {
+            *self.cleared.borrow_mut() = kept.pairs;
+        }
+    }
+
+    /// Keeps the pairs found clear for the session's next drive ([`ContactGeometry::recall`]).
+    pub(super) fn keep(&self, s: &Session) {
+        if let Ok(mut kept) = s.contact_clear.lock() {
+            *kept = ClearPairs {
+                traversals: s.history_traversals(),
+                bodies: self.bodies.iter().map(|b| b.body.weak_identity()).collect(),
+                pairs: self.cleared.take(),
+            };
+        }
+    }
+
+    /// Whether the pair of bodies was last decided and found clear with both where `frames` has them, to
+    /// the bit: deciding it again would find the same. `spent` counts what that would take, so a drive runs
+    /// out of its budgets where it would without what was kept; `false` where it would run out here.
+    fn still_clear(&self, (a, b): (usize, usize), frames: &[Mat], spent: &mut Spent) -> bool {
+        let (Some(fa), Some(fb)) = (frames.get(a), frames.get(b)) else { return false };
+        let cleared = self.cleared.borrow();
+        let Some(at) = cleared.get(&(a, b)).filter(|at| same_bits(&at.frames.0, fa) && same_bits(&at.frames.1, fb)) else {
+            return false;
+        };
+        let after = Spent {
+            intersections: spent.intersections.saturating_add(at.took.intersections),
+            compared: spent.compared.saturating_add(at.took.compared),
+        };
+        let within = after.intersections <= MAX_INTERSECTIONS && after.compared <= MAX_COMPARED;
+        if within {
+            *spent = after;
+        }
+        within
+    }
+
+    /// Notes that the pair of bodies was decided and found clear where `frames` has them, which took the
+    /// drive's budgets from `before` to `spent`. Not past the outlines' budget: flat parts are intersected
+    /// there, which within it are decided on their outlines.
+    fn found_clear(&self, (a, b): (usize, usize), frames: &[Mat], before: Spent, spent: &Spent) {
+        if let (Some(fa), Some(fb)) = (frames.get(a), frames.get(b))
+            && spent.compared <= MAX_COMPARED
+        {
+            let took = Spent {
+                intersections: spent.intersections.saturating_sub(before.intersections),
+                compared: spent.compared.saturating_sub(before.compared),
+            };
+            self.cleared.borrow_mut().insert((a, b), ClearAt { frames: (*fa, *fb), took });
+        }
     }
 
     fn bounds(&self, doc: &Document) -> Result<Aabb3> {
@@ -1041,7 +1133,8 @@ impl ContactGeometry {
     /// volume. Bodies that only touch, such as a cam and its follower, share none. Only bodies
     /// whose exact boxes meet are looked at: flat parts on their outlines, the others (and flat parts
     /// the outlines leave undecided) intersected; `spent` counts both, and intersections are refused
-    /// past the drive's budget.
+    /// past the drive's budget. A pair whose two bodies stand where it was last decided and found clear, in
+    /// this drive or the session's last one ([`ContactGeometry::recall`]), is not decided again.
     pub(super) fn overlaps(&self, s: &Session, spent: &mut Spent, all: bool) -> Result<Vec<Overlap>> {
         self.overlaps_among(&self.frames(s)?, None, spent, all, |_| true)
     }
@@ -1066,7 +1159,8 @@ impl ContactGeometry {
         let boxes: Vec<Aabb3> = self.bodies.iter().zip(frames).map(|(b, f)| placed_box(&b.exact_box, f)).collect();
         let mut placed: Vec<Option<solidcraft_kernel::Body>> = vec![None; self.bodies.len()];
         let mut out = Vec::new();
-        for (a, b, oa, ob) in self.pairs.iter().filter(|(a, b, ..)| among((*a, *b))) {
+        for pair in self.pairs.iter().filter(|(a, b, ..)| among((*a, *b))) {
+            let (a, b, ..) = pair;
             let (Some(xa), Some(xb)) = (boxes.get(*a), boxes.get(*b)) else {
                 return Err(limit("invalid contact geometry pair"));
             };
@@ -1076,42 +1170,73 @@ impl ContactGeometry {
             if clear.is_some_and(|clear| !Self::moved_between((*a, *b), clear, frames)) {
                 continue;
             }
+            let before = *spent;
+            if self.still_clear((*a, *b), frames, spent) {
+                #[cfg(test)]
+                self.check_still_clear(pair, frames, before, spent);
+                continue;
+            }
             #[cfg(test)]
             DECIDED.with(|c| c.set(c.get() + 1));
-            if let Some(met) = self.flat_overlap((*a, *b), frames, spent) {
-                if !met.is_empty() {
-                    out.push(Overlap { a: oa.1.clone(), b: ob.1.clone(), bodies: (*a, *b), met: Some(met) });
+            match self.decide(pair, frames, spent, &mut placed)? {
+                None => self.found_clear((*a, *b), frames, before, spent),
+                Some(overlap) => {
+                    out.push(overlap);
                     if !all {
                         break;
                     }
                 }
-                continue;
-            }
-            spent.intersections = spent.intersections.saturating_add(1);
-            if spent.intersections > MAX_INTERSECTIONS {
-                return Err(limit(OUT_OF_INTERSECTIONS));
-            }
-            let undecided = |e: &dyn std::fmt::Display| {
-                bad("contact.sweep", format!("whether {} and {} pass into each other could not be decided ({e})", oa.1, ob.1))
-            };
-            let (pa, pb) = (self.placed_body(*a, frames, &mut placed)?, self.placed_body(*b, frames, &mut placed)?);
-            // SMLib's check of the shared part runs here: a part it refuses leaves the pair undecided.
-            let Some(shared) = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
-                solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
-            })
-            .0
-            .map_err(|e| undecided(&e))?
-            else {
-                continue;
-            };
-            if solidcraft_kernel::measure_mass(&shared).map_err(|e| undecided(&e))?.volume > 0.0 {
-                out.push(Overlap { a: oa.1.clone(), b: ob.1.clone(), bodies: (*a, *b), met: None });
-                if !all {
-                    break;
-                }
             }
         }
         Ok(out)
+    }
+
+    /// How a pair of bodies passes into each other where `frames` has them, as
+    /// [`ContactGeometry::overlaps`] decides it; `None` when it is clear.
+    fn decide(
+        &self,
+        (a, b, oa, ob): &(usize, usize, Member, Member),
+        frames: &[Mat],
+        spent: &mut Spent,
+        placed: &mut [Option<solidcraft_kernel::Body>],
+    ) -> Result<Option<Overlap>> {
+        let overlap = |met| Overlap { a: oa.1.clone(), b: ob.1.clone(), bodies: (*a, *b), met };
+        if let Some(met) = self.flat_overlap((*a, *b), frames, spent) {
+            return Ok((!met.is_empty()).then(|| overlap(Some(met))));
+        }
+        spent.intersections = spent.intersections.saturating_add(1);
+        if spent.intersections > MAX_INTERSECTIONS {
+            return Err(limit(OUT_OF_INTERSECTIONS));
+        }
+        let undecided = |e: &dyn std::fmt::Display| {
+            bad("contact.sweep", format!("whether {} and {} pass into each other could not be decided ({e})", oa.1, ob.1))
+        };
+        let (pa, pb) = (self.placed_body(*a, frames, placed)?, self.placed_body(*b, frames, placed)?);
+        // SMLib's check of the shared part runs here: a part it refuses leaves the pair undecided.
+        let Some(shared) = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
+            solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
+        })
+        .0
+        .map_err(|e| undecided(&e))?
+        else {
+            return Ok(None);
+        };
+        let volume = solidcraft_kernel::measure_mass(&shared).map_err(|e| undecided(&e))?.volume;
+        Ok((volume > 0.0).then(|| overlap(None)))
+    }
+
+    /// Decides a pair [`ContactGeometry::still_clear`] leaves out all the same: it must be clear, and take of
+    /// the budgets, from `before`, what was counted for it. The tests' own counts stay as they were.
+    #[cfg(test)]
+    fn check_still_clear(&self, pair: &(usize, usize, Member, Member), frames: &[Mat], before: Spent, counted: &Spent) {
+        let flat_pairs = FLAT_PAIRS.with(Cell::get);
+        let mut spent = before;
+        let found = self.decide(pair, frames, &mut spent, &mut vec![None; self.bodies.len()]);
+        FLAT_PAIRS.with(|c| c.set(flat_pairs));
+        LEFT_OUT.with(|c| c.set(c.get() + 1));
+        let (a, b) = (&pair.2.1, &pair.3.1);
+        assert!(matches!(found, Ok(None)), "{a} and {b} were left out as clear");
+        assert_eq!((spent.intersections, spent.compared), (counted.intersections, counted.compared), "{a} and {b}");
     }
 
     /// How near outlines are taken as touching (mm): a millionth of the largest body, and no more than
@@ -1364,6 +1489,7 @@ impl ContactGeometry {
             pairs: self.pairs.get(i).cloned().into_iter().collect(),
             step: self.step,
             measured: Measured::default(),
+            cleared: Cleared::default(),
         }
     }
 
@@ -2022,6 +2148,8 @@ thread_local! {
     static FLAT_PAIRS: Cell<usize> = const { Cell::new(0) };
     /// Pairs [`ContactGeometry::overlaps`] decided on their outlines or solids (tests).
     static DECIDED: Cell<usize> = const { Cell::new(0) };
+    /// Pairs [`ContactGeometry::overlaps`] left out where they were found clear before (tests).
+    static LEFT_OUT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Counts for tests: positions drives checked and placed, and a smaller check budget a test sets.

@@ -902,6 +902,8 @@ fn drive_with_contact_within(
     let mut ran: Option<&'static str> = None;
     let mut budget_lo: Option<f64> = None;
     if let Some(cache) = cache.filter(|cache| cache.has_pairs()) {
+        // Pairs the session's last drive found clear are not decided again where their bodies still stand.
+        cache.recall(s);
         // Where the joints are driven to: placed on the drive's own design and kept, then the design put
         // back where it starts. Placed on a copy of the session, the copy and its design were made and
         // dropped for that one placement.
@@ -1103,6 +1105,7 @@ fn drive_with_contact_within(
         } else {
             sol = set(s, 1.0);
         }
+        cache.keep(s);
     } else {
         sol = set(s, 1.0);
     }
