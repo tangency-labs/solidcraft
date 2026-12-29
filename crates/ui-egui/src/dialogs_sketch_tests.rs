@@ -1819,4 +1819,60 @@ fn project_to_surface_says_when_the_curves_miss_the_face() {
     assert!(h.app.preview.error.as_deref().is_some_and(crate::sketch_tools::surface_missed), "{:?}", h.app.preview.error);
     assert!(scenario::rect_of("dialog:surface_missed").is_some(), "the reason is in the window");
     assert_eq!(h.app.dialog.as_ref().map(|d| d.inputs[0].items.len()), Some(1));
+    assert_eq!(failed_curves(&h), ["l"], "the line is marked");
+    h.step(&json!({"until": {"count": {"name": "sketch_preview_failed", "value": 1}}})).unwrap();
+}
+
+/// The picked curves the preview draws as failed, by id.
+fn failed_curves(h: &Harness) -> Vec<String> {
+    let failed = h.app.preview.sketches.iter().filter(|s| s.failed);
+    failed.flat_map(|s| s.curves.iter().map(|i| s.sketch.sketch.curves[*i].id.clone())).collect()
+}
+
+/// One curve that can't be projected leaves the preview of the others up and is marked itself. The
+/// circle c stands upright on XZ, so along its own normal it is edge-on to XY, which ends the
+/// command. The circle f on a level plane lands. Without c nothing is marked and there is no error.
+#[test]
+fn project_to_surface_marks_the_curve_that_fails_and_previews_the_others() {
+    let mut h = Harness::new();
+    let flat = h.app.run("sketch.create", json!({"plane": "XY", "offset": 70})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5, "ids": ["f"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let lands = Sel::ExternalSketchCurve { sketch: flat, id: h.app.session.doc.sketch(flat).unwrap().curves[0].id.clone() };
+    let (src, curve) = projecting_in_a_3d_sketch(&mut h);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: src, id: curve.clone() }, lands.clone()];
+    d.inputs[1].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    h.settle();
+    h.frames(2);
+    assert!(h.app.preview.error.as_deref().is_some_and(|e| e.contains("edge-on")), "{:?}", h.app.preview.error);
+    assert_eq!(failed_curves(&h), [curve]);
+    let previewed = |h: &Harness| h.app.preview.sketches.iter().filter(|s| !s.failed).map(|s| s.wires.len()).sum::<usize>();
+    assert_eq!(previewed(&h), 1, "the circle that lands is previewed");
+
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![lands];
+    h.settle();
+    h.frames(2);
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    assert!(failed_curves(&h).is_empty());
+    assert_eq!(previewed(&h), 1);
+}
+
+/// A curve that misses the face beside one that lands is left out by the command, so OK stays: the
+/// preview marks it. The circle about z = 25 lands on the wall, 50 high, and the line at z = 90 does not.
+#[test]
+fn project_to_surface_marks_a_curve_that_misses_beside_one_that_lands() {
+    let mut h = Harness::new();
+    let above = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points": [[-5, -90], [5, -90]], "ids": ["l"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let (src, curve) = projecting_in_a_3d_sketch(&mut h);
+    h.app.dialog.as_mut().unwrap().inputs[0].items =
+        vec![Sel::ExternalSketchCurve { sketch: src, id: curve }, Sel::ExternalSketchCurve { sketch: above, id: "l".into() }];
+    h.step(&json!({"click": {"world": [0, 20, 10]}})).unwrap();
+    h.settle();
+    h.frames(2);
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    assert_eq!(failed_curves(&h), ["l"]);
+    assert_eq!(h.app.preview.sketches.iter().filter(|s| !s.failed).map(|s| s.wires.len()).sum::<usize>(), 1);
 }

@@ -420,6 +420,7 @@ profiles cut by crossing curves. In a command it is `"past_edge": true`.
 In a 3D sketch the command opens a window instead. Click curves of other sketches for
 **Sketch features**, then click the face to project them to. To pick a plane, click the
 **Face or plane** field first. The curves are previewed before you click **OK**.
+A picked curve that can't be projected is drawn in red.
 
 To start a boss on a cylinder, project a closed profile along **Source sketch** onto
 one cylindrical face. Finish the receiving sketch, select it in the Browser, and start

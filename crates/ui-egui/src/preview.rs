@@ -148,6 +148,9 @@ pub struct SketchPreview {
     pub points: Vec<usize>,
     /// The drawn 3D curves that are new or changed (a Fillet on two 3D lines, #21319).
     pub wires: Vec<usize>,
+    /// These are picked curves the command can't use, drawn in the error colour where they stand
+    /// (Project to Surface), and not what it makes.
+    pub failed: bool,
 }
 
 /// The two flange panels of a corner in the actual computed preview mesh.
@@ -1784,7 +1787,76 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
     compute_outcome(s, cmds, colors).job
 }
 
+/// The most curves a Project to Surface that fails tries one at a time, to tell which ones fail.
+const SURFACE_TRIES: usize = 24;
+
+/// Project to Surface's preview: the curves that land, and the picked ones that don't marked as
+/// failed. The command leaves out a curve that misses the face and says so, but any other failure
+/// of one curve ends it. Then each curve is tried alone, and those that work are shown with the error.
+fn compute_surface_outcome(s: &Session, params: &Value, colors: Colors) -> WorkerResult {
+    let run = |params: Value| s.preview_visible_world(&[(crate::sketch_tools::PROJECT_TO_SURFACE.to_string(), params)]);
+    let run_with = |sources: &[Value]| {
+        let mut params = params.clone();
+        if let Some(map) = params.as_object_mut() {
+            map.insert("sources".into(), Value::Array(sources.to_vec()));
+        }
+        run(params)
+    };
+    let sources = params.get("sources").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let (preview, failed, error) = match run(params.clone()) {
+        Ok(preview) => {
+            let missed: Vec<Value> =
+                preview.replies.iter().filter_map(|reply| reply.get("skipped").and_then(Value::as_array)).flatten().cloned().collect();
+            (Some(preview), missed, None)
+        }
+        Err(error) => {
+            let cancelled = solidcraft_engine::doc::progress::cancelled;
+            let (lands, failed): (Vec<Value>, Vec<Value>) = match sources.len() {
+                // The error is this curve's.
+                1 => (Vec::new(), sources.to_vec()),
+                2..=SURFACE_TRIES => sources.iter().cloned().partition(|source| !cancelled() && run_with(std::slice::from_ref(source)).is_ok()),
+                _ => (Vec::new(), Vec::new()),
+            };
+            // Too many curves to try, or each works alone: the error is of no one curve.
+            if failed.is_empty() || cancelled() {
+                return WorkerResult::err(error);
+            }
+            let preview = if lands.is_empty() { None } else { run_with(&lands).ok() };
+            (preview, failed, Some(error))
+        }
+    };
+    let (before, after) = match preview {
+        Some(preview) => (preview.before, preview.after),
+        None => match s.world_state() {
+            Ok(world) => (world.clone(), world),
+            Err(error) => return WorkerResult::err(error),
+        },
+    };
+    let job = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut built = build(&before, &after, colors);
+        built.bounds = state_bounds(&after);
+        built.sketches.extend(failed.iter().filter_map(|curve| failed_curve(&before, curve)));
+        built.error = error.as_ref().map(ToString::to_string);
+        built
+    }))
+    .map_err(|_| "the preview failed".to_string());
+    WorkerResult { job, unretried: error.is_some_and(|e| e.is_unretried()) }
+}
+
+/// The sketch curve `curve` names (`{sketch, curve}`), marked as failed.
+fn failed_curve(world: &ModelState, curve: &Value) -> Option<SketchPreview> {
+    let id = curve.get("sketch").and_then(Value::as_u64)?;
+    let sketch = world.sketches.iter().find(|sketch| sketch.feature == id)?;
+    let index = sketch.sketch.curve_index(curve.get("curve").and_then(Value::as_str)?)?;
+    Some(SketchPreview { sketch: sketch.clone(), curves: vec![index], points: Vec::new(), wires: Vec::new(), failed: true })
+}
+
 fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
+    if let [(command, params)] = cmds
+        && command == crate::sketch_tools::PROJECT_TO_SURFACE
+    {
+        return compute_surface_outcome(s, params, colors);
+    }
     if cmds.iter().any(|(command, params)| {
         matches!(
             command.as_str(),
@@ -1797,7 +1869,6 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
                 | "sketch.offset"
                 | "sketch.point.divide"
                 | "sketch.fillet"
-                | "sketch.project_to_surface"
                 | "sketch.chamfer.equal_distance"
                 | "sketch.chamfer.two_distance"
                 | "sketch.chamfer.distance_angle"
@@ -3053,7 +3124,7 @@ pub(crate) fn sketch_changes(
     if indices.is_empty() && points.is_empty() && wires.is_empty() {
         None
     } else {
-        Some(SketchPreview { sketch: sketch.clone(), curves: indices, points, wires })
+        Some(SketchPreview { sketch: sketch.clone(), curves: indices, points, wires, failed: false })
     }
 }
 
@@ -3226,12 +3297,22 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
         _ => None,
     };
     let mut budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
-    let curves: usize = app.preview.sketches.iter().map(|preview| paint_sketch(preview, painter, proj, &mut budget, place)).sum();
+    // The failed curves are drawn last, over the highlight of the picks they are.
+    let mut paint = |failed: bool| -> usize {
+        app.preview
+            .sketches
+            .iter()
+            .filter(|preview| preview.failed == failed)
+            .map(|preview| paint_sketch(preview, painter, proj, &mut budget, place))
+            .sum()
+    };
+    let (curves, failed) = (paint(false), paint(true));
     crate::scenario::publish_count("sketch_preview_curves", curves as f64);
+    crate::scenario::publish_count("sketch_preview_failed", failed as f64);
 }
 
-/// Draw what a change moves in a sketch, its curves, points and 3D curves, in the preview colour;
-/// returns how many curves it drew.
+/// Draw what a change moves in a sketch, its curves, points and 3D curves, in the preview colour, or
+/// the curves a command can't use in the error colour; returns how many curves it drew.
 pub(crate) fn paint_sketch(
     preview: &SketchPreview,
     painter: &egui::Painter,
@@ -3239,7 +3320,7 @@ pub(crate) fn paint_sketch(
     budget: &mut solidcraft_engine::render::SamplingBudget,
     place: Option<&crate::dialogs_insert_drawing::Place>,
 ) -> usize {
-    let stroke = egui::Stroke::new(2.5, Tokens::get().preview_sketch);
+    let stroke = egui::Stroke::new(2.5, if preview.failed { Tokens::get().error } else { Tokens::get().preview_sketch });
     let sketch = &preview.sketch;
     // An Insert SVG/DXF drawing's preview is imported at the sketch's origin and put down where
     // the window has it, so its curves and its points move together and stay what OK adds.
