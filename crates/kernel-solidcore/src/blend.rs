@@ -2146,12 +2146,13 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
     let Some((size, round)) = largest_on_a_rim(distance, blend)? else {
         let plain = search()?;
         // The same chamfer is made at larger sizes past the walls' rims ([`filled_past_rim`]).
-        let past = largest_past_rim(body, edges, distance, distance, |carried, d| chamfer(carried, edges, d))?;
+        let (past, tried) = largest_past_rim(body, edges, distance, distance, |carried, d| chamfer(carried, edges, d))?;
+        let tried = plain.tried + tried;
         return Ok(match past {
             Some((size, made)) if plain.found.as_ref().is_none_or(|(found, _)| size > *found) => {
-                FitSearch { found: Some((size, made)), smallest_refused: None, tried: plain.tried + 1 }
+                FitSearch { found: Some((size, made)), smallest_refused: None, tried }
             }
-            _ => plain,
+            _ => FitSearch { tried, ..plain },
         });
     };
     if hint.is_none_or(|hint| hint <= size) {
@@ -2166,26 +2167,35 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 /// walls' rims builds ([`filled_past_rim`]), with its result. The walls are carried on once, far
 /// enough for `reach`, how far the chamfer of `size` reaches, and `blend` is searched on that body:
 /// what a size adds there and what is kept of it do not depend on how far past the rims the walls go
-/// on. `None` where the chamfer is not carried on so, or no size builds.
-fn largest_past_rim(body: &Body, edges: &[Vec3], reach: f64, size: f64, blend: impl Fn(&Body, f64) -> Result<Body>) -> Result<Option<(f64, Body)>> {
-    let largest = std::cell::Cell::new(None);
+/// on. `None` where the chamfer is not carried on so, or no size builds. With it how many sizes were
+/// tried, whether or not one built.
+fn largest_past_rim(
+    body: &Body,
+    edges: &[Vec3],
+    reach: f64,
+    size: f64,
+    blend: impl Fn(&Body, f64) -> Result<Body>,
+) -> Result<(Option<(f64, Body)>, usize)> {
+    let (largest, tried) = (std::cell::Cell::new(None), std::cell::Cell::new(0));
     let made = attempts::run_opt("app.fit.filled_past_rim", || {
         filled_past_rim(body, edges, reach, |carried| {
-            let (at, blended) = largest_that_fits(size, None, |d| blend(carried, d))?
-                .found
-                .ok_or_else(|| KernelError::TooLarge("no size of the chamfer builds past the rims of its walls".into()))?;
+            let search = largest_that_fits(size, None, |d| blend(carried, d))?;
+            tried.set(tried.get() + search.tried);
+            let (at, blended) =
+                search.found.ok_or_else(|| KernelError::TooLarge("no size of the chamfer builds past the rims of its walls".into()))?;
             largest.set(Some(at));
             Ok(blended)
         })
     });
-    if crate::watch::cancelled() {
+    if cancelled() {
         return Err(search_cancelled());
     }
-    Ok(match made {
+    let found = match made {
         Ok(made) => largest.get().zip(made),
         // Deliberate: a step that fails after the chamfer built names no size.
         Err(_) => None,
-    })
+    };
+    Ok((found, tried.get()))
 }
 
 /// The largest size below `size` of `blend`, a chamfer of pieces of a post's rim, and what trying
@@ -3097,7 +3107,10 @@ fn chamfer_sides_in_one_go(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSi
             match (built, side) {
                 // A search reads the refusal only for where to look next.
                 (Err(KernelError::TooLarge(why)), ChamferSide::Distance(d2)) if !solidcore_ops::estimated_sizes() => {
-                    Err(KernelError::TooLarge(with_scale_past_rim(body, edges, [d1, d2], first, why)?))
+                    // The search's own failed calls are not what this refusal tells of.
+                    let code = crate::failure::code_for(&KernelError::TooLarge(why.clone()));
+                    let why = with_scale_past_rim(body, edges, [d1, d2], first, why)?;
+                    Err(crate::failure::remember(KernelError::TooLarge(why), code))
                 }
                 (built, _) => built,
             }
@@ -3113,7 +3126,7 @@ fn with_scale_past_rim(body: &Body, edges: &[Vec3], d: [f64; 2], first: FirstFac
     use solidcraft_kernel_api::fit::{BlendFit, named_blend_fit, scale_fit_note};
     let Some(BlendFit::Scale(named)) = named_blend_fit(&why) else { return Ok(why) };
     let Some(firsts) = first_directions(body, edges, first, true) else { return Ok(why) };
-    let past = largest_past_rim(body, edges, d[0].max(d[1]), 1.0, |carried, scale| {
+    let (past, _) = largest_past_rim(body, edges, d[0].max(d[1]), 1.0, |carried, scale| {
         crate::blend_smlib::chamfer_sides_each_along(carried, edges, d[0] * scale, ChamferSide::Distance(d[1] * scale), &firsts)
     })?;
     Ok(match past {
@@ -7231,18 +7244,20 @@ mod tests {
             let pocket = crate::box_solid(Vec3::new(4.0, 4.0, 4.0), Vec3::new(x + 4.0, y + 4.0, 21.0)).unwrap();
             crate::boolean(&block, &pocket, crate::BoolOp::Cut).unwrap().unwrap()
         };
-        for (x, y, asked, largest) in [(32.0, 22.0, 35.0, 22.0), (32.0, 22.0, 22.5, 22.0), (52.0, 52.0, 60.0, 52.0)] {
+        // what the chamfer adds: a triangle of its size cut off 16 above the floor, times the edge
+        for (x, y, asked, largest, adds) in [(32.0, 22.0, 35.0, 22.0, 7168.0), (32.0, 22.0, 22.5, 22.0, 7168.0), (52.0, 52.0, 60.0, 52.0, 36608.0)] {
             let body = pocketed(x, y);
             let edge = [Vec3::new(4.0 + x / 2.0, 4.0, 4.0)];
             assert!(matches!(chamfer_carrying_face(&body, &edge, asked), Err(KernelError::TooLarge(_))), "{asked} in {y}");
             for hint in [None, Some(16.0)] {
-                let (size, made) = chamfer_max_why(&body, &edge, asked, hint).unwrap().found.unwrap();
+                let search = chamfer_max_why(&body, &edge, asked, hint).unwrap();
+                // the sizes tried past the rim count too: one alone would not have found it
+                assert!(search.tried > 2, "{asked} in {y}: {} tried", search.tried);
+                let (size, made) = search.found.unwrap();
                 assert!((size - largest).abs() < 1e-9, "{asked} in {y}: {size}");
                 crate::validation::check_kept(&made).unwrap();
-                // a triangle of `size` cut off 16 above the floor
                 let added = crate::measure(&made).unwrap().volume - crate::measure(&body).unwrap().volume;
-                let want = x * (size * size - (size - 16.0) * (size - 16.0)) / 2.0;
-                assert!((added - want).abs() < 1e-6, "{asked} in {y}: added {added}, not {want}");
+                assert!((added - adds).abs() < 1e-6, "{asked} in {y}: added {added}, not {adds}");
             }
             chamfer_carrying_face(&body, &edge, largest).unwrap();
         }
@@ -7250,7 +7265,10 @@ mod tests {
         // the first distance along the floor or up the wall
         for (first, scale) in [(Vec3::Z, "0.866"), (Vec3::Y, "0.693")] {
             let first = FirstFace { along: Some(first), flip: false, sewn_from: None };
-            let refused = chamfer_sides_carrying_face(&body, &edge, 60.0, ChamferSide::Distance(75.0), first).unwrap_err().to_string();
+            let refused = chamfer_sides_carrying_face(&body, &edge, 60.0, ChamferSide::Distance(75.0), first).unwrap_err();
+            // the refusal keeps the code of the call it tells of, though it names another scale
+            assert!(crate::failure::code_for(&refused).is_some(), "{refused}");
+            let refused = refused.to_string();
             assert!(refused.ends_with(&format!("the largest that fits is {scale} times the distances given")), "{refused}");
         }
     }

@@ -107,9 +107,9 @@ fn a_chamfer_too_large_for_a_pocket_names_the_one_that_reaches_across() {
     assert!(e.contains("the largest distance that fits is 22 mm"), "{e}");
     let before = volume(&mut s);
     run(&mut s, "solid.chamfer", chamfer(22.0));
-    // a triangle of 22 by 22 without its tip, 6 high, above the pocket
+    // 32 times a triangle of 22 by 22 without its tip, 6 high, above the pocket: 32 (242 - 18)
     let added = volume(&mut s) - before;
-    assert!((added - 32.0 * (22.0 * 22.0 - 6.0 * 6.0) / 2.0).abs() < 1e-6, "{added}");
+    assert!((added - 7168.0).abs() < 1e-6, "{added}");
 }
 
 /// #25210: a periodic spline plate 1 mm thick shelled to a 0.24 mm wall, the upper rim of its
