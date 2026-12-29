@@ -2426,13 +2426,10 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
                 if s.doc.appearances.faces.len().saturating_add(faces.len()) >= 100_000 {
                     return Err(EngineError::Other("too many face appearances".into()));
                 }
-                let point = solidcraft_kernel::guard("face appearance", || {
-                    solidcraft_kernel::point_closest(Vec3::ZERO, &target.body, solidcraft_kernel::Members::Faces(&[index]))
-                })?;
-                let Some(point) = point else { continue };
+                let Some(point) = face_look_point(&target.body, index)? else { continue };
                 faces.push(solidcraft_doc::appearance::FaceLook {
                     body: target.definition_name().to_string(),
-                    point: point.to,
+                    point,
                     look: look.clone(),
                     name: Some(name.clone()),
                     strict_name: false,
@@ -6379,11 +6376,8 @@ fn add_copy_of_features(
         kind.transform_geometry(&into_owner);
         // An axis origin the evaluator accepts in the world can leave its range in the
         // component's frame (1e9 is the limit). Keep the pattern at the top level then, as before.
-        if let (Some(world_kind), FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { origin, .. }, .. }) = (world_kind, &kind) {
-            let number = |e: &solidcraft_doc::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok();
-            if origin.iter().any(|e| number(e).is_some_and(|v| !(v.is_finite() && v.abs() < 1e9))) {
-                return add_feature_in(s, p, world_kind, true);
-            }
+        if let Some(world_kind) = world_kind.filter(|_| !axis_origin_in_range(&kind)) {
+            return add_feature_in(s, p, world_kind, true);
         }
         mirror_plane_into(s, &mut kind, &owner_frame);
     }
@@ -6886,11 +6880,60 @@ fn face_pattern(s: &mut Session, p: &Value, pattern: solidcraft_doc::PatternKind
     let points = face_points(s, p, cmd)?;
     let body = pattern_faces_body(s, p, &points, cmd)?;
     let picked = faces_body(s, p, &points);
+    // A Circular Pattern made at the top level about a typed axis goes into the component of the
+    // faces' body, so its copies follow that component, as a pattern of features does (#33678).
+    let owner = body.as_deref().and_then(|name| s.model.state().body(name).filter(|b| !b.envelope).map(|b| b.component));
+    let into = match owner {
+        Some(owner) if owner != 0 => circular_faces_in_component(s, &mut kind, owner, cmd)?,
+        _ => false,
+    };
     if let FeatureKind::Pattern { faces, faces_body, .. } = &mut kind {
         *faces = points.into_iter().map(solidcraft_doc::FacePick).collect();
         *faces_body = body.map(BodyName);
     }
-    add_face_feature(&picked, s, p, kind)
+    let Some(owner) = owner.filter(|_| into) else { return add_face_feature(&picked, s, p, kind) };
+    let saved = (s.active_component, s.active_occurrence_path.take());
+    s.active_component = owner;
+    // The axis is in the owner's frame now and the picks are in their body's: nothing moves again.
+    let reply = add_feature_in(s, p, kind, false);
+    (s.active_component, s.active_occurrence_path) = saved;
+    match reply {
+        Ok(out) => Ok(picked.warn(out)),
+        Err(e) => Err(picked.explain(s, e)),
+    }
+}
+
+/// Whether the face pattern `kind` (no picks yet) goes into component `owner`: a Circular Pattern
+/// about a typed axis, made with the top level active and not being edited. Its axis is then put
+/// in that component's frame.
+fn circular_faces_in_component(s: &Session, kind: &mut FeatureKind, owner: u64, cmd: &str) -> Result<bool> {
+    if s.active_component != 0 || s.redefining.is_some() {
+        return Ok(false);
+    }
+    if !matches!(kind, FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { axis_ref: None, axis_feature: None, .. }, .. }) {
+        return Ok(false);
+    }
+    let to_owner = solidcraft_doc::mat_inverse(&s.placed_document().component_transform(owner))
+        .ok_or_else(|| bad(cmd, "the component holding the picked faces is in a singular frame, so the pattern cannot be placed"))?;
+    // A component at identity keeps the typed text (an axis origin written with parameters).
+    if solidcraft_doc::is_identity(&to_owner) {
+        return Ok(true);
+    }
+    let mut moved = kind.clone();
+    moved.transform_geometry(&to_owner);
+    if !axis_origin_in_range(&moved) {
+        return Ok(false);
+    }
+    *kind = moved;
+    Ok(true)
+}
+
+/// Whether the typed origin of a circular pattern's axis is one the evaluator accepts: putting it
+/// in a component's frame can take it past the limit (1e9).
+fn axis_origin_in_range(kind: &FeatureKind) -> bool {
+    let FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { origin, .. }, .. } = kind else { return true };
+    let number = |e: &solidcraft_doc::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok();
+    !origin.iter().any(|e| number(e).is_some_and(|v| !(v.is_finite() && v.abs() < 1e9)))
 }
 
 fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -7647,6 +7690,20 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// The point a face appearance given to a copy is saved at: the point of face `index` nearest the
+/// origin, moved clear of the face's edges. The nearest point itself is often a corner, which a
+/// pick takes for the faces beside it as well, so clearing one of them took this one's colour.
+/// `None` for a face with no exact geometry.
+fn face_look_point(body: &solidcraft_kernel::Body, index: usize) -> Result<Option<Vec3>> {
+    let near = solidcraft_kernel::guard("face appearance", || {
+        solidcraft_kernel::point_closest(Vec3::ZERO, body, solidcraft_kernel::Members::Faces(&[index]))
+    })?;
+    let Some(near) = near else { return Ok(None) };
+    // As far from the edges as a face found again is picked (`FaceHit::pick_point`).
+    let reach = 4.0 * (body.size() * 1e-3).max(1e-3);
+    Ok(Some(body.face_point_clear_of_edges(index, near.to, reach).ok().flatten().unwrap_or(near.to)))
+}
+
 /// Copies are made of what the bodies they were made from are: each takes its source's body and
 /// face appearances, unless it has its own (kept under its name from before), and what `body.mass`
 /// says of its source, as a pattern's copies do. Physical material is
@@ -7691,11 +7748,8 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
                 return Err(bad("solid.mirror", "too many face appearances"));
             }
             // The name chooses the face; the exact trimmed face supplies its saved point.
-            let point = solidcraft_kernel::guard("mirror face appearance", || {
-                solidcraft_kernel::point_closest(Vec3::ZERO, &copy.body, solidcraft_kernel::Members::Faces(&[index]))
-            })?
-            .ok_or_else(|| bad("solid.mirror", "the copied face has no exact geometry for its appearance"))?
-            .to;
+            let point =
+                face_look_point(&copy.body, index)?.ok_or_else(|| bad("solid.mirror", "the copied face has no exact geometry for its appearance"))?;
             faces.push(solidcraft_doc::appearance::FaceLook {
                 body: copy.definition_name().to_string(),
                 point,
