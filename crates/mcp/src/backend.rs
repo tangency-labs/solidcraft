@@ -427,6 +427,11 @@ impl Headless {
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
                 solidcraft_engine::io::vfs::check(path).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
+                if solidcraft_engine::io::holds_solidcraft_file(path) {
+                    return Err(format!(
+                        "ui.render: `path`: {path} is a SolidCraft design or drawing file, which the picture would replace; give a .png name"
+                    ));
+                }
                 // Bodies this picture hides, isolates or fades: drawn from a copy, the design
                 // and its undo history stay as they are.
                 let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;

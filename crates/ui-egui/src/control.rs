@@ -2580,6 +2580,9 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
     if q.transparent == Some(true) && q.labels.is_some() {
         return err("ui.render: `transparent` and `labels` cannot be used together".to_string());
     }
+    if let Some(path) = q.path.as_deref().filter(|p| solidcraft_engine::io::holds_solidcraft_file(p)) {
+        return err(format!("ui.render: `path`: {path} is a SolidCraft design or drawing file, which the picture would replace; give a .png name"));
+    }
     match q.supersample {
         None | Some(1 | 2) => scene.supersample = q.supersample,
         Some(f) => return err(format!("`supersample` must be 1 or 2, not {f}")),
@@ -7641,6 +7644,27 @@ pub(crate) mod tests {
         assert_eq!(v["ok"], false, "a folder the scope may only read takes no render: {v}");
         assert_eq!(std::fs::read_dir(&read_only).unwrap().count(), 0, "nothing written in the read-only folder");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_model_render_never_takes_a_designs_place() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-render-design-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let json_design = dir.join("saved.json");
+        s.execute("file.save_as", &json!({"path": json_design.to_str().unwrap(), "format": "json"})).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        let named = dir.join("part.sc");
+        std::fs::write(&named, b"the design").unwrap();
+        for design in [named, json_design] {
+            let before = std::fs::read(&design).unwrap();
+            let (req, _rx) = ControlRequest::new("ui.render", json!({"path": design.to_string_lossy(), "width": 32, "height": 32}));
+            let Outcome::Done(v) = handle(&mut app, &crate::fonts::test_context(), &req) else { panic!("ui.render took a screenshot") };
+            assert!(v["ok"] == false && v["error"].as_str().is_some_and(|e| e.contains("would replace")), "{v}");
+            assert_eq!(std::fs::read(&design).unwrap(), before);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Without a `path`, a screenshot goes to `vfs::temp_dir`: in the web app a folder kept in
