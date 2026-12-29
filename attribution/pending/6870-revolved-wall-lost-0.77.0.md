@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/revolved-wall-lost-0.77.0.sc | SolidCraft contributors | Original synthetic drum with a sketch projected from its round wall and a cut, written as SolidCraft 0.24 saved it, then opened and saved by the SolidCraft 0.77.0 release CLI for issue #6870; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

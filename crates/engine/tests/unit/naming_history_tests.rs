@@ -4134,6 +4134,30 @@ fn a_sketch_projected_from_a_third_of_a_revolved_wall_finds_the_whole_wall() {
     }
 }
 
+/// #6870: `revolved-wall-lost-0.77.0.sc`, saved by the SolidCraft 0.77.0 release: a drum of radius 20
+/// and 15 high whose rims a sketch projected as 0.24 saved them (`F2:side:l2#3`, three arcs a rim),
+/// and a 3 mm deep cut through the outline. 0.77.0 lost the wall, so its saved model holds the drum
+/// uncut. Opened, the sketch has its two rims and the cut is there; saved again, it is as opened.
+#[test]
+fn a_design_saved_while_its_revolved_wall_was_lost_opens_with_its_cut() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolved-wall-lost-0.77.0.sc");
+    let folder = tempfile::tempdir().unwrap();
+    let again = folder.path().join("again.sc");
+    let volume = |height: f64| std::f64::consts::PI * 400.0 * height;
+    for path in [&path, &again] {
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert_eq!((error(&s, "Rims"), error(&s, "Cut")), (None, None), "{}", path.display());
+        let state = s.model.state();
+        let link = &state.sketch(id(&s, "Rims")).unwrap().sketch;
+        assert!(!link.links[0].lost);
+        assert_eq!(link.link_curves("j1").len(), 2, "the two rims");
+        let cut = solidcraft_kernel::measure(&state.body("Body1").unwrap().body).unwrap().volume;
+        assert!((cut - volume(12.0)).abs() < 1e-3, "{cut}, not {}: {}", volume(12.0), path.display());
+        run(&mut s, "file.save", json!({"path": again.to_string_lossy()}));
+    }
+}
+
 /// A chamfer or round saved on the edge right of a slot stays on that side. The slot moves past
 /// the pick and a second slot splits the right side: the pick now lies only on the left side,
 /// which the saved name's faces do not border, so the edge is asked for again.
