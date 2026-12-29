@@ -2258,6 +2258,10 @@ pub struct OpenedFile {
     /// saved-model cache, false when the file was imported afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_reused: Option<bool>,
+    /// A STEP file that gives several shapes of a part, naming all but one as alternatives: every
+    /// shape of each such part, and which one its bodies come from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub representations: Vec<super::insert_step::StepRepresentation>,
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,
@@ -2395,6 +2399,8 @@ fn recovery_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 pub struct RecoverResult {
     /// The entry opened.
     pub id: String,
+    /// The id the design has from now on: the recovered design took the place of the active one.
+    pub document_id: String,
     /// The design's file, or null when it never had one.
     pub path: Option<String>,
     /// The name the entry was saved under.
@@ -2433,6 +2439,9 @@ pub struct RecoveryDiscardParams {
 pub struct RecoveryDiscardResult {
     /// The ids deleted.
     pub discarded: Vec<String>,
+    /// The ids that are deleted once the batch this is a step of stands. One taken back keeps them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_batch: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2463,6 +2472,15 @@ pub struct ImportCacheClearParams {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RevertSavedParams {}
+
+/// What `file.revert_saved` replies: what `doc.open` says of the file, and the design's new id.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RevertedDesign {
+    #[serde(flatten)]
+    pub opened: OpenResult,
+    /// The id the design has from now on. The one it had before the revert names no open design.
+    pub document_id: String,
+}
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ImportCacheClearResult {
