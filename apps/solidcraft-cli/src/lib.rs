@@ -47,6 +47,12 @@ mod bench_agent;
 mod bench_assistant;
 mod check;
 mod crashes;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(dead_code)]
+#[path = "../evaluation_source.rs"]
+mod evaluation_source_script;
+#[cfg(test)]
+mod evaluation_source_tests;
 mod fuzz;
 // The kernel rig's cases and the STEP oracle run and trace the kernel's own calls: a build with no
 // kernel (`kernel-stub`) has none to run, and answers both commands with that.
@@ -379,6 +385,9 @@ pub const COMMIT: &str = env!("SOLIDCRAFT_COMMIT");
 pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
 /// The UTC build date, `YYYY-MM-DD` (build_stamp.rs).
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
+/// The digest of the source that computes models, `"unknown"` when it could not be hashed
+/// (evaluation_source.rs).
+pub const EVALUATION_SOURCE: &str = env!("SOLIDCRAFT_EVALUATION_SOURCE");
 
 /// A program's arguments as text, or why one can't be: an argument that is not valid Unicode (a
 /// file name in an older encoding on Linux, a lone UTF-16 surrogate on Windows) is refused, where
@@ -399,6 +408,7 @@ pub fn run() -> ExitCode {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(COMMIT);
+    solidcraft_engine::io::set_evaluation_source(EVALUATION_SOURCE);
     let mut args: Vec<String> = match text_arguments(std::env::args_os().skip(1)) {
         Ok(args) => args,
         Err(e) => {
@@ -433,8 +443,9 @@ pub fn run() -> ExitCode {
         kernel_flags.fallback.as_deref(),
     );
     // Designs that hold STEP files open from the converted imports this build kept (the rig's
-    // cases read every file themselves).
-    if args.first().map(String::as_str) != Some("kernel-cases") {
+    // cases read every file themselves). `thumbnail` opens no design, and a file browser runs it
+    // for every file of a folder, so it doesn't go through the kept imports either.
+    if !matches!(args.first().map(String::as_str), Some("kernel-cases" | "thumbnail")) {
         solidcraft_engine::use_step_import_store();
     }
     // `--profile` / `--profile-out` (run, eval, bench-open) or SOLIDCRAFT_PROFILE (any command):
@@ -512,6 +523,10 @@ pub fn run() -> ExitCode {
     // The device that drew this run's pictures closes before the process exits: with it open, a
     // driver's exit handler can crash after the work is done (#19431).
     solidcraft_viewport_gpu::capture::close_shared_before_exit();
+    exit_code(r)
+}
+
+fn exit_code(r: Result<(), String>) -> ExitCode {
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -2225,6 +2240,9 @@ fn cmd_export_snapshot(args: &[String]) -> Result<(), String> {
     let mut text = solidcraft_exchange::to_json(&snapshot).map_err(|e| e.to_string())?;
     text.push('\n');
     solidcraft_engine::io::write_atomic(std::path::Path::new(out), text.as_bytes(), false).map_err(|e| format!("{out}: {e}"))?;
+    for warning in &snapshot.warnings {
+        solidcraft_engine::note!("{path}: warning: {warning}");
+    }
     let faces: usize = snapshot.bodies.iter().map(|b| b.faces.len()).sum();
     let triangles: usize = snapshot.bodies.iter().flat_map(|b| &b.faces).map(|f| f.triangles.len()).sum();
     solidcraft_engine::note!("{out}: {} bodies, {faces} faces, {triangles} triangles", snapshot.bodies.len());
@@ -3210,10 +3228,70 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn snapshot_and_render_fail_before_writing_when_a_visible_body_cannot_mesh() {
+        use solidcraft_engine::kernel::{api, held_kernel};
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct MissingBoundary;
+        impl api::HeldKernel for MissingBoundary {
+            fn backend(&self) -> api::BackendId {
+                api::BackendId("missing-boundary")
+            }
+            fn primitive(&self, _: &api::Primitive) -> Option<Result<Arc<dyn api::HeldBody>, api::BackendError>> {
+                Some(Ok(Arc::new(Self)))
+            }
+        }
+        impl api::HeldBody for MissingBoundary {
+            fn backend(&self) -> api::BackendId {
+                api::HeldKernel::backend(self)
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn export(&self) -> Result<api::Exported, api::BackendError> {
+                Err(api::BackendError::Unsupported("no record".into()))
+            }
+            fn bounds(&self) -> Option<[[f64; 3]; 2]> {
+                Some([[0.; 3], [10.; 3]])
+            }
+            fn counts(&self) -> Option<(usize, usize)> {
+                Some((0, 0))
+            }
+            fn is_sheet(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn mass(&self) -> Option<Result<api::HeldMass, api::BackendError>> {
+                Some(Ok(api::HeldMass { volume: 1000., area: 600., centroid: [5.; 3] }))
+            }
+            fn tessellate(&self, _: f64, _: Option<f64>) -> Option<Result<api::HeldMesh, api::BackendError>> {
+                Some(Err(api::BackendError::Failed("missing boss boundary".into())))
+            }
+        }
+
+        solidcraft_engine_app::install();
+        let file = |ext| Temp(std::env::temp_dir().join(format!("solidcraft-missing-boundary-{}.{ext}", std::process::id())));
+        let script = file("json");
+        let out = file("png");
+        let part = json!([{"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"Plate"}}]);
+        std::fs::write(&script.0, part.to_string()).unwrap();
+        for command in ["snapshot", "render"] {
+            let args = strs(&[command, script.0.to_str().unwrap(), "--out", out.0.to_str().unwrap()]);
+            let result = held_kernel::with(Arc::new(MissingBoundary), || super::run_command(&args));
+            let error = result.as_ref().unwrap_err();
+            assert!(error.contains("Plate") && error.contains("missing boss boundary"), "{command}: {error}");
+            assert_eq!(super::exit_code(result), std::process::ExitCode::FAILURE);
+            assert!(!out.0.exists(), "{command} wrote an incomplete picture");
+        }
+    }
+
     /// `run`, `eval` and `snapshot` open a design saved with its model from that model, as Open
     /// does, instead of evaluating its timeline again; the design is the one saved.
     #[test]
     fn a_design_saved_with_its_model_is_opened_without_evaluating() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         // The profiler is process-wide and kernel-case tests switch it on: hold it for this test.
         #[cfg(feature = "solidcore")]
         let _profiler = super::kernel_cases::profiler_lock();
@@ -3250,6 +3328,7 @@ mod tests {
     /// `doc.open` can take that evaluation without changing the source file (#29965).
     #[test]
     fn a_design_without_a_model_reuses_the_cli_rebuild() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         #[cfg(feature = "solidcore")]
         let _profiler = super::kernel_cases::profiler_lock();
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
@@ -3315,7 +3394,7 @@ mod tests {
         let s = super::load(&packed.0.to_string_lossy()).unwrap();
         let volume = solidcraft_engine::kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
         assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
-        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpx", "holds STEP data as XML")] {
+        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpxZ", "holds STEP data as XML")] {
             let unread = file(ending);
             std::fs::write(&unread.0, &archive).unwrap();
             let said = super::load(&unread.0.to_string_lossy()).err().unwrap();
@@ -3368,6 +3447,7 @@ mod tests {
     /// the design they save does not rebuild in full every time it opens.
     #[test]
     fn a_design_saved_after_a_step_insert_waits_for_its_check_and_keeps_its_model() {
+        solidcraft_engine::io::set_evaluation_source(super::EVALUATION_SOURCE);
         let step = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.step", std::process::id())));
         let design = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.{}", std::process::id(), solidcraft_engine::io::DESIGN_EXT)));
         // A cached import would come back checked: this insert must make its own check.
