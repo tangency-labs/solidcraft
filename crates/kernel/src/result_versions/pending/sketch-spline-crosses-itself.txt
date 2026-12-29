@@ -1,0 +1,1 @@
+sketch: a spline that crosses itself bounds both of its regions, and its loop is one piece of it, not its chords (#41751)

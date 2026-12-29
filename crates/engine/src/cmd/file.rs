@@ -805,8 +805,7 @@ fn exporter_up(import: &solidcraft_kernel::StepImport) -> Option<(&'static str, 
     if import.system.trim().starts_with("SolidCraft") {
         return Some(("z", "SolidCraft"));
     }
-    let named = [&import.system, &import.preprocessor, &import.description].iter().any(|h| h.to_ascii_lowercase().contains("solidworks"));
-    named.then_some(("y", "SolidWorks"))
+    solidcraft_io::written_by_solidworks(import).then_some(("y", "SolidWorks"))
 }
 
 /// A quarter turn about X through the origin: a file's Y up becomes Z up.
@@ -861,7 +860,8 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
     let bytes =
         solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     let warning = warning.or_else(|| packed_memory_warning(path, &bytes));
-    let reply = add_step_bytes(s, path, name, options, &bytes, profiled)?;
+    let mut file_names = None;
+    let reply = add_step_bytes(s, path, name, options, &bytes, profiled, &mut file_names)?;
     // STEP XML has no link, and neither has a packed file under a plain name: links hold plain files only.
     if keep_link && !solidcraft_io::step_xml::is_xml(&bytes) && !solidcraft_io::step_package::is_packed(&bytes) {
         let (Some(component), Some(feature)) = (reply["component"].as_u64(), reply["feature"].as_u64()) else {
@@ -873,7 +873,7 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
             solidcraft_io::StepNames::Product => "product",
             solidcraft_io::StepNames::Instance => "instance",
         };
-        let source_names = s.doc.feature(feature).map(|f| f.body_names.clone()).unwrap_or_default();
+        let source_names = file_names.or_else(|| s.doc.feature(feature).map(|f| f.body_names.clone())).unwrap_or_default();
         s.doc_mut().links.insert(
             component,
             solidcraft_doc::DesignLink {
@@ -892,6 +892,8 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
 /// Add a STEP, IGES or native CAD file's `bytes`. A FreeCAD file's sketches and features come in
 /// when they can all be rebuilt and build what the file holds; else its solids, saying why. XML is
 /// told by its bytes, whatever the file is called.
+/// `file_names` is set to the names a link finds the bodies by, where they are not the bodies'
+/// names ([`super::component_link::file_names`]).
 fn add_step_bytes(
     s: &mut Session,
     path: &str,
@@ -899,6 +901,7 @@ fn add_step_bytes(
     options: &StepOptions,
     bytes: &[u8],
     profiled: Option<solidcraft_profile::Mark>,
+    file_names: &mut Option<Vec<String>>,
 ) -> Result<Value> {
     if solidcraft_io::step_xml::is_xml(bytes) {
         return step_xml::add(s, path, name, options, bytes, profiled);
@@ -933,6 +936,7 @@ fn add_step_bytes(
     };
     let freecad_history = not_rebuilt.is_some();
     sf.warnings.splice(0..0, not_rebuilt);
+    *file_names = super::component_link::file_names(&sf.import, options.names, options.flatten);
     let mut reply = add_read_step(s, path, name, options, sf, bytes, profiled)?;
     if freecad_history {
         add_freecad_sketches(s, path, bytes, &mut reply);
@@ -1172,7 +1176,7 @@ fn open_step(
     }
     let mut fresh = Session::new(Document::new(&stem));
     fresh.set_validation(validation);
-    let mut reply = add_step_bytes(&mut fresh, path, None, &options, &bytes, profiled)?;
+    let mut reply = add_step_bytes(&mut fresh, path, None, &options, &bytes, profiled, &mut None)?;
     reply["import_reused"] = json!(false);
     if let Some(cache) = cache
         && let Some((saved, pending)) = saved_geometry_now(&fresh, &fresh.doc)
@@ -1850,6 +1854,10 @@ const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of th
 /// The wait polls the caller's stop (`stop`, this thread's kernel stop token and
 /// evaluation progress watch): on a stop it returns the import without the check's warnings, with
 /// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running.
+///
+/// Taking healed parts evaluates the import again. Where the recent reads have let go of its read
+/// by then, that reads the file again and starts another check, which is waited for as well
+/// (#41498). It heals the parts as the first did, so nothing is evaluated a third time.
 fn add_import_check_warnings(s: &mut Session, stop: &solidcraft_kernel::Stop, out: &mut Value) {
     // An assembly whose parts are files of their own (STEP XML) has an Import feature for each.
     let added = out["features_added"].as_array().into_iter().flatten().filter_map(Value::as_u64);
@@ -1861,22 +1869,27 @@ fn add_import_check_warnings(s: &mut Session, stop: &solidcraft_kernel::Stop, ou
 
 /// [`add_import_check_warnings`] of one Import feature.
 fn add_feature_check_warnings(s: &mut Session, feature: u64, stop: &solidcraft_kernel::Stop, out: &mut Value) {
-    let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
-    match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
-        solidcraft_kernel::ImportCheckWait::Finished(_) => {}
-        // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
-        solidcraft_kernel::ImportCheckWait::Cancelled => return,
-        solidcraft_kernel::ImportCheckWait::Stopped => {
-            if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut)
-                && !warnings.iter().any(|w| w == IMPORT_CHECK_WAIT_STOPPED)
-            {
-                warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
+    let report = loop {
+        let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
+        match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
+            solidcraft_kernel::ImportCheckWait::Finished(_) => {}
+            // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
+            solidcraft_kernel::ImportCheckWait::Cancelled => return,
+            solidcraft_kernel::ImportCheckWait::Stopped => {
+                if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut)
+                    && !warnings.iter().any(|w| w == IMPORT_CHECK_WAIT_STOPPED)
+                {
+                    warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
+                }
+                return;
             }
-            return;
         }
-    }
-    s.settle_import_checks();
-    let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
+        s.settle_import_checks();
+        let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
+        if !report.checking() {
+            break report;
+        }
+    };
     let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut) else { return };
     for issue in report.issues.iter().filter(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair) {
         if !warnings.iter().any(|w| w.as_str() == Some(issue.detail.as_str())) {
@@ -1892,17 +1905,25 @@ fn add_feature_check_warnings(s: &mut Session, feature: u64, stop: &solidcraft_k
 /// [`add_import_check_warnings`] does, leaves them running. Only the model takes them, as an open
 /// that finds the checked import evaluates it: the design stays as its file has it, for the model
 /// kept for that file (#38967), and what follows the healed parts (joints, mirrored occurrences)
-/// is placed by the refresh that ends the open.
+/// is placed by the refresh that ends the open. A check that evaluation starts is waited for too, as
+/// [`add_import_check_warnings`] does.
 fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
-    let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
-    let ended = running.iter().all(|checks| {
-        let end = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
-        !matches!(end, solidcraft_kernel::ImportCheckWait::Stopped)
-    });
-    if ended && opened.model.settle_import_checks() {
-        opened.model.evaluate_shared(&opened.doc);
+    loop {
+        let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
+        let ended = running.iter().all(|checks| {
+            let end = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
+            !matches!(end, solidcraft_kernel::ImportCheckWait::Stopped)
+        });
+        if !ended {
+            return false;
+        }
+        if opened.model.settle_import_checks() {
+            opened.model.evaluate_shared(&opened.doc);
+        }
+        if !opened.model.checking_imports() {
+            return true;
+        }
     }
-    ended
 }
 
 /// Add the envelope of an import that answered `out`: a box around every body it placed, in its
@@ -2906,8 +2927,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let compare = !rebuild && !kept_taken;
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
     linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
-    let (reply, as_saved) =
-        opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|m| compare && !m.is_unchecked()))?;
+    let saved = file.stale.as_ref().filter(|m| compare && !m.is_unchecked());
+    // Without one, the sketches are compared with those the file stores; not before the rebuild, which
+    // compares them itself.
+    if saved.is_none() && !rebuild {
+        linked.extend(super::open_saved_model::stored_sketches_differing(&opened));
+    }
+    let (reply, as_saved) = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
     super::component_link::settle_old_links(s);
     if let Some(keep) = keep.filter(|_| as_saved) {
         keep.write(s);
@@ -4435,6 +4461,12 @@ impl Session {
             let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
             warnings.extend(super::piece_names::settle_pieces(&mut opened, stale.as_ref()));
         }
+        // With a model of the older build in the file, the caller compares the two
+        // ([`Session::rebuilt_differently`]), but not one saved while its checks ran.
+        let moved = super::open_saved_model::stored_sketches_differing(&opened);
+        if !moved.is_empty() && solidcraft_io::read_stale_model(bytes).is_none_or(|model| model.is_unchecked()) {
+            warnings.extend(moved);
+        }
         Ok((opened, warnings))
     }
 
@@ -4757,7 +4789,13 @@ impl Session {
         if let Some(marker) = self.sketch_restore_marker() {
             let marker = marker.filter(|m| *m < design.features.len());
             if design.marker != marker {
-                design.to_mut().marker = marker;
+                let saved = design.to_mut();
+                saved.marker = marker;
+                // Only the editing session needs the pieces hidden by this rollback.
+                let end = marker.unwrap_or(saved.features.len());
+                for f in saved.features.iter_mut().take(end).filter(|f| !f.suppressed) {
+                    f.inactive_pattern_pieces = None;
+                }
             }
         }
         design
@@ -11962,6 +12000,37 @@ Shape { geometry Box { size 2 2 2 } }",
         }
     }
 
+    #[cfg(feature = "solidcore")]
+    /// Taking the parts a check healed evaluates the import again, with its read taken from the
+    /// recent reads of this process. Where those have let go of it, as when another test empties
+    /// them, the file is read again and a second check of its parts starts: `file.insert_step` and
+    /// `doc.open` wait for that one too (#41498). The healed part measures 8707 mm3 (#38276, whose
+    /// test works it out).
+    #[test]
+    fn an_import_read_again_as_its_healed_parts_are_taken_is_not_left_being_checked() {
+        let step = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");
+        let mut doc = Document::new("Holder");
+        let id = doc.add_feature(solidcraft_io::step_import_feature(step.as_bytes(), "part.step").unwrap().kind, None).unwrap();
+        for command in ["file.insert_step", "doc.open"] {
+            solidcraft_kernel::forget_recent_step_imports();
+            let mut s = Session::opened(doc.clone(), None);
+            let checks = s.model.result(id).and_then(|r| r.import_report.clone()).unwrap().checks.clone();
+            checks.wait();
+            assert!(checks.heals().is_some() && s.model.has_pending_import_checks(), "{command}: there are healed parts to take");
+            solidcraft_kernel::forget_recent_step_imports();
+            let stop = s.stop_token();
+            if command == "doc.open" {
+                assert!(settle_opened_imports(&mut s, &stop));
+            } else {
+                add_import_check_warnings(&mut s, &stop, &mut json!({"feature": id, "warnings": []}));
+            }
+            assert!(!s.model.checking_imports(), "{command}: a check is still running");
+            assert!(!s.model.has_pending_import_checks(), "{command}: what a check found is not in");
+            let volume = solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).unwrap().volume;
+            assert!((volume - 8707.0).abs() < 0.55, "{command}: {volume}");
+        }
+    }
+
     /// A window opening a design another day's build saved (another source digest, commit and
     /// version: nothing the model is taken by): the saved model is the design's model at once,
     /// ready to edit (not a view-only picture while it rebuilds), with nothing evaluated first
@@ -15540,30 +15609,36 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// `combine-cut-cones-0.69.0.sc`, saved by the 0.69.0 release with its model: a cone frustum
     /// `A` (radius 7.4167701846236325 at z = -6, 3.0472465482640554 at its top, 10.30351358956114
-    /// tall), less the same frustum `B` moved 0.001 along X. This version refuses that Combine. The
-    /// design opens with `A` alone, as saved, says that the Combine no longer builds, and Undo shows
-    /// the rebuild with `B` back.
+    /// tall), less the same frustum `B` moved 0.001 along X. Later versions refused that Combine; it
+    /// builds again (solidcraft#41734). The design opens with `A` as saved and says that `A` came out
+    /// differently, and Undo shows the rebuilt `A`.
+    ///
+    /// Both are the same crescent, and only a corner differs. The top rims, circles of radius
+    /// r = 3.0472 whose centres lie s = 0.001 apart, cross at x = s / 2. From x = 0 to x = s they are
+    /// at most s² / (2 r) = 1.6e-7 mm apart, less than the body's own tolerance, so the crescent's
+    /// corner is as right at one end of that stretch as at the other.
     ///
     /// What is left of `A` is the shift times the frustum's area seen along X, a trapezium:
     /// 0.001 (R + r) h = 0.001 × 10.4640167 × 10.3035136 = 0.10782 mm³, to terms in the shift
-    /// squared. The whole frustum is π h (R² + R r + r²) / 3 = 937.580 mm³.
+    /// squared.
     #[test]
-    fn a_refused_combine_saved_by_0_69_0_opens_without_the_tool_it_used_up() {
+    fn a_hairline_combine_saved_by_0_69_0_builds_again_and_reports_its_moved_corner() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/combine-cut-cones-0.69.0.sc");
         let mut opened = Session::default();
         let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
         let said = format!("{reply} {}", opened.settle_recheck(true).join(" "));
-        assert!(said.contains("Combine1 built when this design was saved and no longer builds"), "{said}");
-        assert!(said.contains("B is left out"), "{said}");
-        let kept = volumes(&opened);
-        assert_eq!(kept.len(), 1, "{kept:?} {said}");
-        assert!(kept[0].0 == "A" && (kept[0].1 - 0.10782).abs() < 1e-4, "{kept:?}");
+        assert!(!said.contains("no longer builds") && !said.contains("is left out"), "{said}");
+        assert!(said.contains("A came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        let crescent = |s: &Session| {
+            let bodies = volumes(s);
+            assert_eq!(bodies.len(), 1, "{bodies:?} {said}");
+            assert!(bodies[0].0 == "A" && (bodies[0].1 - 0.10782).abs() < 1e-4, "{bodies:?}");
+        };
+        crescent(&opened);
         assert_eq!(opened.undo.len(), 1, "one undo step");
 
         opened.execute("edit.undo", &json!({})).unwrap();
-        let rebuilt = volumes(&opened);
-        assert_eq!(rebuilt.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
-        assert!(rebuilt.iter().all(|(_, volume)| (volume - 937.580).abs() < 1e-2), "{rebuilt:?}");
+        crescent(&opened);
     }
 
     /// #33627 / PR #33858 review: `step-1e-7-gap-2e-6-join-0.69.0.sc`, saved by the 0.69.0
