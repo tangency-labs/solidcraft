@@ -195,86 +195,9 @@ fn at_pose(s: &Session, contacts: &[Anchored], payload: Option<&(f64, Anchored)>
 /// The contacts' convex hull, the signed margin of the centre of mass against it, whether it
 /// lies inside, and the nearest edge's index (None for the empty and one-point degenerate).
 fn polygon_and_margin(points: &[[f64; 3]], com: [f64; 3]) -> (Vec<[f64; 2]>, f64, bool, Option<usize>) {
-    let mut flat: Vec<[f64; 2]> = points.iter().map(|p| [p[0], p[1]]).collect();
-    flat.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    flat.dedup();
-    let polygon = hull(&flat);
-    let c = [com[0], com[1]];
-    match polygon.len() {
-        0 => (polygon, 0.0, false, None),
-        1 => (polygon, 0.0, false, None),
-        2 => {
-            // Two contacts stand on a line: the centre of mass is held only where it lies on
-            // the segment itself (at zero margin), and is outside the support anywhere else.
-            let (d, _) = distance_to_segment(c, polygon[0], polygon[1]);
-            let on = d <= solidcraft_geom::EPS;
-            (polygon, if on { 0.0 } else { -d }, on, Some(0))
-        }
-        _ => {
-            let inside = (0..polygon.len()).all(|i| cross(polygon[i], polygon[(i + 1) % polygon.len()], c) >= 0.0);
-            let (d, nearest) = nearest_edge(c, &polygon);
-            (polygon, if inside { d } else { -d }, inside, Some(nearest))
-        }
-    }
-}
-
-/// The convex hull of points already sorted and deduplicated: counter-clockwise, its vertices
-/// only; collinear points reduce to their two ends, fewer than two points as they are.
-fn hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    if points.len() < 3 {
-        return points.to_vec();
-    }
-    let mut lower = chain(points.iter());
-    let mut upper = chain(points.iter().rev());
-    lower.pop();
-    upper.pop();
-    let mut out = lower;
-    out.extend(upper);
-    out
-}
-
-/// One half of the hull: the chain the points make, turning left, collinear points dropped.
-fn chain<'a>(source: impl Iterator<Item = &'a [f64; 2]>) -> Vec<[f64; 2]> {
-    let mut out: Vec<[f64; 2]> = Vec::new();
-    for &p in source {
-        while out.len() >= 2 && cross(out[out.len() - 2], out[out.len() - 1], p) <= 0.0 {
-            out.pop();
-        }
-        out.push(p);
-    }
-    out
-}
-
-/// `z` of (b − a) × (c − a): positive when c is left of a→b.
-fn cross(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-}
-
-/// The distance from `p` to the segment `ab`, and whether `p`'s projection lies on it.
-fn distance_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, bool) {
-    let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
-    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
-    if len2 <= 0.0 {
-        let d = (ap[0] * ap[0] + ap[1] * ap[1]).sqrt();
-        return (d, d <= 0.0);
-    }
-    let t = (ap[0] * ab[0] + ap[1] * ab[1]) / len2;
-    let clamped = t.clamp(0.0, 1.0);
-    let q = [a[0] + ab[0] * clamped, a[1] + ab[1] * clamped];
-    let d = ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2)).sqrt();
-    (d, (0.0..=1.0).contains(&t))
-}
-
-/// The distance from `p` to the hull's boundary and the nearest edge's index.
-fn nearest_edge(p: [f64; 2], polygon: &[[f64; 2]]) -> (f64, usize) {
-    let mut best = (f64::INFINITY, 0);
-    for i in 0..polygon.len() {
-        let (d, _) = distance_to_segment(p, polygon[i], polygon[(i + 1) % polygon.len()]);
-        if d < best.0 {
-            best = (d, i);
-        }
-    }
-    best
+    let flat: Vec<[f64; 2]> = points.iter().map(|p| [p[0], p[1]]).collect();
+    let on = cad_geom::standing::footing(&flat, [com[0], com[1]]);
+    (on.polygon, on.margin, on.inside, on.nearest)
 }
 
 /// The tilt from vertical about the nearest edge that tips the assembly, with the warnings it

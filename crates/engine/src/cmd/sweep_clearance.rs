@@ -1083,7 +1083,7 @@ fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> st
 
 /// [`shares_volume`] of the solid the `parts` make up together. What each shares is added before
 /// it is held against the floor: a contact where several parts meet is split between them.
-fn parts_share_volume(parts: &[solidcraft_kernel::Body], b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
+pub(super) fn parts_share_volume(parts: &[solidcraft_kernel::Body], b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
     let floor = parts.iter().map(|a| shared_volume_floor(a, b)).fold(0.0, f64::max);
     let mut shared = 0.0;
     for a in parts {
@@ -1116,7 +1116,7 @@ fn shared_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, floor
 /// exact minimum, as Measure takes it between two whole bodies. It is the distance between the
 /// bodies unless one holds the other, which [`shares_volume`] tells. `Err`: it could not be
 /// measured, with why.
-fn gap(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<f64, String> {
+pub(super) fn gap(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<f64, String> {
     let (faces, to): (Vec<usize>, Vec<usize>) = ((0..a.face_count()).collect(), (0..b.face_count()).collect());
     match solidcraft_kernel::faces_closest(a, &faces, b, &to) {
         Ok(Some(d)) => Ok(d.distance),

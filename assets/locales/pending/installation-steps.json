@@ -1,0 +1,10 @@
+{
+  "ar": { "cmd.inspect.installation_steps": "فحص خطوات التركيب" },
+  "de": { "cmd.inspect.installation_steps": "Montageschritte prüfen" },
+  "en": { "cmd.inspect.installation_steps": "Check Installation Steps" },
+  "he": { "cmd.inspect.installation_steps": "בדיקת שלבי ההרכבה" },
+  "ja": { "cmd.inspect.installation_steps": "組み立て手順を確認" },
+  "ko": { "cmd.inspect.installation_steps": "조립 단계 확인" },
+  "vi": { "cmd.inspect.installation_steps": "Kiểm tra các bước lắp ráp" },
+  "zh": { "cmd.inspect.installation_steps": "检查安装步骤" }
+}
