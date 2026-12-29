@@ -130,7 +130,7 @@ impl Capture {
         let (set, operation, initial) = (controls.declare)(handle, basis)?;
         let sample = if head.is_some() { Sample::Point(xyz(t.center)) } else { ray(proj, from) };
         let solver = Resolver::begin(&set, &operation, initial.clone(), sample).ok()?;
-        let last = (change(handle, basis, initial.clone(), initial.clone())?, initial);
+        let last = (change(handle, basis, initial.clone(), initial.clone())?, initial.clone());
         Some(Self {
             epoch: controls.epoch,
             proj: *proj,

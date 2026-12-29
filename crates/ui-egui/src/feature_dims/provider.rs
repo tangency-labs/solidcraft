@@ -405,15 +405,19 @@ pub(crate) fn activate(app: &mut SolveApp, feature: bool, owner: u64, local: &st
         return None;
     }
     state.chosen_revision = Some(epoch.instance);
-    if feature
-        && let Some(authored) = dims
-            .marks()
-            .find(|mark| mark.measurement.id == chosen && mark.binding().is_some_and(|binding| matches!(binding.authority, Authority::Linked { .. })))
-            .and_then(|mark| mark.field())
-    {
+    let linked = feature
+        .then(|| {
+            dims.marks()
+                .find(|mark| {
+                    mark.measurement.id == chosen && mark.binding().is_some_and(|binding| matches!(binding.authority, Authority::Linked { .. }))
+                })
+                .and_then(|mark| mark.field())
+                .cloned()
+        })
+        .flatten();
+    if let Some(mut authored) = linked {
         // A link controls the evaluated value, but its expression is still
         // authored on this feature. Open that field's expression editor.
-        let mut authored = authored.clone();
         let NodeKind::Value(value) = &mut authored.kind else { return None };
         value.availability = Availability::Enabled;
         if let Some(Access::Reveal(driver)) = dims.access() {
