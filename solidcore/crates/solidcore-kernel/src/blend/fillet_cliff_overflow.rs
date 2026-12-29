@@ -23,7 +23,8 @@
 //! surface is used within its own domain. An end the fillet runs past is cut by a planar
 //! end face's plane, or (not the fork's) by a cylinder, cone, sphere or torus end face
 //! continued as itself past the fillet: a split edge's blend running past a rim chamfer's
-//! cone at its end. Configurations the construction does not cover stay too large for the
+//! cone at its end; or by an earlier chamfer's face continued by its chords (#39817).
+//! Configurations the construction does not cover stay too large for the
 //! faces (`FilletErrorType::NoRoom`, the reason in the error's comment).
 //!
 //! | Rust                         | Fork                                   |
@@ -461,8 +462,8 @@ fn same(a: Point3, b: Point3, tol: f64) -> bool {
 /// edges. A planar end face (`end_surface`) continues as its plane; one that is not
 /// planar is cut by `end_surface` as given where the caller has `continued` it exactly as
 /// itself past the fillet (not the fork's: a cylinder, cone, sphere or torus end face,
-/// [`continued_surface`]). That plane or surface sections each fillet face, its section
-/// nearest the end's vertex (`vertex_point`, the end rib) splits it
+/// [`continued_surface`], or an earlier chamfer's face). That plane or surface sections each
+/// fillet face, its section nearest the end's vertex (`vertex_point`, the end rib) splits it
 /// (`MergeCurvesOnSurface` with it as the intersection surface), and of the two pieces the
 /// one beyond the end is deleted: the piece kept holds the fillet's point nearest
 /// `edge_mid`, the middle of the filleted edge. A kept new piece becomes the geometry's face
