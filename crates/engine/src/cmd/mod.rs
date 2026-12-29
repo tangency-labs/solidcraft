@@ -296,7 +296,7 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
-pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
+pub use parameters::{completion_catalog, completion_rank, completion_word, is_taper_dimension, parameter_completions};
 pub use parts::{part_diameter_mm, part_length_label};
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;

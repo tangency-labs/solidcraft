@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane")
         .contract(&REDEFINE_SKETCH_CONTRACT)
         .output(output_schema_for::<RedefineSketchResult>)
-        .params("sketch: id or name; plane: as sketch.create; flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature"),
+        .params("sketch: id or name; plane: as sketch.create; flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature; the reply's `failing?`: [{feature, error}] lists features that worked before and fail with the sketch on its new plane"),
     CommandSpec::new("browser.group", "New Group", crate::checked!("browser.group", group))
         .icon("folder")
         .contract(&GROUP_CONTRACT)
@@ -201,7 +201,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or folder?: bodies|sketches|construction|origin|joints|routes|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
          or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
-         or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
+         or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
          A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, solid.living_hinge, sheet.tab or sheet.bead, \
          of solid.hole at sketch points (not single:true), of sheet.flange as a base or contour flange or as its profile, or of sheet.perforate's outline. \
@@ -1524,12 +1524,19 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         // Showing a placement shows the bodies hidden one by one under it too (#33539): hiding
         // one stores its world name in `hidden_bodies`, and showing the placement used to clear
         // only the hidden occurrences, so such a body stayed hidden under a shown component.
+        // A placement that is hidden itself is different (#42537): showing it takes back that hide
+        // alone, so hiding and showing leaves each body as it was. Unless every body under it is
+        // hidden one by one: then nothing would appear, and they show too.
         // Every shown path's bodies are expanded before anything changes, as the folder keys
         // above are: an invalid path or an expansion over the limit leaves the state as it was.
         let shown = if visible && !s.visibility.hidden_bodies.is_empty() {
             let mut shown = HashSet::new();
+            let hidden: HashSet<&String> = s.visibility.hidden_bodies.iter().collect();
             for path in &paths {
-                shown.extend(s.occurrence_bodies(path, true)?);
+                let bodies = s.occurrence_bodies(path, true)?;
+                if !s.visibility.hidden_occurrences.contains(path) || bodies.iter().all(|name| hidden.contains(name)) {
+                    shown.extend(bodies);
+                }
             }
             shown
         } else {
@@ -4686,6 +4693,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
     let component = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?.component;
     let index = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
     let marker = s.doc.marker;
+    let worked = super::working_features(s);
     let mut baseline = s.scratch();
     baseline.doc_mut().marker = Some(index + 1);
     baseline.refresh();
@@ -4774,6 +4782,8 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
     }
     trial.doc_mut().marker = marker;
     trial.refresh();
+    // The session evaluates the design after the command, so the trial's model is asked (#42977).
+    let failing = super::newly_failing_features(&trial, &worked);
     s.doc = trial.doc;
     s.pending_moves = trial.pending_moves;
     // The trial's joint solve moves a shown view's placements with the parts (`joints.rs`).
@@ -4789,7 +4799,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
     let note = target.frame.and_then(|f| super::sketch::frame_note(Some(f), &target.placement)).map(str::to_string);
     let frame = target.frame.and_then(PlaneFrame::from_name);
     let flip = flipped.map(|about_y| if about_y { FlipAxis::Y } else { FlipAxis::X });
-    Ok(RedefineSketchResult { sketch: id, attachment, flip, frame, note, created: None, param_warnings: Vec::new() })
+    Ok(RedefineSketchResult { sketch: id, attachment, flip, frame, note, failing, created: None, param_warnings: Vec::new() })
 }
 
 /// Moved onto a plane whose normal points against the one it is on now, a sketch would come
@@ -7499,6 +7509,30 @@ mod tests {
         assert!((ymin + 20.0).abs() < 1e-6);
         assert!(s.execute("sketch.redefine", &json!({"sketch": sk, "plane": "nope"})).is_err());
         assert!(s.execute("sketch.redefine", &json!({"sketch": 999, "plane": "XY"})).is_err());
+    }
+
+    /// #42977: a sketch put on a plane 500 above the plate it keeps a part of leaves nothing of the
+    /// plate, and the later extrude fails. The reply names it, with the error the timeline shows; put
+    /// back, or moved where the extrude still builds, nothing is named.
+    #[test]
+    fn redefining_a_sketch_names_the_later_extrude_it_makes_fail() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sk"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let keep = json!({"sketch": "Sk", "distance": 10, "operation": "intersect", "targets": ["Plate"], "name": "Keep"});
+        let keep = run(&mut s, "solid.extrude", keep)["feature"].as_u64().unwrap();
+        let mut at = |offset: u32| {
+            let reply = run(&mut s, "sketch.redefine", json!({"sketch": "Sk", "plane": "XY", "offset": offset}));
+            (reply, s.model.result(keep).and_then(|r| r.error.clone()))
+        };
+        for (offset, breaks) in [(5, false), (500, true), (0, false)] {
+            let (reply, error) = at(offset);
+            assert_eq!(error.is_some(), breaks, "{offset}: {error:?}");
+            let named = error.map(|error| json!([{"feature": "Keep", "error": error}]));
+            assert_eq!(reply.get("failing"), named.as_ref(), "{offset}: {reply}");
+        }
     }
 
     /// Moved onto a plane at an offset, a sketch's offset is an input as when the sketch is made
