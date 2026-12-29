@@ -1323,7 +1323,8 @@ fn plan_swallowed(
     } else {
         Vec::new()
     };
-    if !swallows(&wedges, &plans, tolerance) && strips.is_empty() {
+    let reaches: Vec<f64> = plans.iter().map(|p| p.reach).collect();
+    if swallowing(&wedges, &reaches, |_| tolerance).is_empty() && strips.is_empty() {
         return Ok(None);
     }
     for (i, (w, p)) in wedges.iter().zip(&plans).enumerate() {
@@ -1356,18 +1357,8 @@ fn plan_swallowed(
             }
         }
     }
-    let chain = chains(&wedges);
-    for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
-        for (j, ((c, pc), &dc)) in wedges.iter().zip(&plans).zip(each).enumerate().skip(i + 1) {
-            let apart = line_distance(a.start, a.along, c.start, c.along);
-            if apart <= pa.reach + pc.reach + tolerance
-                && !one_prism([a, c], [da, dc], apart, tolerance)
-                && chain.get(i) != chain.get(j)
-                && !strips.iter().any(|&(x, y, _)| (x, y) == (i, j))
-            {
-                return Ok(None);
-            }
-        }
+    if !chains_clear(&wedges, &reaches, each, &strips, tolerance) {
+        return Ok(None);
     }
     for ((p, w), &section) in plans.iter_mut().zip(&wedges).zip(each) {
         // The chain exemption above allows different sections even on
@@ -2885,36 +2876,184 @@ fn onto_faces_beyond(
     Ok(Some(p))
 }
 
-/// Whether the band of one of `wedges` (planned as `plans`) is swallowed by its neighbours'
-/// ([`plan_past_swallowed_edges`]): on a face it shares with a picked edge at each of its ends,
-/// its band's line crosses the start neighbour's later along it, by more than `tolerance`, than
-/// it crosses the end neighbour's. Lines that cross at one point (the band narrowed to nothing,
-/// a round exactly as large as that) are not swallowed: that limit is the executives'.
-fn swallows(wedges: &[StraightWedge], plans: &[RunOut], tolerance: f64) -> bool {
-    for (i, (w, p)) in wedges.iter().zip(plans).enumerate() {
+/// Whether the bands of any two of `wedges` (`reaches` along their faces, sizes `each`) whose lines
+/// come within their reaches of each other are joined through picked edges meeting at vertices
+/// (one chain), share one of `strips` or carry one prism ([`one_prism`]).
+fn chains_clear(
+    wedges: &[StraightWedge],
+    reaches: &[f64],
+    each: &[f64],
+    strips: &[(usize, usize, FaceId)],
+    tolerance: f64,
+) -> bool {
+    let chain = chains(wedges);
+    let sized = || wedges.iter().zip(reaches).zip(each).enumerate();
+    for (i, ((a, reach_a), &da)) in sized() {
+        for (j, ((c, reach_c), &dc)) in sized().skip(i + 1) {
+            let apart = line_distance(a.start, a.along, c.start, c.along);
+            if apart <= reach_a + reach_c + tolerance
+                && !one_prism([a, c], [da, dc], apart, tolerance)
+                && chain.get(i) != chain.get(j)
+                && !strips.iter().any(|&(x, y, _)| (x, y) == (i, j))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// How much of its reach a band may still be long where [`groups_past_swallowed_edge`] takes it as
+/// swallowed. The groups' intersection is their rounds together on both sides of that limit, and
+/// close to it the corners can fail to build the sliver that is left.
+const NEARLY_SWALLOWED: f64 = 0.1;
+
+/// The groups of `edges`, rounded at the radii `each`, whose rounds are built apart and
+/// intersected where a short edge's band is swallowed ([`plan_past_swallowed_edges`]), or nearly so
+/// ([`NEARLY_SWALLOWED`]), beside a corner with every edge picked: for each edge the number of its group. `None` where that is not
+/// the case.
+///
+/// The ball that closes such a corner takes more than the prisms of its edges, so the chain is not
+/// cut from its prisms. The rounds that meet at a ball are one group. Two groups meet only at
+/// mitres, where two of a vertex's three edges are picked and the third stays sharp. A mitre keeps
+/// what neither side takes off, which is the intersection of the groups built each on its own.
+/// Every edge is straight between flat faces and convex, with only convex edges at its ends, and
+/// its band lies on its own two faces. The two bands that swallow an edge are in different groups:
+/// with a ball at both ends of that edge they are not, and one ball then touches the faces beyond
+/// it, another shape. A round with a ball at one end stops on the faces at its other end
+/// ([`open_end_holds`]). No face has all its edges picked, and bands that come near each other belong
+/// to one chain ([`chains_clear`]).
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn groups_past_swallowed_edge(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Option<Vec<usize>>> {
+    let Some((bands, tolerance)) = convex_bands(k, b, edges, RunOutKind::Round, each)? else {
+        return Ok(None);
+    };
+    if bands.len() != edges.len() {
+        return Ok(None);
+    }
+    let (wedges, reaches): (Vec<StraightWedge>, Vec<f64>) =
+        bands.into_iter().map(|(_, w, reach)| (w, reach)).unzip();
+    let swallowing = swallowing(&wedges, &reaches, |reach| -NEARLY_SWALLOWED * reach);
+    if swallowing.is_empty() || !chains_clear(&wedges, &reaches, each, &[], tolerance) {
+        return Ok(None);
+    }
+    let mut balls: Vec<VertexId> = Vec::new();
+    for (w, &reach) in wedges.iter().zip(&reaches) {
+        if !band_on_its_faces(k, b, w, reach, tolerance, &[])? {
+            return Ok(None);
+        }
+        for f in w.faces {
+            if face_edges(b, f)?.iter().all(|e| edges.contains(e)) {
+                return Ok(None);
+            }
+        }
+        for v in w.vertices {
+            let at = vertex::edges(b, v, None)?;
+            let picks = at.iter().filter(|e| edges.contains(e)).count();
+            match (picks, at.len()) {
+                (3, 3) => balls.push(v),
+                (1, _) | (2, 3) => {}
+                _ => return Ok(None),
+            }
+        }
+    }
+    let group = joined_at(&wedges, |v| balls.contains(&v));
+    if swallowing
+        .iter()
+        .any(|&[i, j]| group.get(i) == group.get(j))
+    {
+        return Ok(None);
+    }
+    for (w, &reach) in wedges.iter().zip(&reaches) {
+        let [start, end] = w.vertices.map(|v| balls.contains(&v));
+        if start != end && !open_end_holds(k, b, w, usize::from(start), reach, tolerance)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(group))
+}
+
+/// Whether the contact lines of the round on `w`, `reach` in from it, end on the faces that `w` runs
+/// into at its vertex at `end` (0 its start, 1 its end): on each face of `w`, the next edge there is
+/// straight and goes on from `w` at least as far in. A round that runs past such an edge ends on a
+/// face beyond, and the ball at its other end is then built as a mitre.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and the wedges.
+fn open_end_holds(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    end: usize,
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let Some(&v) = w.vertices.get(end) else {
+        return Ok(false);
+    };
+    for next in vertex::edges(b, v, None)? {
+        if next == w.edge {
+            continue;
+        }
+        let Some(next) = straight_wedge(k, b, next, tolerance)? else {
+            return Ok(false);
+        };
+        for (face, into) in w.faces.iter().zip(w.into) {
+            let far = (next.start - w.start)
+                .dot(into)
+                .max((next.end - w.start).dot(into));
+            if next.faces.contains(face) && far < reach - tolerance {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The two neighbours (by place) that swallow each swallowed band of `wedges`, their bands
+/// reaching `reaches` along their faces ([`plan_past_swallowed_edges`]): on a face it shares with a
+/// picked edge at each of its ends, its band's line crosses the start neighbour's later along it,
+/// by more than `past` of its reach, than it crosses the end neighbour's. With a tolerance for
+/// that, lines that cross at one point (the band narrowed to nothing, a round exactly as large as
+/// that) are not swallowed: that limit is the executives'.
+fn swallowing(
+    wedges: &[StraightWedge],
+    reaches: &[f64],
+    past: impl Fn(f64) -> f64,
+) -> Vec<[usize; 2]> {
+    let mut found = Vec::new();
+    for (i, (w, &reach)) in wedges.iter().zip(reaches).enumerate() {
         for (&face, (&into, &normal)) in w.faces.iter().zip(w.into.iter().zip(&w.normals)) {
-            let from = w.start + into * p.reach;
-            let crossing = |v: VertexId| -> Option<f64> {
+            let from = w.start + into * reach;
+            let crossing = |v: VertexId| -> Option<(usize, f64)> {
                 wedges
                     .iter()
-                    .zip(plans)
+                    .zip(reaches)
                     .enumerate()
                     .filter(|&(j, (o, _))| j != i && o.vertices.contains(&v))
-                    .find_map(|(_, (o, q))| {
+                    .find_map(|(j, (o, &q))| {
                         let at = o.faces.iter().position(|&f| f == face)?;
                         let o_into = *o.into.get(at)?;
-                        line_crossing(from, w.along, o.start + o_into * q.reach, o.along, normal)
+                        line_crossing(from, w.along, o.start + o_into * q, o.along, normal)
+                            .map(|t| (j, t))
                     })
             };
             let [start, end] = w.vertices;
-            if let (Some(t0), Some(t1)) = (crossing(start), crossing(end)) {
-                if t0 > t1 + tolerance {
-                    return true;
+            if let (Some((j0, t0)), Some((j1, t1))) = (crossing(start), crossing(end)) {
+                if t0 > t1 + past(reach) {
+                    found.push([j0, j1]);
                 }
             }
         }
     }
-    false
+    found
 }
 
 /// The flat faces two of `wedges` (planned as `plans`) share whose bands on it overlap
@@ -2966,6 +3105,12 @@ fn line_crossing(p: Point3, u: Vec3, q: Point3, v: Vec3, n: Vec3) -> Option<f64>
 /// The chain each of `wedges` is in: wedges sharing a vertex are in one chain, numbered by the
 /// first wedge of it.
 fn chains(wedges: &[StraightWedge]) -> Vec<usize> {
+    joined_at(wedges, |_| true)
+}
+
+/// The group each of `wedges` is in: wedges sharing a vertex that `joins` are in one group, numbered
+/// by the first wedge of it.
+fn joined_at(wedges: &[StraightWedge], joins: impl Fn(VertexId) -> bool) -> Vec<usize> {
     let mut chain: Vec<usize> = (0..wedges.len()).collect();
     // relabel until stable: each pass joins every pair sharing a vertex to the lower label, and
     // a chain of n wedges settles within n passes
@@ -2973,7 +3118,8 @@ fn chains(wedges: &[StraightWedge]) -> Vec<usize> {
         let mut moved = false;
         for (i, a) in wedges.iter().enumerate() {
             for (j, c) in wedges.iter().enumerate().skip(i + 1) {
-                if !a.vertices.iter().any(|v| c.vertices.contains(v)) {
+                let joined = |v: &VertexId| c.vertices.contains(v) && joins(*v);
+                if !a.vertices.iter().any(joined) {
                     continue;
                 }
                 let (Some(&ci), Some(&cj)) = (chain.get(i), chain.get(j)) else {

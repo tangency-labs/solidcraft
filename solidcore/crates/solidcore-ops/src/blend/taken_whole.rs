@@ -161,45 +161,9 @@ pub(super) fn at_limit_apart(
         edge_overflow: EdgeOverflow::RollPast,
         ..options
     };
-    let mut out: Option<Body> = None;
-    for &i in edges {
-        let (alone, mapped) = match copied_order.as_ref() {
-            Some(o) => {
-                let (copy, mapped) = snapshot.copy_with_order(o)?;
-                (copy, Some(mapped))
-            }
-            None => (snapshot.copy()?, None),
-        };
-        let alone_made = crate::attempts::run("ops.blend.taken_whole_alone", || {
-            blend_impl_in(
-                &alone,
-                mapped.as_ref(),
-                kind,
-                &[i],
-                &[size],
-                &[],
-                &[],
-                Corners::Filled,
-                inner,
-                InTurn::Yes,
-                SplitEnds::No,
-            )
-        });
-        let made = match alone_made {
-            Ok(made) => made.made,
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Err(_) => return Ok(None),
-        };
-        mark_made(&alone, &made)?;
-        out = Some(match out {
-            None => alone,
-            Some(so_far) => match intersected(so_far, alone)? {
-                Some(both) => both,
-                None => return Ok(None),
-            },
-        });
-    }
-    let Some(out) = out else {
+    let groups: Vec<Vec<(usize, f64)>> = edges.iter().map(|&i| vec![(i, size)]).collect();
+    let Some(out) = groups_intersected(&snapshot, copied_order.as_ref(), kind, &groups, inner)?
+    else {
         return Ok(None);
     };
     let made = finished(&out, expect, options.contract)?;
@@ -210,6 +174,141 @@ pub(super) fn at_limit_apart(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// The rounds of `each` radius on the edges at `edges` of `body` (through `order`), where a short
+/// edge's band is swallowed by its neighbours' beside a corner a ball closes: the rounds that meet
+/// at a ball are built together, every such group alone on a copy of the part, and the copies are
+/// intersected ([`solidcore::blend::run_out::groups_past_swallowed_edge`]). `body` takes the
+/// result; the faces the rounds made, by index in its face list. `None`, `body` untouched, where
+/// the rounds are not such, a group alone is refused or an intersection gives nothing.
+///
+/// # Errors
+/// A blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
+/// where `body` changed while this was built.
+pub(super) fn groups_apart(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    each: &[f64],
+    options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    let (snapshot, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let planned = with_body("groups_apart", &snapshot, |k, b| {
+        let edge_order = copied_order
+            .as_ref()
+            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let picked: Option<Vec<_>> = edges.iter().map(|&i| edge_order.get(i).copied()).collect();
+        let Some(picked) = picked.filter(|p| p.iter().all(|e| b.edge_list().contains(e))) else {
+            return Ok(Ok(None));
+        };
+        let Some(group_of) =
+            solidcore::blend::run_out::groups_past_swallowed_edge(k, b, &picked, each)?
+        else {
+            return Ok(Ok(None));
+        };
+        let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+        Ok(Ok::<_, Error>(Some((group_of, expect))))
+    })??;
+    let Some((group_of, expect)) = planned else {
+        return Ok(None);
+    };
+    let groups: Vec<Vec<(usize, f64)>> = (0..edges.len())
+        .map(|n| {
+            let asked = edges.iter().copied().zip(each.iter().copied());
+            asked
+                .zip(&group_of)
+                .filter_map(|(edge, &g)| (g == n).then_some(edge))
+                .collect()
+        })
+        .filter(|group: &Vec<_>| !group.is_empty())
+        .collect();
+    let inner = BlendOptions {
+        judge: None,
+        // as rounds asked together: one asked alone would keep the far edge of a low face
+        edge_overflow: EdgeOverflow::RollPast,
+        ..options
+    };
+    let Some(out) = groups_intersected(
+        &snapshot,
+        copied_order.as_ref(),
+        Blend::Round,
+        &groups,
+        inner,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(made) = finished(&out, expect, options.contract)? else {
+        return Ok(None);
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
+
+/// The blends `kind` of each of `groups` (edges of `part` through `order`, with their sizes) built
+/// alone on a copy of `part`, and the copies intersected, the faces they made marked
+/// ([`mark_made`]). `None` where one alone is refused or leaves an edge as it was, or an
+/// intersection gives nothing.
+///
+/// # Errors
+/// A blend's cancellation, the session running out of fuel, and the errors of the copies and the
+/// intersections.
+fn groups_intersected(
+    part: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    groups: &[Vec<(usize, f64)>],
+    options: BlendOptions,
+) -> Result<Option<Body>> {
+    let mut out: Option<Body> = None;
+    for group in groups {
+        let (edges, sizes): (Vec<usize>, Vec<f64>) = group.iter().copied().unzip();
+        let (alone, mapped) = match order {
+            Some(o) => {
+                let (copy, mapped) = part.copy_with_order(o)?;
+                (copy, Some(mapped))
+            }
+            None => (part.copy()?, None),
+        };
+        let alone_made = crate::attempts::run("ops.blend.taken_whole_alone", || {
+            blend_impl_in(
+                &alone,
+                mapped.as_ref(),
+                kind,
+                &edges,
+                &sizes,
+                &[],
+                &[],
+                Corners::Filled,
+                options,
+                InTurn::Yes,
+                SplitEnds::No,
+            )
+        });
+        let made = match alone_made {
+            Ok(made) if !made.dropped.contains(&true) => made.made,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(_) | Err(_) => return Ok(None),
+        };
+        mark_made(&alone, &made)?;
+        out = Some(match out {
+            None => alone,
+            Some(so_far) => match intersected(so_far, alone)? {
+                Some(both) => both,
+                None => return Ok(None),
+            },
+        });
+    }
+    Ok(out)
 }
 
 /// The blends of `left`'s edges added to `body`, on which a larger blend of the same call, going

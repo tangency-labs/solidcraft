@@ -2150,6 +2150,156 @@ fn a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands() {
     }
 }
 
+/// The part of the convex polygon `p` (counter-clockwise) where `n · q <= c`.
+fn cut_polygon(p: &[[f64; 2]], n: [f64; 2], c: f64) -> Vec<[f64; 2]> {
+    let mut kept = Vec::new();
+    for (i, &a) in p.iter().enumerate() {
+        let b = p[(i + 1) % p.len()];
+        let (da, db) = (n[0] * a[0] + n[1] * a[1] - c, n[0] * b[0] + n[1] * b[1] - c);
+        if da <= 0.0 {
+            kept.push(a);
+        }
+        if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+            let t = da / (da - db);
+            kept.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+        }
+    }
+    kept
+}
+
+/// What rounds of radius `r` on the top edges `tops` of the convex prism of `outline` (side `i` from
+/// corner `i` to the next, `h` high) take, and, where `upright` is set, one on the upright at that
+/// corner, with the ball that closes it where both its top edges are picked.
+///
+/// The level cut `r cos t` under the rounds' axes' height, `z = h - r + r sin t`, is the outline with
+/// each picked side moved in by `s = r (1 - cos t)`. At the upright the ball's own level cut has the
+/// radius `r - s` about the ball's centre, `r` in from both sides, so the corner is rounded by `r - s`
+/// between the two moved sides. Below the axes nothing is moved and the corner has the radius `r`.
+/// Each level cut is a convex polygon, the corner's arc replaced by 64 tangents of a circle as much
+/// smaller as gives the polygon the arc's area, and the cuts are summed over `t` by Simpson's rule.
+#[allow(clippy::disallowed_methods)] // independent oracle, not ops geometry
+fn rounded_corner_chain_taken(
+    outline: &[(f64, f64)],
+    h: f64,
+    r: f64,
+    tops: &[usize],
+    upright: Option<usize>,
+) -> f64 {
+    let n = outline.len();
+    let whole: Vec<[f64; 2]> = outline.iter().map(|&(x, y)| [x, y]).collect();
+    // each side's outward normal and its distance from the origin along it
+    let sides: Vec<([f64; 2], f64)> = (0..n)
+        .map(|i| {
+            let (a, b) = (whole[i], whole[(i + 1) % n]);
+            let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let out = [(b[1] - a[1]) / length, (a[0] - b[0]) / length];
+            (out, out[0] * a[0] + out[1] * a[1])
+        })
+        .collect();
+    let area = |p: &[[f64; 2]]| {
+        (0..p.len())
+            .map(|i| {
+                let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                0.5 * (a[0] * b[1] - b[0] * a[1])
+            })
+            .sum::<f64>()
+    };
+    let taken = |s: f64| {
+        let mut cut = whole.clone();
+        for &i in tops {
+            cut = cut_polygon(&cut, sides[i].0, sides[i].1 - s);
+        }
+        if let Some(v) = upright {
+            let ((m, c), (o, d)) = (sides[(v + n - 1) % n], sides[v]);
+            let (c, d) = (c - r, d - r);
+            let det = m[0] * o[1] - m[1] * o[0];
+            let centre = [(c * o[1] - m[1] * d) / det, (m[0] * d - c * o[0]) / det];
+            let from = m[1].atan2(m[0]);
+            let turn = (o[1].atan2(o[0]) - from).rem_euclid(std::f64::consts::TAU);
+            let half = turn / 128.0;
+            let reach = (r - s) * (half / half.tan()).sqrt();
+            for j in 0..64_u32 {
+                let at = from + (2.0 * f64::from(j) + 1.0) * half;
+                let u = [at.cos(), at.sin()];
+                cut = cut_polygon(&cut, u, u[0] * centre[0] + u[1] * centre[1] + reach);
+            }
+        }
+        area(&whole) - area(&cut)
+    };
+    let panels = 4096_u32;
+    let step = std::f64::consts::FRAC_PI_2 / f64::from(panels);
+    let mut sum = 0.0;
+    for j in 0..=panels {
+        let t = f64::from(j) * step;
+        let weight = match j {
+            0 => 1.0,
+            _ if j == panels => 1.0,
+            _ if j & 1 == 1 => 4.0,
+            _ => 2.0,
+        };
+        sum += weight * r * t.cos() * taken(r * (1.0 - t.cos()));
+    }
+    sum * step / 3.0 + (h - r) * taken(0.0)
+}
+
+/// A bar with a narrow end of two flat sides, 3 and 5 long, the top edges of both and of the long
+/// side beside the 3 rounded with the upright between the two short sides, which a ball closes. The
+/// 3 side's round leaves the top along a line of length `3 - r (cot(a / 2) + cot(b / 2))`, `a` and `b`
+/// the outline's angles at its ends. Past the radius where that is nothing its band is swallowed
+/// and the rounds beside it meet on the top. That was refused (`BandsOverlap`), while the rounds
+/// without the upright built (SolidCraft #44323). At that radius itself both were refused.
+///
+/// The body has the 7 faces of the bar, one of each round and the ball's.
+#[test]
+#[allow(clippy::disallowed_methods)] // independent oracle, not ops geometry
+fn a_swallowed_side_builds_beside_a_corner_that_a_ball_closes() {
+    all_fixes();
+    let outline = [
+        (0.0, 6.0),
+        (0.0, 3.0),
+        (4.0, 0.0),
+        (34.0, 18.0),
+        (30.0, 28.0),
+    ];
+    let h = 6.0;
+    // cot(x / 2) = (1 + cos x) / sin x, `a` between (0, -1) and (30, 22), `b` between (0, 1) and (4, -3)
+    let long = 30.0_f64.hypot(22.0);
+    let limit = 3.0 / ((1.0 - 22.0 / long) / (30.0 / long) + (1.0 - 0.6) / 0.8);
+    for (r, upright) in [
+        (2.0, true),
+        (limit, true),
+        (limit, false),
+        (3.0, true),
+        (3.5, true),
+        (4.0, true),
+    ] {
+        let b = prism(&outline, h);
+        let was = b.volume(1e-12).unwrap();
+        let mut edges = vec![
+            edge_at(&b, [15.0, 17.0, h]),
+            edge_at(&b, [0.0, 4.5, h]),
+            edge_at(&b, [2.0, 1.5, h]),
+        ];
+        if upright {
+            edges.push(edge_at(&b, [0.0, 3.0, 0.5 * h]));
+        }
+        let label = format!("{r}, upright {upright}");
+        let sizes = vec![r; edges.len()];
+        blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        assert_eq!(
+            b.counts().unwrap()[0],
+            if upright { 12 } else { 10 },
+            "{label}"
+        );
+        let want = rounded_corner_chain_taken(&outline, h, r, &[4, 0, 1], upright.then_some(1));
+        let got = was - b.volume(1e-12).unwrap();
+        assert!((got - want).abs() < 1e-5 * want, "{label}: {got} vs {want}");
+    }
+}
+
 /// The swallowed chain of [`a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`]
 /// asked with swept turns is not the mitre: the prisms cut together are what a mitre takes off,
 /// so rounds asked to sweep through their turns are the executives' to build or refuse, as on

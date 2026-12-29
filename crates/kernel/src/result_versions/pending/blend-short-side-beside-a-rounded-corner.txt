@@ -1,0 +1,1 @@
+blend: a round that uses up a short side between two rounded edges builds where the upright at one end of that side is rounded too; a fillet set to reduce its radius to fit was reduced there (#44323)

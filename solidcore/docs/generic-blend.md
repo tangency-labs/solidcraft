@@ -777,6 +777,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   part as it was (`blend::run_out::plan_past_swallowed_edges`). Tests: `blend_room.rs`
   `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`, `blend_crossing.rs`
   `rounds_converging_onto_a_rounded_cap_build_past_the_cap_s_swallow`.
+  A corner with all three edges picked, at one end of the swallowed edge, is closed by a ball, which
+  takes more than the prisms. There the rounds that share the ball are built together on a copy of
+  the part, every other round on its own copy, and the blend is what all copies keep: the groups
+  meet only at mitres, and a mitre keeps what neither side takes off
+  (`blend::run_out::groups_past_swallowed_edge`). It is tried after every other construction has
+  refused, from a tenth of the reach short of the swallow on, so it also builds the size where the
+  swallowed band has no width. It does not apply to a ball at both ends of the swallowed edge, or to
+  a round of a ball whose other end runs past the face it ends on. Test: `blend_room.rs`
+  `a_swallowed_side_builds_beside_a_corner_that_a_ball_closes`.
   The two long edges of a flat strip blended so wide that their bands into the strip together
   reach past its width swallow it, where the faces beyond the strip make a convex corner past it
   (between parallel faces, a box end's sides, the full round and the refusal past it stay the

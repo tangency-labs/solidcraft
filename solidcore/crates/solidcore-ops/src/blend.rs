@@ -8642,6 +8642,49 @@ fn blend_routes(
         other => other,
     };
     let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#44323) rounds along a chain that swallow a short
+        // edge of it, as `ops.blend.running_out_swallowed` builds, but with a ball at one end of
+        // that edge: the rounds that share the ball together, the others alone, and what all
+        // leave ([`taken_whole::groups_apart`]). Tried after every route above, so whatever one of
+        // them builds keeps its result
+        Err(refused)
+            if kind == Blend::Round
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && !any_swept(turn, edge_turns)
+                && !matches!(
+                    refused,
+                    Error::Cancelled
+                        | Error::OutOfFuel { .. }
+                        | Error::ChangedMeanwhile
+                        | Error::Argument
+                )
+                && !estimated_sizes() =>
+        {
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.swallowed_in_groups", || {
+                taken_whole::groups_apart(body, order, edges, &each, options)
+            }) {
+                Ok(Some(made)) => Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                }),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
         // (not upstream, #15082) an equal chamfer whose edges run tangentially into the foot of
         // a taller wall, the contact line still under the wall past the edge that touches it:
         // the rounds' construction for that event
