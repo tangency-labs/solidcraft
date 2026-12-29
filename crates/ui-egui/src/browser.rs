@@ -3712,7 +3712,7 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
     )
     .clicked
     {
-        if app.design_properties.is_some() {
+        if app.design_properties.as_ref().is_some_and(|d| !d.edits_component()) {
             app.design_properties = None;
         } else {
             app.start("document.metadata");
@@ -6671,14 +6671,18 @@ pub(crate) fn sketch_dims(
     let doc = &app.session.doc;
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
-        let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
+        let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
+        let ratio = crate::dim_view::taper_ratio(doc, sk, &c.id, expr);
+        let reversed = crate::dim_view::reversed_taper(&c.kind, ratio.as_deref());
+        let expr = ratio.as_deref().or(expr);
+        let shown = reversed.as_ref().unwrap_or(&c.kind);
+        let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, shown, c.text) else { continue };
         let anchor = match frame {
             DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
             DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
             DimFrame::Angular { vertex, .. } => vertex,
         };
         let Some(px) = crate::dim_view::mm_per_pixel(to, anchor) else { continue };
-        let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
         // An auxiliary dimension reads in parentheses as a reference one does; an exact (basic) one
         // is boxed below.
         let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
@@ -6702,7 +6706,7 @@ pub(crate) fn sketch_dims(
         );
         let size = crate::dim_view::model_value_size(&galley);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
-        let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));
+        let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, shown));
         for line in &lay.lines {
             painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
         }

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "prefs.library_merge_dropped": "Merged personal libraries reached the {max}-entry limit; {count} entries were not kept."
+  },
+  "ar": {
+    "prefs.library_merge_dropped": "وصلت المكتبات الشخصية المدمجة إلى الحد الأقصى ({max} إدخالًا)؛ لم يتم الاحتفاظ بـ {count} من الإدخالات."
+  },
+  "de": {
+    "prefs.library_merge_dropped": "Zusammengeführte persönliche Bibliotheken haben das Limit von {max} Einträgen erreicht; {count} Einträge wurden nicht behalten."
+  },
+  "he": {
+    "prefs.library_merge_dropped": "הספריות האישיות הממוזגות הגיעו למגבלת {max} הרשומות; {count} רשומות לא נשמרו."
+  },
+  "ja": {
+    "prefs.library_merge_dropped": "統合された個人ライブラリが上限の{max}件に達したため、{count}件は保持されませんでした。"
+  },
+  "ko": {
+    "prefs.library_merge_dropped": "병합된 개인 라이브러리가 {max}개 한도에 도달하여 {count}개 항목이 유지되지 않았습니다."
+  },
+  "vi": {
+    "prefs.library_merge_dropped": "Thư viện cá nhân sau khi gộp đã đạt giới hạn {max} mục; {count} mục không được giữ lại."
+  },
+  "zh": {
+    "prefs.library_merge_dropped": "合并后的个人库已达到 {max} 条上限，未保留 {count} 条。"
+  }
+}

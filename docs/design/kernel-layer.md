@@ -697,6 +697,15 @@ lazy, so a body another kernel made exports it only when something asks for it.
   (`crates/kernel`, `held_kernel::holds_all`); the adapter makes and keeps the import and
   renumbers through it (`adopt::import`). One operation at a time is measured this way with
   `cargo xtask naming-corpus --kernel loopback --route fillet=loopback`.
+- **A kernel that reads no record is handed the body in the neutral model.** Where
+  `HeldKernel::import` answers `None`, the adapter has the body written in the model by the kernel
+  that holds it, and `HeldKernel::from_neutral` reads it (`kernel-solidcore`'s `crossing`). The ids
+  that cross with it number the faces and edges, one to one as for a record: a body with a face or
+  an edge in pieces, joined to another or gone is refused, and solidcore runs the operation,
+  counted. What did not cross whole is kept with the import (`Import::not_kept`) and logged. A
+  hand-over that was stopped is made again by the next operation; one that failed is not. A kernel
+  that reads neither is asked once per body, after the body was written. The record stays the first
+  choice as long as a kernel reads it.
 
 ### Exact bodies: crossing in memory
 

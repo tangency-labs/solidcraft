@@ -261,6 +261,16 @@ impl ExactSurface {
     }
 }
 
+/// Whether two faces face opposite ways at `p`: whether their normals at the points of their
+/// surfaces nearest `p` lean against each other ([`SurfaceEval::normals_oppose`]). Each
+/// face is its surface and whether it is used along that surface's natural normal. `None` where a
+/// surface has no point for `p` or no normal there (a pole, an apex).
+#[must_use]
+pub fn faces_oppose(p: Vec3, a: (&ExactSurface, bool), b: (&ExactSurface, bool)) -> Option<bool> {
+    let against = a.0 .0.normals_oppose(&b.0 .0, vec3(p))?;
+    Some(against == (a.1 == b.1))
+}
+
 /// The first three derivatives of the parameter line along `direction` at the point of `d`
 /// ([`solidcore::eval::line_derivatives`]).
 #[must_use]
@@ -366,6 +376,54 @@ pub fn on_sphere(surface: &Surface, centre: [f64; 3], radius: f64) -> Result<f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plane z = 0 (normal +z) and the cylinder of radius 10 about the y axis through (0, 0, -10),
+    /// which touches it along the y axis, its normal +z there; used along or
+    /// against their surfaces, and the plane turned over by its axes. A point off both is read at the
+    /// nearest point of each.
+    #[test]
+    fn faces_oppose_by_their_normals_and_the_side_they_are_used_on() {
+        let plane = |v: f64| {
+            ExactSurface::new(&Surface::Plane {
+                origin: [0.0; 3],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, v, 0.0],
+            })
+            .unwrap()
+        };
+        let (up, down) = (plane(1.0), plane(-1.0));
+        let round = ExactSurface::new(&Surface::Cylinder {
+            frame: solidcore_record::brep::Frame {
+                origin: [0.0, 0.0, -10.0],
+                x_axis: [0.0, 0.0, 1.0],
+                y_axis: [1.0, 0.0, 0.0],
+            },
+            radius: 10.0,
+        })
+        .unwrap();
+        for at in [Vec3::new(0.0, 3.0, 0.0), Vec3::new(0.5, -4.0, 2.0)] {
+            for (a, b, against) in [
+                (&up, &up, false),
+                (&up, &down, true),
+                (&up, &round, false),
+                (&round, &down, true),
+            ] {
+                for (fa, fb) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let want = against != (fa != fb);
+                    assert_eq!(
+                        faces_oppose(at, (a, fa), (b, fb)),
+                        Some(want),
+                        "{at:?} {fa} {fb}"
+                    );
+                    assert_eq!(
+                        faces_oppose(at, (b, fb), (a, fa)),
+                        Some(want),
+                        "{at:?} {fb} {fa}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_net_is_on_its_own_sphere_and_no_other() {
