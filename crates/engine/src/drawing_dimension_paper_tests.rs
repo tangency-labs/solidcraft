@@ -2083,10 +2083,11 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
                 laid(&Dimension { between_mm: near.between, offset_mm: near.offset, text: near.text, ..d.clone() }, &shaft, &frame).unwrap().layout;
             assert!(box_centre(&layout).dist(p) < 1e-9, "{p:?}: {layout:?}");
         }
-        // Where the two run out 20 apart, no offset draws a line just past the shorter one: it stays inside.
+        // Where the two run out 20 apart, no offset draws a line just past the shorter one: it stays inside,
+        // `between_mm` counting from the right end of an upright line.
         let uneven = read(&[[0.0, 5.0], [40.0, 5.0], [0.0, -5.0], [60.0, -5.0]], "10.00");
         let near = dragged(&d, &uneven, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Text(at(39.8, 0.0)), TEXT_MM);
-        assert!(near.is_ok_and(|near| near.between.is_some_and(|between| close(between, 40.0 - NEAREST_END_MM))), "{near:?}");
+        assert!(near.is_ok_and(|near| near.between.is_some_and(|between| close(between, NEAREST_END_MM))), "{near:?}");
         // Past an end it is the usual line again, with no `between_mm`.
         assert_eq!(drag(Drag::Line(at(55.0, 0.0))).unwrap().between, None);
         // A line that has left the ends (the model changed) falls back to its offset.
@@ -2244,7 +2245,7 @@ fn unidirectional_text_stays_horizontal_inside_a_broken_line_at_0_45_90_and_135_
 }
 
 /// A line dragged between a shaft's ends on a view turned a quarter, with level text: the number stands as it
-/// does on the same shaft drawn upright on a view that isn't turned, past the end the pointer is nearer and
+/// does on a shaft that stands the same on paper on a view that isn't turned, past the end the pointer is nearer and
 /// clear of it, or centred where it fits.
 #[test]
 fn a_line_between_the_ends_places_a_level_text_on_a_turned_view_as_it_reads_on_paper() {
@@ -2252,18 +2253,17 @@ fn a_line_between_the_ends_places_a_level_text_on_a_turned_view_as_it_reads_on_p
     let d = dimension(DimensionKind::Cylinder { face: face() }, 10.0, TextPlace::Centred);
     let mut centred = 0;
     for radius in [5.0, 6.0, 8.0, 30.0] {
-        let along = read(&[[0.0, radius], [40.0, radius], [0.0, -radius], [40.0, -radius]], "10.00");
         let upright = read(&[[-radius, 0.0], [-radius, 40.0], [radius, 0.0], [radius, 40.0]], "10.00");
         for x in [-0.8 * radius, 0.8 * radius] {
-            let text = |r: &Resolved, rotation: f64| {
+            let text = |rotation: f64| {
                 let to = Drag::Line(Vec2::new(x, 20.0));
-                let placed = dragged(&d, r, &frame, rotation, None, TextDirection::Unidirectional, &fonts, ViewShape::default(), to, TEXT_MM);
+                let placed = dragged(&d, &upright, &frame, rotation, None, TextDirection::Unidirectional, &fonts, ViewShape::default(), to, TEXT_MM);
                 let placed = placed.unwrap_or_else(|why| panic!("{radius} {x}: {why:?}"));
                 assert!(placed.between.is_some(), "{radius} {x}: {placed:?}");
                 let there = Dimension { between_mm: placed.between, text: placed.text, ..d.clone() };
-                box_centre(&laid_as(&there, r, &frame, rotation, TextDirection::Unidirectional).unwrap().layout)
+                box_centre(&laid_as(&there, &upright, &frame, rotation, TextDirection::Unidirectional).unwrap().layout)
             };
-            let (turned, plain) = (text(&along, 90.0), text(&upright, 0.0));
+            let (turned, plain) = (text(90.0), text(0.0));
             assert!(turned.dist(plain) < 1e-9, "{radius} {x}: {turned:?}, not {plain:?}");
             if turned.x.abs() < 1e-9 {
                 centred += 1;
