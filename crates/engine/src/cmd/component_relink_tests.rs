@@ -2872,6 +2872,55 @@ fn relink_keeps_body_names_by_default_and_syncs_them_on_request() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// #42592: a body that a Combine used up keeps its name as long as the design keeps settings for it,
+/// as one a Remove took does: a sync gives the linked body a number and says why, and the body that
+/// is gone comes back with its material. With nothing kept for it, its name is free.
+#[test]
+fn relink_sync_passes_over_the_name_of_a_body_a_combine_used_up() {
+    let dir = folder("names-used-up");
+    let (one, two) = (dir.join("one.solidcraft"), dir.join("two.solidcraft"));
+    named_parts(&one, &["Pin"]);
+    named_parts(&two, &["Lug"]);
+    for settings in [true, false] {
+        let mut s = Session::default();
+        for (name, x) in [("Base", 300), ("Lug", 305)] {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}));
+        }
+        if settings {
+            run(&mut s, "material.assign", json!({"bodies": ["Lug"], "material": "Steel"}));
+            run(&mut s, "body.mass", json!({"body": "Lug", "include": false}));
+        }
+        let join = run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Lug"], "operation": "join"}))["feature"].clone();
+        let weighed = |s: &mut Session, name: &str| {
+            let r = run(s, "inspect.measure", json!({}));
+            let body = r["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("no {name}: {r}"));
+            (body["material"].as_str().unwrap().to_string(), body["mass_g"].as_f64().unwrap())
+        };
+        let component = run(&mut s, "component.insert_design", json!({"path": one}))["component"].as_u64().unwrap();
+        let linked = weighed(&mut s, "Pin");
+        assert!(linked.0 == "Default" && linked.1 > 0.0, "{linked:?}");
+        let name = if settings { "Lug (2)" } else { "Lug" };
+        // To the other design and back: the same name again.
+        for path in [&two, &one, &two] {
+            let out = run(&mut s, "component.relink", json!({"component": component, "path": path, "names": "sync"}));
+            if path == &one {
+                continue;
+            }
+            assert_eq!(linked_names(&s, component), [name], "{out}");
+            assert_eq!(weighed(&mut s, name), linked);
+            let told = out["warnings"].to_string();
+            assert_eq!(told.contains("`Lug` still keeps the material or other settings of a body that is gone"), settings, "{told}");
+        }
+        if settings {
+            run(&mut s, "timeline.delete", json!({"feature": join}));
+            assert_eq!(weighed(&mut s, "Lug"), ("Steel".to_string(), 0.0));
+            assert_eq!(weighed(&mut s, "Lug (2)"), linked);
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `keep` is what relinking always did: the names are replaced when the body count changes.
 /// `sync` takes the new source's names whatever the count.
 #[test]
