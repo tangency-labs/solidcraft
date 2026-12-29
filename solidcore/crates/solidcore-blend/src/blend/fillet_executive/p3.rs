@@ -6086,6 +6086,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         error_out: Option<&mut ErrorInfo<O>>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::executive::create_fillet_brep");
+        // (solidcraft#41907) what is noted of a blend's ends is of the one built last
+        super::session::note_ends_elsewhere(false);
         // NER: upstream returns SM_ERR_NULL_POINTER, not invalid input.
         self.target.ok_or_else(no_target)?;
         ignored(access.creation_smooth(k, self))?;
@@ -6172,6 +6174,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             Ok(())
         })();
         if let Err(err) = build_result {
+            super::session::note_ends_elsewhere(false);
             if has_tight_corner
                 && !err.is_unported_or_cancelled()
                 && self.error.code != FilletErrorType::NoRoom as i32

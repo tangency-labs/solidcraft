@@ -1187,6 +1187,15 @@ mod imp {
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
                 SmError::TooLarge { size, kind, at, face, why, builds, below } => {
+                    if why == Some(solidcraft_smlib::RoomReason::ChamferOffsetsUnavailable) {
+                        use solidcraft_kernel_api::fit::{CHAMFER_BUILD_LIMIT, chamfer_distance_note};
+                        let mut message = format!("{CHAMFER_BUILD_LIMIT}{}", room_beside(at, None, None));
+                        if size > 0.0 {
+                            let note = chamfer_distance_note(&message, size);
+                            message.push_str(&format!("; {note}"));
+                        }
+                        return KernelError::TooLarge(message);
+                    }
                     let beside = room_beside(at, face, why.map(|why| why.words_for(kind)));
                     // The size at which the blend stays on its faces, which larger ones may pass (#36093).
                     let stays = why.is_some_and(solidcraft_smlib::RoomReason::sized_on_its_faces);

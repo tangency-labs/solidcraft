@@ -2423,10 +2423,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 f.animate = false;
             }
             if f.animate {
-                let now = host.time_seconds();
-                // 48 steps over 3 s: each one a preview.
-                f.phase = ((now / 3.0).fract() * 48.0).floor() / 48.0;
-                host.request_frame_after(std::time::Duration::from_millis(30));
+                play_on(app, host, &mut f.phase, 3.0, 48.0);
             }
         }
         Asm::JointOrigin { name, frame, .. } => {
@@ -4425,6 +4422,18 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         Asm::Interference { .. } | Asm::SocketReach { .. } => Vec::new(),
         Asm::Trace(f) => cmd("motion.trace.keep", trace::params(s, f, inputs)?),
     })
+}
+
+/// Moves a playing joint on to the step of its motion that is due, one round of `steps` steps
+/// taking `seconds`: each step is a preview. While the preview is refused (a minimum above the
+/// maximum), the motion stands still, so the refusal stays on screen instead of coming and going
+/// with every step. It goes on once another input is accepted.
+pub(crate) fn play_on(app: &SolveApp, host: &impl ToolBody, phase: &mut f64, seconds: f64, steps: f64) {
+    if app.preview.error.is_some() {
+        return;
+    }
+    *phase = ((host.time_seconds() / seconds).fract() * steps).floor() / steps;
+    host.request_frame_after(std::time::Duration::from_millis(30));
 }
 
 /// The preview's commands: OK's, with the joint's values playing its motion while animating.

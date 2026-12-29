@@ -1525,7 +1525,7 @@ fn rail_edgeuse_intersect(
 /// [`rail_edgeuse_intersect`] from `guess`. With `corner`, the corner's section the guess is of,
 /// the solve starts on the other face at that section's contact there, where it is known
 /// ([`CornerContact::other`]). With `own_end`, the corner's point, an end whose ball is not of this
-/// edge ([`lies_between`]) is not found, and `tsect` stays as it was.
+/// edge ([`lies_between`]) is not found, `tsect` stays as it was, and `elsewhere` is set.
 ///
 /// # Errors
 ///
@@ -1543,6 +1543,7 @@ fn own_rail_end(
     guess: f64,
     corner: Option<CornerGuess>,
     own_end: Option<Point3>,
+    elsewhere: &mut bool,
     tsect: &mut TsectPnt,
 ) -> Result<Option<f64>> {
     let before = own_end.is_some().then(|| tsect.clone());
@@ -1567,6 +1568,7 @@ fn own_rail_end(
         let other = rail_surface_point(fb, k, solvers, g, 1 - rail_index, tsect)?;
         if !lies_between(at, this, other) {
             *tsect = before;
+            *elsewhere = true;
             return Ok(None);
         }
     }
@@ -5314,6 +5316,8 @@ impl FilletBrep {
             let mut step1 = 0usize;
             let mut found = false;
             let mut edgeuse_parameter = 0.0;
+            // an end was found, but not of this edge
+            let mut elsewhere = false;
 
             loop {
                 if step1 > 0 {
@@ -5392,6 +5396,7 @@ impl FilletBrep {
                         guess,
                         first.then_some(corner_guess).flatten(),
                         own_end,
+                        &mut elsewhere,
                         &mut tsect1,
                     );
                     if r.is_err() {
@@ -5433,6 +5438,7 @@ impl FilletBrep {
                             guess,
                             first.then_some(corner_guess).flatten(),
                             own_end,
+                            &mut elsewhere,
                             &mut tsect1,
                         );
                         if r.is_err() {
@@ -5638,8 +5644,9 @@ impl FilletBrep {
                 let record = self.fillet_vertex_mut(v)?;
                 record.facing_end = facing;
                 record.set_status(FilStatus::NoIntRailEu);
-                // Sometimes the fillet can still succeed.
-                if corners.corner(corner)?.is_blending_corner() {
+                // Sometimes the fillet can still succeed. (solidcraft#41907) Not where its end was
+                // found and not taken: going on without one would build another shape.
+                if elsewhere || corners.corner(corner)?.is_blending_corner() {
                     return Err(Failure::new(
                         OP,
                         BlendFailure::RailEndMissesSideEdge { edge: curr_edge1 },
@@ -5653,9 +5660,13 @@ impl FilletBrep {
             // force solution to lie on SideEdge->Curve: the rail/base surface point
             let pnt = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
             // Not upstream (tangency-labs/solidcraft#41907): the end is taken as it is, and one on
-            // another edge's ball is noted for the attempt that takes only the edge's own
-            // (`own_end` above)
-            if crate::blend::fillet_executive::session::traces_watched()
+            // another edge's ball is noted ([`lies_between`]): for the attempt that takes only the
+            // edge's own (`own_end` above), and for the caller, who keeps no such chamfer before
+            // that attempt was made
+            let traces_watched = crate::blend::fillet_executive::session::traces_watched();
+            let ends_watched = crate::blend::fillet_executive::session::ends_watched()
+                && solvers.solver(si)?.station_size().is_some();
+            if (traces_watched || ends_watched)
                 && corners.corner(corner)?.ends_one_blend()
                 && own_section_is_told(solvers.solver(si)?)?
             {
@@ -5663,6 +5674,9 @@ impl FilletBrep {
                 if let (Some(vertex), Ok(other)) = (section_vertex, other) {
                     if !lies_between(target.vertex(vertex)?.point, pnt, other) {
                         crate::blend::fillet_executive::session::note_trace_past_the_edge();
+                        if ends_watched {
+                            crate::blend::fillet_executive::session::note_ends_elsewhere(true);
+                        }
                     }
                 }
             }
