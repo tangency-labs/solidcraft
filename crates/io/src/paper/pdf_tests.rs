@@ -371,7 +371,8 @@ fn strokes_and_fills_are_painted_as_the_other_writers_paint_them() {
 /// every file is the one the kinds alone write.
 #[test]
 fn a_layers_own_colour_goes_over_its_kinds() {
-    use crate::paper::{NoPictures, PngColour, PngOptions, paper_png_with, paper_svg_on};
+    use crate::paper::{PngColour, PngOptions, paper_png_with, paper_svg_on};
+    use solidcraft_geom::paper::NoPictures;
     use solidcraft_geom::paper::line::{Layer, LayerColours, Pen};
     let line = |y: f64, pattern: Option<Dashes>, layer: Option<Layer>| Item::Stroke {
         path: vec![Seg2::Line { a: p(10.0, y), b: p(100.0, y) }],
