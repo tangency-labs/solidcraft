@@ -315,6 +315,9 @@ print_face	false
 project	false
 project_surface	false
 rack_pinion	false
+radius_exact	false
+radius_largest	false
+radius_narrowed	false
 reach	false
 rect	false
 rect3	false

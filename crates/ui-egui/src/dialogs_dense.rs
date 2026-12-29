@@ -249,6 +249,8 @@ fn fillet_corner_tip(levels: solidcraft_ui_intent::continuity::Levels) -> String
 /// and say so (the default), round every edge with the largest radius that fits, or keep the
 /// radius and narrow it only where the faces run out.
 const FILLET_FITS: [(&str, &str); 3] = [("ui.fillet_fit_exact", "exact"), ("ui.fillet_fit_reduce", "reduce"), ("ui.fillet_fit_taper", "taper")];
+/// The icons of [`FILLET_FITS`], in the same order.
+const FILLET_FIT_ICONS: [&str; FILLET_FITS.len()] = ["radius_exact", "radius_largest", "radius_narrowed"];
 
 /// A chamfer's Corners choices, the default first: (label, `solid.chamfer`'s `corner`).
 const CHAMFER_CORNERS: [(&str, &str); 2] = [("ui.chamfer_corner_mitre", "mitre"), ("ui.chamfer_corner_chamfer", "chamfer")];
@@ -387,7 +389,7 @@ fn fillet_corner_rows(
 
 /// A Constant radius fillet's "Face limits" row (`fit`), with the radius a reduced fillet used.
 fn fillet_fit_rows(app: &SolveApp, host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
-    let fit = fillet_choice(host, extra, "fi_fit", "ui.fillet_fit", "fit", &FILLET_FITS, tr!("ui.fillet_fit_tip"));
+    let fit = fillet_choice(host, extra, "fi_fit", "ui.fillet_fit", "fit", &FILLET_FITS, &FILLET_FIT_ICONS, tr!("ui.fillet_fit_tip"));
     if fit == 1
         && let Some((lo, hi)) = app.preview.applied
     {
@@ -401,6 +403,7 @@ fn fillet_fit_rows(app: &SolveApp, host: &mut impl ToolBody, extra: &mut serde_j
 }
 
 /// An explicit choice updates exactly its command parameter. Defaults are omitted.
+/// With `icons`, one for each option, the options are a row of icon buttons.
 fn fillet_choice(
     host: &mut impl ToolBody,
     extra: &mut serde_json::Map<String, Value>,
@@ -408,12 +411,13 @@ fn fillet_choice(
     label: &str,
     key: &str,
     options: &[(&str, &str)],
+    icons: &[&str],
     help: &str,
 ) -> usize {
     let previous = extra.get(key).and_then(Value::as_str).and_then(|v| options.iter().position(|(_, k)| *k == v)).unwrap_or(0);
     let mut selected = previous;
     let labels: Vec<_> = options.iter().map(|(label, _)| *label).collect();
-    render(host, [Field::choice(id, label, &mut selected, &labels).enabled(fillet_option_applies(extra, key)).with_help(help)]);
+    render(host, [Field::choice(id, label, &mut selected, &labels).with_icons(icons).enabled(fillet_option_applies(extra, key)).with_help(help)]);
     if selected != previous {
         if let Some((_, value)) = options.get(selected).filter(|_| selected != 0) {
             extra.insert(key.into(), json!(value));
@@ -468,7 +472,7 @@ pub(super) fn chamfer_corner_param(extra: &serde_json::Map<String, Value>, equal
 /// A Constant radius fillet's Turns row (`turn`): how two rounds turn where they meet at a sharp
 /// corner edge.
 fn fillet_turn_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
-    fillet_choice(host, extra, "fi_turn", "ui.fillet_turn", "turn", &FILLET_TURNS, tr!("ui.fillet_turn_tip"));
+    fillet_choice(host, extra, "fi_turn", "ui.fillet_turn", "turn", &FILLET_TURNS, &[], tr!("ui.fillet_turn_tip"));
 }
 
 /// The most instances a solid pattern makes in one direction (the document's own limit).
@@ -4431,6 +4435,17 @@ mod tests {
         assert!(parameters(&h).get("fit").is_none());
         choose(&mut h, "Type", "Chord length");
         assert!(scenario::handle_at("dialog:ui.fillet_fit").is_none(), "a fitted radius is for Constant radius only");
+    }
+
+    /// Every Face limits choice is a button in view, and one click chooses it.
+    #[test]
+    fn every_face_limits_choice_is_one_click_away() {
+        let mut h = fillet_harness();
+        for (label, key) in FILLET_FITS.into_iter().rev() {
+            h.step(&json!({"click":{"handle":format!("dialog:ui.fillet_fit:{label}")}})).unwrap();
+            h.frames(2);
+            assert_eq!(parameters(&h).get("fit").and_then(Value::as_str).unwrap_or("exact"), key, "{label}");
+        }
     }
 
     /// An incompatible radius or corner suspends the turn and retains its draft.
