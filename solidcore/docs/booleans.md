@@ -874,7 +874,7 @@ either operand closes the loop. The two vertices are then one point when they li
 intersection tolerance of each other, and the two short edges beside them on the one operand lie
 along those on the other, proved over their whole lengths (`relate_across_a_corner`). A loop's end
 within reach of the joined vertex is no vertex of its own, and such a cut is still refused
-(tangency-labs/solidcraft#43995; `solidcore-ops` `boolean.rs`,
+(`solidcore-ops` `boolean.rs`,
 `a_cone_cut_meets_a_pocket_whose_corner_is_a_hair_off_the_end_of_its_seam`).
 
 Two intersection curves of one tool face can end at one point that a third runs through. A hole's

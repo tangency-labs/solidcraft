@@ -27417,7 +27417,11 @@ fn a_cone_cut_meets_a_pocket_whose_corner_is_a_hair_off_the_end_of_its_seam() {
     ] {
         let step = TAU / sides as f64;
         let corner = |i: usize| {
-            let r = if i.is_multiple_of(sides) { rim + d } else { rim };
+            let r = if i.is_multiple_of(sides) {
+                rim + d
+            } else {
+                rim
+            };
             let t = step * (i % sides) as f64;
             [r * det::cos(t), r * det::sin(t), 2.0]
         };
