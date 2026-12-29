@@ -242,8 +242,8 @@ finds none of them as planar 3D loops; with it, it finds the loops that are flat
 
 The Sketch Palette's **Sketch Grid** option, under **More**, hides the open sketch's grid. New
 sketches start with the choice you made last, in other designs and after a restart too. A sketch
-you already have keeps its own choice. **Grid Over Bodies**, right below it, draws the grid over
-the bodies, so it shows on the face you sketch on. Outside a sketch, **Grid** in the view bar's
+you already have keeps its own choice. **Grid on Faces**, right below it, shows the
+grid on the face you sketch on, which hides it otherwise. Outside a sketch, **Grid** in the view bar's
 **Display** menu decides: with it off, selecting a plane shows no grid either.
 
 The Sketch Palette's **Construction Geometries** option hides construction curves while you

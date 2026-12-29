@@ -1784,7 +1784,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     let hide_grid = active_view(app).hide_grid;
     app.ui.show_grid.hash(&mut h);
     hide_grid.hash(&mut h);
-    grid_over_bodies(app).hash(&mut h);
+    grid_on_faces(app).hash(&mut h);
     app.preferences.grid_follows_view.hash(&mut h);
     app.preferences.grid_match_design_unit.hash(&mut h);
     app.preferences.grid_units.hash(&mut h);
@@ -5685,9 +5685,9 @@ fn refresh_wireframe(app: &mut SolveApp, proj: &Proj, model_key: u64) {
     app.viewport.wireframe = outlines;
 }
 
-/// Whether the grid is drawn over the bodies: the open sketch's, where its palette says so.
-fn grid_over_bodies(app: &SolveApp) -> bool {
-    app.ui.sketch_grid_over_bodies && crate::sketch_view::active_sketch(app).is_some()
+/// Whether the grid shows on the face it lies on: the open sketch's, where its palette says so.
+fn grid_on_faces(app: &SolveApp) -> bool {
+    app.ui.sketch_grid_on_faces && crate::sketch_view::active_sketch(app).is_some()
 }
 
 /// View-dependent geometry: grid, sketch feedback and the ground shadow's visibility.
@@ -5788,9 +5788,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // Two lines through the point `c + u * t`: one along v, one along u.
         let mut minor_colors: [Option<crate::gpu::PaletteIndex>; 256] = [None; 256];
         let mut major_colors: [Option<crate::gpu::PaletteIndex>; 256] = [None; 256];
-        // The open sketch's grid over the bodies, where its palette says so (#6799). It comes
-        // before the sketch's own curves, so they are drawn over it.
-        let over_bodies = grid_over_bodies(app);
+        // On the face the open sketch lies on, where its palette says so (#6799): depth-tested as a
+        // body's edges, which show on the face they lie on, so what stands in front still hides it.
+        let on_faces = grid_on_faces(app);
         let mut grid_color = |sc: &mut GpuScene, col: [u8; 4], major_share: f32, alpha: f32| {
             let rgba = grid_colour(col, alpha);
             if major_share == 0.0 {
@@ -5805,7 +5805,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         };
         for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
             let lines = grid_lines_with(app.cam.half_height(), at, fade.end, 300, grid_ctx);
-            if !over_bodies {
+            if !on_faces {
                 sc.under.reserve(lines.len() * 25 * crate::gpu::LINE_SIZE);
             }
             for line in lines {
@@ -5818,8 +5818,8 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 fade.for_each_piece(t, |s0, s1, alpha| {
                     let col = grid_color(&mut sc, col, line.major, alpha * line.weight);
                     let (a, b) = (w3(base + along * s0), w3(base + along * s1));
-                    if over_bodies {
-                        sc.line(a, b, col, wd, true);
+                    if on_faces {
+                        sc.line(a, b, col, wd, false);
                     } else {
                         sc.under_line(a, b, col, wd);
                     }
@@ -31949,25 +31949,27 @@ mod grid_plane_tests {
         assert!(grid(&app).is_empty(), "no preview grid with the Grid switch off");
     }
 
-    /// #6799: with the palette's option on, the open sketch's grid is drawn over the bodies, line for
-    /// line the one drawn under them otherwise. The ground grid stays under them.
+    /// #6799: with the palette's option on, the open sketch's grid is drawn depth-tested, line for line
+    /// the one drawn under the bodies otherwise, so it shows on the face the sketch lies on and what
+    /// stands in front of it hides it. The ground grid stays under the bodies.
     #[test]
-    fn the_open_sketchs_grid_is_drawn_over_the_bodies_when_asked() {
+    fn the_open_sketchs_grid_shows_on_its_face_when_asked() {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.ui.show_grid = true;
-        app.ui.sketch_grid_over_bodies = true;
+        app.ui.sketch_grid_on_faces = true;
         let ground = build_sketch_scene(&app, &projection(&app, rect));
-        assert!(!ground.under.is_empty() && ground.overlay.is_empty(), "no sketch is open");
+        assert!(!ground.under.is_empty() && ground.lines.is_empty(), "no sketch is open");
         app.run("sketch.create", json!({"plane": "XY"})).unwrap();
-        app.ui.sketch_grid_over_bodies = false;
+        app.ui.sketch_grid_on_faces = false;
         let key = sketch_scene_key(&app, &projection(&app, rect));
         let under = build_sketch_scene(&app, &projection(&app, rect));
-        app.ui.sketch_grid_over_bodies = true;
+        app.ui.sketch_grid_on_faces = true;
         assert_ne!(sketch_scene_key(&app, &projection(&app, rect)), key, "the cached grid is drawn again");
-        let over = build_sketch_scene(&app, &projection(&app, rect));
-        assert!(over.under.is_empty() && !under.under.is_empty());
-        assert!(over.overlay.starts_with(&under.under), "the same lines, before the sketch's own");
+        let on_face = build_sketch_scene(&app, &projection(&app, rect));
+        assert!(on_face.under.is_empty() && !under.under.is_empty());
+        assert!(on_face.lines.starts_with(&under.under), "the same lines, now depth-tested");
+        assert_eq!(on_face.overlay, under.overlay, "the sketch itself is drawn as before");
     }
 
     /// #10804: a plane selected in the view, before Create Sketch, is the plane it would use, so

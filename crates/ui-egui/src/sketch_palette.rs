@@ -677,8 +677,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut cloud_snap_clicked = false;
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
-    let grid_over_bodies = app.ui.sketch_grid_over_bodies;
-    let mut toggle_grid_over_bodies = false;
+    let grid_on_faces = app.ui.sketch_grid_on_faces;
+    let mut toggle_grid_on_faces = false;
     // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
     let picks_inside = app.preferences.sketch_picks_inside_only;
     let mut picks_inside_clicked = false;
@@ -1018,12 +1018,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
                 // Under Sketch Grid, and only while that grid is shown.
                 if key == "grid" && shown(key) {
-                    toggle_grid_over_bodies = crate::ui_kit::checkbox_row_with_help(
+                    toggle_grid_on_faces = crate::ui_kit::checkbox_row_with_help(
                         ui,
-                        "sketch_grid_over_bodies",
-                        tr!("ui.palette_sketch_grid_over_bodies"),
-                        grid_over_bodies,
-                        tr!("ui.palette_sketch_grid_over_bodies_tip"),
+                        "sketch_grid_on_faces",
+                        tr!("ui.palette_sketch_grid_on_faces"),
+                        grid_on_faces,
+                        tr!("ui.palette_sketch_grid_on_faces_tip"),
                     );
                 }
             }
@@ -1128,8 +1128,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A view-only palette choice; never modify the sketch or its undo history.
         app.ui.dimension_hide_design_unit = !hide_design_unit;
     }
-    if toggle_grid_over_bodies {
-        app.ui.sketch_grid_over_bodies = !grid_over_bodies;
+    if toggle_grid_on_faces {
+        app.ui.sketch_grid_on_faces = !grid_on_faces;
     }
     if toggle_selected_only {
         app.ui.constraint_glyphs_selected_only = !selected_only;
@@ -1465,22 +1465,22 @@ mod tests {
         }
     }
 
-    /// #6799: the grid over the bodies is a choice under Sketch Grid, there while the grid is, and
+    /// #6799: the grid on the face sketched on is a choice under Sketch Grid, there while the grid is, and
     /// changes nothing in the design.
     #[test]
-    fn the_sketch_grid_over_bodies_is_a_palette_option() {
-        const ROW: &str = "sketch_palette:toggle:sketch_grid_over_bodies";
+    fn the_sketch_grid_on_faces_is_a_palette_option() {
+        const ROW: &str = "sketch_palette:toggle:sketch_grid_on_faces";
         let mut h = crate::scenario::Harness::new();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.settle();
-        assert!(!h.app.ui.sketch_grid_over_bodies);
+        assert!(!h.app.ui.sketch_grid_on_faces);
         let more = crate::scenario::handle_at("sketch_palette:options_fold").expect("more sketch options");
         h.call("ui.click", json!({"x":more.x,"y":more.y}));
         let undo = h.app.session.undo.len();
         for on in [true, false] {
             let at = crate::scenario::handle_at(ROW).expect("palette option");
             h.call("ui.click", json!({"x":at.x,"y":at.y}));
-            assert_eq!(h.app.ui.sketch_grid_over_bodies, on);
+            assert_eq!(h.app.ui.sketch_grid_on_faces, on);
             assert_eq!(h.app.session.undo.len(), undo);
         }
         let grid = crate::scenario::handle_at("sketch_palette:toggle:grid").expect("Sketch Grid");

@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.palette_sketch_grid_on_faces": "Grid on Faces",
+    "ui.palette_sketch_grid_on_faces_tip": "Show the sketch grid on the face you sketch on. What stands in front of the face still hides it."
+  },
+  "ar": {
+    "ui.palette_sketch_grid_on_faces": "الشبكة على الأوجه",
+    "ui.palette_sketch_grid_on_faces_tip": "إظهار شبكة الرسم على الوجه الذي ترسم عليه. ما يقف أمام الوجه يظل يخفيها."
+  },
+  "de": {
+    "ui.palette_sketch_grid_on_faces": "Raster auf Flächen",
+    "ui.palette_sketch_grid_on_faces_tip": "Zeigt das Skizzenraster auf der Fläche, auf der Sie skizzieren. Was vor der Fläche steht, verdeckt es weiterhin."
+  },
+  "fr": {
+    "ui.palette_sketch_grid_on_faces": "Grille sur les faces",
+    "ui.palette_sketch_grid_on_faces_tip": "Affiche la grille de l’esquisse sur la face où vous dessinez. Ce qui se trouve devant la face la cache toujours."
+  },
+  "he": {
+    "ui.palette_sketch_grid_on_faces": "רשת על פאות",
+    "ui.palette_sketch_grid_on_faces_tip": "הצגת רשת הסקיצה על הפאה שמשרטטים עליה. מה שעומד לפני הפאה עדיין מסתיר אותה."
+  },
+  "ja": {
+    "ui.palette_sketch_grid_on_faces": "面にグリッドを表示",
+    "ui.palette_sketch_grid_on_faces_tip": "スケッチしている面の上にスケッチグリッドを表示します。面の手前にあるものは、これまでどおりグリッドを隠します。"
+  },
+  "ko": {
+    "ui.palette_sketch_grid_on_faces": "면에 그리드 표시",
+    "ui.palette_sketch_grid_on_faces_tip": "스케치하는 면 위에 스케치 그리드를 표시합니다. 면 앞에 있는 것은 여전히 그리드를 가립니다."
+  },
+  "vi": {
+    "ui.palette_sketch_grid_on_faces": "Lưới trên mặt",
+    "ui.palette_sketch_grid_on_faces_tip": "Hiện lưới phác thảo trên mặt bạn đang phác thảo. Những gì ở phía trước mặt vẫn che lưới."
+  },
+  "zh": {
+    "ui.palette_sketch_grid_on_faces": "在面上显示网格",
+    "ui.palette_sketch_grid_on_faces_tip": "在正在绘制草图的面上显示草图网格。位于该面前方的物体仍会遮挡网格。"
+  }
+}
