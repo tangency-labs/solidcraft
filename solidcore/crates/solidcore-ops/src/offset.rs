@@ -49,9 +49,8 @@ use solidcore::offset::offset_executive::p1::{
     certified_offset_surface_with_joints, seam_passes_on_net, seamed_implicit_offset_faces,
 };
 use solidcore::offset::offset_executive::p2::{
-    cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
-    offset_leaves_out_a_face, seamed_faces_onto_nets_simple, shell_brep_simple, OffsetOptions,
-    ShellOptions,
+    cone_tip_on_rim, inset_cutting_necks, offset_brep_simple, offset_leaves_out_a_face,
+    seamed_faces_onto_nets_simple, shell_brep_simple, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
@@ -70,7 +69,9 @@ use solidcore::topology::brep::local_events::{
     classify_planar, Decision, EventKind as LocalKind, EventReport,
     Unclassified as LocalUnclassified,
 };
-use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+use solidcore::topology::brep::local_operation::{
+    local_operation_moved, transformed_face_surface, FaceMotion,
+};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::edit_brep;
 use solidcore::topology::brep::sheet::turn_over_sheet;
@@ -1349,7 +1350,7 @@ pub fn rounds_left_on_edges(
     with_body(CALL, &copy, |k, b| {
         let onto = match (&motion, picked.as_slice()) {
             (Some(motion), [one]) => match transformed_face_surface(k, b, *one, motion)? {
-                Some(surface) => Some(surface),
+                Some(moved) => Some(moved.surface),
                 None => return Ok(Vec::new()),
             },
             _ => None,
@@ -1481,7 +1482,7 @@ fn transform_face_once(
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
-        let surface = match transformed_face_surface(k, b, picked, &motion) {
+        let moved = match transformed_face_surface(k, b, picked, &motion) {
             Ok(Some(s)) => s,
             Ok(None) => return Ok(Ok(false)),
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
@@ -1491,9 +1492,9 @@ fn transform_face_once(
         // stood in a pit as deep as the move, or on a step as high as it, which nobody modelled.
         // A fillet that cannot be taken along leaves the move as without this, and so do a turn
         // and a move in that Offset Face has no room for, whose results designs already hold.
-        if angle == 0.0 && matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        if angle == 0.0 && matches!(moved.surface.kind(), SurfaceKind::Plane(_)) {
             let by = Vec3::from_array(translate);
-            match moved_with_fillets(k, b, picked, by, &surface, contract, expect, kept) {
+            match moved_with_fillets(k, b, picked, by, &moved.surface, contract, expect, kept) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
@@ -1512,13 +1513,13 @@ fn transform_face_once(
         // half ball on a pin or a slot's half-round bottom, touches that wall and does not cross
         // it: it is moved as it is, and the wall gets longer or shorter.
         let slid = angle == 0.0
-            && !matches!(surface.kind(), SurfaceKind::Plane(_))
+            && !matches!(moved.surface.kind(), SurfaceKind::Plane(_))
             && match slide_face(k, b, picked, Vec3::from_array(translate)) {
                 Ok(slid) => slid,
                 Err(e) => return Ok(Err(status(e, &in_order(order)))),
             };
         if !slid {
-            if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
+            if let Err(e) = local_operation_moved(k, b, picked, moved) {
                 return Ok(Err(status(e, &in_order(order))));
             }
         }
