@@ -661,6 +661,29 @@ fn a_step_xml_part_placed_by_two_frames_goes_where_they_meet() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A 10 mm cube whose part file also names a mesh of it as an alternative, used for two parts: one
+/// body for each placement, and the reply lists the file's shapes once.
+#[test]
+fn a_step_xml_part_file_with_an_alternative_mesh_gives_one_body_and_lists_both_shapes() {
+    let dir = temp_dir("stpx-shapes");
+    box_file(&dir, "cube.stp", [10.0; 3]);
+    let exact = std::fs::read_to_string(dir.join("cube.stp")).unwrap();
+    written(&dir, "cube.stp", &super::step_import_options::with_cube_mesh(&exact, true));
+    let placed = [("Left", "left.1", cartesian(NO_TURN, "0 0 0")), ("Right", "right.1", cartesian(NO_TURN, "50 0 0"))];
+    let parts: [(&str, &str, &[_]); 3] = [("Pair", "", &placed), ("Left", "cube.stp", &[]), ("Right", "cube.stp", &[])];
+    let path = written(&dir, "pair.stpx", &step_xml("milli metre", &parts, ""));
+    for command in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        let r = run(&mut s, command, json!({"path": path}));
+        assert_eq!(shown_boxes(&s), boxes(&[[0.0, 0.0, 0.0, 10.0, 10.0, 10.0], [50.0, 0.0, 0.0, 60.0, 10.0, 10.0]]), "{command}: {r}");
+        assert!((shown_volume(&s) - 2000.0).abs() < 1e-6, "{command}: {}", shown_volume(&s));
+        let listed: Vec<_> = r["representations"].as_array().unwrap().iter().map(|shape| (&shape["kind"], &shape["status"])).collect();
+        assert_eq!(listed, [(&json!("exact"), &json!("used")), (&json!("tessellated"), &json!("left_out"))], "{command}: {r}");
+        assert_eq!(warnings(&r), Vec::<String>::new(), "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What can't be read is told by file and part, and the rest comes in.
 #[test]
 fn a_step_xml_part_file_that_is_missing_or_elsewhere_is_told_and_the_rest_opens() {
@@ -1899,6 +1922,54 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.assembly.rigid_groups.len(), 1, "undo locks it again");
     assert!(s.execute("component.unlock", &json!({"component": "Mine"})).is_err(), "nothing holds my own component");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A joint between two parts of one import moves neither while the import is locked, and says so
+/// as it is made, driven and listed, naming what to unlock (#40329: it did nothing without a word,
+/// or was called a closed loop with its Flip the wrong way round). Unlocked, the same joint moves
+/// its part.
+#[test]
+fn a_joint_between_two_parts_of_a_locked_import_says_what_to_unlock() {
+    let dir = temp_dir("locked-joint");
+    let path = rig_file(&dir);
+    for flip in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        let (base, pin) = (occurrence_named(&s, "Base-1"), occurrence_named(&s, "Pin-3"));
+        let told = |text: &serde_json::Value| {
+            let text = text.as_str().unwrap_or_default();
+            assert!(text.contains("Base-1 and Pin-3 are locked together in rig") && text.contains("component.unlock"), "flip {flip}: {text}");
+            assert!(text.contains("right-click rig in the Browser and choose Placement > Unlock Contents"), "flip {flip}: {text}");
+        };
+        let made = run(&mut s, "joint.as_built", json!({"type": "revolute", "a": base, "b": pin, "name": "Turn"}));
+        told(&made["warnings"][0]);
+        if flip {
+            run(&mut s, "joint.edit", json!({"joint": "Turn", "flip": true}));
+        }
+        let before = corner_of(&s, "Pin-3");
+        let driven = run(&mut s, "joint.drive", json!({"joint": "Turn", "value": "60 deg"}));
+        assert_eq!(driven["moved"], json!(false), "{driven}");
+        told(&driven["reason"]);
+        // The lock stopped it, not a loop: the window would show a loop before the reason.
+        assert!(driven["stopped_by_loop"].is_null(), "{driven}");
+        for held in driven["held"].as_array().into_iter().flatten() {
+            told(&held["why"]);
+        }
+        assert!(close(corner_of(&s, "Pin-3"), before));
+        for conflict in run(&mut s, "joint.list", json!({}))["conflicts"].as_array().unwrap() {
+            told(&conflict["why"]);
+        }
+        // A rigid joint asks for no motion, so there is nothing to say.
+        let rigid = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": base, "b": pin, "name": "Glue"}));
+        assert!(rigid["warnings"].is_null(), "{rigid}");
+        run(&mut s, "joint.delete", json!({"joint": "Glue"}));
+
+        run(&mut s, "component.unlock", json!({"component": "rig"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+        let driven = run(&mut s, "joint.drive", json!({"joint": "Turn", "value": "30 deg"}));
+        assert!(driven["moved"] == json!(true) && driven["reason"].is_null(), "{driven}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -97,6 +97,13 @@ pub struct CarriedFace {
     /// plane (a round of the wall's top edge): how far from the edge's line the first such face
     /// starts, and how far behind the plane the furthest of them reaches.
     pub other_turns: Option<[f64; 2]>,
+    /// Whether a blend of the edge may add material past the edge's line, over the other face. Not
+    /// where that face is a plane square to this one ([`SQUARE`]) or hanging over it: what lies in
+    /// front of both planes is then all on this face's side of the line.
+    pub fills_past: bool,
+    /// Whether the slab lies along the line of the edge's two planes, not along the edge's chord
+    /// ([`planes_line`]): the same face once more, for where the first way is refused.
+    pub on_planes: bool,
     /// Where the carried face itself ends in a straight edge along this one, on which it runs on
     /// smoothly into a face that turns back behind its plane: how far from the edge's line, and from
     /// where to where along the picked edge, from `origin`, as far as the slab lies beside it. A blend
@@ -619,6 +626,11 @@ fn ends_in_turn(
 /// tangent of half the angle between the two faces' normals from it, and no blend is taken
 /// to touch the face further off than the larger of the two.
 ///
+/// Each slab lies along the line between the edge's two ends. Where that line leaves the planes of
+/// the faces beside it, the same faces follow once more, their slabs along the planes' own line
+/// ([`planes_line`], [`CarriedFace::on_planes`]): of a slab that leans a hair and one that doesn't,
+/// either may be the one that joins the body cleanly.
+///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a radius that is not finite and positive; the
 /// evaluators' and the topology queries' errors.
@@ -642,6 +654,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         return Ok(Vec::new());
     }
     let along = span * (1.0 / length);
+    let ends = [start, end];
     let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
         return Ok(Vec::new());
     };
@@ -669,10 +682,18 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
     let t = b.edge(e)?.interval.evaluate(0.5);
     let sides = [outward(k, b, u0, t)?, outward(k, b, u1, t)?];
     let own = [sides[0].0, sides[1].0];
+    let mut lines = vec![(false, origin, along, length)];
+    if sides.iter().any(|(_, n)| n.dot(along).abs() > SQUARE) {
+        let on = planes_line(b, ends, sides, along)?;
+        lines.extend(on.map(|(origin, along, length)| (true, origin, along, length)));
+    }
     let reach = 4.0 * (size + radius);
     let mut out = Vec::new();
     let [first, second] = sides;
-    for ((face, normal), (other_face, other)) in [(first, second), (second, first)] {
+    let ways = lines
+        .into_iter()
+        .flat_map(|line| [(line, first, second), (line, second, first)]);
+    for ((on_planes, origin, along, length), (face, normal), (other_face, other)) in ways {
         let across = normal.cross(along);
         let other_side = if other.dot(across) < 0.0 { 1.0 } else { -1.0 };
         if plane_normal(k, b, face, tol)?.is_none() || normal.dot(along).abs() > SQUARE {
@@ -701,8 +722,8 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         let Some(outline) = slab_outline(length, at_start, at_end, need, reach)? else {
             continue;
         };
-        let flat =
-            plane_normal(k, b, other_face, tol)?.is_some() && other.dot(along).abs() <= SQUARE;
+        let plane = plane_normal(k, b, other_face, tol)?.is_some();
+        let flat = plane && other.dot(along).abs() <= SQUARE;
         let other_turns = if flat {
             // in the other face, square to the edge, to the carried face's outward side
             let off = other.cross(along);
@@ -735,10 +756,61 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             other_side,
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
+            // (the plane holds the edge to its tolerance, however its ends were merged with others)
+            fills_past: !plane || other.dot(normal) > SQUARE,
+            on_planes,
             turn,
         });
     }
     Ok(out)
+}
+
+/// The line an edge between two planes lies on, for one whose chord leaves them: an end of the edge
+/// that was merged with a corner a hair from it, as a tab's that starts a hair past the end of an
+/// older round (solidcraft#41797), lies off the planes within the vertex's tolerance, and a slab laid
+/// along the chord would lean with it, by more the longer the slab is. From the point of the line
+/// nearest the first of `ends`, along the unit direction nearest `along`, to the point nearest the
+/// second: the origin, the direction and the length. `None` where a side is no plane, or where an end
+/// lies further from the line than its vertex's tolerance.
+fn planes_line(
+    b: &Brep,
+    ends: [crate::topology::VertexId; 2],
+    [(first, n), (second, m)]: [(FaceId, Vec3); 2],
+    along: Vec3,
+) -> Result<Option<(Point3, Vec3, f64)>> {
+    let point = |f: FaceId| {
+        let support = b.face(f)?.surface.as_ref().and_then(AnalyticSupport::of);
+        Ok::<_, SolidError>(match support {
+            Some(AnalyticSupport::Plane { placement, .. }) => Some(placement.origin()),
+            _ => None,
+        })
+    };
+    let (Some(p), Some(q)) = (point(first)?, point(second)?) else {
+        return Ok(None);
+    };
+    let cross = n.cross(m);
+    let square = cross.dot(cross);
+    let line = if cross.dot(along) < 0.0 {
+        -cross
+    } else {
+        cross
+    } * (1.0 / square.sqrt());
+    let cos = n.dot(m);
+    let mut on = [Point3::ZERO; 2];
+    for (on, v) in on.iter_mut().zip(ends) {
+        let at = vertex::point(b, v)?;
+        let (d, g) = ((p - at).dot(n), (q - at).dot(m));
+        let by = n * ((d - cos * g) / square) + m * ((g - cos * d) / square);
+        // (also where the planes are one, and nothing here is finite)
+        let off = by.length();
+        if off.is_nan() || off > b.vertex(v)?.tolerance {
+            return Ok(None);
+        }
+        *on = at + by;
+    }
+    let [origin, tip] = on;
+    let length = (tip - origin).dot(line);
+    Ok((length > 0.0).then_some((origin, line, length)))
 }
 
 /// What stands up on a carried face ([`raised`]).
@@ -2260,6 +2332,8 @@ mod tests {
             other_side: -1.0,
             other: None,
             other_turns: None,
+            fills_past: false,
+            on_planes: false,
             turn: None,
         };
         let whole = [(0.0, 0.0), (32.0, 0.0), (32.0, 6.0), (0.0, 6.0)];
