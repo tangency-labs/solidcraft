@@ -7411,6 +7411,39 @@ mod tests {
     }
 
     #[test]
+    fn a_faces_edges_are_read_loop_by_loop_in_the_records_order() {
+        use solidcraft_kernel::api::record::brep::Loop;
+        // A plate with two round holes, a tube, and a cone whose tip is a loop of one vertex.
+        let plate = cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 2.0]);
+        let drill = |x: f64| solidcraft_kernel::cylinder(Vec3::new(x, 15.0, -1.0), Vec3::Z, 3.0, 4.0).unwrap();
+        let cut = |b: &Body, t: &Body| solidcraft_kernel::boolean(b, t, BoolOp::Cut).unwrap().unwrap();
+        let drilled = cut(&cut(&plate, &drill(10.0)), &drill(30.0));
+        let half = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(5.0, 0.0), Vec2::new(0.0, 10.0)]), holes: vec![] };
+        let cone = solidcraft_kernel::revolve(&Plane::XZ, &[half], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
+        let (mut most_loops, mut tips) = (0, 0);
+        for body in [&plate, &drilled, &tube(8.0, 10.0, 0.0, 50.0), &cone] {
+            let q = Query::of(body);
+            let faces = &body.try_record().unwrap().faces;
+            assert_eq!(faces.len(), body.face_count());
+            for (f, face) in faces.iter().enumerate() {
+                let mut want = Vec::new();
+                for l in &face.loops {
+                    match l {
+                        Loop::Edges { edges } => want.extend(edges.iter().map(|u| u.edge as usize)),
+                        Loop::Vertex { .. } => tips += 1,
+                    }
+                }
+                most_loops = most_loops.max(face.loops.len());
+                assert_eq!(face_edges(&q, f), want, "face {f}");
+            }
+            assert!(face_edges(&q, faces.len()).is_empty(), "no face past the last");
+        }
+        // The drilled plate's top has its outline and two holes. A loop of one vertex was among them.
+        assert_eq!(most_loops, 3);
+        assert!(tips > 0);
+    }
+
+    #[test]
     fn a_sheets_four_open_edges_are_read_and_a_solid_or_a_mesh_body_has_none() {
         // The sheet halfway through a plate 40 x 30 x 2: its outline at z = 1, one open edge a side.
         let plate = block(40.0, 30.0, 2.0);
