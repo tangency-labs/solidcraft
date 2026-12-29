@@ -142,7 +142,7 @@ fn lip(read: &Read, pl: &Pl, seen: Seen<'_>) -> Option<Vec<Handle>> {
 
 /// The side of a round rest, or two sides of a rectangular one. Its wall and its draft need room.
 fn rest(read: &Read, pl: &Pl, foot: Vec3, out: Vec3, seen: Seen<'_>) -> Option<Vec<Handle>> {
-    let Pl::Rest { round, diameter, width, length, height, draft, thickness } = pl else { return None };
+    let Pl::Rest { round, diameter, width, length, height, draft, thickness, .. } = pl else { return None };
     let stud = Stud::new(foot, out, read.length(height)?, read.draft(draft)?)?;
     let least = if thickness.trim().is_empty() { stud.narrows(0.0) } else { 2.0 * read.length(thickness)? };
     let range = lengths().from(least, false);

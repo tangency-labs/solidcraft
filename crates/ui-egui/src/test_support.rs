@@ -289,7 +289,6 @@ pub(crate) fn untessellatable_body(name: &str, model: &solidcraft_engine::doc::M
 /// The size arrows of an open window as a test pulls them (`canvas::size_arrows`).
 pub(crate) mod sizes {
     use cad_values::Vec3;
-    use solidcraft_engine::geom::prelude::*;
 
     use super::*;
 
