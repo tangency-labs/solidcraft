@@ -14,6 +14,12 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.zone.check",
+            reason: "reads measured points a program gives it, and changes nothing",
+        })
+    },
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
@@ -29,14 +35,20 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
-            command: "canvas.replace_image",
-            reason: "replaces the image of an existing canvas or decal directly from its parameters",
+            command: "inspect.undercuts",
+            reason: "it only reads a body and returns a report, called with its parameters",
         })
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",
             reason: "it switches the Line tool that is already out between lines and arcs",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "canvas.replace_image",
+            reason: "replaces the image of an existing canvas or decal directly from its parameters",
         })
     },
 ];
@@ -2026,10 +2038,16 @@ pub(crate) fn preview_curve(
             sk.add_arc(c1, c1 - n, c1 + n, [None; 3], None).ok()?;
             sk.add_line(c1 + n, c0 + n, None, None, None).ok()?;
             sk.add_arc(c0, c0 + n, c0 - n, [None; 3], None).ok()?;
-            // The construction line between the arc centres the slot's middle sits on (#7908).
-            let axis = sk.add_line(c0, c1, None, None, None).ok()?;
+            // Overall Slot spans its construction centre line between the outer ends (#35713);
+            // the other straight slots span between the arc centres (#7908).
+            let (ax0, ax1) = if t.cmd == "sketch.slot.overall" { (*a, *b) } else { (c0, c1) };
+            let axis = sk.add_line(ax0, ax1, None, None, None).ok()?;
             sk.curves.get_mut(axis)?.construction = true;
             sk.add_point((c0 + c1) * 0.5, None).ok()?;
+            if t.cmd == "sketch.slot.overall" {
+                sk.add_point(*a, None).ok()?;
+                sk.add_point(*b, None).ok()?;
+            }
         }
         ("sketch.slot.arc_center" | "sketch.slot.arc_three_point", [a, b, c]) => {
             let (centre, start, end, radius, width) = if t.cmd == "sketch.slot.arc_center" {

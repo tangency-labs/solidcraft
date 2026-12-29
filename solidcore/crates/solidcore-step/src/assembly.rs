@@ -46,6 +46,7 @@ mod ahead;
 mod extend;
 mod exterior_voids;
 mod frames;
+mod hollows;
 mod reseam;
 pub(crate) mod seams;
 mod slivers;
@@ -89,6 +90,16 @@ pub(crate) fn vertex_cover(gap: f64, stated: f64) -> f64 {
 /// `validate_and_update`), and its pointer check refuses one past it whatever its clearance
 /// (`SmBrep` Test #82), where the gap it would cover is a refusal of its own that names it.
 pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
+
+/// Refuses to go on with a read whose cancel token has fired. The passes over a body's faces that
+/// take most of a read ask before each face, so a cancelled read finishes the face it is on and
+/// starts no other.
+fn go_on() -> R<()> {
+    if solidcore_ops::cancel::is_cancelled() {
+        return Err("STEP import cancelled".into());
+    }
+    Ok(())
+}
 
 /// Each vertex of a finished record covers its gaps at the ends of the edge uses it bounds, as the
 /// record check measures them (`SmBrep` tests #0 to #3): from the end of its edge's curve, and from
@@ -263,6 +274,11 @@ pub struct Solid {
     /// order rather than prove it again; whether each void lies inside the outer shell is still
     /// the modelling check's to say.
     pub enclosing_shell_first: bool,
+    /// Where each record face's shell stands among the body's shells as the file lists them, where
+    /// the record has them in another order: a hollow of a surface model comes after every solid's
+    /// outer shell. Within a shell the faces are in the file's order. Empty where the record has
+    /// the shells as the file does.
+    pub shell_as_listed: Vec<u32>,
 }
 
 /// What a body's shells make ([`Assembly::finish`]).
@@ -1320,7 +1336,8 @@ impl<'t> Assembly<'t> {
     /// Elsewhere (a face whose trims the kernel builds itself, a pair it has no exact data for, a
     /// gap it does not enclose or one whose cover would pass [`MAX_TOLERANCE`] or
     /// [`EDGE_GROWTH_RATIO`] times the body's tolerance) the gap is measured at
-    /// [`EDGE_GAP_SAMPLES`] intervals, and one past the zone is raised with
+    /// [`EDGE_GAP_SAMPLES`] intervals and the middle of each of a spline's knot spans
+    /// ([`gap_samples`]), and one past the zone is raised with
     /// [`pcurve::SURFACE_GAP_MARGIN`], as an edge off its face's surface is (solidcore#3388: a
     /// margin of 1.5 left the zone at 0.75 of the gap), or with [`EDGE_GAP_MARGIN`] where that
     /// margin would pass [`MAX_TOLERANCE`]. Only an edge whose gap its tolerance did not cover is
@@ -1371,14 +1388,30 @@ impl<'t> Assembly<'t> {
                     Some(bound) => (bound, PROVED_GAP_FACTOR),
                     None => {
                         let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
-                        let mut gap = 0.0f64;
-                        for k in 0..=EDGE_GAP_SAMPLES {
-                            let t = if k == EDGE_GAP_SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / EDGE_GAP_SAMPLES as f64) };
+                        let (mut gap, mut even) = (0.0f64, 0.0f64);
+                        for (k, t) in gap_samples(curve, [t0, t1], true).into_iter().enumerate() {
                             // A point a pcurve or surface lacks is the record check's to name.
                             let (Some(q), Some(p)) = (solidcore_ops::pcurve::eval(c, t), eval.point(t)) else { continue };
                             if let Some(s) = on.point(q) {
-                                gap = gap.max(s.dist(p));
+                                let mut off = s.dist(p);
+                                // The knot spans' middles count how far the edge lies off the
+                                // surface, not how far its parameters run ahead of the pcurve's:
+                                // an edge that stays on its face there keeps its tolerance.
+                                if k > EDGE_GAP_SAMPLES
+                                    && let Some(n) = on.project(p, Some(q), f64::INFINITY).and_then(|n| on.point(n))
+                                {
+                                    off = off.min(n.dist(p));
+                                }
+                                gap = gap.max(off);
+                                if k <= EDGE_GAP_SAMPLES {
+                                    even = even.max(off);
+                                }
                             }
+                        }
+                        // A rise only the knot spans' middles show, past what an edge may hold: the
+                        // face is not refused for it. It reads as the even samples have it.
+                        if EDGE_GAP_MARGIN * gap > MAX_TOLERANCE && EDGE_GAP_MARGIN * even <= MAX_TOLERANCE {
+                            gap = even;
                         }
                         let margin = if gap <= 0.5 * tolerance {
                             EDGE_GAP_MARGIN
@@ -1602,7 +1635,11 @@ impl<'t> Assembly<'t> {
         self.reduce_pole_closed_seams()?;
         self.put_seams_on_closed_splines();
         self.start_splines_clear_of_faces()?;
+        // A face whose seam goes round its axis on the way is opened there, to get a straight one
+        // with the faces that have none. Its seam is moved, not added, so it is not noted.
+        let moved = self.open_bent_seams()?;
         let (seams, split_bands) = self.add_seams(&mut shells)?;
+        let seams = seams.saturating_sub(moved);
         if split_bands > 0 {
             notes.push(format!("{split_bands} faces on a periodic surface with several bands split into one face per band"));
         }
@@ -1721,6 +1758,7 @@ impl<'t> Assembly<'t> {
         let (mut failed, mut first_failure, mut failed_faces) = (0usize, None, Vec::new());
         self.faces_ahead();
         for fi in 0..self.faces.len() {
+            go_on()?;
             let mut read = self.face_in_order(fi);
             // A spline face refused while its edges run past its patch is read on the patch
             // continued to them; where that is refused too, it stays as it was.
@@ -1764,6 +1802,8 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
+        // A face the cancel itself stopped has not failed: the read is cancelled, not refused.
+        go_on()?;
         if let Some(first) = first_failure {
             // Every face that failed is named (up to `MAX_NAMED_FAILURES`), the first first.
             let named = if failed > 1 { format!(" ({})", failed_faces.join(", ")) } else { String::new() };
@@ -2227,8 +2267,51 @@ impl<'t> Assembly<'t> {
                 vertex.tolerance = vertex.tolerance.max(loose);
             }
         }
+        // A surface model's closed shells are each read as a solid; one that is a hollow of
+        // another is made one now that the record is whole. The rest is as it was if the record
+        // with the hollow in it does not hold.
+        let mut shell_as_listed = Vec::new();
+        if kind == Kind::Model
+            && let Some(part) = hollows::with_hollows(&brep)?
+            && solidcore_ops::record_check::validate_file(&part.brep, self.source_bytes).is_ok()
+        {
+            let faces: Option<Vec<_>> = part.faces.iter().map(|&f| face_origin.get(f as usize).copied()).collect();
+            let edges: Option<Vec<_>> = match edge_origin.is_empty() {
+                true => Some(Vec::new()),
+                false => part.edges.iter().map(|&e| edge_origin.get(e as usize).copied()).collect(),
+            };
+            if let (Some(faces), Some(edges)) = (faces, edges) {
+                if !part.faces.is_sorted() {
+                    let mut listed = vec![0; brep.faces.len()];
+                    for (s, shell) in brep.shells.iter().enumerate() {
+                        let Shell::Faces { faces, .. } = shell else { continue };
+                        for side in faces {
+                            if let Some(slot) = listed.get_mut(side.face as usize) {
+                                *slot = index(s)?;
+                            }
+                        }
+                    }
+                    shell_as_listed = part.faces.iter().filter_map(|&f| listed.get(f as usize).copied()).collect();
+                }
+                let turned: HashSet<u32> = turned_faces.iter().copied().collect();
+                turned_faces = part.faces.iter().enumerate().filter(|(_, f)| turned.contains(f)).map(|(i, _)| index(i)).collect::<R<Vec<_>>>()?;
+                (brep, face_origin, edge_origin) = (part.brep, faces, edges);
+            }
+        }
         let enclosing_shell_first = kind == Kind::Voids && sides_known && brep.shells.len() > 1;
-        Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
+        Ok(Solid {
+            item,
+            name,
+            product: None,
+            brep,
+            face_origin,
+            edge_origin,
+            sheet,
+            notes,
+            turned: turned_faces,
+            enclosing_shell_first,
+            shell_as_listed,
+        })
     }
 
     /// Leaves out the voids of a solid with voids that enclose no volume: a shell after the first
@@ -3249,6 +3332,7 @@ impl<'t> Assembly<'t> {
             if !matches!(face.surface, BSurface::Cylinder { .. } | BSurface::Cone { .. }) {
                 continue;
             }
+            go_on()?;
             let label = face.surface.clone();
             let mut edges: Vec<u32> =
                 face.loops.iter().filter_map(|l| if let Bound::Edges(es) = l { Some(es) } else { None }).flatten().map(|u| u.0).collect();
@@ -3563,13 +3647,15 @@ fn pcurve_span(c: &Curve2, d: usize) -> Option<[f64; 2]> {
     (out[0] <= out[1]).then_some(out)
 }
 
-/// On a plane also a spline's knot spans' middles, where its closed-form pcurve is checked:
-/// crowded knots can lie off it only between the even samples, and a plane has no bounded
-/// domain for the kernel's trims to fall back on (#11652).
-fn gap_samples(curve: &BCurve, [t0, t1]: [f64; 2], on_plane: bool) -> Vec<f64> {
+/// The even samples over an edge's interval, and with `spans` also the middles of a spline's
+/// knot spans: crowded knots can lie off a face only between the even samples. Asked for on a
+/// plane, where the closed-form pcurve is checked and there is no bounded domain for the
+/// kernel's trims to fall back on (#11652), and where an edge's gap from its pcurve raises its
+/// tolerance, which the mesher holds every node to.
+fn gap_samples(curve: &BCurve, [t0, t1]: [f64; 2], spans: bool) -> Vec<f64> {
     let mut ts: Vec<f64> =
         (0..=EDGE_GAP_SAMPLES).map(|k| if k == EDGE_GAP_SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / EDGE_GAP_SAMPLES as f64) }).collect();
-    if let (true, BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. }) = (on_plane, curve) {
+    if let (true, BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. }) = (spans, curve) {
         let mut cut = vec![t0];
         cut.extend(knots.iter().copied().filter(|k| *k > t0 && *k < t1));
         cut.push(t1);

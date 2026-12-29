@@ -137,6 +137,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 
 /// Entry points that ask no kernel, so have nothing to say here.
 const NO_KERNEL: &[&str] = &[
+    "of_body",
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -169,6 +170,9 @@ const NO_KERNEL: &[&str] = &[
     "left_a_ride",
     // whether a chamfer since the scope cut past an edge it was to keep: a count too
     "cut_past",
+    // whether a round since the scope rolled past an edge it was to keep: a count too
+    "on_worker",
+    "rolled_past",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
     // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
@@ -217,6 +221,8 @@ const ANSWERING: &[&str] = &[
     "fillet_variable_edge",
     "fillet_variable_chain",
     "fillet_variable_chain_edges",
+    "fillet_variable_chains",
+    "fillet_variable_chains_edges",
     "fillet_measured_chain",
     "fillet_measured_chain_edges",
     "hold_line_radii",
@@ -231,6 +237,7 @@ const ANSWERING: &[&str] = &[
     "shell_faces",
     "shell_faces_with_walls",
     "curved_wall_at_four_face_corner",
+    "rounds_left_on_edges",
     "offset_faces_by_index",
     "offset_faces",
     "transform_face",
@@ -433,6 +440,8 @@ fn every_entry_point_answers() {
     says("fillet_variable_edge", a.fillet_variable_edge(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_chains", a.fillet_variable_chains(&[edge.to_vec()], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_chains_edges", a.fillet_variable_chains_edges(&[vec![0]], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_measured_chain", a.fillet_measured_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_measured_chain_edges", a.fillet_measured_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     let hold = [p(0.0, 8.0, 10.0), p(10.0, 8.0, 10.0)];
@@ -452,6 +461,8 @@ fn every_entry_point_answers() {
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
     assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
+    says("rounds_left_on_edges", a.rounds_left_on_edges(&[0, usize::MAX], None));
+    says("rounds_left_on_edges", a.rounds_left_on_edges(&[0], Some(([1.0; 3], [0.0; 3], [f64::NAN; 3], 0.5))));
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
