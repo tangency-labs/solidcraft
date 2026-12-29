@@ -37,12 +37,21 @@ pub struct LabelLayout {
     view: Rect,
     gap: f32,
     pub(super) occupied: Vec<Rect>,
+    pub(super) panels: Vec<Rect>,
     overflow: Option<Rect>,
 }
 
 impl LabelLayout {
     pub fn new(view: Rect, gap: f32) -> Self {
-        Self { view, gap: if gap.is_finite() { gap.max(0.) } else { 0. }, occupied: Vec::new(), overflow: None }
+        Self { view, gap: if gap.is_finite() { gap.max(0.) } else { 0. }, occupied: Vec::new(), panels: Vec::new(), overflow: None }
+    }
+
+    /// Foreground panels occlude even temporary captions, unlike canvas marks.
+    pub fn reserve_panel(&mut self, rect: Rect) {
+        if rect.is_finite() && rect.is_positive() && self.view.intersects(rect) {
+            self.panels.push(rect);
+            self.occupied.push(rect);
+        }
     }
 
     pub fn reserve(&mut self, rect: Rect) {

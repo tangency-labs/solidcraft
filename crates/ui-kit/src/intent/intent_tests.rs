@@ -1409,6 +1409,15 @@ fn viewport_manipulation_inline_reading_expands_away_from_its_value() {
         });
     }
     assert!(bounds.width() > idle.width() + 10.);
+    raw_frame(&ctx, egui::RawInput { screen_rect: Some(pane), focused: true, ..Default::default() }, |ui| {
+        let mut layout = manipulations::LabelLayout::new(pane, 2.);
+        let panel = Rect::from_min_max(pane.min, pos2(bounds.left() + 8., pane.bottom()));
+        layout.reserve_panel(panel);
+        let response = overlay.show_with_layout(ui, &module.instance, None, std::slice::from_ref(&label), None, &mut layout);
+        let visible = response.values[0].1.rect;
+        assert!(visible.left() >= panel.right());
+        assert!(visible.right_center().distance(idle.right_center()) < 0.01);
+    });
     let mut editor = Editor::open(&module.instance, &module.root).unwrap();
     raw_frame(&ctx, egui::RawInput { screen_rect: Some(pane), focused: true, ..Default::default() }, |ui| {
         let response = overlay.show(ui, &module.instance, None, std::slice::from_ref(&label), Some(&mut editor));

@@ -16,6 +16,7 @@ pub(super) struct Reading<'a> {
     unit_width: f32,
     expanded_width: f32,
     number_width: f32,
+    spare: f32,
 }
 
 impl<'a> Reading<'a> {
@@ -43,18 +44,38 @@ impl<'a> Reading<'a> {
         let compact_size = vec2(fixed + digits.x, digits.y + t.space_8);
         let expanded_width = fixed + number_width + measure(&name).x + t.space_6;
         let last_reveal = ui.ctx().data(|d| d.get_temp::<f32>(id.with("expand"))).unwrap_or_default();
-        Some(Self { compact_size, last_reveal, id, input, name, number, unit, unit_width, expanded_width, number_width })
+        Some(Self {
+            spare: number_width - digits.x,
+            compact_size,
+            last_reveal,
+            id,
+            input,
+            name,
+            number,
+            unit,
+            unit_width,
+            expanded_width,
+            number_width,
+        })
     }
 
-    pub fn show(self, ui: &mut Ui, compact: Rect, editor: Option<&mut Editor>) -> Response {
+    pub fn show(self, ui: &mut Ui, compact: Rect, editor: Option<&mut Editor>, panels: &[Rect]) -> Response {
         let t = Tokens::get();
         let motion = self.id.with("expand");
-        // Grow towards the left over the scene. Only the pane edge can
-        // displace the suffix, and only for the duration of the expansion.
-        let left = ui.clip_rect().left().max(compact.right() - self.expanded_width);
+        // A foreground panel would hide the caption. Use the spare space
+        // in the numeric field first, keeping the suffix stationary.
+        let edge = panels
+            .iter()
+            .filter(|p| p.right() <= compact.left() && p.top() < compact.bottom() && p.bottom() > compact.top())
+            .map(|p| p.right() + t.space_2)
+            .fold(ui.clip_rect().left(), f32::max);
+        let left = edge.max(compact.right() - self.expanded_width);
+        let trim = (self.expanded_width - (compact.right() - left)).clamp(0., self.spare);
+        let number_width = self.number_width - trim;
+        let expanded_width = self.expanded_width - trim;
         let reveal = |fraction: f32| {
             let x = egui::lerp(compact.left()..=left, fraction);
-            let right = egui::lerp(compact.right()..=compact.right().max(left + self.expanded_width), fraction);
+            let right = egui::lerp(compact.right()..=compact.right().max(left + expanded_width), fraction);
             Rect::from_min_max(egui::pos2(x, compact.top()), egui::pos2(right, compact.bottom()))
         };
         // Hit-test only the visible surface. Once revealed, the caption is
@@ -89,7 +110,7 @@ impl<'a> Reading<'a> {
             );
         }
         if let Some(edit) = editor {
-            let area = Rect::from_center_size(right - vec2(self.number_width * 0.5, 0.), vec2(self.number_width, rect.height() - t.space_4));
+            let area = Rect::from_center_size(right - vec2(number_width * 0.5, 0.), vec2(number_width, rect.height() - t.space_4));
             let mut child = ui.new_child(egui::UiBuilder::new().id_salt(self.id).max_rect(area));
             child.set_clip_rect(painter.clip_rect().intersect(area));
             if std::mem::take(&mut edit.focus_on_open) {

@@ -974,7 +974,7 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    /// Inline labels reserve their expanded footprint before hover. The
+    /// Inline labels reserve only their compact footprint. The
     /// primary length field keeps the host's keyboard identity.
     pub fn inline(primary: egui::Id) -> Self {
         Self { inline: Some(primary), ..Self::default() }
@@ -1094,7 +1094,7 @@ impl Overlay {
             if let Some(reading) = inline {
                 let edit = editor.as_deref_mut().filter(|e| e.matches(instance, field));
                 let editing = edit.is_some();
-                let response = reading.show(ui, rect, edit);
+                let response = reading.show(ui, rect, edit, &layout.panels);
                 if editing {
                     result.editor = Some(response);
                 } else {

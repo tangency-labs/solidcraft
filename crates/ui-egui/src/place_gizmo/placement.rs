@@ -511,7 +511,7 @@ pub(crate) fn readings(app: &mut SolveApp, ui: &mut Ui, proj: &Proj, primary: Op
     }
     if let Some(usable) = app.viewport.layout.as_ref().and_then(|l| l.usable.as_ref()) {
         for obstacle in &usable.obstacles {
-            layout.reserve(crate::panel_runtime::egui_rect(*obstacle));
+            layout.reserve_panel(crate::panel_runtime::egui_rect(*obstacle));
         }
     }
     let response = state.overlay.show_with_layout(ui, &controls.instance, None, &labels, state.reading_editor.as_mut(), &mut layout);
