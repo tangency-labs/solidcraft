@@ -240,6 +240,8 @@ pub(super) fn export_with_budget(
     // A destination outside an agent's folders is refused before anything is drawn.
     let io = |e: std::io::Error| bad(cmd, format!("{path}: {e}"));
     solidcraft_io::vfs::check(path).map_err(io)?;
+    let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
+    let cuts = s.section_cuts();
     if matches!(motion, Motion::Drive(..)) && s.camera.is_none() && p.get("camera").is_none() && camera_keys.is_none() {
         // The largest excursion need not be at either end or the midpoint. Replay the
         // export samples in order with a separate plan so model keys and contact history
@@ -258,8 +260,6 @@ pub(super) fn export_with_budget(
             return Err(bad(cmd, "motion exceeds the camera framing range"));
         }
     }
-    let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
-    let cuts = s.section_cuts();
     let mut ctx = RenderCtx {
         section: &cuts,
         guides,
