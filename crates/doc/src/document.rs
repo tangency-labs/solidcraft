@@ -76,6 +76,27 @@ pub enum MorphMapMode {
     Translate,
 }
 
+/// How one end of a wall follows the open sketch path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum RibEndMode {
+    /// Keep the wall's Extend ends setting.
+    #[default]
+    Auto,
+    /// Stop at the sketch endpoint.
+    Sketch,
+    /// Positive distances trim along the path. Negative ones extend along the tangent.
+    Distance,
+    /// Run to the nearest support along the tangent, less any clearance.
+    Support,
+}
+
+impl RibEndMode {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 /// An ordered set of planes and the piece to retain in a body trim.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct PlaneTrim {
@@ -3142,6 +3163,16 @@ pub enum FeatureKind {
         /// where their curves end (#13019).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        #[serde(default, skip_serializing_if = "RibEndMode::is_auto")]
+        start_mode: RibEndMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Start offset")]
+        start_offset: Option<Expr>,
+        #[serde(default, skip_serializing_if = "RibEndMode::is_auto")]
+        end_mode: RibEndMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "End offset")]
+        end_offset: Option<Expr>,
         /// The wall's side along its curves follows them exactly, one face per spline or
         /// ellipse, as Extrude's walls do; with a depth that the body does not cut short, so
         /// does the far side. A rib along the normal: both its sides are the curves' exact
@@ -3779,6 +3810,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Bend allowance")]
         bend_allowance: Option<Expr>,
+        /// Which of `edges`, by place, were picked since a pick on an edge that a corner closes is
+        /// refused (#34762): the edge is refused so on every rebuild, so a later change of the
+        /// corner can't move its flange to the other wall. False or absent: the edge is read as
+        /// designs saved before had it, some with the flange built on that other wall.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        open_picks: Vec<bool>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
@@ -4829,6 +4866,13 @@ pub enum FeatureKind {
         /// Designs saved before have none, and keep the side of the target's surface.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         turned_side: bool,
+        /// The body's other faces stay, joined to the rebuilt one, and of several faces on one
+        /// surface the picked one is rebuilt (#36287), as in every match made since. Off in a match
+        /// saved before, also once it is edited, unless the edit asks for it: the body is left with
+        /// the rebuilt face alone, as it was then, so what was made on it later still fits
+        /// (`format/pending/match-keeps-other-faces.rs`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_other_faces: bool,
     },
     /// The B-spline faces at `faces` of `body` faired (`surface.fair`): each face's interior
     /// control vertices move to flatten the thin-plate (curvature-variation) energy of the face,
