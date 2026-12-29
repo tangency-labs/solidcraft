@@ -1207,8 +1207,9 @@ pub struct SolidCraftHost {
     file_folders: Vec<PathBuf>,
     /// Approved folders used only by known read-only input commands.
     file_read_folders: Vec<PathBuf>,
-    /// An importer's own design, opened to check it (`evaluate@0.1`), apart from every open design.
-    evaluation: Option<Box<Session>>,
+    /// An importer's own design, opened to check it (`evaluate@0.1`), apart from every open design,
+    /// and whether it is still open: a closed one is kept for its evaluation cache alone.
+    evaluation: Option<(Box<Session>, bool)>,
     forms: Vec<crate::schema::plugin::FormRequest>,
     form_source: Option<(String, Vec<Entry>)>,
     messages: Vec<crate::schema::plugin::PluginMessage>,
@@ -1328,15 +1329,25 @@ impl PluginHost for SolidCraftHost {
             .map_err(|e| HostError::InvalidInput { field: "design".into(), reason: format!("SolidCraft can't read this design: {e}") })?;
         let validation = self.session.validation();
         // No file reaches this session: not a font, not a linked design.
-        let opened = solidcraft_io::vfs::scoped(Some(Default::default()), || Session::opened_at_validating(doc, None, None, validation));
-        self.evaluation = Some(Box::new(opened));
+        // The design checked before this one stays until now for its evaluation cache: an importer
+        // trying one design after another mostly changes the last features only.
+        let before = self.evaluation.take();
+        let opened = solidcraft_io::vfs::scoped(Some(Default::default()), || match &before {
+            Some((before, _)) => Session::opened_sharing_cache(doc, validation, &before.model).located_with(None, None),
+            None => Session::opened_at_validating(doc, None, None, validation),
+        });
+        self.evaluation = Some((Box::new(opened), true));
         Ok(())
     }
     fn evaluate_run(&mut self, command: &str, args: &Value) -> craft_plugin::Result<Value> {
         if !EVALUATE_COMMANDS.contains(&command) {
             return Err(HostError::PermissionDenied { permission: format!("evaluate: {command} is not one of {}", EVALUATE_COMMANDS.join(", ")) });
         }
-        let s = self.evaluation.as_mut().ok_or_else(|| HostError::InvalidInput { field: "evaluate".into(), reason: "no design is open".into() })?;
+        let s = self
+            .evaluation
+            .as_mut()
+            .and_then(|(s, open)| open.then_some(s))
+            .ok_or_else(|| HostError::InvalidInput { field: "evaluate".into(), reason: "no design is open".into() })?;
         Ok(solidcraft_io::vfs::scoped(Some(Default::default()), || {
             let _frame = crate::frames::host_call();
             s.execute(command, args)
@@ -1344,7 +1355,9 @@ impl PluginHost for SolidCraftHost {
         .unwrap_or_else(|e| json!({"error": e.to_string()})))
     }
     fn evaluate_close(&mut self) {
-        self.evaluation = None;
+        if let Some((_, open)) = &mut self.evaluation {
+            *open = false;
+        }
     }
     fn storage_put_blob(&mut self, name: &str, data: &[u8], cache: bool, append: bool) -> craft_plugin::Result<u64> {
         let s = self
@@ -1688,6 +1701,16 @@ pub fn resolve_call(s: &Session, id: &str, params: &Value) -> Result<Option<Valu
     }
     let approval =
         params.get("approval").and_then(Value::as_str).ok_or_else(|| crate::params::bad(id, "approval from plugin.inspect is required"))?;
+    // A key left beside `params` would be dropped and the entry run without it, so it is refused,
+    // as plugin.run refuses a key it does not have.
+    const CALL_KEYS: [&str; 4] = ["approval", "params", "ui_event", "expected_design"];
+    if let Some(key) = params.as_object().and_then(|call| call.keys().find(|key| !CALL_KEYS.contains(&key.as_str()))) {
+        let shown: String = key.chars().take(64).collect();
+        return Err(crate::params::bad(
+            id,
+            format!("unknown key `{shown}`: the call takes {}; the entry's inputs go in `params`", CALL_KEYS.join(", ")),
+        ));
+    }
     let inputs = params.get("params").cloned().unwrap_or(json!({}));
     // Preserve direct calls' input pass-through; tool callers validate their listed schema.
     // `named`: a refusal comes back in words an agent can act on (`tools::explain`).

@@ -1,1 +1,0 @@
-blend: short spline spans keep their derivatives accurate when evaluating blend stations (#35734)

@@ -127,3 +127,66 @@ fn unhardened_parallel_pin_canonicalizes_size_aliases_on_insert_and_resize() {
         assert_eq!(part_number(&s, &inserted["component"]).as_deref(), Some("ISO 2338 2x10"));
     }
 }
+
+/// Two bodies in one place, with holes of the same width on one axis: a clearance hole for M6, 0.2 mm
+/// wider, in the upper one and an M8 tap drill in the lower. A nut picked by the centre of the lower
+/// hole's rim, with a bolt in it, takes its size from that hole, though the other's wall is there too.
+#[test]
+fn a_nut_picked_by_the_centre_of_one_of_two_holes_on_an_axis_is_sized_by_that_one() {
+    let mut s = crate::session();
+    for (name, height) in [("Upper", 12), ("Lower", 6)] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": height, "body_name": name, "operation": "new_body"}),
+        );
+        let mut hole = json!({"position": [20, 20, height], "direction": [0, 0, -1], "targets": [name]});
+        if name == "Upper" {
+            hole["clearance"] = json!("M6");
+            hole["allowance"] = json!(0.2);
+        } else {
+            hole["diameter"] = json!(6.8);
+        }
+        run(&mut s, "solid.hole", hole);
+    }
+    run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M6", "length": 30, "at": [[20, 20, 12]]}));
+    let nut = run(&mut s, "parts.insert", json!({"family": "hex_nut", "at": [[20, 20, 6]]}));
+    assert_eq!(nut["size"], "M8", "{nut}");
+}
+
+/// A nut for a hole that already holds its bolt, picked by the centre of the hole's far rim: the part
+/// nearest that point is the bolt, and the nut was refused with "no cylindrical face there". It sits
+/// under the plate as with the rim picked, on the narrow bore's rim in a counterbored hole, and a pick
+/// beside the axis is still refused.
+#[test]
+fn a_nut_picked_by_the_centre_of_a_hole_with_its_bolt_sits_under_the_plate() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Plate", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 120, "width": 40, "height": 12, "body_name": "Block"}));
+    for x in [12, 52] {
+        run(&mut s, "solid.hole", json!({"position": [x, 12, 12], "direction": [0, 0, -1], "diameter": 8.4}));
+    }
+    // from below, so that the wide bore is on the nut's side: its floor is 4 mm up
+    run(&mut s, "solid.cylinder", json!({"base": [52, 12, 0], "radius": 10, "height": 4, "operation": "cut"}));
+    let bolt = |at: Value| json!({"family": "hex_bolt", "size": "M8", "length": 30, "at": [at]});
+    run(&mut s, "component.activate", json!({"component": 0}));
+    for x in [12, 52] {
+        run(&mut s, "parts.insert", bolt(json!([x, 12, 12])));
+    }
+    // 1 mm beside the axis, inside the shank: no hole is centred there
+    let beside = json!({"family": "hex_nut", "size": "M8", "at": [[13, 12, 0]]});
+    let refused = s.execute("parts.insert", &beside).map_err(|e| e.to_string());
+    assert!(refused.as_ref().is_err_and(|e| e.contains("no cylindrical face there")), "{refused:?}");
+    // An M8 hex nut is 6.8 mm high (ISO 4032), below the rim it is picked at.
+    for (name, x, rim) in [("Plain", 12.0, 0.0), ("Stepped", 52.0, 4.0)] {
+        // no size: the hole gives it, as it does by its rim
+        let nut = run(&mut s, "parts.insert", json!({"family": "hex_nut", "at": [[x, 12.0, rim]], "name": name}));
+        assert_eq!(nut["size"], "M8", "{name}");
+        let (lo, hi) = bounds(&s, name);
+        assert!((hi[2] - rim).abs() < 1e-3 && (lo[2] - (rim - 6.8)).abs() < 1e-3, "{name}: {lo:?} to {hi:?}");
+        assert!((lo[0] + hi[0] - 2.0 * x).abs() < 1e-3 && (lo[1] + hi[1] - 24.0).abs() < 1e-3, "{name}: {lo:?} to {hi:?}");
+        run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M8", "at": [[x + 4.2, 12.0, rim]], "name": format!("{name} by its rim")}));
+        let by_rim = bounds(&s, &format!("{name} by its rim"));
+        assert!([lo, hi].iter().flatten().zip([by_rim.0, by_rim.1].iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-3), "{name}: {by_rim:?}");
+    }
+}
