@@ -829,7 +829,7 @@ fn an_origin_without_an_end_or_turn_opens_as_before() {
         z: None,
         x: None,
     });
-    assert_eq!(snap, Snap::CircleCenter { pick: Vec3::new(1.0, 2.0, 3.0), face: Some("F1:side".into()), end: None, x: None });
+    assert_eq!(snap, Snap::CircleCenter { pick: Vec3::new(1.0, 2.0, 3.0), face: Some("F1:side".into()), end: None, past_chamfer: false, x: None });
     let back: Value = serde_json::to_value(&snap).unwrap_or_default();
     assert_eq!(back, json!({"type": "circle_center", "pick": [1.0, 2.0, 3.0], "face": "F1:side"}));
     let turned = Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: Some(XRef::Face { face: "F2:+x".into(), pick: None }), mesh_centre: false };
@@ -1050,8 +1050,8 @@ fn origins_on_a_body_placed_by_an_offset_agree_named_or_not() {
     assert!(near(named.0, unnamed.0) && near(named.1, unnamed.1), "{named:?} {unnamed:?}");
     assert!(near(named.1, up) && (named.0 - at(Vec3::new(0.0, 0.0, 5.0))).dot(up).abs() < 1e-6, "{named:?}");
     // The hole's top end (the pick nearer it): by the wall's name, and by the point alone.
-    let named = resolve(Snap::CircleCenter { pick: wall_pick, face: wall, end: None, x: None });
-    let unnamed = resolve(Snap::CircleCenter { pick: wall_pick, face: None, end: None, x: None });
+    let named = resolve(Snap::CircleCenter { pick: wall_pick, face: wall, end: None, past_chamfer: false, x: None });
+    let unnamed = resolve(Snap::CircleCenter { pick: wall_pick, face: None, end: None, past_chamfer: false, x: None });
     assert!(near(named.0, unnamed.0) && near(named.1, unnamed.1), "{named:?} {unnamed:?}");
     assert!(near(named.0, at(Vec3::new(20.0, 20.0, 5.0))) && near(named.1, up), "{named:?}");
 }

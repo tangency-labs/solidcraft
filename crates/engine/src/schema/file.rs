@@ -862,6 +862,12 @@ pub struct ExportParams {
     /// stops the pair first. Default: 0.
     #[serde(default)]
     pub follower_margin: Option<f64>,
+    /// OpenUSD physics only: a named joint origin (`joint.origin`) on a part placed in the design
+    /// itself: that part's link is written about the origin's point (an IMU's, so the base's
+    /// velocity is the one it measures), its axes kept; its meshes, mass and joint frames follow,
+    /// so nothing moves in the world. Default: the part's own frame.
+    #[serde(default)]
+    pub base_frame: Option<String>,
     /// OpenUSD physics only: whether an articulation's links collide with each other
     /// (`physxArticulation:enabledSelfCollisions`). Default: not written, the simulator decides.
     #[serde(default)]
@@ -1147,6 +1153,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             follower_margin: None,
             link_names: None,
             self_collision: None,
+            base_frame: None,
             writer: None,
             name: None,
             is_static: None,
@@ -1247,6 +1254,9 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.floating_base = usd_flag("floating_base")?;
         out.physics_scene = usd_flag("physics_scene")?;
         out.self_collision = usd_flag("self_collision")?;
+        out.base_frame = usd_key("base_frame")?
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| refuse("`base_frame` must name a joint origin")))
+            .transpose()?;
         out.couplings =
             usd_key("couplings")?.map(|v| UsdCouplings::deserialize(v).map_err(|_| refuse("`couplings` must be mimic or joints"))).transpose()?;
         out.follower_margin = usd_key("follower_margin")?
@@ -1968,6 +1978,10 @@ pub struct SvgPlacement {
     pub dpi: Option<f64>,
     /// How far in millimetres simplification may deviate from the outline. Default: 0.
     pub simplify: Option<f64>,
+    /// Mirror left to right about the anchor before turning. Default: false.
+    pub flip_x: Option<bool>,
+    /// Mirror top to bottom about the anchor before turning. Default: false.
+    pub flip_y: Option<bool>,
 }
 
 /// Another SolidCraft that has the design open, from its lock file.
@@ -2178,6 +2192,9 @@ pub struct OpenedDrawing {
     pub features: usize,
     /// How many of them failed to evaluate.
     pub errors: usize,
+    /// Warnings from the drawing importer (for example, unmirrored text letters on a single flip).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
