@@ -1159,3 +1159,37 @@ fn parallel_glb_export_matches_serial_byte_for_byte() {
         assert_eq!(gltf["meshes"].as_array().unwrap().len(), if hierarchy { 6 } else { 9 });
     }
 }
+
+/// #30353: however coarse the chord, no full circle gets fewer segments than asked for: a large and
+/// a small ring of one part alike, and a hole of 1/400 of the plate. The part of the issue is 60
+/// triangles with 8 on each ring. A ball is no longer a double pyramid.
+#[test]
+fn every_circle_gets_at_least_the_segments_asked_for() {
+    use solidcraft_kernel::{BoolOp, boolean, cylinder, sphere};
+    let rod = |at: [f64; 3], r: f64, h: f64| cylinder(Vec3::new(at[0], at[1], at[2]), Vec3::Z, r, h).unwrap();
+    let boss = boolean(&rod([0.0; 3], 84.0, 20.0), &rod([0.0, 0.0, 20.0], 5.0, 20.0), BoolOp::Union).unwrap().unwrap();
+    let holed = boolean(&rod([0.0; 3], 84.0, 5.0), &rod([70.0, 0.0, -1.0], 0.6, 8.0), BoolOp::Cut).unwrap().unwrap();
+    // The points of the mesh at height `z` that lie `r` from (`x`, 0).
+    let ring = |m: &Mesh, x: f64, r: f64, z: f64| {
+        let on = m.positions.iter().filter(|p| (p.z - z).abs() < 1e-6 && ((p.x - x).det_hypot(p.y) - r).abs() < 1e-6);
+        on.map(|p| [p.x, p.y].map(|c| (c * 1e6).round() as i64)).collect::<std::collections::BTreeSet<_>>().len()
+    };
+    for chord in [0.05, 1.0, 10.0, 84.0, 1000.0] {
+        let quality = MeshQuality::from_chord(chord).unwrap();
+        for n in [3, 8, 12, 20, 64, 360] {
+            let m = mesh_with_segments(&boss, quality, n).unwrap();
+            let (large, small) = (ring(&m, 0.0, 84.0, 0.0), ring(&m, 0.0, 5.0, 40.0));
+            assert!(large >= n as usize && small >= n as usize, "chord {chord}, {n}: {large} and {small}");
+            let m = mesh_with_segments(&holed, quality, n).unwrap();
+            let hole = ring(&m, 70.0, 0.6, 0.0);
+            assert!(hole >= n as usize, "chord {chord}, {n}: {hole} round the hole");
+        }
+    }
+    let coarse = MeshQuality::from_chord(84.0).unwrap();
+    let m = mesh_with_segments(&boss, coarse, 8).unwrap();
+    assert_eq!((ring(&m, 0.0, 84.0, 0.0), ring(&m, 0.0, 5.0, 40.0), m.triangles.len()), (8, 8, 60));
+    let without = display_mesh_at(&boss, coarse).unwrap();
+    assert_eq!(ring(&without, 0.0, 5.0, 40.0), 4, "the chord alone gives the small ring four");
+    let ball = sphere(Vec3::ZERO, 20.0).unwrap();
+    assert!(mesh_with_segments(&ball, coarse, 8).unwrap().triangles.len() > display_mesh_at(&ball, coarse).unwrap().triangles.len());
+}

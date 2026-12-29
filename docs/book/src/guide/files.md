@@ -38,6 +38,9 @@ look. A body with no colour gets the Render workspace's grey. The file is in met
 requires, through one root node. A transparent body or face, and a body that a render setup gives an
 image texture or optics, are refused with a message that names the body, since the file would show it
 wrongly; leave such a body out with `bodies`. A refused export leaves a file already at the path as it was.
+For a coarse level of detail, `file.export` with a large `chord` and `min_segments: 8` keeps at least 8
+segments on every full circle, whatever its radius; other numbers are rounded up to the next the mesher
+makes, so 12 gives 16.
 
 **File → Export OpenUSD…** (`file.export` with a `.usd`, `.usda`, `.usdc` or `.usdz` path) writes an
 OpenUSD stage for NVIDIA Omniverse and Isaac Sim, Blender, Apple's tools and other USD viewers. The

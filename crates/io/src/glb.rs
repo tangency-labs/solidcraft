@@ -258,19 +258,42 @@ fn moved(mut mesh: Mesh, m: &Mat) -> Mesh {
     mesh
 }
 
-/// How a GLB is written: the mesh quality, whether an assembly keeps its occurrence nodes, and
-/// the Glass a render setup gives bodies, by world name.
+/// How a GLB is written: the mesh quality, whether an assembly keeps its occurrence nodes, the
+/// Glass a render setup gives bodies, by world name, and the fewest segments of a round edge.
 #[derive(Clone, Debug)]
 pub struct GlbOptions {
     pub quality: MeshQuality,
     pub hierarchy: bool,
     pub glass: BTreeMap<String, OpticalMaterial>,
+    /// The fewest segments a full circle gets, from [`MIN_SEGMENTS`], whatever the quality's chord
+    /// asks for (#30353); `None`: the chord alone.
+    pub min_segments: Option<u32>,
+}
+
+/// What [`GlbOptions::min_segments`] takes: a triangle to one segment for each degree, the finest
+/// turn the mesher is asked for.
+pub const MIN_SEGMENTS: std::ops::RangeInclusive<u32> = 3..=360;
+
+/// The display mesh of `b` at `quality`, with no facet or edge segment turning more than a full
+/// turn's share for `segments`.
+///
+/// The mesher leaves a facet alone that stands off by less than a thousandth of the chord, however
+/// far it turns. So the chord is at most what gives a circle its segments down to a radius of 1/250
+/// of the body's size: only a chord too coarse to matter beside the segments is ever changed.
+fn mesh_with_segments(b: &solidcraft_kernel::Body, quality: MeshQuality, segments: u32) -> Result<Mesh> {
+    let turn = |n: u32| std::f64::consts::TAU / f64::from(n);
+    let segments = segments.clamp(*MIN_SEGMENTS.start(), *MIN_SEGMENTS.end());
+    let too_few = 1.0 - (0.5 * turn(segments - 1)).det_cos();
+    let chord = quality.chord(b.size()).min(4.0 * b.size() * too_few).max(crate::MIN_CHORD);
+    // A hair more than the share: a circle of exactly `segments` turns that far at each.
+    let angle = Some(turn(segments) * (1.0 + 1e-9));
+    Ok(b.mesh(&solidcraft_kernel::MeshTolerance { chord, angle })?)
 }
 
 impl GlbOptions {
-    /// Options with no Glass.
+    /// Options with no Glass and no fewest segments.
     pub fn new(quality: MeshQuality, hierarchy: bool) -> GlbOptions {
-        GlbOptions { quality, hierarchy, glass: BTreeMap::new() }
+        GlbOptions { quality, hierarchy, glass: BTreeMap::new(), min_segments: None }
     }
 }
 
@@ -320,11 +343,15 @@ fn run_mesh_job(
 /// Without `opts.hierarchy` every body is written in the world under the root, by its world
 /// name. `name` names the scene.
 pub fn export_glb(doc: &Document, model: &ModelState, world: &ModelState, bodies: &[String], name: &str, opts: &GlbOptions) -> Result<Vec<u8>> {
+    let mesh_at = |b: &solidcraft_kernel::Body, quality| match opts.min_segments {
+        Some(n) => mesh_with_segments(b, quality, n),
+        None => display_mesh_at(b, quality),
+    };
     export_glb_with(doc, model, world, bodies, name, opts, |jobs, quality| {
         if jobs.len() <= 1 {
-            return jobs.iter().map(|job| run_mesh_job(job, quality, display_mesh_at)).collect();
+            return jobs.iter().map(|job| run_mesh_job(job, quality, mesh_at)).collect();
         }
-        solidcraft_kernel::map_on_threads(jobs, crate::EXPORT_THREADS, |job| run_mesh_job(job, quality, display_mesh_at))
+        solidcraft_kernel::map_on_threads(jobs, crate::EXPORT_THREADS, |job| run_mesh_job(job, quality, mesh_at))
             .into_iter()
             .map(|r| r.unwrap_or_else(|| Err(IoError::Invalid("GLB mesh worker failed".into()))))
             .collect()

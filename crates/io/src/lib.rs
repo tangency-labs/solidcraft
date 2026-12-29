@@ -109,6 +109,7 @@ pub use formats::Format;
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
 pub use glb::MAX_GLB_BYTES;
+pub use glb::MIN_SEGMENTS;
 pub use glb::export_glb;
 mod legacy_dir;
 pub mod library;

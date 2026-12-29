@@ -282,6 +282,19 @@ pub(crate) fn curves_alone(value: Option<&Value>, curves: bool, bodies_chosen: b
     }
 }
 
+/// `min_segments` as `file.export` reads it, for a format that takes it or not (`glb`).
+pub(crate) fn min_segments(value: Option<&Value>, glb: bool) -> Result<Option<u32>, String> {
+    let range = solidcraft_io::MIN_SEGMENTS;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) if !glb => Err("`min_segments` is for GLB; the other formats take `quality` or `chord`".into()),
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| range.contains(n)) {
+            Some(n) => Ok(Some(n)),
+            None => Err(format!("`min_segments` must be a whole number from {} to {}, not {v}", range.start(), range.end())),
+        },
+    }
+}
+
 /// The AP242 edition a STEP export declares, by its number.
 #[derive(Clone, Copy, Debug)]
 pub struct StepEditionParam(pub Ap242Edition);
@@ -812,6 +825,14 @@ pub struct ExportParams {
     /// next to the `.urdf` whatever the prefix says.
     #[serde(default)]
     pub place_meshes: Option<bool>,
+    /// GLB only: no full circle, and no face round an axis, gets fewer segments a turn, however
+    /// coarse `chord` or `quality` is; the count is rounded up to the next the mesher makes (12
+    /// gives 16). For a low level of detail, with a coarse `chord`. A face with more than 4096
+    /// segments on its boundary may keep fewer round its small holes, and so may a circle smaller
+    /// than 1/250 of the body beside a very coarse `chord`. Refused for the other formats. Default: none.
+    #[serde(default)]
+    #[schemars(range(min = 3, max = 360))]
+    pub min_segments: Option<u32>,
     /// GLB only: true writes each component occurrence as a node named after it, holding its
     /// part's bodies in the part's frame, so a viewer can move each part on its own; false writes
     /// every body directly under the root in world coordinates, named as the model names it (as
@@ -1135,6 +1156,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             flat_faces: None,
             curved_faces: None,
             hierarchy: None,
+            min_segments: None,
             instance_suffix: None,
             solids: None,
             physics: None,
@@ -1372,6 +1394,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             }
             Some(v) => return Err(refuse(format!("`flat_faces` must be shaped or compact, not {v}"))),
         };
+        out.min_segments = min_segments(m.get("min_segments"), format.takes("min_segments")).map_err(refuse::<D::Error>)?;
         out.hierarchy = match m.get("hierarchy") {
             _ if !format.takes("hierarchy") => None,
             None | Some(Value::Null) => None,
