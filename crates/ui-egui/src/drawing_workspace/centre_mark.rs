@@ -13,32 +13,19 @@ use solidcraft_engine::drawing_scene::{self, SheetObject};
 use solidcraft_engine::geom::paper::ObjectKind;
 use solidcraft_engine::render::VisualStyle;
 use solidcraft_kernel::api::record::Vec2;
-use solidcraft_ui_text::tr_by_id;
 
 use super::close_panel;
 use super::edge_pick::{self, Of, Picked, Shape, Want};
-use crate::dialogs::tool_body::ToolBody;
-use crate::tool_form::Field;
-use crate::{SolveApp, drawing_sheet_page::OnScreen, drawing_tool_panel};
+use crate::{SolveApp, drawing_centre_mark_tool_panel, drawing_sheet_page::OnScreen};
 
 /// The tool's card, as Detail View's (@Nathan-Dane on #25430 and #25431): one line on what a click
 /// does and whether a slot is marked whole (#38838), then Finish (D08), which leaves the tool and
 /// keeps the marks it made. While it aligns marks, the line asks for a straight edge.
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
-    let title = tr!("ui.drawing_panel.center_mark");
-    let (key, command) = ("drawing:centre_mark", "drawing.centre_mark");
-    let answer = if app.drawing_workspace.centre_align.is_some() {
-        drawing_tool_panel::hint(app, ctx, key, command, title, ALIGN_PICK)
-    } else {
-        drawing_tool_panel::placing(app, ctx, key, command, title, None, |app, body| {
-            let step = "ui.drawing_centre_mark_tool.pick";
-            let slots = tr_by_id("ui.drawing_centre_mark_tool.slots");
-            body.fields(vec![
-                Field::hint(step, tr_by_id(step)),
-                Field::toggle("centre_mark_slots", slots, &mut app.drawing_workspace.centre_mark_slots),
-            ]);
-        })
-    };
+    let align = app.drawing_workspace.centre_align.is_some().then_some(ALIGN_PICK);
+    let mut slots = app.drawing_workspace.centre_mark_slots;
+    let answer = drawing_centre_mark_tool_panel::placing(app, ctx, align, &mut slots);
+    app.drawing_workspace.centre_mark_slots = slots;
     if answer.is_some() {
         close_panel(app);
     }
