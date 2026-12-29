@@ -903,6 +903,33 @@ fn a_pipe_lofted_round_a_bend_along_one_rail_keeps_its_size() {
     }
 }
 
+/// Behaviour decision 223: a loft along one rail bends with its sections. Two circles of radius 6, square to
+/// each other at the ends of a quarter bend of radius 40, along the arc on the outside (radius 46) or the inside
+/// (34). Pappus: the pipe between them holds the circle's area times the way of its centre, `36 pi * 20 pi`.
+/// Along the straight line between the circles it was about seven times that with the rail outside.
+#[test]
+fn a_loft_between_two_circles_bends_with_them_along_one_rail() {
+    for rail in [46, 34] {
+        let mut s = crate::session();
+        for (name, x, y) in [("A", 1, 0), ("B", 0, 1)] {
+            run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [40 * x, 40 * y, 0], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 6}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "sketch.create", json!({"name": "Rail", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [rail, 0], "end": [0, rail], "id": "bend"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.loft",
+            json!({"sections": [{"sketch": "A"}, {"sketch": "B"}], "rails": [{"sketch": "Rail", "curves": ["bend"]}], "operation": "new", "body_name": "Pipe"}),
+        );
+        let want = 36.0 * PI * 20.0 * PI;
+        let pipe = measure(&s, "Pipe").volume;
+        assert!((pipe - want).abs() < 0.005 * want, "the rail at {rail}: {pipe} against {want}");
+    }
+}
+
 /// #26060: a pipe of radius 5.229148 that runs 11.146052 straight on and then round a quarter bend
 /// of radius 22.092426 up to its end, lofted along one rail on the outside: a circle at each end of
 /// the run, half way round the bend, and at its end. Pappus: the volume is the circle's area times

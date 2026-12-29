@@ -1723,7 +1723,7 @@ Each entry says:
 - **Now (2026-12-28):** the sheets are stitched across the gap first, then thickened as one, and the corner is filled as on solidcore. Nothing is said. The gap is measured between the sheets' own edges at the corners, up to half the thickness, and nothing further apart is joined. The sheets in the design stay as they are.
 - **Still said:** where that doesn't work, each sheet is thickened on its own and the feature says that the sheets don't touch at that edge and the corner has a notch. So it is where the two sheets face opposite ways: solidcore leaves that corner open too, without a word.
 - **In the app since the merge of main 97225bb2a3:** until then the Thicken feature handed the whole body to scx, past this step; only the kernel's own tests came through it.
-- **Until:** scx thickens a closed sheet, which it can't yet, whatever the gaps. So where the sheets close all round (six walls of a box), the corners keep their notches and the feature says so.
+- **Sheets that close all round** (the six walls of a box): since scx f2c71fb370 (PF11421) these are thickened as one too, and the corners are filled. Before, they kept their notches and the feature said so.
 - **Decided:** this port, 2026-12-27; the stitch 2026-12-28.
 - **Tests:** kernel `thicken_across_an_open_corner_says_that_it_left_a_notch`.
 
@@ -1861,6 +1861,20 @@ these ends only, where Run on was refused.
 - **Why:** scx searches them all the same way and gives the same bound for each.
 - **Decided:** this port, 2026-12-28.
 - **Tests:** kernel `a_losing_search_that_stopped_short_leaves_the_least_distance_unproved`.
+
+### 221. A Thread or a Shaft Spline that would leave a fillet resting on an edge behind is refused (#42589, scx PF11200)
+- **The case:** a modelled Thread sets the shaft's face to its own size first, and so does a Shaft Spline. A fillet at the shaft's foot that is wider than the collar's ledge rests on the collar's rim and did not follow: 13601.222 mm³ for a shaft drawn at 9.7, and another volume for each size it was drawn at, with nothing said.
+- **Now:** scx refuses to move a face beside such a round, on turned parts too, for every feature that moves faces. The feature names the round and says to make this edit first, then the round. Offset Face, Press Pull, Transform Face and Replace Face still say it in their own words where the design's names show that a fillet made the round.
+- **Existing designs:** a body saved with the round left behind opens as it was saved, with a message, and Undo shows the feature refused.
+- **Tests:** engine `thread_beside_foot_round`, kernel `an_offset_that_a_round_cannot_follow_names_its_face`.
+
+### 223. A loft along one rail bends with its sections (D191, scx PF10908 and PF11321)
+- **SolidCraft on solidcore:** between two sections that lean to each other the loft's middle runs along the straight line between them. A quarter pipe from two circles along one rail on its outside came out about seven times too large.
+- **Now:** the middle runs along the arc that turns as the sections do, so that loft is the pipe, within 0.5 %. Two equal parallel sections keep their size between them.
+- **Existing designs:** the same holds for saved lofts. One that comes out differently opens as saved, with the message that it came out differently, and Undo shows the rebuilt one.
+- **Known:** where a section only just leans, the volume steps by up to about 12 % from the parallel case (PF11445).
+- **Decided:** Brett (dashboard D191).
+- **Tests:** engine `a_loft_between_two_circles_bends_with_them_along_one_rail`.
 
 ### 224. A shell grown outward stops at the old face where a smooth round face is opened (D195, #42475)
 - **SolidCraft on solidcore:** the opened round face grows with the walls beside it, and the hollow is cut through it. A block with a rounded end (36 + 10.8 x 21.6 x 12 mm), 2 mm outward with that end open, is 7486.5666 mm³.

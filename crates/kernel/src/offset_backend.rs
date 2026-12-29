@@ -178,6 +178,10 @@ fn blend_words(b: Option<&Body>, face: FaceId, why: &OffsetUnsupported) -> (Stri
             ),
             face,
         ),
+        // (a round that rests on an edge beside a face that moves, scx PF11200, or one a bar or a slot cuts)
+        OffsetUnsupported::Blend { why: BlendWhy::Unread, .. } => {
+            (format!("{} is a round that can't follow this change: make this edit first, then the round", face_named(b, face)), face)
+        }
         why => (why.to_string(), face),
     }
 }

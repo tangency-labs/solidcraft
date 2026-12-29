@@ -2401,6 +2401,7 @@ mod scx_offset_ops {
             (W::StopsAt { at }, "a round stops square at face 5, a round of another radius"),
             (W::Chain, "face 2 meets other rounds in a way that can't be made again"),
             (W::WhichEdge, "face 2 meets other rounds in one point"),
+            (W::Unread, "face 2 is a round that can't follow this change"),
         ] {
             let e = scx_offset::OffsetError::Unsupported(scx_offset::OffsetUnsupported::Blend { face, why });
             let said = crate::offset_backend::refused_on(Some(&b), "shell", Some(2.0), e).to_string();
