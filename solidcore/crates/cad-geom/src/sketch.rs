@@ -647,6 +647,25 @@ pub fn along(v: Vec2, d: Vec2) -> f64 {
     crate::vec_geom::Vec2Geom::dot(v, d)
 }
 
+/// The sine of the angle at which a line along the unit direction `d` through `p` meets the segment
+/// `length` long from `origin` along the unit direction `dir`, whichever way either runs. `None`
+/// where `p` is farther than `tol` from the segment, or where the sine is `tol` or less.
+pub fn sine_onto_segment(
+    p: Vec2,
+    d: Vec2,
+    origin: Vec2,
+    dir: Vec2,
+    length: f64,
+    tol: f64,
+) -> Option<f64> {
+    use crate::vec_geom::Vec2Geom;
+    let sine = Vec2Geom::cross(dir, d).abs();
+    let reach = Vec2Geom::dot(p - origin, dir);
+    let on =
+        Vec2Geom::cross(dir, p - origin).abs() <= tol && reach >= -tol && reach <= length + tol;
+    (on && sine > tol).then_some(sine)
+}
+
 /// The end of the segment from `a` to `b` that `p` lies clearly past along the segment, or `None`
 /// when `p` lies beside it: between the perpendiculars through its ends, and a tenth of its length
 /// past them, so it takes a clear pull past an end to leave. A dimension's text placed beside a
@@ -2302,6 +2321,28 @@ mod tests {
         );
         assert_eq!(width_across(v(0.0, 0.0), v(10.0, 0.0), v(3.0, 4.0)), 4.0);
         assert_eq!(width_across(v(1.0, 2.0), v(1.0, 6.0), v(4.0, 2.0)), -3.0);
+    }
+
+    /// A segment 10 long along +x from (1, 2): a square line and a slanted one that meet it, at its
+    /// ends too, then lines that miss it, past either end or beside it, and one along it.
+    #[test]
+    fn a_line_meets_a_segment_at_its_angle() {
+        let on = |p: Vec2, d: Vec2| {
+            sine_onto_segment(p, d, Vec2::new(1.0, 2.0), Vec2::new(1.0, 0.0), 10.0, 1e-6)
+        };
+        let up = Vec2::new(0.0, 1.0);
+        for x in [1.0, 5.0, 11.0] {
+            assert_eq!(on(Vec2::new(x, 2.0), up), Some(1.0));
+            assert_eq!(on(Vec2::new(x, 2.0), Vec2::new(0.8, -0.6)), Some(0.6));
+        }
+        for p in [
+            Vec2::new(0.9, 2.0),
+            Vec2::new(11.1, 2.0),
+            Vec2::new(5.0, 2.1),
+        ] {
+            assert_eq!(on(p, up), None);
+        }
+        assert_eq!(on(Vec2::new(5.0, 2.0), Vec2::new(1.0, 0.0)), None);
     }
 
     /// A line along +x copies 2 to its left at y = 2 and 2 to its right at y = -2; a copy cut
