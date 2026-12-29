@@ -478,6 +478,47 @@ fn renaming_to_thickness_is_refused_where_a_rule_would_read_its_own() {
     assert_eq!((s.doc.sheet.rules[0].thickness.as_str(), s.doc.sheet.rules[0].k_factor.as_str()), ("Thickness", "Factor"));
 }
 
+/// #28295: a key parameter's slider keeps the range it is given, in the unit it was given in,
+/// through a save, a rename and a change of the design's unit; it goes with the parameter.
+#[test]
+fn a_key_parameters_slider_keeps_its_range() {
+    let mut s = Session::default();
+    block(&mut s);
+    let slider = |s: &mut Session| row(&run(s, "parameters.list", json!({})), "len")["slider"].clone();
+    assert!(slider(&mut s).is_null(), "none until it is set");
+    let r = run(&mut s, "parameters.favorite", json!({"name": "len", "slider": {"min": 10, "max": 60, "step": 0.5}}));
+    let range = json!({"min": 10.0, "max": 60.0, "step": 0.5, "unit": "mm"});
+    assert_eq!((&r["favorite"], &r["slider"]), (&json!(true), &range), "{r}");
+    // It bounds the slider only.
+    run(&mut s, "parameters.change", json!({"name": "len", "expression": "80 mm"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.rename", json!({"name": "len", "new_name": "length"}));
+    assert_eq!(s.doc.slider_ranges.keys().collect::<Vec<_>>(), ["length"]);
+    run(&mut s, "parameters.rename", json!({"name": "length", "new_name": "len"}));
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(slider(&mut opened), range);
+    for (wrong, why) in [
+        (json!({}), "needs"),
+        (json!({"min": 5, "max": 5}), "less than"),
+        (json!({"min": 0, "max": 5, "step": 6}), "`step`"),
+        (json!({"step": 0}), "more than 0"),
+        (json!({"min": 0, "unit": "deg"}), "is not a unit"),
+        (json!({"smallest": 0}), "`slider`"),
+    ] {
+        let said = err(&mut s, "parameters.favorite", json!({"name": "len", "slider": wrong}));
+        assert!(said.contains(why), "{wrong}: {said}");
+        assert_eq!(slider(&mut s), range, "a refused range changes nothing");
+    }
+    run(&mut s, "parameters.add", json!({"name": "label", "expression": "A", "unit": "text"}));
+    err(&mut s, "parameters.favorite", json!({"name": "label", "slider": {"min": 0}}));
+    run(&mut s, "parameters.favorite", json!({"name": "len", "slider": null}));
+    assert!(slider(&mut s).is_null() && s.doc.favorites.contains("len"), "off again, still a key parameter");
+    run(&mut s, "parameters.add", json!({"name": "spare", "expression": "2 in"}));
+    run(&mut s, "parameters.favorite", json!({"name": "spare", "slider": {"max": 4, "unit": "in"}}));
+    run(&mut s, "parameters.delete", json!({"name": "spare"}));
+    assert!(s.doc.slider_ranges.is_empty());
+}
+
 #[test]
 fn favorites_comments_and_completion() {
     let mut s = Session::default();

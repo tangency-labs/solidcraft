@@ -236,6 +236,9 @@ pub struct ParamRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<&'static str>,
     pub favorite: bool,
+    /// What the slider it has as a key parameter covers, when that is set (#28295).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slider: Option<crate::slider_range::SliderRange>,
     /// Names this one's expression uses, and names whose expressions use this one.
     pub uses: Vec<String>,
     pub used_by: Vec<String>,
@@ -1036,6 +1039,7 @@ impl Document {
                 feature: None,
                 input: None,
                 favorite: self.favorites.contains(&p.name),
+                slider: self.slider_ranges.get(&p.name).cloned(),
                 uses: refs.get(&p.name).cloned().unwrap_or_default(),
                 used_by: used_by(&p.name),
                 text: None,
@@ -1056,6 +1060,7 @@ impl Document {
                 feature: Some(d.feature_name),
                 input: Some("Driven Dimension"),
                 favorite: self.favorites.contains(&d.name),
+                slider: None,
                 uses: Vec::new(),
                 used_by: used_by(&d.name),
                 text: None,
@@ -1080,6 +1085,7 @@ impl Document {
                     feature: Some(f.name.clone()),
                     input: Some(label),
                     favorite: self.favorites.contains(name),
+                    slider: self.slider_ranges.get(name).cloned(),
                     uses: refs.get(name).cloned().unwrap_or_default(),
                     used_by: used_by(name),
                     text: None,
@@ -1118,6 +1124,7 @@ impl Document {
                 feature: None,
                 input: None,
                 favorite: self.favorites.contains(&p.name),
+                slider: None,
                 uses: text_refs.get(&p.name).cloned().unwrap_or_default(),
                 used_by: readers,
                 text: Some(text),
@@ -2704,7 +2711,7 @@ impl Document {
         }
         self.params.retain(|p| p.name != name);
         self.user_parameter_groups.members.remove(name);
-        self.favorites.remove(name);
+        self.forget_key_marks(name);
         Ok(())
     }
 
@@ -2975,6 +2982,8 @@ impl Document {
             }
         }
         next.favorites = std::mem::take(&mut next.favorites).into_iter().map(|key| lookup(&key).map_or(key, str::to_owned)).collect();
+        next.slider_ranges =
+            std::mem::take(&mut next.slider_ranges).into_iter().map(|(key, range)| (lookup(&key).map_or(key, str::to_owned), range)).collect();
         for c in &mut next.configs.columns {
             if let crate::config::Column::Param(key) = c
                 && let Some(to) = lookup(key)
@@ -3741,6 +3750,7 @@ pub(crate) mod param_rows_tests {
                 feature: None,
                 input: None,
                 favorite: doc.favorites.contains(&p.name),
+                slider: None,
                 uses: refs.get(&p.name).cloned().unwrap_or_default(),
                 used_by: used_by(&p.name),
                 text: None,
@@ -3764,6 +3774,7 @@ pub(crate) mod param_rows_tests {
                     feature: Some(f.name.clone()),
                     input: Some(label),
                     favorite: doc.favorites.contains(name),
+                    slider: None,
                     uses: refs.get(name).cloned().unwrap_or_default(),
                     used_by: used_by(name),
                     text: None,
@@ -3797,6 +3808,7 @@ pub(crate) mod param_rows_tests {
                 feature: None,
                 input: None,
                 favorite: doc.favorites.contains(&p.name),
+                slider: None,
                 uses: Vec::new(),
                 used_by: readers.iter().filter_map(|id| doc.feature(*id)).map(|f| format!("Feature:{}", f.name)).collect(),
                 text: Some(p.text.clone()),

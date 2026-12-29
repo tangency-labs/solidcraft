@@ -669,7 +669,8 @@ script_fields! {
     Document,
     handled: [
         name, format, format_pending, units, certify_geometry, metadata, params, text_params, user_parameter_groups,
-        features, marker, components, occurrences, assembly, sheet, plastic, parts, links, configs, favorites, param_comments,
+        features, marker, components, occurrences, assembly, sheet, plastic, parts, links, configs, favorites, slider_ranges,
+        param_comments,
         materials, user_materials, body_components, body_offsets,
     ],
     reported: [
@@ -1498,6 +1499,9 @@ fn timeline_steps(
         doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).chain(doc.text_params.iter().map(|p| p.name.as_str())).collect();
     for name in doc.favorites.iter().filter(|n| !users.contains(n.as_str())) {
         out.push(step("parameters.favorite", json!({"name": name, "favorite": true})));
+    }
+    for (name, range) in &doc.slider_ranges {
+        out.push(step("parameters.favorite", json!({"name": name, "favorite": doc.favorites.contains(name), "slider": range})));
     }
 
     // Materials and plastic rules of bodies, once the bodies exist. The

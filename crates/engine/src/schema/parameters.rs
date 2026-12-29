@@ -15,6 +15,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use solidcraft_doc::expr::Kind;
+use solidcraft_doc::slider_range::SliderRange;
 use solidcraft_doc::{ParamRow, ParamUser};
 
 use super::check::{located, whole};
@@ -185,6 +186,40 @@ pub struct ParamFavoriteParams {
     /// Whether it's a favourite. Default: true.
     #[serde(default)]
     pub favorite: Option<bool>,
+    /// What its slider in the Parameters window covers; `null` takes the range off. Default: as it is.
+    #[serde(default, deserialize_with = "given")]
+    #[schemars(with = "Option<SliderRangeParams>")]
+    pub slider: Option<Option<SliderRangeParams>>,
+}
+
+/// A key parameter's slider: any of its smallest value, its largest value and its step. It bounds
+/// the slider only: a typed value or a script may go past it.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SliderRangeParams {
+    /// The smallest value; without it, twice the value below zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    /// The largest value; without it, twice the value above zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    /// The slider stops at every such step only. More than 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    /// The unit of the three numbers. Default: the parameter's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+impl From<SliderRange> for SliderRangeParams {
+    fn from(r: SliderRange) -> Self {
+        SliderRangeParams { min: r.min, max: r.max, step: r.step, unit: Some(r.unit) }
+    }
+}
+
+/// A key that is there, `null` too, apart from one that is not.
+fn given<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
 /// Move a user parameter just before or after another, in the order the user parameters are
@@ -318,6 +353,9 @@ pub struct ParamFavorited {
     pub name: String,
     /// Whether it's now a favourite.
     pub favorite: bool,
+    /// What its slider covers, when that is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slider: Option<SliderRangeParams>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -783,6 +821,9 @@ pub struct ParameterRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
     pub favorite: bool,
+    /// What its slider covers, when that is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slider: Option<SliderRangeParams>,
     /// The names its expression uses.
     pub uses: Vec<String>,
     /// The names whose expressions use it.
@@ -810,6 +851,7 @@ impl From<ParamRow> for ParameterRow {
             feature: r.feature,
             input: r.input.map(str::to_string),
             favorite: r.favorite,
+            slider: r.slider.map(Into::into),
             uses: r.uses,
             used_by: r.used_by,
             text: r.text,

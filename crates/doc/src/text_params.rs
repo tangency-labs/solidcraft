@@ -572,7 +572,7 @@ impl Document {
         }
         self.text_params.retain(|p| p.name != name);
         self.user_parameter_groups.remove_member(name);
-        self.favorites.remove(name);
+        self.forget_key_marks(name);
         Ok(())
     }
 }

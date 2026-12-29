@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
+use solidcraft_doc::slider_range::SliderRange;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, keep_point_order, keep_sides_at_zero, solve_with};
 
@@ -19,7 +20,7 @@ use crate::schema::parameters::{
     ParamGraphParams, ParamGraphResult, ParamGroupAssign, ParamGroupAssigned, ParamGroupCreate, ParamGroupDelete, ParamGroupDeleted,
     ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
     ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterGroup,
-    ParameterRow, ParameterUser, SwitchedFeature, WarnedFeature,
+    ParameterRow, ParameterUser, SliderRangeParams, SwitchedFeature, WarnedFeature,
 };
 use crate::schema::sketch_modify::LostWithCopy;
 use crate::schema::{TypedContract, output_schema_for};
@@ -94,7 +95,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("star")
         .contract(&FAVORITE_CONTRACT)
         .output(output_schema_for::<ParamFavorited>)
-        .params("name, favorite?: bool (default true)"),
+        .params("name, favorite?: bool (default true), slider?: {min?, max?, step?, unit? (default the parameter's own)} | null: what its slider in the Parameters window covers; a typed value may go past it"),
     CommandSpec::new("parameters.move", "Move Parameter", crate::checked!("parameters.move", move_param))
         .icon("reorder")
         .contract(&MOVE_CONTRACT)
@@ -1002,8 +1003,19 @@ fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.favorite";
     let name = param_name(cmd, p)?.to_string();
     let favorite = bool_(p, "favorite").unwrap_or(true);
+    if let Some(given) = p.get("slider") {
+        let range: Option<SliderRangeParams> =
+            serde_json::from_value(given.clone()).map_err(|e| bad(cmd, format!("`slider` must be {{min, max, step, unit}} or null: {e}")))?;
+        let own = s.doc.param_rows().into_iter().find(|r| r.name == name).map(|r| r.unit).unwrap_or_default();
+        let range = range.map(|r| SliderRange { min: r.min, max: r.max, step: r.step, unit: r.unit.unwrap_or_else(|| own.clone()) });
+        if let Some(range) = range.as_ref().filter(|range| range.in_unit(&own).is_none()) {
+            return Err(bad(cmd, format!("`{}` is not a unit for the slider of `{name}`, which is in `{own}`", range.unit)));
+        }
+        s.doc_mut().set_slider_range(&name, range)?;
+    }
     s.doc_mut().set_favorite(&name, favorite)?;
-    reply(cmd, ParamFavorited { name, favorite, param_warnings: Vec::new() })
+    let slider = s.doc.slider_ranges.get(&name).cloned().map(Into::into);
+    reply(cmd, ParamFavorited { name, favorite, slider, param_warnings: Vec::new() })
 }
 
 fn move_param(s: &mut Session, p: &Value) -> Result<Value> {

@@ -292,6 +292,7 @@ fn prune_params(doc: &mut Document) {
         .collect();
     doc.user_parameter_groups.retain_members(&names);
     doc.favorites.retain(|n| names.contains(n));
+    doc.slider_ranges.retain(|n, _| names.contains(n));
     doc.param_comments.retain(|n, _| names.contains(n));
 }
 

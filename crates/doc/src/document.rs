@@ -8938,6 +8938,9 @@ pub struct Document {
     /// Favourite parameters (by name).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub favorites: std::collections::BTreeSet<String>,
+    /// What the sliders of key parameters cover, by parameter name (#28295).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub slider_ranges: std::collections::BTreeMap<String, crate::slider_range::SliderRange>,
     /// Reference images on planes (Insert Canvas).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub canvases: Vec<crate::canvas::Canvas>,
@@ -9751,6 +9754,7 @@ impl Document {
             appearances: Default::default(),
             identification: Default::default(),
             favorites: Default::default(),
+            slider_ranges: Default::default(),
             canvases: Vec::new(),
             point_clouds: Vec::new(),
             param_comments: Default::default(),
@@ -10242,6 +10246,7 @@ impl Document {
             linked_bodies_left_out,
             configs,
             favorites,
+            slider_ranges,
             canvases,
             point_clouds,
             param_comments,
@@ -10339,6 +10344,7 @@ impl Document {
             && *linked_bodies_left_out == other.linked_bodies_left_out
             && *configs == other.configs
             && *favorites == other.favorites
+            && *slider_ranges == other.slider_ranges
             && *canvases == other.canvases
             && *point_clouds == other.point_clouds
             && *param_comments == other.param_comments
@@ -11761,7 +11767,7 @@ impl Document {
     /// and their places among the favourites.
     pub fn prune_model_params(&mut self) {
         let used = self.referenced_names();
-        let favorites = &mut self.favorites;
+        let (favorites, slider_ranges) = (&mut self.favorites, &mut self.slider_ranges);
         self.params.retain(|p| {
             #[cfg(test)]
             if p.model {
@@ -11770,6 +11776,7 @@ impl Document {
             let keep = !p.model || used.contains(&p.name);
             if !keep {
                 favorites.remove(&p.name);
+                slider_ranges.remove(&p.name);
             }
             keep
         });
@@ -11781,7 +11788,7 @@ impl Document {
         let gone: Vec<&String> = inputs.iter().filter(|name| !self.name_taken(name)).collect();
         for name in gone {
             self.param_comments.remove(name);
-            self.favorites.remove(name);
+            self.forget_key_marks(name);
         }
     }
 

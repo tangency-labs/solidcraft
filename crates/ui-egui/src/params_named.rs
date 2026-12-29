@@ -2,6 +2,8 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+use solidcraft_engine::doc::slider_range::SliderRange;
+
 pub(super) const USED: usize = 7;
 pub(super) const MEASURES: usize = 8;
 
@@ -33,6 +35,8 @@ pub(super) struct State {
     prefix: String,
     /// Original key expressions while the compact editor is open.
     pub compact: Option<BTreeMap<String, String>>,
+    /// The key parameter whose slider's range is open, and what its boxes hold (#28295).
+    range_open: Option<(String, [String; 3])>,
     toast: Option<(u64, String)>,
 }
 
@@ -536,6 +540,11 @@ pub(super) fn reconcile_renamed_drafts(app: &SolveApp, d: &mut ParamsDialog, pai
     rekey_map(&mut d.applied, &mapping);
     if let Some(originals) = &mut d.redesign.compact {
         rekey_map(originals, &mapping);
+    }
+    if let Some((name, _)) = &mut d.redesign.range_open
+        && let Some(to) = mapping.get(name.as_str())
+    {
+        *name = (*to).to_owned();
     }
     for (old, new) in pairs {
         if d.adding {
@@ -1284,6 +1293,78 @@ pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog
     }
 }
 
+/// The range set for `r`'s slider, in the unit its row shows.
+fn slider_range(app: &SolveApp, r: &Row) -> Option<SliderRange> {
+    app.session.doc.slider_ranges.get(&r.name)?.in_unit(&r.unit)
+}
+
+/// The ends of the slider of a parameter that is at `value`. An end its range leaves out is twice
+/// the value away from zero, as for a slider without a range, and always past the other end.
+pub(super) fn slider_ends(value: f64, range: Option<&SliderRange>) -> (f64, f64) {
+    let extent = value.abs().max(1.0) * 2.0;
+    let Some(range) = range else { return (-extent, extent) };
+    // The slider counts its steps from its low end, so that end is on a step too.
+    let whole = |v: f64| range.step.map_or(v, |step| (v / step).ceil() * step);
+    match (range.min, range.max) {
+        (Some(min), Some(max)) => (min, max),
+        (Some(min), None) => (min, if extent > min { extent } else { min + whole(extent) }),
+        (None, Some(max)) => (if -extent < max { -whole(extent) } else { max - whole(extent) }, max),
+        (None, None) => (-whole(extent), whole(extent)),
+    }
+}
+
+/// What the three range boxes hold for `range`: its smallest value, its largest and its step.
+fn range_texts(range: Option<&SliderRange>) -> [String; 3] {
+    let text = |v: Option<f64>| v.map(|v| ((v * 1e9).round() / 1e9).to_string()).unwrap_or_default();
+    range.map_or_else(Default::default, |range| [text(range.min), text(range.max), text(range.step)])
+}
+
+/// Opens and closes the boxes for the range of `r`'s slider.
+fn range_button(app: &SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, r: &Row) {
+    let open = d.redesign.range_open.as_ref().is_some_and(|(name, _)| *name == r.name);
+    let button = ui_kit::compact_button(ui, "…", tr!("parameters.slider_range"), true, open);
+    crate::scenario::publish_target(&format!("params:key:range:{}", r.name), button.rect);
+    if button.clicked() {
+        d.redesign.range_open = (!open).then(|| (r.name.clone(), range_texts(slider_range(app, r).as_ref())));
+    }
+}
+
+/// The boxes for the smallest value, the largest and the step of `r`'s slider, while they are open.
+/// Leaving a box, or Enter, sets them; three empty boxes take the range off.
+fn range_fields(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, r: &Row) {
+    let Some((name, mut texts)) = d.redesign.range_open.take() else { return };
+    if name != r.name {
+        d.redesign.range_open = Some((name, texts));
+        return;
+    }
+    let mut commit = false;
+    for (text, label) in texts.iter_mut().zip(["Minimum", "Maximum", "Step"]) {
+        ui_kit::row(ui, solidcraft_ui_text::tr_label(label), |ui| {
+            let id = ui.make_persistent_id(("slider_range", label));
+            let response = ui_kit::cell_editor(ui, id, text, tr!("parameters.slider_no_limit"), false);
+            crate::scenario::publish_target(&format!("params:key:range:{label}:{}", r.name), response.rect);
+            commit |= response.lost_focus() || enter_for(ui, response.has_focus());
+        });
+    }
+    let saved = slider_range(app, r);
+    if commit && texts != range_texts(saved.as_ref()) {
+        let number = |text: &String| {
+            let text = text.trim().strip_suffix(&r.unit).unwrap_or(text.trim()).trim();
+            if text.is_empty() { Ok(None) } else { text.parse::<f64>().map(Some) }
+        };
+        let [min, max, step] = &texts;
+        d.error = match (number(min), number(max), number(step)) {
+            (Ok(min), Ok(max), Ok(step)) => {
+                let set = [min, max, step].iter().any(Option::is_some);
+                let slider = if set { json!({"min": min, "max": max, "step": step, "unit": r.unit}) } else { json!(null) };
+                app.run("parameters.favorite", json!({"name": r.name, "favorite": r.favorite, "slider": slider})).err()
+            }
+            _ => Some(tr!("parameters.slider_range_numbers").to_owned()),
+        };
+    }
+    d.redesign.range_open = Some((name, texts));
+}
+
 /// The explicitly permitted compact-window fallback. Uses the same held/live edit path.
 fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row]) {
     let Some(originals) = d.redesign.compact.take() else { return };
@@ -1291,7 +1372,17 @@ fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[R
         ui.push_id(("key_field", &r.name), |ui| {
             let changed = !r.read_only && originals.get(&r.name).is_some_and(|original| d.editing.get(&r.name).unwrap_or(&r.expression) != original);
             let label = if changed { tr!("parameters.redesign.changed_key", name = &r.name) } else { r.name.clone() };
-            ui_kit::text(ui, &label, ui_kit::Text::MonoCell);
+            let has_slider = !r.read_only && r.text.is_none();
+            // The name takes the width it is given, so the button at the right end goes first.
+            let line = egui::vec2(ui.available_width(), solidcraft_theme::Tokens::get().form_close_size);
+            ui.allocate_ui_with_layout(line, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if has_slider {
+                    range_button(app, ui, d, r);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui_kit::text(ui, &label, ui_kit::Text::MonoCell);
+                });
+            });
             ui_kit::text(ui, &r.comment, ui_kit::Text::Hint("key_comment"));
             if r.read_only {
                 let shown = show_value(r);
@@ -1309,17 +1400,28 @@ fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[R
             let numeric_text = expression.trim().strip_suffix(&r.unit).unwrap_or(expression.trim()).trim();
             let mut numeric = numeric_text.parse::<f64>().ok().filter(|v| v.is_finite());
             if let Some(value) = numeric.as_mut() {
-                let extent = value.abs().max(1.0) * 2.0;
-                if extent.is_finite() {
-                    let response = ui_kit::slider(
-                        ui,
-                        value,
-                        -extent..=extent,
-                        ui_kit::Slider { format: |v| format!("{v:.3}"), show_value: false, ..Default::default() },
-                    );
+                let range = slider_range(app, r);
+                // A slider with a range of its own keeps its ends while it is dragged (#28295).
+                let held = ui.make_persistent_id("slider_held");
+                if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+                    ui.data_mut(|m| m.insert_temp(held, *value));
+                }
+                let from = if range.is_some() { ui.data(|m| m.get_temp(held)).unwrap_or(*value) } else { *value };
+                let (low, high) = slider_ends(from, range.as_ref());
+                if low.is_finite() && high.is_finite() {
+                    let step = range.as_ref().and_then(|range| range.step);
+                    let options = ui_kit::Slider { format: |v| format!("{v:.3}"), show_value: false, step, ..Default::default() };
+                    let response = if range.is_some() {
+                        // A value typed past the range stays until the slider is moved.
+                        ui_kit::slider_preserving(ui, value, low..=high, options)
+                    } else {
+                        ui_kit::slider(ui, value, low..=high, options)
+                    };
                     crate::scenario::publish_target(&format!("params:key:slider:{}", r.name), response.rect);
                     if response.changed() {
-                        expression = value.to_string();
+                        // Without the digits a sum of steps leaves behind (0.30000000000000004).
+                        let shown = if step.is_some() { (*value * 1e9).round() / 1e9 } else { *value };
+                        expression = shown.to_string();
                     }
                     commit |= response.drag_stopped() || response.clicked() || (response.changed() && !ui.input(|i| i.pointer.any_down()));
                 }
@@ -1329,6 +1431,9 @@ fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[R
             }
             if commit {
                 edit_cell(app, ui.ctx(), d, r, "fav", EXPRESSION, expression);
+            }
+            if has_slider {
+                range_fields(app, ui, d, r);
             }
         });
     }

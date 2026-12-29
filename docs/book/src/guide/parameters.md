@@ -228,6 +228,21 @@ to clear an appearance override. Custom looks retain their colour and opacity ac
 activation, undo and save/reopen. See
 [configuration commands and examples](https://github.com/tangency-labs/solidcraft/blob/main/docs/configurations.md).
 
+## Limiting a key parameter's slider
+
+Under **Key parameters · fields and sliders** in the Parameters window, the **…** beside a
+parameter's name opens three boxes for its slider: **Minimum**, **Maximum** and **Step**. With 2, 12
+and 2.5 the slider goes from 2 to 12 and stops at 2, 4.5, 7, 9.5 and 12. Any of the three can stay
+empty. Without a minimum or a maximum, that end is twice the value away from zero, as it was when
+you took hold of the slider.
+
+The range is saved in the design and bounds the slider only: you can still type a value past it.
+Scripts set it with `parameters.favorite`:
+
+```json
+{"command": "parameters.favorite", "params": {"name": "Gap", "slider": {"min": 2, "max": 12, "step": 2.5}}}
+```
+
 ## Using what a driven dimension measures
 
 A driven (reference) dimension only shows what the sketch measures. Give it a name

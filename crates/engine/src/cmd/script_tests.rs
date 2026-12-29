@@ -609,10 +609,12 @@ fn text_parameters_replay() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "config.configure", json!({"params": ["Label"]}));
     run(&mut s, "config.row", json!({"name": "A", "values": {"param:Label": "TAG-2"}}));
+    run(&mut s, "parameters.favorite", json!({"name": "w", "favorite": false, "slider": {"min": 1, "max": 90}}));
     let r = run(&mut s, "timeline.export_script", json!({}));
     assert_eq!(r["omitted"], json!([]), "{r}");
     let mut t = replay(&r["script"]);
     assert_eq!(t.doc.text_params, s.doc.text_params);
+    assert_eq!((t.doc.slider_ranges.len(), &t.doc.slider_ranges), (1, &s.doc.slider_ranges));
     assert_eq!(t.doc.favorites, s.doc.favorites);
     assert_eq!(t.doc.features, s.doc.features);
     assert_eq!(t.doc.configs.columns, s.doc.configs.columns);

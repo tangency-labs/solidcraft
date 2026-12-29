@@ -570,6 +570,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         linked_bodies_left_out,
         configs,
         favorites,
+        slider_ranges,
         canvases,
         point_clouds,
         param_comments,

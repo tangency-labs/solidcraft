@@ -1371,6 +1371,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         linked_bodies_left_out: _,
         configs,
         favorites,
+        slider_ranges,
         canvases,
         param_comments,
         text_params,
@@ -1461,6 +1462,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *links == b.links
         && *configs == b.configs
         && *favorites == b.favorites
+        && *slider_ranges == b.slider_ranges
         && *canvases == b.canvases
         && *param_comments == b.param_comments
         && *text_params == b.text_params
