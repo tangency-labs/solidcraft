@@ -1476,7 +1476,7 @@ fn bend_zone_follows_a_weighted_curve_to_its_own_top() {
     let zones: Vec<[f64; 4]> = serde_json::from_value(flat["bend_zones"].clone()).unwrap();
     assert_eq!(zones.len(), 1);
     let r = 1.0 / 5f64.sqrt();
-    let left = (0.6 * (1.0 + r) + 1.8 * (1.0 - r) + 0.5 * (1.0 - r).powi(3)) / 1.6;
+    let left = (0.6 * (1.0 + r) + 1.8 * (1.0 - r) + 0.5 * (1.0 - r) * (1.0 - r) * (1.0 - r)) / 1.6;
     for (got, want) in zones[0].into_iter().zip([left, 4.0 - left, -24.0 / 7.0, -3.0]) {
         assert!((got - want).abs() < 1e-7, "{got} vs {want}: {zones:?}");
     }
