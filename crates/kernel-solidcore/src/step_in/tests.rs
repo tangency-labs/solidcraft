@@ -4282,6 +4282,52 @@ fn hand_written_part_in_inches_with_colour() {
     assert_eq!(imp.tree[0].name, "Widget");
 }
 
+/// #33773: a cube of 1 file unit whose unit is the inch, its conversion factor written as a
+/// complex instance in the alphabetical record order ISO 10303-21 gives, an empty
+/// `LENGTH_MEASURE_WITH_UNIT()` before the `MEASURE_WITH_UNIT` that holds 25.4 mm. It comes in as
+/// the same cube as with the factor written as a simple instance: 25.4 mm on a side, 25.4³ =
+/// 16387.064 mm³. It once came in as a 1 mm cube, the inch read as 1 mm, with no warning.
+#[test]
+fn an_inch_written_as_a_complex_instance_reads_as_an_inch() {
+    let old = StepReadMode { complex_unit_factors: false, ..Default::default() };
+    let cube = |factor: &str, mode: StepReadMode| {
+        let mut t = String::from(HEAD);
+        t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+        t += &cube_entities();
+        t += &context(
+            20,
+            &format!(
+                "(CONVERSION_BASED_UNIT('INCH',#30)LENGTH_UNIT()NAMED_UNIT(*));\n#30={factor};\n#31=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))"
+            ),
+        );
+        t += &product(50, "Widget");
+        t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#62);\n#62=SHAPE_REPRESENTATION('',(),#20);\n#63=SHAPE_REPRESENTATION_RELATIONSHIP('','',#62,#60);\n";
+        t += TAIL;
+        let imp = step_import_selection_shared_mode(&t, None, mode).unwrap();
+        assert!(imp.warnings.is_empty(), "{factor}: {:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1, "{factor}");
+        measure(&imp.bodies[0].body).unwrap()
+    };
+    let inch = 25.4f64;
+    for factor in [
+        "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31)",
+        "(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31))",
+        "(LMWU()MSWTUN(LENGTH_MEASURE(25.4),#31))",
+        "(length_measure_with_unit()measure_with_unit(length_measure(25.4),#31))",
+    ] {
+        let m = cube(factor, StepReadMode::default());
+        assert_eq!(m.faces, 6, "{factor}");
+        assert!(rel(m.volume, inch.det_powi(3)) < 1e-9, "{factor}: volume {}", m.volume);
+        assert!(rel(m.area, 6.0 * inch * inch) < 1e-9, "{factor}: area {}", m.area);
+        assert!(m.bbox.max.dist(Vec3::new(inch, inch, inch)) < 1e-9, "{factor}: {:?}", m.bbox);
+        // An import of a design saved before #33773 keeps the size it had, in the same session: the
+        // inch it could not read was 1 mm.
+        let side = if factor.starts_with('(') { 1.0 } else { inch };
+        let kept = cube(factor, old);
+        assert!(rel(kept.volume, side.det_powi(3)) < 1e-9, "{factor}: kept volume {}", kept.volume);
+    }
+}
+
 /// A part whose length unit the file leaves out, or writes so it cannot be sized, is read as it
 /// always was (a millimetre, or the metre of an unknown prefix); the import's warnings now say so,
 /// with the size it read. A unit that can be read says nothing.
@@ -4820,7 +4866,7 @@ fn a_mesh_two_parts_share_is_left_out_of_each_for_itself() {
             let used: Vec<_> = imp.representations.iter().filter(|s| s.used).map(|s| (s.part.as_str(), s.tessellated)).collect();
             assert_eq!(used[0], ("Block", false));
             assert!(used[1..].iter().all(|s| *s == ("Cover", true)) && used.len() == warned + 1, "{used:?}");
-            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+            assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
         }
     }
 }
@@ -4859,7 +4905,7 @@ fn the_next_shape_of_a_mapped_part_comes_in_where_it_is_mapped() {
                 let m = measure(&b.body).unwrap();
                 assert!(rel(m.volume, 1000.0) < 1e-9 && m.bbox.min.dist(Vec3::new(50.0, 0.0, 0.0)) < 1e-6, "{:?}", m.bbox);
             }
-            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+            assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
         }
     }
 }
@@ -4876,7 +4922,7 @@ fn a_mapping_brings_no_other_main_shape_with_it() {
     for workers in [1, 8] {
         let imp = step_import_with_workers(&text, workers).unwrap();
         assert_eq!(root_items(&imp), [("Block", &[106, 101][..]), ("Holder", &[101])], "{:?}", imp.warnings);
-        assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
     }
     // Nor does it come in there when the shape mapped gives no body. That place gets the mesh where
     // no main shape gives one.
@@ -4915,12 +4961,12 @@ fn a_shape_left_out_brings_no_mapped_part_with_it() {
             assert!(rel(imp.bodies.iter().map(|b| measure(&b.body).unwrap().volume).sum(), 1000.0 * items.len() as f64) < 1e-9);
             let holder: Vec<_> = imp.representations.iter().filter(|s| s.part == "Holder").map(|s| (s.name.as_str(), s.used)).collect();
             assert_eq!(holder, [("", true), ("exploded", false)]);
-            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+            assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
         }
         // A design from before the reader knew alternatives keeps what it has.
         for text in [&text, &text.replace(LOD_1, "").replace(LOD_1_IS_ALTERNATIVE, "")] {
             let then = step_import(&text.replace("NAME_ATTRIBUTE('alternative", "NAME_ATTRIBUTE('other")).unwrap();
-            let kept = step_import_of_design(text, None, None, true, &then.tree).unwrap();
+            let kept = step_import_of_design(text, None, None, StepReadMode::default(), &then.tree).unwrap();
             assert_eq!(root_items(&kept), root_items(&then), "{:?}", kept.warnings);
         }
     }
@@ -4933,7 +4979,7 @@ fn a_shape_left_out_brings_no_mapped_part_with_it() {
     {
         let imp = step_import(&text).unwrap();
         assert_eq!(root_items(&imp), items, "{:?}", imp.warnings);
-        assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
     }
     // It comes in with the block where the holder's main shape gives no body.
     let imp = step_import(&text("#980=MANIFOLD_SOLID_BREP('Own',#982);\n#982=CLOSED_SHELL('',());\n", "(#980)")).unwrap();
@@ -4953,7 +4999,7 @@ fn one_shape_stands_in_for_a_part_within_a_part() {
             assert_eq!(root_items(&imp), [("Holder", &[item][..])], "{:?}", imp.warnings);
             let used: Vec<_> = imp.representations.iter().filter(|s| s.used && s.tessellated).map(|s| s.part.as_str()).collect();
             assert_eq!(used, [if holder { "Holder" } else { "Block" }]);
-            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+            assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
         }
     }
 }
@@ -4968,7 +5014,7 @@ fn a_mesh_mapped_for_itself_is_listed_as_used() {
     assert_eq!(root_items(&now), [("Block", &[101][..]), ("Holder", &[770])]);
     assert_eq!(listed(&now), [("", false, true), ("LOD_1", true, true)]);
     assert_eq!(then.tree[0].items.len(), 2);
-    let kept = step_import_of_design(&file(LOD_1_IS_ALTERNATIVE), None, None, true, &then.tree).unwrap();
+    let kept = step_import_of_design(&file(LOD_1_IS_ALTERNATIVE), None, None, StepReadMode::default(), &then.tree).unwrap();
     assert_eq!(kept.tree, then.tree);
     // A link between the two shapes makes a mapping of either one of the block: it comes in once.
     let linked = LOD_1_IS_ALTERNATIVE.to_string() + "#986=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#760);\n";
@@ -4990,7 +5036,7 @@ fn alternative_shapes_do_not_renumber_the_bodies() {
         assert_eq!(step_import(&now).unwrap().bodies.len(), 1);
         for (index, body) in before.bodies.iter().enumerate() {
             for saved in [&[][..], &before.tree] {
-                let one = step_import_of_design(&now, None, Some(index), true, saved).unwrap();
+                let one = step_import_of_design(&now, None, Some(index), StepReadMode::default(), saved).unwrap();
                 assert_eq!((one.bodies.len(), one.bodies[0].source_item, &one.bodies[0].path), (1, body.source_item, &body.path), "{index}");
                 assert_eq!(one.tree, step_import_selection_shared(&then, Some(index)).unwrap().tree);
                 assert_eq!(one.representations.iter().filter(|s| s.used).count(), 1);
@@ -4998,7 +5044,7 @@ fn alternative_shapes_do_not_renumber_the_bodies() {
         }
         let past = step_import_selection_shared(&now, Some(count)).unwrap_err().to_string();
         assert!(past.contains(&format!("the file has {count} body slots")), "{past}");
-        assert_eq!(step_import_of_design(&now, None, None, true, &before.tree).unwrap().tree, before.tree);
+        assert_eq!(step_import_of_design(&now, None, None, StepReadMode::default(), &before.tree).unwrap().tree, before.tree);
     }
 }
 
@@ -5018,7 +5064,7 @@ fn a_shape_a_design_does_not_hold_stays_out_of_it() {
         let then = step_import(&then).unwrap();
         assert_eq!(root_items(&then), items);
         for workers in [1, 8] {
-            let kept = step_import_of_design(&now, Some(workers), None, true, &then.tree).unwrap();
+            let kept = step_import_of_design(&now, Some(workers), None, StepReadMode::default(), &then.tree).unwrap();
             assert_eq!(root_items(&kept), items, "{:?}", kept.warnings);
             assert_eq!(kept.representations.iter().map(|s| s.used).collect::<Vec<_>>(), [true, true, false]);
         }
@@ -5039,7 +5085,7 @@ fn a_design_saved_with_every_shape_as_a_body_keeps_them() {
     assert_eq!((now.bodies.len(), then.bodies.len()), (1, 2));
     let mut unnamed = then.tree.clone();
     unnamed[0].items.clear();
-    let read = |saved: &[StepNode], index| step_import_of_design(&text, None, index, true, saved).unwrap();
+    let read = |saved: &[StepNode], index| step_import_of_design(&text, None, index, StepReadMode::default(), saved).unwrap();
     for saved in [&then.tree, &unnamed, &Vec::new()] {
         let kept = read(saved, None);
         assert_eq!(kept.tree, then.tree);
@@ -15840,7 +15886,8 @@ fn a_loose_part_reads_the_same_with_certify_geometry_off() {
     let text = include_str!("../../tests/fixtures/loose_step_part.step");
     let read = |rigor, closed_surface_models| {
         forget_recent_step_imports();
-        with_rigor(rigor, || step_import_selection_shared_mode(text, None, closed_surface_models)).unwrap()
+        let mode = StepReadMode { closed_surface_models, ..Default::default() };
+        with_rigor(rigor, || step_import_selection_shared_mode(text, None, mode)).unwrap()
     };
     let want = read(Rigor::Certified, true);
     let [part] = want.bodies.as_slice() else { panic!("{:?}", want.warnings) };

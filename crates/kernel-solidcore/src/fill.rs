@@ -37,7 +37,10 @@ use solidcore_nurbs::loop_bulge::{past_patches, past_sheet, turning_joints};
 use solidcore_nurbs::loop_dome::{dome_loop, dome_loop_again, opens_inward};
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
+mod path;
 mod rechart;
+
+pub use path::patch_path;
 
 /// Rebuild one singular subdivision chart on its original exact rim. This is
 /// deliberately separate from exact generic NURBS sheet construction.

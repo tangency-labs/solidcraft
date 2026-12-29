@@ -219,7 +219,7 @@ fn place_axis(app: &mut SolveApp, draft: &mut Draft, view: u64, pick: Picked) {
     let new = check_new(app, view, runs).and_then(|()| overshoot_mm(&app.session.doc, &draft.overshoot));
     let placed = new.and_then(|overshoot_mm| {
         let line = json!({"view": ids::encode(view), "a": pick.centre_of(a), "b": pick.centre_of(b), "overshoot_mm": overshoot_mm});
-        app.run(AXIS, line)
+        app.run(AXIS, line).map_err(|error| super::refusal(AXIS, &error))
     });
     match placed {
         Ok(_) => draft.refused = None,
@@ -287,7 +287,10 @@ fn place(
         }
         Step::Between([a, b]) => (BETWEEN, json!({"view": view, "a": a.edge(), "b": b.edge(), "overshoot_mm": overshoot_mm})),
     }));
-    let replies = app.run_as_one_with_replies(&steps)?;
+    // A refusal names the tool that refused, or one that doesn't say by what it was making, or
+    // else by what it was taking off.
+    let tool = steps.get(made_from).or(steps.first()).map_or(BETWEEN, |(command, _)| *command);
+    let replies = app.run_as_one_with_replies(&steps).map_err(|error| super::refusal(tool, &error))?;
     Ok((replies.iter().skip(made_from).flat_map(removes_of).collect(), overshoot_mm))
 }
 
@@ -519,7 +522,7 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
                 draft.picks = None;
             }
         }
-        Err(why) => app.set_status(why, true),
+        Err(why) => super::say_refused(app, removes.first().map_or(REMOVE_CIRCLE, |(command, _)| *command), &why),
     }
     true
 }

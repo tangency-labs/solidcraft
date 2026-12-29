@@ -148,7 +148,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     if ticked != hardware
         && let Err(error) = app.run("drawing.table.edit", json!({"table": ids::encode(id), "set": {"list": {"press_in_hardware": ticked}}}))
     {
-        app.set_status(error, true);
+        super::say_refused(app, "drawing.table.edit", &error);
     }
     // Renumber runs the command the list's own menu runs, with the same table: its own undo step, outside
     // Cancel, Apply and OK. A refusal goes to the status line, as for any command run.
@@ -166,7 +166,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
                 && let Err(error) = app.run("drawing.table.edit", json!({"table": ids::encode(id), "set": set}))
             {
                 // The card stays open with what was typed, and the status says why.
-                app.set_status(error, true);
+                super::say_refused(app, "drawing.table.edit", &error);
             } else if action == ui_kit::Action::Ok {
                 close_panel(app);
             }

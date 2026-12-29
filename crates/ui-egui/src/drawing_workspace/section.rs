@@ -237,7 +237,7 @@ pub(crate) fn recut(app: &mut SolveApp, view: u64, line: Result<CuttingLine, Doc
     match line {
         Ok(line) => {
             if let Err(error) = app.run("drawing.view.edit", line_edit(view, &line)) {
-                app.set_status(error, true);
+                super::say_refused(app, "drawing.view.edit", &error);
             }
         }
         Err(why) => app.set_status(crate::friendly_error("drawing.view.edit", &why.to_string()), true),
@@ -421,7 +421,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                     // A refused line is drawn again, for the same view: sent as it is, it would
                     // only be refused again. The status names the tool, as the command's own does.
                     Err(error) => {
-                        app.set_status(crate::friendly_error("drawing.view.section", &error), true);
+                        super::say_refused(app, "drawing.view.section", &error);
                         draft = Draft { sheet: draft.sheet, parent: draft.parent, shape: draft.shape, ..Draft::default() };
                     }
                 }
