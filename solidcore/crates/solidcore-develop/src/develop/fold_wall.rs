@@ -119,6 +119,13 @@ const SNAP: f64 = 1e-3;
 const ROOM: f64 = 1e-5;
 /// Places tried on each knot span for the point nearest the anchor.
 const PLACES: u32 = 24;
+/// How near two distances are to be one, and how near a place is brought, as shares of the lengths.
+const AS_NEAR: f64 = 1e-9;
+/// How far beside an end of the wall a point may lie and still be on it, as a share of its length:
+/// the gap an imported corner has.
+const BESIDE: f64 = 1e-5;
+/// Nearer to the wall's centre of bend than this share of its radius, a Newton step isn't one.
+const FLAT_OUT: f64 = 1e-3;
 /// An angle is at most this times the chord of it, up to half a turn.
 const ARC: f64 = 1.6;
 
@@ -163,6 +170,18 @@ pub(super) struct Node {
     bend: f64,
     /// How far the ruling has turned in the flat from the anchor's.
     lean: f64,
+}
+
+/// A place on the wall near a point.
+#[derive(Clone, Copy)]
+struct Near {
+    far: f64,
+    /// Where it is from [`Wall::about`], and by span and parameters.
+    at: Vec3,
+    span: usize,
+    uv: [f64; 2],
+    /// How far the point lies beside the end of the wall this place is on.
+    beside: f64,
 }
 
 /// A step kept on the wall.
@@ -383,7 +402,8 @@ impl Wall {
     ///
     /// # Errors
     /// `NotSpline`, `NotFinite`, `CurvatureNotZero` and `Crease` of the certificate; `NoRulings`
-    /// where no parameter runs along straight lines; `AtApex` where they meet at the anchor.
+    /// where no parameter runs along straight lines; `AtApex` where they meet at the anchor, and those
+    /// of [`Wall::nearest`].
     pub(super) fn new(k: &Kernel, surface: &Surface, near: Vec3) -> Result<(Wall, Foot)> {
         let not_spline = || fail(DevelopFailure::NotSpline);
         let [u, v] = counts(surface).ok_or_else(not_spline)?;
@@ -438,7 +458,7 @@ impl Wall {
                 lean: 0.0,
             },
         };
-        let (span, uv) = wall.nearest(near).ok_or_else(not_spline)?;
+        let (span, uv) = wall.nearest(near)?;
         let at_apex = || fail(DevelopFailure::AtApex);
         let here = wall.at(span, uv).ok_or_else(at_apex)?;
         let slack = wall.fold_at(span, uv).ok_or_else(at_apex)?;
@@ -458,9 +478,17 @@ impl Wall {
     }
 
     /// The wall's point nearest `near`: its place, normal and ruling.
-    pub(super) fn foot(&self, near: Vec3) -> Option<Foot> {
+    pub(super) fn foot(&self, near: Vec3) -> Result<Foot> {
         let (span, uv) = self.nearest(near)?;
-        self.at(span, uv).as_ref().map(Foot::of)
+        let here = self.at(span, uv);
+        here.as_ref()
+            .map(Foot::of)
+            .ok_or_else(|| fail(DevelopFailure::AtApex))
+    }
+
+    /// Whether the wall runs on into itself, so that its angle u counts turns.
+    pub(super) fn closes(&self) -> bool {
+        self.round
     }
 
     fn partials(&self, span: Span, u: Ivl, v: Ivl, order: usize) -> Option<Partials<Ivl>> {
@@ -483,22 +511,32 @@ impl Wall {
         self.local(*self.spans.get(span)?, iv(u), iv(v))
     }
 
-    /// The place on the wall nearest `p`: the nearest of [`PLACES`] rulings of each span, brought
-    /// nearer by Gauss and Newton's steps from each that is nearer than its neighbours.
-    fn nearest(&self, p: Vec3) -> Option<(usize, [f64; 2])> {
+    /// The place on the wall nearest `p`, the wall as long along its rulings as need be: the nearest of
+    /// [`PLACES`] rulings of each span, brought nearer by Newton's steps ([`Wall::refined`]) from each
+    /// that is nearer than its neighbours.
+    ///
+    /// # Errors
+    /// Of the nearest start, where its steps find no place; `NoUnitDirection` where two places are as
+    /// near; `OffSurface` where the nearest is an end of the wall and `p` lies beside it.
+    fn nearest(&self, p: Vec3) -> Result<(usize, [f64; 2])> {
+        let unread = || fail(DevelopFailure::NotSpline);
         let net = self.flat.nurbs();
-        let ends = [*net.v.first()?, *net.v.last()?];
+        let ends = net.v.first().zip(net.v.last());
+        let ends = ends.map(|(a, b)| [*a, *b]).ok_or_else(unread)?;
         let mut tried: Vec<(f64, usize, [f64; 2])> = Vec::new();
+        let mut wide: f64 = 0.0;
         for (i, span) in self.spans.iter().enumerate() {
             for j in 0..=PLACES {
                 let s = f64::from(j) / f64::from(PLACES);
                 let u = span.u[0] + (span.u[1] - span.u[0]) * s;
                 let on = |v: f64| {
-                    let pd = self.partials(*span, iv(u), iv(v), 0)?;
-                    Some(self.about + mid(pd.at(0, 0)))
+                    let pd = self.partials(*span, iv(u), iv(v), 0);
+                    let pd = pd.ok_or_else(unread)?;
+                    Ok::<_, SolidError>(self.about + mid(pd.at(0, 0)))
                 };
                 let [a, b] = [on(ends[0])?, on(ends[1])?];
                 let ab = b - a;
+                wide = wide.max(ab.length());
                 let share = ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
                 let share = if share.is_finite() { share } else { 0.0 };
                 let v = ends[0] + (ends[1] - ends[0]) * share;
@@ -513,40 +551,100 @@ impl Wall {
             let mut sides = around(*i).into_iter().flatten();
             sides.all(|other| one.0 <= other.0)
         });
-        let refined = starts.filter_map(|(_, &(_, span, uv))| self.refined(p, span, uv, ends));
-        let best = refined.min_by(|a, b| a.0.total_cmp(&b.0))?;
-        Some((best.1, best.2))
+        let mut found: Vec<Near> = Vec::new();
+        let mut lost: Option<(f64, DevelopFailure)> = None;
+        for (_, &(far, span, uv)) in starts {
+            match self.refined(p, span, uv, wide) {
+                Ok(near) => found.push(near),
+                Err(why) if lost.is_none_or(|(least, _)| far < least) => lost = Some((far, why)),
+                Err(_) => {}
+            }
+        }
+        let best = found.iter().min_by(|a, b| a.far.total_cmp(&b.far));
+        let best = match (best, lost) {
+            (Some(best), Some((far, why))) if far < best.far => return Err(fail(why)),
+            (Some(best), _) => *best,
+            (None, lost) => {
+                let why = lost.map_or(DevelopFailure::NoUnitDirection, |(_, why)| why);
+                return Err(fail(why));
+            }
+        };
+        let level = (1.0 + AS_NEAR) * best.far + AS_NEAR * wide;
+        let twice = |one: &Near| one.far <= level && (one.at - best.at).length() > BESIDE * wide;
+        if found.iter().any(twice) {
+            return Err(fail(DevelopFailure::NoUnitDirection));
+        }
+        if best.beside > BESIDE * wide {
+            return Err(fail(DevelopFailure::OffSurface { t: [0.0; 2] }));
+        }
+        Ok((best.span, best.uv))
     }
 
-    /// Gauss and Newton's steps from a place to the one nearest `p` about it, kept on the wall.
+    /// Newton's steps from a place to the one nearest `p` about it, on the rulings of the wall. What is left
+    /// of the way to `p` along the tangent plane is brought to nothing: along the ruling at once, as that
+    /// is straight, and across it with the wall's bend `k` there, by `1/(1 − d k)` with `d` how far `p`
+    /// is off the plane.
     fn refined(
         &self,
         p: Vec3,
         mut span: usize,
         mut uv: [f64; 2],
-        ends: [f64; 2],
-    ) -> Option<(f64, usize, [f64; 2])> {
-        let (first, last) = (self.spans.first()?.u[0], self.spans.last()?.u[1]);
-        let mut best: Option<(f64, usize, [f64; 2])> = None;
+        wide: f64,
+    ) -> std::result::Result<Near, DevelopFailure> {
+        let lost = DevelopFailure::NoUnitDirection;
+        let ends = self.spans.first().zip(self.spans.last());
+        let (first, last) = ends.map(|(a, b)| (a.u[0], b.u[1])).ok_or(lost)?;
+        let start = self.at(span, uv).ok_or(DevelopFailure::AtApex)?;
+        let faced = mid(start.n);
+        let mut best: Option<(f64, Near)> = None;
         for _ in 0..SEEKS {
-            let Some(here) = self.at(span, uv) else {
-                break;
+            // Where the rulings meet there is no wall, and past that it looks the other way.
+            let here = self
+                .at(span, uv)
+                .filter(|here| mid(here.n).dot(faced) > 0.0);
+            let here = here.ok_or(DevelopFailure::AtApex)?;
+            let on = mid(here.p);
+            let (normal, ruling) = (mid(here.n), mid(here.ruling()));
+            let across = ruling.cross(normal);
+            let to = p - self.about - on;
+            let [off, along, aside] = [normal, ruling, across].map(|d| to.dot(d));
+            let rates = |w: Vec3| here.dual.map(|s| w.dot(mid(s)));
+            let grows = rates(across)[0] * aside;
+            // Beside an end of the wall, what is left across it stays.
+            let held = (uv[0] <= first && grows < 0.0) || (uv[0] >= last && grows > 0.0);
+            let left = along.abs() + if held { 0.0 } else { aside.abs() };
+            let near = Near {
+                far: to.length(),
+                at: on,
+                span,
+                uv,
+                beside: if held { aside.abs() } else { 0.0 },
             };
-            let to = p - self.about - mid(here.p);
-            let far = to.length();
-            if best.is_some_and(|(least, ..)| !(far < least)) {
+            if best.is_some_and(|(least, _)| !(left < least)) {
                 break;
             }
-            best = Some((far, span, uv));
-            let [du, dv] = here.dual.map(|s| to.dot(mid(s)));
-            uv = [
-                (uv[0] + du).clamp(first, last),
-                (uv[1] + dv).clamp(ends[0], ends[1]),
-            ];
+            best = Some((left, near));
+            let bend = here.form(rates(across).map(iv)).mid();
+            let room = 1.0 - off * bend;
+            let step = if held {
+                0.0
+            } else if room > FLAT_OUT {
+                aside / room
+            } else {
+                aside
+            };
+            let [du, dv] = rates(across * step + ruling * along);
+            uv = [(uv[0] + du).clamp(first, last), uv[1] + dv];
             let holding = |s: &Span| s.u[0] <= uv[0] && uv[0] <= s.u[1];
-            span = self.spans.iter().position(holding)?;
+            span = self.spans.iter().position(holding).ok_or(lost)?;
         }
-        best
+        let (left, near) = best.ok_or(lost)?;
+        let there = left <= AS_NEAR * (wide + near.far);
+        if there {
+            Ok(near)
+        } else {
+            Err(lost)
+        }
     }
 
     /// The span past an end of the span `i` (`up`: its upper), what to add to a parameter there, and to

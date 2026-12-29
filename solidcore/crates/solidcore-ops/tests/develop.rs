@@ -14,7 +14,7 @@ use solidcore_ops::datum::face_foot_and_normal;
 use solidcore_ops::develop::{chart_jacobian, chart_param, chart_point, flatten_curves};
 use solidcore_ops::develop::{flatten, flatten_faces, DevelopRefusal, Flat, FlatEdge, Placement};
 use solidcore_ops::develop::{fold, fold_point, fold_sew, Development};
-use solidcore_ops::develop::{smooth_pieces, wrap_curves};
+use solidcore_ops::develop::{ruling_at, smooth_pieces, wrap_curves};
 use solidcore_ops::develop::{tangent_cylinder, tangent_plane, AxisSide};
 use solidcore_ops::label::form_turns;
 use solidcore_ops::prism::region_area;
@@ -919,7 +919,8 @@ fn wrapped_on_20(
         },
         radius: 20.0,
     };
-    wrap_curves(&surface, &place, curves, false, 1e-6)
+    let made = wrap_curves(&surface, &place, &[(curves.to_vec(), false)], 1e-6);
+    made.map(|mut chains| chains.remove(0))
 }
 
 fn flat_line(a: [f64; 2], b: [f64; 2]) -> (Curve, [f64; 2]) {
@@ -957,7 +958,8 @@ fn a_wrapped_line_is_the_kernels_helix() {
     ];
     let made = wrapped_on_20(&lines, 1.0).unwrap();
     assert!(made.bound <= 1e-6);
-    assert!((made.u[1] - made.u[0] - 2.5 * PI).abs() < 1e-12);
+    let [from, to] = made.u.unwrap();
+    assert!((to - from - 2.5 * PI).abs() < 1e-12);
     let [(curve, span), (ruling, up)] = &made.curves[..] else {
         panic!("{made:?}");
     };
@@ -1002,12 +1004,78 @@ fn a_wrap_reads_from_the_faces_side_and_refuses_by_name() {
     };
     let [good] = line;
     let e = wrapped_on_20(&[good, (raised, [0.0, 1.0])], 1.0).unwrap_err();
-    assert_eq!(e.curve, Some(1));
+    assert_eq!(e.curve, Some([0, 1]));
     assert!(matches!(
         *e.why,
         Error::Develop(DevelopRefusal {
             face: None,
             why: DevelopFailure::OffFlat { .. }
+        })
+    ));
+}
+
+/// The wall of the parabola `y = x² / 40` from x = -40 to `to`, 30 high.
+fn parabola_wall(to: f64) -> Surface {
+    let up = |x: f64, y: f64| vec![[x, y, 0.0], [x, y, 30.0]];
+    Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![
+            up(-40.0, 40.0),
+            up((to - 40.0) / 2.0, -to),
+            up(to, to * to / 40.0),
+        ],
+    }
+}
+
+/// Two chains on one spline wall, the flat's origin at the vertex: a line across lies on the parabola
+/// with its length for the arc's, and no angle is given for a wall that ends.
+#[test]
+fn chains_wrap_onto_a_spline_wall() {
+    let place = cad_geom::flat_place::FlatPlace {
+        at: [0.0, 0.0, 10.0],
+        outward: ([0.0, 0.0, 10.0], [0.0, -1.0, 0.0]),
+        up: [0.0, 0.0, 1.0],
+        from: [0.0, 0.0],
+        angle: 0.0,
+        flip: false,
+    };
+    // The parabola's arc from its vertex to x = 20.
+    let arc = 10.0 * (2.0_f64.sqrt() + 1.0_f64.asinh());
+    let chains = [
+        (vec![flat_line([0.0, 0.0], [arc, 5.0])], false),
+        (vec![flat_line([0.0, 0.0], [0.0, 7.0])], false),
+    ];
+    let wall = parabola_wall(40.0);
+    let made = wrap_curves(&wall, &place, &chains, 1e-6).unwrap();
+    assert_eq!(made.len(), 2);
+    for (chain, end) in made.iter().zip([[20.0, 10.0, 15.0], [0.0, 0.0, 17.0]]) {
+        assert!(chain.bound <= 1e-6 && chain.u.is_none());
+        let (last, span) = chain.curves.last().unwrap();
+        assert!(apart(at_share(last, *span, 1.0), end) < 1e-6);
+    }
+    let line = ruling_at(&wall, [20.0, 10.0, 50.0]).unwrap();
+    assert!(apart(line.on, [20.0, 10.0, 50.0]) < 1e-9);
+    assert!((line.along[2].abs() - 1.0).abs() < 1e-12);
+
+    // The second chain's second curve runs past the end of a shorter wall.
+    let long = [
+        chains[1].clone(),
+        (
+            vec![
+                flat_line([0.0, 0.0], [5.0, 0.0]),
+                flat_line([5.0, 0.0], [40.0, 0.0]),
+            ],
+            false,
+        ),
+    ];
+    let e = wrap_curves(&parabola_wall(20.0), &place, &long, 1e-6).unwrap_err();
+    assert_eq!(e.curve, Some([1, 1]));
+    assert!(matches!(
+        *e.why,
+        Error::Develop(DevelopRefusal {
+            why: DevelopFailure::OffSurface { .. },
+            ..
         })
     ));
 }

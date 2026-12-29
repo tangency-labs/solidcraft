@@ -112,7 +112,7 @@ fn turned(
     let at = Vec3::from_array(at);
     let side = (at, Vec3::from_array(out));
     let k = Kernel::default();
-    FlatAnchor::on_wall(&k, surface, at, side, SLANT, Vec2::ZERO, angle, flip)
+    FlatAnchor::on_wall(&k, surface, at, side, SLANT, (Vec2::ZERO, angle), flip)
 }
 
 /// Seen from the parabola's outer side (below it), x runs right.
@@ -179,7 +179,7 @@ fn a_jump_of_curvature_at_a_knot_line_is_counted() {
     let from = Vec2::new(-10.0, 0.0);
     let side = (aside, Vec3::new(0.0, -1.0, 0.0));
     let k = Kernel::default();
-    let other = FlatAnchor::on_wall(&k, &wall, aside, side, SLANT, from, 0.0, false);
+    let other = FlatAnchor::on_wall(&k, &wall, aside, side, SLANT, (from, 0.0), false);
     anchors.push(other.unwrap());
     let lines = [
         ([-10.0, 5.0], [20.0, 12.0]),
@@ -230,7 +230,7 @@ fn round_walls_as_splines_agree_with_their_closed_forms() {
                 let one =
                     FlatAnchor::new(exact, at, (at, out), UP, Vec2::ZERO, angle, flip).unwrap();
                 let two =
-                    FlatAnchor::on_wall(&k, spline, at, (at, out), UP, Vec2::ZERO, angle, flip)
+                    FlatAnchor::on_wall(&k, spline, at, (at, out), UP, (Vec2::ZERO, angle), flip)
                         .unwrap();
                 close(two.at(), at.to_array(), 1e-12);
                 for (curve, span) in &curves {
@@ -431,7 +431,7 @@ fn a_tangent_developable_keeps_lengths() {
     let at = foot.at + Vec3::new(1.5, 1.5, 1.0);
     let side = (at, foot.normal);
     let anchor =
-        FlatAnchor::on_wall(&k, &wall, at, side, foot.ruling, Vec2::ZERO, 0.4, false).unwrap();
+        FlatAnchor::on_wall(&k, &wall, at, side, foot.ruling, (Vec2::ZERO, 0.4), false).unwrap();
     let arc = circle([0.02, 0.01], 0.05);
     let made = folded(&anchor, &arc, [0.0, TAU], TARGET).unwrap();
     let [p, q] = ends(&made);
@@ -447,7 +447,7 @@ fn up_is_the_callers() {
     let on = |up: [f64; 3]| {
         let side = (Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0));
         let up = Vec3::from_array(up);
-        FlatAnchor::on_wall(&k, &wall, Vec3::ZERO, side, up, Vec2::ZERO, 0.0, false)
+        FlatAnchor::on_wall(&k, &wall, Vec3::ZERO, side, up, (Vec2::ZERO, 0.0), false)
     };
     let l = line([0.0, 0.0], [arc(20.0), 10.0]);
     let up = folded(&on([1.0, 0.0, 0.5]).unwrap(), &l, [0.0, 1.0], TARGET).unwrap();
@@ -459,6 +459,44 @@ fn up_is_the_callers() {
         why.develop_failure(),
         Some(&DevelopFailure::NoUnitDirection)
     );
+}
+
+/// The nearest point of the parabola's wall and its ruling: off the wall square to it, above its top, and
+/// on its inner side. As near two places, or beside an end, a point has none.
+#[test]
+fn the_ruling_nearest_a_point() {
+    let k = Kernel::default();
+    let wall = parabola(&[-40.0, 0.0, 20.0]);
+    let at = |p: [f64; 3]| ruling_at(&k, &wall, Vec3::from_array(p));
+    for (p, foot) in [
+        ([12.0, 3.6, 25.0], [12.0, 3.6, 25.0]),
+        // The wall's normal at x = 12 runs along (-0.6, 1).
+        ([9.0, 8.6, 55.0], [12.0, 3.6, 55.0]),
+        ([15.0, -1.4, -8.0], [12.0, 3.6, -8.0]),
+        // Half way to the centre of its bend.
+        ([0.0, 10.0, 5.0], [0.0, 0.0, 5.0]),
+        ([20.0, 10.0, 0.0], [20.0, 10.0, 0.0]),
+    ] {
+        let (on, along) = at(p).unwrap();
+        close(on, foot, 1e-7);
+        close(along * along.z.signum(), [0.0, 0.0, 1.0], 1e-12);
+    }
+    let why = |p: [f64; 3]| *at(p).unwrap_err().develop_failure().unwrap();
+    assert_eq!(why([0.0, 30.0, 5.0]), DevelopFailure::NoUnitDirection);
+    let beside = why([21.0, 11.0, 5.0]);
+    assert!(
+        matches!(beside, DevelopFailure::OffSurface { .. }),
+        "{beside:?}"
+    );
+}
+
+/// Only a wall that runs on into itself counts turns.
+#[test]
+fn a_closed_wall_goes_round() {
+    let round = oval_wall([30.0, 20.0], [0.0, 25.0]);
+    assert!(anchored(&round, [30.0, 0.0, 10.0], [1.0, 0.0, 0.0]).goes_round());
+    assert!(!at_vertex(&parabola(&[-40.0, 40.0])).goes_round());
+    assert!(on_cylinder().goes_round());
 }
 
 /// The time of 100 curves on a closed wall of four spans, printed.

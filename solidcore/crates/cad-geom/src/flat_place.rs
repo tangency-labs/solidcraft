@@ -183,6 +183,31 @@ impl EdgeGives {
     }
 }
 
+/// A straight line in space: one of those a spline face that unrolls is made of, or an edge along it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StraightLine {
+    /// A point of it.
+    pub on: [f64; 3],
+    /// Its unit direction.
+    pub along: [f64; 3],
+}
+
+impl StraightLine {
+    /// The line's point nearest `p`: the one level with it along the line.
+    #[must_use]
+    pub fn nearest(&self, p: [f64; 3]) -> [f64; 3] {
+        let far = distance_along(p, self.on, self.along);
+        add(self.on, scaled(self.along, far))
+    }
+
+    /// Whether `other` is this line, either way along: parallel to it, and within `tol` of it.
+    #[must_use]
+    pub fn same(&self, other: &StraightLine, tol: f64) -> bool {
+        let beside = sub(self.nearest(other.on), other.on);
+        length(cross(self.along, other.along)) <= ALONG && length(beside) <= tol
+    }
+}
+
 /// How far along the axis `point` is from the surface's origin.
 #[must_use]
 pub fn height_of(surface: &RoundSurface, point: [f64; 3]) -> f64 {
@@ -283,6 +308,16 @@ mod tests {
         }
         assert_eq!(jumps, 1);
         assert_eq!(tilted(90.0).way(Z, SideBy::Front, false), None);
+    }
+
+    #[test]
+    fn a_line_is_the_same_whichever_way_it_runs() {
+        let on = |on, along| StraightLine { on, along };
+        let line = on([3.0, 4.0, 5.0], Z);
+        close(line.nearest([30.0, 0.0, 50.0]), [3.0, 4.0, 50.0]);
+        assert!(line.same(&on([3.0, 4.0, 90.0], DOWN), 1e-6));
+        assert!(!line.same(&on([3.0, 4.1, 5.0], Z), 1e-6));
+        assert!(!line.same(&on([3.0, 4.0, 5.0], X), 1e-6));
     }
 
     #[test]

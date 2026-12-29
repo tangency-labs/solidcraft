@@ -380,15 +380,15 @@ impl FlatAnchor {
     /// # Errors
     /// `NotFinite`; `NotSpline`, `CurvatureNotZero` and `Crease` where the wall isn't proved to unroll;
     /// `NoRulings` where its straight lines can't be read; `NoUnitDirection` for an outward
-    /// direction along the surface or an `up` square to the ruling; `AtApex` where the rulings meet.
+    /// direction along the surface, an `up` square to the ruling, or a point `near` with no one nearest place;
+    /// `AtApex` where the rulings meet; `OffSurface` for a point beside an end of the wall.
     pub fn on_wall(
         k: &Kernel,
         surface: &Surface,
         near: Point3,
         (on, normal): (Point3, Vec3),
         up: Vec3,
-        from: Point2,
-        angle: f64,
+        (from, angle): (Point2, f64),
         flip: bool,
     ) -> Result<FlatAnchor> {
         let numbers = [from.x, from.y, angle];
@@ -397,8 +397,7 @@ impl FlatAnchor {
             return Err(fail(DevelopFailure::NotFinite));
         }
         let (wall, foot) = Wall::new(k, surface, near)?;
-        let at_apex = || fail(DevelopFailure::AtApex);
-        let side = wall.foot(on).ok_or_else(at_apex)?;
+        let side = wall.foot(on)?;
         // The normal with the ruling up and the way u grows to the right looks at the reader.
         let (right, up) = sided(foot.ruling, side.normal, (normal, up), flip)?;
         let (sin, cos) = det::sin_cos(angle);
@@ -417,6 +416,16 @@ impl FlatAnchor {
     #[must_use]
     pub fn at(&self) -> Point3 {
         self.at
+    }
+
+    /// Whether the surface runs round into itself, so that the angle u of its curves counts turns.
+    /// An open wall's u is only its place between its two ends.
+    #[must_use]
+    pub fn goes_round(&self) -> bool {
+        match &self.round {
+            Round::Cylinder { .. } | Round::Cone { .. } => true,
+            Round::Wall(wall) => wall.closes(),
+        }
     }
 
     /// The flat point `p` and rate `d` (their z is 0) in the surface's flat.
@@ -559,6 +568,21 @@ impl FlatAnchor {
         }
         Ok(tip)
     }
+}
+
+/// The point of a B-spline `surface` that unrolls nearest `near`, and the unit direction of the
+/// straight line through it, as [`FlatAnchor::on_wall`] finds them. The surface goes on along its
+/// straight lines past its ends.
+///
+/// # Errors
+/// As [`FlatAnchor::on_wall`].
+pub fn ruling_at(k: &Kernel, surface: &Surface, near: Point3) -> Result<(Point3, Vec3)> {
+    if !near.is_finite() {
+        return Err(fail(DevelopFailure::NotFinite));
+    }
+    let (_, foot) = Wall::new(k, surface, near)?;
+    let length = foot.ruling.length();
+    Ok((near + foot.at, foot.ruling * (1.0 / length)))
 }
 
 /// Whether the flat's right runs with the surface's angle u, and its up with the `ruling`: 1 or -1
@@ -752,11 +776,12 @@ pub struct ChainRefusal {
 /// `anchor` as [`fold_curve`] folds one, with one point at each joint (module docs): between a curve
 /// and the next, and where the chain is `closed` between the last and the first (two arcs that meet
 /// there are left with their own rounding). Each lies within
-/// `target` of its fold, or that and what the drawn ends were apart. A curve with no length is left out,
+/// `target` of its fold, on a cylinder or a cone or that and what the drawn ends were apart. A curve with no length is left out,
 /// and its neighbours meet over it; no curve comes back where none has a length.
 ///
 /// # Errors
-/// [`ChainRefusal`]: the first curve that [`fold_curve`] refuses.
+/// [`ChainRefusal`]: the first curve that [`fold_curve`] refuses; on a B-spline wall `NotCertified` for one
+/// moved out of `target` to meet the next.
 pub fn fold_chain(
     k: &Kernel,
     anchor: &FlatAnchor,
@@ -798,8 +823,18 @@ pub fn fold_chain(
             meet(&mut made, &mut moved, [last, 0]);
         }
     }
-    for (folded, by) in made.iter_mut().zip(moved) {
+    let on_wall = matches!(anchor.round, Round::Wall(_));
+    for ((folded, by), (i, _)) in made.iter_mut().zip(moved).zip(&drawn) {
         folded.bound = (folded.bound + by) * (1.0 + ROUNDING);
+        // Two ways to one point of a wall that unrolls only within its rounding end apart by that.
+        if on_wall && !(folded.bound <= target) {
+            let (bound, t) = (folded.bound, folded.span);
+            let why = DevelopFailure::NotCertified { t, bound, target };
+            return Err(ChainRefusal {
+                curve: *i,
+                why: Box::new(fail(why)),
+            });
+        }
     }
     Ok(made)
 }
