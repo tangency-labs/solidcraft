@@ -2276,10 +2276,12 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
 /// A thread's designation with its tolerance class and hand: the class after the size, then `LH`
 /// for a left-hand thread, each after a hyphen (ISO 965-1's designation of a metric thread,
 /// `M22x1-6H-LH`; ASME B1.1's of a Unified one, `1/4-20 UNC-2B-LH`). A right-hand thread has no
-/// mark of its hand.
+/// mark of its hand. A side's one tolerance with no class letter (`internal`, as the thread
+/// service names a G or Rp hole's: [`crate::ScrewThread::unlettered_class`]) is not written: ISO
+/// 228-1 and ISO 7-1 designate such a thread by its size alone (`G 1/4`).
 fn designation(thread: &str, class: Option<&str>, hand: Option<ThreadHand>) -> String {
     let mut out = thread.to_string();
-    if let Some(class) = class {
+    if let Some(class) = class.filter(|class| !crate::thread_forms::unlettered(class)) {
         out.push('-');
         out.push_str(class);
     }
@@ -2426,6 +2428,25 @@ mod tests {
         assert_eq!(designation("1/4-20 UNC", Some("2B"), Some(ThreadHand::Left)), "1/4-20 UNC-2B-LH");
         assert_eq!(designation("M10", None, Some(ThreadHand::Left)), "M10-LH");
         assert_eq!(designation("M8", None, Some(ThreadHand::Right)), "M8");
+    }
+
+    /// A G or Rp tapped hole's one tolerance, which ISO 228-1 and ISO 7-1 give no class letter and
+    /// the thread service names `internal`, is not written after the size: the standards designate
+    /// such an internal thread by its size alone (`G 1/4`), then `-LH` for a left-hand one as any
+    /// thread here. A lettered class is written as before (`G 1/4` takes none, so 6H and A stand
+    /// for any lettered class).
+    #[test]
+    fn a_class_with_no_letter_is_not_written_after_the_size() {
+        let mut c = callout(1, Extent::Blind { depth: 15.0 }, Form::Simple);
+        c.thread = Some("G 1/4".into());
+        c.thread_class = Some("internal".into());
+        assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["G 1/4 ↧ 15.00"]);
+        c.hand = Some(ThreadHand::Left);
+        assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["G 1/4-LH ↧ 15.00"]);
+        assert_eq!(designation("Rp 1/4", Some("internal"), Some(ThreadHand::Right)), "Rp 1/4");
+        assert_eq!(designation("1/2-14 NPSL", Some("external"), None), "1/2-14 NPSL");
+        assert_eq!(designation("M8", Some("6H"), None), "M8-6H");
+        assert_eq!(designation("G 1/4", Some("A"), None), "G 1/4-A");
     }
 
     /// BTUSALLC/solidcraft issue 20: the thread's designation is the catalogue's, however typed.

@@ -1126,8 +1126,9 @@ fn side_of(internal: bool) -> ThreadSide {
 }
 
 /// Whether a class the thread service names is a side's one tolerance with no class letter, which
-/// the service names after the side (`internal`, `external`): a pipe thread's.
-fn unlettered(class: &str) -> bool {
+/// the service names after the side (`internal`, `external`): a pipe thread's. A drawing's callout
+/// writes no such class after the size (`drawing::hole_callout`).
+pub(crate) fn unlettered(class: &str) -> bool {
     class.eq_ignore_ascii_case("internal") || class.eq_ignore_ascii_case("external")
 }
 

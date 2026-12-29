@@ -167,7 +167,9 @@ choose: the windows offer none. Where it has limits of size, a Thread on that si
 `class` all the same (a tapped hole as its `thread_class`), and a refusal of any other class names it: ISO 228-1 gives an internal G
 thread one tolerance and an external one class A or B, so a G hole takes `internal` (G 1: its minor
 diameter 30.291 to 30.931 mm), as an Rp hole and an NPSL thread take theirs. A taper thread's one
-tolerance (R, Rc, NPT) is gauged, with no limits of size: it takes no class. With a class, the Thread window shows
+tolerance (R, Rc, NPT) is gauged, with no limits of size: it takes no class. A tapped hole's
+callout writes no such class after the size, as ISO 228-1 and ISO 7-1 designate such a thread by
+its size alone: `G 1/4`, `G 1/4-LH` (a lettered class is written: `M8-6H`). With a class, the Thread window shows
 the limits of size the service gives it (major, pitch and minor diameter, mm), and the Hole window
 the drills it accepts under the drill. A modelled thread is made at the middle of its class
 ([Grooves](#grooves)); on a cosmetic thread the class is carried for drawings.
