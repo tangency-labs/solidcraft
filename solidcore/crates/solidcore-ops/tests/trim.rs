@@ -185,6 +185,77 @@ fn a_complete_sheet_cuts_regions_without_extending_its_faces() {
     assert_eq!(cutter.counts().unwrap()[0], 2);
 }
 
+/// C(t)=(100-100t,100-20t²+100t³,0), with the four straight sides from
+/// the report. For a cut h=100-d, roots a<b of 100t³-20t²+d=0 bound the
+/// dip below h. The kept area is 200h-100*[(20/3)t³-25t⁴-dt]_a^b.
+/// At d=144/1715, a=3/35, b=6/35: A=20000-40788/2401 mm².
+/// At d=.10, a=.1, b=(1+sqrt(5))/20: A=19980-(13-5sqrt(5))/24.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed form, not ops geometry
+fn a_trim_keeps_every_crossing_near_a_shallow_spline_dip() {
+    for mirror in [1.0, -1.0] {
+        let p = |x: f64, y: f64| [mirror * x, y, 0.0];
+        let outline = vec![
+            line(p(0.0, 0.0), p(200.0, 0.0)),
+            line(p(200.0, 0.0), p(200.0, 100.0)),
+            line(p(200.0, 100.0), p(100.0, 100.0)),
+            Curve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [mirror * 100.0, 100.0, 0.0, 1.0],
+                    [mirror * (200.0 / 3.0), 100.0, 0.0, 1.0],
+                    [mirror * (100.0 / 3.0), 280.0 / 3.0, 0.0, 1.0],
+                    [0.0, 180.0, 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            },
+            line(p(0.0, 180.0), p(0.0, 0.0)),
+        ];
+        let target = planar_faces(&outline).unwrap_or_else(|e| panic!("mirror {mirror}: {e:?}"));
+        for (depth, expected) in [
+            (0.05, 19_989.443_856_1),
+            (0.09, 19_981.854_334_9),
+            (144.0 / 1715.0, 20_000.0 - 40_788.0 / 2401.0),
+            (0.10, 19_980.0 - (13.0 - 5.0 * 5.0_f64.sqrt()) / 24.0),
+            (0.11, 19_977.976_463_6),
+        ] {
+            let h = 100.0 - depth;
+            let label = format!("mirror {mirror}, depth {depth}");
+            let tool = Tool {
+                surface: Surface::Plane {
+                    origin: [0.0, h, 0.0],
+                    u_axis: [1.0, 0.0, 0.0],
+                    v_axis: [0.0, 0.0, 1.0],
+                },
+                domain: [[-220.0, 220.0], [-10.0, 10.0]],
+            };
+            let (cut, _) = split_faces(&target, &target.own_order(), &[0], &[tool])
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"))
+                .unwrap_or_else(|| panic!("{label}: plane did not cut"));
+            let order = cut.own_order();
+            let points = cut
+                .face_internal_points(&order)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_eq!(points.len(), 3, "{label}: {points:?}");
+            let above: Vec<usize> = points
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (p[1] > h).then_some(i))
+                .collect();
+            assert_eq!(above.len(), 2, "{label}: {points:?}");
+            let kept =
+                remove_faces(&cut, &order, &above).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let measured = kept.area(1e-8).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert!(
+                rel(measured, expected) < 1e-8,
+                "{label}: {measured} vs {expected}"
+            );
+            let (_, high) = kept.bounds().unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert!((high[1] - h).abs() < TOL, "{label}: {high:?}");
+        }
+    }
+}
+
 /// A target of two separate sheets in one body (as a surface extrude of several profiles
 /// makes): the walls x in [0, 10], z in [0, 10] at y = 0 and y = 5, each a shell. The sheet
 /// z = 4 cuts each wall into 10*4 = 40 below and 10*6 = 60 above; a wall with no point picked
