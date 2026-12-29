@@ -283,6 +283,7 @@ mod swept_face;
 mod swept_volume;
 pub use foot_blend::foot_blend_body;
 mod text;
+mod thicken_folds;
 mod thicken_taper;
 #[cfg(test)]
 mod thin_face_tests;

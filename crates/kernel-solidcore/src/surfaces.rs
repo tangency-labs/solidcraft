@@ -1322,12 +1322,12 @@ fn join(up: &mut [usize], i: usize, j: usize) {
 
 /// Faces connected across edges with two uses, leaving out any rounds supplied. A fold stays
 /// in one piece, while a shared vertex alone leaves two sheets apart.
-struct Pieces {
+pub(crate) struct Pieces {
     /// Each face's piece (numbered from 0 in the order of each piece's first face), `None` for a
     /// round.
-    piece: Vec<Option<usize>>,
+    pub(crate) piece: Vec<Option<usize>>,
     /// How many pieces there are.
-    count: usize,
+    pub(crate) count: usize,
 }
 
 impl Pieces {
@@ -1336,7 +1336,7 @@ impl Pieces {
     }
 
     /// [`Pieces::of`], with the faces also taken apart along the edges `cut` marks.
-    fn parted(r: &Brep, rounds: &[usize], cut: &[bool]) -> Pieces {
+    pub(crate) fn parted(r: &Brep, rounds: &[usize], cut: &[bool]) -> Pieces {
         let n = r.faces.len();
         let mut is_round = vec![false; n];
         for &f in rounds {
@@ -2504,14 +2504,21 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
     }
     // (a wall that came out short was tried so already)
     let runs = if came_short { None } else { in_runs() };
-    runs.unwrap_or_else(|| Err(with_ways_out(body, symmetric, refused)))
+    if let Some(done) = runs {
+        return done;
+    }
+    match crate::thicken_folds::thicken_over_folds(body, thickness, symmetric, every_wall) {
+        Ok(Some(whole)) => Ok(whole),
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        Ok(None) | Err(_) => Err(with_ways_out(body, symmetric, refused)),
+    }
 }
 
 /// Whether `wall`, the thickened `sheet`, has no face left of one of the sheet's faces: neither
 /// the face nor its offset (#41938). One of the two may go where a tight bend closes up on its
 /// inside; both are gone only where the wall leaves a part of the sheet out. A wall without
 /// history says nothing.
-fn loses_a_face(sheet: &Body, wall: &Body) -> bool {
+pub(crate) fn loses_a_face(sheet: &Body, wall: &Body) -> bool {
     let Some(history) = wall.history() else { return false };
     let mut kept = vec![false; sheet.face_count()];
     for origin in history.faces.iter().flat_map(|f| &f.origins) {
@@ -9442,6 +9449,52 @@ mod tests {
             let v = measure(&t).unwrap().volume;
             assert!(rel(v, want) < 1e-9 && t.validity().is_empty(), "{v} vs {want}");
         }
+    }
+
+    /// Two arcs of radius 12.5 over chords of 20 that meet at a corner, extruded 20
+    /// (tangency-labs/solidcraft#9747). Towards their centres the wall opens at the corner, and
+    /// each arc's far side is a circle of radius 12.5 - t about its centre, 10 beside the corner:
+    /// from t = 2.5 on the circles never reach the plane between them, and the wall was refused.
+    /// The far sides now run on straight from where they end. With the half angle a = asin(0.8)
+    /// each arc's wall has a·(12.5² - r²) and the corner t²·tan a, tan a = 4/3. Its two outer
+    /// faces come from the sheet's edge there. Half to each side it is this wall and the one
+    /// outwards, where the circles of radius q = 12.5 + t meet at the angle b = asin(10/q): from
+    /// each ring half goes the area between the circle and the plane, from b to a.
+    #[test]
+    fn thicken_a_corner_of_two_arcs_past_where_their_circles_meet() {
+        let (radius, height) = (12.5f64, 20.0);
+        let a = 0.8f64.det_asin();
+        let up = std::f64::consts::FRAC_PI_2;
+        let arc = |x: f64| Seg2::Arc { center: Vec2::new(x, -7.5), radius, start: up + a, sweep: -2.0 * a };
+        let sheet = extrude_sheet(&Plane::XY, &[vec![arc(10.0), arc(30.0)]], 0.0, height).unwrap();
+        let turned = reverse_faces(&sheet, &[]).unwrap();
+        let inwards = |t: f64| height * (2.0 * a * (radius * radius - (radius - t).det_powi(2)) + t * t * 4.0 / 3.0);
+        let outwards = |t: f64| {
+            let q = radius + t;
+            let b = (10.0 / q).det_asin();
+            let past = (a - b) * q * q / 2.0 - 50.0 * (1.0 / b.det_tan() - 0.75);
+            height * (2.0 * a * (q * q - radius * radius) - 2.0 * past)
+        };
+        // (which sign goes to the centres: the side with less of the sheet's own area)
+        let towards = if measure(&thicken(&sheet, 1.0, false).unwrap()).unwrap().volume < outwards(1.0) - 1.0 { 1.0 } else { -1.0 };
+        for t in [2.49, 2.5, 3.0, 5.0, 10.0] {
+            for (sheet, sign) in [(&sheet, towards), (&turned, -towards)] {
+                let wall = thicken(sheet, sign * t, false).unwrap_or_else(|e| panic!("{t}: {e}"));
+                let v = measure(&wall).unwrap().volume;
+                assert!(rel(v, inwards(t)) < 1e-9 && wall.validity().is_empty(), "{t}: {v} vs {}", inwards(t));
+                assert_eq!((wall.shell_count(), wall.material_region_count()), (1, 1));
+                let h = wall.history().expect("history");
+                let from = |origin: FaceOrigin| h.faces.iter().filter(|f| f.origins == [origin]).count();
+                for face in 0..2 {
+                    assert_eq!(from(FaceOrigin::Offset { operand: 0, face }), 1, "{t}");
+                }
+                let corner = (0..sheet.edge_count()).find(|&e| sheet.record().edges[e].uses.len() == 2).unwrap();
+                assert_eq!(from(FaceOrigin::Edge { operand: 0, edge: corner }), 2, "{t}");
+            }
+        }
+        let both = thicken(&sheet, 10.0, true).unwrap();
+        let (v, want) = (measure(&both).unwrap().volume, inwards(5.0) + outwards(5.0));
+        assert!(rel(v, want) < 1e-9 && both.validity().is_empty(), "{v} vs {want}");
     }
 
     /// A half circle of radius 5 extruded 10 as a sheet on each origin plane, thickened by 1, 2

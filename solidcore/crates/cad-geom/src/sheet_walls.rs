@@ -79,6 +79,50 @@ pub fn runs_along_segment(spans: &[PathSpan], ends: [[f64; 3]; 2]) -> bool {
     !spans.is_empty() && spans.iter().all(on)
 }
 
+/// The corner of a sheet's wall over a straight fold, between the ends of the two walls beside it
+/// and the planes they run on along from there: a prism along the fold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldCorner {
+    /// The axes of the plane square to the fold that `corners` are in, from a point of the fold.
+    /// Their cross product is the direction the first face's walk passes the fold in.
+    pub x: [f64; 3],
+    /// See `x`.
+    pub y: [f64; 3],
+    /// The fold itself, the end of one wall's far side, the line where the two far sides meet when
+    /// they run on straight, and the end of the other's; counter-clockwise. So the second and
+    /// third sides of the outline are the corner's outer faces.
+    pub corners: [[f64; 2]; 4],
+}
+
+/// The corner over the fold between two faces with the unit `normals`, each the same all along the
+/// fold, where the wall grows by `thickness` (negative: against the normals). `along` is the unit
+/// direction in which the first face's walk, counter-clockwise about its normal, passes the fold.
+/// With unit normals at an angle `a`, the two far sides meet at `thickness * tan(a / 2)` from
+/// where each wall ends. `None` where the fold closes on that side, where it is flat, and where
+/// the faces fold back on each other so sharply that the corner would reach out more than about
+/// four times the thickness (as [`thickened_sheet`] has it).
+#[must_use]
+pub fn fold_corner(along: [f64; 3], normals: [[f64; 3]; 2], thickness: f64) -> Option<FoldCorner> {
+    let [x, other] = normals;
+    let y = cross(along, x);
+    let (cosine, sine) = (dot(other, x), dot(other, y));
+    // The first face runs from the fold against `y`, so the fold opens on the normals' side where
+    // the second normal leans along `y`.
+    let opens = sine * thickness > SAME * thickness.abs();
+    if !opens || cosine < -0.9 {
+        return None;
+    }
+    let first = [thickness, 0.0];
+    let second = [thickness * cosine, thickness * sine];
+    let tip = [thickness, thickness * sine / (1.0 + cosine)];
+    let corners = if thickness > 0.0 {
+        [[0.0; 2], first, tip, second]
+    } else {
+        [[0.0; 2], second, tip, first]
+    };
+    Some(FoldCorner { x, y, corners })
+}
+
 /// What lies across an edge of a face.
 #[derive(Clone, Copy)]
 enum Across {
@@ -435,6 +479,46 @@ pub fn thickened_sheet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fold along z between a face that comes in along x (it runs from the fold towards -x) and
+    /// one that turns down by the angle whose half has the tangent 1/2: cosine 3/5, sine 4/5. Its
+    /// walk about the normal +y passes the fold along -z. Over the top the corner of a wall of 2
+    /// reaches 2 · 1/2 = 1 on from where each wall ends, and its area is 2 · 2 / 2 on either side of
+    /// the line to the tip, so 2. Below, the fold closes; seen with both normals turned, the walk
+    /// passes the other way, and it is the wall against the normals that opens.
+    #[test]
+    fn a_fold_is_closed_where_its_walls_run_on_straight() {
+        let normals = [[0.0, 1.0, 0.0], [0.8, 0.6, 0.0]];
+        let turned = normals.map(|n| n.map(|c| -c));
+        let area = |c: &[[f64; 2]; 4]| -> f64 {
+            let next = c.iter().cycle().skip(1);
+            0.5 * c
+                .iter()
+                .zip(next)
+                .map(|([x, y], [u, v])| x * v - u * y)
+                .sum::<f64>()
+        };
+        for (along, normals, thickness) in [
+            ([0.0, 0.0, -1.0], normals, 2.0),
+            ([0.0, 0.0, 1.0], turned, -2.0),
+        ] {
+            let made = fold_corner(along, normals, thickness).expect("opens");
+            assert!((area(&made.corners) - 2.0).abs() < 1e-12, "{made:?}");
+            let [_, _, [tx, ty], _] = made.corners;
+            let tip = along_two(made.x, tx, made.y, ty);
+            assert!(length(sub(tip, [1.0, 2.0, 0.0])) < 1e-12, "{tip:?}");
+            assert_eq!(fold_corner(along, normals, -thickness), None);
+        }
+        // Flat, and folded back so that the normals are 165 degrees apart.
+        let [first, _] = normals;
+        assert_eq!(fold_corner([0.0, 0.0, -1.0], [first, first], 2.0), None);
+        let back = [crate::det::sin(2.88), crate::det::cos(2.88), 0.0];
+        assert_eq!(fold_corner([0.0, 0.0, -1.0], [first, back], 2.0), None);
+    }
+
+    fn along_two(x: [f64; 3], s: f64, y: [f64; 3], t: f64) -> [f64; 3] {
+        along(along([0.0; 3], x, s), y, t)
+    }
 
     /// Two walls of a tapered loft, (0,0)-(40,0)-(40,30) at z = 0 to (0,0)-(56,0)-(56,42) at
     /// z = 20: the y = 0 wall and the wall x = 40 + 0.8 z, both turned outward. Their crease
