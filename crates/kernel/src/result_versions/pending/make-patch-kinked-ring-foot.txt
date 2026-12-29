@@ -1,0 +1,1 @@
+make: a surface patch's ring fill leaves out-of-plane boundary kinks free of seam tangency near the kink instead of projecting the kink onto the radial spoke (#41578)
