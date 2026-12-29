@@ -100,6 +100,7 @@ use solidcraft_doc::{Document, Model, ModelState};
 pub use cmd::Addition;
 pub use cmd::CommandInfo;
 pub use cmd::CommandSpec;
+pub use cmd::CopiedFeatures;
 pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;

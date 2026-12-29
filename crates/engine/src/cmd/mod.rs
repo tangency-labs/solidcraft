@@ -423,6 +423,7 @@ mod section;
 mod selection;
 pub mod settings;
 mod shaft_spline;
+pub use clipboard::CopiedFeatures;
 pub(crate) use clipboard::component_path_form;
 pub(crate) use clipboard::copy_keys;
 pub(crate) use clipboard::{CopiedProfile, MadeIn};
