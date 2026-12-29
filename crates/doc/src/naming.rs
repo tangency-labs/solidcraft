@@ -455,6 +455,20 @@ fn numbered_body(b: &ModelBody) -> &ModelBody {
     at
 }
 
+/// The names of `b`'s faces as builds before #38347 gave them: by their numbers where the body is
+/// past [`MAX_DEPTH`], else as today. A body kept from an earlier evaluation or in a saved model
+/// may not know that any more (a moved copy has neither its source nor a depth of its own): there
+/// each face says it itself, by the number it answers to ([`numbered_too`]).
+pub(crate) fn names_with_numbers(b: &ModelBody) -> Arc<Vec<String>> {
+    let body = numbered_body(b);
+    if !body.names.is_saved() && body.names.depth().is_some_and(|depth| depth >= MAX_DEPTH) {
+        return Arc::new((0..face_count(body)).map(|k| by_number(&body.name, k)).collect());
+    }
+    let names = names(b);
+    let number = |face: usize| names.info.get(face).and_then(|info| info.synonyms.iter().find(|name| is_number(name)));
+    Arc::new(names.faces.iter().enumerate().map(|(face, name)| number(face).unwrap_or(name).clone()).collect())
+}
+
 /// Whether `name` is the number of a face of `b` (see [`by_number`]).
 pub(crate) fn is_own_number(b: &ModelBody, name: &str) -> bool {
     let number = name.strip_prefix(numbered_body(b).name.as_str()).and_then(|rest| rest.strip_prefix(":face:"));
