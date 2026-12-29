@@ -3563,6 +3563,7 @@ impl Session {
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         };
+        session.keep_uncaptured_drives_on_open();
         session.sync_capture_position_state();
         session.refresh_section_attachments();
         session.saved = session.doc.clone();
@@ -4993,6 +4994,26 @@ impl Session {
             held.take_kernel_forms(&mut forms);
         }
         forms
+    }
+
+    /// A design saved with a joint driven after a Capture Position opens with the joint and its
+    /// parts where they were saved, as the open session had them (#44017). That is so only where the
+    /// timeline comes to the values the joints were captured at: one that has changed since (a
+    /// parameter in a table outside the design, say) places them itself.
+    fn keep_uncaptured_drives_on_open(&mut self) {
+        if !self.doc.has_capture_position_timeline() || self.uncaptured_joint_count() == 0 {
+            return;
+        }
+        let resolved = self.model.resolved_joints();
+        let as_captured = |j: &solidcraft_doc::joints::Joint| match (&j.captured, resolved.get(&j.id)) {
+            (None, None) => true,
+            (Some(was), Some(now)) => was.len() == now.values.len() && was.iter().zip(&now.values).all(|(a, b)| (a - b).abs() <= 1e-9),
+            _ => false,
+        };
+        let joints = &self.doc.assembly.joints;
+        if joints.iter().filter(|j| j.kind != solidcraft_doc::joints::JointKind::Rigid).all(as_captured) {
+            self.last_capture_state = Some((self.model.resolved_occurrences().clone(), resolved.clone()));
+        }
     }
 
     /// Synchronizes occurrence transforms and joint snapshots from `Model::resolved_occurrences()`
