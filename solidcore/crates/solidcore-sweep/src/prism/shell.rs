@@ -42,7 +42,9 @@ use crate::topology::brep::p3::brep_copy;
 use crate::topology::{edge, vertex, EdgeId, VertexId};
 use crate::{Brep, FaceId, Kernel, SolidError};
 use solidcore_kernel::boolean::api_brep as sm;
-use solidcore_kernel::boolean::operand_tolerances::{matched_tolerances, sized_tolerances};
+use solidcore_kernel::boolean::operand_tolerances::{
+    matched_tolerances_or_other_clearance, sized_tolerances,
+};
 use solidcore_kernel::intersect::point_class::{PointClassType, PointClassification};
 use solidcore_kernel::EntityRef;
 
@@ -213,8 +215,9 @@ pub(crate) fn route(
     let mut body = brep_copy(k, b)?;
     clear_offset_roles(&mut body)?;
     sized_tolerances(k, &mut body, &mut tool)?;
-    matched_tolerances(k, &mut body, &mut tool)?;
-    let mut made = sm::boolean(k, body, tool, BooleanOperation::Difference)?.result;
+    let cut = BooleanOperation::Difference;
+    matched_tolerances_or_other_clearance(k, &mut body, &mut tool, cut)?;
+    let mut made = sm::boolean(k, body, tool, cut)?.result;
     // The shell has the body's faces but the opened one, an inner wall for each side and the
     // floor: anything else is not the shell this route stands for.
     if made.face_list().len() != 2 * sources.len() + 1 || !is_manifold_solid(&made)? {
