@@ -2225,6 +2225,91 @@ fn a_line_is_read_at_the_speed_its_direction_gives() {
     }
 }
 
+/// The axes of a frame and the axis of a revolution give a direction alone, and an extrusion's
+/// vector runs its surface no further than its face: none of them at length 1 is the same body.
+#[test]
+fn axes_are_read_at_any_length() {
+    let (ring, ring_volume) = turned();
+    let sphere = crate::sphere(v(1.0, -1.0, 2.0), 3.0).unwrap();
+    let torus = crate::torus(v(0.0, 0.0, 0.0), 5.0, 1.0).unwrap();
+    let rod = cylinder(v(1.0, 2.0, 3.0), v(1.0, 1.0, 0.5), 2.0, 5.0).unwrap();
+    let bodies = [
+        ("a block", block(), 400.0),
+        ("a cylinder", rod, 20.0 * PI),
+        ("a cone", cone(), 4.0 * PI),
+        ("a sphere", sphere, 36.0 * PI),
+        ("a torus", torus, 10.0 * PI * PI),
+        ("an arch turned", ring, ring_volume),
+    ];
+    let mut met = [0; 3];
+    for (what, body, volume) in bodies {
+        for by in [0.01, 40.0] {
+            let what = format!("{what}, its axes {by} long");
+            let mut given = to_neutral(&body).unwrap();
+            let long = |d: &mut [f64; 3]| *d = d.map(|x| x * by);
+            for s in &mut given.model.surfaces {
+                use model::SurfaceCarrier as On;
+                match &mut s.carrier {
+                    On::Plane { frame }
+                    | On::Cylinder { frame, .. }
+                    | On::Cone { frame, .. }
+                    | On::Sphere { frame, .. }
+                    | On::Torus { frame, .. } => {
+                        long(&mut frame.axis);
+                        long(&mut frame.x);
+                        met[0] += 1;
+                    }
+                    On::Revolution { axis, .. } => {
+                        long(axis);
+                        met[1] += 1;
+                    }
+                    _ => {}
+                }
+            }
+            for c in &mut given.model.curves {
+                if let model::CurveCarrier::Circle { frame, .. } | model::CurveCarrier::Ellipse { frame, .. } = &mut c.carrier {
+                    long(&mut frame.axis);
+                    long(&mut frame.x);
+                    met[2] += 1;
+                }
+            }
+            let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(back.body.validity().is_empty(), "{what}: {:?}", back.body.validity());
+            let mass = measure_mass(&back.body).unwrap();
+            close(&what, mass.volume, volume, 1.0 + mass.area);
+        }
+    }
+    assert!(met.iter().all(|n| *n > 0), "surfaces, revolutions and curves: {met:?}");
+}
+
+/// Bodies as scx writes them (`scx/`, made by scx from the dimensions below): another kernel's use
+/// of the model, not solidcore's own.
+#[test]
+fn bodies_scx_wrote_are_read() {
+    let slant = 13.0_f64.sqrt();
+    let bodies = [
+        ("a block 10 by 8 by 4", include_str!("scx/block.json"), 320.0, 304.0, [6, 12]),
+        ("the block with a hole of radius 2", include_str!("scx/drilled.json"), 320.0 - 16.0 * PI, 304.0 + 8.0 * PI, [7, 15]),
+        ("a cylinder of radius 2, 5 high", include_str!("scx/cylinder.json"), 20.0 * PI, 28.0 * PI, [3, 3]),
+        ("a cone of radius 2, 3 high", include_str!("scx/cone.json"), 4.0 * PI, PI * (4.0 + 2.0 * slant), [2, 2]),
+    ];
+    for (what, text, volume, area, count) in bodies {
+        let model = model::json::read(text).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let faces: Vec<_> = (0_u64..).zip(&model.faces).map(|(i, f)| (i, f.id.clone())).collect();
+        let edges: Vec<_> = (0_u64..).zip(&model.edges).map(|(i, e)| (i, e.id.clone())).collect();
+        assert_eq!([faces.len(), edges.len()], count, "{what}: written");
+        let given = NeutralBody { model, faces, edges, not_kept: Vec::new() };
+        let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(back.body.validity().is_empty(), "{what}: {:?}", back.body.validity());
+        assert_eq!([back.faces.len(), back.edges.len()], count, "{what}: each face and edge read");
+        assert!(back.made_faces.is_empty() && back.made_edges.is_empty(), "{what}: made {:?} {:?}", back.made_faces, back.made_edges);
+        assert!(back.not_kept.is_empty(), "{what}: {:?}", back.not_kept);
+        let mass = measure_mass(&back.body).unwrap();
+        close(&format!("{what}: volume"), mass.volume, volume, 1.0 + area);
+        close(&format!("{what}: area"), mass.area, area, 1.0 + area);
+    }
+}
+
 #[test]
 fn an_extrusion_is_read_and_its_spline_named() {
     let ellipse =
@@ -2247,7 +2332,7 @@ fn an_extrusion_is_read_and_its_spline_named() {
         } else {
             format!("k{}", ellipse(&body))
         };
-        given.model.surfaces[wall].carrier = model::SurfaceCarrier::Extrusion { profile, vector: [0.0, 0.0, 1.0] };
+        given.model.surfaces[wall].carrier = model::SurfaceCarrier::Extrusion { profile, vector: [0.0, 0.0, 2.5] };
         let id = given.model.surfaces[wall].id.clone();
         for f in given.model.faces.iter_mut().filter(|f| f.surface == id) {
             // The wall's normal as an extrusion's, ∂profile × up: outward for a profile that runs
