@@ -168,6 +168,28 @@ fn every_key_drills_and_replies_with_feature_result() {
     check(&spots, &json!({"sketch": "Spots", "points": [ids[0].clone()], "single": true, "diameter": 3, "depth": 3}));
 }
 
+/// A seat's size with no `type` is refused, not dropped from a plain hole that reports success.
+#[test]
+fn a_seat_size_without_its_seat_is_refused() {
+    let mut s = plate(ParamCheck::Off);
+    let before = plate_volume(&s);
+    for (extra, key, seat) in [
+        (json!({"cb_diameter": 8, "cb_depth": 2}), "cb_diameter", "counterbore"),
+        (json!({"cb_depth": "2 mm"}), "cb_depth", "counterbore"),
+        (json!({"cs_diameter": 8}), "cs_diameter", "countersink"),
+        (json!({"cs_angle": "90 deg"}), "cs_angle", "countersink"),
+    ] {
+        let mut p = json!({"position": [10, 10, 20], "diameter": 3});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let err = s.execute("solid.hole", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains(&format!("`{key}` needs `type: {seat}`")), "{p}: {err}");
+        assert_eq!(plate_volume(&s), before, "{p}");
+    }
+    // Blank and null sizes are none given.
+    s.execute("solid.hole", &json!({"position": [10, 10, 20], "diameter": 3, "cb_diameter": "", "cs_diameter": null}))
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
 /// A design saved by 0.62.0 with a hole (`hole-run-on-every-body-0.62.0.sc`) opens in a strict
 /// session, and its hole is redefined there with the keys it has; a misspelt key in the redefine is
 /// refused and leaves the hole as it was. A saved design never runs `solid.hole` again on opening

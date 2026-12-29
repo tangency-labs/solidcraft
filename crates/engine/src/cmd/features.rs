@@ -9930,6 +9930,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         },
         other => return Err(bad(cmd, format!("unknown hole type `{other}`"))),
     };
+    // With no `type`, a seat's size would be dropped from the plain hole drilled. With one, the
+    // other seat's sizes may come along: `type` chooses.
+    if matches!(p.get("type"), None | Some(Value::Null))
+        && matches!(kind, solidcraft_doc::HoleKind::Simple | solidcraft_doc::HoleKind::Drilled { .. })
+    {
+        let sized = |k: &str| !matches!(p.get(k), None | Some(Value::Null)) && str_(p, k).is_none_or(|t| !t.trim().is_empty());
+        for (seat, keys) in [("counterbore", ["cb_diameter", "cb_depth"]), ("countersink", ["cs_diameter", "cs_angle"])] {
+            if let Some(key) = keys.into_iter().find(|k| sized(k)) {
+                return Err(bad(cmd, format!("`{key}` needs `type: {seat}`")));
+            }
+        }
+    }
     match (&kind, &bridge) {
         (solidcraft_doc::HoleKind::Counterbore { .. }, Some(b)) => check_expr(s, b, Kind::Length, cmd, "bridge")?,
         (_, Some(_)) => return Err(bad(cmd, "`bridge` needs `type: counterbore`")),
