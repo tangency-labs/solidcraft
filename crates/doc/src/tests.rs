@@ -6,6 +6,85 @@ use solidcraft_sketch::{ConstraintKind, Sketch};
 
 use crate::ids::ObjectId;
 use crate::*;
+
+/// Face points and stored picks belong to the B-rep, including faces the display planner
+/// leaves out. A holed cap must never acquire its centroid in the hole as its pick point.
+#[test]
+fn face_points_and_saved_picks_do_not_need_display_triangles() {
+    let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 9.0).unwrap();
+    let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(18.0, 18.0, 5.0)).unwrap();
+    let drill = solidcraft_kernel::cylinder(Vec3::new(9.0, 9.0, -1.0), Vec3::Z, 2.0, 7.0).unwrap();
+    let plate = solidcraft_kernel::boolean(&block, &drill, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    for body in [cylinder, plate] {
+        let original = ModelBody::new("Part".into(), body, 1);
+        let without_triangles = original.clone().with_reference_mesh_for_test(Default::default());
+        let before = crate::naming::face_spots(&original);
+        let after = crate::naming::face_spots(&without_triangles);
+        assert_eq!(before.len(), original.body.face_count());
+        assert_eq!(after.len(), original.body.face_count());
+        for (face, (before, after)) in before.iter().zip(&after).enumerate() {
+            let before = before.as_ref().expect("the established triangle point");
+            let after = after.as_ref().expect("an interior point without display triangles");
+            // Keep existing saved picks where triangles exist. The fallback need not choose
+            // that same point: it must lie inside and pick the same exact trimmed face.
+            assert_eq!(crate::naming::face_spot(&original, face).unwrap().point, before.point);
+            assert_eq!(after.point, original.body.point_inside_face(face).unwrap());
+            assert_eq!(crate::naming::face_spot(&without_triangles, face).unwrap().point, after.point);
+            assert!(original.body.point_lies_on_face(face, after.point, 1e-8).unwrap().is_some());
+            assert_eq!(crate::appearance::face_index_at(&without_triangles, after.point), Some(face));
+            assert_eq!(crate::appearance::face_index_at(&without_triangles, before.point), Some(face));
+        }
+        // Losing just one face's triangles must neither move the other faces' saved points
+        // nor truncate the canonical face list when its last face has no triangles.
+        for missing in [0, original.body.face_count() - 1] {
+            let mut mesh = (*original.mesh()).clone();
+            let kept = mesh.triangles.into_iter().zip(mesh.tri_face).filter(|(_, face)| *face as usize != missing);
+            (mesh.triangles, mesh.tri_face) = kept.unzip();
+            let partial = original.clone().with_reference_mesh_for_test(mesh);
+            let spots = crate::naming::face_spots(&partial);
+            assert_eq!(spots.len(), before.len());
+            for (face, spot) in spots.iter().enumerate() {
+                let expected = if face == missing { after[face].unwrap().point } else { before[face].unwrap().point };
+                assert_eq!(spot.unwrap().point, expected);
+                assert_eq!(crate::naming::face_spot(&partial, face).unwrap().point, expected);
+            }
+        }
+        // Removing the triangles changes neither the representation nor any geometric quantity.
+        assert_eq!(measure(&without_triangles.body).unwrap().volume, measure(&original.body).unwrap().volume);
+    }
+
+    // These are ordinary legacy picks, rather than points made by the new interior query.
+    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 9.0).unwrap();
+    let original = ModelBody::new("Part".into(), body, 1);
+    let missing = original.clone().with_reference_mesh_for_test(Default::default());
+    for pick in [Vec3::new(4.0, 0.0, 3.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 9.0)] {
+        let face = original.body.face_at_point(pick).unwrap().unwrap();
+        assert_eq!(crate::appearance::face_index_at(&missing, pick), Some(face));
+    }
+}
+
+/// A click's point lies on a display triangle. On a 0.2 mm wall of radius 200 mm the triangles of
+/// the outside lie nearer the exact inside than the outside, and still name the side clicked.
+#[test]
+fn a_click_on_a_thin_curved_wall_names_the_clicked_side() {
+    let outside = solidcraft_kernel::sphere(Vec3::ZERO, 200.0).unwrap();
+    let inside = solidcraft_kernel::sphere(Vec3::ZERO, 199.8).unwrap();
+    let shell = solidcraft_kernel::boolean(&outside, &inside, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    let shell = ModelBody::new("Shell".into(), shell, 1);
+    let mesh = shell.mesh();
+    let mut nearer_the_other_side = 0;
+    for (triangle, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        let [a, b, c] = mesh.tri(triangle).unwrap();
+        let middle = (a + b + c) / 3.0;
+        assert_eq!(crate::appearance::face_index_at(&shell, middle), Some(*face as usize), "at {middle}");
+        nearer_the_other_side += usize::from(shell.body.nearest_face(middle).unwrap().1 != *face as usize);
+    }
+    assert!(nearer_the_other_side > 0, "no triangle is nearer the other side: the wall is too thick for this test");
+    for (face, spot) in crate::naming::face_spots(&shell).iter().enumerate() {
+        assert_eq!(crate::appearance::face_index_at(&shell, spot.unwrap().point), Some(face));
+    }
+}
+
 #[cfg(test)]
 mod weld_tests {
     use super::*;
@@ -1104,7 +1183,7 @@ fn a_saved_pick_split_at_a_touch_keeps_the_disc_and_plate() {
 
     // Earlier designs (#9964, #9596) recorded the walk before removing zero-area lobes.
     let whole = ["c1", "c1", "c1", "c1", "l1", "c1", "l1", "l2", "l3", "l4", "c1", "l1", "c1"];
-    let pick = ProfileSel::Curves { loops: vec![whole.map(String::from).to_vec()], sides: Vec::new(), holes: Vec::new() };
+    let pick = ProfileSel::Curves { loops: vec![whole.map(String::from).to_vec()], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
     let ss = &state.sketches[0];
     let (pieces, notes) = profile_selection_indices_lenient(ss, &pick).unwrap();
     assert!(notes.is_empty());
@@ -2772,6 +2851,179 @@ fn names_past_the_naming_limit_are_saved_as_they_are_worked_out() {
     no_errors(&m);
     let part = names(&m, "Part");
     assert!(part.0.iter().all(|n| n.starts_with("Part:face:")), "{part:?}");
+}
+
+/// A design saved while bodies with 400 features before them had their faces numbered gives its body
+/// names to the pieces it gave them to then, for a Split Body and for a cut, whether the body was
+/// made before the 400th feature or after it. It does once it is saved again too.
+#[test]
+fn pieces_split_past_the_naming_limit_keep_the_names_they_were_saved_with() {
+    use serde_json::json;
+    // A block with a groove along it and one wall lower than the other: cut across the walls it is
+    // the block's foot and two pieces of the walls. The second of the walls is the low one, or the first.
+    let block = |doc: &mut Document, name: &str, x: f64, low_first: bool| {
+        let low = if low_first { -1.0 } else { 29.0 };
+        for (i, (corner, size)) in
+            [([x, 0.0, 0.0], [40, 40, 40]), ([x - 1.0, 10.0, 10.0], [42, 20, 40]), ([x - 1.0, low, 25.0], [42, 12, 40])].into_iter().enumerate()
+        {
+            let operation = if i == 0 { "new_body" } else { "cut" };
+            let [l, w, h] = size.map(|v| v.to_string());
+            let step = format!("{name} {i}");
+            add_in(doc, 0, &step, json!({"type": "box", "corner": corner, "length": l, "width": w, "height": h, "operation": operation}));
+            let id = doc.find_feature(&step).unwrap().id;
+            let f = doc.feature_mut(id).unwrap();
+            if i == 0 { f.body_names = vec![name.into()] } else { f.participants = vec![name.into()] }
+        }
+    };
+    let split = |doc: &mut Document, name: &str| {
+        let plane = json!({"type": "custom", "plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+        let step = format!("Split {name}");
+        add_in(doc, 0, &step, json!({"type": "split", "body": name, "plane": plane}));
+        let id = doc.find_feature(&step).unwrap().id;
+        doc.feature_mut(id).unwrap().name_kept_by = None;
+    };
+    let volume = |m: &Model, body: &str| m.state().body(body).and_then(crate::ModelBody::volume).unwrap().round();
+
+    let mut doc = Document::new("a long design");
+    block(&mut doc, "Early", 0.0, true);
+    for i in 0..crate::naming::MAX_DEPTH {
+        boxed(&mut doc, 0, &format!("Peg {i}"), 500.0 + 20.0 * i as f64, &[&format!("Peg {i}")]);
+    }
+    split(&mut doc, "Early");
+    block(&mut doc, "Late", 100.0, false);
+    split(&mut doc, "Late");
+    block(&mut doc, "Sawn", 200.0, false);
+    add_in(&mut doc, 0, "Saw", json!({"type": "box", "corner": [199, -1, 18], "length": "42", "width": "42", "height": "4", "operation": "cut"}));
+    let id = doc.find_feature("Saw").unwrap().id;
+    let saw = doc.feature_mut(id).unwrap();
+    (saw.participants, saw.name_kept_by) = (vec!["Sawn".into()], Some(Vec::new()));
+
+    let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    file["format"] = json!("solidcraft/103");
+    file.as_object_mut().unwrap().remove("format_pending");
+    let old = crate::format::read(&file.to_string()).unwrap();
+    let again = crate::format::read(&old.to_json()).unwrap();
+    assert_eq!(again.features, old.features);
+    for doc in [&old, &again] {
+        let mut m = Model::new();
+        m.evaluate(doc);
+        no_errors(&m);
+        // What 0.74.0 gives each name: the low wall, the high wall, and the high wall above the saw.
+        assert_eq!(["Early", "Late", "Sawn"].map(|name| volume(&m, name)), [2000.0, 8000.0, 7200.0]);
+    }
+
+    // Made now, the names are those of a short design.
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    assert_eq!(["Early", "Late", "Sawn"].map(|name| volume(&m, name)), [8000.0, 2000.0, 22400.0]);
+}
+
+/// A body moved into a component past 400 features and split there has its name on the piece 0.74.0
+/// gave it to, also when the design is evaluated again after an edit and when it is opened from its
+/// saved model: the moved body is then one kept from before, without the body it was moved from.
+#[test]
+fn a_moved_body_split_past_the_naming_limit_keeps_its_name_when_evaluated_again() {
+    // The block made before the 400 boxes or after them. What 0.74.0 gives the name: the low wall or
+    // the high one.
+    for (early, wall) in [(false, 8000.0), (true, 2000.0)] {
+        let what = format!("made early: {early}");
+        let (mut doc, peg, split) = moved_and_split(early);
+        let check = |m: &mut Model, doc: &Document, volume: f64, when: &str| {
+            m.evaluate(doc);
+            no_errors(m);
+            assert_eq!(m.state().bodies.iter().filter(|b| b.name.starts_with("Block")).count(), 3, "{what}, {when}");
+            assert_eq!(m.state().body("Block").and_then(crate::ModelBody::volume).unwrap().round(), volume, "{what}, {when}");
+        };
+        let mut m = Model::new();
+        check(&mut m, &doc, wall, "evaluated");
+        let saved = m.saved(&doc).unwrap();
+        let mut opened = Model::adopt(&doc, &saved).unwrap();
+        let mut opened_too = Model::adopt(&doc, &saved).unwrap();
+
+        // The split alone, half a millimetre up: the moved body is the one the saved model kept.
+        let raise = |doc: &mut Document| {
+            let FeatureKind::Split { plane: PlaneRef::Custom { plane }, .. } = &mut doc.feature_mut(split).unwrap().kind else { panic!() };
+            plane.origin.z += 0.5;
+        };
+        // Either wall is 40 x 10 mm there.
+        let raised = wall - 200.0;
+        let mut other = doc.clone();
+        raise(&mut other);
+        check(&mut opened_too, &other, raised, "opened, the split edited");
+
+        // A box that has nothing to do with the block, then the split.
+        let FeatureKind::Box { height, .. } = &mut doc.feature_mut(peg).unwrap().kind else { panic!() };
+        *height = "11".into();
+        check(&mut m, &doc, wall, "a box edited");
+        check(&mut opened, &doc, wall, "opened, a box edited");
+        raise(&mut doc);
+        for m in [&mut m, &mut opened] {
+            check(m, &doc, raised, "a box and the split edited");
+        }
+    }
+}
+
+/// A design as 0.74.0 saved it: 400 boxes, and a block with a groove along it and its second wall the
+/// lower one, moved up into a component and split across both walls there. Returned with one of the
+/// boxes and the split.
+fn moved_and_split(early: bool) -> (Document, u64, u64) {
+    use serde_json::json;
+    let block = |doc: &mut Document| {
+        for (i, (corner, size)) in [([0, 0, 0], [40, 40, 40]), ([-1, 10, 10], [42, 20, 40]), ([-1, 29, 25], [42, 12, 40])].into_iter().enumerate() {
+            let operation = if i == 0 { "new_body" } else { "cut" };
+            let [l, w, h] = size.map(|v| v.to_string());
+            let step = format!("Block {i}");
+            add_in(doc, 0, &step, json!({"type": "box", "corner": corner, "length": l, "width": w, "height": h, "operation": operation}));
+            let id = doc.find_feature(&step).unwrap().id;
+            let f = doc.feature_mut(id).unwrap();
+            if i == 0 { f.body_names = vec!["Block".into()] } else { f.participants = vec!["Block".into()] }
+        }
+    };
+    let mut doc = Document::new("a long design");
+    if early {
+        block(&mut doc);
+    }
+    for i in 0..crate::naming::MAX_DEPTH {
+        let name = format!("Peg {i}");
+        boxed(&mut doc, 0, &name, 500.0 + 20.0 * i as f64, &[&name]);
+    }
+    if !early {
+        block(&mut doc);
+    }
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let mut up = crate::IDENTITY;
+    up[3][2] = 100.0;
+    add_in(&mut doc, part, "Transfer", json!({"type": "body_transfer", "bodies": ["Block"], "from": 0, "to": part, "transform": up}));
+    let plane = json!({"type": "custom", "plane": {"origin": [0, 0, 120], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+    add_in(&mut doc, part, "Split", json!({"type": "split", "body": "Block", "plane": plane}));
+    let split = doc.find_feature("Split").unwrap().id;
+    doc.feature_mut(split).unwrap().name_kept_by = None;
+
+    let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    file["format"] = json!("solidcraft/103");
+    file.as_object_mut().unwrap().remove("format_pending");
+    let doc = crate::format::read(&file.to_string()).unwrap();
+    let peg = doc.find_feature("Peg 5").unwrap().id;
+    (doc, peg, split)
+}
+
+/// Only what can be past the limit is marked, and only in a design saved before.
+#[test]
+fn only_older_designs_past_the_naming_limit_read_numbers_for_their_pieces() {
+    let marked = |boxes: usize, format: &str| {
+        let mut doc = Document::new("boxes");
+        for i in 0..boxes {
+            boxed(&mut doc, 0, &format!("Peg {i}"), 20.0 * i as f64, &[]);
+        }
+        let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+        file["format"] = format.into();
+        file.as_object_mut().unwrap().remove("format_pending");
+        crate::format::read(&file.to_string()).unwrap().features.iter().filter(|f| f.numbered_piece_order).count()
+    };
+    assert_eq!(marked(crate::naming::MAX_DEPTH - 1, "solidcraft/103"), 0);
+    assert_eq!(marked(crate::naming::MAX_DEPTH + 1, "solidcraft/103"), 2);
+    assert_eq!(marked(crate::naming::MAX_DEPTH + 1, "solidcraft/104"), 0);
 }
 
 /// splitmix64, so each run makes the same edits.
