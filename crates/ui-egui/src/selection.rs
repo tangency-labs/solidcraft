@@ -578,6 +578,16 @@ impl BoxSel {
 
     /// Does the marquee take the rectangular footprint of an on-screen selection target?
     pub(crate) fn takes_rect(&self, rect: Rect) -> bool {
+        if !self.crossing {
+            // Both a window and a lasso must enclose all four corners. A concave lasso
+            // can still cross an edge, so keep its full test for candidates.
+            let contained = self.rect.contains_rect(rect);
+            if !contained || !self.is_lasso() {
+                return contained;
+            }
+        } else if !self.rect.intersects(rect) && self.rect.is_finite() && self.rect.is_positive() && rect.is_finite() && rect.is_positive() {
+            return false;
+        }
         self.takes(&[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()])
     }
 
@@ -588,8 +598,8 @@ impl BoxSel {
         if n < 3 || !pts.iter().all(|p| self.rect.contains(*p) && inside_polygon(*p, &self.lasso)) {
             return false;
         }
-        let edges: Vec<(Pos2, Pos2)> = self.lasso.iter().copied().zip(self.lasso.iter().copied().cycle().skip(1)).collect();
-        !pts.windows(2).any(|w| edges.iter().any(|&(r, s)| segments_cross(w[0], w[1], r, s)))
+        let edges = self.lasso.iter().zip(self.lasso.iter().cycle().skip(1));
+        !pts.windows(2).any(|w| edges.clone().any(|(&r, &s)| segments_cross(w[0], w[1], r, s)))
     }
 }
 
@@ -670,6 +680,24 @@ mod tests {
         let c = BoxSel::from_drag(pos2(100.0, 100.0), pos2(0.0, 0.0));
         assert!(c.crossing);
         assert!(c.takes(&inside) && c.takes(&partly) && c.takes(&through) && !c.takes(&away));
+    }
+
+    #[test]
+    fn rectangular_selection_matches_the_original_closed_path() {
+        let lasso = BoxSel::lasso(&[pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(40.0, 40.0), pos2(100.0, 100.0), pos2(0.0, 100.0)]);
+        let a = pos2(0.0, 0.0);
+        let b = pos2(100.0, 100.0);
+        for select in [BoxSel::from_drag(a, b), BoxSel::from_drag(b, a), lasso] {
+            for x in [-20.0, 0.0, 10.0, 40.0, 100.0, 101.0] {
+                for y in [-10.0, 0.0, 50.0, 100.0] {
+                    for (w, h) in [(0.0, 0.0), (30.0, 0.0), (30.0, 40.0), (140.0, 120.0)] {
+                        let r = Rect::from_two_pos(pos2(x, y), pos2(x + w, y + h));
+                        let path = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                        assert_eq!(select.takes_rect(r), select.takes(&path), "{select:?} {r:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// #4376: a freehand lasso takes what is wholly inside it, whichever way it was drawn. An L

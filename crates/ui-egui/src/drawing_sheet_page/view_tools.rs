@@ -482,11 +482,9 @@ pub(super) fn box_select(
             crate::tool_modifiers::selection_click(crate::tool_modifiers::Held::from_modifiers(mods), app.preferences.selection_shift_add_only);
         let items: Vec<Sel> = objects
             .iter()
+            // The rectangle rules out most objects before searching the drawing for their ids.
+            .filter(|object| bx.takes_rect(at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm))))
             .filter(|object| drawing.has_object(object.object))
-            .filter(|object| {
-                let r = at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm));
-                bx.takes(&[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()])
-            })
             .map(|object| pick(drawing.id, object.object))
             .collect();
         if let Err(error) = app.run("select.set", json!({"items": items, "add": add})) {
