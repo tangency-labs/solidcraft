@@ -1942,9 +1942,17 @@ these ends only, where Run on was refused.
 - **Decided:** this port, 2026-12-29 (APP-136).
 - **Tests:** kernel `a_blend_between_two_outlines_turns_their_corners_and_sews`, `a_corner_no_direction_leads_on_from_is_refused_at_its_place`; engine `a_stitched_blend_between_two_outlines_is_one_solid_at_every_order`, `a_one_face_blend_round_corners_saved_by_0_75_0_opens_as_saved_and_its_picks_hold`, `a_pick_on_a_one_face_blend_finds_the_side_at_its_place_or_nothing`.
 
-### 229. A side of a surface that stays short of the other surface is named (#36215, scx port)
-- **Rule:** Mutual Trim with Extend, and Surface Fillet and Surface Chamfer with Extend, name each side they leave short of the other surface, with its place: "the side of `Wall` at [5.000, 0.000, 1.000] stops short of `Floor`: it is not extended there". It is said for each side of the kept surface that heads for the other one and would come down on it, or that can't be continued.
-- **Why:** SolidCraft main extends both feet of an arch over a floor. The port extends such a surface, one face or several on one surface, at its nearest side only, and said nothing of the other foot. Extending every foot there is still to be ported.
-- **Existing designs:** the shape is the same as before; only the warning is new.
-- **Decided:** this port, 2026-12-29.
-- **Tests:** kernel `only_feet_that_would_come_down_on_the_other_surface_are_left_short`.
+### 229. (Withdrawn) A side of a surface that stays short of the other surface is named (#36215, scx port)
+- **Rule:** Mutual Trim, Surface Fillet and Surface Chamfer with Extend named each foot they left short of the other surface, because the port brought down only the nearest one.
+- **Withdrawn 2026-12-29, before any build had it:** the port now does what SolidCraft main does (#36215, #37815, #42906). Every side of the surface that comes to the other is extended, so both feet of an arch come down on the floor. A side that can't be is named with the reason, in main's words: "its side at (-4.330, 5.000, 6.500) stops short of the other too, where the other is cut, but is left short: ...".
+- **Where the seams of all the sides can't be blended:** Surface Fillet and Chamfer are made with the nearest side alone, as before, and say which side is left short and why.
+- **Existing designs:** a saved design keeps its bodies until it is rebuilt; then the other foot comes down too.
+- **Tests:** kernel `an_arch_short_of_the_floor_at_both_ends_comes_down_at_both`, `an_arch_whose_far_end_cant_be_brought_down_too_is_left_short_saying_so`, `faces_crossed_from_takes_the_faces_under_both_feet_of_an_arch`; doc `only_a_refused_blend_of_every_side_is_made_again_at_the_nearest`.
+
+### 230. A part an older version showed at the wrong size opens at its right size and says so (#42759)
+- **Rule:** SolidCraft 0.75.0 scaled a part of a ball unevenly with its round a whole turn too wide, and showed it up to 7 times too large. Such a design opens with the part at its right size and says: "The version of SolidCraft that saved this design showed P at the wrong size (one of its rounded faces went more than once round): it is shown at its right size now".
+- **Why:** SolidCraft main opens the part as 0.75.0 showed it, then says that it came out differently. scx puts the saved face between its own edges, which are right, so there is no wrong shape to show first; but the design does look different from the day it was saved, and that has to be said.
+- **How it is known:** from the saved shape alone, never from the version or the steps: the outline of a face jumps more than one whole turn between two edges that meet. No face can. A thread that winds round many times has no such jump.
+- **Existing designs:** only those with such a face say something; a block with a bore scaled the same way opens without a word.
+- **Decided:** this port, 2026-12-29 (APP-150).
+- **Tests:** kernel `only_a_jump_past_a_whole_turn_is_one`; engine `parts_of_a_ball_scaled_unevenly_by_0_75_0_say_so_when_opened`, `a_spline_face_trimmed_elsewhere_on_its_surface_is_said`.
