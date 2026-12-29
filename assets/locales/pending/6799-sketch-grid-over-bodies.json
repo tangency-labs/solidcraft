@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.palette_sketch_grid_over_bodies": "Grid Over Bodies",
+    "ui.palette_sketch_grid_over_bodies_tip": "Draw the sketch grid over the bodies, so it shows on the face you sketch on."
+  },
+  "ar": {
+    "ui.palette_sketch_grid_over_bodies": "الشبكة فوق الأجسام",
+    "ui.palette_sketch_grid_over_bodies_tip": "ارسم شبكة الرسم فوق الأجسام لتظهر على الوجه الذي ترسم عليه."
+  },
+  "de": {
+    "ui.palette_sketch_grid_over_bodies": "Raster über Körpern",
+    "ui.palette_sketch_grid_over_bodies_tip": "Zeichnet das Skizzenraster über den Körpern, damit es auf der Fläche sichtbar ist, auf der Sie skizzieren."
+  },
+  "fr": {
+    "ui.palette_sketch_grid_over_bodies": "Grille par-dessus les corps",
+    "ui.palette_sketch_grid_over_bodies_tip": "Dessine la grille de l’esquisse par-dessus les corps, pour la voir sur la face où vous dessinez."
+  },
+  "he": {
+    "ui.palette_sketch_grid_over_bodies": "רשת מעל גופים",
+    "ui.palette_sketch_grid_over_bodies_tip": "רשת הסקיצה מצוירת מעל הגופים, כך שהיא נראית על הפאה שמשרטטים עליה."
+  },
+  "ja": {
+    "ui.palette_sketch_grid_over_bodies": "ボディの上にグリッドを表示",
+    "ui.palette_sketch_grid_over_bodies_tip": "スケッチグリッドをボディの上に描き、スケッチしている面の上でも見えるようにします。"
+  },
+  "ko": {
+    "ui.palette_sketch_grid_over_bodies": "바디 위에 그리드 표시",
+    "ui.palette_sketch_grid_over_bodies_tip": "스케치 그리드를 바디 위에 그려, 스케치하는 면에서도 보이게 합니다."
+  },
+  "vi": {
+    "ui.palette_sketch_grid_over_bodies": "Lưới phía trên vật thể",
+    "ui.palette_sketch_grid_over_bodies_tip": "Vẽ lưới phác thảo phía trên các vật thể để thấy lưới trên mặt đang phác thảo."
+  },
+  "zh": {
+    "ui.palette_sketch_grid_over_bodies": "在实体上方显示网格",
+    "ui.palette_sketch_grid_over_bodies_tip": "将草图网格绘制在实体上方，使其在正在绘制草图的面上可见。"
+  }
+}
