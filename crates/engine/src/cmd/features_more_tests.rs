@@ -5771,6 +5771,7 @@ fn a_loft_of_three_or_more_sections_closes_at_a_point() {
 /// from its far end too, it is the area, 24, times the way its middle goes, a third of the 8 inside.
 #[test]
 fn a_sweeps_guide_rail_is_followed_from_either_end() {
+    use std::f64::consts::PI;
     let half = 0.5f64.sqrt();
     let turn = |r: f64| json!([40.0 + r * half, 20.0 - r * half]);
     let volume = 24.0 * (60.0 + (20.0 - 8.0 / 3.0) * PI / 2.0);
@@ -5808,6 +5809,7 @@ fn a_sweeps_guide_rail_is_followed_from_either_end() {
 /// triangle's 10 along 134 and a quarter turn of radius 16/3 (its middle is 4/3 off the path).
 #[test]
 fn a_sweep_joins_the_wall_its_guide_rail_follows() {
+    use std::f64::consts::PI;
     let half = 0.5f64.sqrt();
     // from (60 - inside, -30) round the corner about (52, 32) to (-20, 40 - inside)
     let outline = |s: &mut Session, name: &str, inside: f64| {
