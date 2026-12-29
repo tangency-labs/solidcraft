@@ -99,6 +99,9 @@ pub struct Plugin {
     /// The images its entries and ribbon groups name, read from the package (`plugin_images`): each relative path
     /// with the icon name it is drawn by.
     pub images: std::collections::BTreeMap<String, String>,
+    /// The icon name its own icon is drawn by on its card (the manifest's `extensions`, #34839); without
+    /// one, or when the image was refused, the card has the generic plugin icon.
+    pub icon: Option<String>,
     /// Its static panel and workspace declarations; inert data, read with the manifest.
     pub declarations: solidcraft_engine::plugin::ui::Declarations,
     pub(crate) swatches: crate::plugin_images::Swatches,
@@ -190,6 +193,7 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         ribbon_groups: Vec::new(),
         panel_entries: Default::default(),
         images: Default::default(),
+        icon: None,
         declarations: Default::default(),
         swatches: Default::default(),
         shaders: Vec::new(),
@@ -285,6 +289,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
             (format!("plugin:{}/{}", parsed.id, theme.id), name, theme.source.clone())
         })
         .collect();
+    let icon = parsed.card_icon().and_then(serde_json::Value::as_str).map(str::to_owned);
     let mut plugin = check(Manifest { id: parsed.id, name: parsed.name, version: parsed.version, description: parsed.description }, folder)?;
     plugin.declarations = parsed.runtime.as_ref().and_then(|runtime| runtime.ui.clone()).unwrap_or_default();
     plugin.path = dir.to_string_lossy().into_owned();
@@ -310,7 +315,9 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
         plugin.ribbon_groups = runtime.ribbon_groups;
         plugin.groups = runtime.permissions.command_groups;
     }
-    plugin.images = crate::plugin_images::load_all(dir, &plugin.id, &plugin.entries, &plugin.ribbon_groups, Some(&plugin.declarations));
+    plugin.images =
+        crate::plugin_images::load_all(dir, &plugin.id, &plugin.entries, &plugin.ribbon_groups, Some(&plugin.declarations), icon.as_deref());
+    plugin.icon = icon.and_then(|path| plugin.images.get(&path).cloned());
     plugin.swatches = crate::plugin_images::load_swatches(dir, &plugin.entries);
     Ok((plugin, executable))
 }
@@ -1108,7 +1115,13 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
         .push_id(&plugin.id, |ui| {
             ui_kit::settings_plugin_card_with_actions(
                 ui,
-                ui_kit::PluginCardContent { key: &plugin.id, name: &plugin.name, version: &plugin.version, description: &plugin.description },
+                ui_kit::PluginCardContent {
+                    key: &plugin.id,
+                    icon: plugin.icon.as_deref(),
+                    name: &plugin.name,
+                    version: &plugin.version,
+                    description: &plugin.description,
+                },
                 &mut on,
                 &labels,
                 |ui| {
@@ -2782,6 +2795,7 @@ mod tests {
             ribbon_groups: Vec::new(),
             panel_entries: Default::default(),
             images: Default::default(),
+            icon: None,
             declarations: Default::default(),
             swatches: Default::default(),
             shaders: Vec::new(),

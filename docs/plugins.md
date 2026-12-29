@@ -1371,6 +1371,10 @@ relative path to an `.svg` file inside the package:
   listed; nothing is fetched from the network. A refused or missing image is logged and left out,
   and the entry works as before. `plugin.check` reports missing or invalid images for both commands
   and importers.
+- In the manifest's top-level [`extensions`](#versions) it is the plugin's own icon, drawn on its card in
+  **Preferences > Plugins**, for a plugin with or without a runtime:
+  `"extensions": {"x-solidcraft-icon": "icons/gears.svg"}`. Without one, or when the image is refused, the card has
+  the generic plug. Versions that don't know it ignore it.
 - Images are not part of the `approval` hash: changing one changes only what is drawn.
 
 An option may also name a material swatch with `x-solidcraft-swatch`. This is a separate

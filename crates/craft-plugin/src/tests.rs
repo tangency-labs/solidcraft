@@ -2633,6 +2633,17 @@ fn declared_property_order_follows_shared_definitions_at_the_reference() {
     assert_eq!(round_trip.runtime.unwrap().entries[0].input_property_order, entry.input_property_order);
 }
 
+/// #34839: the icon of the plugin's card is in `extensions`, so whatever it says refuses nothing.
+#[test]
+fn a_manifest_may_name_the_icon_of_its_card() {
+    let mut value = manifest();
+    assert_eq!(parse(&value).unwrap().card_icon(), None);
+    for icon in [json!("icons/gears.svg"), json!("../gears.svg"), json!(7)] {
+        value["extensions"] = json!({"x-solidcraft-icon": icon, "gears": {"x-solidcraft-icon": "other.svg"}});
+        assert_eq!(parse(&value).unwrap().card_icon(), Some(&icon));
+    }
+}
+
 #[test]
 fn updates_name_a_github_repository() {
     let mut value = manifest();

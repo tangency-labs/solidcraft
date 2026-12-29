@@ -211,6 +211,40 @@ fn ribbon_group_icons_are_loaded_from_the_package_and_missing_or_invalid_images_
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// #34839: the manifest's own icon is what the plugin's card draws, with or without a runtime. A
+/// refused or missing image leaves the generic one, and the plugin is listed all the same.
+#[test]
+fn a_plugin_card_has_the_icon_its_manifest_names() {
+    let root = package("card", &[("gears/icons/gears.svg", SEAT), ("bad/bad.svg", "<svg><text>bad</text></svg>"), ("tools/tools.svg", SEAT)]);
+    let write = |id: &str, extra: serde_json::Value| {
+        let mut manifest = json!({"id": id, "name": id, "version": "1"});
+        manifest.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        std::fs::create_dir_all(root.join(id)).unwrap();
+        std::fs::write(root.join(id).join("plugin.json"), manifest.to_string()).unwrap();
+    };
+    let icon_at = |path: &str| json!({"extensions": {KEY: path}});
+    write("gears", icon_at("icons/gears.svg"));
+    write("bad", icon_at("bad.svg"));
+    write("missing", icon_at("missing.svg"));
+    write("plain", json!({}));
+    write("outside", icon_at("../gears/icons/gears.svg"));
+    let runtime = json!({"module": "plugin.wasm", "commands": [], "entries": ["make"]});
+    write("tools", json!({"extensions": {KEY: "tools.svg"}, "capabilities": ["commands@0.1"], "runtime": runtime}));
+    std::fs::write(root.join("tools/plugin.wasm"), []).unwrap();
+    let (plugins, skipped) = crate::plugins::inventory(Some(&root), std::iter::empty());
+    let icon = |id: &str| plugins.iter().find(|plugin| plugin.id == id).unwrap_or_else(|| panic!("{id} is listed")).icon.clone();
+    for (id, path) in [("gears", "icons/gears.svg"), ("tools", "tools.svg")] {
+        let name = icon(id).expect(id);
+        assert!(name.starts_with(&format!("plugin:{id}:{path}:")), "{name}");
+        assert!(!solidcraft_ui_kit::icons::resolve(&name).placeholder);
+    }
+    for id in ["bad", "missing", "outside", "plain"] {
+        assert_eq!(icon(id), None, "{id}");
+    }
+    assert!(skipped.is_empty(), "no icon keeps a plugin out: {skipped:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn importer_icons_reach_ribbon_buttons_menus_and_dialogs_with_the_command_fallback() {

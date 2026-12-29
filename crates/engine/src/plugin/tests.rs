@@ -5028,6 +5028,34 @@ mod native {
                     }
                 }
                 m["runtime"].as_object_mut().unwrap().remove("ribbon_groups");
+                // So does the icon of the plugin's card (#34839), also without a runtime.
+                let runtime = m["runtime"].clone();
+                for without_runtime in [false, true] {
+                    if without_runtime {
+                        m.as_object_mut().unwrap().remove("runtime");
+                    }
+                    for (icon, reason) in [
+                        (json!("valid.svg"), None),
+                        (json!("colour.svg"), Some("")),
+                        (json!("missing.svg"), Some("not found")),
+                        (json!("../valid.svg"), Some("not a relative .svg path")),
+                        (json!(7), Some("not a relative .svg path")),
+                    ] {
+                        m["extensions"] = json!({"x-solidcraft-icon": icon});
+                        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+                        let checked = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+                        assert_eq!(checked["ok"], true, "{checked}");
+                        let problem =
+                            checked["problems"].as_array().unwrap().iter().find(|problem| problem["field"] == "extensions.x-solidcraft-icon");
+                        assert_eq!(problem.is_some(), reason.is_some(), "{checked}");
+                        if let (Some(problem), Some(reason)) = (problem, reason) {
+                            assert_eq!(problem["severity"], "warning");
+                            assert!(problem["problem"].as_str().unwrap().contains(reason), "{checked}");
+                        }
+                    }
+                }
+                m.as_object_mut().unwrap().remove("extensions");
+                m["runtime"] = runtime;
                 std::fs::remove_file(f.0.join("sample/relative.svg")).unwrap();
             }
             let options: Vec<_> = (0..=images::MAX_IMAGES)

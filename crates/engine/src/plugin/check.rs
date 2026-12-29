@@ -304,15 +304,17 @@ fn install_problem(e: &InstallError) -> CheckProblem {
 }
 
 /// Image refusals are warnings: the entry still works with the generic plugin icon, and a panel
-/// button falls back to its label alone. Commands, importers, ribbon groups and panel `.svg`
-/// icons all pass the same package, subset and palette checks and share the package image cap.
+/// button falls back to its label alone. The plugin's own icon, commands, importers, ribbon groups
+/// and panel `.svg` icons all pass the same package, subset and palette checks and share the package image cap.
 fn image_problems(
+    card: Option<&serde_json::Value>,
     entries: &[Entry],
     groups: &[RibbonGroup],
     ui: Option<&craft_plugin::ui::Declarations>,
     files: &[safe_zip::File],
 ) -> Vec<CheckProblem> {
     let mut named: Vec<_> = groups.iter().filter_map(|group| group.icon.clone()).collect();
+    named.extend(card.and_then(serde_json::Value::as_str).map(str::to_owned));
     named.extend(entries.iter().flat_map(|entry| images::referenced(&entry.input_schema)));
     let panel_icons = ui.map(craft_plugin::ui::Declarations::panel_icons).unwrap_or_default();
     named.extend(panel_icons.iter().map(|(_, icon)| icon.clone()));
@@ -340,6 +342,16 @@ fn image_problems(
         solidcraft_icon_svg::parse(src, &names, &hexes).map(|_| ())
     };
     let mut problems = Vec::new();
+    if let Some(icon) = card
+        && let Err(reason) = icon.as_str().ok_or_else(|| "not a relative .svg path string".to_string()).and_then(check)
+    {
+        problems.push(problem(
+            Severity::Warning,
+            format!("extensions.{}", images::KEY),
+            format!("image {icon}: {reason}"),
+            "Name an SVG file in the package that follows the plugin guide's icon rules, or remove the annotation to use the generic plugin icon.",
+        ));
+    }
     for (index, group) in groups.iter().enumerate() {
         if let Some(icon) = &group.icon
             && let Err(reason) = check(icon)
@@ -438,6 +450,7 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
     }
     let Some(runtime) = manifest.runtime.as_ref() else {
         result.kind = Some("metadata".into());
+        result.problems.extend(image_problems(manifest.card_icon(), &[], &[], None, &package.files));
         result.problems.push(problem(
             Severity::Warning,
             "runtime",
@@ -458,7 +471,7 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
         .into(),
     );
     result.entries = runtime.entries.clone();
-    result.problems.extend(image_problems(&runtime.entries, &runtime.ribbon_groups, runtime.ui.as_ref(), &package.files));
+    result.problems.extend(image_problems(manifest.card_icon(), &runtime.entries, &runtime.ribbon_groups, runtime.ui.as_ref(), &package.files));
     let ceilings = session.plugin_limits;
     if runtime.limits.fuel > ceilings.max_fuel {
         result.problems.push(problem(

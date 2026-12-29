@@ -1017,6 +1017,14 @@ pub fn valid_github_repo(text: &str) -> bool {
 }
 
 impl Manifest {
+    /// The icon of the plugin's card in Preferences, as `extensions` names it under
+    /// [`images::KEY`]: a package-relative SVG path, checked and loaded by the host like an entry
+    /// icon. In `extensions`, a host that doesn't know it takes the plugin all the same; so does
+    /// one that can't draw it, which is why any value is returned here.
+    pub fn card_icon(&self) -> Option<&Value> {
+        self.extensions.get(images::KEY)
+    }
+
     /// Required capabilities followed by the optional capabilities this host supports, retaining
     /// their declared strings and order. This describes API availability, not user permissions.
     pub fn granted_capabilities(&self) -> Vec<String> {

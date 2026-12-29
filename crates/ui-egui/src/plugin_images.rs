@@ -1,4 +1,4 @@
-//! Vector images a plugin package ships: an entry's icon, ribbon group icons, panel button icons
+//! Vector images a plugin package ships: its card's icon, an entry's icon, ribbon group icons, panel button icons
 //! and pictures for a choice's options.
 //!
 //! An entry's `input_schema` names them with [`KEY`]: at its top, the command or importer's icon (its ribbon
@@ -122,19 +122,21 @@ pub(crate) fn panel_picture(ctx: &egui::Context, dir: &Path, approval: &str, rel
 /// with the icon name it is drawn by. Paths that are not usable are left out.
 #[cfg(test)]
 pub(crate) fn load(dir: &Path, plugin_id: &str, entries: &[solidcraft_engine::plugin::Entry]) -> BTreeMap<String, String> {
-    load_all(dir, plugin_id, entries, &[], None)
+    load_all(dir, plugin_id, entries, &[], None, None)
 }
 
-/// Load entry images, explicit ribbon group icons and panel button `.svg` icons through the same
-/// package and SVG checks.
+/// Load entry images, explicit ribbon group icons, panel button `.svg` icons and the icon of the
+/// plugin's `card` through the same package and SVG checks.
 pub(crate) fn load_all(
     dir: &Path,
     plugin_id: &str,
     entries: &[solidcraft_engine::plugin::Entry],
     groups: &[solidcraft_engine::plugin::RibbonGroup],
     ui: Option<&solidcraft_engine::plugin::ui::Declarations>,
+    card: Option<&str>,
 ) -> BTreeMap<String, String> {
     let mut named = Vec::new();
+    named.extend(card.map(str::to_owned));
     named.extend(groups.iter().filter_map(|group| group.icon.clone()));
     for entry in entries {
         named.extend(referenced(&entry.input_schema));

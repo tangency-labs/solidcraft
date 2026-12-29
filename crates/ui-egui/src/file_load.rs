@@ -3741,6 +3741,7 @@ mod tests {
                 ribbon_groups: Vec::new(),
                 panel_entries: Default::default(),
                 images: Default::default(),
+                icon: None,
                 swatches: Default::default(),
                 shaders: Vec::new(),
                 tints: Vec::new(),
