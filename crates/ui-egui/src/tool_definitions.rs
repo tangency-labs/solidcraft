@@ -249,6 +249,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::StepExport { .. }
         | Kind::IgesExport { .. }
         | Kind::ViewDxf { .. }
+        | Kind::ViewSvg(_)
         | Kind::InsertDrawing { .. }
         | Kind::InsertAirfoil { .. }
         | Kind::ShaftSpline { .. }

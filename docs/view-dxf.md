@@ -91,3 +91,22 @@ The result also includes `stats`: placed body and shared mesh counts, source tri
 retained mesh bytes, worker limit, candidate segment count, occlusion work, and preparation,
 projection and occlusion times in milliseconds. These timings exclude STEP import and DXF
 serialization; the worker limit is a maximum, not a claim that every worker was busy.
+
+## Export the current view as SVG
+
+**File → Export → CAD & 2D → Current View as SVG…** writes the same lines as an SVG drawing, for an
+illustration in a drawing program. Hidden edges are left out, or drawn dashed. The window also
+asks for the **Line width**, the **Margin** left free round the drawing and the **Curve
+tolerance**.
+
+- Each edge, each outline of a curved face and each sketch curve is one path. Curves are cubic
+  Béziers, as few as follow the curve within about twice the tolerance, and straight edges are
+  lines.
+- The paths are in groups named `hidden`, `edges`, `outlines` and `sketches`, which drawing
+  programs show as layers or named groups.
+- The drawing has no background. Its `width` and `height` are in millimetres and its `viewBox` is
+  the same size, so an orthographic view opens at 1:1.
+
+Programmatic callers use `file.export_view_svg` with `camera`, optional `hidden`,
+`tangent_edges`, `stroke_width`, `margin`, `tolerance` and `section`, and optional `path`; without
+`path` the command returns the SVG text.

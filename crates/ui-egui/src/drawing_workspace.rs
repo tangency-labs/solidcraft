@@ -782,9 +782,14 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         }
         return true;
     }
-    // The File menu's current-view DXF entry exports the sheet when a drawing is open.
-    let sheet_dxf = id == "file.export_view_dxf" && app.session.open_drawing.is_some();
-    let id = if sheet_dxf { "drawing.export" } else { id };
+    // The File menu's current-view entries export the sheet when a drawing is open.
+    let sheet_format = match id {
+        "file.export_view_dxf" => Some(export::DXF_FORMAT),
+        "file.export_view_svg" => Some(export::SVG_FORMAT),
+        _ => None,
+    }
+    .filter(|_| app.session.open_drawing.is_some());
+    let id = if sheet_format.is_some() { "drawing.export" } else { id };
     if !active(app) || !can_open_options(id) {
         return false;
     }
@@ -852,9 +857,9 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         _ if runs_for_the_sheet(id) => run_for_the_sheet(app, id),
         _ => app.drawing_workspace.options = Tool::for_command(id),
     }
-    if sheet_dxf {
+    if let Some(format) = sheet_format {
         let form = export::opening_form(app);
-        app.drawing_workspace.export.get_or_insert(form).format = export::DXF_FORMAT;
+        app.drawing_workspace.export.get_or_insert(form).format = format;
     }
     true
 }

@@ -130,7 +130,7 @@ fn arc_from(points: &[Vec2], from: usize, tolerance: f64) -> Option<(DxfShape, u
 
 /// Moves every point to the first point seen within `reach` of it, so near-coincident points of the
 /// drawing become exactly equal.
-fn snap(segments: &mut [(Vec2, Vec2)], reach: f64) {
+pub(in crate::cmd) fn snap(segments: &mut [(Vec2, Vec2)], reach: f64) {
     let mut reps: Vec<Vec2> = Vec::new();
     let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
     let mut at = |p: Vec2| -> Vec2 {

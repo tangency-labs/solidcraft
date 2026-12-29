@@ -1,5 +1,6 @@
 //! Contracts and result types for `inspect.silhouette` (`cmd/silhouette.rs`) and
-//! `file.export_view_dxf` (`cmd/view_dxf.rs`) (#12611).
+//! `file.export_view_dxf` (`cmd/view_dxf.rs`) (#12611), and `file.export_view_svg`
+//! (`cmd/view_svg.rs`), which shares most of the latter's parameters.
 //!
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
 //! reads it and fails with the handler's message. Whether a body exists, or anything is visible,
@@ -489,6 +490,144 @@ pub struct ViewDxfResult {
     pub stats: ViewDxfStats,
     #[serde(flatten)]
     pub output: DxfOutput,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+// ---- file.export_view_svg ----
+
+fn svg_hidden_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "`omit` leaves hidden lines out; `dashed` draws them dashed in the group `hidden`. Default: omit.",
+        "enum": ["omit", "dashed"],
+        "default": "omit"
+    })
+}
+
+fn stroke_width<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    read_with(d, "stroke_width must be 0.01..10 mm", |v| v.as_f64().filter(|w| (0.01..=10.0).contains(w)))
+}
+
+fn stroke_width_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "The lines' width, in mm: 0.01 to 10. Default: 0.25.",
+        "type": "number",
+        "minimum": 0.01,
+        "maximum": 10.0,
+        "default": 0.25
+    })
+}
+
+fn margin<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    read_with(d, "margin must be 0..1000 mm", |v| v.as_f64().filter(|m| (0.0..=1000.0).contains(m)))
+}
+
+fn margin_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "The empty space round the drawing, in mm: 0 to 1000. Default: 5.",
+        "type": "number",
+        "minimum": 0.0,
+        "maximum": 1000.0,
+        "default": 5.0
+    })
+}
+
+fn svg_path_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "The `.svg` file to write: not blank, under 4096 bytes (maxLength counts characters). Default: the reply carries the SVG text instead.",
+        "type": "string",
+        "pattern": not_blank_pattern(),
+        "maxLength": 4095
+    })
+}
+
+/// Draw the visible placed bodies and the shown sketches' profile curves from a camera as an SVG
+/// drawing in mm at 1:1, hidden lines removed or dashed. Each edge, each outline of a curved face
+/// and each sketch curve is one path of lines and cubic Béziers, in the groups `hidden`, `edges`,
+/// `outlines` and `sketches`, on no background. No construction geometry, points, dimensions or
+/// constraints; a perspective camera is projected onto the target plane; there is no viewport
+/// crop and no overlay. Writes the file when `path` is given, else returns the text.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = camera_required)]
+pub struct ExportViewSvgParams {
+    // Optional in the type and required in the schema (`camera_required`).
+    /// The camera to draw from, as `ui.inspect` gives it. Its yaw and roll must also be within
+    /// ±1e6 and its pitch within ±π/2.
+    #[serde(default, deserialize_with = "dxf_camera", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CameraParam")]
+    pub camera: Option<CameraParam>,
+    /// Whether to draw the hidden lines (dashed) or leave them out. Default: omit.
+    #[serde(default, deserialize_with = "hidden", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "svg_hidden_schema")]
+    pub hidden: Option<HiddenLines>,
+    /// Whether to draw the edges where two faces run smoothly into each other, as a flat face into
+    /// a fillet. One that is also the outline is always drawn. Default: true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "tangent_edges_schema")]
+    pub tangent_edges: Option<bool>,
+    /// The lines' width, in mm: 0.01 to 10. Default: 0.25.
+    #[serde(default, deserialize_with = "stroke_width", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "stroke_width_schema")]
+    pub stroke_width: Option<f64>,
+    /// The empty space round the drawing, in mm: 0 to 1000. Default: 5.
+    #[serde(default, deserialize_with = "margin", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "margin_schema")]
+    pub margin: Option<f64>,
+    /// How closely curves are followed, in mm: 0.0001 to 1. Default: 0.01.
+    #[serde(default, deserialize_with = "tolerance", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "tolerance_schema")]
+    pub tolerance: Option<f64>,
+    /// The `.svg` file to write. Default: the reply carries the SVG text instead.
+    #[serde(default, deserialize_with = "export_path", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "svg_path_schema")]
+    pub path: Option<String>,
+    /// The planes the view is cut with, as Section Analysis cuts it: what lies on the normal side
+    /// of any one is left out, and the cut faces' outlines are drawn. Default: the session's
+    /// Section Analysis planes; `[]` draws the bodies whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 6))]
+    pub section: Option<Vec<DxfSectionPlane>>,
+}
+
+/// Where the drawing went.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SvgOutput {
+    /// With `path`: the file written.
+    File {
+        /// The path the drawing was written to, as given.
+        path: String,
+    },
+    /// Without `path`: the SVG text.
+    Text {
+        /// The drawing, as SVG text.
+        svg: String,
+    },
+}
+
+/// What `file.export_view_svg` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewSvgResult {
+    /// The paths of the bodies' edges.
+    pub edges: usize,
+    /// The paths of the outlines of curved faces.
+    pub outlines: usize,
+    /// The hidden paths: always 0 unless `hidden` is dashed.
+    pub hidden: usize,
+    /// The paths of sketch curves.
+    pub sketches: usize,
+    /// The drawing's width with its margin, in mm.
+    pub width: f64,
+    /// The drawing's height with its margin, in mm.
+    pub height: f64,
+    pub units: DxfUnits,
+    /// The tolerance used, in mm.
+    pub tolerance: f64,
+    pub projection: DxfProjection,
+    pub stats: ViewDxfStats,
+    #[serde(flatten)]
+    pub output: SvgOutput,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -1366,6 +1366,7 @@ enum FileAction {
     DrawingExport,
     Mesh,
     ViewDxf,
+    ViewSvg,
     Properties,
     Settings,
     ImportSettings,
@@ -1802,6 +1803,7 @@ fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
         ("igs", "IGES", None, FileAction::Export("igs")),
         ("mesh", "Mesh", Some("home.export_mesh_hint"), FileAction::Mesh),
         ("view_dxf", "DXF", None, FileAction::ViewDxf),
+        ("view_svg", "SVG", None, FileAction::ViewSvg),
         ("obj", "OBJ", None, FileAction::Export("obj")),
         ("glb", "GLB", None, FileAction::Export("glb")),
         ("usd", "OpenUSD", None, FileAction::Export("usd")),
@@ -1820,6 +1822,8 @@ fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
             icon: start_page::Icon::Kit("export"),
             title: if id == "view_dxf" {
                 app.tr_label("Export Current View as DXF…").into()
+            } else if id == "view_svg" {
+                tr!(app, "home.export_view_svg").into()
             } else {
                 format!("{} {}…", tr!(app, "home.export"), app.tr_label(format)).into()
             },
@@ -1899,6 +1903,10 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
         FileAction::ViewDxf => {
             app.home.open = false;
             app.start("file.export_view_dxf");
+        }
+        FileAction::ViewSvg => {
+            app.home.open = false;
+            app.start("file.export_view_svg");
         }
         FileAction::Properties => {
             app.home.open = false;

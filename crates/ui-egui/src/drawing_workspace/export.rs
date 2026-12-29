@@ -22,6 +22,7 @@ const FORMATS: [(&str, &str, &str); 4] = [
     ("ui.drawing_export.png", "png", "png"),
     ("ui.drawing_export.dxf", "dxf", "dxf"),
 ];
+pub(super) const SVG_FORMAT: usize = 1;
 pub(super) const DXF_FORMAT: usize = 3;
 
 /// The panel's choices, kept while it is open.

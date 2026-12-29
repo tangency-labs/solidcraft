@@ -3,7 +3,7 @@
 //! come from [`crate::mesh_lines`]; this command chooses the bodies and writes the DXF.
 
 #[path = "view_dxf_arcs.rs"]
-mod arcs;
+pub(super) mod arcs;
 #[path = "view_dxf_sketch.rs"]
 pub(super) mod sketch;
 
@@ -33,26 +33,130 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Current Vi
     .output(output_schema_for::<ViewDxfResult>)
     .params("camera: Camera (current view); hidden?: omit|dashed (default omit); tolerance?: 0.0001..1 mm (curve chord tolerance, default 0.01); curves?: lines|arcs (lines, default, writes the short lines the view is built from; arcs writes visible circles and arcs as CIRCLE and ARC); tangent_edges?: bool (default true; false leaves out the edges where two faces run smoothly into each other, as a flat face into a fillet; one that is also the outline stays); zero?: target|origin (where the drawing's 0,0 is: the camera target, default, or the model origin as seen from the camera); section?: [{origin, normal}] (up to 6 planes the view is cut with, the normal side left out, the cut faces' outlines drawn; default the session's Section Analysis, [] draws bodies whole); path?: .dxf file (else returns dxf text). Visible placed bodies and shown sketches' profile curves (no construction geometry, points, dimensions or constraints); 2D LINE/LWPOLYLINE entities on VISIBLE/HIDDEN layers (sketch curves on SKETCH), mm; finished sketches are hidden behind bodies, the active sketch is drawn on top; perspective projected onto the camera target plane; no viewport crop or overlays.")];
 
+/// What a drawing of the current view is asked for, whatever file it goes to: the parameters
+/// `file.export_view_dxf` and `file.export_view_svg` share, read and checked.
+pub(super) struct Asked {
+    pub camera: Camera,
+    pub dashed: bool,
+    pub tolerance: f64,
+    pub path: Option<String>,
+    tangent_joins: bool,
+    planes: Vec<Plane>,
+}
+
+impl Asked {
+    pub(super) fn read(cmd: &str, s: &Session, p: &Value) -> Result<Self> {
+        let camera: Camera = serde_json::from_value(p.get("camera").cloned().ok_or_else(|| bad(cmd, "camera is required"))?)
+            .map_err(|_| bad(cmd, "invalid camera"))?;
+        if !camera.is_valid()
+            || !(0.0..std::f64::consts::PI).contains(&camera.fov)
+            || camera.pitch.abs() > std::f64::consts::FRAC_PI_2
+            || camera.yaw.abs() > 1e6
+            || camera.roll.abs() > 1e6
+        {
+            return Err(bad(cmd, "invalid camera"));
+        }
+        let dashed = match p.get("hidden") {
+            None => false,
+            Some(Value::String(v)) if v == "omit" => false,
+            Some(Value::String(v)) if v == "dashed" => true,
+            _ => return Err(bad(cmd, "hidden must be omit or dashed")),
+        };
+        if !sketch::exportable(s) {
+            return Err(bad(cmd, "no visible bodies or sketches to export"));
+        }
+        let tangent_joins = match p.get("tangent_edges") {
+            None | Some(Value::Bool(true)) => false,
+            Some(Value::Bool(false)) => true,
+            _ => return Err(bad(cmd, "tangent_edges must be true or false")),
+        };
+        let tolerance = match p.get("tolerance") {
+            None => 0.01,
+            Some(v) => v.as_f64().filter(|t| (0.0001..=1.0).contains(t)).ok_or_else(|| bad(cmd, "tolerance must be 0.0001..1 mm"))?,
+        };
+        let path = match p.get("path") {
+            None => None,
+            Some(_) => Some(str_(p, "path").filter(|v| !v.trim().is_empty() && v.len() < 4096).ok_or_else(|| bad(cmd, "invalid path"))?.to_string()),
+        };
+        if let Some(path) = &path {
+            solidcraft_io::vfs::check(path).map_err(|e| crate::EngineError::Other(e.to_string()))?;
+        }
+        let planes = section_planes(cmd, s, p)?;
+        Ok(Self { camera, dashed, tolerance, path, tangent_joins, planes })
+    }
+
+    pub(super) fn projection(&self) -> DxfProjection {
+        if self.camera.fov > 0.0 { DxfProjection::Perspective } else { DxfProjection::Orthographic }
+    }
+
+    /// Writes `text` to the path asked for, whole or not at all, and gives that path.
+    pub(super) fn write(&self, text: &str) -> Result<Option<String>> {
+        let Some(path) = &self.path else { return Ok(None) };
+        solidcraft_io::vfs::check(path).map_err(|e| crate::EngineError::Other(e.to_string()))?;
+        solidcraft_io::write_atomic(std::path::Path::new(path), text.as_bytes(), false).map_err(|e| crate::EngineError::Other(e.to_string()))?;
+        Ok(Some(path.clone()))
+    }
+}
+
+/// The lines of the current view, before they are written.
+pub(super) struct Shown {
+    pub view: View,
+    pub drawing: mesh_lines::Drawing,
+    pub stats: ViewDxfStats,
+    /// What the reply warns of: the mesh bodies a section leaves whole.
+    pub warnings: Vec<String>,
+}
+
+impl Shown {
+    /// `sources`: each line keeps what drew it. `refused` words a refusal for the file asked for.
+    pub(super) fn draw(cmd: &str, s: &Session, asked: &Asked, sources: bool, refused: fn(Refused) -> String) -> Result<Self> {
+        let started = web_time::Instant::now();
+        Stage::new("dxf_meshes", 1).check().map_err(|e| bad(cmd, refused(e)))?;
+        let (world, uncut_meshes) = sectioned(cmd, s.world_state()?, &asked.planes, |b| s.body_visible(&b.name), ModelBody::section)?;
+        let meshes = mesh_lines::prepare(
+            s,
+            &world,
+            cmd,
+            asked.tolerance,
+            mesh_lines::Ask { tangent_joins: asked.tangent_joins, sources, ..Default::default() },
+            |b| s.body_visible(&b.name),
+            refused,
+        )?;
+        let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
+        // The sketch runs (up to 4,000,000 points) go once the lines are made, not through writing.
+        let view = View::from_camera(&asked.camera);
+        let mut drawing = {
+            let sketch = sketch::parts(s, asked.tolerance).map_err(|e| bad(cmd, refused(e)))?;
+            mesh_lines::drawing(&meshes, &sketch, &view).map_err(|e| bad(cmd, refused(e)))?
+        };
+        // A sketch under a body's outline is drawn once, as the body's line (#19507). Both curves are
+        // sampled at `tolerance`, so they can lie that far apart from each other twice over.
+        let reach = 2. * asked.tolerance + drawing.eps;
+        drawing.sketch = mesh_lines::sketch_off_lines(std::mem::take(&mut drawing.sketch), &drawing.lines, reach);
+        let stats = ViewDxfStats {
+            bodies: meshes.placements.len(),
+            shared_meshes: meshes.meshes.len(),
+            triangles: meshes.triangle_count(),
+            mesh_bytes: meshes.bytes,
+            worker_limit: mesh_lines::every_core(),
+            segments: drawing.segments,
+            occlusion_work: drawing.work,
+            prepare_ms,
+            projection_ms: drawing.projection_ms,
+            occlusion_ms: drawing.occlusion_ms,
+        };
+        let warnings = match uncut_meshes {
+            0 => Vec::new(),
+            1 => vec!["1 mesh body is drawn uncut: a mesh has no faces to cut".into()],
+            n => vec![format!("{n} mesh bodies are drawn uncut: a mesh has no faces to cut")],
+        };
+        Ok(Self { view, drawing, stats, warnings })
+    }
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
-    let cam: Camera =
-        serde_json::from_value(p.get("camera").cloned().ok_or_else(|| bad(CMD, "camera is required"))?).map_err(|_| bad(CMD, "invalid camera"))?;
-    if !cam.is_valid()
-        || !(0.0..std::f64::consts::PI).contains(&cam.fov)
-        || cam.pitch.abs() > std::f64::consts::FRAC_PI_2
-        || cam.yaw.abs() > 1e6
-        || cam.roll.abs() > 1e6
-    {
-        return Err(bad(CMD, "invalid camera"));
-    }
-    let dashed = match p.get("hidden") {
-        None => false,
-        Some(Value::String(v)) if v == "omit" => false,
-        Some(Value::String(v)) if v == "dashed" => true,
-        _ => return Err(bad(CMD, "hidden must be omit or dashed")),
-    };
-    if !sketch::exportable(s) {
-        return Err(bad(CMD, "no visible bodies or sketches to export"));
-    }
+    let asked = Asked::read(CMD, s, p)?;
+    let (dashed, tolerance) = (asked.dashed, asked.tolerance);
     let at_origin = match p.get("zero") {
         None => false,
         Some(Value::String(v)) if v == "target" => false,
@@ -65,46 +169,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(v)) if v == "arcs" => true,
         _ => return Err(bad(CMD, "curves must be lines or arcs")),
     };
-    let tangent_joins = match p.get("tangent_edges") {
-        None | Some(Value::Bool(true)) => false,
-        Some(Value::Bool(false)) => true,
-        _ => return Err(bad(CMD, "tangent_edges must be true or false")),
-    };
-    let tolerance = match p.get("tolerance") {
-        None => 0.01,
-        Some(v) => v.as_f64().filter(|t| (0.0001..=1.0).contains(t)).ok_or_else(|| bad(CMD, "tolerance must be 0.0001..1 mm"))?,
-    };
-    let path = match p.get("path") {
-        None => None,
-        Some(_) => Some(str_(p, "path").filter(|v| !v.trim().is_empty() && v.len() < 4096).ok_or_else(|| bad(CMD, "invalid path"))?),
-    };
-    if let Some(path) = path {
-        solidcraft_io::vfs::check(path).map_err(|e| crate::EngineError::Other(e.to_string()))?;
-    }
-    let planes = section_planes(s, p)?;
-    let started = web_time::Instant::now();
-    Stage::new("dxf_meshes", 1).check().map_err(|e| bad(CMD, refused(e)))?;
-    let (world, uncut_meshes) = sectioned(s.world_state()?, &planes, |b| s.body_visible(&b.name), ModelBody::section)?;
-    let meshes = mesh_lines::prepare(
-        s,
-        &world,
-        CMD,
-        tolerance,
-        mesh_lines::Ask { tangent_joins, ..Default::default() },
-        |b| s.body_visible(&b.name),
-        refused,
-    )?;
-    let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
-    // The sketch runs (up to 4,000,000 points) go once the lines are made, not through writing.
-    let view = View::from_camera(&cam);
-    let mut drawing = {
-        let sketch = sketch::parts(s, tolerance).map_err(|e| bad(CMD, refused(e)))?;
-        mesh_lines::drawing(&meshes, &sketch, &view).map_err(|e| bad(CMD, refused(e)))?
-    };
-    // A sketch under a body's outline is drawn once, as the body's line (#19507). Both curves are
-    // sampled at `tolerance`, so they can lie that far apart from each other twice over.
-    let reach = 2. * tolerance + drawing.eps;
-    drawing.sketch = mesh_lines::sketch_off_lines(std::mem::take(&mut drawing.sketch), &drawing.lines, reach);
+    let Shown { view, mut drawing, stats, warnings } = Shown::draw(CMD, s, &asked, false, refused)?;
     if at_origin {
         // The drawing is centred on the camera target; move it so the model origin is 0,0.
         let zero = view.world_origin().map_err(|e| bad(CMD, refused(e)))?;
@@ -172,54 +237,27 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let sketch = sketch_entities(drawing.sketch, planned.sketch_shapes, dashed, &mut file, hidden_layer, sketch_layer)?;
     let text = solidcraft_io::write_dxf_file(&file)?;
     writing.check().map_err(|e| bad(CMD, refused(e)))?;
-    let stats = ViewDxfStats {
-        bodies: meshes.placements.len(),
-        shared_meshes: meshes.meshes.len(),
-        triangles: meshes.triangle_count(),
-        mesh_bytes: meshes.bytes,
-        worker_limit: mesh_lines::every_core(),
-        segments: drawing.segments,
-        occlusion_work: drawing.work,
-        prepare_ms,
-        projection_ms: drawing.projection_ms,
-        occlusion_ms: drawing.occlusion_ms,
+    let projection = asked.projection();
+    let output = match asked.write(&text)? {
+        Some(path) => DxfOutput::File { path },
+        None => DxfOutput::Text { dxf: text },
     };
-    let output = if let Some(path) = path {
-        solidcraft_io::vfs::check(path).map_err(|e| crate::EngineError::Other(e.to_string()))?;
-        solidcraft_io::write_atomic(std::path::Path::new(path), text.as_bytes(), false).map_err(|e| crate::EngineError::Other(e.to_string()))?;
-        DxfOutput::File { path: path.to_string() }
-    } else {
-        DxfOutput::Text { dxf: text }
-    };
-    let reply = ViewDxfResult {
-        visible,
-        hidden,
-        sketch,
-        units: DxfUnits::Millimetres,
-        tolerance,
-        projection: if cam.fov > 0.0 { DxfProjection::Perspective } else { DxfProjection::Orthographic },
-        stats,
-        output,
-        param_warnings: match uncut_meshes {
-            0 => Vec::new(),
-            1 => vec!["1 mesh body is drawn uncut: a mesh has no faces to cut".into()],
-            n => vec![format!("{n} mesh bodies are drawn uncut: a mesh has no faces to cut")],
-        },
-    };
+    let reply =
+        ViewDxfResult { visible, hidden, sketch, units: DxfUnits::Millimetres, tolerance, projection, stats, output, param_warnings: warnings };
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
 /// The planes the view is cut with (#22913): `section`'s, else the session's Section Analysis.
 /// Each is turned to face the side that stays, which [`ModelBody::section`] keeps: what lies on a
 /// section plane's normal side is hidden, as in the viewport.
-fn section_planes(s: &Session, p: &Value) -> Result<Vec<Plane>> {
+fn section_planes(cmd: &str, s: &Session, p: &Value) -> Result<Vec<Plane>> {
     let given: Vec<(Vec3, Vec3)> = match p.get("section") {
         None => s.section.iter().map(|plane| (plane.origin, plane.normal)).collect(),
         Some(v) => {
             let planes: Vec<DxfSectionPlane> =
-                serde_json::from_value(v.clone()).map_err(|_| bad(CMD, "section must be a list of planes, each with an origin and a normal"))?;
+                serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "section must be a list of planes, each with an origin and a normal"))?;
             if planes.len() > solidcraft_viewport::MAX_SECTION_PLANES {
-                return Err(bad(CMD, format!("a section cuts with at most {} planes", solidcraft_viewport::MAX_SECTION_PLANES)));
+                return Err(bad(cmd, format!("a section cuts with at most {} planes", solidcraft_viewport::MAX_SECTION_PLANES)));
             }
             planes.into_iter().map(|plane| (Vec3::from(plane.origin), Vec3::from(plane.normal))).collect()
         }
@@ -231,7 +269,7 @@ fn section_planes(s: &Session, p: &Value) -> Result<Vec<Plane>> {
             usable
                 .then(|| Plane::from_normal(origin, -normal))
                 .flatten()
-                .ok_or_else(|| bad(CMD, "a section plane needs a finite origin and a normal that isn't zero"))
+                .ok_or_else(|| bad(cmd, "a section plane needs a finite origin and a normal that isn't zero"))
         })
         .collect()
 }
@@ -242,6 +280,7 @@ fn section_planes(s: &Session, p: &Value) -> Result<Vec<Plane>> {
 /// as it is. The bodies are cut side by side, as a drawing's section view cuts them, each by its
 /// planes in turn; an error is the first failing body's in the state's order.
 fn sectioned(
+    cmd: &str,
     world: Arc<ModelState>,
     planes: &[Plane],
     shown: impl Fn(&ModelBody) -> bool,
@@ -273,10 +312,10 @@ fn sectioned(
     let outcomes: Vec<Result<Option<ModelBody>>> = if to_cut.len() > 1 {
         solidcraft_kernel::map_with_local_pools(&to_cut, mesh_lines::WORKERS, |&(_, body)| Ok(cut_one(body)))
             .into_iter()
-            .map(|outcome| outcome.map_err(crate::EngineError::from).and_then(|kept| kept.map_err(|e| bad(CMD, e))))
+            .map(|outcome| outcome.map_err(crate::EngineError::from).and_then(|kept| kept.map_err(|e| bad(cmd, e))))
             .collect()
     } else {
-        to_cut.iter().map(|&(_, body)| cut_one(body).map_err(|e| bad(CMD, e))).collect()
+        to_cut.iter().map(|&(_, body)| cut_one(body).map_err(|e| bad(cmd, e))).collect()
     };
     let mut state = ModelState::clone(&world);
     let mut keep = vec![true; state.bodies.len()];
@@ -292,7 +331,7 @@ fn sectioned(
         }
     }
     if !to_cut.is_empty() && left == 0 && meshes == 0 {
-        return Err(bad(CMD, "the section cuts away every visible body: move or flip its planes"));
+        return Err(bad(cmd, "the section cuts away every visible body: move or flip its planes"));
     }
     let mut kept = keep.into_iter();
     state.bodies.retain(|_| kept.next().unwrap_or(true));
@@ -303,6 +342,14 @@ fn sectioned(
 fn refused(e: Refused) -> String {
     match e {
         Refused::Cancelled => "DXF export cancelled".into(),
+        e => refused_lines(e),
+    }
+}
+
+/// Why the view's lines weren't made, with what to do about it, whatever file they go to.
+pub(super) fn refused_lines(e: Refused) -> String {
+    match e {
+        Refused::Cancelled => "export cancelled".into(),
         Refused::Work
         | Refused::Pieces { .. }
         | Refused::MeshBuffers(_)
@@ -391,7 +438,7 @@ fn sketch_entities(
 
 /// Keep the hidden curves connected: restarting a dash on every short chord would make a
 /// small circular hole look solid. Degree-two joins continue; junctions end the polyline.
-fn connect(lines: Vec<(Vec2, Vec2)>) -> Vec<mesh_lines::Path> {
+pub(super) fn connect(lines: Vec<(Vec2, Vec2)>) -> Vec<mesh_lines::Path> {
     let mut result = Vec::new();
     let extent = lines.iter().flat_map(|(a, b)| [a, b]).fold(1.0_f64, |s, p| s.max(p.x.abs()).max(p.y.abs()));
     let eps = extent * 1e-8;

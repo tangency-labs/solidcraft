@@ -572,6 +572,7 @@ mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;
 mod view_pick;
+mod view_svg;
 pub(crate) mod weld;
 mod weld_export;
 mod weld_import;
@@ -1166,6 +1167,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(generator::COMMANDS.iter());
     v.extend(view_pick::COMMANDS.iter());
     v.extend(view_dxf::COMMANDS.iter());
+    v.extend(view_svg::COMMANDS.iter());
     v.extend(face_dxf::COMMANDS.iter());
     v.extend(drawing::COMMANDS.iter());
     v.extend(split_files::COMMANDS.iter());

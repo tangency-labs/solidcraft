@@ -39,11 +39,12 @@ const INSERTS: [(&str, FileAction); 3] = [
 ];
 
 /// File > Export entries.
-const EXPORTS: [(&str, FileAction); 9] = [
+const EXPORTS: [(&str, FileAction); 10] = [
     ("Export STL\u{2026}", FileAction::ExportMesh("stl")),
     ("Export 3MF\u{2026}", FileAction::ExportMesh("3mf")),
     ("Export STEP\u{2026}", FileAction::Export("step")),
     ("Export Current View as DXF\u{2026}", FileAction::Command("file.export_view_dxf")),
+    ("Export Current View as SVG\u{2026}", FileAction::Command("file.export_view_svg")),
     ("Export OBJ\u{2026}", FileAction::Export("obj")),
     ("Export URDF\u{2026}", FileAction::Export("urdf")),
     ("Export MJCF\u{2026}", FileAction::Export("mjcf")),

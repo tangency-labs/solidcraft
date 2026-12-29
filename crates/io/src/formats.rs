@@ -344,6 +344,26 @@ const VIEW_DXF_OPTIONS: &[OptionSpec] = &[
     },
 ];
 
+const VIEW_SVG_OPTIONS: &[OptionSpec] = &[
+    OptionSpec {
+        param: "hidden",
+        label: "Hidden edges",
+        kind: OptionKind::Choice { choices: &[("omit", "Omitted"), ("dashed", "Dashed")], default: 0 },
+    },
+    OptionSpec { param: "tangent_edges", label: "Tangent edges", kind: OptionKind::Bool { default: true } },
+    OptionSpec {
+        param: "stroke_width",
+        label: "Line width",
+        kind: OptionKind::Number { default: 0.25, min: 0.01, max: 10.0, unit: "mm", from_file: None },
+    },
+    OptionSpec { param: "margin", label: "Margin", kind: OptionKind::Number { default: 5.0, min: 0.0, max: 1000.0, unit: "mm", from_file: None } },
+    OptionSpec {
+        param: "tolerance",
+        label: "Tolerance",
+        kind: OptionKind::Number { default: 0.01, min: 0.0001, max: 1.0, unit: "mm", from_file: None },
+    },
+];
+
 /// The options of `file.save` and `file.save_as` beyond the path (the design row itself; Save
 /// As offers these).
 pub static DESIGN_SAVE_OPTIONS: &[OptionSpec] = &[
@@ -501,6 +521,16 @@ static VIEW_DXF: FormatSpec = FormatSpec {
     export: Some(ExportSpec { command: "file.export_view_dxf", format: None, options: VIEW_DXF_OPTIONS, scope: ExportScope::View, lossless: false }),
 };
 
+static VIEW_SVG: FormatSpec = FormatSpec {
+    id: "view-svg",
+    label: "SVG of the current view",
+    extensions: &["svg"],
+    role: Role::Artifact,
+    writes: &[],
+    import: None,
+    export: Some(ExportSpec { command: "file.export_view_svg", format: None, options: VIEW_SVG_OPTIONS, scope: ExportScope::View, lossless: false }),
+};
+
 static SVG_SKETCH: FormatSpec = FormatSpec {
     id: "svg-sketch",
     label: "SVG drawing",
@@ -545,6 +575,7 @@ pub static FORMATS: &[&FormatSpec] = &[
     &DXF_SKETCH,
     &VIEW_DXF,
     &SVG_SKETCH,
+    &VIEW_SVG,
 ];
 
 /// Every row; in this crate's tests, a row a test added too.

@@ -28,6 +28,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::IgesExport { .. } => Some("file.export"),
         Kind::Package(_) => Some("file.package"),
         Kind::ViewDxf { .. } => Some("file.export_view_dxf"),
+        Kind::ViewSvg(_) => Some(crate::dialogs_view_svg::COMMAND),
         Kind::ViewNavigator(_) => Some("view.navigator"),
         Kind::InsertDrawing(p) => Some(if p.command.ends_with("dxf") { "sketch.insert_dxf" } else { "sketch.insert_svg" }),
         Kind::InsertAirfoil(_) => Some("sketch.insert_airfoil"),
@@ -1102,6 +1103,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } => {
             crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin, omit_tangent)
         }
+        Kind::ViewSvg(options) => crate::dialogs_view_svg::rows(app, host, options),
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::rows(app, host, p),
         Kind::InsertAirfoil(a) => crate::dialogs_insert_airfoil::rows(host, a),

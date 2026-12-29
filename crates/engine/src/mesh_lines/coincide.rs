@@ -34,25 +34,10 @@ pub(crate) fn sketch_off_lines(sketch: Vec<Path>, lines: &[Line], reach: f64) ->
         let mut run: Vec<Vec2> = Vec::new();
         for pair in path.points.windows(2) {
             let (p, q) = (pair[0], pair[1]);
-            let mut drawn: Vec<(f64, f64)> = Vec::new();
-            if p.dist(q) > 0. {
-                for i in grid.near(p, q) {
-                    if seen[i] == stamp {
-                        continue;
-                    }
-                    seen[i] = stamp;
-                    let line = &lines[i];
-                    if line.hidden && !path.hidden {
-                        continue;
-                    }
-                    if let Some(span) = within(p, q, line.a, line.b, reach) {
-                        drawn.push(span);
-                    }
-                }
-            }
+            let drawn = grid.drawn(p, q, lines, &mut seen, stamp, |_, line| path.hidden || !line.hidden);
             stamp += 1;
             let mut cursor = 0.;
-            for (lo, hi) in union(drawn) {
+            for (lo, hi) in drawn {
                 whole = false;
                 keep(&mut run, &mut result, path.hidden, p, q, cursor, lo);
                 end(&mut run, &mut result, path.hidden);
@@ -69,6 +54,76 @@ pub(crate) fn sketch_off_lines(sketch: Vec<Path>, lines: &[Line], reach: f64) ->
         }
     }
     result
+}
+
+/// The least share of a run that another run draws before it is left out ([`drawn_once`]).
+const LEAST_SHARE: f64 = 0.1;
+
+/// `runs` with each stretch drawn once: what a run before it in the list draws within `reach` is
+/// taken out of a run. Seen from above, a tube's two rims lie on each other, sampled apart. A
+/// stretch shorter than a tenth of the run stays: there one curve leaves another along it, as an
+/// outline leaves a rim. `check` is asked before each run, and its error ends the work.
+pub(crate) fn drawn_once<E>(runs: &[Path], reach: f64, mut check: impl FnMut() -> Result<(), E>) -> Result<Vec<Vec<Path>>, E> {
+    let line = |a: Vec2, b: Vec2| Line { a, b, hidden: false, owner: None, covered: false, depth: 0. };
+    let mut lines = Vec::new();
+    // The number of lines in the runs before each.
+    let mut before = Vec::with_capacity(runs.len());
+    for run in runs {
+        before.push(lines.len());
+        lines.extend(run.points.windows(2).map(|w| line(w[0], w[1])));
+    }
+    if lines.is_empty() || !(reach > 0.) {
+        return Ok(runs.iter().map(|run| vec![run.clone()]).collect());
+    }
+    let grid = Grid::new(&lines, reach);
+    let mut seen = vec![usize::MAX; lines.len()];
+    let mut stamp = 0usize;
+    let mut result = Vec::with_capacity(runs.len());
+    for (run, before) in runs.iter().zip(before) {
+        check()?;
+        // Each chord's start along the run, and the stretches others draw, joined across chords.
+        let mut starts = Vec::with_capacity(run.points.len());
+        let mut length = 0.;
+        let mut spans = Vec::new();
+        for w in run.points.windows(2) {
+            let long = w[0].dist(w[1]);
+            starts.push((length, long));
+            let drawn = grid.drawn(w[0], w[1], &lines, &mut seen, stamp, |i, _| i < before);
+            stamp += 1;
+            spans.extend(drawn.into_iter().map(|(lo, hi)| (length + lo * long, length + hi * long)));
+            length += long;
+        }
+        // Two chords meet in a point both ends of which are within reach, up to rounding.
+        let slack = length * 1e-9;
+        let mut gone: Vec<(f64, f64)> = union(spans.into_iter().map(|(lo, hi)| (lo - slack, hi + slack)).collect());
+        gone.retain(|(lo, hi)| hi - lo >= LEAST_SHARE * length);
+        if gone.is_empty() {
+            result.push(vec![run.clone()]);
+            continue;
+        }
+        let mut parts = Vec::new();
+        let mut left = Vec::new();
+        for (w, (start, long)) in run.points.windows(2).zip(starts) {
+            let at = |s: f64| ((s - start) / long).clamp(0., 1.);
+            let mut cursor = 0.;
+            for (lo, hi) in gone.iter().filter(|(lo, hi)| *hi > start && *lo < start + long) {
+                keep(&mut left, &mut parts, run.hidden, w[0], w[1], cursor, at(*lo));
+                end(&mut left, &mut parts, run.hidden);
+                cursor = at(*hi);
+            }
+            keep(&mut left, &mut parts, run.hidden, w[0], w[1], cursor, 1.);
+        }
+        end(&mut left, &mut parts, run.hidden);
+        // What is left between two lines a reach apart is no line of its own.
+        parts.retain(|part| run_length(part) > 4. * reach);
+        result.push(parts);
+    }
+    Ok(result)
+}
+
+/// The length of a run.
+pub(crate) fn run_length(run: &Path) -> f64 {
+    run.points.windows(2).map(|w| w[0].dist(w[1])).sum()
 }
 
 /// Add the stretch of `p`..`q` from `lo` to `hi` to the open run, starting one where it doesn't join.
@@ -240,6 +295,26 @@ impl Grid {
         (index(a.x.min(b.x), self.columns), index(a.y.min(b.y), self.rows), upper(a.x.max(b.x), self.columns), upper(a.y.max(b.y), self.rows))
     }
 
+    /// The spans of `p`..`q` that the `lines` this grid files draw, sorted and joined; of those only
+    /// the ones `counts` takes. `seen` holds for each line the last `stamp` it was looked at with.
+    fn drawn(&self, p: Vec2, q: Vec2, lines: &[Line], seen: &mut [usize], stamp: usize, counts: impl Fn(usize, &Line) -> bool) -> Vec<(f64, f64)> {
+        let mut spans = Vec::new();
+        if p.dist(q) > 0. {
+            for i in self.near(p, q) {
+                if seen[i] == stamp {
+                    continue;
+                }
+                seen[i] = stamp;
+                if counts(i, &lines[i])
+                    && let Some(span) = within(p, q, lines[i].a, lines[i].b, self.reach)
+                {
+                    spans.push(span);
+                }
+            }
+        }
+        union(spans)
+    }
+
     /// The body lines in the cells along `p`..`q`; a line can come more than once.
     fn near(&self, p: Vec2, q: Vec2) -> impl Iterator<Item = usize> + '_ {
         self.along(p, q).into_iter().flat_map(move |cell| self.cells[cell].iter().copied())
@@ -260,7 +335,7 @@ mod tests {
     }
 
     fn length(paths: &[Path]) -> f64 {
-        paths.iter().map(|p| p.points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).sum()
+        paths.iter().map(run_length).sum()
     }
 
     /// The sketch square under an extrusion's outline goes; the sketch line past it stays (#19507).
@@ -329,6 +404,30 @@ mod tests {
         let kept = sketch_off_lines(vec![path(&arc(37, 5.), false)], &lines, 0.02);
         assert!(length(&kept) < 1e-6, "{kept:?}");
     }
+    /// The second of two circles on each other, sampled apart, goes, and so does a half of it; a line
+    /// that leaves a circle along it stays whole, and a line half on another keeps its own half.
+    #[test]
+    fn a_curve_on_another_is_drawn_once() {
+        let arc = |n: usize, turn: f64, from: f64| {
+            let at = |i: usize| from + i as f64 / n as f64 * turn;
+            path(&(0..=n).map(|i| (30. * at(i).det_cos(), 30. * at(i).det_sin())).collect::<Vec<_>>(), false)
+        };
+        let full = std::f64::consts::TAU;
+        let runs = [
+            arc(120, full, 0.),
+            arc(97, full, 0.3),
+            arc(50, full / 2., 1.),
+            path(&[(30., 0.), (30., 40.)], false),
+            path(&[(50., 0.), (60., 0.)], false),
+            path(&[(50., 0.), (70., 0.)], false),
+        ];
+        let once = drawn_once(&runs, 0.05, || Ok::<(), ()>(())).unwrap();
+        let lengths: Vec<f64> = once.iter().map(|parts| length(parts)).collect();
+        assert_eq!(once.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0, 0, 1, 1, 1], "{lengths:?}");
+        assert!((lengths[3] - 40.).abs() < 1e-9 && (lengths[5] - 10.).abs() < 0.1, "{lengths:?}");
+        assert_eq!(drawn_once(&runs, 0.05, || Err("stopped")).unwrap_err(), "stopped");
+    }
+
     #[test]
     fn only_an_untouched_closed_sketch_run_keeps_its_closure() {
         let closed = || {
