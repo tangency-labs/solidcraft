@@ -1171,6 +1171,9 @@ fn read_centroid(found: solidcore_ops::Result<solidcore_ops::FaceCentroid>) -> R
     }
 }
 
+/// Most pairs of pieces [`Body::apart_by`] splits before it gives the question up.
+const APART_SPLITS: usize = 1 << 13;
+
 impl Body {
     /// Whether this body's lazily placed record has been moved: a placement's geometry was
     /// needed exactly ([`crate::ops::transform_matrix`]). Derived from the move's own state, so
@@ -6880,7 +6883,8 @@ impl Body {
     }
 
     /// Whether the two exact bodies are proved further apart than `reach`, neither holding the
-    /// other.
+    /// other, where that is worth asking: their boxes show it, or one has a spline face (the
+    /// faces whose closest points cost most) and a little work proves it. `false` otherwise.
     ///
     /// # Errors
     ///
@@ -6895,7 +6899,19 @@ impl Body {
             other.require_brep(WHAT)?;
             self.record_failed(WHAT)?;
             other.record_failed(WHAT)?;
-            Ok(!self.meets_exact(other, reach)?)
+            if exact_boxes_separate(self, other, reach) {
+                return Ok(true);
+            }
+            let spline = |body: &Body| body.record.faces.iter().any(|f| matches!(f.surface, Surface::Spline { .. } | Surface::RationalSpline { .. }));
+            if !spline(self) && !spline(other) {
+                return Ok(false);
+            }
+            let (a, b) = (self.exact_form(WHAT)?, other.exact_form(WHAT)?);
+            match crate::watch::under_stop(|| a.0.meets_within(&b.0, reach, APART_SPLITS)) {
+                Ok(meets) => Ok(!meets),
+                Err(solidcore_ops::Error::ContactUndecided { .. }) => Ok(false),
+                Err(e) => Err(ops_failure(WHAT, e)),
+            }
         })
     }
 
