@@ -4073,6 +4073,51 @@ fn emboss_with_no_face_raises_a_profile_on_a_flat_top_with_rounded_edges() {
 }
 
 #[test]
+fn emboss_with_no_face_carries_a_profile_off_a_flat_top_round_the_side_beside_it() {
+    // #21420: a D-shaped part, its flat top running smoothly into a half round of radius 10 at
+    // x = 20. A 15 x 8 mm profile on the top, its last 5 mm past x = 20, was raised as a flat block
+    // of 120 mm³ hanging past the curve.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "center": [0, 0, 10], "body_name": "D"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [20, -10, 10], "axis": "Y", "operation": "join", "targets": ["D"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Label"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, -4], "p1": [25, 4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.emboss", json!({"sketch": "Label", "depth": 1}));
+    // 10 x 8 x 1 on the top, and 5 x 8 round the side: 40 * (11^2 - 10^2) / (2 * 10).
+    let added = volume(&mut s) - before;
+    assert!((added - 122.0).abs() < 1e-6, "{added}");
+    assert!(s.model.state().body("D").unwrap().body.validity().is_empty());
+    // Where the block's end stood off the curve there is nothing now.
+    assert!(!in_body(&s, "D", [24.9, 0.0, 20.9]));
+
+    // Sunk, the same profile is still cut straight down from the top: 10 x 8 x 1, and past x = 20
+    // what lies between z = 19 and the round, sqrt(100 - u^2) - 9 high at u from the seam, until
+    // the round drops under z = 19 at u = sqrt(19).
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    run(&mut s, "solid.emboss", json!({"sketch": "Label", "depth": 1, "mode": "deboss"}));
+    let end = 19f64.sqrt();
+    let under = 0.5 * (end * 9.0 + 100.0 * (end / 10.0).det_asin()) - 9.0 * end;
+    let sunk = before - volume(&mut s);
+    assert!((sunk - 8.0 * (10.0 + under)).abs() < 1e-6, "{sunk}");
+
+    // Round at both ends, and the profile past both: refused with the reason, not raised flat.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 12, "center": [0, 0, 6], "body_name": "b"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [0, -15, 0], "operation": "join", "targets": ["b"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [0, 15, 0], "operation": "join", "targets": ["b"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [10, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-18, 4], "p1": [18, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    let refused = s.execute("solid.emboss", &json!({"sketch": "Side", "depth": 1})).unwrap_err().to_string();
+    assert!(refused.contains("a round on each side"), "{refused}");
+    assert!(rel(volume(&mut s), before) < 1e-12);
+}
+
+#[test]
 fn emboss_with_no_face_raises_a_profile_on_a_pocket_floor_with_rounded_inside_corners() {
     // #21195: the same refusal on a pocket's floor, whose edges are rounded on the inside: those
     // rounds are cylinders touching the floor's plane from above. The profile lies on the floor.
