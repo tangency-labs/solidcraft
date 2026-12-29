@@ -1751,17 +1751,17 @@ fn a_sliver_between_two_lines_on_the_same_vertices_meshes_closed() {
         });
         let brep::Loop::Edges { edges } = &mut b.faces[moved.face as usize].loops[moved.r#loop as usize] else { panic!("edges") };
         // That face's pcurve of it, on the second edge's interval.
-        let brep::Curve2::Spline { knots, points } = &edges[moved.position as usize].pcurve else { panic!("a line's pcurve") };
+        let brep::Curve2::Spline { knots, points } = &*edges[moved.position as usize].pcurve else { panic!("a line's pcurve") };
         assert_eq!((knots.len(), points.len()), (4, 2));
-        edges[moved.position as usize].pcurve = straight([0.0, 1.0], points[0], points[1]);
+        edges[moved.position as usize].pcurve = straight([0.0, 1.0], points[0], points[1]).into();
         let mut face = brep::Face {
             surface: brep::Surface::Plane { origin: xyz(p), u_axis: xyz(along), v_axis: xyz(across) },
             nurbs: None,
             domain: [[0.0, length], [0.0, GAP]],
             loops: vec![brep::Loop::Edges {
                 edges: vec![
-                    brep::OrientedEdge { edge: 0, forward: true, pcurve: straight(first.interval, [0.0, 0.0], [length, 0.0]) },
-                    brep::OrientedEdge { edge: twin, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [length, GAP]) },
+                    brep::OrientedEdge { edge: 0, forward: true, pcurve: straight(first.interval, [0.0, 0.0], [length, 0.0]).into() },
+                    brep::OrientedEdge { edge: twin, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [length, GAP]).into() },
                 ],
             }],
         };
@@ -1804,7 +1804,7 @@ fn box_with_retraced_line(fraction: [f64; 2], patch: bool) -> (brep::Brep, [f64;
     let (next, last) = (&edges[0], edges.last().expect("four edges"));
     // Each use's ends in (u, v), in the loop's order.
     let ends = |oe: &brep::OrientedEdge| {
-        let brep::Curve2::Spline { points, .. } = &oe.pcurve else {
+        let brep::Curve2::Spline { points, .. } = &*oe.pcurve else {
             panic!("a line's pcurve")
         };
         let (a, b) = (points[0], *points.last().expect("points"));
@@ -1820,7 +1820,7 @@ fn box_with_retraced_line(fraction: [f64; 2], patch: bool) -> (brep::Brep, [f64;
     let run = |forward| brep::OrientedEdge {
         edge: spur,
         forward,
-        pcurve: straight([0.0, 1.0], corner, out),
+        pcurve: straight([0.0, 1.0], corner, out).into(),
     };
     edges.splice(0..0, [run(true), run(false)]);
     let used = |position, upper| brep::EdgeUseRef {
@@ -2291,9 +2291,9 @@ fn bent_pole_patch(bump: f64, bend: f64, skew: f64) -> brep::Brep {
         edge(brep::Curve::Line { start: corner0, end: tip }, [0.0, 1.0], [0, 2], 2, false),
     ];
     let uses = vec![
-        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]) },
-        brep::OrientedEdge { edge: 1, forward: true, pcurve: brep::Curve2::Spline { knots: right_knots, points: right.iter().map(|r| r.0).collect() } },
-        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]) },
+        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]).into() },
+        brep::OrientedEdge { edge: 1, forward: true, pcurve: brep::Curve2::Spline { knots: right_knots, points: right.iter().map(|r| r.0).collect() }.into() },
+        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]).into() },
     ];
     brep::Brep {
         version: brep::VERSION,
@@ -2557,9 +2557,9 @@ fn sphere_octant(r: f64) -> brep::Brep {
         edge(arc(x, [r, 0.0, r], z), [0, 2], 2, false),
     ];
     let uses = vec![
-        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]) },
-        brep::OrientedEdge { edge: 1, forward: true, pcurve: straight([0.0, 1.0], [1.0, 0.0], [1.0, 1.0]) },
-        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]) },
+        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]).into() },
+        brep::OrientedEdge { edge: 1, forward: true, pcurve: straight([0.0, 1.0], [1.0, 0.0], [1.0, 1.0]).into() },
+        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]).into() },
     ];
     brep::Brep {
         version: brep::VERSION,
@@ -2852,5 +2852,31 @@ fn a_narrow_bump_in_an_extruded_spline_side_is_as_high_all_the_way_up() {
         }
 // A tenth over the chord: the farthest point may lie between the places looked at.
         assert!(worst.0 <= 1.1 * tol, "{what}: {} off the side at {:?}", worst.0, worst.1);
+    }
+}
+
+/// #33085 on the mesh path: a disc 40 mm across whose rim is cut off 0.02 mm wide and high (a
+/// cylinder and a cone frustum joined). A side of the outer circle 11 degrees long has its chord
+/// 0.09 mm inside the circle, past the inner circle's nodes, so the facet between them faced into
+/// the body: 26 facets of the rim did at a chord of 0.25 mm, and 18 at 0.5 and 1 mm, the largest
+/// 1.16 mm² (the ball screw's journal end has the same two, #36459). Those sides are halved until
+/// the chord clears the strip: at each chord every facet lies on its surface's side, and the mesh
+/// is closed.
+#[test]
+fn a_rim_thinner_than_its_chords_sag_has_no_facet_turned_over_on_the_mesh_path() {
+    let (radius, height, rim) = (20.0, 5.0, 0.02);
+    let disc = make_cylinder([0.0; 3], radius, height - rim).expect("disc");
+    let cut = solidcore_ops::make_cone([0.0, 0.0, height - rim], radius, radius - rim, rim).expect("rim");
+    let b = record(&boolean(disc, cut, BooleanOp::Union).expect("join").expect("a body"));
+    let size = (2.0 * det::powi(2.0 * radius, 2) + det::powi(height, 2)).sqrt();
+    for chord in [0.25, 0.5, 1.0] {
+        let what = format!("thin rim at chord {chord}");
+        let (plan, _) = meshed(&b, &MeshSpec::chord(chord), size, None);
+        let (m, refused) = plan.evaluate();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_nothing_folds(&m, &what);
+        let (w, refused) = plan.welded().expect("welded");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_closed(&w, &what);
     }
 }
