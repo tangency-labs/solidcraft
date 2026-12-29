@@ -2393,6 +2393,38 @@ fn a_picked_snap_is_measured_once_not_every_frame() {
     assert!(picked_snap(&h.app, &wall).unwrap().at.dist(hole.at) < 1e-9, "the grounded Plate stays");
 }
 
+/// Make an as-built joint, undo it, and play another one (#43084): the new joint takes an id past
+/// the undone one, and that is the joint the preview moves.
+#[test]
+fn as_built_animation_moves_the_new_joint_after_an_undo() {
+    let mut app = two_boxes();
+    let play = |app: &mut SolveApp| {
+        app.session.selection = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
+        app.start("joint.as_built");
+        let mut d = app.dialog.take().unwrap();
+        let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected joint dialog") };
+        f.kind = 1;
+        f.animate = true;
+        f.phase = 0.25;
+        preview_commands(app, &d).unwrap()
+    };
+    let first = play(&mut app);
+    let (made, params) = &first[0];
+    app.run(made, params.clone()).unwrap();
+    let undone = app.session.doc.assembly.joints[0].id;
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.assembly.joints.is_empty());
+
+    let cmds = play(&mut app);
+    let mut preview = app.session.scratch();
+    for (command, params) in &cmds {
+        preview.execute(command, params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    }
+    let joint = &preview.doc.assembly.joints[0];
+    assert!(joint.id > undone, "an undone id is not given out again");
+    assert!((joint.values[0] - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "a quarter turn: {:?}", joint.values);
+}
+
 #[test]
 fn as_built_animation_drives_the_new_shared_id_and_handles_exhaustion() {
     let mut app = two_boxes();
