@@ -149,44 +149,89 @@ struct Arrow {
 
 impl Arrow {
     fn bounds(self) -> Rect {
-        // Include the corner joins of the outlined head as well as its wings.
+        // Round caps and joins extend by the outer stroke radius.
         Rect::from_points(&self.points).expand(self.stroke_extent())
     }
 
     fn stroke_extent(self) -> f32 {
-        self.width + 2.0 * visible_width(self.casing)
+        self.width * 0.5 + visible_width(self.casing)
     }
 
     fn paint(self, p: &Painter, path: &[Pos2], measured: Option<[Pos2; 2]>, ink: Color32) {
-        let draw = |color, casing| {
-            let stroke = Stroke::new(self.width + 2.0 * casing, color);
-            if let Some(points) = measured {
-                p.line_segment(points, stroke);
-            }
-            match path {
-                [a, b] => {
-                    p.line_segment([*a, *b], stroke);
-                }
-                path if path.len() > 2 => {
-                    p.add(Shape::line(path.to_vec(), stroke));
-                }
-                _ => {}
-            }
-            match self.head {
-                ArrowHead::Chevron => p.add(Shape::line(self.points.to_vec(), stroke)),
-                ArrowHead::Triangle => p.add(Shape::convex_polygon(self.points.to_vec(), color, Stroke::new(2.0 * casing, color))),
-            };
-        };
-        // Finish the casing of the entire arrow before drawing its ink.
-        if self.casing.width > 0.0 && self.casing.color.a() > 0 {
-            draw(self.casing.color, self.casing.width);
+        self.paint_casing(p, path, measured);
+        self.paint_ink(p, path, measured, ink);
+    }
+
+    fn paint_casing(self, p: &Painter, path: &[Pos2], measured: Option<[Pos2; 2]>) {
+        let border = visible_width(self.casing);
+        if border > 0.0 {
+            self.paint_layer(p, path, measured, self.casing.color, border);
         }
-        draw(ink, 0.0);
+    }
+
+    fn paint_ink(self, p: &Painter, path: &[Pos2], measured: Option<[Pos2; 2]>, ink: Color32) {
+        self.paint_layer(p, path, measured, ink, 0.0);
+    }
+
+    fn paint_layer(self, p: &Painter, path: &[Pos2], measured: Option<[Pos2; 2]>, color: Color32, border: f32) {
+        let stroke = Stroke::new(self.width + 2.0 * border, color);
+        if let Some(points) = measured {
+            round_path(p, &points, stroke);
+        }
+        round_path(p, path, stroke);
+        match self.head {
+            ArrowHead::Chevron => round_path(p, &self.points, stroke),
+            ArrowHead::Triangle => {
+                p.add(Shape::convex_polygon(self.points.to_vec(), color, Stroke::NONE));
+                if border > 0.0 {
+                    let [a, b, c] = self.points;
+                    round_path(p, &[a, b, c, a], Stroke::new(2.0 * border, color));
+                }
+            }
+        }
     }
 }
 
 fn visible_width(stroke: Stroke) -> f32 {
     if stroke.color.a() > 0 { stroke.width } else { 0.0 }
+}
+
+fn round_path(p: &Painter, points: &[Pos2], stroke: Stroke) {
+    if stroke.width <= 0.0 || stroke.color.a() == 0 || points.len() < 2 {
+        return;
+    }
+    // Butt-ended segments plus disks give round joints without a miter spike.
+    for pair in points.windows(2) {
+        if pair[0] != pair[1] {
+            p.line_segment([pair[0], pair[1]], stroke);
+        }
+    }
+    let closed = points.first() == points.last();
+    let unique_end = if closed && points.len() > 2 { points.len() - 1 } else { points.len() };
+    for (i, &point) in points[..unique_end].iter().enumerate() {
+        if i == 0 || points[i - 1] != point {
+            p.circle_filled(point, stroke.width * 0.5, stroke.color);
+        }
+    }
+}
+
+fn round_guide(p: &Painter, points: [Pos2; 2], ink: Stroke, casing: Stroke, dash: f32, gap: f32) {
+    let border = visible_width(casing);
+    let outer = Stroke::new(ink.width + 2.0 * border, casing.color);
+    // Reserve room for the caps so guides still read as separate dashes.
+    let dashes = crate::dashed_line(&points, p.clip_rect(), ink, dash, gap + outer.width);
+    if border > 0.0 {
+        for shape in &dashes {
+            if let Shape::LineSegment { points, .. } = shape {
+                round_path(p, points, outer);
+            }
+        }
+    }
+    for shape in dashes {
+        if let Shape::LineSegment { points, .. } = shape {
+            round_path(p, &points, ink);
+        }
+    }
 }
 
 fn components(v: Vec2) -> [f64; 3] {
@@ -302,7 +347,7 @@ impl Mark {
     }
 
     fn surface_radius(style: HandleStyle, t: &Tokens) -> f32 {
-        (t.space_14 + t.space_2) * style.scale() + visible_width(style.casing(t))
+        (t.space_14 + t.space_2 * 0.5) * style.scale() + visible_width(style.casing(t))
     }
 
     fn plane_tail(tip: Pos2, axis: Vec2, style: HandleStyle, t: &Tokens) -> Pos2 {
@@ -355,8 +400,8 @@ impl Mark {
     fn details(&self, grip: Pos2, arrows: [Option<Arrow>; 4], t: &Tokens) -> impl Iterator<Item = Rect> + use<> {
         let body = match self {
             Self::Plane { axes, style, .. } => {
-                let border = visible_width(style.casing(t));
-                Some(Rect::from_points(&Self::patch(grip, *axes, *style, t)).expand(t.space_2 * style.scale() + 2.0 * border))
+                let radius = t.space_2 * style.scale() * 0.5 + visible_width(style.casing(t));
+                Some(Rect::from_points(&Self::patch(grip, *axes, *style, t)).expand(radius))
             }
             Self::Turn { style, .. } if arrows[0].is_none() => {
                 let radius = t.space_4 * style.scale() + visible_width(style.casing(t));
@@ -409,9 +454,14 @@ impl Mark {
                 let border = visible_width(casing);
                 let outline = if border > 0.0 { Stroke::new(width + 2.0 * border, casing.color) } else { Stroke::NONE };
                 p.circle(grip, radius, t.input_fill(), outline);
+                // All four casings belong behind the cross so no branch can
+                // draw a dark seam through the ink at its shared centre.
+                for arrow in arrows.into_iter().flatten() {
+                    arrow.paint_casing(p, &[grip, arrow.points[1]], None);
+                }
                 p.circle_stroke(grip, radius, Stroke::new(width, color));
                 for arrow in arrows.into_iter().flatten() {
-                    arrow.paint(p, &[grip, arrow.points[1]], None, color);
+                    arrow.paint_ink(p, &[grip, arrow.points[1]], None, color);
                 }
             }
             Self::Span { pivot, end, axis, ink, .. } => {
@@ -419,20 +469,21 @@ impl Mark {
                 if hover && moving.is_none() {
                     let Some(dir) = direction(*axis) else { return };
                     let range = dir * p.clip_rect().size().length();
-                    p.extend(crate::dashed_line(
-                        &[*pivot - range, *pivot + range],
-                        p.clip_rect(),
-                        Stroke::new(t.space_2, color),
-                        t.space_2,
-                        t.space_4,
-                    ));
+                    round_guide(p, [*pivot - range, *pivot + range], Stroke::new(t.space_2, color), Stroke::NONE, t.space_2, t.space_4);
                 }
                 if let Some(arrow) = a {
                     let short = Self::short_span(*pivot, *end, style, &t);
                     let Some(neck) = Self::span_neck(*pivot, *end, grip, style, &t) else { return };
                     if short {
+                        let Some(dir) = direction(grip - *pivot) else { return };
                         let guide = Stroke::new(t.space_10 * 0.13 * scale, color);
-                        p.extend(crate::dashed_line(&[*end, neck], p.clip_rect(), guide, t.space_2 * scale, t.space_3 * scale));
+                        let back = arrow.points[0].lerp(arrow.points[2], 0.5);
+                        let clearance = dir * ((arrow.width + guide.width) * 0.5 + 2.0 * visible_width(arrow.casing));
+                        let from = *end + clearance;
+                        let to = back - clearance;
+                        if (to - from).dot(dir) > 0.0 {
+                            round_guide(p, [from, to], guide, arrow.casing, t.space_2 * scale, t.space_3 * scale);
+                        }
                     }
                     arrow.paint(p, &[neck, grip], (short && *end != *pivot).then_some([*pivot, *end]), color);
                 }
@@ -450,7 +501,12 @@ impl Mark {
                         arrow.paint(p, &path, None, color);
                     }
                 } else {
-                    p.circle(grip, t.space_4 * scale, color, style.casing(&t));
+                    let casing = style.casing(&t);
+                    let radius = t.space_4 * scale;
+                    if visible_width(casing) > 0.0 {
+                        p.circle_filled(grip, radius + casing.width, casing.color);
+                    }
+                    p.circle_filled(grip, radius, color);
                 }
             }
             Self::Plane { axes, inks, .. } => {
@@ -464,10 +520,13 @@ impl Mark {
                 let corners = Self::patch(grip, *axes, style, &t);
                 let casing = style.casing(&t);
                 let width = t.space_2 * scale;
-                let border =
-                    if casing.width > 0.0 && casing.color.a() > 0 { Stroke::new(width + 2.0 * casing.width, casing.color) } else { Stroke::NONE };
-                p.add(Shape::convex_polygon(corners.to_vec(), t.handle_patch[state as usize], border));
-                p.add(Shape::closed_line(corners.to_vec(), Stroke::new(width, HandleInk::Neutral.colors(&t)[state as usize])));
+                let [a, b, c, d] = corners;
+                let rim = [a, b, c, d, a];
+                if visible_width(casing) > 0.0 {
+                    round_path(p, &rim, Stroke::new(width + 2.0 * casing.width, casing.color));
+                }
+                p.add(Shape::convex_polygon(corners.to_vec(), t.handle_patch[state as usize], Stroke::NONE));
+                round_path(p, &rim, Stroke::new(width, HandleInk::Neutral.colors(&t)[state as usize]));
             }
         }
     }
