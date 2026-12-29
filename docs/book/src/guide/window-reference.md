@@ -352,6 +352,12 @@ tools, and **Customize…** sets how many tools a studio's ring holds and in whi
 alternate between two tints, three when the number of tools is odd. The optional radial context
 menu is a separate setting, and gestures take the right button from it while they are on.
 
+**Your own radial menus** open from a 3D mouse button. **Edit radial menus** under the button list in
+Preferences › 3D mouse opens the editor: **New menu** adds one, with a name and up to eight tools. Then choose
+"Radial menu: …" for a button in the list. The button opens the menu at the pointer, or in the middle
+of the view when the pointer is elsewhere, and works whether the radial context menu is on or off.
+Click a tool to run it; Esc, a click beside the menu or any 3D mouse button closes it.
+
 ## Axis view and Home
 
 The axis view shows the world's X/Y/Z directions in SolidCraft's colors. Click a signed
@@ -511,8 +517,8 @@ for example "Laptop" and "Large monitor", and switches them at once. A profile h
 - the keyboard shortcuts, the toolbar and the S box favourites;
 - the imported theme it uses, so it travels with an exported profile.
 
-Settings that belong to the computer stay out: the 3D mouse (calibration, driver, speeds and
-buttons), graphics, units and decimals, the AI page, recent files and window positions.
+Settings that belong to the computer stay out: the 3D mouse (calibration, driver, speeds,
+buttons and the radial menus they open), graphics, units and decimals, the AI page, recent files and window positions.
 
 - **Active profile** lists the profiles; choosing one applies it. While its settings differ from
   what was saved, a note says so.

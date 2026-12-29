@@ -246,6 +246,10 @@ macro_rules! unpaged_preferences {
             /// the page would otherwise bring the offer back for every device.
             #[serde(deserialize_with = "devices_that_read")]
             space_mouse_offered: std::collections::BTreeSet<String> = Default::default();
+            /// The user's own ring menus, for the 3D mouse's buttons to open (#40381). Kept like
+            /// `space_mouse_buttons` when settings are reset, and out of a settings profile as those are.
+            #[serde(deserialize_with = "crate::radial_context::rings_that_read")]
+            space_mouse_rings: Vec<crate::radial_context::Ring> = Default::default();
             /// Oldest-first bounded file answers; resetting settings preserves user history.
             stand_up_answers: crate::stand_up::Answers = Default::default();
             /// Saved custom thread sizes, offered under the Custom series of the Thread and Hole dialogs

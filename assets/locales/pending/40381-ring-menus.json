@@ -1,0 +1,82 @@
+{
+  "en": {
+    "radial.own": "For 3D mouse buttons:",
+    "radial.own_delete": "Delete menu",
+    "radial.own_hint": "Up to eight tools. Choose this menu for a button in Preferences, on the 3D mouse page.",
+    "radial.own_job": "Radial menu: {name}",
+    "radial.own_name": "Name",
+    "radial.own_new": "New menu",
+    "radial.own_open": "Edit radial menus",
+    "radial.own_unnamed": "Menu {number}"
+  },
+  "ar": {
+    "radial.own": "لأزرار الفأرة ثلاثية الأبعاد:",
+    "radial.own_delete": "حذف القائمة",
+    "radial.own_hint": "ثماني أدوات على الأكثر. اختر هذه القائمة لأحد الأزرار في التفضيلات، في صفحة الفأرة ثلاثية الأبعاد.",
+    "radial.own_job": "قائمة دائرية: {name}",
+    "radial.own_name": "الاسم",
+    "radial.own_new": "قائمة جديدة",
+    "radial.own_open": "تحرير القوائم الدائرية",
+    "radial.own_unnamed": "القائمة {number}"
+  },
+  "de": {
+    "radial.own": "Für 3D-Maus-Tasten:",
+    "radial.own_delete": "Menü löschen",
+    "radial.own_hint": "Bis zu acht Werkzeuge. Dieses Menü wird in den Einstellungen auf der Seite der 3D-Maus einer Taste zugewiesen.",
+    "radial.own_job": "Radialmenü: {name}",
+    "radial.own_name": "Name",
+    "radial.own_new": "Neues Menü",
+    "radial.own_open": "Radialmenüs bearbeiten",
+    "radial.own_unnamed": "Menü {number}"
+  },
+  "he": {
+    "radial.own": "ללחצני עכבר התלת־ממד:",
+    "radial.own_delete": "מחיקת התפריט",
+    "radial.own_hint": "עד שמונה כלים. אפשר לבחור תפריט זה ללחצן בהעדפות, בדף של עכבר התלת־ממד.",
+    "radial.own_job": "תפריט מעגלי: {name}",
+    "radial.own_name": "שם",
+    "radial.own_new": "תפריט חדש",
+    "radial.own_open": "עריכת תפריטים מעגליים",
+    "radial.own_unnamed": "תפריט {number}"
+  },
+  "ja": {
+    "radial.own": "3Dマウスのボタン用:",
+    "radial.own_delete": "メニューを削除",
+    "radial.own_hint": "ツールは 8 個までです。環境設定の 3Dマウスのページで、このメニューをボタンに割り当てます。",
+    "radial.own_job": "パイ メニュー: {name}",
+    "radial.own_name": "名前",
+    "radial.own_new": "新しいメニュー",
+    "radial.own_open": "パイ メニューを編集",
+    "radial.own_unnamed": "メニュー {number}"
+  },
+  "ko": {
+    "radial.own": "3D 마우스 버튼용:",
+    "radial.own_delete": "메뉴 삭제",
+    "radial.own_hint": "도구는 최대 8개입니다. 환경설정의 3D 마우스 페이지에서 이 메뉴를 버튼에 지정합니다.",
+    "radial.own_job": "방사형 메뉴: {name}",
+    "radial.own_name": "이름",
+    "radial.own_new": "새 메뉴",
+    "radial.own_open": "방사형 메뉴 편집",
+    "radial.own_unnamed": "메뉴 {number}"
+  },
+  "vi": {
+    "radial.own": "Cho các nút chuột 3D:",
+    "radial.own_delete": "Xóa menu",
+    "radial.own_hint": "Tối đa tám công cụ. Chọn menu này cho một nút trong Tùy chọn, ở trang chuột 3D.",
+    "radial.own_job": "Menu dạng vòng: {name}",
+    "radial.own_name": "Tên",
+    "radial.own_new": "Menu mới",
+    "radial.own_open": "Sửa menu dạng vòng",
+    "radial.own_unnamed": "Menu {number}"
+  },
+  "zh": {
+    "radial.own": "用于 3D 鼠标按钮：",
+    "radial.own_delete": "删除菜单",
+    "radial.own_hint": "最多八个工具。在首选项的 3D 鼠标页面中为按钮选择此菜单。",
+    "radial.own_job": "环形菜单：{name}",
+    "radial.own_name": "名称",
+    "radial.own_new": "新建菜单",
+    "radial.own_open": "编辑环形菜单",
+    "radial.own_unnamed": "菜单 {number}"
+  }
+}

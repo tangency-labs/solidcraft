@@ -69,9 +69,18 @@ pub(crate) fn wedges(list: &[Item], more: &str) -> Vec<Item> {
     runs
 }
 
+/// The open wheel is a ring of the user's own (#40381): its tools and nothing else, without the
+/// pen's fixed slots.
+fn own_ring(app: &SolveApp) -> bool {
+    matches!(app.menu.target, crate::context_menu::Target::Ring { .. })
+}
+
 /// Resolve saved slots against this selection. An untouched layout retains the original wheel,
 /// including its variable number of wedges. Custom layouts always keep seven positions and More.
 fn configured_wedges(app: &SolveApp, list: &[Item], more: &str) -> Vec<Item> {
+    if own_ring(app) {
+        return list.to_vec();
+    }
     let slots = &app.preferences.pen_wheel_slots;
     if slots.iter().all(Option::is_none) {
         return wedges(list, more);
@@ -187,7 +196,9 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
             }
             Menu::dismiss(ctx, id);
             crate::context_menu::close(app);
-            if let Some(command) = app.preferences.pen_wheel_slots.get(k).cloned().flatten() {
+            if !own_ring(app)
+                && let Some(command) = app.preferences.pen_wheel_slots.get(k).cloned().flatten()
+            {
                 app.start(&command);
                 return None;
             }
