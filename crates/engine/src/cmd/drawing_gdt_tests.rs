@@ -4332,3 +4332,55 @@ fn drawn_pmi_text_survives_search_review_and_reopening() {
     run(&mut s, "edit.undo", json!({}));
     assert!(refused(&mut s, cmd, json!({"feature": feature})).contains("STEP import"));
 }
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn drawn_pmi_validation_follows_simple_and_complex_owners() {
+    for owner in [
+        "CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('','',#200,#100)",
+        "(CHARACTERIZED_ITEM_WITHIN_REPRESENTATION(#200,#100) CHARACTERIZED_OBJECT('',''))",
+    ] {
+        let records = format!(
+            "#200=DRAUGHTING_CALLOUT('Bore',(#201));
+#201=ANNOTATION_TEXT_OCCURRENCE('',(),#202);
+#202=TEXT_LITERAL('','10',#17,'',.RIGHT.,$);
+#211={owner};
+#212=PROPERTY_DEFINITION('pmi validation property','',#211);
+#213=PROPERTY_DEFINITION_REPRESENTATION(#212,#214);
+#214=REPRESENTATION('',(#215,#216),#5);
+#215=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','11');
+#216=DESCRIPTIVE_REPRESENTATION_ITEM('other','ignore');
+"
+        );
+        let file = solidcraft_kernel::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+        let imported = solidcraft_io::step_import_feature(file.as_bytes(), "bore.step").unwrap();
+        let mut doc = solidcraft_doc::Document::new("Bore");
+        let feature = doc.add_feature(imported.kind, None).unwrap();
+        doc.feature_mut(feature).unwrap().body_names = imported.body_names;
+        let mut s = Session::new(doc);
+        let cmd = "annotation.graphics.read";
+        let found = run(&mut s, cmd, json!({"feature":feature,"search":"11"}));
+        let row = &found["readings"][0];
+        assert_eq!(row["item"], 200, "{owner}");
+        assert_eq!(row["state"], "unknown");
+        assert_eq!(row["reasons"][0], "different_texts");
+        assert_eq!(row["missing"], json!([]));
+        assert_eq!(row["texts"].as_array().unwrap().len(), 2);
+        assert_eq!(row["texts"][0]["record"], 215);
+        assert_eq!(row["texts"][0]["text"], "11");
+        assert_eq!(row["texts"][1]["record"], 202);
+        assert_eq!(row["texts"][1]["text"], "10");
+
+        // Leave the literal intact, but break the reference to the validation text.
+        let import = s.doc_mut().feature_mut(feature).unwrap();
+        let solidcraft_doc::FeatureKind::Import { step, .. } = &mut import.kind else { panic!("expected a STEP import") };
+        *step = file.replace("#215=", "#217=").into();
+        let incomplete = run(&mut s, cmd, json!({"feature":feature}));
+        let row = &incomplete["readings"][0];
+        assert_eq!(row["missing"], json!([215]));
+        assert_eq!(row["state"], "unknown");
+        assert_eq!(row["reasons"][0], "missing_record");
+        assert_eq!(row["texts"].as_array().unwrap().len(), 1);
+        assert_eq!(row["texts"][0]["text"], "10");
+    }
+}

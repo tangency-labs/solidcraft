@@ -55,16 +55,21 @@ fn validation(ex: &Exchange, p: &[Param], index: &mut Index, budget: &mut Budget
     if property.first().and_then(Param::as_str).is_none_or(|s| !s.eq_ignore_ascii_case("pmi validation property")) {
         return Ok(());
     }
-    let property_owner = reference(property, 2).and_then(|id| ex.get(id));
-    let Some(owner) = property_owner.and_then(|e| e.record("CHARACTERIZED_ITEM_WITHIN_REPRESENTATION")) else { return Ok(()) };
-    let Some(item) = reference(owner, 0) else { return Ok(()) };
-    let Some(rep) = reference(p, 1).and_then(|id| ex.get(id)) else { return Ok(()) };
+    let Some(owner) = reference(property, 2).and_then(|id| ex.get(id)) else { return Ok(()) };
+    let Some(params) = owner.record("CHARACTERIZED_ITEM_WITHIN_REPRESENTATION") else { return Ok(()) };
+    // A simple owner includes the inherited name and description before the item.
+    let Some(item) = reference(params, if owner.is_complex() { 0 } else { 2 }) else { return Ok(()) };
+    let Some(rep_id) = reference(p, 1) else { return Ok(()) };
+    let Some(rep) = ex.get(rep_id) else {
+        budget.visit(1)?;
+        index.validation.entry(item).or_default().push(rep_id);
+        return Ok(());
+    };
     let items = rep.record("REPRESENTATION").unwrap_or(rep.params()).get(1).and_then(Param::as_list).unwrap_or_default();
     budget.visit(items.len())?;
     for id in items.iter().filter_map(Param::as_ref_id) {
-        if let Some(e) = ex.get(id)
-            && equivalent_text(e).is_some()
-        {
+        // Keep dangling links for the owning callout, but ignore known non-text items.
+        if ex.get(id).is_none_or(|e| equivalent_text(e).is_some()) {
             index.validation.entry(item).or_default().push(id);
         }
     }
@@ -170,7 +175,11 @@ fn collect(ex: &Exchange, index: &Index, id: u64, out: &mut CalloutEvidence, bud
     }
     for &record in index.validation.get(&id).into_iter().flatten() {
         budget.visit(1)?;
-        if let Some(text) = ex.get(record).and_then(equivalent_text) {
+        let Some(e) = ex.get(record) else {
+            out.missing.push(record);
+            continue;
+        };
+        if let Some(text) = equivalent_text(e) {
             out.texts.push(CalloutText { owner: id, record, placement: None, source: "validation", text: budget.copy(text)? });
         }
     }

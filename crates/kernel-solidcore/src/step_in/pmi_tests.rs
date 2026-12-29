@@ -780,3 +780,33 @@ fn drawn_pmi_text_bounds_the_work_of_repeated_references() {
     let error = step_read_callout_text(&file).unwrap_err();
     assert!(error.to_string().contains("too much STEP annotation text"), "{error}");
 }
+
+#[test]
+fn drawn_pmi_keeps_validation_text_and_missing_links_on_their_own_callout() {
+    let records = "#200=DRAUGHTING_CALLOUT('A',(#201));
+#201=ANNOTATION_CURVE_OCCURRENCE('',(),#202);
+#202=GEOMETRIC_CURVE_SET('',());
+#203=CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('','',#201,#100);
+#204=PROPERTY_DEFINITION('pmi validation property','',#203);
+#205=PROPERTY_DEFINITION_REPRESENTATION(#204,#206);
+#206=REPRESENTATION('',(#207,#208,#209),#5);
+#207=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','12');
+#208=DESCRIPTIVE_REPRESENTATION_ITEM('count','1');
+#210=DRAUGHTING_CALLOUT('B',(#211));
+#211=ANNOTATION_CURVE_OCCURRENCE('',(),#202);
+#212=CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('','',#210,#100);
+#213=PROPERTY_DEFINITION('pmi validation property','',#212);
+#214=PROPERTY_DEFINITION_REPRESENTATION(#213,#215);
+";
+    let file = crate::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let readings = step_read_callout_text(&file).unwrap();
+    assert_eq!(readings.len(), 2);
+    assert_eq!(readings[0].item, 200);
+    assert_eq!(readings[0].missing, [209]);
+    assert_eq!(readings[0].texts.len(), 1);
+    let text = &readings[0].texts[0];
+    assert_eq!((text.owner, text.record, text.text.as_str()), (201, 207, "12"));
+    assert_eq!(readings[1].item, 210);
+    assert_eq!(readings[1].missing, [215]);
+    assert!(readings[1].texts.is_empty());
+}

@@ -78,7 +78,7 @@ A name from the file is cut to its first 60 characters in these lines. A datum w
 
 ## Review the text of a drawn annotation
 
-After `file.insert_step`, use the `feature` number from its reply. The original STEP file may be offline. The command reads the copy in the design, even if you imported without the PMI option.
+Import without `split_to_files` to review annotations, because the linked design created by a split does not retain the original STEP text. After `file.insert_step`, use the `feature` number from its reply. The original STEP file may be offline. The command reads the copy in the design, even if you imported without the PMI option.
 
 ```json
 {
