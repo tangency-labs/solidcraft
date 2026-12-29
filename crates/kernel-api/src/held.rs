@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
 use solidcore_record::brep::{Curve, Surface};
 
-use crate::body_values::Penetration;
+use crate::body_values::{Penetration, UseCurveInfo};
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
 /// A held body's triangles ([`HeldBody::tessellate`]): what a viewport draws and picks. A
@@ -761,6 +761,18 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The curve edge `edge` (its id in [`HeldBody::topology`]) runs on, over the edge. `None`:
     /// the router reads the record's.
     fn edge_curve(&self, _edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        None
+    }
+
+    /// The UV curve of one edge use, by face id and zero-based loop and use positions in
+    /// [`HeldBody::topology`] order. `None` if unavailable, without exporting the body.
+    fn use_curve_info(&self, _face: u64, _loop_index: usize, _use_index: usize) -> Option<UseCurveInfo> {
+        None
+    }
+
+    /// The same use as [`HeldBody::use_curve_info`], evaluated at the edge's parameter
+    /// regardless of loop direction. `None` if unavailable, without exporting the body.
+    fn use_curve_uv(&self, _face: u64, _loop_index: usize, _use_index: usize, _parameter: f64) -> Option<[f64; 2]> {
         None
     }
 

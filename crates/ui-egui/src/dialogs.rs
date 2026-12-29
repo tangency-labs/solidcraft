@@ -5467,31 +5467,33 @@ pub fn planar_face(s: &Session, body: &str, face: usize) -> Option<(Vec3, Vec3)>
 
 /// [`planar_face`] of one body, without the cache.
 fn face_plane(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Option<(Vec3, Vec3)> {
-    use solidcraft_kernel::api::record::brep::Surface;
+    use solidcraft_kernel::api::exchange::Surface;
     if let Some(plane) = b.body.planar_face(face) {
         return Some((plane.origin, plane.normal()));
     }
-    let surface = if b.body.is_mesh() { None } else { b.body.try_record().ok().and_then(|r| r.faces.get(face)).map(|f| &f.surface) };
-    match surface {
-        // Exact: a plane the kernel turned down is degenerate, and a B-spline face is flat
-        // only when the kernel finds it so.
-        Some(
-            Surface::Plane { .. }
-            | Surface::PlaneThrough { .. }
-            | Surface::Spline { .. }
-            | Surface::RationalSpline { .. }
-            | Surface::Cylinder { .. }
-            | Surface::Sphere { .. }
-            | Surface::Torus { .. },
-        ) => None,
-        _ => {
-            #[cfg(test)]
-            SNAP_WORK.with(|w| w.set((w.get().0 + 1, w.get().1)));
-            let faces = b.joint_faces().ok()?;
-            let f = faces.iter().find(|f| f.index == face)?;
-            Some((f.centroid, f.plane_normal?))
-        }
+    // A plane the kernel turned down is degenerate, and a B-spline face is flat
+    // only when the kernel finds it so.
+    if !b.body.is_mesh()
+        && b.body.with_face_exact(face, |surface, _| {
+            matches!(
+                surface,
+                Surface::Plane { .. }
+                    | Surface::PlaneThrough { .. }
+                    | Surface::Spline { .. }
+                    | Surface::RationalSpline { .. }
+                    | Surface::Cylinder { .. }
+                    | Surface::Sphere { .. }
+                    | Surface::Torus { .. }
+            )
+        }) == Some(true)
+    {
+        return None;
     }
+    #[cfg(test)]
+    SNAP_WORK.with(|w| w.set((w.get().0 + 1, w.get().1)));
+    let faces = b.joint_faces().ok()?;
+    let f = faces.iter().find(|f| f.index == face)?;
+    Some((f.centroid, f.plane_normal?))
 }
 
 /// The plane of face `face` of `body` for a New Sketch plane: [`planar_face`], except that a

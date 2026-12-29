@@ -24,7 +24,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_kernel_api::body_values::Penetration;
+use solidcraft_kernel_api::body_values::{Penetration, UseCurveInfo};
 use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldCurve, HeldMesh, HeldPlane, HeldSurface};
 
 use crate::body::Body;
@@ -1175,6 +1175,14 @@ impl HeldBody for Loopback {
         Some(
             curve.map(|c| Box::new(LoopbackCurve(c)) as Box<dyn HeldCurve>).ok_or_else(|| BackendError::Invalid(format!("no curve for edge {edge}"))),
         )
+    }
+
+    fn use_curve_info(&self, face: u64, loop_index: usize, use_index: usize) -> Option<UseCurveInfo> {
+        self.body.use_curve_info(usize::try_from(face).ok()?, loop_index, use_index)
+    }
+
+    fn use_curve_uv(&self, face: u64, loop_index: usize, use_index: usize, parameter: f64) -> Option<[f64; 2]> {
+        self.body.use_curve_uv(usize::try_from(face).ok()?, loop_index, use_index, parameter)
     }
 
     fn store(&self) -> Option<Result<solidcraft_kernel_api::StoredBody, BackendError>> {

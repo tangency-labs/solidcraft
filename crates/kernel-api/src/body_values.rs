@@ -239,6 +239,30 @@ pub struct EdgeLine {
     pub direction: Vec3,
 }
 
+/// How the kernel stores one edge use's UV curve. A straight spline is still a spline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UseCurveKind {
+    Line,
+    /// Counts include repeated knots and all control points.
+    Spline {
+        knots: usize,
+        controls: usize,
+        rational: bool,
+    },
+    /// A known curve of another kind. A missing curve gives no answer.
+    Other,
+}
+
+/// One edge use's UV curve, described without fetching its coefficients.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UseCurveInfo {
+    pub kind: UseCurveKind,
+    /// Start and end parameters of the edge, independent of the direction of this use.
+    pub edge_interval: [f64; 2],
+    /// The curve's own active interval, when available. It can differ from the edge's.
+    pub interval: Option<[f64; 2]>,
+}
+
 /// One use of an edge round a face's loop with its pcurve (a body's `face_pcurves`): the edge
 /// (canonical index), whether the loop runs along it, and the edge in the face's (u, v), on the
 /// edge's own interval and running from its start to its end whatever `forward` says.

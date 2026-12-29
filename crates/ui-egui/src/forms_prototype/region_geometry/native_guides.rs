@@ -10,8 +10,13 @@ use solidcraft_engine::{
     },
     geom::bspline::{CurveN, HPoint, NurbsSurface},
 };
+use solidcraft_kernel::api::body_values::UseCurveKind;
 use solidcraft_kernel::api::eval::{RecordEval as _, SurfaceEval as _, SurfaceForm};
-use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
+#[cfg(test)]
+use solidcraft_kernel::api::record::brep::Loop;
+use solidcraft_kernel::api::topology::TopoLoop;
+use solidcraft_kernel::api::{curves::Curve, exchange::Surface};
+#[cfg(test)]
 use solidcraft_kernel::curves::pcurve_eval;
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -64,28 +69,23 @@ fn world_beziers(native: &NativeGuides, guides: &[NativeGuide], remaining: &mut 
                 return Err("native Form guide station count exceeds its budget".into());
             }
             spend(remaining, route.points.len())?;
-            let face =
-                native.body.try_record().map_err(|e| e.to_string())?.faces.get(route.face as usize).ok_or("native Form guide lost its exact face")?;
-            if face.loops.len() > 4096 {
-                return Err("native Form guide face exceeds its loop budget".into());
+            let face = route.face as usize;
+            let topology = native.body.topology();
+            if face >= topology.face_count() {
+                return Err("native Form guide lost its exact face".into());
             }
-            let face_uses = face
-                .loops
+            let loops = topology.face_loops_bounded(face, 4096, 4096).ok_or("native Form guide face exceeds its loop or edge-use budget")?;
+            let face_uses: usize = loops
                 .iter()
-                .try_fold(0_usize, |count, wire| {
-                    count.checked_add(match wire {
-                        Loop::Edges { edges } => edges.len(),
-                        _ => 0,
-                    })
+                .map(|wire| match wire {
+                    TopoLoop::Edges(edges) => edges.len(),
+                    TopoLoop::Vertex(_) => 0,
                 })
-                .ok_or("native Form guide face-use size overflowed")?;
-            if face_uses > 4096 {
-                return Err("native Form guide face exceeds its edge-use budget".into());
-            }
+                .sum();
             let scan_work = route
                 .points
                 .len()
-                .checked_mul(face_uses + face.loops.len())
+                .checked_mul(face_uses + loops.len())
                 .and_then(|work| work.checked_mul(4))
                 .ok_or("native Form guide scan size overflowed")?;
             spend(remaining, scan_work)?;
@@ -95,18 +95,25 @@ fn world_beziers(native: &NativeGuides, guides: &[NativeGuide], remaining: &mut 
                     (DisplayGuidePoint::Edge { edge: a_edge, parameter: a }, DisplayGuidePoint::Edge { edge: b_edge, parameter: b })
                         if a_edge == b_edge =>
                     {
-                        if !face.loops.iter().any(|wire| matches!(wire, Loop::Edges { edges } if edges.iter().any(|use_| use_.edge == *a_edge))) {
-                            return Err("native Form rim station does not belong to its routed face".into());
-                        }
+                        unique_use(&loops, *a_edge)?;
                         intrinsic_edge_pieces(&native.body, *a_edge as usize, [*a, *b], remaining)?
                     }
                     _ => {
-                        let surface = match surfaces.entry(route.face) {
+                        let surface = match surfaces.entry(face) {
                             Entry::Occupied(entry) => entry.into_mut(),
-                            Entry::Vacant(entry) => entry.insert(guide_surface(face.parameters(), remaining)?),
+                            Entry::Vacant(entry) => {
+                                let surface = native
+                                    .body
+                                    .with_face_exact(face, |surface, form| guide_surface(form.unwrap_or(surface), remaining))
+                                    .ok_or("native Form guide lost its exact face")??;
+                                entry.insert(surface)
+                            }
                         };
-                        let a = station_uv(&native.body, route.face as usize, a, remaining)?;
-                        let b = station_uv(&native.body, route.face as usize, b, remaining)?;
+                        let a = station_uv(&native.body, face, &loops, a, remaining)?;
+                        let b = station_uv(&native.body, face, &loops, b, remaining)?;
+                        if a == b {
+                            return Err("native Form guide stations coincide".into());
+                        }
                         surface_line(surface, a, b, remaining)?
                     }
                 };
@@ -173,7 +180,20 @@ fn guide_surface(surface: &Surface, remaining: &mut usize) -> Result<GuideSurfac
         _ => Err("native Form guide does not have the display evaluator's same raw parameters".into()),
     }
 }
-fn station_uv(body: &Body, face: usize, station: &DisplayGuidePoint, remaining: &mut usize) -> Result<[f64; 2]> {
+/// Keep the loop position, not just the edge id: a seam has no unique side.
+fn unique_use(loops: &[TopoLoop], edge: u32) -> Result<(usize, usize)> {
+    let mut found = None;
+    for (loop_index, wire) in loops.iter().enumerate() {
+        let TopoLoop::Edges(edges) = wire else { continue };
+        for (use_index, &(id, _)) in edges.iter().enumerate() {
+            if id == edge && found.replace((loop_index, use_index)).is_some() {
+                return Err("native Form edge station has ambiguous seam-side UV provenance".into());
+            }
+        }
+    }
+    found.ok_or_else(|| "native Form edge station does not belong to its face".into())
+}
+fn station_uv(body: &Body, face: usize, loops: &[TopoLoop], station: &DisplayGuidePoint, remaining: &mut usize) -> Result<[f64; 2]> {
     match *station {
         DisplayGuidePoint::Surface(point) => {
             if point.iter().any(|value| !value.is_finite()) {
@@ -182,47 +202,36 @@ fn station_uv(body: &Body, face: usize, station: &DisplayGuidePoint, remaining: 
             Ok(point)
         }
         DisplayGuidePoint::Edge { edge, parameter } => {
-            let record = body.try_record().map_err(|e| e.to_string())?;
-            let source = record.faces.get(face).ok_or("missing native Form guide face")?;
-            let native_edge = record.edges.get(edge as usize).ok_or("missing intrinsic Form guide edge")?;
-            if !parameter.is_finite() || parameter < native_edge.interval[0] || parameter > native_edge.interval[1] {
+            let (loop_index, use_index) = unique_use(loops, edge)?;
+            let info = body.use_curve_info(face, loop_index, use_index).ok_or("native Form station pcurve is unavailable")?;
+            let [start, end] = info.edge_interval;
+            if !start.is_finite() || !end.is_finite() || start >= end || !parameter.is_finite() || parameter < start || parameter > end {
                 return Err("native Form guide station escaped its edge interval".into());
             }
-            let mut uses = source
-                .loops
-                .iter()
-                .filter_map(|wire| match wire {
-                    Loop::Edges { edges } => Some(edges.as_slice()),
-                    _ => None,
-                })
-                .flatten()
-                .filter(|use_| use_.edge == edge);
-            let use_ = uses.next().ok_or("native Form edge station does not belong to its face")?;
-            if uses.next().is_some() {
-                return Err("native Form edge station has ambiguous seam-side UV provenance".into());
-            }
-            let (knots, count) = match &*use_.pcurve {
-                Curve2::Spline { knots, points } => (knots.as_slice(), points.len()),
-                Curve2::RationalSpline { knots, homogeneous } => (knots.as_slice(), homogeneous.len()),
+            let (knots, count) = match info.kind {
+                UseCurveKind::Spline { knots, controls, .. } => (knots, controls),
+                // Charge a line like its exact two-control, degree-one spline.
+                UseCurveKind::Line => (4, 2),
+                UseCurveKind::Other => return Err("native Form station pcurve has no work bound".into()),
             };
-            if count > MAX_CONTROLS || knots.len() > MAX_CONTROLS {
+            if count > MAX_CONTROLS || knots > MAX_CONTROLS {
                 return Err("native Form station pcurve exceeds its borrowed-size budget".into());
             }
-            let degree = count.checked_add(1).and_then(|count| knots.len().checked_sub(count)).ok_or("invalid native Form station pcurve degree")?;
+            let degree = count.checked_add(1).and_then(|count| knots.checked_sub(count)).ok_or("invalid native Form station pcurve degree")?;
             if degree == 0 || degree > MAX_DEGREE || count <= degree {
                 return Err("invalid native Form station pcurve shape".into());
             }
             let work = count
                 .checked_mul(3)
-                .and_then(|work| work.checked_add(knots.len()))
+                .and_then(|work| work.checked_add(knots))
                 .and_then(|work| work.checked_add(3 * (degree + 1) * (degree + 1)))
                 .ok_or("native station work overflowed")?;
             spend(remaining, work)?;
-            let [a, b] = use_.pcurve.interval().ok_or("native Form station pcurve has no interval")?;
+            let [a, b] = info.interval.ok_or("native Form station pcurve has no interval")?;
             if !a.is_finite() || !b.is_finite() || a >= b {
                 return Err("native Form station pcurve has an invalid interval".into());
             }
-            let uv = pcurve_eval(&use_.pcurve, parameter.clamp(a, b)).ok_or("native Form station pcurve does not evaluate")?;
+            let uv = body.use_curve_uv(face, loop_index, use_index, parameter.clamp(a, b)).ok_or("native Form station pcurve does not evaluate")?;
             if uv.iter().any(|value| !value.is_finite()) {
                 return Err("native Form station parameters are nonfinite".into());
             }
@@ -262,13 +271,21 @@ fn surface_line(surface: &GuideSurface, a: [f64; 2], b: [f64; 2], remaining: &mu
     }
 }
 fn intrinsic_edge_pieces(body: &Body, edge: usize, range: [f64; 2], remaining: &mut usize) -> Result<Vec<Vec<HPoint>>> {
-    let edge = body.try_record().map_err(|e| e.to_string())?.edges.get(edge).ok_or("missing native Form intrinsic curve")?;
-    if range.iter().any(|value| !value.is_finite() || *value < edge.interval[0] || *value > edge.interval[1]) || range[0] == range[1] {
-        return Err("native Form curve restriction has no valid intrinsic interval".into());
-    }
     let reversed = range[1] < range[0];
-    let range = [range[0].min(range[1]), range[0].max(range[1])];
-    let mut pieces = source_curve(edge.parameters(), range, remaining)?;
+    let mut pieces = body
+        .with_edge_exact(edge, |curve, form, [start, end]| {
+            if !start.is_finite()
+                || !end.is_finite()
+                || start >= end
+                || range.iter().any(|value| !value.is_finite() || *value < start || *value > end)
+                || range[0] == range[1]
+            {
+                return Err("native Form curve restriction has no valid intrinsic interval".into());
+            }
+            let range = [range[0].min(range[1]), range[0].max(range[1])];
+            source_curve(form.unwrap_or(curve), range, remaining)
+        })
+        .ok_or("missing native Form intrinsic curve")??;
     if reversed {
         pieces.reverse();
         for piece in &mut pieces {
@@ -390,6 +407,27 @@ mod tests {
         assert!(b.dist(surface.eval(target[0], target[1]).unwrap()) < 1e-12);
         assert_eq!(output[0].pieces.len(), 1);
         assert!(at(&output[0].pieces[0], 0.5).dist(surface.eval((uv[0] + target[0]) * 0.5, (uv[1] + target[1]) * 0.5).unwrap()) < 1e-12);
+    }
+    #[test]
+    fn native_stations_refuse_repeated_uses_and_spend_the_budget_before_evaluation() {
+        let loops = [TopoLoop::Vertex(0), TopoLoop::Edges(vec![(9, false), (3, true)])];
+        assert_eq!(unique_use(&loops, 9), Ok((1, 0)));
+        assert!(unique_use(&loops, 7).is_err());
+        let seam = [TopoLoop::Edges(vec![(9, false)]), TopoLoop::Edges(vec![(9, true)])];
+        assert!(unique_use(&seam, 9).is_err());
+        let body = kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        let loops = body.topology().face_loops(0).unwrap();
+        let TopoLoop::Edges(edges) = &loops[0] else { panic!("box boundary") };
+        let edge = edges[0].0;
+        let [a, b] = body.use_curve_info(0, 0, 0).unwrap().edge_interval;
+        let point = DisplayGuidePoint::Edge { edge, parameter: a };
+        // A two-control spline costs 2 * 3 + 4 + 3 * (1 + 1)^2 units.
+        assert!(station_uv(&body, 0, &loops, &point, &mut 21).is_err());
+        let mut work = 22;
+        assert!(station_uv(&body, 0, &loops, &point, &mut work).is_ok());
+        assert_eq!(work, 0);
+        assert!(station_uv(&body, 0, &loops, &DisplayGuidePoint::Edge { edge, parameter: b + 1.0 }, &mut 22).is_err());
+        assert!(intrinsic_edge_pieces(&body, edge as usize, [a, a], &mut 1000).is_err());
     }
     #[test]
     fn exact_native_extraction_refuses_unmapped_analytic_uv_procedural_and_hostile_sources() {
