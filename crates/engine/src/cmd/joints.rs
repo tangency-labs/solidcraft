@@ -1408,15 +1408,27 @@ fn mesh_point_distance(body: &solidcraft_kernel::Body, p: Vec3, limit: f64) -> O
     set.closest(&probe, limit).map(|c| c.distance)
 }
 
+/// True when `outer` appears in `path` strictly before its last entry.
+fn is_strictly_inside(path: &[u64], outer: u64) -> bool {
+    path.split_last().is_some_and(|(_, ancestors)| ancestors.contains(&outer))
+}
+
 /// The placement (occurrence ids from the root; empty for the root) whose bodies are nearest a
 /// world point. Each copy of a sub-assembly placed more than once is a placement of its own; on a
 /// tie, the smaller path (the earlier occurrences) wins.
 pub(crate) fn placement_at(s: &Session, p: Vec3) -> Option<Vec<u64>> {
-    placement_of_body_at(s, p, None)
+    placement_of_body_at(s, p, None, None)
 }
 
-/// [`placement_at`] among the placements of the body called `body` (its own name) alone.
-fn placement_of_body_at(s: &Session, p: Vec3, body: Option<&str>) -> Option<Vec<u64>> {
+/// [`placement_at`] among the placements strictly inside occurrence `outer` (so `outer` appears
+/// in `path` before its last entry).
+fn placement_inside(s: &Session, outer: u64, p: Vec3) -> Option<Vec<u64>> {
+    placement_of_body_at(s, p, None, Some(outer))
+}
+
+/// [`placement_at`] among the placements of the body called `body` (its own name) alone, and
+/// optionally only those strictly inside occurrence `inside`.
+fn placement_of_body_at(s: &Session, p: Vec3, body: Option<&str>, inside: Option<u64>) -> Option<Vec<u64>> {
     let st = s.model.state();
     let placements = s.doc.placements_moved(&s.pending_moves);
     let mut of: BTreeMap<u64, Vec<&(u64, Vec<u64>, solidcraft_doc::Mat)>> = BTreeMap::new();
@@ -1428,7 +1440,12 @@ fn placement_of_body_at(s: &Session, p: Vec3, body: Option<&str>) -> Option<Vec<
         // Which body a pick is on is a model decision: its exact box, not its display mesh's.
         let Ok(bb) = b.body.exact_bounds() else { continue };
         let offset = s.doc.model_body_offset(b);
-        for (_, path, t) in of.get(&s.doc.model_body_component(b)).into_iter().flatten() {
+        for (_, path, t) in of
+            .get(&s.doc.model_body_component(b))
+            .into_iter()
+            .flatten()
+            .filter(|(_, path, _)| inside.is_none_or(|outer| is_strictly_inside(path, outer)))
+        {
             let bm = match offset {
                 Some(o) => solidcraft_doc::mat_mul(t, o),
                 None => *t,
@@ -1574,7 +1591,7 @@ fn picked_placement(s: &Session, v: &Value, world: Option<Vec3>, cmd: &str) -> R
             let bp = body_placement(s, name, None, cmd)?;
             // A body's own name stands for any of its placements: the one nearest the pick, as
             // before, but among that body's alone. A copy's name says which copy.
-            let near = world.filter(|_| bp.source_name == name).and_then(|world| placement_of_body_at(s, world, Some(name)));
+            let near = world.filter(|_| bp.source_name == name).and_then(|world| placement_of_body_at(s, world, Some(name), None));
             Ok(Some(PickedPlacement { path: near.unwrap_or(bp.path), source_body: Some(bp.source_name) }))
         }
         (None, None, None, Some(world)) => {
@@ -2143,11 +2160,10 @@ fn nested_pick_hint(s: &Session, v: &Value, world: Option<Vec3>, e: EngineError,
     let EngineError::BadParams { msg, .. } = &e else { return e };
     let (Some(world), Some(given)) = (world, v.get("occurrence")) else { return e };
     let Ok(given) = occurrence_id(s, Some(given), cmd) else { return e };
-    let Some(path) = placement_at(s, world) else { return e };
-    let (Some(at), Some(&inner)) = (path.iter().position(|id| *id == given), path.last()) else { return e };
-    if at + 1 >= path.len() {
+    let Some(path) = placement_at(s, world).filter(|path| is_strictly_inside(path, given)).or_else(|| placement_inside(s, given, world)) else {
         return e;
-    }
+    };
+    let Some(&inner) = path.last() else { return e };
     let mut on_inner = v.clone();
     if let Some(m) = on_inner.as_object_mut() {
         m.insert("occurrence".into(), json!(inner));

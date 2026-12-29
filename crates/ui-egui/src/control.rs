@@ -228,7 +228,8 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
     let configuration_options = app.insert_design_options.as_ref();
     [
         (app.params.is_some(), "parameters.change"),
-        (app.design_properties.is_some(), "document.metadata"),
+        (app.design_properties.as_ref().is_some_and(|d| !d.edits_component()), "document.metadata"),
+        (app.design_properties.as_ref().is_some_and(|d| d.edits_component()), "component.metadata"),
         (app.sketch_report.is_some(), "sketch.inspect"),
         (app.design_report.is_some(), "document.inspect"),
         (app.bom.is_some(), "assembly.bom"),
@@ -2882,7 +2883,7 @@ pub(crate) fn handle_background_slot(
     // A change or a save takes the design with the part where a release still computing puts it;
     // one its scope refuses leaves the release computing.
     if !crate::control_job::is_read_only_request(req)
-        && request_scope_for_control(&slot.session, req).is_ok()
+        && request_scope_for_control(&slot.session, req).is_ok_and(|scope| !crate::control_job::is_refused_export(req, scope.as_ref()))
         && let Err(e) = crate::joint_drag::land_behind(slot)
     {
         log::warn!("a dragged part went back: {e}");
