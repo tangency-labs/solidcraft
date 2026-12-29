@@ -1157,7 +1157,7 @@ fn strict_names_a_size_that_is_too_large_as_the_handlers_do() {
 /// `sketch.text` and `sketch.edit_text` say how large the text is (#14160).
 #[test]
 fn a_text_reply_has_the_size_of_the_text() {
-    let mut s = crate::session();
+    let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let size = |r: &Value| [r["size"]["width"].as_f64().unwrap_or(f64::NAN), r["size"]["height"].as_f64().unwrap_or(f64::NAN)];
     let near = |a: [f64; 2], b: [f64; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
