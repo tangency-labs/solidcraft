@@ -145,6 +145,9 @@ struct BoxStyle {
     /// straight line `off` from the edge when `bow` is 0), evenly from `from` to `to` along the
     /// edge (0 at its start vertex, 1 at its end vertex: `[0, 1]` runs from vertex to vertex).
     spline_edge: Option<(f64, f64, [f64; 2])>,
+    /// The first edge of a box is a cubic B-spline whose four poles lie on the edge's line, this far
+    /// along it (0 at its start vertex, 1 at its end vertex).
+    spline_poles: Option<[f64; 4]>,
     /// The LINE starts this distance behind its edge, with unit direction.
     far_line: Option<f64>,
 }
@@ -205,6 +208,12 @@ fn box_faces(w: &mut W, lo: V, hi: V, style: BoxStyle, inner: &mut dyn FnMut(&mu
                                     w.pt([pa[0] + t * (pb[0] - pa[0]) - x, pa[1] + t * (pb[1] - pa[1]), pa[2] + t * (pb[2] - pa[2])])
                                 })
                                 .collect();
+                            let c = w
+                                .add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&poles)));
+                            w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c},.T.)"))
+                        } else if let Some(along) = style.spline_poles.filter(|_| n == 0) {
+                            let ((va, pa), (vb, pb)) = (vs[key.0], vs[key.1]);
+                            let poles = along.map(|t| w.pt(std::array::from_fn(|i| pa[i] + t * (pb[i] - pa[i]))));
                             let c = w
                                 .add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&poles)));
                             w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c},.T.)"))
@@ -5876,6 +5885,51 @@ fn a_straight_spline_edge_whose_vertices_lie_off_it_is_the_segment_between_them(
         assert!(!said("straight B-spline edges"), "{span:?}");
         assert!(r.solids.iter().all(|s| s.sheet || s.brep.faces.len() < 6), "{span:?}");
     }
+}
+
+/// #12805: a straight edge written as a cubic B-spline that turns back on its line, on a
+/// 40 x 25 x 12 block: it runs out behind its start vertex, past its end vertex, or forth, back
+/// and forth again between them. Joining to a part with such an edge was refused. It is read as
+/// the segment between its vertices, and a second block joined over that edge gives what the
+/// two boxes hold by hand. Poles that only move forward keep the file's spline.
+#[test]
+fn a_straight_spline_edge_that_turns_back_is_the_segment_between_its_vertices() {
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::check::CheckLevel;
+    let block = |poles: [f64; 4]| {
+        let mut w = W::default();
+        let style = BoxStyle { spline_poles: Some(poles), ..BoxStyle::default() };
+        let faces = box_faces(&mut w, [0.0; 3], [40.0, 25.0, 12.0], style, &mut |_, _| Vec::new());
+        assert_eq!(w.s.matches("B_SPLINE_CURVE_WITH_KNOTS(").count(), 1);
+        let shell = closed_shell(&mut w, &faces);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('block',#{shell})"));
+        one_solid(&w.file(&[solid]))
+    };
+    let splines = |s: &Solid| s.brep.edges.iter().filter(|e| matches!(e.curve, Curve::Spline { .. })).count();
+    let note = "1 straight B-spline edges that turn back on themselves read as the segment between their vertices";
+    for poles in [[0.0, -0.4, -0.4, 1.0], [0.0, 1.4, 1.4, 1.0], [0.0, 1.8, -0.8, 1.0]] {
+        let s = block(poles);
+        assert!(!s.sheet, "{poles:?}: {:?}", s.notes);
+        assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8], "{poles:?}");
+        assert_eq!(splines(&s), 0, "{poles:?}");
+        assert!(s.notes.iter().any(|n| n == note), "{poles:?}: {:?}", s.notes);
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        solidcore_ops::record_check::agreement(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        assert!(body.is_manifold_solid().unwrap(), "{poles:?}");
+        let mass = body.mass_properties(1e-8).unwrap();
+        assert!((mass.volume - 12000.0).abs() < 1e-6 * 12000.0, "{poles:?}: volume {} vs 12000", mass.volume);
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{poles:?}: {check:?}");
+        // 10 x 10 x 22 mm across the long edges at x = 0, 5 x 10 x 12 of it inside the block.
+        let other = solidcore_ops::make_box([-5.0, 7.0, -5.0], [10.0, 10.0, 22.0]).unwrap();
+        let joined = boolean(body, other, BooleanOp::Union).unwrap().unwrap();
+        let volume = joined.mass_properties(1e-8).unwrap().volume;
+        assert!((volume - 13600.0).abs() < 1e-6 * 13600.0, "{poles:?}: joined {volume} vs 13600");
+    }
+    let s = block([0.0, 0.2, 0.7, 1.0]);
+    assert_eq!(splines(&s), 1);
+    assert!(!s.notes.iter().any(|n| n == note), "{:?}", s.notes);
 }
 
 /// Two blocks, 12 x 12 x 5 below z = 0 and 8 x 8 x 5 above it, joined through a round hole of
