@@ -2082,6 +2082,84 @@ pub(crate) struct CrossedCrease {
     pub(crate) moved: (Vec3, Vec3),
     /// The plane across the crease, which touched the moved face only at a vertex.
     pub(crate) kept: (Vec3, Vec3),
+    /// Whether the moved face has to get an edge on `kept`. `false` only where the corner is
+    /// proved right without one ([`needs_edge_on_kept`]).
+    pub(crate) needs_edge: bool,
+}
+
+/// One of the two old neighbours of a moved face at a corner that a kept plane shares with it.
+#[derive(Debug, Clone, Copy)]
+struct CornerNeighbour {
+    /// The unit normal of its plane.
+    normal: Vec3,
+    /// The far end of its edge with the moved face.
+    side: Vec3,
+    /// The far end of its edge with the kept plane: `None` where there is no one such edge, or
+    /// it has no other end.
+    crease: Option<Vec3>,
+}
+
+/// Whether the moved face of the corner `crossed` at `point` has to get an edge on the kept
+/// plane `c`, given its old neighbours `a` and `b` there.
+///
+/// The four planes can meet in two ways once the moved one is off `point`. Either `a` and `b`
+/// meet each other, in an edge from `point` to `crossed.corner`, or the moved face and `c` meet,
+/// in an edge between the points where the moved plane cuts the creases `a`/`c` and `b`/`c`.
+/// The second needs one of those points on its crease, on the side where the crease leaves
+/// `point`: with both behind `point`, the new outline of `c` would pass through itself. So:
+///
+/// - neither crease is cut: there is no edge on `c` to get, and `a` and `b` meet.
+/// - both are cut: `c` is cut off from `point`, and the moved face runs along it.
+/// - one is cut: where the new corner lies across `c` from the old edge beside that same crease,
+///   the edge from `point` to the corner passes through the outline, and the edge on `c` is
+///   needed. Otherwise both ways close, and they are each other's mirror image, so no sign tells
+///   them apart. What does is which two planes are the halves of one folded floor (or roof), whose
+///   fold keeps its place. Where the fold is the crease that is cut and the other neighbour is a
+///   wall, that wall runs on over the fold, onto the half the moved wall already stands on:
+///   the moved wall ends there and needs no edge on `c`. Where the wall's own crease with `c` is
+///   the one cut, the moved wall uncovers floor on both sides of the fold and needs both edges.
+///
+/// Nothing is proved, and the answer is `true`, where a length read here is within `tolerance`
+/// (the vertex's own, inside which the model does not tell its position from `point`): a move
+/// that short, or a crease with no length or parallel to the moved plane, which cuts it nowhere
+/// or everywhere. Likewise where the planes are not clearly a floor and its walls.
+fn needs_edge_on_kept(
+    point: Vec3,
+    tolerance: f64,
+    crossed: &CrossedCrease,
+    [a, b]: [CornerNeighbour; 2],
+) -> bool {
+    let (origin, moved) = crossed.moved;
+    let (_, kept) = crossed.kept;
+    // whether two lengths, both beyond the tolerance, point the same way
+    let agree = |x: f64, y: f64| {
+        (x.abs() > tolerance && y.abs() > tolerance).then_some((x > 0.0) == (y > 0.0))
+    };
+    let shift = (origin - point).dot(moved);
+    // whether the moved plane cuts the crease of `n` and `c` on the side where it leaves `point`
+    // (carried on past its far end: which way it leaves is all that is asked)
+    let cut = |n: CornerNeighbour| agree(shift, (n.crease? - point).dot(moved));
+    // 45 degrees, halfway between two planes that are one floor and two that are square
+    let flat = |m: Vec3, n: Vec3| m.dot(n).abs() > core::f64::consts::FRAC_1_SQRT_2;
+    let steep = |m: Vec3, n: Vec3| m.dot(n).abs() < core::f64::consts::FRAC_1_SQRT_2;
+    // `floor` and `c` halves of one floor, `wall` and the moved face standing on both, and the
+    // new corner on the side of `c` where the moved face already met `floor`
+    let runs_over_the_fold = |wall: CornerNeighbour, floor: CornerNeighbour| {
+        let corner = (crossed.corner - point).dot(kept);
+        let met = (floor.side - point).dot(kept);
+        flat(floor.normal, kept)
+            && steep(wall.normal, kept)
+            && steep(wall.normal, floor.normal)
+            && steep(moved, kept)
+            && steep(moved, floor.normal)
+            && agree(corner, met) == Some(true)
+    };
+    match (cut(a), cut(b)) {
+        (Some(false), Some(false)) => false,
+        (Some(false), Some(true)) => !runs_over_the_fold(a, b),
+        (Some(true), Some(false)) => !runs_over_the_fold(b, a),
+        _ => true,
+    }
 }
 
 impl OffsetExecutive {
@@ -4200,11 +4278,12 @@ impl OffsetExecutive {
 
     /// Where continuing the moved face's old neighbours crosses a kept plane at a
     /// four-face vertex: the corner they would meet the moved face in, past that plane. In the
-    /// cycle `moved, a, c, b`, `c` touches `moved` only at the vertex. Its crease with `a` or `b`
-    /// must become a new edge of the moved face if the new intersection of `a` and `b` lies across
-    /// `c` from that old edge. Joining a different corner does not construct that edge: leave this
-    /// move to the operation without the join. Ordinary three-face corners and the five-face corner
-    /// being joined do not have this event.
+    /// cycle `moved, a, c, b`, `c` touches `moved` only at the vertex. The corner crosses `c` if
+    /// the new intersection of `a` and `b` lies across `c` from one of the moved face's old edges
+    /// there. The moved face may then have to get an edge on `c` ([`CrossedCrease::needs_edge`]).
+    /// Joining a different corner does not construct that edge: leave every such move to the
+    /// operation without the join. Ordinary three-face corners and the five-face corner being
+    /// joined do not have this event.
     pub(crate) fn kept_creases_crossed(
         &self,
         kernel: &Kernel,
@@ -4251,14 +4330,18 @@ impl OffsetExecutive {
                 let &[a, b] = faces.as_slice() else {
                     continue;
                 };
+                let (start, end) = crate::topology::edge::start_end_vertices(original, e)?;
+                let far = match [start, end].into_iter().flatten().find(|&w| w != v) {
+                    Some(far) => Some(crate::topology::vertex::point(original, far)?),
+                    None => None,
+                };
                 if a != moved && b != moved {
-                    spokes.push([a, b]);
+                    spokes.push(([a, b], far));
                     continue;
                 }
                 let other = if a == moved { b } else { a };
-                let (start, end) = crate::topology::edge::start_end_vertices(original, e)?;
-                if let Some(far) = [start, end].into_iter().flatten().find(|&w| w != v) {
-                    sides.push((other, crate::topology::vertex::point(original, far)?));
+                if let Some(far) = far {
+                    sides.push((other, far));
                 }
             }
             let &[(a, pa), (b, pb)] = sides.as_slice() else {
@@ -4270,10 +4353,20 @@ impl OffsetExecutive {
             if ![a, b].iter().all(|&f| {
                 spokes
                     .iter()
-                    .any(|pair| pair.contains(&f) && pair.contains(&c))
+                    .any(|(pair, _)| pair.contains(&f) && pair.contains(&c))
             }) {
                 continue;
             }
+            // the far end of the one edge between `f` and `c` here
+            let crease = |f: FaceId| {
+                let mut shared = spokes
+                    .iter()
+                    .filter(|(pair, _)| pair.contains(&f) && pair.contains(&c));
+                match (shared.next(), shared.next()) {
+                    (Some(&(_, far)), None) => far,
+                    _ => None,
+                }
+            };
             let mut normals = Vec::new();
             for f in [a, b, c] {
                 if let Some(SurfaceKind::Plane(plane)) =
@@ -4307,11 +4400,21 @@ impl OffsetExecutive {
                 let along = na.cross(nb);
                 let reach =
                     (frame.origin() - point).dot(frame.z_axis()) / along.dot(frame.z_axis());
-                crossed.push(CrossedCrease {
+                let mut found = CrossedCrease {
                     corner: point + along * reach,
                     moved: (frame.origin(), frame.z_axis()),
                     kept: (point, nc),
-                });
+                    needs_edge: true,
+                };
+                let neighbours =
+                    [(a, na, pa), (b, nb, pb)].map(|(f, normal, side)| CornerNeighbour {
+                        normal,
+                        side,
+                        crease: crease(f),
+                    });
+                let tolerance = original.vertex(v)?.tolerance;
+                found.needs_edge = needs_edge_on_kept(point, tolerance, &found, neighbours);
+                crossed.push(found);
             }
         }
         Ok(crossed)
@@ -12574,5 +12677,61 @@ mod tests {
                 .unwrap_err(),
             "has no surface",
         );
+    }
+
+    /// solidcraft#43007: a moved wall's corner on the fold x = 0 of a floor z = -0.3 |x|, the wall
+    /// y = 0 beside it (x < 0) ending there. The fold leaves the corner along +y and the other
+    /// wall's foot along -x. The moved wall, x + 0.25 y = 0 for y < 0, stands on the half x > 0.
+    /// Moved to +x it cuts the fold's line and not the foot: the other wall runs over the fold.
+    /// Moved to -x it cuts the foot: it needs edges on both halves. No move, a crease in the
+    /// moved plane, a crease without an end and a floor steeper than 45 degrees prove nothing.
+    #[test]
+    fn a_moved_wall_needs_an_edge_on_the_half_of_a_floor_only_where_it_uncovers_it() {
+        let moved = Vec3::new(1.0, 0.25, 0.0).unitize_or_z();
+        let kept = |slope: f64| Vec3::new(-slope, 0.0, 1.0).unitize_or_z();
+        // the answer for a move by `d` with the floor's halves of slope `slope` to each side,
+        // and the far ends of the foot and of the fold
+        let answer = |d: f64, slope: f64, foot: Option<Vec3>, fold: Option<Vec3>| {
+            let x = d / moved.x;
+            let crossed = CrossedCrease {
+                corner: Vec3::new(x, 0.0, -slope * x),
+                moved: (moved * d, moved),
+                kept: (Vec3::ZERO, kept(slope)),
+                needs_edge: true,
+            };
+            let wall = CornerNeighbour {
+                normal: Vec3::Y,
+                side: Vec3::new(0.0, 0.0, 20.0),
+                crease: foot,
+            };
+            let floor = CornerNeighbour {
+                normal: kept(-slope),
+                side: Vec3::new(4.0, -16.0, -4.0 * slope),
+                crease: fold,
+            };
+            let either = needs_edge_on_kept(Vec3::ZERO, 1e-6, &crossed, [wall, floor]);
+            // which neighbour comes first is the vertex's order of edges
+            let turned = needs_edge_on_kept(Vec3::ZERO, 1e-6, &crossed, [floor, wall]);
+            assert_eq!(either, turned);
+            either
+        };
+        let foot = |slope: f64| Some(Vec3::new(-10.0, 0.0, -10.0 * slope));
+        let fold = Some(Vec3::new(0.0, 22.5, 0.0));
+        let in_plane = Some(Vec3::new(-2.5, 10.0, 0.0));
+        let mut wrong = Vec::new();
+        for (row, got, want) in [
+            ("over the fold", answer(1.0, 0.3, foot(0.3), fold), false),
+            ("uncovers it", answer(-1.0, 0.3, foot(0.3), fold), true),
+            ("no move", answer(0.0, 0.3, foot(0.3), fold), true),
+            ("in the plane", answer(1.0, 0.3, foot(0.3), in_plane), true),
+            ("no end", answer(1.0, 0.3, None, fold), true),
+            ("no length", answer(1.0, 0.3, Some(Vec3::ZERO), fold), true),
+            ("steep floor", answer(1.0, 1.5, foot(1.5), fold), true),
+        ] {
+            if got != want {
+                wrong.push(row);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

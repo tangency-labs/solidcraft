@@ -2527,11 +2527,14 @@ fn local_operation_on(
         notifications.original_key_of,
     )?;
 
-    // (not upstream, #43007) creases of kept faces that a moved face has to run into
+    // (not upstream, #43007) creases of kept faces that a moved face has to run into; not those
+    // that only the wall beside it runs over, which leave the corner right as it is
     let mut creases = Vec::new();
     for &face in &moved {
         for crossed in executive.kept_creases_crossed(k, b, face)? {
-            creases.push((face, crossed));
+            if crossed.needs_edge {
+                creases.push((face, crossed));
+            }
         }
     }
 
@@ -2638,7 +2641,8 @@ fn local_operation_on(
 }
 
 /// (not upstream, #43007) Whether a face of the finished body `b` was carried on past a crease it
-/// has with a kept plane. A moved wall whose corner passes such a crease meets both of its planes.
+/// has with a kept plane. `crossed` is one the moved wall has to get an edge on
+/// ([`CrossedCrease::needs_edge`]), so it meets both of the crease's planes.
 /// Where a vertex stands instead in the corner that the wall's old neighbours make past the crease,
 /// further from the kept plane than the body's tolerance, and the wall has no edge on that plane, one
 /// of them covers what belongs to it: a closed, sound body of the wrong shape.

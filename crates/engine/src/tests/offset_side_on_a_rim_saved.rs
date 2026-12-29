@@ -1,5 +1,5 @@
 //! Offset Face on the side of a boss whose corners lie on the rim of the disc it stands on
-//! (#23150).
+//! (#23150), and on a wall of a pocket that ends on a fold of the pocket's floor (#43007).
 
 use super::*;
 
@@ -117,4 +117,145 @@ fn a_side_moved_at_the_rim_that_0_69_0_refused_says_it_came_out_differently() {
     run(&mut s, "edit.undo", json!({}));
     let want = moved_in(50.0, 4.0);
     assert!(rel(volume(&mut s), want) < 1e-6, "rebuilt: {} vs {want}", volume(&mut s));
+}
+
+/// The outline of [`folded_pocket`]. Its second side, (10, 0) to (14.21505, -16.54401), is the wall moved.
+const POCKET: [[f64; 2]; 5] = [[0.0, 0.0], [10.0, 0.0], [14.21505, -16.54401], [15.52242, 22.5], [0.0, 22.5]];
+/// The level direction in which the pocket's floor falls and rises, square to its fold through (10, 0).
+const ALONG_FLOOR: [f64; 2] = [0.989920225, 0.141626087];
+/// The same of its roof, whose fold touches the pocket only at the corner (15.52242, 22.5).
+const ALONG_ROOF: [f64; 2] = [0.548736486, 0.835995376];
+
+/// Block W with a closed pocket P inside: [`POCKET`] between a folded roof and a folded floor.
+/// `side` is 1 as made, -1 mirrored in x.
+fn folded_pocket(s: &mut Session, side: f64) {
+    let outline = POCKET.map(|[x, y]| [side * x, y]);
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Outline", "distance": 480, "direction": "symmetric", "operation": "new", "body_name": "P"}));
+    let roof = [[-150.0, -15.0525], [0.0, 30.0], [150.0, 38.3685], [150.0, -450.0], [-150.0, -450.0]];
+    let floor = [[-150.0, -41.8785], [0.0, 0.0], [150.0, 13.713], [150.0, 450.0], [-150.0, 450.0]];
+    for (name, [x, y], [ux, uy], profile) in [("T", POCKET[3], ALONG_ROOF, roof), ("B", POCKET[1], ALONG_FLOOR, floor)] {
+        let plane = json!({"origin": [side * x, y, 0], "x_dir": [side * ux, uy, 0], "y_dir": [0, 0, 1]});
+        run(s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(s, "sketch.line", json!({"points": profile, "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": name, "distance": 450, "direction": "symmetric", "operation": "intersect", "targets": ["P"]}));
+    }
+    let corner = [if side > 0.0 { -10.0 } else { -25.52242 }, -26.54401, -125.0];
+    run(s, "solid.box", json!({"length": 35.52242, "width": 59.04401, "height": 300, "corner": corner, "operation": "new", "body_name": "W"}));
+    run(s, "solid.combine", json!({"target": "W", "tools": ["P"], "operation": "cut"}));
+}
+
+/// The integral over the polygon `p`, anticlockwise, of a height linear in x and y: over each
+/// triangle of its fan the area times the mean of the three corners' heights.
+fn integral(p: &[[f64; 2]], height: &dyn Fn([f64; 2]) -> f64) -> f64 {
+    let [first, rest @ ..] = p else { return 0.0 };
+    let triangle = |b: [f64; 2], c: [f64; 2]| {
+        let double = (b[0] - first[0]) * (c[1] - first[1]) - (b[1] - first[1]) * (c[0] - first[0]);
+        double / 2.0 * (height(*first) + height(b) + height(c)) / 3.0
+    };
+    rest.iter().zip(rest.iter().skip(1)).map(|(&b, &c)| triangle(b, c)).sum()
+}
+
+/// The part of the convex polygon `p` where `keep`, linear in x and y, is not negative.
+fn part(p: &[[f64; 2]], keep: &dyn Fn([f64; 2]) -> f64) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for (&a, &b) in p.iter().zip(p.iter().cycle().skip(1)) {
+        let (at_a, at_b) = (keep(a), keep(b));
+        if at_a >= 0.0 {
+            out.push(a);
+        }
+        if at_a * at_b < 0.0 {
+            let t = at_a / (at_a - at_b);
+            out.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+        }
+    }
+    out
+}
+
+/// The volume of [`folded_pocket`] with its wall moved `d` into the pocket, from the planes alone.
+///
+/// The wall's line n·p = n·(10, 0) + d, n = (16.54401, 4.21505) / 17.07255, meets y = 0 in
+/// q = (10 + d / n_x, 0) and the line of the side from (14.21505, -16.54401) to (15.52242, 22.5) in
+/// r, so the outline is (0, 0), q, r, (15.52242, 22.5), (0, 22.5). It bends inwards at q, so it is
+/// cut along y = 0 into two convex pieces. Over it stands the roof 30 + (45.0525 / 150) w, w the
+/// distance along [`ALONG_ROOF`] from (15.52242, 22.5): w < 0 all over the pocket, so it is one plane.
+/// Under it lies the floor (41.8785 / 150) u for u < 0 and (13.713 / 150) u for u > 0, u the distance
+/// along [`ALONG_FLOOR`] from (10, 0): the fold keeps its line. Linear heights integrate exactly.
+///
+/// For d = 1.01685: q = (11.04933, 0), r = (14.33694, -12.90381), the outline's area is
+/// 364.77773, the roof integrates to 9372.33462 and the floor to -221.57516 + 53.81388, so the
+/// pocket holds 9540.09589 and W the box's 35.52242 x 59.04401 x 300 = 629215.83651 less that:
+/// 619675.74062 mm³. Unmoved it is 619338.06463.
+fn folded_pocket_volume(d: f64) -> f64 {
+    let [origin, a, b, c, e] = POCKET;
+    let (along, side) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+    let length = (along[0] * along[0] + along[1] * along[1]).sqrt();
+    let n = [-along[1] / length, along[0] / length];
+    let q = [a[0] + d / n[0], 0.0];
+    // r = b + t side, where n·(r - a) = d; n·(b - a) = 0
+    let t = d / (n[0] * side[0] + n[1] * side[1]);
+    let r = [b[0] + t * side[0], b[1] + t * side[1]];
+    // where that side crosses y = 0
+    let t = -b[1] / side[1];
+    let m = [b[0] + t * side[0], 0.0];
+    let u = |p: [f64; 2]| (p[0] - a[0]) * ALONG_FLOOR[0] + (p[1] - a[1]) * ALONG_FLOOR[1];
+    let roof = |p: [f64; 2]| 30.0 + 45.0525 / 150.0 * ((p[0] - c[0]) * ALONG_ROOF[0] + (p[1] - c[1]) * ALONG_ROOF[1]);
+    let mut pocket = 0.0;
+    for piece in [vec![origin, m, c, e], vec![q, r, m]] {
+        pocket += integral(&piece, &roof);
+        pocket -= integral(&part(&piece, &|p| -u(p)), &|p| 41.8785 / 150.0 * u(p));
+        pocket -= integral(&part(&piece, &u), &|p| 13.713 / 150.0 * u(p));
+    }
+    35.52242 * 59.04401 * 300.0 - pocket
+}
+
+/// #43007: a wall of a pocket starts where the fold of the pocket's floor meets the wall beside
+/// it, at (10, 0). Moved into the pocket it draws that other wall on over the fold and ends on the
+/// floor's far half alone, so it needs no edge on the near half: built, not refused. The other way
+/// (d < 0) it takes in floor on both sides of the fold and needs an edge on each half, and at
+/// d = 3 its plane no longer meets the fold inside the pocket: there it is built right or refused
+/// and the body kept, never wrong. The other way for the four planes to meet at that corner differs
+/// by the wedge between them, 0.32 mm³ at d = ±1.01685, so the volumes are held to 0.001.
+/// The mirrored pocket's wall is refused at every distance without this check too, and so may be
+/// refused here: there only a wrong volume is a fault.
+#[test]
+fn a_pocket_wall_moves_in_where_the_wall_beside_it_runs_over_the_floors_fold() {
+    assert!((folded_pocket_volume(0.0) - 619_338.064_63).abs() < 1e-4);
+    assert!((folded_pocket_volume(1.01685) - 619_675.740_62).abs() < 1e-4);
+    let mut wrong = Vec::new();
+    for side in [1.0, -1.0] {
+        for (d, must_build) in [(1.01685, side > 0.0), (3.0, false), (-1.0, false), (-1.01685, false)] {
+            let row = format!("side {side}, moved {d}");
+            let mut s = Session::default();
+            folded_pocket(&mut s, side);
+            let before = disc(&mut s).0;
+            if (before - folded_pocket_volume(0.0)).abs() > 1e-3 {
+                wrong.push(format!("{row}: {before} before the move"));
+                continue;
+            }
+            let wall = [side * 12.107525, -8.272005, 10.897114];
+            let want = match s.execute("solid.offset_face", &json!({"body": "W", "faces": [wall], "distance": d})) {
+                Ok(_) => folded_pocket_volume(d),
+                Err(e) => {
+                    if must_build {
+                        wrong.push(format!("{row}: refused: {e}"));
+                    }
+                    folded_pocket_volume(0.0)
+                }
+            };
+            let got = disc(&mut s).0;
+            if (got - want).abs() > 1e-3 {
+                wrong.push(format!("{row}: {got}, against {want}"));
+            }
+            let state = s.model.state();
+            let faults = state.body("W").unwrap().body.validity();
+            if !faults.is_empty() {
+                wrong.push(format!("{row}: {faults:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
