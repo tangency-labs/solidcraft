@@ -266,6 +266,12 @@ pub fn with_row_label_tooltip<R>(ui: &mut Ui, tip: &str, add: impl FnOnce(&mut U
     ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag_value(LABEL_TOOLTIP, tip.to_owned())), add).inner
 }
 
+/// The hover text [`with_row_label_tooltip`] gives the row being drawn, for a control whose options
+/// have only an icon to go by.
+pub(super) fn row_label_tooltip(ui: &Ui) -> Option<&str> {
+    ui.stack().iter().find_map(|node| node.tags().get_downcast::<String>(LABEL_TOOLTIP)).map(String::as_str)
+}
+
 /// Aligned label/value row for read-only text (what a sketch is on now): the value wraps in the
 /// control column and the row grows to hold every line, so a long value is never clipped.
 /// One line keeps the 28 pt row. Tokens: `row, font_label, form_ink, space_8`.
@@ -567,7 +573,7 @@ fn begin_sized_row(ui: &mut Ui, text: &str, height: f32, scrub: bool) -> (SizedR
     let label_width = label_column(ui, text, width);
     let label_rect = egui::Rect::from_min_size(rect.min, vec2(label_width, rect.height()));
     let help = ui.stack().iter().find_map(|node| node.tags().get_downcast::<String>(super::preferences_small::ROW_HELP)).cloned();
-    let tooltip = ui.stack().iter().find_map(|node| node.tags().get_downcast::<String>(LABEL_TOOLTIP)).cloned();
+    let tooltip = row_label_tooltip(ui).map(str::to_owned);
     let add_label = |ui: &mut Ui| {
         let response = ui.add(
             egui::Label::new(RichText::new(shown.clone()).size(t.font_label).color(t.dialog_label))
