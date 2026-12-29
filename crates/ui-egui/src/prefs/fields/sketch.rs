@@ -132,6 +132,10 @@ macro_rules! sketch_preferences {
             /// that component first, so the sketch belongs to it (`sketch.create` `activate_part`,
             /// #10215). Off (the default): the sketch belongs to the active component, as before.
             sketch_face_activates_part: bool = false, PAGE_SKETCH;
+            /// How thick sketch curves are drawn, as a multiple of their usual width, so they can be seen
+            /// on any screen (#12374). 1 (the default) is the width they always had. A curve that is
+            /// selected or under the pointer keeps its margin over the plain one.
+            sketch_line_scale: f32 = 1.0, PAGE_SKETCH, accept(SKETCH_LINE_SCALE) => slider("prefs.sketch_line_thickness", SKETCH_LINE_SCALE, 0.25, |v| format!("{:.0}%", v * 100.0), "prefs:sketch_line_thickness");
             /// Use the only straight construction line in the preselection as Mirror's reference.
             sketch_mirror_auto_line: bool = true, PAGE_SKETCH;
             /// Move/Copy Sketch Entities has only its X Distance arrow, and a drawn 3D point clicked gets

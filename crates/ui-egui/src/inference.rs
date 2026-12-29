@@ -428,7 +428,7 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         if !drawn_curves.contains(&i.curve)
             && let Some(ci) = ss.sketch.curve_index(&i.curve)
         {
-            crate::tools::highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
+            crate::tools::highlight_curve(app, &ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
             drawn_curves.push(i.curve.clone());
             if matches!(i.kind, Kind::Center)
                 && let Some(center) = ss.sketch.center(ci).and_then(to)

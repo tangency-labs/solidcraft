@@ -741,6 +741,8 @@ pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
+/// The `sketch_line_scale` values Preferences › Sketch offers and sketch curves honour (#12374).
+pub const SKETCH_LINE_SCALE: std::ops::RangeInclusive<f32> = 1.0..=3.0;
 
 /// The widths Preferences › Appearance offers for the edge under the pointer, in points (#22042).
 pub const HOVER_EDGE_WIDTH: std::ops::RangeInclusive<f32> = 1.0..=6.0;
@@ -1211,6 +1213,26 @@ pub fn grid_draw_context(p: &Prefs, doc_units: &str, viewport_height_px: f64) ->
 pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
 }
+
+/// The factor sketch curves are drawn thicker by: the preference, or 1 when a saved value is
+/// outside the accepted range (a hand edit).
+fn sketch_line_scale(p: &Prefs) -> f32 {
+    if accepted::sketch_line_scale(p) { p.sketch_line_scale } else { 1.0 }
+}
+
+/// How wide a sketch curve is drawn whose usual width is `usual`.
+pub fn sketch_line_width(p: &Prefs, usual: f32) -> f32 {
+    usual * sketch_line_scale(p)
+}
+
+/// How wide a highlight over a sketch curve is drawn whose usual width is `usual`: as much wider
+/// as the curve beneath it is, so the highlight always covers it.
+pub fn sketch_highlight_width(p: &Prefs, usual: f32) -> f32 {
+    usual + SKETCH_CURVE_WIDTH * (sketch_line_scale(p) - 1.0)
+}
+
+/// The usual width of a sketch's own solid curves, in points.
+pub const SKETCH_CURVE_WIDTH: f32 = 2.0;
 
 /// How wide the edge under the pointer is drawn: the preference, or 2 when a saved value is
 /// outside the accepted range (a hand edit).
@@ -4874,6 +4896,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::sketch_line_scale(&p) {
+        p.sketch_line_scale = Prefs::default().sketch_line_scale;
+    }
     if !accepted::hover_edge_width(&p) {
         p.hover_edge_width = Prefs::default().hover_edge_width;
     }
@@ -5292,6 +5317,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::sketch_line_scale(&new) {
+        return Err("`sketch_line_scale` must be 1…3".into());
     }
     if !accepted::hover_edge_width(&new) {
         return Err("`hover_edge_width` must be 1…6".into());
@@ -8795,6 +8823,7 @@ mod tests {
             ("sketch_conflict_colour", json!(false), PAGE_SKETCH),
             ("hide_constraint_glyphs_zoomed_out", json!(false), PAGE_SKETCH),
             ("constraint_glyph_scale", json!(2.0), PAGE_SKETCH),
+            ("sketch_line_scale", json!(2.0), PAGE_SKETCH),
             ("suppress_sketch_snap", json!(ModifierCombo::NONE), PAGE_SKETCH),
             ("sketch_state_icons", json!(false), PAGE_SKETCH),
             ("sketch_state_marks", json!(true), PAGE_SKETCH),
@@ -16025,6 +16054,24 @@ mod tests {
         }
         assert_eq!(app.preferences.constraint_glyph_scale, 2.0, "a refused value changes nothing");
         assert_eq!(migrate(lenient(&json!({"constraint_glyph_scale": 40.0}))).constraint_glyph_scale, 1.0);
+    }
+
+    /// Sketch curves keep their width unless a larger one is chosen (#12374); `ui.prefs` takes only
+    /// the offered range, and a hand-edited file out of it reads as the default.
+    #[test]
+    fn sketch_line_thickness_defaults_to_the_old_width_and_stays_in_range() {
+        assert_eq!(Prefs::default().sketch_line_scale, 1.0);
+        assert_eq!(super::sketch_line_width(&Prefs::default(), 1.2), 1.2);
+        assert_eq!(super::sketch_highlight_width(&Prefs::default(), 3.5), 3.5);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"sketch_line_scale": 2.0})).unwrap();
+        for bad in [0.5, 3.5, -1.0] {
+            assert!(set(&mut app, &json!({"sketch_line_scale": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.sketch_line_scale, 2.0, "a refused value changes nothing");
+        assert_eq!(migrate(lenient(&json!({"sketch_line_scale": 40.0}))).sketch_line_scale, 1.0);
+        let by_hand = Prefs { sketch_line_scale: f32::NAN, ..Default::default() };
+        assert_eq!(super::sketch_line_width(&by_hand, 2.0), 2.0);
     }
 
     /// A hand-edited view animation speed out of 0.25…4 reads as the default, as the wheel zoom

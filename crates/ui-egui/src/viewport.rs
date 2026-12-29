@@ -1794,6 +1794,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     }
     app.preferences.grid_subdivisions.hash(&mut h);
     app.preferences.sketch_halo.hash(&mut h);
+    app.preferences.sketch_line_scale.to_bits().hash(&mut h);
     app.preferences.dimension_rim.hash(&mut h);
     // Sketches of other components fade while one is active, when the preference says so.
     app.preferences.fade_other_component_sketches.hash(&mut h);
@@ -5941,6 +5942,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // All the halos go first, so one curve's halo never cuts into another where they meet.
         let unit = dash_unit(app.cam.half_height());
         let mut strokes = Vec::new();
+        // As thick as Preferences › Sketch sets them (#12374).
+        let solid = crate::prefs::sketch_line_width(&app.preferences, crate::prefs::SKETCH_CURVE_WIDTH);
+        let thin = crate::prefs::sketch_line_width(&app.preferences, 1.2);
         // A curve that blends into the coloured body it is drawn on gets the halo, whatever the
         // sketch's state; the copies on other occurrences keep their plain look.
         let host = if frames.len() == 1 && own.contains(&sid) { sketch_host_colour(app, &st, &host_names, sid) } else { None };
@@ -5978,7 +5982,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             let colour = if conflicting { c4(tk.sketch_conflict) } else { ink };
             // Lost projections and constraint conflicts keep their diagnostic colour while another sketch is edited.
             let colour = if faded && !conflicting && col != colors::SKETCH_LOST { faded_colour(colour) } else { colour };
-            strokes.push((segs, sc.color(colour), if cons { 1.2 } else { 2.0 }, haloed));
+            strokes.push((segs, sc.color(colour), if cons { thin } else { solid }, haloed));
         }
         // A shown sketch's curves are drawn on top of the model, x-rayed through every body, the
         // open one and the finished ones alike (owner, 0.67): one shown behind or inside a body,
@@ -11536,6 +11540,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.preferences.show_selected_hidden_edges.hash(&mut h);
     // The edge under the pointer is drawn at the width Preferences › Appearance sets (#22042).
     crate::prefs::hover_edge_width(&app.preferences).to_bits().hash(&mut h);
+    // Lit sketch curves are as much wider as the curves beneath them (#12374).
+    app.preferences.sketch_line_scale.to_bits().hash(&mut h);
     app.viewport.hover_feature.hash(&mut h);
     app.viewport.hover_bodies.hash(&mut h);
     crate::browser::selected_weld(app).hash(&mut h);
@@ -12686,6 +12692,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         return (sc, follows_view);
     }
     let mut feedback = GpuScene { palette: std::sync::Arc::new((*sc.palette).clone()), ..Default::default() };
+    // A picked sketch curve is lit over the curve, however thick that is drawn (#12374).
+    let curve_lit = crate::prefs::sketch_highlight_width(&app.preferences, 3.5);
     let (hover_edge, selected_edge) =
         (EdgeColours::new(&mut feedback, t.hover_edge, t.hover_edge_halo), EdgeColours::new(&mut feedback, t.sel_edge, t.sel_edge_rim));
     let mut hover_instances = HighlightInstances::default();
@@ -12937,7 +12945,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 for ss in st.sketches.iter().filter(|ss| sketch.is_none_or(|k| ss.feature == k)) {
                     if let Some(w) = ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)) {
                         for q in w.pts.windows(2) {
-                            feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, 3.5, true);
+                            feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, curve_lit, true);
                         }
                     }
                 }
@@ -12954,14 +12962,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     for pts in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, &display_proj(app)).parts {
                         let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, pts);
                         for (a, b) in sketch_segments(pts, mode, dash_unit(app.cam.half_height()), phase) {
-                            feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
+                            feedback.line(a.to_f32(), b.to_f32(), sel_edge, curve_lit, true);
                         }
                     }
                 } else if let Some(w) = st.sketch(*sketch).and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)))
                     && w.ink_diameter.is_none()
                 {
                     for q in w.pts.windows(2) {
-                        feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, 3.5, true);
+                        feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, curve_lit, true);
                     }
                 }
             }
@@ -12985,7 +12993,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         }
     }
     // Draw every rim before any core so adjacent selected curves meet without a gap.
-    for (colour, width) in selected_edge.strokes(3.5) {
+    for (colour, width) in selected_edge.strokes(curve_lit) {
         for (a, b) in &selected_curve_segments {
             feedback.line(a.to_f32(), b.to_f32(), colour, width, true);
         }
@@ -13065,7 +13073,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, curve, &ss.plane, &pts)
             });
             for (a, b) in sketch_segments(&pts, mode, unit, phase) {
-                feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
+                feedback.line(a.to_f32(), b.to_f32(), sel_edge, curve_lit, true);
             }
         }
     }
@@ -13084,7 +13092,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, curve, &ss.plane, &pts)
             });
             for (a, b) in sketch_segments(&pts, mode, unit, phase) {
-                feedback.line(a.to_f32(), b.to_f32(), hover_edge_col, 3.0, true);
+                feedback.line(a.to_f32(), b.to_f32(), hover_edge_col, crate::prefs::sketch_highlight_width(&app.preferences, 3.0), true);
             }
         }
     }
@@ -17515,21 +17523,22 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             if crate::sketch_tools::trim_hover_piece(app, *sketch, id).is_some()
                 || crate::sketch_tools::trim_hover_piece_3d(app, *sketch, id, *point).is_some() => {}
         Some(Hit::SketchCurve { sketch, id, .. }) => {
+            let lit = Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 3.0), col);
             if let Some(ss) = st.sketch(*sketch)
                 && let Some(ci) = ss.sketch.curve_index(id)
             {
                 if let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, ci) {
                     let part = [ss.plane.to_world(a), ss.plane.to_world(b)];
                     let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, &part);
-                    crate::tools::paint_sketch_path(&part, mode, phase, painter, proj, Stroke::new(3.0, col));
+                    crate::tools::paint_sketch_path(&part, mode, phase, painter, proj, lit);
                 } else {
                     for part in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, proj).parts {
                         let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, part);
-                        crate::tools::paint_sketch_path(part, mode, phase, painter, proj, Stroke::new(3.0, col));
+                        crate::tools::paint_sketch_path(part, mode, phase, painter, proj, lit);
                     }
                 }
             } else if let Some(w) = st.sketch(*sketch).and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i))) {
-                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, Stroke::new(3.0, col));
+                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, lit);
             }
         }
         Some(Hit::SketchMidpoint { sketch, at, .. }) => {

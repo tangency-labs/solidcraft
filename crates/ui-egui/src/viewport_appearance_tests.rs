@@ -2280,3 +2280,32 @@ fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colo
     }
     solidcraft_theme::set_dark(original_dark);
 }
+
+/// Preferences › Sketch › Sketch line thickness draws a sketch's curves thicker, construction
+/// curves and the rim beneath them included, and redraws the sketch when it changes (#12374).
+#[test]
+fn sketch_curves_are_as_thick_as_the_preference_sets_them() {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    app.run("sketch.line", json!({"points": [[-4, 0], [4, 0]]})).unwrap();
+    app.run("sketch.line", json!({"points": [[-4, 2], [4, 2]], "construction": true})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    // Every width the sketch's lines are drawn at, thinnest first.
+    let widths = |app: &SolveApp| {
+        let scene = super::build_sketch_scene(app, &super::projection(app, rect));
+        let (lines, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let mut widths: Vec<f32> = lines.iter().map(|line| f32::from_le_bytes([line[28], line[29], line[30], line[31]])).collect();
+        widths.sort_by(f32::total_cmp);
+        widths.dedup();
+        widths
+    };
+    crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
+    assert_eq!(widths(&app), [1.2, 2.0], "the default draws the usual widths");
+    let usual = super::sketch_scene_key(&app, &super::projection(&app, rect));
+    crate::prefs::set(&mut app, &json!({"sketch_line_scale": 2.0})).unwrap();
+    assert_eq!(widths(&app), [2.4, 4.0]);
+    assert_ne!(super::sketch_scene_key(&app, &super::projection(&app, rect)), usual, "the change redraws the sketch");
+    crate::prefs::set(&mut app, &json!({"sketch_halo": true})).unwrap();
+    assert_eq!(widths(&app), [2.4, 4.0, 4.4, 6.0], "the rim still shows a pixel on each side");
+}

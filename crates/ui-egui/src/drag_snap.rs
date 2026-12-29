@@ -557,7 +557,7 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         Target::Mid(id) | Target::On(id) | Target::Tangent { target: id, .. } => {
             if let Some(ci) = ss.sketch.curve_index(id) {
                 let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
-                crate::tools::highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
+                crate::tools::highlight_curve(app, &ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
             }
         }
         Target::Align => {
