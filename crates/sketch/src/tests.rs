@@ -8580,8 +8580,7 @@ fn a_circle_that_touches_an_ellipse_anywhere_leaves_both_areas() {
     }
 }
 
-/// #43948: the same beside a closed spline and beside an outline with a conic side, at the places the
-/// solver gave the circle.
+/// #43948: the same beside a closed spline and beside an outline with a conic side.
 #[test]
 fn a_circle_that_touches_a_closed_spline_or_a_conic_leaves_both_areas() {
     let mut spline = Sketch::new();
@@ -8612,4 +8611,48 @@ fn a_circle_that_touches_a_closed_spline_or_a_conic_leaves_both_areas() {
             assert!((areas[0] - round).abs() < 0.01 && (areas[1] - rest).abs() < 0.01, "{name} at {t}: {areas:?} for {round}, {rest}");
         }
     }
+}
+
+/// #43948: a line that touches the ellipse, the side of a triangle outside it, leaves both areas too.
+#[test]
+fn a_line_that_touches_an_ellipse_anywhere_leaves_both_areas() {
+    let whole = 25.0 * 15.0 * PI;
+    for k in 0..400 {
+        let t = 0.2 + 0.02 * f64::from(k) / 100.0;
+        let (sin, cos) = t.det_sin_cos();
+        let (at, out) = (v(25.0 * cos, 15.0 * sin), v(15.0 * cos, 25.0 * sin).normalized().unwrap());
+        let along = v(-out.y, out.x) * 7.0;
+        let mut sk = Sketch::new();
+        let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(25.0, 0.0), None).unwrap());
+        sk.add_curve(CurveKind::Ellipse { c, m, r: 15.0 }, None).unwrap();
+        let [a, b, d] = [at - along, at + along, at + out * 10.0].map(|p| sk.add_point(p, None).unwrap());
+        for (a, b) in [(a, b), (b, d), (d, a)] {
+            sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        }
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        assert_eq!(areas.len(), 2, "at {t}: {areas:?}");
+        assert!((areas[0] - 70.0).abs() < 0.01 && (areas[1] - whole).abs() < 0.01, "at {t}: {areas:?} for 70, {whole}");
+    }
+}
+
+/// #43948: a circle that runs 9e-6 mm over the ellipse beside the end of its axis, where the ellipse is
+/// sampled, only touches it still. A line that crosses the circle there at 0.004 rad does cross it.
+#[test]
+fn beside_a_sampled_point_an_overlap_is_a_touch_and_a_crossing_line_is_none() {
+    let mut sk = Sketch::new();
+    let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(25.0, 0.0), None).unwrap());
+    sk.add_curve(CurveKind::Ellipse { c, m, r: 15.0 }, None).unwrap();
+    let whole = 25.0 * 15.0 * PI;
+    let (sin, cos) = (0.01f64 / 15.0).det_sin_cos();
+    let (at, out) = (v(25.0 * cos, 15.0 * sin), v(15.0 * cos, 25.0 * sin).normalized().unwrap());
+    let areas = areas_with_a_touching_circle(&sk, at + out * 9e-6, -out, 5.0);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!((areas[0] - 25.0 * PI).abs() < 0.01 && (areas[1] - (whole - 25.0 * PI)).abs() < 0.01, "{areas:?}");
+
+    let [a, b] = [v(25.04, -10.0), v(24.96, 10.0)].map(|p| sk.add_point(p, None).unwrap());
+    sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    let areas = areas_with_a_touching_circle(&sk, v(25.0, 0.0), v(-1.0, 0.0), 2.0);
+    assert!(areas.iter().any(|a| (a - 4.0 * PI).abs() < 1e-3), "the disc is there: {areas:?}");
+    assert!((areas.iter().sum::<f64>() - whole).abs() < 0.01, "{areas:?} for {whole}");
 }

@@ -60,11 +60,11 @@ fn leave_same_way(angle: f64, dk: f64, reach: f64) -> bool {
     angle.abs() <= TANGENT_ANGLE_TOL.max(dk.abs() * reach.clamp(0.0, TANGENT_JOIN_TOL) * 0.5)
 }
 
-/// [`leave_same_way`] at a corner where a sampled curve only touches another. The corner is the end
-/// of a chord within [`NODE_TOL`] of the other curve, not the touch itself: up to as far along as the
-/// curves, bends `dk` apart, take to part by that much (twice that much where they run up to
-/// [`NODE_TOL`] into each other). There their tangents differ by `dk` times that way, and taken as a
-/// crossing they lost the regions on both sides (#43948).
+/// [`leave_same_way`] for a sampled curve and a line or arc it may only touch, at the end of a chord
+/// within [`NODE_TOL`] of that line or arc. That end is not the touch itself but some way `x` along
+/// from it: with bends `dk` apart the gap there is `dk * x^2 / 2`, at most twice [`NODE_TOL`] where
+/// the two run up to [`NODE_TOL`] into each other, and the tangents differ by `dk * x`. Taken as a
+/// crossing, such a touch lost the regions on both sides (#43948).
 fn touch_same_way(angle: f64, dk: f64) -> bool {
     angle.abs() <= (4.0 * NODE_TOL * dk.abs()).sqrt()
 }
@@ -516,7 +516,7 @@ fn bounds_a_region(area: f64, perimeter: f64) -> bool {
 /// tolerance from its node, which between two curves that far apart is enough to turn the wrong
 /// way.
 ///
-/// At the `touched` nodes a sampled curve only touches another ([`touch_same_way`]).
+/// At the `touched` nodes a sampled curve may only touch a line or arc ([`touch_same_way`]).
 fn closed_walks(
     n: usize,
     edges: &[Edge],
@@ -579,7 +579,9 @@ fn closed_walks(
             let twin = h ^ 1;
             let kt = way(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
             let leaving = outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| way(o).map(|os| (os, o)));
-            let Some(next) = first_turn_at(back, kt, chord(&seg), leaving, touched.contains(&to)) else {
+            let sampled = |h: usize| edges.get(h / 2).is_some_and(|e| e.tag.is_some());
+            let may_touch = |a: Option<usize>, b: usize| touched.contains(&to) && sampled(a.unwrap_or(h)) != sampled(b);
+            let Some(next) = first_turn_at(back, kt, chord(&seg), leaving, may_touch) else {
                 ok = false;
                 break;
             };
@@ -1730,12 +1732,20 @@ fn curvature(s: &Seg2) -> f64 {
 /// picked lost every region at a corner where two arcs leave along one line. Of equal turns the
 /// first in `leaving` is taken.
 fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterator<Item = (Seg2, T)>) -> Option<T> {
-    first_turn_at(back, kt, reach, leaving, false)
+    first_turn_at(back, kt, reach, leaving, |_, _| false)
 }
 
-/// [`first_turn`] at a corner where a sampled curve only touches another (`touched`) or at any other.
-fn first_turn_at<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterator<Item = (Seg2, T)>, touched: bool) -> Option<T> {
-    let same_way = |angle: f64, dk: f64, reach: f64| leave_same_way(angle, dk, reach) || (touched && touch_same_way(angle, dk));
+/// [`first_turn`] where the pieces with two tags (`None` for the arriving one) `may_touch`
+/// ([`touch_same_way`]).
+fn first_turn_at<T: Copy>(
+    back: f64,
+    kt: f64,
+    reach: f64,
+    leaving: impl IntoIterator<Item = (Seg2, T)>,
+    may_touch: impl Fn(Option<T>, T) -> bool,
+) -> Option<T> {
+    let same_way =
+        |a: Option<T>, b: T, angle: f64, dk: f64, reach: f64| leave_same_way(angle, dk, reach) || (may_touch(a, b) && touch_same_way(angle, dk));
     // (clockwise turn from the way back, curvature, chord, tag)
     let mut turns: Vec<(f64, f64, f64, T)> = Vec::new();
     for (os, o) in leaving {
@@ -1743,7 +1753,7 @@ fn first_turn_at<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIter
         let mut raw = (back - os.start_tangent().angle()).rem_euclid(TAU);
         // Leaving along the way back: just clockwise of it when it bends away to the right of
         // it, a whole turn round otherwise.
-        if same_way(raw.min(TAU - raw), kt - k, reach.min(length)) {
+        if same_way(None, o, raw.min(TAU - raw), kt - k, reach.min(length)) {
             raw = if kt - k > 1e-12 { 0.0 } else { TAU };
         }
         turns.push((raw, k, length, o));
@@ -1753,7 +1763,7 @@ fn first_turn_at<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIter
     let first = turns.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
     turns
         .into_iter()
-        .filter(|t| first.is_some_and(|f| same_way(t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
+        .filter(|t| first.is_some_and(|f| same_way(Some(f.3), t.3, t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
         .min_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)))
         .map(|t| t.3)
 }
@@ -3273,7 +3283,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // whole circle at most, as two whole circles keep their crossings.
     let mut carrier: Vec<usize> = (0..shapes.len()).collect();
     let mut anchors: Vec<Vec2> = Vec::new();
-    // Where a sampled curve only touches another, at the end of a chord ([`chord_crossing_from_sampling`]).
+    // Ends of chords where a sampled curve may only touch a line or arc ([`chord_crossing_from_sampling`]).
     let mut touches: Vec<Vec2> = Vec::new();
     if crossings {
         let mut whole: Vec<bool> = shapes.iter().map(|(_, s)| s.is_full()).collect();
