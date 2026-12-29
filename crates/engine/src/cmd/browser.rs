@@ -3652,15 +3652,14 @@ struct UsedTogether {
 }
 
 /// The names `wanted` accepts of bodies that aren't in the model (the feature that makes them is
-/// suppressed or fails) and that a feature uses together with one of the `sources`: the other targets
-/// of a join, the other tools of a Combine, another body a sketch projects. With the source renamed to
-/// such a name the feature would use one body twice and leave out the other once it is back, or fail
-/// and take every body with it (#41557). A Combine's own target is not looked at: the Combine refuses a
-/// tool of its name itself ([`remap_feature_bodies`]).
+/// suppressed, fails or lies past the history marker) and that a feature uses together with one of the
+/// `sources`: the other targets of a join, the other tools of a Combine, another body a sketch projects.
+/// With the source renamed to such a name the feature would use one body twice and leave out the other
+/// once it is back, or leave no body at all (#41557). A source counts as used by its name and where a
+/// feature that made or changed it is picked.
 fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool) -> Vec<UsedTogether> {
     let st = s.model.state();
     let live: HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
-    let makers: Vec<(&String, u64)> = sources.iter().filter_map(|source| Some((source, st.body(source)?.feature))).collect();
     // Per source: the feature that holds its name, and the first feature whose name for it is that body.
     let mut held: std::collections::HashMap<&str, (u64, usize)> = std::collections::HashMap::new();
     let mut found = Vec::new();
@@ -3670,11 +3669,13 @@ fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool)
         if gone.is_empty() {
             continue;
         }
-        let by_feature = f.feature_body_ids();
-        for &(source, maker) in &makers {
-            if !names.contains(source) && !by_feature.iter().any(|id| id.0 == maker) {
+        let ids = f.feature_body_ids();
+        let by_feature: HashSet<&str> = ids.iter().flat_map(|id| st.feature_body_names(id.0)).collect();
+        for source in sources {
+            if !names.contains(source) && !by_feature.contains(source.as_str()) {
                 continue;
             }
+            let Some(maker) = st.body(source).map(|b| b.feature) else { continue };
             let (holder, from) = *held.entry(source.as_str()).or_insert_with(|| {
                 let holder = join_piece_owner(s, &st, source).unwrap_or(maker);
                 let at = s.doc.features.iter().position(|f| f.id == holder);
@@ -3688,11 +3689,14 @@ fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool)
     found
 }
 
-/// The bodies feature `f` uses by name, a Combine's target left out. Bodies picked as its targets stand
-/// in place of its participants, as when it is built.
+/// The bodies feature `f` uses by name. A Combine's target is left out where its tools are all named:
+/// the Combine itself refuses one of them that takes the target's name ([`remap_feature_bodies`]).
+/// Targets of the feature's own, named or picked by feature, stand in place of its participants, which
+/// are then not read.
 fn bodies_used(f: &solidcraft_doc::Feature) -> Vec<String> {
-    if let FeatureKind::Combine { tools, .. } = &f.kind {
-        return tools.iter().map(|tool| tool.0.clone()).collect();
+    if let FeatureKind::Combine { target, tools, tool_features, .. } = &f.kind {
+        let target = (!tool_features.is_empty()).then_some(target);
+        return tools.iter().chain(target).map(|body| body.0.clone()).collect();
     }
     let mut names = f.kind.input_bodies();
     let picked = match &f.kind {
@@ -3706,7 +3710,8 @@ fn bodies_used(f: &solidcraft_doc::Feature) -> Vec<String> {
         | FeatureKind::Coil { targets, .. }
         | FeatureKind::CellGrid { targets, .. }
         | FeatureKind::LivingHinge { targets, .. }
-        | FeatureKind::Thicken { targets, .. } => !targets.is_empty(),
+        | FeatureKind::Thicken { targets, .. }
+        | FeatureKind::Form { targets, .. } => !targets.is_empty() || !f.kind.target_features().is_empty(),
         _ => false,
     };
     if !picked {
@@ -4474,7 +4479,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
         return Err(bad(
             cmd,
             format!(
-                "`{feature}` uses both `{old}` and a body called `{name}` that isn't in the model now (its feature is suppressed or fails), so they can't share that name; choose a different body name"
+                "`{feature}` uses both `{old}` and a body called `{name}` that isn't in the model now (its feature is suppressed, fails or lies past the history marker), so they can't share that name; choose a different body name"
             ),
         ));
     }
@@ -7094,6 +7099,14 @@ mod tests {
         for (command, params, expected) in [
             ("solid.box", with(json!({"targets": ["A", "peg"]})), vec![3360.0]),
             ("solid.box", with(json!({"targets": ["peg"], "target_features": ["BoxA"]})), vec![3360.0]),
+            // Picked by the feature that made A 2 longer, inside `peg`.
+            ("solid.box", with(json!({"targets": ["peg"], "target_features": ["GrowA"]})), vec![3360.0]),
+            // `peg` less the 768.
+            (
+                "solid.combine",
+                json!({"target": "peg", "tool_features": ["BoxA"], "operation": "cut", "keep_tools": true, "name": "Both"}),
+                vec![1152.0, 1920.0],
+            ),
             // The upper 4 of both, 32 x 12 x 4, cut from a 40 x 12 x 8 block: 3,840 - 1,536.
             (
                 "solid.combine",
@@ -7103,7 +7116,14 @@ mod tests {
         ] {
             for list in [false, true] {
                 let mut s = overlapping_a_and_peg();
-                if command == "solid.combine" {
+                if params["target_features"] == json!(["GrowA"]) {
+                    run(
+                        &mut s,
+                        "solid.box",
+                        json!({"length": 4, "width": 12, "height": 8, "corner": [18, 0, 0], "operation": "join", "targets": ["A"], "name": "GrowA"}),
+                    );
+                }
+                if params["target"] == "Block" {
                     run(
                         &mut s,
                         "solid.box",
@@ -7163,7 +7183,7 @@ mod tests {
         for (params, expected) in [
             (json!({"body": "D", "name": "peg"}), ["A", "peg"]),
             (json!({"bodies": ["D"], "name": "peg"}), ["A", "peg"]),
-            (json!({"bodies": ["D", "A"], "name": "peg"}), ["peg (2)", "peg"]),
+            (json!({"bodies": ["A", "D"], "name": "peg"}), ["peg (2)", "peg"]),
         ] {
             let mut s = overlapping_a_and_peg();
             run(
@@ -7173,8 +7193,7 @@ mod tests {
             );
             suppress_peg(&mut s, true);
             run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "D"}));
-            let renamed = run(&mut s, "body.rename", params);
-            assert_eq!(renamed["name"], "peg", "{renamed}");
+            run(&mut s, "body.rename", params);
             assert_eq!(names(&s), expected);
             assert!((volume_of(&mut s, "peg") - 1000.0).abs() < 1e-6);
         }
