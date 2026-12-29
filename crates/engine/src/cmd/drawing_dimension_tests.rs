@@ -5964,7 +5964,9 @@ fn a_cylinders_line_can_run_across_it_between_its_ends() {
         });
         assert_ne!(inside[0], inside[1], "{near_ends:?}");
 
-        // An offset puts it back to the usual line, and so does a drag past an end.
+        // An offset puts a line between the ends back to the usual line, and so does a drag past an end.
+        drag_to(&mut s, &added, json!({"line_through_mm": at}));
+        assert!(saved(&mut s, &added["dimension"]).is_number());
         let (changed, usual) = drag_to(&mut s, &added, json!({"offset_mm": 7.0}));
         assert!(changed.as_array().unwrap().contains(&json!("between_mm")), "{changed}");
         assert!(saved(&mut s, &added["dimension"]).is_null() && !layout_lines(&usual, "extension_lines").is_empty(), "{usual}");
