@@ -433,6 +433,56 @@ fn subassemblies_nest_in_subassemblies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `component.links` with a component finds the file it is made in, through every design that
+/// links the next one: the plate's own file two levels down, and the unit's for a component that
+/// is no link there. A design on the way that is gone is named.
+#[test]
+fn the_design_file_of_a_part_inside_linked_assemblies_is_found_through_them() {
+    let dir = scratch("own-files");
+    // The unit is in a folder of its own, so each design's links are relative to another place.
+    let inner = dir.join("unit");
+    std::fs::create_dir_all(&inner).unwrap();
+    let unit = save_unit(&inner);
+    let mut u = open(&unit);
+    run(&mut u, "component.create", json!({"name": "bracket"}));
+    run(&mut u, "file.save", json!({"path": unit}));
+    let machine = dir.join("machine.sc");
+    let mut m = Session::default();
+    run(&mut m, "component.insert_design", json!({"path": unit, "structure": true}));
+    run(&mut m, "file.save", json!({"path": machine}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": machine, "structure": true}));
+    run(&mut s, "component.insert_design", json!({"path": inner.join("pin.sc"), "name": "loose"}));
+    run(&mut s, "component.create", json!({"name": "own"}));
+    run(&mut s, "file.save", json!({"path": dir.join("line.sc")}));
+
+    let file = |s: &mut Session, name: &str| {
+        let id = component(s, name);
+        let found = run(s, "component.links", json!({"component": id}));
+        let links = found["links"].as_array().unwrap();
+        assert!(links.len() == 1 && links[0]["component"] == id && links[0]["name"] == name && links[0]["found"] == true, "{found}");
+        (PathBuf::from(links[0]["file"].as_str().unwrap()), links[0]["path"].as_str().unwrap().to_string())
+    };
+    assert_eq!(file(&mut s, "plate"), (inner.join("plate.sc"), "unit/plate.sc".to_string()));
+    assert_eq!(file(&mut s, "pin"), (inner.join("pin.sc"), "unit/pin.sc".to_string()));
+    assert_eq!(file(&mut s, "unit"), (unit.clone(), "unit/unit.sc".to_string()));
+    assert_eq!(file(&mut s, "bracket").0, unit, "no link in the unit: the unit holds it");
+    // Linked by this design itself: its own link. In this design alone: no link.
+    assert_eq!(file(&mut s, "machine").0, machine);
+    assert_eq!(file(&mut s, "loose").0, inner.join("pin.sc"));
+    assert_eq!(run(&mut s, "component.links", json!({"component": "own"}))["links"], json!([]));
+    assert_eq!(run(&mut s, "component.links", json!({}))["links"].as_array().unwrap().len(), 2, "the list is this design's own links");
+
+    // The plate's file is gone: said so. A design on the way is gone: it is named.
+    std::fs::remove_file(inner.join("plate.sc")).unwrap();
+    let plate = run(&mut s, "component.links", json!({"component": "plate"}));
+    assert!(plate["links"][0]["found"] == false && plate["links"][0]["state"] == "missing", "{plate}");
+    std::fs::remove_file(&unit).unwrap();
+    let why = s.execute("component.links", &json!({"component": "pin"})).unwrap_err().to_string();
+    assert!(why.contains("unit.sc") && why.contains("not found"), "{why}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_joint_to_a_part_of_a_subassembly_moves_the_subassembly() {
     let dir = scratch("joint");

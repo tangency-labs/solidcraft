@@ -1715,6 +1715,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
         v.push(act("ui.findBrowser", "Find in Browser", "list").with(json!({ "body": face })));
         v.push(act("ui.findTimeline", "Find in Timeline", "rollback").with(json!({ "feature": feature, "body": face })).on(feature.is_some()));
+        v.extend(open_body_design_items(app, &touched));
         v.push(Item::sep());
         if one_flat {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
@@ -1735,6 +1736,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         crate::opacity_menu::add(app, &mut v, &crate::opacity_menu::Targets::bodies(touched_bodies(app)));
         v.push(Item::sep());
         v.push(act("ui.findBrowser", "Find in Browser", "list").with(json!({ "body": body })));
+        v.extend(open_body_design_items(app, &touched_bodies(app)));
         v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": touched_bodies(app) })));
         v.push(Item::sep());
         v.push(act("ui.tangentChain", "Select Tangent Chain", "chain"));
@@ -1772,6 +1774,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({ "visible": all_hidden, "paths": occ_paths })));
         v.push(act("ui.isolateOccurrence", "Isolate", "body").with(json!({ "paths": occ_paths })));
         v.extend(enable_item(app, &occ_paths));
+        if let [path] = occ_paths.as_slice()
+            && let Ok(placement) = app.session.occurrence_placement(path)
+        {
+            v.extend(open_design_items(app, placement.component));
+        }
         v.push(zoom_item(occ_paths.into_iter().map(|path| Sel::Occurrence { path }).collect(), true));
     } else if let Some(sketch) = profile_menu_sketch(app, sel) {
         // Extrude and Revolve act on the selected profiles. The sketch's own menu follows, as on
@@ -1959,6 +1966,9 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
             .with(json!({ "bodies": names, "show": all_edgeless })),
         isolate_bodies_item(app, bodies),
     ];
+    if let Some(at) = v.iter().position(|i| i.id == "component.from_bodies") {
+        v.splice(at + 1..at + 1, open_body_design_items(app, bodies));
+    }
     // A row of several selected bodies sets them all, as its Appearance does.
     let selected = sel_bodies(app);
     let targets = if browser && bodies.iter().all(|b| selected.contains(b)) { selected } else { bodies.to_vec() };
@@ -2367,6 +2377,30 @@ fn link_items(app: &SolveApp, index: usize) -> Vec<Item> {
     ]
 }
 
+/// The rows that open the design file component `id` comes from, for a linked component and for
+/// one a linked design brought in. The second kind has two: the linked design, which says where
+/// the component sits, and the component's own file, which that design may link in its turn
+/// (#26482, #33740). Which file that is is read when the row is picked, not to draw the menu.
+fn open_design_items(app: &SolveApp, id: u64) -> Vec<Item> {
+    let doc = &app.session.doc;
+    let open = |component: u64| act("ui.openLinkedDesign", "Open Linked Design", "open").with(json!({ "component": component }));
+    if id != 0 && doc.links.get(&id).is_some_and(|link| link.is_design()) {
+        vec![open(id)]
+    } else if let Some(keeper) = doc.link_keeping_component(id) {
+        vec![open(keeper), act("ui.openComponentDesign", "Open This Component's Design", "open").with(json!({ "component": id }))]
+    } else {
+        Vec::new()
+    }
+}
+
+/// [`open_design_items`] of the component that holds the one body in `bodies`, for the menus of
+/// a body, a face and an edge.
+fn open_body_design_items(app: &SolveApp, bodies: &[String]) -> Vec<Item> {
+    let ([name], false) = (bodies, app.session.doc.links.is_empty()) else { return Vec::new() };
+    let world = crate::open_meshing::session_world(&app.session);
+    world.body(name).map(|body| open_design_items(app, app.session.doc.model_body_component(body))).unwrap_or_default()
+}
+
 /// The menu of the placement at `path`: its component's menu, with the rows aimed at this
 /// placement, and "Relink Source…" for it alone when the component is placed more than once.
 fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
@@ -2638,11 +2672,8 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     }
     if id != 0 && doc.links.get(&id).is_some_and(|link| link.is_design()) {
         v.push(act("ui.editInPlace", "Edit in Place", "edit").with(json!({ "component": id })));
-        v.push(act("ui.openLinkedDesign", "Open Linked Design", "open").with(json!({ "component": id })));
-    } else if let Some(keeper) = doc.link_keeping_component(id) {
-        // A component a linked design gave is changed in that design: this opens it.
-        v.push(act("ui.openLinkedDesign", "Open Linked Design", "open").with(json!({ "component": keeper })));
     }
+    v.extend(open_design_items(app, id));
     if edits {
         v.push(activate);
     }

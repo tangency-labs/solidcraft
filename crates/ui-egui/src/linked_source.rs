@@ -788,6 +788,24 @@ mod tests {
         let open = items.iter().find(|i| i.id == "ui.openLinkedDesign").unwrap();
         assert_eq!(open.params, Some(json!({"component": linked})));
         assert!(items.iter().all(|i| i.id != "ui.editInPlace" && i.id != "component.link_mode"));
+        // The plate has a file of its own, which the unit links: a second row opens that one,
+        // also in the menus of the plate's body, its face and its edge in the 3D view (#26482, #33740).
+        let own_file = |app: &SolveApp, target: Target| context_menu::entries(app, &target).into_iter().find(|i| i.id == "ui.openComponentDesign");
+        let row = own_file(&app, Target::Component { id: kept }).unwrap();
+        assert_eq!((row.label.as_str(), &row.params), ("Open This Component's Design", &Some(json!({"component": kept}))));
+        assert!(own_file(&app, Target::Component { id: linked }).is_none(), "Open Linked Design opens that one");
+        let world = app.session.world_state().unwrap();
+        let body = world.bodies.iter().find(|b| app.session.doc.model_body_component(b) == kept).map(|b| b.name.clone()).unwrap();
+        let in_view = [
+            solidcraft_engine::Sel::Body { name: body.clone() },
+            solidcraft_engine::Sel::Face { body: body.clone(), index: 0, point: Default::default() },
+            solidcraft_engine::Sel::Edge { body: body.clone(), index: 0, point: Default::default() },
+        ];
+        for picked in in_view {
+            app.session.selection = vec![picked.clone()];
+            assert_eq!(own_file(&app, Target::Viewport).map(|i| i.params), Some(row.params.clone()), "{picked:?}");
+        }
+        app.session.selection.clear();
         assert!(!items.iter().find(|i| i.id == "ui.moveOccurrence").unwrap().enabled, "held where the unit's design has it");
         // A link that keeps the design in one component offers to keep its components.
         app.run("component.link_mode", json!({"component": linked, "structure": false})).unwrap();
