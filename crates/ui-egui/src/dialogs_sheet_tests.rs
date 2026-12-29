@@ -2712,11 +2712,9 @@ fn a_jogs_offset_is_pulled_at_an_arrow_that_ends_on_the_jogged_face() {
             run_all(&mut h.app, commands);
             h.app.dialog = None;
             let body = h.app.session.model.state().bodies[0].body.clone();
-            // The faces of the side that moved, square to the sheet: the tip is on one of them.
-            let on_moved = (0..body.face_count()).any(|i| {
-                let at = Vec3::new(5.0, 30.0, tip.z);
-                let far = Vec3::new(95.0, 30.0, tip.z);
-                [at, far].into_iter().any(|p| body.face_normal_at(i, p).ok().flatten().is_some_and(|n| n.z.abs() > 0.999))
+            // A flat face of the side that moved lies at the tip's height.
+            let on_moved = body.faces(1e-3).unwrap().iter().any(|f| {
+                (f.centroid.z - tip.z).abs() < 1e-6 && body.face_normal_at(f.index, f.centroid).ok().flatten().is_some_and(|n| n.z.abs() > 0.999)
             });
             assert!(on_moved, "flip {flipped}, {}: the tip at z = {} is on no face", JOG_MEASURES[measured], tip.z);
             h.app.run("edit.undo", json!({})).unwrap();
