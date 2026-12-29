@@ -2331,6 +2331,7 @@ fn a_flipped_section_keeps_its_numbers_and_what_its_leaders_end_on() {
                     role: Default::default(),
                     last_good: None,
                     from_model: None,
+                    tolerance_from: None,
                     text_height: None,
                     text_direction: None,
                     alternate_unit: None,

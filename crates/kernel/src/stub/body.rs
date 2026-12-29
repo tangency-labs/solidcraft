@@ -1428,6 +1428,21 @@ impl Body {
         unanswered("Body::vertex_tolerance", None)
     }
 
+    /// A box on the parameters of face `face`'s surface (canonical index) that holds the whole face,
+    /// as its kernel gives it; `None` past the faces, or (counted) where its kernel gives none.
+    #[must_use]
+    pub fn face_domain(&self, face: usize) -> Option<[[f64; 2]; 2]> {
+        let id = self.numbered()?.1.face_id(face)?;
+        match self.held.face_domain(id) {
+            Some(Ok(domain)) => Some(domain),
+            Some(Err(e)) => {
+                log::warn!("the body {} holds gives no parameter box for face {face} ({e})", self.held.backend());
+                None
+            }
+            None => unanswered("Body::face_domain", None),
+        }
+    }
+
     /// Whether face `face`'s (canonical index) normal out of the material is its surface's own
     /// ([`Body::face_exact`]), as its kernel gives it; `None` past the faces, or (counted) where
     /// its kernel gives none.
@@ -1778,6 +1793,19 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it plans no face.
     pub fn mesh_plan_and_mesh(&self, _t: &MeshTolerance) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        refused("a tessellation plan")
+    }
+
+    /// [`Body::mesh_plan_and_mesh`], finer within a box.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan_and_mesh_finer_in(
+        &self,
+        _t: &MeshTolerance,
+        _finer: &MeshTolerance,
+        _within: &cad_geom::Aabb3,
+    ) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
         refused("a tessellation plan")
     }
 
@@ -3025,6 +3053,9 @@ mod tests {
         fn face_exact(&self, face: u64) -> Option<std::result::Result<solidcraft_kernel_api::FaceExact, BackendError>> {
             Some(Ok(flat(face as f64)))
         }
+        fn face_domain(&self, face: u64) -> Option<std::result::Result<[[f64; 2]; 2], BackendError>> {
+            Some(Ok([[0.0, face as f64], [0.0, 1.0]]))
+        }
         fn face_sense(&self, _face: u64) -> Option<std::result::Result<bool, BackendError>> {
             Some(Ok(false))
         }
@@ -3047,6 +3078,7 @@ mod tests {
         // Face 0 is the kernel's 70; edge 1 its 11.
         assert_eq!((body.face_exact(0), body.face_sense(0)), (Some(flat(70.0)), Some(false)));
         assert_eq!((body.face_exact(1), body.face_sense(1)), (None, None));
+        assert_eq!((body.face_domain(0), body.face_domain(1)), (Some([[0.0, 70.0], [0.0, 1.0]]), None));
         let edge = body.edge_exact(1).unwrap();
         assert_eq!((edge.curve, edge.interval), (Curve::Line { start: [0.0; 3], end: [11.0, 0.0, 0.0] }, [0.0, 1.0]));
         assert!(body.edge_exact(3).is_none());

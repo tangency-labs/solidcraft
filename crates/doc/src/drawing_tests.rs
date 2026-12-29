@@ -123,6 +123,7 @@ pub(crate) fn plate() -> Drawing {
             role: Default::default(),
             last_good: None,
             from_model: None,
+            tolerance_from: None,
             text_height: None,
             text_direction: None,
             length_format: None,
