@@ -12,7 +12,8 @@
 //! its section crosses the straight side beside it. A side no exact section is known for keeps
 //! its polygon's corners.
 //!
-//! Main's `solidcore::surface::mid_outline` (#38637), which scx has no counterpart of. It
+//! Main's `solidcore::surface::mid_outline` (#38637), which scx has no counterpart of
+//! yet (row PF11836, planned for scx-bodyq): this copy goes when it has. It
 //! takes how near is near as a [`Near`] where main takes the kernel's zone tolerance, and tells
 //! which way round a polygon runs by its area against [`ONE_POINT`] over its length.
 
@@ -81,15 +82,9 @@ pub struct SharedEdge {
 
 /// The distance from `p` to the segment from `a` to `b`.
 fn off_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let (d, r) = (b - a, p - a);
-    let (size, along) = (d.len(), r.dot(d));
-    if along <= 0.0 || size == 0.0 {
-        p.dist(a)
-    } else if along >= size * size {
-        p.dist(b)
-    } else {
-        d.cross(r).abs() / size
-    }
+    let at = |q: Vec2| scx_num::vector2d::Point2::new(q.x, q.y);
+    let (nearest, _) = scx_num::line::nearest_on_segment_2d(at(p), at(a), at(b));
+    p.dist(Vec2::new(nearest.x, nearest.y))
 }
 
 /// Which wall each side of the polygon `corners` comes from (each side by its first corner's
