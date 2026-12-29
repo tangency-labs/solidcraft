@@ -504,7 +504,7 @@ fn settling_crossed<T>(
     shown: impl Fn(&T, &[[f64; 3]]) -> bool,
     held: bool,
 ) -> T {
-    let mut settle = |crossings: AddedCrossings, refuted: &dyn Fn(&T, &[[f64; 3]]) -> Option<T>| {
+    let mut settle = |crossings: AddedCrossings, refuted: Refuted<'_, T>| {
         let (first, stood) = settled(&crossings, &mut attempt, &stands);
         if crossings.any_further() {
             return (first, stood, crossings);
@@ -546,11 +546,14 @@ fn settling_crossed<T>(
     there_too(&answer, &[]).unwrap_or(answer)
 }
 
+/// The refusal of an answer that one of the points given shows is wrong ([`settling_contacts_held`]).
+type Refuted<'a, T> = &'a dyn Fn(&T, &[[f64; 3]]) -> Option<T>;
+
 /// What an answer is asked in [`settling_crossed`]: whether it stands, its refusal where one of the
 /// points given shows it is wrong, and whether each of them shows it is right.
 type Asked<'a, T> = (
     &'a dyn Fn(&T) -> bool,
-    &'a dyn Fn(&T, &[[f64; 3]]) -> Option<T>,
+    Refuted<'a, T>,
     &'a dyn Fn(&T, &[[f64; 3]]) -> bool,
 );
 
