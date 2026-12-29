@@ -234,6 +234,8 @@ pub(super) struct Net {
     /// (`surface/extend.rs`, `offset_extended`), so past a side `O` is the offset of the
     /// extension above ([`Net::offset_jet`]).
     offset: Option<f64>,
+    /// Whether this is the net of a round that stays ([`Net::of_kept_round`]).
+    kept_round: bool,
     /// The base B-spline surface's NURB form, kept for boundary-on-quadric certificates.
     nurb: crate::nurbs::srf_basic::Surface,
     /// For the net of a surface of revolution (or an offset of one) that says it is one: a
@@ -366,7 +368,16 @@ impl Net {
         let SurfaceKind::ProceduralBlend(round) = surface.kind() else {
             return Ok(None);
         };
-        Self::of_bare(k, &Surface::from(round.net.clone()), tolerance, true)
+        let net = Self::of_bare(k, &Surface::from(round.net.clone()), tolerance, true)?;
+        Ok(net.map(|net| Self {
+            kept_round: true,
+            ..net
+        }))
+    }
+
+    /// Whether this is the net of a round that stays ([`Net::of_kept_round`]).
+    pub(super) fn is_kept_round(&self) -> bool {
+        self.kept_round
     }
 
     /// [`Net::of`] for a surface that is no offset surface. A swept wall's definition
@@ -472,6 +483,7 @@ impl Net {
             },
             lines,
             offset: None,
+            kept_round: false,
             nurb,
             stations: std::sync::OnceLock::new(),
         }))
