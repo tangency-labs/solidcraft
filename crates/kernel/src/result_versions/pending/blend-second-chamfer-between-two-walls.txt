@@ -1,0 +1,1 @@
+blend: a chamfer on the second of two edges between the same two walls has its set size after the first is chamfered (#39965)
