@@ -678,7 +678,7 @@ fn grid_shared_step(b: &GridBlend) -> f64 {
 /// Both values are the step of the lines the viewport draws ([`grid_drawn_step`]). Away from a
 /// cross-fade that is [`GridDrawContext::grid_step`]'s minor. Inside a nested cross-fade it is the
 /// finer level, for the whole fade, including the half where `grid_step` still names that finer
-/// level. The snap sits on those lines. There is no second lattice between them.
+/// level. The snap sits on those lines. The lattice between them is [`sketch_grid_fine_step`].
 pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
     sketch_grid_step_with(half_height, GridDrawContext::default())
 }
@@ -686,6 +686,12 @@ pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
 pub fn sketch_grid_step_with(half_height: f64, ctx: GridDrawContext) -> (f64, f64) {
     let drawn = grid_drawn_step(half_height, ctx);
     (drawn, drawn)
+}
+
+/// The step of the finer lattice a sketch's points snap to when they do not snap to the visible
+/// crossings (`Prefs.sketch_snap_to_visible_grid` off): a tenth of the `drawn` step (#41286).
+pub fn sketch_grid_fine_step(drawn: f64) -> f64 {
+    drawn / 10.0
 }
 
 /// Length snap step for 3D manipulator drags at this zoom, in model millimetres.
@@ -1463,6 +1469,20 @@ pub(crate) fn visible_body_meshes<'a>(
     state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
 }
 
+/// Keep the backend's reason and identify the occurrence the viewer could not draw.
+pub fn tessellation_error(body: &solidcraft_doc::ModelBody, error: &solidcraft_kernel::KernelError) -> String {
+    format!("{} {error}", tessellation_hint(body)).replace(char::is_control, " ")
+}
+
+pub(crate) fn tessellation_hint(body: &solidcraft_doc::ModelBody) -> String {
+    format!("{} — Tessellation failed for this body.", body.name).replace(char::is_control, " ")
+}
+
+/// Pictures must account for every visible body before the renderer can write anything.
+pub(crate) fn picture_mesh(body: &solidcraft_doc::ModelBody) -> Result<Arc<solidcraft_geom::Mesh>> {
+    body.try_mesh().map_err(|e| EngineError::Other(tessellation_error(body, &e)))
+}
+
 fn build_scene(
     s: &Session,
     cam: &Camera,
@@ -1618,7 +1638,7 @@ fn build_scene(
         // How much of its opacity the body is shown with.
         let shown = s.display_opacity(&body.name) as f32;
         let selected = selected_occurrences.contains(&body.name) || s.selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
-        let mesh = body.mesh();
+        let mesh = picture_mesh(body)?;
         // The body's appearance (or imported colour) and faces with looks of their own, as in
         // the viewport.
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -2447,6 +2467,27 @@ mod tests {
         let state = s.model.state();
         let body = state.bodies.first().unwrap().mesh();
         assert!(sc.meshes.iter().any(|m| Arc::ptr_eq(&m.mesh, &body)));
+    }
+
+    #[test]
+    fn snapshot_and_product_scenes_only_require_visible_meshes() {
+        let mut s = Session::default();
+        let cam = Camera::default();
+        let empty = |s: &Session| {
+            assert!(scene(s, &cam).unwrap().meshes.is_empty());
+            assert!(crate::product_scene::extract(s).unwrap().meshes.is_empty());
+        };
+        empty(&s);
+        s.execute("solid.box", &json!({"length": 4, "width": 3, "height": 2, "body_name": "Plate"})).unwrap();
+        let body = s.model.state().bodies[0].clone();
+        s.execute("browser.visibility", &json!({"items": ["Plate"], "visible": false})).unwrap();
+        empty(&s);
+        assert!(!body.reference_ready());
+        s.execute("browser.visibility", &json!({"items": ["Plate"], "visible": true})).unwrap();
+        let mesh = scene(&s, &cam).unwrap().meshes[0].mesh.clone();
+        assert_eq!(mesh.triangles.len(), 12);
+        assert!(Arc::ptr_eq(&mesh, &body.cached_mesh().unwrap()));
+        assert!(Arc::ptr_eq(&mesh, &crate::product_scene::extract(&s).unwrap().meshes[0].mesh));
     }
 
     /// A render can leave out the ground grid and the origin's axes (a box straddling Z 0 is cut

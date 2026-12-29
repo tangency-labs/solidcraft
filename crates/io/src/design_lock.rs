@@ -82,6 +82,11 @@ pub fn stamp(path: &str) -> Option<FileStamp> {
 /// The file at `path` is not the one stamped `known`: something else wrote it since. A file that
 /// is gone counts as unchanged (saving puts it back and replaces nobody's work).
 pub fn changed_since(path: &str, known: &FileStamp) -> bool {
+    path_changed_since(Path::new(path), known)
+}
+
+/// [`changed_since`], for a path that may not be UTF-8: where a link leads.
+pub(crate) fn path_changed_since(path: &Path, known: &FileStamp) -> bool {
     if cfg!(target_arch = "wasm32") {
         return false;
     }
@@ -97,11 +102,11 @@ pub fn changed_since(path: &str, known: &FileStamp) -> bool {
         return false;
     }
     let Some(expected) = known.sha256 else { return true };
-    if crate::vfs::check(path).is_err() {
+    if crate::vfs::check(&path.to_string_lossy()).is_err() {
         return true;
     }
     let Ok(mut file) = std::fs::File::open(path) else { return true };
-    now.with_file_digest(&mut file).sha256 != Some(expected) || stamp(path) != Some(now)
+    now.with_file_digest(&mut file).sha256 != Some(expected) || std::fs::metadata(path).ok().and_then(|m| FileStamp::from_metadata(&m)) != Some(now)
 }
 
 /// The lock file of the design at `path`: `.~<file name>.lock` in the same folder, with the name

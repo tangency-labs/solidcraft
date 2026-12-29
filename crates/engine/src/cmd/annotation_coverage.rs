@@ -129,7 +129,7 @@ impl Recorder {
             sketch,
             kind: "dimension".into(),
             id: id.into(),
-            target: target("constraint", &(plane, sketch, id))?,
+            target: target("constraint", (plane, sketch, id))?,
             rule: "reference".into(),
         };
         self.emit(s, key, outcome)
@@ -163,7 +163,7 @@ impl Recorder {
         let (target, picked) = match controls {
             ModelControls::Face { face, .. } => (target("face", face)?, face.path.as_slice()),
             ModelControls::Edge { edge, .. } => (target("edge", edge)?, edge.path.as_slice()),
-            ModelControls::Dimension { constraint } => (target("constraint", &(Some(plane.id), None::<u64>, constraint))?, &[][..]),
+            ModelControls::Dimension { constraint } => (target("constraint", (Some(plane.id), None::<u64>, constraint))?, &[][..]),
         };
         let mut key = CoverageKey {
             component: plane.component,
