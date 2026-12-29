@@ -2327,6 +2327,17 @@ fn names_given_to_a_webs_bodies_are_in_their_order() {
     check_dividers(&s, &[("Left", spurred), ("Right", DIVIDER)], "given");
     let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     check_dividers(&reopened, &[("Left", spurred), ("Right", DIVIDER)], "reopened");
+    // The second body is renamed in the place of its own first line, the third.
+    let mut s = reopened;
+    run(&mut s, "body.rename", json!({"body":"Right","name":"Rail"}));
+    check_dividers(&s, &[("Left", spurred), ("Rail", DIVIDER)], "renamed");
+    let web = s.doc.features.last().unwrap().id;
+    assert_eq!(s.doc.feature(web).unwrap().body_names, ["Left", "", "Rail"]);
+    run(&mut s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":dividers(&["a", "spur", "b", "c"])}));
+    check_dividers(&s, &[("Left", JOINED_DIVIDERS)], "connected");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":dividers(&["a", "spur", "b"])}));
+    check_dividers(&s, &[("Left", spurred), ("Rail", DIVIDER)], "apart again");
 }
 
 /// A design with a body for each group of walls says so in its saved model: one that an older

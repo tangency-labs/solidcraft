@@ -5748,8 +5748,10 @@ fn copies_of_a_webs_bodies_keep_their_names() {
     let joined = [20.0, 20.0, 2112.0];
     assert_eq!(divider_places(&s), places(&[("Left", joined), ("Left (2)", at(joined, 1.0)), ("Left (3)", at(joined, 2.0))]), "connected");
     let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    edit(&mut s, &["a", "b"]);
+    assert_eq!(divider_places(&s), places(&named), "apart again");
     edit(&mut s, &["b", "a"]);
-    assert_eq!(divider_places(&s), places(&named), "apart in another order");
+    assert_eq!(divider_places(&s), places(&named), "in another order");
     edit(&mut s, &["b"]);
     assert_eq!(divider_places(&s), places(&[named[1], named[3], named[5]]), "one line");
     let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());

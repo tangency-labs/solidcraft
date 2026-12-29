@@ -5948,6 +5948,28 @@ impl Session {
             if f.pieces_touch(made.len(), layout) {
                 continue;
             }
+            // A Web with a body for each group of walls keeps its names by curve, those of the walls
+            // that share a body included.
+            if f.kind.grouped_walls().is_some() {
+                let made: Vec<String> = made.iter().map(|n| n.to_string()).collect();
+                let mut pinned = f.clone();
+                pinned.pin_body_names(&made, left_out, None);
+                let pinned_len = pinned.body_names.len();
+                // A name a configuration alternative has now is still this body's.
+                for (stored, was) in pinned.body_names.iter_mut().zip(&f.body_names) {
+                    let taken = |holder: &solidcraft_doc::ModelBody| self.configuration_alternatives(f.id, holder.feature);
+                    if f.body_names.len() == pinned_len && !was.trim().is_empty() && r.state.body(was).is_some_and(taken) {
+                        stored.clone_from(was);
+                    }
+                }
+                if pinned.requested_body_names != f.requested_body_names {
+                    requests.push((f.id, pinned.requested_body_names));
+                }
+                if pinned.body_names != f.body_names {
+                    pins.push((f.id, pinned.body_names));
+                }
+                continue;
+            }
             if layout.is_some() || f.pins_every_body_name() && (f.pattern_names_in_order || made.len() != f.body_names.len() || !left_out.is_empty())
             {
                 let made: Vec<String> = made.iter().map(|n| n.to_string()).collect();
@@ -5969,27 +5991,6 @@ impl Session {
             // An Endplate Connector keeps its names by end, past the ends it skipped, a Joint Plate by
             // joint, plate and packer, and a Mirror of
             // bodies by body, past the bodies it left out.
-            // A Web with a body for each group of walls keeps them by curve.
-            if f.kind.grouped_walls().is_some() {
-                let made: Vec<String> = made.iter().map(|n| n.to_string()).collect();
-                let mut pinned = f.clone();
-                pinned.pin_body_names(&made, left_out, None);
-                let pinned_len = pinned.body_names.len();
-                // A name a configuration alternative has now is still this body's.
-                for (stored, was) in pinned.body_names.iter_mut().zip(&f.body_names) {
-                    let taken = |holder: &solidcraft_doc::ModelBody| self.configuration_alternatives(f.id, holder.feature);
-                    if f.body_names.len() == pinned_len && !was.trim().is_empty() && r.state.body(was).is_some_and(taken) {
-                        stored.clone_from(was);
-                    }
-                }
-                if pinned.requested_body_names != f.requested_body_names {
-                    requests.push((f.id, pinned.requested_body_names));
-                }
-                if pinned.body_names != f.body_names {
-                    pins.push((f.id, pinned.body_names));
-                }
-                continue;
-            }
             let has_skip = matches!(&f.kind, solidcraft_doc::FeatureKind::Import { skip, .. } if !skip.is_empty())
                 || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. } | solidcraft_doc::FeatureKind::FrameJointPlate { .. })
                 || (matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. }) && !left_out.is_empty());
