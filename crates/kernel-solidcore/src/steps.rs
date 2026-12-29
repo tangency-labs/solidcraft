@@ -788,7 +788,7 @@ mod tests {
             (block(v(20.0, 30.0, 3.0), v(8.0, 9.9, 5.0)), false), // just inside the outline
             (block(v(20.0, 30.0, 3.0), v(8.0, 10.1, 5.0)), true), // just over it
         ];
-        let (s, c) = 0.3_f64.sin_cos();
+        let (s, c) = cad_geom::det::sin_cos(0.3);
         let about_x = [[1.0, 0.0, 0.0, 0.0], [0.0, c, -s, 0.0], [0.0, s, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
         let about_z = [[c, -s, 0.0, 0.0], [s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
         let turned = |b: &Body| crate::transform_matrix(&crate::transform_matrix(b, about_x).unwrap(), about_z).unwrap();
