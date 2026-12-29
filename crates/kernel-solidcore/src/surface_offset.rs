@@ -7,11 +7,14 @@
 //! they cross (tangency-labs/solidcraft#32027, [`crate::surfaces::offset_faces_joined`]); with
 //! [`OffsetCorners::Apart`] ([`offset_surface`]) they come apart. Faces that
 //! close up make a solid. An offset SMLib cannot make (one that would fold a face over) is its
-//! error. With [`OffsetRecord::Definition`] a spline face's offset is a certified net that keeps the
-//! offset as its definition (base, distance, bound). With [`OffsetRecord::Net`] ([`offset_surface`]),
+//! error. With [`OffsetRecord::Definition`] a spline face's offset is a net that keeps the offset as its
+//! definition (base, distance, bound). That is no proof of the bound: it is certified with "Certify
+//! geometry" on, and with it off (`Rigor::Fast`, [`crate::rigor`]) only sampled, the face unchecked until it
+//! is proved ([`Body::unchecked_faces`]). With [`OffsetRecord::Net`] ([`offset_surface`]),
 //! or with no certified sheet it can keep (a crease inside the face, or a knot where it is only C0,
 //! unless it is a face of revolution, whose net is its circles turned), it is a net fitted to the
 //! offset, as every offset face was before #32919, and the body names it ([`Body::fitted_faces`]).
+//! Faces joined across a sharp edge keep their definition with either record.
 
 use crate::body::Body;
 use crate::history::FaceOrigin;
@@ -68,8 +71,9 @@ const MAX_CROSSING_PAIRS: usize = 64;
 /// the offset joins them, or says it moved them apart, and their offsets may meet at that corner.
 /// Nor is a crossing past the first [`MAX_CROSSING_PAIRS`] pairs whose boxes meet found. Offsets
 /// that only touch do not cross. `moved` is only read. A face kept as an offset
-/// ([`OffsetRecord::Definition`]) is compared by its net, as one held as the net alone is, so the
-/// place is within that net's bound of the exact offsets' crossing.
+/// ([`OffsetRecord::Definition`]) is compared by its net, as one held as the net alone is: the
+/// place is where the nets cross. The nets' bounds say how far each is from its exact offset, not how
+/// far that place is from where the exact offsets cross, which also depends on the angle they meet at.
 ///
 /// # Errors
 /// `moved` has no history over `body`, or no solidcore form; a stop.

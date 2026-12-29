@@ -607,6 +607,40 @@ fn cuts_and_crossings_0_73_0_saved_on_offsets_stay_as_they_were() {
     });
 }
 
+/// The same design with "H" cut short to x < -2 before it is built: the face of T that "On Thicken" was
+/// made on, x > 0, no longer meets it, and the one joined smoothly to that face still does. The link is
+/// lost, as one that meets nothing is, and its sketch says how to take the other face too. The link on
+/// Q, a plain net that was never alone, ends where H does.
+#[test]
+fn a_saved_crossing_left_with_nothing_says_how_to_take_the_faces_beside_it() {
+    following_designs(|| {
+        let saved = opened("offset-cut-and-crossed-0.73.0.sc");
+        let mut design: Value = serde_json::from_str(&saved.doc.to_json()).unwrap();
+        let outline = design["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "SH").unwrap();
+        let mut moved = 0;
+        for point in outline["sketch"]["points"].as_array_mut().unwrap() {
+            if point["pos"][0].as_f64() == Some(22.0) {
+                point["pos"][0] = json!(-2.0);
+                moved += 1;
+            }
+        }
+        assert_eq!(moved, 2, "the far side of H's outline: {outline}");
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
+        builds(&s);
+        let said = |s: &mut Session, name: &str| {
+            let read = run(s, "timeline.inspect", json!({"feature": name}));
+            read["warning"].as_str().unwrap_or_default().to_string()
+        };
+        let lost = said(&mut s, "On Thicken");
+        assert!(lost.contains("projected reference lost") && lost.contains("projects to nothing"), "{lost}");
+        assert!(leaves_faces_out(&mut s, "On Thicken") && lost.contains("delete it and make it again"), "{lost}");
+        let whole = said(&mut s, "On Offset");
+        assert!(!whole.contains("lost") && !leaves_faces_out(&mut s, "On Offset"), "{whole}");
+        crossing(&mut s, "Again", "T", json!([-3, 2.7317, 10]), "H");
+        assert!(!leaves_faces_out(&mut s, "Again"));
+    });
+}
+
 /// The areas of `body`'s faces, the smallest first.
 fn areas(s: &mut Session, body: &str) -> Vec<f64> {
     let mut areas: Vec<f64> = of_faces(s, body, "area").iter().map(|a| a.as_f64().unwrap()).collect();

@@ -317,8 +317,10 @@ fn faces_required(schema: &mut Schema) {
 /// geometry on; with it off, the default, checked at sampled points and proved later by
 /// `diagnostics.validation` with `prove`); a spline face
 /// with no net it can keep so (a crease inside it, or a knot where it is only C0, unless it
-/// is a face of revolution) is fitted instead, as before, and so is every one of an Offset saved before offsets kept their
-/// definition, redefined or not. An offset that would fold a face over is refused. One undo step.
+/// is a face of revolution) is fitted instead, as before, where it is offset on its own; joined to a
+/// neighbour across a sharp edge (`corners`: `extended`), it can keep its offset too.
+/// `inspect.face_kernel_info` says which. Every face offset on its own by an Offset saved before offsets kept their
+/// definition is fitted, redefined or not. An offset that would fold a face over is refused. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetParams {

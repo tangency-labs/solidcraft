@@ -1485,7 +1485,9 @@ fn resolve_uncached(
         }
     };
     if geom.is_empty() && wires.is_empty() {
-        return Err(DocError::Invalid(format!("the {} projects to nothing on this sketch plane", src.describe_with(&|id| doc.feature_label(id)))));
+        let nothing = format!("the {} projects to nothing on this sketch plane", src.describe_with(&|id| doc.feature_label(id)));
+        // the faces a saved intersection curve leaves out can be the only ones that still meet
+        return Err(DocError::Invalid(if offset_faces_left_out { format!("{nothing}: {OFFSET_FACE_ALONE}") } else { nothing }));
     }
     let edge_names = names_kept(edge_names, geom.len(), &geom);
     let edge_names = if kind == LinkKind::Intersect && edge_names.is_empty() {
@@ -3710,16 +3712,15 @@ fn section_mesh_warning(faces: usize, source: &LinkSource, doc: &Document) -> Op
     })
 }
 
+/// Why an intersection curve saved with `offset_face_alone` is not what a new one is, and the way to
+/// make it one.
+const OFFSET_FACE_ALONE: &str = "kept as saved, it ends at the edge of an offset face and leaves out the faces joined smoothly to it; \
+     delete it and make it again to take them too";
+
 /// What a sketch says of an intersection curve that is only part of what a new one is
 /// ([`Resolved::offset_faces_left_out`]): it is kept as it was saved, as the sketch may be built on it.
 fn offset_face_alone_warning(left_out: bool, source: &LinkSource, doc: &Document) -> Option<String> {
-    left_out.then(|| {
-        format!(
-            "projected {}: kept as saved, it ends at the edge of an offset face and leaves out the faces joined smoothly to it; \
-             delete it and make it again to take them too",
-            source.describe_with(&|id| doc.feature_label(id))
-        )
-    })
+    left_out.then(|| format!("projected {}: {OFFSET_FACE_ALONE}", source.describe_with(&|id| doc.feature_label(id))))
 }
 
 /// Whether nothing outside sketch `id` names its curves: every feature built from it takes the
