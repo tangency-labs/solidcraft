@@ -6075,7 +6075,7 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use cad_values::{Loop2, Vec2};
@@ -7498,6 +7498,185 @@ mod tests {
         assert!((region.area() - 1100.0).abs() < 1e-9, "{region:?}");
         assert_eq!((region.holes.len(), sides.len()), (1, 8));
         assert_eq!(held.held_record_reads(), Some((false, 0)), "the plate's record");
+    }
+
+    /// Bodies another kernel holds that have no record to give.
+    // The stub build has no solidcore to answer their queries.
+    #[cfg(feature = "solidcore")]
+    pub(crate) mod no_record {
+        use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
+        use solidcraft_kernel::api::{BackendError, BackendId, EdgeExact, Exported, HeldBody, HeldCurve, HeldQueries, HeldSurface, HeldTopology};
+        use solidcraft_kernel::{Body, FaceExact, FaceSurface, RecordEvaluator, face_surface};
+
+        use super::array;
+
+        /// It answers its topology, its queries, its surfaces and its edges' curves as `own` does
+        /// (each face's exact surface from `surfaces`), and refuses its record.
+        #[derive(Debug)]
+        struct Held {
+            own: Body,
+            asked: Body,
+            surfaces: Vec<FaceExact>,
+        }
+
+        /// `b`, held without a record.
+        pub(crate) fn hold(b: &Body) -> Body {
+            hold_on(b, (0..b.face_count()).map(|f| b.face_exact(f).unwrap()).collect())
+        }
+
+        /// [`hold`], its faces said to lie on `surfaces`.
+        pub(crate) fn hold_on(b: &Body, surfaces: Vec<FaceExact>) -> Body {
+            let asked = crate::sheet_surface_shadow::tests::sampled_once::hold(b, true);
+            Body::held(std::sync::Arc::new(Held { own: b.clone(), asked, surfaces }))
+        }
+
+        fn ix(id: u64) -> Option<usize> {
+            usize::try_from(id).ok()
+        }
+
+        impl HeldBody for Held {
+            fn backend(&self) -> BackendId {
+                BackendId("no record")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Err(BackendError::Unsupported("this kernel gives no record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+                self.asked.held_body()?.topology()
+            }
+            fn tolerance(&self) -> Option<f64> {
+                Some(self.own.tolerance())
+            }
+            fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
+                self.asked.held_body()?.queries()
+            }
+            fn face_surface(&self, face: u64) -> Option<Result<HeldSurface, BackendError>> {
+                Some(Ok(match face_surface(&self.own, ix(face)?) {
+                    Some(FaceSurface::Plane { normal, point }) => HeldSurface::Plane { point: array(point), normal: array(*normal) },
+                    Some(FaceSurface::Cylinder { origin, axis, radius }) => {
+                        HeldSurface::Cylinder { origin: array(origin), axis: array(*axis), radius }
+                    }
+                    Some(other) => panic!("a surface no test here holds: {other:?}"),
+                    None => HeldSurface::Spline,
+                }))
+            }
+            fn face_exact(&self, face: u64) -> Option<Result<FaceExact, BackendError>> {
+                self.surfaces.get(ix(face)?).cloned().map(Ok)
+            }
+            fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
+                self.own.vertex_point(ix(vertex)?).map(|p| Ok(array(p)))
+            }
+            fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+                Some(Ok(Box::new(Along(self.own.edge_exact(ix(edge)?)?))))
+            }
+            fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
+                self.own.edge_tolerance(ix(edge)?).map(Ok)
+            }
+        }
+
+        /// The curve of one edge.
+        #[derive(Debug)]
+        struct Along(EdgeExact);
+
+        impl HeldCurve for Along {
+            fn interval(&self) -> [f64; 2] {
+                self.0.interval
+            }
+            fn point(&self, t: f64) -> Option<[f64; 3]> {
+                RecordEvaluator::default().curve(self.0.parameters()).ok()?.point(t).map(array)
+            }
+            fn tangent(&self, _: f64) -> Option<[f64; 3]> {
+                None
+            }
+            fn exact(&self) -> Option<EdgeExact> {
+                Some(self.0.clone())
+            }
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_sheets_bound_is_read_from_the_kind_of_each_face_and_not_from_a_record() {
+        use solidcraft_kernel::FaceExact;
+        use solidcraft_kernel::api::record::brep::{Frame, Surface as S};
+        // The sheet halfway through a plate 40 x 30 x 2, one flat face: it is exact.
+        let plate = block(40.0, 30.0, 2.0);
+        let sheet = surface_body(&sheets(&plate, &analyze(&plate, &opts(5.0)).unwrap().pairs).unwrap()).unwrap();
+        assert_eq!(sheet.face_count(), 1);
+        let bound = |made: &Body| sheet_bound(&plate, 0, made, 1.0, 0.1);
+        assert_eq!(bound(&sheet).unwrap(), Some(0.0));
+        // The same sheet held by a kernel that gives no record, its face named as each kind of surface.
+        let named = |surface: S| no_record::hold_on(&sheet, vec![FaceExact { surface, form: None }]);
+        let (o, x, y) = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let frame = || Frame { origin: o, x_axis: x, y_axis: y };
+        for exact in [
+            S::Plane { origin: o, u_axis: x, v_axis: y },
+            S::PlaneThrough { origin: o, u_point: x, v_point: y },
+            S::Cylinder { frame: frame(), radius: 5.0 },
+            S::Cone { frame: frame(), radius_at_origin: 5.0, half_angle: 0.5 },
+            S::Sphere { frame: frame(), radius: 5.0 },
+            S::Torus { frame: frame(), major_radius: 5.0, minor_radius: 2.0, tube_start: 0.0 },
+            S::BallPatch { center: o, radius: 5.0 },
+        ] {
+            let held = named(exact.clone());
+            assert_eq!(bound(&held).unwrap(), Some(0.0), "{exact:?}");
+            assert_eq!(held.held_record_reads(), Some((false, 0)), "{exact:?}");
+        }
+        // A freeform face is no exact one: it is measured. A block with one bowed side, and that
+        // side's sheet 1 inside it: proved within 0.01 for the depth it was made at, not for 1.5.
+        // A kernel that gives no record can't have it measured, and is no proof that it is exact.
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let bow = Seg2::Cubic { p0: p(40.0, 0.0), p1: p(44.0, 10.0), p2: p(44.0, 20.0), p3: p(40.0, 30.0) };
+        let segs = vec![line(p(0.0, 0.0), p(40.0, 0.0)), bow, line(p(40.0, 30.0), p(0.0, 30.0)), line(p(0.0, 30.0), p(0.0, 0.0))];
+        let bowed = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let sides: Vec<usize> = (0..bowed.face_count()).filter(|f| face_surface(&bowed, *f).is_none()).collect();
+        let &[side] = sides.as_slice() else { panic!("one bowed side, not {sides:?}") };
+        let inside = offset_surface(&bowed, &[side], -1.0, 1e-3).unwrap();
+        let proved = sheet_bound(&bowed, side, &inside, 1.0, 0.01).unwrap();
+        assert!(proved.is_some_and(|b| b <= 0.01), "{proved:?}");
+        assert_eq!(sheet_bound(&bowed, side, &inside, 1.5, 0.01).unwrap(), None);
+        assert!(sheet_bound(&bowed, side, &no_record::hold(&inside), 1.0, 0.01).is_err());
+        // Nor is a round about a circle, which is held as a blend, though its shape is a torus.
+        let pin = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let rounded = solidcraft_kernel::fillet(&pin, &[Vec3::new(10.0, 0.0, 20.0)], 2.0).unwrap();
+        let blends = (0..rounded.face_count()).filter(|f| matches!(rounded.face_exact(*f).unwrap().surface, S::Blend { .. })).count();
+        assert_eq!((rounded.face_count(), blends), (4, 1));
+        assert!(!matches!(bound(&rounded), Ok(Some(_))), "{:?}", bound(&rounded));
+        // A mesh body has no exact face to measure.
+        let tri = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let mesh = solidcraft_kernel::mesh_body(&tri, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        assert_eq!(bound(&mesh).unwrap(), Some(0.0));
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn walls_that_meet_are_found_in_a_body_without_a_record() {
+        // An L of two walls, which meet once, and a U of three: each side wall meets the floor
+        // between them, and the two side walls do not meet.
+        let ell = l_bracket();
+        let pts = [(0.0, 0.0), (40.0, 0.0), (40.0, 30.0), (38.0, 30.0), (38.0, 2.0), (2.0, 2.0), (2.0, 30.0), (0.0, 30.0)];
+        let outline = Loop2::polygon(&pts.map(|(x, y)| Vec2::new(x, y)));
+        let channel = extrude(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let kind = FlatJointKind::Unread("not read".into());
+        for (part, walls) in [(&ell, 2), (&channel, 3)] {
+            let pairs = analyze(part, &opts(5.0)).unwrap().pairs;
+            assert_eq!(pairs.len(), walls);
+            let found = meeting_anywhere(part, &pairs, &kind);
+            // The floor is the wall whose faces lie at y = 0 and y = 2.
+            let floor = pairs.iter().position(|p| p.points.iter().all(|at| at[1] < 2.0 + 1e-6)).unwrap();
+            let mut meeting: Vec<Vec<usize>> = found.iter().map(|j| j.pairs.clone()).collect();
+            meeting.sort();
+            let want: Vec<Vec<usize>> = (0..walls).filter(|w| *w != floor).map(|w| vec![w.min(floor), w.max(floor)]).collect();
+            assert_eq!(meeting, want);
+            // The same joints in the same order, and the record is never asked for.
+            let held = no_record::hold(part);
+            assert_eq!(meeting_anywhere(&held, &pairs, &kind), found);
+            assert_eq!(held.held_record_reads(), Some((false, 0)));
+        }
     }
 
     #[test]
