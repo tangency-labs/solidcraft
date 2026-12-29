@@ -7928,7 +7928,7 @@ mod tests {
         let e = opts_err(&s, &[end_on_x(30.0, 5.0)], &with(ExtendMode::Natural, ExtendLimit::UpTo(&apart), true));
         assert!(e.contains("never meets the extension"), "{e}");
         let e = opts_err(&s, &[end_on_x(30.0, 5.0)], &with(ExtendMode::Natural, ExtendLimit::UpTo(&base), true));
-        assert!(e.contains("doesn't cut the extension"), "{e}");
+        assert!(e.contains("the target crosses the sheet itself"), "{e}");
     }
 
     /// A side run on free past a corner and back into the face it stands on is refused. The base

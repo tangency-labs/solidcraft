@@ -386,14 +386,15 @@ fn a_side_that_ends_at_the_middle_of_its_neighbour_is_not_the_neighbour() {
 /// Stairs down from y = 40 to 25 at x = 20 and to 10 at x = 40, 60 long. Both steps' upper sides picked in
 /// one go end on the wall beside them, and need as long an extension each up to a line that falls 3 in 4:
 /// 14 up to the one through (20, 39), short of the 15 at which the walls are gone. Under it the sheet right
-/// of x = 20 is 40 (39 + 9) / 2 = 960 in area. The plane there also crosses the top's corner, from (20, 39)
-/// to (18.6667, 40), and leaves the 800 left of x = 20 whole (#43244). Up to the line through (20, 44) both
-/// would have to move 19: refused.
+/// of x = 20 is 40 (39 + 9) / 2 = 960 in area. But the line also crosses both picked sides themselves, at
+/// (38.6667, 25) and (58.6667, 10), and those 960 lack the sheet's own corners past it there, 2 / 3 each:
+/// at an inside corner nothing of the sheet may go (#43244), so it is refused. Up to the line through
+/// (20, 44) both would have to move 19: refused.
 #[test]
 fn two_sides_that_end_on_their_neighbours_are_cut_all_along_or_refused() {
     let s = outline(&[[0.0, 0.0], [60.0, 0.0], [60.0, 10.0], [40.0, 10.0], [40.0, 25.0], [20.0, 25.0], [20.0, 40.0], [0.0, 40.0]]);
     let steps = [Vec3::new(30.0, 25.0, 0.0), Vec3::new(50.0, 10.0, 0.0)];
-    assert_flat_area(&extended(&s, &steps, ExtendLimit::UpTo(&falling(39.0, 0.75))).unwrap(), 800.0 + 960.0);
+    assert_cuts_the_sheet(extended(&s, &steps, ExtendLimit::UpTo(&falling(39.0, 0.75))));
     assert_refused(extended(&s, &steps, ExtendLimit::UpTo(&falling(44.0, 0.75))));
 }
 
@@ -556,9 +557,10 @@ fn an_edge_at_an_inside_corner_up_to_a_plane_behind_or_through_it_is_refused() {
 
 /// #43244 on a curved sheet: the half round wall of radius 20 about Z, z 0…30, less its part x > 0,
 /// z > 12: 20 × π/2 × (30 + 12). Its edge z = 12 at the inside corner up to the plane z = 14, which also
-/// crosses the high part, adds 20 × π/2 × 2, and the high part keeps what lies over 14.
+/// crosses the high part, is refused, and doesn't lose what lies over 14 there: the side beside the edge
+/// isn't found to meet the edge as moved. A right build adds 20 × π/2 × 2.
 #[test]
-fn an_edge_at_an_inside_corner_of_a_curved_sheet_extends_where_the_plane_crosses_the_rest() {
+fn an_edge_at_an_inside_corner_of_a_curved_sheet_is_refused_where_the_plane_crosses_the_rest() {
     let round = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 20.0, start: 0.0, sweep: PI }];
     let wall = crate::extrude_sheet(&Plane::XY, &[round], 0.0, 30.0).unwrap();
     let front = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
@@ -568,7 +570,7 @@ fn an_edge_at_an_inside_corner_of_a_curved_sheet_extends_where_the_plane_crosses
     assert_area(&s, 420.0 * PI);
     let at = [Vec3::new(-low.x, low.y, 12.0)];
     let level = SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 14.0), ..Plane::XY });
-    assert_area(&extended(&s, &at, ExtendLimit::UpTo(&level)).unwrap(), 440.0 * PI);
+    assert_refused(extended(&s, &at, ExtendLimit::UpTo(&level)));
 }
 
 /// #43244: two edges of the L (0, 0) (40, 0) (40, 10) (20, 10) (20, 25) (0, 25) at once, the foot's end x = 40
