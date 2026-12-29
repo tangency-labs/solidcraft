@@ -26,8 +26,17 @@ const OP: &str = "prism::section::plane_section_regions";
 const MAX_DEPTH: u32 = 48;
 const MAX_PIECES: usize = 4096;
 
-/// A probe stays this many times `tol` off the curve it is of, or decides nothing.
+/// A probe stays this many times [`CURVE_TOL`] (or `tol`, where that is finer) off the curve it is
+/// of, or decides nothing.
 const LEAST_STEP: f64 = 4.0;
+
+/// How near its place a section curve is taken to be.
+const CURVE_TOL: f64 = 1.0e-6;
+
+/// How near `b`'s boundary a probe is on it, so that it tells nothing of the side it is on. Not
+/// `tol`: that is how far apart two curves' ends may be to be joined, and just outside a ball the
+/// plane cuts near its top a probe is nearer to the ball than that.
+const PROBE_TOL: f64 = 1.0e-9;
 
 /// One curve of the section, and whether the plane may only meet the boundary there, so that
 /// its sides need looking at.
@@ -293,34 +302,54 @@ fn split(seg: &Seg2, at: &[Point2], tol: f64) -> Vec<Seg2> {
 }
 
 /// Looks at the two sides of a curve in the plane.
-struct Sides<'b> {
+struct Sides<'b, 'f> {
     body: BrepClassifier<'static, 'b>,
-    frame: &'b Frame,
+    frame: &'f Frame,
+    /// The regions of the body's faces lying in the plane.
+    faces: &'f [Region2],
     tol: f64,
 }
 
-impl Sides<'_> {
-    /// Whether `b` has material at `p` of the plane (a point on its boundary is material).
-    /// `None` where the kernel can't say.
+impl Sides<'_, '_> {
+    /// Whether `b` has material at `p` of the plane, a point clear of every section curve. A
+    /// face lying in the plane is material; `None` at any other point on `b`'s boundary.
+    ///
+    /// # Errors
+    ///
+    /// Those of the classification.
     fn material(&mut self, k: &Kernel, p: Point2) -> Result<Option<bool>> {
+        for face in self.faces {
+            let mut held = face.outer.holds(p);
+            for hole in &face.holes {
+                held = match (held, hole.holds(p)) {
+                    (Some(held), Some(in_hole)) => Some(held && !in_hole),
+                    _ => None,
+                };
+            }
+            match held {
+                Some(true) => return Ok(Some(true)),
+                Some(false) => {}
+                None => return Ok(None),
+            }
+        }
         let point = to_world(self.frame, p, 0.0);
-        let place = match self.body.point_3d_classify(k, point, self.tol, true) {
-            Ok(place) => place,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => return Ok(None),
-        };
+        let near = self.tol.min(PROBE_TOL);
+        let place = self.body.point_3d_classify(k, point, near, true)?;
         Ok(match (place.point_class(), place.object()) {
             (PointClassType::Region, Some(EntityRef::Region(r))) => {
                 Some(self.body.brep().region(r)?.is_void() == 0)
             }
-            (PointClassType::Face | PointClassType::Edge | PointClassType::Vertex, _) => Some(true),
             _ => None,
         })
     }
 
     /// Whether there is material to the left and to the right of `piece`'s middle, nearer than
     /// any of `others` comes to it. `known_left`: its left side is material and is not looked at.
-    /// `None` where another curve runs too close to it, or the kernel can't say.
+    /// `None` where another curve runs too close to it, or the body's boundary does.
+    ///
+    /// # Errors
+    ///
+    /// The last of the classification's, where no probe decided and one failed.
     fn of(
         &mut self,
         k: &Kernel,
@@ -334,23 +363,33 @@ impl Sides<'_> {
         let mut step = probe.reach;
         let mut close: Vec<&[Vec<H2>]> = others.iter().map(|o| o.spans.as_slice()).collect();
         close.push(&probe.rest);
-        while step.is_finite() && step > LEAST_STEP * self.tol {
+        let mut failed = None;
+        while step.is_finite() && step > LEAST_STEP * self.tol.min(CURVE_TOL) {
             // twice the step, so the probe is as far from the others as from the curve
             close.retain(|c| spans_come_near(c, probe.at, 2.0 * step));
             if close.is_empty() {
                 let left = if known_left {
-                    Some(true)
+                    Ok(Some(true))
                 } else {
-                    self.material(k, probe.at - probe.right * step)?
+                    self.material(k, probe.at - probe.right * step)
                 };
-                let right = self.material(k, probe.at + probe.right * step)?;
-                if let (Some(left), Some(right)) = (left, right) {
-                    return Ok(Some([left, right]));
+                let right = self.material(k, probe.at + probe.right * step);
+                match (left, right) {
+                    (Ok(Some(left)), Ok(Some(right))) => return Ok(Some([left, right])),
+                    // a probe nearer the curve may still tell
+                    (left, right) => {
+                        for e in [left.err(), right.err()].into_iter().flatten() {
+                            if e.is_unported_or_cancelled() {
+                                return Err(e);
+                            }
+                            failed = Some(e);
+                        }
+                    }
                 }
             }
             step *= 0.5;
         }
-        Ok(None)
+        failed.map_or(Ok(None), Err)
     }
 }
 
@@ -362,7 +401,8 @@ impl Sides<'_> {
 /// body around it, or another face goes on in the plane) bounds nothing. A face with no such
 /// edge is given back whole; what is left of the edges of the others is given with the curves.
 /// A curve that lies on such an edge is that edge again and is left out, and one in doubt, or on
-/// one of `edges` (`b`'s edges in the plane), is kept where one of its two sides is material.
+/// one of `edges` (`b`'s edges in the plane), is left out where its two sides are proved alike:
+/// both material, or neither.
 ///
 /// # Errors
 ///
@@ -412,6 +452,7 @@ pub(super) fn bounding_curves(
     let mut sides = Sides {
         body: BrepClassifier::of_brep(b),
         frame,
+        faces: &faces,
         tol,
     };
     // whether each face's edge has material on the face's side only

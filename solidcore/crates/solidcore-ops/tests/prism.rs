@@ -3834,6 +3834,48 @@ fn level(z: f64) -> Plane {
     }
 }
 
+/// #43825: `tolerance` says how far apart the section's curves may end and still be joined; it
+/// doesn't decide which side of a curve is material. A block's top whose sides are short beside it
+/// is still 3 x 2 = 6, a boss's foot on a plate still leaves 24 x 16 = 384, and a ball of radius 5
+/// cut `tolerance` below its top still has a circle of 5^2 - 4.999^2 = 0.009999 squared radius.
+#[test]
+fn a_section_with_a_coarse_tolerance_keeps_its_area() {
+    all_fixes();
+    let bossed = solidcore_ops::boolean::boolean(
+        make_box([0.0; 3], [24.0, 16.0, 6.0]).unwrap(),
+        make_cylinder([9.0, 7.0, 2.0], 3.0, 9.0).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let cases = [
+        (
+            "a block's top",
+            make_box([0.0; 3], [3.0, 2.0, 1.0]).unwrap(),
+            1.0,
+            0.1,
+            6.0,
+        ),
+        ("a boss's foot", bossed, 6.0, 0.1, 384.0),
+        (
+            "a ball near its top",
+            make_sphere([0.0; 3], 5.0).unwrap(),
+            4.999,
+            1e-3,
+            PI * 0.009_999,
+        ),
+    ];
+    for (name, body, z, tolerance, expected) in cases {
+        let cut = plane_section_regions(&body, &level(z), tolerance)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let found = cut.iter().map(area).sum::<f64>();
+        assert!(
+            (found - expected).abs() < 1e-6 * expected,
+            "{name}: {found}"
+        );
+    }
+}
+
 /// #43825: a plane that holds one face of a body crosses the material beside that face too, so
 /// the section is all of the body's points on the plane. A plate 24 x 16 x 6 with one more shape
 /// joined to it or cut from it, sectioned at the height of the step: the plate's rectangle,
