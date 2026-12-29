@@ -1739,7 +1739,18 @@ pub(super) fn eval(
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, picks_on_bodies, corners } => {
+        FeatureKind::SurfaceOffset {
+            faces,
+            body,
+            distance,
+            chain,
+            tolerance,
+            stays_surface,
+            shown_pick,
+            picks_on_bodies,
+            corners,
+            keeps_definition,
+        } => {
             let d = val(vals, distance, Kind::Length)?;
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
@@ -1747,6 +1758,8 @@ pub(super) fn eval(
             };
             // a design saved before `corners` moves each face on its own, as it always did (#32027)
             let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
+            // one saved before `keeps_definition` has the fitted net it always had (#32919)
+            let record = if *keeps_definition { kernel::OffsetRecord::Definition } else { kernel::OffsetRecord::Net };
             let placed = body.as_ref().filter(|_| *picks_on_bodies).map(|b| source_shown(doc, st, f, b)).transpose()?;
             let faces: Vec<Vec3> = crate::plain(faces).into_iter().map(|p| where_shown(placed.as_ref(), p)).collect();
             let (made, kept_apart, cross) = from_shown(doc, st, f, *shown_pick, |st| {
@@ -1761,7 +1774,7 @@ pub(super) fn eval(
                         picked.push(fi);
                     }
                 }
-                let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
+                let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners, record)?;
                 // Joined, two faces that share no corner can still move through each other: said,
                 // and built as it always was (#40106). Moved apart, faces may cross as asked.
                 let cross = if d != 0.0 && corners == kernel::OffsetCorners::Extended {
@@ -4969,8 +4982,8 @@ mod tests {
     /// A Surface Fillet, extended, of a shelf z = −1 from x = −1 to 8, picked at x = 4, in a V
     /// (−3, 3), (0, −5), (20, 3) short of it at both ends (x, z along y = 2…8), by radius `r`, each
     /// blend failing with `fails` where given: what it came to, its warning, and how many times its
-    /// seams were blended.
-    fn shelf_in_a_vee(r: &str, fails: Option<fn(String) -> kernel::KernelError>) -> (Result<()>, String, usize) {
+    /// seams were blended; `saved`: marked as one saved before #32919 ([`Feature::offset_tool_as_reached`]).
+    fn shelf_in_a_vee(r: &str, fails: Option<fn(String) -> kernel::KernelError>, saved: bool) -> (Result<()>, String, usize) {
         let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
         let sheet = |points: &[(f64, f64)]| {
             let at: Vec<Vec2> = points.iter().map(|(x, z)| Vec2::new(*x, *z)).collect();
@@ -4998,7 +5011,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let f = doc.feature(id).unwrap().clone();
+        let f = Feature { offset_tool_as_reached: saved, ..doc.feature(id).unwrap().clone() };
         let (mut warning, empty) = (None, ModelState::default());
         let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
         SEAM_BLENDS.with(|b| b.set((0, fails)));
@@ -5011,20 +5024,22 @@ mod tests {
     /// builds (radius 1), nor one whose work was stopped or that failed inside the kernel, which
     /// are passed on. The round of 1.16 at the far end, at an angle
     /// atan2(8, 20), takes 5.193 × 1.16 = 6.02 of the shelf from x = 10 and covers its pick, so it is made at the near end, saying so; where that is refused too, its
-    /// refusal is the feature's.
+    /// refusal is the feature's. The same of one marked as saved before #32919, built another way.
     #[test]
     fn only_a_refused_blend_of_every_side_is_made_again_at_the_nearest() {
-        let (made, warning, blends) = shelf_in_a_vee("1", None);
-        assert!(made.is_ok() && warning.is_empty() && blends == 1, "{made:?} {warning} {blends}");
-        let (made, warning, blends) = shelf_in_a_vee("1.16", None);
-        assert!(made.is_ok() && blends == 2, "{made:?} {blends}");
-        assert!(warning.contains("its side at (8.000, 5.000, -1.000)") && warning.contains("the seams can't be blended ("), "{warning}");
-        let (made, _, blends) = shelf_in_a_vee("1", Some(kernel::KernelError::Failed));
-        assert!(matches!(made, Err(DocError::Kernel(kernel::KernelError::Failed(_)))) && blends == 2, "{made:?} {blends}");
-        for passed_on in [kernel::KernelError::Stopped as fn(String) -> kernel::KernelError, kernel::KernelError::Internal] {
-            let (made, warning, blends) = shelf_in_a_vee("1", Some(passed_on));
-            let want = passed_on("forced by a test".into());
-            assert!(matches!(&made, Err(DocError::Kernel(e)) if *e == want) && warning.is_empty() && blends == 1, "{made:?} {warning} {blends}");
+        for saved in [false, true] {
+            let (made, warning, blends) = shelf_in_a_vee("1", None, saved);
+            assert!(made.is_ok() && warning.is_empty() && blends == 1, "{made:?} {warning} {blends}");
+            let (made, warning, blends) = shelf_in_a_vee("1.16", None, saved);
+            assert!(made.is_ok() && blends == 2, "{made:?} {blends}");
+            assert!(warning.contains("its side at (8.000, 5.000, -1.000)") && warning.contains("the seams can't be blended ("), "{warning}");
+            let (made, _, blends) = shelf_in_a_vee("1", Some(kernel::KernelError::Failed), saved);
+            assert!(matches!(made, Err(DocError::Kernel(kernel::KernelError::Failed(_)))) && blends == 2, "{made:?} {blends}");
+            for passed_on in [kernel::KernelError::Stopped as fn(String) -> kernel::KernelError, kernel::KernelError::Internal] {
+                let (made, warning, blends) = shelf_in_a_vee("1", Some(passed_on), saved);
+                let want = passed_on("forced by a test".into());
+                assert!(matches!(&made, Err(DocError::Kernel(e)) if *e == want) && warning.is_empty() && blends == 1, "{made:?} {warning} {blends}");
+            }
         }
     }
 

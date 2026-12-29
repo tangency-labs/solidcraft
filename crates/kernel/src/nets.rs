@@ -98,11 +98,12 @@ pub fn edit_nets(body: &crate::Body, edits: &[FaceEdit], limits: &EditLimits) ->
 
 /// `body` with the faces `faces` names (each by its index in the body's record) on their exact
 /// NURBS forms ([`ControlNets::convert_to_nurbs`]): the same topology in the same order, every
-/// point where it was, a face on a B-spline surface already left as it is. The result counts in
+/// point where it was, a face on a B-spline surface already left as it is, a face that keeps its
+/// offset on the net stored beside the definition, which it gives up. The result counts in
 /// the Offset family, as the net edits do: it changes the surfaces of a body's faces in place.
 ///
 /// # Errors
-/// [`ConvertRefused`]: no faces, no such face, a blend or sweep face, a face with no exact NURBS
+/// [`ConvertRefused`]: no faces, no such face, a blend (no kept offset) or sweep face, a face with no exact NURBS
 /// form, a result that fails a test of the kernel's check the body passed, a mesh body, the
 /// kernel's failure.
 pub fn convert_to_nurbs(body: &crate::Body, faces: &[usize]) -> Result<(crate::Body, Vec<FaceConverted>), ConvertRefused> {

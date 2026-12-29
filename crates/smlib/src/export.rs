@@ -114,6 +114,14 @@ impl Brep {
         self.to_native_ordered_report().map(|(brep, order, _)| (brep, order))
     }
 
+    /// The faces, in the record order `order` gives (empty: SMLib's own order is the record's),
+    /// that the record holds as a net fitted to a surface with no B-spline form, not that surface
+    /// (an implicit offset with no certified sheet: a crease inside its base), each with the
+    /// bound off it (its fit's tolerance and its knot removal's), checked at samples, not proved. Sorted by face; a face the record leaves out is in no list.
+    pub fn fitted_faces(&self, order: &Order) -> crate::Result<Vec<(usize, f64)>> {
+        Ok(in_record_order(crate::core::fitted_faces(self.core())?, order))
+    }
+
     /// [`Brep::to_native_ordered`], with what the mapping kept as SMLib wrote it and repaired.
     pub fn to_native_ordered_report(&self) -> std::result::Result<(b::Brep, Order, Report), ExportError> {
         let arrays = self.arrays().map_err(ExportError::Smlib)?;
@@ -2248,6 +2256,18 @@ fn shift(c: &mut b::Curve2, d: usize, by: f64) {
             }
         }),
     }
+}
+
+/// The marks `own` of SMLib's faces, by their indices in its own order, on the record's faces
+/// `order` gives, sorted. A face the record leaves out (`usize::MAX` in [`Order::faces`]) has none.
+fn in_record_order(own: Vec<(usize, f64)>, order: &Order) -> Vec<(usize, f64)> {
+    let mut out: Vec<(usize, f64)> = if order.faces.is_empty() {
+        own
+    } else {
+        own.into_iter().filter_map(|(i, tol)| order.faces.get(i).filter(|&&f| f != usize::MAX).map(|&f| (f, tol))).collect()
+    };
+    out.sort_unstable_by_key(|&(f, _)| f);
+    out
 }
 
 mod long_spline;

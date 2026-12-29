@@ -18,6 +18,10 @@ pub const MAX_NET_POINTS: usize = 1 << 16;
 pub struct FaceNet {
     /// Whether the surface is rational: then `weights` holds each point's weight.
     pub rational: bool,
+    /// Whether the face is kept as an offset of another surface and this is the net stored beside
+    /// its definition (its bound certified only where the face is not unchecked): an edit of the
+    /// net leaves the face a plain spline, no longer that offset.
+    pub offset: bool,
     /// Whether the face is less than its surface's whole natural box. The net is the whole
     /// surface's all the same.
     pub trimmed: bool,
@@ -83,7 +87,8 @@ pub enum NetRefused {
         faces: usize,
     },
     /// The face is not on a B-spline surface of its own: a plane, an analytic surface, a blend or
-    /// a sweep by its definition. `kind` names the surface (`plane`, `cylinder`, `blend`, ...).
+    /// a sweep by its definition (but for an offset, read on its net: [`FaceNet::offset`]). `kind`
+    /// names the surface (`plane`, `cylinder`, `blend`, ...).
     #[error("the face is a {kind} surface, not a B-spline surface, so it has no control net")]
     NotSpline {
         /// The kind of surface the face is on.
@@ -450,7 +455,9 @@ pub enum Continuity {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EditLimits {
     /// The farthest (in the body's units) an edited face may move from its surface at any
-    /// parameter, by the kernel's certified bound: positive and finite.
+    /// parameter, by the kernel's certified bound: positive and finite. The surface of a face
+    /// kept as an offset is here the net that stands for it ([`FaceNet::offset`]), itself within
+    /// the bound its definition states of the offset.
     pub tolerance: f64,
     pub continuity: Continuity,
     /// Each edited face keeps its u, v, and sense, as it keeps its edges. Without it, as the
@@ -467,7 +474,8 @@ pub struct NetShape {
 }
 
 /// One edited face: its net before and after, and the kernel's certified bound of how far its
-/// surface moved at any parameter.
+/// surface moved at any parameter: a kept offset's, from the net that stood for it
+/// ([`FaceNet::offset`]), not from the offset itself.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FaceEdited {
     pub face: usize,
@@ -643,7 +651,8 @@ impl NetEditRefused {
 pub struct FaceConverted {
     /// The face, by its index in the body's record.
     pub face: usize,
-    /// What its surface was (`plane`, `cylinder`, `cone`, `sphere`, `torus`, `spline`, ...).
+    /// What its surface was (`plane`, `cylinder`, `cone`, `sphere`, `torus`, `spline`, ...;
+    /// `offset` for a face that kept its offset).
     pub was: &'static str,
     /// What it is now (`spline` or `rational_spline`); `was` for a face that was on a B-spline
     /// surface already and is left as it is.
@@ -670,7 +679,8 @@ pub enum ConvertRefused {
     #[error("the body has no face {number} (index {face}; it has {faces})", number = .face.saturating_add(1))]
     NoFace { face: usize, faces: usize },
     /// The face is a blend or a sweep by its definition: its net only stands in for that
-    /// definition, so it is not the face's exact surface.
+    /// definition, so it is not the face's exact surface. A face that keeps its offset is not
+    /// refused: it counts as its net.
     #[error("face {number} (index {face}) is a {kind} by its definition, which has no exact NURBS form", number = .face.saturating_add(1))]
     Definition { face: usize, kind: &'static str },
     /// The face's surface has no exact NURBS form the kernel holds.
@@ -864,7 +874,8 @@ pub trait ControlNets: Backend {
 
     /// `body` with the control nets of the faces `edits` names edited, each face at most once:
     /// the same faces, edges, vertices and loops in the same order, each edited face on its new
-    /// surface within `limits.tolerance` of its old one by the kernel's certified bound, and every
+    /// surface within `limits.tolerance` of its old one (a kept offset's: its net,
+    /// [`EditLimits::tolerance`]) by the kernel's certified bound, and every
     /// edge of an edited face either taken by its other face, held exactly where it was, or the
     /// edit refused ([`EdgeEdit`]). The faces that are not edited keep their surfaces; only the
     /// trims of those beside an edited face are made again. With the result, what was done to
@@ -888,13 +899,14 @@ pub trait ControlNets: Backend {
     /// side at its own pace within its tolerance (an arc cut from a longer arc), or whose net the
     /// kernel's check refuses (two edges that run on smoothly at a corner): that
     /// plane, and a face with no such net (a plane with a hole, or of five edges, a round face that
-    /// is only a part of its surface), keeps its own box and trims, and an edit of its net is refused ([`NetRefused::Trimmed`]). A face on a B-spline surface already is left as it is. With the
+    /// is only a part of its surface), keeps its own box and trims, and an edit of its net is refused ([`NetRefused::Trimmed`]). A face on a B-spline surface already is left as it is. A
+    /// face that keeps its offset is put on the net stored beside the definition, which it gives up. With the
     /// result, what was done to each face, in the order asked.
     ///
     /// A kernel without the conversion refuses it ([`ConvertRefused::Unsupported`]).
     ///
     /// # Errors
-    /// [`ConvertRefused`]: no faces, no such face, a blend or sweep face, a face with no exact
+    /// [`ConvertRefused`]: no faces, no such face, a blend (no kept offset) or sweep face, a face with no exact
     /// NURBS form, a result that fails a test of the kernel's check the body passed, a mesh body,
     /// the kernel's failure.
     fn convert_to_nurbs(&self, body: &Self::Form, faces: &[usize]) -> Result<(Self::Form, Vec<FaceConverted>), ConvertRefused> {
@@ -999,6 +1011,7 @@ mod tests {
     fn a_point_is_found_by_its_u_and_v_index_and_none_past_the_net() {
         let net = FaceNet {
             rational: false,
+            offset: false,
             trimmed: false,
             same_sense: Some(true),
             degree: [1, 1],
@@ -1029,6 +1042,7 @@ mod tests {
     fn spans_are_the_intervals_of_the_surface_s_own_domain() {
         let mut net = FaceNet {
             rational: true,
+            offset: false,
             trimmed: false,
             same_sense: Some(true),
             degree: [2, 3],

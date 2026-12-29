@@ -70,7 +70,7 @@ pub fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet
             LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } | LinkSource::OnSurface { sketch, .. } => {
                 sketches.insert(*sketch);
             }
-            LinkSource::Intersection { a, b } => pending.extend([(a.as_ref(), depth + 1), (b.as_ref(), depth + 1)]),
+            LinkSource::Intersection { a, b, .. } => pending.extend([(a.as_ref(), depth + 1), (b.as_ref(), depth + 1)]),
             LinkSource::FaceOffset { from, .. } => pending.push((from.as_ref(), depth + 1)),
             _ => {}
         }
@@ -275,6 +275,10 @@ pub struct Resolved {
     /// A projection onto a face continued past the face's edge stopped short of the curve's end
     /// where the face's surface could not be continued further. Computed metadata only.
     pub cut_at_edge: bool,
+    /// An intersection curve saved with `offset_face_alone` ([`LinkSource::Intersection`]) that is
+    /// part of what a new one is: the faces it leaves out meet the other side too. Computed
+    /// metadata only; the sketch says it ([`offset_face_alone_warning`]).
+    pub offset_faces_left_out: bool,
 }
 
 impl Default for Resolved {
@@ -293,6 +297,7 @@ impl Default for Resolved {
             scan_fit: false,
             closed_control_spline: false,
             cut_at_edge: false,
+            offset_faces_left_out: false,
         }
     }
 }
@@ -460,7 +465,7 @@ enum CacheQuery {
     Vertex { at: [u64; 3] },
     Iso { at: [u64; 3], dir: String },
     Spun { origin: [u64; 3], dir: [u64; 3] },
-    Intersection { a: CachedSide, b: CachedSide },
+    Intersection { a: CachedSide, b: CachedSide, offset_face_alone: bool },
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: Vec<usize> },
     FaceIndices { indices: Vec<usize>, skip: Vec<usize> },
@@ -476,7 +481,7 @@ enum CacheQueryRef<'a> {
     Vertex { at: [u64; 3] },
     Iso { at: [u64; 3], dir: &'a str },
     Spun { origin: [u64; 3], dir: [u64; 3] },
-    Intersection { a: CachedSide, b: CachedSide },
+    Intersection { a: CachedSide, b: CachedSide, offset_face_alone: bool },
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
     FaceIndices { indices: &'a [usize], skip: &'a std::collections::BTreeSet<usize> },
@@ -493,7 +498,10 @@ impl CacheQuery {
             (Self::Vertex { at }, CacheQueryRef::Vertex { at: q_at }) => at == q_at,
             (Self::Iso { at, dir }, CacheQueryRef::Iso { at: q_at, dir: q_dir }) => at == q_at && dir.as_str() == *q_dir,
             (Self::Spun { origin, dir }, CacheQueryRef::Spun { origin: q_origin, dir: q_dir }) => origin == q_origin && dir == q_dir,
-            (Self::Intersection { a, b }, CacheQueryRef::Intersection { a: q_a, b: q_b }) => a == q_a && b == q_b,
+            (
+                Self::Intersection { a, b, offset_face_alone },
+                CacheQueryRef::Intersection { a: q_a, b: q_b, offset_face_alone: q_offset_face_alone },
+            ) => a == q_a && b == q_b && offset_face_alone == q_offset_face_alone,
             (Self::NamedEdge { index, near }, CacheQueryRef::NamedEdge { index: q_index, near: q_near }) => index == q_index && near == q_near,
             (Self::NamedFace { index, at, skip }, CacheQueryRef::NamedFace { index: q_index, at: q_at, skip: q_skip }) => {
                 index == q_index && at == q_at && skip_matches(skip, q_skip)
@@ -539,10 +547,11 @@ impl CacheQueryRef<'_> {
                 origin.hash(state);
                 dir.hash(state);
             }
-            Self::Intersection { a, b } => {
+            Self::Intersection { a, b, offset_face_alone } => {
                 6u8.hash(state);
                 a.hash(state);
                 b.hash(state);
+                offset_face_alone.hash(state);
             }
             Self::NamedEdge { index, near } => {
                 7u8.hash(state);
@@ -583,7 +592,7 @@ impl CacheQueryRef<'_> {
             Self::Vertex { at } => CacheQuery::Vertex { at: *at },
             Self::Iso { at, dir } => CacheQuery::Iso { at: *at, dir: (*dir).to_string() },
             Self::Spun { origin, dir } => CacheQuery::Spun { origin: *origin, dir: *dir },
-            Self::Intersection { a, b } => CacheQuery::Intersection { a: *a, b: *b },
+            Self::Intersection { a, b, offset_face_alone } => CacheQuery::Intersection { a: *a, b: *b, offset_face_alone: *offset_face_alone },
             Self::NamedEdge { index, near } => CacheQuery::NamedEdge { index: *index, near: *near },
             Self::NamedFace { index, at, skip } => CacheQuery::NamedFace { index: *index, at: *at, skip: skip.iter().copied().collect() },
             Self::FaceIndices { indices, skip } => CacheQuery::FaceIndices { indices: indices.to_vec(), skip: skip.iter().copied().collect() },
@@ -962,10 +971,10 @@ fn cache_lookup<'a>(
         LinkSource::Iso { body, at, dir } => (st.body(body)?, None, CacheQueryRef::Iso { at: vec3_bits(*at), dir: dir.as_str() }),
         LinkSource::Spun { body, origin, dir } => (st.body(body)?, None, CacheQueryRef::Spun { origin: vec3_bits(*origin), dir: vec3_bits(*dir) }),
         // An intersection with a sketch curve (#11048) changes with that sketch, not with body identity.
-        LinkSource::Intersection { a, b } => {
+        LinkSource::Intersection { a, b, offset_face_alone } => {
             let (first, side_a) = intersection_side(st, a)?;
             let (second, side_b) = intersection_side(st, b)?;
-            (first, Some(second), CacheQueryRef::Intersection { a: side_a, b: side_b })
+            (first, Some(second), CacheQueryRef::Intersection { a: side_a, b: side_b, offset_face_alone: *offset_face_alone })
         }
         // An offset from a sketch curve changes with that sketch; one from an edge of the face's
         // own body changes only with that body. Flip is refused from an edge: never cached, so the
@@ -1097,6 +1106,7 @@ fn resolve_uncached(
     let mut vertex_index = None;
     let mut edge_names = Vec::new();
     let mut cut_at_edge = false;
+    let mut offset_faces_left_out = false;
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
@@ -1335,11 +1345,13 @@ fn resolve_uncached(
             }
             Vec::new()
         }
-        LinkSource::Intersection { a, b } => {
+        LinkSource::Intersection { a, b, offset_face_alone } => {
             // Where the bodies, faces or other sketches' curves meet, as the edges SMLib's imprint
             // of one by the other makes: each its exact record curve, its points at the display
             // tolerance.
-            for (pts, curves) in crate::project3d::meeting(st, a, b)? {
+            let met;
+            (met, offset_faces_left_out) = crate::project3d::meeting(st, a, b, *offset_face_alone)?;
+            for (pts, curves) in met {
                 wires.push(pts);
                 exact.push(curves);
             }
@@ -1500,6 +1512,7 @@ fn resolve_uncached(
         scan_fit: used_scan_fit,
         closed_control_spline: used_closed_control_spline,
         cut_at_edge,
+        offset_faces_left_out,
     })
 }
 
@@ -3679,6 +3692,7 @@ pub fn resolve_face_indices(
         scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
         closed_control_spline: false,
         cut_at_edge: false,
+        offset_faces_left_out: false,
     };
     if let Some(lookup) = &lookup {
         cache_insert(lookup, resolved.clone());
@@ -3691,6 +3705,18 @@ fn section_mesh_warning(faces: usize, source: &LinkSource, doc: &Document) -> Op
     (faces > 0).then(|| {
         format!(
             "projected {}: {faces} faces were cut from the display mesh because their exact section could not be made",
+            source.describe_with(&|id| doc.feature_label(id))
+        )
+    })
+}
+
+/// What a sketch says of an intersection curve that is only part of what a new one is
+/// ([`Resolved::offset_faces_left_out`]): it is kept as it was saved, as the sketch may be built on it.
+fn offset_face_alone_warning(left_out: bool, source: &LinkSource, doc: &Document) -> Option<String> {
+    left_out.then(|| {
+        format!(
+            "projected {}: kept as saved, it ends at the edge of an offset face and leaves out the faces joined smoothly to it; \
+             delete it and make it again to take them too",
             source.describe_with(&|id| doc.feature_label(id))
         )
     })
@@ -4592,6 +4618,7 @@ pub(crate) fn refresh_sketch_links_with(
                             sk.recapture_group_text(&l.id);
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
+                        warn.extend(offset_face_alone_warning(r.offset_faces_left_out, &l.source, doc));
                         if r.cut_at_edge {
                             warn.push(format!(
                                 "projected {} stops at the face's edge, short of the curve's end",

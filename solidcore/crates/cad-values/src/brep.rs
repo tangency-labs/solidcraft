@@ -861,6 +861,48 @@ impl Face {
     pub fn parameters(&self) -> &Surface {
         self.nurbs.as_deref().unwrap_or(&self.surface)
     }
+
+    /// Whether the face keeps its offset: its surface is an offset's definition
+    /// ([`blend::BlendDefinition::Offset`]), with the net that stands for it in `nurbs`
+    /// (tangency-labs/solidcraft#32919).
+    pub fn keeps_offset(&self) -> bool {
+        self.surface.kept_offset(self.nurbs.as_deref()).is_some()
+    }
+
+    /// The surface the face counts as ([`Surface::modelled_on`]): its own, but its net where it
+    /// keeps an offset.
+    pub fn modelled(&self) -> &Surface {
+        self.surface.modelled_on(self.nurbs.as_deref())
+    }
+}
+
+impl Surface {
+    /// The offset a face on this surface, with the NURBS form `net`, keeps: the definition of a
+    /// certified offset sheet, with the net that stands for it ([`Face::keeps_offset`]). `None`
+    /// for any other face.
+    pub fn kept_offset(&self, net: Option<&Surface>) -> Option<&blend::OffsetDefinitionRecord> {
+        match self {
+            Surface::Blend { definition } if net.is_some() => match definition.as_ref() {
+                blend::BlendDefinition::Offset(offset) => Some(offset),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// What a face on this surface, with the NURBS form `net`, counts as wherever its kind is
+    /// asked (is it a spline? is it flat? which net is edited or continued?): the one answer for
+    /// every caller. An offset that is kept with its net counts as that net, a spline face like
+    /// any other, as it did before offsets kept their definitions: the net has the face's own
+    /// (u, v), is the surface every operation cuts, and lies within the bound the definition
+    /// states of the offset. Any other surface counts as itself. A round's, a sweep's or a ball
+    /// patch's net only draws a surface that is known exactly, so its face is never a spline face.
+    pub fn modelled_on<'a>(&'a self, net: Option<&'a Surface>) -> &'a Surface {
+        match net {
+            Some(net) if self.kept_offset(Some(net)).is_some() => net,
+            _ => self,
+        }
+    }
 }
 
 impl Brep {

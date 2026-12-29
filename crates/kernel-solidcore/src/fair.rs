@@ -821,7 +821,10 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
         // A screw-swept wall is faired as its net: once faired it is no longer that wall, so it
         // goes on as a plain B-spline face, as such a wall was recorded before it kept its
         // definition.
-        if matches!(face.surface, b::Surface::Sweep { .. })
+        // A face kept as an offset is faired as its certified net in the same way, and keeps its
+        // definition if nothing of it moves (#32919).
+        let offset = solidcore_ops::surface_cvs::keeps_offset(face).then(|| face.clone());
+        if (matches!(face.surface, b::Surface::Sweep { .. }) || offset.is_some())
             && let Some(net) = face.nurbs.take()
         {
             face.surface = net.into_inner();
@@ -839,9 +842,16 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
                 )));
             }
         };
-        face.surface = surface;
+        match offset {
+            // No step was taken (the net is as fair as it gets, or the step the strength and the tolerance
+            // leave is within rounding): it is still the offset.
+            Some(offset) if report.steps == 0 => *face = offset,
+            _ => {
+                face.surface = surface;
+                changed.push(i);
+            }
+        }
         reports.push(report);
-        changed.push(i);
     }
     let report = FairReport {
         energy_before: reports.iter().map(|r| r.energy_before).sum(),
@@ -856,8 +866,7 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
     if changed.is_empty() {
         return Ok((body.clone(), report));
     }
-    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| crate::smlib_error("fair: SMLib", e))?;
-    let (result, order) = crate::native::body_from_smlib_ordered(&smlib)?;
+    let (result, order) = crate::native::body_from_edited_record(body, &mut record, &changed, false, "fair: SMLib")?;
     // The topology is the body's own, so SMLib's order is the body's: each face kept or
     // modified, each edge kept. Where SMLib's order is not the record's the history is not known.
     let kept = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));

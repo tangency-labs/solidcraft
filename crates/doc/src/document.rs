@@ -4595,6 +4595,13 @@ pub enum FeatureKind {
         /// always did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         corners: Option<solidcraft_kernel::OffsetCorners>,
+        /// A spline face keeps its offset as its definition (the face it came from, the distance
+        /// and its net's bound, #32919), where it has a net it can keep so. New features
+        /// save it; designs saved before it get the net fitted to the offset they always had, on
+        /// which a later Edit Face or Rebuild Surface was made
+        /// (`format/pending/offset-keeps-definition.rs`). A redefine keeps the feature's own.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keeps_definition: bool,
         /// The picks are where the source sheet, in another, moved component, is shown
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4880,8 +4887,9 @@ pub enum FeatureKind {
     /// a plane, cylinder, cone, sphere or torus face becomes a face on the B-spline surface it is
     /// (rational for the round ones), so its edges and names stay and every point is where it was.
     /// Its net is the one a freeform `EditFace` moves, so such an edit after it holds. A face
-    /// already on a B-spline surface is left as it is, with a warning; a blend or sweep face is
-    /// refused.
+    /// already on a B-spline surface is left as it is, with a warning; a face that keeps its offset
+    /// is put on the net stored beside the definition, which it gives up; any other blend or sweep
+    /// face is refused.
     SurfaceConvertToNurbs {
         body: BodyName,
         faces: Vec<FacePick>,
@@ -6912,6 +6920,29 @@ impl FeatureKind {
         }
     }
 
+    /// Whether `other` is the same kind of feature and cuts by the same faces: the tool of a Split, a
+    /// Split Face or a Trim, both sheets of a Mutual Trim, of a fillet or a chamfer between two
+    /// surfaces, the object a Surface Extend goes up to, and the To and From picks of an extrude.
+    /// An edit that keeps them keeps [`Feature::offset_tool_as_reached`]; one that picks a tool
+    /// again cuts by it as a new feature does.
+    pub fn cuts_by_the_same_faces(&self, other: &FeatureKind) -> bool {
+        use FeatureKind as K;
+        match (self, other) {
+            (K::Split { tool: a, .. }, K::Split { tool: b, .. }) | (K::SplitFace { tool: a, .. }, K::SplitFace { tool: b, .. }) => a == b,
+            (
+                K::SurfaceTrim { body: a, with: Some(with), with_more, .. },
+                K::SurfaceTrim { body: b, with: Some(other_with), with_more: other_more, .. },
+            ) => a == b && with == other_with && with_more == other_more,
+            (K::SurfaceTrim { with: None, tool: a, .. }, K::SurfaceTrim { with: None, tool: b, .. }) => a == b,
+            (K::SurfaceFillet { a, b, .. }, K::SurfaceFillet { a: c, b: d, .. })
+            | (K::SurfaceChamfer { a, b, .. }, K::SurfaceChamfer { a: c, b: d, .. }) => a == c && b == d,
+            (K::SurfaceExtend { up_to: a, .. }, K::SurfaceExtend { up_to: b, .. }) => a == b,
+            (K::Extrude { extent: a, .. }, K::Extrude { extent: b, .. })
+            | (K::SurfaceExtrude { extent: a, .. }, K::SurfaceExtrude { extent: b, .. }) => a.to == b.to && a.to2 == b.to2 && a.from == b.from,
+            _ => false,
+        }
+    }
+
     /// Short type name, as scripts read it (`inspect`); tooltips show a label in words instead.
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -7857,6 +7888,16 @@ pub struct Feature {
     /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_surface_models: bool,
+    /// Where this feature cuts with or ends on a face that keeps its offset (Thicken's far face),
+    /// the face is taken only as far as it reaches, as builds before #32919 took it, instead of
+    /// continued past its edges like any spline face. Set on the features of designs saved before
+    /// then that can use a face so (`format/pending/offset-tools-as-reached.rs`), so they keep the
+    /// result they were saved with; one that fails so is built with the face continued. A face of a new
+    /// Surface Offset (`keeps_definition`), which those builds never took so, is continued whatever
+    /// else the feature cuts by. A pattern or mirror makes the feature again as this says, too. An
+    /// edit that picks the tool again clears it ([`FeatureKind::cuts_by_the_same_faces`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offset_tool_as_reached: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -11497,6 +11538,7 @@ impl Document {
             continuous_pipe_seat: false,
             plate_face_history: false,
             closed_surface_models,
+            offset_tool_as_reached: false,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             inactive_pattern_pieces: None,

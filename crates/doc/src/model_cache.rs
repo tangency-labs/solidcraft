@@ -679,6 +679,12 @@ impl Writer {
         if !fast.is_empty() {
             r["unchecked_faces"] = json!(fast);
         }
+        // The faces held as a net fitted to an offset the kernel did not keep, each with its
+        // fit's tolerance: the application's to keep, as the unchecked faces are (#32919).
+        let fitted = b.body.fitted_faces();
+        if !fitted.is_empty() {
+            r["fitted_faces"] = json!(fitted);
+        }
         if let Some(look) = &b.imported {
             let faces: Vec<Json> = look.faces.iter().map(|(name, (color, opacity))| json!([name, color, opacity])).collect();
             r["imported"] = json!({"color": look.color, "opacity": look.opacity, "faces": faces});
@@ -1422,6 +1428,20 @@ impl SavedModel {
                     return Err(bad("saved model: unchecked faces"));
                 }
                 b.body = b.body.clone().with_unchecked_faces(faces);
+            }
+            // Older saved models keep none: their fitted faces say nothing of it until the design
+            // is evaluated again.
+            if let Some(faces) = r.get("fitted_faces") {
+                let faces: Vec<(usize, f64)> = decode(faces).map_err(|_| bad("saved model: fitted faces"))?;
+                if faces.iter().any(|&(f, tol)| f >= b.body.face_count() || !(tol.is_finite() && tol > 0.0)) {
+                    return Err(bad("saved model: fitted faces"));
+                }
+                // A face that keeps its offset is that offset, not a fit of it: the record's word
+                // goes before a mark a saved model carries for it.
+                let record = b.body.try_record().ok();
+                let keeps = |f: usize| record.and_then(|r| r.faces.get(f)).is_some_and(|f| f.keeps_offset());
+                let faces = faces.into_iter().filter(|&(f, _)| !keeps(f)).collect();
+                b.body = b.body.clone().with_fitted_faces(faces);
             }
             // Measured once here, so every state holding it adds it up for the cache's budget.
             b.bytes = b.body.retained_bytes();

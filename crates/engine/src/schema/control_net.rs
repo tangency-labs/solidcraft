@@ -264,6 +264,10 @@ pub enum NetSurface {
     Spline,
     /// Weighted points (`weights`).
     RationalSpline,
+    /// The net stored beside the definition of a face that keeps its offset:
+    /// `inspect.face_kernel_info` gives its bound from the exact offset, which is certified only
+    /// where it says `proved: true`. Its points are weighted where `weights` is given.
+    Offset,
 }
 
 /// Whether an edit of the control net would take the face as it is.

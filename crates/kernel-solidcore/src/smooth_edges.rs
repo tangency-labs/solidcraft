@@ -213,14 +213,15 @@ pub(crate) fn closes_smoothly(record: &Brep, e: usize) -> bool {
 
 /// Whether edge `e` is the seam ([`closes_smoothly`]) of a turned or an extruded face: it runs down the
 /// face ([`solidcore_ops::axial_section::runs_down`]). A coil's or a bent pipe's seam, which goes along
-/// the way the section went, does not.
+/// the way the section went, does not. A face that keeps its offset is asked as its net
+/// ([`solidcore_record::brep::Face::modelled`]).
 pub(crate) fn runs_down_its_face(record: &Brep, e: usize) -> bool {
     let Some(edge) = record.edges.get(e) else { return false };
     let Some(face) = edge.uses.first().and_then(|u| record.faces.get(u.face as usize)) else { return false };
     let Ok(curve) = ExactCurve::read(edge.parameters()) else { return false };
     let [a, b] = edge.interval;
     let points = (0..=8).map(|k| curve.point(a + (b - a) * f64::from(k) / 8.).map(|p| [p.x, p.y, p.z])).collect::<Option<Vec<_>>>();
-    points.is_some_and(|points| solidcore_ops::axial_section::runs_down(&face.surface, &points, edge.tolerance)) && closes_smoothly(record, e)
+    points.is_some_and(|points| solidcore_ops::axial_section::runs_down(face.modelled(), &points, edge.tolerance)) && closes_smoothly(record, e)
 }
 
 /// How the two uses of edge `e` meet: their faces' outward normals compared at the middles of

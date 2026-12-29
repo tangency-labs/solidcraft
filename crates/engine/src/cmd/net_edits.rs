@@ -79,7 +79,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          tangent or curvature continuous stays so) | g0 (position only)",
             feature_common_doc!(),
             ". Refits each picked untrimmed B-spline \
-         face to the degree and spans asked for, keeping the body's faces and edges, and refuses where the kernel \
+         face (one that keeps its offset, from the net stored beside the offset's definition, its bound certified only where \
+         inspect.face_kernel_info says proved: true) to the degree and spans asked for, keeping the body's \
+         faces and edges, and refuses where the kernel \
          cannot certify the refit within the tolerance (code past_tolerance), a neighbour that is not rebuilt \
          cannot keep the edge (held_edge), the face is trimmed or no spline (trimmed, not_spline). A face on \
          a rational surface (a revolve, an imported NURBS) is refitted to a non-rational net. → the feature's result, plus body, tolerance_mm, faces [{face, face_name, before {degree {u,v}, \
@@ -108,12 +110,14 @@ pub static COMMANDS: &[CommandSpec] = &[
              edits refuse such a face, and so does a surface.edit_face later in the timeline (code trimmed). \
              solid.offset_face doesn't move a converted flat face yet, and solid.shell refuses one with three edges as a wall: \
              do those before the conversion. A face already on a B-spline surface is left \
-             as it is (the feature's warning says how many); a blend or sweep face is refused (code definition), and so is a \
+             as it is (the feature's warning says how many). A face that keeps its offset (a surface.offset's, an inner face of a \
+             surface.thicken) goes on the net model.control_net reads there: no point of the net moves, and the face no longer \
+             keeps the offset's definition. Any other blend or sweep face is refused (code definition), and so is a \
              conversion whose body would fail the body check where it passed before (code check). A later \
              feature that makes the body again (a thicken, a boolean, a net edit) can put a converted cylinder back on its \
              cylinder: the shape stays exact, but its control net no longer reads (surface.edit_face takes it with \
              freeform: true). → the feature's result, plus body and \
-             faces [{face, face_name, was (plane, cylinder, …), now (spline | rational_spline), already, exact (always \
+             faces [{face, face_name, was (plane, cylinder, …, offset), now (spline | rational_spline), already, exact (always \
              true: no fit, no point moved), trimmed (true: the net edits refuse the face), degree {u,v}, spans {u,v}, area_mm2_before, area_mm2_after}]",
         )),
 ];
@@ -419,13 +423,16 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|&face| {
             let now = face_net(&converted.body, face, MAX_NET_POINTS);
+            // read on its net like a spline face, but it was the offset's definition that the conversion took away (#32919)
+            let offset = mb.body.try_record().is_ok_and(|r| r.faces.get(face).is_some_and(|f| f.keeps_offset()));
+            let was = if offset { Some("offset") } else { surface_of(&face_net(&mb.body, face, MAX_NET_POINTS)) };
             ConvertedFace {
                 face,
                 face_name: names.get(face).filter(|n| !n.is_empty()).cloned(),
-                was: surface_of(&face_net(&mb.body, face, MAX_NET_POINTS)).map(str::to_owned),
+                was: was.map(str::to_owned),
                 now: surface_of(&now).map(str::to_owned),
                 // a net of one point is never one: a B-spline face is read as too large at once
-                already: on_spline(&face_net(&mb.body, face, 1)),
+                already: !offset && on_spline(&face_net(&mb.body, face, 1)),
                 exact: true,
                 trimmed: now.as_ref().ok().map(|n| n.trimmed),
                 degree: now.as_ref().ok().map(|n| n.degree.into()),
@@ -501,14 +508,19 @@ fn from_net(s: &mut Session, p: &Value) -> Result<Value> {
         o.insert("area_mm2".into(), json(serde_json::to_value(area))?);
         o.insert("frame".into(), json(serde_json::to_value(net.frame))?);
         // What the net's description of its face says to tell the user, after the call's own.
-        if !net.warnings.is_empty() {
-            let list = o.entry("param_warnings").or_insert_with(|| Value::Array(Vec::new()));
-            if let Value::Array(list) = list {
-                list.extend(net.warnings.iter().cloned().map(Value::String));
-            }
-        }
+        add_warnings(o, &net.warnings);
     }
     Ok(out)
+}
+
+/// `warnings` after the reply `o`'s own `param_warnings`.
+pub(super) fn add_warnings(o: &mut serde_json::Map<String, Value>, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    if let Value::Array(list) = o.entry("param_warnings").or_insert_with(|| Value::Array(Vec::new())) {
+        list.extend(warnings.iter().cloned().map(Value::String));
+    }
 }
 
 #[cfg(test)]

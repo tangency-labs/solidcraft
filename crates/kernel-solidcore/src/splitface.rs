@@ -19,6 +19,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use std::cell::Cell;
 use std::f64::consts::TAU;
 
 use solidcore_ops::eval_curve::ExactCurve;
@@ -670,18 +671,83 @@ pub(crate) fn not_continued_into(tool: &SplitTool, body: &Body, solid: bool) -> 
 /// cut by its certified net, which stands for the definition over the net's own box only, so
 /// the net continued past it would put a bare B-spline in the definition's place. It cuts as it
 /// reaches, as before continuing was asked.
+///
+/// A face that keeps its offset counts as its net and is continued on it like any spline face.
+/// Continuing its base and offsetting that would not give the same surface: a tool runs on
+/// straight from its edge, and the offset of a straight continuation is straight only where the
+/// surface does not twist along that edge. The net continued is what the same offset cuts with
+/// when it is not kept, and what extending the sheet itself makes.
+///
+/// Within [`offset_tools_as_reached_scope`] it is taken as it reaches too, and counted.
 fn not_past_definition(sheet: &Body, face: usize, reached: solidcore_ops::split::Reached) -> solidcore_ops::split::Reached {
     use solidcore_ops::split::{NotContinued, Reached};
-    let held = sheet.record().faces.get(face).is_some_and(|f| held_by_definition(&f.surface));
-    match reached {
-        Reached::Continued(_) if held => Reached::Refused(NotContinued::HeldByDefinition),
-        r => r,
+    if !matches!(reached, Reached::Continued(_)) {
+        return reached;
+    }
+    let Some(f) = sheet.record().faces.get(face) else { return reached };
+    let left = OFFSET_TOOLS_AS_REACHED.with(Cell::get) && f.keeps_offset();
+    if left {
+        OFFSET_TOOLS_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
+    }
+    if left || held_by_definition(f.modelled()) { Reached::Refused(NotContinued::HeldByDefinition) } else { reached }
+}
+
+thread_local! {
+    /// Whether this thread takes a tool face that keeps its offset only as it reaches
+    /// ([`offset_tools_as_reached_scope`]).
+    static OFFSET_TOOLS_AS_REACHED: Cell<bool> = const { Cell::new(false) };
+    /// How often this thread took one so where a cut needed it continued. It only grows, but for what
+    /// [`OffsetToolsAsReachedScope::forget`] takes back.
+    static OFFSET_TOOLS_LEFT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// What [`offset_tools_as_reached_scope`] holds, until it is dropped, when the setting before it
+/// comes back. It stays on the thread that made it, whose setting and count it holds: it can't be sent
+/// to another or shared with one.
+#[derive(Debug)]
+#[must_use = "the setting holds only while the scope is kept"]
+pub struct OffsetToolsAsReachedScope {
+    before: bool,
+    left: u64,
+    on_this_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl OffsetToolsAsReachedScope {
+    /// Whether a tool face that keeps its offset was left as it reaches, where a cut by it ends
+    /// inside what it cuts, since the scope was made.
+    #[must_use]
+    pub fn left_one(&self) -> bool {
+        OFFSET_TOOLS_LEFT.with(Cell::get) != self.left
+    }
+
+    /// Ends the scope and takes back what it counted, for a build that is dropped: a scope around
+    /// this one says nothing of it.
+    pub fn forget(self) {
+        OFFSET_TOOLS_LEFT.with(|n| n.set(self.left));
     }
 }
 
-/// Whether a face on `surface` is held by its definition, its net a certified approximation of
-/// it (a round, a sweep, a ball patch): such a face has no (u, v) of its own, and a split takes
-/// its net ([`face_patch`]).
+impl Drop for OffsetToolsAsReachedScope {
+    fn drop(&mut self) {
+        OFFSET_TOOLS_AS_REACHED.with(|c| c.set(self.before));
+    }
+}
+
+/// Every split, trim and extension this thread makes until the returned scope is dropped takes a tool
+/// face that keeps its offset (Thicken's far face) only as far as it reaches, where `as_reached`: as
+/// features saved before such a face was continued past its edges like any spline face were built
+/// (tangency-labs/solidcraft#32919). With none held, or `false`, it is continued.
+pub fn offset_tools_as_reached_scope(as_reached: bool) -> OffsetToolsAsReachedScope {
+    OffsetToolsAsReachedScope {
+        before: OFFSET_TOOLS_AS_REACHED.with(|c| c.replace(as_reached)),
+        left: OFFSET_TOOLS_LEFT.with(Cell::get),
+        on_this_thread: std::marker::PhantomData,
+    }
+}
+
+/// Whether a face that counts as `surface` ([`solidcore_record::brep::Face::modelled`]) is held by
+/// its definition, its net a certified approximation of it (a round, a sweep, a ball patch):
+/// such a face has no (u, v) of its own, and a split takes its net ([`face_patch`]).
 fn held_by_definition(surface: &Surface) -> bool {
     matches!(surface, Surface::Blend { .. } | Surface::Sweep { .. } | Surface::BallPatch { .. })
 }
@@ -733,8 +799,10 @@ fn face_patch(body: &Body, face: usize) -> Result<Patch> {
     // The surface's own parameter box, unbounded where it is: of `surface` itself, not of its
     // NURBS form (SMLib's cylinder is held on one, parameterised otherwise). A label (a round's
     // definition, a ball patch) has no (u, v) of its own: its face's NURBS form is the surface,
-    // over its knot box, as a round's face was before it kept its definition.
-    let surface = if held_by_definition(&f.surface) { f.parameters() } else { &f.surface };
+    // over its knot box, as a round's face was before it kept its definition. A face that keeps
+    // its offset counts as its net.
+    let counted = f.modelled();
+    let surface = if held_by_definition(counted) { f.parameters() } else { counted };
     let dom = ExactSurface::new(surface).map_err(|e| invalid(format!("the split tool's surface: {e}")))?.domain();
     let range = |k: usize| dom.range[k].map_or(ALL, |(a, b)| [a, b]);
     Ok(Patch { surface: surface.clone(), domain: [range(0), range(1)], flip: !forward })

@@ -65,17 +65,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         FeatureKind::Rib { curves, web, .. } => Ok(vec![None; if *web { curves.len() } else { 1 }]),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
-            let tools = feature_tools_with_constructor(
-                doc,
-                vals,
-                moved.as_ref().unwrap_or(src),
-                st,
-                &mut None,
-                ModelBody::traced,
-                &mut Vec::new(),
-                &mut None,
-                false,
-            )?;
+            let tools = replayed_tools(doc, vals, moved.as_ref().unwrap_or(src), st, ModelBody::traced, false)?;
             // A new feature that makes one body is one member, as its copies are.
             Ok(tool_keys(st, src, &one_body_tools(src, tools)?))
         }

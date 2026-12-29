@@ -46,7 +46,7 @@ pub(crate) fn to_held(s: FaceSurface) -> HeldSurface {
 /// held body's kernel gives it: [`HeldSurface::Spline`] or [`HeldSurface::Other`].
 #[cfg(any(test, feature = "backend-loopback"))]
 pub(crate) fn held_label(b: &Body, face: usize) -> HeldSurface {
-    match b.record().faces.get(face).map(|f| label_kind(&f.surface)) {
+    match b.record().faces.get(face).map(|f| label_kind(f.modelled())) {
         Some(FaceSurfaceKind::Spline) => HeldSurface::Spline,
         _ => HeldSurface::Other,
     }
@@ -71,13 +71,14 @@ pub fn face_surface_kind_of_found(b: &Body, face: usize, found: Option<FaceSurfa
         None => match b.held_face_surface(face) {
             Some(HeldSurface::Spline) => FaceSurfaceKind::Spline,
             Some(_) => FaceSurfaceKind::Other,
-            None => b.record().faces.get(face).map_or(FaceSurfaceKind::Other, |f| label_kind(&f.surface)),
+            None => b.record().faces.get(face).map_or(FaceSurfaceKind::Other, |f| label_kind(f.modelled())),
         },
     }
 }
 
-/// The kind of a face the record labels `surface` when [`face_surface`] found no analytic
-/// surface on it. Every label is listed, so a new one must be placed here.
+/// The kind of a face that counts as `surface` ([`Face::modelled`]: a face that keeps its offset
+/// counts as its net, a spline) when [`face_surface`] found no analytic surface on it. Every
+/// label is listed, so a new one must be placed here.
 fn label_kind(surface: &Surface) -> FaceSurfaceKind {
     match surface {
         Surface::Spline { .. } | Surface::RationalSpline { .. } => FaceSurfaceKind::Spline,
@@ -98,7 +99,7 @@ pub use solidcraft_kernel_api::body_values::FaceLabel;
 /// The label of face `face` of `b` ([`FaceLabel`]). A body another kernel holds gives it
 /// ([`solidcraft_kernel_api::HeldBody::face_surface`]) with no record read when its kernel
 /// answers; a body solidcore holds reads its record's label (a plane given by a frame or by
-/// three points).
+/// three points; the net of a face that keeps its offset, [`Face::modelled`]).
 pub fn face_label(b: &Body, face: usize) -> FaceLabel {
     if b.is_mesh() {
         return FaceLabel::Other;
@@ -110,7 +111,7 @@ pub fn face_label(b: &Body, face: usize) -> FaceLabel {
             _ => FaceLabel::Other,
         };
     }
-    match b.record().faces.get(face).map(|f| &f.surface) {
+    match b.record().faces.get(face).map(Face::modelled) {
         Some(Surface::Plane { .. } | Surface::PlaneThrough { .. }) => FaceLabel::Plane,
         Some(Surface::Spline { .. } | Surface::RationalSpline { .. }) => FaceLabel::Spline,
         _ => FaceLabel::Other,
@@ -256,8 +257,9 @@ fn rational_point_within(a: [f64; 4], b: [f64; 4], tol: f64) -> bool {
 /// side): the torus the kernel reads off the spline's circles and proves it lies on, to the
 /// rounding of its stored points, or else the one it lies on within the model's zone tolerance,
 /// as a STEP file's spline written with fewer digits does
-/// ([`solidcore_ops::face_surface::spline_torus`]). A spline farther than that from a torus,
-/// as a round swept along a bend without turning with it is, is none.
+/// ([`solidcore_ops::face_surface::spline_torus`]). A face kept as an offset is asked as its net.
+/// A spline farther than that from a torus, as a round swept along a bend without turning with it
+/// is, is none.
 fn torus_of_face(b: &Body, face: usize) -> Option<FaceSurface> {
     let torus = solidcore_ops::face_surface::spline_torus(b.record(), face).ok()??;
     let at = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);

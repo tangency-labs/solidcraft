@@ -1496,3 +1496,14 @@ mod long_spline_tests {
         assert!((solid_mass.area - 600.0).abs() < 1e-4, "area={}", solid_mass.area);
     }
 }
+
+/// The marks of SMLib's faces go to the record's faces, sorted, and a face the record leaves out
+/// (`usize::MAX` in the order) takes its mark with it (solidcraft#32957's review); an empty order
+/// is the record's own.
+#[test]
+fn a_mark_of_a_face_the_record_leaves_out_is_dropped() {
+    let own = vec![(0, 0.1), (1, 0.2), (3, 0.3), (9, 0.4)];
+    let order = Order { faces: vec![2, usize::MAX, 1, 0], ..Order::default() };
+    assert_eq!(in_record_order(own.clone(), &order), [(0, 0.3), (2, 0.1)]);
+    assert_eq!(in_record_order(own.clone(), &Order::default()), own);
+}

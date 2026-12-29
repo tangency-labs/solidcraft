@@ -240,6 +240,8 @@ pub use cad_geom::vector::directions_aligned;
 pub use solidcraft_kernel_api as api;
 /// The display mesh's facet angle (`cad-mesh`'s), in every build.
 pub use solidcraft_kernel_api::DISPLAY_ANGLE;
+/// What a Surface Offset keeps of a spline face, kernel-api's, in every build.
+pub use solidcraft_kernel_api::OffsetRecord;
 /// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
 /// build: the type the solidcore adapter re-exports as `PathSeg` too.
 pub use solidcraft_kernel_api::PathSpan as PathSeg;
@@ -353,6 +355,45 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
     {
         let _ = as_before;
         ChamfersAsBeforeScope
+    }
+}
+
+/// What [`offset_tools_as_reached_scope`] holds: this thread's cuts take a tool face that keeps its
+/// offset as it says until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type OffsetToolsAsReachedScope = solidcraft_kernel_solidcore::OffsetToolsAsReachedScope;
+/// What [`offset_tools_as_reached_scope`] holds (the stub build cuts nothing).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct OffsetToolsAsReachedScope(std::marker::PhantomData<*const ()>);
+
+#[cfg(not(feature = "solidcore"))]
+impl OffsetToolsAsReachedScope {
+    /// Whether a tool face was left as it reaches (the stub build cuts nothing).
+    #[must_use]
+    pub fn left_one(&self) -> bool {
+        false
+    }
+
+    /// Ends the scope and takes back what it counted (nothing, in the stub build).
+    pub fn forget(self) {}
+}
+
+/// Every split, trim and extension this thread makes until the returned scope is dropped takes a tool
+/// face that keeps its offset (Thicken's far face) only as far as it reaches, where `as_reached`: as
+/// features saved before such a face was continued past its edges like any spline face were built
+/// (#32919). With none held, or `false`, it is continued. The scope says whether one was left so
+/// where a cut needed it continued ([`OffsetToolsAsReachedScope::left_one`]).
+#[must_use = "the setting holds only while the scope is kept"]
+pub fn offset_tools_as_reached_scope(as_reached: bool) -> OffsetToolsAsReachedScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::offset_tools_as_reached_scope(as_reached)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = as_reached;
+        OffsetToolsAsReachedScope(std::marker::PhantomData)
     }
 }
 

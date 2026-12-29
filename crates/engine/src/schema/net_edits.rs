@@ -234,7 +234,8 @@ pub struct RebuiltFace {
     pub face_name: Option<String>,
     pub before: RebuiltNet,
     pub after: RebuiltNet,
-    /// The kernel's certified bound of how far the face moved at any point, in mm.
+    /// The kernel's certified bound of how far the face moved at any point, in mm: for a face that
+    /// keeps its offset, from the net that stands for it.
     pub bound_mm: f64,
     /// The face's exact area before and after, in mm²; null where the kernel gives none.
     pub area_mm2_before: Option<f64>,
@@ -277,7 +278,8 @@ pub struct RebuildResult {
 /// Convert faces of one body to their exact NURBS forms (`surface.convert_to_nurbs`): a plane,
 /// cylinder, cone, sphere or torus face put on the B-spline surface it is, its edges and names
 /// kept: on the net a freeform surface.edit_face moves where the face can be all of that net, else
-/// trimmed on its box (`trimmed` in the reply says which). One undo step.
+/// trimmed on its box (`trimmed` in the reply says which). A face that keeps its offset is put on
+/// the net stored beside the offset's definition, which it gives up. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConvertParams {
@@ -297,9 +299,9 @@ pub struct ConvertedFace {
     pub face: usize,
     /// The face's persistent name (`model.faces`), when it has one.
     pub face_name: Option<String>,
-    /// What its surface was: `plane`, `cylinder`, `cone`, `sphere`, `torus`, ..., or `spline` /
-    /// `rational_spline` for a face that was on a B-spline surface already; null where its net
-    /// is too large to read.
+    /// What its surface was: `plane`, `cylinder`, `cone`, `sphere`, `torus`, ..., `offset` for a
+    /// face that kept its offset, or `spline` / `rational_spline` for a face that was on a B-spline
+    /// surface already; null where such a spline's net is too large to read.
     pub was: Option<String>,
     /// What it is now: `spline` or `rational_spline` (`model.control_net` reads its net); null
     /// where its net is too large to read.
@@ -307,7 +309,9 @@ pub struct ConvertedFace {
     /// Whether it was on a B-spline surface already and is left as it is.
     pub already: bool,
     /// Always true: the surface is the face's own, written as a B-spline, not a fit of it, so no
-    /// point of the face moved.
+    /// point of the face moved. For a face that kept its offset it is the net the face counted as,
+    /// not the offset itself: within the bound `inspect.face_kernel_info` gave of it where that
+    /// said `proved: true`, and else (Certify geometry off) only found so at sampled points.
     pub exact: bool,
     /// Whether the face is trimmed on its surface now: a flat face on the rectangle around it (a
     /// hole, five edges, two edges that run on smoothly at a corner), a round one that is part of
@@ -512,10 +516,12 @@ pub(crate) fn given_net(v: Option<&Value>) -> Result<GivenNet, NetProblem> {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) if s == "spline" && weights.is_none() => {}
         Some(Value::String(s)) if s == "rational_spline" && weights.is_some() => {}
+        // the net of a face that keeps its offset, weighted or not (#32919)
+        Some(Value::String(s)) if s == "offset" => {}
         Some(Value::String(s)) if s == "spline" || s == "rational_spline" => {
             return Err(NetProblem::new("knots_disagree", format!("`surface` {s:?} does not agree with `weights`")));
         }
-        Some(_) => return Err(NetProblem::new("net", "`surface` must be \"spline\" or \"rational_spline\"")),
+        Some(_) => return Err(NetProblem::new("net", "`surface` must be \"spline\", \"rational_spline\" or \"offset\"")),
     }
     let flag = |k: &str| match o.get(k) {
         None | Some(Value::Null) => Ok(None),
@@ -527,6 +533,12 @@ pub(crate) fn given_net(v: Option<&Value>) -> Result<GivenNet, NetProblem> {
     let mut warnings = Vec::new();
     if trimmed == Some(true) {
         warnings.push("the net came from a trimmed face: the sheet is its surface's whole box, not the face".to_owned());
+    }
+    if o.get("surface").and_then(Value::as_str) == Some("offset") {
+        warnings.push(
+            "the net came from a face that keeps its offset: the sheet is a plain spline on the net as given, and does not follow the offset"
+                .to_owned(),
+        );
     }
     if same_sense == Some(false) {
         warnings.push("the face the net came from faced the other way: run surface.reverse_normal on the new sheet to face it the same".to_owned());
@@ -564,7 +576,7 @@ impl JsonSchema for GivenNetParam {
                 "weights": {"type": ["array", "null"], "items": {"type": "array", "items": {"type": "number"}}, "description": "Each point's weight, laid out as control_points, for a rational surface."},
                 "frame": {"enum": ["world", "component", null], "default": "world"},
                 "count": {"type": ["object", "null"]},
-                "surface": {"enum": ["spline", "rational_spline", null]},
+                "surface": {"enum": ["spline", "rational_spline", "offset", null]},
                 "trimmed": {"type": ["boolean", "null"]},
                 "same_sense": {"type": ["boolean", "null"]},
                 "version": {}, "body": {}, "face": {}, "face_name": {}, "clamped": {}, "periodic": {}, "domain": {}, "ties": {}, "editable": {}, "param_warnings": {}

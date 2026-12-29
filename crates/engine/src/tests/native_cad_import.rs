@@ -368,6 +368,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         continuous_pipe_seat: false,
         plate_face_history: false,
         closed_surface_models: false,
+        offset_tool_as_reached: false,
         pattern_names_in_order: false,
         pattern_names_by_place: false,
         inactive_pattern_pieces: None,

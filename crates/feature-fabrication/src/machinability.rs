@@ -644,7 +644,7 @@ fn unjudged(record: &Brep, reach: &[Option<Row>], bounds: &[Vec<Vec3>]) -> Vec<U
     for (f, (row, face)) in reach.iter().zip(&record.faces).enumerate() {
         if row.is_none() {
             let points = bounds.get(f).map_or(&[][..], Vec::as_slice);
-            out.push(Unjudged { face: f, surface: surface_kind(&face.surface), at: representative(points) });
+            out.push(Unjudged { face: f, surface: surface_kind(face.modelled()), at: representative(points) });
         }
     }
     out

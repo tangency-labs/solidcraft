@@ -362,8 +362,9 @@ pub struct SplineTorus {
 /// off the surface's circles and proved on that part of it to the rounding of its stored
 /// points, or else fitted to it and holding every point of a dense grid within the model's
 /// zone tolerance (a surface written with fewer digits). A surface farther than that from a
-/// torus is none. `None` for a face the record holds as another surface, and for a surface
-/// that is no torus by either step.
+/// torus is none. A face that keeps its offset is asked as the net that stands for it
+/// ([`Face::modelled`](solidcore_record::brep::Face::modelled)). `None` for a face the record
+/// holds as another surface, and for a surface that is no torus by either step.
 ///
 /// # Errors
 ///
@@ -372,13 +373,15 @@ pub struct SplineTorus {
 pub fn spline_torus(record: &Brep, face: usize) -> Result<Option<SplineTorus>> {
     use solidcore::surface::implicit::Implicit;
     let f = record.faces.get(face).ok_or(Error::Argument)?;
+    // a face that keeps its offset is asked as its net, a spline like any other
+    let held = f.modelled();
     if !matches!(
-        f.surface,
+        held,
         Surface::Spline { .. } | Surface::RationalSpline { .. }
     ) {
         return Ok(None);
     }
-    let label = solidcore_convert::surface(&f.surface).map_err(|_| Error::Argument)?;
+    let label = solidcore_convert::surface(held).map_err(|_| Error::Argument)?;
     let domain = f.domain;
     run("face_surface::spline_torus", move |k: &mut Kernel| {
         let made = face_surface(k, &label, None, domain, &[])?;

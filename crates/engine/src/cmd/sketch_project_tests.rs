@@ -3265,8 +3265,15 @@ fn intersection_curve_of_picked_faces_spans_the_whole_surface() {
     // The same as giving the two bodies.
     let st = s.model.state();
     let body = |n: &str| Box::new(LinkSource::Body { body: n.to_string() });
-    let whole = resolve(&s.doc, &BTreeMap::new(), &st, &Plane::XY, LinkKind::Include, &LinkSource::Intersection { a: body("Wall"), b: body("Roof") })
-        .unwrap();
+    let whole = resolve(
+        &s.doc,
+        &BTreeMap::new(),
+        &st,
+        &Plane::XY,
+        LinkKind::Include,
+        &LinkSource::Intersection { a: body("Wall"), b: body("Roof"), offset_face_alone: false },
+    )
+    .unwrap();
     let sk = &st.sketch(id).unwrap().sketch;
     assert_eq!(sk.wires.len(), whole.wires.len());
 

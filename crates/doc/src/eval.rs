@@ -7075,6 +7075,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         plate_face_history,
         sheet_walls,
         closed_surface_models,
+        offset_tool_as_reached,
         kind,
     } = a;
     let (
@@ -7122,6 +7123,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *plate_face_history == b.plate_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *offset_tool_as_reached == b.offset_tool_as_reached
         && file == file_b
         && components == components_b
         && skip == skip_b
@@ -8658,7 +8660,7 @@ impl PlacementReads {
                 }
                 self.body(doc, st, body);
             }
-            L::Intersection { a, b } => {
+            L::Intersection { a, b, .. } => {
                 self.link_with_pins(doc, st, a, pinned_sketches);
                 self.link_with_pins(doc, st, b, pinned_sketches);
             }
@@ -9253,7 +9255,7 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
             read.sketches.push(*sketch);
             body(b, read)
         }
-        L::Intersection { a, b } => {
+        L::Intersection { a, b, .. } => {
             link_reads(st, a, read)?;
             link_reads(st, b, read)
         }
@@ -31185,17 +31187,7 @@ fn pattern_seed_center(
                 }
             } else {
                 let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
-                let tools = feature_tools_with_constructor(
-                    doc,
-                    vals,
-                    moved.as_ref().unwrap_or(src),
-                    st,
-                    &mut None,
-                    ModelBody::traced,
-                    &mut Vec::new(),
-                    &mut None,
-                    true,
-                )?;
+                let tools = replayed_tools(doc, vals, moved.as_ref().unwrap_or(src), st, ModelBody::traced, true)?;
                 for tool in tools {
                     seed = seed.union(&tool.body.exact_bounds()?);
                 }
@@ -34150,13 +34142,9 @@ fn pattern_total_extent(
     } else {
         for src in replayed_sources(doc, features) {
             let _frames = ToolFrames::install(doc, src, st);
-            let tools =
-                feature_tools_with_constructor(doc, vals, src, st, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, false).map_err(|e| {
-                    DocError::Invalid(format!(
-                        "total length cannot measure the replayed geometry of feature `{}`: {e}; use Quantity and Pitch",
-                        src.name
-                    ))
-                })?;
+            let tools = replayed_tools(doc, vals, src, st, ModelBody::traced, false).map_err(|e| {
+                DocError::Invalid(format!("total length cannot measure the replayed geometry of feature `{}`: {e}; use Quantity and Pitch", src.name))
+            })?;
             if tools.is_empty() {
                 return Err(DocError::Invalid(format!("total length has no replayed geometry for feature `{}`; use Quantity and Pitch", src.name)));
             }
@@ -35010,17 +34998,7 @@ fn pattern_tool_positions(
         FeatureKind::Combine { .. } => Ok(pattern_members::combine_keys(doc, st, src)?.into_iter().map(|key| (key, [Vec3::ZERO; 2])).collect()),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
-            let tools = feature_tools_with_constructor(
-                doc,
-                vals,
-                moved.as_ref().unwrap_or(src),
-                st,
-                &mut None,
-                ModelBody::traced,
-                &mut Vec::new(),
-                &mut None,
-                false,
-            )?;
+            let tools = replayed_tools(doc, vals, moved.as_ref().unwrap_or(src), st, ModelBody::traced, false)?;
             let keys = pattern_members::tool_keys(st, src, &tools);
             tools.iter().zip(keys).map(|(tool, key)| Ok((key, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
@@ -35103,19 +35081,9 @@ fn source_tools_apart(
     let _seed_frames = historical.as_ref().map(|_| ToolFrames::install(seed_doc, source, seed_state));
     let trim_operand = if historical.is_some() { ModelBody::historical_operand } else { ModelBody::traced };
     let tools = if historical.is_some() {
-        feature_tools_with_constructor(seed_doc, vals, source, seed_state, &mut None, trim_operand, &mut Vec::new(), &mut None, !separate)?
+        replayed_tools(seed_doc, vals, source, seed_state, trim_operand, !separate)?
     } else {
-        match feature_tools_with_constructor(
-            doc,
-            vals,
-            moved.as_ref().unwrap_or(src),
-            st,
-            &mut None,
-            ModelBody::traced,
-            &mut Vec::new(),
-            &mut None,
-            !separate,
-        ) {
+        match replayed_tools(doc, vals, moved.as_ref().unwrap_or(src), st, ModelBody::traced, !separate) {
             Ok(tools) => tools,
             // A Scale is refused in any model. This refusal names a body that is there now; the
             // model before the Scale can still hold one that a later feature consumed.
@@ -35130,17 +35098,7 @@ fn source_tools_apart(
                 // that model's frames: a target the source's own result consumed is measured
                 // where it is shown, and not in the frames of the model as it is now (#14305).
                 let _retry_frames = ToolFrames::install(doc, src, before);
-                feature_tools_with_constructor(
-                    doc,
-                    vals,
-                    moved.as_ref().unwrap_or(src),
-                    before,
-                    &mut None,
-                    ModelBody::traced,
-                    &mut Vec::new(),
-                    &mut None,
-                    !separate,
-                )?
+                replayed_tools(doc, vals, moved.as_ref().unwrap_or(src), before, ModelBody::traced, !separate)?
             }
         }
     };
@@ -35796,7 +35754,9 @@ fn with_tool_lineage<'s>(
     }
     // The copier's own notes wait while the step runs.
     let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    let offset_tools = kernel::offset_tools_as_reached_scope(false);
     let ran = eval_feature(doc, vals, step, &mut scratch, &mut None, &mut None, &mut None, false, None, None, None, inputs.history, sources);
+    offset_tools.forget();
     JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
     if ran.is_err() {
         return unchanged;
@@ -36746,7 +36706,7 @@ fn replay_planned(
                 // The model as it was before the source ran.
                 let before = inputs.before(sources, src)?;
                 let seen = with_tool_lineage(doc, vals, src, before, inputs, sources);
-                feature_tools_with_constructor(doc, vals, src, &seen, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, !separate)?
+                replayed_tools(doc, vals, src, &seen, ModelBody::traced, !separate)?
             } else {
                 source_tools(doc, vals, st, inputs, src, sources, separate)?
             };
@@ -40797,6 +40757,156 @@ pub const KEEP_EDGES_ROLLED_PAST: &str = "Couldn't keep the edge here, so the ro
 /// [`KEEP_EDGES_ROLLED_PAST`], for a chamfer (#36390).
 pub const KEEP_EDGES_CHAMFER_CUT_PAST: &str = "Couldn't keep the edge here, so the chamfer cuts past it.";
 
+/// What a feature saved before a tool face that keeps its offset was continued past its edges says
+/// where it takes one as it reaches ([`Feature::offset_tool_as_reached`], #32919), and a pattern or
+/// mirror that makes such a feature again.
+pub const OFFSET_TOOL_AS_REACHED: &str = "Kept as saved: it uses an offset face only as far as that face reaches. \
+     Made again, it carries the face on past its edges, which can change the result.";
+
+/// A body with the faces a new Surface Offset made on their nets, and the body itself.
+struct OnNets {
+    net: Body,
+    was: Body,
+}
+
+/// `st` with every face that a Surface Offset keeping its definition (`keeps_definition`) made on its
+/// plain net, and the bodies changed; `None` where it has no such face. No release before #32919 made
+/// one: it had a plain net there, which it carried on past its edges. So this is the model those
+/// releases had, and a face in it that still keeps its offset is one they kept too (Thicken's far face).
+///
+/// Told face by face, by the feature the face is named after, which follows it through moves, trims,
+/// stitches and copies: a body can hold faces of both kinds.
+fn new_offsets_on_nets(doc: &Document, st: &ModelState) -> Option<(ModelState, Vec<OnNets>)> {
+    let new: std::collections::BTreeSet<u64> =
+        doc.features.iter().filter(|g| matches!(g.kind, FeatureKind::SurfaceOffset { keeps_definition: true, .. })).map(|g| g.id).collect();
+    if new.is_empty() {
+        return None;
+    }
+    let mut seen = st.clone();
+    let mut changed = Vec::new();
+    for b in seen.bodies.iter_mut().filter(|b| !b.body.is_mesh()) {
+        let Ok(record) = b.body.try_record() else { continue };
+        let kept: Vec<usize> = record.faces.iter().enumerate().filter(|(_, f)| f.keeps_offset()).map(|(i, _)| i).collect();
+        if kept.is_empty() {
+            continue;
+        }
+        let names = crate::naming::face_names(b);
+        let made_new = |i: &usize| names.get(*i).and_then(|n| crate::persistent_name::made_by(n)).is_some_and(|id| new.contains(&id));
+        let faces: Vec<usize> = kept.into_iter().filter(made_new).collect();
+        if faces.is_empty() {
+            continue;
+        }
+        // (a body that can't be put on its nets stays as it is: its faces are then taken as they reach)
+        if let Ok((net, _)) = kernel::nets::convert_to_nurbs(&b.body, &faces) {
+            changed.push(OnNets { was: std::mem::replace(&mut b.body, net.clone()), net });
+        }
+    }
+    (!changed.is_empty()).then_some((seen, changed))
+}
+
+/// What `evaluate` makes of `f` in `st`, told which sides a mutual trim in it is to extend a surface at.
+///
+/// A Surface Fillet or Chamfer extends a surface that stops short of the other at every side the
+/// other is cut along. Whether the seams of them all can be blended is known only once they
+/// are, so where that is refused the feature is evaluated with the side nearest the other
+/// alone, as it was before it took them all, saying which it left short and why: what built
+/// then still builds, and what is refused is refused as it was (#36215). Where the nearest side
+/// comes down beside the other, it alone never built, and the refusal stands. (The snapshot is
+/// shallow: a reference count and a name per body.)
+fn at_every_side(
+    f: &Feature,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+    mut evaluate: impl FnMut(&mut ModelState, &mut Option<String>, &surface::SeamSides) -> Result<()>,
+) -> Result<()> {
+    let extending = matches!(&f.kind, FeatureKind::SurfaceFillet { extend: true, .. } | FeatureKind::SurfaceChamfer { extend: true, .. });
+    let before_every_side = extending.then(|| (st.clone(), warning.clone()));
+    let sides = surface::SeamSides::new(kernel::ShortSides::Every);
+    let mut result = evaluate(st, warning, &sides);
+    // The check of the finished body is part of the blend's answer: left to the feature's end, it
+    // would refuse the seams of every side with nothing left to try.
+    if let (Ok(()), Some((before, _))) = (&result, before_every_side.as_ref().filter(|_| sides.extended_further())) {
+        result = check_every_side(before, st);
+    }
+    let mut left_short = sides.notes();
+    if let (Err(refused), Some((st0, warning0))) = (&result, before_every_side)
+        && let Some(short) = sides.left_short_for(refused)
+    {
+        (*st, *warning) = (st0, warning0);
+        kernel::failure::clear();
+        let nearest = surface::SeamSides::new(kernel::ShortSides::Nearest);
+        result = evaluate(st, warning, &nearest);
+        left_short = short;
+    }
+    if result.is_ok() {
+        left_short.into_iter().for_each(|note| append_warning(warning, note));
+    }
+    result
+}
+
+/// What `build` makes of `st` for a marked feature ([`Feature::offset_tool_as_reached`]): with a tool
+/// face that keeps its offset taken only as far as it reaches, as the release that saved it did.
+///
+/// The faces of a new Surface Offset are not among those ([`new_offsets_on_nets`]). So where a face was
+/// left short and the model has some, it is built with them on their nets, as that release had them: a
+/// face left short then is one that release left short too, whatever else the feature cuts by. Where
+/// none is, or the feature fails so, there is no result to keep, and it is built as one made now is.
+///
+/// `build` gets the model, and the bodies of it that were put on their nets; `failed` gives the error of
+/// what it made. A scope around this one says whether a face was left short in what is returned
+/// ([`kernel::OffsetToolsAsReachedScope::left_one`]).
+fn built_as_saved<T>(
+    doc: &Document,
+    st: &ModelState,
+    failed: impl Fn(&T) -> Option<&DocError>,
+    mut build: impl FnMut(&ModelState, &[OnNets]) -> T,
+) -> T {
+    let as_the_release_had_it = {
+        let scope = kernel::offset_tools_as_reached_scope(true);
+        let made = build(st, &[]);
+        let error = failed(&made);
+        if !scope.left_one() || error.is_some_and(rebuild_stopped) {
+            return made;
+        }
+        let seen = new_offsets_on_nets(doc, st);
+        if seen.is_none() && error.is_none() {
+            return made;
+        }
+        scope.forget();
+        seen
+    };
+    if let Some((seen, nets)) = as_the_release_had_it {
+        let scope = kernel::offset_tools_as_reached_scope(true);
+        let made = build(&seen, &nets);
+        if failed(&made).map_or_else(|| scope.left_one(), rebuild_stopped) {
+            return made;
+        }
+        scope.forget();
+    }
+    let _continued = kernel::offset_tools_as_reached_scope(false);
+    build(st, &[])
+}
+
+/// The tools a pattern or mirror makes of its source `src` again, built on `st`
+/// ([`feature_tools_with_constructor`]). A source takes a tool face that keeps its offset as its own mark
+/// says ([`Feature::offset_tool_as_reached`]), whatever the other sources and the pattern are.
+fn replayed_tools(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    src: &Feature,
+    st: &ModelState,
+    trim_operand: fn(&ModelBody) -> Traced,
+    pack_disjoint: bool,
+) -> Result<Vec<Traced>> {
+    let build =
+        |st: &ModelState| feature_tools_with_constructor(doc, vals, src, st, &mut None, trim_operand, &mut Vec::new(), &mut None, pack_disjoint);
+    if src.offset_tool_as_reached {
+        return built_as_saved(doc, st, |made: &Result<Vec<Traced>>| made.as_ref().err(), |st, _| build(st));
+    }
+    let _continued = kernel::offset_tools_as_reached_scope(false);
+    build(st)
+}
+
 /// The note of an extrude built without the hairline slivers among its profiles, as the kernel
 /// refused it with them (#40959).
 pub const SLIVERS_LEFT_OUT: &str = "Profiles thinner than 0.005 mm beside the others were left out, because the extrude failed with them.";
@@ -41079,37 +41189,58 @@ fn eval_feature(
     let before_keeping = keeping_edges.then(|| (st.clone(), warning.clone()));
     let before_slivers = matches!(&f.kind, FeatureKind::Extrude { thin: None, .. }).then(|| (st.clone(), warning.clone()));
     let forced = keeping_edges && keep_edges_forced_to_fail();
-    // A Surface Fillet or Chamfer extends a surface that stops short of the other at every side the
-    // other is cut along. Whether the seams of them all can be blended is known only once they
-    // are, so where that is refused the feature is evaluated with the side nearest the other
-    // alone, as it was before it took them all, saying which it left short and why: what built
-    // then still builds, and what is refused is refused as it was (#36215). Where the nearest side
-    // comes down beside the other, it alone never built, and the refusal stands. (The snapshot is
-    // shallow, as the one above.)
-    let extending = matches!(&f.kind, FeatureKind::SurfaceFillet { extend: true, .. } | FeatureKind::SurfaceChamfer { extend: true, .. });
-    let before_every_side = extending.then(|| (st.clone(), warning.clone()));
-    let sides = surface::SeamSides::new(kernel::ShortSides::Every);
+    // A feature saved before a face that keeps its offset was continued as a tool takes it as it
+    // reaches, so it keeps the result it was saved with (#32919); so do the tools a pattern or mirror
+    // makes of such a source ([`replayed_tools`]). Either says so where a face was left short.
+    let offset_tools = kernel::offset_tools_as_reached_scope(false);
+    let mut evaluate = |st: &mut ModelState, warning: &mut Option<String>| {
+        at_every_side(f, st, warning, |st, warning, sides| {
+            eval_feature_kind(
+                doc,
+                vals,
+                f,
+                st,
+                warning,
+                import_report,
+                repair,
+                heal,
+                prepared_meshes,
+                prepared_import,
+                previous_import,
+                history,
+                sources,
+                overflow_scope.as_ref(),
+                sides,
+            )
+        })
+    };
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
+    } else if f.offset_tool_as_reached {
+        let (before, warning0) = (st.clone(), warning.clone());
+        let joined = JOINED_TARGETS.with(|n| n.borrow().clone());
+        let build = |model: &ModelState, nets: &[OnNets]| {
+            let (mut made, mut notes) = (model.clone(), warning0.clone());
+            JOINED_TARGETS.with(|n| n.borrow_mut().clone_from(&joined));
+            let result = evaluate(&mut made, &mut notes);
+            // A body the feature left as it was still keeps its offsets.
+            for b in &mut made.bodies {
+                if let Some(x) = nets.iter().find(|x| x.net.same_shape(&b.body)) {
+                    b.body = x.was.clone();
+                }
+            }
+            (made, notes, result)
+        };
+        let (made, notes, result) = built_as_saved(doc, &before, |made: &(ModelState, Option<String>, Result<()>)| made.2.as_ref().err(), build);
+        (*st, *warning) = (made, notes);
+        result
     } else {
-        eval_feature_kind(
-            doc,
-            vals,
-            f,
-            st,
-            warning,
-            import_report,
-            repair,
-            heal,
-            prepared_meshes,
-            prepared_import,
-            previous_import,
-            history,
-            sources,
-            overflow_scope.as_ref(),
-            &sides,
-        )
+        evaluate(st, warning)
     };
+    if result.is_ok() && offset_tools.left_one() {
+        append_warning(warning, OFFSET_TOOL_AS_REACHED.to_string());
+    }
+    drop(offset_tools);
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends
     // rolling past are the ones that just failed, step for step, and fail the same way.
@@ -41137,7 +41268,7 @@ fn eval_feature(
                 history,
                 sources,
                 Some(&scope),
-                &sides,
+                &surface::SeamSides::new(kernel::ShortSides::Every),
             );
             made.ok().map(|()| (again_st, again_warning))
         };
@@ -41171,40 +41302,6 @@ fn eval_feature(
         // one (#41793).
         append_warning(warning, KEEP_EDGES_ROLLED_PAST.to_string());
     }
-    // The check of the finished body is part of the blend's answer: left to the feature's end, it
-    // would refuse the seams of every side with nothing left to try.
-    if let (Ok(()), Some((before, _))) = (&result, before_every_side.as_ref().filter(|_| sides.extended_further())) {
-        result = check_every_side(before, st);
-    }
-    let mut left_short = sides.notes();
-    if let (Err(refused), Some((st0, warning0))) = (&result, before_every_side)
-        && let Some(short) = sides.left_short_for(refused)
-    {
-        (*st, *warning) = (st0, warning0);
-        kernel::failure::clear();
-        let nearest = surface::SeamSides::new(kernel::ShortSides::Nearest);
-        result = eval_feature_kind(
-            doc,
-            vals,
-            f,
-            st,
-            warning,
-            import_report,
-            repair,
-            heal,
-            prepared_meshes,
-            prepared_import,
-            previous_import,
-            history,
-            sources,
-            overflow_scope.as_ref(),
-            &nearest,
-        );
-        left_short = short;
-    }
-    if result.is_ok() {
-        left_short.into_iter().for_each(|note| append_warning(warning, note));
-    }
     // An extrude refused by the kernel, once more without the hairline slivers picked beside its
     // other profiles: an outline drawn twice leaves them all round (#40959). Only after a failure,
     // so a design that builds keeps its result; without such slivers the first failure stands.
@@ -41231,7 +41328,7 @@ fn eval_feature(
             history,
             sources,
             overflow_scope.as_ref(),
-            &sides,
+            &surface::SeamSides::new(kernel::ShortSides::Every),
         );
         if made.is_ok() && slivers.any() {
             *st = again_st;

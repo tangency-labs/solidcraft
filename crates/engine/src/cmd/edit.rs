@@ -3643,6 +3643,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
+    // A tool picked again is cut by as a new feature cuts (#32919).
+    nf.offset_tool_as_reached = f.offset_tool_as_reached && f.kind.cuts_by_the_same_faces(&nf.kind);
     let resized = !sets_path(set, "saved_radii") && keep_saved_radii_for_the_same_round(s, &f, &mut nf);
     let note = resized.then(|| saved_radii_dropped_note(&f.name));
     if !sets_path(set, "extent.to_snapped_face") {
@@ -7427,6 +7429,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             *swept_through = true;
         }
         slot.require_sheet_faces = old.require_sheet_faces || (matches!(kind, FeatureKind::SheetRecognize { .. }) && kind != old.kind);
+        // A tool picked again is cut by as a new feature cuts (#32919).
+        slot.offset_tool_as_reached = old.offset_tool_as_reached && old.kind.cuts_by_the_same_faces(&kind);
         // Its bodies are the user's choice from now on: one that is gone is an error.
         if slot.kind != kind {
             slot.added_by_open = None;

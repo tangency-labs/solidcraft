@@ -209,8 +209,16 @@ pub enum LinkSource {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fitted_turns: bool,
     },
-    /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
-    Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
+    /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves. A picked freeform face
+    /// is taken with the faces joined smoothly to it. `offset_face_alone`: one that keeps its
+    /// offset is taken alone, though its neighbours carry the curve on (a design saved by 0.73.0
+    /// or before, whose curves stay as they were made); the sketch then says that faces are left out.
+    Intersection {
+        a: Box<LinkSource>,
+        b: Box<LinkSource>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        offset_face_alone: bool,
+    },
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),
     /// `v` (along it) or an explicit direction `[x, y, z]` (as text).
     Iso { body: String, at: Vec3, dir: String },
@@ -345,7 +353,7 @@ impl LinkSource {
             LinkSource::Plane { name } => format!("{name} plane"),
             LinkSource::ConstructionPlane { feature: id } => format!("{} plane", feature(*id)),
             LinkSource::OnSurface { curve, .. } => format!("{curve} on a face"),
-            LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe_with(feature), b.describe_with(feature)),
+            LinkSource::Intersection { a, b, .. } => format!("intersection of {} and {}", a.describe_with(feature), b.describe_with(feature)),
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
             LinkSource::Helix { body, .. } => of_body("helix", body),
@@ -366,7 +374,7 @@ impl LinkSource {
             | LinkSource::Helix { body, .. }
             | LinkSource::Spun { body, .. }
             | LinkSource::ViewEdge { body, .. } => vec![body.as_str()],
-            LinkSource::Intersection { a, b } => {
+            LinkSource::Intersection { a, b, .. } => {
                 let mut bodies = a.bodies();
                 bodies.extend(b.bodies());
                 bodies

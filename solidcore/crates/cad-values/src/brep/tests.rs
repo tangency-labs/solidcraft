@@ -1704,3 +1704,32 @@ fn region_contacts_merges_signed_zero_vertices_and_edge_intervals() {
     );
     assert_eq!(vertex_actual, vertex_expected);
 }
+
+/// A face that keeps its offset counts as its net; without the net, or on any other surface with
+/// a net of its own (a round's definition, a cylinder's NURBS form), it counts as its surface.
+#[test]
+fn only_a_kept_offset_counts_as_its_net() {
+    let kept = offset_sheet(an_offset(2.0));
+    let face = &kept.faces[0];
+    assert!(face.keeps_offset());
+    assert_eq!(Some(face.modelled()), face.nurbs.as_deref());
+    let mut bare = face.clone();
+    let net = bare.nurbs.take();
+    assert!(!bare.keeps_offset() && bare.modelled() == &bare.surface);
+    let cylinder = Surface::Cylinder {
+        frame: Frame {
+            origin: [0.; 3],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        },
+        radius: 5.,
+    };
+    for surface in [blend_label(1), cylinder] {
+        let face = Face {
+            surface,
+            nurbs: net.clone(),
+            ..bare.clone()
+        };
+        assert!(!face.keeps_offset() && face.modelled() == &face.surface);
+    }
+}

@@ -43,6 +43,17 @@ impl<T, R> Default for FormCell<T, R> {
 }
 
 impl<T, R> FormCell<T, R> {
+    /// A cell holding `made` already, or empty: for a body marked otherwise than the one whose
+    /// form `made` is ([`crate::Body::with_unchecked_faces`]), which keeps forms of its own.
+    pub(crate) fn seeded(made: Option<Arc<T>>) -> Self {
+        let cell = FormCell::default();
+        if let Some(made) = made {
+            cell.gave.store(true, Ordering::Release);
+            *cell.slot() = Some(made);
+        }
+        cell
+    }
+
     fn slot(&self) -> MutexGuard<'_, Option<Arc<T>>> {
         self.made.lock().unwrap_or_else(PoisonError::into_inner)
     }

@@ -41,6 +41,62 @@ pub fn linear_determinant(m: &Matrix) -> f64 {
     vector::triple_product(x, y, z)
 }
 
+/// The most the linear part of `m` lengthens any distance, rounded up and never down, for a bound
+/// that is a length. Exactly 1 for a map that turns or mirrors the axes onto each other, whose
+/// numbers keep every length exactly. A turn by any other angle keeps lengths only to the rounding
+/// of its sines and cosines, and a matrix that is a rigid motion only within some tolerance can
+/// stretch by as much: each has its own number, just above 1.
+///
+/// The square of the largest singular value of L is the largest eigenvalue of `LᵀL`, whose entries
+/// are the dot products of the images of the axes; no eigenvalue is past the largest absolute row
+/// sum. For a uniform scale with any turn or mirror, and for scales along the axes, that sum is
+/// the eigenvalue itself; for a shear it is above it.
+///
+/// Rounding: a dot product of three terms is out by at most about 3 u of the sum of its terms'
+/// magnitudes (u = ε/2), and a row's sum of those by 2 u more; such a row is at most
+/// ‖L‖₁ ‖L‖∞ ≤ 3 σ². So σ² is out by 15 u, σ by 7.5 u, under 4 ε; `8 ε` also takes in the root, the
+/// products after it, and the division of each number by the largest before it, 1 u more.
+///
+/// That division keeps the squares in range: of the numbers of a scale by 1e-170 they would all be 0,
+/// and of one by 1e170 infinite. What is still below the smallest normal number is rounded up by one
+/// step. A matrix with a number that is not finite stretches without bound.
+#[must_use]
+pub fn most_stretch(m: &Matrix) -> f64 {
+    let [x, y, z, _] = rows(m);
+    let images = [x, y, z];
+    if !images.iter().all(|image| finite(image)) {
+        return f64::INFINITY;
+    }
+    let size = images
+        .iter()
+        .flatten()
+        .fold(0.0, |s: f64, c| s.max(c.abs()));
+    if size == 0.0 {
+        return 0.0;
+    }
+    let images = images.map(|image| image.map(|c| c / size));
+    let largest = images
+        .iter()
+        .map(|a| {
+            images
+                .iter()
+                .map(|b| vector::dot(*a, *b).abs())
+                .sum::<f64>()
+        })
+        .fold(0.0, f64::max);
+    // Products and sums of these numbers are exact, so the sum of 1 is no rounding.
+    let whole = images.iter().flatten().all(|c| *c == 0.0 || c.abs() == 1.0);
+    if whole && largest == 1.0 && size == 1.0 {
+        return 1.0;
+    }
+    let stretch = largest.sqrt() * (1.0 + 8.0 * f64::EPSILON) * size;
+    if stretch < f64::MIN_POSITIVE {
+        stretch.next_up()
+    } else {
+        stretch
+    }
+}
+
 /// A pure translation by `d`, whatever its numbers.
 #[must_use]
 #[inline]
@@ -1508,6 +1564,99 @@ mod turned_about_axis_tests {
         assert!(cone_meridian([0.0, 0.0, 1.0], 0.0, [1.0, 0.0, 0.0], 1e-9).is_none());
         let reach = bounds_reach([0.0; 3], [0.0; 3], [3.0, 4.0, 0.0]).unwrap();
         assert!((reach - 5.0).abs() < 1e-12);
+    }
+
+    /// By hand, the largest singular value rounded up: 1 for a turn and for a mirror; 2 for a
+    /// scale of 2, turned or mirrored too; the largest of three scales along the axes. A shear by
+    /// 1 stretches its long diagonal by (1 + √5)/2 = 1.618; its `LᵀL` is [[1, 1], [1, 2]], whose row
+    /// sum gives √3 = 1.732, above it.
+    #[test]
+    fn the_most_a_map_stretches_is_never_below_what_it_does() {
+        let scaled = |by: [f64; 3], turn: f64| {
+            let (s, c) = crate::det::sin_cos(turn);
+            [
+                [by[0] * c, by[0] * s, 0.0, 0.0],
+                [-by[1] * s, by[1] * c, 0.0, 0.0],
+                [0.0, 0.0, by[2], 0.0],
+                [7.0, -3.0, 5.0, 1.0],
+            ]
+        };
+        for turn in [0.0, 0.7, 2.0] {
+            for (by, want) in [
+                ([1.0; 3], 1.0),
+                ([-1.0, 1.0, 1.0], 1.0),
+                ([2.0; 3], 2.0),
+                ([-2.0, 2.0, 2.0], 2.0),
+                ([0.1; 3], 0.1),
+                ([1.0, 3.0, 0.5], 3.0),
+                ([0.5, 0.25, 0.125], 0.5),
+            ] {
+                let got = most_stretch(&scaled(by, turn));
+                let unmoved = turn == 0.0 && by.iter().all(|b| b.abs() == 1.0);
+                let above = if unmoved { got == 1.0 } else { got > want };
+                assert!(
+                    above && got <= want * (1.0 + 1e-14),
+                    "{by:?} turned {turn}: {got}"
+                );
+            }
+        }
+        let mut shear = IDENTITY;
+        shear[1][0] = 1.0;
+        let got = most_stretch(&shear);
+        assert!(
+            got >= (1.0 + 5f64.sqrt()) / 2.0 && (got - 3f64.sqrt()).abs() < 1e-14,
+            "{got}"
+        );
+    }
+
+    /// A scale whose numbers have squares out of range stretches by what it is all the same: 1e-170
+    /// (squared, 0) and 1e170 (squared, infinite), evenly and beside a scale of its own size, and
+    /// 1e-310, which is itself below the smallest normal number. A map of everything to a point
+    /// stretches by 0, and one with a number that is not finite without bound.
+    #[test]
+    fn a_very_small_or_large_scale_stretches_by_its_own_size() {
+        for by in [1.0e-310, 1.0e-170, 1.0e-160, 1.0e160, 1.0e170] {
+            for scale in [[by; 3], [by, 0.5 * by, -by], [0.0, by, 0.0]] {
+                let mut m = IDENTITY;
+                for (i, s) in scale.into_iter().enumerate() {
+                    m[i][i] = s;
+                }
+                let got = most_stretch(&m);
+                assert!(got > by && got <= by * (1.0 + 1e-13), "{scale:?}: {got}");
+            }
+        }
+        let mut m = [[0.0; 4]; 4];
+        assert_eq!(most_stretch(&m), 0.0);
+        m[1][2] = f64::NAN;
+        assert_eq!(most_stretch(&m), f64::INFINITY);
+    }
+
+    /// Only a map whose numbers keep every length exactly stretches by exactly 1: a quarter turn
+    /// and a mirror along an axis. diag(-1.0000000001, 1, 1) is a mirror within 1e-9, but makes a
+    /// length along x 1e-10 longer, and says so; diag(0.9999999999, 1, 1) still keeps lengths
+    /// along y, so it is 1, rounded up.
+    #[test]
+    fn a_map_that_is_nearly_rigid_stretches_by_what_its_numbers_say() {
+        let quarter = [
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [4.0, 5.0, 6.0, 1.0],
+        ];
+        let along_x = |by: f64| {
+            let mut m = IDENTITY;
+            m[0][0] = by;
+            m
+        };
+        assert_eq!(most_stretch(&quarter), 1.0);
+        assert_eq!(most_stretch(&along_x(-1.0)), 1.0);
+        let longer = most_stretch(&along_x(-1.0000000001));
+        assert!(
+            (1.0000000001..1.0000000001 + 1e-14).contains(&longer),
+            "{longer}"
+        );
+        let shorter = most_stretch(&along_x(0.9999999999));
+        assert!((1.0..1.0 + 1e-14).contains(&shorter), "{shorter}");
     }
 
     #[test]

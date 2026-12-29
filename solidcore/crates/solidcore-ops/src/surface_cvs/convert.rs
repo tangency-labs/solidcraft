@@ -39,7 +39,10 @@
 //! the body passed is refused, so a conversion never gives a body the next operation refuses.
 //!
 //! A face already on a B-spline surface is left as it is. A blend or sweep face is its
-//! definition, and its net only that definition's certified stand-in: it is refused.
+//! definition, and its net only that definition's certified stand-in: it is refused. A face that
+//! keeps its offset ([`Face::keeps_offset`]) is a blend in the record but counts as its net
+//! everywhere ([`Face::modelled`]): it is put on that net, a plain spline face, and gives up the
+//! definition, as a face the net edits move does ([`super::on_offset_nets`]).
 
 use solidcore_record::brep::{Brep, Curve2, Face, Loop, OrientedEdge, Surface};
 
@@ -60,7 +63,8 @@ use crate::Error;
 pub struct FaceConverted {
     /// The face, by its index in the record.
     pub face: usize,
-    /// What its surface was (`plane`, `cylinder`, ..., `spline`, `rational_spline`).
+    /// What its surface was (`plane`, `cylinder`, ..., `spline`, `rational_spline`; `offset` for a
+    /// face that kept its offset).
     pub was: &'static str,
     /// What its surface is now: `spline` or `rational_spline`; `was` itself for a face that was
     /// a B-spline already and is left as it is.
@@ -87,7 +91,7 @@ pub enum ConvertRefusal {
         faces: usize,
     },
     /// A face is a blend or a sweep by its definition: its net is a certified stand-in for that
-    /// definition, not its exact surface.
+    /// definition, not its exact surface. Never one that keeps its offset, which counts as its net.
     Definition {
         /// The face.
         face: usize,
@@ -122,7 +126,7 @@ impl From<Error> for ConvertRefusal {
 enum Plan {
     /// Already a B-spline surface.
     Already,
-    /// Its NURBS form, as the record holds it.
+    /// Its NURBS form, as the record holds it, or the net of a face that keeps its offset.
     Form(Surface),
     /// A plane: the net the net edits move on the face where it can be on it ([`on_edit_net`]), else
     /// the kernel's form on the face's box.
@@ -306,6 +310,7 @@ fn plan(body: &Brep, face: usize) -> Result<Plan, ConvertRefusal> {
     })?;
     match (&f.surface, f.nurbs.as_deref()) {
         (Surface::Spline { .. } | Surface::RationalSpline { .. }, None) => Ok(Plan::Already),
+        (_, Some(net)) if f.keeps_offset() => Ok(Plan::Form(net.clone())),
         (s @ (Surface::Blend { .. } | Surface::Sweep { .. }), _) => {
             Err(ConvertRefusal::Definition {
                 face,
@@ -337,7 +342,7 @@ fn plan(body: &Brep, face: usize) -> Result<Plan, ConvertRefusal> {
 /// never returned.
 ///
 /// # Errors
-/// [`ConvertRefusal`]: no faces, a face past the list, a blend or sweep face, a face whose
+/// [`ConvertRefusal`]: no faces, a face past the list, a blend (no kept offset) or sweep face, a face whose
 /// record carries no exact NURBS form, a result that fails a test of the kernel's check the body
 /// passed, and the kernel's failure to read or check the result.
 pub fn convert_faces(
@@ -349,8 +354,9 @@ pub fn convert_faces(
 
 /// [`convert_faces`] of a record whose blend faces `unchecked` (record face indices, sorted) were
 /// built with "Certify geometry" off: the result is read as [`Body::from_record_unchecked`] reads
-/// it, those faces taken with their stated bounds, never refused for want of a proof. A blend
-/// face itself is never converted (its definition), so the list is the input's.
+/// it, those faces taken with their stated bounds, never refused for want of a proof. Of the
+/// list only a face that keeps its offset can be converted: on its net it states no bound, so the
+/// result's list is the input's without the converted faces.
 ///
 /// # Errors
 /// As [`convert_faces`]; [`Error::Record`] for `unchecked` not sorted.
@@ -385,7 +391,11 @@ pub fn convert_faces_unchecked(
             face: f,
             faces: body.faces.len(),
         })?;
-        let was = surface_kind(&face.surface);
+        let was = if face.keeps_offset() {
+            "offset"
+        } else {
+            surface_kind(&face.surface)
+        };
         match p {
             Plan::Already => {}
             Plan::Form(form) => {
@@ -429,7 +439,12 @@ pub fn convert_faces_unchecked(
         });
     }
     // the kernel takes the result as it takes the body, and finds no more wrong with it
-    let (converted, _) = Body::from_record_unchecked(&out, true, unchecked)?;
+    let still: Vec<usize> = unchecked
+        .iter()
+        .copied()
+        .filter(|f| !report.iter().any(|r| r.face == *f && !r.already()))
+        .collect();
+    let (converted, _) = Body::from_record_unchecked(&out, true, &still)?;
     if !report.iter().all(FaceConverted::already) {
         stays_valid(body, &converted, unchecked)?;
     }

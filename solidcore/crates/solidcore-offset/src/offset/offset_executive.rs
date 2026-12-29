@@ -15,6 +15,7 @@ mod brick;
 pub mod by_shell;
 pub(in crate::offset) mod cancel;
 pub(in crate::offset) mod cavity;
+pub mod certified_sheets;
 pub(in crate::offset) mod clip;
 pub mod closed_thicken;
 pub(in crate::offset) mod consumed;

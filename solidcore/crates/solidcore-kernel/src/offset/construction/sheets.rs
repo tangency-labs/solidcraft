@@ -3659,6 +3659,14 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
     offset_net(k, s, d, tol, Judge::Proved, false)?.ok_or_else(|| invalid("an unbudgeted net"))
 }
 
+/// Whether [`certified_offset`] takes `s` for a surface of revolution and tries its offset as its
+/// circles turned first (#28775, [`CertifiedOffset::circle_joints`]); for any other base the net
+/// is the general one. A recognition only: it builds and proves nothing.
+#[must_use]
+pub fn is_revolution(s: &Nurb) -> bool {
+    revolution::recognise(s).is_some()
+}
+
 /// The most knots [`offset_net`] inserts in a direction of the base, at `tol`, before
 /// [`certified_offset_within`] and [`sampled_offset_within`] fit the net to their coarsest
 /// tolerance instead: eight for each of the base's spans there, and never fewer than

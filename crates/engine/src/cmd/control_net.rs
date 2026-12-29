@@ -34,13 +34,14 @@ pub static COMMANDS: &[CommandSpec] = &[
             "face: [x,y,z] a point on the face | {\"name\": face name from model.faces} | {\"index\": k} (needs `body`); \
              body?: name (narrows a point or a name to its faces); frame?: world (default: where the body is placed) | \
              component (the body's own component's frame). → the control net of the B-spline surface the face lies on: \
-             version, body, face, face_name, frame, surface (spline|rational_spline), trimmed (the face is less than its \
+             version, body, face, face_name, frame, surface (spline|rational_spline|offset: the face keeps its offset as its \
+             definition, and this is the net stored beside it, its bound certified only where inspect.face_kernel_info says proved), trimmed (the face is less than its \
              whole surface; the net is the whole surface's), same_sense (the face's outward normal is ∂S/∂u × ∂S/∂v), \
              degree {u,v}, count {u,v}, knots {u,v}, distinct_knots {u,v: [{value, multiplicity}]}, clamped {u,v}, \
              periodic {u,v}, domain {u,v: [start, end]}, control_points[i][j] (i the u index, j the v index; mm), \
-             weights (laid out as control_points; null unless rational), ties ([[i,j]…] groups of points that are one \
+             weights (laid out as control_points; null unless the net is rational), ties ([[i,j]…] groups of points that are one \
              point) and editable {ok, reason?: trimmed|periodic|unclamped}. A face on a plane, an analytic surface, a \
-             blend or a sweep has no control net and is refused, naming its surface; edit?: true reads the net \
+             round or a sweep has no control net and is refused, naming its surface; edit?: true reads the net \
              surface.edit_face moves instead, an analytic face's exact NURBS form (same_sense null)",
         ),
     CommandSpec::new("inspect.control_net_check", "Check Control Net", crate::checked!("inspect.control_net_check", check_net))
@@ -80,7 +81,6 @@ pub static COMMANDS: &[CommandSpec] = &[
 /// `inspect.control_net_check`'s reply from the kernel's findings, each with its stable id.
 fn check_reply(body: String, face: usize, face_name: Option<String>, tolerance: CheckTolerance, check: NetCheck) -> NetCheckReply {
     let tol = tolerance.mm;
-    let rational = check.net.rational;
     let mut findings: Vec<NetFinding> = Vec::new();
     for p in &check.near {
         let [[ai, aj], [bi, bj]] = [p.a, p.b];
@@ -160,7 +160,7 @@ fn check_reply(body: String, face: usize, face_name: Option<String>, tolerance: 
         face_name,
         tolerance,
         net: CheckedNet {
-            surface: if rational { NetSurface::RationalSpline } else { NetSurface::Spline },
+            surface: net_surface(&check.net),
             count: check.net.count.into(),
             degree: check.net.degree.into(),
             trimmed: check.net.trimmed,
@@ -284,9 +284,21 @@ fn read_net(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// The kind of surface `net`'s face is kept as.
+fn net_surface(net: &FaceNet) -> NetSurface {
+    if net.offset {
+        NetSurface::Offset
+    } else if net.rational {
+        NetSurface::RationalSpline
+    } else {
+        NetSurface::Spline
+    }
+}
+
 /// The kernel's net as `model.control_net`'s reply.
 fn net_reply(body: String, face: usize, face_name: Option<String>, frame: NetFrame, net: FaceNet) -> ControlNet {
     let [_, cols] = net.count;
+    let surface = net_surface(&net);
     let [u, v] = net.knots;
     ControlNet {
         version: NET_VERSION,
@@ -294,7 +306,7 @@ fn net_reply(body: String, face: usize, face_name: Option<String>, frame: NetFra
         face,
         face_name,
         frame,
-        surface: if net.rational { NetSurface::RationalSpline } else { NetSurface::Spline },
+        surface,
         trimmed: net.trimmed,
         same_sense: net.same_sense,
         degree: net.degree.into(),
