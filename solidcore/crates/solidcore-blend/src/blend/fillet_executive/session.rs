@@ -152,6 +152,8 @@ thread_local! {
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many chains this thread has held to their size ([`chains_held_to_their_size`]).
     static CHAINS_HELD_TO_SIZE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many edges' sizes this thread has held or refused chains by ([`chains_sized_by_an_edge`]).
+    static CHAINS_SIZED_BY_AN_EDGE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`with_features_kept_in_fills`] is running on this thread.
     static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
@@ -332,6 +334,19 @@ pub fn chains_held_to_their_size() -> u64 {
 /// Count one such chain ([`chains_held_to_their_size`]).
 fn note_chain_held_to_its_size() {
     CHAINS_HELD_TO_SIZE.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// How often this thread has chamfered, or refused, a chain or an edge beside a curved face by the
+/// size of its own edges instead of one offset (#38782), a count that only grows. The nearer such a
+/// size is to the largest that fits, the longer it takes: [`crate::blend::fit_search`] tries few.
+#[must_use]
+pub fn chains_sized_by_an_edge() -> u64 {
+    CHAINS_SIZED_BY_AN_EDGE.with(std::cell::Cell::get)
+}
+
+/// Count one such chain or edge ([`chains_sized_by_an_edge`]).
+fn note_chain_sized_by_an_edge() {
+    CHAINS_SIZED_BY_AN_EDGE.with(|c| c.set(c.get().wrapping_add(1)));
 }
 pub use original_trim::{OriginalSurfaceDeletion, OriginalSurfaceSelection};
 

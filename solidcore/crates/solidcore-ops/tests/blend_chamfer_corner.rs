@@ -3800,6 +3800,97 @@ fn a_chamfer_beside_a_nearly_flat_arc_top_has_its_size_into_a_rounded_end() {
     }
 }
 
+/// SolidCraft #38782: a chamfer too wide for its chain beside an arc top, or round a notch in a rounded
+/// rim, is refused with a size that builds after a few tries. Near the largest that fits a try takes
+/// up to a hundred times as long as the refusal itself, and the search made eleven on each bar.
+/// The tries halve what is left up to the size asked, so the third is 7/8 of it where all build. In
+/// the notch 1/2 is refused, and the next go down from 1 by the square root of 1/2 on the search's
+/// grid of thousandths: 0.707 and 0.499 are refused, and the fourth, 0.352, builds.
+#[test]
+fn a_chamfer_too_wide_beside_an_arc_top_names_a_size_in_a_few_tries() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{largest_that_fits, with_estimated_sizes, FitRefusal, FIT_CANDIDATES};
+    all_fixes();
+    let bar = |lean: f64| arc_topped_bar([11.328, 6.259], 1.229, lean, 2.279);
+    let (radius, high) = (20.001, 18.529);
+    let drum = |center: [f64; 3], radius: f64, high: f64| {
+        let turn = 2.0 * std::f64::consts::PI;
+        let circle = Curve::Arc {
+            center,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + turn,
+        };
+        let up = [0.0, 0.0, 1.0];
+        extrude(&[circle], up, high, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    let post = drum([0.0; 3], radius, high);
+    let rim = edge_at(&post, [0.0, radius, high]);
+    blend(&post, Blend::Round, &[rim], &[1.013], &[], Corners::Filled).unwrap();
+    let tool = drum([0.0, radius, 0.3 * high], 0.4 * radius, 2.0 * high);
+    let notched = boolean(post, tool, solidcore_ops::BooleanOp::Subtract);
+    let notched = notched.unwrap().unwrap();
+    let along = [-30.0, -11.328, 6.259];
+    for (what, part, at, [d1, d2], least, wanted) in [
+        (
+            "bar, leaning end",
+            bar(f64::atan(7.5876 / 80.0)),
+            along,
+            [1.966, 1.966],
+            0.87,
+            3,
+        ),
+        ("bar, square end", bar(0.0), along, [1.966, 1.966], 0.87, 3),
+        (
+            "round notch",
+            notched,
+            [0.0, 0.6 * radius, high],
+            [1.2, 1.564],
+            0.35,
+            4,
+        ),
+    ] {
+        let picked = edge_at(&part, at);
+        let chain = solidcore_ops::tangent_chain(&part, None, &[picked], &[], 0.17).unwrap();
+        let chamfered = |scale: f64| {
+            let after = part.copy()?;
+            if d1 == d2 {
+                let sizes = [scale * d1];
+                let filled = Corners::Filled;
+                blend(&after, Blend::Chamfer, &chain.members, &sizes, &[], filled)?;
+            } else {
+                let second = ChamferSecond::Distance(scale * d2);
+                chamfer_sides_facing(&after, &chain.members, scale * d1, second, [0.0, 0.0, 1.0])?;
+            }
+            Ok(after)
+        };
+        assert!(chamfered(1.0).is_err(), "{what}: built as asked");
+        let tries = std::cell::Cell::new(0);
+        let search = with_estimated_sizes(|| {
+            largest_that_fits(
+                1.0,
+                None,
+                FIT_CANDIDATES,
+                |scale| {
+                    tries.set(tries.get() + 1);
+                    chamfered(scale)
+                },
+                |e: &Error| match e {
+                    Error::TooLarge { .. } => FitRefusal::TooLarge { named: None },
+                    _ => FitRefusal::Failed,
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!((search.tried, tries.get()), (wanted, wanted), "{what}");
+        let (scale, built) = search.found.unwrap();
+        assert!(scale >= least && scale < 1.0, "{what}: {scale} named");
+        assert!(built.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+    }
+}
+
 /// SolidCraft #38782: a bar whose side is an arc ([`arc_sided_bar`]), its end cut off at `lean` (below
 /// 0: sharp where it meets that side) with a round of `round` along its top edge, and the straight
 /// top edge beside the arc chamfered `d1` on the top and `d2` on the side, on round the end. No

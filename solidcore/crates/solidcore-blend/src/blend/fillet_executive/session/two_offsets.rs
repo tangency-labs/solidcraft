@@ -2617,7 +2617,9 @@ impl FilletSession<'_> {
                 narrow,
             } in steady
             {
-                if !other_size {
+                if other_size {
+                    super::note_chain_sized_by_an_edge();
+                } else {
                     if one_offset {
                         if let Some([width, asked]) = narrow.filter(|[w, a]| *w < NARROW_RIM * a) {
                             super::note_narrow_rim_chamfer(width, asked);
@@ -2857,6 +2859,9 @@ impl FilletSession<'_> {
                     planned.push((first, made));
                 }
                 let made = planned.iter().find(|&&(of, _)| of == first);
+                if made.is_some_and(|(_, made)| !matches!(made, Plan::OneOffset { .. })) {
+                    super::note_chain_sized_by_an_edge();
+                }
                 match made.map(|&(_, made)| made) {
                     Some(Plan::TooFar { index, fits }) => {
                         let id = value(OP_ALONG, edges, index)?;

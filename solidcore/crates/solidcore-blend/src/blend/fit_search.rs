@@ -8,12 +8,23 @@
 
 use std::collections::BTreeSet;
 
+use crate::blend::fillet_executive::session::chains_sized_by_an_edge;
 use crate::math::det;
 
 /// The most candidates [`largest_that_fits`] builds by default: enough to bisect the grid of up
 /// to 10,000 sizes (14), with room for the estimates and the exploration below a failed first
 /// midpoint.
 pub const FIT_CANDIDATES: usize = 22;
+
+/// (not upstream, solidcraft#38782) The most candidates [`largest_that_fits`] builds, a size built
+/// among them, where one was a chamfer beside a curved face made by the size of its own edges
+/// ([`chains_sized_by_an_edge`]). The last hundredth below the largest that fits, and the sizes just
+/// past it, take up to sixty times as long there as the first candidate, so the search ends well
+/// before it and names a rougher size.
+pub const HELD_CANDIDATES: usize = 3;
+
+/// The most it then builds where none of them does: those further down are the cheap ones.
+pub const HELD_CANDIDATES_REFUSED: usize = 6;
 
 /// How a candidate of [`largest_that_fits`] failed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,7 +113,9 @@ pub fn candidate_under(bound: f64, size: f64, past: f64) -> Option<f64> {
 /// Building is not monotone in the size: a narrow band of sizes can build between sizes that fail,
 /// so a search that found nothing has not shown that nothing smaller builds.
 ///
-/// The budget is `budget` candidates and nothing else. It reads no clock: a time limit would
+/// The budget is `budget` candidates, or fewer for a chamfer made by the size of its own edges
+/// ([`HELD_CANDIDATES`]: the size found is then one that builds, not the largest on the grid), and
+/// nothing else. It reads no clock: a time limit would
 /// make the size depend on how fast the computer is and how busy it is, and a model that keeps
 /// the reduced size would change with it.
 ///
@@ -146,7 +159,16 @@ pub fn largest_that_fits<B, E>(
     let (mut led, mut tried) = (0, 0);
     let mut failed_hint = false;
     let last = u32::try_from(budget.saturating_sub(1)).unwrap_or(u32::MAX);
+    let by_an_edge = chains_sized_by_an_edge();
     while hi - lo > 1 && tried < budget {
+        let few = if best.is_some() {
+            HELD_CANDIDATES
+        } else {
+            HELD_CANDIDATES_REFUSED
+        };
+        if tried >= few && chains_sized_by_an_edge() != by_an_edge {
+            break;
+        }
         let cap =
             2u64.saturating_pow(last.saturating_sub(u32::try_from(tried).unwrap_or(u32::MAX)));
         let guided = if led < 6 && hi - lo <= cap && (best.is_some() || !failed_hint) {
