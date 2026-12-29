@@ -97,7 +97,7 @@ fn check_dimensions(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .find(|c| c.id == solidcraft_doc::ids::ObjectId::numbered(readings.canvas))
         .ok_or_else(|| bad(CHECK, "no such canvas"))?;
-    let sketch = s.doc.sketch(readings.sketch).map_err(|e| bad(CHECK, e.to_string()))?;
+    let sketch = super::sketch_store::read(&s.doc, readings.sketch).map_err(|e| bad(CHECK, e.to_string()))?;
     if s.doc.feature(readings.sketch).is_none_or(|f| f.component != canvas.component)
         || corners_in_sketch(s, canvas, readings.sketch, CHECK)?.is_none()
     {
