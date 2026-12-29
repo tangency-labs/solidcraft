@@ -25,6 +25,26 @@ fn chamfer_error(s: &Session) -> Option<String> {
 }
 
 #[test]
+fn chamfer_between_upright_bars_reports_the_distance_that_fits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 5, "height": 10, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [5, 0, 0], "axis": [0, 0, 1], "radius": 2, "height": 10, "operation": "join"}));
+    let params = |distance: f64| json!({"edges": [[4.6, 1.9595917942265424, 5]], "distance": distance, "angle": "45 deg", "flip": true});
+    let mut fit = 0.0;
+    for distance in [4.8, 4.1, 3.0] {
+        let error = s.execute("solid.chamfer", &params(distance)).unwrap_err().to_string();
+        fit = error
+            .split_once("the largest distance that fits is ")
+            .and_then(|(_, rest)| rest.split_once(" mm"))
+            .and_then(|(n, _)| n.parse().ok())
+            .unwrap_or_else(|| panic!("{distance}: {error}"));
+        // The other face first is limited to less than 0.36 mm. This side reaches past the seam at 0.4 mm.
+        assert!(fit > 0.4 && fit < 0.431, "{error}");
+    }
+    run(&mut s, "solid.chamfer", params(fit));
+}
+
+#[test]
 fn chamfer_and_fillet_explain_how_to_blend_an_open_rim() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ"}));
@@ -4353,6 +4373,125 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
 
+#[test]
+fn a_ball_on_a_plate_distance_angle_chamfer_refusal_names_a_distance_that_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -40, -40], "length": 40, "width": 80, "height": 80, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.sphere", json!({"center": [-3, 0, 0], "radius": 5, "operation": "join", "targets": ["A"]}));
+    let before = volume(&mut s);
+    let msg = s.execute("solid.chamfer", &json!({"edges": [[0, 2.4, 3.2]], "distance": 3, "angle": "45 deg"})).unwrap_err().to_string();
+    let named: f64 = msg
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {msg}"));
+    assert!(named > 0.3 && named < 0.4, "expected tightened fit around 0.346 mm, got {named} ({msg})");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 2.4, 3.2]], "distance": named, "angle": "45 deg"}));
+    assert!(volume(&mut s) > before);
+}
+
+#[test]
+fn a_bar_sunk_in_a_plate_distance_angle_chamfer_refusal_names_a_distance_that_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -40, -20], "length": 40, "width": 80, "height": 40, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-3, 0, -20], "radius": 5, "height": 40, "axis": "Z", "operation": "join", "targets": ["A"]}));
+    let before = volume(&mut s);
+    let msg = s.execute("solid.chamfer", &json!({"edges": [[0, 4, 0]], "distance": 3, "angle": "30 deg", "flip": true})).unwrap_err().to_string();
+    let named: f64 = msg
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {msg}"));
+    assert!(named > 1.7 && named < 1.9, "expected tightened fit around 1.841 mm, got {named} ({msg})");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 4, 0]], "distance": named, "angle": "30 deg", "flip": true}));
+    assert!(volume(&mut s) > before);
+}
+
+#[test]
+fn a_proud_bar_on_a_plate_distance_angle_chamfer_refusal_names_a_distance_that_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-18, -9, 0], "length": 18, "width": 18, "height": 10, "operation": "new", "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [1.4134405027426902, 0, 0], "axis": [0, 0, 1], "radius": 3, "height": 10, "operation": "new", "body_name": "B"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    let params = |distance: f64| json!({"edges": [[0, 2.64616438363275, 5]], "distance": distance, "angle": "30 deg", "flip": true});
+    let before = volume(&mut s);
+    let error = s.execute("solid.chamfer", &params(4.528)).unwrap_err();
+    assert!(error.to_string().contains("the largest distance that fits is "), "{error}");
+    let Some(solidcraft_kernel::BlendFit::Distance(named)) = error.largest_fit() else { panic!("{error}") };
+    assert!((3.9..4.05).contains(&named), "{error}");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    for distance in [3.9, named] {
+        run(&mut s, "solid.chamfer", params(distance));
+        assert!(volume(&mut s) > before);
+        assert!(s.model.state().body("A").unwrap().body.is_manifold_solid().unwrap());
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn a_lens_chamfer_with_both_feet_on_the_faces_names_the_distance_it_can_build() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 1.3655813414428233, "height": 10, "operation": "new", "body_name": "A"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [3.4398397322423397, 0, 0], "axis": [0, 0, 1], "radius": 2.513131836244762, "height": 10, "operation": "intersect", "targets": ["A"]}),
+    );
+    let params = |distance: f64| json!({"edges": [[1.0729392547092702, 0.8447566251889929, 5]], "distance": distance, "angle": "15 deg"});
+    // The plane cut still works past the limit of the two offsets.
+    check_chamfer_cut_fit(&mut s, params, 0.6067422721066076, 1.2, 2.0);
+}
+
+#[test]
+fn a_cut_cylinder_chamfer_names_a_distance_that_builds_on_the_first_try() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 9.374411356637797, "height": 10, "operation": "new", "body_name": "A"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [19.26731453076392, 0, 0], "axis": [0, 0, 1], "radius": 12.5, "height": 10, "operation": "new", "body_name": "B"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"}));
+    let params = |distance: f64| json!({"edges": [[7.85939828374303, 5.109740394673375, 5]], "distance": distance, "angle": "20 deg", "flip": true});
+    check_chamfer_cut_fit(&mut s, params, 5.578, 10.0, 15.0);
+}
+
+fn check_chamfer_cut_fit(s: &mut Session, params: impl Fn(f64) -> serde_json::Value, original: f64, larger: f64, oversized: f64) {
+    let before = volume(s);
+    let error = s.execute("solid.chamfer", &params(oversized)).unwrap_err();
+    let msg = error.to_string();
+    assert!(msg.contains("SolidCraft can't build a chamfer of this size here"), "{msg}");
+    assert!(!msg.contains("larger than the faces") && !msg.contains("contact line leaves"), "{msg}");
+    assert!(msg.contains("the largest distance it can build is "), "{msg}");
+    let Some(solidcraft_kernel::BlendFit::Distance(named)) = error.largest_fit() else { panic!("{msg}") };
+    assert!((larger..oversized).contains(&named), "{msg}");
+    assert!((volume(s) - before).abs() < 1e-9);
+    // A refusal must include distances reachable by the cut alone. Verify the
+    // lower bound and the printed distance on the same unmodified part.
+    for distance in [original, larger, named] {
+        let reply = run(s, "solid.chamfer", params(distance));
+        assert!(reply["warning"].is_null(), "{reply}");
+        assert_eq!(chamfer_error(s), None);
+        assert!(s.model.state().body("A").unwrap().body.is_manifold_solid().unwrap());
+        assert!(volume(s) < before);
+        run(s, "edit.undo", json!({}));
+    }
+}
+
 /// #41078's trough: a floor 6 long (y from 2 to 8) of a wall at x = −4 from z = 1 down to a flat at
 /// z = −2.5√3, 1.5 wide, and an arc of radius 5 about the y axis from there round the bottom to
 /// 10°; and a sheet across it sloping 1 in 3, z = −1 at y = 2 to z = −3 at y = 8, from 0.2 short
@@ -4378,6 +4517,16 @@ fn trough_faces() -> [f64; 4] {
     let l = 40.0_f64.sqrt();
     let arc = 20.0 * PI + 15.0 * (0.2_f64.det_asin() + 24.0_f64.sqrt() - 3.0 * 0.6_f64.det_asin() - 4.0);
     [9.0, arc, l * (24.0_f64.sqrt() + 10.8) / 2.0, 15.0 * 3.0_f64.sqrt() - 12.0]
+}
+
+/// [`trough_faces`] with the sheet grown to the arc too, as Surface Trim grows it: its far edge,
+/// 0.6 short of the arc, comes to x = √(25 − z²) with z from −1 to −3 along L, so the sheet is
+/// L/2 ∫₁³ (4 + √(25 − z²)) dz = 4L + (L/2)(6 − √24/2 + 12.5 (asin(3/5) − asin(1/5))).
+fn sewn_trough_faces() -> [f64; 4] {
+    let l = 40.0_f64.sqrt();
+    let [flat, arc, _, wall] = trough_faces();
+    let sheet = 4.0 * l + l / 2.0 * (6.0 - 24.0_f64.sqrt() / 2.0 + 12.5 * (0.6_f64.det_asin() - 0.2_f64.det_asin()));
+    [flat, arc, sheet, wall]
 }
 
 /// The areas of `body`'s faces, smallest first.
@@ -4432,7 +4581,8 @@ fn a_surface_chamfer_whose_open_end_runs_onto_the_floor_builds_with_the_seam_s_e
 /// with `stitch` and `extend`), by 1.4. Since #38021 its open end, whose contact line on the wall
 /// runs onto the flat, read as crashing into the flat, nothing trimmed the flat there, and the
 /// trim took the wall, the flat and the arc: two faces were left. It is refused as larger than its
-/// faces, as before, and the sheet keeps its four faces ([`trough_faces`]).
+/// faces, as before, and the sheet keeps its four faces, grown to the wall and to the arc
+/// ([`sewn_trough_faces`]).
 #[test]
 fn a_chamfer_on_a_sewn_sheet_whose_open_end_runs_onto_the_floor_keeps_the_faces() {
     let mut s = Session::default();
@@ -4443,7 +4593,7 @@ fn a_chamfer_on_a_sewn_sheet_whose_open_end_runs_onto_the_floor_keeps_the_faces(
     let refused = s.execute("solid.chamfer", &json!({"edges": [[-4, 5, -2]], "distance": 1.4, "body": "Sheet"})).unwrap_err().to_string();
     assert!(refused.contains("the largest distance that fits is"), "{refused}");
     let got = face_areas(&mut s, "Sheet");
-    let mut want = trough_faces();
+    let mut want = sewn_trough_faces();
     want.sort_by(f64::total_cmp);
     assert_eq!(got.len(), 4, "{got:?}");
     assert!(got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6), "{got:?}, want {want:?}");
@@ -4454,7 +4604,7 @@ fn a_chamfer_on_a_sewn_sheet_whose_open_end_runs_onto_the_floor_keeps_the_faces(
 /// built the chamfer and kept two faces, the sheet less the chamfer's strip, L (√24 + 10.8)/2 −
 /// 1.4 L, and the chamfer, 1.4√2 wide along the seam's length L = √40. Opened now, it is shown as
 /// saved, the rebuild says the sheet came out differently and keeps it, and Undo shows the chamfer
-/// refused and the sheet's four faces.
+/// refused and the sheet's four faces, grown to the arc too ([`sewn_trough_faces`]).
 #[test]
 fn a_sheet_chamfer_past_its_open_end_saved_by_0_73_0_is_said_and_refused_when_rebuilt() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/trough-sheet-chamfer-past-its-open-end-0.73.0.sc");
@@ -4474,10 +4624,125 @@ fn a_sheet_chamfer_past_its_open_end_saved_by_0_73_0_is_said_and_refused_when_re
     run(&mut opened, "edit.undo", json!({}));
     assert!(feature_error(&opened, "Chamfer1").is_some(), "{:?}", opened.model.results);
     let rebuilt = face_areas(&mut opened, "Sheet");
-    let mut want = trough_faces();
+    let mut want = sewn_trough_faces();
     want.sort_by(f64::total_cmp);
     assert_eq!(rebuilt.len(), 4, "{rebuilt:?}");
     assert!(rebuilt.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6), "{rebuilt:?}, want {want:?}");
+}
+
+/// A rod revolved about `axis` (in the XZ plane), `size[0]` wide at its foot and `size[1]` high, its
+/// wall widening by `wall` per mm and its sketch plane turned by `tilt` off square to the axis, the
+/// rim at its top blended by 1 mm with `command`: its volume, or the refusal.
+fn blended_rod(size: [f64; 2], wall: f64, axis: [f64; 2], tilt: f64, command: &str) -> Result<f64, String> {
+    let ([foot, height], [a, c]) = (size, axis);
+    let top = foot + height * wall;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [a * tilt, -1, c * tilt], "y_dir": [a, 0, c]}}));
+    run(&mut s, "sketch.line", json!({"points": [[foot, 0], [top, height], [0, height], [0, 0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [a, 0, c]}, "name": "Rod"}));
+    let mut params = json!({"edges": [[a * height, top, c * height]]});
+    params[if command == "solid.fillet" { "radius" } else { "distance" }] = json!(1);
+    s.execute(command, &params).map_err(|e| e.to_string())?;
+    Ok(volume(&mut s))
+}
+
+/// The volume of that rod, square to its axis, in closed form: the cone's frustum less the rim's
+/// section turned round the axis (2 pi times its first moment). With the wall leaning out by `lean`,
+/// a chamfer takes the triangle of the rim and the two points 1 mm from it; a round the figure of the
+/// rim, its two feet and its centre, less the ball's sector between the feet.
+fn blended_rod_volume(size: [f64; 2], wall: f64, command: &str) -> f64 {
+    let [foot, height] = size;
+    let top = foot + height * wall;
+    let lean = wall.det_atan();
+    let (sin, cos) = (lean.det_sin(), lean.det_cos());
+    let (section, sector) = if command == "solid.fillet" {
+        let centre = [top - (1.0 + sin) / cos, -1.0];
+        let turn = PI / 2.0 + lean;
+        let half = turn / 2.0;
+        // the sector's area, and how far out from the axis its centroid lies
+        let out = centre[0] + (PI / 2.0 - half).det_cos() * 4.0 * half.det_sin() / (3.0 * turn);
+        (vec![[top, 0.0], [centre[0], 0.0], centre, [centre[0] + cos, centre[1] - sin]], turn / 2.0 * out)
+    } else {
+        (vec![[top, 0.0], [top - 1.0, 0.0], [top - sin, -cos]], 0.0)
+    };
+    let moment: f64 = (0..section.len())
+        .map(|i| (section[i], section[(i + 1) % section.len()]))
+        .map(|([x0, y0], [x1, y1])| (x0 + x1) * (x0 * y1 - x1 * y0) / 6.0)
+        .sum();
+    PI * height / 3.0 * (foot * foot + foot * top + top * top) - 2.0 * PI * (moment.abs() - sector)
+}
+
+/// #39425: a revolved rod whose wall leans by about 1e-9, a sketch's rounding, is a cone with its
+/// apex 2.5e10 mm away. The blend of its rim judged from there whether the end is square to the
+/// wall, and rounding decided it: of nine such rods five were built. All are, upright, slanted and
+/// 2 m long, to the closed form's volume; and so are real cones, of 1e-6 to 20 degrees.
+#[test]
+fn a_revolved_rods_rim_is_blended_whatever_its_wall_leans_by() {
+    const UP: [f64; 2] = [0.0, 1.0];
+    const SLANTED: [f64; 2] = [0.6, 0.8];
+    let rod = [25.0, 90.0];
+    let mut cases: Vec<([f64; 2], f64, [f64; 2], f64)> = Vec::new();
+    for wall in [1.1e-9, 1.2e-9, 1.3e-9, 1.4e-9, 1.5e-9, 1.6e-9, -1.2e-9, -1.4e-9, 5e-9] {
+        cases.push((rod, wall, UP, 0.0));
+    }
+    // the report's: the sketch plane off square to the slanted axis, so that wall and end lean
+    for tilt in [0.0, -1e-9, -3e-9, 3e-9, -4e-9, -1e-8, 3e-8] {
+        cases.push((rod, 0.0, SLANTED, tilt));
+    }
+    for wall in [1e-6, 1e-4, 1.0_f64.to_radians().det_tan(), -5.0_f64.to_radians().det_tan(), 20.0_f64.to_radians().det_tan()] {
+        cases.push((rod, wall, UP, 0.0));
+    }
+    for wall in [1e-10, 2e-9, 1e-5] {
+        for axis in [UP, SLANTED] {
+            cases.push(([5.0, 2000.0], wall, axis, 0.0));
+        }
+    }
+    let mut wrong = Vec::new();
+    for (size, wall, axis, tilt) in cases {
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let want = blended_rod_volume(size, wall, command);
+            // the wall's part of the volume at a tilt, and the revolve's own reading of a cylinder
+            // where the wall moves by less than 1e-9 of the rod's size
+            let [foot, height] = size;
+            let within = PI * foot * height * (1.1 * height * tilt.abs() + 2e-9 * (1.0 + height)) + 1e-6;
+            match blended_rod(size, wall, axis, tilt, command) {
+                Ok(v) if (v - want).abs() <= within => {}
+                got => wrong.push(format!("{command}, {size:?}, wall {wall:e}, axis {axis:?}, tilt {tilt:e}: {got:?} for {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #39425: `rod-hair-lean-conic-round-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI with
+/// "Certify geometry" on: a rod 25 in radius and 90 high whose wall leans by 4.2e-9 and whose end lies
+/// 3e-9 off square, its rim rounded 1. 0.72.0 built and saved the round as the conic of a slanted end;
+/// this build makes the circle's. The saved conic is still one of its faces: the design opens, its
+/// round is proved again, and the rebuild has the same volume.
+#[test]
+fn a_rods_round_saved_by_0_72_0_as_a_conic_opens_the_same() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rod-hair-lean-conic-round-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(s.doc.certify_geometry);
+    let body = |s: &Session| s.model.state().bodies[0].body.clone();
+    // the kernel's own form of the body: every face's definition read and proved
+    assert!(body(&s).is_manifold_solid().unwrap());
+    let want = blended_rod_volume([25.0, 90.0], 4.2e-9, "solid.fillet");
+    // (the end off square takes less than 2e-4 mm³)
+    let saved = volume(&mut s);
+    assert!((saved - want).abs() < 1e-3, "{saved} for {want}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+    // where the rebuild came out differently, Undo shows it
+    if said.contains("came out differently") {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(feature_error(&s, "Fillet1"), None);
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - want).abs() < 1e-3, "{rebuilt} for {want}");
+    assert!(body(&s).is_manifold_solid().unwrap());
 }
 
 /// #41804: a chamfer on the edge between a cylinder and a leaning flat, the cylinder's seam on the edge.

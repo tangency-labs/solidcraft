@@ -118,7 +118,7 @@ pub(super) fn apply_orientation(app: &mut SolveApp, view: u64, named: NamedView,
     match app.run("drawing.view.edit", json!({"view": encode(view), "set": {"view": ViewDirection::rotated(named, degrees)}})) {
         Ok(_) => true,
         Err(error) => {
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.view.edit", &error);
             false
         }
     }
@@ -487,7 +487,7 @@ pub(crate) fn on_sheet(
                     }
                 }
                 Ok(_) => {}
-                Err(error) => app.set_status(error, true),
+                Err(error) => super::say_refused(app, command, &error),
             }
             painter.ctx().request_repaint();
         }

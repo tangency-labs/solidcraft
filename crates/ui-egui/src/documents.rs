@@ -2541,16 +2541,107 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
     false
 }
 
+fn is_true(params: Option<&Value>, key: &str) -> bool {
+    params.and_then(|p| p.get(key)).and_then(Value::as_bool) == Some(true)
+}
+
+/// The command `id` with `params` when it drops the unsaved changes of the design it runs on.
+fn drops_changes(id: &str, params: Option<&Value>) -> Option<&'static str> {
+    let id = solidcraft_engine::find_command(id)?.id;
+    let drops = match id {
+        "file.revert_saved" | "doc.recover" => true,
+        "file.new" => !is_true(params, "new_tab"),
+        "document.close" => is_true(params, "discard") && params.and_then(|p| p.get("document_id")).is_none_or(Value::is_null),
+        _ => false,
+    };
+    drops.then_some(id)
+}
+
+/// [`drops_changes`] for a command started as a button does (`ui.start`, a result of the command
+/// search): one with no dialog runs, but New Design opens a tab of its own.
+fn start_drops_changes(id: &str) -> Option<&'static str> {
+    drops_changes(id, None).filter(|id| *id != "file.new")
+}
+
+/// The command a `ui.intent` runs from the command search that drops the unsaved changes of the
+/// design in front. A typed line runs with its parameters; one that can't be read yet (`unread`)
+/// counts with its worst.
+fn intent_drops_changes(app: &SolveApp, p: &Value) -> Option<&'static str> {
+    app.intent_commands(p).iter().find_map(|step| {
+        let id = step.get("command")?.as_str()?;
+        match step.get("unread").and_then(Value::as_bool) {
+            Some(true) => drops_changes(id, Some(&json!({"discard": true}))),
+            Some(false) => drops_changes(id, step.get("params")),
+            None => start_drops_changes(id),
+        }
+    })
+}
+
+/// Why `req`, which names no design, is not run: it would drop the unsaved changes of the design
+/// in front, and with several designs open its sender may mean another one. The person can turn to
+/// another tab at any time, so being in front does not say which design is meant. An Assistant turn
+/// with a tab of its own runs there, not here. With one design open there is no other one to mean.
+fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<String> {
+    if app.docs.slots.len() < 2 || !shown_unsaved(app) || (req.chat_turn.is_some() && !app.preferences.agent_shared_session) {
+        return None;
+    }
+    let p = &req.params;
+    let of =
+        |step: &Value| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(|id| drops_changes(id, step.get("params")));
+    // As `document.list` names it.
+    let front = format!("`{}` ({})", tab_name(app, &app.session), app.session.document_id);
+    let command = match req.method.as_str() {
+        "engine.execute" | "command" => of(p)?,
+        "ui.start" => start_drops_changes(p["command"].as_str()?)?,
+        "document.close" => drops_changes("document.close", Some(p))?,
+        // Its design takes the place of the one in front.
+        "document.import" => "document.import",
+        "ui.intent" => intent_drops_changes(app, p)?,
+        // [`control`] reads an `index` that is no whole number as the tab in front.
+        "ui.documents" if p["action"] == "close" && is_true(Some(p), "force") && p["index"].as_u64().is_none() => {
+            return Some(format!(
+                "{} the design in front, {front}, has unsaved changes and several designs are open; pass `index`, a whole number, to say which \
+                 one to close",
+                solidcraft_control::NOT_RUN
+            ));
+        }
+        // With `discard` too: a script has no dry run, and a batch with such a step runs on the
+        // design itself, which only its sender puts back.
+        "engine.batch" | "engine.script" => {
+            let steps = p.as_array().or_else(|| p.get("commands").and_then(Value::as_array))?;
+            // Refused with an answer of its own: the client sends the steps one by one.
+            if req.method == "engine.batch" && crate::control::batch_refusal(steps).is_some() {
+                return None;
+            }
+            steps.iter().find_map(of)?
+        }
+        _ => return None,
+    };
+    // A tool started, or a line run in the command search, takes no `new_tab` from the request.
+    let instead = if command == "file.new" && !req.method.starts_with("ui.") {
+        ", or pass `new_tab: true` to start the new design in a tab of its own"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{} `{command}` would drop the unsaved changes of the design in front, {front}, and several designs are open; name the design it is \
+         for in `document` (document.list names the open designs){instead}",
+        solidcraft_control::NOT_RUN
+    ))
+}
+
 /// Resolve optional `document` selector (`document_id`, `tab_id`, file path, or title) on `req`
 /// within the caller's path scope, without switching the active tab.
 pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlRequest) -> Result<RequestTab, String> {
     // The id kept for a request that waited is only ever an id, not another design's title.
     let kept = req.design.as_ref().map(|id| Value::String(id.clone()));
     let Some(selector) = req.params.get("document").filter(|v| !v.is_null()).or(kept.as_ref()) else {
-        return Ok(RequestTab::Active);
+        return unnamed_loss(app, req).map_or(Ok(RequestTab::Active), Err);
     };
     if let Some(cmd) = is_global_control_command(req)
-        && matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "file.new" | "view.next_tab" | "view.previous_tab")
+        && (matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "view.next_tab" | "view.previous_tab")
+            // A new design in a tab of its own replaces none.
+            || (cmd == "file.new" && is_true(req.params.get("params"), "new_tab")))
     {
         return Ok(RequestTab::Active);
     }
@@ -2733,14 +2824,15 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
 
 /// [`reuse_path`], setting `read_only` on the reused session before switching to it when
 /// `read_only` is true so `switch` does not trigger unasked background link updates (#30071).
-/// A file read-only on disk sets it too, as `doc.open` does for a file it reads (#35308).
+/// A file read-only on disk sets it too, as `doc.open` does for a file it reads (#35308), and a
+/// design read-only only for that reason is writable again once its file is (#42728).
 pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bool) -> Result<bool, String> {
     solidcraft_engine::io::vfs::check(path).map_err(|e| e.to_string())?;
     // Imports create unsaved designs, rather than owning their source file.
     if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) {
         return Ok(false);
     }
-    let read_only = read_only || solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path));
+    let on_disk = solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path));
     let matches = |s: &Session| s.path.as_deref().is_some_and(|p| same_path(p, path));
     let index = if matches(&app.session) {
         Some(app.docs.active)
@@ -2767,9 +2859,7 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
         let Some(tab_id) = target_tab else {
             return Ok(false);
         };
-        if read_only {
-            set_tab_read_only(app, index);
-        }
+        set_tab_read_only(app, index, read_only, on_disk);
         if let Some(turn) = tool_turn.as_ref() {
             crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
         } else {
@@ -2780,18 +2870,30 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
     if app.file_picker_busy() {
         return Err("finish choosing a file before switching designs".into());
     }
-    if read_only {
-        set_tab_read_only(app, index);
-    }
+    let writable_again = set_tab_read_only(app, index, read_only, on_disk);
     switch(app, index);
+    if writable_again {
+        crate::open_elsewhere::say_writable_again(app);
+    }
     Ok(true)
 }
 
-fn set_tab_read_only(app: &mut SolveApp, index: usize) {
-    if index == app.docs.active || app.docs.slots.is_empty() {
-        app.session.read_only = true;
+/// Set the tab at `index` read-only when the open `asked` for it or its file is read-only `on_disk`.
+/// Otherwise look at the file of a tab that is read-only only for that again; whether the tab just
+/// became writable.
+fn set_tab_read_only(app: &mut SolveApp, index: usize, asked: bool, on_disk: bool) -> bool {
+    let session = if index == app.docs.active || app.docs.slots.is_empty() {
+        &mut app.session
     } else if let Some(slot) = app.docs.slots.get_mut(index).and_then(Option::as_mut) {
-        slot.session.read_only = true;
+        &mut slot.session
+    } else {
+        return false;
+    };
+    if asked || on_disk {
+        session.set_read_only(asked);
+        false
+    } else {
+        session.recheck_read_only()
     }
 }
 
@@ -3029,9 +3131,9 @@ pub fn adopt_in_new_tab(app: &mut SolveApp, session: Session) -> bool {
 }
 
 /// Both the window command and a queued open answer from the tab they found, which can
-/// be behind the one shown. Keep the path each caller used for its reply. `asked`: the open asked
-/// for read-only itself, so the disk is not given as the reason.
-pub(crate) fn reused_open_reply(s: &Session, path: &str, asked: bool) -> Result<Value, String> {
+/// be behind the one shown. Keep the path each caller used for its reply. The disk is given as the
+/// reason only when it is: not for a design that an open asked to be read-only.
+pub(crate) fn reused_open_reply(s: &Session, path: &str) -> Result<Value, String> {
     use solidcraft_engine::schema::file::ReusedDesign;
     serde_json::to_value(ReusedDesign {
         path: path.to_owned(),
@@ -3042,7 +3144,7 @@ pub(crate) fn reused_open_reply(s: &Session, path: &str, asked: bool) -> Result<
         reloaded: false,
         dirty: s.is_dirty(),
         read_only: s.read_only,
-        read_only_on_disk: !asked && s.read_only && solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path)),
+        read_only_on_disk: s.read_only_on_disk && solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path)),
     })
     .map_err(|e| format!("doc.open: {e}"))
 }
@@ -3064,7 +3166,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         && reuse_path_read_only(app, path, request_read_only)?
     {
         let s = session_at(app, path).unwrap_or(&app.session);
-        return reused_open_reply(s, path, request_read_only);
+        return reused_open_reply(s, path);
     }
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
@@ -4480,6 +4582,7 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Value {
         Some("cancel") => answer_disk(app, DiskAnswer::Cancel),
         _ => {}
     }
+    crate::open_elsewhere::recheck_shown(app);
     let tabs: Vec<Value> = tabs_info(app)
         .into_iter()
         .zip(tab_drawings(app))
@@ -5193,10 +5296,11 @@ fn revert_now(app: &mut SolveApp) {
         return;
     }
     if !solidcraft_engine::io::vfs::is_file(&path) {
-        app.set_localized_status(format!("{path}: the file is not there to revert to"), true);
+        app.set_localized_status(tr!(app, "file.revert_missing", path = &path), true);
         return;
     }
-    let read_only = app.session.read_only;
+    // Read again: a file read-only on disk is seen as it is now, and the design keeps the reason.
+    let read_only = app.session.read_only && !app.session.read_only_on_disk;
     let active = app.docs.active;
     close(app, active, true);
     if read_only {
@@ -9158,7 +9262,7 @@ mod tests {
         for params in [json!({}), json!({"name": "Plain"}), json!({"new_tab": false}), json!({"new_tab": null, "name": "Plain"})] {
             let reply = a.run("file.new", params.clone()).unwrap();
             assert_eq!(a.docs.count(), 2, "{params}");
-            assert!(reply.get("document_id").is_none(), "no id without a new tab: {reply}");
+            assert_eq!(reply["document_id"], json!(a.session.document_id), "{params}: {reply}");
         }
     }
 
@@ -10246,7 +10350,7 @@ mod tests {
         h.app.session.path = Some(path.clone());
         revert(&mut h.app);
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(said, format!("{path}: the file is not there to revert to"));
+        assert_eq!(said, format!("{path}: Zurücksetzen ist nicht möglich, die Datei existiert nicht mehr"));
         assert!(!said.contains(&stitch), "{said}");
     }
 

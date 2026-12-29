@@ -1254,7 +1254,7 @@ fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         // A picture sent ahead of the build has no session either; only a build with nothing failed.
         if session.is_none() && img.is_none() && key.starts_with("sample:") && app.home.wanted.is_some_and(|w| key == format!("sample:{w}")) {
             app.home.wanted = None;
-            app.set_status(format!("the sample could not be built ({key})"), true);
+            app.set_localized_status(tr!(app, "home.sample_failed", key = &key), true);
         }
         // A failed sample build keeps its shipped preview, so never overwrite a sample that
         // already has a picture with an empty result. A recent with no picture, though, must
@@ -1316,7 +1316,7 @@ pub fn open_recent(app: &mut SolveApp, path: &str) {
             restore(path);
             return;
         }
-        app.set_localized_status(format!("{} is no longer there", crate::display_user_path(path)), true);
+        app.set_localized_status(tr!(app, "home.recent_gone", path = &crate::display_user_path(path)), true);
         return;
     }
     app.open_chosen_file(path);
@@ -3890,7 +3890,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("{sentence}-gone-{}.sc", std::process::id())).to_string_lossy().into_owned();
         super::open_recent(&mut app, &path);
         let status = app.status.clone().map(|s| s.0).unwrap_or_default();
-        assert_eq!(status, format!("{} is no longer there", crate::display_user_path(&path)));
+        assert_eq!(status, format!("{} ist nicht mehr vorhanden", crate::display_user_path(&path)));
         assert!(!status.contains(&stitch), "{status}");
     }
 }

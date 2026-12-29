@@ -2,6 +2,9 @@
   "en": {
     "diagnostic.shell_thin_beside_round": "the wall beside the round at {point} runs out thin toward the opening; direction Inside keeps it whole"
   },
+  "de": {
+    "diagnostic.shell_thin_beside_round": "Die Wand neben der Verrundung bei {point} läuft zur Öffnung hin dünn aus; mit der Richtung „Innen“ bleibt sie vollständig"
+  },
   "ar": {
     "diagnostic.shell_thin_beside_round": "يترقق الجدار المجاور للتقويس عند {point} حتى ينتهي باتجاه الفتحة؛ والاتجاه «داخل» يبقيه كاملًا"
   },
