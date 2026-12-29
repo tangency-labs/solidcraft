@@ -1578,7 +1578,7 @@ fn add_zone(
                 frame.at(at_end(0, true), line + depth),
             ];
             let region = Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() };
-            out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]] });
+            out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]], slot: None });
         }
         // A bend relief where the panel runs on past an end: a slot past the end, from inside
         // the panel's tangent line out through the band, and on beside the zone and the other
@@ -1610,6 +1610,9 @@ fn add_zone(
                 continue;
             }
             let (s0, s1) = if out_dir < 0.0 { (u - w, u) } else { (u, u + w) };
+            let (from, to) = if out_dir < 0.0 { (lo, s0) } else { (s1, hi) };
+            let run_on = [frame.at(from, line), frame.at(to, line), frame.at(to, line + depth), frame.at(from, line + depth)];
+            let slot = Some(Region2 { outer: Loop2::polygon(&run_on).ccw(), holes: Vec::new() });
             // The other panel's anchor lies its setback back across the zone from its tangent line.
             let past = beyond + depth.signum() * (across - setback + w);
             let l1 = if depth > 0.0 { (line + depth).max(past) } else { (line + depth).min(past) };
@@ -1645,17 +1648,23 @@ fn add_zone(
                 let beside = side.iter().rev().map(|&(x, v, _)| frame.at(x + out_dir * w, v));
                 let strip: Vec<Vec2> = side.iter().map(|&(x, v, under)| frame.at(x - out_dir * under, v)).chain(beside).collect();
                 let ends = [frame.at(s0, l0), frame.at(s1, l0)];
-                out.trims.push(Trim { panel, joint: j, region: Region2 { outer: Loop2::polygon(&strip).ccw(), holes: Vec::new() }, line: ends });
+                out.trims.push(Trim {
+                    panel,
+                    joint: j,
+                    region: Region2 { outer: Loop2::polygon(&strip).ccw(), holes: Vec::new() },
+                    line: ends,
+                    slot: slot.clone(),
+                });
                 if round {
                     let outer = obround(frame, (s0, s1), (l0, line + depth), depth.signum()).ccw();
-                    out.trims.push(Trim { panel, joint: j, region: Region2 { outer, holes: Vec::new() }, line: ends });
+                    out.trims.push(Trim { panel, joint: j, region: Region2 { outer, holes: Vec::new() }, line: ends, slot });
                 }
                 continue;
             }
             let corners = [frame.at(s0, l0), frame.at(s1, l0), frame.at(s1, l1), frame.at(s0, l1)];
             let outer = if round { obround(frame, (s0, s1), (l0, l1), depth.signum()) } else { Loop2::polygon(&corners) };
             let region = Region2 { outer: outer.ccw(), holes: Vec::new() };
-            out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]] });
+            out.trims.push(Trim { panel, joint: j, region, line: [corners[0], corners[1]], slot });
         }
     }
     Ok(())
