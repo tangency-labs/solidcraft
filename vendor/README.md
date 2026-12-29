@@ -259,6 +259,13 @@ SolidCraft changes:
   message is reported as `PixelDelta`: 40 px per `WHEEL_DELTA` (120), times the window scale
   factor, which is egui's default line speed, so a pinch keeps its speed. Mouse wheels stay
   `LineDelta`. The registration is undone when the event loop drops.
+- `src/platform_impl/linux/x11/touchpad.rs` (new), `event_processor.rs`, `mod.rs`,
+  `src/platform/x11.rs` (`set_touchpad_scrolls`): the same switch for X11 (#14498), off by default.
+  XInput2 counts a touchpad's two-finger scroll in wheel notches like a wheel's, so winit reported
+  both as lines. On, the scroll of a device whose XInput type is `TOUCHPAD` (Xorg), and finger steps
+  of Xwayland's pointer devices (steps that are no 120th of a notch, until the zero step of the
+  lift), are reported as `PixelDelta`, 40 px per notch times the window scale factor. Mouse wheels
+  stay `LineDelta`. Tests: `touchpad.rs`.
 - `src/platform_impl/windows/keyboard_layout.rs`, `window_state.rs`, `event_loop.rs`
   (`get_agnostic_mods_async`, `effective_modifiers`): while unfocused or gaining focus, read
   modifier keys with `GetAsyncKeyState` (keeping AltGr filtering) and hold any pre-focus

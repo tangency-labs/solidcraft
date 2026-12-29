@@ -34,7 +34,7 @@ use crate::platform_impl::platform::ActiveEventLoop as PlatformActiveEventLoop;
 use crate::platform_impl::x11::atoms::*;
 use crate::platform_impl::x11::util::cookie::GenericEventCookie;
 use crate::platform_impl::x11::{
-    mkdid, mkwid, util, CookieResultExt, Device, DeviceId, DeviceInfo, Dnd, DndState, ImeReceiver,
+    mkdid, mkwid, touchpad, util, CookieResultExt, Device, DeviceId, DeviceInfo, Dnd, DndState, ImeReceiver,
     ScrollOrientation, UnownedWindow, WindowId,
 };
 
@@ -358,8 +358,9 @@ impl EventProcessor {
         let window_target = Self::window_target(&self.target);
         let mut devices = self.devices.borrow_mut();
         if let Some(info) = DeviceInfo::get(&window_target.xconn, device as _) {
+            let touchpads = touchpad::touchpads(&window_target.xconn);
             for info in info.iter() {
-                devices.insert(DeviceId(info.deviceid as _), Device::new(info));
+                devices.insert(DeviceId(info.deviceid as _), Device::new(info, &touchpads));
             }
         }
     }
@@ -1158,6 +1159,9 @@ impl EventProcessor {
         };
 
         let mut events = Vec::new();
+        // SolidCraft (#14498): the scroll in wheel notches, to tell a touchpad's from a wheel's.
+        let mut lines = Vec::new();
+        let mut scroll = PhysicalPosition::new(0.0, 0.0);
         let mut value = event.valuators.values;
         for i in 0..event.valuators.mask_len * 8 {
             if !xinput2::XIMaskIsSet(mask, i) {
@@ -1171,6 +1175,11 @@ impl EventProcessor {
             {
                 let delta = (x - info.position) / info.increment;
                 info.position = x;
+                lines.push(delta);
+                match info.orientation {
+                    ScrollOrientation::Horizontal => scroll.x -= delta,
+                    ScrollOrientation::Vertical => scroll.y -= delta,
+                }
                 // X11 vertical scroll coordinates are opposite to winit's
                 let delta = match info.orientation {
                     ScrollOrientation::Horizontal => {
@@ -1187,6 +1196,18 @@ impl EventProcessor {
             events.push(Event::WindowEvent { window_id, event });
 
             value = unsafe { value.offset(1) };
+        }
+
+        if !lines.is_empty() && physical_device.scroller.fingers(&lines, event.time as u32) {
+            events.retain(|event| {
+                !matches!(event, Event::WindowEvent { event: WindowEvent::MouseWheel { .. }, .. })
+            });
+            let scale_factor = self.with_window(window, |w| w.scale_factor()).unwrap_or(1.0);
+            let pixels = touchpad::PIXELS_PER_LINE * scale_factor;
+            let delta = PhysicalPosition::new(scroll.x * pixels, scroll.y * pixels);
+            let delta = MouseScrollDelta::PixelDelta(delta);
+            let event = WindowEvent::MouseWheel { device_id, delta, phase: TouchPhase::Moved };
+            events.push(Event::WindowEvent { window_id, event });
         }
 
         for event in events {

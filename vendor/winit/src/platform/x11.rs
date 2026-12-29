@@ -84,6 +84,14 @@ pub fn register_xlib_error_hook(hook: XlibErrorHook) {
     crate::platform_impl::XLIB_ERROR_HOOKS.lock().unwrap().push(hook);
 }
 
+/// SolidCraft (#14498): with `true`, a touchpad's two-finger scroll is reported as
+/// [`MouseScrollDelta::PixelDelta`](crate::event::MouseScrollDelta::PixelDelta), as on Wayland,
+/// and a mouse wheel's stays a `LineDelta`. The phase is always `Moved`: X11 names no start or end.
+/// Call it before the [`EventLoop`] is built.
+pub fn set_touchpad_scrolls(on: bool) {
+    crate::platform_impl::x11::touchpad::set_touchpad_scrolls(on);
+}
+
 /// Additional methods on [`ActiveEventLoop`] that are specific to X11.
 pub trait ActiveEventLoopExtX11 {
     /// True if the [`ActiveEventLoop`] uses X11.

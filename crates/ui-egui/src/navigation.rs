@@ -129,7 +129,7 @@ impl WebWheelGestures {
         self.last_scroll.and_then(|last| std::time::Duration::try_from_secs_f64((IDLE - (now - last)).clamp(0.0, IDLE)).ok())
     }
 
-    /// Windows touchpad (winit sends pixels only for it): every point delta is a swipe, with no wheel-notch guess.
+    /// Windows or X11 touchpad (winit sends pixels only for it): every point delta is a swipe, with no wheel-notch guess.
     pub fn every_point_swipes() -> Self {
         Self { wheel_steps: false, ..Self::default() }
     }

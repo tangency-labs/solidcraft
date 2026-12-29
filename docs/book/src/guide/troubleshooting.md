@@ -222,10 +222,11 @@ has the details.
 ## Trackpad pinch does nothing on Linux
 
 A Wayland compositor reports touchpad gestures only to native Wayland windows. Through
-XWayland there is no gesture protocol, so a pinch never reaches SolidCraft at all (two-finger
-scrolling still works there, because X11 reports it as a wheel). Run SolidCraft on native
-Wayland (see above) and pinch zooms the view at the cursor, as it already did on macOS and
-the browser.
+XWayland there is no gesture protocol, so a pinch never reaches SolidCraft at all. Two-finger
+scrolling does, and pans the view. To zoom with it, choose a key in **Preferences › Navigation ›
+Zoom with two-finger scroll while holding**, or turn **Two-finger scroll pans** off. Or run
+SolidCraft on native Wayland (see above): there pinch zooms the view at the cursor, as on macOS and
+in the browser.
 
 ## SolidCraft closes right away on Windows
 

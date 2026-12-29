@@ -1619,7 +1619,7 @@ mod tests {
             #[cfg(target_os = "windows")]
             window_move: crate::native_frame::WindowMove::default(),
             clear_stored_background: false,
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::every_point_swipes(),
             #[cfg(target_os = "windows")]
             gl_surface_host: None,

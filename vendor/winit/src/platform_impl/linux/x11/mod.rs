@@ -43,6 +43,7 @@ mod event_processor;
 pub mod ffi;
 mod ime;
 mod monitor;
+pub(crate) mod touchpad;
 mod util;
 mod window;
 mod xdisplay;
@@ -975,6 +976,7 @@ fn mkdid(w: xinput::DeviceId) -> crate::event::DeviceId {
 pub struct Device {
     _name: String,
     scroll_axes: Vec<(i32, ScrollAxis)>,
+    scroller: touchpad::Scroller,
     // For master devices, this is the paired device (pointer <-> keyboard).
     // For slave devices, this is the master.
     attachment: c_int,
@@ -994,7 +996,7 @@ enum ScrollOrientation {
 }
 
 impl Device {
-    fn new(info: &ffi::XIDeviceInfo) -> Self {
+    fn new(info: &ffi::XIDeviceInfo, touchpads: &[u16]) -> Self {
         let name = unsafe { CStr::from_ptr(info.name).to_string_lossy() };
         let mut scroll_axes = Vec::new();
 
@@ -1017,8 +1019,10 @@ impl Device {
             }
         }
 
+        let id = u16::try_from(info.deviceid).unwrap_or_default();
+        let scroller = touchpad::Scroller::new(&name, id, touchpads);
         let mut device =
-            Device { _name: name.into_owned(), scroll_axes, attachment: info.attachment };
+            Device { _name: name.into_owned(), scroll_axes, scroller, attachment: info.attachment };
         device.reset_scroll_position(info);
         device
     }

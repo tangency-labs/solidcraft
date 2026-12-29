@@ -173,8 +173,8 @@ struct App {
     clear_stored_background: bool,
     /// A pass since the settings were last written had input that can change one (`write_settings`).
     settings_input: bool,
-    /// Brackets the touchpad's swipes (winit sends pixels only for it, #15353).
-    #[cfg(target_os = "windows")]
+    /// Brackets a touchpad's swipes on Windows and X11 (winit sends pixels only for it, #15353, #14498).
+    #[cfg(not(target_os = "macos"))]
     wheel_gestures: solidcraft_ui_egui::WebWheelGestures,
     /// Hosts the Windows OpenGL surface in a borderless child HWND so its attachment state can be
     /// reconciled after device recovery or surface recreation (#2063).
@@ -439,9 +439,10 @@ impl eframe::App for App {
         solidcraft_ui_egui::window_chrome::release_press_taken_by_os(ctx, raw);
         // A native dialog or lost focus may have kept a release (#16460).
         solidcraft_ui_egui::window_chrome::release_stale_input(ctx, raw);
-        // Windows touchpad: winit sends its two-finger scroll as pixels, which this brackets (#15353).
-        #[cfg(target_os = "windows")]
-        {
+        // Windows and X11 touchpads: winit sends their two-finger scroll as pixels, which this
+        // brackets (#15353, #14498). A Wayland touchpad's scroll comes with its own start and end.
+        #[cfg(not(target_os = "macos"))]
+        if cfg!(target_os = "windows") || window_system_now() == Some("x11") {
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
             if let Some(delay) = self.wheel_gestures.update(raw, now, self.solve.preferences.browser_scroll_wheel) {
                 ctx.request_repaint_after(delay);
@@ -2555,6 +2556,9 @@ pub fn run() -> eframe::Result {
     // this when the event loop is built, so it is set before the runner builds it.
     #[cfg(target_os = "windows")]
     winit::platform::windows::set_touchpad_wheels(true);
+    // The same on X11, where a touchpad's scroll and a wheel's both arrived as notches (#14498).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    winit::platform::x11::set_touchpad_scrolls(true);
     mark("run_native");
     let own_wake = wake.clone();
     #[cfg(target_os = "windows")]
@@ -2907,7 +2911,7 @@ pub fn run() -> eframe::Result {
             ctx: cc.egui_ctx.clone(),
             #[cfg(target_os = "windows")]
             window_move,
-            #[cfg(target_os = "windows")]
+            #[cfg(not(target_os = "macos"))]
             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::every_point_swipes(),
             #[cfg(target_os = "windows")]
             gl_surface_host: gl_surface_host_in_app,

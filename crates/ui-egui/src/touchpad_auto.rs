@@ -25,8 +25,7 @@ pub(crate) fn device(events: &[egui::Event], swiping: &mut bool, browser: bool) 
         let device = match event {
             Event::Zoom(_) | Event::Rotate(_) => Some(Device::Touchpad),
             Event::MouseWheel { source: MouseWheelSource::Wheel, .. } => Some(Device::Mouse),
-            // A precision touchpad scrolls in points, a wheel in lines (Windows, Wayland). X11 sends
-            // both in lines, so a touchpad's scroll counts as the mouse there.
+            // A precision touchpad scrolls in points, a wheel in lines (Windows, Wayland, X11).
             Event::MouseWheel { source: MouseWheelSource::Unknown, unit: MouseWheelUnit::Line | MouseWheelUnit::Page, .. } => Some(Device::Mouse),
             Event::MouseWheel { source: MouseWheelSource::Unknown, unit: MouseWheelUnit::Point, phase, .. } => match phase {
                 TouchPhase::Start => {
