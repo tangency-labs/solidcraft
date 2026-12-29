@@ -378,6 +378,12 @@ fn hostile_inputs_are_errors() {
     assert!(extrude(&Plane::XY, &[], 0.0, 1.0).is_err());
     assert!(extrude(&Plane::XY, &[rect(0.0, 1.0)], 0.0, 1.0).is_err());
     assert!(box_solid(Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0)).is_err());
+    // two sides within the tolerance of each other are one; a box twice as thick is one
+    for thin in [2e-6, 1e-5] {
+        let why = box_solid(Vec3::ZERO, Vec3::new(39.0, thin, 25.0)).unwrap_err().to_string();
+        assert!(why.contains("the box is too thin: each side must be longer than 0.00001 mm"), "{thin}: {why}");
+    }
+    assert_eq!(box_solid(Vec3::ZERO, Vec3::new(39.0, 2e-5, 25.0)).unwrap().face_count(), 6);
     assert!(cylinder(Vec3::ZERO, Vec3::ZERO, 1.0, 1.0).is_err());
     let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     assert!(fillet(&b, &[Vec3::new(0.0, 0.0, 5.0)], -1.0).is_err());
@@ -1541,6 +1547,39 @@ fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
     );
 }
 
+/// A block with a variable round along an edge, its middle radius slightly smaller than its ends
+/// and set where the hollow's end wall lies, shelled closed (#41016). As a design is worked out,
+/// without proofs first and with them where that is refused. The hollow is the block less the wall
+/// on every side, less the round's section `(1 - pi/4)(r - wall)^2` along the edge: `r` runs
+/// straight from the middle radius at the one end wall to the end's radius at the far side. (The
+/// slope of `r`, under 0.4 %, turns the section by its square only.)
+#[test]
+fn a_block_shelled_closed_where_a_variable_round_turns_at_the_end_wall() {
+    // block, the radius at both ends and in the middle, the middle's place along the edge, wall
+    let parts = [
+        ([24.0, 15.0, 18.0], 1.26, 1.21, 0.07933333333333333, 1.19),
+        ([30.0, 80.0, 20.0], 1.5, 1.45, 0.0171249625, 1.37),
+        ([24.0, 15.0, 18.0], 1.26, 1.23, 1.19 / 15.0, 1.19),
+    ];
+    for ([x, y, z], ends, middle, at, wall) in parts {
+        let case = format!("{x} x {y} x {z}, wall {wall}");
+        let b = box_solid(Vec3::ZERO, Vec3::new(x, y, z)).unwrap();
+        let radii = [(0.0, ends), (at, middle), (1.0, ends)];
+        let b = fillet_variable_points(&b, Vec3::new(0.0, y / 2.0, z), Vec3::new(0.0, 0.0, z), &radii, false).unwrap();
+        let fast = with_rigor(rigor::Rigor::Fast, || rigor::within_retry(true, || shell(&b, &[], wall)).0);
+        let s = fast.or_else(|_| with_rigor(rigor::Rigor::Certified, || shell(&b, &[], wall)));
+        let s = s.unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(s.validity().is_empty(), "{case}: {:?}", s.validity());
+        let (near, long) = (middle - wall, y - 2.0 * wall);
+        let far = near + (ends - middle) * (long / (y * (1.0 - at)));
+        let round = (1.0 - PI / 4.0) * long * (near * near + near * far + far * far) / 3.0;
+        let want = (x - 2.0 * wall) * long * (z - 2.0 * wall) - round;
+        let hollow = measure(&b).unwrap().volume - measure(&s).unwrap().volume;
+        assert!(rel(hollow, want) < 1e-7, "{case}: {hollow} vs {want}");
+        assert_eq!(s.shell_count(), 2, "{case}");
+    }
+}
+
 /// #14346: a loft through three sections whose corners lie on straight lines has flat sides.
 /// Each is a planar face (an extrude can start on it, a sketch can lie on it), its plane through
 /// the face and facing out of the material, also when the face is recorded as a B-spline patch.
@@ -2120,7 +2159,7 @@ fn the_other_readings_of_a_ball_do_not_try_its_loose_edges_again() {
             settling_splits(
                 || {
                     *runs.borrow_mut().last_mut().unwrap() += 1;
-                    crate::smlib_boolean::boolean_as_read(&block, &ball, BoolOp::Intersect).is_ok()
+                    crate::smlib_boolean::boolean_as_read(&block, &ball, BoolOp::Intersect, None).is_ok()
                 },
                 |_| false,
                 |_| true,
@@ -4693,7 +4732,7 @@ fn retained_bytes_charges_a_spline_wall_by_its_record() {
     let loft = crate::loft_with_rails_joined(&secs, &joins, &[], crate::RailFit::Scale).unwrap();
     let r = loft.record();
     assert!(r.faces.iter().any(|f| matches!(
-        f.nurbs.as_ref().unwrap_or(&f.surface),
+        f.nurbs.as_deref().unwrap_or(&f.surface),
         solidcore_record::brep::Surface::Spline { .. } | solidcore_record::brep::Surface::RationalSpline { .. }
     )));
     let uses: usize = r.edges.iter().map(|e| e.uses.len()).sum();
@@ -5275,6 +5314,29 @@ fn loft_through_sections_too_large_to_pair_builds() {
     let m = measure(&loft(&[(Plane::XY, gon(10.0)), (Plane::XY.offset(10.0), gon(10.0))]).unwrap()).unwrap();
     let area = n as f64 / 2.0 * 100.0 * (std::f64::consts::TAU / n as f64).det_sin();
     assert!(rel(m.volume, area * 10.0) < 1e-9, "{} vs {}", m.volume, area * 10.0);
+}
+
+/// Sections too large to match that turn from each other: the same half disc on a block, 120
+/// degrees round the z axis from itself, starts where the first one does. Compared by the corners'
+/// directions in space, which that turn half reverses, it started on the block's back.
+#[test]
+fn turned_sections_too_large_to_match_start_at_the_same_corner() {
+    let profile = Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(40.0, 4.0), b: Vec2::new(34.0, 4.0) },
+            Seg2::Line { a: Vec2::new(34.0, 4.0), b: Vec2::new(34.0, -4.0) },
+            Seg2::Line { a: Vec2::new(34.0, -4.0), b: Vec2::new(40.0, -4.0) },
+            Seg2::Arc { center: Vec2::new(40.0, 0.0), radius: 4.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+        ],
+    };
+    for sin in [0.75_f64.sqrt(), -0.75_f64.sqrt()] {
+        let planes = [Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, Plane { origin: Vec3::ZERO, x: Vec3::new(-0.5, sin, 0.0), y: Vec3::Z }];
+        let numbered: Vec<_> = planes.into_iter().zip(crate::numbered::number_loops([&profile, &profile])).collect();
+        let out = crate::build::resplit_numbered_loops(&numbered).unwrap();
+        let starts = |l: &Loop2| l.segs.iter().map(Seg2::start).collect::<Vec<_>>();
+        let (a, b) = (starts(&out[0].1.lp), starts(&out[1].1.lp));
+        assert!(a.iter().zip(&b).all(|(a, b)| a.dist(*b) < 1e-9), "{a:?} against {b:?}");
+    }
 }
 
 /// The re-splitting that sections too large to match fall back to
@@ -6131,7 +6193,7 @@ fn iso_line_crosses_a_quadratic_trim_twice_within_one_sample_step() {
             tolerance: tol,
             uses: vec![b::EdgeUseRef { face: 0, r#loop: 0, position: i as u32, upper: false }],
         });
-        oriented.push(b::OrientedEdge { edge: i as u32, forward: true, pcurve: b::Curve2::Spline { points, knots } });
+        oriented.push(b::OrientedEdge { edge: i as u32, forward: true, pcurve: b::Curve2::Spline { points, knots }.into() });
     }
     let record = b::Brep {
         version: b::VERSION,
@@ -6150,10 +6212,10 @@ fn iso_line_crosses_a_quadratic_trim_twice_within_one_sample_step() {
     let mut rational = record.clone();
     // Weights 1, 2, 4 reparameterize the same parabola by t = 2s/(1+s).
     let b::Loop::Edges { edges: boundary } = &mut rational.faces[0].loops[0] else { panic!("edge loop") };
-    let b::Curve2::Spline { knots, points } = &boundary[0].pcurve else { panic!("quadratic trim") };
+    let b::Curve2::Spline { knots, points } = &*boundary[0].pcurve else { panic!("quadratic trim") };
     let h: Vec<_> = points.iter().zip([1.0, 2.0, 4.0]).map(|(p, w)| [p[0] * w, p[1] * w, w]).collect();
     rational.edges[0].curve = b::Curve::RationalSpline { knots: knots.clone(), homogeneous: h.iter().map(|&[x, y, w]| [x, y, 0.0, w]).collect() };
-    boundary[0].pcurve = b::Curve2::RationalSpline { knots: knots.clone(), homogeneous: h };
+    boundary[0].pcurve = b::Curve2::RationalSpline { knots: knots.clone(), homogeneous: h }.into();
     for data in [record, rational] {
         let body = Body::from_record(data).unwrap();
         for y in [1.0, 0.0] {

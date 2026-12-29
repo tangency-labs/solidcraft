@@ -64,7 +64,11 @@ curve the profile segment lies on exactly; nothing is sampled.
   their least face name, not the kernel's shell order (which an upstream edit can swap; see
   [Older designs](#older-designs)). A cut made since #29302 that first splits a single body gives
   the body's name to its largest piece, and keeps it on that piece afterwards (`name_kept_by`); a
-  cut that first splits several bodies keeps the order of their faces.
+  cut that first splits several bodies keeps the order of their faces. A Split Body made since #39553
+  gives the name to its largest piece in the same way, unless `keep_name_at` picks another or a whole
+  solid cuts, whose inside keeps the name. A copy of a cut, a join or a split carries the record, with
+  the ids and face names of the copied features. A cut or a join pasted without the feature that made
+  the body chooses the largest piece anew.
 
 Names are worked out lazily, on first request, and shared by a body's clones.
 
@@ -86,7 +90,7 @@ their face by place; Update Links warns about joints that do.
 
 A body made by an operation that does not report history yet (some kernel paths return none; see
 the kernel's handoff lists, and the doc features that do not compose it yet: sheet metal, plastic
-and surface features, emboss, rib, replace face, the faceted thread cut), or a face whose role
+and most surface features, emboss, rib, replace face, the faceted thread cut), or a face whose role
 is not known exactly (a loft's sides, a coil's or pipe's generated profile, a hole's tool), is
 named the old way, from geometry, and its names are marked **unverified** (`model.faces` reports
 `exact: false`). A reference that resolves through an unverified name while its stored point no
