@@ -5908,8 +5908,8 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
 /// `line_through_mm` or `text_to_mm` between the ends of a boss or a bore on a full section view is
 /// taken in `add` and `edit`, draws the line at that place with no extension lines and the arrows
 /// inside, reads the same diameter, and a later drag past an end, or an `offset_mm`, puts it back to
-/// the usual place. A text dragged there sits where it was dragged, and one so near an end that its
-/// lift would carry the line past it puts the line at the nearest place inside. Undo and redo keep it.
+/// the usual place. A text dragged there sits where it was dragged, also so near an end that its lift
+/// carries the line past it: the line then stands past that end. Undo and redo keep it.
 #[test]
 fn a_cylinders_line_can_run_across_it_between_its_ends() {
     let (mut s, _, _, section, on_boss, on_bore) = sectioned_cylinder_views();
@@ -5953,13 +5953,16 @@ fn a_cylinders_line_can_run_across_it_between_its_ends() {
         assert!(box_centre(&texted).dist(Vec2::from(text_at)) < 1e-9, "{texted}");
         assert!(layout_lines(&texted, "extension_lines").is_empty(), "{texted}");
 
-        // So near an end that the lift carries the line past it: still placed, inside.
-        for near in near_ends {
+        // Just inside either end: at one of them the lift carries the line past it, where its offset draws it.
+        let inside = near_ends.map(|near| {
             let (_, read) = drag_to(&mut s, &added, json!({"text_to_mm": near}));
             reads(&read, value, text);
-            assert!(layout_lines(&read, "extension_lines").is_empty(), "{near:?}: {read}");
-            assert!(saved(&mut s, &added["dimension"]).is_number(), "{near:?}: {read}");
-        }
+            assert!(box_centre(&read).dist(Vec2::from(near)) < 1e-9, "{near:?}: {read}");
+            let between = saved(&mut s, &added["dimension"]).is_number();
+            assert_eq!(layout_lines(&read, "extension_lines").is_empty(), between, "{near:?}: {read}");
+            between
+        });
+        assert_ne!(inside[0], inside[1], "{near_ends:?}");
 
         // An offset puts it back to the usual line, and so does a drag past an end.
         let (changed, usual) = drag_to(&mut s, &added, json!({"offset_mm": 7.0}));

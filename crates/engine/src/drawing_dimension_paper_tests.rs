@@ -2074,11 +2074,19 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
         let p = at(20.0, 3.0);
         let texted = between(drag(Drag::Text(p)).unwrap());
         assert!(box_centre(&texted).dist(p) < 1e-9, "{p:?}: {texted:?}");
-        // A text just inside an end, whose lift would carry the line past it, puts the line at the nearest place inside.
-        for p in [at(0.2, 0.0), at(39.8, 0.0)] {
+        // A text just inside an end sits where it was dragged too. Its lift carries the line to the right, so at the
+        // right end the line stands past it, by its offset.
+        for (p, inside) in [(at(0.2, 0.0), true), (at(39.8, 0.0), false)] {
             let near = drag(Drag::Text(p)).unwrap_or_else(|why| panic!("{p:?}: {why:?}"));
-            assert!(near.between.is_some_and(|between| between > 0.0 && between < 40.0), "{p:?}: {near:?}");
+            assert_eq!(near.between.is_some(), inside, "{p:?}: {near:?}");
+            let layout =
+                laid(&Dimension { between_mm: near.between, offset_mm: near.offset, text: near.text, ..d.clone() }, &shaft, &frame).unwrap().layout;
+            assert!(box_centre(&layout).dist(p) < 1e-9, "{p:?}: {layout:?}");
         }
+        // Where the two run out 20 apart, no offset draws a line just past the shorter one: it stays inside.
+        let uneven = read(&[[0.0, 5.0], [40.0, 5.0], [0.0, -5.0], [60.0, -5.0]], "10.00");
+        let near = dragged(&d, &uneven, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Text(at(39.8, 0.0)), TEXT_MM);
+        assert!(near.is_ok_and(|near| near.between.is_some_and(|between| close(between, 40.0 - NEAREST_END_MM))), "{near:?}");
         // Past an end it is the usual line again, with no `between_mm`.
         assert_eq!(drag(Drag::Line(at(55.0, 0.0))).unwrap().between, None);
         // A line that has left the ends (the model changed) falls back to its offset.
@@ -2233,6 +2241,38 @@ fn unidirectional_text_stays_horizontal_inside_a_broken_line_at_0_45_90_and_135_
         assert!(along[0][1].dist(centre - dir * exit) < 1e-9, "{dir:?}: {:?}", along[0]);
         assert!(along[1][0].dist(centre + dir * exit) < 1e-9, "{dir:?}: {:?}", along[1]);
     }
+}
+
+/// A line dragged between a shaft's ends on a view turned a quarter, with level text: the number stands as it
+/// does on the same shaft drawn upright on a view that isn't turned, past the end the pointer is nearer and
+/// clear of it, or centred where it fits.
+#[test]
+fn a_line_between_the_ends_places_a_level_text_on_a_turned_view_as_it_reads_on_paper() {
+    let (fonts, frame) = (PaperFonts::new("", "en", true), view_at("1:1"));
+    let d = dimension(DimensionKind::Cylinder { face: face() }, 10.0, TextPlace::Centred);
+    let mut centred = 0;
+    for radius in [5.0, 6.0, 8.0, 30.0] {
+        let along = read(&[[0.0, radius], [40.0, radius], [0.0, -radius], [40.0, -radius]], "10.00");
+        let upright = read(&[[-radius, 0.0], [-radius, 40.0], [radius, 0.0], [radius, 40.0]], "10.00");
+        for x in [-0.8 * radius, 0.8 * radius] {
+            let text = |r: &Resolved, rotation: f64| {
+                let to = Drag::Line(Vec2::new(x, 20.0));
+                let placed = dragged(&d, r, &frame, rotation, None, TextDirection::Unidirectional, &fonts, ViewShape::default(), to, TEXT_MM);
+                let placed = placed.unwrap_or_else(|why| panic!("{radius} {x}: {why:?}"));
+                assert!(placed.between.is_some(), "{radius} {x}: {placed:?}");
+                let there = Dimension { between_mm: placed.between, text: placed.text, ..d.clone() };
+                box_centre(&laid_as(&there, r, &frame, rotation, TextDirection::Unidirectional).unwrap().layout)
+            };
+            let (turned, plain) = (text(&along, 90.0), text(&upright, 0.0));
+            assert!(turned.dist(plain) < 1e-9, "{radius} {x}: {turned:?}, not {plain:?}");
+            if turned.x.abs() < 1e-9 {
+                centred += 1;
+            } else {
+                assert!(turned.x.abs() > radius && turned.x * x > 0.0, "{radius} {x}: {turned:?}");
+            }
+        }
+    }
+    assert_eq!(centred, 2, "only the widest has room for it");
 }
 
 /// Unidirectional dragging (zero lift) and rotated views both keep text horizontal on the sheet

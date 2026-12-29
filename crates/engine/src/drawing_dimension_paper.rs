@@ -105,7 +105,8 @@ const TOL_HORIZ_GAP_MM: f64 = 0.7;
 const LIMIT_PREFIX_GAP_MM: f64 = 0.4;
 /// How close two points of a layout are when they are one point.
 const SAME_POINT_MM: f64 = 1e-6;
-/// How near an end of what it measures a line between the ends is put, when a drag's text would carry it past.
+/// How near an end of what it measures a line between the ends is put, when a drag's text would carry it past
+/// that end to where no offset draws it.
 const NEAREST_END_MM: f64 = 0.01;
 /// How far apart a baseline set's dimension lines stand on paper: room for a 3.5 mm text and its
 /// gaps. Until the drafting profile (#4896, W09d) gives it a rule of its own, a set's spacing
@@ -1019,18 +1020,22 @@ fn between_dragged(
     // A text's lift lies across the line, so a line through the first guess shows how far to move it.
     let Some((p, q)) = at_across(a, first, coords).zip(at_across(b, first, coords)) else { return Ok(None) };
     let (moved, place) = linear_dragged(p, q, coords, dimension.text, &text_direction.sizes(), drag, half)?;
-    // A text whose lift carries its line out of the span, from a drag point inside it (or the other
-    // way), stays at the nearest place inside: a drag between the ends is never refused for that.
     let line = first + moved;
     let inside = |at: f64| at > lo + SAME_POINT_MM && at < hi - SAME_POINT_MM;
     if !inside(first) && !inside(line) {
+        return Ok(None);
+    }
+    // A text whose lift carries its line past an end, from a point inside: the line stands past that end, as
+    // an offset puts it, with the text where it was dragged. Where no offset does (the two run out at
+    // different places), the line stays at the nearest place inside, so the drag isn't refused.
+    if !inside(line) && across_dragged(a, b, direction, dimension.text, &text_direction.sizes(), drag, half).is_ok() {
         return Ok(None);
     }
     let line = line.max(lo + NEAREST_END_MM).min(hi - NEAREST_END_MM);
     let place = match (drag, place) {
         (Drag::Line(to), TextPlace::Centred) => at_across(a, line, coords)
             .zip(at_across(b, line, coords))
-            .map_or(place, |ends| beside_ends(ends, coords, &text_direction.sizes(), to, half)),
+            .map_or(place, |ends| beside_ends(ends, coords, &text_direction.sizes(), turn, to, half)),
         _ => place,
     };
     Ok(inside(line).then_some((line - lo, place)))
@@ -1040,11 +1045,21 @@ fn between_dragged(
 /// line to `to`: past the end `to` is nearer, as far along as `to` is, but clear of the arrow's tail
 /// there. Such a line lies across the model, so the text needs a way out of what is drawn beside the
 /// ends. Centred when the text fits between them, and where the layout puts a centred one that
-/// doesn't ([`DimText::Across`]), so that it still follows the model there.
-fn beside_ends((p, q): (Vec2, Vec2), coords: LineCoords, sizes: &DimSizes, to: Vec2, half: &dyn Fn() -> Result<Vec2, NotDragged>) -> TextPlace {
+/// doesn't ([`DimText::Across`]), so that it still follows the model there. A level text is laid out on
+/// paper, the view turned by `turn`, as [`laid_out`] does: how long it is along the line depends on that.
+fn beside_ends(
+    (p, q): (Vec2, Vec2),
+    coords: LineCoords,
+    sizes: &DimSizes,
+    turn: Turn,
+    to: Vec2,
+    half: &dyn Fn() -> Result<Vec2, NotDragged>,
+) -> TextPlace {
     let Ok(half) = half() else { return TextPlace::Centred };
     let middle = (p + q) * 0.5;
-    let usual = dim_layout_sized(&DimFrame::Linear { p0: p, p1: q, dir: coords.unit }, DimText::Across(0.0), sizes, half, [None, None]).text;
+    let turn = if sizes.above { Turn::default() } else { turn };
+    let on_paper = DimFrame::Linear { p0: turn.on(p), p1: turn.on(q), dir: turn.on(coords.unit) };
+    let usual = turn.back(dim_layout_sized(&on_paper, DimText::Across(0.0), sizes, half, [None, None]).text);
     // Its lift above the line lies across it.
     let nearest = coords.along(usual - middle);
     if nearest.abs() <= SAME_POINT_MM {
