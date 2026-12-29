@@ -12523,7 +12523,8 @@ fn a_block_the_tolerance_deep_in_a_large_toruss_top_shares_its_ring() {
                     want
                 };
             let one = got.solid_count().unwrap() == 1;
-            if !report.is_valid() || !one || count != faces || off.abs() > bound {
+            let right = off.is_finite() && off.abs() <= bound;
+            if !report.is_valid() || !one || count != faces || !right {
                 wrong.push(format!(
                     "{name}: {count} faces, {off:e} off {want}, {}",
                     report.text
