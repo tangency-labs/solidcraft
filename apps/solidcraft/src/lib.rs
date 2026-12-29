@@ -449,6 +449,11 @@ impl eframe::App for App {
         }
         // Wayland shows the last program's cursor until the window sets its own again (#16581).
         solidcraft_ui_egui::window_chrome::reapply_cursor_on_return(ctx, raw);
+        // The user may have adjusted the speed in System Settings while we were inactive.
+        #[cfg(target_os = "macos")]
+        if raw.events.contains(&egui::Event::WindowFocused(true)) {
+            macos_double_click_interval(ctx, objc2_app_kit::NSEvent::doubleClickInterval());
+        }
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
             menu.raw_input_hook(&mut self.solve, ctx, raw);
@@ -601,6 +606,9 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // The quit is under way: a crash from here on (a driver tearing down) starts nothing again.
         watchdog::leaving();
+        // Before the picture captures close below: a recent design whose build then finds no renderer is one cut off,
+        // not one without a picture. The mark it leaves has until `start_next` to go.
+        self.solve.stop_home_pictures(std::time::Duration::ZERO);
         // Closed from the start page before the 3D view was ready: as a close from the starting
         // page, a close the user asked for is no failed start (#1210), nor is an OOM loss (#23651).
         if let Some(dir) = self.starting.take() {
@@ -667,7 +675,8 @@ impl eframe::App for App {
         solidcraft_3dx_client::stop();
         solidcraft_engine::crash::end_session();
         // The next start (after a lost device, or into an update) begins once the window is gone
-        // (`App::start_next`), when the settings are on disk.
+        // (`App::start_next`), when the settings are on disk. The Windows installer's command has
+        // started already (`App::closing`) and waits for this process to end.
     }
 }
 
@@ -693,6 +702,7 @@ impl App {
 
     /// The next start, after a lost device or into an update or a graphics restart, if one is due.
     fn start_next(&mut self) {
+        self.solve.stop_home_pictures(std::time::Duration::from_millis(500));
         // A successor started below with design files would otherwise hand them back to this
         // closing window and end (#19340).
         single_instance::stop();
@@ -709,27 +719,47 @@ impl App {
         // the saved designs collected by the normal quit flow.
         let graphics_restart = solidcraft_ui_egui::update::take_graphics_restart(&mut self.solve);
         if let Some((program, args)) = solidcraft_ui_egui::update::take_launch(&mut self.solve) {
-            let mut command = if graphics_restart {
+            let command = if graphics_restart {
                 graphics_restart_command(&program, &args, &self.solve.preferences.open_designs)
             } else {
                 let mut command = std::process::Command::new(&program);
                 command.args(&args);
                 command
             };
-            // This launch's notices aren't the next one's.
-            command.env_remove(startup::UNKEPT_ENV);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                // Not tied to this process: its own process group, and no console (the PowerShell
-                // that waits for an installer is hidden; the app itself is detached).
-                let hidden_shell = program.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("powershell"));
-                command.creation_flags(0x0000_0200 | if hidden_shell { 0x0800_0000 } else { 0x0000_0008 });
-            }
-            if let Err(e) = command.spawn() {
-                log::error!("update: starting {}: {e}", program.display());
-            }
+            spawn_next(command, &program);
         }
+    }
+
+    /// SolidCraft is closing and its window still shows: start the command that runs a downloaded
+    /// installer, so Windows opens the installer's permission prompt in front. Started from
+    /// `start_next`, with no window left, the prompt opened behind other programs. After a lost
+    /// device nothing is installed: `start_next` starts this version again.
+    #[cfg(windows)]
+    fn closing(&mut self) {
+        if self.gpu.as_ref().is_none_or(|gpu| gpu.lost_at.is_none())
+            && let Some((program, args)) = solidcraft_ui_egui::update::take_installer(&mut self.solve)
+        {
+            let mut command = std::process::Command::new(&program);
+            command.args(&args);
+            spawn_next(command, &program);
+        }
+    }
+}
+
+/// Start what follows this run (`program`, as `command`), not tied to this process.
+fn spawn_next(mut command: std::process::Command, program: &std::path::Path) {
+    // This launch's notices aren't the next one's.
+    command.env_remove(startup::UNKEPT_ENV);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Its own process group, and no console (the PowerShell that waits for an installer is
+        // hidden; the app itself is detached).
+        let hidden_shell = program.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("powershell"));
+        command.creation_flags(0x0000_0200 | if hidden_shell { 0x0800_0000 } else { 0x0000_0008 });
+    }
+    if let Err(e) = command.spawn() {
+        log::error!("update: starting {}: {e}", program.display());
     }
 }
 
@@ -1266,6 +1296,14 @@ fn content_ui(app: &mut SolveApp, ui: &mut egui::Ui) {
     let above = egui::Rect::from_min_max(ui.max_rect().min, egui::pos2(ui.max_rect().right(), content.top()));
     ui.painter().rect_filled(above, 0.0, solidcraft_theme::Tokens::get().app_bar);
     ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| app.ui(ui));
+}
+
+/// AppKit can return zero without a window server. Keep egui's current interval in that case.
+#[cfg(target_os = "macos")]
+fn macos_double_click_interval(ctx: &egui::Context, seconds: f64) {
+    if seconds.is_finite() && seconds > 0.0 {
+        ctx.options_mut(|o| o.input_options.max_double_click_delay = seconds);
+    }
 }
 
 /// macOS full screen: AppKit moves the title bar (the traffic lights) into a window of its own
@@ -1968,9 +2006,11 @@ pub use solidcraft_cli::register_kernel;
 pub fn run() -> eframe::Result {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
-    // The commit and build date, stamped in the CLI crate (its build_stamp.rs), not in the library
-    // crates, so a new commit rebuilds only the programs.
+    // The commit, build date and evaluation source, stamped in the CLI crate (its build_stamp.rs
+    // and evaluation_source.rs), not in the library crates, so a new commit or modelling edit
+    // rebuilds only the programs.
     solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
+    solidcraft_engine::io::set_evaluation_source(solidcraft_cli::EVALUATION_SOURCE);
     solidcraft_ui_egui::help::set_build(solidcraft_cli::SHORT_COMMIT, solidcraft_cli::BUILD_DATE);
     // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
     // before anything else: no window, no crash handler, nothing written.
@@ -2534,6 +2574,8 @@ pub fn run() -> eframe::Result {
         solidcraft_engine::crash::phase("app setup");
         mark("window and device ready");
         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
+        #[cfg(target_os = "macos")]
+        macos_double_click_interval(&cc.egui_ctx, objc2_app_kit::NSEvent::doubleClickInterval());
         #[cfg(target_os = "windows")]
         solidcraft_ui_egui::revision_dialog::set_local_offset_source(local_zone::offset_seconds);
         solidcraft_ui_egui::fonts::setup_bundled_fonts(&cc.egui_ctx);
@@ -4011,6 +4053,18 @@ mod dialog_folder_tests {
 
 #[cfg(test)]
 mod viewport_tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_uses_the_system_double_click_interval_when_available() {
+        let ctx = eframe::egui::Context::default();
+        for seconds in [0.15, 0.5] {
+            super::macos_double_click_interval(&ctx, seconds);
+            assert_eq!(ctx.options(|o| o.input_options.max_double_click_delay), seconds);
+        }
+        super::macos_double_click_interval(&ctx, 0.0);
+        assert_eq!(ctx.options(|o| o.input_options.max_double_click_delay), 0.5);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_preserves_the_bundle_icon_instead_of_setting_a_runtime_bitmap() {
