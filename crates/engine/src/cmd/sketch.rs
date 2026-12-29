@@ -186,7 +186,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&RECT_ROUNDED_CONTRACT)
         .output(output_schema_for::<RoundedRectResult>)
-        .params(concat!("p0, p1: opposite corners [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the corner is fixed and follows them, as in `sketch.rectangle.two_point`; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the corner); radius: expr (the corner radius, less than half the shorter side); equal?: bool (default false; use the larger corner extent to place a square before checking the radius, and keep adjacent straight sides equal after rounding); construction?. A 2-point rectangle whose four corners are filleted alike: one radius dimension (`param`), the other arcs equal to it. Returns sides {bottom, right, top, left} (line ids) and arcs (the corner arcs: bottom-left, bottom-right, top-right, top-left), diagonal (construction, between the bottom-left and top-right arc centres) and centre (the point held at its midpoint)", sketch_target_doc!(), connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: opposite corners [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the corner is fixed and follows them, as in `sketch.rectangle.two_point`; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the corner); radius: expr (the corner radius, less than half the shorter side; a JSON number is mm, text with no unit is in the design's length unit); equal?: bool (default false; use the larger corner extent to place a square before checking the radius, and keep adjacent straight sides equal after rounding); construction?. A 2-point rectangle whose four corners are filleted alike: one radius dimension (`param`), the other arcs equal to it. Returns sides {bottom, right, top, left} (line ids) and arcs (the corner arcs: bottom-left, bottom-right, top-right, top-left), diagonal (construction, between the bottom-left and top-right arc centres) and centre (the point held at its midpoint)", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.rectangle.center", "Center Rectangle", crate::checked!("sketch.rectangle.center", rect_center))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -2938,7 +2938,7 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
     let sk = sketch_store::read_for_command(s, p, cmd)?;
     let ((a, _), (b, _)) = (corner_arg(&s.doc, &sk, p, "p0", cmd, s.sheet_sketching())?, corner_arg(&s.doc, &sk, p, "p1", cmd, s.sheet_sketching())?);
     let b = if equal { square_corner(a, b, false, cmd)? } else { b };
-    let r_expr = req_expr(cmd, p, "radius")?;
+    let r_expr = fillet_radius(&s.doc, p, cmd, s.sheet_sketching())?;
     let r = drawn_value(&s.doc, &r_expr, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("radius: {e}")))?;
     if !(r > 1e-9 && r < 1e8) {
         return Err(bad(cmd, "radius must be positive"));
@@ -2970,7 +2970,8 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
             {"a": right, "b": top},
             {"a": top, "b": left},
         ],
-        "radius": r_expr,
+        // As it was given: `sketch.fillet` reads text and a number as this command does.
+        "radius": p.get("radius"),
     });
     if let Some(sketch) = p.get("sketch") {
         fillet["sketch"] = sketch.clone();
@@ -3339,6 +3340,15 @@ pub(super) fn rebuilt_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind,
 /// that a rebuild reads `1 - w` or `1/4` as the command did; mm for a value that is only a number.
 pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
     if solidcraft_doc::expr::is_literal(e) { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
+}
+
+/// A fillet's `radius` as its dimension keeps it: text that is only a number is in the design's
+/// unit, as in the other sketch commands (#43711); a JSON number is in mm. A drawing sheet
+/// (`paper`) keeps the text as it was typed.
+pub(super) fn fillet_radius(doc: &solidcraft_doc::Document, p: &Value, cmd: &str, paper: bool) -> Result<String> {
+    let given = req_expr(cmd, p, "radius")?;
+    let in_design_unit = !paper && p.get("radius").is_some_and(Value::is_string);
+    Ok(if in_design_unit { doc.with_design_unit(given.as_str(), Kind::Length) } else { given.into_string() })
 }
 
 /// A length `key` typed as an expression over the design's parameters: what it comes to, and

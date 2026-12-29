@@ -573,7 +573,8 @@ pub struct FilletParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub at: Option<Vec2>,
-    /// The radius: a number in mm or a length expression, above 0.
+    /// The radius: a number in mm or a length expression, above 0. Text with no unit is in the
+    /// design's length unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LengthExpr")]
     pub radius: Option<Expr>,

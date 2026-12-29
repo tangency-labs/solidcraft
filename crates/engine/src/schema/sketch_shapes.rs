@@ -967,9 +967,9 @@ pub struct RectRoundedParams {
     /// The opposite corner. It must differ from `p0` in both x and y, or in at least one
     /// coordinate when `equal` is true.
     pub p1: CornerPoint,
-    /// The corner radius, in mm: a number or an expression over the design's parameters. Positive
-    /// and less than half the shorter side. One radius dimension holds it; the other arcs are
-    /// equal to it.
+    /// The corner radius: a number in mm, or an expression over the design's parameters, in which
+    /// a number with no unit is in the design's length unit. Positive and less than half the
+    /// shorter side. One radius dimension holds it; the other arcs are equal to it.
     pub radius: LengthExpr,
     /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
     /// The larger pointer extent sets the square size, retaining its quadrant.
