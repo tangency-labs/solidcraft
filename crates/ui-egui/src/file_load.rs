@@ -1343,8 +1343,7 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             };
             let s = crate::documents::session_at(app, &design).unwrap_or(&app.session);
             let path = s.path.as_deref().unwrap_or(&request.path);
-            let asked = request.options.get("read_only").and_then(Value::as_bool) == Some(true);
-            let mut reply = match crate::documents::reused_open_reply(s, path, asked) {
+            let mut reply = match crate::documents::reused_open_reply(s, path) {
                 Ok(reply) => reply,
                 Err(e) => {
                     request.answer(Err(e.clone()));
@@ -1443,7 +1442,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     let opens_own_tab = kind == Kind::Open && (new_tab || new_tab_at.is_some());
     let background_open = kind == Kind::Open && req.chat_turn.is_some() && !app.preferences.agent_follow_opened_tabs;
     let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab && !background_open).then(|| app.docs.active_tab());
-    let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
+    let confined_active_design = !opens_own_tab && crate::control::confined(&req);
     let request = Request {
         path: path.into(),
         linked_name: None,
@@ -1516,7 +1515,7 @@ fn recovered(app: &mut SolveApp, request: &Request) {
     let Kind::Recover { id, dir } = &request.kind else { return };
     let kept = app.autosave.as_mut().map(|a| a.save(&app.session));
     if let Some(Ok(_)) = kept {
-        let _ = app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
+        crate::recovery_ui::delete(app, id, dir.as_deref());
     }
     app.set_localized_status(format!("recovered {}: save it to keep it", request.path), false);
     app.say_newer_file();
@@ -1531,7 +1530,7 @@ fn recovered_behind(app: &mut SolveApp, uid: u64, id: &str, dir: Option<&str>) {
     let Some(slot) = docs.background_slot_mut(uid) else { return };
     let kept = autosave.as_mut().map(|a| a.save_background(slot));
     if let Some(Ok(_)) = kept {
-        let _ = slot.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
+        crate::recovery_ui::delete(app, id, dir);
     }
 }
 
@@ -3329,7 +3328,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     } else if let Kind::Recover { id, dir } = &request.kind {
                         reoffer(app, id, dir.as_deref());
                         let shown = crate::i18n::tr_diagnostic(&e);
-                        app.set_localized_status(format!("could not recover {}: {shown}. Discard it or choose Later", request.path), true);
+                        app.set_localized_status(tr!(app, "recovery.failed", path = &request.path, error = &shown), true);
                     } else if interactive_import_prompt(request) {
                         // Opening a launch file can fail behind the splash. Keep the refusal
                         // visible until dismissed, as well as in the run's messages.
@@ -4657,6 +4656,148 @@ M30
         permissions.set_readonly(false);
         std::fs::set_permissions(&file, permissions).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Set or clear the read-only attribute of a design's file, as a PDM does for a checked-in file.
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn mark_file_read_only(path: &str, read_only: bool) {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// Look at an open design again: open it again, ask the window about its tabs, or focus the
+    /// window. Returns the reply of the first two; a focus waits until the check of the files has
+    /// answered.
+    fn look_again(h: &mut crate::scenario::Harness, how: &str, file: &str) -> Value {
+        match how {
+            "doc.open" => h.call_queued("engine.execute", json!({"command": "doc.open", "params": {"path": file}})).0,
+            "ui.documents" => h.call("ui.documents", json!({})),
+            _ => {
+                h.frame_with(vec![egui::Event::WindowFocused(true)]);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while h.app.writable_check.is_some() && std::time::Instant::now() < deadline {
+                    h.frames(1);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                h.frames(2);
+                Value::Null
+            }
+        }
+    }
+
+    /// A design read-only only because its file is read-only on disk is saved to that file once the
+    /// file is writable: Save writes to it and does not ask for a new file (#42728).
+    #[test]
+    fn a_design_read_only_on_disk_is_saved_to_its_own_file_once_that_is_writable() {
+        let mut h = crate::scenario::Harness::new();
+        let file = h.dir.join("checked-in.sc").to_string_lossy().into_owned();
+        h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+        h.app.run("file.save_as", json!({"path": file})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        mark_file_read_only(&file, true);
+        h.app.run("doc.open", json!({"path": file})).unwrap();
+        assert!(h.app.session.read_only && h.app.session.read_only_on_disk);
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        mark_file_read_only(&file, false);
+        let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = asked.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| {
+            flag.set(true);
+            Box::pin(std::future::ready(None))
+        }));
+        crate::toolbar::save(&mut h.app);
+        h.settle();
+        assert!(!asked.get(), "Save did not ask for a new file");
+        assert!(!h.app.session.read_only && !h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap().features.len(), 2);
+    }
+
+    /// An open tab read-only only because its file is read-only on disk follows the file when the
+    /// design is opened again, asked about or the window is focused. A tab asked for read-only does
+    /// not (#42728).
+    #[test]
+    fn an_open_tab_follows_its_file_when_opened_again_asked_about_or_focused() {
+        // Read before the first window is made, which installs the messages otherwise.
+        crate::i18n::install();
+        let said = tr!("document.writable_again").to_string();
+        for how in ["doc.open", "ui.documents", "focus"] {
+            let mut h = crate::scenario::Harness::new();
+            let file = h.dir.join("checked-in.sc").to_string_lossy().into_owned();
+            h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+            h.app.run("file.save_as", json!({"path": file})).unwrap();
+            h.app.run("file.new", json!({})).unwrap();
+            mark_file_read_only(&file, true);
+            h.app.run("doc.open", json!({"path": file})).unwrap();
+            assert!(h.app.session.read_only, "{how}");
+            mark_file_read_only(&file, false);
+            let reply = look_again(&mut h, how, &file);
+            h.settle();
+            assert!(!h.app.session.read_only, "{how}: the tab follows its file");
+            match how {
+                "doc.open" => assert!(reply["result"]["already_open"] == json!(true) && reply["result"]["read_only"] != json!(true), "{reply}"),
+                "ui.documents" => assert_eq!(reply["result"]["read_only"], json!(false), "{reply}"),
+                _ => {}
+            }
+            assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains(&said)), "{how}: {:?}", h.app.status);
+
+            let mut h = crate::scenario::Harness::new();
+            let file = h.dir.join("checked-in.sc").to_string_lossy().into_owned();
+            h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+            h.app.run("file.save_as", json!({"path": file})).unwrap();
+            h.app.run("file.new", json!({})).unwrap();
+            mark_file_read_only(&file, true);
+            h.app.run("doc.open", json!({"path": file, "read_only": true})).unwrap();
+            mark_file_read_only(&file, false);
+            look_again(&mut h, how, &file);
+            h.settle();
+            assert!(h.app.session.read_only, "{how}: asked for read-only, it stays so");
+            assert!(!h.app.status.as_ref().is_some_and(|s| s.0.contains(&said)), "{how}: {:?}", h.app.status);
+        }
+    }
+
+    /// A background tab read-only on disk becomes writable on focus too, with the shown tab (#42728).
+    #[test]
+    fn a_background_tab_becomes_writable_on_focus_too() {
+        let mut h = crate::scenario::Harness::new();
+        let [a, b] = ["a.sc", "b.sc"].map(|name| h.dir.join(name).to_string_lossy().into_owned());
+        for file in [&a, &b] {
+            h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+            h.app.run("file.save_as", json!({"path": file})).unwrap();
+            h.app.run("file.new", json!({})).unwrap();
+            mark_file_read_only(file, true);
+        }
+        h.app.run("doc.open", json!({"path": a})).unwrap();
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("doc.open", json!({"path": b})).unwrap();
+        assert!(h.app.session.read_only && h.app.docs.background().all(|s| s.read_only));
+        for file in [&a, &b] {
+            mark_file_read_only(file, false);
+        }
+        look_again(&mut h, "focus", &b);
+        h.settle();
+        assert!(!h.app.session.read_only && h.app.docs.background().all(|s| !s.read_only));
+    }
+
+    /// A design opened again while its tab is behind the one shown comes to the front writable, and
+    /// the status line says so (#42728).
+    #[test]
+    fn a_tab_behind_the_shown_one_is_writable_when_it_is_opened_again() {
+        let mut h = crate::scenario::Harness::new();
+        let file = h.dir.join("checked-in.sc").to_string_lossy().into_owned();
+        h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+        h.app.run("file.save_as", json!({"path": file})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        mark_file_read_only(&file, true);
+        h.app.run("doc.open", json!({"path": file})).unwrap();
+        crate::documents::new_tab(&mut h.app);
+        assert!(h.app.docs.background().all(|s| s.read_only));
+        mark_file_read_only(&file, false);
+        look_again(&mut h, "doc.open", &file);
+        assert_eq!(h.app.session.path.as_deref(), Some(file.as_str()));
+        assert!(!h.app.session.read_only, "{:?}", h.app.status);
+        let said = tr!("document.writable_again");
+        assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains(said)), "{:?}", h.app.status);
     }
 
     #[test]

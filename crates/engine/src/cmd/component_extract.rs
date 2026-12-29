@@ -509,18 +509,18 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
             continue;
         }
         let points = f.kind.face_points();
+        // A blend's picks are looked for near where they were kept. The places a surface feature
+        // keeps only judge what its names find (#37158).
+        let blend = matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Dogbone { .. });
+        let near = |i: usize| f.edge_refs.get(i).filter(|_| blend).map_or(Vec3::ZERO, |r| r.min);
         let faces: Vec<String> = f
             .face_names
             .iter()
             .enumerate()
             .map(|(i, n)| linked_rename(old, old_bodies, &now, n, points.get(i).copied().unwrap_or(Vec3::ZERO)).unwrap_or_else(|| n.clone()))
             .collect();
-        let edges: Vec<String> = f
-            .edge_names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| linked_rename(old, old_bodies, &now, n, f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.min)).unwrap_or_else(|| n.clone()))
-            .collect();
+        let edges: Vec<String> =
+            f.edge_names.iter().enumerate().map(|(i, n)| linked_rename(old, old_bodies, &now, n, near(i)).unwrap_or_else(|| n.clone())).collect();
         if faces != f.face_names || edges != f.edge_names {
             features.push((f.id, faces, edges));
         }
@@ -691,7 +691,8 @@ fn renamed_piece(was: &ModelState, old: &ModelBody, new: &ModelBody, piece: &str
         .filter(|name| !name.is_empty() && piece.contains(strip_piece(name)))
         .filter_map(|name| Some((name.clone(), Some(renamed(was, &[new], name, Vec3::ZERO)?))))
         .collect();
-    // A split and a join record a face of the body, without the number of its piece.
+    // A split, a join, and a cut beside the face it made (#43524), record a face of the body,
+    // without the number of its piece.
     if let Some(face) = faces.iter().filter(|(name, _)| strip_piece(name) == piece).find_map(|(_, now)| now.as_deref()) {
         return Some(strip_piece(face).to_string());
     }
@@ -1772,8 +1773,12 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     if let Some(why) = file_in_use(s, &file) {
         return Err(bad(CMD, why));
     }
-    let Swapped { mut part, notices, bodies, feature: id, path, warnings } = swap_for_link(s, &sc, &file)?;
-    let copies = if find_copies { copies_of(s, comp)? } else { Vec::new() };
+    let structure = super::keep_param(p, super::tree::Keep::ONE_COMPONENT, CMD)?.structure();
+    let looks = structure.then(|| InnerLooks::of(s, &sc));
+    let Swapped { mut part, notices, mut bodies, feature: id, path, mut warnings } = swap_for_link(s, &sc, &file)?;
+    // Replace with Link refuses a link that keeps its design's components (`kept_refusal`), so
+    // none are offered for one.
+    let copies = if find_copies && !structure { copies_of(s, comp)? } else { Vec::new() };
     let shown = file.display().to_string();
 
     part.path = s.path.clone();
@@ -1784,8 +1789,67 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     {
         link.file_sha256 = Some(read);
     }
+    if structure {
+        // As `component.link_mode` does it on the finished link: the parts of the saved design
+        // come back as components inside this one (#30404). An error undoes this design's side.
+        let kept = super::link_mode(s, &json!({"component": comp, "structure": true}))
+            .map_err(|e| bad(CMD, format!("{} was written, but its components can't be kept here: {}", file.display(), sentence(e))))?;
+        warnings.extend(kept["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+        bodies = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
+        bodies.sort();
+        if let Some(looks) = looks {
+            looks.put_back(s, comp);
+        }
+    }
     let copies = named(s, &copies);
     reply(CMD, ExtractResult { component: comp, feature: id, path, file: shown, bodies, notices, warnings, copies, param_warnings: Vec::new() })
+}
+
+/// What this design says of the placements inside the component it extracts: the ones hidden, turned off or
+/// drawn see-through, each by its path here. Where the component's own components stay in this design, so do
+/// these (#30404).
+struct InnerLooks {
+    hidden: Vec<Vec<u64>>,
+    disabled: Vec<Vec<u64>>,
+    opacity: Vec<(Vec<u64>, u8)>,
+    /// The component's own placements: what follows one of them in a path is inside it.
+    own: BTreeSet<u64>,
+}
+
+impl InnerLooks {
+    fn of(s: &Session, sc: &Scope) -> Self {
+        let inside = |path: &[u64]| path.iter().rposition(|o| sc.own.contains(o)).is_some_and(|i| i + 1 < path.len());
+        let paths = |all: &[Vec<u64>]| all.iter().filter(|p| inside(p)).cloned().collect();
+        InnerLooks {
+            hidden: paths(&s.visibility.hidden_occurrences),
+            disabled: paths(&s.visibility.disabled_occurrences),
+            opacity: s.visibility.opacity.placements().filter(|e| inside(&e.path)).map(|e| (e.path, e.percent)).collect(),
+            own: sc.own.clone(),
+        }
+    }
+
+    /// Say it again of the placements linked component `comp` now keeps for the same ones of its design.
+    fn put_back(self, s: &mut Session, comp: u64) {
+        let Some(here) = s.doc.links.get(&comp).and_then(|link| link.tree.as_ref()).map(|tree| tree.occurrences.clone()) else { return };
+        let InnerLooks { hidden, disabled, opacity, own } = self;
+        let now = |path: Vec<u64>| -> Option<Vec<u64>> {
+            let inside = path.iter().rposition(|o| own.contains(o))? + 1;
+            path.iter().enumerate().map(|(i, o)| if i < inside { Some(*o) } else { here.get(o).copied() }).collect()
+        };
+        for (was, list) in [(hidden, &mut s.visibility.hidden_occurrences), (disabled, &mut s.visibility.disabled_occurrences)] {
+            for path in was.into_iter().filter_map(now) {
+                if !list.contains(&path) {
+                    list.push(path);
+                }
+            }
+        }
+        for (path, percent) in opacity {
+            if let Some(path) = now(path) {
+                std::sync::Arc::make_mut(&mut s.visibility.opacity).set_placement(&path, percent);
+            }
+        }
+        s.refresh_display();
+    }
 }
 
 /// What [`swap_for_link`] leaves to write and to say.
@@ -3215,6 +3279,139 @@ mod tests {
         assert!(s.doc.components.iter().any(|c| c.name == "Pin"));
         assert_eq!(volumes(&s), vol);
         assert!(file.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #30404: Asm holds a Leaf and two placements of Mid, Mid two of Deep and Deep two of Leaf:
+    /// nine 10 mm cubes. With `structure` the design it leaves keeps those components inside the
+    /// linked one, every cube where it was, in one undo step; without, it is one component.
+    #[test]
+    fn extract_with_structure_keeps_the_subcomponents_in_this_design() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-structure-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        let create = |s: &mut Session, name: &str, parent: u64| {
+            let made = run(s, "component.create", json!({"name": name, "parent": parent, "grounded": false}));
+            (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap())
+        };
+        let (asm, asm_occurrence) = create(&mut s, "Asm", 0);
+        let (mid, mid_occurrence) = create(&mut s, "Mid", asm);
+        let (deep, deep_occurrence) = create(&mut s, "Deep", mid);
+        let (_, leaf_occurrence) = create(&mut s, "Leaf", deep);
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        for (occurrence, by) in [(leaf_occurrence, [20, 0, 0]), (deep_occurrence, [0, 20, 0]), (mid_occurrence, [0, 0, 20])] {
+            run(&mut s, "occurrence.copy", json!({"occurrence": occurrence, "translate": by}));
+        }
+        run(&mut s, "occurrence.copy", json!({"occurrence": leaf_occurrence, "parent": asm, "translate": [100, 0, 0]}));
+        run(&mut s, "occurrence.move", json!({"occurrence": asm_occurrence, "translate": [0, 0, 300]}));
+        let before = shapes(&s);
+        assert_eq!(before.len(), 9);
+        let tree = |s: &Session| {
+            let name = |id: u64| s.doc.components.iter().find(|c| c.id == id).map_or("", |c| c.name.as_str()).to_string();
+            let mut rows: Vec<(String, String)> = s.doc.occurrences.iter().map(|o| (name(o.parent), name(o.component))).collect();
+            rows.sort();
+            rows
+        };
+        let was = tree(&s);
+        assert_eq!(was.len(), 8, "{was:?}");
+
+        let undo = s.undo.len();
+        let out = run(&mut s, "component.extract", json!({"component": asm, "path": dir.join("asm.sc"), "structure": true}));
+        assert_eq!((out["warnings"].clone(), out["copies"].clone()), (json!([]), json!([])), "{out}");
+        assert_eq!(tree(&s), was);
+        assert_eq!(shapes(&s), before);
+        assert_eq!(s.doc.links[&asm].tree.as_ref().map(|tree| tree.components.len()), Some(3));
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(out["bodies"], json!(names));
+        assert_eq!(names, ["Cube"], "one body, placed nine times");
+        assert_eq!(s.undo.len(), undo + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.links.is_empty());
+        assert_eq!((tree(&s), shapes(&s)), (was, before.clone()));
+
+        // As before without it: every body in the one linked component.
+        run(&mut s, "component.extract", json!({"component": asm, "path": dir.join("flat.sc")}));
+        assert_eq!(tree(&s), [(String::new(), "Asm".to_string())]);
+        assert_eq!(shapes(&s), before);
+        assert!(s.doc.links[&asm].tree.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #30404: with `structure`, a component hidden, turned off or see-through inside the extracted one stays so,
+    /// at the placement it was set at only, and one Undo gives the old state back.
+    #[test]
+    fn extract_with_structure_keeps_hidden_disabled_and_see_through_components() {
+        let dir = folder("structure-looks");
+        let mut s = Session::default();
+        let asm = run(&mut s, "component.create", json!({"name": "Asm", "grounded": false}));
+        let (asm, first) = (asm["component"].as_u64().unwrap(), asm["occurrence"].as_u64().unwrap());
+        let mut inner = std::collections::BTreeMap::new();
+        for (i, name) in ["Arm", "Base", "Cap", "Pin"].into_iter().enumerate() {
+            let made = run(&mut s, "component.create", json!({"name": name, "parent": asm, "grounded": false}));
+            inner.insert(name, made["occurrence"].as_u64().unwrap());
+            run(&mut s, "solid.box", json!({"corner": [20 * i, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": format!("{name}Body")}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "browser.visibility", json!({"paths": [[first, inner["Arm"]]], "visible": false}));
+        run(&mut s, "occurrence.enable", json!({"paths": [[second, inner["Cap"]]], "enabled": false}));
+        run(&mut s, "browser.opacity", json!({"paths": [[first, inner["Pin"]]], "percent": 40}));
+        // Every path by the names of what it goes through, so the new occurrences read as the old ones did.
+        let looks = |s: &Session| {
+            let named = |path: &[u64]| -> Vec<String> {
+                let component = |o: &u64| s.doc.occurrences.iter().find(|x| x.id == *o).unwrap().component;
+                let name = |o: &u64| s.doc.components.iter().find(|c| c.id == component(o)).unwrap().name.clone();
+                path.iter().map(|o| if [first, second].contains(o) { o.to_string() } else { name(o) }).collect()
+            };
+            let v = &s.visibility;
+            (
+                v.hidden_occurrences.iter().map(|p| named(p)).collect::<Vec<_>>(),
+                v.disabled_occurrences.iter().map(|p| named(p)).collect::<Vec<_>>(),
+                v.opacity.placements().map(|e| (named(&e.path), e.percent)).collect::<Vec<_>>(),
+            )
+        };
+        let at = |o: u64, name: &str| vec![o.to_string(), name.to_string()];
+        let was = looks(&s);
+        assert_eq!(was, (vec![at(first, "Arm")], vec![at(second, "Cap")], vec![(at(first, "Pin"), 40)]));
+        run(&mut s, "component.extract", json!({"component": asm, "path": dir.join("asm.sc"), "structure": true}));
+        assert!(s.doc.links[&asm].tree.is_some());
+        assert_eq!(looks(&s), was);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.links.is_empty());
+        assert_eq!(looks(&s), was);
+    }
+
+    /// #30404: with `structure`, a joint from outside to a face of the extracted component still
+    /// holds it, and a change of its design's part reaches the kept component.
+    #[test]
+    fn extract_with_structure_keeps_outside_joints_and_follows_its_design() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-structure-joint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut s, plate, other) = assembly();
+        let at = |s: &Session, c: u64| s.doc.occurrences.iter().find(|o| o.component == c).unwrap().id;
+        let (a, b) = (at(&s, plate), at(&s, other));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "Hold", "type": "rigid", "a": {"occurrence": a, "point": [140, 15, 6], "z": [1, 0, 0]}, "b": {"occurrence": b, "point": [0, 5, 5], "z": [-1, 0, 0]}}),
+        );
+        let before = shapes(&s);
+        let file = dir.join("plate.sc");
+        run(&mut s, "component.extract", json!({"component": plate, "path": file, "structure": true}));
+        assert_eq!(shapes(&s), before);
+        assert!(s.doc.assembly.joints.iter().any(|j| j.name == "Hold"));
+        assert!(s.doc.assembly.joints.iter().all(|j| j.name != "PinHold"), "that one is in the new design");
+        let pin = s.doc.components.iter().find(|c| c.name == "Pin").unwrap().id;
+        assert!(s.doc.component_within(pin, plate));
+
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        run(&mut part, "parameters.change", json!({"name": "plate_h", "expression": "24 mm"}));
+        run(&mut part, "file.save", json!({}));
+        assert_eq!(run(&mut s, "component.update_links", json!({}))["updated"], json!(["Plate"]));
+        assert_eq!(volumes(&s)["PlateBody"], 2 * volumes(&assembly().0)["PlateBody"]);
+        assert!(s.doc.components.iter().any(|c| c.id == pin), "the same component, not a new one");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
