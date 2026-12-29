@@ -2732,6 +2732,14 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     } else if id != 0 {
         // Offered even when the component can't go, greyed out with the reason (#18623).
         own.push(act("ui.extractComponent", "Extract to File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
+        // With components inside it, the link can keep them here too (#30404).
+        if doc.occurrences.iter().any(|o| o.parent == id) {
+            own.push(
+                act("ui.extractComponentKeep", "ui.extract_component_keep", "export")
+                    .with(json!({"component": id}))
+                    .off_because(extract_refusal(app, id)),
+            );
+        }
         // The part file of a Linked design (`.scprt`), offered only at the top of the design.
         if doc.components.iter().any(|c| c.id == id && c.parent == 0) {
             own.push(act("ui.savePartFile", "Save as Part File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
@@ -2764,7 +2772,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     own.push(Item::sep());
     own.push(act("ui.rename", "Rename", "rename").key("F2").with(json!({ "component": id })));
     own.push(act("ui.properties", "Properties", "measure").with(json!({ "component": id })));
-    if id == 0 {
+    if id != 0 {
+        own.push(act("ui.partProperties", "ui.part_properties", "settings").with(json!({ "component": id })));
+    } else {
         own.push(act("ui.designProperties", "Design Properties", "settings"));
     }
     v.push(group(if id == 0 { "Design" } else { "Component" }, "component", own));

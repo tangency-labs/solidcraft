@@ -167,19 +167,48 @@ mod smlib {
     /// answer is held against points of the two bodies ([`disproved`]): where all that fails or a
     /// point proves it wrong, it is tried again with one vertex for both
     /// ([`solidcore_ops::session::settling_grazes`], #37299), and that answer is to pass the same
-    /// ([`agrees`]).
+    /// ([`agrees`]). Where no way gives an answer that passes and a cap within the tolerance was
+    /// kept a crossing, it is made last of all with such caps as touches
+    /// ([`solidcore_ops::session::settling_kept_caps`], #41500).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
-        let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
-        let contacts = |turn| {
-            solidcore_ops::session::settling_splits_held(
-                || boolean_as_read(a, b, op, turn),
-                |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
-                |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
-                |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips, 0.0).map(Err),
-                |r, dips| r.as_ref().is_ok_and(|made| shown_right(a, b, op, made.as_ref(), dips)),
-            )
-        };
+        solidcore_ops::session::settling_kept_caps(
+            || boolean_every_way(a, b, op),
+            || {
+                let made = boolean_by_splits(a, b, op, None);
+                let body = made.as_ref().ok().and_then(Option::as_ref);
+                leaving_no_form(body, || disproved(a, b, op, made.as_ref().map(Option::as_ref))).map_or(made, Err)
+            },
+            |r| {
+                let body = r.as_ref().ok().and_then(Option::as_ref);
+                leaving_no_form(body, || passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost_in(r, a, b, op))
+            },
+        )
+    }
+
+    /// Whether `made`, the answer of `a` op `b`, is a union with a spherical face among its pieces
+    /// that [`lost_a_piece`].
+    fn lost_in(made: &Result<Option<Body>>, a: &Body, b: &Body, op: BoolOp) -> bool {
+        op == BoolOp::Union
+            && [a, b].into_iter().any(has_ball_face)
+            && made.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])))
+    }
+
+    /// [`boolean`] with the contacts, splits and dips tried each way they can be read
+    /// ([`solidcore_ops::session::settling_splits_held`]), its whole balls [`turned`] by `turn`.
+    fn boolean_by_splits(a: &Body, b: &Body, op: BoolOp, turn: Option<BallTurn>) -> Result<Option<Body>> {
+        solidcore_ops::session::settling_splits_held(
+            || boolean_as_read(a, b, op, turn),
+            |r| stands(r.as_ref().map(Option::as_ref)) && !lost_in(r, a, b, op),
+            |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
+            |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips, 0.0).map(Err),
+            |r, dips| r.as_ref().is_ok_and(|made| shown_right(a, b, op, made.as_ref(), dips)),
+        )
+    }
+
+    /// [`boolean`] each way but the last, the one with caps as touches.
+    fn boolean_every_way(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        let lost = |r: &Result<Option<Body>>| lost_in(r, a, b, op);
+        let contacts = |turn| boolean_by_splits(a, b, op, turn);
         let passes = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
         let integrates = |r: &Result<Option<Body>>| passes(r) && r.as_ref().map_or(true, |made| made.as_ref().is_none_or(integrates));
         // the pole's second try is part of the first way the operation is made; a later one, a turned ball's
@@ -637,7 +666,7 @@ mod smlib {
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
         let attempt = || settled(bodies, |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates), passes);
         // (only the union of two can be held against points of its pieces)
-        let made = match bodies {
+        let every_way = || match bodies {
             [a, b] => solidcore_ops::session::settling_grazes(
                 attempt,
                 |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
@@ -646,6 +675,11 @@ mod smlib {
             ),
             _ => attempt(),
         };
+        let held = |made: Result<Body>| match bodies {
+            [a, b] => leaving_no_form(made.as_ref().ok(), || disproved(a, b, BoolOp::Union, made.as_ref().map(Some))).map_or(made, Err),
+            _ => made,
+        };
+        let made = solidcore_ops::session::settling_kept_caps(every_way, || held(contacts(None)), |r| leaving_no_form(r.as_ref().ok(), || passes(r)));
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 

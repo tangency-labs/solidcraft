@@ -50,8 +50,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, GapClosing,
-    Grazes, HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings,
-    UpstreamFixes,
+    Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds, PoleReading,
+    PoleReadings, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -374,12 +374,14 @@ pub(crate) fn later_try() -> bool {
 }
 
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
-/// points near poles as before, putting back the thread's own after it, also when `f` panics.
+/// points near poles and where two branches meet as before, putting back the thread's own after it,
+/// also when `f` panics.
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     let own = CONTACTS.with(|c| c.borrow().clone());
     let readings = readings
         .with_poles(own.poles().clone())
-        .with_kept_short(own.kept_short().clone());
+        .with_kept_short(own.kept_short().clone())
+        .with_meetings(own.meetings().clone());
     with_readings(readings, f)
 }
 
@@ -1053,6 +1055,33 @@ pub fn settling_grazes<T>(
     first
 }
 
+/// What `attempt` gives, and whether a march along a crossing curve turned aside in it at a point
+/// where two branches meet ([`Meetings`], tangency-labs/solidcraft#41868): one that is refused may
+/// then build with the marches going on over such points ([`stepping_over_meetings`]). Never inside
+/// that: one second try starts no other.
+pub fn noting_meetings<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    if own.meetings().are_stepped_over() {
+        return (attempt(), false);
+    }
+    let meetings = Meetings::default();
+    let made = with_readings(own.clone().with_meetings(meetings.clone()), attempt);
+    if meetings.turned_aside() {
+        // (an attempt this one is part of turned aside too)
+        own.meetings().note_turned_aside();
+    }
+    (made, meetings.turned_aside())
+}
+
+/// `attempt` with the marches along crossing curves going on over points where two branches meet:
+/// the second try of an operation refused after one turned aside there ([`noting_meetings`]), and so a
+/// later try ([`trying_again`]). Its answer is taken only where the first does not stand
+/// ([`settling_by`]), so nothing that builds without it changes.
+pub fn stepping_over_meetings<T>(attempt: impl FnOnce() -> T) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    trying_again(|| with_readings(own.with_meetings(Meetings::stepped_over()), attempt))
+}
+
 /// What `attempt` gives, and whether an edge's two crossings of a face were kept apart in it that
 /// one vertex could hold ([`Grazes`]): its answer may then be wrong however well it checks
 /// ([`settling_grazes`]).
@@ -1082,16 +1111,14 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// face, and two bodies' walls can run a hair apart. Then it is tried without the crossings of two
 /// faces that run beside an edge both bodies share, where there were some
 /// ([`ContactReadings::without_lines_beside`], tangency-labs/solidcraft#41733).
-/// In a later try of the operation ([`trying_again`]) neither of the two is tried again.
+/// Before both, it is tried with the sections of turned spline walls traced where one was taken as
+/// the wall's own curve ([`ContactReadings::tracing_turned_walls`], tangency-labs/solidcraft#41915).
+/// In a later try of the operation ([`trying_again`]) none of the three is tried again.
 ///
 /// An answer that still does not stand is tried with a flat face and a cylinder's face apart where
 /// they were taken as coincident and only stay together along a strip
 /// ([`ContactReadings::along_all_over`], tangency-labs/solidcraft#41541): a box's side can stop a
 /// hair inside a bore. Not in a later try either.
-///
-/// One that does not stand is then tried with every cap proved within the tolerance
-/// taken as a touch ([`ContactReadings::closing_kept_caps`], tangency-labs/solidcraft#41500): a
-/// ball that reaches a millionth past a flat face right at its rim. Not in a later try either.
 ///
 /// Where all that gives no answer that stands, and two flat faces touched along a strip thinner than
 /// the tolerance, it is done once more with the two as one patch ([`ContactReadings::one_patch`],
@@ -1099,8 +1126,8 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
-/// vertex was moved so, such a crossing or cap was kept, two faces were taken so or two faces
-/// touched so.
+/// vertex was moved so, such a crossing was kept, two faces were taken so, two faces touched so or a
+/// wall's own curve was taken.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1122,10 +1149,10 @@ pub fn settling_splits_held<T>(
 ) -> T {
     let split = Cell::new(false);
     let left_edge = Cell::new(false);
-    let kept_cap = Cell::new(false);
     let line_beside = Cell::new(false);
     let in_part = Cell::new(false);
     let strip = Cell::new(false);
+    let own_curve = Cell::new(false);
     let first = settling_contacts_held(
         || {
             let answer = attempt();
@@ -1133,10 +1160,13 @@ pub fn settling_splits_held<T>(
                 let readings = c.borrow();
                 split.set(split.get() || readings.split_at_tolerance());
                 left_edge.set(left_edge.get() || readings.left_a_loose_edge());
-                kept_cap.set(kept_cap.get() || readings.kept_a_cap());
+                if readings.kept_a_cap() {
+                    CAPS.with(|c| c.set((c.get().0, true)));
+                }
                 line_beside.set(line_beside.get() || readings.had_line_beside());
                 in_part.set(in_part.get() || readings.along_in_part());
                 strip.set(strip.get() || readings.touched_along_a_strip());
+                own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
             });
             answer
         },
@@ -1144,17 +1174,15 @@ pub fn settling_splits_held<T>(
         &refuted,
         &shown,
     );
-    if ![
+    let doubts = [
         &split,
         &left_edge,
         &line_beside,
         &in_part,
-        &kept_cap,
         &strip,
-    ]
-    .iter()
-    .any(|seen| seen.get())
-    {
+        &own_curve,
+    ];
+    if !doubts.into_iter().any(Cell::get) {
         return first;
     }
     // (asked of the answer given, which is not always the last one made)
@@ -1185,9 +1213,10 @@ pub fn settling_splits_held<T>(
     // (nor inside the second try of [`settling_grazes`]: one second try starts no other)
     let last = [
         (
-            left_edge.get(),
-            ContactReadings::on_loose_edges as fn(&ContactReadings) -> ContactReadings,
+            own_curve.get(),
+            ContactReadings::tracing_turned_walls as fn(&ContactReadings) -> ContactReadings,
         ),
+        (left_edge.get(), ContactReadings::on_loose_edges),
         (line_beside.get(), ContactReadings::without_lines_beside),
     ];
     for (noted, readings) in last {
@@ -1204,12 +1233,6 @@ pub fn settling_splits_held<T>(
             return apart;
         }
     }
-    if kept_cap.get() && !stood && !TRYING_AGAIN.with(Cell::get) {
-        let (closed, stands) = again(ContactReadings::closing_kept_caps);
-        if stands {
-            return closed;
-        }
-    }
     if strip.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
         let (patched, stands) = again(ContactReadings::one_patch);
         if stands {
@@ -1219,6 +1242,47 @@ pub fn settling_splits_held<T>(
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// `made`, an operation with all the ways it has to make its answer, or where that does not stand
+/// (`stands`) and a cap within the tolerance was kept a crossing in it: `closed`, the operation
+/// made once with every such cap taken as a touch ([`ContactReadings::closing_kept_caps`],
+/// tangency-labs/solidcraft#41500), where that answer stands. A ball can reach a millionth past a
+/// flat face right at its rim. It comes after every way of `made`, as one of those may build the
+/// same part in fewer pieces. Which answer is returned, and what `stands` is to be, are as for
+/// [`settling_by`]. In a later try of the operation ([`trying_again`]) `made` is the answer.
+pub fn settling_kept_caps<T>(
+    made: impl FnOnce() -> T,
+    closed: impl FnOnce() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    /// The thread's own, with what was noted since.
+    struct Restore(bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPS.with(|c| c.set((self.0, self.1 || c.get().1)));
+        }
+    }
+    if TRYING_AGAIN.with(Cell::get) || CAPS.with(Cell::get).0 {
+        return made();
+    }
+    let (first, kept) = {
+        let (closing, before) = CAPS.with(|c| c.replace((false, false)));
+        let _restore = Restore(closing, before);
+        (made(), CAPS.with(Cell::get).1)
+    };
+    if !kept {
+        return first;
+    }
+    settling_by(
+        first,
+        || {
+            let (closing, before) = CAPS.with(|c| c.replace((true, false)));
+            let _restore = Restore(closing, before);
+            trying_again(closed)
+        },
+        stands,
+    )
 }
 
 /// The names of the fixes the kernel runs with now.
@@ -1362,11 +1426,14 @@ where
     let as_caller = || {
         with_thread_fixes(Some(fixes), || {
             certifying(certify, || {
-                reading_contacts(contacts.clone(), || {
-                    holding_grazes(grazes.clone(), || {
-                        crate::fuel::within(fuel, || match &token {
-                            Some(t) => crate::cancel::within(t, run_loop),
-                            None => run_loop(),
+                let meetings = contacts.meetings().clone();
+                with_readings(ContactReadings::default().with_meetings(meetings), || {
+                    reading_contacts(contacts.clone(), || {
+                        holding_grazes(grazes.clone(), || {
+                            crate::fuel::within(fuel, || match &token {
+                                Some(t) => crate::cancel::within(t, run_loop),
+                                None => run_loop(),
+                            });
                         });
                     });
                 });
@@ -1654,6 +1721,9 @@ thread_local! {
     /// When this thread's shells close their narrow gaps, and whether one was refused with them
     /// left open ([`settling_narrow_gaps`]).
     static GAPS: Cell<(GapClosing, bool)> = const { Cell::new((GapClosing::AfterRefusal, false)) };
+    /// Whether this thread's calls take a cap within the tolerance as a touch, and whether one was
+    /// kept a crossing ([`settling_kept_caps`]).
+    static CAPS: Cell<(bool, bool)> = const { Cell::new((false, false)) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
@@ -2118,7 +2188,12 @@ fn run_work(
     k.certify_geometry = certifies();
     k.trying_size = TRYING_SIZES.with(Cell::get);
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
-    k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone().with_grazes(&grazes())));
+    let readings = CONTACTS.with(|c| c.borrow().clone().with_grazes(&grazes()));
+    k.set_contact_readings(if CAPS.with(Cell::get).0 {
+        readings.closing_kept_caps()
+    } else {
+        readings
+    });
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = match fuel_limit {
