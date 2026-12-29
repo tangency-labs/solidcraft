@@ -40,6 +40,10 @@ kernel. I want high cohesion and low coupling:
   (`solidcore-numerics`, `solidcore-geom`, `solidcore-nurbs`) and `cad-values` (§3). A CI check
   enforces it (`xtask/kernel-coupling.txt`, checked by `cargo xtask layers`). The list only
   shrinks: when you remove uses, `cargo xtask layers --kernel-coupling-shrink` updates it.
+  Kernel work kept inside an open maths crate is still the kernel's: T-splines
+  (`solidcore_nurbs::tspline`) are reached through `solidcraft_kernel::tspline`, kernel-api's
+  `TSplines` family, so another kernel can answer or refuse them. `cargo xtask layers` fails on an
+  app crate naming such a module (`xtask/src/kernel_modules.rs`).
 - **All geometry maths goes in solidcore,** in every app crate, feature crates included. App code
   calls a kernel operation through `kernel-api`, or a maths function in one of solidcore's open
   crates; it does not write its own.
@@ -138,7 +142,7 @@ Contents:
 - **Every operation already runs on the record and comes back as one.** A `Body` *is* its
   schema 4 record (`solidcore_record::brep::Brep`, in canonical order). The solidcore forms
   (`Body::smlib`, `Body::ops`) are caches built from that record on first use.
-- **The adapter pattern already exists.** `crates/kernel/src/offset_backend.rs` and
+- **The adapter pattern already exists.** `crates/kernel-solidcore/src/offset_backend.rs` and
   `smlib_boolean.rs` already do what an adapter must do:
   1. send the record in, tagging each face and edge with its record index;
   2. run the operation;
@@ -213,7 +217,7 @@ They include tests and `use` lines, so they show how far each item reaches, not 
 | Transform | `transform_matrix` 49, `transform` 5, `place_matrix` 4 | doc, engine, io |
 | Blends | `fillet` 4, `fillet_*` variants 14, `chamfer_*` 5, `blend_edges` 5, `tangent_chain*` 5, fit notes 20 | doc, engine, ui |
 | Offset family | `offset_faces` 6, `shell` 1, `thicken` 1, `draft` 2, `draft_corners` 3, `offset_surface` 3 | doc |
-| Surfaces | `extend_surface` 4, `boundary_*` 5, `patch_*` 3, `ruled_surface_with` 1, `stitch`/`sew` 4, `untrim` 1, `match_surface` 1, `fair_faces` 1 | doc, engine |
+| Surfaces | `extend_surface` 4, `boundary_*` 5, `patch_*` 3, `ruled_surface_noted` 1, `stitch`/`sew` 4, `untrim` 1, `match_surface` 1, `fair_faces` 1 | doc, engine |
 | Direct edit | `delete_faces`, `remove_faces`, `copy_faces`, `reverse_faces`, `repair` 2 | doc |
 | Queries | `measure` 375, `PointClass` 212, `measure_mass` 29, `face_surface` 57, `edge_circle` 17, `cylinder_face_at` 16, `body_distance` 6, `edge_distance` 9, continuity 40+, combs 6 | everywhere |
 | Display | `MeshTolerance` 154, `mesh_body` 20, `Paint` 12, and `Body::mesh*` | doc, io, engine, ui, gpu |
@@ -1009,8 +1013,10 @@ versions. This covers the in-app bug report, a crash report, the system block a 
   non-solidcore backend's `operation` starts with its adapter's crate path (§6). A report also
   names the backend that made each body the failing feature read, which the router knows.
 - **Triage replays on solidcore first.** A report on a non-default route is replayed with
-  `solidcraft-cli run replay.json --in <design>.sc --kernel solidcore`, then on the reported
-  route. That separates the cases:
+  `solidcraft-cli --kernel solidcore run replay.json --in <design>.sc`, then on the reported
+  route. `SOLIDCRAFT_KERNEL_ROUTE` must be unset for the solidcore replay (for example
+  `env -u SOLIDCRAFT_KERNEL_ROUTE solidcraft-cli --kernel solidcore run ...`): the router adds it to
+  the command line's route, so a route left in the environment sends operations elsewhere again. That separates the cases:
   - fails on both routes: an app or solidcore bug, triaged as today;
   - fails only on the reported route: a bug in that backend or its adapter, labelled with the
     backend and filed against its adapter. A kernel defect is reported upstream from there.

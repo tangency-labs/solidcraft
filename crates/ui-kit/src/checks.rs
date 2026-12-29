@@ -52,6 +52,7 @@ pub(super) fn paint_box(ui: &Ui, square: Rect, response: &Response, on: bool, mi
 }
 
 /// Checkboxes only via crate::checkbox. Labels, accessibility, keyboard and response stay native.
+#[crate::plugin]
 pub fn checkbox(ui: &mut Ui, label: &str, value: &mut bool) -> Response {
     checkbox_indeterminate(ui, label, value, false)
 }

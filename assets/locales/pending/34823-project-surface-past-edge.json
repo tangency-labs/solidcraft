@@ -1,0 +1,47 @@
+{
+  "en": {
+    "ui.project_surface_past_edge": "Continue past the face's edge",
+    "ui.project_surface_past_edge_tip": "A curve that runs past the face's edge goes on along the face's surface continued (the cylinder, cone, sphere, plane or spline surface it lies on) until the curve ends, instead of stopping at the edge.",
+    "ui.project_surface_cut_at_edge": "Some curves stop short of their end: the face's surface can't be continued that far."
+  },
+  "ar": {
+    "ui.project_surface_past_edge": "المتابعة بعد حافة الوجه",
+    "ui.project_surface_past_edge_tip": "المنحنى الذي يتجاوز حافة الوجه يستمر على سطح الوجه الممتد (الأسطوانة أو المخروط أو الكرة أو المستوى أو سطح الشريحة الذي يقع عليه) حتى نهاية المنحنى، بدلًا من التوقف عند الحافة.",
+    "ui.project_surface_cut_at_edge": "بعض المنحنيات تتوقف قبل نهايتها: لا يمكن مد سطح الوجه إلى هذا الحد."
+  },
+  "de": {
+    "ui.project_surface_past_edge": "Über die Flächenkante hinaus fortsetzen",
+    "ui.project_surface_past_edge_tip": "Eine Kurve, die über die Kante der Fläche hinausläuft, folgt der fortgesetzten Oberfläche der Fläche (Zylinder, Kegel, Kugel, Ebene oder Spline-Fläche), bis die Kurve endet, statt an der Kante aufzuhören.",
+    "ui.project_surface_cut_at_edge": "Einige Kurven enden vorzeitig: Die Oberfläche der Fläche lässt sich nicht so weit fortsetzen."
+  },
+  "es": {
+    "ui.project_surface_past_edge": "Continuar más allá del borde de la cara",
+    "ui.project_surface_past_edge_tip": "Una curva que sobrepasa el borde de la cara sigue por la superficie de la cara prolongada (el cilindro, cono, esfera, plano o superficie spline en que está) hasta que termina la curva, en lugar de detenerse en el borde.",
+    "ui.project_surface_cut_at_edge": "Algunas curvas terminan antes de su final: la superficie de la cara no puede prolongarse tanto."
+  },
+  "fr": {
+    "ui.project_surface_past_edge": "Continuer au-delà du bord de la face",
+    "ui.project_surface_past_edge_tip": "Une courbe qui dépasse le bord de la face continue sur la surface de la face prolongée (le cylindre, cône, sphère, plan ou surface spline qui la porte) jusqu'à la fin de la courbe, au lieu de s'arrêter au bord.",
+    "ui.project_surface_cut_at_edge": "Certaines courbes s'arrêtent avant leur fin : la surface de la face ne peut pas être prolongée aussi loin."
+  },
+  "he": {
+    "ui.project_surface_past_edge": "המשך מעבר לקצה הפאה",
+    "ui.project_surface_past_edge_tip": "עקומה שעוברת את קצה הפאה ממשיכה לאורך המשטח המורחב של הפאה (הגליל, החרוט, הכדור, המישור או משטח הספליין שעליו היא מונחת) עד סוף העקומה, במקום לעצור בקצה.",
+    "ui.project_surface_cut_at_edge": "חלק מהעקומות נעצרות לפני סופן: לא ניתן להרחיב את משטח הפאה עד כדי כך."
+  },
+  "ja": {
+    "ui.project_surface_past_edge": "面のエッジを越えて続ける",
+    "ui.project_surface_past_edge_tip": "面のエッジを越える曲線は、エッジで止まらず、曲線の終わりまで面の延長された曲面（円柱、円錐、球、平面、スプライン曲面）に沿って続きます。",
+    "ui.project_surface_cut_at_edge": "一部の曲線は終点の手前で止まります：面の曲面をそこまで延長できません。"
+  },
+  "vi": {
+    "ui.project_surface_past_edge": "Tiếp tục qua cạnh của mặt",
+    "ui.project_surface_past_edge_tip": "Một đường cong vượt qua cạnh của mặt sẽ tiếp tục trên bề mặt kéo dài của mặt (hình trụ, hình nón, hình cầu, mặt phẳng hoặc bề mặt spline chứa nó) cho đến khi đường cong kết thúc, thay vì dừng ở cạnh.",
+    "ui.project_surface_cut_at_edge": "Một số đường cong dừng trước điểm cuối: không thể kéo dài bề mặt của mặt xa đến vậy."
+  },
+  "zh": {
+    "ui.project_surface_past_edge": "越过面的边继续",
+    "ui.project_surface_past_edge_tip": "超出面的边的曲线不在边处停止，而是沿面的延伸曲面（所在的圆柱、圆锥、球、平面或样条曲面）继续，直到曲线结束。",
+    "ui.project_surface_cut_at_edge": "部分曲线在终点前停止：面的曲面无法延伸到那么远。"
+  }
+}

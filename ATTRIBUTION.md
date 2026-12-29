@@ -536,6 +536,13 @@ Original SolidCraft drawings, Open for owner review; no runtime assignments.
 | crates/look/icons/design/svg/model/unstitch.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/model/untrim.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/model/update.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
+| crates/look/icons/design/svg/model/view_back.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
+| crates/look/icons/design/svg/model/view_bottom.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
+| crates/look/icons/design/svg/model/view_front.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
+| crates/look/icons/design/svg/model/view_iso.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
+| crates/look/icons/design/svg/model/view_left.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
+| crates/look/icons/design/svg/model/view_right.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
+| crates/look/icons/design/svg/model/view_top.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/model/zebra.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/small/as_built.svg | SolidCraft contributors | small-slot icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/small/component.svg | SolidCraft contributors | small-slot icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
@@ -1142,7 +1149,7 @@ Original SolidCraft drawings, Open for owner review; no runtime assignments.
 | assets/locales/pending/czech-translation-completion-5.json | SolidCraft contributors | Original Czech translations of existing UI messages | MIT OR Apache-2.0 |
 | crates/look/icons/design/svg/model/dogbone.svg | SolidCraft contributors | two-tone modelling icon master (64 grid), original SolidCraft artwork | SolidCraft Brand and Interface Licence (LICENSE-BRAND) |
 | assets/locales/pending/dogbone.json | SolidCraft contributors | Original Dogbone command strings and translations | MIT OR Apache-2.0 |
-| crates/sketch/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf | The Adwaita Fonts and Iosevka authors, SolidCraft subset | https://github.com/GNOME/adwaita-fonts/blob/51.0/mono/AdwaitaMono-Regular.ttf, three-glyph subset U+21A7, U+2334 and U+2335, renamed for drawing text | SIL OFL 1.1 |
+| crates/sketch/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf | The Adwaita Fonts and Iosevka authors, SolidCraft contributors | https://github.com/GNOME/adwaita-fonts/blob/51.0/mono/AdwaitaMono-Regular.ttf, subset U+21A7, U+2334 and U+2335 renamed for drawing text, with an original SolidCraft diameter sign U+2300 | SIL OFL 1.1 |
 | crates/sketch/assets/fonts/drawing-symbols/OFL.txt | The Adwaita Fonts authors | Unmodified accompanying licence from https://github.com/GNOME/adwaita-fonts/blob/51.0/LICENSE | SIL OFL 1.1 |
 | assets/locales/pending/forms-support-repair.json | SolidCraft contributors | Original retained Forms support repair labels, help and translations | MIT OR Apache-2.0 |
 | assets/locales/pending/forms-boundary-collapse.json | SolidCraft contributors | Original Forms boundary Collapse messages and translations | MIT OR Apache-2.0 |
@@ -1312,14 +1319,16 @@ into THIRD-PARTY-LICENSES.txt when `main` regenerates it.
 
 ## FreeCAD, Rhino and OpenUSD library
 
-FreeCAD `.FCStd` files are read, Rhino `.3dm` files are read and written, OpenUSD files read and written, and STEP and IGES
+FreeCAD `.FCStd` and Creo `.prt`/`.asm` files are read, Rhino `.3dm` files are read and written, OpenUSD files read and written, and STEP and IGES
 files read and written when that is asked for, with
-[cadmpeg](https://github.com/cadmpeg/cadmpeg) 0.7.3 (Apache-2.0), linked as the crates `cadmpeg-core`,
-`cadmpeg-ir`, `cadmpeg-derive`, `cadmpeg-registry`, `cadmpeg-container`, `cadmpeg-codec-freecad`, `cadmpeg-codec-iges`,
+[cadmpeg](https://github.com/cadmpeg/cadmpeg) 0.7.13 (Apache-2.0), linked as the crates `cadmpeg-core`,
+`cadmpeg-ir`, `cadmpeg-derive`, `cadmpeg-registry`, `cadmpeg-container`, `cadmpeg-codec-creo`, `cadmpeg-codec-freecad`, `cadmpeg-codec-iges`,
 `cadmpeg-codec-rhino`, `cadmpeg-codec-step`, `cadmpeg-codec-usd`, `cadmpeg-measure` and `cadmpeg-tessellate`
-in native and browser builds (`crates/io/src/native_cad.rs`). Only those open-format codecs are built: no
-default features, so cadmpeg's codecs for commercial CAD formats and its ShapeManager/ACIS
-codec are not compiled in. Its licence text is in THIRD-PARTY-LICENSES.txt; no code from it is
+in native and browser builds (`crates/io/src/native_cad.rs`). Only those codecs are built: no
+default features, so cadmpeg's other codecs for commercial CAD formats and its ShapeManager/ACIS
+codec are not compiled in. cadmpeg's Creo codec is clean-room, derived from files its
+contributors may possess and public information under its
+[LEGAL.md](https://github.com/cadmpeg/cadmpeg/blob/main/LEGAL.md). Its licence text is in THIRD-PARTY-LICENSES.txt; no code from it is
 copied into SolidCraft.
 
 ## Recovered contributions

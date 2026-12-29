@@ -35,6 +35,11 @@ fn lifted(s: &Session, ids: &[usize], dz: f64) -> serde_json::Value {
 fn message(result: crate::Result<serde_json::Value>) -> String {
     result.unwrap_err().to_string()
 }
+/// Opens `source` for editing with `frozen` as its saved frozen points.
+fn reopen(source: &crate::doc::forms::Definition, frozen: &[usize]) -> Result<(), String> {
+    let definition = crate::doc::forms::Definition { frozen: frozen.iter().copied().collect(), ..source.clone() };
+    crate::forms_prototype::Form::from_definition(definition, 1, None).map(|_| ()).map_err(|e| e.to_string())
+}
 
 #[test]
 fn frozen_points_hold_through_drags_and_a_drag_of_frozen_points_only_is_refused() {
@@ -127,6 +132,90 @@ fn straightening_a_selection_leaves_its_frozen_point() {
 }
 
 #[test]
+fn flattening_every_point_by_one_shift_leaves_the_frozen_one() {
+    for points in ["control", "surface"] {
+        let (mut s, middle, [left, right]) = grid();
+        s.execute("form.prototype.freeze", &json!({"vertices":[left]})).unwrap();
+        // The sheet lies at z = 0. Onto the plane 1 mm above it every point goes up 1 mm, one
+        // shift for all of them; the frozen point stays all the same.
+        let flatten = json!({"tool":"flatten","vertices":(0..9).collect::<Vec<_>>(),"points":points,"direction":[0,0,1],"origin":[0,0,1]});
+        s.execute("form.prototype.project", &flatten).unwrap();
+        let f = form(&s);
+        let world = f.control_positions();
+        assert_eq!(world[left], Vec3::new(-5.0, 0.0, 0.0), "{points}");
+        let moved = if points == "control" { &world } else { &f.surface.vertices };
+        assert!(moved[middle].dist(Vec3::Z) < 1e-8, "{points}: {:?}", moved[middle]);
+        assert!(moved[right].dist(Vec3::new(5.0, 0.0, 1.0)) < 1e-8, "{points}: {:?}", moved[right]);
+        assert_eq!(frozen(&s), [left]);
+        // Frozen points only (Flatten takes three at least) are refused, and the Form stays as it is.
+        s.execute("form.prototype.freeze", &json!({"vertices":[middle, right]})).unwrap();
+        let before = form(&s).inspect();
+        let only = json!({"tool":"flatten","vertices":[left, middle, right],"points":points,"direction":[0,0,1],"origin":[0,0,2]});
+        assert_eq!(message(s.execute("form.prototype.project", &only)), "the selected points are frozen", "{points}");
+        assert_eq!(form(&s).inspect(), before, "{points}");
+    }
+}
+
+#[test]
+fn smoothing_that_shrinks_the_whole_box_leaves_its_frozen_point() {
+    for points in ["control", "surface"] {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1],"levels":1})).unwrap();
+        let world = |s: &Session| if points == "control" { form(s).control_positions() } else { form(s).surface.vertices[..8].to_vec() };
+        let before = world(&s);
+        let corner = form(&s).control_positions().iter().position(|&p| p == Vec3::new(-20.0, -20.0, 20.0)).unwrap();
+        s.execute("form.prototype.freeze", &json!({"vertices":[corner]})).unwrap();
+        // Every point, strength 0.5: smoothing a box shrinks it, one scale for all its points.
+        s.execute("form.prototype.smooth", &json!({"points":points})).unwrap();
+        assert_eq!(form(&s).control_positions()[corner], Vec3::new(-20.0, -20.0, 20.0), "{points}");
+        assert_eq!(frozen(&s), [corner]);
+        // The box is symmetric, so the three neighbours of each point, control or surface, average
+        // a third of the way from the centre to it; half of that step leaves two thirds.
+        for (i, (&p, &q)) in before.iter().zip(&world(&s)).enumerate().filter(|&(i, _)| i != corner) {
+            assert!(q.dist(p * (2.0 / 3.0)) < 1e-9, "{points}: point {i} at {q:?}, from {p:?}");
+        }
+    }
+}
+
+#[test]
+fn smoothing_steps_toward_a_frozen_point_where_it_is_through_every_iteration() {
+    for points in ["control", "surface"] {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"plane","dimensions":[40,40,1],"segments":[4,4,1],"levels":1})).unwrap();
+        let at = |s: &Session, x: f64, y: f64| form(s).control_positions().iter().position(|p| p.x == x && p.y == y).unwrap();
+        let [centre, beside, above, below] = [at(&s, 0.0, 0.0), at(&s, 10.0, 0.0), at(&s, 10.0, 10.0), at(&s, 10.0, -10.0)];
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[centre],"positions":[[0,0,6]]})).unwrap();
+        s.execute("form.prototype.freeze", &json!({"vertices":[centre]})).unwrap();
+        let world = |s: &Session| if points == "control" { form(s).control_positions() } else { form(s).surface.vertices.clone() };
+        // The surface point of an inner control with four edges lies at 4/9 of it, 1/9 of each edge
+        // neighbour and 1/36 of each diagonal one: the centre's at 8/3 mm, the point beside it at
+        // 2/3 mm, the two diagonal to the centre at 1/6 mm; the rim point beyond stays at 0.
+        if points == "surface" {
+            let z = world(&s);
+            for (id, expected) in [(centre, 8.0 / 3.0), (beside, 2.0 / 3.0), (above, 1.0 / 6.0), (below, 1.0 / 6.0)] {
+                assert!((z[id].z - expected).abs() < 1e-9, "point {id} at {:?}", z[id]);
+            }
+        }
+        // Both selected, full strength, two iterations. The point beside the frozen centre steps to
+        // the average of the centre where it is and three other points, in both iterations: of 6 mm
+        // and three at 0, 1.5 mm; of 8/3, 0, 1/6 and 1/6 mm on the surface, 3/4 mm. Were the centre
+        // smoothed with it and only put back afterwards, it would come down in the first iteration
+        // (to 0, or to 2/3 mm on the surface) and take the point beside it to 0, or to 1/4 mm, in
+        // the second.
+        s.execute("form.prototype.smooth", &json!({"vertices":[centre, beside],"points":points,"strength":1,"iterations":2})).unwrap();
+        assert_eq!(form(&s).control_positions()[centre], Vec3::new(0.0, 0.0, 6.0), "{points}");
+        let step = if points == "control" { 1.5 } else { 0.75 };
+        let moved = world(&s)[beside];
+        assert!(moved.dist(Vec3::new(10.0, 0.0, step)) < 1e-9, "{points}: {moved:?}");
+        // Frozen points only: nothing moves, and the Form stays as it is.
+        let before = form(&s).inspect();
+        let error = message(s.execute("form.prototype.smooth", &json!({"vertices":[centre],"points":points})));
+        assert!(error.starts_with("nothing moves") && error.contains("frozen points"), "{points}: {error}");
+        assert_eq!(form(&s).inspect(), before, "{points}");
+    }
+}
+
+#[test]
 fn freeze_is_one_undo_step_and_survives_commit_and_edit() {
     let (mut s, middle, [left, _]) = grid();
     let history = undo(&s);
@@ -169,6 +258,96 @@ fn mirror_partners_freeze_and_unfreeze_together() {
     assert_eq!(form(&s).cage.points[right], before[right]);
     let reply = s.execute("form.prototype.freeze", &json!({"vertices":[left],"freeze":false})).unwrap();
     assert_eq!(reply["frozen"], json!([]));
+}
+
+fn radius(p: Vec3) -> f64 {
+    cad_geom::det::hypot(p.x, p.y)
+}
+/// A tube with eight points around each ring, repeating eight times around its Z axis when
+/// `circular`: a point of its outer ring at +X, and that ring, which are the point's turned copies.
+fn tube(circular: bool) -> (Session, usize, Vec<usize>) {
+    let mut s = Session::default();
+    let tube = json!({"primitive":"tube","dimensions":[40,40,30],"radii":[20,12],"segments":[2,2,1],"levels":1});
+    s.execute("form.prototype.create", &tube).unwrap();
+    if circular {
+        s.execute("form.prototype.make_circular", &json!({"axis":2,"sectors":8})).unwrap();
+    }
+    let points = &form(&s).cage.points;
+    let kept = (0..points.len()).find(|&i| points[i].x > 15.0 && points[i].y.abs() < 1e-9).unwrap();
+    let ring: Vec<_> =
+        (0..points.len()).filter(|&i| (radius(points[i]) - 20.0).abs() < 1e-9 && (points[i].z - points[kept].z).abs() < 1e-9).collect();
+    assert_eq!(ring.len(), 8);
+    (s, kept, ring)
+}
+
+#[test]
+fn turned_copies_freeze_and_unfreeze_together() {
+    let (mut s, kept, ring) = tube(true);
+    let reply = s.execute("form.prototype.freeze", &json!({"vertices":[kept]})).unwrap();
+    assert_eq!(reply["frozen"], json!(ring));
+    let feature = s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+    assert!(s.model.result(feature).unwrap().error.is_none(), "{:?}", s.model.result(feature).unwrap().error);
+    s.execute("form.edit", &json!({"feature":feature})).unwrap();
+    assert_eq!(frozen(&s), ring);
+    // A drag of the frozen copy across the axis and the free inner point beside it, on the same
+    // height, lifts the inner ring and cannot pull the frozen ring along.
+    let before = form(&s).cage.points.clone();
+    let across = ring.iter().copied().find(|&i| before[i].x < -15.0).unwrap();
+    let level = |i: usize| (before[i].z - before[across].z).abs() < 1e-9;
+    let inner_ring: Vec<_> = (0..before.len()).filter(|&i| level(i) && (radius(before[i]) - 12.0).abs() < 1e-9).collect();
+    assert_eq!(inner_ring.len(), 8);
+    let inner = inner_ring.iter().copied().find(|&i| before[i].x < -5.0 && before[i].y.abs() < 1e-9).unwrap();
+    let ids = [across, inner];
+    s.execute("form.prototype.set_vertices", &json!({"vertices":ids,"positions":lifted(&s, &ids, 2.0)})).unwrap();
+    let after = &form(&s).cage.points;
+    for &i in &ring {
+        assert_eq!(after[i], before[i], "{i}");
+    }
+    // Each copy is turned about Z with it, which keeps its x and y.
+    for i in inner_ring {
+        assert!(after[i].dist(before[i] + Vec3::Z * 2.0) < 1e-9, "{i}: {:?} {:?}", before[i], after[i]);
+    }
+    // Unfreezing the copy across the axis frees the whole ring.
+    let reply = s.execute("form.prototype.freeze", &json!({"vertices":[across],"freeze":false})).unwrap();
+    assert_eq!(reply["frozen"], json!([]));
+}
+
+#[test]
+fn make_circular_freezes_the_turned_copies_of_frozen_points() {
+    let (mut s, kept, ring) = tube(false);
+    s.execute("form.prototype.freeze", &json!({"vertices":[kept]})).unwrap();
+    let history = undo(&s);
+    s.execute("form.prototype.make_circular", &json!({"axis":2,"sectors":8})).unwrap();
+    assert_eq!(frozen(&s), ring);
+    assert_eq!(undo(&s), history + 1);
+    s.execute("form.prototype.undo", &json!({})).unwrap();
+    assert_eq!(frozen(&s), [kept]);
+    // A frozen copy that keeping the sector of `kept` would pull back down is refused.
+    let across = ring.iter().copied().find(|&i| form(&s).cage.points[i].x < -15.0).unwrap();
+    s.execute("form.prototype.set_vertices", &json!({"vertices":[across],"positions":lifted(&s, &[across], 2.0)})).unwrap();
+    s.execute("form.prototype.freeze", &json!({"vertices":[across]})).unwrap();
+    let source = form(&s).inspect();
+    let request = json!({"axis":2,"sectors":8,"keep":"sector","sector_point":kept});
+    let error = message(s.execute("form.prototype.make_circular", &request));
+    assert_eq!(error, format!("this edit would move frozen points {across}; unfreeze them first"));
+    assert_eq!(form(&s).inspect(), source);
+}
+
+#[test]
+fn a_saved_frozen_point_without_all_its_turned_copies_is_refused() {
+    let (s, kept, ring) = tube(true);
+    let source = form(&s).definition();
+    assert_eq!(reopen(&source, &ring), Ok(()));
+    // The first copy missing is named, whichever way round the ring the record runs.
+    let missing = ring.iter().copied().find(|&i| i != kept).unwrap();
+    assert_eq!(reopen(&source, &[kept]), Err(format!("Form point {missing} is a turned copy of a frozen point but is not frozen")));
+    // A forged sector count is checked after the frozen points, so it must not make their walk
+    // around the ring endless.
+    let mut forged = source.clone();
+    let symmetry = forged.symmetry.as_mut().unwrap();
+    symmetry.circular.as_mut().unwrap().sectors = usize::MAX;
+    symmetry.partners[kept] = kept;
+    assert_eq!(reopen(&forged, &[kept]), Err("subdivision: invalid saved symmetry".into()));
 }
 
 #[test]
@@ -383,6 +562,7 @@ fn bridge_on_a_refined_form_carries_a_far_frozen_point_through_materializing() {
         profile: None,
         matching: None,
         frozen: [far].into(),
+        result: None,
     };
     let before = definition.cage.points[far];
     let mut s = Session {
@@ -442,10 +622,6 @@ fn freeze_requests_and_saved_frozen_points_are_checked() {
     assert_eq!(frozen(&s), (0..9).collect::<Vec<_>>());
     let mut mirrored = s.scratch();
     mirrored.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
-    let reopen = |source: &crate::doc::forms::Definition, frozen: &[usize]| {
-        let definition = crate::doc::forms::Definition { frozen: frozen.iter().copied().collect(), ..source.clone() };
-        crate::forms_prototype::Form::from_definition(definition, 1, None).map(|_| ()).map_err(|e| e.to_string())
-    };
     let mirrored = form(&mirrored).definition();
     assert_eq!(reopen(&source, &[middle]), Ok(()));
     assert_eq!(reopen(&source, &[9]), Err("frozen Form point 9 is not a point of the Form".into()));

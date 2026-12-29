@@ -39,6 +39,34 @@ pub struct BodyDistance {
     /// Measured on the exact faces and edges (false: on the meshes, for a mesh body or where the
     /// exact geometry gave no answer).
     pub exact: bool,
+    /// How much less the distance between two edges could still be, where the kernel's search
+    /// stopped before it proved it the least one (#42337): infinite where nothing is known. 0 where
+    /// it is proved, and for everything but two edges, where no search says so.
+    pub unproved: f64,
+}
+
+/// A bounded minimum distance between two solid bodies in their placements.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum BodyGap {
+    /// The gap is beyond the requested cutoff.
+    Apart,
+    /// Distance, its absolute error bound, and witness points on or in the two solids.
+    Within { distance: f64, error: f64, at: [Vec3; 2] },
+    /// The search did not decide the gap within its work allowance.
+    WorkLimit,
+}
+
+/// What a search for the deepest penetration of two bodies found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Penetration {
+    /// The witnessed lower bound and the certified upper bound, in millimetres.
+    Bracket([f64; 2]),
+    /// An exact surface definition has no depth enclosure.
+    Undecided,
+    /// The search spent its work allowance before it reached an answer.
+    WorkLimit,
 }
 
 /// Faces or edges of a body, by their index in the body's face or edge order: what one item of a
@@ -257,6 +285,16 @@ impl EdgeLines {
         EdgeLines(lines)
     }
 
+    /// The bytes these polylines hold on the heap, by capacity: for a cache with a byte budget,
+    /// as a mesh's `heap_bytes` is.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        let list = |bytes: usize, item: usize| bytes.saturating_mul(item);
+        self.0.iter().fold(list(self.0.capacity(), std::mem::size_of::<(usize, Vec<Vec3>)>()), |n, (_, pts)| {
+            n.saturating_add(list(pts.capacity(), std::mem::size_of::<Vec3>()))
+        })
+    }
+
     /// The edge nearest `p` (the first of equally near ones), or `None` when there is none or
     /// `p` is not a finite point.
     #[must_use]
@@ -341,4 +379,17 @@ pub struct RimCircle {
     pub axis: cad_geom::UnitVec3,
     /// The circle's radius (mm).
     pub radius: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The heap edge polylines hold: the list of edges by its capacity, and each polyline's points.
+    #[test]
+    fn edge_lines_heap_bytes_counts_the_list_and_every_polyline() {
+        let lines = EdgeLines::new(vec![(0, vec![Vec3::ZERO, Vec3::X]), (3, vec![Vec3::Y])]);
+        assert_eq!(lines.heap_bytes(), 2 * size_of::<(usize, Vec<Vec3>)>() + 3 * size_of::<Vec3>());
+        assert_eq!(EdgeLines::default().heap_bytes(), 0);
+    }
 }

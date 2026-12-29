@@ -5,8 +5,7 @@
 //! than the main one (a pop-out) presenting without waiting for vsync, so it can't halve the main
 //! window's frame rate (#9118), and the blur behind panels, which composes the frame itself
 //! (#8876). [`painter::Painter`] is egui-wgpu 0.37's painter with those (and two small fixes, its
-//! docs list them), and [`runner`] runs the windows on it. The app chooses this runner only when
-//! asked to; eframe stays the default.
+//! docs list them), and [`runner`] runs the windows on it, in every graphics mode of the desktop app.
 
 pub use egui_wgpu;
 pub use egui_wgpu::wgpu;
@@ -167,6 +166,13 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_window_is_clamped_on_its_height() {
+        let (w, h, s) = clamp_surface_extent(2000, 20000, 8192);
+        assert_eq!((w, h), (819, 8192));
+        assert!(s < 1.0);
+    }
+
+    #[test]
     fn extreme_sizes_never_give_zero_or_exceed_the_limit() {
         for (w, h, m) in [(u32::MAX, 1, 8192), (1, u32::MAX, 8192), (u32::MAX, u32::MAX, 16384), (0, 0, 8192), (5000, 3000, 0), (100_000, 3, 2048)] {
             let (cw, ch, s) = clamp_surface_extent(w, h, m);
@@ -204,6 +210,35 @@ mod tests {
         assert!(!window_can_present(0, 720, Some(false)));
         assert!(!window_can_present(1280, 0, None));
         assert!(!window_can_present(1280, 720, Some(true)), "minimized window must skip present even if size is stale");
+    }
+
+    #[test]
+    fn stale_surface_extent_reconciles_to_live_window_size() {
+        use crate::painter::reconcile_extent;
+        use core::num::NonZeroU32;
+
+        // Stale surface after a missed resize reconciles to the live client size.
+        assert_eq!(reconcile_extent(true, (1920, 1080), (1900, 1060)), Some((NonZeroU32::new(1900).unwrap(), NonZeroU32::new(1060).unwrap())));
+        // Zero-size surface installed while minimized reconciles once presentable.
+        assert_eq!(reconcile_extent(true, (0, 0), (1280, 720)), Some((NonZeroU32::new(1280).unwrap(), NonZeroU32::new(720).unwrap())));
+        // Matching requested size (including device-clamped oversized windows) does not reconfigure.
+        assert_eq!(reconcile_extent(true, (1920, 1080), (1920, 1080)), None);
+        assert_eq!(reconcile_extent(true, (11512, 6808), (11512, 6808)), None);
+        // Minimized or zero-sized windows do not reconcile.
+        assert_eq!(reconcile_extent(false, (1920, 1080), (1900, 1060)), None);
+        assert_eq!(reconcile_extent(true, (1920, 1080), (0, 1060)), None);
+        assert_eq!(reconcile_extent(true, (1920, 1080), (1900, 0)), None);
+    }
+
+    #[test]
+    fn recreated_surface_prefers_live_window_size_over_stale_requested() {
+        use crate::painter::recreate_extent;
+
+        assert_eq!(recreate_extent((1920, 1080), (1600, 900)), (1600, 900));
+        assert_eq!(recreate_extent((0, 0), (1280, 720)), (1280, 720));
+        assert_eq!(recreate_extent((1920, 1080), (0, 0)), (1920, 1080));
+        assert_eq!(recreate_extent((1920, 1080), (1600, 0)), (1920, 1080));
+        assert_eq!(recreate_extent((1920, 1080), (0, 900)), (1920, 1080));
     }
 
     #[test]
@@ -282,7 +317,7 @@ mod tests {
         let [(id, whole)] = full.as_slice() else { panic!("expected only font texture in shadow, got {}", full.len()) };
         assert_eq!(*id, font);
         let ImageData::Color(pixels) = &whole.image;
-        assert_eq!(pixels.pixels.iter().filter(|p| **p == Color32::WHITE).count(), 4, "partial glyph patch reached shadow");
+        assert_eq!(pixels.pixels().iter().filter(|p| **p == Color32::WHITE).count(), 4, "partial glyph patch reached shadow");
 
         // Minimized viewport with offscreen capture uploads set, suspends, and defers frees.
         events.lock().unwrap().clear();
@@ -412,7 +447,7 @@ mod tests {
         let [(id, whole)] = full.as_slice() else { panic!("expected only font texture in shadow, got {}", full.len()) };
         assert_eq!(*id, font);
         let ImageData::Color(pixels) = &whole.image;
-        assert_eq!(pixels.pixels.iter().filter(|p| **p == Color32::WHITE).count(), 4, "partial glyph patch reached shadow");
+        assert_eq!(pixels.pixels().iter().filter(|p| **p == Color32::WHITE).count(), 4, "partial glyph patch reached shadow");
 
         // Minimized viewport with offscreen capture still runs the render pass and defers frees.
         let temp = TextureId::Managed(8);

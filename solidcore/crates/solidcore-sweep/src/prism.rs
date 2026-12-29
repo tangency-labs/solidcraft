@@ -22,17 +22,21 @@ pub mod arc_conversion;
 pub mod bounds;
 pub mod bridge;
 pub mod circles;
+pub mod end_move;
 pub mod extrude;
 pub mod fill;
 pub mod fit;
+pub use solidcore_kernel::prism::inset;
 pub use solidcore_kernel::prism::measure;
 pub use solidcore_kernel::prism::placement;
 pub use solidcore_kernel::prism::profile;
 pub use solidcore_kernel::prism::reach;
 pub use solidcore_kernel::prism::read;
 pub use solidcore_kernel::prism::section;
+pub use solidcore_kernel::prism::section_measure;
 pub mod recognition;
 pub use solidcore_kernel::prism::sheet;
+pub mod shell;
 pub mod transform;
 
 #[cfg(test)]

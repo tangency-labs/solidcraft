@@ -12,7 +12,7 @@ use serde_json::json;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
-use super::{TRIANGLES_READ, exact_or_mesh, face_min_radius};
+use super::{TRIANGLES_READ, face_min_radius, listed_radii};
 use crate::Session;
 
 thread_local! {
@@ -311,17 +311,33 @@ fn a_rounds_radius_is_its_definitions() {
     assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 1.0).abs() < 1e-9), "{r}");
 }
 
-/// A face whose exact reading is refused keeps its mesh reading, and the listing goes on: one
-/// face never fails the reply. A reading the exact search gives is kept, and the mesh not read.
+/// In the listing, a face whose exact reading is refused gets no radius and the faces after it
+/// are still listed. Only the refused face carries a note; a flat reading has none.
 #[test]
-fn a_refused_exact_reading_falls_back_to_the_mesh() {
-    let mesh = Some((2.5, Vec3::new(1.0, 2.0, 3.0)));
-    let refused: Result<Option<(f64, Vec3)>, &str> = Err("a surface the kernel cannot read");
-    assert_eq!(exact_or_mesh(refused, || mesh), mesh);
-    let exact: Result<Option<(f64, Vec3)>, &str> = Ok(Some((2.0, Vec3::ZERO)));
-    assert_eq!(exact_or_mesh(exact, || panic!("the mesh is read only for a refused face")), Some((2.0, Vec3::ZERO)));
-    let flat: Result<Option<(f64, Vec3)>, &str> = Ok(None);
-    assert_eq!(exact_or_mesh(flat, || mesh), None, "a face found flat stays flat");
+fn a_refused_face_in_the_listing_leaves_the_others_listed() {
+    let readings: [Result<Option<(f64, Vec3)>, &str>; 4] =
+        [Ok(Some((2.0, Vec3::ZERO))), Err("a surface the kernel cannot read"), Ok(None), Ok(Some((0.5, Vec3::new(1.0, 2.0, 3.0))))];
+    let listed = listed_radii("Part", readings);
+    assert_eq!(listed.len(), 4);
+    assert_eq!(listed[0], (Some((2.0, Vec3::ZERO)), None));
+    assert_eq!(listed[1], (None, Some("Part:face1: a surface the kernel cannot read".into())));
+    assert_eq!(listed[2], (None, None), "a flat face has no refusal note");
+    assert_eq!(listed[3], (Some((0.5, Vec3::new(1.0, 2.0, 3.0))), None));
+}
+
+/// A box cap is planar (both principal curvatures zero), hence has no finite radius.
+/// A coarse cylinder chord joining (1.9, +/-sqrt(4 - 1.9*1.9), z) passes
+/// through the pick, making the old mesh selection choose the cylinder. Refining
+/// it towards the exact wall puts it 0.1 mm away, beyond the cap at 0.01 mm.
+/// The exact cylinder radius is 2 mm (k = 1/2), but the nearer cap stays flat.
+#[test]
+fn minimum_radius_picks_exact_faces_between_display_chords() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"radius": 2, "height": 4})).unwrap();
+    s.execute("solid.box", &json!({"corner": [1.89, -0.01, 2.01], "length": 0.02, "width": 0.02, "height": 1})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({"faces": [[1.9, 0, 2]]})).unwrap();
+    // The box cap is 0.01 mm away, the exact cylinder wall 0.1 mm away.
+    assert_eq!(r["min_radius"], serde_json::Value::Null, "{r}");
 }
 
 /// A pick 0.8 mm off a small cylinder's side still finds the side, as the mesh pick did (within
@@ -332,6 +348,54 @@ fn a_pick_reaches_a_millimetre_off_a_small_face() {
     s.execute("solid.cylinder", &json!({"base": [0, 0, 0], "radius": 2, "height": 4})).unwrap();
     let r = s.execute("inspect.minimum_radius", &json!({"faces": [[2.8, 0, 2]]})).unwrap();
     assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 2.0).abs() < 1e-9), "{r}");
+}
+
+/// The mesh is picked on its cylinder wall at x = 2; the box starts at x = 2.5,
+/// so its nearest face is 0.5 mm away. At x = 2.5 the box wins instead. Its
+/// planar face has zero principal curvatures and therefore no finite radius.
+#[test]
+fn minimum_radius_compares_mesh_and_exact_face_distances() {
+    use solidcraft_doc::{Document, FeatureKind, MeshData};
+
+    let mut source = Session::default();
+    source.execute("solid.cylinder", &json!({"radius": 2, "height": 4})).unwrap();
+    let mesh = source.model.state().bodies[0].mesh();
+    let positions = mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>();
+    let triangles = mesh.triangles.iter().flatten().copied().collect::<Vec<_>>();
+    let corner_normals = mesh
+        .triangles
+        .iter()
+        .flatten()
+        .flat_map(|i| {
+            let n = mesh.normals[*i as usize];
+            [n.x, n.y, n.z]
+        })
+        .collect::<Vec<_>>();
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "radius-cylinder.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                corner_normals: corner_normals.into(),
+                fan_diagonals: Default::default(),
+                color: None,
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    let mut s = Session::new(doc);
+    let pick = json!({"faces": [[2, 0, 2]]});
+    let mesh_only = s.execute("inspect.minimum_radius", &pick).unwrap();
+    assert!(mesh_only["min_radius"].as_f64().is_some(), "{mesh_only}");
+    s.execute("solid.box", &json!({"corner": [2.5, -1, 1], "length": 1, "width": 2, "height": 2})).unwrap();
+    let mixed = s.execute("inspect.minimum_radius", &pick).unwrap();
+    assert_eq!(mixed, mesh_only, "the nearer mesh keeps its reading");
+    let box_pick = s.execute("inspect.minimum_radius", &json!({"faces": [[2.5, 0, 2]]})).unwrap();
+    assert_eq!(box_pick["min_radius"], serde_json::Value::Null, "{box_pick}");
 }
 
 /// Triangles read and time taken before and after on a mesh, after checking the results agree.
@@ -368,4 +432,149 @@ fn bench_every_face_min_radius() {
         let m = b.mesh();
         bench_row(&format!("{} ({} faces, {} triangles)", b.name, face_count(&m), m.triangles.len()), &m);
     }
+}
+
+/// Kernel refusals are injected on real visible bodies so the reply policy is deterministic.
+#[test]
+fn min_radius_skips_a_failed_body_query_but_reports_it_when_no_face_wins() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"radius": 2, "height": 4})).unwrap();
+    s.execute("solid.cylinder", &json!({"base": [20, 0, 0], "radius": 3, "height": 4})).unwrap();
+    let calls = Cell::new(0_u32);
+    let query = |body: &crate::kernel::Body, at, reach| {
+        let call = calls.get();
+        calls.set(call + 1);
+        if call.is_multiple_of(2) { Err(crate::EngineError::Other("face at point: refused".into())) } else { Ok(body.faces_within(at, reach)?) }
+    };
+    let read = |body: &crate::kernel::Body, face| Ok(crate::kernel::face_min_radius(body, face)?);
+    let r = super::minimum_radius_with(&mut s, &json!({"faces": [[23, 0, 2]]}), query, read).unwrap();
+    assert_eq!(calls.get(), 2, "both visible bodies were queried");
+    // The exact surface query evaluates curvature numerically; allow 1e-12 relative round-off.
+    assert!((r["items"][0]["min_radius"].as_f64().unwrap() - 3.0).abs() <= 3.0e-12, "{r}");
+    let error = super::minimum_radius_with(&mut s, &json!({"faces": [[100, 0, 2]]}), query, read).unwrap_err();
+    assert!(error.to_string().contains("face at point: refused"), "{error}");
+}
+
+#[test]
+fn min_radius_a_refused_picked_face_keeps_the_other_picks_and_names_the_face() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"radius": 2, "height": 4})).unwrap();
+    s.execute("solid.cylinder", &json!({"base": [20, 0, 0], "radius": 3, "height": 4})).unwrap();
+    let calls = Cell::new(0_u32);
+    let r = super::minimum_radius_with(
+        &mut s,
+        &json!({"faces": [[2, 0, 2], [23, 0, 2]]}),
+        |body, at, reach| Ok(body.faces_within(at, reach)?),
+        |body, face| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err(crate::EngineError::Other("minimum radius: refused".into()))
+            } else {
+                Ok(crate::kernel::face_min_radius(body, face)?)
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(r["items"].as_array().unwrap().len(), 2);
+    assert!(r["items"][0]["min_radius"].is_null(), "{r}");
+    let note = r["items"][0]["note"].as_str().unwrap();
+    assert!(note.contains(":face") && note.contains("minimum radius: refused"), "{r}");
+    // The exact surface query evaluates curvature numerically; allow 1e-12 relative round-off.
+    assert!((r["items"][1]["min_radius"].as_f64().unwrap() - 3.0).abs() <= 3.0e-12, "{r}");
+    assert!(r["items"][1].get("note").is_none(), "{r}");
+    assert_eq!(r["min_radius"], r["items"][1]["min_radius"]);
+    assert_eq!(r["unmeasured"], 1, "the smallest radius leaves the refused face out and says so: {r}");
+}
+
+/// A sphere reads its own radius wherever it stands. Its surface's partials vanish at its poles,
+/// and the curvature worked out there was rounding noise that the search climbed into: a sphere
+/// of radius 10 centred at (100, 0, 0) read 0.85, one at (0, 0, 50) read 0.15.
+#[test]
+fn a_sphere_reads_its_radius_wherever_it_stands() {
+    for (center, radius) in [([0, 0, 0], 10), ([100, 0, 0], 10), ([0, 0, 50], 10), ([100, 100, 100], 10), ([100, 100, 100], 3)] {
+        let mut s = Session::default();
+        s.execute("solid.sphere", &json!({"radius": radius, "center": center})).unwrap();
+        let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        let read = r["min_radius"].as_f64().unwrap();
+        assert!((read - f64::from(radius)).abs() <= f64::from(radius) * 1e-9, "sphere of radius {radius} at {center:?}: {r}");
+    }
+}
+
+/// The same for a dome, a sphere cut through its centre, whose pole stays in the face's trims, and
+/// for a sphere in an inch design: the radius is reported in mm.
+#[test]
+fn a_dome_and_an_inch_sphere_read_their_radius() {
+    let mut s = Session::default();
+    s.execute("solid.sphere", &json!({"radius": 10, "center": [100, 0, 50], "body_name": "Ball"})).unwrap();
+    s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 20, "corner": [80, -20, 30], "operation": "cut", "body": "Ball"})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+    assert!((r["min_radius"].as_f64().unwrap() - 10.0).abs() <= 1e-8, "dome: {r}");
+
+    let mut s = Session::default();
+    s.execute("document.units", &json!({"units": "in"})).unwrap();
+    s.execute("solid.sphere", &json!({"radius": 1, "center": [100, 0, 0]})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+    assert!((r["min_radius"].as_f64().unwrap() - 25.4).abs() <= 25.4e-9, "1 in sphere: {r}");
+}
+
+/// Two bends in one profile, a control point spline of 64 unit knot spans with its points 2 mm
+/// apart along x: one point 2 mm off the line bends it at `2 · 2 / 2² = 1` per mm, one 4/3 mm off
+/// at 2/3 per mm, each at its own top and less everywhere else (a cubic's second derivative is
+/// linear between its knots). The extruded side reads the tighter one, 1 mm, where it is (#36107):
+/// a search from the sharpest of 32 even stations alone read 1.5 mm.
+#[test]
+fn a_face_with_two_bends_reads_the_tighter() {
+    let mut s = Session::default();
+    let y = |i: usize| {
+        if i == 22 {
+            2.0
+        } else if i == 45 {
+            4.0 / 3.0
+        } else {
+            0.0
+        }
+    };
+    // The end points of a clamped cubic closer together keep its speed even: x = 2 u.
+    let x = |i: usize| match i {
+        0 => 0.0,
+        1 => 2.0 / 3.0,
+        65 => 128.0 - 2.0 / 3.0,
+        66 => 128.0,
+        i => 2.0 * (i as f64 - 1.0),
+    };
+    let points: Vec<[f64; 2]> = (0..67).map(|i| [x(i), y(i)]).collect();
+    let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.spline.control_point", &json!({"points": points})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[128, 0], [128, -10], [0, -10], [0, 0]]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"sketch": sketch, "distance": 20})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({"faces": [[64, 0, 10]]})).unwrap();
+    assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 1.0).abs() < 1e-6), "{r}");
+    // The top: two thirds of the control point's height, at its x.
+    let at = r["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!((at[0] - 42.0).abs() < 1e-3 && (at[1] - 4.0 / 3.0).abs() < 1e-3, "{r}");
+}
+
+/// The inside wall of a shelled part, 1 mm in from its spline side, reads the side's radius less
+/// that 1 mm (#36576): an offset by `d` along the normal takes a radius of `r` to `r - d`, so the
+/// inner wall is read against the outer one. A design builds with "Certify geometry" off, whose
+/// stated bound for the wall's net a proof refuses; the reading does not depend on that bound.
+#[test]
+fn the_inside_wall_of_a_shelled_spline_part_reads_its_radius() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "A"})).unwrap();
+    let points = json!([[0, 0], [20, 6], [40, -3], [45, 20], [20, 30], [-5, 20]]);
+    s.execute("sketch.spline.fit_point", &json!({"points": points, "periodic": true})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let whole = solidcraft_kernel::rigor::following_designs(|| {
+        s.execute("solid.extrude", &json!({"distance": 10})).unwrap();
+        s.execute("solid.shell", &json!({"faces": [[20, 15, 10]], "thickness": 1})).unwrap();
+        s.execute("inspect.minimum_radius", &json!({})).unwrap()
+    });
+    let radius = |r: &serde_json::Value| r["min_radius"].as_f64().unwrap_or_else(|| panic!("no radius: {r}"));
+    let outer = s.execute("inspect.minimum_radius", &json!({"faces": [[40, -3, 5]]})).unwrap();
+    let inner = s.execute("inspect.minimum_radius", &json!({"faces": [[40, -2, 5]]})).unwrap();
+    assert!((radius(&inner) - (radius(&outer) - 1.0)).abs() < 1e-6, "inner {inner}, outer {outer}");
+    assert!((radius(&whole) - radius(&inner)).abs() < 1e-9, "the body's tightest bend is on the inner wall: {whole}");
+    assert!(whole.get("unmeasured").is_none(), "every face was read: {whole}");
 }

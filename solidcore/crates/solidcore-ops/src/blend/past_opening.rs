@@ -15,12 +15,13 @@
 
 use solidcore::blend::fill_past_rim::Piece;
 use solidcore::blend::past_opening::{edges_through, join_run_on, plan, PastOpening, Support};
+use solidcore::blend::round_into_wall::{end_points, is_an_end};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::{EntityRef, Vec3};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
 use super::{
-    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn,
+    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
     TURN_OVER_ANGLE,
 };
 use crate::measure::PointClass;
@@ -50,8 +51,9 @@ fn v2(q: [f64; 2]) -> Vec2 {
     Vec2::new(q[0], q[1])
 }
 
-/// The opening's column: its floor's outline extruded along the walls' direction.
-fn column(p: &PastOpening) -> Result<Body> {
+/// The opening's column: its floor's outline extruded along the walls' direction, trimmed to the
+/// void side of the floor when [`PastOpening::floor_bound`] is set.
+fn column(p: &PastOpening) -> Result<Option<Body>> {
     let seg = |piece: &Piece| match *piece {
         Piece::Line { a, b } => Seg2::Line { a: v2(a), b: v2(b) },
         Piece::Arc {
@@ -77,7 +79,7 @@ fn column(p: &PastOpening) -> Result<Body> {
         holes: loops.collect(),
     };
     let [origin, x, y] = p.frame;
-    crate::prism::extrude_planar_regions(
+    let col = crate::prism::extrude_planar_regions(
         &Plane {
             origin: r3(origin),
             x: r3(x),
@@ -86,7 +88,29 @@ fn column(p: &PastOpening) -> Result<Body> {
         &[region],
         p.levels[0],
         p.levels[1],
-    )
+    )?;
+    match p.floor_bound {
+        Some(bound) => within(&col, bound),
+        None => Ok(Some(col)),
+    }
+}
+
+/// The connected solid of `tool` that holds `beyond`, when `tool` has more than one lump: an
+/// opening's cut-back never removes a disconnected pocket of space on the far side of a thin
+/// wall or past another flange of the part.
+fn opening_lump(tool: Body, beyond: [f64; 3]) -> Result<Option<Body>> {
+    if tool.solid_count()? <= 1 {
+        return Ok(Some(tool));
+    }
+    let (record, _) = tool.to_record()?;
+    for r in record.material_regions() {
+        let part = record.part(&[r]).map_err(|_| Error::Exception)?;
+        let (lump, _) = Body::from_record(&part.brep, false)?;
+        if lump.classify_point(beyond)? == PointClass::Inside {
+            return Ok(Some(lump));
+        }
+    }
+    Ok(None)
 }
 
 /// The material of one of the round's faces carried on, within `column`: `None` where a
@@ -164,7 +188,8 @@ fn within(column: &Body, s: Support) -> Result<Option<Body>> {
 /// `order`), refused as overflowing its end on an opening's wall, built as the module says.
 /// `body` takes the result; the faces the round made, by index in its face list. `None`,
 /// `body` untouched, where the kernel plans no such end, a boolean gives nothing, the edges are
-/// not found again on the filled part, or the round there is refused.
+/// not found again on the filled part, one of them runs on past the openings there into an edge
+/// that was not picked, or the round there is refused.
 ///
 /// # Errors
 /// The round's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -175,6 +200,7 @@ pub(super) fn round_past_opening(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
+    split: SplitEnds,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&radius) = each.first() else {
         return Ok(None);
@@ -211,9 +237,10 @@ pub(super) fn round_past_opening(
             }
         }
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Ok::<_, Error>(Some((plans, mids, expect))))
+        let ends = end_points(b, &picked)?;
+        Ok(Ok::<_, Error>(Some((plans, mids, ends, expect))))
     })??;
-    let Some((plans, mids, expect)) = planned else {
+    let Some((plans, mids, ends, expect)) = planned else {
         return Ok(None);
     };
     // the part filled within each column with its round's two faces' material, and the
@@ -222,7 +249,9 @@ pub(super) fn round_past_opening(
     let mut columns = Vec::with_capacity(plans.len());
     let mut tools = Vec::with_capacity(plans.len());
     for p in &plans {
-        let col = column(p)?;
+        let Some(col) = column(p)? else {
+            return Ok(None);
+        };
         // the end lies on the opening's wall: a step past it is in the opening; (T-7369) an end
         // the plan reads as an opening's that is none (a closed corner of the part, the step
         // past it in the part) is left to the round as it is
@@ -252,6 +281,9 @@ pub(super) fn round_past_opening(
         let Some(tool) =
             crate::boolean::boolean(col.copy()?, snapshot.copy()?, BooleanOp::Subtract)?
         else {
+            return Ok(None);
+        };
+        let Some(tool) = opening_lump(tool, a3(p.beyond))? else {
             return Ok(None);
         };
         columns.push(col);
@@ -291,6 +323,7 @@ pub(super) fn round_past_opening(
     let found = with_body("round_past_opening", &filled, |k, b| {
         let native = b.edge_list().to_vec();
         let mut at = Vec::new();
+        let mut on = Vec::new();
         for m in &mids {
             let through = edges_through(k, b, Vec3::new(m[0], m[1], m[2]), tolerance)?;
             if through.is_empty() {
@@ -300,15 +333,31 @@ pub(super) fn round_past_opening(
                 if let Some(i) = native.iter().position(|&n| n == e) {
                     if !at.contains(&i) {
                         at.push(i);
+                        on.push(e);
                     }
                 }
             }
         }
-        Ok(Ok(Some(at)))
+        Ok(Ok(Some((at, end_points(b, &on)?))))
     })??;
-    let Some(mapped) = found else {
+    let Some((mapped, run_to)) = found else {
         return Ok(None);
     };
+    // (#38092) an opening across an edge parts it in two, and the fill joins them again: a piece
+    // that was not picked stays sharp, so where a picked edge now runs on past the opening into
+    // one, the round is not built here
+    for q in run_to {
+        if is_an_end(q, &ends, tolerance) {
+            continue;
+        }
+        let mut within = false;
+        for col in &columns {
+            within = within || col.classify_point(a3(q))? != PointClass::Outside;
+        }
+        if !within {
+            return Ok(None);
+        }
+    }
     let chain = crate::blend::tangent_chain(&filled, None, &mapped, &[], TURN_OVER_ANGLE)?;
     let mut at = mapped.clone();
     for &i in &chain.members {
@@ -353,6 +402,7 @@ pub(super) fn round_past_opening(
         Corners::Filled,
         inner,
         InTurn::Yes,
+        split,
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -381,10 +431,20 @@ pub(super) fn round_past_opening(
     // (T-7369) where the opening's rim touches the chain, its wall and the round both run
     // tangent to the round's other face at the touch, and the curve they meet in turns sharply
     // there: the edge is split at that turn, exactly ([`crate::heal::heal_curve_cusps`], which
-    // keeps the body where it passes the check or nothing is better)
-    let (_, cut_order) = out.to_record()?;
-    if let (Some(healed), _) = crate::heal::heal_curve_cusps(&out, &cut_order)? {
-        out = healed.body;
+    // keeps the body where it passes the check or nothing is better). The heal only ever helps:
+    // where it fails, the unhealed body goes on to the same finish check as before it was added
+    // (a stop still stops)
+    let note = crate::session::note();
+    let healed = out
+        .to_record()
+        .and_then(|(_, cut_order)| crate::heal::heal_curve_cusps(&out, &cut_order));
+    match healed {
+        Ok((Some(healed), _)) => out = healed.body,
+        Ok((None, _)) => {}
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        Err(_) => crate::session::note_back(note),
     }
     let made = with_body("round_past_opening", &out, |k, b| {
         if let Err(e) = done(k, b, expect, options.contract)? {

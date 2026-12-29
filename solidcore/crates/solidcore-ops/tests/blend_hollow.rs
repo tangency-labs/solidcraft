@@ -607,3 +607,472 @@ fn a_round_past_a_slab_over_a_hollow_builds_on_a_long_thin_plate() {
     within(v, want, 1e-9);
     assert_eq!(faces, 23);
 }
+
+/// #34666: a 40 x 30 x 20 box with its four upright edges rounded R5 and an internal spherical
+/// void of radius 1.9 at (20, 1.91, 18.09) (0.01 below z = 20 and 0.01 behind y = 0): rounding
+/// the top rim at r = 2 reaches 0.027 mm into the void over |x - 20| < 0.3208 mm, which sits
+/// strictly between the 32 uniform stations along the 30 mm y = 0 edge. The break-through check
+/// finds it (past the exact tangency limit r = (1.91 sqrt(2) - 1.9) / (sqrt(2) - 1) = 1.934144
+/// mm), and the round is then built past the void (`blend::past_voids`): the void opens into the round's face, and the round takes the
+/// unvoided closed form less the ball's piece beyond the round's surface, which the void had
+/// already taken. That piece, across each section of the round normal to the edge at distance
+/// s from the ball's centre: the ball's disc of radius rho = sqrt(R^2 - s^2), its centre
+/// d = 0.09 sqrt(2) off the round's axis, outside the round's circle of radius r, all of it in
+/// the round's corner; pi rho^2 less the two circles' overlap, integrated over s (Simpson).
+#[test]
+#[allow(clippy::disallowed_methods)] // a closed-form oracle, not ops geometry
+fn a_round_into_an_internal_void_sphere_opens_into_it() {
+    all_fixes();
+    // volumes to well under the ball's piece (a few thousandths), the part being some 23500
+    let fine = |b: &Body| b.volume(1e-12).unwrap();
+    let rounded = |b: &Body, edges: &[usize], r: f64| {
+        let c = b.copy().unwrap();
+        blend(&c, Blend::Round, edges, &[r], &[], Corners::Filled).unwrap();
+        assert!(c.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        fine(&c)
+    };
+    let rounded_box = || {
+        let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+        let verticals = [
+            edge_at(&b, [0.0, 0.0, 10.0]),
+            edge_at(&b, [40.0, 0.0, 10.0]),
+            edge_at(&b, [40.0, 30.0, 10.0]),
+            edge_at(&b, [0.0, 30.0, 10.0]),
+        ];
+        blend(&b, Blend::Round, &verticals, &[5.0], &[], Corners::Filled).unwrap();
+        b
+    };
+    let b = rounded_box();
+    let void = make_sphere([20.0, 1.91, 18.09], 1.9).unwrap();
+    let b = boolean::boolean(b, void, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+
+    let c = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let top_edges: Vec<usize> = [
+        [20.0, 0.0, 20.0],
+        [40.0, 15.0, 20.0],
+        [20.0, 30.0, 20.0],
+        [0.0, 15.0, 20.0],
+        [c, c, 20.0],
+        [40.0 - c, c, 20.0],
+        [40.0 - c, 30.0 - c, 20.0],
+        [c, 30.0 - c, 20.0],
+    ]
+    .into_iter()
+    .map(|p| edge_at(&b, p))
+    .collect();
+
+    // the unvoided round's closed form: a quarter's corner along the four straight runs, and
+    // the four torus corners round the R5 arcs
+    let taken_clear = |r: f64| {
+        let straight_len = 2.0 * (30.0 + 20.0);
+        let corner_torus_taken = 2.0
+            * std::f64::consts::PI
+            * r
+            * r
+            * (5.0 * QUARTER - (5.0 / 6.0 - std::f64::consts::FRAC_PI_4) * r);
+        QUARTER * r * r * straight_len + corner_torus_taken
+    };
+    // the ball's piece beyond the round's circle of radius `r`, its centre `d` off the axis
+    let beyond = |r: f64, d: f64, big: f64| {
+        let outside = |rho: f64| {
+            if d + rho <= r {
+                return 0.0;
+            }
+            let overlap = if d + r <= rho {
+                std::f64::consts::PI * r * r
+            } else {
+                let a = ((d * d + rho * rho - r * r) / (2.0 * d * rho)).clamp(-1.0, 1.0);
+                let b = ((d * d + r * r - rho * rho) / (2.0 * d * r)).clamp(-1.0, 1.0);
+                let k = (-d + rho + r) * (d + rho - r) * (d - rho + r) * (d + rho + r);
+                rho * rho * det::acos(a) + r * r * det::acos(b) - 0.5 * det::sqrt(k.max(0.0))
+            };
+            std::f64::consts::PI * rho * rho - overlap
+        };
+        // where rho = r - d, the disc first reaches past the circle
+        let s0 = det::sqrt(big * big - (r - d) * (r - d));
+        let n = 200_000;
+        let h = 2.0 * s0 / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let s = -s0 + f64::from(i) * h;
+            let w = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            sum += w * outside(det::sqrt((big * big - s * s).max(0.0)));
+        }
+        sum * h / 3.0
+    };
+
+    let s2 = std::f64::consts::SQRT_2;
+    let v_before = fine(&b);
+    let lens = beyond(2.0, 0.09 * s2, 1.9);
+    assert!(lens > 1e-3, "{lens}");
+    let v_after = rounded(&b, &top_edges, 2.0);
+    let want = taken_clear(2.0) - lens;
+    assert!(
+        ((v_before - v_after) - want).abs() < 1e-6,
+        "r=2: taken={} want={want} (lens {lens})",
+        v_before - v_after
+    );
+
+    // Just below the exact tangency limit (1.934144 mm), the round stays strictly inside the solid
+    // and takes the unvoided round's closed form.
+    let r_ok = 1.92;
+    let v_after = rounded(&b, &top_edges, r_ok);
+    assert!(
+        ((v_before - v_after) - taken_clear(r_ok)).abs() < 1e-6,
+        "r={r_ok}: taken={} want={}",
+        v_before - v_after,
+        taken_clear(r_ok)
+    );
+
+    // A narrow internal spherical void tucked behind one of the R5 curved corner arcs (at 45 deg
+    // on the (5, 5) corner, 0.01 inside the cylinder and 0.01 below z = 20), its arc rounded 2:
+    // the round opens into it there too. The ball's piece beyond the round is measured
+    // independently: what the round takes off the part without the void, intersected with the
+    // ball.
+    let rad_from_corner = 5.0 - 1.91;
+    let cx = 5.0 - rad_from_corner * std::f64::consts::FRAC_1_SQRT_2;
+    let corner_mid = [c, c, 20.0];
+    let clear = rounded_box();
+    let clear_edge = edge_at(&clear, corner_mid);
+    let clear_before = fine(&clear);
+    let rounded_clear = clear.copy().unwrap();
+    blend(
+        &rounded_clear,
+        Blend::Round,
+        &[clear_edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let clear_taken = clear_before - fine(&rounded_clear);
+    let removed = boolean::boolean(clear, rounded_clear, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let in_ball = boolean::boolean(
+        removed,
+        make_sphere([cx, cx, 18.09], 1.9).unwrap(),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let corner_lens = fine(&in_ball);
+    assert!(corner_lens > 1e-4, "{corner_lens}");
+
+    let b_corner = rounded_box();
+    let void_corner = make_sphere([cx, cx, 18.09], 1.9).unwrap();
+    let b_corner = boolean::boolean(b_corner, void_corner, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let corner_edge = edge_at(&b_corner, corner_mid);
+    let corner_before = fine(&b_corner);
+    let built = b_corner.copy().unwrap();
+    blend(
+        &built,
+        Blend::Round,
+        &[corner_edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(built.check(CheckLevel::All).unwrap().is_valid());
+    let got = corner_before - fine(&built);
+    assert!(
+        (got - (clear_taken - corner_lens)).abs() < 1e-6,
+        "corner: taken={got} want={} (lens {corner_lens})",
+        clear_taken - corner_lens
+    );
+    let ok_corner = b_corner.copy().unwrap();
+    blend(
+        &ok_corner,
+        Blend::Round,
+        &[corner_edge],
+        &[1.8],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(ok_corner.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The #34666 part with a ball void tucked behind its (5, 5) corner arc, as in
+/// [`a_round_into_an_internal_void_sphere_opens_into_it`]: the box 40 x 30 x 20, its four
+/// upright edges rounded 5, less the ball of radius 1.9 at (cx, cx, 18.09), 0.01 inside the
+/// corner's cylinder and 0.01 below z = 20, so a round of 2 on the corner's top arc reaches
+/// into it. With the arc's middle.
+fn box_with_a_void_behind_its_corner() -> (Body, [f64; 3]) {
+    let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+    let verticals = [
+        edge_at(&b, [0.0, 0.0, 10.0]),
+        edge_at(&b, [40.0, 0.0, 10.0]),
+        edge_at(&b, [40.0, 30.0, 10.0]),
+        edge_at(&b, [0.0, 30.0, 10.0]),
+    ];
+    blend(&b, Blend::Round, &verticals, &[5.0], &[], Corners::Filled).unwrap();
+    let cx = 5.0 - (5.0 - 1.91) * std::f64::consts::FRAC_1_SQRT_2;
+    let b = boolean::boolean(
+        b,
+        make_sphere([cx, cx, 18.09], 1.9).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let c = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    (b, [c, c, 20.0])
+}
+
+/// tangency-labs/solidcraft#34856 review: a void that holds material (a hollow of radius 4 at
+/// (20, 15, 10) with a ball of radius 2 floating in it, so the hollow's region has two shells,
+/// its own and the ball's) beside the void the corner's round reaches into. Filling the hollow
+/// by its outer shell alone and cutting it again would take the floating ball away with it, so
+/// the retry past the voids is not made: the round is refused as breaking through, as it was
+/// before the retry, and the part keeps every bit of its material (its volume unchanged to the
+/// bit, the ball's 32 pi / 3 still in it). The same part without the floating ball builds.
+#[test]
+fn a_round_into_a_void_beside_a_hollow_holding_a_ball_keeps_the_ball() {
+    all_fixes();
+    let (b, corner_mid) = box_with_a_void_behind_its_corner();
+    let hollow = make_sphere([20.0, 15.0, 10.0], 4.0).unwrap();
+    let b = boolean::boolean(b, hollow, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    // without the floating ball the retry builds the round
+    let open = b.copy().unwrap();
+    let open_edge = edge_at(&open, corner_mid);
+    blend(
+        &open,
+        Blend::Round,
+        &[open_edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(open.check(CheckLevel::All).unwrap().is_valid());
+
+    let ball = make_sphere([20.0, 15.0, 10.0], 2.0).unwrap();
+    let without_ball = b.volume(1e-12).unwrap();
+    let b = boolean::boolean(b, ball, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let before = b.volume(1e-12).unwrap();
+    let ball_volume = 32.0 * std::f64::consts::PI / 3.0;
+    assert!(
+        ((before - without_ball) - ball_volume).abs() < 1e-6,
+        "{before} {without_ball}"
+    );
+    // the premise: a void region of two shells (the hollow's and the floating ball's)
+    let (record, _) = b.to_record().unwrap();
+    assert!(
+        record.regions.iter().any(|r| r.void && r.shells.len() == 2),
+        "{:?}",
+        record.regions
+    );
+    let edge = edge_at(&b, corner_mid);
+    let bits = before.to_bits();
+    let counts = b.counts().unwrap();
+    match blend(&b, Blend::Round, &[edge], &[2.0], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::BreaksThrough),
+            ..
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.volume(1e-12).unwrap().to_bits(), bits);
+    assert_eq!(b.counts().unwrap(), counts);
+}
+
+/// tangency-labs/solidcraft#34856 review: a round into a void that is stopped is a stop
+/// wherever the retry past the voids is when it stops (the copies, the void's solid read back,
+/// the booleans, the blend on the filled part, the checks), never the refusal the retry gives
+/// back: cancelled at eight polls spread over the whole call, it answers `Cancelled` or, where
+/// the cancel lands in a last poll nothing stops at, the round; on a call's fuel of 1000 units,
+/// `OutOfFuel` or the round. The part is unchanged by every stop. (The void's solid read back
+/// alone, stopped: `blend::past_voids`' own test.)
+#[test]
+fn a_stopped_round_into_a_void_is_a_stop() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::fuel::{self, Fuel};
+    all_fixes();
+    let (b, corner_mid) = box_with_a_void_behind_its_corner();
+    let edge = edge_at(&b, corner_mid);
+    let before = b.volume(1e-12).unwrap().to_bits();
+    // the copy and the volume taken under the stop too: either may be what stops
+    let round = || {
+        let c = b.copy()?;
+        blend(&c, Blend::Round, &[edge], &[2.0], &[], Corners::Filled)?;
+        c.volume(1e-12)
+    };
+    // unstopped, counted: it builds, and spends this many polls
+    let counted = CancelToken::after_polls(u64::MAX);
+    let want = cancel::within(&counted, round).unwrap_or_else(|e| panic!("{e} {e:?}"));
+    let polls = counted.polls().unwrap();
+    assert!(polls >= 64, "{polls}");
+    let mut cancelled = 0;
+    for k in 1..=8 {
+        let n = (polls * k / 8).clamp(1, polls);
+        let token = CancelToken::after_polls(n);
+        match cancel::within(&token, round) {
+            Err(Error::Cancelled) => cancelled += 1,
+            Ok(v) => assert_eq!(v.to_bits(), want.to_bits(), "poll {n}"),
+            other => panic!("cancelled at poll {n} of {polls}: {other:?}"),
+        }
+        assert_eq!(b.volume(1e-12).unwrap().to_bits(), before, "poll {n}");
+    }
+    assert!(cancelled >= 7, "{cancelled} of 8 cancelled");
+    match fuel::within(Fuel::Limit(1000), round) {
+        Ok(v) => assert_eq!(v.to_bits(), want.to_bits()),
+        Err(Error::OutOfFuel { .. }) => {}
+        Err(other) => panic!("{other} {other:?}"),
+    }
+    assert_eq!(b.volume(1e-12).unwrap().to_bits(), before);
+}
+
+/// A plate 60 x 45 x 5 with a rim 6 wide along x = 0 and y = 0, up to z = 17: the rim's outer
+/// corner is the upright edge at the origin, its inner corner stands at (6, 6).
+fn rimmed_plate() -> Body {
+    box_less_box(
+        [0.0, 0.0, 0.0],
+        [60.0, 45.0, 17.0],
+        [6.0, 6.0, 5.0],
+        [61.0, 46.0, 18.0],
+    )
+}
+
+/// [`rimmed_plate`]'s volume: the plate, and the rim's 60 x 6 + 39 x 6 above it, 12 high.
+const RIMMED_PLATE: f64 = 60.0 * 45.0 * 5.0 + (60.0 * 6.0 + 39.0 * 6.0) * 12.0;
+
+/// What an equal chamfer `d` of its outer corner takes: the corner's triangle, less above the
+/// plate the smaller one past the inner corner, its legs d - 12.
+fn off_the_corner(d: f64) -> f64 {
+    let past = (d - 12.0).max(0.0);
+    0.5 * d * d * 17.0 - 0.5 * past * past * 12.0
+}
+
+/// The upright outer corner of a rim on a plate, chamfered past the rim's inner corner: the corner
+/// goes, the rim is left as two walls on the plate, and the chamfer's face is one with a notch
+/// down to the plate. Both ways of asking for an equal chamfer take the same. Up to the inner
+/// corner (12) the chamfer is the blend executives' as before.
+#[test]
+fn a_chamfer_past_a_rims_inner_corner_leaves_two_walls() {
+    all_fixes();
+    for d in [11.0, 13.0, 18.0, 30.0] {
+        let want = RIMMED_PLATE - off_the_corner(d);
+        for sides in [false, true] {
+            let b = rimmed_plate();
+            close(volume(&b), RIMMED_PLATE);
+            let e = edge_at(&b, [0.0, 0.0, 8.5]);
+            if sides {
+                let [(face, _), _] = edge_faces_along(&b, e, [1.0, 0.0, 0.0]).unwrap();
+                chamfer_sides(&b, &[e], &[face], d, ChamferSecond::Distance(d)).unwrap();
+            } else {
+                let made = blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled).unwrap();
+                assert_eq!(made.made.len(), 1, "{d}: {:?}", made.made);
+            }
+            close(volume(&b), want);
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{d}");
+        }
+    }
+}
+
+/// Four upright corners of a frame on a plate, chamfered in one go past its inner corners.
+#[test]
+fn a_frames_four_corners_chamfered_past_its_inner_corners_leave_four_walls() {
+    all_fixes();
+    let b = box_less_box(
+        [0.0, 0.0, 0.0],
+        [80.0, 70.0, 17.0],
+        [6.0, 6.0, 5.0],
+        [74.0, 64.0, 18.0],
+    );
+    let whole = 80.0 * 70.0 * 17.0 - 68.0 * 58.0 * 12.0;
+    close(volume(&b), whole);
+    let corners = [[0.0, 0.0], [80.0, 0.0], [80.0, 70.0], [0.0, 70.0]];
+    let edges = corners.map(|[x, y]| edge_at(&b, [x, y, 8.5]));
+    let made = blend(&b, Blend::Chamfer, &edges, &[18.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.made.len(), 4, "{:?}", made.made);
+    close(volume(&b), whole - 4.0 * off_the_corner(18.0));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The rim alone would fall in two, so that chamfer is refused still, the body as it was, and
+/// so is a round of the rimmed plate's corner past the inner one.
+#[test]
+fn a_rim_that_would_fall_in_two_keeps_its_corner() {
+    all_fixes();
+    let rim = box_less_box(
+        [0.0, 0.0, 0.0],
+        [60.0, 45.0, 17.0],
+        [6.0, 6.0, -1.0],
+        [61.0, 46.0, 18.0],
+    );
+    let before = volume(&rim);
+    let e = edge_at(&rim, [0.0, 0.0, 8.5]);
+    let r = blend(&rim, Blend::Chamfer, &[e], &[18.0], &[], Corners::Filled);
+    assert!(matches!(r, Err(Error::TooLarge { .. })), "{r:?}");
+    close(volume(&rim), before);
+    let plate = rimmed_plate();
+    let e = edge_at(&plate, [0.0, 0.0, 8.5]);
+    let r = blend(&plate, Blend::Round, &[e], &[30.0], &[], Corners::Filled);
+    assert!(matches!(r, Err(Error::TooLarge { .. })), "{r:?}");
+    close(volume(&plate), RIMMED_PLATE);
+}
+
+/// [`rimmed_plate`] with a post joined to it.
+fn rimmed_plate_with(corner: [f64; 3], size: [f64; 3]) -> Body {
+    let post = make_box(corner, size).unwrap();
+    boolean::boolean(rimmed_plate(), post, BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// A post on the plate within the chamfer is no wall of the corner: it would be cut away with it,
+/// so the chamfer is refused still, the body as it was. One the chamfer does not reach stays.
+#[test]
+fn a_post_behind_the_rims_corner_is_not_cut_away_with_it() {
+    all_fixes();
+    for (corner, d) in [([9.0, 9.0, 5.0], 30.0), ([14.0, 14.0, 5.0], 30.0)] {
+        let b = rimmed_plate_with(corner, [3.0, 3.0, 7.0]);
+        close(volume(&b), RIMMED_PLATE + 63.0);
+        let e = edge_at(&b, [0.0, 0.0, 8.5]);
+        let r = blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled);
+        assert!(
+            matches!(r, Err(Error::TooLarge { .. })),
+            "{corner:?}: {r:?}"
+        );
+        close(volume(&b), RIMMED_PLATE + 63.0);
+    }
+    let b = rimmed_plate_with([20.0, 20.0, 5.0], [3.0, 3.0, 7.0]);
+    let e = edge_at(&b, [0.0, 0.0, 8.5]);
+    blend(&b, Blend::Chamfer, &[e], &[18.0], &[], Corners::Filled).unwrap();
+    close(volume(&b), RIMMED_PLATE + 63.0 - off_the_corner(18.0));
+}
+
+/// The rim's inner corner rounded 4: all the round holds beside the sharp corner,
+/// (1 - pi / 4) 16 over its height 12, lies within the chamfer of 18 (its ends stand at
+/// x + y = 16), so what is left is what is left of the sharp one.
+#[test]
+fn a_chamfer_past_a_rims_rounded_inner_corner_leaves_the_same_walls() {
+    all_fixes();
+    let b = rimmed_plate();
+    let inner = edge_at(&b, [6.0, 6.0, 11.0]);
+    blend(&b, Blend::Round, &[inner], &[4.0], &[], Corners::Filled).unwrap();
+    close(
+        volume(&b),
+        RIMMED_PLATE + (1.0 - std::f64::consts::FRAC_PI_4) * 16.0 * 12.0,
+    );
+    let e = edge_at(&b, [0.0, 0.0, 8.5]);
+    blend(&b, Blend::Chamfer, &[e], &[18.0], &[], Corners::Filled).unwrap();
+    close(volume(&b), RIMMED_PLATE - off_the_corner(18.0));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
