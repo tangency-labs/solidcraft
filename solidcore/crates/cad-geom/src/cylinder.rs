@@ -4,6 +4,7 @@ use crate::det::DetMath;
 use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub, unit};
 
 mod fit;
+pub mod position;
 
 pub use fit::{CylinderFit, fit_along};
 
@@ -923,5 +924,162 @@ mod tests {
         assert!(hull_round_axis(&[], o, Z, x, y, 0.0).is_none());
         assert!(hull_round_axis(&[[f64::NAN, 1.0, 0.0]], o, Z, x, y, 0.0).is_none());
         assert!(hull_round_axis(&pts, o, Z, x, y, f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn position_zone_checks_the_disk_and_both_ends_of_the_controlled_axis() {
+        let zone = position::Zone::from_diameter(0.20).unwrap();
+        let check = |a, b| zone.check_axis(a, b).unwrap();
+        let diagonal = check([0.08, 0.08, -5.0], [0.08, 0.08, 5.0]);
+        assert!(!diagonal.within);
+        for radius in diagonal.end_radii {
+            assert!((radius - 0.08 * 2.0_f64.sqrt()).abs() < f64::EPSILON);
+        }
+        let edge = check([0.06, 0.08, -5.0], [0.06, 0.08, 5.0]);
+        assert!(edge.within);
+        assert_eq!(edge.end_radii, [0.10; 2]);
+
+        // The middle is at x = 0.08. At one end x = 0.11 exceeds the radius.
+        let (a, b) = ([0.05, 0.0, -5.0], [0.11, 0.0, 5.0]);
+        assert!(!check(a, b).within);
+        assert!(!check(b, a).within);
+        assert!(check([0.1, 0.0, -1.0], [-0.1, 0.0, 1.0]).within);
+    }
+
+    #[test]
+    fn position_zone_compares_even_when_the_rounded_radius_hides_an_excess() {
+        for scale in [1.0, 1e-200, 1e200] {
+            let zone = position::Zone::from_diameter(2.0 * scale).unwrap();
+            let check = |x, y| zone.check_axis([x, y, 0.0], [x, y, 1.0]).unwrap().within;
+            assert!(check(0.0, -scale));
+            assert!(!check(scale, scale * 1e-12));
+            assert!(check(scale * 0.5, scale * 0.5));
+            assert!(!check(-scale * 0.75, scale * 0.75));
+            assert!(check(scale * 0.75, f64::from_bits(1)));
+        }
+    }
+
+    #[test]
+    fn position_zone_keeps_an_exact_rim_pin_and_scales_before_squaring() {
+        // A 3-4-5 triangle at scales where squaring directly underflows or overflows.
+        for scale in [2.0_f64.det_powi(-600), 1.0, 2.0_f64.det_powi(600)] {
+            let zone = position::Zone::from_diameter(10.0 * scale).unwrap();
+            let pin = [3.0 * scale, 4.0 * scale];
+            let diameters = [scale; 2];
+            let range = zone.clearance_range(diameters, diameters, pin).unwrap();
+            assert_eq!(range.maximum.bore_offset, pin);
+            assert_eq!(range.maximum.clearance, crate::interval::Ivl::from(0.0));
+            let least = range.minimum.clearance;
+            assert!(least.lo <= -10.0 * scale && -10.0 * scale <= least.hi);
+            assert!(least.hi - least.lo < 1e-12 * scale);
+        }
+    }
+
+    #[test]
+    fn position_zone_can_pass_with_interference_and_reach_best_fit_inside() {
+        use position::radial_clearance;
+        let zone = position::Zone::from_diameter(0.100).unwrap();
+        let pin = [-0.015, 0.0];
+        // Allow for rounding the decimal diameters (about 8 mm) and outward operations.
+        let close = |value: crate::interval::Ivl, expected: f64| {
+            assert!(value.is_finite());
+            for end in [value.lo, value.hi] {
+                assert!(
+                    (end - expected).abs() < 4.0 * 8.0 * f64::EPSILON,
+                    "{value:?}"
+                );
+            }
+        };
+        for (x, expected) in [(0.050, -0.015), (-0.050, 0.015)] {
+            assert!(
+                zone.check_axis([x, 0.0, 0.0], [x, 0.0, 10.0])
+                    .unwrap()
+                    .within
+            );
+            close(
+                radial_clearance(8.000, 7.900, [x, 0.0], pin).unwrap(),
+                expected,
+            );
+        }
+        let range = zone
+            .clearance_range([8.000, 8.020], [7.880, 7.900], pin)
+            .unwrap();
+        assert_eq!(range.minimum.bore_offset, [0.050, 0.0]);
+        assert_eq!(range.maximum.bore_offset, pin);
+        for (end, expected) in [(range.minimum, -0.015), (range.maximum, 0.070)] {
+            close(end.clearance, expected);
+            let actual =
+                radial_clearance(end.bore_diameter, end.pin_diameter, end.bore_offset, pin)
+                    .unwrap();
+            close(actual, expected);
+            assert!(end.clearance.lo <= actual.lo && actual.hi <= end.clearance.hi);
+        }
+    }
+
+    #[test]
+    fn position_zone_witnesses_face_a_pin_outside_the_disk_and_oppose_it() {
+        let zone = position::Zone::from_diameter(10.0).unwrap();
+        // Pin distance 10, zone radius 5, half the size difference 15.
+        // The two gaps are 15 - (10 + 5) and 15 - (10 - 5).
+        for [u, v] in [[6.0, 8.0], [-8.0, 6.0], [-6.0, -8.0]] {
+            let range = zone.clearance_range([32.0; 2], [2.0; 2], [u, v]).unwrap();
+            for (end, factor, gap) in [(range.minimum, -0.5, 0.0), (range.maximum, 0.5, 10.0)] {
+                let [x, y] = end.bore_offset;
+                assert!(zone.check_axis([x, y, 0.0], [x, y, 1.0]).unwrap().within);
+                assert!((x - factor * u).abs() < 1e-13 && (y - factor * v).abs() < 1e-13);
+                assert!(end.clearance.lo <= gap && gap <= end.clearance.hi);
+                assert!(end.clearance.hi - end.clearance.lo < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn position_zone_handles_a_fixed_bore_and_a_concentric_pin() {
+        let fixed = position::Zone::from_diameter(0.0).unwrap();
+        assert!(fixed.check_axis([0.0; 3], Z).unwrap().within);
+        assert!(
+            !fixed
+                .check_axis([0.0; 3], [0.0, f64::from_bits(1), 1.0])
+                .unwrap()
+                .within
+        );
+        let range = fixed.clearance_range([2.0; 2], [3.0; 2], [0.0; 2]).unwrap();
+        assert_eq!(range.minimum.clearance, range.maximum.clearance);
+        assert!(range.maximum.clearance.hi < 0.0);
+        let zone = position::Zone::from_diameter(2.0).unwrap();
+        let range = zone.clearance_range([3.0; 2], [3.0; 2], [0.0; 2]).unwrap();
+        assert_eq!(range.minimum.bore_offset, [-1.0, 0.0]);
+        assert_eq!(range.maximum.bore_offset, [0.0; 2]);
+        assert_eq!(range.maximum.clearance, crate::interval::Ivl::from(0.0));
+    }
+
+    #[test]
+    fn position_zone_refuses_invalid_sizes_stations_offsets_and_overflow() {
+        use position::{Error, Zone, radial_clearance};
+        let zone = Zone::from_diameter(1.0).unwrap();
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            assert_eq!(Zone::from_diameter(bad).unwrap_err(), Error::ZoneDiameter);
+            assert_eq!(
+                radial_clearance(bad, 1.0, [0.0; 2], [0.0; 2]).unwrap_err(),
+                Error::BoreDiameter
+            );
+        }
+        assert_eq!(
+            Zone::from_diameter(f64::from_bits(1)).unwrap_err(),
+            Error::OutOfRange
+        );
+        assert_eq!(zone.check_axis(Z, Z).unwrap_err(), Error::AxisEnds);
+        assert_eq!(
+            zone.check_axis([0.0; 3], [f64::NAN, 1.0, 1.0]).unwrap_err(),
+            Error::AxisEnds
+        );
+        let range = |bore, pin, at| zone.clearance_range(bore, pin, at).unwrap_err();
+        assert_eq!(range([3.0, 2.0], [1.0; 2], [0.0; 2]), Error::BoreDiameter);
+        assert_eq!(range([2.0; 2], [0.0, 1.0], [0.0; 2]), Error::PinDiameter);
+        assert_eq!(
+            range([2.0; 2], [1.0; 2], [0.0, f64::INFINITY]),
+            Error::Offset
+        );
+        assert_eq!(range([2.0; 2], [1.0; 2], [f64::MAX; 2]), Error::OutOfRange);
     }
 }
