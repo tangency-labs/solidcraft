@@ -624,6 +624,32 @@ fn a_default_baseline_set_keeps_its_distance_from_an_overall_dimensions_line() {
     assert_eq!(listed(&mut s), [(tight["dimension"].clone(), json!(why))]);
 }
 
+/// On an ASME drawing the border's zone strip is wider than the saved border's, so the drawing space
+/// is smaller. A second default dimension over the box's top steps out past the first one while it
+/// fits in that space, and turns below the box where it would reach into the strip (#29387).
+#[test]
+fn a_second_default_dimension_keeps_inside_an_asme_border() {
+    let mut sides = BTreeSet::new();
+    for down in 30..=42 {
+        let (mut s, view) = front_view();
+        run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+        let drawing = s.drawing("test").unwrap().clone();
+        let space = drawing.resolved_sheet(&drawing.sheets[0]).unwrap().drawing_space().unwrap();
+        assert!(space.max.y < drawing.sheets[0].drawing_space().unwrap().max.y - 1.0, "the strip takes no room: {space:?}");
+        let place = json!({"at": [200.0, space.max.y - f64::from(down)]});
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"place": place}}));
+        let top = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+        let both = [add(&mut s, view, top.clone()), add(&mut s, view, top)];
+        let sheet = sheet_now(&s);
+        for added in &both {
+            let bounds = drawn_box(&sheet, added);
+            assert!(space.contains(bounds.min) && space.contains(bounds.max), "{down}: {bounds:?} leaves {space:?}");
+        }
+        sides.insert(both[1]["record"]["offset_mm"].as_f64().unwrap() > 0.0);
+    }
+    assert_eq!(sides.len(), 2, "the second one stands above the box where it fits, and below where not");
+}
+
 fn run_check(s: &mut Session) -> Value {
     s.execute("drawing.check", &json!({})).unwrap()
 }

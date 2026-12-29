@@ -1071,6 +1071,25 @@ fn a_dimension_between_centre_marks_lines_and_circles_follows_the_holes() {
     assert_eq!(inspect(&mut s, &json!(ids::encode(copied.id)))["text"], "30.00");
 }
 
+/// A second dimension between the same two centre marks, with no offset, steps out past the first
+/// as a linear one does (#29387). An offset given is kept.
+#[test]
+fn a_second_dimension_between_centres_stands_clear_of_the_first() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    let [left, right] = [rims[1], rims[2]].map(|rim| {
+        let params = json!({"view": ids::encode(view), "edge": {"body": "Plate", "index": rim}, "overshoot_mm": 2.0});
+        run(&mut s, ADD, params)["mark"].clone()
+    });
+    let mut params = centres(view, json!({"mark": left}), json!({"mark": right}));
+    params["kind"]["centres"]["direction"] = json!("horizontal");
+    let offset = |added: Value| added["record"]["offset_mm"].as_f64().unwrap();
+    let first = offset(run(&mut s, DIMENSION_ADD, params.clone()));
+    let second = offset(run(&mut s, DIMENSION_ADD, params.clone()));
+    assert_eq!((first, second), (-10.0, -17.0), "below the plate's middle, one set's spacing apart");
+    params["offset_mm"] = json!(-10.0);
+    assert_eq!(offset(run(&mut s, DIMENSION_ADD, params)), -10.0);
+}
+
 /// A centre mark's arm along an extension line, and a centre line's overshoot past its own end,
 /// serve as the extension line (ISO 129-1): a dimension between centres reaches over them, so its
 /// extension line starts past them and is not drawn over them. A distance at a slant reaches over
