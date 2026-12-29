@@ -85,6 +85,18 @@ impl Notices {
                 n.dismiss();
             });
         }
+        if let Some(opened) = crate::kernel_notice::current(app) {
+            add(&format!("kernel:{}", app.session.uid), crate::kernel_notice::text(opened), Persistent, &|n| {
+                n.severity = Severity::Warning;
+                if crate::kernel_notice::offers_report(app) {
+                    n.respond("report", message("Create Issue…"), primary, Some(message("kernel_notice.report_tip")));
+                }
+                if matches!(opened, crate::kernel_notice::Opened::OtherShape { .. }) {
+                    n.respond("open_old", message("kernel_notice.open_old"), None, Some(message("kernel_notice.open_old_tip")));
+                }
+                n.dismiss();
+            });
+        }
         if let Some(label) = crate::stand_up::note_message(app) {
             add(&format!("stand_up:{}", app.session.uid), message(label), timed(crate::stand_up::NOTE_SECONDS), &|n| {
                 let [stand, never] = crate::stand_up::NOTE_LABELS;
@@ -267,6 +279,7 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
                 crate::safe_graphics::act(app, line);
             }
         }
+        ("kernel", key) => crate::kernel_notice::respond(app, key),
         ("stand_up", "stand") => {
             crate::stand_up::note_act(app, 0);
             undo = UndoClass::Document;

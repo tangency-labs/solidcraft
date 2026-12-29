@@ -195,6 +195,7 @@ pub mod joint_drag;
 pub(crate) mod joint_handles;
 pub(crate) mod joint_references;
 pub(crate) mod joint_symbols;
+pub mod kernel_notice;
 pub(crate) mod keyboard_profiles;
 pub mod keymap;
 #[cfg(test)]
@@ -1078,6 +1079,7 @@ pub struct SolveApp {
     pub cam_anim: Option<CameraAnim>,
     pub(crate) sketch_camera_target: Option<Camera>,
     pub(crate) sketch_notices: sketch_notice::State,
+    pub(crate) kernel_notices: kernel_notice::State,
     pub(crate) prepared_edit_starts: std::collections::BTreeMap<u64, String>,
     pub(crate) sketch_finish_processing: bool,
     /// Session and sketch whose plane field is hovered.
@@ -1746,6 +1748,7 @@ impl SolveApp {
             cam_anim: None,
             sketch_camera_target: None,
             sketch_notices: Default::default(),
+            kernel_notices: Default::default(),
             prepared_edit_starts: Default::default(),
             sketch_edit_sequences: Default::default(),
             view_ribbons: Default::default(),

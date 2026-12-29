@@ -117,7 +117,9 @@ pub fn stack<'a>(
 ) -> (Vec<Painted<'a>>, bool) {
     let NodeKind::Feed { entries } = &module.root.kind else { return (Vec::new(), false) };
     let mut cards = Vec::new();
-    for name in ["safe_graphics", "stand_up", "usage_stats", "space_mouse_offer", "pen_offer", "wheel_hint", "placement", "status", "computing"] {
+    for name in
+        ["safe_graphics", "kernel", "stand_up", "usage_stats", "space_mouse_offer", "pen_offer", "wheel_hint", "placement", "status", "computing"]
+    {
         if only.is_some_and(|one| one != name) {
             continue;
         }
