@@ -1176,7 +1176,7 @@ fn a_text_reply_has_the_size_of_the_text() {
     matches(output_schema_for::<EditTextResult>(), &several);
     assert!(near(size(&several["edits"][0]), [width, height]), "{several}");
     // On a path, along the sketch's x and y, whatever its angle.
-    run(&mut s, "sketch.line", json!({"points": [[0, 100], [0, 200]]}));
-    let on_path = run(&mut s, "sketch.text", json!({"text": "HI", "at": [0, 0], "height": 10, "angle": 30, "path": "l1"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 100], [0, 200]]}))["curves"][0].clone();
+    let on_path = run(&mut s, "sketch.text", json!({"text": "HI", "at": [0, 0], "height": 10, "angle": 30, "path": line}));
     assert!(near(size(&on_path), [height, width]), "{on_path}");
 }
