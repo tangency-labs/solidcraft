@@ -45509,7 +45509,7 @@ fn eval_feature_kind(
                 Ok::<_, DocError>(match (records, body_index) {
                     (Some(r), None) => (kernel::records_import_shared(r)?, kernel::records_digest(r)?.sha256.clone()),
                     (None, index) => {
-                        let imp = kernel::step_import_of_design(step, None, *index, f.closed_surface_models, components)?;
+                        let imp = kernel::step_import_for_placements(step, None, *index, f.closed_surface_models, components, skip)?;
                         (imp, crate::config::payload_digest(step))
                     }
                     (Some(_), Some(_)) => {

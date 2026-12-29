@@ -689,11 +689,13 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
     let mut reads = Vec::with_capacity(targets.len());
     for idx in targets {
         let f = &mut doc.features[idx];
-        let FeatureKind::Import { step, records, components, .. } = &f.kind else { continue };
+        let FeatureKind::Import { step, records, components, skip, .. } = &f.kind else { continue };
         // A file that doesn't read fails the feature when it is evaluated, which reports it.
         let Ok(imp) = (match records {
             Some(r) => solidcraft_doc::kernel::records_import_shared(r),
-            None => solidcraft_doc::kernel::step_import_of_design(step, None, None, f.closed_surface_models, components),
+            // This is the first read on opening a design. Old slot numbers are hints
+            // only. Realignment and the model still have all bodies to choose from.
+            None => solidcraft_doc::kernel::step_import_for_placements(step, None, None, f.closed_surface_models, components, skip),
         }) else {
             continue;
         };

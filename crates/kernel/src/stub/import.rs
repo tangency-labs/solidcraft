@@ -271,6 +271,21 @@ pub fn step_import_of_design(
     unread("STEP import")
 }
 
+/// As [`step_import_of_design`], with a hint for the store.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_for_placements(
+    text: &str,
+    workers: Option<usize>,
+    body_index: Option<usize>,
+    closed_surface_models: bool,
+    saved: &[StepNode],
+    _skip_measures: &[u64],
+) -> Result<Arc<StepImport>> {
+    step_import_of_design(text, workers, body_index, closed_surface_models, saved)
+}
+
 /// [`step_import_shared`] on `workers` threads: refused.
 ///
 /// # Errors

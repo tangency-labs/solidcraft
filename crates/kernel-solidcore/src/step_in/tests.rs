@@ -5476,7 +5476,7 @@ fn cancelling_a_large_read_discards_work_ahead_and_allows_retry() {
     }
     let text = boxes_step(MAX_WINDOW * 2 + 3, "cancel work ahead");
     let watch = Arc::new(CancelAtWindow(AtomicBool::new(false)));
-    let err = crate::watch::watching(watch, || StepReading::with_workers(&text, 3)?.finish_shared()).unwrap_err();
+    let err = crate::watch::watching(watch, || StepReading::with_workers(&text, 3)?.finish_shared(&[])).unwrap_err();
     assert!(err.to_string().contains("cancelled"), "{err}");
     let imported = step_import_shared(&text).unwrap();
     assert_eq!(imported.bodies.len(), MAX_WINDOW * 2 + 3);
@@ -11404,11 +11404,11 @@ fn a_heal_stopped_with_one_worker_fails_the_import_uncached() {
     let (key, read) = reading("stopped heal, one worker");
     let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
-    let err = stop.within(|| read.finish_shared()).expect_err("the stopped heal stops the import");
+    let err = stop.within(|| read.finish_shared(&[])).expect_err("the stopped heal stops the import");
     assert!(err.to_string().contains("cancelled"), "{err}");
     assert!(!cached(key), "a stopped import is not cached");
     let (key, read) = reading("unstopped heal, one worker");
-    let imp = read.finish_shared().expect("read");
+    let imp = read.finish_shared(&[]).expect("read");
     assert!(imp.report.checks.heals().is_some(), "healed");
     assert!(cached(key));
 }
@@ -11440,7 +11440,7 @@ fn with_the_heal_preference_off_a_failing_part_stays_as_read() {
             }
             reading.rd.instances = heals.instances;
             reading.rd.uses = heals.uses;
-            reading.finish_shared().expect("read")
+            reading.finish_shared(&[]).expect("read")
         };
         let cached =
             |heal: bool| RECENT.lock().unwrap().iter().any(|r| r.key == text_key(&text, None) && r.heal == heal && r.import.strong_count() > 0);
@@ -14833,6 +14833,39 @@ fn a_recent_import_reports_the_timestamp_of_the_file_being_read() {
     assert_eq!(first.time_stamp, "2026-01-02T03:04:05");
     let second = step_import_shared(&second_text).unwrap();
     assert_eq!(second.time_stamp, "2027-05-06T07:08:09", "a recent-cache hit reports the current file's time stamp");
+}
+
+#[test]
+fn a_design_can_leave_unused_placements_unweighed_without_changing_the_stored_import() {
+    use std::sync::atomic::Ordering;
+    // This test clears recent imports between the cold and warm reads.
+    let _cache = super::recent_for_tests::hold();
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(23.0, 12.0, 6.0)).unwrap();
+    let post = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 4.0, 11.0).unwrap();
+    let text = step_export(&[&block, &post], "placement-measures").unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let cold =
+        super::with_import_store(store.clone(), || super::step_import_for_placements(&text, None, None, true, &[], &[1, u64::MAX, 1, 2])).unwrap();
+    cold.report.checks.wait();
+    store.wait_for(1);
+    assert_eq!(cold.bodies.len(), 2);
+    assert!(cold.bodies[0].body.has_cached_mass());
+    assert!(!cold.bodies[1].body.has_cached_mass());
+    let expected = crate::measure_mass(&cold.bodies[1].body).unwrap();
+    let fingerprint = import_fingerprint(&cold);
+    drop(cold);
+    super::forget_recent_step_imports();
+    let warm = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
+    assert_eq!(store.hits.load(Ordering::SeqCst), 1);
+    assert!(warm.bodies[0].body.has_cached_mass());
+    assert!(!warm.bodies[1].body.has_cached_mass());
+    assert_eq!(import_fingerprint(&warm), fingerprint);
+    let actual = crate::measure_mass(&warm.bodies[1].body).unwrap();
+    assert_eq!(actual.volume.to_bits(), expected.volume.to_bits());
+    assert_eq!(actual.area.to_bits(), expected.area.to_bits());
+    assert_eq!(actual.centroid, expected.centroid);
+    assert_eq!(actual.bbox, expected.bbox);
+    assert!(warm.bodies[1].body.has_cached_mass());
 }
 
 /// A kept STEP import carries each body's exact mass properties and tight bounding box across
