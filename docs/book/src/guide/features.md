@@ -139,6 +139,15 @@ and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
 
+A Cut that stays inside a body leaves a closed cavity, which opens on no face. The window says so
+while you make or edit the cut, and names the bodies. That is right for something sealed in, such as
+a magnet; otherwise extend the cut until it goes through a face. A Combine that cuts, and a Pattern
+or Mirror of cuts, say it too. The feature keeps a warning in the timeline. The window finds it out
+from its preview and in the background, and OK does not wait for it: with the preview off, or right
+after a value changed, no note does not mean that the cut is open. SolidCraft in a web
+browser checks no Extrude, Revolve or other cut with a tool of its own before OK, so there only the
+warning in the timeline says it.
+
 Extrude, Revolve, Sweep, Loft, Pipe, Thicken, Boundary Fill, Coil and the solid primitives (Box, Cylinder, Sphere, Torus and Cone) also offer **New Component**, which they never choose by themselves. It makes a New Body in a
 new component under the active one, and the active component stays as it was. Every body the
 feature makes goes into that one component. The **Component** box under Operation names it; left empty, it gets the
@@ -243,8 +252,10 @@ floor or several faces at different heights, and follows them when they move. A 
 starts inside a body runs on until it leaves it instead, which is how a Cut To Next is made. It
 is refused, with the reason, where part of the profile meets no body, where part runs on past
 the side of a body that covers only part of it (split the profile, or use To Object), where the
-profile starts partly inside a body and partly outside, and for a Cut that starts outside every
-body. To Next doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
+profile of anything but a Cut starts partly inside a body and partly outside, and for a Cut that
+starts wholly outside every body. A Cut whose profile runs past the edge of a body is not refused:
+it cuts from the part of the profile that starts inside, and nothing from the rest. To Next
+doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
 
 Dragging Extrude's distance arrow stops at flat faces parallel to the profile that lie over it,
 such as the far side of the block a cut goes into: once the arrow's tip comes within a few

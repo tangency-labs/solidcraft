@@ -133,14 +133,15 @@ pub use stub::validation::{
 };
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, draft_corners,
-    extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space,
+    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, cut_to_next,
+    draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space,
     half_space_body_sized, half_space_part, inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_blend_strips, loft_regions_shaped,
     loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected,
     loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface,
-    mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_region, planar_regions_boolean_with_history,
-    reduce_mesh, repair, replace_matched_face, ruled_surface_noted, sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts,
-    stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered, touch_on_plane, trim_sheet_keep, untrim, wall_to_next,
+    mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_path, patch_region,
+    planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_noted, sew_touching_traced,
+    split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered, touch_on_plane,
+    trim_sheet_keep, untrim, wall_to_next,
 };
 
 pub mod affine;
@@ -193,11 +194,11 @@ pub use modelling::{
     delete_faces_grown, draft, draft_faces, extended_to_meet, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between,
     extrude_whole_sides, face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, further_ends, kept_ends_to_meet, loft, loft_regions,
     loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim,
-    mutual_trim_noted, mutual_trim_part, offset_faces, offset_faces_numbered, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves,
-    revolve_whole, revolve_whole_sides, rounds_left_on_edges, shell, shell_with_walls, sphere, split_body, split_body_by_faces,
-    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
-    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct, thicken, torus,
-    transform_face, trim_keep, union_all, wedge,
+    mutual_trim_extending_first, mutual_trim_noted, mutual_trim_part, offset_faces, offset_faces_numbered, revolve, revolve_joining_arcs,
+    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, rounds_left_on_edges, shell, shell_with_walls, sphere, split_body,
+    split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix,
+    sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct,
+    thicken, torus, transform_face, trim_keep, union_all, wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
@@ -295,7 +296,7 @@ pub use solidcraft_kernel_api::{
     FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, PartShape, StepMetadata, StepNode,
 };
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
-pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
+pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords, StepReadMode};
 /// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{PATH_JOIN, PointPath, PointPiece};
 /// What an import made of the file's parts, over this build's check of them.
@@ -546,9 +547,9 @@ pub use measure::{
     measure_many, measure_mass, measure_mass_many, normals_past, pull_side_facts, reach_past, reaches_past_plane,
 };
 pub use picks::{
-    CylinderFace, CylinderStart, EdgeBeside, EdgeCircle, EdgeSought, EndOpening, FieldKind, PieceSides, comb_edge_near, cone_face,
+    CylinderFace, CylinderStart, EdgeBeside, EdgeCircle, EdgeSought, EndOpening, FieldKind, FlatHoleSupport, PieceSides, comb_edge_near, cone_face,
     cylinder_between_rims, cylinder_end_at, cylinder_face, cylinder_face_at, edge_beside, edge_circle, edge_closest_point, edge_distance,
-    edge_middle, edge_middle_offset, end_opening, exact_cylinder_face, face_edge_indices, material_in_ring, split_piece_sides,
+    edge_middle, edge_middle_offset, end_opening, exact_cylinder_face, face_edge_indices, flat_hole_support, material_in_ring, split_piece_sides,
 };
 pub use projection::{PlanarPiece, PlanarSpline};
 pub use rigor::with_rigor;
@@ -592,6 +593,10 @@ pub fn which(op: OpKind) -> Which {
     #[cfg(not(feature = "solidcore"))]
     return Which::Stub;
 }
+
+#[cfg(test)]
+#[cfg(feature = "backend-loopback")]
+mod handover_tests;
 
 #[cfg(all(test, feature = "solidcore"))]
 mod tests {
