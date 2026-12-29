@@ -557,6 +557,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Rib {
                 new_body: bool,
                 web: bool,
+                /// A separate web makes a body for each group of walls that share material.
+                body_per_group: bool,
                 thickness: String,
                 depth: String,
                 fillet: String,
@@ -1867,6 +1869,7 @@ impl Dialog {
                 Kind::Rib {
                     new_body: false,
                     web: id == "solid.web",
+                    body_per_group: false,
                     thickness: length_default(s, "2"),
                     fillet: String::new(),
                     depth: String::new(),
@@ -13331,6 +13334,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::Rib {
             new_body,
+            body_per_group,
             draft,
             pull,
             web,
@@ -13405,6 +13409,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
             }
             p["operation"] = json!(if *new_body { "new" } else { "join" });
+            if *web && *new_body {
+                p["body_per_group"] = json!(body_per_group);
+            }
             (if *web { "solid.web" } else { "solid.rib" }, p)
         }
         Kind::Emboss { offset_x, offset_y, angle, .. } => {
@@ -18155,6 +18162,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         }
         FeatureKind::Rib {
             new_body,
+            body_per_group,
             draft,
             pull,
             sketch,
@@ -18198,6 +18206,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d.kind = Kind::Rib {
                 new_body: *new_body,
                 web: *web,
+                body_per_group: *body_per_group,
                 thickness: shown_expr(thickness, ValueKind::Length),
                 fillet: fillet.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),

@@ -2895,6 +2895,10 @@ pub(crate) struct FoldRun {
 pub struct PatternBodyLayout {
     pub(crate) copies_per_source: usize,
     pub(crate) made_slots: Vec<usize>,
+    /// The slots of walls of a Web, or of a copy of one, that share a body with an earlier wall,
+    /// each with the slot of that body ([`crate::web_bodies`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) shared: crate::web_bodies::SharedWalls,
 }
 
 impl PatternBodyLayout {
@@ -19144,6 +19148,8 @@ fn asked_names<'a, 's>(doc: &'a Document, state: &'s ModelState) -> impl Iterato
                         (0..m.body_names.len()).filter(|s| !skip.contains(&(*s as u64))).collect()
                     })
                     .get(k)?,
+                // Its bodies pass over the places of walls that share one ([`crate::web_bodies`]).
+                kind if kind.grouped_walls().is_some_and(|walls| m.body_names.len() >= walls.len()) => state.wall_place(m.id, k),
                 _ => k,
             };
             m.body_names.get(slot).map(String::as_str).filter(|n| !n.is_empty())
@@ -30923,7 +30929,9 @@ fn bodies_skipped_by_patterns(doc: &Document, st: &ModelState, before: u64) -> B
         let layout = st.pattern_body_layout(g.id);
         let left_out = st.pattern_left_out(g.id);
         let copies = layout.map_or(g.body_names.len() / sources, |l| l.copies_per_source);
-        let made: std::collections::BTreeSet<usize> = layout.map(|l| l.made_slots.iter().copied().collect()).unwrap_or_default();
+        // A wall of a Web's copy that shares a body with another has no body of its own to miss.
+        let made: std::collections::BTreeSet<usize> =
+            layout.map(|l| l.made_slots.iter().copied().chain(l.shared.iter().map(|(wall, _)| *wall)).collect()).unwrap_or_default();
         for s in 0..sources {
             // Why this source's copies are missing, when its whole row is: its own body is skipped.
             let row = if left_out.contains(&s) {
@@ -31397,7 +31405,7 @@ fn pattern_bodies(
     if let FeatureKind::Pattern { pattern, join, .. } = &f.kind
         && (!skipped_instances(pattern).is_empty() || !skipped_members(pattern).is_empty() || (!join && !left_out.is_empty()))
     {
-        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: mats.len(), made_slots });
+        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: mats.len(), made_slots, shared: Vec::new() });
     }
     // Kept so the names stored for the left-out copies stay theirs when the session pins
     // the names the copies have now (`Feature::pattern_pins`).
@@ -36208,6 +36216,11 @@ struct ReplayBuilt {
     /// The copies of a separate rib or web that lie entirely inside the part and are left out:
     /// the number of each, the original being copy 1, and how many of `copies` come before it.
     buried: Vec<(usize, usize)>,
+    /// The name places of a Web's walls that no copy takes besides those of `buried`, as they share
+    /// a body or their copy is buried: how many of `copies` come before each.
+    idle: Vec<usize>,
+    /// The walls of a Web's copies that share a body with an earlier one, by output slot.
+    shared: crate::web_bodies::SharedWalls,
     /// Whether each copy's drill ends on the face it leaves, aligned with `reaches` (#34136).
     exits: Vec<Vec<bool>>,
     /// Extra regions read while building this source's copies (source tools before moving, or
@@ -37252,6 +37265,8 @@ fn replay_planned(
         let mut reaches: Vec<Vec<f64>> = Vec::new();
         let mut exits: Vec<Vec<bool>> = Vec::new();
         let mut buried: Vec<(usize, usize)> = Vec::new();
+        let mut idle: Vec<usize> = Vec::new();
+        let mut shared_slots = crate::web_bodies::SharedWalls::new();
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
         if let FeatureKind::Hole { diameter, depth, hole, measure_from, far, .. } = &src.kind {
@@ -37610,8 +37625,10 @@ fn replay_planned(
             };
             // A separate rib or web makes one fitted tool, even for crossing walls.
             // Reserve its slot even when all placements of this source are skipped.
+            // One with a body for each group of walls reserves a slot for each wall.
+            let grouped = src.kind.grouped_walls().map(<[String]>::len);
             if *new_body {
-                tools_per_placement = 1;
+                tools_per_placement = grouped.unwrap_or(1);
             }
             // The sides its walls took are the rib's own, as it was built.
             let own = if more::rib_copies_keep_sides(src) {
@@ -37635,15 +37652,31 @@ fn replay_planned(
                     Ok(walls) => walls,
                     Err(why) => {
                         buried.push((placement.slot.number, copies.len()));
+                        idle.extend((1..grouped.unwrap_or(1)).map(|_| copies.len()));
                         why_buried.get_or_insert(why);
                         continue;
                     }
                 };
-                for t in walls {
+                let slot = placement.index.saturating_mul(tools_per_placement);
+                if grouped.is_some() {
+                    let shared = more::shared_walls(&walls, 0);
+                    // Each place passed over comes after the bodies whose first walls are before it.
+                    idle.extend(shared.iter().map(|(wall, _)| {
+                        let before = walls.iter().filter(|(group, _)| group.first().is_some_and(|first| first < wall)).count();
+                        copies.len() + before
+                    }));
+                    shared_slots.extend(shared.into_iter().map(|(wall, first)| (slot.saturating_add(wall), slot.saturating_add(first))));
+                }
+                // The copies of one placement are pieces apart from each other already.
+                let mut placed = Vec::new();
+                for (group, t) in walls {
                     let source = if *new_body {
-                        output_slots.push(placement.index);
-                        output_seeds.push(seed_bodies.first().cloned().unwrap_or_default());
-                        made_names.first().map(String::as_str)
+                        // The body of the source that its first wall is part of.
+                        let wall = group.first().copied().filter(|_| grouped.is_some()).unwrap_or_default();
+                        let body = if grouped.is_some() { made.wall_body(src.id, wall) } else { 0 };
+                        output_slots.push(slot.saturating_add(wall));
+                        output_seeds.push(seed_bodies.get(body).cloned().unwrap_or_default());
+                        made_names.get(body).map(String::as_str)
                     } else {
                         None
                     };
@@ -37653,7 +37686,7 @@ fn replay_planned(
                         let bounds = more::exact_box(&copy.body);
                         let beside = more::rib_copy_beside(copy.clone(), &bounds, &earlier)?;
                         // A copy cut by this one is not a copy of the same instance.
-                        earlier.push((bounds, copy.uncopied()));
+                        placed.push((bounds, copy.uncopied()));
                         beside
                     } else {
                         copy
@@ -37661,6 +37694,7 @@ fn replay_planned(
                     // Its walls met the bodies in its sketch's frame.
                     copies.push(if new_body_at.is_some() { tool_in(&copy, new_body_at)? } else { copy });
                 }
+                earlier.append(&mut placed);
             }
             // With the original buried too there is no wall anywhere: refused.
             if copies.is_empty()
@@ -37735,6 +37769,8 @@ fn replay_planned(
             reaches,
             exits,
             buried,
+            idle,
+            shared: shared_slots,
             probe_boxes,
             probe_rays,
             frame,
@@ -37797,7 +37833,7 @@ fn replay_planned(
         }
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
-        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, exits, buried, .. } = built;
+        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, exits, buried, idle, .. } = built;
         // A Combine whose tools are all left out (their features are suppressed) changes nothing,
         // and neither do its copies.
         if copies.is_empty() && matches!(src.kind, FeatureKind::Combine { .. }) {
@@ -37835,8 +37871,10 @@ fn replay_planned(
                 apply_traced(doc, st, f, rest, op, &scope_targets)?;
             }
         } else {
-            // A buried copy's stored name is passed over, so the copies after it keep theirs.
-            let name_slots: Vec<usize> = (0..copies.len()).map(|k| k + buried.iter().filter(|&&(_, at)| at <= k).count()).collect();
+            // A buried copy's stored name is passed over, so the copies after it keep theirs. So
+            // is that of a Web's wall that shares a body.
+            let passed = |k: usize| buried.iter().map(|(_, at)| at).chain(&idle).filter(|at| **at <= k).count();
+            let name_slots: Vec<usize> = (0..copies.len()).map(|k| k + passed(k)).collect();
             if f.body_names.is_empty() {
                 apply_traced_with(doc, st, f, copies, op, &targets, &[], &name_slots, &output_seeds, cut_slots)?;
             } else {
@@ -37960,6 +37998,8 @@ fn replay_planned(
     // counted from the first source on; they are recorded only when a copy is left out.
     let keep_output_slots = output_slots && (skips || plan.iter().any(|(src, _, _)| matches!(src.kind, FeatureKind::Rib { .. })));
     let mut any_buried = false;
+    let grouped = plan.iter().any(|(src, _, _)| src.kind.grouped_walls().is_some());
+    let mut shared = crate::web_bodies::SharedWalls::new();
     // In a mixed plan the copies take the stored names in the order they are made. For each
     // buried copy, how many bodies of this feature come before the name it passes over.
     let mut gaps: Vec<usize> = Vec::new();
@@ -39108,7 +39148,14 @@ fn replay_planned(
         if keep_output_slots || number_members {
             let slots: Vec<_> = built.output_slots.iter().map(|slot| next_output.saturating_add(*slot)).collect();
             let tools_per_placement = built.tools_per_placement;
-            let name_slots: Vec<_> = if names_in_order { (made_slots.len()..).take(slots.len()).collect() } else { slots.clone() };
+            let own_shared: crate::web_bodies::SharedWalls =
+                built.shared.iter().map(|(wall, first)| (next_output.saturating_add(*wall), next_output.saturating_add(*first))).collect();
+            let name_slots: Vec<_> = if names_in_order {
+                (made_slots.len()..).take(slots.len()).collect()
+            } else {
+                crate::web_bodies::name_places(&f.body_names, &slots, &own_shared)
+            };
+            shared.extend(own_shared);
             let per_copy = placements_per_copy * tools_per_placement;
             let before = st.bodies.len();
             let output_slots = std::mem::take(&mut built.output_slots);
@@ -39141,9 +39188,9 @@ fn replay_planned(
             continue;
         }
         let earlier = gaps.len();
-        if !built.buried.is_empty() {
+        if !built.buried.is_empty() || !built.idle.is_empty() {
             let made = st.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).count();
-            gaps.extend(built.buried.iter().map(|&(_, at)| made + at));
+            gaps.extend(built.buried.iter().map(|(_, at)| at).chain(&built.idle).map(|at| made + at));
         }
         if built.copies.is_empty() {
             continue;
@@ -39171,14 +39218,14 @@ fn replay_planned(
     if let Some(batch) = pending.take() {
         flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
     }
-    if keeps_layout && (skips || any_buried) {
-        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: next_output, made_slots });
+    if keeps_layout && (skips || any_buried || grouped) {
+        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: next_output, made_slots, shared });
     }
     // Recorded so that the session keeps a buried copy's name in its place when it stores them.
     if !gaps.is_empty() {
         let made = st.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).count();
         let slots = (0..made).map(|k| k + gaps.iter().filter(|&&at| at <= k).count()).collect();
-        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: made + gaps.len(), made_slots: slots });
+        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: made + gaps.len(), made_slots: slots, shared: Vec::new() });
     }
     record(&mut previous, &mut produced, st);
     if missed > 0 {
@@ -46196,7 +46243,7 @@ impl BodyNames {
 }
 
 /// The canonical numbered fallback used by body-name allocation.
-fn disambiguated_body_name(base: &str, number: impl std::fmt::Display) -> String {
+pub(crate) fn disambiguated_body_name(base: &str, number: impl std::fmt::Display) -> String {
     format!("{base} ({number})")
 }
 

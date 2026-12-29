@@ -34,9 +34,7 @@ impl Document {
             })
             .collect();
         for (id, kind) in changed {
-            if let Some(f) = self.feature_mut(id) {
-                f.kind = kind;
-            }
+            self.set_kind_with_wall_names(id, kind);
         }
     }
 }
@@ -123,9 +121,7 @@ impl Document {
             })
             .collect();
         for (id, kind) in changed {
-            if let Some(f) = self.feature_mut(id) {
-                f.kind = kind;
-            }
+            self.set_kind_with_wall_names(id, kind);
         }
     }
 }

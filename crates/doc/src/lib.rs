@@ -235,6 +235,7 @@ pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
 pub mod tspline_surface;
+pub mod web_bodies;
 pub mod weld_beads;
 pub mod weld_copy;
 pub mod weld_follow;

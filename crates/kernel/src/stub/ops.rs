@@ -49,6 +49,21 @@ pub fn trim_and_union<T, S, E: From<crate::KernelError>>(
     refused("trim and union").map_err(E::from)
 }
 
+/// Fit tools outside the supports and unite those that hang together.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn trim_and_group<T, S, E: From<crate::KernelError>>(
+    _tools: Vec<T>,
+    _supports: &[S],
+    _cut: impl FnMut(&T, &S) -> std::result::Result<Option<T>, E>,
+    _consumed: impl FnOnce(usize, &S) -> E,
+    _connected: impl FnMut(&T, &T) -> std::result::Result<bool, E>,
+    _unite: impl FnMut(&[&T]) -> std::result::Result<T, E>,
+) -> std::result::Result<Vec<(Vec<usize>, T)>, E> {
+    refused("trim and group").map_err(E::from)
+}
+
 /// `body` with the corner at each vertex of `vertices` cut off by the plane through the points
 /// `distances` along its three straight edges.
 ///

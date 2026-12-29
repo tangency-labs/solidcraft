@@ -1200,6 +1200,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {
                 records["rib_new_body_records"] = json!(1);
             }
+            if doc.features.iter().any(|f| f.kind.grouped_walls().is_some()) {
+                records["web_group_records"] = json!(1);
+            }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
@@ -1954,6 +1957,11 @@ impl SavedModel {
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. }))
     }
 
+    /// An older editor keeps the choice of a body for each group of a Web's walls, but builds one.
+    pub fn supports_web_groups(&self, doc: &Document) -> bool {
+        self.records.get("web_group_records").and_then(Json::as_u64) == Some(1) || !doc.features.iter().any(|f| f.kind.grouped_walls().is_some())
+    }
+
     pub fn supports_rib_draft(&self, doc: &Document) -> bool {
         self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(1)
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
@@ -2336,6 +2344,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("rib_new_body_records") {
             records["rib_new_body_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("web_group_records") {
+            records["web_group_records"] = version.clone();
+        }
         if let Some(version) = self.records.get("rib_draft_records") {
             records["rib_draft_records"] = version.clone();
         }
@@ -2468,6 +2479,9 @@ impl Model {
         }
         if !saved.supports_rib_new_body(doc) {
             return Err(bad("saved model: separate walls need reevaluation"));
+        }
+        if !saved.supports_web_groups(doc) {
+            return Err(bad("saved model: the bodies of a web's walls need reevaluation"));
         }
         if !saved.supports_rib_draft(doc) {
             return Err(bad("saved model: drafted walls need reevaluation"));

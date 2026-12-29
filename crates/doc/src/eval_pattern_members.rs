@@ -40,7 +40,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
     match &src.kind {
         FeatureKind::Hole { .. } => Ok(hole_keys(st, src)),
         FeatureKind::Combine { .. } => combine_keys(doc, st, src),
-        // A separate rib or web is one fitted tool, however many walls it has. It is not built here:
+        // A separate rib or web is copied whole, however many walls or bodies it has. It is not built here:
         // a Combine may have joined it to the part since, and it would then lie inside the part.
         FeatureKind::Rib { new_body: true, .. }
         | FeatureKind::Fillet { .. }
@@ -139,6 +139,11 @@ pub(super) fn tool_keys(st: &ModelState, src: &Feature, tools: &[Traced]) -> Vec
             }
         }
         return keys;
+    }
+    // A web with a body for each group of walls is copied whole. How many it makes follows from the
+    // model, so no one of them is a member to pick, and the first tool stands for them all.
+    if src.kind.grouped_walls().is_some() {
+        return vec![Some(PatternMemberKey::Stable(PatternMemberIdentity::Single))];
     }
     // Only constructors that semantically produce one whole tool have a singleton identity.
     // A profile constructor must never acquire it simply because one profile remains.

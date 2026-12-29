@@ -3126,6 +3126,11 @@ pub enum FeatureKind {
         /// Keep fitted walls separate from the solids that limit them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         new_body: bool,
+        /// A web kept separate makes a body for each group of walls that hang together, not one
+        /// body of them all ([`FeatureKind::grouped_walls`]). Webs saved before this option have
+        /// one body (#36672).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        body_per_group: bool,
         sketch: SketchId,
         curves: Vec<String>,
         #[walk(length = "Thickness")]
@@ -8163,13 +8168,16 @@ impl Feature {
     /// joint for its plates and each member's packers (`joint_plate::evaluate`). A Mirror of bodies keeps slot `i` for
     /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty. A copied Frame Member
     /// keeps one for each piece crossings may cut its lines into, empty for a tube that passes one whole.
+    /// A Web with a body for each group of walls keeps one for each curve, and a body has that of its first
+    /// curve ([`crate::web_bodies`]).
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
             FeatureKind::FrameEndPlate { .. }
             | FeatureKind::FrameJointPlate { .. }
             | FeatureKind::FrameMember { .. }
-            | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
+            | FeatureKind::Mirror { combine: false, .. }
+            | FeatureKind::Rib { new_body: true, web: true, body_per_group: true, .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -8197,6 +8205,9 @@ impl Feature {
             self.pattern_names_by_place = true;
         }
         let slots = self.body_name_slots_left_out(made.len(), left_out);
+        if self.pin_wall_names(&slots, made) {
+            return;
+        }
         let len = slots.last().map_or(0, |s| s + 1);
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
@@ -8349,6 +8360,13 @@ impl Feature {
             // them is a skipped copy's (#36370).
             if join && !self.pattern_names_by_place && self.body_names.len() < copies {
                 names.iter_mut().for_each(String::clear);
+            }
+            // A name that moved to the first wall of its body no longer waits at another
+            // ([`crate::web_bodies`]).
+            for (wall, _) in &layout.shared {
+                if let Some(waits) = names.get_mut(*wall).filter(|n| made.contains(n)) {
+                    waits.clear();
+                }
             }
             for (name, &slot) in made.iter().zip(&layout.made_slots) {
                 names.get_mut(slot)?.clone_from(name);

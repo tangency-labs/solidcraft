@@ -1833,6 +1833,54 @@ fn rib_and_web_send_the_new_body_option() {
     }
 }
 
+/// A separate web offers one body or one for each group of walls (#36672), one by default. A rib,
+/// and a web that joins, neither offer nor send the choice, whatever was chosen before.
+#[test]
+fn a_separate_web_offers_a_body_for_each_group_of_walls() {
+    let offered = |d: &mut Dialog| crate::tool_definitions::fields(d).unwrap().iter().any(|f| f.id == "body_per_group");
+    for (command, separate, shown) in [("solid.web", true, true), ("solid.web", false, false), ("solid.rib", true, false)] {
+        let mut h = fixture();
+        let mut d = representative(&h, command);
+        for grouped in [false, true] {
+            if let Kind::Rib { new_body, body_per_group, .. } = &mut d.kind {
+                assert!(!*body_per_group);
+                (*new_body, *body_per_group) = (separate, grouped);
+            }
+            assert_eq!(offered(&mut d), shown, "{command}, new body {separate}");
+            draw_form(&mut h, &mut d, command);
+            let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+            assert_eq!(p.get("body_per_group").and_then(Value::as_bool), shown.then_some(grouped), "{command}, new body {separate}");
+            if let Kind::Rib { body_per_group, .. } = &mut d.kind {
+                *body_per_group = false;
+            }
+        }
+    }
+}
+
+/// The choice is there when the web is opened again, and going back to one body is sent.
+#[test]
+fn a_webs_body_for_each_group_of_walls_reopens() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":50,"height":3,"corner":[0,0,0]})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":15,"name":"R"})).unwrap();
+    for (id, y) in [("a", 5), ("b", 35)] {
+        h.app.run("sketch.line", json!({"points":[[5,y],[35,y]],"ids":[id]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let web = json!({"sketch":"R","curves":["a","b"],"direction":"normal","thickness":2,"operation":"new","body_per_group":true});
+    let made = h.app.run("solid.web", web).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(4);
+    for grouped in [true, false] {
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Rib { body_per_group, .. } = &mut d.kind else { panic!("a web") };
+        assert!(*body_per_group);
+        *body_per_group = grouped;
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(commands.last().unwrap().1["params"]["body_per_group"], grouped);
+    }
+}
+
 #[test]
 fn rib_path_ends_reopen_and_omit_hidden_offsets() {
     for command in ["solid.rib", "solid.web"] {

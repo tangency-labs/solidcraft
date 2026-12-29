@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "ui.web_bodies_tip": "تبقى الجدران المتقاطعة أو المشتركة في وجه جسمًا واحدًا، ويصبح كل جدار آخر جسمًا مستقلًا.",
+    "ui.web_body_per_group": "جسم لكل مجموعة",
+    "ui.web_one_body": "جسم واحد"
+  },
+  "de": {
+    "ui.web_bodies_tip": "Wände, die sich kreuzen oder eine Fläche teilen, bleiben ein Körper. Jede andere Wand wird ein eigener Körper.",
+    "ui.web_body_per_group": "Einer je Gruppe",
+    "ui.web_one_body": "Ein Körper"
+  },
+  "en": {
+    "ui.web_bodies_tip": "Walls that cross or share a face stay one body. Every other wall becomes a body of its own.",
+    "ui.web_body_per_group": "One per group",
+    "ui.web_one_body": "One body"
+  },
+  "he": {
+    "ui.web_bodies_tip": "דפנות שמצטלבות או חולקות פאה נשארות גוף אחד. כל דופן אחרת הופכת לגוף נפרד.",
+    "ui.web_body_per_group": "גוף לכל קבוצה",
+    "ui.web_one_body": "גוף אחד"
+  },
+  "ja": {
+    "ui.web_bodies_tip": "交差する壁や面を共有する壁は1つのボディのままです。それ以外の壁はそれぞれ個別のボディになります。",
+    "ui.web_body_per_group": "グループごとに1つ",
+    "ui.web_one_body": "1つのボディ"
+  },
+  "ko": {
+    "ui.web_bodies_tip": "교차하거나 면을 공유하는 벽은 하나의 바디로 유지됩니다. 나머지 벽은 각각 별도의 바디가 됩니다.",
+    "ui.web_body_per_group": "그룹마다 하나",
+    "ui.web_one_body": "하나의 바디"
+  },
+  "vi": {
+    "ui.web_bodies_tip": "Các vách cắt nhau hoặc chung một mặt vẫn là một thân khối. Mỗi vách khác trở thành một thân khối riêng.",
+    "ui.web_body_per_group": "Mỗi nhóm một thân khối",
+    "ui.web_one_body": "Một thân khối"
+  },
+  "zh": {
+    "ui.web_bodies_tip": "相交或共用一个面的壁保持为一个实体，其他每个壁各成一个实体。",
+    "ui.web_body_per_group": "每组一个",
+    "ui.web_one_body": "一个实体"
+  }
+}

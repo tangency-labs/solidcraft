@@ -111,6 +111,10 @@ fn rib_pull<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AxisDir>, D::Error
 pub struct RibParams {
     #[serde(default, deserialize_with = "present")]
     pub operation: Option<RibOperationParam>,
+    /// True, for a web with `operation: new`: walls that share material make one body, and every
+    /// other wall or group of walls a body of its own. Default: false, one body of all walls.
+    #[serde(default)]
+    pub body_per_group: Option<bool>,
     /// The sketch, by id or name. Default: the active sketch, else the last one.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "IdOrName")]

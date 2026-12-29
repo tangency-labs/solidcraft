@@ -207,15 +207,20 @@ pub(super) fn eval(
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
-            let tools = rib_tools(doc, vals, &shown, f)?;
+            let walls = rib_walls(doc, vals, &shown, f, None, &[], None)??;
             if growth.is_some() {
                 let mut bounds = Aabb3::EMPTY;
-                for tool in &tools {
+                for (_, tool) in &walls {
                     bounds = bounds.union(&tool.body.exact_bounds()?);
                 }
                 st.rib_bounds.insert(f.id, bounds);
             }
-            apply_traced(doc, st, f, tools, feature_op(f).0, &[])?;
+            if f.kind.grouped_walls().is_some() {
+                apply_wall_groups(doc, st, f, walls)?;
+            } else {
+                let tools = walls.into_iter().map(|(_, tool)| tool).collect();
+                apply_traced(doc, st, f, tools, feature_op(f).0, &[])?;
+            }
             round_rib_roots(vals, st, f, None)
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
@@ -577,21 +582,68 @@ pub(super) fn rebuilt_of_saved_body<'a>(doc: &'a Document, f: &'a Feature) -> Op
     names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(only)
 }
 
-/// A separate rib or web makes one fitted tool. Each cut keeps its own face lineage,
-/// including the face of the supporting solid where a wall ends.
-fn fitted_rib_tool(st: &ModelState, walls: Vec<Traced>, curves: &[String]) -> Result<Traced> {
+/// A separate rib or web makes one fitted tool, or with `grouped` one for each group of walls
+/// that hang together once they are fitted, each with the indices of its walls. Each cut keeps
+/// its own face lineage, including the face of the supporting solid where a wall ends.
+fn fitted_rib_tools(st: &ModelState, walls: Vec<Traced>, curves: &[String], grouped: bool) -> Result<Vec<(Vec<usize>, Traced)>> {
     let supports: Vec<_> = st.bodies.iter().filter(|b| !b.body.is_mesh() && !b.body.is_surface()).collect();
-    kernel::trim_and_union(
-        walls,
-        &supports,
-        |wall, mb| Ok(kernel::boolean(&wall.body, &mb.body, BoolOp::Cut)?.map(|next| Traced::step(next, &[wall, &mb.traced()]))),
-        |index, mb| {
-            let curve = curves.get(index).map(|id| format!(" along `{id}`")).unwrap_or_default();
-            DocError::Invalid(format!("the wall{curve} lies entirely inside the part after trimming to {}", mb.name))
-        },
-        union_all,
-    )?
-    .ok_or_else(|| DocError::Invalid("the rib made no solid".into()))
+    let cut = |wall: &Traced, mb: &&ModelBody| -> Result<Option<Traced>> {
+        Ok(kernel::boolean(&wall.body, &mb.body, BoolOp::Cut)?.map(|next| Traced::step(next, &[wall, &mb.traced()])))
+    };
+    let consumed = |index: usize, mb: &&ModelBody| {
+        let curve = curves.get(index).map(|id| format!(" along `{id}`")).unwrap_or_default();
+        DocError::Invalid(format!("the wall{curve} lies entirely inside the part after trimming to {}", mb.name))
+    };
+    let tools = if grouped {
+        kernel::trim_and_group(walls, &supports, cut, consumed, walls_connected, union_all)?
+    } else {
+        let all = (0..walls.len()).collect();
+        kernel::trim_and_union(walls, &supports, cut, consumed, union_all)?.map(|tool| (all, tool)).into_iter().collect()
+    };
+    if tools.is_empty() {
+        return Err(DocError::Invalid("the rib made no solid".into()));
+    }
+    Ok(tools)
+}
+
+/// Whether two walls are one piece of material together: united, some piece of one is part of a
+/// piece of the other. Walls that meet only along an edge or at a corner stay apart.
+fn walls_connected(a: &Traced, b: &Traced) -> Result<bool> {
+    if boxes_apart(&exact_box(&a.body), &exact_box(&b.body)) {
+        return Ok(false);
+    }
+    let pieces = a.body.material_region_count() + b.body.material_region_count();
+    Ok(kernel::union_all(&[&a.body, &b.body])?.material_region_count() < pieces)
+}
+
+/// Make the bodies of a Web that has one for each group of walls, `walls` of [`rib_walls`]. Each
+/// body has the name in the place of its first curve ([`crate::web_bodies`]).
+fn apply_wall_groups(doc: &Document, st: &mut ModelState, f: &Feature, walls: Vec<(Vec<usize>, Traced)>) -> Result<()> {
+    let firsts: Vec<usize> = walls.iter().filter_map(|(group, _)| group.first().copied()).collect();
+    let shared = shared_walls(&walls, 0);
+    let mut named = f.clone();
+    named.body_names = crate::web_bodies::names_for_groups(st, f, &shared);
+    let tools = walls.into_iter().map(|(_, tool)| tool).collect();
+    apply_traced_with(doc, st, &named, tools, Operation::NewBody, &[], &[], &firsts, &[], 1)?;
+    st.pattern_left_out.remove(&f.id);
+    if !shared.is_empty() {
+        let mut idle: Vec<usize> = shared.iter().map(|(wall, _)| *wall).collect();
+        idle.sort_unstable();
+        st.pattern_left_out.insert(f.id, idle);
+    }
+    let copies_per_source = f.kind.grouped_walls().map_or(0, <[String]>::len);
+    st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source, made_slots: firsts, shared });
+    Ok(())
+}
+
+/// The walls of `groups` that share a body with an earlier one, each with the first of its body,
+/// counted from `start`.
+pub(super) fn shared_walls(groups: &[(Vec<usize>, Traced)], start: usize) -> crate::web_bodies::SharedWalls {
+    let pairs = groups.iter().flat_map(|(group, _)| {
+        let first = group.first().copied().unwrap_or_default();
+        group.iter().skip(1).map(move |wall| (start.saturating_add(*wall), start.saturating_add(first)))
+    });
+    pairs.collect()
 }
 
 /// Pattern markers, member keys and path bounds rebuild the seed in the model *after*
@@ -607,7 +659,7 @@ pub(super) fn rib_source_tools(doc: &Document, vals: &BTreeMap<String, Value>, s
 
 /// The walls of rib `f` where it is drawn ([`rib_walls`]).
 pub(super) fn rib_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Traced>> {
-    rib_walls(doc, vals, st, f, None, &[], None)?
+    Ok(rib_walls(doc, vals, st, f, None, &[], None)??.into_iter().map(|(_, tool)| tool).collect())
 }
 
 /// What a copy keeps of one wall of a rib, whichever way the bodies lie at the copy.
@@ -643,7 +695,8 @@ pub(super) fn rib_copies_keep_sides(f: &Feature) -> bool {
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 /// `own` is what a copy keeps of the rib's own walls ([`rib_sides`]). A separate rib or web is one
-/// fitted tool, with no side of its own. `seed_direction` is the direction the rib's own walls grew
+/// fitted tool, or one for each group of its walls ([`FeatureKind::grouped_walls`]), with no side
+/// of its own. Each tool comes with the indices of the walls in it. `seed_direction` is the direction the rib's own walls grew
 /// in, already resolved, for a copy of a rib along a selected direction ([`rib_direction`]).
 ///
 /// A separate rib or web whose every wall lies entirely inside the part has nothing to make:
@@ -657,15 +710,17 @@ pub(super) fn rib_walls(
     at: Option<&crate::Mat>,
     own: &[WallSide],
     seed_direction: Option<Vec3>,
-) -> Result<std::result::Result<Vec<Traced>, DocError>> {
+) -> Result<std::result::Result<Vec<(Vec<usize>, Traced)>, DocError>> {
     let walls = walls_before_fitting(doc, vals, st, f, at, own, seed_direction)?;
     let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
     // Join deliberately runs a wall a little way into its supports. A removable
     // divider must end on those faces without losing any of its walls.
-    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(Ok(walls)) };
+    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else {
+        return Ok(Ok(walls.into_iter().enumerate().map(|(k, wall)| (vec![k], wall)).collect()));
+    };
     check_tool_budget(&walls)?;
-    match fitted_rib_tool(st, walls.clone(), curves) {
-        Ok(tool) => Ok(Ok(vec![tool])),
+    match fitted_rib_tools(st, walls.clone(), curves, f.kind.grouped_walls().is_some()) {
+        Ok(tools) => Ok(Ok(tools)),
         Err(why) => {
             for wall in &walls {
                 if !wall_consumed(st, wall)? {
@@ -677,7 +732,7 @@ pub(super) fn rib_walls(
     }
 }
 
-/// Whether the solids `wall` ends on cut all of it away, as [`fitted_rib_tool`] cuts it.
+/// Whether the solids `wall` ends on cut all of it away, as [`fitted_rib_tools`] cuts it.
 fn wall_consumed(st: &ModelState, wall: &Traced) -> Result<bool> {
     let mut rest = wall.body.clone();
     for mb in st.bodies.iter().filter(|b| !b.body.is_mesh() && !b.body.is_surface()) {
@@ -2117,7 +2172,7 @@ fn trim_rib_to_next_face(st: &ModelState, band: Traced, probes: &[Vec3]) -> Trac
     if probes.is_empty() || st.bodies.is_empty() {
         return band;
     }
-    let Ok(rem) = fitted_rib_tool(st, vec![band.clone()], &[]) else { return band };
+    let Some((_, rem)) = fitted_rib_tools(st, vec![band.clone()], &[], false).ok().and_then(|mut tools| tools.pop()) else { return band };
     let Ok(lumps) = rem.body.lumps() else {
         return band;
     };

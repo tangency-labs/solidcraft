@@ -7665,14 +7665,14 @@ fn pattern_layout_name_pinning_converts_order_and_keeps_the_multi_source_tail_po
     let mut without_layout = feature.clone();
     without_layout.pin_body_names(&made, &[], None);
     assert!(without_layout.pattern_names_in_order, "the upstream no-layout path keeps its convention");
-    let layout = PatternBodyLayout { copies_per_source: 2, made_slots: vec![0, 1, 2, 3] };
+    let layout = PatternBodyLayout { copies_per_source: 2, made_slots: vec![0, 1, 2, 3], shared: Vec::new() };
     feature.pin_body_names(&made, &[], Some(&layout));
     assert_eq!(feature.body_names, made);
     assert!(!feature.pattern_names_in_order, "the layout has converted names to source and copy order");
     let second_source = crate::eval::pattern_name_slot(feature.body_names.len(), 2, 3, 1, 0, feature.pattern_names_in_order).unwrap();
     assert_eq!(feature.body_names[second_source], "B2", "raising quantity must keep B's first copy name");
     feature.body_names = ["A2", "A3", "A4", "B2", "B3", "B4"].map(str::to_owned).to_vec();
-    let reduced = PatternBodyLayout { copies_per_source: 1, made_slots: vec![0, 1] };
+    let reduced = PatternBodyLayout { copies_per_source: 1, made_slots: vec![0, 1], shared: Vec::new() };
     let (names, slots) = feature.pattern_pins(&["A2".to_owned(), "B2".to_owned()], &[], Some(&reduced)).unwrap();
     assert_eq!(names, ["A2", "B2"], "multiple sources keep the upstream quantity-tail trimming policy");
     assert_eq!(slots, [0, 1]);
@@ -11124,6 +11124,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     let (mut doc, sk_id) = make_tub();
     doc.add_feature(
         FeatureKind::Rib {
+            body_per_group: false,
             new_body: false,
             sketch: crate::SketchId(sk_id),
             curves: vec!["l1".into()],
@@ -11189,6 +11190,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_legacy
         .add_feature(
             FeatureKind::Rib {
+                body_per_group: false,
                 new_body: false,
                 sketch: crate::SketchId(sk_legacy),
                 curves: vec!["l1".into()],
@@ -11231,6 +11233,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_web
         .add_feature(
             FeatureKind::Rib {
+                body_per_group: false,
                 new_body: false,
                 sketch: crate::SketchId(sk_web),
                 curves: vec!["l1".into(), "l2".into()],
@@ -11270,6 +11273,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_depth
         .add_feature(
             FeatureKind::Rib {
+                body_per_group: false,
                 new_body: false,
                 sketch: crate::SketchId(sk_depth),
                 curves: vec!["l1".into()],

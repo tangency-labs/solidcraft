@@ -2142,6 +2142,212 @@ fn rib_and_web_make_separate_fitted_walls() {
     }
 }
 
+/// The plate of #36672, 40 x 50 x 3, and a sketch 12 mm above its top with lines 30 mm long at
+/// y = 5 (`a`) and y = 35 (`b`), and one from the middle of the first to that of the second (`c`).
+fn plate_for_dividers() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":50,"height":3,"corner":[0,0,0],"body_name":"Plate"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":15,"name":"R"}));
+    for (id, from, to) in [("a", [5, 5], [35, 5]), ("b", [5, 35], [35, 35]), ("c", [20, 5], [20, 35])] {
+        run(&mut s, "sketch.line", json!({"points":[from, to],"ids":[id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// A web of `curves` on [`plate_for_dividers`], a body for each group of walls.
+fn dividers(curves: &[&str]) -> Value {
+    json!({"sketch":"R","curves":curves,"direction":"normal","thickness":2,"operation":"new","body_per_group":true})
+}
+
+/// The names and volumes of all bodies but the plate, which stays as it is.
+fn check_dividers(s: &Session, want: &[(&str, f64)], what: &str) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results);
+    assert!(rel(body_volume(s, "Plate"), 40.0 * 50.0 * 3.0) < 1e-9, "{what}");
+    let state = s.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).filter(|n| *n != "Plate").collect();
+    assert_eq!(names, want.iter().map(|(n, _)| *n).collect::<Vec<_>>(), "{what}");
+    for (name, volume) in want {
+        assert!(rel(body_volume(s, name), *volume) < 1e-9, "{what}: {name} {} for {volume}", body_volume(s, name));
+    }
+}
+
+/// One wall of [`dividers`]: 30 x 2 x 12.
+const DIVIDER: f64 = 30.0 * 2.0 * 12.0;
+/// Both walls and the one between them, which has 2 x 1 x 12 in common with each.
+const JOINED_DIVIDERS: f64 = 3.0 * DIVIDER - 2.0 * (2.0 * 12.0);
+
+/// #36672: two walls apart are two bodies, and a line that connects them makes them one. Without
+/// the option they are one body of two pieces, as before. The second divider's name waits while
+/// it is part of the first.
+#[test]
+fn a_web_makes_a_body_for_each_group_of_walls() {
+    let mut s = plate_for_dividers();
+    let mut one = dividers(&["a", "b"]);
+    one.as_object_mut().unwrap().remove("body_per_group");
+    one["body_name"] = json!("Divider");
+    run(&mut s, "solid.web", one.clone());
+    check_dividers(&s, &[("Divider", 2.0 * DIVIDER)], "one body");
+    assert!(!s.doc.to_json().contains("body_per_group"));
+
+    let mut s = plate_for_dividers();
+    let mut two = dividers(&["a", "b"]);
+    two["body_name"] = json!("Divider");
+    let web = run(&mut s, "solid.web", two)["feature"].clone();
+    let apart = [("Divider", DIVIDER), ("Divider (2)", DIVIDER)];
+    check_dividers(&s, &apart, "apart");
+    run(&mut s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":dividers(&["a", "b", "c"])}));
+    check_dividers(&s, &[("Divider", JOINED_DIVIDERS)], "connected");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check_dividers(&reopened, &[("Divider", JOINED_DIVIDERS)], "connected and reopened");
+    let mut s = reopened;
+    run(&mut s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":dividers(&["a", "b"])}));
+    check_dividers(&s, &apart, "apart again");
+    run(&mut s, "edit.undo", json!({}));
+    check_dividers(&s, &[("Divider", JOINED_DIVIDERS)], "undone");
+    run(&mut s, "edit.redo", json!({}));
+    check_dividers(&s, &apart, "redone");
+    // An edit that does not know the option keeps it, and one can turn it off.
+    let mut older = dividers(&["a", "b"]);
+    older.as_object_mut().unwrap().remove("body_per_group");
+    run(&mut s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":older}));
+    check_dividers(&s, &apart, "option left out");
+    let mut off = dividers(&["a", "b"]);
+    off["body_per_group"] = json!(false);
+    run(&mut s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":off}));
+    check_dividers(&s, &[("Divider", 2.0 * DIVIDER)], "turned off");
+    run(&mut s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":dividers(&["a", "b"])}));
+    check_dividers(&s, &apart, "turned on again");
+}
+
+/// The option is a separate web's alone.
+#[test]
+fn a_body_for_each_group_of_walls_needs_a_separate_web() {
+    let mut s = plate_for_dividers();
+    let before = s.doc.to_json();
+    let mut joined = dividers(&["a"]);
+    joined["operation"] = json!("join");
+    for (command, params) in [("solid.web", joined), ("solid.rib", dividers(&["a"]))] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("body_per_group"), "{command}: {error}");
+    }
+    let mut wrong = dividers(&["a"]);
+    wrong["body_per_group"] = json!("yes");
+    assert!(s.execute("solid.web", &wrong).is_err());
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// Walls that share a face where they meet are one body: 33 x 2 x 12. Walls that touch along an
+/// upright edge alone are two, the short one 3 x 2 x 12. A post cuts the walls first: two lines that
+/// cross inside it are two bodies, each of two pieces 28 / 2 - 6 / 2 = 11 long, and the crossing
+/// makes them one where nothing cuts it away.
+#[test]
+fn walls_of_a_web_hang_together_only_by_shared_material() {
+    let lines = |s: &mut Session, lines: &[(&str, [[f64; 2]; 2])]| {
+        run(s, "sketch.create", json!({"plane":"XY","offset":15,"name":"L"}));
+        for (id, points) in lines {
+            run(s, "sketch.line", json!({"points":points,"ids":[id]}));
+        }
+        run(s, "sketch.finish", json!({}));
+        let mut p = dividers(&lines.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        p["sketch"] = json!("L");
+        p["body_name"] = json!("Wall");
+        run(s, "solid.web", p);
+    };
+    let mut s = plate_for_dividers();
+    lines(&mut s, &[("a", [[5.0, 5.0], [35.0, 5.0]]), ("on", [[35.0, 5.0], [38.0, 5.0]])]);
+    check_dividers(&s, &[("Wall", 33.0 * 2.0 * 12.0)], "face");
+    let mut s = plate_for_dividers();
+    lines(&mut s, &[("a", [[5.0, 5.0], [35.0, 5.0]]), ("on", [[35.0, 7.0], [38.0, 7.0]])]);
+    check_dividers(&s, &[("Wall", DIVIDER), ("Wall (2)", 3.0 * 2.0 * 12.0)], "edge");
+
+    let cross = [("x", [[6.0, 25.0], [34.0, 25.0]]), ("y", [[20.0, 11.0], [20.0, 39.0]])];
+    let mut s = plate_for_dividers();
+    lines(&mut s, &cross);
+    check_dividers(&s, &[("Wall", (2.0 * 28.0 * 2.0 - 4.0) * 12.0)], "crossing");
+    let mut s = plate_for_dividers();
+    run(&mut s, "solid.box", json!({"length":6,"width":6,"height":20,"corner":[17,22,3],"operation":"new","body_name":"Post"}));
+    lines(&mut s, &cross);
+    let arms = 2.0 * 11.0 * 2.0 * 12.0;
+    check_dividers(&s, &[("Post", 6.0 * 6.0 * 20.0), ("Wall", arms), ("Wall (2)", arms)], "crossing in a post");
+}
+
+/// Each body keeps its name whatever happens to the curves of the others: renamed, listed in
+/// another order, taken out, drawn again, cut in two in the sketch.
+#[test]
+fn the_bodies_of_a_webs_walls_keep_their_names() {
+    let mut s = plate_for_dividers();
+    let mut p = dividers(&["a", "b"]);
+    p["body_names"] = json!(["Left", "Right"]);
+    let web = run(&mut s, "solid.web", p)["feature"].clone();
+    let redefine = |s: &mut Session, curves: &[&str]| {
+        run(s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":dividers(curves)}));
+    };
+    check_dividers(&s, &[("Left", DIVIDER), ("Right", DIVIDER)], "given");
+    redefine(&mut s, &["b", "a"]);
+    check_dividers(&s, &[("Right", DIVIDER), ("Left", DIVIDER)], "other order");
+    redefine(&mut s, &["b", "a", "c"]);
+    check_dividers(&s, &[("Right", JOINED_DIVIDERS)], "connected");
+    // The first curve goes: the body it is the first of keeps its name with the two left.
+    redefine(&mut s, &["a", "c"]);
+    let two = 2.0 * DIVIDER - 24.0;
+    check_dividers(&s, &[("Right", two)], "first curve gone");
+    // The connecting line first: nothing is stored for it, and the body still has its name.
+    redefine(&mut s, &["c", "a"]);
+    check_dividers(&s, &[("Right", two)], "connecting line first");
+    redefine(&mut s, &["a"]);
+    check_dividers(&s, &[("Right", DIVIDER)], "one wall");
+    run(&mut s, "body.rename", json!({"body":"Right","name":"Rail"}));
+    run(&mut s, "timeline.edit", json!({"feature":web,"set":{"curves":["b", "a"]}}));
+    check_dividers(&s, &[("Rail (2)", DIVIDER), ("Rail", DIVIDER)], "a curve added before it");
+    run(&mut s, "body.rename", json!({"body":"Rail (2)","name":"Stop"}));
+    check_dividers(&s, &[("Stop", DIVIDER), ("Rail", DIVIDER)], "renamed");
+    // The first line becomes two: 9 and 21 long, end to end, still one wall together.
+    run(&mut s, "sketch.edit", json!({"sketch":"R"}));
+    run(&mut s, "sketch.break", json!({"curve":"b","points":[[14, 35]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    check_dividers(&s, &[("Stop", DIVIDER), ("Rail", DIVIDER)], "cut in two");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check_dividers(&reopened, &[("Stop", DIVIDER), ("Rail", DIVIDER)], "reopened");
+}
+
+/// Names given for the bodies are taken in the order the web makes them, also where the walls of a
+/// body come between: the second name is the third line's here.
+#[test]
+fn names_given_to_a_webs_bodies_are_in_their_order() {
+    let mut s = plate_for_dividers();
+    run(&mut s, "sketch.edit", json!({"sketch":"R"}));
+    run(&mut s, "sketch.line", json!({"points":[[20, 5], [20, 12]],"ids":["spur"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut p = dividers(&["a", "spur", "b"]);
+    p["body_names"] = json!(["Left", "Right"]);
+    run(&mut s, "solid.web", p);
+    // The spur is 7 long, and its first 1 is in the wall it starts on.
+    let spurred = DIVIDER + 6.0 * 2.0 * 12.0;
+    check_dividers(&s, &[("Left", spurred), ("Right", DIVIDER)], "given");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check_dividers(&reopened, &[("Left", spurred), ("Right", DIVIDER)], "reopened");
+}
+
+/// A design with a body for each group of walls says so in its saved model: one that an older
+/// version built, with one body, is evaluated again.
+#[test]
+fn a_saved_model_says_that_it_has_a_body_for_each_group_of_walls() {
+    let mut s = plate_for_dividers();
+    run(&mut s, "solid.web", dividers(&["a", "b", "c"]));
+    let saved = s.model.saved(&s.doc).unwrap();
+    let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+    assert_eq!(manifest["format"], "solidcraft-model-cache/12+rib-new-body+web-groups");
+    let adopted = solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).unwrap();
+    let web = s.doc.features.last().unwrap().id;
+    assert_eq!(adopted.state().shared_walls(web), [(1, 0), (2, 0)]);
+    let mut older = saved;
+    older.records.as_object_mut().unwrap().remove("web_group_records");
+    assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &older).is_err());
+}
+
 /// The first line is in free space, the second is buried in the block. Uniting
 /// the two walls first used to hide the loss of the second when cutting the block.
 #[test]

@@ -3613,6 +3613,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             .unwrap_or_else(|| super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind, &st));
     }
     edit_pattern_names(s, &f, &mut nf, set.get("body_names").is_some());
+    let shared_walls = s.model.result(id).map(|r| r.state.shared_walls(id).to_vec()).unwrap_or_default();
+    if set.get("body_names").is_none() {
+        nf.follow_web_curves(&f.kind, &shared_walls);
+    }
     if let FeatureKind::Mirror { bodies: old, combine: false, .. } = &f.kind
         && set.get("body_names").is_none()
         && nf.body_names.len() == old.len()
@@ -3812,6 +3816,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
+        s.doc_mut().follow_web_copies(id, &f.kind, &shared_walls);
         super::piece_names::touching_chosen(s.doc_mut(), &f);
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
@@ -4883,8 +4888,8 @@ fn newly_broken_in_history_with_left_out(
     include_left_out: bool,
 ) -> Vec<(String, String)> {
     // An Endplate Connector's empty name slots are the ends it skips (saying so) and the face
-    // plates it hasn't, and a Joint Plate's the plates and packers it doesn't make: not copies a
-    // pattern dropped.
+    // plates it hasn't, a Joint Plate's the plates and packers it doesn't make, and a Web's the walls
+    // that share a body: not copies a pattern dropped.
     let include_left_out = |id: u64| {
         include_left_out
             && !after_doc.feature(id).is_some_and(|f| {
@@ -4893,6 +4898,7 @@ fn newly_broken_in_history_with_left_out(
                     solidcraft_doc::FeatureKind::FrameEndPlate { .. }
                         | solidcraft_doc::FeatureKind::FrameJointPlate { .. }
                         | solidcraft_doc::FeatureKind::FrameMember { .. }
+                        | solidcraft_doc::FeatureKind::Rib { .. }
                 )
             })
     };
@@ -6435,6 +6441,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && (cid == "solid.rib" || cid == "solid.web")
         && let Some(parameters) = params.as_object_mut()
     {
+        // An edit that knows nothing of the choice keeps the bodies the web makes.
+        let stays_new = parameters.get("operation").and_then(Value::as_str).is_some_and(|op| op.eq_ignore_ascii_case("new"));
+        if cid == "solid.web" && stays_new && old.kind.grouped_walls().is_some() {
+            parameters.entry("body_per_group").or_insert_with(|| json!(true));
+        }
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
         parameters.entry("copies_keep_side").or_insert_with(|| json!(copies_keep_side));
     }
@@ -7538,6 +7549,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if params.get("touching").is_some_and(|v| !v.is_null()) {
             slot.touching = new.touching;
         }
+    }
+    if matches!(old.kind, FeatureKind::Rib { .. }) {
+        let before = s.model.result(id).map(|r| r.state.clone());
+        let shared = before.as_ref().map_or(&[][..], |st| st.shared_walls(id));
+        let doc = trial.doc_mut();
+        if !names_given && let Some(web) = doc.feature_mut(id) {
+            web.follow_web_curves(&old.kind, shared);
+        }
+        doc.follow_web_copies(id, &old.kind, shared);
     }
     super::piece_names::touching_chosen(trial.doc_mut(), &old);
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =

@@ -2104,10 +2104,97 @@ pub fn union_all(bodies: Vec<Body>) -> Result<Body> {
 pub fn trim_and_union<T, S, E>(
     mut tools: Vec<T>,
     supports: &[S],
-    mut cut: impl FnMut(&T, &S) -> std::result::Result<Option<T>, E>,
+    cut: impl FnMut(&T, &S) -> std::result::Result<Option<T>, E>,
     consumed: impl FnOnce(usize, &S) -> E,
     unite: impl FnOnce(&[&T]) -> std::result::Result<T, E>,
 ) -> std::result::Result<Option<T>, E> {
+    trim_outside(&mut tools, supports, cut, consumed)?;
+    if tools.len() < 2 {
+        return Ok(tools.pop());
+    }
+    unite(&tools.iter().collect::<Vec<_>>()).map(Some)
+}
+
+/// Fit every tool outside all supports as [`trim_and_union`] does, then unite only the tools
+/// that hang together: one result for each group linked by `connected`, directly or through
+/// other tools. Each result comes with the zero-based indices of the tools in it, ascending, and
+/// the results are in the order of their first tool. A tool on its own keeps its history without
+/// an extra union.
+///
+/// `connected` is judged on the fitted tools, and only for pairs that nothing before them has
+/// linked, so a crossing that a support cut away links nothing.
+///
+/// # Errors
+/// As [`trim_and_union`], and the first failed `connected`.
+pub fn trim_and_group<T, S, E>(
+    mut tools: Vec<T>,
+    supports: &[S],
+    cut: impl FnMut(&T, &S) -> std::result::Result<Option<T>, E>,
+    consumed: impl FnOnce(usize, &S) -> E,
+    mut connected: impl FnMut(&T, &T) -> std::result::Result<bool, E>,
+    mut unite: impl FnMut(&[&T]) -> std::result::Result<T, E>,
+) -> std::result::Result<Vec<(Vec<usize>, T)>, E> {
+    trim_outside(&mut tools, supports, cut, consumed)?;
+    let mut groups: Vec<Vec<(usize, T)>> = Vec::new();
+    for (index, tool) in tools.into_iter().enumerate() {
+        // The groups this tool links become one, at the place of the first of them.
+        let mut joined = vec![(index, tool)];
+        let mut apart = Vec::with_capacity(groups.len() + 1);
+        let mut place = None;
+        for mut group in groups {
+            let mut linked = false;
+            for (_, member) in &group {
+                if let Some((_, tool)) = joined.first() {
+                    linked = connected(member, tool)?;
+                }
+                if linked {
+                    break;
+                }
+            }
+            if linked {
+                place.get_or_insert(apart.len());
+                joined.append(&mut group);
+            } else {
+                apart.push(group);
+            }
+        }
+        joined.sort_by_key(|(index, _)| *index);
+        apart.insert(place.unwrap_or(apart.len()), joined);
+        groups = apart;
+    }
+    let mut out = Vec::with_capacity(groups.len());
+    for mut group in groups {
+        let members = group.iter().map(|(index, _)| *index).collect();
+        let Some((_, last)) = group.pop() else {
+            continue;
+        };
+        let body = if group.is_empty() {
+            last
+        } else {
+            unite(
+                &group
+                    .iter()
+                    .map(|(_, tool)| tool)
+                    .chain([&last])
+                    .collect::<Vec<_>>(),
+            )?
+        };
+        out.push((members, body));
+    }
+    Ok(out)
+}
+
+/// Cut every support from every tool, in place.
+///
+/// # Errors
+/// The first failed operation, or `consumed` with the zero-based tool index and the support
+/// whose subtraction left it empty.
+fn trim_outside<T, S, E>(
+    tools: &mut [T],
+    supports: &[S],
+    mut cut: impl FnMut(&T, &S) -> std::result::Result<Option<T>, E>,
+    consumed: impl FnOnce(usize, &S) -> E,
+) -> std::result::Result<(), E> {
     for (index, tool) in tools.iter_mut().enumerate() {
         for support in supports {
             let Some(remainder) = cut(tool, support)? else {
@@ -2116,10 +2203,7 @@ pub fn trim_and_union<T, S, E>(
             *tool = remainder;
         }
     }
-    if tools.len() < 2 {
-        return Ok(tools.pop());
-    }
-    unite(&tools.iter().collect::<Vec<_>>()).map(Some)
+    Ok(())
 }
 
 /// Whether the kernel's certified cusp heal ([`kernel_heal_curve_cusps`]) changed `b`: it trims,
@@ -2519,6 +2603,52 @@ mod tests {
             |_| panic!("a lost tool must be reported before the union"),
         );
         assert_eq!(result, Err((1, 0b100)));
+    }
+
+    /// Each tool is a set of cells, and two hang together when they share one.
+    fn grouped(
+        tools: Vec<u8>,
+        supports: &[u8],
+    ) -> std::result::Result<Vec<(Vec<usize>, u8)>, usize> {
+        trim_and_group(
+            tools,
+            supports,
+            |tool, support| {
+                let rest = *tool & !*support;
+                Ok((rest != 0).then_some(rest))
+            },
+            |index, _| index,
+            |a, b| Ok(a & b != 0),
+            |group| {
+                assert!(group.len() > 1, "a tool on its own needs no union");
+                Ok(group.iter().fold(0, |all, tool| all | **tool))
+            },
+        )
+    }
+
+    #[test]
+    fn trim_and_group_unites_only_the_tools_that_hang_together() {
+        // Two apart, and the third crosses the first alone.
+        assert_eq!(
+            grouped(vec![0b0011, 0b1100_0000, 0b0110], &[]),
+            Ok(vec![(vec![0, 2], 0b0111), (vec![1], 0b1100_0000)])
+        );
+        // The last one links two groups, and the one between them keeps its place after them.
+        assert_eq!(
+            grouped(vec![0b0011, 0b1100_0000, 0b1_1000, 0b0_1110], &[]),
+            Ok(vec![(vec![0, 2, 3], 0b1_1111), (vec![1], 0b1100_0000)])
+        );
+        assert_eq!(grouped(Vec::new(), &[1]), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn trim_and_group_judges_the_fitted_tools() {
+        // They meet only in the cell the support takes away.
+        assert_eq!(
+            grouped(vec![0b0011, 0b0110], &[0b0010]),
+            Ok(vec![(vec![0], 0b0001), (vec![1], 0b0100)])
+        );
+        assert_eq!(grouped(vec![0b0011, 0b0010], &[0b0010]), Err(1));
     }
 
     #[test]

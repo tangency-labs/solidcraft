@@ -41,6 +41,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         }
         Kind::Rib {
             new_body,
+            web,
+            body_per_group,
             draft,
             pull,
             thickness,
@@ -99,8 +101,15 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             if has_distance {
                 fields.push(Field::hint("distance_sign", tr!("ui.rib_distance_sign")));
             }
+            let separate_web = *web && *new_body;
+            fields.push(Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]));
+            if separate_web {
+                fields.push(
+                    Field::binary("body_per_group", "ui.bodies", body_per_group, ["ui.web_one_body", "ui.web_body_per_group"])
+                        .with_help(tr!("ui.web_bodies_tip")),
+                );
+            }
             fields.extend([
-                Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
                 Field::expr("fillet", "ui.rib_root_fillet", fillet, solidcraft_ui_text::tr_label("none"))
                     .with_quantity(Quantity::Length)
                     .enabled(joined),
