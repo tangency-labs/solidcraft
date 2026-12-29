@@ -3780,6 +3780,10 @@ impl Dialog {
     /// single picks and ordinary multi selections are left for the next Esc, as everywhere else.
     /// True when it emptied something, which is how the two callers above let the press stop here.
     pub(crate) fn cancel_pending_places(&mut self) -> bool {
+        // A Scale grip being pulled: the factor from before the pull (#41269).
+        if crate::scale_handles::cancel_drag(self) {
+            return true;
+        }
         // the Weld panel's picked length or Instances to skip: back to the whole row (6d)
         if let Kind::Weld(state) = &mut self.kind
             && (state.panel.section_picked.is_some() || state.panel.skipping)
@@ -9350,8 +9354,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         apply_again = false;
                     }
                     crate::ui_kit::Action::Cancel => {
-                        if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                             cancel = true;
+                        } else if !app.esc_handled && escape_routed_here {
+                            // Also with the keyboard in the value box: a pull or the places picked
+                            // so far go first, as below.
+                            if app.applying.is_none() && d.cancel_pending_places() {
+                                app.esc_handled = true;
+                            } else {
+                                cancel = true;
+                            }
                         }
                     }
                     crate::ui_kit::Action::Apply => {
@@ -9524,7 +9536,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Places the user just accumulated are cancelled first; the dialog closes on the next Esc.
         // While an apply computes, Escape belongs to that operation: this branch must not swallow
         // the press that ends it (#14205).
-        let cleared = app.applying.is_none() && (crate::scale_handles::cancel_drag(&mut d) || d.cancel_pending_places());
+        let cleared = app.applying.is_none() && d.cancel_pending_places();
         if !cleared {
             cancel = true;
         }

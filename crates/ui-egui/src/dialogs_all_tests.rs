@@ -1652,9 +1652,6 @@ fn scale_window(corners: &[[f64; 3]], base: Option<Vec3>, size: (f32, f32)) -> H
     for corner in corners {
         h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": corner})).unwrap();
     }
-    h.frames(3);
-    h.app.animate_view("fit");
-    h.frames(40);
     h.app.start("solid.scale");
     let bodies: Vec<_> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     let d = h.app.dialog.as_mut().unwrap();
@@ -1665,6 +1662,11 @@ fn scale_window(corners: &[[f64; 3]], base: Option<Vec3>, size: (f32, f32)) -> H
         *text = "1".into();
     }
     h.frames_after_preview(3);
+    // Room for the grips to be pulled out: a fitted box nearly fills the view.
+    h.app.animate_view("fit");
+    h.frames(60);
+    h.app.cam.distance *= 2.5;
+    h.frames(3);
     h
 }
 
@@ -1698,6 +1700,7 @@ fn drag_grip(h: &mut Harness, name: &str, from: Vec3, to: Vec3) {
     h.frames_after_preview(2);
 }
 
+#[track_caller]
 fn scale_texts(h: &Harness) -> [String; 4] {
     let Some(Kind::Scale { factor, factor_x, factor_y, factor_z, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else {
         panic!("not the Scale dialog")

@@ -118,14 +118,16 @@ pub(crate) fn obstacles(d: &Dialog) -> &[egui::Rect] {
     if applies(d) { &d.scale_grips.grips } else { &[] }
 }
 
-/// Escape during a pull: the factors go back to what they were when it began. False when no grip
-/// is being pulled, and Escape works as before.
+/// Escape during a pull: the factors go back to what they were when it began, and the press is
+/// used up, however often the frame asks. False when no grip is being pulled, and Escape works as
+/// before.
 pub(crate) fn cancel_drag(d: &mut Dialog) -> bool {
-    let Some(drag) = d.scale_grips.drag.as_mut().filter(|drag| !drag.cancelled) else { return false };
-    drag.cancelled = true;
-    let (kind, extra) = (*drag.before).clone();
-    (d.kind, d.extra) = (kind, extra);
-    crate::dialog_drag_undo::cancelled(d);
+    let Some(drag) = d.scale_grips.drag.as_mut() else { return false };
+    if !std::mem::replace(&mut drag.cancelled, true) {
+        let (kind, extra) = (*drag.before).clone();
+        (d.kind, d.extra) = (kind, extra);
+        crate::dialog_drag_undo::cancelled(d);
+    }
     true
 }
 
@@ -335,7 +337,7 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj:
         if !(r.dragged() || r.drag_stopped()) {
             continue;
         }
-        held = Some((*pull, r.drag_stopped()));
+        held = Some(r.drag_stopped());
         crate::tool_modifiers::set_manipulator_dragging(true);
         // The frame a pull ends in can hold movement from after the release: the grip stays where
         // the button came up.
@@ -364,7 +366,10 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj:
         }
     }
     let pulled = d.scale_grips.drag.as_ref().filter(|drag| !drag.cancelled).map(|drag| drag.pull);
-    if held.is_none_or(|(_, stopped)| stopped) {
+    // egui ends a drag as Escape is pressed: the window, which may read the key only after this,
+    // still finds the pull to take back.
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if held.is_none_or(|stopped| stopped) && !escape {
         d.scale_grips.drag = None;
     }
 
