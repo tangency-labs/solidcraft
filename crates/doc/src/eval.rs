@@ -23839,14 +23839,16 @@ pub(crate) fn hole_point_role(id: &str) -> String {
     }
 }
 
-/// Resolve an evaluated sketch by `id`, naming it from `doc` when it lives later in the timeline (#9076).
+/// Resolve an evaluated sketch by `id`, naming it from `doc` when it lives later in the timeline (#9076)
+/// or is suppressed, where moving it earlier would be no help.
 pub(crate) fn require_sketch<'a>(doc: &Document, st: &'a ModelState, id: u64, what: &str) -> Result<&'a SolvedSketch> {
     st.sketch(id).ok_or_else(|| {
-        let target = match doc.feature(id) {
-            Some(f) => format!("`{}`", f.name),
-            None => id.to_string(),
+        let (target, why) = match doc.feature(id) {
+            Some(f) if f.suppressed => (format!("`{}`", f.name), "it is suppressed"),
+            Some(f) => (format!("`{}`", f.name), "it must come earlier in the timeline"),
+            None => (id.to_string(), "it must come earlier in the timeline"),
         };
-        DocError::Unknown(format!("{what} {target} (it must come earlier in the timeline)"))
+        DocError::Unknown(format!("{what} {target} ({why})"))
     })
 }
 
