@@ -199,7 +199,8 @@ pub struct CanvasEditParams {
 
 /// Replace the image of an existing canvas or decal in place while keeping its id, name,
 /// plane/face placement, angle, opacity, mirroring and anchor without re-picking a face or
-/// recreating the entity. Give the replacement PNG, JPEG or SVG file as `path`. With
+/// recreating the entity. Give the replacement PNG, JPEG or SVG file as `path`, or `reset: true`
+/// (without `path`) to drop a transient replacement and return to the canvas's saved image. With
 /// `transient: true`, updates only the live runtime render texture without mutating the document,
 /// dirtying the design or pushing an undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -211,7 +212,8 @@ pub struct CanvasReplaceImageParams {
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CanvasRef")]
     pub canvas: Option<CanvasRef>,
-    /// The PNG, JPEG or SVG file to read (not blank, under 4096 characters).
+    /// The PNG, JPEG or SVG file to read (not blank, under 4096 characters). Required unless
+    /// `reset: true` is passed; cannot be combined with `reset: true`.
     #[serde(default)]
     pub path: Option<String>,
     /// For an SVG image: the longest side of the PNG it is drawn into, in pixels, 1 to 4096.
@@ -220,7 +222,9 @@ pub struct CanvasReplaceImageParams {
     pub resolution: Option<f64>,
     /// Keep the canvas's current physical width and height on its plane even if the replacement
     /// image has a different aspect ratio. Default: true. When false, the explicit height is
-    /// cleared so the height follows the replacement image's aspect ratio.
+    /// cleared so the height follows the replacement image's aspect ratio. For a canvas anchored
+    /// to two sketch points (without `top_left`), height follows the image's aspect ratio, so a
+    /// different aspect ratio requires `preserve_dimensions: false`.
     #[serde(default)]
     pub preserve_dimensions: Option<bool>,
     /// Update only the live runtime display texture without mutating the document, marking the
@@ -228,6 +232,11 @@ pub struct CanvasReplaceImageParams {
     /// Default: false.
     #[serde(default)]
     pub transient: Option<bool>,
+    /// Drop any active transient image replacement and return to the canvas's saved image without
+    /// mutating the document, marking the design dirty or pushing an undo step. Cannot be combined
+    /// with `path`. Default: false.
+    #[serde(default)]
+    pub reset: Option<bool>,
 }
 
 /// The sketch points a canvas's corners follow, as `canvas.edit` reads them.
@@ -687,7 +696,21 @@ fn canvas_required(schema: &mut Schema) {
 
 fn replace_image_required(schema: &mut Schema) {
     require(schema, "canvas");
-    need_image(schema);
+    schema.insert(
+        "anyOf".into(),
+        json!([
+            {
+                "required": ["path"],
+                "properties": {"path": {"not": {"type": "null"}}},
+                "not": {"required": ["reset"], "properties": {"reset": {"enum": [true]}}}
+            },
+            {
+                "required": ["reset"],
+                "properties": {"reset": {"enum": [true]}},
+                "not": {"required": ["path"], "properties": {"path": {"not": {"type": "null"}}}}
+            }
+        ]),
+    );
 }
 
 fn straighten_required(schema: &mut Schema) {
@@ -757,9 +780,8 @@ pub struct CanvasReplaced {
     pub width_px: u32,
     /// The replacement image's height in pixels as shown (EXIF orientation applied).
     pub height_px: u32,
-    /// True when the replacement image's shown pixel dimensions match the canvas's previous shown
-    /// dimensions so the GPU viewport updates the existing texture in place without reallocating
-    /// a GPU texture or bind group.
+    /// True when the new picture has the same pixel size as the one before, so the texture can be
+    /// reused.
     pub reused_gpu_texture: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

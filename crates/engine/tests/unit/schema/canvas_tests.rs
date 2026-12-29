@@ -33,7 +33,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<CanvasEditParams>(),
         &["anchor", "angle", "canvas", "center", "flip", "height", "locked", "name", "opacity", "visible", "width"],
     );
-    assert_keys(input_schema_for::<CanvasReplaceImageParams>(), &["canvas", "path", "preserve_dimensions", "resolution", "transient"]);
+    assert_keys(input_schema_for::<CanvasReplaceImageParams>(), &["canvas", "path", "preserve_dimensions", "reset", "resolution", "transient"]);
     assert_keys(input_schema_for::<CanvasFrameSketchParams>(), &["canvas", "name"]);
     assert_keys(input_schema_for::<CanvasCalibrateParams>(), &["a", "b", "canvas", "distance"]);
     assert_keys(input_schema_for::<CanvasStraightenParams>(), &["a", "angle", "b", "canvas"]);
@@ -117,9 +117,11 @@ fn strict_keeps_todays_errors_with_a_canvas() {
             ("canvas.replace_image", json!({"canvas": c, "path": png(), "preserve_dimensions": "yes"})),
             ("canvas.replace_image", json!({"canvas": c, "path": png(), "transient": 1})),
             ("canvas.replace_image", json!({"canvas": c, "path": png(), "resolution": "big"})),
+            ("canvas.replace_image", json!({"canvas": c, "reset": "yes"})),
+            ("canvas.replace_image", json!({"canvas": c, "path": png(), "reset": true})),
         ]
     };
-    for index in 0..20 {
+    for index in 0..22 {
         let error = |level: ParamCheck| {
             let mut s = crate::schema::tests::session_at(level);
             let c = s.execute("canvas.insert", &json!({"path": png()})).unwrap()["canvas"].as_u64().unwrap();
@@ -209,7 +211,12 @@ fn the_schemas_take_what_the_handlers_read() {
         &[
             (json!({"canvas": 1, "path": "frame.png"}), true),
             (json!({"canvas": "Decal1", "path": "frame.jpg", "preserve_dimensions": false, "transient": true, "resolution": 512}), true),
+            (json!({"canvas": 1, "reset": true}), true),
+            (json!({"canvas": 1, "path": null, "reset": true}), true),
+            (json!({"canvas": 1, "path": "frame.png", "reset": false}), true),
             (json!({"canvas": 1}), false),
+            (json!({"canvas": 1, "reset": false}), false),
+            (json!({"canvas": 1, "path": "frame.png", "reset": true}), false),
             (json!({"path": "frame.png"}), false),
             (json!({"canvas": 1, "path": "frame.png", "transient": "yes"}), false),
             (json!({"canvas": 1, "path": "frame.png", "unknown": 1}), false),
@@ -297,7 +304,11 @@ fn replies_match_the_output_schema() {
     let r = run(&mut s, "canvas.calibrate", json!({"canvas": "Renamed", "a": [0, 0], "b": {"x": 20, "y": 0}, "distance": 50}));
     matches(output_schema_for::<CanvasCalibrated>(), &r);
     assert!((r["width"].as_f64().unwrap_or_default() - 150.0).abs() < 1e-9, "{r}");
-    for p in [json!({"canvas": "Renamed", "path": png()}), json!({"canvas": first, "path": png(), "transient": true, "preserve_dimensions": true})] {
+    for p in [
+        json!({"canvas": "Renamed", "path": png()}),
+        json!({"canvas": first, "path": png(), "transient": true, "preserve_dimensions": true}),
+        json!({"canvas": first, "reset": true}),
+    ] {
         let r = run(&mut s, "canvas.replace_image", p);
         matches(output_schema_for::<CanvasReplaced>(), &r);
         assert_eq!(r["canvas"], json!(first), "{r}");

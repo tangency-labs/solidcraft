@@ -52,10 +52,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<CanvasEdited>)
         .params("canvas: id or name; center?, width?, height?: mm | null (null resets to the image's aspect), angle?: deg, opacity?, flip?, visible?, name?, locked? (a locked canvas refuses center, width, height, angle, flip, Calibrate and Delete); anchor?: {sketch: id, bottom_left, bottom_right: point ids, top_left?: point id} | null (the sketch points the image's corners follow; without top_left the height follows the image; an anchored canvas refuses center, width, height, angle, Calibrate and Straighten)"),
     CommandSpec::new("canvas.replace_image", "Replace Canvas Image", crate::checked!("canvas.replace_image", replace_image))
+        .doc_only()
         .icon("canvas")
         .contract(&REPLACE_IMAGE_CONTRACT)
         .output(output_schema_for::<CanvasReplaced>)
-        .params("canvas: id or name; path: a PNG, JPEG or SVG file; resolution?: pixels (an SVG's longest side, default 1024, at most 4096); preserve_dimensions?: bool (default true: keep current physical width and height on the plane; false lets height follow the new image's aspect); transient?: bool (default false: true updates only the live runtime render texture without marking the design dirty, pushing an undo step or rebuilding the timeline and Browser tree)"),
+        .params("canvas: id or name; path?: a PNG, JPEG or SVG file; resolution?: pixels (an SVG's longest side, default 1024, at most 4096); preserve_dimensions?: bool (default true: keep current physical width and height on the plane; false lets height follow the new image's aspect); transient?: bool (default false: true updates only the live runtime render texture without marking the design dirty, pushing an undo step or rebuilding the timeline and Browser tree); reset?: bool (default false: true drops any active transient replacement and returns to the canvas's saved image; cannot be combined with path)"),
     CommandSpec::new("canvas.frame_sketch", "Frame Sketch", crate::checked!("canvas.frame_sketch", frame_sketch))
         .begins_edit()
         .icon("canvas")
@@ -336,44 +337,54 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
         let state = s.model.state();
         s.doc.canvas_anchor_corners(c, a, &state).map_err(|e| bad(cmd, e.to_string()))?;
     }
-    let c = s.doc_mut().canvases.get_mut(i).ok_or_else(|| bad(cmd, "canvas"))?;
-    if let Some(l) = bool_(p, "locked") {
-        c.locked = l;
-    }
-    if let Some(a) = anchor {
-        // An anchored image takes its shape from its sketch's points: a stretch set before
-        // goes, so it neither shapes the image where the frame does not (an inserted part's
-        // image) nor comes back when the anchor is cleared.
-        if a.is_some() {
-            c.height = None;
+    let canvas_id = {
+        let c = s.doc_mut().canvases.get_mut(i).ok_or_else(|| bad(cmd, "canvas"))?;
+        if let Some(l) = bool_(p, "locked") {
+            c.locked = l;
         }
-        c.anchor = a;
+        if let Some(a) = anchor {
+            // An anchored image takes its shape from its sketch's points: a stretch set before
+            // goes, so it neither shapes the image where the frame does not (an inserted part's
+            // image) nor comes back when the anchor is cleared.
+            if a.is_some() {
+                c.height = None;
+            }
+            c.anchor = a;
+        }
+        if let Some(v) = p.get("center").and_then(vec2) {
+            c.center = v;
+        }
+        if let Some(w) = width {
+            c.width = w;
+        }
+        if let Some(h) = height {
+            c.height = h;
+        }
+        if let Some(a) = num(p, "angle") {
+            c.angle = a.to_radians();
+        }
+        if let Some(o) = num(p, "opacity") {
+            c.opacity = o.clamp(0.0, 1.0);
+        }
+        if let Some(f) = bool_(p, "flip") {
+            c.flip = f;
+        }
+        if let Some(v) = bool_(p, "visible") {
+            c.visible = v;
+        }
+        if let Some(n) = str_(p, "name").filter(|n| !n.trim().is_empty()) {
+            c.name = n.to_string();
+        }
+        c.id
+    };
+    if let Some(ov) = s.canvas_overrides.get_mut(&canvas_id) {
+        if s.doc.canvases.get(i).is_some_and(|c| c.anchor.is_some()) {
+            ov.height = None;
+        } else if let Some(h) = height {
+            ov.height = h;
+        }
     }
-    if let Some(v) = p.get("center").and_then(vec2) {
-        c.center = v;
-    }
-    if let Some(w) = width {
-        c.width = w;
-    }
-    if let Some(h) = height {
-        c.height = h;
-    }
-    if let Some(a) = num(p, "angle") {
-        c.angle = a.to_radians();
-    }
-    if let Some(o) = num(p, "opacity") {
-        c.opacity = o.clamp(0.0, 1.0);
-    }
-    if let Some(f) = bool_(p, "flip") {
-        c.flip = f;
-    }
-    if let Some(v) = bool_(p, "visible") {
-        c.visible = v;
-    }
-    if let Some(n) = str_(p, "name").filter(|n| !n.trim().is_empty()) {
-        c.name = n.to_string();
-    }
-    canvas_reply(cmd, CanvasEdited { canvas: c.id, param_warnings: Vec::new() })
+    canvas_reply(cmd, CanvasEdited { canvas: canvas_id, param_warnings: Vec::new() })
 }
 
 fn replace_image(s: &mut Session, p: &Value) -> Result<Value> {
@@ -386,6 +397,10 @@ fn replace_image(s: &mut Session, p: &Value) -> Result<Value> {
     let transient = match p.get("transient") {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`transient` must be true or false"))?,
+    };
+    let reset = match p.get("reset") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`reset` must be true or false"))?,
     };
     let resolution = match p.get("resolution") {
         None | Some(Value::Null) => super::canvas_svg::DEFAULT_SIDE,
@@ -400,6 +415,23 @@ fn replace_image(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     refuse_locked(s, i, cmd)?;
+    if reset {
+        if p.get("path").is_some_and(|v| !v.is_null()) || p.get("data").is_some() {
+            return Err(bad(cmd, "give either `path` or `reset: true`, not both"));
+        }
+        let (id, name, saved_shown, prev_shown) = {
+            let c = s.doc.canvases.get(i).ok_or_else(|| bad(cmd, "canvas"))?;
+            let saved = c.shown_pixels();
+            let prev = s.canvas_override(c.id).map_or(saved, crate::TransientCanvasImage::shown_pixels);
+            (c.id, c.name.clone(), saved, prev)
+        };
+        let reused_gpu_texture = prev_shown == saved_shown && saved_shown[0] > 0 && saved_shown[1] > 0;
+        s.canvas_overrides.remove(&id);
+        return canvas_reply(
+            cmd,
+            CanvasReplaced { canvas: id, name, width_px: saved_shown[0], height_px: saved_shown[1], reused_gpu_texture, param_warnings: Vec::new() },
+        );
+    }
     let mut bytes = image_bytes(p, cmd)?;
     if super::canvas_svg::is_svg(&bytes) {
         bytes = super::canvas_svg::rasterize(&bytes, resolution).map_err(|e| bad(cmd, e))?;
@@ -409,10 +441,42 @@ fn replace_image(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let file = header(&bytes).ok_or_else(|| bad(cmd, "only PNG, JPEG and SVG images can be inserted"))?;
     let new_shown = shown(file.stored, file.orientation);
-    let (id, name, prev_shown, old_height) = {
+    let (id, name, width, prev_shown, old_height, anchored, two_point_anchored) = {
         let c = s.doc.canvases.get(i).ok_or_else(|| bad(cmd, "canvas"))?;
-        let prev = s.canvas_override(c.id).map_or_else(|| c.shown_pixels(), crate::TransientCanvasImage::shown_pixels);
-        (c.id, c.name.clone(), prev, c.height())
+        let displayed = s.displayed_canvas(c);
+        (
+            c.id,
+            c.name.clone(),
+            c.width,
+            displayed.shown_pixels(),
+            displayed.height(),
+            c.anchor.is_some(),
+            c.anchor.as_ref().is_some_and(|a| a.top_left.is_none()),
+        )
+    };
+    if two_point_anchored && preserve_dimensions {
+        let same_aspect = prev_shown[0] > 0
+            && prev_shown[1] > 0
+            && new_shown[0] > 0
+            && new_shown[1] > 0
+            && u64::from(prev_shown[0]) * u64::from(new_shown[1]) == u64::from(prev_shown[1]) * u64::from(new_shown[0]);
+        if !same_aspect {
+            return Err(bad(
+                cmd,
+                format!(
+                    "{name} follows two sketch points, so its height comes from the image's aspect ratio ({}:{}) and cannot keep its previous height with a {}:{} image; pass `preserve_dimensions: false` to let its height follow the new image, or anchor `top_left` too",
+                    prev_shown[0], prev_shown[1], new_shown[0], new_shown[1],
+                ),
+            ));
+        }
+    }
+    let natural_height = if new_shown[0] == 0 { width } else { width * f64::from(new_shown[1]) / f64::from(new_shown[0]) };
+    let next_height = if anchored || !preserve_dimensions {
+        None
+    } else if (natural_height - old_height).abs() > 1e-9 {
+        Some(old_height)
+    } else {
+        None
     };
     let reused_gpu_texture = prev_shown == new_shown && new_shown[0] > 0 && new_shown[1] > 0;
     if transient {
@@ -423,7 +487,7 @@ fn replace_image(s: &mut Session, p: &Value) -> Result<Value> {
                 data: bytes.into(),
                 pixels: file.stored,
                 orientation: file.orientation,
-                preserve_dimensions,
+                height: next_height,
             },
         );
     } else {
@@ -432,13 +496,7 @@ fn replace_image(s: &mut Session, p: &Value) -> Result<Value> {
         c.data = bytes.into();
         c.pixels = file.stored;
         c.orientation = file.orientation;
-        if preserve_dimensions {
-            if c.height.is_none() && (c.height() - old_height).abs() > 1e-9 {
-                c.height = Some(old_height);
-            }
-        } else {
-            c.height = None;
-        }
+        c.height = next_height;
         s.canvas_overrides.remove(&id);
     }
     canvas_reply(
@@ -464,19 +522,28 @@ fn calibrate(s: &mut Session, p: &Value) -> Result<Value> {
     refuse_locked(s, i, cmd)?;
     refuse_anchored(s, i, cmd)?;
     let old = s.doc.canvases.get(i).ok_or_else(|| bad(cmd, "canvas"))?;
+    let canvas_id = old.id;
     let width = old.width * k;
     let height = old.height.map(|h| h * k);
+    let override_height = s.canvas_override(canvas_id).and_then(|ov| ov.height).map(|h| h * k);
     let center = a + (old.center - a) * k;
     if !(width > 1e-6 && width < 1e7 && width.is_finite() && center.x.is_finite() && center.y.is_finite())
         || height.is_some_and(|h| !(h > 1e-6 && h < 1e7 && h.is_finite()))
+        || override_height.is_some_and(|h| !(h > 1e-6 && h < 1e7 && h.is_finite()))
     {
         return Err(bad(cmd, "the calibrated canvas size is outside the supported range"));
     }
-    let c = s.doc_mut().canvases.get_mut(i).ok_or_else(|| bad(cmd, "canvas"))?;
-    c.width = width;
-    c.height = height;
-    c.center = center;
-    canvas_reply(cmd, CanvasCalibrated { canvas: c.id, width: c.width, param_warnings: Vec::new() })
+    let width_out = {
+        let c = s.doc_mut().canvases.get_mut(i).ok_or_else(|| bad(cmd, "canvas"))?;
+        c.width = width;
+        c.height = height;
+        c.center = center;
+        c.width
+    };
+    if let Some(ov) = s.canvas_overrides.get_mut(&canvas_id) {
+        ov.height = override_height;
+    }
+    canvas_reply(cmd, CanvasCalibrated { canvas: canvas_id, width: width_out, param_warnings: Vec::new() })
 }
 
 /// The turn, in radians, that brings a line in direction `now` to direction `target` (both in
@@ -2195,5 +2262,222 @@ mod tests {
         assert!(s.canvas_override(ObjectId::numbered(id)).is_none());
         assert!(s.is_dirty());
         assert_eq!(s.undo.len(), undo_before + 1);
+    }
+
+    #[test]
+    fn canvas_replace_image_two_point_anchor_refuses_shape_change_when_preserving_dimensions() {
+        use solidcraft_geom::prelude::*;
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let rect = s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 20]})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let sk = s.model.state().sketch(sketch).unwrap().sketch.clone();
+        let pt_at =
+            |x: f64, y: f64| sk.points.iter().find(|p| (p.pos.x - x).abs() < 1e-6 && (p.pos.y - y).abs() < 1e-6).map(|p| p.id.clone()).unwrap();
+        let (bl, br, tl) = (pt_at(0.0, 0.0), pt_at(40.0, 0.0), pt_at(0.0, 20.0));
+        assert!(rect.get("curves").is_some());
+
+        let placed = s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": "XY", "width": 40, "name": "Anchored"})).unwrap();
+        let id = placed["canvas"].as_u64().unwrap();
+        s.execute("canvas.edit", &json!({"canvas": id, "anchor": {"sketch": sketch, "bottom_left": bl, "bottom_right": br}})).unwrap();
+        let corners_before = world_corners(&s, id);
+        let height_before = (corners_before[3] - corners_before[0]).len();
+        assert!((height_before - 20.0).abs() < 1e-6);
+
+        // Same aspect ratio (80x40 vs 40x20) succeeds for both transient and lasting replacements and keeps height & height==None.
+        for transient in [true, false] {
+            let reply = s.execute("canvas.replace_image", &json!({"canvas": id, "path": png(80, 40), "transient": transient})).unwrap();
+            assert_eq!(reply["width_px"], json!(80));
+            assert_eq!(reply["height_px"], json!(40));
+            assert!(s.doc.canvases[0].height.is_none(), "anchored canvas must never store explicit height");
+            let (vals, _) = s.doc.param_values();
+            let shown = s.displayed_canvas(&s.doc.canvases[0]);
+            let corners = s.doc.canvas_corners(&vals, &shown, &s.model.state()).unwrap();
+            assert!(corners.iter().zip(&corners_before).all(|(a, b)| (*a - *b).len() < 1e-6));
+        }
+
+        // Different aspect ratio (20x40) with default `preserve_dimensions: true` is refused for both lasting and transient.
+        for transient in [true, false] {
+            let err = s.execute("canvas.replace_image", &json!({"canvas": id, "path": png(20, 40), "transient": transient})).unwrap_err().to_string();
+            assert!(err.contains("preserve_dimensions: false"), "transient={transient}: {err}");
+        }
+
+        // `preserve_dimensions: false` adapts a two-point anchored canvas cleanly for both transient and lasting replacements.
+        let r_t =
+            s.execute("canvas.replace_image", &json!({"canvas": id, "path": png(20, 40), "preserve_dimensions": false, "transient": true})).unwrap();
+        assert_eq!(r_t["height_px"], json!(40));
+        let (vals, _) = s.doc.param_values();
+        let shown_t = s.displayed_canvas(&s.doc.canvases[0]);
+        let corners_t = s.doc.canvas_corners(&vals, &shown_t, &s.model.state()).unwrap();
+        assert!(((corners_t[3] - corners_t[0]).len() - 80.0).abs() < 1e-6, "transient two-point height must adapt to 80 mm");
+        // Lasting `preserve_dimensions: false` also adapts cleanly and keeps `c.height == None`.
+        s.execute("canvas.replace_image", &json!({"canvas": id, "path": png(20, 40), "preserve_dimensions": false})).unwrap();
+        assert!(s.doc.canvases[0].height.is_none());
+        let corners_l = world_corners(&s, id);
+        assert!(((corners_l[3] - corners_l[0]).len() - 80.0).abs() < 1e-6);
+
+        // A three-point anchor fixes width and height via `top_left`, so any aspect works with `preserve_dimensions: true` and keeps `c.height == None`.
+        s.execute("canvas.edit", &json!({"canvas": id, "anchor": {"sketch": sketch, "bottom_left": bl, "bottom_right": br, "top_left": tl}}))
+            .unwrap();
+        let three_pt_before = world_corners(&s, id);
+        s.execute("canvas.replace_image", &json!({"canvas": id, "path": png(40, 20)})).unwrap();
+        assert!(s.doc.canvases[0].height.is_none());
+        assert!(world_corners(&s, id).iter().zip(&three_pt_before).all(|(a, b)| (*a - *b).len() < 1e-6));
+    }
+
+    #[test]
+    fn canvas_replace_image_rolls_back_overrides_on_cancel_and_checkpoint_restore() {
+        let mut s = Session::default();
+        let placed = s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": "XY", "width": 40, "name": "Feed"})).unwrap();
+        let id = ObjectId::numbered(placed["canvas"].as_u64().unwrap());
+
+        // Cancelling a transient replacement rolls back `canvas_overrides` cleanly.
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let cancelled = solidcraft_doc::progress::watch(progress, || {
+            s.execute("canvas.replace_image", &json!({"canvas": "Feed", "path": png(64, 32), "transient": true}))
+        });
+        assert!(matches!(cancelled, Err(crate::EngineError::Cancelled(_))), "{cancelled:?}");
+        assert!(s.canvas_override(id).is_none(), "cancelled transient replacement must not stay in canvas_overrides");
+
+        // Establish a real override, then cancel both an overwrite and a reset: the prior override survives.
+        s.execute("canvas.replace_image", &json!({"canvas": "Feed", "path": png(64, 32), "transient": true})).unwrap();
+        let expected = s.canvas_override(id).cloned().unwrap();
+        for p in [json!({"canvas": "Feed", "path": png(80, 40), "transient": true}), json!({"canvas": "Feed", "reset": true})] {
+            let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+            progress.cancel();
+            let err = solidcraft_doc::progress::watch(progress, || s.execute("canvas.replace_image", &p));
+            assert!(matches!(err, Err(crate::EngineError::Cancelled(_))), "{p}: {err:?}");
+            assert_eq!(s.canvas_override(id), Some(&expected), "cancelled call {p} must restore previous override");
+        }
+
+        // Checkpoint restore (used by `engine.batch` rollback and document switches) restores `canvas_overrides`.
+        let cp = s.checkpoint();
+        s.execute("canvas.replace_image", &json!({"canvas": "Feed", "path": png(96, 48), "transient": true})).unwrap();
+        assert_eq!(s.canvas_override(id).unwrap().pixels, [96, 48]);
+        s.restore_checkpoint(cp).unwrap();
+        assert_eq!(s.canvas_override(id), Some(&expected));
+    }
+
+    #[test]
+    fn canvas_replace_image_carries_changes_across_compute_commands_and_accept_commands() {
+        let mut s = Session::default();
+        let a = ObjectId::numbered(
+            s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": "XY", "width": 40, "name": "A"})).unwrap()["canvas"].as_u64().unwrap(),
+        );
+        let b = ObjectId::numbered(
+            s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": "XY", "width": 40, "name": "B"})).unwrap()["canvas"].as_u64().unwrap(),
+        );
+        s.execute("canvas.replace_image", &json!({"canvas": "B", "path": png(32, 16), "transient": true})).unwrap();
+        s.mark_saved();
+        let undo_before = s.undo.len();
+
+        // 1. Plugin transient replacement on A via `compute_commands` + `accept_commands` shows on A,
+        //    leaves B's concurrent live update untouched, and keeps doc clean / undo unchanged.
+        let prepared = s
+            .scratch()
+            .compute_commands(&[("canvas.replace_image".into(), json!({"canvas": "A", "path": png(64, 32), "transient": true}))], None)
+            .unwrap();
+        s.execute("canvas.replace_image", &json!({"canvas": "B", "path": png(48, 24), "transient": true})).unwrap();
+        s.accept_commands(prepared).unwrap();
+        assert_eq!(s.canvas_override(a).map(|ov| ov.pixels), Some([64, 32]));
+        assert_eq!(s.canvas_override(b).map(|ov| ov.pixels), Some([48, 24]), "untouched live override on B must stay");
+        assert!(!s.is_dirty());
+        assert_eq!(s.undo.len(), undo_before);
+
+        // 2. Plugin lasting replacement on A clears A's earlier transient override while keeping B's override intact.
+        let prepared = s
+            .scratch()
+            .compute_commands(&[("canvas.replace_image".into(), json!({"canvas": "A", "path": png(80, 40), "transient": false}))], None)
+            .unwrap();
+        s.accept_commands(prepared).unwrap();
+        assert!(s.canvas_override(a).is_none(), "lasting replacement from plugin must clear earlier transient override");
+        assert_eq!(s.doc.canvases[0].pixels, [80, 40]);
+        assert_eq!(s.canvas_override(b).map(|ov| ov.pixels), Some([48, 24]), "B's override must remain untouched");
+
+        // 3. Plugin `reset: true` on B clears B's transient override cleanly.
+        let prepared = s.scratch().compute_commands(&[("canvas.replace_image".into(), json!({"canvas": "B", "reset": true}))], None).unwrap();
+        s.accept_commands(prepared).unwrap();
+        assert!(s.canvas_override(b).is_none(), "reset from plugin must clear B's transient override");
+    }
+
+    #[test]
+    fn canvas_replace_image_does_not_evaluate_a_stale_model() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        let line = s.execute("sketch.line", &json!({"points": [[0, 0], [40, 0]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": "XY", "width": 40, "name": "Live"})).unwrap();
+
+        s.execute("sketch.edit", &json!({"sketch": sketch})).unwrap();
+        s.execute("sketch.drag", &json!({"entity": format!("{line}.end"), "from": [40, 0], "to": [45, 3], "live": true})).unwrap();
+        assert!(s.model.is_stale(), "live sketch drag must leave downstream features stale");
+        let evals_before = s.evaluations;
+        let rev_before = s.revision;
+
+        s.execute("canvas.replace_image", &json!({"canvas": "Live", "path": png(40, 20), "transient": true})).unwrap();
+        assert!(s.model.is_stale(), "transient replacement must not evaluate a stale model");
+        assert_eq!(s.evaluations, evals_before);
+        assert_eq!(s.revision, rev_before);
+
+        s.execute("canvas.replace_image", &json!({"canvas": "Live", "reset": true})).unwrap();
+        assert!(s.model.is_stale(), "reset must not evaluate a stale model");
+        assert_eq!(s.evaluations, evals_before);
+        assert_eq!(s.revision, rev_before);
+
+        // Lasting replacement with different bytes, identical bytes, and identical bytes after a
+        // transient override must all stay render-only and never evaluate the stale model.
+        let same_path = png(80, 40);
+        s.execute("canvas.replace_image", &json!({"canvas": "Live", "path": &same_path, "transient": false})).unwrap();
+        assert!(s.model.is_stale(), "lasting replacement with new bytes must not evaluate a stale model");
+        assert_eq!(s.evaluations, evals_before);
+
+        s.execute("canvas.replace_image", &json!({"canvas": "Live", "path": &same_path, "transient": false})).unwrap();
+        assert!(s.model.is_stale(), "lasting replacement with identical bytes must not evaluate a stale model");
+        assert_eq!(s.evaluations, evals_before);
+
+        s.execute("canvas.replace_image", &json!({"canvas": "Live", "path": png(64, 32), "transient": true})).unwrap();
+        s.execute("canvas.replace_image", &json!({"canvas": "Live", "path": &same_path, "transient": false})).unwrap();
+        assert!(s.model.is_stale(), "lasting identical-bytes replacement dropping a transient override must not evaluate a stale model");
+        assert_eq!(s.evaluations, evals_before);
+    }
+
+    #[test]
+    fn canvas_replace_image_consecutive_transients_preserve_on_screen_height_and_reset_restores_saved() {
+        let mut s = Session::default();
+        // Saved canvas: 40 mm wide x 20 mm high (40x20 pixels).
+        let placed = s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": "XY", "width": 40, "name": "Stream"})).unwrap();
+        let id = ObjectId::numbered(placed["canvas"].as_u64().unwrap());
+        s.mark_saved();
+        let undo_before = s.undo.len();
+        let rev_before = s.revision;
+
+        // Transient #1 (`preserve_dimensions: false`): 20x40 -> on-screen height becomes 80 mm.
+        s.execute("canvas.replace_image", &json!({"canvas": id, "path": png(20, 40), "preserve_dimensions": false, "transient": true})).unwrap();
+        assert!((s.displayed_canvas(&s.doc.canvases[0]).height() - 80.0).abs() < 1e-9);
+
+        // Transient #2 (default `preserve_dimensions: true`): 40x40 -> keeps on-screen height 80 mm, NOT saved 20 mm!
+        s.execute("canvas.replace_image", &json!({"canvas": id, "path": png(40, 40), "transient": true})).unwrap();
+        assert!(
+            (s.displayed_canvas(&s.doc.canvases[0]).height() - 80.0).abs() < 1e-9,
+            "second transient with preserve_dimensions=true must keep on-screen height (got {})",
+            s.displayed_canvas(&s.doc.canvases[0]).height()
+        );
+
+        // `reset: true` drops the transient override and returns cleanly to the saved 40x20 picture (height 20 mm).
+        let reset = s.execute("canvas.replace_image", &json!({"canvas": id, "reset": true})).unwrap();
+        assert_eq!(reset, json!({"canvas": id, "name": "Stream", "width_px": 40, "height_px": 20, "reused_gpu_texture": false}));
+        assert!(s.canvas_override(id).is_none());
+        assert!((s.displayed_canvas(&s.doc.canvases[0]).height() - 20.0).abs() < 1e-9);
+        assert!(!s.is_dirty());
+        assert_eq!(s.undo.len(), undo_before);
+        assert_eq!(s.revision, rev_before);
+
+        // Combining `reset: true` with `path` is refused cleanly.
+        let both_err = s.execute("canvas.replace_image", &json!({"canvas": id, "path": png(40, 20), "reset": true})).unwrap_err().to_string();
+        assert!(both_err.contains("not both"), "{both_err}");
     }
 }

@@ -361,7 +361,8 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // ms a step on a large assembly, most of the time a script playing a study live took.
     // Nor does a reading.
     let shows_only = (fit_id == "motion.play" && params.get("preview").and_then(Value::as_bool) == Some(true))
-        || (fit_id == "canvas.replace_image" && params.get("transient").and_then(Value::as_bool) == Some(true))
+        || (fit_id == "canvas.replace_image"
+            && (params.get("transient").and_then(Value::as_bool) == Some(true) || params.get("reset").and_then(Value::as_bool) == Some(true)))
         || solidcraft_engine::control_pending::command_reads_only(fit_id);
     // Placement failure does not establish an empty model. Keep its camera and
     // let the existing placement diagnostic explain the unavailable world.

@@ -226,17 +226,10 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
             continue;
         }
         // An anchored canvas follows its sketch's points in the sketch's component frame.
-        // A transient replacement with `preserve_dimensions: false` adapts height to the
-        // replacement image's aspect without mutating `doc`.
-        let adapted = app.session.canvas_override(c.id).filter(|ov| !ov.preserve_dimensions).map(|ov| Canvas {
-            data: Default::default(),
-            pixels: ov.pixels,
-            orientation: ov.orientation,
-            height: None,
-            ..c.clone()
-        });
-        let sized = adapted.as_ref().unwrap_or(c);
-        let Ok((owner, local)) = doc.canvas_local_corners(&vals, sized, &state) else { continue };
+        // A transient replacement applies its effective pixels, orientation and height without
+        // mutating `doc`.
+        let sized = app.session.displayed_canvas(c);
+        let Ok((owner, local)) = doc.canvas_local_corners(&vals, &sized, &state) else { continue };
         let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
         let face_own = face_body(app, c);
         // On the face itself, not on a plane offset from it, the picture is part of the body's look.
@@ -248,7 +241,7 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
         // edit stays in sight. So does one whose points are being picked (Calibrate and
         // Straighten): they can lie outside the face (#30270).
         let picking = edited && app.tree.canvas_panel.as_ref().is_some_and(|p| p.picks_points());
-        let shown = if decal && !picking { cover(app, sized, &state).filter(|region| !(edited && region.is_empty())) } else { None };
+        let shown = if decal && !picking { cover(app, &sized, &state).filter(|region| !(edited && region.is_empty())) } else { None };
         // A picture on a plane derived from a face hides with the body only under an Isolate (#24879).
         let face_own = face_own.filter(|_| decal || isolated);
 
@@ -1046,5 +1039,24 @@ mod codec_tests {
         let tall_img = super::gpu_images(&h.app).remove(0);
         assert_eq!(tall_img.size, [16, 32]);
         assert_ne!(tall_img.corners, ref_img.corners, "preserve_dimensions=false adapts quad aspect");
+
+        // A second transient replacement with default `preserve_dimensions: true` preserves the
+        // current on-screen tall quad corners rather than snapping back to the saved height.
+        let second_same_frame = h.app.run("canvas.replace_image", json!({"canvas": id, "path": &frame_c, "transient": true})).unwrap();
+        assert_eq!(second_same_frame["reused_gpu_texture"], json!(false));
+        let kept_tall_img = super::gpu_images(&h.app).remove(0);
+        assert_eq!(kept_tall_img.size, [32, 16]);
+        assert_eq!(kept_tall_img.corners, tall_img.corners, "consecutive transient preserve_dimensions=true must keep on-screen corners");
+
+        // `reset: true` returns both pixels and quad corners cleanly to the saved decal without dirtying or growing undo.
+        let reset = h.call("engine.execute", json!({"command": "canvas.replace_image", "params": {"canvas": id, "reset": true}}));
+        assert_eq!(reset["ok"], true, "{reset}");
+        assert_eq!(reset["result"]["reused_gpu_texture"], json!(true));
+        let restored_img = super::gpu_images(&h.app).remove(0);
+        assert_eq!(pixel_hash(&restored_img.rgba), pixel_hash(&ref_img.rgba), "reset must restore saved pixels");
+        assert_eq!(restored_img.corners, ref_img.corners, "reset must restore saved quad corners");
+        assert!(!h.app.session.is_dirty());
+        assert_eq!(h.app.session.undo.len(), undo_before);
+        assert_eq!(h.app.session.revision, rev_before);
     }
 }
