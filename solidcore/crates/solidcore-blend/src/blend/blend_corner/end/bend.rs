@@ -266,7 +266,8 @@ fn rail_beside(
 /// How much of the straight blended edge `e` (its unit tangent `along`, from its other end to
 /// `at`) the blend's End or corner at `at` takes on the face of `side`: how far before `at` its
 /// rail meets the line of the face's next edge there, or that edge's own rail where it is blended
-/// too. 0 where it meets it past `at`, and at a bend the blend ends square at ([`SMOOTH_BEND`]).
+/// too. 0 where it meets it past `at`, and at a bend that a lone blend ends square at
+/// ([`SMOOTH_BEND`]); [`BIG_DOUBLE`] where the two rails run side by side.
 ///
 /// # Errors
 /// Those of the topology walks and of [`rail_beside`].
@@ -279,6 +280,7 @@ fn taken_at_end(
     side: &Side,
     solver_of: SolverOf<'_, '_>,
 ) -> Result<f64> {
+    let tol = vertex::corner::xsect_tol_3d_of_brep(k, target);
     let mut taken = 0.0_f64;
     for next in vertex::edges(target, at, None)? {
         if next == e || !edge::faces(target, next, None)?.contains(&side.face) {
@@ -287,7 +289,12 @@ fn taken_at_end(
         let beside = rail_beside(k, target, next, at, side.face, solver_of)?;
         if let Some(leave) = leaving_vertex(k, target, next, at)? {
             let (run, rise) = (-leave.dot(along), leave.dot(side.into));
-            if rise.abs() >= det::sin(SMOOTH_BEND) {
+            if beside > 0.0 && rise.abs() <= EFF_ZERO {
+                // rails side by side meet nowhere, unless they are one
+                if (beside + side.rail * run).abs() > tol {
+                    return Ok(BIG_DOUBLE);
+                }
+            } else if beside > 0.0 || rise.abs() >= det::sin(SMOOTH_BEND) {
                 taken = taken.max((beside + side.rail * run) / rise);
             }
         }

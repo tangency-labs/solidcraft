@@ -31126,18 +31126,19 @@ fn a_blend_ends_on_the_wall_past_a_slight_bend() {
 }
 
 /// SolidCraft #43530: the blend still ends square to the edge at a bend that its tangent chain runs
-/// on over (1.5 degrees), and where the ends on the walls past the bends do not fit: together they
+/// on over (1.5 degrees, where the end on the wall past it would fit), and where the ends on the walls past the bends do not fit: together they
 /// would take `2.5 (1 / tan 4 + 1 / tan 4.5) = 67.5` of an edge 60 long, though each fits alone, or
 /// meet the wall past the bend `2.5 / sin 2.2 = 65.1` along it, which is 60 long.
 #[test]
 fn a_blend_ends_square_at_a_smooth_bend_and_where_the_other_end_does_not_fit() {
-    for (length, bends) in [
-        (80.0, [1.5, -1.5]),
-        (60.0, [-4.0, -4.5]),
-        (80.0, [2.2, 2.2]),
+    for (length, bends, r) in [
+        (80.0, [1.5, 90.0], 1.0),
+        (80.0, [-1.5, 90.0], 1.0),
+        (60.0, [-4.0, -4.5], 2.5),
+        (80.0, [2.2, 2.2], 2.5),
     ] {
-        let want = (1.0 - PI / 4.0) * 2.5 * 2.5 * length;
-        let got = taken_between_bends(length, bends, Blend::Round, 2.5);
+        let want = (1.0 - PI / 4.0) * r * r * length;
+        let got = taken_between_bends(length, bends, Blend::Round, r);
         assert!(rel(got, want) < 1e-9, "{bends:?}: {got}, want {want}");
     }
 }
@@ -31154,6 +31155,10 @@ fn a_blend_ends_square_at_a_smooth_bend_and_where_the_other_end_does_not_fit() {
 ///   rounds overlap in the corner by `2 r^3 (5/6 - pi/4)`.
 /// - A square hole 1 wide through the wall past a bend of 3 degrees, 0.5 below its top edge and 10
 ///   from the bend; the end would run `2 / sin 3 = 38.2` along the wall.
+/// - An edge 120 long, rounded with 1, with a bend of -5 degrees at one end, which would take 11.4
+///   of it, and at the other a bend of 1 degree to an edge rounded with 3: the two rails meet
+///   `(3 - cos 1) / sin 1 = 114.6` before that bend. The rounds take the deeper of the two at each
+///   point: 367.99647 by a midpoint rule of 1500 x 3000 points over the top.
 #[test]
 fn a_blend_ends_square_where_the_end_past_a_slight_bend_runs_into_something() {
     all_fixes();
@@ -31223,6 +31228,28 @@ fn a_blend_ends_square_where_the_end_past_a_slight_bend_runs_into_something() {
     let got = took(&b, &[[-20.0, 0.0, 10.0]], 2.0);
     let want = area * 2.0 * 2.0 * 40.0;
     assert!(rel(got, want) < 1e-9, "a hole: {got}, want {want}");
+
+    let ([s0, c0], [s1, c1]) = (
+        <[f64; 2]>::from(5.0_f64.to_radians().sin_cos()),
+        <[f64; 2]>::from(1.0_f64.to_radians().sin_cos()),
+    );
+    let b = bar(&[
+        [-60.0 * c0, -60.0 * s0],
+        [0.0, 0.0],
+        [120.0, 0.0],
+        [120.0 + 150.0 * c1, 150.0 * s1],
+        [120.0 + 150.0 * c1, 60.0],
+        [-60.0 * c0, 60.0],
+    ]);
+    let before = volume(&b);
+    let edges = [
+        edge_at(&b, [60.0, 0.0, 10.0]),
+        edge_at(&b, [120.0 + 75.0 * c1, 75.0 * s1, 10.0]),
+    ];
+    blend(&b, Blend::Round, &edges, &[1.0, 3.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let got = before - volume(&b);
+    assert!((got - 367.99647).abs() < 1e-3, "a deeper round: {got}");
 }
 
 #[test]
