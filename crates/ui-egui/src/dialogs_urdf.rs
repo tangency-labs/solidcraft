@@ -188,6 +188,8 @@ mod tests {
         h.app.start("file.export_urdf_options");
         let open = h.app.dialog.as_ref().map(|d| &d.kind);
         assert!(matches!(open, Some(Kind::UrdfExport(UrdfExport { mimic: true, place_meshes: true, .. }))), "{open:?}");
+        // The panel is headed by the command that opened it, not by File > Export.
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("file.export_urdf_options"));
     }
 
     /// Two boxes on revolute joints to a grounded one, the second driven by the first.
