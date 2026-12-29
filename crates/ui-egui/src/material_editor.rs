@@ -7,6 +7,8 @@ use solidcraft_engine::doc::physical_material::{
 use solidcraft_engine::doc::{Document, UserMaterial, appearance::Look};
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::desktop_fields;
+use crate::dialogs_appearance::{LookValues, hex, look_value_rows};
 use crate::tool_form::{Accessory, CatalogItem, Content, Field, Report, render};
 use solidcraft_ui_intent::form::CardDelete;
 use solidcraft_ui_text::tr_by_id;
@@ -24,6 +26,9 @@ const KINDS: [&str; 9] = [
 ];
 const FAMILIES: [Family; 5] = [Family::Other, Family::Metal, Family::Polymer, Family::Wood, Family::Glass];
 const SOURCE_KINDS: [SourceKind; 4] = [SourceKind::UserSupplied, SourceKind::Measurement, SourceKind::PublicReference, SourceKind::Illustrative];
+
+/// The colour a look starts with: the one bodies show without a look.
+const FIRST_COLOR: [u8; 3] = [176, 186, 198];
 
 #[derive(Clone, Debug, Default)]
 pub struct Editor {
@@ -107,7 +112,11 @@ impl Editor {
 #[derive(Clone, Debug)]
 pub(crate) struct Draft {
     original: Option<UserMaterial>,
-    copied_appearance: Option<Look>,
+    /// The look the draft began with: the edited material's, or a copy of the duplicated one's.
+    first_look: Option<Look>,
+    /// Whether the material has a look of its own, which its bodies show.
+    pub(crate) look_enabled: bool,
+    pub(crate) look: LookValues,
     pub(crate) name: String,
     pub(crate) density: String,
     pub(crate) card_enabled: bool,
@@ -123,10 +132,13 @@ impl Draft {
             Some(name) => name.to_string(),
             None => String::new(),
         };
+        let first_look = source.and_then(|name| doc.material_look(name));
         let saved = user.as_ref().and_then(|m| m.physical_card.as_ref()).map(|card| card.card());
         Self {
             original,
-            copied_appearance: source.and_then(|name| doc.material_look(name)),
+            look_enabled: first_look.is_some(),
+            look: first_look.as_ref().map_or_else(|| LookValues::new(FIRST_COLOR, 1.0, None), |l| LookValues::new(l.color, l.opacity, l.pbr)),
+            first_look,
             density: source.and_then(|name| doc.material_density(name)).map(|n| n.to_string()).unwrap_or_default(),
             card_enabled: saved.is_some(),
             card: saved.map(CardDraft::from_card).unwrap_or_else(|| CardDraft::empty(&name)),
@@ -134,7 +146,26 @@ impl Draft {
         }
     }
 
-    /// Omit unchanged fields on edit. Appearance is never reconstructed or reset.
+    /// Whether the look is not the one the draft began with.
+    fn look_changed(&self) -> bool {
+        let now = self.look_enabled.then_some((self.look.color, self.look.opacity, self.look.pbr));
+        now != self.first_look.as_ref().map(|l| (l.color, l.opacity, l.pbr))
+    }
+
+    fn add_look(&self, params: &mut Value) {
+        if self.look_enabled {
+            params["color"] = json!(self.look.color);
+            params["opacity"] = json!(self.look.opacity);
+            if let Some(pbr) = self.look.pbr {
+                params["pbr"] = json!(pbr);
+            }
+        } else {
+            params["color"] = Value::Null;
+        }
+    }
+
+    /// Omit unchanged fields on edit: a look that wasn't changed keeps its name and its library
+    /// receipt.
     pub(crate) fn command(&self, doc: &Document) -> Result<Option<(&'static str, Value)>, String> {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > 128 {
@@ -159,6 +190,9 @@ impl Draft {
             if card.as_ref() != original.physical_card.as_ref().map(|c| c.card()) {
                 params["physical_card"] = json!(card);
             }
+            if self.look_changed() {
+                self.add_look(&mut params);
+            }
             if params.as_object().is_some_and(|p| p.len() == 1) {
                 return Ok(None);
             }
@@ -168,13 +202,9 @@ impl Draft {
             if let Some(card) = card {
                 params["physical_card"] = json!(card);
             }
-            if let Some(look) = &self.copied_appearance {
+            if self.look_enabled {
                 // Duplicate optical values without retaining a live library link.
-                params["color"] = json!(look.color);
-                params["opacity"] = json!(look.opacity);
-                if let Some(pbr) = look.pbr {
-                    params["pbr"] = json!(pbr);
-                }
+                self.add_look(&mut params);
             }
             Ok(Some(("material.create", params)))
         }
@@ -668,21 +698,24 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, edi
     let mut discard = false;
     if let Some(draft) = &mut editor.draft {
         let density_label = label_with_unit(tr!("material.editor.assigned_density"), "g/cm³");
-        let appearance = draft
-            .copied_appearance
-            .as_ref()
-            .map(|look| [Report::Note("physical_appearance".into(), format!("{}: {}", tr!("material.editor.preserved_appearance"), look.name))]);
         let card_was_enabled = draft.card_enabled;
-        let mut fields = vec![
-            Field::hint("physical_edit", tr!("material.editor.scope")),
-            material_text("material:field:name", tr!("Name"), &mut draft.name),
-            material_text("material:field:density", &density_label, &mut draft.density),
-        ];
-        if let Some(report) = &appearance {
-            fields.push(Field::content("physical_appearance", Content::Report(report)));
+        render(
+            ui,
+            [
+                Field::hint("physical_edit", tr!("material.editor.scope")),
+                material_text("material:field:name", tr!("Name"), &mut draft.name),
+                material_text("material:field:density", &density_label, &mut draft.density),
+                Field::toggle("material:look", tr!("material.editor.look"), &mut draft.look_enabled)
+                    .with_help(tr!("material.editor.look_help"))
+                    .target("material:look"),
+            ],
+        );
+        if draft.look_enabled {
+            let named = draft.first_look.as_ref().filter(|_| !draft.look_changed()).map(|look| look.name.clone());
+            let caption = named.unwrap_or_else(|| hex(draft.look.color));
+            desktop_fields(ui, |host| look_value_rows(host, &mut draft.look, &caption));
         }
-        fields.push(Field::toggle("physical:engineering_card", tr!("material.editor.engineering_card"), &mut draft.card_enabled));
-        render(ui, fields);
+        render(ui, [Field::toggle("physical:engineering_card", tr!("material.editor.engineering_card"), &mut draft.card_enabled)]);
         if !card_was_enabled && draft.card_enabled && draft.card.designation.is_empty() {
             draft.card.designation = draft.name.clone();
         }

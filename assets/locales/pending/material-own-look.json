@@ -1,0 +1,38 @@
+{
+  "ar": {
+    "material.editor.look": "مظهر خاص بالمادة",
+    "material.editor.look_help": "الأجسام المصنوعة من هذه المادة تعرض هذا المظهر، ما لم يكن لها مظهر خاص بها."
+  },
+  "de": {
+    "material.editor.look": "Eigene Darstellung",
+    "material.editor.look_help": "Körper aus diesem Material zeigen diese Darstellung, außer sie haben eine eigene."
+  },
+  "en": {
+    "material.editor.look": "Own appearance",
+    "material.editor.look_help": "Bodies made of this material show this appearance, unless they have one of their own."
+  },
+  "fr": {
+    "material.editor.look": "Apparence propre",
+    "material.editor.look_help": "Les corps faits de ce matériau montrent cette apparence, sauf s'ils ont la leur."
+  },
+  "he": {
+    "material.editor.look": "מראה משלו",
+    "material.editor.look_help": "גופים העשויים מחומר זה מציגים מראה זה, אלא אם יש להם מראה משלהם."
+  },
+  "ja": {
+    "material.editor.look": "材料独自の外観",
+    "material.editor.look_help": "この材料のボディは、独自の外観がない限り、この外観で表示されます。"
+  },
+  "ko": {
+    "material.editor.look": "재료 고유 모양",
+    "material.editor.look_help": "이 재료로 된 바디는 자체 모양이 없으면 이 모양으로 표시됩니다."
+  },
+  "vi": {
+    "material.editor.look": "Diện mạo riêng",
+    "material.editor.look_help": "Các khối làm từ vật liệu này hiển thị diện mạo này, trừ khi chúng có diện mạo riêng."
+  },
+  "zh": {
+    "material.editor.look": "自有外观",
+    "material.editor.look_help": "使用此材料的实体显示此外观，除非实体有自己的外观。"
+  }
+}
