@@ -19,7 +19,8 @@ use super::{SHORTEST, Stand, arrow_id, first_inks, pull, pulling, side, wall};
 use crate::SolveApp;
 use crate::canvas::{ARROW_STUB, ARROW_TIP, BoxPlace, arrow_ends, arrow_grab, field_takes_keyboard, px_length, second_inks};
 use crate::dialogs::{Dialog, Kind};
-use crate::place_gizmo::hole::sizes::{CB_DEPTH, CB_DIAMETER, CS_ANGLE, CS_DIAMETER, DIAMETER, Seen, Sides, label, sizes, text, text_mut};
+use crate::hole_params::{label, text, text_mut};
+use crate::place_gizmo::hole::sizes::{CB_DEPTH, CB_DIAMETER, CS_ANGLE, CS_DIAMETER, DIAMETER, Seen, Sides, sizes};
 use crate::place_gizmo::primitive::sizes::Size;
 use crate::viewport::Proj;
 
@@ -28,7 +29,7 @@ use crate::viewport::Proj;
 const RECESS: [&str; 4] = [CB_DIAMETER, CB_DEPTH, CS_DIAMETER, CS_ANGLE];
 
 /// Grips nearer to each other than this (logical points) cannot be told apart.
-const APART: f32 = 24.0;
+pub(super) const APART: f32 = 24.0;
 
 /// How far past the upper edge of a countersink the grip of its angle is (logical points): a step
 /// of 5° then moves it by four of them.
@@ -60,10 +61,82 @@ pub(in crate::canvas) struct Drawn {
 
 /// The size pulled last in the window opened as `opened`; `held` while that pull lasts.
 #[derive(Clone, Copy, Debug)]
-struct Pulled {
+pub(super) struct Pulled {
     opened: u64,
-    key: &'static str,
-    held: bool,
+    pub key: &'static str,
+    pub held: bool,
+}
+
+/// The size pulled last, kept from one frame to the next, while a frame's handles are drawn.
+pub(super) struct Pulls {
+    before: Option<Pulled>,
+    now: Option<Pulled>,
+    /// Where its value box hangs: its handle's tail and tip; and whether its field is a plain value.
+    hangs: Option<(bool, (Pos2, Pos2))>,
+}
+
+impl Pulls {
+    fn id() -> Id {
+        Id::unique("sc_hole_size_pulled")
+    }
+
+    pub(super) fn new(ctx: &egui::Context, d: &Dialog) -> Pulls {
+        let before = ctx.data(|m| m.get_temp::<Pulled>(Pulls::id())).filter(|p| p.opened == d.opened);
+        Pulls { before, now: before.map(|p| Pulled { held: false, ..p }), hangs: None }
+    }
+
+    /// Notes the size `key` once its handle `id` is drawn; `hangs` as in [`Pulls::hangs`].
+    pub(super) fn drew(
+        &mut self,
+        ctx: &egui::Context,
+        d: &mut Dialog,
+        key: &'static str,
+        id: Id,
+        hangs: impl FnOnce() -> Option<(bool, (Pos2, Pos2))>,
+    ) {
+        if pulling(ctx, d, id) {
+            self.now = Some(Pulled { opened: d.opened, key, held: true });
+        }
+        if self.now.is_some_and(|p| p.key == key) {
+            self.hangs = hangs();
+        }
+    }
+
+    /// Keeps the size pulled last for the next frame. That size and whether its pull has just ended.
+    /// A formula typed in its box stays there to be finished; one the field gets elsewhere, whose
+    /// handle is gone, takes the box with it.
+    pub(super) fn keep(&self, ctx: &egui::Context) -> Option<(Pulled, bool)> {
+        let released = self.before.is_some_and(|p| p.held) && !self.now.is_some_and(|p| p.held);
+        let typing = |key: &str| ctx.memory(|m| m.has_focus(box_ids(key).1) || m.had_focus_last_frame(box_ids(key).1));
+        let now = self.now.filter(|p| typing(p.key) || self.hangs.is_some_and(|(plain, _)| plain));
+        ctx.data_mut(|m| match now {
+            Some(p) => {
+                m.insert_temp(Pulls::id(), p);
+            }
+            None => m.remove::<Pulled>(Pulls::id()),
+        });
+        now.map(|p| (p, released))
+    }
+
+    /// Shows the value of `pulled` beside its handle, or at `at` in the model while that is not
+    /// drawn. What it covers is added to `covered`.
+    pub(super) fn show_value(
+        &self,
+        app: &SolveApp,
+        ui: &mut egui::Ui,
+        proj: &Proj,
+        d: &mut Dialog,
+        (pulled, released): (Pulled, bool),
+        at: Vec3,
+        covered: &mut Vec<egui::Rect>,
+    ) {
+        let line = self.hangs.map(|(_, line)| line).or_else(|| proj.to_screen(at).map(|at| (at, at)));
+        if let Some(line) = line {
+            field_takes_keyboard(ui.ctx(), d, box_ids(pulled.key).1, pulled.held, released);
+            let rect = value_box(app, ui, proj, d, pulled, line, covered);
+            covered.extend(rect);
+        }
+    }
 }
 
 /// Draw the handles of a hole at `centre` on a face that `out` (unit) points out of, take their
@@ -83,7 +156,7 @@ pub(in crate::canvas) fn show(
     let sight = proj.to_screen(centre).map_or(-back, |p| proj.ray(p).1);
     let sizes = sizes(app, d, centre, out, Seen { side: way, sight, up });
     let ctx = ui.ctx().clone();
-    let stands: Vec<_> = sizes.walls.iter().map(|size| stand(app, &ctx, proj, d, size)).collect();
+    let stands: Vec<_> = sizes.walls.iter().map(|size| stand(app, &ctx, proj, d, size, size.key == CB_DEPTH)).collect();
     let grip = sizes.sides.and_then(|sides| Grip::new(app, proj, sides));
     let depth = depth_line(app, proj, d, centre, out);
     // The handles that would be drawn, by their tips.
@@ -99,11 +172,7 @@ pub(in crate::canvas) fn show(
     if !drawn.no_depth {
         drawn.covered.extend(depth.map(|(tail, tip)| arrow_grab(tail, tip)));
     }
-    let id = Id::unique("sc_hole_size_pulled");
-    let before = ctx.data(|m| m.get_temp::<Pulled>(id)).filter(|p| p.opened == d.opened);
-    let mut pulled = before.map(|p| Pulled { held: false, ..p });
-    // Where the value box of the size pulled last hangs: its handle's tail and tip.
-    let mut hangs = None;
+    let mut pulls = Pulls::new(&ctx, d);
     for (size, stand) in sizes.walls.iter().zip(stands) {
         let line = stand.filter(|_| shown(size.key)).and_then(|(stand, _)| {
             let ink = if size.key == DIAMETER { first_inks() } else { second_inks() };
@@ -113,53 +182,33 @@ pub(in crate::canvas) fn show(
         if size.key == DIAMETER {
             drawn.bore_tip = line.map(|(_, tip)| tip);
         }
-        if pulling(&ctx, d, arrow_id(size.key)) {
-            pulled = Some(Pulled { opened: d.opened, key: size.key, held: true });
-        }
-        if pulled.is_some_and(|p| p.key == size.key) {
-            hangs = line.or_else(|| proj.to_screen(wall(size, size.mm)).map(|at| (at, at))).map(|line| (size.plain, line));
-        }
+        pulls.drew(&ctx, d, size.key, arrow_id(size.key), || hangs(proj, size, line));
     }
     if let Some(mut grip) = grip {
         if shown(CS_ANGLE) {
             keep_parameter(app, d, CS_ANGLE, ValueKind::Angle, |d| grip.turn(ui, painter, proj, d));
             drawn.covered.push(egui::Rect::from_center_size(grip.tip, egui::Vec2::splat(ARROW_TIP)));
         }
-        if pulling(&ctx, d, sides_id()) {
-            pulled = Some(Pulled { opened: d.opened, key: CS_ANGLE, held: true });
-        }
-        if pulled.is_some_and(|p| p.key == CS_ANGLE) {
-            hangs = Some((true, (grip.edge, grip.tip)));
-        }
+        pulls.drew(&ctx, d, CS_ANGLE, sides_id(), || Some((true, (grip.edge, grip.tip))));
     }
-    let released = before.is_some_and(|p| p.held) && !pulled.is_some_and(|p| p.held);
-    // A formula typed in the box stays there to be finished; one the field gets elsewhere, whose
-    // handle is gone, takes the box with it.
-    let typing = |key: &str| ctx.memory(|m| m.has_focus(box_ids(key).1) || m.had_focus_last_frame(box_ids(key).1));
-    let pulled = pulled.filter(|p| typing(p.key) || hangs.is_some_and(|(plain, _)| plain));
-    ctx.data_mut(|m| match pulled {
-        Some(p) => {
-            m.insert_temp(id, p);
-        }
-        None => m.remove::<Pulled>(id),
-    });
-    let Some(pulled) = pulled else { return drawn };
+    let Some((pulled, released)) = pulls.keep(&ctx) else { return drawn };
     if pulled.key == DIAMETER {
         (drawn.held, drawn.released) = (pulled.held, released);
         return drawn;
     }
-    let line = hangs.map(|(_, line)| line).or_else(|| proj.to_screen(centre).map(|at| (at, at)));
-    if let Some(line) = line {
-        field_takes_keyboard(&ctx, d, box_ids(pulled.key).1, pulled.held, released);
-        let rect = value_box(app, ui, proj, d, pulled, line, &drawn.covered);
-        drawn.covered.extend(rect);
-    }
+    pulls.show_value(app, ui, proj, d, (pulled, released), centre, &mut drawn.covered);
     drawn
+}
+
+/// Where the value box of `size` hangs: at its arrow's `line`, or at its wall while that is not
+/// drawn; and whether its field is a plain value.
+pub(super) fn hangs(proj: &Proj, size: &Size, line: Option<(Pos2, Pos2)>) -> Option<(bool, (Pos2, Pos2))> {
+    line.or_else(|| proj.to_screen(wall(size, size.mm)).map(|at| (at, at))).map(|line| (size.plain, line))
 }
 
 /// Draws the handle of the size `key` with `pull`, which may write a number to its field, of the
 /// kind `kind`. Over the name of a parameter that is the parameter's new value (`hole_params`).
-fn keep_parameter<R>(app: &SolveApp, d: &mut Dialog, key: &str, kind: ValueKind, pull: impl FnOnce(&mut Dialog) -> R) -> R {
+pub(super) fn keep_parameter<R>(app: &SolveApp, d: &mut Dialog, key: &str, kind: ValueKind, pull: impl FnOnce(&mut Dialog) -> R) -> R {
     let was = text(&d.kind, key).map(str::to_owned);
     let name = was.as_deref().and_then(|text| crate::hole_params::parameter(&app.session.doc, &d.kind, text, kind)).map(str::to_owned);
     let drawn = pull(d);
@@ -172,14 +221,14 @@ fn keep_parameter<R>(app: &SolveApp, d: &mut Dialog, key: &str, kind: ValueKind,
 }
 
 /// Where the arrow of `size` stands, and its tip: at its wall, past the marker that moves the hole
-/// where that is drawn over it, or from the face down to the floor it moves. `None` for a field
+/// where that is drawn over it, or, when it `runs`, from the face down to the floor it moves. `None` for a field
 /// that holds a formula, or an arrow that points at the viewer. While it is pulled it keeps the gap
 /// to its wall it had.
-fn stand(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, size: &Size) -> Option<(Stand, Pos2)> {
+pub(super) fn stand(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, size: &Size, runs: bool) -> Option<(Stand, Pos2)> {
     let l = size.mm.filter(|_| size.plain)?;
     let min = |clear: f32| px_length(proj, app.cam.half_height(), ARROW_STUB + clear);
     let held = crate::motion::primary_dragging(ctx, arrow_id(size.key));
-    if size.key == CB_DEPTH {
+    if runs {
         let (tail, tip) = arrow_ends(size.wall.base, size.wall.dir, l, min(0.0), false);
         let (tail, tip) = (proj.to_screen(tail)?, proj.to_screen(tip)?);
         return (held || (tip - tail).length() >= SHORTEST).then_some((Stand { wall: tail, clear: 0.0, runs: true }, tip));
@@ -243,26 +292,31 @@ fn field_id() -> Id {
     Id::unique("sc_hole_size_field")
 }
 
-/// The recess's size whose value has the keyboard: in its box here, or in its field in the window
-/// ([`note_field`]).
+/// The recess's size whose value has the keyboard.
 fn focused(ctx: &egui::Context) -> Option<&'static str> {
-    let id = ctx.memory(|m| m.focused())?;
-    let field = || ctx.data(|m| m.get_temp::<(Id, &'static str)>(field_id())).filter(|(field, _)| *field == id).map(|(_, key)| key);
-    RECESS.into_iter().find(|key| box_ids(key).1 == id).or_else(field)
+    focused_of(ctx, &RECESS)
 }
 
-/// Notes which of the Hole window's fields has the keyboard, once the window is drawn: the view
+/// The size of `keys` whose value has the keyboard: in its box here, or in its field in the window
+/// ([`note_field`]).
+pub(super) fn focused_of(ctx: &egui::Context, keys: &[&'static str]) -> Option<&'static str> {
+    let id = ctx.memory(|m| m.focused())?;
+    let field = || ctx.data(|m| m.get_temp::<(Id, &'static str)>(field_id())).filter(|(field, _)| *field == id).map(|(_, key)| key);
+    keys.iter().copied().find(|key| box_ids(key).1 == id).or_else(field).filter(|key| keys.contains(key))
+}
+
+/// Notes which of the Hole's or a plastic feature's fields has the keyboard, once the window is drawn: the view
 /// comes before it, so its handles ask in the next frame.
 pub(crate) fn note_field(ctx: &egui::Context, d: &Dialog) {
-    let Kind::Hole { kind, .. } = &d.kind else { return };
-    let Some((id, field)) = ctx.memory(|m| m.focused()).and_then(|id| Some((id, ctx.read_response(id)?.rect))) else { return };
-    let ours = match kind {
-        1 => [CB_DIAMETER, CB_DEPTH],
-        2 => [CS_DIAMETER, CS_ANGLE],
+    let ours: &[&'static str] = match &d.kind {
+        Kind::Hole { kind: 1, .. } => &[CB_DIAMETER, CB_DEPTH],
+        Kind::Hole { kind: 2, .. } => &[CS_DIAMETER, CS_ANGLE],
+        Kind::Plastic(pl) => pl.sizes(),
         _ => return,
     };
+    let Some((id, field)) = ctx.memory(|m| m.focused()).and_then(|id| Some((id, ctx.read_response(id)?.rect))) else { return };
     let at = |key: &&str| crate::scenario::rect_of(&format!("dialog:widget:{}", label(&d.kind, key))).is_some_and(|r| r.contains(field.center()));
-    let noted = ours.into_iter().find(at);
+    let noted = ours.iter().copied().find(at);
     let was = ctx.data_mut(|m| {
         let was = m.get_temp::<(Id, &'static str)>(field_id());
         match noted {

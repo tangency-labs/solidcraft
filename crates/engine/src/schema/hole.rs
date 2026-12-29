@@ -259,7 +259,7 @@ impl JsonSchema for HolePosition {
 }
 
 /// A place on the face, edge or vertex that `key` names, as [`named_pick`] reads it.
-fn named_schema(generator: &mut SchemaGenerator, key: &str) -> Schema {
+pub(super) fn named_schema(generator: &mut SchemaGenerator, key: &str) -> Schema {
     let point = generator.subschema_for::<Point3>();
     let name = json_schema!({"type": "string", "minLength": 1, "maxLength": 512});
     json_schema!({

@@ -33,6 +33,7 @@ mod emboss;
 pub(crate) mod frame_anchor;
 pub(crate) mod hole;
 mod look;
+pub(crate) mod plastic_sizes;
 pub(crate) mod primitive;
 mod rest;
 mod snap_fit;

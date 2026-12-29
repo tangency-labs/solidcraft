@@ -1,6 +1,7 @@
 //! A place on a named face, edge or vertex of a body where `solid.hole` takes a point (#41261):
-//! `{point, face, body}`, `{point, edge, body}` or `{point, vertex, body}`. The point was picked
-//! before a change of the design that the command runs after: one parameter can size the hole and
+//! `{point, face, body}`, `{point, edge, body}` or `{point, vertex, body}`. Boss, Lip, Rest and Snap
+//! Fit take the first of them for the face they stand on (#41267). The point was picked
+//! before a change of the design that the command runs after: one parameter can size the feature and
 //! the part under it. The name finds what was picked, and the place goes with it, before the
 //! command reads its picks: from there on it is a point like any other.
 
@@ -13,6 +14,16 @@ use crate::params::{bad, vec3};
 use crate::{Result, Session, frames};
 
 const HOLE: &str = "solid.hole";
+
+/// The commands that take a named place, each with the key of the face its feature starts at and
+/// what the feature is called in a message.
+const COMMANDS: [(&str, &str, &str); 5] = [
+    (HOLE, "position", "hole"),
+    ("plastic.boss", "position", "boss"),
+    ("plastic.lip", "face", "lip"),
+    ("plastic.rest", "position", "rest"),
+    ("plastic.snap_fit", "position", "snap fit"),
+];
 
 /// What a named place lies on, by its key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,26 +64,28 @@ pub(crate) fn named_pick(v: &Value) -> Option<std::result::Result<NamedPick<'_>,
 /// The keys of a hole's reference that hold its pick.
 const REFERENCES: [&str; 2] = ["edge", "circle"];
 
-/// The hole's parameters `given` hold a named place.
-fn any(given: &Value) -> bool {
+/// The parameters `given` of the command `cmd`, which starts at its `at`, hold a named place.
+fn any(cmd: &str, at: &str, given: &Value) -> bool {
     let place = |v: Option<&Value>| v.and_then(named).is_some();
     let references = given.get("references").and_then(Value::as_array).into_iter().flatten();
-    place(given.get("position")) || place(given.get("to")) || references.flat_map(|r| REFERENCES.map(|key| r.get(key))).any(place)
+    place(given.get(at)) || cmd == HOLE && (place(given.get("to")) || references.flat_map(|r| REFERENCES.map(|key| r.get(key))).any(place))
 }
 
-/// The parameters of a hole, a new or an edited one, with each named place the point it is at in
+/// The parameters of one of the [`COMMANDS`], for a new or an edited feature, with each named place the point it is at in
 /// the design as it is now. None when there is none.
 pub(crate) fn follow(s: &Session, id: &str, params: &Value) -> Result<Option<Value>> {
-    let edit = id == "timeline.redefine" && params.get("command").and_then(Value::as_str).is_some_and(|c| c.trim().eq_ignore_ascii_case(HOLE));
-    let given = if edit { params.get("params") } else { (id == HOLE).then_some(params) };
-    let Some(given) = given.filter(|given| any(given)) else { return Ok(None) };
+    let edit = id == "timeline.redefine";
+    let (id, given) =
+        if edit { (params.get("command").and_then(Value::as_str).unwrap_or_default().trim(), params.get("params")) } else { (id, Some(params)) };
+    let Some((cmd, at, what)) = COMMANDS.into_iter().find(|(cmd, ..)| id.eq_ignore_ascii_case(cmd)) else { return Ok(None) };
+    let Some(given) = given.filter(|given| any(cmd, at, given)) else { return Ok(None) };
     // An edit reads the model its feature is made on.
     let st = if edit { frames::edited_world(s, params)? } else { None };
     let st = match st {
         Some(st) => st,
         None => s.world_state()?,
     };
-    let mut hole = given.clone();
+    let mut placed = given.clone();
     let axis = given.get("direction").and_then(vec3);
     let set = |v: Option<&mut Value>, key: &str, find: &dyn Fn(&ModelBody, &NamedPick) -> std::result::Result<Vec3, String>| -> Result<()> {
         let Some(v) = v else { return Ok(()) };
@@ -81,13 +94,16 @@ pub(crate) fn follow(s: &Session, id: &str, params: &Value) -> Result<Option<Val
             let body = st.body(pick.body).ok_or_else(|| format!("there is no body `{}`", pick.body))?;
             find(body, &pick)
         });
-        let at = at.map_err(|why| bad(HOLE, format!("`{key}`: {why}")))?;
+        let at = at.map_err(|why| bad(cmd, format!("`{key}`: {why}")))?;
         *v = Value::from(vec![at.x, at.y, at.z]);
         Ok(())
     };
-    set(hole.get_mut("position"), "position", &|_, pick| start(&st, pick, axis))?;
-    set(hole.get_mut("to"), "to", &|body, pick| object(&st, body, pick))?;
-    for (i, reference) in hole.get_mut("references").and_then(Value::as_array_mut).into_iter().flatten().enumerate() {
+    set(placed.get_mut(at), at, &|_, pick| start(&st, pick, axis, what))?;
+    if cmd != HOLE {
+        return Ok(Some(edited(edit, params, placed)));
+    }
+    set(placed.get_mut("to"), "to", &|body, pick| object(&st, body, pick))?;
+    for (i, reference) in placed.get_mut("references").and_then(Value::as_array_mut).into_iter().flatten().enumerate() {
         for key in REFERENCES {
             set(reference.get_mut(key), &format!("references[{i}].{key}"), &|body, pick| match pick.on {
                 On::Edge => naming::locate_edge(body, pick.name, pick.point).map(|hit| hit.point),
@@ -95,14 +111,19 @@ pub(crate) fn follow(s: &Session, id: &str, params: &Value) -> Result<Option<Val
             })?;
         }
     }
+    Ok(Some(edited(edit, params, placed)))
+}
+
+/// The parameters `placed` as they were given: those of an `edit` stand in its own `params`.
+fn edited(edit: bool, params: &Value, placed: Value) -> Value {
     if !edit {
-        return Ok(Some(hole));
+        return placed;
     }
     let mut out = params.clone();
     if let Some(params) = out.get_mut("params") {
-        *params = hole;
+        *params = placed;
     }
-    Ok(Some(out))
+    out
 }
 
 /// The face `pick` names.
@@ -111,11 +132,11 @@ fn face(st: &ModelState, pick: &NamedPick) -> std::result::Result<naming::FaceHi
     naming::locate_level_face_on_body(st, Some(pick.body), pick.name, pick.point).ok_or_else(gone)
 }
 
-/// Where a hole picked on a face starts: straight across from its place to where the face is now,
-/// along the hole's `axis` when it has one, never sideways to the face's nearest point.
-fn start(st: &ModelState, pick: &NamedPick, axis: Option<Vec3>) -> std::result::Result<Vec3, String> {
+/// Where a feature (`what`) picked on a face starts: straight across from its place to where the face is now,
+/// along its `axis` when it has one, never sideways to the face's nearest point.
+fn start(st: &ModelState, pick: &NamedPick, axis: Option<Vec3>, what: &str) -> std::result::Result<Vec3, String> {
     if pick.on != On::Face {
-        return Err("the hole starts at a place on a face".into());
+        return Err(format!("the {what} starts at a place on a face"));
     }
     let hit = face(st, pick)?;
     if hit.exact_pick(st, pick.point) == Some(pick.point) {
@@ -127,7 +148,7 @@ fn start(st: &ModelState, pick: &NamedPick, axis: Option<Vec3>) -> std::result::
         body.face_normal_at(hit.face, nearest.to).ok()?
     };
     let met = axis.or_else(across).map_or(Ok(None), |axis| hit.along(st, pick.point, axis));
-    met.map_err(|e| e.to_string())?.ok_or_else(|| format!("the face `{}` is not under the hole's place now: pick the place again", pick.name))
+    met.map_err(|e| e.to_string())?.ok_or_else(|| format!("the face `{}` is not under the {what}'s place now: pick the place again", pick.name))
 }
 
 /// Where the hole is drilled to: the place on the face, edge or vertex as it is now.

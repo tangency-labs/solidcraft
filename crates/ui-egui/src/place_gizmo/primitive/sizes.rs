@@ -105,7 +105,7 @@ fn text<'a>(d: &'a Dialog, key: &str) -> Option<&'a str> {
     fields.iter().find(|f| f.0 == key).map(|f| f.1.as_str())
 }
 
-/// [`text`], or a hole's size, for a pull or the value box to write.
+/// [`text`], or a hole's or a plastic feature's size, for a pull or the value box to write.
 pub(crate) fn text_mut<'a>(d: &'a mut Dialog, key: &str) -> Option<&'a mut String> {
     if key == COIL_HEIGHT {
         return match d.extra.get_mut(key) {
@@ -115,7 +115,7 @@ pub(crate) fn text_mut<'a>(d: &'a mut Dialog, key: &str) -> Option<&'a mut Strin
     }
     match &mut d.kind {
         Kind::Primitive { fields, .. } => fields.iter_mut().find(|f| f.0 == key).map(|f| &mut f.1),
-        kind => crate::place_gizmo::hole::sizes::text_mut(kind, key),
+        kind => crate::hole_params::text_mut(kind, key),
     }
 }
 

@@ -1,8 +1,8 @@
-//! A pull in the open Hole window of a size that is a parameter's name changes the parameter
-//! (#41261). The field then holds both, `bore = 10 mm`, as a value typed into any field defines a
+//! A pull in the open Hole window, or in that of a plastic feature (#41267), of a size that is a
+//! parameter's name changes the parameter (#41261). The field then holds both, `bore = 10 mm`, as a value typed into any field defines a
 //! parameter: Esc, Undo and Cancel leave the design alone, and what is typed over it is the
-//! hole's own number again. OK and the preview change the parameter first and then make the hole
-//! with its name, as one step of Undo. The parameter can size the part as well: the hole's picks
+//! feature's own number again. OK and the preview change the parameter first and then make the feature
+//! with its name, as one step of Undo. The parameter can size the part as well: the feature's picks
 //! then go by the names of what they lie on. A formula is never replaced: it has no handle.
 
 use std::collections::BTreeSet;
@@ -14,11 +14,53 @@ use solidcraft_engine::doc::naming;
 use solidcraft_engine::{Sel, Session, Snapshot, StepId};
 
 use crate::dialogs::{Dialog, HoleOpts, Kind};
-use crate::place_gizmo::hole::sizes::{CS_ANGLE, KEYS, text, text_mut};
+use crate::place_gizmo::hole::sizes::{self as hole, CS_ANGLE, KEYS};
+
+/// What pulls in a plastic feature's window have changed.
+#[derive(Clone, Debug, Default)]
+pub struct ParamPulls {
+    /// The parameters whose value a pull has changed.
+    names: BTreeSet<String>,
+    /// The commands made from the window run after those parameters have changed: its picks go by
+    /// name, as the parameters can move what they lie on.
+    pub(crate) picks_by_name: bool,
+}
+
+/// The sizes of the window that are pulled in the model, by their keys.
+fn keys(k: &Kind) -> &'static [&'static str] {
+    if let Kind::Plastic(pl) = k { pl.sizes() } else { &KEYS }
+}
+
+/// The text of the size `key` of the open window.
+pub(crate) fn text<'a>(k: &'a Kind, key: &str) -> Option<&'a str> {
+    if let Kind::Plastic(pl) = k { pl.size(key) } else { hole::text(k, key) }
+}
+
+/// [`text`], for a pull or a value box to write.
+pub(crate) fn text_mut<'a>(k: &'a mut Kind, key: &str) -> Option<&'a mut String> {
+    if let Kind::Plastic(pl) = k { pl.size_mut(key) } else { hole::text_mut(k, key) }
+}
+
+/// The name of the size `key`, as the window has it.
+pub(crate) fn label(k: &Kind, key: &str) -> &'static str {
+    if let Kind::Plastic(_) = k { crate::dialogs_plastic::Pl::size_label(key) } else { hole::label(k, key) }
+}
 
 /// The names of the parameters pulls have changed in the window.
 fn pulled(k: &Kind) -> Option<&BTreeSet<String>> {
-    if let Kind::Hole { opts, .. } = k { Some(&opts.pulled) } else { None }
+    match k {
+        Kind::Hole { opts, .. } => Some(&opts.pulled),
+        Kind::Plastic(pl) => pl.pulls().map(|pulls| &pulls.names),
+        _ => None,
+    }
+}
+
+fn pulled_mut(k: &mut Kind) -> Option<&mut BTreeSet<String>> {
+    match k {
+        Kind::Hole { opts, .. } => Some(&mut opts.pulled),
+        Kind::Plastic(pl) => pl.pulls_mut().map(|pulls| &mut pulls.names),
+        _ => None,
+    }
 }
 
 /// The parameter a pull has given a value in the field `text`: its name and the value.
@@ -50,21 +92,21 @@ pub(crate) fn write(k: &mut Kind, key: &str, name: &str) {
     let Some(value) = text(k, key).map(str::to_owned) else { return };
     let now = format!("{name} = {value}");
     let same = |text: &str| definition(text).map_or_else(|| text.trim(), |(name, _)| name).trim_start_matches('#') == name;
-    let fields: Vec<&str> = KEYS.into_iter().filter(|other| *other == key || text(k, other).is_some_and(same)).collect();
+    let fields: Vec<&str> = keys(k).iter().copied().filter(|other| *other == key || text(k, other).is_some_and(same)).collect();
     for field in fields {
         if let Some(text) = text_mut(k, field) {
             text.clone_from(&now);
         }
     }
-    if let Kind::Hole { opts, .. } = k {
-        opts.pulled.insert(name.to_owned());
+    if let Some(pulled) = pulled_mut(k) {
+        pulled.insert(name.to_owned());
     }
 }
 
 /// The new values of the parameters the window's fields change, by name, each with its unit.
 fn changes(doc: &Document, k: &Kind) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
-    for key in KEYS {
+    for &key in keys(k) {
         let kind = if key == CS_ANGLE { ValueKind::Angle } else { ValueKind::Length };
         if let Some((name, value)) = text(k, key).and_then(|text| changed(k, text))
             && !found.iter().any(|(n, _)| n == name)
@@ -107,6 +149,13 @@ pub(crate) fn depth(doc: &Document, k: &Kind) -> Option<f64> {
     if opts.all { Some(0.0) } else { read(doc, values(doc, k).as_ref(), depth, ValueKind::Length) }
 }
 
+/// The length of a plastic feature's Height or Length arrow (mm), with the parameters as the pulls
+/// leave them. None for any other window.
+pub(crate) fn plastic_height(doc: &Document, k: &Kind) -> Option<f64> {
+    let Kind::Plastic(pl) = k else { return None };
+    read(doc, values(doc, k).as_ref(), pl.height()?, ValueKind::Length)
+}
+
 /// The commands that change the parameters, and the window as it is once they have: its fields
 /// name them again. None when no parameter is changed.
 pub(crate) fn split(doc: &Document, d: &Dialog) -> Option<(Vec<(String, Value)>, Dialog)> {
@@ -115,19 +164,30 @@ pub(crate) fn split(doc: &Document, d: &Dialog) -> Option<(Vec<(String, Value)>,
         return None;
     }
     let commands = changes.into_iter().map(|(name, value)| ("parameters.change".to_owned(), json!({"name": name, "expression": value}))).collect();
-    let mut hole = d.clone();
-    settle(&mut hole.kind);
-    if let Kind::Hole { opts, .. } = &mut hole.kind {
-        opts.picks_by_name = true;
+    let mut then = d.clone();
+    settle(&mut then.kind);
+    match &mut then.kind {
+        Kind::Hole { opts, .. } => opts.picks_by_name = true,
+        Kind::Plastic(pl) => {
+            if let Some(pulls) = pl.pulls_mut() {
+                pulls.picks_by_name = true;
+            }
+        }
+        _ => {}
     }
-    Some((commands, hole))
+    Some((commands, then))
 }
 
 /// The place `at` of the window's `pick` for the hole's command: with the name of the face, edge
 /// or vertex it lies on when the command runs after a parameter has changed, which can move it. A
 /// pick whose name does not lead back to it stays the place alone.
 pub(crate) fn picked(s: &Session, opts: &HoleOpts, pick: &Sel, at: Value) -> Value {
-    match name_of(s, pick).filter(|_| opts.picks_by_name) {
+    if opts.picks_by_name { by_name(s, pick, at) } else { at }
+}
+
+/// The place `at` of `pick` with the name of what it lies on, or alone, as [`picked`] says.
+pub(crate) fn by_name(s: &Session, pick: &Sel, at: Value) -> Value {
+    match name_of(s, pick) {
         Some((on, name, body)) => json!({"point": at, on: name, "body": body}),
         None => at,
     }
@@ -179,20 +239,20 @@ fn name_of(s: &Session, pick: &Sel) -> Option<(&'static str, String, String)> {
 
 /// The parameters are changed: the fields name them again.
 pub(crate) fn settle(k: &mut Kind) {
-    for key in KEYS {
+    for &key in keys(k) {
         let name = text(k, key).and_then(|text| changed(k, text)).map(|(name, _)| name.to_owned());
         if let (Some(name), Some(text)) = (name, text_mut(k, key)) {
             *text = name;
         }
     }
-    if let Kind::Hole { opts, .. } = k {
-        opts.pulled.clear();
+    if let Some(pulled) = pulled_mut(k) {
+        pulled.clear();
     }
 }
 
 /// Whether the window's fields change a parameter.
 pub(crate) fn any(k: &Kind) -> bool {
-    KEYS.into_iter().any(|key| text(k, key).and_then(|text| changed(k, text)).is_some())
+    keys(k).iter().any(|key| text(k, key).and_then(|text| changed(k, text)).is_some())
 }
 
 /// Makes the steps of `undo` after the step `last` one step that takes back all of them: the

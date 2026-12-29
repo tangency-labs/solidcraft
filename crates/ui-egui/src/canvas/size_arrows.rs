@@ -10,7 +10,8 @@
 //! be pulled. An arrow whose tip would lie on another one starts further out on its own line, so
 //! each can be taken where many stand close together ([`stands`]).
 //!
-//! The Hole window's sizes are pulled with the same arrows ([`hole`]).
+//! The sizes of the Hole window ([`hole`]) and of the plastic features' ([`plastic`]) are pulled with
+//! the same arrows.
 
 use cad_values::Vec3;
 use egui::{Id, Pos2};
@@ -23,6 +24,7 @@ use crate::place_gizmo::primitive::sizes::{Size, sizes, text_mut};
 use crate::viewport::Proj;
 
 pub(crate) mod hole;
+pub(super) mod plastic;
 
 /// An arrow shorter than this on screen (logical points) points at the viewer, or nearly.
 const SHORTEST: f32 = 10.0;
@@ -76,6 +78,11 @@ const HANDLES: &[(&str, &str)] = &[
     ("cb_diameter", "size:cb_diameter"),
     ("cb_depth", "size:cb_depth"),
     ("cs_diameter", "size:cs_diameter"),
+    ("hole_diameter", "size:hole_diameter"),
+    ("hole_depth", "size:hole_depth"),
+    ("thickness", "size:thickness"),
+    ("catch_depth", "size:catch_depth"),
+    ("catch_length", "size:catch_length"),
 ];
 
 fn handle_name(key: &str) -> &'static str {
@@ -94,7 +101,7 @@ fn arrow_id(key: &str) -> Id {
 /// A click on an arrow is the view's (`view` is its response), which picks what lies under it: only
 /// a pull is the arrow's. egui gives no click to what is under a widget that takes drags.
 pub(crate) fn pass_click(app: &SolveApp, view: &mut egui::Response) {
-    if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Primitive { .. } | Kind::Hole { .. })) {
+    if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Primitive { .. } | Kind::Hole { .. } | Kind::Plastic(_))) {
         return;
     }
     let Some(id) = view.ctx.drag_stopped_id() else { return };

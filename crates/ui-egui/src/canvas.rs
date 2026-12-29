@@ -1772,6 +1772,14 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         focus |= sizes.held;
         (depth_shown, bore_tip) = (!sizes.no_depth, sizes.bore_tip);
     }
+    // The sizes of a boss, a lip, a rest or a snap fit (#41267), beside the arrow of its height.
+    let mut height_shown = true;
+    if let (Kind::Plastic(_), Some(n)) = (&d.kind, dir) {
+        let sizes = size_arrows::plastic::show(app, ui, painter, proj, d, (base, n), grid_ctx);
+        handles.extend(sizes.covered);
+        height_shown = !sizes.no_height;
+    }
+    let plastic_height = crate::hole_params::plastic_height(&app.session.doc, &d.kind);
     let hole_depth = crate::hole_params::depth(&app.session.doc, &d.kind).unwrap_or(0.0);
     if let (Kind::Hole { depth, opts, .. }, Some(n)) = (&mut d.kind, dir) {
         let before = depth.clone();
@@ -1946,7 +1954,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         (true, false) => "Distance 1",
         _ => label,
     };
-    let len = all_span.or_else(|| {
+    let len = all_span.or(plastic_height).or_else(|| {
         if to_span.is_some() && value.trim().is_empty() {
             Some(0.0)
         } else {
@@ -1965,7 +1973,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // to the command window (#25902). Other tools keep that step: their box was not reported wrong.
     let mut past_tip = None;
     let mut dot_drawn = false;
-    if let (Some(n), Some(l)) = (dir, len.filter(|_| kind == ValueKind::Length)) {
+    if let (Some(n), Some(l)) = (dir.filter(|_| height_shown), len.filter(|_| kind == ValueKind::Length)) {
         let n = n * sign;
         let baseline = to_span.map(f64::abs).unwrap_or(0.0);
         // Through All already supplies a reach per side; dragging switches to an entered distance.
@@ -3186,7 +3194,21 @@ fn drag_arrow_looked(
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
-    let line = ArrowLine { base, bs, n, l, signed, clear_px, keep_clear: false, look, max: None, head_on_value, give_way: None, base_dot: false, wall: None };
+    let line = ArrowLine {
+        base,
+        bs,
+        n,
+        l,
+        signed,
+        clear_px,
+        keep_clear: false,
+        look,
+        max: None,
+        head_on_value,
+        give_way: None,
+        base_dot: false,
+        wall: None,
+    };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
 }

@@ -3,6 +3,7 @@
 
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
+use crate::hole_params::ParamPulls;
 use crate::tool_form::Field;
 use cad_values::Vec3;
 use serde_json::{Map, Value, json};
@@ -31,6 +32,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             rib_thickness: String = "1 mm".into() => rib_size(rib_thickness, ribs, "1 mm"),
             rib_length: String = "3 mm".into() => rib_size(rib_length, ribs, "3 mm"),
             rib_offset: String = "1 mm".into() => rib_size(rib_offset, ribs, "1 mm"),
+            pulls: ParamPulls = ParamPulls::default() => ParamPulls::default(),
         } => json!({"diameter": diameter, "height": height});
         Lip("plastic.lip", "LIP", [("Rim face", FACES, false)],
             FeatureKind::Lip { groove, width, height, gap, outside, .. }) {
@@ -39,6 +41,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             height: String = "2 mm".into() => shown_expr(height, ValueKind::Length),
             gap: String = String::new() => shown_expr(&s(gap), ValueKind::Length),
             outside: bool = false => *outside,
+            pulls: ParamPulls = ParamPulls::default() => ParamPulls::default(),
         } => json!({"width": width, "height": height, "type": if *groove { "groove" } else { "lip" }, "side": if *outside { "outside" } else { "inside" }});
         Rest("plastic.rest", "REST", [("Position", PLANAR_FACES, false)],
             FeatureKind::Rest { width, length, height, draft, thickness, .. }) {
@@ -49,6 +52,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             height: String = "2 mm".into() => shown_expr(height, ValueKind::Length),
             draft: String = String::new() => shown_expr(&s(draft), ValueKind::Angle),
             thickness: String = String::new() => shown_expr(&s(thickness), ValueKind::Length),
+            pulls: ParamPulls = ParamPulls::default() => ParamPulls::default(),
         } => json!({"width": if *round { diameter } else { width }, "height": height});
         ; custom {
             SnapFit {
@@ -60,6 +64,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 catch_length: String,
                 base_height: String,
                 new_body: bool,
+                pulls: ParamPulls,
             },
             /// The rule manager: the rule shown (index into the rules, past the end for a new one).
             Rules {
@@ -98,6 +103,87 @@ impl Pl {
             _ => return None,
         })
     }
+
+    /// The text of the primary value ([`Pl::primary`]).
+    pub(crate) fn height(&self) -> Option<&str> {
+        match self {
+            Pl::Boss { height, .. } | Pl::Lip { height, .. } | Pl::Rest { height, .. } => Some(height),
+            Pl::SnapFit { length, .. } => Some(length),
+            Pl::Rules { .. } | Pl::Assign { .. } => None,
+        }
+    }
+
+    /// The sizes pulled in the model beside the primary one (`place_gizmo::plastic_sizes`): the
+    /// fields' keys, as the window has them now.
+    pub(crate) fn sizes(&self) -> &'static [&'static str] {
+        match self {
+            Pl::Boss { .. } => &["diameter", "hole_diameter", "hole_depth"],
+            Pl::Lip { .. } => &["width"],
+            Pl::Rest { round: true, .. } => &["diameter"],
+            Pl::Rest { .. } => &["width", "length"],
+            Pl::SnapFit { .. } => &["thickness", "catch_depth", "width", "catch_length"],
+            Pl::Rules { .. } | Pl::Assign { .. } => &[],
+        }
+    }
+
+    /// The text of the size `key` ([`Pl::sizes`]).
+    pub(crate) fn size(&self, key: &str) -> Option<&str> {
+        Some(match (self, key) {
+            (Pl::Boss { diameter, .. } | Pl::Rest { diameter, .. }, "diameter") => diameter,
+            (Pl::Boss { hole_diameter, .. }, "hole_diameter") => hole_diameter,
+            (Pl::Boss { hole_depth, .. }, "hole_depth") => hole_depth,
+            (Pl::Lip { width, .. } | Pl::Rest { width, .. } | Pl::SnapFit { width, .. }, "width") => width,
+            (Pl::Rest { length, .. }, "length") => length,
+            (Pl::SnapFit { thickness, .. }, "thickness") => thickness,
+            (Pl::SnapFit { catch_depth, .. }, "catch_depth") => catch_depth,
+            (Pl::SnapFit { catch_length, .. }, "catch_length") => catch_length,
+            _ => return None,
+        })
+    }
+
+    /// [`Pl::size`], for a pull or a value box to write.
+    pub(crate) fn size_mut(&mut self, key: &str) -> Option<&mut String> {
+        Some(match (self, key) {
+            (Pl::Boss { diameter, .. } | Pl::Rest { diameter, .. }, "diameter") => diameter,
+            (Pl::Boss { hole_diameter, .. }, "hole_diameter") => hole_diameter,
+            (Pl::Boss { hole_depth, .. }, "hole_depth") => hole_depth,
+            (Pl::Lip { width, .. } | Pl::Rest { width, .. } | Pl::SnapFit { width, .. }, "width") => width,
+            (Pl::Rest { length, .. }, "length") => length,
+            (Pl::SnapFit { thickness, .. }, "thickness") => thickness,
+            (Pl::SnapFit { catch_depth, .. }, "catch_depth") => catch_depth,
+            (Pl::SnapFit { catch_length, .. }, "catch_length") => catch_length,
+            _ => return None,
+        })
+    }
+
+    /// The name of the size `key`, as its row has it.
+    pub(crate) fn size_label(key: &str) -> &'static str {
+        match key {
+            "hole_diameter" => "Hole Diameter",
+            "hole_depth" => "Hole Depth",
+            "width" => "Width",
+            "length" => "Length",
+            "thickness" => "Thickness",
+            "catch_depth" => "Catch Depth",
+            "catch_length" => "Catch Length",
+            _ => "Diameter",
+        }
+    }
+
+    /// The parameters that pulls in the model have changed.
+    pub(crate) fn pulls(&self) -> Option<&ParamPulls> {
+        match self {
+            Pl::Boss { pulls, .. } | Pl::Lip { pulls, .. } | Pl::Rest { pulls, .. } | Pl::SnapFit { pulls, .. } => Some(pulls),
+            Pl::Rules { .. } | Pl::Assign { .. } => None,
+        }
+    }
+
+    pub(crate) fn pulls_mut(&mut self) -> Option<&mut ParamPulls> {
+        match self {
+            Pl::Boss { pulls, .. } | Pl::Lip { pulls, .. } | Pl::Rest { pulls, .. } | Pl::SnapFit { pulls, .. } => Some(pulls),
+            Pl::Rules { .. } | Pl::Assign { .. } => None,
+        }
+    }
 }
 
 fn snap_fit(app: &SolveApp) -> Pl {
@@ -110,6 +196,7 @@ fn snap_fit(app: &SolveApp) -> Pl {
         catch_length: crate::dialogs::length_default(&app.session, "2"),
         base_height: String::new(),
         new_body: false,
+        pulls: ParamPulls::default(),
     }
 }
 
@@ -162,7 +249,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
     let unit = crate::length_input::unit(&app.session.doc);
     let inherited = |unit: &str, fallback: &str| format!("{unit}, {}", solidcraft_ui_text::tr_label(fallback));
     match k {
-        Pl::Boss { diameter, height, hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset } => {
+        Pl::Boss { diameter, height, hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset, .. } => {
             let hole_hint = inherited(unit, "no hole");
             let depth_hint = inherited(unit, "to the face");
             let draft_hint = inherited("deg", "from the rule");
@@ -198,7 +285,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
                 ],
             );
         }
-        Pl::Lip { groove, width, height, gap, outside } => {
+        Pl::Lip { groove, width, height, gap, outside, .. } => {
             let mut kind = usize::from(*groove);
             let mut side = usize::from(*outside);
             enter |= render(
@@ -216,7 +303,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
                 enter |= render(host, [Field::expr("gap", "Clearance", gap, &inherited(unit, "from the rule"))]);
             }
         }
-        Pl::SnapFit { hook, length, thickness, width, catch_depth, catch_length, base_height, new_body } => {
+        Pl::SnapFit { hook, length, thickness, width, catch_depth, catch_length, base_height, new_body, .. } => {
             let dirs = face_normal(app, inputs).map(hook_dirs).unwrap_or_default();
             let names: Vec<_> = dirs.iter().map(|(name, _)| name.as_str()).collect();
             let mut fields = Vec::new();
@@ -237,7 +324,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
             enter |= render(host, fields);
             *new_body = op == 1;
         }
-        Pl::Rest { round, diameter, width, length, height, draft, thickness } => {
+        Pl::Rest { round, diameter, width, length, height, draft, thickness, .. } => {
             let mut shape = usize::from(!*round);
             enter |= render(host, [Field::choice("pl_rest", "Shape", &mut shape, &["Round", "Rectangular"])]);
             *round = shape == 0;
@@ -340,15 +427,21 @@ fn label_of(key: &str) -> String {
         .join(" ")
 }
 
+/// The place `at` of the feature's `pick`, by the name of its face where a parameter changed first
+/// can move that.
+fn place(app: &SolveApp, k: &Pl, pick: &Sel, at: Vec3) -> Value {
+    if k.pulls().is_some_and(|pulls| pulls.picks_by_name) { crate::hole_params::by_name(&app.session, pick, pt(at)) } else { pt(at) }
+}
+
 /// The commands the dialog's OK runs (`extra`: parameters kept from the feature being edited).
 pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let face = inputs
         .first()
         .and_then(|i| i.items.first())
-        .and_then(|x| if let Sel::Face { body, point, .. } = x { Some((body.clone(), *point)) } else { None });
+        .and_then(|x| if let Sel::Face { body, point, .. } = x { Some((body.clone(), place(app, k, x, *point))) } else { None });
     let placed = |what: &str| -> Result<Value, String> {
         let (body, at) = face.clone().ok_or_else(|| format!("select {what} first"))?;
-        Ok(json!({"position": pt(at), "body": body}))
+        Ok(json!({"position": at, "body": body}))
     };
     let (cmd, mut p): (&str, Value) = match k {
         Pl::Boss { hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset, .. } => {
@@ -361,13 +454,13 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
         }
         Pl::Lip { groove, gap, .. } => {
             let (body, at) = face.clone().ok_or("select the rim face first")?;
-            let mut p = json!({"face": pt(at), "body": body});
+            let mut p = json!({"face": at, "body": body});
             if *groove {
                 put(&mut p, &[("gap", gap)]);
             }
             ("plastic.lip", p)
         }
-        Pl::SnapFit { hook, length, thickness, width, catch_depth, catch_length, base_height, new_body } => {
+        Pl::SnapFit { hook, length, thickness, width, catch_depth, catch_length, base_height, new_body, .. } => {
             let mut p = placed("a point on a face")?;
             let n = extra
                 .get("direction")
@@ -492,6 +585,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                 catch_length: shown_expr(catch_length, ValueKind::Length),
                 base_height: base_height.as_deref().map(|v| shown_expr(v, ValueKind::Length)).unwrap_or_default(),
                 new_body: *new_body,
+                pulls: ParamPulls::default(),
             };
             (f, "plastic.snap_fit", position.0)
         }

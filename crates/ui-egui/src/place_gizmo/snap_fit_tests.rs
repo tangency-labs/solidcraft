@@ -11,6 +11,7 @@ use solidcraft_engine::geom::prelude::*;
 use crate::dialogs::Kind;
 use crate::dialogs_plastic::{Pl, hook_dirs};
 use crate::scenario::Harness;
+use crate::test_support::sizes::{self, edit, expect_volume, ok};
 
 /// An 80 × 50 × 10 plate seen from the top,.
 fn plate() -> Harness {
@@ -99,4 +100,127 @@ fn grip_shows_a_catch_the_combo_does_not_list_on_edit_feature() {
     let (dx, dy) = (grip[0] - ball[0], grip[1] - ball[1]);
     assert!(dx.det_hypot(dy) > 20.0, "the grip stands off the marker: {grip:?} {ball:?}");
     assert!((dx.abs() - dy.abs()).abs() < 0.05 * dx.det_hypot(dy), "the grip points the diagonal catch: {dx} {dy}");
+}
+
+/// The middle of [`plate`]'s top.
+const MIDDLE: Vec3 = Vec3::new(40.0, 25.0, 10.0);
+
+const PLATE: f64 = 80.0 * 50.0 * 10.0;
+
+/// The sizes beside the Length, in the order the tests write them.
+const SIZES: [&str; 4] = ["thickness", "width", "catch_depth", "catch_length"];
+
+/// The Snap Fit window on the middle of the plate, near enough for all its arrows: an arm 12 long,
+/// 2 thick and 6 wide with a catch 1 deep and 3 long.
+fn standing() -> Harness {
+    let mut h = plate();
+    h.app.preferences.placement_handles = false;
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "plastic.snap_fit"})).unwrap();
+    h.step(&json!({"click": {"world": [40, 25, 10]}})).unwrap();
+    h.settle();
+    assert!(position(&h).dist(MIDDLE) < 0.3, "in the middle of the plate: {:?}", position(&h));
+    let Some(Kind::Plastic(Pl::SnapFit { length, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a Snap Fit window") };
+    *length = "12 mm".into();
+    for (key, text) in SIZES.into_iter().zip(["2 mm", "6 mm", "1 mm", "3 mm"]) {
+        sizes::set(&mut h, key, text);
+    }
+    near(&mut h);
+    h
+}
+
+fn near(h: &mut Harness) {
+    h.call("ui.camera", json!({"target": [40, 25, 17], "distance": 45}));
+    h.settle();
+}
+
+fn texts(h: &Harness) -> [String; 4] {
+    SIZES.map(|key| sizes::text(h, key))
+}
+
+/// The way the open window's catch points.
+fn catch(h: &Harness) -> Vec3 {
+    super::catch(h.app.dialog.as_ref().expect("a Snap Fit window"), Vec3::Z).expect("a catch")
+}
+
+/// The arm and its catch, a wedge.
+fn arm(thickness: f64, width: f64, depth: f64, long: f64) -> f64 {
+    PLATE + width * (12.0 * thickness + 0.5 * depth * long)
+}
+
+/// The back and the side of the arm, and the point and the underside of its catch, are pulled each
+/// alone (#41267), in a new snap fit and in Edit Feature, whichever way the catch points.
+#[test]
+fn pulling_an_arrow_of_a_snap_fit_changes_its_size_alone() {
+    let was = ["2 mm", "6 mm", "1 mm", "3 mm"];
+    let mut new = standing();
+    let mut old = standing();
+    ok(&mut old);
+    expect_volume(&mut old, arm(2.0, 6.0, 1.0, 3.0));
+    edit(&mut old);
+    near(&mut old);
+    for h in [&mut new, &mut old] {
+        assert_eq!(sizes::shown(h), ["catch_depth", "catch_length", "thickness", "width"]);
+        for turn in 0..4 {
+            let Some(Kind::Plastic(Pl::SnapFit { hook, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a Snap Fit window") };
+            *hook = turn;
+            h.settle();
+            let to = catch(h);
+            assert!(to.dist(hook_dirs(Vec3::Z)[turn].1) < 1e-9);
+            // Towards the catch it is the depth that grows, away from it the thickness.
+            for (key, by, now) in [("catch_depth", to * 0.5, "1.5 mm"), ("thickness", to * -1.0, "3 mm")] {
+                if !sizes::shown(h).contains(&key.to_string()) {
+                    continue; // It points at the viewer.
+                }
+                let at = SIZES.iter().position(|x| *x == key).unwrap();
+                sizes::pull_and_escape(h, key, MIDDLE, by);
+                sizes::pull(h, key, MIDDLE, by);
+                let mut want = was;
+                want[at] = now;
+                assert_eq!(texts(h), want, "{key} with the catch {to:?}");
+                sizes::set(h, key, was[at]);
+            }
+        }
+    }
+
+    let mut h = standing();
+    let (to, across) = (catch(&h), Vec3::Z.cross(catch(&h)));
+    sizes::pull(&mut h, "catch_depth", MIDDLE, to * 0.5);
+    ok(&mut h);
+    expect_volume(&mut h, arm(2.0, 6.0, 1.5, 3.0));
+    edit(&mut h);
+    near(&mut h);
+    // The width is centred, and the catch grows down the arm.
+    sizes::pull_and_escape(&mut h, "width", MIDDLE, across);
+    sizes::pull(&mut h, "width", MIDDLE, across);
+    sizes::pull_and_escape(&mut h, "catch_length", MIDDLE, Vec3::Z * -1.0);
+    sizes::pull(&mut h, "catch_length", MIDDLE, Vec3::Z * -1.0);
+    sizes::pull(&mut h, "thickness", MIDDLE, to * -1.0);
+    assert_eq!(texts(&h), ["3 mm", "8 mm", "1.5 mm", "4 mm"]);
+    ok(&mut h);
+    expect_volume(&mut h, arm(3.0, 8.0, 1.5, 4.0));
+    h.app.run("edit.undo", json!({})).unwrap();
+    expect_volume(&mut h, arm(2.0, 6.0, 1.5, 3.0));
+    h.app.run("edit.undo", json!({})).unwrap();
+    expect_volume(&mut h, PLATE);
+}
+
+/// Seen near, every arrow of a snap fit is in reach in a large and in a small window. From so far
+/// that two would meet, Width and Catch Length are gone, and back once the view is near again.
+#[test]
+fn the_width_and_the_catch_length_of_a_snap_fit_give_way_from_afar() {
+    let mut h = standing();
+    let (to, across) = (catch(&h), Vec3::Z.cross(catch(&h)));
+    sizes::expect_in_reach(&mut h, &SIZES, |h| {
+        for (key, by) in SIZES.into_iter().zip([to * -1.0, across, to * 0.5, Vec3::Z * -1.0]) {
+            sizes::pull_and_escape(h, key, MIDDLE, by);
+        }
+    });
+    h.call("ui.camera", json!({"target": [40, 25, 17], "distance": 160}));
+    h.settle();
+    let far = sizes::shown(&mut h);
+    assert!(!far.contains(&"width".into()) && !far.contains(&"catch_length".into()), "{far:?}");
+    near(&mut h);
+    assert_eq!(sizes::shown(&mut h).len(), 4);
 }

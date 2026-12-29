@@ -23,8 +23,8 @@ The raised lip is highlighted in orange. It stands 2 mm above the 1 mm wide ledg
 | --- | --- |
 | Type | **Lip** adds a ridge to this part. **Groove** cuts a channel into it. |
 | Rim Edge | **Inside** follows the edge next to the opening. **Outside** follows the outside perimeter. |
-| Width | Sets how far the band extends across the rim from the chosen edge. |
-| Height | Sets how far the lip rises above the rim, or how deep the groove is cut. |
+| Width | Sets how far the band extends across the rim from the chosen edge. Type it, or pull the arrow across the rim in the model. |
+| Height | Sets how far the lip rises above the rim, or how deep the groove is cut. Type it, or pull the arrow out of the rim. |
 | Clearance | For **Groove**, adds room to the width and depth for the mating lip. Leave it blank to use the rule assigned to the body. If the body has no rule, SolidCraft uses the active rule. With neither rule, clearance is zero. |
 
 #### If the face is refused
