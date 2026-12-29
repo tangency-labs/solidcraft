@@ -3057,17 +3057,26 @@ fn rib_over_a_hole_adds(c: f64, r: f64, t: f64, round: bool) -> f64 {
     t * c * c / 2.0 + 2.0 * r * over_thickness
 }
 
-/// The step between the run into the wall above the hole and the run down the hole stands off the
-/// hole's edge by 0.003 t, along a run up to 2 √2 r long: at most that much is missing.
+/// Where the rib is refused with the step between the run into the wall above the hole and the run
+/// down the hole at the hole's edge, that step stands off the edge by 0.003 t, along a run up to
+/// 2 √2 r long: at most that much is missing.
 fn rib_over_a_hole_fits(got: f64, want: f64, r: f64, t: f64) -> bool {
     got < want + 1e-2 && got > want - 0.003 * t * t * 8.0_f64.sqrt() * r - 1e-2
 }
 
 /// #43908: a rib whose upper end meets the wall over a hole was refused, two of its edges lying on
-/// each other, since its step from one run to the other stood a hair beside the hole's edge.
+/// each other, since its step from one run to the other stood a hair beside the hole's edge. The
+/// ribs that built with the step there (`exact`) keep it, and their whole volume.
 #[test]
 fn a_rib_ending_over_a_hole_in_the_wall_builds() {
-    for (c, z, r, t, round) in [(20., 8., 3., 3., true), (24., 9., 2., 2., true), (24., 10., 3., 2., true), (22., 9., 3., 2., false)] {
+    for (c, z, r, t, round, exact) in [
+        (20., 8., 3., 3., true, false),
+        (24., 9., 2., 2., true, false),
+        (24., 10., 3., 2., true, false),
+        (22., 9., 3., 3., true, true),
+        (22., 9., 3., 2., false, true),
+        (20., 8., 3., 3., false, true),
+    ] {
         let mut s = Session::default();
         let wall = 2.0 * r + 3.0;
         run(&mut s, "solid.box", json!({"corner":[-wall,-15,-4],"length":wall + 40.0,"width":30,"height":4,"body_name":"Bracket"}));
@@ -3086,7 +3095,32 @@ fn a_rib_ending_over_a_hole_in_the_wall_builds() {
         run(&mut s, "solid.rib", json!({"sketch":"S","curves":[line],"thickness":t,"extend":true}));
         let (added, want) = (volume(&mut s) - before, rib_over_a_hole_adds(c, r, t, round));
         assert!(rib_over_a_hole_fits(added, want, r, t), "c {c}, z {z}, r {r}, t {t}, round {round}: {added} versus {want}");
+        assert!(!exact || (added - want).abs() < 1e-2, "c {c}, z {z}, r {r}, t {t}, round {round}: {added} versus {want}");
         assert_eq!(s.model.state().bodies.len(), 1);
+    }
+}
+
+/// A rib at 45° over a shelf standing out of the wall keeps its whole volume (#43908): it has a
+/// step at the shelf's front edge, with no material behind it, and builds with the step there.
+/// The rib is `t` thick and runs from (0, c) on the wall down to (c, 0) on the floor, t c²/2 before
+/// the wall. The shelf, `d` deep and `s` thick with its underside at `u` ≥ d, keeps from it what lies
+/// behind the shelf along the rib's growth at 45°: over a depth x < d, from the line up to the
+/// front's lower edge, u - d + x, to the shelf's top, u + s. That is d s + d²/2 in all.
+#[test]
+fn a_rib_over_a_shelf_on_the_wall_keeps_its_whole_volume() {
+    for (c, u, s, d, t) in [(20., 8., 1., 6., 3.), (20., 9., 1., 7., 3.), (24., 8., 2., 5., 4.)] {
+        let mut session = Session::default();
+        run(&mut session, "solid.box", json!({"corner":[-9,-15,-4],"length":49,"width":30,"height":4,"body_name":"Bracket"}));
+        run(&mut session, "solid.box", json!({"corner":[-9,-15,-1],"length":9,"width":30,"height":c + 7.0,"operation":"join"}));
+        run(&mut session, "solid.box", json!({"corner":[-1,-15,u],"length":d + 1.0,"width":30,"height":s,"operation":"join"}));
+        let before = volume(&mut session);
+        run(&mut session, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"S"}));
+        let line = run(&mut session, "sketch.line", json!({"points":[[c - 1.0, 1], [2, c - 2.0]]}))["curves"][0].clone();
+        run(&mut session, "sketch.finish", json!({}));
+        run(&mut session, "solid.rib", json!({"sketch":"S","curves":[line],"thickness":t,"extend":true}));
+        let (added, want) = (volume(&mut session) - before, t * (c * c / 2.0 - d * s - d * d / 2.0));
+        assert!((added - want).abs() < 1e-2, "c {c}, u {u}, s {s}, d {d}, t {t}: {added} versus {want}");
+        assert_eq!(session.model.state().bodies.len(), 1);
     }
 }
 
