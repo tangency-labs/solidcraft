@@ -289,6 +289,9 @@ whether a suppressed feature would build before you switch it on in the design:
 ]}}
 ```
 
+A feature behind the history marker isn't built, so a variant can't switch it on: move the marker
+past it first.
+
 The parameters change first, so `suppress` wins over a configuration rule that switches the same
 feature.
 

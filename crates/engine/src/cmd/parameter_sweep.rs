@@ -213,6 +213,10 @@ fn apply_variant(trial: &mut Session, set: Option<&BTreeMap<String, VariantValue
     if let Some(set) = set {
         trial.execute("parameters.change", &json!({"changes": set}))?;
     }
+    // Behind the history marker nothing is built, so the variant couldn't say whether it works.
+    if let Some(f) = trial.doc.features.iter().skip(trial.doc.marker.unwrap_or(usize::MAX)).find(|f| switched.on.contains(&f.id)) {
+        return Err(bad(VARIANTS_CMD, format!("{} is behind the history marker, so it isn't built: move the marker past it first", f.name)));
+    }
     for (features, suppressed) in [(&switched.off, true), (&switched.on, false)] {
         if !features.is_empty() {
             trial.execute("timeline.suppress", &json!({"features": features, "suppressed": suppressed}))?;

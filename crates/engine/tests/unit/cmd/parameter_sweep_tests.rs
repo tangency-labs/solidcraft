@@ -227,6 +227,15 @@ fn variants_report_a_feature_that_fails_once_switched_on() {
     assert_eq!(r["results"][1]["ok"], true, "{r}");
     assert_eq!(r["results"][1]["metrics"]["bodies"], 2, "{r}");
     assert_eq!(s.doc.features.iter().filter(|f| f.suppressed).count(), 1);
+
+    // Behind the history marker it isn't built, so switching it on is an error; off is as it is.
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    let off: serde_json::Map<String, Value> = [(peg.to_string(), json!(true))].into_iter().collect();
+    let r =
+        run(&mut s, "inspect.parameter_variants", json!({"variants": [{"name": "Behind", "suppress": on}, {"name": "Stays off", "suppress": off}]}));
+    assert_eq!(r["results"][0]["ok"], false, "{r}");
+    assert!(r["results"][0]["error"].as_str().is_some_and(|e| e.contains("history marker")), "{r}");
+    assert_eq!(r["results"][1]["ok"], true, "{r}");
 }
 
 /// #27925: a configuration rule that a variant's parameter switches is applied, and what the
