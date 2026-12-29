@@ -158,6 +158,44 @@ pub(crate) fn curves_apart(a: &[(&Curve, [f64; 2], f64)], b: &[(&Curve, [f64; 2]
 /// Most pairs of curves [`curves_apart`] looks at.
 const MAX_APART_PAIRS: usize = 10_000;
 
+/// All meetings of two bounded curves, in their record parameters: isolated points and both
+/// ends of coincident ranges. Uses the kernel's global curve intersector, so two crossings
+/// within one projection bracket are both kept. A traced surface intersection has no raw
+/// curve constructor; it contributes through the reader's projected crossings instead.
+pub(crate) fn curve_meetings(a: &Curve, a_on: [f64; 2], b: &Curve, b_on: [f64; 2], tol: f64) -> Result<Vec<[f64; 2]>, Error> {
+    use solidcore::curve::curve::p8::CurveIntersectOptions;
+    use solidcore::curve::from_parameters::{from_parameters, record_parameter};
+    use solidcore::geom::solution_array::SolutionType;
+    use solidcore::surface::surface::p4::NoObject;
+    if matches!(a, Curve::SurfaceIntersection { .. }) || matches!(b, Curve::SurfaceIntersection { .. }) {
+        return Ok(Vec::new());
+    }
+    let mut kernel = solidcore::kernel::Kernel::default();
+    if let Some(token) = solidcore_ops::cancel::current() {
+        kernel.set_cancel_token(token);
+    }
+    let (a, b) = (c::curve(a).map_err(|e| e.to_string())?, c::curve(b).map_err(|e| e.to_string())?);
+    let (ca, cb) = (from_parameters(&kernel, &a, a_on).map_err(|e| e.to_string())?, from_parameters(&kernel, &b, b_on).map_err(|e| e.to_string())?);
+    let solutions = ca
+        .curve
+        .global_curve_intersect(&kernel, &ca.interval, &cb.curve, &cb.interval, tol, &CurveIntersectOptions::<NoObject>::default())
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for s in solutions.as_slice() {
+        if !matches!(s.solution_type, SolutionType::SingleValue | SolutionType::PolySingleValue | SolutionType::RangeOfValues) {
+            continue;
+        }
+        let ends = std::iter::once(&s.start).chain((s.solution_type == SolutionType::RangeOfValues).then_some(&s.end));
+        for end in ends {
+            let (ta, tb) = (end.param(0).map_err(|e| e.to_string())?, end.param(1).map_err(|e| e.to_string())?);
+            let (pa, pb) =
+                (ca.curve.evaluate_point(&kernel, ta).map_err(|e| e.to_string())?, cb.curve.evaluate_point(&kernel, tb).map_err(|e| e.to_string())?);
+            out.push([record_parameter(&a, a_on, ta, pa), record_parameter(&b, b_on, tb, pb)]);
+        }
+    }
+    Ok(out)
+}
+
 /// A record curve over an interval of its parameter, made the kernel's once to drop points onto
 /// ([`Self::nearest`]).
 pub(crate) struct CurveNearest {

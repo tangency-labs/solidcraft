@@ -3427,6 +3427,7 @@ mod native_cad_import;
 mod near_crossings_saved;
 mod needle_top_taper_saved;
 mod notch_rounds_ball_saved;
+mod notched_bar_import_saved;
 mod nudge_slivers;
 mod nut_chamfer_saved;
 mod offset_after_curvature_corner_saved;
