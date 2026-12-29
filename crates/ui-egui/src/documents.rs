@@ -220,7 +220,8 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
         }
         None => {
             app.ui.ribbon_context = None;
-            app.ui.tab = "MODEL".into();
+            // A design that comes back on a sheet is in its drawing, not in the model (#44004).
+            app.ui.tab = if crate::workspace::sheet_scope(app) { "DRAWING LAYOUT" } else { "MODEL" }.into();
         }
     }
     crate::workspace::sync_context(app);
@@ -10009,6 +10010,27 @@ mod tests {
         switch(&mut a, 1);
         assert_eq!(active_sheet(&a), Some(other));
         assert!((zoom_percent(&a, &ctx) - 50.0).abs() < 1.0, "at 50 %: {}", zoom_percent(&a, &ctx));
+    }
+
+    /// #44004: a design left on its sheet comes back in its drawing: the ribbon's tab is one of the
+    /// drawing's, also when no tab was kept for it. A design left in the model comes back there.
+    #[test]
+    fn a_design_left_on_its_sheet_comes_back_in_its_drawing() {
+        for keep in [false, true] {
+            let mut a = app();
+            a.preferences.keep_work_on_tab_switch = keep;
+            let [sheet, _] = two_sheet_drawing(&mut a);
+            crate::drawing_sheet_page::select_sheet(&mut a, sheet);
+            assert!(crate::drawing_workspace::active(&a), "on the sheet, keep = {keep}");
+            new_design(&mut a);
+            assert_eq!(a.ui.tab, "MODEL");
+            switch(&mut a, 0);
+            assert!(crate::workspace::sheet_scope(&a), "the sheet is back, keep = {keep}");
+            assert!(crate::drawing_workspace::active(&a), "in the drawing, not {}, keep = {keep}", a.ui.tab);
+            assert!(crate::workspace::visible_tabs(&a).contains(&a.ui.tab.as_str()));
+            switch(&mut a, 1);
+            assert_eq!(a.ui.tab, "MODEL", "the other design was in its model, keep = {keep}");
+        }
     }
 
     /// K10 (#3890): `ui.documents` says which drawing each tab has open, and the entries follow
