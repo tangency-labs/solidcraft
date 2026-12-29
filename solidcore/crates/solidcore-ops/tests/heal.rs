@@ -3528,7 +3528,7 @@ fn heal_curve_cusps_halves_the_edge_spans_until_a_smooth_trim_fits() {
         wavy += 1;
         let trim = flat(trim);
         for i in 0..=4000 {
-            let u = i as f64 / 4000.0;
+            let u = f64::from(i) / 4000.0;
             let [x, y, _] = at(trim_knots, &trim, u);
             let on_plane = [0, 1, 2].map(|c| origin[c] + x * u_axis[c] + y * v_axis[c]);
             let off = sub(on_plane, at(knots, points, u));
