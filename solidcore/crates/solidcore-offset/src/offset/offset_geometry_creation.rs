@@ -4100,9 +4100,13 @@ fn common_pieces(
 /// Not upstream (#34749): whether two rails of a cap run over one interval: their ends are the
 /// same to the rounding of parameters of their size ([`are_same`]). Upstream asks for `1e-12`
 /// whatever the size: the chamfer of a spline outline ran over 139 mm, its two rails' ends were cut
-/// `1.2e-12` apart, 40 units in the last place, and its shell was refused.
+/// `1.2e-12` apart, 40 units in the last place, and its shell was refused. Nor are they further apart
+/// than a millionth of the shorter one's length, which that rounding passes where a short interval starts
+/// far from zero (#39522 review).
 fn one_interval(a: &Extent1d, b: &Extent1d) -> bool {
-    are_same(a.min(), b.min()) && are_same(a.max(), b.max())
+    let most = 1e-6 * (a.max() - a.min()).min(b.max() - b.min());
+    let same = |x: f64, y: f64| are_same(x, y) && (x - y).abs() <= most;
+    same(a.min(), b.min()) && same(a.max(), b.max())
 }
 
 /// Removes the element at `index` when it exists; an out-of-range index leaves the list as is.
@@ -15701,6 +15705,11 @@ mod tests {
         assert!(!one_interval(&long, &ivl(0.0, long.max() - 1e-8)));
         assert!(!one_interval(&long, &ivl(1e-8, long.max())));
         assert!(!one_interval(&ivl(0.0, 1.0), &ivl(1e-9, 1.0 + 1e-9)));
+        // half a length apart, far from zero, where that is within the rounding (#39522 review)
+        let far = |by: f64| ivl(1e12 + by, 1e12 + 1.0 + by);
+        assert!(far(0.0).are_same(&far(0.5)));
+        assert!(!one_interval(&far(0.0), &far(0.5)));
+        assert!(one_interval(&far(0.0), &far(0.0)));
     }
 
     /// Two curves from `(0, 0, 0)` to `(10, 0, 0)` that bow to either side of the line between
