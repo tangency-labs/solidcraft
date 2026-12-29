@@ -139,6 +139,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
             "linked",
             "name",
             "place",
+            "position_locked",
             "reference_shown_percent",
             "rotation",
             "view",

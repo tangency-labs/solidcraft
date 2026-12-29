@@ -611,6 +611,40 @@ fn listed(reply: &Value) -> Vec<u64> {
     reply["views"].as_array().unwrap().iter().map(|v| ids::decode(v.as_str().unwrap()).unwrap()).collect()
 }
 
+#[test]
+fn a_locked_view_keeps_its_centre_on_direct_indirect_and_sheet_moves() {
+    let (mut s, [front, right, top]) = three_views();
+    let second = second_sheet(&mut s);
+    let steps = s.undo.len();
+    assert_eq!(inspect_view(&mut s, right)["position_locked"], false);
+    assert_eq!(edit_view(&mut s, right, json!({"position_locked": true}))["changed"], json!(["position_locked"]));
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(inspect_view(&mut s, right)["position_locked"], true);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect_view(&mut s, right)["position_locked"], false);
+    run(&mut s, "edit.redo", json!({}));
+    let before = s.drawing(DRAG).unwrap().to_json().unwrap();
+    let steps = s.undo.len();
+    for (cmd, params) in [
+        (DRAG, json!({"view": ids::encode(right), "to_mm": [311.0, 150.0]})),
+        (DRAG, json!({"view": ids::encode(front), "to_mm": [150.0, 180.0]})),
+        ("drawing.object.move", json!({"objects": [ids::encode(top), ids::encode(right)], "by_mm": [5.0, 4.0]})),
+        (MOVE, json!({"view": ids::encode(front), "sheet": ids::encode(second)})),
+    ] {
+        let error = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(error.contains("locked position"), "{error}");
+        assert_eq!(s.drawing(DRAG).unwrap().to_json().unwrap(), before);
+        assert_eq!(s.undo.len(), steps);
+    }
+    assert!(edit_refused(&mut s, right, json!({"place": {"aligned": 301.0}})).contains("locked position"));
+    // Moving the parent parallel to the free axis leaves the child's centre unchanged.
+    run(&mut s, DRAG, json!({"view": ids::encode(front), "to_mm": [160.0, 150.0]}));
+    edit_view(&mut s, right, json!({"name": "Side"}));
+    edit_view(&mut s, right, json!({"position_locked": false}));
+    run(&mut s, DRAG, json!({"view": ids::encode(right), "to_mm": [311.0, 150.0]}));
+    assert_eq!(saved(&s, right).place, ViewPlace::Aligned(311.0));
+}
+
 /// A move is one undo step: the view and the views lined up with it go to the sheet and keep their
 /// places beside it, and a view placed apart stays. Without a position it keeps its own; to its
 /// own sheet it changes nothing.
