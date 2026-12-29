@@ -1,0 +1,1 @@
+offset: the root search where two planes meet a curved face runs Newton again while that halves the residual, so a corner it stopped short of is proved and a moved part offsets as it does in place; a body that built before can differ in its last digits (#44095)

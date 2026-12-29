@@ -1397,6 +1397,7 @@ fn with_edge_walls(mut h: History, every_wall: bool) -> History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore_record::Seg2;
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
 
     /// [`require_volume`] refuses a body that encloses nothing (#38961), here a flat 10 × 10
@@ -1412,5 +1413,137 @@ mod tests {
         require_volume(&wall).unwrap();
         let volume = crate::measure(&wall).unwrap().volume;
         assert!((volume - 200.0).abs() < 1e-6, "{volume}");
+    }
+
+    /// The bore's profile: the cubic (r, z) through (2, −3) (2.3, −1) (2.1, 1) (2.5, 3), whose z
+    /// is −3 + 6t.
+    const BORE: [[f64; 2]; 4] = [[2.0, -3.0], [2.3, -1.0], [2.1, 1.0], [2.5, 3.0]];
+
+    /// A ring quarter: the bore closed out to r = 5 between z = ±3, turned a whole turn about z,
+    /// cut by the box [0.5, 6]² × [−4, 4]; built at the origin, then moved rigidly by `m` (rows:
+    /// x, y and z axes, then the origin). Its faces: the bore (a turned net), the cylinder
+    /// r = 5, the top z = 3, the bottom z = −3, and the planes x = 0.5 and y = 0.5.
+    fn ring_quarter(m: [[f64; 4]; 4]) -> Body {
+        let p = |[x, y]: [f64; 2]| Vec2::new(x, y);
+        let [p0, p1, p2, p3] = BORE.map(p);
+        let segs = vec![
+            Seg2::Cubic { p0, p1, p2, p3 },
+            Seg2::Line { a: p3, b: p([5.0, 3.0]) },
+            Seg2::Line { a: p([5.0, 3.0]), b: p([5.0, -3.0]) },
+            Seg2::Line { a: p([5.0, -3.0]), b: p0 },
+        ];
+        let side = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let ring =
+            crate::build::revolve_joining_arcs_and_curves(&side, &[region], p([0.0, 0.0]), p([0.0, 1.0]), std::f64::consts::TAU, &|_, _| false)
+                .unwrap()
+                .remove(0);
+        let cut = crate::box_solid(Vec3::new(0.5, 0.5, -4.0), Vec3::new(6.0, 6.0, 4.0)).unwrap();
+        let quarter = crate::boolean(&ring, &cut, crate::BoolOp::Intersect).unwrap().unwrap();
+        crate::ops::transform_matrix(&quarter, m).unwrap()
+    }
+
+    /// The bore's profile at `t`, moved `d` along its normal into the material (towards +r): the
+    /// point (r, z) and the profile's tangent (dr, dz) there.
+    fn bore_moved(t: f64, d: f64) -> ([f64; 2], [f64; 2]) {
+        let s = 1.0 - t;
+        let b = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+        let db = [-3.0 * s * s, 3.0 * s * s - 6.0 * s * t, 6.0 * s * t - 3.0 * t * t, 3.0 * t * t];
+        let sum = |w: [f64; 4], k: usize| w.iter().zip(BORE).map(|(w, p)| w * p[k]).sum::<f64>();
+        let ([r, z], [dr, dz]) = ([sum(b, 0), sum(b, 1)], [sum(db, 0), sum(db, 1)]);
+        let l = cad_geom::det::hypot(dr, dz);
+        ([r + d * dz / l, z - d * dr / l], [dr, dz])
+    }
+
+    /// The radius of the bore moved `d` (see [`bore_moved`]) at height `z`, by bisection on the
+    /// profile; above the moved profile's top end, on its tangent line there (where the line
+    /// past the bore's end lies once moved).
+    fn bore_radius(z: f64, d: f64) -> f64 {
+        let ([r1, z1], [dr1, dz1]) = bore_moved(1.0, d);
+        if z > z1 {
+            return r1 + (z - z1) * dr1 / dz1;
+        }
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if bore_moved(mid, d).0[1] < z { lo = mid } else { hi = mid }
+        }
+        bore_moved(0.5 * (lo + hi), d).0[0]
+    }
+
+    /// The ring quarter's volume with its top at z = `top` and its bore moved `d` into the
+    /// material: the integral over z in [−3, `top`] of the region x, y ≥ 0.5 between the bore's
+    /// radius and 5, whose area within radius r is
+    /// G(r) = r²/2 (acos(0.5/r) − asin(0.5/r)) − √(r² − 0.25)/2, by Simpson's rule on 2000 steps
+    /// below the moved profile's top end and 20 above it (the integrand is smooth on each: 2000
+    /// and 4000 steps agree within 1e-12). The moved profile reaches below z = −3.
+    fn ring_quarter_volume(top: f64, d: f64) -> f64 {
+        let g = |r: f64| r * r / 2.0 * (cad_geom::det::acos(0.5 / r) - cad_geom::det::asin(0.5 / r)) - (r * r - 0.25).sqrt() / 2.0;
+        let simpson = |a: f64, b: f64, n: u32| {
+            let h = (b - a) / f64::from(n);
+            let sum: f64 = (0..=n)
+                .map(|i| {
+                    let weight = if i == 0 || i == n {
+                        1.0
+                    } else if i % 2 == 1 {
+                        4.0
+                    } else {
+                        2.0
+                    };
+                    weight * (g(5.0) - g(bore_radius(a + f64::from(i) * h, d)))
+                })
+                .sum();
+            sum * h / 3.0
+        };
+        assert!(bore_moved(0.0, d).0[1] <= -3.0);
+        let end = bore_moved(1.0, d).0[1].min(top);
+        simpson(-3.0, end, 2000) + if top > end { simpson(end, top, 20) } else { 0.0 }
+    }
+
+    /// The rigid move by `by`, as rows.
+    fn moved(by: Vec3) -> [[f64; 4]; 4] {
+        [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [by.x, by.y, by.z, 1.0]]
+    }
+
+    /// The ring quarter's volume after `offset_faces` (Offset Face's call) moves the faces at
+    /// `at` (the quarter's own points, moved by `by`) by `distance`.
+    fn offset_quarter(by: Vec3, at: &[Vec3], distance: f64) -> f64 {
+        let quarter = ring_quarter(moved(by));
+        let at: Vec<Vec3> = at.iter().map(|&p| p + by).collect();
+        let built = crate::offset_faces(&quarter, &at, distance).unwrap();
+        assert!(built.is_manifold_solid().unwrap());
+        crate::measure(&built).unwrap().volume
+    }
+
+    /// The top of the ring quarter moved down 0.1 leaves the quarter up to z = 2.9. Its corners
+    /// with the bore and the plane y = 0.5 lie by the turn's seam. The root search for where the
+    /// two planes' line meets the bore started at a station of the knots by the seam, stopped on
+    /// a step longer than the last at a point that is no root, and the corner was refused as
+    /// unproved.
+    #[test]
+    fn a_ring_quarters_top_moved_down_builds_its_closed_form() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let volume = offset_quarter(Vec3::ZERO, &[Vec3::new(3.75 * h, 3.75 * h, 3.0)], -0.1);
+        let want = ring_quarter_volume(2.9, 0.0);
+        assert!((volume - want).abs() < 1e-7, "{volume} where the closed form is {want}");
+    }
+
+    /// The ring quarter's bore moved 0.1 into the material builds the same body moved 10 along x
+    /// and 10 along the diagonal: a rigid move keeps the result. Along the diagonal the root
+    /// search for the bore's corner with y = 0.5 and z = −3 started 15° from the root, on the
+    /// other side of the turn's seam than along x, stopped there, and the corner was refused.
+    /// The moved bore ends 0.02 below the top, and above that the kernel runs it on as its
+    /// profile's tangent line moved; the volume of that closed form is 76.1582420, and the body
+    /// built here is 3.2e-7 below it (where that comes from was not traced), so the bound is
+    /// 1e-6. The two placements agree far closer than that.
+    #[test]
+    fn a_ring_quarters_bore_moved_builds_the_same_body_wherever_the_part_lies() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let bore = [Vec3::new(2.2125 * h, 2.2125 * h, 0.0)];
+        let along_x = offset_quarter(Vec3::new(10.0, 0.0, 0.0), &bore, -0.1);
+        let diagonal = offset_quarter(Vec3::new(1.0, 1.0, 1.0) * (10.0 / 3f64.sqrt()), &bore, -0.1);
+        assert!((along_x - diagonal).abs() < 1e-9, "{along_x} along x, {diagonal} along the diagonal");
+        let want = ring_quarter_volume(3.0, 0.1);
+        assert!((along_x - want).abs() < 1e-6, "{along_x} where the closed form is {want}");
     }
 }
