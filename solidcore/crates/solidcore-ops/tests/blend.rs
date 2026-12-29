@@ -2378,7 +2378,8 @@ fn a_post_s_foot_blend_past_a_corner_leaves_a_slot_in_the_post_open() {
             Ok(_) => assert!(b.check(CheckLevel::All).unwrap().is_valid()),
             Err(_) => assert!(rel(volume(&b), before) < 1e-12),
         }
-        for x in [-9.9, -9.0, -7.0] {
+        // the first within the blend's band, past the post's wall
+        for x in [-10.1, -9.9, -9.0, -7.0] {
             assert_eq!(
                 b.classify_point([x, 0.0, 5.05]).unwrap(),
                 PointClass::Outside,

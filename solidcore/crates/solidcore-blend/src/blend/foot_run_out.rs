@@ -230,7 +230,8 @@ pub fn plan(
         return Ok(None);
     }
     let tolerance = (part * 1e-9).max(1e-9);
-    let zone = (part * 1e-7).max(1e-7);
+    // the foot's own size, not the part's: a longer plate makes no two circles one
+    let zone = (radius * 1e-7).max(1e-7);
     let mut asked = Vec::new();
     let mut others = Vec::new();
     for e in b.edge_list().to_vec() {
