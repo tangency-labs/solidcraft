@@ -69,6 +69,7 @@ pub mod fit;
 pub mod foot_blend;
 pub mod forms;
 pub mod fuzz;
+pub mod handover;
 pub mod hatch;
 pub mod heal_preference;
 pub mod held;
@@ -122,6 +123,7 @@ pub use error::KernelError;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{Exchange, RecordMarks, StepCrossing, StepRefused, ids_from_marks, set_step_crossing, step_crossing};
 pub use foot_blend::FootBlends;
+pub use handover::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason, neutral};
 pub use held::{Certainty, Rigor};
 pub use held::{
     ChainAngles, EdgeDatum, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel,
@@ -132,7 +134,7 @@ pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,
     ImportedBody, IssueKind, LeftOut, PartShape, StepImport, StepMetadata, StepNode,
 };
-pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
+pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords, StepReadMode};
 pub use kernel_case::KernelCase;
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};

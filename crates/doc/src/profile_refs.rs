@@ -2538,6 +2538,7 @@ mod tests {
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);
         let ss = SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "ordinary circle".into(),
             plane: Plane::XY,
@@ -2609,6 +2610,7 @@ mod tests {
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);
         let ss = SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "S".into(),
             plane: Plane::XY,
@@ -2709,6 +2711,7 @@ mod tests {
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);
         let ss = SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "S".into(),
             plane: Plane::XY,
@@ -2743,7 +2746,17 @@ mod tests {
         }
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);
-        SolvedSketch { feature: 1, name: "S".into(), plane: Plane::XY, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
+        SolvedSketch {
+            guessed_side_names: false,
+            feature: 1,
+            name: "S".into(),
+            plane: Plane::XY,
+            sketch,
+            report,
+            profiles,
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        }
     }
 
     /// [`solved_square`] with these circles (id, centre, radius).
@@ -2963,7 +2976,17 @@ mod tests {
             sketch.add_circle(Vec2::new(-1000. - 3. * (k % 100) as f64, 3. * (k / 100) as f64), 1., None, None).unwrap();
         }
         let profiles = find_profiles(&sketch);
-        SolvedSketch { feature: 1, name: "S".into(), plane: Plane::XY, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
+        SolvedSketch {
+            guessed_side_names: false,
+            feature: 1,
+            name: "S".into(),
+            plane: Plane::XY,
+            sketch,
+            report,
+            profiles,
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        }
     }
 
     /// A 100 x 30 plate with `count` notches 4 x 8 in its top edge, 9 apart: one drawn, the others
@@ -3198,6 +3221,7 @@ mod tests {
             let report = solve(&mut sketch);
             let profiles = find_profiles(&sketch);
             SolvedSketch {
+                guessed_side_names: false,
                 feature: 1,
                 name: "S".into(),
                 plane: Plane::XY,
@@ -3506,6 +3530,7 @@ mod tests {
         let report = solve(&mut sketch);
         let profiles = find_profiles(&sketch);
         let ss = SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "Sketch1".into(),
             plane: Plane::XY,
@@ -3547,6 +3572,7 @@ mod tests {
         let sp_report = solve(&mut sp);
         let sp_profiles = find_profiles(&sp);
         let sp_ss = SolvedSketch {
+            guessed_side_names: false,
             feature: 2,
             name: "SplineSketch".into(),
             plane: Plane::XY,
@@ -3587,6 +3613,7 @@ mod tests {
         let ell_report = solve(&mut ell);
         let ell_profiles = find_profiles(&ell);
         let ell_ss = SolvedSketch {
+            guessed_side_names: false,
             feature: 3,
             name: "EllipseSketch".into(),
             plane: Plane::XY,
@@ -3607,6 +3634,7 @@ mod tests {
         let ell_report2 = solve(&mut ell);
         let ell_profiles2 = find_profiles(&ell);
         let ell_ss2 = SolvedSketch {
+            guessed_side_names: false,
             feature: 3,
             name: "EllipseSketch".into(),
             plane: Plane::XY,
