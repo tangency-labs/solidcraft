@@ -448,15 +448,15 @@ pub fn export_icon_palette(palette: Option<Palette>) -> BTreeMap<String, Value> 
 }
 
 /// The settable colours: a key, and where it lives in [`Tokens`]. `one` keys take a colour,
-/// `many` keys a list of exactly as many colours as the token has; `icons.*` are the colours
+/// `many` and `matrices` keys a flat list of as many colours as the token has. `icons.*` are the colours
 /// viewport glyphs draw of their own. The destructuring below fails to build when a token is added
 /// without a key here, so every colour stays themeable.
 macro_rules! theme_keys {
-    (one: [$($one:ident),* $(,)?], many: [$($many:ident),* $(,)?],
+    (one: [$($one:ident),* $(,)?], many: [$($many:ident),* $(,)?], matrices: [$($matrix:ident),* $(,)?],
      icons: [$($ione:ident),* $(,)?] $(,)?) => {
         /// Every key a theme file may set, in the order an export writes them.
         pub fn keys() -> Vec<&'static str> {
-            let mut k = vec![$(stringify!($one),)* $(stringify!($many),)*];
+            let mut k = vec![$(stringify!($one),)* $(stringify!($many),)* $(stringify!($matrix),)*];
             k.extend([$(concat!("icons.", stringify!($ione)),)*]);
             k
         }
@@ -468,6 +468,7 @@ macro_rules! theme_keys {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             $(t.$one.hash(&mut h);)*
             $(t.$many.hash(&mut h);)*
+            $(t.$matrix.hash(&mut h);)*
             $(t.icons.$ione.hash(&mut h);)*
             h.finish()
         }
@@ -476,6 +477,7 @@ macro_rules! theme_keys {
             match key {
                 $(stringify!($one) => Some(std::slice::from_mut(&mut t.$one)),)*
                 $(stringify!($many) => Some(&mut t.$many[..]),)*
+                $(stringify!($matrix) => Some(t.$matrix.as_flattened_mut()),)*
                 $(concat!("icons.", stringify!($ione)) => Some(std::slice::from_mut(&mut t.icons.$ione)),)*
                 _ => None,
             }
@@ -486,7 +488,7 @@ macro_rules! theme_keys {
             // Not colours: the hover lift is a grey step, the analysis colours belong to shaders.
             // Not a theme's: the view's middle colour is only ever the user's own (#9230).
             let Tokens {
-                $($one: _,)* $($many: _,)*
+                $($one: _,)* $($many: _,)* $($matrix: _,)*
                 hover_face_lift: _, viewport_middle: _, analysis: _, kernel_kinds: _, icons: _, borders: _,
                 file_action_height: _, file_back_height: _, file_recovery_icon: _, file_grid_gap: _,
                 file_nav_width: _, file_nav_height: _, file_tile_height: _, file_tile_icon: _, file_recent_height: _,
@@ -526,9 +528,10 @@ theme_keys! {
         app_bar_separator, surface_accent, mesh_accent, form_accent, render_accent, on_accent, agent_ok, agent_busy, app_bar_hover_subtle,
         app_bar_hover_button, app_bar_hover_strong, app_bar_tab_active,
         form_ink, form_dim, form_primary, form_primary_fill, form_error, form_error_fill, form_success, form_success_fill, dialog_body, dialog_footer, dialog_rule, control_fill, control_border, dialog_label, selected_ink, selected_bg,
-        card_fill,
+        card_fill, handle_outline,
     ],
-    many: [continuity, logo, library_highlights, section_hatch, paper_lines, paper_dark_lines],
+    many: [continuity, logo, library_highlights, section_hatch, paper_lines, paper_dark_lines, handle_neutral, handle_patch],
+    matrices: [handle_axes],
     icons: [highlight, agent, marker_halo],
 }
 
