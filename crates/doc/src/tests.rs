@@ -7312,6 +7312,34 @@ fn thread_target_body_identities_follow_face_slots_and_reference_remapping() {
     assert_eq!(reopened, kind);
 }
 
+/// The base and target faces of a Morph are face picks on their own bodies (#38548), after the faces it
+/// morphs, whichever of them are picked.
+#[test]
+fn a_morphs_reference_faces_are_picks_on_their_own_bodies() {
+    let (face, base, control) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0), Vec3::new(7.0, 8.0, 9.0));
+    for (picks, points, bodies) in [
+        (
+            serde_json::json!({"faces": [[1, 2, 3]], "base_face": [4, 5, 6], "control_face": [7, 8, 9]}),
+            vec![face, base, control],
+            [None, Some("Base"), Some("Control")],
+        ),
+        (serde_json::json!({"base_face": [4, 5, 6], "control_face": [7, 8, 9]}), vec![base, control], [Some("Base"), Some("Control"), None]),
+        (serde_json::json!({"faces": [[1, 2, 3]], "control_face": [7, 8, 9]}), vec![face, control], [None, Some("Control"), None]),
+        (serde_json::json!({"base_face": [4, 5, 6]}), vec![base], [Some("Base"), None, None]),
+        (serde_json::json!({}), Vec::new(), [None, None, None]),
+    ] {
+        let mut kind = serde_json::json!({"type": "surface_morph", "body": "B", "base": "Base", "control": "Control"});
+        (kind["scale"], kind["tolerance"]) = ("1".into(), "0.01 mm".into());
+        for (key, value) in picks.as_object().unwrap() {
+            kind[key.as_str()] = value.clone();
+        }
+        let mut kind: FeatureKind = serde_json::from_value(kind).unwrap();
+        assert_eq!(kind.face_points(), points, "{kind:?}");
+        assert_eq!(kind.face_points_mut().into_iter().map(|p| *p).collect::<Vec<_>>(), points, "{kind:?}");
+        assert_eq!([0, 1, 2].map(|slot| kind.face_slot_body(slot)), bodies, "{kind:?}");
+    }
+}
+
 /// The tool face of Surface Trim, Split Face and Surface Extend is a face pick on the tool (#38548):
 /// it is moved with the other picks, after the faces a Split Face divides, and names its own body.
 #[test]
