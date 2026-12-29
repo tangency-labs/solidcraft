@@ -1069,7 +1069,7 @@ fn sheet_tool(app: &SolveApp, on_sheet: bool, key: &str) -> Option<&'static str>
 }
 
 /// Whether a drawing's sheet has something to do for `key`, and `id`, the command it runs.
-fn on_sheet(app: &SolveApp, id: &str, key: &str) -> bool {
+pub(crate) fn on_sheet(app: &SolveApp, id: &str, key: &str) -> bool {
     sheet_tool(app, true, key).is_some() || matches!(id, "select.all" | "edit.undo" | "edit.redo") || crate::drawing_workspace::runs_on_sheet(id)
 }
 
@@ -1077,13 +1077,12 @@ fn on_sheet(app: &SolveApp, id: &str, key: &str) -> bool {
 /// drawing's sheet (`sheet`), where only what the sheet has runs. A key that starts a tool of the
 /// sheet by itself does so at once.
 fn begins_two_keys(app: &SolveApp, shown: bool, sheet: bool, key: &str) -> bool {
-    (shown || sheet)
-        && sheet_tool(app, sheet, key).is_none()
-        && crate::keymap::begun_by(app, key).into_iter().any(|(id, both)| shown || on_sheet(app, id, &both))
+    (shown || sheet) && sheet_tool(app, sheet, key).is_none() && !crate::keymap::begun_by(app, key).is_empty()
 }
 
-/// Runs the two-key shortcut `both`. False where it is no command's.
-fn run_two_keys(app: &mut SolveApp, shown: bool, sheet: bool, both: &str) -> bool {
+/// Runs the two-key shortcut `both`. False where it is no command's, or only a model command's
+/// while a drawing's sheet has the keys.
+pub(crate) fn run_two_keys(app: &mut SolveApp, shown: bool, sheet: bool, both: &str) -> bool {
     if !(shown || sheet) || crate::keymap::commands_for(app, both).is_empty() {
         return false;
     }
@@ -1094,8 +1093,8 @@ fn run_two_keys(app: &mut SolveApp, shown: bool, sheet: bool, both: &str) -> boo
     match crate::keymap::command_for(app, both) {
         Some("edit.undo") if crate::tools::undo_spline_point(app) => {}
         Some(id @ ("edit.undo" | "edit.redo")) => app.undo_or_redo(id),
-        Some(id) if !shown && !on_sheet(app, id, both) => {}
-        None if !shown => {}
+        Some(id) if !shown && !on_sheet(app, id, both) => return false,
+        None if !shown => return false,
         _ => crate::keymap::press(app, both, false),
     }
     true
@@ -1103,7 +1102,7 @@ fn run_two_keys(app: &mut SolveApp, shown: bool, sheet: bool, both: &str) -> boo
 
 /// Whether an open drawing takes the keys (its selection keys and its own history), not the design
 /// behind it.
-fn drawing_keys(app: &SolveApp) -> bool {
+pub(crate) fn drawing_keys(app: &SolveApp) -> bool {
     crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app)
 }
 
@@ -3685,9 +3684,15 @@ pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     // closed the dialog.
     let waiting = crate::sketch_text::waiting(app);
     crate::keymap::drop_stale_first(app, ctx);
+    // Asked before anything takes the key away.
+    let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     shortcuts_focused(app, ctx);
     // An Escape that closed something else ends the wait for a second key too.
-    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+    if escape {
+        crate::keymap::take_first_from_before(app, ctx);
+    }
+    // So does another window that takes the keyboard in the frame of the first key itself.
+    if ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))) {
         crate::keymap::take_first(app);
     }
     if let Some(tool) = held
@@ -3974,6 +3979,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
         while clipboard_resets.get(next_reset) == Some(&index) {
+            // Copy, Cut and Paste end the wait for a second key as any other key does.
+            crate::keymap::take_first(app);
             app.last_escape = None;
             next_reset += 1;
         }
@@ -3985,12 +3992,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             if crate::keymap::is_modifier(k) {
                 continue;
             }
-            let held = repeat && first == name;
             let both = format!("{first} {name}");
-            if !held {
+            // A key held down is one press, also once a modifier of its chord is let go.
+            if !repeat {
                 crate::keymap::take_first(app);
             }
-            if held || k == Key::Escape || run_two_keys(app, shown, drawing_history, &both) {
+            if repeat || k == Key::Escape || run_two_keys(app, shown, drawing_history, &both) {
                 if k == Key::Escape {
                     app.esc_handled = true;
                     app.escape_owner = Some(crate::EscapeOwner::Overlay);
@@ -4358,6 +4365,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
+        crate::keymap::take_first(app);
         app.last_escape = None;
     }
     drop_shortcut_events(ctx, &ran, &consumed);

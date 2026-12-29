@@ -3197,6 +3197,25 @@ mod tests {
         h.step(&serde_json::json!({"key": "D"})).unwrap();
         h.frames(2);
         assert_eq!(h.app.drawing_workspace.options, Some(Tool::Dimension(None)));
+        // A model command with the first key alone doesn't run on the sheet, so it is not in the way
+        // there; nor does a model command take the second key from the sheet's own tool.
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        h.frames(4);
+        crate::keymap::bind(&mut h.app, "solid.box", "N", true).unwrap();
+        crate::keymap::bind(&mut h.app, "sketch.dimension", "N K", true).unwrap();
+        crate::keymap::bind(&mut h.app, "assembly.bom", "J P", true).unwrap();
+        crate::keymap::bind(&mut h.app, "solid.cylinder", "J K", true).unwrap();
+        crate::keymap::bind(&mut h.app, "sketch.point", "K", true).unwrap();
+        for key in ["N", "K"] {
+            h.step(&serde_json::json!({"key": key})).unwrap();
+            h.frames(2);
+            assert!(h.app.dialog.is_none(), "{key}: no model command runs");
+        }
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Dimension(None)));
+        assert!(!crate::toolbar::run_two_keys(&mut h.app, false, true, "J K"), "K is left to what it does alone");
     }
 
     /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.

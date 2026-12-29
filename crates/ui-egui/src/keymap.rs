@@ -730,7 +730,12 @@ pub(crate) fn begun_by(app: &SolveApp, key: &str) -> Vec<(&'static str, String)>
     if !has_two_key_shortcuts(app) || (app.review.open && key == "M") {
         return Vec::new();
     }
-    let runs = |key: &str| command_here(app, key, |id| solidcraft_engine::find_command(id).is_some()).or_else(|| sketch_tool_for(app, key));
+    // Behind a drawing's sheet no model command runs, so none of them owns a key there.
+    let sheet = crate::toolbar::drawing_keys(app);
+    let runs = |key: &str| {
+        let may_run = |id: &str| solidcraft_engine::find_command(id).is_some() && (!sheet || crate::toolbar::on_sheet(app, id, key));
+        command_here(app, key, may_run).or_else(|| sketch_tool_for(app, key).filter(|id| may_run(id)))
+    };
     let (here, _) = view_here(app);
     let alone = runs(key);
     command_specs()
@@ -753,6 +758,14 @@ pub(crate) fn waiting_first(app: &SolveApp) -> Option<&str> {
 /// Stop waiting for a second key; the first one.
 pub(crate) fn take_first(app: &mut SolveApp) -> Option<String> {
     app.keymap.first_key.take().map(|first| first.key)
+}
+
+/// Stop waiting for a second key if the wait began before this frame.
+pub(crate) fn take_first_from_before(app: &mut SolveApp, ctx: &egui::Context) {
+    let now = ctx.input(|i| i.time);
+    if app.keymap.first_key.as_ref().is_some_and(|first| first.at < now) {
+        app.keymap.first_key = None;
+    }
 }
 
 /// Stop waiting once the time is up, or the pointer or a text field takes over.
@@ -3168,6 +3181,72 @@ mod tests {
         typed_key(&mut h, egui::Key::N, none, "j");
         assert!(h.app.ui.palette_open);
         assert_eq!(h.app.sbox.text, "");
+    }
+
+    /// Letting go of a modifier while the first key is still down is no second key either.
+    #[test]
+    fn a_first_key_held_past_its_modifier_still_waits() {
+        let mut h = box_harness();
+        bind(&mut h.app, "solid.box", "Shift+N K", false).unwrap();
+        let key = |repeat, modifiers| egui::Event::Key { key: egui::Key::N, physical_key: None, pressed: true, repeat, modifiers };
+        h.app.synthetic.push(key(false, egui::Modifiers::SHIFT));
+        h.frames(1);
+        h.app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.app.synthetic.push(key(true, egui::Modifiers::NONE));
+        h.frames(1);
+        assert_eq!(waiting_first(&h.app), Some("Shift+N"));
+        h.app.synthetic.push(event(egui::Key::N, false, egui::Modifiers::NONE));
+        h.frames(1);
+        h.step(&json!({"key": "K"})).unwrap();
+        h.frames(2);
+        assert_eq!(dialog_command(&h), Some("solid.box"));
+    }
+
+    /// A click, Copy, another window and an Escape that something else takes end the wait; a click
+    /// just before the first key does not.
+    #[test]
+    fn a_click_a_copy_another_window_or_an_escape_ends_the_wait() {
+        let mut h = box_harness();
+        bind(&mut h.app, "solid.box", "N K", false).unwrap();
+        let none = egui::Modifiers::NONE;
+        // Outside the window: only the wait is meant to change.
+        let click =
+            |pressed| egui::Event::PointerButton { pos: egui::pos2(-50.0, -50.0), button: egui::PointerButton::Primary, pressed, modifiers: none };
+        let press = [event(egui::Key::N, true, none), event(egui::Key::N, false, none)];
+        let after = |h: &mut crate::scenario::Harness, events: Vec<egui::Event>| {
+            take_first(&mut h.app);
+            h.app.synthetic.extend(events);
+            h.frames(6);
+            waiting_first(&h.app).is_some()
+        };
+        let [down, up] = press.clone();
+        assert!(after(&mut h, press.to_vec()));
+        assert!(!after(&mut h, vec![down.clone(), up.clone(), click(true), click(false)]), "a click after N");
+        assert!(after(&mut h, vec![click(true), click(false), down.clone(), up.clone()]), "a click before N");
+        assert!(!after(&mut h, vec![down.clone(), up.clone(), egui::Event::Copy]), "Copy after N");
+        assert!(!after(&mut h, vec![down, up, egui::Event::WindowFocused(false)]), "another window after N");
+        // Escape taken by another handler while N waits: here the shortcut recorder's.
+        assert!(after(&mut h, press.to_vec()));
+        h.app.keymap.capturing = Some("solid.cylinder".into());
+        h.app.synthetic.push(event(egui::Key::Escape, true, none));
+        h.frames(1);
+        assert_eq!(waiting_first(&h.app), None);
+    }
+
+    /// The key that waits is named beside the pointer, so a moving pointer draws frames meanwhile.
+    #[test]
+    fn a_waiting_first_key_follows_the_pointer() {
+        let mut h = box_harness();
+        bind(&mut h.app, "solid.box", "N K", false).unwrap();
+        h.app.synthetic.push(egui::Event::PointerMoved(h.ctx.content_rect().center()));
+        h.frames(4);
+        assert!(h.app.viewport.quiet_motion.is_some(), "a still view, only hovered");
+        h.step(&json!({"key": "N"})).unwrap();
+        h.frames(2);
+        assert!(waiting_first(&h.app).is_some() && h.app.viewport.quiet_motion.is_none());
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(3);
+        assert!(h.app.viewport.quiet_motion.is_some());
     }
 
     /// A sketch tool's two keys can begin with a model command's key: they count in a sketch, the
