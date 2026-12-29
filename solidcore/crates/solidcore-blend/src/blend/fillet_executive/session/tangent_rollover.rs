@@ -2699,6 +2699,10 @@ fn carried_rolled(
     // ledge's sharp rim, a post's foot round too large for it is refused naming the size the
     // post's top allows. A ball rolled onto two edges at once keeps the tangency tolerance, as
     // before.
+    // Nor where the edge ends at an end of the round's own edge ([`ends_at_own_end`]): there the
+    // face between the two runs out to nothing, and the round before it on the chain, whose ball is
+    // still on that face, does not roll with it (#43614: the foot of a plate's slope that thins out
+    // where the plate's top meets the round top of a bar, 2 degrees short of the plate's top).
     // At the end of the fan where the ball touches the face it rolls off, a round along a lone edge
     // or on such a coaxial ledge has no margin (tangency-labs/solidcraft#41435): its contact lies off
     // that face, so it is on the edge however little it is past it. A margin there refused a ball
@@ -2714,6 +2718,7 @@ fn carried_rolled(
         && one_edge
         && !sides.onto_edge_only
         && rollovers.iter().flatten().any(|r| r.onto_edge)
+        && !ends_at_own_end(target, inputs, &rollovers)?
         && (ledge || !other_side_wholly_off(k, target, inputs, &rollovers, &rolled)?);
     let fan_margin = if one_edge && (sides.onto_edge_only || slight) {
         inputs.tangency.min(ANG_TOL_RAD)
@@ -2846,6 +2851,29 @@ fn carried_rolled(
         }
     }
     Ok(true)
+}
+
+/// Whether a sharp edge `rollovers` rolls onto has a vertex of the round's own edge: the face
+/// between the two edges, narrower than the round all along, runs out to nothing there. A ledge
+/// beside the round has none (its edge runs on beside the round's). Told by the vertex, not by
+/// distance: where an imported body holds that corner as two vertices this is false, and the
+/// ball may hang past the face by the smaller margin.
+///
+/// # Errors
+/// Those of the vertex queries.
+fn ends_at_own_end(
+    target: &Brep,
+    inputs: &Inputs,
+    rollovers: &[Option<Rollover>; 2],
+) -> Result<bool> {
+    let own = edge::vertices(target, inputs.edge, None)?;
+    for rollover in rollovers.iter().flatten().filter(|r| r.onto_edge) {
+        let ends = edge::vertices(target, rollover.edge, None)?;
+        if ends.iter().flatten().any(|v| own.contains(&Some(*v))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a side `rollovers` leaves on its own face has its contact off that face at every one of

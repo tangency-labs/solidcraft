@@ -1268,6 +1268,10 @@ was, but on a flat ledge about a coaxial wall: a post's foot round too large for
 the ledge's sharp rim and is refused naming the size the post's top allows. Tests:
 `a_post_s_foot_round_a_hair_past_its_top_rolls_onto_the_ledge_s_rounded_rim`,
 `a_post_s_foot_round_too_large_for_its_ledge_names_the_size_the_post_s_top_allows`.
+Nor does it hold where the sharp edge has a vertex of the round's own edge: the face between the two
+runs out to nothing there, as a plate's slope does where its top meets a bar's round top. There too
+the margin is the tangency tolerance (#43614). Test:
+`a_foot_round_on_a_slope_that_thins_out_stays_on_the_slope`.
 Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, and the two together
 do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
 face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.
