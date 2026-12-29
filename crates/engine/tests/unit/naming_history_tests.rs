@@ -4149,6 +4149,18 @@ fn a_rim_saved_as_arcs_is_found_whole_only_with_all_of_them() {
     let hollow = id(&s, "Hollow");
     let half = |k: usize| format!("F{rod}:top|F{hollow}:inner:F{rod}:side#{k}");
     only_all_arcs_find_the_rim(&s, &[(half(1), [0.0, 6.0, 10.0]), (half(2), [0.0, -6.0, 10.0])]);
+    // Two opposite quarters have the middles two halves have: the number left out between them says
+    // that they aren't the whole rim, at the rim's place and where it was before an edit.
+    for radius in [6.0, 7.0] {
+        let quarter = |k: usize| {
+            let (y, x) = (k as f64 * 90.0 - 45.0).to_radians().det_sin_cos();
+            (half(k), [radius * x, radius * y, 10.0])
+        };
+        only_all_arcs_find_the_rim(&s, &[quarter(1), quarter(2), quarter(3), quarter(4)]);
+        for opposite in [[1, 3], [2, 4]] {
+            assert!(reselect(&with_rim_saved_on(&s, &opposite.map(quarter)), "Rim").is_some(), "{opposite:?} at {radius}");
+        }
+    }
 
     // A flat at x = 4 leaves the wall inside it open: halves of what is left of that rim, their
     // middles at a cosine of -1/sqrt(3), as the inner flat at x = 2 ends the rim at a cosine of 1/3.
@@ -4168,6 +4180,9 @@ fn a_rim_saved_as_arcs_is_found_whole_only_with_all_of_them() {
     let thirds = [[x, y, 10.0], [-9.0, 0.0, 10.0], [x, -y, 10.0]];
     let arcs: Vec<(String, [f64; 3])> = (2..).map(|k| format!("F{rod}:side#{k}|F{rod}:top")).zip(thirds).collect();
     only_all_arcs_find_the_rim(&s, &arcs);
+    // Three of six pieces have the middles of the thirds: the numbers left out say so.
+    let spaced: Vec<(String, [f64; 3])> = [1, 3, 5].into_iter().zip(&arcs).map(|(k, (_, at))| (format!("F{rod}:side#{k}|F{rod}:top"), *at)).collect();
+    assert!(reselect(&with_rim_saved_on(&s, &spaced), "Rim").is_some());
     // Picks that lie on no one circle about the rod say nothing of its rim.
     let mut astray = arcs;
     astray[1].1 = [-8.0, 0.0, 10.0];
