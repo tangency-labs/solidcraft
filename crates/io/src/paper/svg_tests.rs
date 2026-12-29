@@ -625,3 +625,19 @@ fn weld_identification_keeps_the_shared_svg_dash_pattern() {
     // (727f85f7415b: close beside it), so on the 297 mm sheet at 297 - 0.6 = 296.4.
     assert!(text.contains("M0 296.4L7 296.4"), "{text}");
 }
+
+/// #40133: an object given a colour of its own is drawn in it, strokes and fills, and the rest as
+/// [`paper_svg`] writes them; with none given the file is the same.
+#[test]
+fn an_object_s_own_colour_paints_its_strokes_and_fills_only() {
+    let square = |x: f64| rectangle(p(x, 10.0), p(x + 10.0, 20.0));
+    let items = |x: f64| vec![Item::Fill { region: Region2 { outer: square(x), holes: vec![] } }, stroke(square(x).segs, true, 0.25)];
+    let group = |object, x| Group { object, kind: ObjectKind::WeldAnnotation, items: items(x) };
+    let scene = Scene::new(p(100.0, 50.0), vec![group(1, 10.0), group(2, 40.0)]);
+    let write = |own: &BTreeMap<u64, [u8; 3]>| String::from_utf8(paper_svg_coloured(&scene.prepare().unwrap(), own).unwrap().0).unwrap();
+    assert_eq!(write(&BTreeMap::new()), svg(&scene).0);
+    let coloured = write(&BTreeMap::from([(2, [0x2F, 0x6F, 0xBF])]));
+    let (first, second) = coloured.split_once("data-object=\"2\"").unwrap();
+    assert!(!first.contains("#2F6FBF"), "{first}");
+    assert!(second.contains("<path fill=\"#2F6FBF\"") && second.contains("<path stroke=\"#2F6FBF\""), "{second}");
+}

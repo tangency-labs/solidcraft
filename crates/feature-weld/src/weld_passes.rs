@@ -93,6 +93,15 @@ pub struct Pass {
     pub body: Body,
 }
 
+/// One pass's section in its weld's plane ([`Section::pass_sections`]): its layer (0 the root),
+/// its number (1 the root pass, counting layer by layer) and its regions.
+#[derive(Debug, Clone)]
+pub struct PassSection {
+    pub layer: usize,
+    pub number: usize,
+    pub regions: Vec<Region2>,
+}
+
 /// Whether `layout` (passes per layer, root first) is one the passes take.
 ///
 /// # Errors
@@ -263,6 +272,28 @@ pub struct Section {
 }
 
 impl Section {
+    /// The section of a weld that is the prism `region` (in `frame`'s coordinates) extruded from
+    /// `along[0]` to `along[1]` along the frame's normal: [`Section::straight`]'s, taken as given
+    /// with no body cut or measured.
+    #[must_use]
+    pub fn prism(frame: &Plane, region: &Region2, along: [f64; 2]) -> Self {
+        let mid = (along[0] + along[1]) / 2.0;
+        let run = Run::Straight { from: along[0] - mid, to: along[1] - mid, trim: None };
+        Self { plane: frame.offset(mid), regions: vec![region.clone()], run }
+    }
+
+    /// The plane the section lies in.
+    #[must_use]
+    pub fn plane(&self) -> &Plane {
+        &self.plane
+    }
+
+    /// The section's regions, in its plane's coordinates.
+    #[must_use]
+    pub fn regions(&self) -> &[Region2] {
+        &self.regions
+    }
+
     /// The section of `weld`, a weld running straight along `frame`'s normal, half way along it.
     ///
     /// # Errors
@@ -346,6 +377,34 @@ impl Section {
         Self { plane, ..self }
     }
 
+    /// This section with `regions` in its plane instead: laid out turned, say.
+    #[must_use]
+    pub fn with_regions(self, regions: Vec<Region2>) -> Self {
+        Self { regions, ..self }
+    }
+
+    /// The section's box: its lower-left and its upper-right corner.
+    ///
+    /// # Errors
+    /// [`PassRefusal::Invalid`] for a section the kernel cannot measure.
+    pub fn corners(&self) -> Result<[Vec2; 2]> {
+        let ([x0, x1], [y0, y1]) = (extent(&self.regions, Vec2::new(1.0, 0.0))?, extent(&self.regions, Vec2::new(0.0, 1.0))?);
+        Ok([Vec2::new(x0, y0), Vec2::new(x1, y1)])
+    }
+
+    /// `part` cut by the section's plane, kept to the box from `window[0]` to `window[1]` in it.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn part_within(&self, part: &Body, window: [Vec2; 2]) -> Result<Vec<Region2>> {
+        let cut = plane_section_regions(part, &self.plane, 1e-6)?;
+        if cut.is_empty() {
+            return Ok(cut);
+        }
+        let [lo, hi] = window;
+        Ok(planar_regions_boolean(&cut, &[rectangle([lo.x, lo.y], [hi.x, hi.y])], BoolOp::Intersect, TOL)?)
+    }
+
     /// The section of `weld`, a ring round the axis through `origin` along `axis` (coordinates
     /// in `plane`, which holds the axis), on the side of the axis `out` (a direction in `plane`)
     /// points to.
@@ -399,6 +458,15 @@ impl Section {
     /// As [`weld_passes`]'s.
     pub fn passes(&self, parts: &[&Body], layout: &[u32]) -> Result<Vec<Pass>> {
         let _span = solidcraft_profile::span("weld", "passes");
+        let sections = self.pass_sections(parts, layout)?;
+        sections.into_iter().map(|p| Ok(Pass { layer: p.layer, number: p.number, body: self.body_of(&p.regions)? })).collect()
+    }
+
+    /// [`Section::passes`] as sections in the weld's plane, no body made.
+    ///
+    /// # Errors
+    /// As [`weld_passes`]'s, less those of making a body.
+    pub fn pass_sections(&self, parts: &[&Body], layout: &[u32]) -> Result<Vec<PassSection>> {
         check_layout(layout)?;
         let ([x0, x1], [y0, y1]) = (extent(&self.regions, Vec2::new(1.0, 0.0))?, extent(&self.regions, Vec2::new(0.0, 1.0))?);
         let (dx, dy) = (x1 - x0, y1 - y0);
@@ -423,9 +491,12 @@ impl Section {
             room
         };
         let height = dy / layout.len() as f64;
-        // each bead's layer, section and its ellipse's box (x from, x to, y from, y to)
-        let mut beads: Vec<(usize, Vec<Region2>, [f64; 4])> = Vec::new();
-        for (j, &m) in layout.iter().enumerate() {
+        // (the kernel notes the operations a result rests on by thread, and the ones below run on
+        // threads of their own)
+        solidcraft_kernel::result_versions::mark_family(solidcraft_kernel::result_versions::Family::Boolean);
+        // each layer's from, to, and its beads' width and first edge
+        let levels: Vec<(usize, u32)> = layout.iter().copied().enumerate().collect();
+        let layers = each_on_threads(&levels, |&(j, m)| {
             let (ya, yb) = (y0 + j as f64 * height, y0 + (j + 1) as f64 * height);
             let slab = rectangle([x0 - 1.0, ya], [x1 + 1.0, yb]);
             let layer = planar_regions_boolean(&self.regions, &[slab], BoolOp::Intersect, TOL)?;
@@ -433,39 +504,41 @@ impl Section {
                 return bad("a layer the weld does not reach");
             }
             let [lx0, lx1] = extent(&layer, Vec2::new(1.0, 0.0))?;
-            let width = (lx1 - lx0) / f64::from(m);
+            Ok((lx0, (lx1 - lx0) / f64::from(m), (ya + yb) / 2.0))
+        })?;
+        // each bead's number, layer, and its ellipse: centre and half axes
+        let mut ellipses: Vec<(usize, usize, [f64; 2], [f64; 2])> = Vec::new();
+        for (&(j, m), (lx0, width, cy)) in levels.iter().zip(layers) {
             for i in 0..m {
                 let (hx, hy) = (SQRT_2 * width / 2.0, SQRT_2 * height / 2.0);
-                let (cx, cy) = (lx0 + (f64::from(i) + 0.5) * width, (ya + yb) / 2.0);
-                let bead = planar_regions_boolean(&room, &[ellipse([cx, cy], [hx, hy])], BoolOp::Intersect, TOL)?;
-                if bead.is_empty() {
-                    return Err(PassRefusal::Covered { number: beads.len() + 1 });
-                }
-                beads.push((j, bead, [cx - hx, cx + hx, cy - hy, cy + hy]));
+                ellipses.push((ellipses.len() + 1, j, [lx0 + (f64::from(i) + 0.5) * width, cy], [hx, hy]));
             }
         }
+        let beads = each_on_threads(&ellipses, |&(number, _, centre, half)| {
+            let bead = planar_regions_boolean(&room, &[ellipse(centre, half)], BoolOp::Intersect, TOL)?;
+            if bead.is_empty() { Err(PassRefusal::Covered { number }) } else { Ok(bead) }
+        })?;
         // Each bead less the beads laid after it, so no material is counted twice (the passes add
         // up to the weld). Only beads whose ellipses can meet are cut: in its own layer its
         // neighbour, in the next layer the ones over it.
-        let apart = |a: &[f64; 4], b: &[f64; 4]| a[1] <= b[0] || b[1] <= a[0] || a[3] <= b[2] || b[3] <= a[2];
-        let mut passes = Vec::with_capacity(beads.len());
-        for (k, (layer, bead, reach)) in beads.iter().enumerate() {
-            let mut section = bead.clone();
-            for (later_layer, later, later_reach) in beads.iter().skip(k + 1) {
-                if *later_layer > layer + 1 {
+        let meet =
+            |(a, r): ([f64; 2], [f64; 2]), (b, q): ([f64; 2], [f64; 2])| (0..2).all(|k| a[k] + r[k] > b[k] - q[k] && b[k] + q[k] > a[k] - r[k]);
+        each_on_threads(&ellipses, |&(number, layer, centre, half)| {
+            let mut regions = beads.get(number - 1).cloned().unwrap_or_default();
+            for (&(_, later_layer, later_centre, later_half), later) in ellipses.iter().zip(&beads).skip(number) {
+                if later_layer > layer + 1 {
                     break;
                 }
-                if apart(reach, later_reach) {
+                if !meet((centre, half), (later_centre, later_half)) {
                     continue;
                 }
-                section = planar_regions_boolean(&section, later, BoolOp::Cut, TOL)?;
-                if section.is_empty() {
-                    return Err(PassRefusal::Covered { number: k + 1 });
+                regions = planar_regions_boolean(&regions, later, BoolOp::Cut, TOL)?;
+                if regions.is_empty() {
+                    return Err(PassRefusal::Covered { number });
                 }
             }
-            passes.push(Pass { layer: *layer, number: k + 1, body: self.body_of(&section)? });
-        }
-        Ok(passes)
+            Ok(PassSection { layer, number, regions })
+        })
     }
 
     /// The body a pass's section `regions` makes, run as the weld runs.
@@ -490,6 +563,17 @@ impl Section {
             }
         }
     }
+}
+
+/// `f` of each of `items`, in their order, beside each other on threads: each is a few planar
+/// booleans or cuts that share nothing. One that fails, or whose thread is lost, is made again on this
+/// thread, where the kernel keeps its failure's code for the caller.
+///
+/// # Errors
+/// The first item's that has one.
+pub(crate) fn each_on_threads<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    let made = solidcraft_kernel::map_on_threads(items, 16, &f);
+    made.into_iter().zip(items).map(|(made, item)| made.and_then(Result::ok).map_or_else(|| f(item), Ok)).collect()
 }
 
 /// How far `regions` reach along the unit `d`, from and to.

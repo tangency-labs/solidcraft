@@ -1569,6 +1569,12 @@ impl Session {
         held.shown = None;
     }
 
+    /// The colour the beads of a weld of `settings` are shown in: its own, else the standard one.
+    pub(crate) fn weld_colour(&self, settings: &WeldSettings) -> [u8; 3] {
+        let standard = self.weld_beads.lock().ok().and_then(|held| held.standard);
+        solidcraft_doc::weld_process::bead_colour(settings, standard)
+    }
+
     /// Whether weld `id`'s beads are hidden (its own eye).
     pub fn weld_hidden(&self, id: u64) -> bool {
         self.weld_beads.lock().is_ok_and(|held| held.hidden.contains(&id))
