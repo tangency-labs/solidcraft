@@ -2414,31 +2414,42 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
-            // An evenly spaced pattern works its step out from the path: no step, extent or
-            // straight measure to type, all of which the command would refuse beside it.
-            if !even_path_spacing(&d.extra) {
-                // What the length below is (#32876): the gap from one copy to the next, or the way
-                // from the first copy to the last, which the command takes as `distance` and
-                // divides by the quantity. A pitch is not an extent, so each type keeps the length
-                // typed for it and gets it back on return; the first visit starts at the dialog's
-                // own length (owner, 2026-12-17: a mode switch never relabels a value).
-                let extent = d.extra.contains_key("distance");
-                let mut distance_type = usize::from(extent);
-                render(
-                    host,
-                    [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
-                );
+            // What the length below is (#32876): the gap from one copy to the next, or the way
+            // from the first copy to the last, which the command takes as `distance` and
+            // divides by the quantity. A pitch is not an extent, so each type keeps the length
+            // typed for it and gets it back on return; the first visit starts at the dialog's
+            // own length (owner, 2026-12-17: a mode switch never relabels a value). Even (#42920)
+            // has no length: the path gives the step. The pitch waits in `spacing` meanwhile.
+            let extent = d.extra.contains_key("distance");
+            let was = if even_path_spacing(&d.extra) { 2 } else { usize::from(extent) };
+            let mut distance_type = was;
+            render(
+                host,
+                [Field::segments(
+                    "pp_distance_type",
+                    "ui.pattern_distance_type",
+                    &mut distance_type,
+                    &["ui.spacing", "ui.pattern_extent", "ui.pattern_even"],
+                    &[],
+                )],
+            );
+            if distance_type != was {
                 if (distance_type == 1) != extent {
                     d.mode_drafts.path_length_other.get_or_insert_with(|| length_default(&app.session, "20"));
                     if let Some(other) = d.mode_drafts.path_length_other.as_mut() {
                         std::mem::swap(spacing, other);
                     }
-                    if extent {
-                        d.extra.remove("distance");
-                    } else {
-                        d.extra.insert("distance".into(), json!(spacing));
-                    }
                 }
+                d.extra.remove("distance");
+                d.extra.remove(EVEN_SPACING);
+                match distance_type {
+                    1 => drop(d.extra.insert("distance".into(), json!(spacing))),
+                    2 => drop(d.extra.insert(EVEN_SPACING.into(), json!(true))),
+                    _ => {}
+                }
+            }
+            // No step, extent or straight measure to type beside Even: the command refuses them.
+            if !even_path_spacing(&d.extra) {
                 enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
                 // Along the path, or in a straight line from one copy's start on the path to the next
                 // one's: links of a chain on their pins, which stay a pitch apart round a bend.
@@ -2769,9 +2780,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Surface(k) => {
             enter |= crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts);
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
-            // going back to To Object needs a new pick, and a stored Each Other; the null clears
-            // it from the feature.
-            if matches!(k, crate::dialogs_surface::Surf::Extend { to_object: false, each_other: false, .. })
+            // going back to To Object needs a new pick, and a stored Each Other or Back to Bounds;
+            // the null clears it from the feature.
+            if matches!(k, crate::dialogs_surface::Surf::Extend { to_object: false, each_other: false, bounds: false, .. })
                 && d.extra.get("up_to").is_some_and(crate::dialogs_surface::extend_dropped_by_distance)
             {
                 d.extra.insert("up_to".into(), Value::Null);
@@ -2781,6 +2792,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             if d.legacy_closed_sheet {
                 keep_as_surface_row(host, &mut d.extra);
+            }
+            // Last, so no row moves when Extend's Options show.
+            if let Kind::Surface(k) = &mut d.kind {
+                crate::dialogs_surface::extend_options(app, host, k, &d.inputs);
             }
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),

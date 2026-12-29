@@ -80,21 +80,22 @@ pub(super) enum Note {
     Repaired(String),
     /// A face left out, with the reason.
     LeftOut(String),
+    /// A face the sewing left out of a body it made of the others, a solid too (#41762).
+    NotSewn(String),
 }
 
 /// What `part`'s body says of itself in its notes when it is not the whole solid, so it is never
-/// open without saying why: the import's warning is cut short in the timeline.
+/// open without saying why: the import's warning is cut short in the timeline. A solid says so
+/// only of the faces the sewing closed it without.
 fn missing_note(part: &Part, read: &[Note]) -> Option<String> {
     // Sewing can close a shell whose original topology was refused. Describe the final body.
-    if part.closed {
-        return None;
-    }
-    if let Some(why) = &part.refused {
+    if let Some(why) = part.refused.as_ref().filter(|_| !part.closed) {
         return Some(format!("imported as surfaces: {why}"));
     }
     let mut left = read.iter().filter_map(|n| match n {
-        Note::LeftOut(why) => Some(why),
-        Note::Repaired(_) => None,
+        Note::NotSewn(why) => Some(why),
+        Note::LeftOut(why) if !part.closed => Some(why),
+        Note::LeftOut(_) | Note::Repaired(_) => None,
     });
     let first = left.next()?;
     Some(match left.count() {
@@ -888,6 +889,22 @@ fn kept_faces(body: &Body) -> Option<Vec<usize>> {
     (from.len() == body.face_count()).then_some(from)
 }
 
+/// Most loops of a face that a solid over the record's size limit keeps: a face with more is left
+/// out of it, as every such face was before #8873.
+const MAX_LOOPS_OVER_LIMIT: usize = 10_000;
+
+/// Whether `refused` says that a solid has more geometry than the record of a file of its size
+/// may hold.
+fn over_the_limit(refused: &str) -> bool {
+    refused.contains("the file is valid but too large")
+}
+
+/// What is said of a solid [`over_the_limit`] of the file `ex`.
+fn too_large(ex: &Exchange) -> String {
+    let limit = solidcore_record::brep::item_limit(ex.source_bytes as u64);
+    format!("too large to import: more than the {limit} points, edges and other items a file of this size may bring in")
+}
+
 /// Most reads of a refused solid without faces, each leaving out the face the refusal before names.
 const MAX_LEFT_OUT_ROUNDS: usize = 8;
 
@@ -905,6 +922,9 @@ const MAX_LEFT_OUT_ROUNDS: usize = 8;
 ///
 /// Where SMLib cannot stitch them either, or there is no face to import, the solid stays refused
 /// with the reason it was: a B-rep SMLib refuses is never kept as a mesh of its faces.
+///
+/// Where a read is over the record's size limit, the faces of more than [`MAX_LOOPS_OVER_LIMIT`]
+/// loops (the top and bottom of a perforated plate) are left out of the next (#8873).
 fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.refused_surfaces").arg("item", format_args!("#{item}"));
     let trims = &solidcraft_smlib::pcurves::SmlibImportTrims;
@@ -912,18 +932,23 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
     let of_solid: std::collections::HashSet<u64> = faces.iter().map(|f| f.face).collect();
     // The faces left out, each with the refusal that names it, in the order they were found.
     let mut left_out: Vec<(u64, String)> = faces.iter().filter_map(|f| f.record.as_ref().err().map(|m| (f.face, m.clone()))).collect();
+    let perforated = solidcore_step::topology::faces_with_more_bounds(ex, item, MAX_LOOPS_OVER_LIMIT);
     // The faces that read alone, each a one-face surface body.
     let mut notes = Vec::new();
     let mut pieces = Vec::with_capacity(faces.len());
+    let mut made = std::collections::HashSet::with_capacity(faces.len());
     for f in &faces {
         // A face the solid's shells use more than once (an outer shell and its voids written
         // with one face) is one piece, once.
-        if pieces.iter().any(|(g, _)| *g == f.face) {
+        if made.contains(&f.face) {
             notes.push(Note::LeftOut(format!("left out: face #{}: a further use of it by another shell of the solid", f.face)));
             continue;
         }
         match f.record.clone().map_err(KernelError::Failed).and_then(Body::from_record) {
-            Ok(b) => pieces.push((f.face, b)),
+            Ok(b) => {
+                made.insert(f.face);
+                pieces.push((f.face, b));
+            }
             Err(e) => {
                 notes.push(Note::LeftOut(format!("left out: face #{}: {}", f.face, e.to_string().trim_start_matches("the operation failed: "))))
             }
@@ -934,9 +959,20 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
     loop {
         // The face the last refusal names, if it is one of the solid's still in, is left out too.
         let named = solidcore_step::topology::named_face(&why).filter(|f| of_solid.contains(f) && !left_out.iter().any(|(g, _)| g == f));
+        let before = left_out.len();
+        if over_the_limit(&why) {
+            for (f, loops) in &perforated {
+                if !left_out.iter().any(|(g, _)| g == f) {
+                    let why = format!("face #{f} with {loops} loops (its outline and holes): with it the solid is {}", too_large(ex));
+                    notes.push(Note::LeftOut(format!("left out: {why}")));
+                    left_out.push((*f, why));
+                    pieces.retain(|(g, _)| g != f);
+                }
+            }
+        }
         match named {
             Some(f) => left_out.push((f, why.clone())),
-            None if rounds > 0 => break,
+            None if rounds > 0 && left_out.len() == before => break,
             None => {}
         }
         // A shell the file leaves open (an edge only one face uses) is one sheet of all its faces,
@@ -944,10 +980,13 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         let open_shell = rounds == 0 && left_out.is_empty() && refused.msg.contains("shell is not closed");
         // Its faces are sewn first, at ten times their tolerance: where that closes the shell it is
         // the solid, and only a shell the sewing leaves open is read as the sheet the file has.
+        // (Not where it has perforated faces: sewing so many faces takes minutes.)
         if open_shell
+            && perforated.is_empty()
             && let Ok(part) = stitched_part(&pieces, faces.len(), &refused.msg)
             && part.closed
         {
+            notes.extend(not_sewn(&pieces, &part));
             notes.extend(carried_on(&faces, &part.face_origin));
             return Ok((part, notes));
         }
@@ -994,10 +1033,20 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
     // Where SMLib cannot stitch them either, the solid is refused with the reason it was.
     let part = stitched_part(&pieces, faces.len(), &refused.msg).map_err(|e| {
         log::debug!(target: "step", "item #{item}: its faces not stitched ({e})");
-        refused
+        if over_the_limit(&refused.msg) { Failure { msg: format!("the solid is {}", too_large(ex)), ..refused } } else { refused }
     })?;
+    notes.extend(not_sewn(&pieces, &part));
     notes.extend(carried_on(&faces, &part.face_origin));
     Ok((part, notes))
+}
+
+/// A note for each of `pieces` that `part`, sewn from them, has no face of: a face that divides a
+/// solid in two finds each of its edges taken by the two faces that close the solid there, and
+/// the sewing drops it (#41762).
+fn not_sewn<'a>(pieces: &'a [(u64, Body)], part: &Part) -> impl Iterator<Item = Note> + use<'a> {
+    let sewn: std::collections::HashSet<u64> = part.face_origin.iter().copied().collect();
+    let without = if part.closed { "the solid's other faces close without it" } else { "it could not be sewn to the solid's other faces" };
+    pieces.iter().filter(move |(face, _)| !sewn.contains(face)).map(move |(face, _)| Note::NotSewn(format!("left out: face #{face}: {without}")))
 }
 
 /// The note for the splines carried on in the faces `returned`, of those read one by one, an edge
@@ -1018,6 +1067,16 @@ pub(super) fn name_record_face(msg: &str, face_origin: &[u64]) -> String {
         Some(step) => format!("face #{step}: {msg}"),
         None => msg.to_string(),
     }
+}
+
+/// What [`surface_part`] makes of a solid refused with `refused`: how many faces came in and what
+/// was left out, or why nothing came in.
+#[cfg(test)]
+pub(super) fn refused_part(ex: &Exchange, item: u64, refused: &str) -> std::result::Result<(usize, Vec<String>), String> {
+    let refused = Failure { read: true, msg: refused.to_string() };
+    let (part, notes) = surface_part(ex, item, Units::default(), refused).map_err(|f| f.msg)?;
+    let left_out = notes.into_iter().filter_map(|n| if let Note::LeftOut(why) = n { Some(why) } else { None });
+    Ok((part.body.face_count(), left_out.collect()))
 }
 
 /// The one-face surface bodies `pieces` (each with its file face) stitched by SMLib into one
