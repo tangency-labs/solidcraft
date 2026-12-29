@@ -840,7 +840,7 @@ pub(crate) struct OpenedSaved {
 }
 
 /// A body saved by SolidCraft before scx (solidcore's saved form, `SCBREP05` bytes, in old
-/// design files), opened by `scx_import_sc` and held as scx holds it. Opening may join, cut or
+/// design files), opened by `solidcraft_solidcore_compat` and held as scx holds it. Opening may join, cut or
 /// drop faces and edges of the record; whether it did is told from the ids each of them was built
 /// with, never from the counts alone.
 pub(crate) fn read_saved(bytes: &[u8]) -> Result<OpenedSaved, BackendError> {
@@ -848,8 +848,10 @@ pub(crate) fn read_saved(bytes: &[u8]) -> Result<OpenedSaved, BackendError> {
     fn same<I: scx_brep::Tracked>(built: &[I], changes: &scx_brep::EntityChanges<I>, held: &[I]) -> bool {
         built.len() == held.len() && built.iter().zip(held).all(|(b, h)| b == h && (changes.is_empty() || changes.kept(*b) == [*h]))
     }
-    let read = scx_import_sc::read(bytes, &scx_import_sc::Limits::FORMAT).map_err(|e| failed("scx_import_sc::read", e))?;
-    let opened = with_cx(|cx| scx_import_sc::open(&read.solid, scx_import_sc::Trust::Heal, cx)).map_err(|e| failed("scx_import_sc::open", e))?;
+    let read = solidcraft_solidcore_compat::read(bytes, &solidcraft_solidcore_compat::Limits::FORMAT)
+        .map_err(|e| failed("solidcraft_solidcore_compat::read", e))?;
+    let opened = with_cx(|cx| solidcraft_solidcore_compat::open(&read.solid, solidcraft_solidcore_compat::Trust::Heal, cx))
+        .map_err(|e| failed("solidcraft_solidcore_compat::open", e))?;
     let body = ScxBody::hold(opened.body);
     // The edges the build adds for poles come after the record's own, and make the lengths differ.
     let faces = same(&opened.index.faces, &opened.changes.faces, &body.ids().faces);

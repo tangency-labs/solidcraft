@@ -3,7 +3,7 @@
 <!-- ANCHOR: architecture -->
 | Layer | Crates | Role |
 |---|---|---|
-| L0 | `geom`, `kernel-api` | vectors, planes, profiles, meshes and their measures; the kernel interface: the trait a kernel's adapter implements, its operations, inputs and errors ([design](design/kernel-layer.md)) |
+| L0 | `geom`, `kernel-api`, `solidcore-compat` | vectors, planes, profiles, meshes and their measures; the kernel interface: the trait a kernel's adapter implements, its operations, inputs and errors ([design](design/kernel-layer.md)); the reader of bodies saved before scx, for opening older files only (the kernel adapter alone uses it) |
 | L1 | `sketch`, `kernel`, `render`, `dynamics`, `feature-contact` | constraint solver and profiles; the B-rep kernel boundary: `kernel` is the scx adapter behind the kernel interface, the one door the app calls and the only crate that reaches scx beyond its base crates; product rendering (render jobs and their backends) on the shared viewport renderer; multibody dynamics (rigid bodies, joints, forces, time integration); contact sets' check of flat parts (plates, pins, stepped parts) on their exact outlines |
 | L2 | `doc` | parameters, expressions, the feature timeline and its incremental evaluation |
 | L3 | `io`, `exchange` | design files, STL/OBJ/STEP/3MF export, STEP and 3MF/STL/OBJ/glTF import features; the versioned snapshot analysis tools read designs through (`exchange` uses `io`; docs/formats/exchange-snapshot.md) |

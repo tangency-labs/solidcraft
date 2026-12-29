@@ -40,7 +40,7 @@ Each case is a recipe, for example `threads/2152` is:
 The thread command:
 1. Sweeps the thread on solidcore. scx refuses: the sweep has procedural walls.
 2. scx adopts the solidcore sweep record (52 faces, 0.47 MB) through
-   `scx_import_sc::read` + `open(Trust::Heal)`.
+   `solidcraft_solidcore_compat::read` + `open(Trust::Heal)`.
 3. scx runs the boolean.
 4. SolidCraft checks the result with `HeldBody::check`, which is
    `scx_check::check(body, cx, Scope::Full)` under a 2^30 work budget

@@ -9,10 +9,10 @@
     clippy::panic
 )]
 
-use scx_import_sc::Value;
-use scx_import_sc::record::blend::*;
-use scx_import_sc::record::sweep::*;
-use scx_import_sc::record::{
+use solidcraft_solidcore_compat::Value;
+use solidcraft_solidcore_compat::record::blend::*;
+use solidcraft_solidcore_compat::record::sweep::*;
+use solidcraft_solidcore_compat::record::{
     Brep, Change, Curve, Curve2, Edge, EdgeHistory, EdgeOrigin, EdgeUseRef, Face, FaceHistory,
     FaceOrigin, FacePaint, FaceSource, Frame, History, Loop, Metadata, OrientedEdge, OrientedFace,
     Paint, Region, Runtime, Saved, Segment, Shell, SketchRegion, Surface, Vertex,
@@ -684,7 +684,7 @@ pub fn edit(v: &Value, path: &[&str], f: &dyn Fn(&Value) -> Option<Value>) -> Va
                 entries.push(((*k).to_owned(), y));
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
             }
-            Value::Object(scx_import_sc::Object::new(entries).unwrap())
+            Value::Object(solidcraft_solidcore_compat::Object::new(entries).unwrap())
         }
         Value::Array(a) => {
             let i: usize = k.parse().unwrap();

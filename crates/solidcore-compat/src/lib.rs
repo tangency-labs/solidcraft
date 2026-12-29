@@ -1,6 +1,10 @@
 // Written for solidcorex. Apache-2.0.
-//! solidcorex step-11 helper: opening the bodies solidcore saved (research 86 §7), without the
-//! pin.
+//! Opens the bodies SolidCraft saved before it ran on scx, when its kernel was solidcore, as scx
+//! bodies. It is a compatibility layer for opening those older files only: every new file holds
+//! scx's own records and never one of these. Nothing is written in this form any more.
+//!
+//! Moved from scx (`crates/scx-import-sc`); the comments' "the pin" is the solidcore version the
+//! reader was written against, "research", "PF" and "IS" name scx's notes and work items.
 //!
 //! solidcore saves a body as the file `SCBREP05`: an eight-byte magic, then one bounded, tagged
 //! binary value tree in the shape of a JSON value (null, flags, integers, floats by their bits,

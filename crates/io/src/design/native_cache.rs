@@ -954,7 +954,7 @@ pub enum CacheStanding {
 
 /// The kernel whose caches scx reads as stale ones: solidcore, the kernel SolidCraft saved
 /// designs with before scx. Its bodies are `SCBREP05` files, which
-/// [`solidcraft_kernel::decode_native_body`] opens through `scx_import_sc` (scx PF5137).
+/// [`solidcraft_kernel::decode_native_body`] opens through `solidcraft_solidcore_compat` (scx PF5137).
 const SAVED_BEFORE_SCX: &str = "solidcore";
 
 /// How `manifest` stands to this build for `document`: `None` when it is not a model cache of

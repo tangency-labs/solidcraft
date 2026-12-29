@@ -19,13 +19,13 @@ use common::fixtures::*;
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeShape, UseGeom};
 use scx_curve::Curve;
-use scx_import_sc::build::{
+use solidcraft_solidcore_compat::build::{
     BuildCause, BuildError, Built, Kept, Why, build, curve, offset_bound, surface,
 };
-use scx_import_sc::record::blend::{
+use solidcraft_solidcore_compat::record::blend::{
     BlendDefinition, NurbsSurfaceRecord, OffsetDefinitionRecord, ParameterMapRecord,
 };
-use scx_import_sc::record::{
+use solidcraft_solidcore_compat::record::{
     self, Face, Frame, Loop, OrientedFace, Shell, Site, StructureCause, Surface,
 };
 use scx_mass::{MassSpec, RelAccuracy, mass};
@@ -1195,7 +1195,7 @@ const ISSUE_17016: &[u8] = include_bytes!("data/issue_17016_six_section_loft_bos
 
 #[test]
 fn the_real_body_validates_and_builds() {
-    let saved = scx_import_sc::read(ISSUE_17016, &scx_import_sc::Limits::FORMAT).unwrap();
+    let saved = solidcraft_solidcore_compat::read(ISSUE_17016, &solidcraft_solidcore_compat::Limits::FORMAT).unwrap();
     saved.solid.validate().unwrap();
     let built = build_it(&saved.solid).unwrap();
     assert_eq!(built.index.faces.len(), 16);
@@ -1732,10 +1732,10 @@ fn a_trim_along_an_offset_faces_side_opens_with_the_gap_proved() {
     let sheet = parabola_offset_sheet(5e-6);
     for r in [sheet.clone(), swapped(sheet)] {
         let refused =
-            run(|cx| scx_import_sc::open(&r, scx_import_sc::Trust::Exact, cx)).unwrap_err();
+            run(|cx| solidcraft_solidcore_compat::open(&r, solidcraft_solidcore_compat::Trust::Exact, cx)).unwrap_err();
         assert!(format!("{refused:?}").contains("PastReach"), "{refused:?}");
 
-        let o = run(|cx| scx_import_sc::open(&r, scx_import_sc::Trust::Heal, cx)).unwrap();
+        let o = run(|cx| solidcraft_solidcore_compat::open(&r, solidcraft_solidcore_compat::Trust::Heal, cx)).unwrap();
         let face = |r: &&scx_brep::op::Raise| matches!(r.entity, scx_brep::Entity::Face(_));
         let raise = o.report.raised.iter().find(face).unwrap();
         let after = raise.after.length().mm();
@@ -1757,7 +1757,7 @@ fn a_healed_trim_never_states_less_than_its_gap() {
         0.0, 2e-6, 5e-6, 8e-6, 9.2e-6, 1e-5, 1.1e-5, 1.2e-5, 1.3e-5, 2e-5,
     ] {
         let r = parabola_offset_sheet(slide);
-        let o = run(|cx| scx_import_sc::open(&r, scx_import_sc::Trust::Heal, cx)).unwrap();
+        let o = run(|cx| solidcraft_solidcore_compat::open(&r, solidcraft_solidcore_compat::Trust::Heal, cx)).unwrap();
         let face = o.body.faces().next().unwrap();
         for u in face.loops().flat_map(scx_brep::Loop::uses) {
             let edge = u.edge();
@@ -1798,8 +1798,8 @@ fn an_open_shell_in_pieces_opens_as_a_shell_a_piece() {
         &[&[&[0, 1, 2, 3], &[4, 5, 6, 7]]],
         vec![infinite(vec![0])],
     );
-    for trust in [scx_import_sc::Trust::Exact, scx_import_sc::Trust::Heal] {
-        let o = run(|cx| scx_import_sc::open(&r, trust, cx)).unwrap();
+    for trust in [solidcraft_solidcore_compat::Trust::Exact, solidcraft_solidcore_compat::Trust::Heal] {
+        let o = run(|cx| solidcraft_solidcore_compat::open(&r, trust, cx)).unwrap();
         assert!(o.report.raised.is_empty() && o.stitched.is_none());
         assert_eq!((o.body.faces().len(), o.body.shells().count()), (2, 2));
         assert_eq!(o.index.shells.len(), 1);

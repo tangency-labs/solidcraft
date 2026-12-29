@@ -11,12 +11,12 @@ mod common;
 use common::record_samples::*;
 use common::record_writer as w;
 use common::{file, same};
-use scx_import_sc::record::blend::*;
-use scx_import_sc::record::{
+use solidcraft_solidcore_compat::record::blend::*;
+use solidcraft_solidcore_compat::record::{
     Contact, Curve, Curve2, FaceSource, History, MAX_NEST, Metadata, Paint, RegionContact, Saved,
     Segment, Step, Surface,
 };
-use scx_import_sc::{Limits, ReadError, RecordCause, RecordError, Value, decode_value, read};
+use solidcraft_solidcore_compat::{Limits, ReadError, RecordCause, RecordError, Value, decode_value, read};
 use scx_num::error::ErrorKind;
 
 const ISSUE_17016: &[u8] = include_bytes!("data/issue_17016_six_section_loft_boss.brep");
@@ -237,7 +237,7 @@ fn an_unknown_field_is_refused_at_its_object() {
 
 #[test]
 fn a_wrong_kind_of_value_is_refused_at_its_field() {
-    use scx_import_sc::record::{Shape, Want};
+    use solidcraft_solidcore_compat::record::{Shape, Want};
     let tree = w::saved(&saved());
     let wrong = |p: &[&str], v: Value, want: Want, found: Shape, at: &str| {
         assert_eq!(
@@ -460,7 +460,7 @@ fn an_unknown_variant_is_refused_at_its_name() {
     );
     // An externally tagged variant of two entries, or none, is not a variant.
     let two = Value::Object(
-        scx_import_sc::Object::new(vec![
+        solidcraft_solidcore_compat::Object::new(vec![
             ("exact_round".to_owned(), Value::Null),
             ("procedural".to_owned(), Value::Null),
         ])
@@ -851,7 +851,7 @@ fn schema_5_reads_as_4_and_names_its_offset_definitions() {
     map(&tree).unwrap();
     let five = set(&tree, &["solid", "version"], Value::Unsigned(5));
     let refused = |what: &str, v: Value| {
-        let def = Value::Object(scx_import_sc::Object::new(vec![(what.to_owned(), v)]).unwrap());
+        let def = Value::Object(solidcraft_solidcore_compat::Object::new(vec![(what.to_owned(), v)]).unwrap());
         map(&set(
             &five,
             &["solid", "faces", "11", "surface", "definition"],
@@ -869,7 +869,7 @@ fn schema_5_reads_as_4_and_names_its_offset_definitions() {
     let e = refused("offset", Value::Null);
     assert_eq!(e.path_text(), "solid.faces[11].surface.definition.offset");
     assert_eq!(e.kind(), ErrorKind::Refused);
-    let unknown = scx_import_sc::Object::new(vec![("way".to_owned(), Value::Null)]).unwrap();
+    let unknown = solidcraft_solidcore_compat::Object::new(vec![("way".to_owned(), Value::Null)]).unwrap();
     let e = refused("offset", Value::Object(unknown));
     assert_eq!(e.kind(), ErrorKind::Refused);
 }

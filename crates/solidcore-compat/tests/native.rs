@@ -8,10 +8,10 @@
 mod common;
 
 use common::{float_offsets, object, same};
-use scx_import_sc::{DecodeCause, Limits, MAGIC, Value, decode_value};
+use solidcraft_solidcore_compat::{DecodeCause, Limits, MAGIC, Value, decode_value};
 use scx_num::error::ErrorKind;
 
-fn decode(bytes: &[u8]) -> Result<Value, scx_import_sc::DecodeError> {
+fn decode(bytes: &[u8]) -> Result<Value, solidcraft_solidcore_compat::DecodeError> {
     decode_value(bytes, &Limits::FORMAT)
 }
 

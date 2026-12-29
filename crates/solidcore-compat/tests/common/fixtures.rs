@@ -6,7 +6,7 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::indexing_slicing)]
 
-use scx_import_sc::record::{
+use solidcraft_solidcore_compat::record::{
     Brep, Curve, Curve2, Edge, EdgeUseRef, Face, Frame, Loop, OrientedEdge, OrientedFace, Region,
     Shell, Surface, Vertex,
 };
@@ -271,7 +271,7 @@ pub fn circle_form(radius: f64, z: f64) -> Curve {
 /// 1 bottom, 2 top. The wall's pcurves are lines in the NURBS form's (u, v); they are written
 /// as the pin writes them (u the quarter-arc parameter over `[0, 4]`, v the height).
 pub fn cylinder(radius: f64, height: f64) -> Brep {
-    use scx_import_sc::record::Curve2 as C2;
+    use solidcraft_solidcore_compat::record::Curve2 as C2;
     let r = radius;
     let h = height;
     let wall_form = {

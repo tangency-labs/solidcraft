@@ -6,7 +6,7 @@
 
 #![allow(dead_code)]
 
-use scx_import_sc::{MAGIC, Value};
+use solidcraft_solidcore_compat::{MAGIC, Value};
 
 /// `value` as a whole file.
 pub fn file(value: &Value) -> Vec<u8> {
@@ -85,7 +85,7 @@ pub fn same(a: &Value, b: &Value) -> bool {
 /// The object of `entries` (keys must ascend).
 pub fn object(entries: Vec<(&str, Value)>) -> Value {
     Value::Object(
-        scx_import_sc::Object::new(
+        solidcraft_solidcore_compat::Object::new(
             entries
                 .into_iter()
                 .map(|(k, v)| (k.to_owned(), v))

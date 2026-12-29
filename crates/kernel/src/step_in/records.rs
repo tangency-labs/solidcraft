@@ -1,6 +1,6 @@
 //! Imports kept as B-rep records instead of STEP text: what a file read through cadmpeg's neutral
 //! model (CADIR) becomes. Each body is scx's record of the body the reader made (or, in designs
-//! saved before scx, solidcore's JSON record, opened by `scx_import_sc`), with the faces of the
+//! saved before scx, solidcore's JSON record, opened by `solidcraft_solidcore_compat`), with the faces of the
 //! file it came from and where it goes.
 //!
 //! The records are saved in the design: it reopens without the original file, as a STEP import
@@ -185,7 +185,7 @@ pub struct RecordBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<M4>,
     /// A body solidcore saved, as its JSON record, in its own coordinates: read by
-    /// `scx_import_sc`. Only designs saved before scx hold one; none for a copy
+    /// `solidcraft_solidcore_compat`. Only designs saved before scx hold one; none for a copy
     /// ([`RecordBody::copy_of`]). Kept as it was written, so that the records' digest stays the one
     /// the design's sketches know its faces by.
     #[serde(default, skip_serializing_if = "Option::is_none")]

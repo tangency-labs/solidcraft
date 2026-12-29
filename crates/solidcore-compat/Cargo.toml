@@ -1,0 +1,33 @@
+[package]
+name = "solidcraft-solidcore-compat"
+description = "Opens bodies saved by SolidCraft before scx (solidcore's records, SCBREP05) as scx bodies"
+version.workspace = true
+edition.workspace = true
+# Moved from scx, whose code is Apache-2.0 alone (the workspace's own is MIT OR Apache-2.0).
+license = "Apache-2.0"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+scx-num = { workspace = true }
+scx-nurbs = { workspace = true }
+scx-nurbs-surface = { workspace = true }
+scx-curve = { workspace = true }
+scx-surface = { workspace = true }
+scx-brep = { workspace = true }
+# The heal of an opened record: sewing and orienting its sheets.
+scx-stitch = { workspace = true }
+
+[dev-dependencies]
+scx-mass = { workspace = true }
+# A Boolean on an opened threaded body.
+scx-boolean = { workspace = true }
+# The full check of opened bodies.
+scx-check = { workspace = true }
+# solidcore's #25631 records opened by a heal, then held.
+scx-repair = { workspace = true }
+# scx's test bodies; never published, so a later change takes it out again.
+scx-testkit = { path = "../../../scx/crates/scx-testkit", features = ["bodies"] }
+proptest = { version = "1", default-features = false, features = ["std"] }

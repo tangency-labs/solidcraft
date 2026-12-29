@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 use common::same;
 use proptest::prelude::*;
-use scx_import_sc::native::MAX_FLOAT;
-use scx_import_sc::{Limits, MAGIC, Object, Value, decode_value};
+use solidcraft_solidcore_compat::native::MAX_FLOAT;
+use solidcraft_solidcore_compat::{Limits, MAGIC, Object, Value, decode_value};
 use scx_num::error::ErrorKind;
 
 fn text(most: usize) -> impl Strategy<Value = String> {

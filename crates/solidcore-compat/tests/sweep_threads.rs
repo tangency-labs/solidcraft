@@ -14,8 +14,8 @@
 use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::PlainCx;
 use scx_brep::{Brep, Document};
-use scx_import_sc::build::Why;
-use scx_import_sc::{Limits, Opened, Trust, open, read};
+use solidcraft_solidcore_compat::build::Why;
+use solidcraft_solidcore_compat::{Limits, Opened, Trust, open, read};
 use scx_mass::{MassSpec, RelAccuracy, mass};
 use scx_num::frame::Frame;
 use scx_num::units::Length;

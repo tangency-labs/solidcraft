@@ -271,10 +271,10 @@ fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) -> Result<B
 }
 
 /// A saved body's value tree as JSON, the form its metadata's records read from. A float JSON
-/// cannot hold (not finite) would become null, but `scx_import_sc`'s reader refuses those before
+/// cannot hold (not finite) would become null, but `solidcraft_solidcore_compat`'s reader refuses those before
 /// this sees the tree, so none reaches here.
-fn json_of_saved(v: &scx_import_sc::Value) -> serde_json::Value {
-    use scx_import_sc::Value as V;
+fn json_of_saved(v: &solidcraft_solidcore_compat::Value) -> serde_json::Value {
+    use solidcraft_solidcore_compat::Value as V;
     match v {
         V::Null => serde_json::Value::Null,
         V::Bool(b) => (*b).into(),
@@ -374,7 +374,7 @@ pub fn decode_native_body(bytes: &[u8]) -> Result<Body> {
 /// One another version on scx wrote is read where scx reads its record (behaviour decision 174).
 /// scx proves a surface's net again on reading: one it cannot prove is refused, never another shape.
 ///
-/// A body saved before scx is opened by `scx_import_sc` ([`crate::scx::read_saved`]). Its metadata
+/// A body saved before scx is opened by `solidcraft_solidcore_compat` ([`crate::scx::read_saved`]). Its metadata
 /// (face sources, history, paint) counts the record's own faces and edges: one that does not fit
 /// the record is corrupt and refused. Opening the shape may join or cut faces and edges; a body is
 /// never lost for its history then: the shape is kept, and what counts the changed faces or edges
@@ -396,11 +396,11 @@ fn decode(bytes: &[u8], by_any: bool) -> Result<SavedBody> {
         return guard("decode native B-rep", || {
             let opened = crate::scx::read_saved(bytes)?;
             let mut body = Body::of_scx(opened.body);
-            // `read_saved` above has already required `metadata` and `runtime` (scx_import_sc's
+            // `read_saved` above has already required `metadata` and `runtime` (solidcraft_solidcore_compat's
             // `Saved` reads both), so a record without them never opens, as before this change.
-            let tree = scx_import_sc::decode_value(bytes, &scx_import_sc::Limits::FORMAT).map_err(invalid)?;
+            let tree = solidcraft_solidcore_compat::decode_value(bytes, &solidcraft_solidcore_compat::Limits::FORMAT).map_err(invalid)?;
             let field = |key: &str| match &tree {
-                scx_import_sc::Value::Object(o) => o.get(key).map(json_of_saved),
+                solidcraft_solidcore_compat::Value::Object(o) => o.get(key).map(json_of_saved),
                 _ => None,
             };
             let mut saved: wire::Metadata = serde_json::from_value(field("metadata").ok_or_else(|| invalid("saved metadata"))?).map_err(invalid)?;

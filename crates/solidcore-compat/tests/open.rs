@@ -18,9 +18,9 @@ use scx_brep::op::{Cx, NoTrace, Proofs, Scratch, Settings, WarningKind};
 use scx_brep::{
     Brep, Document, Entity, FinishCause, GeometryCause, OrientationCause, PcurveWriteError,
 };
-use scx_import_sc::build::BuildCause;
-use scx_import_sc::record::{self, Loop, Region, Site, StructureCause};
-use scx_import_sc::{OpenCause, OpenError, Opened, Trust, open};
+use solidcraft_solidcore_compat::build::BuildCause;
+use solidcraft_solidcore_compat::record::{self, Loop, Region, Site, StructureCause};
+use solidcraft_solidcore_compat::{OpenCause, OpenError, Opened, Trust, open};
 use scx_mass::{MassSpec, RelAccuracy, mass};
 use scx_num::cert::{Basis, Owed};
 use scx_num::error::ErrorKind;

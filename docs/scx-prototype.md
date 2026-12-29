@@ -37,7 +37,7 @@ It is not a switch inside solidcore's wrapper. The pieces:
 
 ### How bodies cross
 
-- **Into scx (adopt):** the record is saved as `SCBREP05` and opened by `scx_import_sc`
+- **Into scx (adopt):** the record is saved as `SCBREP05` and opened by `solidcraft_solidcore_compat`
   (`Trust::Heal`). The id each record entity was built with is kept, so history on an adopted
   operand names the operand's record indices.
 - **Out of scx:** the scx body is written as an `ExactBody` (`crates/kernel-scx/src/exact.rs`,

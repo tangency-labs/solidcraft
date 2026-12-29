@@ -23,7 +23,6 @@ scx-local = { workspace = true }
 scx-planar = { workspace = true }
 scx-nurbs = { workspace = true }
 scx-step = { workspace = true }
-scx-import-sc = { workspace = true }
 scx-blend = { workspace = true }
 scx-taper = { workspace = true }
 scx-tess = { workspace = true }
@@ -59,6 +58,8 @@ scx-threads = { workspace = true }
 scx-weld = { workspace = true }
 serde_with = { workspace = true }
 solidcraft-kernel-services = { workspace = true }
+# The reader of bodies saved before scx (solidcore's records).
+solidcraft-solidcore-compat = { workspace = true }
 solidcraft-values = { workspace = true }
 solidcraft-geom = { workspace = true }
 # Deterministic maths (DetMath), forwarding to scx_num::fmath.

@@ -7,14 +7,14 @@
 
 #![allow(dead_code, clippy::ref_option, clippy::unwrap_used)]
 
-use scx_import_sc::record::blend::*;
-use scx_import_sc::record::sweep::{SweepDefinition, SweepMotion};
-use scx_import_sc::record::{
+use solidcraft_solidcore_compat::record::blend::*;
+use solidcraft_solidcore_compat::record::sweep::{SweepDefinition, SweepMotion};
+use solidcraft_solidcore_compat::record::{
     Change, Contact, Curve, Curve2, Edge, EdgeHistory, EdgeOrigin, EdgeUseRef, Face, FaceHistory,
     FaceOrigin, FacePaint, FaceSource, Frame, History, Loop, Metadata, OrientedEdge, OrientedFace,
     Paint, Region, RegionContact, Runtime, Saved, Segment, Shell, Surface, Vertex,
 };
-use scx_import_sc::{Object, Value};
+use solidcraft_solidcore_compat::{Object, Value};
 
 pub fn obj(mut entries: Vec<(&str, Value)>) -> Value {
     entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -356,7 +356,7 @@ pub fn edge(x: &Edge) -> Value {
 }
 
 /// Whether a face of `x` is an offset: schema 5's, which a schema-4 body never holds.
-pub fn has_offset(x: &scx_import_sc::record::Brep) -> bool {
+pub fn has_offset(x: &solidcraft_solidcore_compat::record::Brep) -> bool {
     x.faces.iter().any(|f| {
         matches!(&f.surface, Surface::Blend { definition }
             if matches!(definition.as_ref(), BlendDefinition::Offset(_) | BlendDefinition::BlendOffset(_)))
@@ -364,7 +364,7 @@ pub fn has_offset(x: &scx_import_sc::record::Brep) -> bool {
 }
 
 /// A body at the oldest schema that holds it (the pin writes its newest; both read alike).
-pub fn brep(x: &scx_import_sc::record::Brep) -> Value {
+pub fn brep(x: &solidcraft_solidcore_compat::record::Brep) -> Value {
     obj(vec![
         ("version", u(if has_offset(x) { 5 } else { 4 })),
         ("tolerance", f(x.tolerance)),

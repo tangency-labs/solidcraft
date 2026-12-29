@@ -1,6 +1,7 @@
-# scx-import-sc
+# solidcraft-solidcore-compat
 
-Opens bodies that solidcore saved, without linking solidcore.
+Opens bodies saved by SolidCraft before it ran on scx, when its kernel was solidcore, as scx bodies.
+Only older files hold such records; new files never do, and nothing here writes one.
 
 ## What it handles
 
@@ -16,17 +17,10 @@ Opens bodies that solidcore saved, without linking solidcore.
 - `RecordIndex`: which entity of the body each entry of the record became.
 - `Limits`, `ReadError`, `OpenError`.
 
-scx's own bodies are saved by [scx-record](../scx-record/README.md).
-
 ## How it fits
 
-- Builds on [scx-num](../scx-num/README.md), [scx-nurbs](../scx-nurbs/README.md),
-  [scx-nurbs-surface](../scx-nurbs-surface/README.md), [scx-curve](../scx-curve/README.md),
-  [scx-surface](../scx-surface/README.md), [scx-brep](../scx-brep/README.md) and
-  [scx-stitch](../scx-stitch/README.md).
-- Used by [scx-rig](../scx-rig/README.md) and [scx-lab-pin](../scx-lab-pin/README.md).
-
-## More
-
-- [Public items](../../docs/api/scx-import-sc.md). This page is generated and may lag behind the
-  source.
+- Used by the kernel adapter (`crates/kernel`) alone: `scx::read_saved` for a design's saved bodies
+  and `step_in/part.rs` for an old import's records.
+- Builds on scx (`scx-num`, `scx-nurbs`, `scx-nurbs-surface`, `scx-curve`, `scx-surface`, `scx-brep`,
+  `scx-stitch`) and on no SolidCraft crate.
+- Moved from scx's `crates/scx-import-sc` (`f2c71fb370`). Licensed under Apache-2.0, as scx is.

@@ -11,7 +11,7 @@
 
 use scx_brep::op::{Cx, NoTrace, Proofs, Scratch, Settings};
 use scx_brep::{Brep, Document};
-use scx_import_sc::{Limits, Trust, open, read};
+use solidcraft_solidcore_compat::{Limits, Trust, open, read};
 use scx_mass::{MassSpec, RelAccuracy, mass};
 use scx_num::budget::Stop;
 use scx_num::vector3d::Point3;

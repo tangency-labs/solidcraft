@@ -9,8 +9,8 @@
 mod common;
 
 use common::fixtures::*;
-use scx_import_sc::record::blend::*;
-use scx_import_sc::record::{
+use solidcraft_solidcore_compat::record::blend::*;
+use solidcraft_solidcore_compat::record::{
     BlendWhy, Brep, Curve, Edge, Loop, MAX_DEPTH, MAX_ITEMS, MAX_SPLINE_CONTROLS, OrientedFace,
     Region, Shell, Site, StructureCause as C, Surface, Table, Vertex,
 };
@@ -453,7 +453,7 @@ fn labels_need_their_forms(b: &Brep) -> Result<(), C> {
 
 #[test]
 fn a_label_is_its_form_and_a_form_names_only_what_has_one() {
-    let frame = scx_import_sc::record::Frame {
+    let frame = solidcraft_solidcore_compat::record::Frame {
         origin: [0.0; 3],
         x_axis: [1., 0., 0.],
         y_axis: [0., 1., 0.],
@@ -927,7 +927,7 @@ fn an_edge_of_another_kind_is_not_confused_with_a_blend() {
 #[test]
 fn bad_circles_and_intervals_are_refused() {
     // The pin's `arc_of` refusals: a radius of nothing or less, an interval past a turn or empty.
-    let frame = scx_import_sc::record::Frame {
+    let frame = solidcraft_solidcore_compat::record::Frame {
         origin: [0.0; 3],
         x_axis: [1., 0., 0.],
         y_axis: [0., 1., 0.],
@@ -955,7 +955,7 @@ fn bad_circles_and_intervals_are_refused() {
     assert_eq!(refused(&b), (Site::Edge(0), C::Coordinate));
 }
 
-fn sweep_why(f: impl FnOnce(&mut scx_import_sc::record::sweep::SweepDefinition)) -> Option<C> {
+fn sweep_why(f: impl FnOnce(&mut solidcraft_solidcore_compat::record::sweep::SweepDefinition)) -> Option<C> {
     let mut d = common::record_samples::sweep();
     f(&mut d);
     Surface::Sweep {
@@ -968,13 +968,13 @@ fn sweep_why(f: impl FnOnce(&mut scx_import_sc::record::sweep::SweepDefinition))
 
 #[test]
 fn sweep_definitions_are_checked_for_structure_in_the_pins_order() {
-    use scx_import_sc::record::SweepWhy as W;
-    use scx_import_sc::record::sweep::{MAX_HALF_ANGLE, MAX_LAW, MAX_STATIONS, SweepMotion};
-    type Edit = Box<dyn Fn(&mut scx_import_sc::record::sweep::SweepDefinition)>;
+    use solidcraft_solidcore_compat::record::SweepWhy as W;
+    use solidcraft_solidcore_compat::record::sweep::{MAX_HALF_ANGLE, MAX_LAW, MAX_STATIONS, SweepMotion};
+    type Edit = Box<dyn Fn(&mut solidcraft_solidcore_compat::record::sweep::SweepDefinition)>;
     let motion = |f: fn(
         &mut [f64; 3],
         &mut f64,
-        &mut Option<scx_import_sc::record::sweep::RadialLaw>,
+        &mut Option<solidcraft_solidcore_compat::record::sweep::RadialLaw>,
     )|
      -> Edit {
         Box::new(move |d| {

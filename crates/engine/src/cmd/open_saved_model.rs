@@ -3980,7 +3980,7 @@ mod tests {
     /// and for its words; the one comparison here has neither, and must tell the same.
     ///
     /// Test change (r45): scx reads a file's tolerance as an accuracy of half of it, so that two things
-    /// that far off meet within the whole (scx-import-sc `a_tolerance_past_the_zone_is_a_stated_accuracy_of_half_of_it`).
+    /// that far off meet within the whole (solidcraft-solidcore-compat `a_tolerance_past_the_zone_is_a_stated_accuracy_of_half_of_it`).
     /// The 0.678 mm in the file is 0.339 mm here, and is held to main's 0.5 mm as the file states it.
     /// The build here has the plate first, as the saved body does, so the faces come in another order
     /// from the design with its two sheets stitched the other way round; both must be the same shape.

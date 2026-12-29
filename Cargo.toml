@@ -46,6 +46,8 @@ solidcraft-sketch = { path = "crates/sketch", default-features = false }
 # The kernel boundary, implemented with scx (crates/kernel).
 solidcraft-kernel = { path = "crates/kernel" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
+# Opens the bodies SolidCraft saved before scx (solidcore's records) as scx bodies; the kernel adapter's only
+solidcraft-solidcore-compat = { path = "crates/solidcore-compat" }
 # The kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md)
 solidcraft-kernel-api = { path = "crates/kernel-api" }
 # A kernel of its own built against the kernel interface alone (tests of the seam)
@@ -137,7 +139,6 @@ scx-weld = { path = "../scx/crates/scx-weld" }
 scx-brep = { path = "../scx/crates/scx-brep" }
 scx-boolean = { path = "../scx/crates/scx-boolean" }
 scx-step = { path = "../scx/crates/scx-step" }
-scx-import-sc = { path = "../scx/crates/scx-import-sc" }
 scx-curve = { path = "../scx/crates/scx-curve" }
 scx-surface = { path = "../scx/crates/scx-surface" }
 scx-nurbs-surface = { path = "../scx/crates/scx-nurbs-surface" }
@@ -502,8 +503,6 @@ opt-level = 3
 [profile.web-release.package.scx-hlr]
 opt-level = 3
 [profile.web-release.package.scx-iges]
-opt-level = 3
-[profile.web-release.package.scx-import-sc]
 opt-level = 3
 [profile.web-release.package.scx-interchange]
 opt-level = 3

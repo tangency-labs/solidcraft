@@ -12,8 +12,8 @@ use common::file;
 use common::record_samples::{point, saved};
 use common::record_writer as w;
 use proptest::prelude::*;
-use scx_import_sc::record::Step;
-use scx_import_sc::{Limits, Object, ReadError, RecordError, Saved, Value, decode_value, read};
+use solidcraft_solidcore_compat::record::Step;
+use solidcraft_solidcore_compat::{Limits, Object, ReadError, RecordError, Saved, Value, decode_value, read};
 
 const ISSUE_17016: &[u8] = include_bytes!("data/issue_17016_six_section_loft_boss.brep");
 

@@ -23,6 +23,10 @@ solidcore is vendored in `solidcore/` together with its history; its own LICENSE
 ATTRIBUTION.md are there. Copyright (c) 2026 The solidcore contributors; USD BRep is
 Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES.
 
+The reader of bodies saved before scx, crates/solidcore-compat, is moved from solidcorex (scx,
+https://github.com/tangency-labs/scx, crates/scx-import-sc). Copyright (c) 2026 The solidcorex
+contributors, licensed under the Apache License 2.0 alone.
+
 Some code is adapted from sibling projects in the storytold family (CADCraft, GridCraft), which are
 licensed MIT OR Apache-2.0; ATTRIBUTION.md lists the files.
 The release packaging (.github/workflows/release.yml, packaging/) is adapted from PhotoCraft
