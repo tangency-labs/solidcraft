@@ -11271,8 +11271,9 @@ fn clearing_one_half_of_a_cut_face_keeps_the_look_of_the_other() {
 }
 
 /// A clear at the point of a look whose face is gone also takes the look of the face that holds the
-/// point, where the display mesh has another face nearer (#29206): the wall of a bore 0.002 mm
-/// inside a round bar, whose flat display pieces both lie further in than that.
+/// point, where the point picks another face (#29206): the wall of a bore 0.002 mm inside a round
+/// bar, at a point where a flat display piece of the bar's outside, which a click there lands on,
+/// runs through it.
 #[test]
 fn a_clear_at_a_lost_point_finds_the_face_it_lies_on() {
     use solidcraft_doc::appearance::{FaceLook, face_index_at, faces_within};
@@ -11282,9 +11283,21 @@ fn a_clear_at_a_lost_point_finds_the_face_it_lies_on() {
     let at = {
         let state = s.model.state();
         let tube = state.body("Tube").unwrap();
-        let on_bore = |k: usize| cad_values::Vec3::new(20. * (0.01 * k as f64).det_cos(), 20. * (0.01 * k as f64).det_sin(), 5.);
-        let hidden = |p: &cad_values::Vec3| faces_within(tube, *p, tube.body.tolerance()).iter().all(|face| face_index_at(tube, *p) != Some(*face));
-        (0..628).map(on_bore).find(hidden).expect("a point of the bore nearer another face's display pieces")
+        // Where an edge of a display piece leaves the outside, r = 20.002, and comes to r = 20.
+        let m = tube.mesh();
+        let crossing = |a: cad_values::Vec3, b: cad_values::Vec3| {
+            let along = b - a;
+            let (aa, ab, bb) = (a.x * a.x + a.y * a.y, a.x * along.x + a.y * along.y, along.x * along.x + along.y * along.y);
+            let root = (ab * ab - bb * (aa - 400.)).max(0.).sqrt();
+            let t = (-ab - root) / bb;
+            (aa > 400.01 && bb > 0. && t > 0. && t < 1.).then(|| a + along * t)
+        };
+        let hidden = |p: &cad_values::Vec3| {
+            let on = faces_within(tube, *p, tube.body.tolerance());
+            on.len() == 1 && face_index_at(tube, *p).is_some_and(|picked| picked != on[0])
+        };
+        let edges = m.triangles.iter().filter_map(|t| m.tri(t)).flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)]);
+        edges.filter_map(|(a, b)| crossing(a, b)).find(hidden).expect("a point of the bore on a display piece of the outside")
     };
     run(&mut s, "appearance.assign", json!({"faces": [{"point": [-20, 0, 5], "body": "Tube"}], "color": "#00ff00"}));
     let bore = faces_within(s.model.state().body("Tube").unwrap(), at, 1e-6);
