@@ -17,7 +17,7 @@ use solidcraft_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::sheet::FlatWork;
 use crate::sheet_surface_cuts::{holds, near_each_other, region_holds};
-use crate::{DocError, Result};
+use crate::{DocError, Result, SurfaceSheet};
 
 /// Entry `index` of `list`, the `what` (say "face") an id read from a record or from a sheet's
 /// own lists names: [`DocError::Missing`] where the list has no such entry, never a panic.
@@ -329,7 +329,7 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], joints: &[Joint
         cut_zones = true;
         let cuts = stage(
             &format!("joining what bend {}'s panels leave out under it", z + 1),
-            planar_union(Regions::unknown(zone.cuts.iter().map(on_grid).collect()), work),
+            planar_union(Regions::unknown(zone.cuts.iter().map(cut_on_grid).collect()), work),
         )?;
         let (inside, across): (Vec<Region2>, Vec<Region2>) = cuts.geometry.into_iter().partition(|c| holds_clear(&region, c));
         let mut left = if across.is_empty() {
@@ -370,7 +370,7 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], joints: &[Joint
     let lines: Vec<[Vec2; 2]> = dev.zones.iter().flat_map(|z| [z.near, z.far]).collect();
     let onto = |l: &Loop2| Loop2 { segs: solidcraft_math::sketch::loop_corners_onto_lines(&l.segs, &lines, ON_LINE, ON_GRID) };
     let cuts: Vec<Region2> =
-        dev.cuts.iter().map(|c| on_grid(&Region2 { outer: onto(&c.outer), holes: c.holes.iter().map(&onto).collect() })).collect();
+        dev.cuts.iter().map(|c| cut_on_grid(&Region2 { outer: onto(&c.outer), holes: c.holes.iter().map(&onto).collect() })).collect();
     let (inside, across): (Vec<&Region2>, Vec<&Region2>) = cuts.iter().partition(|c| pieces.geometry.iter().any(|(_, r)| holds_clear(r, c)));
     let mut out = cut_from(pieces, &across, work)?;
     let mut late = Vec::new();
@@ -678,9 +678,26 @@ pub(crate) fn join_pieces(pieces: &[(Piece, Region2)], work: &mut FlatWork) -> R
     Ok(stage("joining the sheet's pieces", put_back(joined, carried, work))?.geometry)
 }
 
+impl SurfaceSheet {
+    /// On the shown flat, one entry per bend in bend order. A slot can split the center line
+    /// into several stretches within one box. A cut that takes the entire zone leaves `None`.
+    pub fn bend_zone_bounds(&self) -> Vec<Option<Aabb2>> {
+        // Use the same grid and exact queries as the flat. Reading its boundaries
+        // keeps even the holes carried past the booleans in `join_pieces` out of
+        // the boolean's size cap.
+        let clip = solidcraft_math::RegionClip { close: CLOSE, on_grid: ON_GRID, crossings, contains: region_holds };
+        let mut boxes = Vec::with_capacity(self.bends.len());
+        for bend in &self.bends {
+            let bounds = clip.bounds(&on_grid(&bend.zone), &self.regions);
+            boxes.push((!bounds.is_empty()).then_some(bounds));
+        }
+        boxes
+    }
+}
+
 /// How long (mm) an edge two pieces of the flat share must be to join them: far longer than the
 /// booleans' rounding at the corners of a union, far shorter than any edge a sheet is drawn with.
-const SHARED: f64 = 1e-4;
+pub(crate) const SHARED: f64 = 1e-4;
 
 /// How a flange laid out in a hole meets another piece of the flat where nothing joins them (see
 /// [`refuse_overlaps`]).
@@ -999,7 +1016,7 @@ fn loop_box(l: &Loop2) -> Aabb2 {
 }
 
 /// Whether box `b` meets none of `of`.
-fn boxes_clear(b: &Aabb2, of: &[Aabb2]) -> bool {
+pub(crate) fn boxes_clear(b: &Aabb2, of: &[Aabb2]) -> bool {
     of.iter().all(|o| b.max.x < o.min.x || o.max.x < b.min.x || b.max.y < o.min.y || o.max.y < b.min.y)
 }
 
@@ -1255,6 +1272,17 @@ fn on_grid(r: &Region2) -> Region2 {
     Region2 { outer: lp(&r.outer), holes: r.holes.iter().map(lp).collect() }
 }
 
+/// A cut on the grid ([`on_grid`]), without the lines whose two ends come to one grid point: an outline
+/// read from a solid may have one where two faces' crossings end a hair apart, and the planar booleans take
+/// no line without a length. The segments beside it meet at that same point, so the outline stays closed; a
+/// line one step of the grid long stays. A cut carries no sources, so nothing counts its segments.
+fn cut_on_grid(r: &Region2) -> Region2 {
+    let gone = |s: &Seg2| matches!(*s, Seg2::Line { a, b } if a == b);
+    let lp = |l: Loop2| if l.segs.iter().all(gone) { l } else { Loop2 { segs: l.segs.into_iter().filter(|s| !gone(s)).collect() } };
+    let r = on_grid(r);
+    Region2 { outer: lp(r.outer), holes: r.holes.into_iter().map(lp).collect() }
+}
+
 /// Names the step of making the flat an error came from.
 fn stage<T>(what: &str, r: Result<T>) -> Result<T> {
     r.map_err(|e| DocError::Invalid(format!("{what}: {e}")))
@@ -1263,6 +1291,26 @@ fn stage<T>(what: &str, r: Result<T>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 4 x 3 cut whose outline has a line of 0.3 nm at one corner, as read from a solid: on the grid it is the
+    /// four sides, each ending where the next begins, wherever in the outline the short line comes. A line one
+    /// step of the grid long stays.
+    #[test]
+    fn a_cut_loses_a_line_without_a_length_on_the_grid_and_stays_closed() {
+        let sides = |short: f64, first: usize| {
+            let at = [(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (4.0 - short, 3.0), (0.0, 3.0)].map(|(x, y)| Vec2::new(x, y));
+            let segs = (0..5).map(|i| Seg2::Line { a: at[(first + i) % 5], b: at[(first + i + 1) % 5] }).collect();
+            cut_on_grid(&Region2 { outer: Loop2 { segs }, holes: Vec::new() }).outer.segs
+        };
+        // The short line runs from the third corner: first in the outline, last, and between two others.
+        for first in 0..5 {
+            for (short, left) in [(3e-10, 4), (1e-9, 5)] {
+                let s = sides(short, first);
+                assert_eq!(s.len(), left, "from {first}, {short}: {s:?}");
+                assert!((0..left).all(|i| s[i].end() == s[(i + 1) % left].start()), "from {first}, {short}: {s:?}");
+            }
+        }
+    }
 
     fn rect_loop(x0: f64, y0: f64, x1: f64, y1: f64) -> Loop2 {
         Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)])

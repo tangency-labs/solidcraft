@@ -87,7 +87,7 @@ fn body_rename_reuses_the_published_model_scene() {
         assert_eq!(tests::lit_over_none(&mut app, name), [0, 0, 0], "{command}: nothing of the last picture lit");
     }
     // A scene that draws its own display: the warning goes and it is lit.
-    app.viewport.key = 0;
+    build_scene_again(&mut app);
     frame(&mut app, &ctx);
     assert!(app.viewport.scenes_built > builds);
     let b = body(&app, "Plate");

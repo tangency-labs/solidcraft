@@ -11,7 +11,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-thiserror = { workspace = true }
 solidcraft-values = { workspace = true }
 solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-geom = { workspace = true }

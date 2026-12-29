@@ -178,13 +178,13 @@ pub fn between_face_pick(doc: &Document, st: &ModelState, component: u64, pick: 
             let at = apply_point(&mat_inverse(&offset)?, pick);
             let tolerance = (body.body.size() * 1e-3).max(1e-3);
             let (distance, index) = body.body.face_and_dist_at(at, tolerance)?;
-            Some((distance, body, index))
+            Some((distance, body, index, at))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0));
     let no_face =
         || DocError::Invalid(format!("no face of this part at [{:.3}, {:.3}, {:.3}]; center takes two faces of one part", pick.x, pick.y, pick.z));
-    let (_, body, index) = picked.ok_or_else(no_face)?;
-    let face = crate::naming::face_names(body).get(index).filter(|name| !name.is_empty()).cloned().ok_or_else(no_face)?;
+    let (_, body, index, at) = picked.ok_or_else(no_face)?;
+    let face = body.picked_face_name(index, at).ok_or_else(no_face)?;
     Ok(FacePick::new(pick, face))
 }
 
@@ -1105,7 +1105,7 @@ pub(super) fn x_axis(doc: &Document, st: &ModelState, component: u64, x: Option<
 /// The persistent name of the exact trimmed face at `pick`, in component coordinates.
 /// `round` prefers a cylinder or cone when faces meet at a rim.
 pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3, round: bool) -> Option<String> {
-    let mut best: Option<(f64, &ModelBody, usize)> = None;
+    let mut best: Option<(f64, &ModelBody, usize, Vec3)> = None;
     for b in component_bodies(doc, st, component) {
         if b.body.is_mesh() {
             continue;
@@ -1125,12 +1125,12 @@ pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3,
             );
             let score = d - if round && is_round { tol } else { 0.0 };
             if best.as_ref().is_none_or(|(s, ..)| score < *s) {
-                best = Some((score, b, f));
+                best = Some((score, b, f, p));
             }
         }
     }
-    let (_, b, f) = best?;
-    crate::naming::face_names(b).get(f).filter(|n| !n.is_empty()).cloned()
+    let (_, b, f, p) = best?;
+    b.picked_face_name(f, p)
 }
 
 /// The names of the faces of `component` that hold `pick` (the component's coordinates), each to its

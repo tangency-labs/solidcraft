@@ -2375,7 +2375,7 @@ fn a_loft_to_a_point_places_its_rows_by_the_drawn_curves() {
     let loft = |split: bool| {
         let sections: Vec<(Plane, Loop2)> = (0..3).map(|k| section(k, split)).collect();
         let joins: Vec<bool> = if split { [false, true, false].repeat(3) } else { [false, false].repeat(3) };
-        crate::loft_sections_to_point(&sections, &joins, Vec3::new(0.0, 5.0, 100.0), &[], crate::RailFit::Scale).unwrap()
+        crate::loft_sections_to_point(&sections, &joins, Vec3::new(0.0, 5.0, 100.0), &[], crate::RailFit::Scale, false).unwrap()
     };
     let (whole, split) = (loft(false), loft(true));
     assert_eq!(whole.face_count(), 3, "the base, the arch's wall and the line's");
@@ -2399,7 +2399,7 @@ fn a_loft_through_three_squares_closes_at_a_point() {
         (Plane::XY.offset(10.0 * k as f64), Loop2::polygon(&corners))
     };
     let sections: Vec<(Plane, Loop2)> = (0..3).map(square).collect();
-    let loft = |z: f64| crate::loft_sections_to_point(&sections, &[], Vec3::new(0.0, 0.0, z), &[], crate::RailFit::Scale);
+    let loft = |z: f64| crate::loft_sections_to_point(&sections, &[], Vec3::new(0.0, 0.0, z), &[], crate::RailFit::Scale, false);
     let body = loft(50.0).unwrap();
     assert_eq!(body.face_count(), 5);
     let volume = crate::measure(&body).unwrap().volume;

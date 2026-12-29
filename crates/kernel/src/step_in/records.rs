@@ -482,6 +482,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         bodies.push(ImportedBody {
             source_item: source as u64,
             face_origin: part.face_origin.clone(),
+            face_numbers: None,
             name: r.name.clone(),
             common_face_name: None,
             body,
@@ -520,6 +521,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         bodies,
         warnings,
         report,
+        representations: Vec::new(),
         schema: String::new(),
         system: records.system.clone(),
         preprocessor: String::new(),
@@ -672,6 +674,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         imported_bodies.push(ImportedBody {
             source_item: k as u64,
             face_origin,
+            face_numbers: None,
             name: entry.name.clone(),
             common_face_name: None,
             body,
@@ -712,6 +715,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         bodies: imported_bodies,
         warnings: imp_warnings,
         report,
+        representations: Vec::new(),
         schema: String::new(),
         system: String::new(),
         preprocessor: String::new(),

@@ -1840,6 +1840,31 @@ pub fn read_stale_model(bytes: &[u8]) -> Option<solidcraft_doc::SavedModel> {
     DesignContainerReader::new(Cursor::new(bytes)).ok()?.stale_geometry()
 }
 
+/// The model of [`read_stale_model`], read from the design's bytes when it is first asked for and
+/// only then: decoding its bodies can take longer than the rest of an open, and more than one step
+/// of it asks.
+pub struct StaleModel<'a> {
+    bytes: &'a [u8],
+    read: std::cell::OnceCell<Option<solidcraft_doc::SavedModel>>,
+}
+
+impl<'a> StaleModel<'a> {
+    pub fn of(bytes: &'a [u8]) -> Self {
+        Self { bytes, read: std::cell::OnceCell::new() }
+    }
+
+    /// `None` as [`read_stale_model`] says it.
+    pub fn get(&self) -> Option<&solidcraft_doc::SavedModel> {
+        self.read.get_or_init(|| read_stale_model(self.bytes)).as_ref()
+    }
+
+    /// [`Self::get`], for a caller that keeps it.
+    pub fn take(self) -> Option<solidcraft_doc::SavedModel> {
+        self.get();
+        self.read.into_inner().flatten()
+    }
+}
+
 /// A design file read for opening ([`read_design_file_once`]): its document, the model it keeps,
 /// whether it is signed, its provenance records and, when asked, the signature check, all from
 /// one reading of the file.
@@ -5493,6 +5518,29 @@ mod tests {
         let per_read = (validated() - before) / reads;
         println!("KEPT_DESIGN_READ document_bytes={document} reads={reads} validated_per_read={per_read} best_ms={best:.1}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_cache_marks_inclined_walls_even_for_stale_recovery() {
+        let doc = document();
+        let mut model = native_geometry();
+        for (inclined, expected) in [(false, "solidcraft-model-cache/10"), (true, "solidcraft-model-cache/11")] {
+            if inclined {
+                model.records["rib_growth_records"] = json!(1);
+            }
+            let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model)).unwrap();
+            let mut entries = parts(&bytes);
+            let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+            assert_eq!(manifest["format"], expected);
+            manifest["evaluation"] = json!("a-different-build");
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            assert!(read_design_with_stale_model(&package(&entries)).is_some());
+            if inclined {
+                manifest["format"] = json!("solidcraft-model-cache/10");
+                entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+                assert!(read_design_with_stale_model(&package(&entries)).is_none());
+            }
+        }
     }
 
     #[test]

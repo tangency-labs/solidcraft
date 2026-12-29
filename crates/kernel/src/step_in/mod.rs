@@ -19,9 +19,10 @@ pub mod p21;
 pub(crate) mod part;
 mod read_as;
 pub mod records;
+mod shapes;
 mod store;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,7 @@ use p21::{Exchange, Param};
 pub use read_as::StepReadAs;
 use scx_p21::product::representation_params;
 use scx_p21::units::{UndefinedPrefix, UnitKind};
+pub use shapes::PartShape;
 pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// A body read from a STEP file.
@@ -47,6 +49,9 @@ pub struct ImportedBody {
     pub source_item: u64,
     /// Original STEP face entity of each kernel face, including seam pieces.
     pub face_origin: Vec<u64>,
+    /// The number each face has when the body's shells are taken in the order the file lists them,
+    /// where the body has them in another one. scx keeps the file's order, so its imports have none.
+    pub face_numbers: Option<Vec<usize>>,
     /// Solid name (the brep's label), else the product name.
     pub name: String,
     /// Original face label shared by every imported face, when meaningful and unambiguous.
@@ -169,6 +174,10 @@ pub struct StepImport {
     pub warnings: Vec<String>,
     /// The same, by kind and part, with what came in of the file's parts: for a summary in words.
     pub report: ImportReport,
+    /// The shapes of each part the file gives several of, with those it names as alternatives
+    /// left out; empty for a file that names none, and for a design's import from before they were
+    /// known.
+    pub representations: Vec<PartShape>,
     /// FILE_SCHEMA (e.g. `AUTOMOTIVE_DESIGN`, `CONFIG_CONTROL_DESIGN`, `AP242_…`).
     pub schema: String,
     /// FILE_NAME originating system.
@@ -546,6 +555,11 @@ fn dress_with(
     body.with_face_sources(Some(std::sync::Arc::new(identities)))
 }
 
+/// Whether the file's solid `b` has no face, read or left out.
+fn no_faces(b: &scx_step::Built) -> bool {
+    b.faces.is_empty() && b.body.faces().next().is_none() && b.surfaces.as_ref().is_none_or(|s| s.left_out.is_empty())
+}
+
 /// One body slot of the file: a placed use of a body (or a body no product places), in the
 /// order a selection counts them.
 struct Slot {
@@ -555,6 +569,9 @@ struct Slot {
     instance: Option<usize>,
     /// Where it goes.
     m: M4,
+    /// The shapes it is of, in a file that names alternatives ([`shapes::Shapes`]): each the part and the
+    /// representation the file gives the shape by, its own part's first.
+    shapes: Vec<(usize, u64)>,
 }
 
 /// The physical materials a file states ([`scx_step::material::read`]).
@@ -763,6 +780,8 @@ struct Reading {
     warnings: BTreeMap<String, Noted>,
     /// What it reads as a version before this one did ([`StepReadAs`]).
     read_as: StepReadAs,
+    /// The shapes a design holds, where a new import chooses others.
+    kept: Option<shapes::Kept>,
 }
 
 impl Reading {
@@ -815,6 +834,7 @@ impl Reading {
             invisible: pres.invisible.into_iter().collect(),
             warnings: BTreeMap::new(),
             read_as,
+            kept: None,
         })
     }
 
@@ -1013,7 +1033,7 @@ impl Reading {
             let one = [p.body];
             for item in imp.pieces.get(&p.body).map_or(&one[..], Vec::as_slice).iter().copied() {
                 placed_items.insert(item);
-                slots.push(Slot { item, instance: Some(p.instance), m });
+                slots.push(Slot { item, instance: Some(p.instance), m, shapes: Vec::new() });
             }
         }
         // The bodies and meshes that only an alternative shape of a part has: no bodies of the
@@ -1026,12 +1046,14 @@ impl Reading {
         let of_alternative = |shape: usize| products.shapes.get(shape).is_some_and(|s| s.alternative);
         let main_meshes: HashSet<u64> = products.meshes.iter().filter(|m| !of_alternative(m.shape)).map(|m| m.mesh).collect();
         alternatives.extend(products.meshes.iter().filter(|m| of_alternative(m.shape) && !main_meshes.contains(&m.mesh)).map(|m| m.mesh));
-        let tess_reps: Vec<(u64, u64)> = scx_step::tessellated::tessellated(&self.ex, &Self::options(false), &scx_brep::Document::default())
+        let mut tess_reps: Vec<(u64, u64)> = scx_step::tessellated::tessellated(&self.ex, &Self::options(false), &scx_brep::Document::default())
             .iter()
             // Nor is the mesh of a composite part's layer a body.
-            .filter(|t| t.of.is_none() && !alternatives.contains(&t.entity))
+            .filter(|t| t.of.is_none())
             .map(|t| (t.entity, t.representation))
             .collect();
+        let own_meshes: HashSet<u64> = tess_reps.iter().map(|(item, _)| *item).collect();
+        tess_reps.retain(|(item, _)| !alternatives.contains(item));
         // A tessellated representation no placed body shares is a part's shape of its own: it
         // goes at each instance of the part whose definition gives it that representation.
         let rep_definitions: HashMap<u64, Vec<u64>> = if tess_reps.iter().any(|(_, rep)| !rep_instance.contains_key(rep)) {
@@ -1056,7 +1078,7 @@ impl Reading {
                 continue;
             }
             if let Some(&(instance, m)) = rep_instance.get(&rep) {
-                slots.push(Slot { item, instance: Some(instance), m });
+                slots.push(Slot { item, instance: Some(instance), m, shapes: Vec::new() });
                 continue;
             }
             let definitions = rep_definitions.get(&rep).map(Vec::as_slice).unwrap_or_default();
@@ -1064,23 +1086,40 @@ impl Reading {
             for (i, inst) in products.instances.iter().enumerate() {
                 if products.parts.get(inst.part).is_some_and(|p| definitions.contains(&p.definition)) {
                     let m = world.get(i).copied().unwrap_or(IDENTITY);
-                    slots.push(Slot { item, instance: Some(i), m });
+                    slots.push(Slot { item, instance: Some(i), m, shapes: Vec::new() });
                     placed = true;
                 }
             }
             if !placed {
-                slots.push(Slot { item, instance: None, m: IDENTITY });
+                slots.push(Slot { item, instance: None, m: IDENTITY, shapes: Vec::new() });
             }
         }
         for b in &imp.read.bodies {
             if !alternatives.contains(&b.entity) && placed_items.insert(b.entity) {
-                slots.push(Slot { item: b.entity, instance: None, m: IDENTITY });
+                slots.push(Slot { item: b.entity, instance: None, m: IDENTITY, shapes: Vec::new() });
             }
         }
         for s in &imp.read.skipped {
             if !alternatives.contains(&s.entity) && placed_items.insert(s.entity) {
-                slots.push(Slot { item: s.entity, instance: None, m: IDENTITY });
+                slots.push(Slot { item: s.entity, instance: None, m: IDENTITY, shapes: Vec::new() });
             }
+        }
+        // The shape each part comes in with, where the file gives several.
+        let of_shapes =
+            if self.read_as.main_shapes_only { shapes::Shapes::read(products, &imp.pieces, |item| own_meshes.contains(&item)) } else { None };
+        if let Some(of) = &of_shapes {
+            let gives = |item: u64| match self.meshes.get(&item) {
+                Some(mesh) => mesh.is_ok(),
+                None => built.get(&item).is_some_and(|b| !no_faces(b)),
+            };
+            slots = of.choose(slots, template, gives, self.kept.as_ref());
+            // What the shapes left out show is no body, whichever they are.
+            let shown: HashSet<u64> = slots.iter().map(|s| s.item).collect();
+            alternatives.retain(|item| !shown.contains(item));
+            alternatives.extend(of.items().filter(|item| !shown.contains(item)));
+        } else if let Some(kept) = self.kept.as_ref().filter(|k| k.leaves_out()) {
+            let name = |i: usize| products.instances.get(i).and_then(|inst| products.parts.get(inst.part)).map(part_name);
+            slots.retain(|s| !s.instance.and_then(name).is_some_and(|name| kept.is_out(&name, s.item)));
         }
         let source_single_root =
             products.instances.iter().filter(|i| i.parent.is_none()).count() + usize::from(slots.iter().any(|s| s.instance.is_none())) == 1;
@@ -1243,6 +1282,7 @@ impl Reading {
             bodies.push(ImportedBody {
                 source_item: item,
                 face_origin: part.face_origin.clone(),
+                face_numbers: None,
                 name,
                 common_face_name,
                 body,
@@ -1424,13 +1464,40 @@ impl Reading {
                 other => self.note(IssueKind::File, None, 0, other.to_string()),
             }
         }
+        let came: HashSet<(usize, u64)> = slots.iter().zip(&made).filter(|(_, b)| b.is_some()).flat_map(|(s, _)| s.shapes.iter().copied()).collect();
+        let representations = of_shapes.as_ref().map(|of| of.listed(&came, body_index.is_some())).unwrap_or_default();
+        for name in of_shapes.iter().flat_map(|of| of.exact_for_a_mesh(&came)) {
+            let said =
+                format!("part '{name}': the file gives a mesh as its main shape and an exact shape as an alternative; the exact shape was imported");
+            self.note(IssueKind::File, None, 0, said);
+        }
+        // Nothing in the file says that a closed mesh and a solid of one part are the same shape: it
+        // may be made of both, so both stay.
+        let mut both: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
+        for (slot, b) in slots.iter().zip(&made) {
+            // One in the place of a copy that could not be read is of the other part's shape alone.
+            let own = |i: &usize| slot.shapes.first().is_none_or(|(part, _)| products.instances.get(*i).is_some_and(|inst| inst.part == *part));
+            if let (Some(i), Some(b)) = (slot.instance.filter(own), b.and_then(|b| bodies.get(b)).filter(|b| b.closed)) {
+                let (exact, mesh) = both.entry(i).or_default();
+                *exact |= !b.body.is_mesh();
+                *mesh |= b.body.is_mesh();
+            }
+        }
+        let both: BTreeSet<usize> =
+            both.iter().filter(|(_, b)| **b == (true, true)).filter_map(|(i, _)| products.instances.get(*i)).map(|inst| inst.part).collect();
+        for name in both.iter().filter_map(|part| products.parts.get(*part)).map(part_name) {
+            let said = format!(
+                "part '{name}' came in as an exact body and a mesh body, and both count towards its mass; if they show the same shape, delete one of them"
+            );
+            self.note(IssueKind::File, None, 0, said);
+        }
         if !alternatives.is_empty() {
             let left = count_of(alternatives.len());
             self.note(
                 IssueKind::File,
                 None,
                 0,
-                format!("the file gives parts alternative shapes too: only their main shapes are imported ({left} left out)"),
+                format!("the file gives parts alternative shapes too: each part is imported in one of its shapes only ({left} left out)"),
             );
         }
         // Curves on their own are left out: the import takes solids and surfaces only.
@@ -1534,6 +1601,7 @@ impl Reading {
             tree,
             warnings,
             report,
+            representations,
             schema: header.schemas().join(", "),
             system: file_name.originating_system,
             preprocessor: file_name.preprocessor_version,
@@ -1618,7 +1686,7 @@ impl Reading {
         // A solid whose shell lists no face is no body: it is not imported, naming its shell
         // (as main's reader says it). One the file gives by a rule (a disc swept along a curve) has
         // faces the file doesn't list.
-        if b.faces.is_empty() && b.body.faces().next().is_none() && b.surfaces.as_ref().is_none_or(|s| s.left_out.is_empty()) {
+        if no_faces(b) {
             return Err(format!("shell #{} has no faces", empty_shell(&self.ex, item)));
         }
         let face_origin = part::origins(&b.body, b.faces.iter().map(|&(entity, f)| (f, entity)));
@@ -1994,7 +2062,7 @@ pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Re
 /// [`step_import_selection_shared`] read as `read_as` says: as a new import, or as the
 /// version that made a saved one.
 pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, read_as: StepReadAs) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_with_workers(text, part::workers(), body_index, read_as)
+    step_import_selection_with_workers(text, part::workers(), body_index, ReadMode { read_as, kept: None })
 }
 
 /// [`step_import_shared`] with at most `workers` inner worker threads for solid conversion and
@@ -2007,23 +2075,76 @@ pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<std
 /// [`step_import_shared_with_workers`] read as `read_as` says, as
 /// [`step_import_selection_shared_mode`].
 pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, read_as: StepReadAs) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_with_workers(text, workers, None, read_as)
+    step_import_selection_with_workers(text, workers, None, ReadMode { read_as, kept: None })
 }
 
-fn step_import_selection_with_workers(
+/// The STEP text a design keeps, read as the design was made from it: as `read_as` says, and
+/// `saved` is the product tree it kept of its import. Each part comes in with the shapes the design
+/// holds it in, whatever a new import would choose: later steps of the design work on their faces.
+/// A design from before alternative shapes were known (`main_shapes_only` is false) has a body for
+/// each shape of a part, and keeps them all; so does one that kept no tree, or a tree that does not
+/// say its items. One of main's has no such mark though its reader knew them: its tree tells. Any
+/// other read is [`step_import_selection_shared_mode`]'s. `workers`: at most so many threads
+/// (`None`: as many as there are).
+pub fn step_import_of_design(
     text: &str,
-    workers: usize,
+    workers: Option<usize>,
     body_index: Option<usize>,
     read_as: StepReadAs,
+    saved: &[StepNode],
 ) -> Result<std::sync::Arc<StepImport>> {
-    let (key, heal) = (text_key_mode(text, body_index, read_as), crate::heals_tolerance_defects());
+    let workers = workers.unwrap_or_else(part::workers);
+    let read = |read_as, kept| step_import_selection_with_workers(text, workers, body_index, ReadMode { read_as, kept });
+    // A body the design selected is read whichever shape it is of.
+    if body_index.is_some() || !shapes::lists_items(saved) || !read_as::names_alternatives(text) {
+        return read(read_as, None);
+    }
+    let known = StepReadAs { main_shapes_only: true, ..read_as };
+    let imp = read(known, None);
+    if read_as.main_shapes_only {
+        let imp = imp?;
+        if !imp.chose_other_shapes_than(saved) {
+            return Ok(imp);
+        }
+        let kept = shapes::Kept::new(&imp.representations, saved, &[]);
+        return read(known, Some(&kept));
+    }
+    // A file without a main shape that can be read has bodies all the same as it was read then.
+    let Ok(imp) = imp else { return read(read_as, None) };
+    if imp.representations.is_empty() {
+        return read(read_as, None);
+    }
+    let bodies = |tree: &[StepNode]| shapes::nodes(tree).iter().map(|n| n.items.len()).sum::<usize>();
+    if !imp.chose_other_shapes_than(saved) && bodies(saved) == bodies(&imp.tree) {
+        return Ok(imp);
+    }
+    let then = read(read_as, None)?;
+    let kept = shapes::Kept::new(&imp.representations, saved, &then.tree);
+    let then = if kept.leaves_out() { read(read_as, Some(&kept))? } else { then };
+    // Read as if nothing were marked, it does not say the shapes itself.
+    let came: HashSet<u64> = shapes::nodes(&then.tree).iter().flat_map(|n| n.items.iter().copied()).collect();
+    let mut representations = imp.representations.clone();
+    representations.iter_mut().for_each(|s| s.used = s.items.iter().any(|item| came.contains(item)));
+    Ok(Arc::new(StepImport { representations, ..(*then).clone() }))
+}
+
+/// What a read takes for bodies.
+#[derive(Clone, Copy)]
+struct ReadMode<'a> {
+    read_as: StepReadAs,
+    /// The shapes a design holds, where they are others than `read_as` alone reads.
+    kept: Option<&'a shapes::Kept>,
+}
+
+fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Option<usize>, mode: ReadMode) -> Result<std::sync::Arc<StepImport>> {
+    let (key, heal) = (text_key_mode(text, body_index, mode), crate::heals_tolerance_defects());
     if let Some(imp) = recent(key, heal) {
         return Ok(imp);
     }
     let _span = solidcraft_profile::span("import", "step.import");
     // The same bytes read under the same settings by this build before, checked: taken as kept
     // ([`store`]), not read again.
-    let stored = store::find(text, body_index, heal, read_as);
+    let stored = store::find(text, body_index, heal, mode);
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
@@ -2031,7 +2152,9 @@ fn step_import_selection_with_workers(
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    let mut reading = StepReading::new_selection_as(text, body_index, read_as)?;
+    let mut reading = StepReading::new_selection_as(text, body_index, mode.read_as)?;
+    reading.key = key;
+    reading.reading.kept = mode.kept.cloned();
     reading.workers = workers.max(1);
     let imp = reading.finish_shared()?;
     if let Some((store, stored_key)) = stored {
@@ -2048,18 +2171,21 @@ fn recent(key: ImportKey, heal: bool) -> Option<Arc<StepImport>> {
 /// The cache key of a STEP text and selection, read as a new import.
 #[cfg(test)]
 fn text_key(text: &str, body_index: Option<usize>) -> ImportKey {
-    text_key_mode(text, body_index, StepReadAs::NEW)
+    text_key_mode(text, body_index, ReadMode { read_as: StepReadAs::NEW, kept: None })
 }
 
 /// The cache key of a STEP text, selection and how it is read: a whole read, a selected one and
 /// one as an earlier version read are kept apart.
-fn text_key_mode(text: &str, body_index: Option<usize>, read_as: StepReadAs) -> ImportKey {
+fn text_key_mode(text: &str, body_index: Option<usize>, mode: ReadMode) -> ImportKey {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     // A new import's key is the text's alone, as a digest taken while it streams has it.
-    if read_as != StepReadAs::NEW {
-        read_as.hash(&mut h);
+    if mode.read_as != StepReadAs::NEW {
+        mode.read_as.hash(&mut h);
+    }
+    if let Some(kept) = mode.kept {
+        kept.hash(&mut h);
     }
     (h.finish(), text.len(), body_index)
 }
@@ -2209,7 +2335,7 @@ impl StepReading {
             reading: Reading::new(text, read_as)?,
             built: false,
             body_index,
-            key: text_key_mode(text, body_index, read_as),
+            key: text_key_mode(text, body_index, ReadMode { read_as, kept: None }),
             small: text.len() <= KEEP_SMALL_BYTES,
             heal: crate::heals_tolerance_defects(),
             workers: part::workers(),

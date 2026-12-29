@@ -1063,11 +1063,8 @@ mod tests {
         check(&s, "Board", 14.0);
     }
 
-    /// A body cut in two keeps a canvas on each piece when the body is renamed.
-    ///
-    /// Test change (decision 34): the piece split off kept its name (`Plate (1)`) and only the
-    /// canvas on the renamed body changed. A piece named after its body now follows the body's
-    /// rename (`Board (1)`), so both canvases are on `Board` and each stays on its face.
+    /// A body cut in two keeps a canvas on each piece when the body is renamed: the piece split off
+    /// keeps its name, and its canvas stays on it.
     #[test]
     fn a_canvas_on_a_split_off_piece_stays_on_it_through_a_body_rename() {
         let mut s = Session::default();
@@ -1095,17 +1092,15 @@ mod tests {
         let on = |body: &str| {
             s.doc.canvases.iter().filter(|c| solidcraft_doc::face_anchor::plane_face_anchor(&c.plane).unwrap().target.body == body).count()
         };
-        assert_eq!((on("Board"), on("Plate")), (2, 0), "both canvases follow the body and its piece");
-        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
-        assert!(names.iter().any(|n| n == "Board (1)"), "the piece follows the rename: {names:?}");
+        assert_eq!((on("Board"), on("Plate")), (1, 1), "only the canvas on the renamed body itself changes");
         s.execute("edit.undo", &json!({})).unwrap();
         check(&s);
         s.execute("edit.redo", &json!({})).unwrap();
         check(&s);
     }
 
-    /// A piece split off a body is named after it, so a canvas on the piece follows the body's
-    /// rename.
+    /// A canvas on a face that a join left on a piece of its own stays on it when the body the face was on
+    /// is renamed, and when the piece is: the piece keeps its name through the first.
     ///
     /// Test change (the owner's ruling 3, scx PF2957 slice 1, gate 764): the piece was split off by
     /// shrinking the cylinder to d = 40, where it touched the slab along a line alone and the join
@@ -1114,7 +1109,7 @@ mod tests {
     /// cylinder's side, which leaves the cylinder beyond x = 55 a body of its own, its top cap (and
     /// the canvas on it) at z = 20.
     #[test]
-    fn a_canvas_on_a_piece_a_join_splits_off_follows_the_body_rename() {
+    fn a_canvas_on_a_piece_a_join_splits_off_stays_on_it_through_a_rename_of_the_body() {
         let mut s = Session::default();
         for (command, params) in [
             ("parameters.add", json!({"name": "d", "expression": "60 mm"})),
@@ -1136,7 +1131,7 @@ mod tests {
         let check = |s: &Session, body: &str| {
             let state = s.model.state();
             let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
-            assert_eq!(names, [body.to_string(), format!("{body} (1)")]);
+            assert_eq!(names, [body, "Body1 (1)"]);
             let (vals, _) = s.doc.param_values();
             let plane = s.doc.canvas_plane(&vals, &s.doc.canvases[0], &state).unwrap_or_else(|e| panic!("{body}: {e}"));
             assert!((plane.origin.z - 20.0).abs() < 1e-9, "{body}: {:?}", plane.origin);
@@ -1146,6 +1141,10 @@ mod tests {
         check(&s, "Board");
         s.execute("edit.undo", &json!({})).unwrap();
         check(&s, "Body1");
+        s.execute("body.rename", &json!({"body": "Body1 (1)", "name": "Post"})).unwrap();
+        let (vals, _) = s.doc.param_values();
+        let plane = s.doc.canvas_plane(&vals, &s.doc.canvases[0], &s.model.state()).unwrap();
+        assert!((plane.origin.z - 20.0).abs() < 1e-9, "{:?}", plane.origin);
     }
 
     #[test]

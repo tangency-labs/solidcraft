@@ -3493,7 +3493,11 @@ fn rim_rounds_past_a_side_boss_saved_by_0_69_0_rebuild_and_take_a_smaller_size()
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": fixture("rim-rounds-past-a-side-boss-0.69.0.sc")}));
     let sound = |s: &mut Session, when: &str| {
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        assert!(
+            s.model.results.iter().all(|r| r.error.is_none()),
+            "{when}: {:?}",
+            s.model.results.iter().map(|r| (&r.name, &r.error, &r.warning)).collect::<Vec<_>>()
+        );
         let measured = run(s, "inspect.measure", json!({}));
         assert!(measured["body_count"] == 1 && measured["bodies"][0]["closed"] == true, "{when}: {measured}");
         measured["total"]["volume_mm3"].as_f64().unwrap()

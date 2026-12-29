@@ -91,6 +91,13 @@ const TABLES: [(&str, &str); 4] = [
 /// What marks a part's shape an alternative (CAx-IF's practice for alternative shapes, section 5).
 const ALTERNATIVE: &str = "alternative shape representation";
 
+/// Whether `text` may mark shapes as alternatives.
+pub(super) fn names_alternatives(text: &str) -> bool {
+    // The record's name first: a search for it is quick, and most files have none.
+    let name = ALTERNATIVE.as_bytes();
+    text.contains("NAME_ATTRIBUTE") && text.as_bytes().windows(name.len()).any(|w| w.eq_ignore_ascii_case(name))
+}
+
 /// Take from `ex` what says that a body is a layer's or an alternative shape's, so that scx reads
 /// each as the part's body it was before it knew those (a141f51a92 and older): the products and
 /// placements, the bodies and their order are then the ones a design was saved with. Nothing

@@ -10,6 +10,9 @@ use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use solidcraft_values::{Region2, Vec2};
 
+mod outline;
+pub use outline::{ClosingWall, RimPiece, SharedEdge, SheetOutline, exact_outline, sides_of};
+
 pub use scx_bodyq::Near;
 
 /// The work one region question may do (scx's budget units).

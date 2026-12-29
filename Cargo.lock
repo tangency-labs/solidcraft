@@ -1440,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "craft-plugin"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "image",
  "naga",
@@ -1454,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "craft-plugin-wasm"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "cap-std",
  "craft-plugin",
@@ -1466,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "craft-script"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -6063,7 +6063,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scx-algo"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-base",
  "scx-num",
@@ -6071,13 +6071,14 @@ dependencies = [
 
 [[package]]
 name = "scx-base"
-version = "0.1.0"
+version = "0.3.0"
 
 [[package]]
 name = "scx-blend"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
+ "scx-base",
  "scx-bodyq",
  "scx-boolean",
  "scx-brep",
@@ -6098,7 +6099,7 @@ dependencies = [
 
 [[package]]
 name = "scx-bodyq"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6115,7 +6116,7 @@ dependencies = [
 
 [[package]]
 name = "scx-boolean"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6134,7 +6135,7 @@ dependencies = [
 
 [[package]]
 name = "scx-brep"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-base",
  "scx-curve",
@@ -6146,7 +6147,7 @@ dependencies = [
 
 [[package]]
 name = "scx-cadir"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-base",
  "scx-brep",
@@ -6164,11 +6165,11 @@ dependencies = [
 
 [[package]]
 name = "scx-cadir-model"
-version = "0.1.0"
+version = "0.3.0"
 
 [[package]]
 name = "scx-check"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6186,7 +6187,7 @@ dependencies = [
 
 [[package]]
 name = "scx-curve"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6196,7 +6197,7 @@ dependencies = [
 
 [[package]]
 name = "scx-deform"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -6209,7 +6210,7 @@ dependencies = [
 
 [[package]]
 name = "scx-drawing"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-num",
  "scx-planar",
@@ -6218,7 +6219,7 @@ dependencies = [
 
 [[package]]
 name = "scx-dxf"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-num",
  "scx-nurbs",
@@ -6227,7 +6228,7 @@ dependencies = [
 
 [[package]]
 name = "scx-epoch"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-base",
  "scx-record",
@@ -6235,7 +6236,7 @@ dependencies = [
 
 [[package]]
 name = "scx-forms"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-curve",
  "scx-forms-model",
@@ -6247,14 +6248,14 @@ dependencies = [
 
 [[package]]
 name = "scx-forms-model"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-num",
 ]
 
 [[package]]
 name = "scx-frames"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-boolean",
  "scx-brep",
@@ -6266,7 +6267,7 @@ dependencies = [
 
 [[package]]
 name = "scx-hlr"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -6282,7 +6283,7 @@ dependencies = [
 
 [[package]]
 name = "scx-iges"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-base",
  "scx-brep",
@@ -6293,7 +6294,7 @@ dependencies = [
 
 [[package]]
 name = "scx-interchange"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6302,7 +6303,7 @@ dependencies = [
 
 [[package]]
 name = "scx-local"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6323,7 +6324,7 @@ dependencies = [
 
 [[package]]
 name = "scx-make"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6344,7 +6345,7 @@ dependencies = [
 
 [[package]]
 name = "scx-mass"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-brep",
  "scx-curve",
@@ -6357,7 +6358,7 @@ dependencies = [
 
 [[package]]
 name = "scx-mesh"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6373,14 +6374,14 @@ dependencies = [
 
 [[package]]
 name = "scx-num"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-base",
 ]
 
 [[package]]
 name = "scx-nurbs"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-base",
  "scx-num",
@@ -6388,7 +6389,7 @@ dependencies = [
 
 [[package]]
 name = "scx-nurbs-surface"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6398,7 +6399,7 @@ dependencies = [
 
 [[package]]
 name = "scx-offset"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6422,7 +6423,7 @@ dependencies = [
 
 [[package]]
 name = "scx-p21"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-base",
  "scx-num",
@@ -6430,7 +6431,7 @@ dependencies = [
 
 [[package]]
 name = "scx-paths"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -6450,7 +6451,7 @@ dependencies = [
 
 [[package]]
 name = "scx-planar"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6462,7 +6463,7 @@ dependencies = [
 
 [[package]]
 name = "scx-prismatic"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -6478,14 +6479,14 @@ dependencies = [
 
 [[package]]
 name = "scx-profile"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-num",
 ]
 
 [[package]]
 name = "scx-record"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-brep",
  "scx-curve",
@@ -6497,7 +6498,7 @@ dependencies = [
 
 [[package]]
 name = "scx-repair"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6515,7 +6516,7 @@ dependencies = [
 
 [[package]]
 name = "scx-sheetmetal"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -6532,7 +6533,7 @@ dependencies = [
 
 [[package]]
 name = "scx-sketch"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-base",
  "scx-num",
@@ -6541,7 +6542,7 @@ dependencies = [
 
 [[package]]
 name = "scx-ssi"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6554,7 +6555,7 @@ dependencies = [
 
 [[package]]
 name = "scx-step"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6579,7 +6580,7 @@ dependencies = [
 
 [[package]]
 name = "scx-stitch"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6595,7 +6596,7 @@ dependencies = [
 
 [[package]]
 name = "scx-surface"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6607,7 +6608,7 @@ dependencies = [
 
 [[package]]
 name = "scx-surfacing"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -6627,7 +6628,7 @@ dependencies = [
 
 [[package]]
 name = "scx-taper"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-boolean",
  "scx-brep",
@@ -6643,7 +6644,7 @@ dependencies = [
 
 [[package]]
 name = "scx-tess"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-base",
@@ -6658,7 +6659,7 @@ dependencies = [
 
 [[package]]
 name = "scx-tess-model"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-interchange",
  "scx-num",
@@ -6669,14 +6670,14 @@ dependencies = [
 
 [[package]]
 name = "scx-threads"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-num",
 ]
 
 [[package]]
 name = "scx-weld"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -7233,7 +7234,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "block2 0.6.2",
  "eframe",
@@ -7285,11 +7286,11 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-3dx-client"
-version = "0.75.0"
+version = "0.77.0"
 
 [[package]]
 name = "solidcraft-bookmarks"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
@@ -7298,7 +7299,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-cadmpeg"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
@@ -7306,7 +7307,6 @@ dependencies = [
  "png",
  "scx-cadir-model",
  "serde_json",
- "solidcraft-color",
  "solidcraft-doc",
  "solidcraft-geom",
  "solidcraft-kernel",
@@ -7318,7 +7318,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-cli"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "image",
  "log",
@@ -7348,11 +7348,11 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-color"
-version = "0.75.0"
+version = "0.77.0"
 
 [[package]]
 name = "solidcraft-control"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "getrandom 0.3.4",
  "serde",
@@ -7361,7 +7361,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-control-egui"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "egui",
  "image",
@@ -7371,7 +7371,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-derive"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7380,7 +7380,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-design-preview"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7389,11 +7389,11 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-display-units"
-version = "0.75.0"
+version = "0.77.0"
 
 [[package]]
 name = "solidcraft-doc"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "dhat",
  "getrandom 0.2.17",
@@ -7439,7 +7439,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-dynamics"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7453,7 +7453,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-engine"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "backtrace",
  "craft-plugin",
@@ -7497,7 +7497,6 @@ dependencies = [
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
  "solidcraft-feature-route",
- "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
  "solidcraft-feature-weld",
  "solidcraft-geom",
@@ -7528,7 +7527,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-engine-app"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "solidcraft-engine",
  "solidcraft-engine-cam",
@@ -7536,7 +7535,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-engine-cam"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "serde_json",
  "solidcraft-engine",
@@ -7547,7 +7546,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-exchange"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-curve",
  "scx-nurbs-surface",
@@ -7566,7 +7565,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-cam"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "solidcraft-math",
  "thiserror 2.0.21",
@@ -7574,12 +7573,11 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-cell-grid"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",
  "solidcraft-values",
@@ -7588,7 +7586,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-contact"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "solidcraft-kernel",
  "solidcraft-math",
@@ -7597,10 +7595,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-drawing"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "solidcraft-geom",
- "solidcraft-kernel-api",
  "solidcraft-math",
  "solidcraft-values",
  "thiserror 2.0.21",
@@ -7608,12 +7605,11 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-fabrication"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-curve",
  "scx-num",
  "scx-surface",
- "serde",
  "solidcraft-feature-holes",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
@@ -7624,7 +7620,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-forms"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-num",
  "serde",
@@ -7640,7 +7636,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-frames"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-num",
  "serde",
@@ -7656,7 +7652,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-holes"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-curve",
  "scx-num",
@@ -7673,15 +7669,13 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-mesh-fit"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "rayon",
  "scx-interchange",
  "scx-num",
  "scx-surface",
- "serde",
  "solidcraft-kernel",
- "solidcraft-kernel-api",
  "solidcraft-math",
  "solidcraft-values",
  "spade",
@@ -7690,7 +7684,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-plastic"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-curve",
  "scx-num",
@@ -7702,12 +7696,11 @@ dependencies = [
  "solidcraft-kernel",
  "solidcraft-math",
  "solidcraft-values",
- "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "solidcraft-feature-route"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "solidcraft-math",
  "solidcraft-values",
@@ -7715,7 +7708,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-shaft-spline"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-curve",
  "scx-num",
@@ -7724,7 +7717,6 @@ dependencies = [
  "serde_json",
  "serde_with",
  "solidcraft-kernel",
- "solidcraft-kernel-api",
  "solidcraft-math",
  "solidcraft-values",
  "thiserror 2.0.21",
@@ -7732,7 +7724,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-sheet-metal"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-curve",
  "scx-num",
@@ -7748,7 +7740,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-weld"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-curve",
  "scx-num",
@@ -7768,7 +7760,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-format"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "crc32fast",
  "serde_json",
@@ -7778,7 +7770,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-geom"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-num",
  "scx-nurbs",
@@ -7796,7 +7788,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-gpu"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "image",
  "log",
@@ -7823,20 +7815,19 @@ dependencies = [
  "solidcraft-values",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
- "thiserror 2.0.21",
  "wgpu",
 ]
 
 [[package]]
 name = "solidcraft-icon-svg"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "tiny-skia",
 ]
 
 [[package]]
 name = "solidcraft-image-orientation"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "image",
  "png",
@@ -7844,7 +7835,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-io"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "cavalier_contours",
  "chardetng",
@@ -7899,7 +7890,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "dhat",
  "log",
@@ -7970,7 +7961,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel-api"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-cadir-model",
  "serde",
@@ -7981,14 +7972,14 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel-probe"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "solidcraft-kernel-api",
 ]
 
 [[package]]
 name = "solidcraft-kernel-services"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-brep",
  "scx-forms",
@@ -8001,10 +7992,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-look"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "egui",
- "log",
  "solidcraft-color",
  "solidcraft-theme",
  "solidcraft-ui-kit",
@@ -8014,7 +8004,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-math"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "scx-num",
  "scx-profile",
@@ -8025,7 +8015,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-mcp"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "craft-script",
  "image",
@@ -8044,14 +8034,14 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-mcp-server"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "solidcraft-panel-layout"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "schemars",
  "serde",
@@ -8061,7 +8051,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-profile"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "serde_json",
  "web-time",
@@ -8069,7 +8059,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-quicklook"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -8086,7 +8076,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-render"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "flate2",
  "image",
@@ -8109,7 +8099,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-sketch"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "harfrust 0.12.0",
  "scx-curve",
@@ -8133,7 +8123,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-solidcore-compat"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "proptest",
  "scx-boolean",
@@ -8153,21 +8143,21 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-space-mouse"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "solidcraft-testkit"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "rustix 1.1.6",
 ]
 
 [[package]]
 name = "solidcraft-theme"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "egui",
  "serde",
@@ -8177,7 +8167,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-egui"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "arboard",
  "craft-plugin",
@@ -8250,7 +8240,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-intent"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "schemars",
  "serde",
@@ -8260,7 +8250,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-kit"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "arboard",
  "egui",
@@ -8286,12 +8276,11 @@ dependencies = [
  "solidcraft-window-gpu",
  "syn 2.0.119",
  "tiny-skia",
- "web-time",
 ]
 
 [[package]]
 name = "solidcraft-ui-kit-macros"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8300,14 +8289,14 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-registry"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "solidcraft-ui-text"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "flate2",
  "log",
@@ -8318,7 +8307,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-text-macros"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8328,7 +8317,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-values"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "cad-values",
  "schemars",
@@ -8340,7 +8329,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "image",
  "scx-num",
@@ -8353,7 +8342,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport-egui"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -8364,7 +8353,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport-gpu"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "log",
  "naga",
@@ -8384,7 +8373,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-views"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "schemars",
  "serde",
@@ -8394,7 +8383,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-web"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "eframe",
  "egui",
@@ -8419,7 +8408,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-weld-curved"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "solidcraft-geom",
  "solidcraft-kernel",
@@ -8429,7 +8418,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-window-gpu"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -8996,7 +8985,7 @@ dependencies = [
 
 [[package]]
 name = "ui-kit-gallery"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "eframe",
  "egui",
@@ -10573,7 +10562,7 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xtask"
-version = "0.75.0"
+version = "0.77.0"
 dependencies = [
  "flate2",
  "object 0.40.0",

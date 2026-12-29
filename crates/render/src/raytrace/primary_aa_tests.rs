@@ -3518,8 +3518,8 @@ mod composed_adaptive_map_aging_tests {
             let pass = if pilot { *absolute } else { *absolute - 16 };
             let seed = if pilot { 9 ^ 0xa511_e9b3 } else { 9 };
             let image = ::image::load_from_memory(png).unwrap().to_rgba8();
-            for (pixel, &(_, own)) in actual.counts.iter().enumerate().take(3) {
-                let samples = if pilot { pass } else { pass.min(own) };
+            for (pixel, count) in actual.counts[..3].iter().enumerate() {
+                let samples = if pilot { pass } else { pass.min(count.1) };
                 let hits = covered(camera, pixel, seed, samples);
                 assert_eq!(
                     image.get_pixel(pixel as u32, 0).0[3],

@@ -14,6 +14,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 use solidcraft_kernel::{Body, FaceSurface};
 use solidcraft_math::det::DetMath;
+use solidcraft_values::Vec2;
 use solidcraft_values::Vec3;
 
 /// The area of the patch of faces `patch` of `body`, worked out on the surface behind
@@ -121,19 +122,57 @@ fn v3(p: scx_num::vector3d::Point3) -> Vec3 {
     Vec3::new(p.x, p.y, p.z)
 }
 
-/// Gauss panels along an edge that is neither a line nor a circle.
+/// Gauss panels along an edge that is neither a line, a circle nor a conic.
 const SWEEP_PANELS: usize = 64;
 
 /// The signed area that edge `edge` sweeps about the frame's origin, `½∫(x dy − y dx)`, run
 /// along the loop's direction (`forward`: from the edge's start to its end). Summed round a
 /// loop, it is the area the loop encloses (by Green's theorem). A circle or an arc of one is
-/// worked out in closed form: the triangle to its chord and the circular segment beyond it.
+/// worked out in closed form: the triangle to its chord and the circular segment beyond it. So is
+/// a conic, each of its arcs: the triangle to its chord and the conic's segment beyond it.
 /// `None` for an edge off the plane, or one whose curve gives no derivative.
 fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: f64) -> Option<f64> {
     let triangle = |a: Vec3, b: Vec3| {
         let ((ax, ay), (bx, by)) = (frame.point(a), frame.point(b));
         0.5 * (ax * by - bx * ay)
     };
+    let off = |p: Vec3, e_tolerance: f64| (p - frame.origin).dot(frame.normal).abs() > tol.max(e_tolerance);
+    let exact = body.edge_exact(edge);
+    // A conic: a rational spline of degree 2, each of whose spans is a conic arc. The segment
+    // between an arc and its chord is exact at any weight
+    // ([`solidcraft_math::conic_segment::moments`]); even steps of the parameter miss most of the arc of
+    // a conic of large weight. An arc lies in the triangle of its ends and its control point (its
+    // weights are positive), so the three on the plane put it there. A conic is read before the
+    // circle below, which is found from points along the edge: a conic near a circle is no circle.
+    if let Some((curve @ Curve::Nurbs(spline), [t0, t1])) = &exact
+        && spline.degree() == 2
+        && spline.weights().is_some()
+    {
+        let e_tolerance = body.edge_tolerance(edge)?;
+        // The edge's ends as its curve gives them, as a line's are.
+        let (start, end) = (v3(curve.point(*t0)), v3(curve.point(*t1)));
+        let mut arcs = Vec::new();
+        let part = spline.trimmed(scx_num::extent1d::Extent1d::new(*t0, *t1)?).ok()?;
+        for span in scx_nurbs::bezier::bezier_spans(&part)? {
+            let piece: Vec<[f64; 4]> = span.into_iter().map(|([x, y, z], w)| [x, y, z, w]).collect();
+            let ([a, apex, b], w) = solidcraft_math::conic_segment::arc(&piece)?;
+            if [a, apex, b].into_iter().any(|p| off(p, e_tolerance)) {
+                return None;
+            }
+            let from_start = [a, apex, b].map(|p| {
+                let (x, y) = frame.dir(p - start);
+                Vec2::new(x, y)
+            });
+            arcs.push((from_start, w));
+        }
+        // The triangle to the edge's chord, `start × (end − start) / 2`, and the area between the
+        // chord and the arcs: both from the edge's start, so that a short edge far from the frame's
+        // origin keeps its digits.
+        let ((x, y), (dx, dy)) = (frame.point(start), frame.dir(end - start));
+        let swept = 0.5 * (x * dy - y * dx) + solidcraft_math::conic_segment::chain_area(&arcs);
+        let swept = if forward { swept } else { -swept };
+        return swept.is_finite().then_some(swept);
+    }
     if let Some(c) = solidcraft_kernel::edge_circle(body, edge) {
         let along = c.axis.vec().dot(frame.normal);
         if along.abs() < 1.0 - 1e-9 || (c.center - frame.origin).dot(frame.normal).abs() > tol {
@@ -144,13 +183,12 @@ fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: 
         let segment = 0.5 * c.radius * c.radius * (c.angle - c.angle.det_sin());
         return Some(triangle(a, b) + turn * segment);
     }
-    let (curve, [t0, t1]) = body.edge_exact(edge)?;
+    let (curve, [t0, t1]) = exact?;
     let e_tolerance = body.edge_tolerance(edge)?;
     let point = |t: f64| Some(v3(curve.point(t))).filter(|p| p.is_finite());
     if matches!(curve, Curve::Line(_)) {
         let (a, b) = (point(t0)?, point(t1)?);
-        let off = |p: Vec3| (p - frame.origin).dot(frame.normal).abs() > tol.max(e_tolerance);
-        if off(a) || off(b) {
+        if off(a, e_tolerance) || off(b, e_tolerance) {
             return None;
         }
         return Some(if forward { triangle(a, b) } else { triangle(b, a) });
@@ -165,7 +203,7 @@ fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: 
             if !(p.is_finite() && d.is_finite()) {
                 return None;
             }
-            if (p - frame.origin).dot(frame.normal).abs() > tol.max(e_tolerance) {
+            if off(p, e_tolerance) {
                 return None;
             }
             let ((px, py), (dx, dy)) = (frame.point(p), frame.dir(d));

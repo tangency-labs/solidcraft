@@ -15,14 +15,16 @@ const FORMAT: &str = "solidcraft-model-cache/10";
 // lists the kinds of features that have them, which `SavedModel::reads_own_distances` compares).
 fn model_format(records: &Value) -> String {
     let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
+    // (an inclined wall names the next version, which no reader that ignores its direction takes)
+    let version = if has("rib_growth_records") { "solidcraft-model-cache/11" } else { FORMAT };
     let walls = match (has("rib_draft_records"), has("rib_new_body_records")) {
-        (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
-        (true, false) => "solidcraft-model-cache/10+rib-draft",
-        (false, true) => "solidcraft-model-cache/10+rib-new-body",
-        (false, false) => FORMAT,
+        (true, true) => "+rib-draft+rib-new-body",
+        (true, false) => "+rib-draft",
+        (false, true) => "+rib-new-body",
+        (false, false) => "",
     };
     let distances = if records.get("own_distances").is_some() { "+own-distances" } else { "" };
-    format!("{walls}{distances}")
+    format!("{version}{walls}{distances}")
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
@@ -566,18 +568,23 @@ fn same_mesh(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
 /// kernel stored it ([`solidcraft_kernel::decode_saved_body`]).
 fn decode_cached_body(bytes: &[u8], another: bool) -> Option<solidcraft_doc::ReadBody> {
     if bytes.starts_with(MESH_TAG) {
-        return decode_mesh_body(bytes).map(|body| solidcraft_doc::ReadBody { body, same_faces: true, whole: true });
+        return decode_mesh_body(bytes).map(|body| solidcraft_doc::ReadBody { body, same_faces: true, whole: true, shown_wrong: false });
     }
     let read = if another {
         solidcraft_kernel::decode_saved_body(bytes)
     } else {
-        solidcraft_kernel::decode_native_body(bytes).map(|body| solidcraft_kernel::SavedBody { body, same_faces: true, whole: true })
+        solidcraft_kernel::decode_native_body(bytes).map(|body| solidcraft_kernel::SavedBody {
+            body,
+            same_faces: true,
+            whole: true,
+            shown_wrong: false,
+        })
     };
     let read = read.inspect_err(|e| log::warn!("a saved body cannot be read: {e}")).ok()?;
     if !read.whole {
         log::info!("a saved body is opened without its history: opening it changed its faces or edges (the same faces: {})", read.same_faces);
     }
-    Some(solidcraft_doc::ReadBody { body: read.body, same_faces: read.same_faces, whole: read.whole })
+    Some(solidcraft_doc::ReadBody { body: read.body, same_faces: read.same_faces, whole: read.whole, shown_wrong: read.shown_wrong })
 }
 
 /// Pre-encode identity key for deduplicating identical bodies (same record/mesh, size, colour,

@@ -165,7 +165,8 @@ pub(crate) fn for_each_face(
 
 /// The points a drag of the placement `path` snaps with: those of every face of its bodies, the
 /// grabbed one (`body`'s face `face`, grabbed at `at`) first. The parts that move with it
-/// (`group`, by placement path) offer none.
+/// (`group`, by placement path) offer none. Where nothing else is shown, as when a whole assembly is
+/// dragged, there is nothing to snap to and no face is read (#35177).
 pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face: usize, at: Vec3) -> Points {
     let Some(inv) = app.session.occurrence_placement(path).ok().and_then(|x| mat_inverse(&x.world)) else { return Points::default() };
     let world = crate::open_meshing::session_world(&app.session);
@@ -174,9 +175,6 @@ pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face
     let paths: std::collections::HashMap<String, Vec<u64>> =
         app.session.doc.body_frames(&app.session.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
     let placed = |name: &str| paths.get(name);
-    let (mut own, grabbed) = face_points(app, body, face, at);
-    let mut own_faces: Vec<(String, usize, FlatOutline)> = grabbed.into_iter().map(|f| (body.to_string(), face, f)).collect();
-    let (mut targets, mut target_faces, mut target_names) = (Vec::new(), Vec::new(), Vec::new());
     // The dragged part's own bodies draw on the first budget, shown or not; the other shown
     // parts on the second.
     const OWN: usize = 0;
@@ -190,6 +188,12 @@ pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face
             Some(1)
         }
     };
+    if !world.bodies.iter().any(|b| budget(b).is_some_and(|drew| drew != OWN)) {
+        return Points::default();
+    }
+    let (mut own, grabbed) = face_points(app, body, face, at);
+    let mut own_faces: Vec<(String, usize, FlatOutline)> = grabbed.into_iter().map(|f| (body.to_string(), face, f)).collect();
+    let (mut targets, mut target_faces, mut target_names) = (Vec::new(), Vec::new(), Vec::new());
     for_each_face(&world.bodies, &mut [MAX_OWN_FACES, MAX_FACES], budget, |b, drew, f| {
         let mine = drew == OWN;
         if mine && b.name == body && f == face {

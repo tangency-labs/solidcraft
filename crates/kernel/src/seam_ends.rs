@@ -4,7 +4,9 @@
 //! never meets the floor's own edge there, which runs on along the seam), so the fillet
 //! executive refuses it. [`seam_ends_set_apart`] splits each such face square to the seam at
 //! that end and sets aside the pieces that hold no seam, so the seam ends as it does on a floor
-//! that ends where the wall does, where the blend ends on the open edges. The caller blends
+//! that ends where the wall does, where the blend ends on the open edges. Where that split would
+//! part another seam the same face carries (an arch standing on both its feet, one of them
+//! ending short of the other), the face is split between the two seams first. The caller blends
 //! what is kept, and [`seam_ends_rejoined`] sews the pieces back to the result and joins each
 //! face split here into one again.
 
@@ -32,6 +34,8 @@ pub(crate) struct RunsOn {
     pub(crate) face: usize,
     /// The plane through the seam's end, square to the seam there.
     pub(crate) square: Plane,
+    /// The seam edge the face runs on past the end of.
+    pub(crate) edge: usize,
 }
 
 /// The unit direction of the seam of two surfaces at a point where their normals are `a` and
@@ -87,7 +91,7 @@ fn faces_running_on(body: &Body, seams: &BTreeSet<usize>) -> Vec<RunsOn> {
                         && leaving(body, g, v).is_some_and(|d| d.dot(along) < RUNS_BACK)
                 });
                 if runs_on && let Some(square) = Plane::from_normal(end, along) {
-                    found.push(RunsOn { face: f, square });
+                    found.push(RunsOn { face: f, square, edge: e });
                 }
             }
         }
@@ -148,9 +152,66 @@ fn seam_edges(sewn: &Body) -> Result<BTreeSet<usize>> {
 }
 
 /// The first face beside a seam (`seams`, the body's own edge numbers) that runs on past the
-/// seam's end, and the plane through that end square to the seam ([`faces_running_on`]).
-fn next_cut(body: &Body, seams: &BTreeSet<usize>) -> Option<(usize, Plane)> {
-    faces_running_on(body, seams).into_iter().next().map(|cut| (cut.face, cut.square))
+/// seam's end, with the plane through that end square to the seam ([`faces_running_on`]).
+fn next_cut(body: &Body, seams: &BTreeSet<usize>) -> Option<RunsOn> {
+    faces_running_on(body, seams).into_iter().next()
+}
+
+/// The edges of `seams` joined to edge `e` through shared vertices, `e` among them: the one seam
+/// it is of.
+fn seam_of(body: &Body, seams: &BTreeSet<usize>, e: usize) -> BTreeSet<usize> {
+    let topology = body.topology();
+    let ends = |k: usize| topology.edge_vertices(k);
+    let mut seam = BTreeSet::from([e]);
+    let mut next = vec![e];
+    while let Some(k) = next.pop() {
+        let Some(at) = ends(k) else { continue };
+        for &g in seams {
+            if !seam.contains(&g) && ends(g).is_some_and(|x| x.iter().any(|v| at.contains(v))) {
+                seam.insert(g);
+                next.push(g);
+            }
+        }
+    }
+    seam
+}
+
+/// Whether `plane` parts edge `e` of `body`: points of the edge lie farther than `touch` from it
+/// on both sides. An edge that only ends on the plane, or lies in it, is not parted. The edge's
+/// extremes across the plane are scx's own, so no bulge between two samples is missed.
+fn parted_by(body: &Body, e: usize, plane: &Plane, touch: f64) -> bool {
+    let Some((curve, [t0, t1])) = body.edge_exact(e) else { return false };
+    let normal = crate::body::xv(plane.normal());
+    let Some([least, most]) = curve.ends_along(t0, t1, normal) else { return false };
+    let origin = crate::body::xp(plane.origin);
+    least.distance_along(origin, normal) < -touch && most.distance_along(origin, normal) > touch
+}
+
+/// Two seams of a face, one of which a cut at the other's end would part ([`between_seams`]).
+enum Between {
+    /// The plane midway between them.
+    Plane(Plane),
+    /// They touch: no plane lies between them.
+    Touching,
+}
+
+/// Where the cut `on` (square to a seam, at its end) would part another seam of the same face,
+/// the plane midway between the two seams, square to the shortest way across from one to the
+/// other: split there first, each seam is on a piece of its own, and the cut takes only its own.
+/// `None` where the cut parts no other seam's edge.
+fn between_seams(body: &Body, seams: &BTreeSet<usize>, on: &RunsOn) -> Result<Option<Between>> {
+    let touch = body.size() * 1e-6 + 1e-9;
+    let own = seam_of(body, seams, on.edge);
+    let beside = crate::surface_kind::face_edge_indices(body, on.face);
+    let parted: Vec<usize> =
+        beside.iter().copied().filter(|g| seams.contains(g) && !own.contains(g) && parted_by(body, *g, &on.square, touch)).collect();
+    if parted.is_empty() {
+        return Ok(None);
+    }
+    let own: Vec<usize> = own.into_iter().filter(|e| beside.contains(e)).collect();
+    let across = crate::distance::edges_closest(body, &own, body, crate::distance::Members::Edges(&parted))?;
+    let plane = across.filter(|c| c.distance > touch).and_then(|c| Plane::from_normal((c.from + c.to) * 0.5, c.to - c.from));
+    Ok(Some(plane.map_or(Between::Touching, Between::Plane)))
 }
 
 /// The edges of a body whose history (`h`, over the sewn body) says they come from an edge of
@@ -185,7 +246,8 @@ fn over(body: &Body, inner: &History) -> Result<History> {
 /// the seam at that end, and the pieces that hold no seam set aside: what is kept has every seam
 /// ending on open edges, as on a floor that ends where the wall does. `None` where no face runs on
 /// past a seam's end, and where a cut would cross a seam. Each split is by the plane through the
-/// end square to the seam there.
+/// end square to the seam there; where that would part another seam of the same face, the face is
+/// split between the two first ([`between_seams`]).
 ///
 /// # Errors
 /// The seams' reading ([`crate::sewn_seams`]), a split that fails, or a step that leaves no
@@ -204,7 +266,12 @@ pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
             return Err(crate::watch::cancelled_error("setting a seam's ends apart"));
         }
         let here = edges_from(&h, &seams);
-        let Some((f, plane)) = next_cut(&body, &here) else { break };
+        let Some(on) = next_cut(&body, &here) else { break };
+        let (f, plane) = match between_seams(&body, &here, &on)? {
+            None => (on.face, on.square),
+            Some(Between::Plane(between)) => (on.face, between),
+            Some(Between::Touching) => return Ok(None),
+        };
         let Some((cut, _)) = crate::splitface::split_if_crossed(&body, &[f], &SplitTool::Plane(plane))? else { break };
         let ch = over(&cut, &h)?;
         if let Some(from) = face_from(&h, f) {

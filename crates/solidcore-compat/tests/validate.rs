@@ -12,8 +12,8 @@ use common::fixtures::*;
 use scx_num::error::ErrorKind;
 use solidcraft_solidcore_compat::record::blend::*;
 use solidcraft_solidcore_compat::record::{
-    BlendWhy, Brep, Curve, Edge, Loop, MAX_DEPTH, MAX_ITEMS, MAX_SPLINE_CONTROLS, OrientedFace, Region, Shell, Site, StructureCause as C, Surface,
-    Table, Vertex,
+    BlendWhy, Brep, Curve, Edge, Loop, MAX_DEPTH, MAX_ITEMS, MAX_SHELLS, MAX_SPLINE_CONTROLS, OrientedFace, Region, Shell, Site, StructureCause as C,
+    Surface, Table, Vertex,
 };
 
 /// An edit of an offset definition's record.
@@ -213,11 +213,109 @@ fn one_defect_fixtures_are_refused_each_for_its_cause() {
             }
             b
         }),
+        ("open loop", Site::Loop { face: 0, r#loop: 0 }, C::OpenLoop, {
+            let mut b = sheet();
+            if let Loop::Edges { edges } = &mut b.faces[0].loops[0] {
+                edges.pop();
+            }
+            list_uses(&mut b);
+            b
+        }),
+        ("no shells", Site::Body, C::ShellCount, {
+            let mut b = sheet();
+            b.shells.clear();
+            b.regions[0].shells.clear();
+            b
+        }),
+        ("no regions", Site::Body, C::RegionCount, {
+            let mut b = sheet();
+            b.regions.clear();
+            b
+        }),
+        ("collapsed line", Site::Edge(1), C::CollapsedLine, {
+            let mut b = sheet();
+            b.edges[1].curve = Curve::Line { start: SQUARE[1], end: SQUARE[1] };
+            b
+        }),
+        ("solid inside a wire", Site::Region(1), C::OuterShellNotFaces, {
+            let mut b = sheet_with_lower_forms();
+            b.regions.push(solid(vec![1]));
+            b
+        }),
+        ("solid inside a vertex", Site::Region(1), C::OuterShellNotFaces, {
+            let mut b = sheet_with_lower_forms();
+            b.regions.push(solid(vec![2]));
+            b
+        }),
+        ("solid with a wire before its faces", Site::Region(1), C::OuterShellNotFaces, {
+            // the same region with its faces first is accepted: see
+            // `a_wire_in_a_solid_comes_after_its_outer_shell`
+            let mut b = tetra_with_a_wire();
+            b.regions[1].shells = vec![1, 0];
+            b
+        }),
     ];
     for (name, site, cause, body) in cases {
         assert_eq!(refused(&body), (site, cause), "{name}");
         assert_eq!(cause.kind(), ErrorKind::Refused, "{name}");
     }
+}
+
+fn solid(shells: Vec<u32>) -> Region {
+    Region { shells, void: false }
+}
+
+/// The tetrahedron with a wire inside its material.
+fn tetra_with_a_wire() -> Brep {
+    let mut b = tetra();
+    let n = b.vertices.len() as u32;
+    let ends = [[0.1, 0.1, 0.1], [0.2, 0.1, 0.1]];
+    b.vertices.extend(ends.map(|point| Vertex { point, tolerance: TOL }));
+    b.edges.push(Edge {
+        nurbs: None,
+        curve: Curve::Line { start: ends[0], end: ends[1] },
+        interval: [0.0, 1.0],
+        vertices: [n, n + 1],
+        tolerance: TOL,
+        uses: vec![],
+    });
+    let edges = vec![b.edges.len() as u32 - 1];
+    b.shells.push(Shell::Wire { edges });
+    b.regions[1].shells.push(1);
+    b
+}
+
+#[test]
+fn a_wire_in_a_solid_comes_after_its_outer_shell() {
+    tetra_with_a_wire().validate().unwrap();
+}
+
+/// The counts of shells and regions are bounded, and the largest are still let through.
+#[test]
+fn shells_and_regions_are_counted_to_their_limits() {
+    // the sheet and vertex shells beside it, `n` shells in all
+    let crowd = |n: usize| {
+        let mut b = sheet();
+        for i in 1..n {
+            b.vertices.push(Vertex { point: [5.0, i as f64, 0.0], tolerance: TOL });
+            let vertex = b.vertices.len() as u32 - 1;
+            b.shells.push(Shell::Vertex { vertex });
+            b.regions[0].shells.push(i as u32);
+        }
+        b
+    };
+    crowd(MAX_SHELLS).validate().unwrap();
+    assert_eq!(refused(&crowd(MAX_SHELLS + 1)), (Site::Body, C::ShellCount));
+    // each shell parts at most two regions, and one more lies outside: as many are counted
+    // through, and refused for what they are
+    let empty = |n: usize| {
+        let mut b = sheet();
+        b.regions.resize(n, solid(vec![]));
+        b
+    };
+    let most = 2 * MAX_SHELLS + 1;
+    assert_eq!(refused(&empty(most)), (Site::Region(1), C::NoOuterShell));
+    assert_eq!(refused(&empty(most + 1)), (Site::Body, C::RegionCount));
 }
 
 #[test]
@@ -238,6 +336,83 @@ fn the_item_budget_bounds_input_records_and_not_the_callers_own() {
 
 fn one_curve(c: &Curve) -> Result<(), C> {
     c.validate(MAX_ITEMS).map_err(|e| e.cause)
+}
+
+/// A line needs two ends, and a polyline two points: of its own, and as the leader of an
+/// intersection, which alone may stand still for a step.
+#[test]
+fn lines_and_polylines_need_two_points() {
+    let line = |end| Curve::Line { start: [1.0, 2.0, 3.0], end };
+    assert_eq!(one_curve(&line([1.0, 2.0, 3.0])), Err(C::CollapsedLine));
+    one_curve(&line([1.0, 2.0, 3.0 + 1e-15])).unwrap();
+    let poly = |points: &[[f64; 3]]| Curve::Polyline { points: points.to_vec() };
+    let (a, b) = ([0.0; 3], [1.0, 0.0, 0.0]);
+    for few in [&[][..], &[a]] {
+        assert_eq!(one_curve(&poly(few)), Err(C::ShortPolyline));
+        assert_eq!(one_curve(&crossing(poly(few), 1e-6)), Err(C::ShortPolyline));
+    }
+    one_curve(&poly(&[a, b])).unwrap();
+    one_curve(&crossing(poly(&[a, b]), 1e-6)).unwrap();
+    assert_eq!(one_curve(&poly(&[a, a, b])), Err(C::CollapsedSegment));
+    one_curve(&crossing(poly(&[a, a, b]), 1e-6)).unwrap();
+}
+
+/// The curve two planes meet in, traced from `leader`.
+fn crossing(leader: Curve, tolerance: f64) -> Curve {
+    Curve::SurfaceIntersection { surfaces: Box::new([plane(), plane()]), leader: Box::new(leader), tolerance }
+}
+
+/// An intersection's tolerance is from nought to a metre, and its leader a polyline or a plain
+/// spline: every other kind is refused, each being a sound curve by itself.
+#[test]
+fn an_intersection_has_a_tolerance_and_a_leader_to_trace() {
+    let (a, b) = ([0.0; 3], [1.0, 0.0, 0.0]);
+    let poly = || Curve::Polyline { points: vec![a, b] };
+    for t in [0.0, 1e-300, 1.0, 1e3] {
+        one_curve(&crossing(poly(), t)).unwrap_or_else(|e| panic!("{t}: {e}"));
+    }
+    for t in [-1e-300, -1.0, 1000.1, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        let got = one_curve(&crossing(poly(), t));
+        assert_eq!(got, Err(C::IntersectionTolerance), "{t}");
+    }
+    let knots = || vec![0., 0., 1., 1.];
+    one_curve(&crossing(Curve::Spline { knots: knots(), points: vec![a, b] }, 1e-6)).unwrap();
+    for leader in [
+        Curve::Line { start: a, end: b },
+        Curve::Circle { frame: frame(a), radius: 1.0 },
+        Curve::Ellipse { frame: frame(a), radii: [2.0, 1.0] },
+        Curve::RationalSpline { knots: knots(), homogeneous: vec![[0., 0., 0., 1.], [1., 0., 0., 1.]] },
+        crossing(poly(), 1e-6),
+    ] {
+        one_curve(&leader).unwrap();
+        let what = format!("{leader:?}");
+        let got = one_curve(&crossing(leader, 1e-6));
+        assert_eq!(got, Err(C::IntersectionLeader), "{what}");
+    }
+}
+
+/// A torus' tube starts within a turn either way: of its own, and as a face's label, which has
+/// a check of its own.
+#[test]
+fn a_tube_starts_within_a_turn() {
+    use std::f64::consts::TAU;
+    let torus = |major, tube_start| Surface::Torus { frame: frame([0.0; 3]), major_radius: major, minor_radius: 1.0, tube_start };
+    let alone = |t| torus(3.0, t).validate(MAX_ITEMS).map_err(|e| e.cause);
+    let label = |major, t| {
+        let mut b = cylinder(2.0, 3.0);
+        b.faces[0].surface = torus(major, t);
+        b.validate().map_err(|e| (e.site, e.cause))
+    };
+    for t in [0.0, 1.0, -1.0, TAU, -TAU] {
+        assert_eq!(alone(t), Ok(()), "{t}");
+        // a label may be a torus whose tube reaches its axis, a ring of its own may not
+        assert_eq!(label(3.0, t), Ok(()), "{t}");
+        assert_eq!(label(0.5, t), Ok(()), "{t}");
+    }
+    for t in [TAU.next_up(), -TAU.next_up(), f64::INFINITY, f64::NAN] {
+        assert_eq!(alone(t), Err(C::TubeStart), "{t}");
+        assert_eq!(label(3.0, t), Err((Site::Face(0), C::TubeStart)), "{t}");
+    }
 }
 
 #[test]

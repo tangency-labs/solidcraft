@@ -399,6 +399,19 @@ impl<'a> Query<'a> {
         (foot.gap.mm() <= accept).then_some([foot.uv.x, foot.uv.y])
     }
 
+    /// The box face `f` reaches in the parameters of [`Self::face_point`], `[[u0, u1], [v0, v1]]`:
+    /// scx's `uv_extent`, each side a point of the face's loops to 1e-12. Not [`FaceSurface::domain`],
+    /// which only holds the face and can be many times wider (PF2716): points sampled from it can
+    /// all miss the face. Where scx cannot prove that the loops bound the face from outside, it is
+    /// that wider box, so ask [`Self::face_contains`] of a sampled point. `None` past the body's
+    /// faces or where scx finds no box.
+    #[must_use]
+    pub fn face_domain(&self, f: usize) -> Option<[[f64; 2]; 2]> {
+        let (b, id) = self.face(f)?;
+        let d = b.face(id)?.uv_extent()?;
+        Some([[d.x_min(), d.x_max()], [d.y_min(), d.y_max()]])
+    }
+
     /// Face `f`'s unit normal at its parameters `uv`, out of the material.
     #[must_use]
     pub fn face_normal(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {

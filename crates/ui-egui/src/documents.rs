@@ -2520,16 +2520,107 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
     false
 }
 
+fn is_true(params: Option<&Value>, key: &str) -> bool {
+    params.and_then(|p| p.get(key)).and_then(Value::as_bool) == Some(true)
+}
+
+/// The command `id` with `params` when it drops the unsaved changes of the design it runs on.
+fn drops_changes(id: &str, params: Option<&Value>) -> Option<&'static str> {
+    let id = solidcraft_engine::find_command(id)?.id;
+    let drops = match id {
+        "file.revert_saved" | "doc.recover" => true,
+        "file.new" => !is_true(params, "new_tab"),
+        "document.close" => is_true(params, "discard") && params.and_then(|p| p.get("document_id")).is_none_or(Value::is_null),
+        _ => false,
+    };
+    drops.then_some(id)
+}
+
+/// [`drops_changes`] for a command started as a button does (`ui.start`, a result of the command
+/// search): one with no dialog runs, but New Design opens a tab of its own.
+fn start_drops_changes(id: &str) -> Option<&'static str> {
+    drops_changes(id, None).filter(|id| *id != "file.new")
+}
+
+/// The command a `ui.intent` runs from the command search that drops the unsaved changes of the
+/// design in front. A typed line runs with its parameters; one that can't be read yet (`unread`)
+/// counts with its worst.
+fn intent_drops_changes(app: &SolveApp, p: &Value) -> Option<&'static str> {
+    app.intent_commands(p).iter().find_map(|step| {
+        let id = step.get("command")?.as_str()?;
+        match step.get("unread").and_then(Value::as_bool) {
+            Some(true) => drops_changes(id, Some(&json!({"discard": true}))),
+            Some(false) => drops_changes(id, step.get("params")),
+            None => start_drops_changes(id),
+        }
+    })
+}
+
+/// Why `req`, which names no design, is not run: it would drop the unsaved changes of the design
+/// in front, and with several designs open its sender may mean another one. The person can turn to
+/// another tab at any time, so being in front does not say which design is meant. An Assistant turn
+/// with a tab of its own runs there, not here. With one design open there is no other one to mean.
+fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<String> {
+    if app.docs.slots.len() < 2 || !shown_unsaved(app) || (req.chat_turn.is_some() && !app.preferences.agent_shared_session) {
+        return None;
+    }
+    let p = &req.params;
+    let of =
+        |step: &Value| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(|id| drops_changes(id, step.get("params")));
+    // As `document.list` names it.
+    let front = format!("`{}` ({})", tab_name(app, &app.session), app.session.document_id);
+    let command = match req.method.as_str() {
+        "engine.execute" | "command" => of(p)?,
+        "ui.start" => start_drops_changes(p["command"].as_str()?)?,
+        "document.close" => drops_changes("document.close", Some(p))?,
+        // Its design takes the place of the one in front.
+        "document.import" => "document.import",
+        "ui.intent" => intent_drops_changes(app, p)?,
+        // [`control`] reads an `index` that is no whole number as the tab in front.
+        "ui.documents" if p["action"] == "close" && is_true(Some(p), "force") && p["index"].as_u64().is_none() => {
+            return Some(format!(
+                "{} the design in front, {front}, has unsaved changes and several designs are open; pass `index`, a whole number, to say which \
+                 one to close",
+                solidcraft_control::NOT_RUN
+            ));
+        }
+        // With `discard` too: a script has no dry run, and a batch with such a step runs on the
+        // design itself, which only its sender puts back.
+        "engine.batch" | "engine.script" => {
+            let steps = p.as_array().or_else(|| p.get("commands").and_then(Value::as_array))?;
+            // Refused with an answer of its own: the client sends the steps one by one.
+            if req.method == "engine.batch" && crate::control::batch_refusal(steps).is_some() {
+                return None;
+            }
+            steps.iter().find_map(of)?
+        }
+        _ => return None,
+    };
+    // A tool started, or a line run in the command search, takes no `new_tab` from the request.
+    let instead = if command == "file.new" && !req.method.starts_with("ui.") {
+        ", or pass `new_tab: true` to start the new design in a tab of its own"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{} `{command}` would drop the unsaved changes of the design in front, {front}, and several designs are open; name the design it is \
+         for in `document` (document.list names the open designs){instead}",
+        solidcraft_control::NOT_RUN
+    ))
+}
+
 /// Resolve optional `document` selector (`document_id`, `tab_id`, file path, or title) on `req`
 /// within the caller's path scope, without switching the active tab.
 pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlRequest) -> Result<RequestTab, String> {
     // The id kept for a request that waited is only ever an id, not another design's title.
     let kept = req.design.as_ref().map(|id| Value::String(id.clone()));
     let Some(selector) = req.params.get("document").filter(|v| !v.is_null()).or(kept.as_ref()) else {
-        return Ok(RequestTab::Active);
+        return unnamed_loss(app, req).map_or(Ok(RequestTab::Active), Err);
     };
     if let Some(cmd) = is_global_control_command(req)
-        && matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "file.new" | "view.next_tab" | "view.previous_tab")
+        && (matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "view.next_tab" | "view.previous_tab")
+            // A new design in a tab of its own replaces none.
+            || (cmd == "file.new" && is_true(req.params.get("params"), "new_tab")))
     {
         return Ok(RequestTab::Active);
     }
@@ -9137,7 +9228,7 @@ mod tests {
         for params in [json!({}), json!({"name": "Plain"}), json!({"new_tab": false}), json!({"new_tab": null, "name": "Plain"})] {
             let reply = a.run("file.new", params.clone()).unwrap();
             assert_eq!(a.docs.count(), 2, "{params}");
-            assert!(reply.get("document_id").is_none(), "no id without a new tab: {reply}");
+            assert_eq!(reply["document_id"], json!(a.session.document_id), "{params}: {reply}");
         }
     }
 

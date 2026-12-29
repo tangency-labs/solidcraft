@@ -301,6 +301,12 @@ from scx.
 - **`ClosedSheetExport`:** closed by scx PF7473 (main #35269): a closed surface body is written to STEP and IGES, and a
   face scx cannot place is refused by name instead of being left out. The adapter's own refusal is gone (decision 136).
 
+## Added at the catch-up to 6589c047a1 (c40)
+
+- **A mid-sheet's exact round edges** (main #38637): PF11836, planned for scx-bodyq. Until then
+  `crates/kernel/src/midsurface_ops/outline.rs` is main's `mid_outline`, which wall each side of the
+  sheet comes from and its exact outline, over `scx_bodyq`'s plane by cylinder section.
+
 ## Not scx's (SolidCraft's own)
 
 These are in the SolidCraft adapter or router, not in scx:

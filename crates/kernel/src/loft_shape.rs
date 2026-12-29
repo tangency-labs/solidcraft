@@ -446,8 +446,14 @@ pub(crate) fn off_section(plane: &Plane, segs: &[Seg2], p: Vec3) -> f64 {
 
 /// scx's refusal `e` of a rail that crosses a section's plane away from its curves, with how far
 /// away (#36713): the least distance from a crossing of the rail with the plane to the section's
-/// curves. `None` for any other refusal, or a rail that nowhere meets the plane.
-pub(crate) fn rail_off_section(e: &scx_make::MakeError, sections: &[(&Plane, &[Seg2])], rails: &[Vec<Vec3>]) -> Option<KernelError> {
+/// curves. `None` for any other refusal, or a rail that nowhere meets the plane. `point_first`: the
+/// sections run last picked first, after a point picked before them all, and are numbered as picked.
+pub(crate) fn rail_off_section(
+    e: &scx_make::MakeError,
+    sections: &[(&Plane, &[Seg2])],
+    rails: &[Vec<Vec3>],
+    point_first: bool,
+) -> Option<KernelError> {
     let scx_make::MakeError::Loft(scx_make::loft::LoftError::Refused(LoftRefusal::OffSection { rail, section })) = e else { return None };
     let (plane, segs) = sections.get(*section)?;
     let points = rails.get(*rail)?;
@@ -463,9 +469,16 @@ pub(crate) fn rail_off_section(e: &scx_make::MakeError, sections: &[(&Plane, &[S
         let part = if h == k { 0.0 } else { h / (h - k) };
         least = least.min(off_section(plane, segs, *a + (*b - *a) * part));
     }
+    let picked = if point_first { (sections.len() + 1).saturating_sub(*section) } else { section + 1 };
     least.is_finite().then(|| {
-        KernelError::Invalid(format!("guide rail {} crosses section {}'s plane {least:.3} mm from its curves: {RAIL_OUTSIDE}", rail + 1, section + 1))
+        KernelError::Invalid(format!("guide rail {} crosses section {picked}'s plane {least:.3} mm from its curves: {RAIL_OUTSIDE}", rail + 1))
     })
+}
+
+/// [`refusal`] of a loft that scx refused so; `None` for any other error.
+pub(crate) fn rail_refusal(e: &scx_make::MakeError, count: usize, reversed: bool) -> Option<KernelError> {
+    let scx_make::MakeError::Loft(scx_make::loft::LoftError::Refused(r)) = e else { return None };
+    Some(refusal(r, count, reversed))
 }
 
 /// The matching's refusal as a sentence, sections numbered as the app gives them (`count` of

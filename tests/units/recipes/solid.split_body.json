@@ -169,7 +169,7 @@
       }
     },
     "field": ".plane<Plane>.origin<PointExpr3>.z",
-    "note": "reads the min along the axis of the first piece in inspect.measure (the upper piece) = the plane's position",
+    "note": "reads the min along the axis of the first piece in inspect.measure (the upper piece: the block is 2 in high so that it is the larger one at both values and keeps the body's name) = the plane's position",
     "read": {
       "path": "bodies.0.bbox.min.2",
       "query": {
@@ -191,7 +191,7 @@
             0,
             0
           ],
-          "height": "1 in",
+          "height": "2 in",
           "length": "2 in",
           "width": "2 in"
         }

@@ -11,8 +11,14 @@
 //! close up make a solid. An offset scx cannot make (one that would fold a face over) is its
 //! error, never a fitted surface.
 
+use std::collections::BTreeSet;
+
+use solidcraft_values::Vec3;
+
 use crate::body::Body;
-use crate::{KernelError, OffsetCorners, OffsetKeptApart, Result};
+use crate::history::FaceOrigin;
+use crate::surfaces::use_faces;
+use crate::{KernelError, OffsetCorners, OffsetKeptApart, OffsetsCross, Result};
 
 /// The picked faces of `body` (indices in its face order) offset by `distance` along their
 /// outward normals (negative: against them) into one surface body, each on its own: across a
@@ -41,6 +47,87 @@ pub fn offset_surface_with(
         OffsetCorners::Apart => Ok((crate::surfaces::offset_faces(body, &picked, distance, tolerance)?, Vec::new())),
         OffsetCorners::Extended => crate::surfaces::offset_faces_joined(body, &picked, distance, tolerance),
     }
+}
+
+/// The most pairs of faces [`offsets_that_cross`] intersects. Only pairs that share no corner and
+/// whose boxes meet count: an ordinary offset has none or a few.
+const MAX_CROSSING_PAIRS: usize = 64;
+
+/// Two faces of `body` whose offsets in `moved` ([`offset_surface_with`]'s result over `body`)
+/// cross each other (#40106). Neighbours are joined where their offsets meet, but nothing trims
+/// two faces that share no corner, so a sheet moved too far passes through itself.
+///
+/// Faces that share a corner of `body` (neighbours across an edge among them) are not compared:
+/// the offset joins them, or says it moved them apart, and their offsets may meet at that corner.
+/// Nor is a crossing past the first [`MAX_CROSSING_PAIRS`] pairs whose boxes meet found, nor one
+/// scx leaves undecided. Offsets that only touch do not cross. `moved` is only read.
+///
+/// # Errors
+/// `moved` has no history over `body`, or is a mesh body; the comparison ran out of its work; a stop.
+pub fn offsets_that_cross(body: &Body, moved: &Body) -> Result<Option<OffsetsCross>> {
+    let what = "crossing offsets";
+    let unknown = || KernelError::Failed(format!("{what}: the offset does not say which face each of its faces came from"));
+    let history = moved.history().ok_or_else(unknown)?;
+    let sources = history
+        .faces
+        .iter()
+        .map(|f| match f.origins.as_slice() {
+            [FaceOrigin::Face { operand: 0, face } | FaceOrigin::Offset { operand: 0, face }] => Ok(*face),
+            _ => Err(unknown()),
+        })
+        .collect::<Result<Vec<usize>>>()?;
+    // the corners of each face of `body`: its edges' ends
+    let topology = body.topology();
+    let mut corners: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); body.face_count()];
+    for (e, ends) in (0..body.edge_count()).filter_map(|e| Some((e, topology.edge_vertices(e)?))) {
+        for face in use_faces(body, e) {
+            if let Some(own) = corners.get_mut(face) {
+                own.extend(ends);
+            }
+        }
+    }
+    let apart = |i: usize, j: usize| {
+        let of = |k: usize| sources.get(k).and_then(|f| corners.get(*f));
+        of(i).zip(of(j)).is_some_and(|(a, b)| a.is_disjoint(b))
+    };
+    let boxes = moved.face_boxes();
+    let reach = moved.tolerance();
+    let meet = |i: usize, j: usize| {
+        let Some((a, b)) = boxes.as_ref().and_then(|x| x.get(i).zip(x.get(j))) else { return true };
+        let within = |lo: f64, hi: f64| lo <= hi + reach;
+        within(a.min.x, b.max.x)
+            && within(b.min.x, a.max.x)
+            && within(a.min.y, b.max.y)
+            && within(b.min.y, a.max.y)
+            && within(a.min.z, b.max.z)
+            && within(b.min.z, a.max.z)
+    };
+    let brep = moved.scx()?;
+    let mut pairs = Vec::new();
+    for (i, j) in (0..sources.len()).flat_map(|i| (i + 1..sources.len()).map(move |j| (i, j))) {
+        if pairs.len() == MAX_CROSSING_PAIRS {
+            break;
+        }
+        if apart(i, j) && meet(i, j) {
+            pairs.push((moved.face_id(i)?, moved.face_id(j)?));
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let (mut budget, stop) = crate::body::work();
+    let (found, _) = match scx_check::faces_cross_pairs(brep, &pairs, &mut budget, &stop) {
+        Ok(found) => found,
+        Err(scx_check::CheckError::Cancelled) => return Err(KernelError::Stopped(format!("{what}: cancelled"))),
+        Err(e) => return Err(KernelError::Failed(format!("{what}: {}", e.name()))),
+    };
+    for finding in &found {
+        let scx_check::Finding::FacesCross { a, b, witness, .. } = finding else { continue };
+        let source = |f| moved.face_index(f).and_then(|i| sources.get(i).copied()).ok_or_else(unknown);
+        let (a, b) = (source(*a)?, source(*b)?);
+        return Ok(Some(OffsetsCross { faces: [a.min(b), a.max(b)], at: Vec3::new(witness.x, witness.y, witness.z) }));
+    }
+    Ok(None)
 }
 
 /// The faces `faces` of `body` each once, in the order given, with the distance and tolerance
@@ -74,7 +161,6 @@ mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, sphere};
     use solidcraft_math::det::DetMath;
-    use solidcraft_values::Vec3;
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
@@ -297,6 +383,122 @@ mod tests {
             assert_eq!(f.change, Change::Generated);
         }
         assert_eq!(seen.len(), picked.len(), "{seen:?}");
+    }
+
+    /// The sheet of `segs`, one chain in the xy plane, extruded 10 along z.
+    fn wall_of(segs: Vec<solidcraft_values::Seg2>) -> Body {
+        let plane = solidcraft_values::Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let n = segs.len();
+        let sheet = crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap();
+        assert_eq!(sheet.face_count(), n);
+        sheet
+    }
+
+    /// The faces of `b` at two points, by index, ascending: what a crossing of the two must name,
+    /// whatever order the sheet keeps its faces in.
+    fn faces_at(b: &Body, p: Vec3, q: Vec3) -> [usize; 2] {
+        let (i, j) = (face_at(b, p), face_at(b, q));
+        assert_ne!(i, j);
+        [i.min(j), i.max(j)]
+    }
+
+    /// Every face of `b` offset by `d` with its corners joined, and the two that cross.
+    fn moved(b: &Body, d: f64) -> (Body, Option<OffsetsCross>) {
+        let all: Vec<usize> = (0..b.face_count()).collect();
+        let (out, _) = offset_surface_with(b, &all, d, 0.01, OffsetCorners::Extended).unwrap_or_else(|e| panic!("by {d}: {e}"));
+        let cross = offsets_that_cross(b, &out).unwrap_or_else(|e| panic!("by {d}: {e}"));
+        (out, cross)
+    }
+
+    /// #40106: a round of radius 10 with a wall 45 long tangent to each of its ends, each leaning
+    /// 10° in, 10 high. Moved in by d, the walls lie on the lines x cos 10° + y sin 10° = 10 - d
+    /// and its mirror image, which cross at x = 0, y = (10 - d) / sin 10°, and each open end is
+    /// 2.0339 - d cos 10° from the middle: they cross from d = 2.0653 on. By 3 they do, at
+    /// y = 40.31, no edge of one inside the other (both walls run from z = 0 to 10), and the sheet is
+    /// built uncut, 2 · 45 · 10 + 7 · (200° in radians) · 10. By 2 they do not; nor out by 3.
+    ///
+    /// Test change (scx port): main also asks that its body check, which looks for an edge running through
+    /// a face, finds none; scx's compares the faces themselves and does find these two.
+    #[test]
+    fn walls_that_lean_together_cross_once_moved_past_the_middle() {
+        use solidcraft_values::{Seg2, Vec2};
+        let (s, c) = (10f64.to_radians().det_sin(), 10f64.to_radians().det_cos());
+        let (end, open) = (Vec2::new(10.0 * c, 10.0 * s), Vec2::new(10.0 * c - 45.0 * s, 10.0 * s + 45.0 * c));
+        let mirror = |p: Vec2| Vec2::new(-p.x, p.y);
+        let u = wall_of(vec![
+            Seg2::Line { a: open, b: end },
+            Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 10f64.to_radians(), sweep: -200f64.to_radians() },
+            Seg2::Line { a: mirror(end), b: mirror(open) },
+        ]);
+        let (out, cross) = moved(&u, 3.0);
+        let cross = cross.expect("the walls cross");
+        let middle = Vec3::new((open.x + end.x) / 2.0, (open.y + end.y) / 2.0, 5.0);
+        assert_eq!(cross.faces, faces_at(&u, middle, Vec3::new(-middle.x, middle.y, 5.0)), "the two walls");
+        assert!(cross.at.x.abs() < 1e-6 && (cross.at.y - 7.0 / s).abs() < 1e-6 && cross.at.z > 0.0 && cross.at.z < 10.0, "{cross:?}");
+        assert!(rel(measure(&out).unwrap().area, 900.0 + 70.0 * 200f64.to_radians()) < 1e-9);
+        for d in [2.0, -3.0] {
+            assert_eq!(moved(&u, d).1, None, "by {d}");
+        }
+    }
+
+    /// Curved and closed (#40106): an outline of two rounds of radius 10 and, between them, two
+    /// arcs of radius 15 bowed in, all tangent, 4 across at the waist, so the centres are 17 off
+    /// the long axis and √(25² - 17²) off the short. Moved in by 3 the waist's arcs have radius 18
+    /// about the same centres and cross on the long axis at x = ±√(18² - 17²) = ±5.916. By 2 they
+    /// touch along one line and by 1 they are 2 apart: neither is a crossing.
+    #[test]
+    fn a_closed_wall_crosses_itself_at_its_waist_and_touching_there_does_not() {
+        use solidcraft_values::{Seg2, Vec2};
+        let along = (25f64 * 25.0 - 17.0 * 17.0).sqrt();
+        let turn = 17f64.det_atan2(along);
+        let (half, pi) = (std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        let round = |x: f64, from: f64| Seg2::Arc { center: Vec2::new(x, 0.0), radius: 10.0, start: from, sweep: 2.0 * (pi - turn) };
+        let waist = |y: f64, from: f64| Seg2::Arc { center: Vec2::new(0.0, y), radius: 15.0, start: from, sweep: -2.0 * (half - turn) };
+        let ring = wall_of(vec![round(along, turn - pi), waist(17.0, -turn), round(-along, turn), waist(-17.0, pi - turn)]);
+        let (out, cross) = moved(&ring, -3.0);
+        let cross = cross.expect("the waist crosses");
+        assert_eq!(cross.faces, faces_at(&ring, Vec3::new(0.0, 2.0, 5.0), Vec3::new(0.0, -2.0, 5.0)), "the two arcs of the waist");
+        assert!((cross.at.x.abs() - 35f64.sqrt()).abs() < 1e-6 && cross.at.y.abs() < 1e-6, "{cross:?}");
+        let want = 10.0 * (2.0 * 7.0 * 2.0 * (pi - turn) + 2.0 * 18.0 * 2.0 * (half - turn));
+        assert!(rel(measure(&out).unwrap().area, want) < 1e-9, "{} vs {want}", measure(&out).unwrap().area);
+        for d in [-2.0, -1.0, 3.0] {
+            assert_eq!(moved(&ring, d).1, None, "by {d}");
+        }
+    }
+
+    /// Faces that meet are no crossing (#40106): a block's six faces moved out and in, joined along
+    /// every edge; an L's legs moved into a corner of 45° they cannot be joined in, moved apart
+    /// through each other and said so already; and a wall whose foot comes to lie on the floor moved
+    /// up to it (a floor 80 long, a wall standing 10 above it at x = 40, moved by 10). Moved by 12
+    /// the floor passes through the wall.
+    #[test]
+    fn faces_that_meet_along_an_edge_at_a_corner_or_at_a_foot_do_not_cross() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
+        for d in [2.0, -2.0] {
+            assert_eq!(moved(&block, d).1, None, "the block by {d}");
+        }
+        let l = l_sheet(45.0);
+        let (_, notes) = offset_surface_with(&l, &[0, 1], -21.0, 0.01, OffsetCorners::Extended).unwrap();
+        assert_eq!((notes.len(), moved(&l, -21.0).1), (1, None));
+        let floor_and_wall = extruded(&[vec![(0.0, 0.0), (80.0, 0.0)], vec![(40.0, 10.0), (40.0, 50.0)]]);
+        assert_eq!(moved(&floor_and_wall, -10.0).1, None, "the wall stands on the floor");
+        let cross = moved(&floor_and_wall, -12.0).1.expect("the floor passes through the wall");
+        assert_eq!(cross.faces, faces_at(&floor_and_wall, Vec3::new(10.0, 0.0, 20.0), Vec3::new(40.0, 40.0, 20.0)));
+        assert!((cross.at.y - 12.0).abs() < 1e-6, "{cross:?}");
+    }
+
+    /// A wall of 40 arcs, each tangent to the next and bowed the other way, moved out by 1: many
+    /// neighbours and no crossing (#40106).
+    #[test]
+    fn a_wavy_wall_of_many_faces_does_not_cross() {
+        use solidcraft_values::{Seg2, Vec2};
+        let (pi, step) = (std::f64::consts::PI, 10.0 * 2f64.sqrt());
+        let arc = |i: i32| {
+            let (y, from, sweep) = if i % 2 == 0 { (0.0, 0.75, -0.5) } else { (step, 1.25, 0.5) };
+            Seg2::Arc { center: Vec2::new(f64::from(i) * step, y), radius: 10.0, start: from * pi, sweep: sweep * pi }
+        };
+        let (out, cross) = moved(&wall_of((0..40).map(arc).collect()), 1.0);
+        assert_eq!((out.face_count(), cross), (40, None));
     }
 
     /// Rows 1 and 1′: the L at 90° offset by ±5 with its corner extended keeps one sheet of two

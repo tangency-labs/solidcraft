@@ -514,6 +514,17 @@ pub fn stacked_bands(thicknesses: &[f64], limit: f64) -> Option<Vec<(f64, f64)>>
     Some(bands)
 }
 
+/// The point `length` from `from` towards `to`: where an arrow of a fixed length drawn from
+/// `from` at `to` ends (a widget's arrow on the screen, its length in pixels). `from` itself when
+/// `to` is not [`EPS`] away from it or a number is not finite.
+#[must_use]
+pub fn point_toward(from: Vec2, to: Vec2, length: f64) -> Vec2 {
+    match (to - from).normalized() {
+        Some(way) if length.is_finite() => from + way * length,
+        _ => from,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,15 +534,9 @@ mod tests {
         let half = Vec2::new(2.0, 1.0);
         let anchor = Vec2::new(10.0, 10.0);
         // Out to the right: the middle of its left side on the anchor.
-        assert_eq!(
-            label_beyond(anchor, Vec2::new(1.0, 0.0), half),
-            Vec2::new(12.0, 10.0)
-        );
+        assert_eq!(label_beyond(anchor, Vec2::new(1.0, 0.0), half), Vec2::new(12.0, 10.0));
         // Down: the middle of its top side on the anchor.
-        assert_eq!(
-            label_beyond(anchor, Vec2::new(0.0, -1.0), half),
-            Vec2::new(10.0, 9.0)
-        );
+        assert_eq!(label_beyond(anchor, Vec2::new(0.0, -1.0), half), Vec2::new(10.0, 9.0));
         // No way out: the label on the anchor.
         assert_eq!(label_beyond(anchor, Vec2::ZERO, half), anchor);
     }
@@ -713,6 +718,14 @@ mod tests {
         let slanted = reading_way(Vec2::new(3.0, 4.0), o);
         assert!(slanted.is_some_and(|w| (w - Vec2::new(0.6, 0.8)).length() < 1e-12), "{slanted:?}");
         assert_eq!(reading_way(Vec2::new(1.0, 1.0), Vec2::new(1.0, 1.0)), None, "no length, no direction");
+    }
+
+    #[test]
+    fn point_toward_stops_at_its_length_and_stays_put_without_a_direction() {
+        let p = |x, y| Vec2::new(x, y);
+        assert_eq!(point_toward(p(1.0, 1.0), p(4.0, 5.0), 10.0), p(7.0, 9.0));
+        assert_eq!(point_toward(p(1.0, 1.0), p(1.0, 1.0), 10.0), p(1.0, 1.0));
+        assert_eq!(point_toward(p(1.0, 1.0), p(f64::NAN, 5.0), 10.0), p(1.0, 1.0));
     }
 }
 

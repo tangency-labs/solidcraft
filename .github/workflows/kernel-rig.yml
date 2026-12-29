@@ -225,7 +225,7 @@ jobs:
           echo "tree=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_OUTPUT"
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@1.100.1
       # target/ from main's last rig build; scripts/ci/warm_target.py marks what changed since its
       # tree, so Cargo rebuilds only those crates and what depends on them.
       - name: Mount the build directory

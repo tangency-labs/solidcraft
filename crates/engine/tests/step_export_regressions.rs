@@ -740,3 +740,83 @@ fn an_iges_file_keeps_different_sketch_names_different() {
     assert!(sketches.contains("2 sketch names are") && sketches.contains("`盖板` as `__ (2)`, `天板` as `__ (3)`"), "{sketches}");
     let _ = std::fs::remove_file(&path);
 }
+
+/// The boxes of `bodies` (their names, lengths and places along Y; 20 wide and 10 high) as a STEP
+/// file at `path` whose header names SolidWorks.
+fn write_as_solidworks(path: &str, bodies: &[(&str, f64, f64)]) {
+    let mut s = crate::session();
+    for (name, length, y) in bodies {
+        run(
+            &mut s,
+            json!([{"command":"solid.box","params":{"length":length,"width":20,"height":10,"corner":[0, y, 0],"operation":"new","body_name":name}}]),
+        );
+    }
+    s.execute("file.export", &json!({"path": path})).unwrap();
+    let ours = std::fs::read_to_string(path).unwrap();
+    let text = ours.replace("'SolidCraft'", "'SolidWorks 2021'");
+    assert_ne!(ours, text, "the header names the program");
+    std::fs::write(path, text).unwrap();
+}
+
+/// #8196: a linked STEP file SolidWorks wrote names its body after the part, not after the last
+/// feature. The link keeps the file's own name, as links saved before did, so the body is found
+/// when the file changes and the name the design gave it stays.
+#[test]
+fn a_linked_solidworks_files_body_keeps_the_name_it_was_given() {
+    let path = export_path("cap.step");
+    write_as_solidworks(&path, &[("Chamfer8", 30.0, 0.0)]);
+    let mut s = crate::session();
+    let made = s.execute("file.insert_step", &json!({"path": path})).unwrap();
+    let (component, feature) = (made["component"].as_u64().unwrap(), made["feature"].as_u64().unwrap());
+    let body = s.doc.feature(feature).unwrap().body_names[0].clone();
+    assert_ne!(body, "Chamfer8");
+    assert_eq!(s.doc.links[&component].source_names, ["Chamfer8"]);
+
+    s.execute("body.rename", &json!({"body": body, "name": "End cap"})).unwrap();
+    write_as_solidworks(&path, &[("Chamfer8", 40.0, 0.0)]);
+    s.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(s.doc.feature(feature).unwrap().body_names, ["End cap"]);
+    assert_eq!(s.doc.links[&component].source_names, ["Chamfer8"]);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// #8196: the bodies of one SolidWorks part are all named after the part. The name and the
+/// material each was given stay on it when the file lists the bodies the other way round and when
+/// the first one is gone, and a new body is named after the part. By hand: 30 x 20 x 10 = 6000,
+/// 50 x 20 x 10 = 10000 and 70 x 20 x 10 = 14000.
+#[test]
+fn a_linked_solidworks_files_bodies_keep_their_own_settings() {
+    let (cap, mount, new) = (("Chamfer8", 30.0, 0.0), ("Fillet1", 50.0, 100.0), ("Boss-Extrude4", 70.0, 200.0));
+    for (then, expected) in [
+        (vec![mount, cap], vec![("Mount", "Aluminum", 10000.0), ("End cap", "Steel", 6000.0)]),
+        (vec![mount], vec![("Mount", "Aluminum", 10000.0)]),
+        (vec![new, mount], vec![("", "", 14000.0), ("Mount", "Aluminum", 10000.0)]),
+    ] {
+        let path = export_path("bracket.step");
+        write_as_solidworks(&path, &[cap, mount]);
+        let mut s = crate::session();
+        let made = s.execute("file.insert_step", &json!({"path": path})).unwrap();
+        let feature = made["feature"].as_u64().unwrap();
+        let named = s.doc.feature(feature).unwrap().body_names.clone();
+        for (at, (name, material)) in [("End cap", "Steel"), ("Mount", "Aluminum")].into_iter().enumerate() {
+            let body = s.model.state().bodies[at].name.clone();
+            s.execute("body.rename", &json!({"body": body, "name": name})).unwrap();
+            s.execute("material.assign", &json!({"bodies": [name], "material": material})).unwrap();
+        }
+        write_as_solidworks(&path, &then);
+        s.execute("component.update_links", &json!({})).unwrap();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), expected.len(), "{then:?}");
+        for (body, (name, material, volume)) in state.bodies.iter().zip(expected) {
+            if name.is_empty() {
+                assert!(body.name.starts_with(&named[0]), "{then:?}: {} beside {named:?}", body.name);
+            } else {
+                assert_eq!(body.name, name, "{then:?}");
+                assert_eq!(s.doc.materials[name], material, "{then:?}");
+            }
+            let actual = measure(&body.body).unwrap().volume;
+            assert!((actual - volume).abs() < 1e-6 * volume, "{then:?}: {name} {actual}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}

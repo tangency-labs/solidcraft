@@ -3595,7 +3595,7 @@ fn pad_shown() -> bool {
 /// keyboard. The key tapped, and whether a press landed on the pad (the field keeps the keyboard).
 fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id) -> (Option<crate::ui_kit::PadKey>, bool) {
     use crate::input_sources::Source;
-    let by_hand = matches!(app.pointers.latest(), Some((Source::Touch | Source::Pen, _)));
+    let by_hand = app.preferences.number_pad && matches!(app.pointers.latest(), Some((Source::Touch | Source::Pen, _)));
     // A sheet's text is words, not a value.
     if e.sheet.is_some() || !by_hand || PAD_OFF.get() == e.opened {
         PAD_AT.set(None);
@@ -4817,6 +4817,40 @@ mod tests {
         let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
         assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("42"));
         h.step(&json!({"key":"Escape"})).unwrap();
+        cancel();
+    }
+
+    /// With the number pad turned off in Preferences, a device the system takes for a pen brings
+    /// no pad up under the dimension box, and a typed value applies as with a mouse (#33837).
+    #[test]
+    fn with_the_pad_turned_off_a_pen_brings_none_up_under_a_dimension() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"number_pad": false}));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[40,10]],"infer":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"sketch":[25,10]}})).unwrap();
+        assert!(editing(), "{:?}", h.app.status);
+        let mut pen = PointerFrame::default();
+        pen.push(PointerEvent::new(Source::Pen, 1, Phase::Move, egui::pos2(4.0, 4.0), 0.0));
+        h.frame_with_input(vec![], pen);
+        h.frames(2);
+        assert!(editing() && !pad_shown(), "off: no pad");
+        h.call("ui.prefs", json!({"number_pad": true}));
+        h.frames(2);
+        assert!(pad_shown(), "on again: the pad");
+        h.call("ui.prefs", json!({"number_pad": false}));
+        h.frames(2);
+        assert!(editing() && !pad_shown());
+        h.step(&json!({"text":"42"})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(!editing(), "{:?}", h.app.status);
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
+        assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("42"));
         cancel();
     }
 

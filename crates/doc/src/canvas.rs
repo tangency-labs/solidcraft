@@ -276,22 +276,6 @@ impl crate::Document {
         }
     }
 
-    /// Whether any canvas is placed on a face of body `body` by its name.
-    pub fn canvases_on_body(&self, body: &str) -> bool {
-        self.canvases.iter().any(|c| crate::face_anchor::plane_face_anchor(&c.plane).is_some_and(|a| a.target.body == body))
-    }
-
-    /// Every canvas placed on a face of body `old` is placed on it as `new`, whichever body the
-    /// face is on now: once a body's split pieces follow its rename (decision 34), a canvas left on
-    /// the old name, on a face one of them took, finds that face under the new name.
-    pub fn rename_canvas_body_everywhere(&mut self, old: &str, new: &str) {
-        for c in &mut self.canvases {
-            if let Some(plane) = crate::clipboard::renamed_face_plane(&c.plane, old, new) {
-                c.plane = plane;
-            }
-        }
-    }
-
     /// The face canvas `c` is attached to, for a link that brings `c` into another design with the
     /// face's body. `None` for an image that is on no one exact face: on another plane, following a
     /// sketch, on a face an edit has cut in pieces, or on a plane that is more than the face
@@ -364,7 +348,11 @@ impl crate::Document {
             let owner = self.model_body_component(body);
             let path = if owner == author { author_path.clone() } else { self.first_path(owner) };
             for (face, _) in crate::naming::face_names(body).iter().enumerate().filter(|(_, n)| **n == name) {
-                let Ok(anchor) = self.capture_face_anchor(body, face, &picked, &path, author, &author_path) else { continue };
+                if crate::merged_side_names::target_on_a_line(self, state, body, face).is_err() {
+                    continue;
+                }
+                let Ok(mut anchor) = self.capture_face_anchor(body, face, &picked, &path, author, &author_path) else { continue };
+                Self::hold_to_bend(&mut anchor, state, body, face);
                 let at = anchor.source_to_author(self, author, body).ok().and_then(|m| crate::mat_inverse(&m)).map(|m| crate::apply_point(&m, on.at));
                 let holds = at.is_some_and(|at| body.body.point_lies_on_face(face, at, 1e-6).ok().flatten().is_some());
                 found.push((anchor, holds));

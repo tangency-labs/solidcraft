@@ -1,7 +1,7 @@
 //! Points on a cylinder's wall, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, length, length_and_unit, scaled, sub};
+use crate::vector::{add, cross, dot, length, length_and_unit, scaled, sub, unit};
 
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
 /// through that generator and the cylinder axis. `axis` and `way` are in the same frame.
@@ -169,34 +169,46 @@ pub fn circles_coincide(
 /// point of the axis, lies within `near` of it). Directions are read within `angle` radians.
 /// False for a normal or an axis of no length, and for numbers that are not finite.
 #[must_use]
-pub fn plane_square_through_wall(
-    point: [f64; 3],
-    normal: [f64; 3],
-    origin: [f64; 3],
-    axis: [f64; 3],
-    angle: f64,
-    near: f64,
-) -> bool {
+pub fn plane_square_through_wall(point: [f64; 3], normal: [f64; 3], origin: [f64; 3], axis: [f64; 3], angle: f64, near: f64) -> bool {
     let (Some((_, n)), Some((_, a))) = (length_and_unit(normal), length_and_unit(axis)) else {
         return false;
     };
     // A plane square to the axis is told by its normal alone: a point that is no number would pass.
     let numbers = [angle, near];
-    if !point
-        .iter()
-        .chain(&origin)
-        .chain(&numbers)
-        .all(|v| v.is_finite())
-    {
+    if !point.iter().chain(&origin).chain(&numbers).all(|v| v.is_finite()) {
         return false;
     }
     // The cosine and the sine of the angle between the normal and the axis.
-    let (along, off) = (
-        dot(n, a).abs(),
-        length_and_unit(cross(n, a)).map_or(0.0, |x| x.0),
-    );
+    let (along, off) = (dot(n, a).abs(), length_and_unit(cross(n, a)).map_or(0.0, |x| x.0));
     let slack = angle.det_sin();
     off <= slack || (along <= slack && dot(sub(origin, point), n).abs() <= near)
+}
+
+/// For a point `p` on the unit `axis` of the cylinder of `radius` through `axis_point`, between
+/// `start` and `end` along it: how far `p` is from the nearer of the two rims' centres, and a point
+/// of the wall beside it, as [`wall_point`] gives one. `None` when `p` lies more than `tolerance`
+/// off the axis or beyond an end, or when the wall has no point to give.
+#[must_use]
+pub fn rim_centred_near(
+    p: [f64; 3],
+    axis_point: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    [start, end]: [f64; 2],
+    tolerance: f64,
+) -> Option<(f64, [f64; 3])> {
+    let v = sub(p, axis_point);
+    let along = dot(v, axis);
+    let off = length(sub(v, scaled(axis, along)));
+    let inside = along >= start - tolerance && along <= end + tolerance;
+    if !(off <= tolerance && inside) {
+        return None;
+    }
+    // Any direction square to the axis will do: the wall is as far away in each.
+    let least = if axis[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let beside = add(add(axis_point, scaled(axis, along)), unit(cross(axis, least))?);
+    let wall = wall_point(beside, axis_point, axis, radius, start, end)?;
+    Some(((along - start).abs().min((end - along).abs()), wall))
 }
 
 #[cfg(test)]
@@ -297,9 +309,7 @@ mod tests {
 
     #[test]
     fn a_plane_square_to_the_axis_or_holding_it_runs_square_through_the_wall() {
-        let square = |point, normal| {
-            plane_square_through_wall(point, normal, [1.0, 2.0, 3.0], Z, 1e-4, 1e-6)
-        };
+        let square = |point, normal| plane_square_through_wall(point, normal, [1.0, 2.0, 3.0], Z, 1e-4, 1e-6);
         // Square to the axis, wherever it lies, its normal either way and of any length.
         assert!(square([9.0, 9.0, 9.0], [0.0, 0.0, -2.0]));
         // Holding the axis: x = 1, and the plane x - y = -1 through (1, 2, z).
@@ -313,8 +323,7 @@ mod tests {
         assert!(!square([f64::NAN; 3], [1.0, 0.0, 0.0]));
         assert!(!square([f64::NAN; 3], Z));
         assert!(!square([0.0, f64::INFINITY, 0.0], Z));
-        let level =
-            |origin, angle, near| plane_square_through_wall([0.0; 3], Z, origin, Z, angle, near);
+        let level = |origin, angle, near| plane_square_through_wall([0.0; 3], Z, origin, Z, angle, near);
         assert!(level([0.0; 3], 1e-4, 1e-6));
         assert!(!level([f64::NAN; 3], 1e-4, 1e-6));
         assert!(!level([0.0; 3], f64::NAN, 1e-6));
@@ -335,5 +344,24 @@ mod tests {
         assert!(!circles_coincide(circle, (centre, [1.0, 0.0, 0.0], 50.0), tol));
         assert!(!circles_coincide(circle, (centre, Z, f64::NAN), tol));
         assert!(!circles_coincide(circle, ([f64::NAN, 0.0, 5.0], Z, 50.0), tol));
+    }
+
+    /// A point on the axis names the rim nearer to it, and a point of the wall next to that rim;
+    /// a point beside the axis, one beyond an end and one that is no number name none.
+    #[test]
+    fn a_point_on_the_axis_finds_the_nearer_rim_and_a_point_of_the_wall() {
+        let near = |p| rim_centred_near(p, [12.0, 12.0, 0.0], Z, 4.2, [0.0, 12.0], 1e-3);
+        for (z, distance, wall_z) in [(0.0, 0.0, 0.1), (12.0, 0.0, 11.9), (5.0, 5.0, 5.0)] {
+            let (d, w) = near([12.0, 12.0, z]).unwrap();
+            assert!((d - distance).abs() < 1e-12, "{d} at {z}");
+            let r = length([w[0] - 12.0, w[1] - 12.0, 0.0]);
+            assert!((r - 4.2).abs() < 1e-12 && (w[2] - wall_z).abs() < 1e-12, "{w:?} at {z}");
+        }
+        for p in [[12.01, 12.0, 0.0], [12.0, 12.0, -0.01], [12.0, 12.0, 12.01], [f64::NAN, 12.0, 0.0]] {
+            assert!(near(p).is_none(), "{p:?}");
+        }
+        // along X the wall's point is taken square to the other axis
+        let (_, w) = rim_centred_near([3.0, 0.0, 0.0], [0.0; 3], [1.0, 0.0, 0.0], 2.0, [0.0, 3.0], 1e-3).unwrap();
+        assert!((length([0.0, w[1], w[2]]) - 2.0).abs() < 1e-12, "{w:?}");
     }
 }

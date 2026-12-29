@@ -208,7 +208,7 @@ fn decode_held(bytes: &[u8], by_any: bool) -> Result<SavedBody> {
         body.size = size;
     }
     metadata::apply(&mut body, saved)?;
-    Ok(SavedBody { body, same_faces: true, whole })
+    Ok(SavedBody { body, same_faces: true, whole, shown_wrong: false })
 }
 
 /// The last record format of scx's that builds which counted poles as edges wrote (round 41).
@@ -356,6 +356,9 @@ pub struct SavedBody {
     /// Whether all the record kept came with the shape: `false` when its history, and perhaps
     /// what it kept of each face, was left out because opening the shape changed its faces or edges.
     pub whole: bool,
+    /// Whether the version that saved it showed it at another size than it has: it trimmed a rounded
+    /// face further than once round (#42759). It is read at its right size.
+    pub shown_wrong: bool,
 }
 
 /// Decode bounded untrusted data. Validate indices before topology extraction.
@@ -422,7 +425,7 @@ fn decode(bytes: &[u8], by_any: bool) -> Result<SavedBody> {
                 body.size = size;
             }
             metadata::apply(&mut body, saved)?;
-            Ok(SavedBody { body, same_faces: opened.faces, whole })
+            Ok(SavedBody { body, same_faces: opened.faces, whole, shown_wrong: opened.past_a_turn })
         });
     }
     Err(invalid("version or size"))

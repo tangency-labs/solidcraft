@@ -33,6 +33,24 @@ impl KernelForms {
     }
 }
 
+/// One body asked many questions in a row, where each may depend on the last answer: where rays
+/// meet its faces and where points lie ([`Body::queries`]). Each answer is the one the
+/// body's own call gives; a kernel keeps what a question sets up for the next. A question that
+/// fails leaves the others as they were.
+pub trait BodyQueries {
+    /// Every point where the ray from `origin` along `direction` meets a face, nearest first.
+    ///
+    /// # Errors
+    /// Those of [`Body::face_hits_by_ray`].
+    fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<solidcraft_kernel_api::FaceHit>>;
+
+    /// Where `point` lies against the body.
+    ///
+    /// # Errors
+    /// Those of [`Body::classify_point`].
+    fn classify_point(&mut self, point: Vec3) -> Result<PointClass>;
+}
+
 /// A solid or sheet body as its kernel holds it, or a mesh body (triangles only, like an imported
 /// 3MF or STL: it renders, measures and exports, but B-rep features cannot use it). Cheap to
 /// clone; never mutated in place.
@@ -40,7 +58,7 @@ impl KernelForms {
 /// A B-rep body is an scx body ([`crate::scx::ScxBody`]) held behind [`HeldBody`]; kernel code
 /// reaches it through [`Body::scx`]. Faces, edges and vertices are numbered by their position in
 /// scx's live id order ([`crate::scx::Ids`]), which history, naming and meshes use.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Body {
     /// The body as its kernel holds it. `None` for a mesh body.
     pub(crate) held: Option<std::sync::Arc<dyn HeldBody>>,
@@ -189,6 +207,21 @@ pub struct FaceOrderTies {
     pub loops: usize,
     /// How many edge uses its loops have.
     pub edges: usize,
+}
+
+/// How many faces and edges, and the volume (mm³) where it was measured already: never the geometry,
+/// which made one failing test's message 3.6 GB.
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let volume = self.volume.try_lock().ok().and_then(|v| *v);
+        let volume = volume.or_else(|| self.mass.try_lock().ok().and_then(|m| (*m).map(|(volume, ..)| volume)));
+        let mut out = f.debug_struct(if self.is_mesh() { "MeshBody" } else { "Body" });
+        out.field("faces", &self.face_count()).field("edges", &self.edge_count());
+        if let Some(volume) = volume {
+            out.field("volume", &volume);
+        }
+        out.finish()
+    }
 }
 
 impl Body {
@@ -423,6 +456,14 @@ pub(crate) fn work() -> (scx_num::budget::Budget, crate::scx::CallStop) {
     (scx_num::budget::Budget::new(WORK), crate::scx::call_stop())
 }
 
+/// scx's failure to integrate a face for `what`: stopped, or failed with its reason.
+fn unmeasured_face(what: &str, e: &scx_mass::MassError) -> KernelError {
+    match e {
+        scx_mass::MassError::Cancelled => KernelError::Stopped(format!("{what} cancelled")),
+        e => KernelError::Failed(format!("{what}: {e:?}")),
+    }
+}
+
 /// The spec [`Body::edge_points`] samples an edge of `b` under: within `chord` of its curve and
 /// turning at most [`DISPLAY_ANGLE`] a segment.
 fn edge_spec(b: &scx_brep::Brep, chord: f64) -> Result<scx_tess::TessSpec> {
@@ -457,6 +498,8 @@ pub(crate) fn bodyq_error(what: &str, e: scx_bodyq::BodyqError) -> KernelError {
     match e {
         scx_bodyq::BodyqError::Refused(r) => KernelError::Invalid(format!("{what}: {r:?}")),
         scx_bodyq::BodyqError::Defect(d) => KernelError::Internal(format!("{what}: {d:?}")),
+        // Stopped, it says nothing of the body.
+        scx_bodyq::BodyqError::Cancelled => KernelError::Stopped(format!("{what} cancelled")),
         e => KernelError::Failed(format!("{what}: {e:?}")),
     }
 }
@@ -1000,16 +1043,7 @@ pub struct RayPick {
     pub depth: f64,
 }
 
-/// Where a point lies against a body ([`Body::classify_point`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PointClass {
-    /// In the body's material.
-    Inside,
-    /// Outside the material, or in a cavity.
-    Outside,
-    /// Within the body's tolerance of a face, an edge or a vertex.
-    OnBoundary,
-}
+pub use solidcraft_kernel_api::PointClass;
 
 /// Whether a face lies in a plane, for a sketch on it ([`Body::sketch_plane_of_face`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3490,9 +3524,7 @@ impl Body {
         let accuracy = scx_mass::RelAccuracy::new(FACE_AREA_ACCURACY).map_err(|e| KernelError::Internal(format!("face area: {e:?}")))?;
         let (mut budget, stop) = work();
         let mut scratch = scx_brep::op::Scratch::new();
-        let area = scx_mass::face_area(face, accuracy, &mut scratch, &mut budget, &stop)
-            .map_err(|e| KernelError::Failed(format!("face area: {e:?}")))?
-            .value;
+        let area = scx_mass::face_area(face, accuracy, &mut scratch, &mut budget, &stop).map_err(|e| unmeasured_face("face area", &e))?.value;
         if let Ok(mut kept) = self.face_areas.lock() {
             if kept.len() <= face_index {
                 kept.resize(face_index + 1, None);
@@ -3521,7 +3553,7 @@ impl Body {
         let (mut budget, stop) = work();
         let mut scratch = scx_brep::op::Scratch::new();
         let m = scx_mass::mass(body, &scx_mass::MassSpec::new(accuracy), &mut scratch, &mut budget, &stop)
-            .map_err(|e| KernelError::Failed(format!("face centroid: {e:?}")))?;
+            .map_err(|e| unmeasured_face("face centroid", &e))?;
         Ok(m.area_centroid().filter(|_| m.area > 0.0).map(|c| (m.area, sp(c))))
     }
 
@@ -3899,9 +3931,25 @@ impl Body {
         hits.into_iter()
             .map(|(f, at, depth)| {
                 let face = self.face_index(f).ok_or_else(|| KernelError::Internal("a ray met a face the body does not have".into()))?;
-                Ok(solidcraft_kernel_api::FaceHit { face, point: [at.x, at.y, at.z], distance: depth })
+                Ok(solidcraft_kernel_api::FaceHit { face, point: [at.x, at.y, at.z], distance: depth, enters: None })
             })
             .collect()
+    }
+
+    /// This body asked many questions in a row, each as the body's own call answers it: scx keeps
+    /// what a body's queries set up with the body itself.
+    pub fn queries(&self) -> Box<dyn BodyQueries + '_> {
+        struct Queries<'a>(&'a Body);
+        impl BodyQueries for Queries<'_> {
+            fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<solidcraft_kernel_api::FaceHit>> {
+                self.0.face_hits_by_ray(origin, direction)
+            }
+
+            fn classify_point(&mut self, point: Vec3) -> Result<PointClass> {
+                self.0.classify_point(point)
+            }
+        }
+        Box::new(Queries(self))
     }
 
     /// A display-mesh pick on face `face` refined onto the exact face (behaviour decision 58):
@@ -4013,7 +4061,7 @@ impl Body {
             }
             let c = match scx_bodyq::continuity(body, edge.id(), &tol, &mut budget, &stop) {
                 Ok(c) => c,
-                Err(scx_bodyq::BodyqError::Cancelled) => return Err(KernelError::Failed(format!("{WHAT}: stopped"))),
+                Err(scx_bodyq::BodyqError::Cancelled) => return Err(KernelError::Stopped(format!("{WHAT}: stopped"))),
                 Err(_) => {
                     out.unmeasured.push(index);
                     continue;

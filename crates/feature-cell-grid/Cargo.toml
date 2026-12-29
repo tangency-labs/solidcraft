@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 serde_with = { workspace = true }
-solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-math = { workspace = true }
 solidcraft-values = { workspace = true }

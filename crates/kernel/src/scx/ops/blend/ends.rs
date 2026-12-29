@@ -446,7 +446,7 @@ pub fn offered_ends(body: &Body, edges: &[Vec3], size: f64, chamfer: bool) -> Re
     let brep = body.scx()?;
     let plain = BlendOptions::default();
     let opts = super::scoped_options(&plain);
-    let ends = crate::scx::with_cx(|cx| scx_blend::blend_ends(brep, &asks, &opts, cx)).map_err(|e| super::imp::refusal(what, false, &e))?;
+    let ends = crate::scx::with_cx(|cx| scx_blend::blend_ends(brep, &asks, &opts, cx)).map_err(|e| super::imp::refusal(brep, what, false, &e))?;
     Ok(ends
         .into_iter()
         .filter(|e| matches!(e.choice, EndChoice::Offered))

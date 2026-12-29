@@ -239,7 +239,7 @@ pub(crate) fn ray(b: &ScxBody, origin: [f64; 3], direction: [f64; 3]) -> Option<
             continue;
         }
         let face = record_face(b, f)?;
-        hits.push(FaceHit { face, point: pt(p.at), distance: p.depth });
+        hits.push(FaceHit { face, point: pt(p.at), distance: p.depth, enters: None });
     }
     hits.sort_by(|a, c| a.distance.total_cmp(&c.distance).then(a.face.cmp(&c.face)));
     Some(Ok(hits))

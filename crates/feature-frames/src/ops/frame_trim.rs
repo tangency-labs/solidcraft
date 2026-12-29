@@ -4,7 +4,7 @@
 //!
 //! Each is a recipe of `crate::prism_member`'s calls, which compute the middle line, the
 //! crossings, the butt joints, the cuts against planes and the extrusion range; this takes the
-//! targets in turn, keeps the end each one moves, and refuses two targets that move the same end
+//! flat targets in turn, keeps the end each one moves, and refuses two that move the same end
 //! or none that meets the member. It computes no geometric quantity.
 
 use solidcraft_values::{Plane, Vec2, Vec3};
@@ -114,9 +114,20 @@ pub fn extent(m: &Member, ends: &[Option<Plane>; 2]) -> Result<Extent, Refusal> 
 /// A [`TrimRefusal`]: the kernel's for the member or a target, two targets moving one end, or
 /// none meeting the member.
 pub fn trim(m: &Member, ends: &[Option<Plane>; 2], end: End, targets: &[Target<'_>], gap: f64) -> Result<[Option<Cut>; 2], TrimRefusal> {
+    trim_indexed(m, ends, end, targets, gap).map(|hits| hits.map(|hit| hit.map(|(_, cut)| cut)))
+}
+
+/// A flat cut and the target that supplied it, for each end. Keep the indices
+/// so a batch can report targets that none of its members used.
+pub fn trim_indexed(
+    m: &Member,
+    ends: &[Option<Plane>; 2],
+    end: End,
+    targets: &[Target<'_>],
+    gap: f64,
+) -> Result<[Option<(usize, Cut)>; 2], TrimRefusal> {
     let axis = km::axis(&m.0, ends).map_err(|why| TrimRefusal::Member { target: None, why })?;
-    let mut out: [Option<Cut>; 2] = [None, None];
-    let mut by: [Option<usize>; 2] = [None, None];
+    let mut out = [None, None];
     for (k, target) in targets.iter().enumerate() {
         let refused = |why| TrimRefusal::Member { target: Some(k), why };
         let cut = match target {
@@ -129,15 +140,14 @@ pub fn trim(m: &Member, ends: &[Option<Plane>; 2], end: End, targets: &[Target<'
             Target::Line { at, along } => km::to_line(&m.0, &axis, end, *at, *along, gap).map_err(refused)?,
         };
         let Some((which, cut)) = cut else { continue };
-        if let Some(first) = by.get(which).copied().flatten() {
+        if let Some((first, _)) = out.get(which).copied().flatten() {
             return Err(TrimRefusal::SameEnd { first, second: k, end: which });
         }
-        if let (Some(slot), Some(e)) = (by.get_mut(which), out.get_mut(which)) {
-            *slot = Some(k);
-            *e = Some(cut);
+        if let Some(slot) = out.get_mut(which) {
+            *slot = Some((k, cut));
         }
     }
-    if by.iter().all(Option::is_none) {
+    if out.iter().all(Option::is_none) {
         return Err(TrimRefusal::MeetsNone);
     }
     Ok(out)

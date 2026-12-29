@@ -53,7 +53,7 @@ pub use affine::{AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, 
 pub use curves::{CurveRefused, CurveSample};
 pub use developables::DevelopRefused;
 pub use exchange::StepRefused;
-pub use handover::{HandedOver, Handover, NeutralBody, StepBody, hand_over, hand_to};
+pub use handover::{DefinitionKind, HandedOver, Handover, Item, NeutralBody, NotKept, NotKeptReason, StepBody, hand_over, hand_to, neutral};
 pub use held::{Certainty, Rigor};
 pub use held::{
     EdgeTaper, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane,
@@ -61,8 +61,8 @@ pub use held::{
 };
 pub use modelling::{
     Axis2, BoolOp, ChamferCorner, ChamferSide, ChamfersMeet, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, FirstFace,
-    OffsetCorners, OffsetKeptApart, OneCurve, Primitive, RevolveSides, RoundEnd, SpaceSeg, SplitTool, SweptCurve, Taper, ThickWall, TrimKeep,
-    UntrimHoles, UntrimOuter,
+    FurtherSide, OffsetCorners, OffsetKeptApart, OffsetsCross, OneCurve, OtherThere, Primitive, RevolveSides, RoundEnd, ShortSides, SpaceSeg,
+    SplitTool, SweptCurve, Taper, ThickWall, TrimKeep, UntrimHoles, UntrimOuter,
 };
 pub use planar::PlanarRefused;
 pub use points::{BodyGap, ClassifiedPoint, Distance, Penetration, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal};
@@ -70,8 +70,8 @@ pub use probe::{BodyProbe, PointMaterial, ProbeHit, SplineNet, WallQuery, WallRu
 pub use profiles::{ProfileCurve, ProfileRefused};
 pub use projection::ProjectionRefused;
 pub use query::{
-    AreaSample, AreaSamples, AxialExtent, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, QueryRefused, SurfacePoint,
-    TouchingFace, TrimmedFace, WallLimits, WallRelation, WallSide,
+    AreaSample, AreaSamples, AxialExtent, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, PointClass, QueryRefused,
+    SurfacePoint, TouchingFace, TrimmedFace, WallLimits, WallRelation, WallSide,
 };
 pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, SectionRegion};
 pub use runtime::{ErrorClass, FailureCode};

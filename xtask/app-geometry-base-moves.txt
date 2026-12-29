@@ -5,12 +5,41 @@
 # crates have it at `main` (a hand-port of solidcore's cad-geom into crates/math is the port's,
 # not main's). Each baseline move rewrites this file: set the three commits, run
 # `cargo xtask app-geometry --print-moves`, and give each site its reason. Sorted.
-# Higher counts on sites listed before, which the check doesn't ask for:
-# crates/kernel/src/bridge.rs:blend_between dot +1 c38 which side of the whole chain a blend leaves, chosen once (decision 217); scx has none by name
-# crates/kernel/src/bridge.rs:pair_with dot +1 c38 whether two loops run the same way round seen along the way between them (a tube's ends); scx has none by name
-base 2479895910
-previous 384d436c29
-main 97225bb2a3
-crates/kernel/src/bridge.rs:past_boundary c38 the direction out of a face past its boundary at any station, moved out of frames_across and shared with frames_on; scx's edge_inward reads an edge's middle only
-crates/kernel/src/closed_loft.rs:blend c38 the way to the next section as a unit vector, handed to support_faces
-crates/kernel/src/closed_loft.rs:folds_back c38 main's folds_back (#37918): a section's mean leave direction and its loop's turn about it; scx has only a 2D signed_area
+base 345f0cd4ed
+previous 2479895910
+main 6589c047a1
+crates/kernel/src/bridge.rs:bridge c38 bridge_round, listed before, folded into bridge when a blend between two outlines got a face for each side (APP-136, decision 227)
+crates/kernel/src/midsurface_ops/outline.rs:Section::along c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
+crates/kernel/src/midsurface_ops/outline.rs:Section::crossing c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
+crates/kernel/src/midsurface_ops/outline.rs:crossing c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
+crates/kernel/src/midsurface_ops/outline.rs:exact_outline c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
+crates/kernel/src/midsurface_ops/outline.rs:join c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
+crates/kernel/src/midsurface_ops/outline.rs:section c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
+crates/math/src/box_parts.rs:BoxParts::inside c40 main's cad-geom box_parts.rs (#39513): a box cut into equal parts, to say which parts of a face were measured; app-only
+crates/math/src/box_parts.rs:BoxParts::part c40 main's cad-geom box_parts.rs (#39513): a box cut into equal parts, to say which parts of a face were measured; app-only
+crates/math/src/box_parts.rs:BoxParts::points_in c40 main's cad-geom box_parts.rs (#39513): a box cut into equal parts, to say which parts of a face were measured; app-only
+crates/math/src/box_parts.rs:BoxParts::steps c40 main's cad-geom box_parts.rs (#39513): a box cut into equal parts, to say which parts of a face were measured; app-only
+crates/math/src/conic_segment.rs:chain_area c40 main's cad-geom conic_segment.rs (#42332): the area under a chain of conic arcs; scx has none by name yet (PF11642)
+crates/math/src/cylinder.rs:rim_centred_near c40 main's cad-geom cylinder.rs; scx has none by name yet (PF11642)
+crates/math/src/least_width.rs:Turn::least_of_few c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
+crates/math/src/least_width.rs:Turn::new c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
+crates/math/src/least_width.rs:largest c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
+crates/math/src/least_width.rs:least_of_few c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
+crates/math/src/least_width.rs:least_width c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
+crates/math/src/least_width.rs:lines_between c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
+crates/math/src/least_width.rs:off_one_line c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
+crates/math/src/least_width.rs:reaches c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
+crates/math/src/least_width.rs:square_to c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
+crates/math/src/least_width.rs:whole_cross c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
+crates/math/src/least_width.rs:width_below c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
+crates/math/src/moved_end.rs:moved_end_error c40 main's cad-geom moved_end.rs; scx has none by name yet (PF11642)
+crates/math/src/panel_drill.rs:ground_past c40 main's cad-geom panel_drill.rs; scx has none by name yet (PF11642)
+crates/math/src/panel_drill.rs:ground_past_rim c40 main's cad-geom panel_drill.rs; scx has none by name yet (PF11642)
+crates/math/src/panel_drill.rs:stretches_in_band c40 main's cad-geom panel_drill.rs; scx has none by name yet (PF11642)
+crates/math/src/plane_geom.rs:DirectedWall::new c40 main's directed wall (#36697) in cad-geom; scx has none (PF11633)
+crates/math/src/plane_geom.rs:normal_towards c40 main's directed wall (#36697) in cad-geom; scx has none (PF11633)
+crates/math/src/rigid.rs:Rigid2::fitted c40 main's cad-geom rigid.rs: the motion that carries points onto points; scx has none by name yet (PF11642)
+crates/math/src/sketch.rs:cut_leaves_line c40 main's cad-geom: whether a cut leaves a piece of a line; app-only
+crates/math/src/touch.rs:Partner::gap c40 main's cad-geom touch.rs (#40107): where a curve touches a line or circle; scx has none by name yet (PF11642)
+crates/math/src/touch.rs:Partner::rate c40 main's cad-geom touch.rs (#40107): where a curve touches a line or circle; scx has none by name yet (PF11642)
+crates/math/src/vec.rs:point_toward c40 main's cad-geom: a point some way toward another; app-only

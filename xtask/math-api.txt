@@ -102,6 +102,7 @@ crates/geom/src/bvh.rs:Bvh::visit seeded 2026-12-18 (c13)
 crates/geom/src/bvh.rs:Bvh::visit_pairs seeded 2026-12-18 (c13)
 crates/geom/src/bvh.rs:Bvh::visit_with seeded 2026-12-18 (c13)
 crates/geom/src/bvh.rs:MeshIndex seeded 2026-12-18 (c13)
+crates/geom/src/bvh.rs:MeshIndex::crossing_distances app-only, no scx row: #36819: the ray crossings of a display mesh, through its index (our coordinator, 2026-12-28; the list is with scx as PF11642)
 crates/geom/src/bvh.rs:MeshIndex::face_hit seeded 2026-12-18 (c13)
 crates/geom/src/bvh.rs:MeshIndex::from_wire seeded 2026-12-18 (c13)
 crates/geom/src/bvh.rs:MeshIndex::new seeded 2026-12-18 (c13)
@@ -952,6 +953,13 @@ crates/math/src/bands.rs:turns_on_alike scx has no equivalent: PF10007
 crates/math/src/bands.rs:two_circles scx has no equivalent: PF10007
 crates/math/src/bands.rs:two_rows scx has no equivalent: PF10007
 crates/math/src/bend_side.rs:ahead_of_side scx has no equivalent: PF7808
+crates/math/src/box_parts.rs:BoxParts app-only, no scx row: #39513: a box cut into equal parts, to say which parts of a flat face were measured (our coordinator, 2026-12-28; the list is with scx as PF11642)
+crates/math/src/box_parts.rs:BoxParts::count app-only, no scx row: #39513: a box cut into equal parts, to say which parts of a flat face were measured (our coordinator, 2026-12-28; the list is with scx as PF11642)
+crates/math/src/box_parts.rs:BoxParts::inside app-only, no scx row: #39513: a box cut into equal parts, to say which parts of a flat face were measured (our coordinator, 2026-12-28; the list is with scx as PF11642)
+crates/math/src/box_parts.rs:BoxParts::new app-only, no scx row: #39513: a box cut into equal parts, to say which parts of a flat face were measured (our coordinator, 2026-12-28; the list is with scx as PF11642)
+crates/math/src/box_parts.rs:BoxParts::part_at app-only, no scx row: #39513: a box cut into equal parts, to say which parts of a flat face were measured (our coordinator, 2026-12-28; the list is with scx as PF11642)
+crates/math/src/box_parts.rs:BoxParts::points_in app-only, no scx row: #39513: a box cut into equal parts, to say which parts of a flat face were measured (our coordinator, 2026-12-28; the list is with scx as PF11642)
+crates/math/src/box_parts.rs:BoxParts::well_inside app-only, no scx row: #39513: a box cut into equal parts, to say which parts of a flat face were measured (our coordinator, 2026-12-28; the list is with scx as PF11642)
 crates/math/src/chain.rs:Chain seeded 2026-12-18 (c13)
 crates/math/src/chain.rs:Chain::bounds seeded 2026-12-18 (c13)
 crates/math/src/chain.rs:Chain::edges seeded 2026-12-18 (c13)
@@ -1011,6 +1019,8 @@ crates/math/src/close_points.rs:groups_within scx has no equivalent: PF10165
 crates/math/src/conic_segment.rs:MAX_LEVELS scx has no equivalent: PF11206
 crates/math/src/conic_segment.rs:Q_MAX scx has no equivalent: PF11206
 crates/math/src/conic_segment.rs:TERMS scx has no equivalent: PF11206
+crates/math/src/conic_segment.rs:arc scx has no equivalent: PF11642 (waits for scx: a general conic arc from a rational piece, and the area under a chain of them)
+crates/math/src/conic_segment.rs:chain_area scx has no equivalent: PF11642 (waits for scx: a general conic arc from a rational piece, and the area under a chain of them)
 crates/math/src/conic_segment.rs:moments scx has no equivalent: PF11206
 crates/math/src/cover.rs:Cover scx has no equivalent: PF7808
 crates/math/src/cover.rs:Cover::hides scx has no equivalent: PF7808
@@ -1030,6 +1040,7 @@ crates/math/src/cylinder.rs:plane_is_transverse app-only, no scx row: #34035 is 
 crates/math/src/cylinder.rs:plane_square_through_wall app-only, no scx row: #37798 is app-only (scx ruling, 2026-12-27): the plane a hole is drawn on through a round wall, as #34035
 crates/math/src/cylinder.rs:quarter_radials seeded 2026-12-18 (c13)
 crates/math/src/cylinder.rs:region_half_width seeded 2026-12-18 (c13)
+crates/math/src/cylinder.rs:rim_centred_near scx has no equivalent: PF11642 (waits for scx: a cylinder's nearer rim from a point on its axis)
 crates/math/src/cylinder.rs:ring_pad seeded 2026-12-18 (c13)
 crates/math/src/cylinder.rs:stacks_at_one_height app-only, no scx row: #37373 is app-only (scx ruling, 2026-12-25): Emboss refuses shapes that such a plane would stack
 crates/math/src/cylinder.rs:station seeded 2026-12-18 (c13)
@@ -1159,6 +1170,11 @@ crates/math/src/label_place.rs:span_along app-only, no scx row: #29997 is app-on
 crates/math/src/label_place.rs:within_radius app-only, no scx row: #29997 is app-only (scx ruling, 2026-12-23): where a label goes among drawn things
 crates/math/src/lay_against.rs:LayRefusal scx has no equivalent: PF9908
 crates/math/src/lay_against.rs:laid_against scx has no equivalent: PF9908
+crates/math/src/least_width.rs:Facing scx has no equivalent: PF11642 (waits for scx: least width of a point set between two parallel planes)
+crates/math/src/least_width.rs:LeastWidth scx has no equivalent: PF11642 (waits for scx: least width of a point set between two parallel planes)
+crates/math/src/least_width.rs:NoWidth scx has no equivalent: PF11642 (waits for scx: least width of a point set between two parallel planes)
+crates/math/src/least_width.rs:least_width scx has no equivalent: PF11642 (waits for scx: least width of a point set between two parallel planes)
+crates/math/src/least_width.rs:square_to scx has no equivalent: PF11642 (waits for scx: least width of a point set between two parallel planes)
 crates/math/src/lib.rs:EPS seeded 2026-12-18 (c13)
 crates/math/src/lib.rs:Refused seeded 2026-12-18 (c13)
 crates/math/src/lib.rs:prelude seeded 2026-12-18 (c13)
@@ -1209,6 +1225,7 @@ crates/math/src/mass.rs:closed_surface_volume seeded 2026-12-18 (c13)
 crates/math/src/mass.rs:faceted_area_properties scx has no equivalent: PF7491
 crates/math/src/mass.rs:moment_about_line scx has no equivalent: PF10448
 crates/math/src/mass.rs:radius_of_gyration scx has no equivalent: PF10448
+crates/math/src/moved_end.rs:moved_end_error scx has no equivalent: PF11642 (waits for scx: bound on a Bezier curve's offset when an end moves)
 crates/math/src/narrow_bump.rs:Along scx has no equivalent: PF7808
 crates/math/src/narrow_bump.rs:FlatSide scx has no equivalent: PF7808
 crates/math/src/narrow_bump.rs:FlatSide::holds scx has no equivalent: PF7808
@@ -1216,6 +1233,13 @@ crates/math/src/narrow_bump.rs:FlatSide::left_by scx has no equivalent: PF7808
 crates/math/src/narrow_bump.rs:narrow_bump scx has no equivalent: PF7808
 crates/math/src/offset_ends.rs:BISECTIONS scx has no equivalent: PF7491
 crates/math/src/offset_ends.rs:cut_back_free_ends scx has no equivalent: PF7491
+crates/math/src/panel_drill.rs:BandStretch scx has no equivalent: PF11642 (waits for scx: a bore along a flat panel past a slanted or round rim)
+crates/math/src/panel_drill.rs:BoreAlong scx has no equivalent: PF11642 (waits for scx: a bore along a flat panel past a slanted or round rim)
+crates/math/src/panel_drill.rs:SIDE_SLACK scx has no equivalent: PF11642 (waits for scx: a bore along a flat panel past a slanted or round rim)
+crates/math/src/panel_drill.rs:bore_along scx has no equivalent: PF11642 (waits for scx: a bore along a flat panel past a slanted or round rim)
+crates/math/src/panel_drill.rs:ground_past_rim scx has no equivalent: PF11642 (waits for scx: a bore along a flat panel past a slanted or round rim)
+crates/math/src/panel_drill.rs:rim_passes scx has no equivalent: PF11642 (waits for scx: a bore along a flat panel past a slanted or round rim)
+crates/math/src/panel_drill.rs:stretches_in_band scx has no equivalent: PF11642 (waits for scx: a bore along a flat panel past a slanted or round rim)
 crates/math/src/parted.rs:parted scx has no equivalent: PF10580
 crates/math/src/path.rs:DashPhase seeded 2026-12-18 (c13)
 crates/math/src/path.rs:DashPhase::advance seeded 2026-12-18 (c13)
@@ -1236,6 +1260,11 @@ crates/math/src/planar.rs:Box2::meets seeded 2026-12-18 (c13)
 crates/math/src/planar.rs:Box2::size seeded 2026-12-18 (c13)
 crates/math/src/planar.rs:Box2::union seeded 2026-12-18 (c13)
 crates/math/src/plane.rs:PlaneGeom seeded 2026-12-18 (c13)
+crates/math/src/plane_geom.rs:DirectedWall scx has no equivalent: PF11633 (waits for scx: the wall of a rib grown along a chosen direction)
+crates/math/src/plane_geom.rs:DirectedWall::draft_section scx has no equivalent: PF11633 (waits for scx: the wall of a rib grown along a chosen direction)
+crates/math/src/plane_geom.rs:DirectedWall::new scx has no equivalent: PF11633 (waits for scx: the wall of a rib grown along a chosen direction)
+crates/math/src/plane_geom.rs:DirectedWall::planes scx has no equivalent: PF11633 (waits for scx: the wall of a rib grown along a chosen direction)
+crates/math/src/plane_geom.rs:DirectedWall::region scx has no equivalent: PF11633 (waits for scx: the wall of a rib grown along a chosen direction)
 crates/math/src/plane_geom.rs:EdgeRunProbes app-only, no scx row: #36519 is app-only (scx ruling, 2026-12-25): Rib and Web's test points beside a curve's tip
 crates/math/src/plane_geom.rs:EdgeRunProbes::new app-only, no scx row: #36519 is app-only (scx ruling, 2026-12-25): Rib and Web's test points beside a curve's tip
 crates/math/src/plane_geom.rs:FaceOntoPlane seeded 2026-12-18 (c13)
@@ -1250,6 +1279,8 @@ crates/math/src/plane_geom.rs:FlushTarget seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:TransverseCut app-only, no scx row: #33859 is app-only (scx ruling, 2026-12-26): how Split Body parts a sheet's blank by a plane
 crates/math/src/plane_geom.rs:TransverseCut::point_on app-only, no scx row: #33859 is app-only (scx ruling, 2026-12-26): how Split Body parts a sheet's blank by a plane
 crates/math/src/plane_geom.rs:TransverseCut::split_span app-only, no scx row: #33859 is app-only (scx ruling, 2026-12-26): how Split Body parts a sheet's blank by a plane
+crates/math/src/plane_geom.rs:WallFace scx has no equivalent: PF11633 (waits for scx: the wall of a rib grown along a chosen direction)
+crates/math/src/plane_geom.rs:WallPlanes scx has no equivalent: PF11633 (waits for scx: the wall of a rib grown along a chosen direction)
 crates/math/src/plane_geom.rs:face_onto_plane seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:farthest_from_plane seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:farthest_from_plane_in_box seeded 2026-12-18 (c13)
@@ -1259,6 +1290,7 @@ crates/math/src/plane_geom.rs:gap_to_plane seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:gaps_beside_segment scx has no equivalent: PF10643
 crates/math/src/plane_geom.rs:lowest_point seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:lowest_point_in_box seeded 2026-12-18 (c13)
+crates/math/src/plane_geom.rs:normal_towards scx has no equivalent: PF11633 (waits for scx: the wall of a rib grown along a chosen direction)
 crates/math/src/plane_geom.rs:normals_aligned app-only, no scx row: #33027 is app-only (scx ruling, 2026-12-26): finding a sketch's flat face
 crates/math/src/plane_geom.rs:point_on_both seeded 2026-12-18 (c13)
 crates/math/src/plane_geom.rs:point_on_both_in_box seeded 2026-12-18 (c13)
@@ -1281,6 +1313,8 @@ crates/math/src/profile.rs:MAX_DERIVATIVE_ORDER seeded 2026-12-18 (c13)
 crates/math/src/profile.rs:PreparedRegion2 seeded 2026-12-18 (c13)
 crates/math/src/profile.rs:PreparedRegion2::contains seeded 2026-12-18 (c13)
 crates/math/src/profile.rs:Region2Geom seeded 2026-12-18 (c13)
+crates/math/src/profile.rs:RegionClip scx has no equivalent: PF11642 (waits for scx: the box of the overlap of flat regions)
+crates/math/src/profile.rs:RegionClip::bounds scx has no equivalent: PF11642 (waits for scx: the box of the overlap of flat regions)
 crates/math/src/profile.rs:Seg2Geom seeded 2026-12-18 (c13)
 crates/math/src/profile.rs:Similarity2 seeded 2026-12-18 (c13)
 crates/math/src/profile.rs:Similarity2::angle seeded 2026-12-18 (c13)
@@ -1296,6 +1330,7 @@ crates/math/src/rigid.rs:Rigid2 seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid2::IDENTITY seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid2::along_unit seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid2::angle seeded 2026-12-18 (c13)
+crates/math/src/rigid.rs:Rigid2::fitted scx has no equivalent: PF11642 (waits for scx: a planar rigid motion fitted to point pairs)
 crates/math/src/rigid.rs:Rigid2::inverse seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid2::loop2 seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid2::onto seeded 2026-12-18 (c13)
@@ -1358,6 +1393,7 @@ crates/math/src/sketch.rs:circles_touch scx has no equivalent: PF10006
 crates/math/src/sketch.rs:closed_arc_circle seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:corner_at_width seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:crossing_along scx has no equivalent: PF10643
+crates/math/src/sketch.rs:cut_leaves_line app-only, no scx row: #34843: whether a trimmed sketch line keeps some length (our coordinator, 2026-12-28; the list is with scx as PF11642)
 crates/math/src/sketch.rs:end_passed seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:extent_along seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:far_edge_from_point seeded 2026-12-18 (c13)
@@ -1468,6 +1504,9 @@ crates/math/src/torus_view.rs:NoTubeCircle seeded 2026-12-18 (c13)
 crates/math/src/torus_view.rs:circle_point seeded 2026-12-18 (c13)
 crates/math/src/torus_view.rs:same_torus seeded 2026-12-18 (c13)
 crates/math/src/torus_view.rs:tube_centres seeded 2026-12-18 (c13)
+crates/math/src/touch.rs:Partner scx has no equivalent: PF11642 (waits for scx: nearest touch of a free-form curve with a line or circle)
+crates/math/src/touch.rs:piece_reach scx has no equivalent: PF11642 (waits for scx: nearest touch of a free-form curve with a line or circle)
+crates/math/src/touch.rs:turning_gap scx has no equivalent: PF11642 (waits for scx: nearest touch of a free-form curve with a line or circle)
 crates/math/src/unit_vec3.rs:UnitVec3 seeded 2026-12-18 (c13)
 crates/math/src/unit_vec3.rs:UnitVec3::X seeded 2026-12-18 (c13)
 crates/math/src/unit_vec3.rs:UnitVec3::Y seeded 2026-12-18 (c13)
@@ -1486,6 +1525,7 @@ crates/math/src/vec.rs:nearest_on_polylines seeded 2026-12-18 (c13)
 crates/math/src/vec.rs:nearest_point scx has no equivalent: PF6092
 crates/math/src/vec.rs:off_unrolled_chord seeded 2026-12-18 (c13)
 crates/math/src/vec.rs:parallel_inside app-only, no scx row: #33302 is app-only (scx ruling, 2026-12-26): an edge flange too close to a bend
+crates/math/src/vec.rs:point_toward app-only, no scx row: #34843: a sketch point put a given length towards another, and a widget's arrow (our coordinator, 2026-12-28; the list is with scx as PF11642)
 crates/math/src/vec.rs:polyline_distance scx has no equivalent: PF7808
 crates/math/src/vec.rs:polyline_outside_rect seeded 2026-12-18 (c13)
 crates/math/src/vec.rs:reach_from_middle seeded 2026-12-18 (c13)

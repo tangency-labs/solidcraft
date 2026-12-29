@@ -10,8 +10,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-mod dome;
 mod area_samples;
+mod dome;
 mod edge_rests;
 mod face_boundary;
 mod face_set;
@@ -196,7 +196,9 @@ pub mod axis_geom;
 pub mod box_pose;
 /// main's cad-geom `buffer` (#33402: a solder mask's openings; #30481 KiCad pads), app maths.
 pub mod buffer;
-/// main's cad-geom `cage_profile` (Forms: a cage extruded from a profile), app maths.
+/// main's cad-geom `cage_limit` (#36222: which rule weighs a control of a Form's cage), over scx's weights.
+pub mod cage_limit;
+/// main's cad-geom `cage_profile` (Forms: a cage extruded or revolved from a profile), app maths.
 pub mod cage_profile;
 /// main's cad-geom `dimension_snap` (#29986: a drawing dimension dragged on paper), app maths.
 pub mod dimension_snap;
@@ -209,6 +211,8 @@ pub mod in_line;
 pub mod junction;
 /// main's cad-geom `mesh_radius` (a triangle mesh's least radius of curvature), app maths.
 pub mod mesh_radius;
+/// main's cad-geom `passing` (#41817: a member's section passing beside or across another), app maths.
+pub mod passing;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
@@ -242,6 +246,10 @@ mod seam_ends_tests;
 mod seam_faces_tests;
 pub mod services;
 mod sew;
+/// main's cad-geom `sheet_round` (sheet conversion: a round's angles and motions), app maths.
+pub mod sheet_round;
+/// main's cad-geom `sheet_section` (sheet conversion: clearance of flat and bent pieces cut by a plane), app maths.
+pub mod sheet_section;
 mod smooth_edges;
 #[cfg(test)]
 mod sphere_area_tests;
@@ -343,6 +351,7 @@ pub use blend::tangent_chain_beyond_points;
 pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
 pub use blend::tangent_chain_sampled;
+pub use blend::tangent_chains;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
 pub use blend::{EdgeBeside, EdgeSought};
@@ -360,6 +369,7 @@ pub use blend_variable::fillet_variable_spline_along;
 pub use blend_variable::fillet_variable_spline_chain;
 pub use blend_variable::taper;
 pub use body::Body;
+pub use body::BodyQueries;
 pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
 pub use body::ContactMeshes;
@@ -895,7 +905,7 @@ pub use solidcraft_kernel_api::pull_side;
 /// An offset wall's facts.
 pub use solidcraft_kernel_api::{AxialExtent, OffsetWall, WallLimits, WallRelation, WallSide};
 /// How Surface Offset moves faces across a sharp edge, and the faces it moved apart: kernel-api's.
-pub use solidcraft_kernel_api::{OffsetCorners, OffsetKeptApart};
+pub use solidcraft_kernel_api::{OffsetCorners, OffsetKeptApart, OffsetsCross};
 /// A body's planar faces parallel to a plane ([`parallel_faces`]).
 pub use solidcraft_kernel_api::{ParallelFace, ParallelFaces};
 /// The inner loops Untrim takes away: kernel-api's.
@@ -1047,6 +1057,7 @@ pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
     scx::ops::blend::within_voids(true, f)
 }
+pub use edge_rests::rounds_left_on_edges;
 pub use route::split_body;
 pub use route::split_body_by_faces;
 pub use route::split_body_by_sheet_where_it_cuts;
@@ -1082,6 +1093,7 @@ pub use step_in::LeftOut;
 pub use step_in::MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH;
 pub use step_in::MAX_BODIES as IMPORT_MAX_BODIES;
 pub use step_in::MAX_VISITS as IMPORT_MAX_VISITS;
+pub use step_in::PartShape;
 pub use step_in::StepImport;
 pub use step_in::StepMetadata;
 pub use step_in::StepNode;
@@ -1118,6 +1130,7 @@ pub use step_in::records::scx_record_text;
 pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;
 pub use step_in::step_import;
+pub use step_in::step_import_of_design;
 pub use step_in::step_import_selection_shared;
 pub use step_in::step_import_selection_shared_mode;
 pub use step_in::step_import_shared;
@@ -1143,6 +1156,7 @@ pub use step_out::step_export_bodies_with_pmi;
 pub use step_out::step_export_products;
 pub use step_out::step_export_products_with_curves;
 pub use step_pmi::PmiDatum;
+pub use step_pmi::PmiDatumIds;
 pub use step_pmi::PmiDatumRef;
 pub use step_pmi::PmiDimension;
 pub use step_pmi::PmiEdge;
@@ -1209,11 +1223,12 @@ pub use surface_kind::terminals;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::{RimCircle, circle_edge_at, rim_circle};
-pub use surface_offset::{offset_surface, offset_surface_with};
+pub use surface_offset::{offset_surface, offset_surface_with, offsets_that_cross};
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
 pub use surface_ruled::RuledMode;
+pub use surface_ruled::ruled_chain_ways;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
 pub use surface_ruled::ruled_surface_with;
@@ -1221,18 +1236,20 @@ pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
 pub use surface_trim::UnprovedSide;
 pub use surface_trim::extended_to_meet;
-pub use surface_trim::extrude_to_next;
+pub use surface_trim::further_ends;
+pub use surface_trim::kept_ends_to_meet;
 pub use surface_trim::mutual_trim;
 pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::mutual_trim_noted_telling;
 pub use surface_trim::mutual_trim_part_telling;
-pub use surface_trim::mutual_trim_telling;
 pub use surface_trim::note_unproved_sides;
 pub use surface_trim::split_sheet_where_it_cuts;
 pub use surface_trim::stop_at_bodies;
 pub use surface_trim::trim;
 pub use surface_trim::trim_dropped_keep;
 pub use surface_trim::trim_sheet_keep;
+pub use surface_trim::{FurtherSide, OtherThere, ShortSides};
+pub use surface_trim::{extrude_to_next, wall_to_next};
 pub use surface_untrim::untrim;
 pub use surfaces::SheetFacings;
 pub use surfaces::SpaceLoftSection;
@@ -1287,14 +1304,13 @@ pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
 pub use surfaces::{check_round_picks, face_pieces, faces_crossed_from, rounded_parts};
 pub use surfaces::{loft_sheet_relimited, stitch_as_surface, stitch_order, stitch_ranked, unstitch_edges};
-pub use surfaces::{sewn_along_whole_edges, sewn_seams};
-pub use edge_rests::rounds_left_on_edges;
-pub use thicken_taper::thicken_tapered;
+pub use surfaces::{sewn_along_whole_edges, sewn_meet, sewn_seams};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
 pub use sweep_path::sweep_path;
 pub use sweep_path::sweep_path_with;
+pub use thicken_taper::thicken_tapered;
 pub use tolerance_heal::CurveCuspHeal;
 pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;

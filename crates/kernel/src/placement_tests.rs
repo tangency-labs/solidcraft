@@ -353,3 +353,46 @@ fn a_tiny_turn_of_a_far_part_is_measured_where_it_moves_it() {
     assert!((got.bbox.min.y - 9e-5).abs() < 1e-9 && (got.bbox.max.y - 20.00009).abs() < 1e-9, "{got:?}");
     assert!((got.centroid.y - 10.00009).abs() < 1e-9 && (got.volume - 6000.0).abs() < 1e-9 * 6000.0, "{got:?}");
 }
+
+/// The cone of radius `5 s` and height `12 s` as Solid > Cone makes it: its half section turned about
+/// z, then placed with its axis along (0, -0.6, 0.8) and its apex at the origin.
+fn cone_with_its_apex_at_the_origin(s: f64) -> Body {
+    use solidcraft_values::{Loop2, Plane, Region2, Vec2};
+    let (radius, height) = (5.0 * s, 12.0 * s);
+    let section = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(radius, 0.0), Vec2::new(0.0, height)]), holes: vec![] };
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let cone = crate::revolve(&plane, &[section], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().remove(0);
+    let axis = Vec3::new(0.0, -0.6, 0.8);
+    let base = Vec3::new(0.0, 7.2 * s, -9.6 * s);
+    let x = Vec3::X;
+    let y = axis.cross(x);
+    transform_matrix(&cone, [[x.x, x.y, x.z, 0.0], [y.x, y.y, y.z, 0.0], [axis.x, axis.y, axis.z, 0.0], [base.x, base.y, base.z, 1.0]]).unwrap()
+}
+
+/// tangency-labs/solidcraft#41119: a placed cone of 2.5 to 10 m in radius is valid and its tip cuts
+/// off flat, `2 s` below an apex at the origin. The tip's volume is `pi d^3 (100 / 2197) / K^(3/2)`,
+/// `d = 2 s` and `K = 0.64 - 25/169`: the ellipse in which the plane cuts a cone of slope 5/12 that
+/// leans by asin 0.6, on a height `d`.
+#[test]
+fn a_large_cone_placed_with_its_apex_at_the_origin_is_cut_flat_at_every_size() {
+    for radius in [2500.0, 3250.0, 4418.0, 5000.0, 5500.0, 5750.0, 6500.0, 7250.0, 7774.0, 8250.0, 8500.0, 9750.0, 10000.0] {
+        let s = radius / 5.0;
+        let cone = cone_with_its_apex_at_the_origin(s);
+        assert!(cone.validity().is_empty(), "radius {radius}: {:?}", cone.validity());
+        let corner = Vec3::new(-40.0 * s, -40.0 * s, -2.0 * s);
+        let above = crate::box_solid(corner, corner + Vec3::new(80.0 * s, 80.0 * s, 40.0 * s)).unwrap();
+        let tip = crate::boolean(&cone, &above, crate::BoolOp::Intersect).unwrap().unwrap();
+        assert!(tip.validity().is_empty(), "radius {radius}: {:?}", tip.validity());
+        assert_eq!(tip.face_count(), 2, "radius {radius}");
+        let kinds = |is: fn(&crate::FaceSurface) -> bool| (0..2).filter(|f| crate::face_surface(&tip, *f).is_some_and(|s| is(&s))).count();
+        assert_eq!(
+            (kinds(|s| matches!(s, crate::FaceSurface::Cone { .. })), kinds(|s| matches!(s, crate::FaceSurface::Plane { .. }))),
+            (1, 1),
+            "radius {radius}"
+        );
+        let k = 0.64_f64 - 25.0 / 169.0;
+        let want = std::f64::consts::PI * (8.0 * s * s * s) * (100.0 / 2197.0) / (k * k.sqrt());
+        let got = crate::measure(&tip).unwrap().volume;
+        assert!((got - want).abs() < 1e-9 * want, "radius {radius}: volume {got}, expected {want}");
+    }
+}

@@ -98,6 +98,9 @@ fn a_sheet_saved_facing_the_other_way_is_told_and_kept_as_saved() {
 
 /// A patch the file has 10 x 12 and facing the other way, where this build makes it 10 x 10: the one
 /// sentence that says it is kept names both. Of the same patch facing as here it names the shape alone.
+///
+/// Test change (main's #39671): the open also says a sketch the rebuild has elsewhere. The file's is 12
+/// high and the design's 10, so its upper side is 2 mm off, and that is a second line.
 #[test]
 fn a_sheet_of_another_shape_that_also_faces_the_other_way_is_told_for_both() {
     let patch = |to: f64| {
@@ -120,7 +123,8 @@ fn a_sheet_of_another_shape_that_also_faces_the_other_way_is_told_for_both() {
         }
         numbered_otherwise(&mut saved);
         let (mut shown, said) = opened(&with_stale_model(dir.path(), &format!("{turned}.sc"), &s.doc, &saved));
-        let [one] = said.as_slice() else { panic!("{said:?}") };
+        let [one, sketch] = said.as_slice() else { panic!("{said:?}") };
+        assert!(sketch.starts_with("S came out differently") && sketch.contains("(moved by up to 2.000 mm)"), "{sketch}");
         assert!(one.starts_with("Sheet came out differently") && one.contains("is kept"), "{one}");
         assert_eq!(one.contains("; some sheets face the other way in the rebuild). "), turned, "{one}");
         assert_eq!(one.contains("the other way"), turned, "{one}");

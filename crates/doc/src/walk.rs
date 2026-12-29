@@ -41,6 +41,7 @@ impl Walk for u64 {}
 impl Walk for i8 {}
 impl Walk for f64 {}
 impl Walk for usize {}
+impl Walk for solidcraft_values::Region2 {}
 impl Walk for crate::PatternAddress {
     fn walk_refs<'a>(&'a self, visit: &mut dyn FnMut(RefItem<'a>)) {
         if let Self::Steps(steps) = self {
@@ -196,6 +197,7 @@ impl Walk for crate::document::DrivenPoint {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
+impl Walk for crate::document::RuledSide {}
 impl Walk for crate::document::FilletTrim {}
 impl Walk for crate::document::ChamferReference {}
 impl Walk for crate::document::SurfaceFilletType {}

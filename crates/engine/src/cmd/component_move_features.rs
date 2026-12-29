@@ -434,9 +434,12 @@ fn displaced_body(before: &Session, after: &Session, errors: &BTreeMap<u64, bool
         let (times, frame) = shown.get(&doc.model_body_component(body)).copied()?;
         Some((times, doc.model_body_offset(body).map_or(frame, |offset| mat_mul(&frame, offset))))
     };
+    // A body that measures the same in the same place did not move, also where the comparison of its
+    // faces could not decide.
+    use super::super::component_link::{Likeness, moved_likeness};
     let stays = |a: &&ModelBody| {
         new.body(&a.name).is_some_and(|b| match (place(&before.doc, &old_shown, a), place(&after.doc, &new_shown, b)) {
-            (Some((was, from)), Some((is, to))) => was == is && super::super::component_link::same_shape(a, &from, b, &to).unwrap_or(true),
+            (Some((was, from)), Some((is, to))) => was == is && moved_likeness(a, &from, b, &to).map_or(true, |found| found != Likeness::Different),
             // A body that no placement showed before the move has no place in the world to keep.
             (was, _) => was.is_none(),
         })

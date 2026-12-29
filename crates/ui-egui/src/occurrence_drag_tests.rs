@@ -728,6 +728,26 @@ fn in_assemble_mode_a_dragged_part_snaps_centre_to_centre() {
     assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9);
 }
 
+/// A part dragged where no other part is shown, as a whole assembly is, has nothing to snap to: no
+/// face is read when the drag begins, and it moves as before (#35177).
+#[test]
+fn a_part_dragged_alone_reads_no_faces_for_snaps() {
+    let (mut h, base, free) = two_parts();
+    let body = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).next_back().expect("the free cube");
+    let read = |h: &Harness| crate::assemble_snap::gather(&h.app, &[free], &[], &body, 0, Vec3::new(25.0, 5.0, 10.0));
+    let both = read(&h);
+    assert!(!both.own.is_empty() && !both.targets.is_empty(), "beside the base both parts' faces are read");
+    run(&mut h, "browser.visibility", json!({"paths": [[base]], "visible": false}));
+    h.frames(2);
+    let alone = read(&h);
+    assert!(alone.own.is_empty() && alone.own_faces.is_empty() && alone.targets.is_empty(), "{alone:?}");
+    let grab = Vec3::new(25.0, 5.0, 10.0);
+    let (a, b) = (screen(&mut h, grab), screen(&mut h, grab + Vec3::new(12.0, 7.0, 0.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(12.0, 7.0, 0.0)) < 0.5, "moved {:?}", origin(&h, &[free]));
+}
+
 /// The snap bar shows in Assemble mode's options panel; with every kind turned off there, the same
 /// drop lands where the pointer let go. The bar leaves with the mode.
 #[test]

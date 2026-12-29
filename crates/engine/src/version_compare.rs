@@ -200,8 +200,14 @@ struct Faces<'a> {
     /// Each face's surface, where it is a plane, cylinder, cone, sphere or torus, and whether the
     /// face is all of it (a whole ball or ring has no edge to tell its inside by).
     surfaces: Vec<Option<(FaceSurface, bool)>>,
-    /// Each face's box, grown by the tolerance; `None` when the kernel gives none.
+    /// Each face's box, grown by the tolerance; `None` when the kernel gives none, or not every
+    /// vertex's and edge's tolerance: a box grown too little would rule a near face out (#43925).
     boxes: Option<Vec<Aabb3>>,
+}
+
+/// The widest of `least` and the tolerances `own`; `None` where one of them is not known.
+fn widest(least: f64, mut own: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+    own.try_fold(least, |widest, one| Some(widest.max(one?)))
 }
 
 impl<'a> Faces<'a> {
@@ -216,11 +222,8 @@ impl<'a> Faces<'a> {
         let surfaces = (0..query.face_count()).map(surface).collect();
         // A face takes a point within its vertices' and edges' own tolerances too, which may lie
         // that far outside its box.
-        let band = (0..topology.vertex_count())
-            .filter_map(|v| body.vertex_tolerance(v))
-            .chain((0..topology.edge_count()).filter_map(|e| body.edge_tolerance(e)))
-            .fold(query.tolerance(), f64::max);
-        let boxes = body.face_boxes().map(|b| b.into_iter().map(|b| b.inflated(tol + band)).collect());
+        let own = (0..topology.vertex_count()).map(|v| body.vertex_tolerance(v)).chain((0..topology.edge_count()).map(|e| body.edge_tolerance(e)));
+        let boxes = widest(query.tolerance(), own).and_then(|band| Some(body.face_boxes()?.into_iter().map(|b| b.inflated(tol + band)).collect()));
         Faces { body, query, surfaces, boxes }
     }
 

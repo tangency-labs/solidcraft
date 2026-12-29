@@ -91,3 +91,5 @@ D222 low_step carried_on rolls_on runs_on
 D223 along_one_rail bends_with
 D224 grown_outward round_end
 D225 chamfer_longer chamfer_past chamfer_larger another_size
+D228 ruled_strip strip_fold folds_over runs_into_itself
+D246 identical_copies replace_with_link extract_to_file no_copy

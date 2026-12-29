@@ -6,6 +6,7 @@
 //! `placement: "origin"` at the target component's origin (#17621).
 
 use super::*;
+use crate::cmd::remove_history::{FrozenPayload, whole_payload};
 
 pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.paste_from_design";
@@ -72,17 +73,17 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
         names.iter().zip(&shapes).map(|(name, body)| solidcraft_kernel::ExportBody { name: name.clone(), body, color: body.color() }).collect();
     let header = solidcraft_kernel::StepHeader { organization: "SolidCraft".into(), ..Default::default() };
     let step = solidcraft_kernel::step_export_bodies(&list, &header)?;
-    let read = solidcraft_kernel::step_import_shared(&step)?;
-    let in_file: Vec<String> = read.bodies.iter().map(|b| b.name.clone()).collect();
+    let (step, records, in_file): (std::sync::Arc<str>, _, Vec<String>) =
+        match whole_payload(s, cmd, &names, &shapes.iter().collect::<Vec<_>>(), step)? {
+            FrozenPayload::Step(step) => {
+                let read = solidcraft_kernel::step_import_shared(&step)?;
+                (step, None, read.bodies.iter().map(|b| b.name.clone()).collect())
+            }
+            FrozenPayload::Records(records) => ("".into(), Some(records), names.clone()),
+        };
     let mut scratch = s.scratch();
-    let kind = FeatureKind::Import {
-        file: format!("{} (pasted)", copy.design),
-        step: step.into(),
-        components: Vec::new(),
-        skip: Vec::new(),
-        records: None,
-        body_index: None,
-    };
+    let kind =
+        FeatureKind::Import { file: format!("{} (pasted)", copy.design), step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
     // Named as any import is ("Import1"); the design they came from stays on it as its file.
     let id = scratch.doc_mut().add_feature(kind, None)?;
     let feature = scratch.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();

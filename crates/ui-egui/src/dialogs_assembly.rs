@@ -437,6 +437,22 @@ impl JointForm {
         }
     }
 
+    /// Apply made this joint and the window stays open for the next one (#42511): the type, how the
+    /// parts are picked and the Options stay. The name, Flip, the alignments, the position, the
+    /// limits and what was found for them belong to the pair of parts just joined.
+    pub(crate) fn start_next(&mut self, doc: &solidcraft_engine::doc::Document) {
+        let mut next = JointForm {
+            kind: self.kind,
+            between_faces: self.between_faces,
+            preview_alignment_on_hover: self.preview_alignment_on_hover,
+            capture_position: self.capture_position,
+            primary_order: self.primary_order,
+            ..JointForm::new(self.as_built, doc)
+        };
+        next.fit_limits(doc);
+        *self = next;
+    }
+
     fn select_kind(&mut self, kind: usize, doc: &solidcraft_engine::doc::Document) {
         if self.kind == kind {
             return;
@@ -1134,6 +1150,23 @@ fn nearest_pick(own: &[&solidcraft_engine::doc::ModelBody], p: Vec3, edges: bool
         }
     }
     best.map(|(_, sel)| sel)
+}
+
+/// The Joint, As-built Joint or Edit Joint window is open.
+pub(crate) fn joint_window_open(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_))))
+}
+
+/// A right-click in the 3D view while the Joint window is open: a menu to hide or isolate the part
+/// under the pointer, or beside the parts to show everything again (#40808). False when no such
+/// window is open, or when a right-click confirms the dialog's input instead (Preferences).
+pub(crate) fn open_part_menu(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
+    if app.preferences.right_click_confirms || !joint_window_open(app) {
+        return false;
+    }
+    let body = crate::viewport::body_under(app, proj, at);
+    crate::context_menu::open_for(app, at, crate::context_menu::Target::JointPart { body });
+    true
 }
 
 /// The Edit Joint dialog for a joint (by id). Its two sides show as the Joint dialog's do, each
@@ -2481,14 +2514,20 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 };
                 let cur = crate::length_input::eval(&s.doc, v, unit_kind).ok().filter(|x| x.is_finite()).unwrap_or(0.0);
                 let (mut shown, scale) = if angle { (cur.to_degrees(), 1f64.to_degrees()) } else { (cur, 1.0) };
-                let mut changed = false;
-                host.show([Field::control(
-                    &format!("{key}_slider"),
-                    Control::Scrub { value: &mut shown, range: lo * scale..=hi * scale, target: &format!("drive_slider:{i}"), changed: &mut changed },
-                )]);
-                if changed {
-                    *v = if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) };
-                }
+                let slider = format!("{key}_slider");
+                host.scrub_source(&slider, v, |host| {
+                    let mut changed = false;
+                    host.show([Field::control(
+                        &slider,
+                        Control::Scrub {
+                            value: &mut shown,
+                            range: lo * scale..=hi * scale,
+                            target: &format!("drive_slider:{i}"),
+                            changed: &mut changed,
+                        },
+                    )]);
+                    changed.then(|| if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) })
+                });
                 // The slider's range: the joint's limits, or the default span when it has none.
                 let limited = j.limits.get(i).copied().flatten().is_some();
                 let fmt = |x: f64| {

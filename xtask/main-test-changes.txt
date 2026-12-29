@@ -1,6 +1,7 @@
 # Tests whose `Test change` comment main wrote itself (the same comment is in main's code): not
 # the port's changes, listed so `cargo xtask port-tests` can tell them apart. One a line,
 # `<path>::<test>`, sorted. A merge from main adds main's new ones (`port-tests --since`, part c).
+crates/doc/src/midsurface.rs::a_hole_through_a_drafted_wall_is_carried_into_its_sheet
 crates/doc/src/midsurface.rs::a_probe_far_along_a_nearly_parallel_wall_reaches_the_partner_where_it_stands
 crates/engine/src/cmd/render/job_tests.rs::explicit_render_camera_preserves_orientation_and_refuses_invalid_state_atomically
 crates/engine/src/cmd/render/job_tests.rs::registered_product_camera_fit_changes_only_view_and_keeps_orientation

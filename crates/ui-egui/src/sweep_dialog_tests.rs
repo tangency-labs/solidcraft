@@ -242,6 +242,42 @@ fn editing_a_path_along_a_moved_edge_keeps_that_edge() {
     }
 }
 
+/// The same for a Pattern on Path, which follows its body's edges by name too: its window opens on
+/// the edge it was picked on, and OK leaves the copies where they are. The path starts at the end
+/// nearest its first pick, so it is tried from both halves of the edge.
+#[test]
+fn editing_a_path_pattern_along_a_moved_edge_keeps_that_edge() {
+    for x in [10, 30] {
+        let mut h = Harness::new();
+        for (command, params) in [
+            ("parameters.add", json!({"name": "dy", "expression": "0 mm"})),
+            ("solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, "dy", 0], "body_name": "Block"})),
+            ("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [100, 0, 0], "body_name": "Peg"})),
+            (
+                "solid.pattern.path",
+                json!({"bodies": ["Peg"], "path_body": "Block", "path_edges": [[x, 0, 0]], "count": 2, "spacing": 10, "name": "Row"}),
+            ),
+            ("parameters.change", json!({"name": "dy", "expression": "-20 mm"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        h.frames(4);
+        let boxes = |h: &mut Harness| h.app.session.execute("inspect.measure", &json!({})).unwrap()["bodies"].clone();
+        let before = boxes(&mut h);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Row"}})).unwrap();
+        h.frames(8);
+        let picks = h.app.dialog.as_ref().unwrap().inputs[1].items.clone();
+        let [Sel::Edge { body, point, .. }] = picks.as_slice() else { panic!("{x}: {picks:?}") };
+        assert_eq!(body, "Block", "{x}");
+        assert!((point.y + 20.0).abs() < 1e-6 && point.z.abs() < 1e-6, "{x} opens on another edge: {point:?}");
+        h.settle();
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{x}: {:?}", h.app.session.log);
+        assert_eq!(boxes(&mut h), before, "{x}: OK moved the copies");
+    }
+}
+
 /// A rail picked in the dialog reaches the command with its sketch, the fit with it; editing the
 /// sweep brings both back and keeps them.
 #[test]

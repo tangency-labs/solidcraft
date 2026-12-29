@@ -263,50 +263,33 @@ impl Profile {
                 let (s, c) = (w * t + phase).det_sin_cos();
                 (offset + amplitude * s, amplitude * w * c, -amplitude * w * w * s)
             }
-            Profile::Table { points } => {
+            Profile::Table { points } | Profile::Eased { points, .. } => {
                 let (Some(first), Some(last)) = (points.first(), points.last()) else { return (0.0, 0.0, 0.0) };
-                if t <= first.0 {
+                if t < first.0 || points.len() == 1 {
                     return (first.1, 0.0, 0.0);
                 }
-                if t >= last.0 {
+                if t > last.0 {
                     return (last.1, 0.0, 0.0);
                 }
-                points
-                    .windows(2)
-                    .find_map(|w| {
-                        let (a, b) = (w.first()?, w.get(1)?);
-                        (t >= a.0 && t < b.0).then(|| {
-                            let slope = (b.1 - a.1) / (b.0 - a.0);
-                            (a.1 + slope * (t - a.0), slope, 0.0)
-                        })
-                    })
-                    .unwrap_or((last.1, 0.0, 0.0))
-            }
-            Profile::Eased { points, blends } => {
-                let (Some(first), Some(last)) = (points.first(), points.last()) else { return (0.0, 0.0, 0.0) };
-                if t <= first.0 {
-                    return (first.1, 0.0, 0.0);
-                }
-                if t >= last.0 {
-                    return (last.1, 0.0, 0.0);
-                }
-                points
-                    .windows(2)
-                    .enumerate()
-                    .find_map(|(i, w)| {
-                        let (a, b) = (w.first()?, w.get(1)?);
-                        (t >= a.0 && t < b.0).then(|| {
-                            let [p, q, r] = blends.get(i).copied().unwrap_or([1.0, 0.0, 0.0]);
-                            let (time, span) = (b.0 - a.0, b.1 - a.1);
-                            let tau = (t - a.0) / time;
-                            (
-                                a.1 + span * tau * (p + tau * (q + tau * r)),
-                                span / time * (p + tau * (2.0 * q + tau * 3.0 * r)),
-                                span / (time * time) * (2.0 * q + tau * 6.0 * r),
-                            )
-                        })
-                    })
-                    .unwrap_or((last.1, 0.0, 0.0))
+                // Report one-sided derivatives at the ends. Holding the value *at* the
+                // first or last key erased the acceleration and could hide peak loads.
+                // At an interior key use the outgoing segment, as before.
+                let i = points.partition_point(|p| p.0 <= t).saturating_sub(1).min(points.len() - 2);
+                let (Some(a), Some(b)) = (points.get(i), points.get(i + 1)) else { return (last.1, 0.0, 0.0) };
+                let (time, span) = (b.0 - a.0, b.1 - a.1);
+                let Some([p, q, r]) = (match self {
+                    Profile::Eased { blends, .. } => blends.get(i).copied(),
+                    _ => None,
+                }) else {
+                    let rate = span / time;
+                    return (if t == last.0 { last.1 } else { a.1 + rate * (t - a.0) }, rate, 0.0);
+                };
+                let tau = (t - a.0) / time;
+                (
+                    if t == last.0 { last.1 } else { a.1 + span * tau * (p + tau * (q + tau * r)) },
+                    span / time * (p + tau * (2.0 * q + tau * 3.0 * r)),
+                    span / (time * time) * (2.0 * q + tau * 6.0 * r),
+                )
             }
         }
     }

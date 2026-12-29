@@ -135,7 +135,7 @@ jobs:
       - name: Size parallel compiles to the job's memory
         if: steps.base.outputs.run == 'true'
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         if: steps.base.outputs.run == 'true'
       # The rig's target/, read-only: only main's rig pushes write it.
       - name: Mount the build directory

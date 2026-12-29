@@ -93,6 +93,26 @@ pub(crate) fn ruled_surface_close(body: &Body, at: &[Vec3], r: &Ruled, tol: f64)
     held(body, made)
 }
 
+/// The edge of `body` each of `at` picks for a Ruled Surface, by its index, with whether the chain
+/// scx makes the strips along runs forward along it. A strip's normal is that way crossed with its
+/// rulings, so this is what the side it faces hangs on. The way is asked of scx, on the same list
+/// [`setup`] gives it: a closed chain starts with the last edge listed, forward along it, so it can
+/// run the other way round than [`crate::surfaces::picked_rim_chain`]'s.
+pub fn ruled_chain_ways(body: &Body, at: &[Vec3]) -> Result<Vec<(usize, bool)>> {
+    body.require_brep("ruled surface")?;
+    let (chain, _, picked) = crate::surfaces::rim_chain_of_picks(body, at)?;
+    let edges = chain.iter().map(|&(e, _)| body.edge_id(e)).collect::<Result<Vec<_>>>()?;
+    let (ways, _) = scx_surfacing::ruled::chain(body.scx()?, &edges).map_err(refusal)?;
+    picked
+        .into_iter()
+        .map(|e| {
+            let id = body.edge_id(e)?;
+            let way = ways.iter().find(|(of, _)| *of == id);
+            way.map(|&(_, forward)| (e, forward)).ok_or_else(|| KernelError::Invalid("an edge reference".into()))
+        })
+        .collect()
+}
+
 /// The picked edges and scx's settings for `r`.
 fn setup(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<(Vec<EdgeId>, RuledStrip)> {
     body.require_brep("ruled surface")?;
@@ -205,6 +225,7 @@ fn refusal(e: StripError) -> KernelError {
             KernelError::Invalid(format!("ruled surface: the corners cut a strip away entirely: try a shorter distance ({r})"))
         }
         // The law extension shortens these two as well ([`crate::surface_extend`]'s `strip_folds`).
+        // PF11819: scx doesn't say yet where the edge bends tightest nor how wide a strip fits there.
         StripError::Refused(StripRefusal::Folds { .. }) => KernelError::Invalid(
             "ruled surface: the strip would fold over itself (its rulings cross before they end): use a shorter distance or a smaller angle".into(),
         ),
@@ -634,6 +655,36 @@ mod tests {
         }
         let e = strip(into, 4.0).expect_err("it folds").to_string();
         assert!(e.contains("fold over itself") || e.contains("run into itself"), "{e}");
+    }
+
+    /// The limit of a strip that folds, from both sides (decision 228, #40871). The parabola
+    /// y = 8 - 0.08 (x - 10)² bends tightest at its top, to a radius of 1 / 0.16 = 6.25: on its inside a
+    /// strip up to that wide builds, as in main, and a wider one is refused; on its outside every width
+    /// builds. A strip d wide covers d · length -+ d² / 2 · turn: with s = 1.6 the slope at the ends, the
+    /// length is (s √(1 + s²) + asinh s) / 0.16 and the turn 2 atan s.
+    #[test]
+    fn a_strip_folds_from_its_edge_s_least_radius_on() {
+        let conic = solidcraft_values::Seg2::Conic { a: Vec2::new(0.0, 0.0), apex: Vec2::new(10.0, 16.0), b: Vec2::new(20.0, 0.0), w: 1.0 };
+        let wall = crate::extrude_sheet(&Plane::XY, &[vec![conic]], 0.0, 20.0).unwrap();
+        let top = [Vec3::new(10.0, 8.0, 20.0)];
+        let strip = |flip: bool, d: f64| {
+            ruled_surface(&wall, &top, &Ruled { distance: d, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None })
+        };
+        let s = 1.6_f64;
+        let root = (1.0 + s * s).sqrt();
+        let (length, turn) = ((s * root + (s + root).det_ln()) / 0.16, 2.0 * s.det_atan());
+        let (into, out) = if area(&strip(false, 1.0).unwrap()) < length { (false, true) } else { (true, false) };
+        for (flip, d, sign) in
+            [(into, 1.0, -1.0), (into, 6.0, -1.0), (into, 6.24, -1.0), (out, 1.0, 1.0), (out, 6.24, 1.0), (out, 6.26, 1.0), (out, 14.0, 1.0)]
+        {
+            let built = strip(flip, d).unwrap_or_else(|e| panic!("{d} {sign}: {e}"));
+            let want = d * length + sign * d * d / 2.0 * turn;
+            assert!((area(&built) - want).abs() < 1e-3, "{d}: {} for {want}", area(&built));
+        }
+        for d in [6.26, 8.0, 14.0] {
+            let e = strip(into, d).expect_err("it folds").to_string();
+            assert!(e.contains("fold over itself") || e.contains("run into itself"), "{d}: {e}");
+        }
     }
 
     /// Hostile settings are refused, never a panic: a zero, negative or non-finite distance, a

@@ -473,6 +473,17 @@ pub fn plane_turned_over(p: &Plane) -> Plane {
     Plane { origin: p.origin, x: p.x, y: p.y * -1.0 }
 }
 
+/// The sine of the angle at which a line along the unit direction `d` through `p` meets the segment
+/// `length` long from `origin` along the unit direction `dir`, whichever way either runs. `None`
+/// where `p` is farther than `tol` from the segment, or where the sine is `tol` or less.
+pub fn sine_onto_segment(p: Vec2, d: Vec2, origin: Vec2, dir: Vec2, length: f64, tol: f64) -> Option<f64> {
+    use crate::vec_geom::Vec2Geom;
+    let sine = Vec2Geom::cross(dir, d).abs();
+    let reach = Vec2Geom::dot(p - origin, dir);
+    let on = Vec2Geom::cross(dir, p - origin).abs() <= tol && reach >= -tol && reach <= length + tol;
+    (on && sine > tol).then_some(sine)
+}
+
 /// The end of the segment from `a` to `b` that `p` lies clearly past along the segment, or `None`
 /// when `p` lies beside it: between the perpendiculars through its ends, and a tenth of its length
 /// past them, so it takes a clear pull past an end to leave. A dimension's text placed beside a
@@ -1180,6 +1191,15 @@ pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2>
     (0..nx).flat_map(|i| (0..ny).map(move |j| Vec2::new(at(i, nx), at(j, ny)))).map(|p| Vec2::new(lo.x + p.x * d.x, lo.y + p.y * d.y)).collect()
 }
 
+/// Whether a line from `corner` to `far` that was cut at `end` keeps some length: the cut is on
+/// the side of `far`, and what is left, from `end` to `other`, still runs that way.
+#[must_use]
+pub fn cut_leaves_line(corner: Vec2, far: Vec2, end: Vec2, other: Vec2) -> bool {
+    use crate::vec_geom::Vec2Geom;
+    let way = far - corner;
+    (end - corner).dot(way) >= 0.0 && (other - end).dot(way) > 0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1518,6 +1538,22 @@ mod tests {
         assert_eq!(plane_to_world(&t, Vec2::new(0.0, 1.0)), Vec3::new(0.0, -1.0, 0.0));
     }
 
+    /// A segment 10 long along +x from (1, 2): a square line and a slanted one that meet it, at its
+    /// ends too, then lines that miss it, past either end or beside it, and one along it.
+    #[test]
+    fn a_line_meets_a_segment_at_its_angle() {
+        let on = |p: Vec2, d: Vec2| sine_onto_segment(p, d, Vec2::new(1.0, 2.0), Vec2::new(1.0, 0.0), 10.0, 1e-6);
+        let up = Vec2::new(0.0, 1.0);
+        for x in [1.0, 5.0, 11.0] {
+            assert_eq!(on(Vec2::new(x, 2.0), up), Some(1.0));
+            assert_eq!(on(Vec2::new(x, 2.0), Vec2::new(0.8, -0.6)), Some(0.6));
+        }
+        for p in [Vec2::new(0.9, 2.0), Vec2::new(11.1, 2.0), Vec2::new(5.0, 2.1)] {
+            assert_eq!(on(p, up), None);
+        }
+        assert_eq!(on(Vec2::new(5.0, 2.0), Vec2::new(1.0, 0.0)), None);
+    }
+
     /// A line along +x copies 2 to its left at y = 2 and 2 to its right at y = -2; a copy cut
     /// from x = 1 to 3 runs along it, one cut from 3 to 1 (run over) or to a point does not.
     #[test]
@@ -1806,5 +1842,16 @@ mod tests {
         assert!(sharp.is_some_and(|r| (r - 15.0 * tan30).abs() < 1e-12), "{sharp:?}");
         assert_eq!(radius_using_up_line([v(0.0, 0.0), v(30.0, 0.0)], [None, None]), None);
         assert_eq!(radius_using_up_line([v(1.0, 1.0), v(1.0, 1.0)], [Some((v(0.0, 0.0), 1.0)), None]), None);
+    }
+
+    #[test]
+    fn a_cut_leaves_line_only_short_of_the_other_end() {
+        let v = Vec2::new;
+        let left = |end, other| cut_leaves_line(Vec2::ZERO, v(4.0, 0.0), end, other);
+        assert!(left(v(1.0, 0.0), v(4.0, 0.0)));
+        assert!(left(v(1.0, 0.0), v(3.0, 0.0)));
+        assert!(!left(v(3.0, 0.0), v(3.0, 0.0)));
+        assert!(!left(v(3.0, 0.0), v(1.0, 0.0)));
+        assert!(!left(v(-1.0, 0.0), v(4.0, 0.0)));
     }
 }

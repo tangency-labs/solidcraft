@@ -992,11 +992,12 @@ subdirectories for this entry invocation:
 
 The dialog explains this permission beside the field. Browsing or editing/pasting its path gives
 consent when Run, Open file or Choose file… submits the entry. A default, including a conditional
-default, or a stored form value is not consent: the user must select or edit it, or it must already have read approval. The path
-must name an existing absolute local directory. Empty optional fields grant nothing. A hidden field
-is omitted and grants nothing; a disabled field cannot create new consent. Replacing the value
-replaces that field's root. Cancelling the entry or file picker grants nothing. Preview receives no
-folder grants. Closing or reopening a dialog starts fresh.
+default, a stored form value or a value filled in any other way is not consent: the user must select
+or edit it in the window, or it must already have read approval. The path must name an existing
+absolute local directory. Empty optional fields grant nothing. A hidden field is omitted and grants
+nothing; a disabled field cannot create new consent. Replacing the value replaces that field's root.
+Cancelling the entry or file picker grants nothing. Preview receives no folder grants. Closing or
+reopening a dialog starts fresh.
 
 Consent is bound to the reviewed package's content hash, entry and field, carried separately from
 parameters to that request's worker and consumed for that invocation. It is never saved to the design,

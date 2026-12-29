@@ -180,10 +180,10 @@ fn side_edge_search(brep: &scx_brep::Brep, asks: &[BlendAsk], opts: &BlendOption
     None
 }
 
-/// scx's refusal of a blend as the kernel's error ([`super::refusal::sort`]).
-pub(super) fn refusal(what: &str, chamfer_scale: bool, e: &InsertError) -> KernelError {
-    match super::refusal::sort(what, chamfer_scale, e) {
-        Refusal::TooLarge { why, .. } => KernelError::TooLarge(why.into()),
+/// scx's refusal of a blend as the kernel's error ([`super::refusal::sort_on`]); `brep` is the body blended.
+pub(super) fn refusal(brep: &scx_brep::Brep, what: &str, chamfer_scale: bool, e: &InsertError) -> KernelError {
+    match super::refusal::sort_on(Some(brep), what, chamfer_scale, e) {
+        Refusal::TooLarge { why, .. } => KernelError::TooLarge(why.into()).at(super::refusal::edge_place(brep, e)),
         Refusal::TooSmall(why) => KernelError::Invalid(why),
         Refusal::Refused(why) => KernelError::Refused(why),
         Refusal::Unported(why) => KernelError::from(unported(Gap::ScxRefuses, why)),
@@ -253,7 +253,7 @@ fn refusal_on(brep: &scx_brep::Brep, what: &str, chamfer_scale: bool, e: &Insert
     if let Some(why) = super::refusal::of_many_faces(brep, what, e) {
         return KernelError::Refused(why);
     }
-    let refused = refusal(what, chamfer_scale, e);
+    let refused = refusal(brep, what, chamfer_scale, e);
     // A blend has several ends: which one can't be as asked is said, with its place (decision 206).
     match (e, refused) {
         (InsertError::EndStyle { vertex, .. } | InsertError::RunOn { vertex, .. }, KernelError::Refused(words)) => {
@@ -1176,7 +1176,7 @@ mod corner_named_tests {
                 other_corner: scx_blend::CornerChoice::RollingBall,
             },
         };
-        let named = corner_style_named(brep, reach, &[far, origin], &e, refusal("fillet", false, &e));
+        let named = corner_style_named(brep, reach, &[far, origin], &e, refusal(brep, "fillet", false, &e));
         let place = named.location().unwrap_or_else(|| panic!("no place: {named}"));
         let want = crate::CornerStyleRefusal {
             name: "blend_corner_pick_disputed".into(),

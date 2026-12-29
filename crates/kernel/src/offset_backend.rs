@@ -8,7 +8,7 @@ use scx_brep::FaceId;
 use scx_brep::op::WarningKind;
 use scx_num::error::ErrorKind;
 use scx_num::units::Length;
-use scx_offset::{Join, OffsetError, OffsetFacesError, OffsetSurfaceError, OffsetUnsupported, Part, Thicken, WallLimit};
+use scx_offset::{Join, OffsetError, OffsetFacesError, OffsetSurfaceError, OffsetUnsupported, Part, SheetWhy, Thicken, WallLimit};
 use solidcraft_values::Vec3;
 
 use crate::body::Body;
@@ -111,8 +111,17 @@ pub(crate) fn refused_on(b: Option<&Body>, op: &str, wall: Option<f64>, e: Offse
             "{op}: the face would move past the curved face beside it; keep the distance below {} mm in magnitude",
             mm(largest.mm())
         )),
-        // scx thickens no sheet with an edge of three faces or more (`SheetWhy::Edge`), whichever
-        // place it names first: said so, at that edge.
+        // An edge of three faces or more that scx does not join the walls at (scx PF7243), and why.
+        OffsetError::Unsupported(OffsetUnsupported::Sheet(SheetWhy::Shared { edge, why })) if op == "thicken" => {
+            let said = format!("not supported yet: {op}: {}: take the sheet apart there with Unstitch and thicken the parts", why.words());
+            let middle = b.and_then(|b| scx_bodyq::edge_middle(b.scx().ok()?, edge));
+            let e = KernelError::Failed(said);
+            match middle {
+                Some(p) => e.at(crate::failure::location::Site::at([p.x, p.y, p.z])),
+                None => e,
+            }
+        }
+        // A sheet with such an edge refused for another place that scx names first: said so, at that edge.
         OffsetError::Unsupported(OffsetUnsupported::Sheet(_)) if op == "thicken" && many_faces(b).is_some() => {
             let (faces, at) = many_faces(b).unwrap_or_default();
             KernelError::Failed(format!(
@@ -182,6 +191,13 @@ fn blend_words(b: Option<&Body>, face: FaceId, why: &OffsetUnsupported) -> (Stri
         OffsetUnsupported::Blend { why: BlendWhy::Unread, .. } => {
             (format!("{} is a round that can't follow this change: make this edit first, then the round", face_named(b, face)), face)
         }
+        OffsetUnsupported::Blend { why: BlendWhy::FoldsBack, .. } => (
+            format!(
+                "{} would end on a flat along the edge of the face it stands on, and that face would fold back on itself: make this edit first, then the round",
+                face_named(b, face)
+            ),
+            face,
+        ),
         why => (why.to_string(), face),
     }
 }
@@ -1163,6 +1179,14 @@ fn topology_words(b: Option<&Body>, cause: scx_offset::TopologyCause) -> (String
     use scx_offset::TopologyCause as T;
     let said = match cause {
         T::Gap(gap) => gap_words(b, gap),
+        T::ThreadFlanksMeet { faces: [f, g] } => Some((
+            format!(
+                "{} and {}, two flanks of a thread, would meet, or leave less between them than can be told apart",
+                face_named(b, f),
+                face_named(b, g)
+            ),
+            Site { face: b.and_then(|b| b.face_index(f)), body: b.cloned(), ..Default::default() }.into(),
+        )),
         T::LoopCrossesItself { face } => Some((format!("the outline of {} would cross itself", face_named(b, face)), Placed::default())),
         _ => None,
     };

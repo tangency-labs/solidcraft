@@ -63,6 +63,8 @@ crates/dynamics/src/loads.rs:GROUP_TOL tolerance
 crates/dynamics/src/system.rs:RANK_TOL tolerance
 crates/dynamics/src/system/endstops.rs:CONTACT_TOL tolerance
 crates/engine-cam/src/lib.rs:DEFAULT_FIT_TOLERANCE_MM tolerance
+# main's check of measured points (6589c047a1): so many times the drawing's own tolerance, a count and no length.
+crates/engine/src/cmd/annotation_zone_check.rs:OFF_THE_FACE_TOLERANCES tolerance
 crates/engine/src/cmd/canvas_sketch.rs:DEFAULT_TOLERANCE tolerance
 crates/engine/src/cmd/clearance.rs:TOLERANCE tolerance
 crates/engine/src/cmd/component.rs:UNTIL_CONTACT_TOLERANCE tolerance
@@ -75,6 +77,9 @@ crates/engine/src/cmd/fastener_stack.rs:AXIS_TOLERANCE tolerance
 crates/engine/src/cmd/fastener_stack.rs:LENGTH_EPS tolerance
 # Forms Pull (main #32523) is unported until scx has it: its clearance tolerance goes with it when Pull comes from scx (scx PF5753, c17).
 crates/engine/src/cmd/forms_prototype/pull.rs:CLEARANCE_TOLERANCE tolerance
+# main's frame sections from a file (6589c047a1): how far apart a DXF's line ends may lie, and how finely a nesting check draws an outline.
+crates/engine/src/cmd/frame_profile_file.rs:DXF_JOIN_TOLERANCE_MM tolerance
+crates/engine/src/cmd/frame_profile_file.rs:SAMPLE_TOL_MM tolerance
 crates/engine/src/cmd/motion_limits.rs:START_TOLERANCE tolerance
 crates/engine/src/cmd/motion_load_case.rs:GROUP_TOLERANCE tolerance
 crates/engine/src/cmd/motion_load_case.rs:SEAT_TOLERANCE tolerance
@@ -314,6 +319,8 @@ crates/ui-egui/src/drawing_workspace/note.rs:PREVIEW_TOLERANCE_MM tolerance
 crates/ui-egui/src/drawing_workspace/revision_tag.rs:PREVIEW_TOLERANCE_MM tolerance
 crates/ui-egui/src/edge_detail.rs:TOLERANCE_PX tolerance
 crates/ui-egui/src/end_plate_canvas.rs:EDGE_TOL tolerance
+# main's section picker (6589c047a1): how finely its picture of a section is drawn.
+crates/ui-egui/src/frame_section_picker.rs:DRAW_TOL_MM tolerance
 crates/ui-egui/src/gizmo.rs:HIT_TOLERANCE tolerance
 crates/ui-egui/src/hole_refs.rs:restore sampling
 crates/ui-egui/src/lib.rs:ORTHO_FACE_TOLERANCE tolerance

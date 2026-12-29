@@ -678,7 +678,7 @@ fn grid_shared_step(b: &GridBlend) -> f64 {
 /// Both values are the step of the lines the viewport draws ([`grid_drawn_step`]). Away from a
 /// cross-fade that is [`GridDrawContext::grid_step`]'s minor. Inside a nested cross-fade it is the
 /// finer level, for the whole fade, including the half where `grid_step` still names that finer
-/// level. The snap sits on those lines. There is no second lattice between them.
+/// level. The snap sits on those lines. The lattice between them is [`sketch_grid_fine_step`].
 pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
     sketch_grid_step_with(half_height, GridDrawContext::default())
 }
@@ -686,6 +686,12 @@ pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
 pub fn sketch_grid_step_with(half_height: f64, ctx: GridDrawContext) -> (f64, f64) {
     let drawn = grid_drawn_step(half_height, ctx);
     (drawn, drawn)
+}
+
+/// The step of the finer lattice a sketch's points snap to when they do not snap to the visible
+/// crossings (`Prefs.sketch_snap_to_visible_grid` off): a tenth of the `drawn` step (#41286).
+pub fn sketch_grid_fine_step(drawn: f64) -> f64 {
+    drawn / 10.0
 }
 
 /// Length snap step for 3D manipulator drags at this zoom, in model millimetres.

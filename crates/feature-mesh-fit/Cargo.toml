@@ -13,10 +13,8 @@ workspace = true
 [dependencies]
 thiserror = { workspace = true }
 solidcraft-kernel = { workspace = true }
-solidcraft-kernel-api = { workspace = true }
 solidcraft-math = { workspace = true }
 solidcraft-values = { workspace = true }
-serde = { workspace = true }
 scx-interchange = { workspace = true }
 scx-num = { workspace = true }
 # the Untessellator module's work spread over rayon's threads (in the pool the caller runs it in); without it, on

@@ -3520,6 +3520,37 @@ fn intersection_curve_of_two_sketch_curves() {
     assert!(e.to_string().contains("parallel"), "{e}");
 }
 
+/// Two circles of diameter 20 about the origin, on XY and on XZ: their walls x² + y² = 100 and
+/// x² + z² = 100 meet in y = z and y = -z, two ellipses of half axes 10 and 10√2 that cross at
+/// (±10, 0, 0). Each is a closed curve of its own, 4 · 10√2 · E(1/2) = 76.40396 long.
+#[test]
+fn intersection_curve_of_two_equal_circles_is_two_whole_ellipses() {
+    use solidcraft_kernel::curves::arc_length;
+
+    let mut s = Session::default();
+    let mut circle = |plane: &str| {
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": plane}));
+        let id = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        id
+    };
+    let (top, side) = (circle("XY"), circle("XZ"));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.intersection_curve", json!({"a": {"sketch": "XY", "curve": top}, "b": {"sketch": "XZ", "curve": side}}));
+
+    let st = s.model.state();
+    let wires = &st.sketch(id).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 2);
+    for side in [1.0, -1.0] {
+        let flat: Vec<_> = wires.iter().filter(|w| w.pts.iter().all(|p| (p.y - side * p.z).abs() < 1e-4)).collect();
+        let [w] = flat[..] else { panic!("{} curves in y = {side} z", flat.len()) };
+        let length: f64 = w.exact.iter().map(|c| arc_length(&c.curve.to_scx().unwrap(), Some(c.interval)).unwrap()).sum();
+        let gap = w.pts[0].dist(w.pts[w.pts.len() - 1]);
+        assert!((length - 76.40396).abs() < 1e-3 && gap < 1e-5, "{length} long, open by {gap}");
+    }
+}
+
 #[test]
 fn isoparametric_curves_of_a_cylinder() {
     let mut s = Session::default();
@@ -4189,6 +4220,42 @@ fn project_to_surface_past_the_edge_keeps_a_hidden_part_hidden() {
     }
 }
 
+/// #40721: a change to the body that cuts a curve projected past the face's edge short puts a
+/// warning on the projection's sketch, and one that gives the curve back takes it away. The wall
+/// and arm of [`project_to_surface_past_the_edge_keeps_a_hidden_part_hidden`], the arm's height
+/// a parameter: 3 leaves the line at z = 5 in sight, 10 hides its right part.
+#[test]
+fn a_projection_past_the_edge_that_a_later_edit_cuts_short_warns() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "arm", "expression": "3 mm"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [0, 10, 0], "body_name": "W"}));
+    for (operation, corner, size) in
+        [("cut", [12, 5, 2], json!([6, 20, 6])), ("join", [30, 4, 0], json!([2, 16, 10])), ("join", [20, 4, 0], json!([10, 3, "arm"]))]
+    {
+        let params = json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "operation": operation, "targets": ["W"]});
+        run(&mut s, "solid.box", params);
+    }
+    let src = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-5, -5], [35, -5]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60}))["sketch"].as_u64().unwrap();
+    let curves = json!([{"sketch": src, "curve": "l"}]);
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [6, 10, 1], "past_edge": true}));
+    assert!(r.get("cut_at_edge").is_none(), "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    let mut seen = |arm: &str| {
+        run(&mut s, "parameters.change", json!({"name": "arm", "expression": arm}));
+        let state = s.model.state();
+        let wires = &state.sketch(sketch).unwrap().sketch.wires;
+        let length = wires[0].pts[0].dist(*wires[0].pts.last().unwrap());
+        (length.round(), s.model.result(sketch).and_then(|r| r.warning.clone()))
+    };
+    let cut = "projected l on a face stops at the face's edge, short of the curve's end";
+    assert_eq!(seen("4 mm"), (40.0, None));
+    assert_eq!(seen("10 mm"), (12.0, Some(cut.to_string())));
+    assert_eq!(seen("3 mm"), (40.0, None));
+}
+
 /// Project to Surface from a sketch inside the body: a circle drawn on the XZ plane through the
 /// middle of a vertical cylinder lands on the side of the wall that was picked. The projecting
 /// lines cross the wall on both sides; the first hit is counted from the circle, not from outside
@@ -4292,6 +4359,83 @@ fn project_to_surface_leaves_out_curves_that_miss_and_keeps_only_the_near_side()
     let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
     assert!(error.contains("unknown curve `gone`"), "{error}");
     assert_eq!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.wires.len(), before);
+}
+
+/// Project to Surface onto several faces in one step (#41886). A stepped block, 20 high over
+/// x -20..0 and 10 high over x 0..20: the line x -15..15 above it lies on neither top alone, and
+/// gets its x -15..0 on the high one and its x 0..15 on the low one. A short line over the low
+/// top alone is not named as left out; one beside the block is.
+#[test]
+fn project_to_surface_lands_a_curve_on_every_face_it_runs_over() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0]}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 20, "corner": [-20, -20, 0], "operation": "join"}));
+    let block = s.model.state().bodies[0].name.clone();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let src = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50}))["sketch"].as_u64().unwrap();
+    for (id, from, to) in [("across", [-15, 0], [15, 0]), ("low", [5, 8], [12, 8]), ("beside", [30, 0], [40, 0])] {
+        run(&mut s, "sketch.line", json!({"points": [from, to], "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 60}))["sketch"].as_u64().unwrap();
+    let curves = json!([{"sketch": src, "curve": "across"}, {"sketch": src, "curve": "low"}, {"sketch": src, "curve": "beside"}]);
+    // Each wire as x from, x to and z, all it holds on a level line.
+    let spans = |s: &Session| -> Vec<[f64; 3]> {
+        let st = s.model.state();
+        let wires = &st.sketch(target).unwrap().sketch.wires;
+        wires
+            .iter()
+            .map(|w| {
+                let (a, b) = (w.pts.first().unwrap(), w.pts.last().unwrap());
+                assert!(w.pts.iter().all(|p| (p.z - a.z).abs() < 1e-6), "{:?}", w.pts);
+                [a.x.min(b.x), a.x.max(b.x), a.z]
+            })
+            .collect()
+    };
+    let same = |got: Vec<[f64; 3]>, want: &[[f64; 3]]| {
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        assert!(got.iter().flatten().zip(want.iter().flatten()).all(|(g, w)| (g - w).abs() < 1e-3), "{got:?}");
+    };
+
+    let high = json!({"face": [-10, 5, 20], "body": block});
+    // The low top twice in the same words counts once.
+    let faces = json!([high, {"face": [10, 5, 10]}, {"face": [10, 5, 10]}]);
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "faces": faces}));
+    assert_eq!(r["links"].as_array().unwrap().len(), 3, "{r}");
+    assert_eq!(r["skipped"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["warning"], "1 of 3 curves miss the faces and were left out: beside", "{r}");
+    same(spans(&s), &[[-15.0, 0.0, 20.0], [0.0, 15.0, 10.0], [5.0, 12.0, 10.0]]);
+    // One step to undo.
+    let together = s.doc.to_json();
+    run(&mut s, "edit.undo", json!({}));
+    same(spans(&s), &[]);
+    // The sketch is the one that a call for each curve and face makes.
+    for (curve, face) in [(0, json!([-10, 5, 20])), (0, json!([10, 5, 10])), (1, json!([10, 5, 10]))] {
+        run(&mut s, "sketch.project_to_surface", json!({"curves": [curves[curve]], "face": face, "body": block}));
+    }
+    assert_eq!(s.doc.to_json(), together);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+
+    // `face` and `faces` together, `face` first.
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": [curves[0]], "face": [10, 5, 10], "body": block, "faces": [high]}));
+    assert!(r.get("skipped").is_none(), "{r}");
+    same(spans(&s), &[[0.0, 15.0, 10.0], [-15.0, 0.0, 20.0]]);
+
+    // Refused, adding nothing: a curve that misses every face, and lists that are not faces.
+    let before = spans(&s).len();
+    let error = |s: &mut Session, p: Value| s.execute("sketch.project_to_surface", &p).unwrap_err().to_string();
+    let e = error(&mut s, json!({"curves": [curves[2]], "faces": faces}));
+    assert!(e.contains("no curve on the face"), "{e}");
+    for bad in [json!([]), json!([[10, 5, 10]]), json!([{"edge": [10, 5, 10]}]), json!(5), json!(vec![high.clone(); 101])] {
+        let e = error(&mut s, json!({"curves": curves, "faces": bad}));
+        assert!(e.contains("`faces` must list 1…100 faces"), "{e}");
+    }
+    let many: Vec<Value> = (0..100).map(|i| json!({"face": [10.0 + 0.01 * f64::from(i), 5, 10]})).collect();
+    let e = error(&mut s, json!({"curves": vec![curves[0].clone(); 11], "faces": many}));
+    assert!(e.contains("11 curves onto 100 faces"), "{e}");
+    assert_eq!(spans(&s).len(), before);
 }
 
 /// Project to Surface past the edge of a circle over it: radius 8 about (0, 50) in front of a
@@ -8917,7 +9061,11 @@ fn a_design_saved_with_two_projected_coil_rims_keeps_its_picked_profiles() {
     let held = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Cap").unwrap()["sketch"]["curves"].clone();
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+    assert!(
+        s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()),
+        "{:?}",
+        s.model.results.iter().map(|r| (&r.name, &r.error, &r.warning)).collect::<Vec<_>>()
+    );
     let st = s.model.state();
     let cap = st.sketches.iter().find(|ss| ss.name == "Cap").unwrap();
     assert!(!cap.sketch.links[0].lost);
@@ -10349,4 +10497,170 @@ fn a_chain_offset_saved_on_the_wrong_side_by_0_72_0_is_said_and_undo_shows_it_as
         run(&mut s, "edit.undo", json!({}));
         assert!((volume(&mut s) - drawn).abs() < 1e-3, "{} for {drawn}", volume(&mut s));
     }
+}
+
+/// #41738: projecting a closed control-point spline onto another sketch plane preserves its closed
+/// mode so the target sketch has a closed profile that extrudes to the same volume.
+#[test]
+fn projected_closed_control_point_spline_stays_closed_and_extrudes() {
+    let mut s = Session::default();
+    let source = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}))["sketch"].as_u64().unwrap();
+    let curve =
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[20, 0], [14, 9], [-3, 12], [-20, 0], [-14, -9], [3, -12]], "periodic": true}))
+            ["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "body_name": "Direct"}));
+
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T", "offset": 10}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 5, "body_name": "Projected"}));
+
+    let st = s.model.state();
+    let sk = &st.sketch(target).unwrap().sketch;
+    assert_eq!(sk.curves.len(), 1);
+    assert!(sk.links[0].closed_control_spline, "new projection of closed control spline must save closed_control_spline");
+    assert!(matches!(sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, degree: 3, periodic: true, .. }));
+    let projected_id = sk.curves[0].id.clone();
+    let v = run(&mut s, "inspect.measure", json!({"bodies": ["Direct", "Projected"]}));
+    let bodies = v["bodies"].as_array().unwrap();
+    let direct_vol = bodies.iter().find(|b| b["name"] == "Direct").unwrap()["volume_mm3"].as_f64().unwrap();
+    let proj_vol = bodies.iter().find(|b| b["name"] == "Projected").unwrap()["volume_mm3"].as_f64().unwrap();
+    assert!((direct_vol - 2571.04).abs() < 0.1, "unexpected direct volume {direct_vol}");
+    assert!((proj_vol - direct_vol).abs() < 1e-6 * direct_vol, "projected volume {proj_vol} != direct {direct_vol}");
+
+    // Moving a source control point updates the projection in place and keeps it closed.
+    run(&mut s, "sketch.edit", json!({"sketch": source}));
+    let first_pt = s.model.state().sketch(source).unwrap().sketch.points[1].id.clone();
+    run(&mut s, "sketch.move_point", json!({"point": first_pt, "to": [24, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let sk = &st.sketch(target).unwrap().sketch;
+    assert_eq!(sk.curves[0].id, projected_id, "projected curve keeps its id on source edit");
+    assert!(matches!(sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, degree: 3, periodic: true, .. }));
+    let v2 = run(&mut s, "inspect.measure", json!({"bodies": ["Direct", "Projected"]}));
+    let bodies2 = v2["bodies"].as_array().unwrap();
+    let direct_vol2 = bodies2.iter().find(|b| b["name"] == "Direct").unwrap()["volume_mm3"].as_f64().unwrap();
+    let proj_vol2 = bodies2.iter().find(|b| b["name"] == "Projected").unwrap()["volume_mm3"].as_f64().unwrap();
+    assert!(direct_vol2 > direct_vol, "widening control point increases volume: {direct_vol} -> {direct_vol2}");
+    assert!((proj_vol2 - direct_vol2).abs() < 1e-6 * direct_vol2, "updated projected volume {proj_vol2} != direct {direct_vol2}");
+}
+
+/// #41738: a design saved before `closed_control_spline` (0.75.0) holds a projected closed
+/// control-point spline as an open curve (and its old edge-on line on XZ). Opening it here must
+/// keep both the sketch and the extruded body unchanged with no message, and the body must keep
+/// following edits to the source spline.
+#[test]
+fn a_saved_0_75_projected_closed_control_spline_keeps_its_open_reading_and_follows_edits() {
+    let mut s = Session::default();
+    let source = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}))["sketch"].as_u64().unwrap();
+    let curve =
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[20, 0], [14, 9], [-3, 12], [-20, 0], [-14, -9], [3, -12]], "periodic": true}))
+            ["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Parallel projection on XY + 10 mm, then downgrade the link to the 0.75.0 reading (no flag).
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T", "offset": 10}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    {
+        let before = s.model.state_before(target);
+        let plane = solidcraft_values::Plane { origin: solidcraft_values::Vec3::new(0., 0., 10.), ..solidcraft_values::Plane::XY };
+        let doc_snap = s.doc.clone();
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut s.doc_mut().feature_mut(target).unwrap().kind else {
+            panic!("expected sketch");
+        };
+        assert!(sketch.links[0].closed_control_spline);
+        sketch.links[0].closed_control_spline = false;
+        solidcraft_doc::project::refresh_links(&doc_snap, &std::collections::BTreeMap::new(), &before, &plane, sketch).unwrap();
+        assert!(matches!(sketch.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: false, .. }));
+    }
+    run(&mut s, "timeline.compute_all", json!({}));
+
+    // Close the open curve with a line from its last point to its first and extrude 5 mm.
+    run(&mut s, "sketch.edit", json!({"sketch": target}));
+    let proj_curve = s.model.state().sketch(target).unwrap().sketch.curves[0].id.clone();
+    run(&mut s, "sketch.line", json!({"points": [format!("{proj_curve}.end"), format!("{proj_curve}.start")]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 5, "body_name": "Pad"}));
+
+    // Edge-on projection on XZ, also downgraded to the 0.75.0 reading.
+    let edge_on = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "EdgeOn"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    {
+        let before = s.model.state_before(edge_on);
+        let plane = solidcraft_values::Plane::XZ;
+        let doc_snap = s.doc.clone();
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut s.doc_mut().feature_mut(edge_on).unwrap().kind else {
+            panic!("expected sketch");
+        };
+        assert!(sketch.links[0].closed_control_spline);
+        sketch.links[0].closed_control_spline = false;
+        solidcraft_doc::project::refresh_links(&doc_snap, &std::collections::BTreeMap::new(), &before, &plane, sketch).unwrap();
+    }
+    run(&mut s, "timeline.compute_all", json!({}));
+
+    let pad_volume = |s: &mut Session| {
+        let v = run(s, "inspect.measure", json!({"bodies": ["Pad"]}));
+        v["bodies"][0]["volume_mm3"].as_f64().unwrap()
+    };
+    let edge_on_x_range = |s: &Session| {
+        let st = s.model.state();
+        let sk = &st.sketch(edge_on).unwrap().sketch;
+        let ci = sk.link_curves(&sk.links[0].id)[0];
+        let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[ci].kind else {
+            panic!("expected line on XZ, got {:?}", sk.curves[ci].kind);
+        };
+        let (ax, bx) = (sk.point(a).unwrap().x, sk.point(b).unwrap().x);
+        (ax.min(bx), ax.max(bx))
+    };
+
+    let saved_vol = pad_volume(&mut s);
+    assert!((saved_vol - 2616.016).abs() < 0.05, "0.75.0 extruded volume {saved_vol}");
+    let (lo, hi) = edge_on_x_range(&s);
+    assert!((lo - (-15.946)).abs() < 0.01 && (hi - 20.0).abs() < 0.01, "0.75.0 XZ line range {lo}..{hi}");
+    assert!(!s.doc.to_json().contains("closed_control_spline"), "0.75.0-style saved design must omit closed_control_spline");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("closed-control-spline-0.75.0.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "reopening 0.75.0 design must produce no message: {said:?}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+    let opened_st = opened.model.state();
+    let opened_sk = &opened_st.sketch(target).unwrap().sketch;
+    assert!(matches!(opened_sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: false, .. }));
+    drop(opened_st);
+    assert!((pad_volume(&mut opened) - saved_vol).abs() < 1e-3, "reopened body volume changed");
+    let (lo2, hi2) = edge_on_x_range(&opened);
+    assert!((lo2 - lo).abs() < 1e-6 && (hi2 - hi).abs() < 1e-6, "reopened XZ line changed: {lo2}..{hi2} vs {lo}..{hi}");
+
+    // Moving a source control point must still update the body and the edge-on line.
+    run(&mut opened, "sketch.edit", json!({"sketch": source}));
+    let first_pt = opened.model.state().sketch(source).unwrap().sketch.points[1].id.clone();
+    run(&mut opened, "sketch.move_point", json!({"point": first_pt, "to": [24, 0]}));
+    run(&mut opened, "sketch.finish", json!({}));
+    let moved_vol = pad_volume(&mut opened);
+    assert!(moved_vol > saved_vol + 50.0, "body must follow source edit: {saved_vol} -> {moved_vol}");
+    let (_, hi3) = edge_on_x_range(&opened);
+    assert!((hi3 - 24.0).abs() < 0.01, "XZ line must follow source edit: hi = {hi3}");
+
+    // Projecting the curve again in the reopened design produces the new closed projection.
+    let fresh = run(&mut opened, "sketch.create", json!({"plane": "XY", "name": "Fresh", "offset": 20}))["sketch"].as_u64().unwrap();
+    run(&mut opened, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut opened, "sketch.finish", json!({}));
+    let fresh_st = opened.model.state();
+    let fresh_sk = &fresh_st.sketch(fresh).unwrap().sketch;
+    assert!(fresh_sk.links[0].closed_control_spline);
+    assert!(matches!(fresh_sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: true, .. }));
 }

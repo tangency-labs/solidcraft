@@ -1844,7 +1844,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     (true, true) => tr!("ui.fillet_keep_edges_as_saved"),
                     (true, false) => tr!("ui.fillet_keep_edges_tip"),
                 };
-                options.push(Field::toggle("keep_edges", "Keep Edges", &mut keep_edges).enabled(applies).with_help(help));
+                options.push(Field::toggle("keep_edges", "ui.fair_keep_edges", &mut keep_edges).enabled(applies).with_help(help));
             }
             // How its rounds end on a curved face that stops at the wall: on its tangent plane, as a new
             // fillet's do, or on the face carried on, as a fillet saved before the option does: it shows
@@ -2566,6 +2566,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
         scale_type_switched(&mut d.kind, scale_was_per_axis);
+        if let Kind::Rib { direction, .. } = &d.kind {
+            d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, *direction == 2);
+        }
         if matches!(d.kind, Kind::Pipe { .. }) {
             enter |= crate::dialogs_new_component::name_row(d, host);
         }
@@ -2753,31 +2756,42 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
-            // An evenly spaced pattern works its step out from the path: no step, extent or
-            // straight measure to type, all of which the command would refuse beside it.
-            if !even_path_spacing(&d.extra) {
-                // What the length below is (#32876): the gap from one copy to the next, or the way
-                // from the first copy to the last, which the command takes as `distance` and
-                // divides by the quantity. A pitch is not an extent, so each type keeps the length
-                // typed for it and gets it back on return; the first visit starts at the dialog's
-                // own length (owner, 2026-12-17: a mode switch never relabels a value).
-                let extent = d.extra.contains_key("distance");
-                let mut distance_type = usize::from(extent);
-                render(
-                    host,
-                    [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
-                );
+            // What the length below is (#32876): the gap from one copy to the next, or the way
+            // from the first copy to the last, which the command takes as `distance` and
+            // divides by the quantity. A pitch is not an extent, so each type keeps the length
+            // typed for it and gets it back on return; the first visit starts at the dialog's
+            // own length (owner, 2026-12-17: a mode switch never relabels a value). Even (#42920)
+            // has no length: the path gives the step. The pitch waits in `spacing` meanwhile.
+            let extent = d.extra.contains_key("distance");
+            let was = if even_path_spacing(&d.extra) { 2 } else { usize::from(extent) };
+            let mut distance_type = was;
+            render(
+                host,
+                [Field::segments(
+                    "pp_distance_type",
+                    "ui.pattern_distance_type",
+                    &mut distance_type,
+                    &["ui.spacing", "ui.pattern_extent", "ui.pattern_even"],
+                    &[],
+                )],
+            );
+            if distance_type != was {
                 if (distance_type == 1) != extent {
                     d.mode_drafts.path_length_other.get_or_insert_with(|| length_default(&app.session, "20"));
                     if let Some(other) = d.mode_drafts.path_length_other.as_mut() {
                         std::mem::swap(spacing, other);
                     }
-                    if extent {
-                        d.extra.remove("distance");
-                    } else {
-                        d.extra.insert("distance".into(), json!(spacing));
-                    }
                 }
+                d.extra.remove("distance");
+                d.extra.remove(EVEN_SPACING);
+                match distance_type {
+                    1 => drop(d.extra.insert("distance".into(), json!(spacing))),
+                    2 => drop(d.extra.insert(EVEN_SPACING.into(), json!(true))),
+                    _ => {}
+                }
+            }
+            // No step, extent or straight measure to type beside Even: the command refuses them.
+            if !even_path_spacing(&d.extra) {
                 enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
                 // Along the path, or in a straight line from one copy's start on the path to the next
                 // one's: links of a chain on their pins, which stay a pitch apart round a bend.
@@ -3606,6 +3620,11 @@ fn measure_rows(
             },
         )],
     );
+    if distance.is_some()
+        && let Some(note) = crate::quick_measure::approximate_note(r)
+    {
+        render(host, [Field::hint("closest_approximate", &note).target("measure:closest_approximate")]);
+    }
     if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
         *show = Some(*selection);
     }
@@ -4928,6 +4947,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn keep_edges_toggle_uses_the_keep_edges_catalog_label() {
+        crate::i18n::install();
+        let mut h = fillet_harness();
+        {
+            let _german = solidcraft_ui_text::scope("de");
+            h.app.preferences.language = "de".into();
+            scenario::clear_handles();
+            h.frames(3);
+            assert!(scenario::handle_at("dialog:checkbox:Kanten beibehalten").is_some());
+            assert!(scenario::handle_at("dialog:checkbox:Keep Edges").is_none());
+        }
+        h.app.preferences.language = "en".into();
+        scenario::clear_handles();
+        h.frames(3);
+        assert!(scenario::handle_at("dialog:checkbox:Keep edges").is_some());
+    }
+
     /// Owner, 2026-12-17: "when you do something then change the mode, it resets the value and
     /// changes it from radius to equivalent radius". Every type switch keeps the size typed, and
     /// the options of the type left stay out of the command.
@@ -5292,7 +5329,7 @@ mod tests {
         h.app.edit_feature(saved);
         h.frames(4);
         for word in ["roll_past", "keep_edges"] {
-            h.step(&json!({"widget":"Keep Edges"})).unwrap();
+            h.step(&json!({"widget":"Keep edges"})).unwrap();
             h.frames(2);
             assert_eq!(sent(&h), Some(json!(word)));
         }

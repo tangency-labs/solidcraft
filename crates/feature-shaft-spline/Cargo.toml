@@ -14,7 +14,6 @@ workspace = true
 serde_with = { workspace = true }
 thiserror = { workspace = true }
 solidcraft-kernel = { workspace = true }
-solidcraft-kernel-api = { workspace = true }
 solidcraft-math = { workspace = true }
 solidcraft-values = { workspace = true }
 serde = { workspace = true }

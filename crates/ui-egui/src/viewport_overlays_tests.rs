@@ -3696,6 +3696,64 @@ fn add_note_pins_the_typed_text_where_the_face_was_clicked() {
     assert!(listed_notes(&mut h).is_empty());
 }
 
+/// #40210: a note takes the color chosen while it is added or edited; its callout is filled with
+/// it and its text stays readable, in every built-in theme. A note without one looks as before.
+#[test]
+fn a_notes_callout_has_the_color_chosen_for_it() {
+    use solidcraft_engine::doc::notes::NoteColor;
+    let mut h = notes_block();
+    let choose = |h: &mut Harness, color: Option<NoteColor>| match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(crate::dialogs::Kind::Note(k)) => k.color = color,
+        other => panic!("not the note tool: {}", other.is_some()),
+    };
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [15, 10, 10]}}, {"text": "Deburr"}])).unwrap();
+    choose(&mut h, Some(NoteColor::Yellow));
+    h.run(&json!([{"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.notes[0].color, Some(NoteColor::Yellow));
+    let id = h.app.session.doc.notes[0].id;
+    let look = |h: &Harness| {
+        let proj = display_proj(&h.app);
+        let mut out = Vec::new();
+        draw(&h.ctx, |ui| out = note_callouts(&h.app, ui.painter(), &proj));
+        (out[0].fill, out[0].ink)
+    };
+    assert_eq!(Some(look(&h)), crate::model_notes::look(Some(NoteColor::Yellow), &Tokens::get()));
+
+    crate::model_notes::edit(&mut h.app, id);
+    h.settle();
+    choose(&mut h, None);
+    let undo = h.app.session.undo.len();
+    h.run(&json!([{"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.notes[0].color, None);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert_eq!(look(&h), (Tokens::get().panel, Tokens::get().text), "without a color it looks as it always did");
+
+    let mut themes = vec![("light", Tokens::light()), ("dark", Tokens::dark())];
+    themes.extend(crate::theme_files::builtin().iter().map(|theme| (theme.id.as_str(), crate::theme_files::resolve(theme))));
+    assert!(themes.len() > 4, "the built-in themes are installed");
+    // The largest difference of any channel, the panel seen without what shows through it.
+    let apart = |a: Color32, b: Color32| {
+        let (a, b) = (a.to_srgba_unmultiplied(), b.to_srgba_unmultiplied());
+        (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
+    };
+    for (name, t) in themes {
+        let mut fills = Vec::new();
+        for color in NoteColor::ALL {
+            let (fill, ink) = crate::model_notes::look(Some(color), &t).unwrap();
+            assert_eq!(fill.a(), 255, "{name}, {color:?}: what lies behind doesn't show through");
+            let contrast = solidcraft_theme::contrast_ratio(ink, fill);
+            assert!(contrast >= 4.5, "{name}, {color:?}: {contrast}");
+            assert!(apart(fill, t.panel) >= 30, "{name}, {color:?}: {fill:?} on the panel {:?}", t.panel);
+            for (other, seen) in &fills {
+                assert!(apart(fill, *seen) >= 15, "{name}: {color:?} looks like {other:?}");
+            }
+            fills.push((color, fill));
+        }
+    }
+}
+
 /// Esc leaves Add Note and nothing behind, even with text typed.
 #[test]
 fn esc_cancels_add_note_and_leaves_nothing() {
@@ -4119,6 +4177,12 @@ fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
         }
     }
     let near = |got: [f64; 3], want: [f64; 3]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?} is not {want:?}");
+    let refused = |h: &mut Harness, press: &dyn Fn(&mut Harness, &str)| {
+        h.app.status = None;
+        press(h, "direction_selection");
+        let status = h.app.status.as_ref().expect("a message");
+        assert!(status.0 == tr!("ui.details_use_selection_none") && status.2, "{status:?}");
+    };
     for (command, params) in [
         ("inspect.draft", json!({"angle":3.5})),
         ("inspect.accessibility", json!({})),
@@ -4141,7 +4205,7 @@ fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
 
         // Nothing selected: the direction stays, and a message says what to select.
         h.app.session.selection.clear();
-        press(&mut h, "direction_selection");
+        refused(&mut h, &press);
         assert_eq!(direction(&h), start, "{command}");
 
         // The round face gives the pin's axis, and Reverse the opposite.
@@ -4173,7 +4237,49 @@ fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
         press(&mut h, "direction_selection");
         near(direction(&h), [1.0, 0.0, 0.0]);
         h.app.session.selection = vec![axis, plane];
-        press(&mut h, "direction_selection");
+        refused(&mut h, &press);
         near(direction(&h), [1.0, 0.0, 0.0]);
+    }
+}
+
+/// #38920: a straight edge and a sketch line give an analysis their direction, and so does a part's
+/// origin plane picked by its Browser row while the part's Origin folder is off, as it is by default.
+#[test]
+fn an_analysis_takes_its_direction_from_an_edge_a_sketch_line_and_a_hidden_origin_plane() {
+    use solidcraft_engine::status_items::StatusSetting;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part,"translate":[60,40,0],"axis":[0,0,1],"angle":"90 deg"})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":20,"height":30,"body_name":"Box"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,40]],"ids":["slope"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("inspect.accessibility", json!({})).unwrap();
+    assert!(h.app.session.visibility.shown_component_origins.is_empty(), "the part's Origin is off");
+    let near = |got: [f64; 3], want: [f64; 3]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?} is not {want:?}");
+    let along = |h: &mut Harness, sel: Sel, want: [f64; 3]| {
+        let effect = h.app.session.status_items().remove(0);
+        let key = crate::viewport_status::identity(&effect);
+        let ctx = h.ctx.clone();
+        h.app.session.selection = vec![sel.clone()];
+        crate::viewport_details::dispatch(&mut h.app, &ctx, &key, crate::ui_kit::DetailEvent::Action("direction_selection".into()));
+        let StatusSetting::Accessibility { direction: [x, y, z] } = h.app.session.status_items().remove(0).setting else { panic!("{sel:?}") };
+        // Either way along it: `want` has no negative number.
+        near([x, y, z].map(f64::abs), want);
+    };
+    along(&mut h, Sel::SketchCurve { id: "slope".into(), sketch: Some(sketch) }, [0.6, 0.8, 0.0]);
+    // Turned a quarter about Z, the part's YZ plane faces along the world's Y.
+    along(&mut h, Sel::Plane { name: solidcraft_engine::origins::key(&[part], "YZ"), feature: None }, [0.0, 1.0, 0.0]);
+    let edges = {
+        let mesh = crate::open_meshing::session_world(&h.app.session).body("Box").unwrap().mesh();
+        mesh.edges.iter().map(|edge| (*edge.first().unwrap(), *edge.last().unwrap())).collect::<Vec<_>>()
+    };
+    assert_eq!(edges.len(), 12);
+    for (index, (a, b)) in edges.into_iter().enumerate() {
+        // A box's edge runs along the one axis its ends differ on.
+        let way = [(a.x, b.x), (a.y, b.y), (a.z, b.z)].map(|(from, to)| if (from - to).abs() < 1e-6 { 0.0 } else { 1.0 });
+        along(&mut h, Sel::Edge { body: "Box".into(), index, point: a }, way);
     }
 }

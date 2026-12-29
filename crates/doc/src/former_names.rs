@@ -32,7 +32,7 @@
 //!   only asks where the face lies ([`crate::FeatureKind::asks_where_a_face_lies`]).
 //!
 //! Only fields that hold references are read ([`visit`]), so a label spelled like a name stays. A
-//! drawing's are rewritten where they stand ([`Drawing::each_reference`]), so nothing a newer build
+//! drawing's are rewritten where they stand ([`Drawing::each_reference_mut`]), so nothing a newer build
 //! saved in it is lost.
 
 use std::cell::RefCell;
@@ -199,6 +199,10 @@ enum Pass {
     All(usize),
     /// Those left waiting when the design opened before.
     Waiting,
+    /// The faces told by their place that were marked to be picked again, and that a feature says
+    /// are on another body than the one it changes ([`Saved::elsewhere`]): builds of 2026-12-25 to
+    /// 2026-12-29 looked for a trim's tool face on the sheet trimmed.
+    Lost,
 }
 
 impl Pass {
@@ -211,13 +215,22 @@ impl Pass {
                 Marked::Waiting(set) if set < NUMBERINGS.len() => legacy_name(name).map(|bare| (set, bare)),
                 _ => None,
             },
+            Pass::Lost => match Marked::of(name)? {
+                Marked::Renumbered => legacy_name(name).filter(|bare| by_place(bare) && told_face(bare)).map(|bare| (0, bare)),
+                _ => None,
+            },
         }
     }
 }
 
 /// Whether the text of a design may hold a name to look for again ([`look_again`]).
 pub(crate) fn may_wait(text: &str) -> bool {
-    text.contains("\"???")
+    text.contains("\"???") || may_be_lost(text)
+}
+
+/// Whether the text of a design may hold a face marked to be picked again that is told by its place.
+fn may_be_lost(text: &str) -> bool {
+    text.contains("\"??F") && by_place(text)
 }
 
 /// Whether a part of a design's text may hold a name `pass` takes: an escape may spell it another way.
@@ -225,7 +238,8 @@ fn may_hold(text: &str, pass: Pass) -> bool {
     text.contains("\\u")
         || match pass {
             Pass::All(set) => numbered(text) || (set == 0 && by_place(text)),
-            Pass::Waiting => may_wait(text),
+            Pass::Waiting => text.contains("\"???"),
+            Pass::Lost => may_be_lost(text),
         }
 }
 
@@ -248,6 +262,8 @@ struct Saved<'a> {
     /// Of a face attachment, whose certificate says which face it is ([`crate::config::FaceCertificate`]):
     /// by its place in the imported file, say. None is made on a face that only its place tells.
     certified: bool,
+    /// On another body than the one its feature changes: a trim's tool face.
+    elsewhere: bool,
 }
 
 /// The coordinates a saved point is in.
@@ -364,7 +380,18 @@ fn visit_object(o: &mut Map<String, Value>, key: &str, mut around: Around<'_>, f
         for (i, name) in names.iter_mut().enumerate() {
             let Value::String(name) = name else { continue };
             let at = picks.get(i).copied().flatten().filter(|_| paired);
-            f(Saved { name, body: None, at, made_by, frame: Frame::Component, part, own_rules: false, chained: false, certified: around.certified });
+            f(Saved {
+                name,
+                body: None,
+                at,
+                made_by,
+                frame: Frame::Component,
+                part,
+                own_rules: false,
+                chained: false,
+                certified: around.certified,
+                elsewhere: false,
+            });
         }
     }
     for (k, v) in o.iter_mut().filter(|(k, _)| !foreign(k)) {
@@ -394,6 +421,7 @@ fn visit_object(o: &mut Map<String, Value>, key: &str, mut around: Around<'_>, f
                     own_rules: k == "vertex_name",
                     chained: false,
                     certified: around.certified,
+                    elsewhere: false,
                 });
             }
             Value::Array(names) => {
@@ -412,6 +440,7 @@ fn visit_object(o: &mut Map<String, Value>, key: &str, mut around: Around<'_>, f
                                 own_rules,
                                 chained: false,
                                 certified: around.certified,
+                                elsewhere: false,
                             });
                         }
                         Value::Object(o) => visit_object(o, k, inner, false, f),
@@ -455,8 +484,22 @@ fn runs_on(o: &Map<String, Value>) -> Option<bool> {
     blend.then(|| !varies && o.get("tangent_chain").and_then(Value::as_bool) != Some(false))
 }
 
+/// Where a feature's face name says its face is: the point picked, and the body the face is on
+/// where the feature says so for that pick. A trim's tool face is on the tool's body, not on the
+/// body trimmed.
+struct FaceAt {
+    at: Vec3,
+    body: Option<String>,
+}
+
+/// The face picks of `kind`, in the order of its face names, each on the body a rebuild looks for it on.
+fn faces_at(kind: &crate::FeatureKind) -> Vec<FaceAt> {
+    let on = |slot: usize| kind.face_slot_body(slot).or_else(|| kind.face_body()).map(str::to_owned);
+    kind.face_points().into_iter().enumerate().map(|(slot, at)| FaceAt { at, body: on(slot) }).collect()
+}
+
 /// Visit the references of `slot`, a feature's record: the picks of its lists are those of `kind`.
-fn visit_feature(slot: &mut Value, face_points: &[Vec3], f: &mut dyn FnMut(Saved<'_>)) {
+fn visit_feature(slot: &mut Value, face_picks: &[FaceAt], f: &mut dyn FnMut(Saved<'_>)) {
     let Value::Object(o) = slot else { return };
     // Other features' edge names are sheet metal's own.
     let (blend, chained) = (runs_on(o).is_some(), runs_on(o) == Some(true));
@@ -474,9 +517,10 @@ fn visit_feature(slot: &mut Value, face_points: &[Vec3], f: &mut dyn FnMut(Saved
         let paired = names.len();
         for (i, name) in names.iter_mut().enumerate() {
             let Value::String(name) = name else { continue };
+            let pick = face_picks.get(i).filter(|_| *key == "face_names" && face_picks.len() == paired);
             let at = match *key {
                 "edge_names" => picks.get(i).copied().flatten().filter(|_| picks.len() == paired),
-                "face_names" => face_points.get(i).copied().filter(|_| face_points.len() == paired),
+                "face_names" => pick.map(|pick| pick.at),
                 // One of the faces above, whose name it keeps.
                 _ => match faces.get(name.as_str()) {
                     Some(now) => {
@@ -489,7 +533,7 @@ fn visit_feature(slot: &mut Value, face_points: &[Vec3], f: &mut dyn FnMut(Saved
             let was = name.clone();
             f(Saved {
                 name,
-                body: body.as_deref(),
+                body: pick.and_then(|pick| pick.body.as_deref()).or(body.as_deref()),
                 at,
                 made_by: None,
                 frame: Frame::Body,
@@ -497,6 +541,7 @@ fn visit_feature(slot: &mut Value, face_points: &[Vec3], f: &mut dyn FnMut(Saved
                 own_rules: *key == "whole_faces" || (*key == "edge_names" && !blend),
                 chained: *key == "edge_names" && chained,
                 certified: false,
+                elsewhere: pick.is_some_and(|pick| pick.body.is_some() && pick.body != body),
             });
             if *key == "face_names" {
                 faces.insert(was, name.clone());
@@ -531,9 +576,9 @@ fn holds(v: &Value, pass: Pass, walk: impl FnOnce(&mut Value, &mut dyn FnMut(Sav
 
 /// [`visit`] a drawing's references, where they stand.
 fn visit_drawing(d: &mut Drawing, f: &mut dyn FnMut(Saved<'_>)) {
-    d.each_reference(&mut |r| {
+    d.each_reference_mut(&mut |r| {
+        let at = r.near.filter(|_| r.path.is_none_or(|path| path.is_empty()));
         for name in r.names {
-            let at = r.near.filter(|_| r.path.is_empty());
             f(Saved {
                 name,
                 body: Some(r.body.as_str()),
@@ -544,6 +589,7 @@ fn visit_drawing(d: &mut Drawing, f: &mut dyn FnMut(Saved<'_>)) {
                 own_rules: false,
                 chained: false,
                 certified: false,
+                elsewhere: false,
             });
         }
     });
@@ -802,6 +848,21 @@ fn under_point(states: &States<'_>, r: &Follow<'_>, places: &Places, along_piece
         return Now::PickAgain;
     }
     if now == r.name { Now::Kept } else { Now::Named(now) }
+}
+
+/// Today's name of the face `r`, which a build marked to be picked again after looking for it on
+/// another body: the one face of its own body that the saved point is a point of, if the feature its
+/// name tells of made it. `None` in any other case: it stays marked, and nothing is guessed.
+fn found_elsewhere(states: &States<'_>, r: &Follow<'_>, places: &Places) -> Option<String> {
+    let (at, wanted) = (r.at?, makers_of(r.name)?);
+    let mut owners = states.own.bodies.iter().filter(|b| (r.owner)(b));
+    let (owner, None) = (owners.next()?, owners.next()) else { return None };
+    if owner.body.is_mesh() || states.spoilt(r) {
+        return None;
+    }
+    let mut on = names_at(&[owner], r, at, false, true)?.into_iter();
+    let (now, None) = (on.next()?, on.next()) else { return None };
+    made_there(states, r, places, (&now, at, false), &wanted).then_some(now)
 }
 
 /// The names of the edges, or the faces, of `bodies` that the point `at` of `r` is on; `None` where
@@ -1265,8 +1326,16 @@ pub(crate) fn follow(text: &str, numberings: &[Numbering]) -> crate::Result<Opti
 
 /// Look again for the names in the design of this text, and in its drawings, that were left waiting
 /// when it opened before ([`Marked::Waiting`]). Gives the text as [`follow`] does.
+///
+/// Also for the faces a build marked to be picked again after looking for them on the wrong body
+/// ([`Pass::Lost`]).
 pub(crate) fn look_again(text: &str) -> crate::Result<Option<String>> {
-    if followed() { Ok(None) } else { bring_up_to_date(text, Pass::Waiting) }
+    if followed() {
+        return Ok(None);
+    }
+    let found = bring_up_to_date(text, Pass::Lost)?;
+    let looked = bring_up_to_date(found.as_deref().unwrap_or(text), Pass::Waiting)?;
+    Ok(looked.or(found))
 }
 
 /// `read`, which reads a design holding one feature alone (a script step's), with the feature's
@@ -1324,7 +1393,7 @@ fn rewrite(
     // Everything beside the timeline is on the finished model.
     let mut sections: Vec<String> = Vec::new();
     for (k, part) in &design.fields {
-        if !(beside_timeline(k) && may_hold(part, pass)) {
+        if !(pass != Pass::Lost && beside_timeline(k) && may_hold(part, pass)) {
             continue;
         }
         // A field too large to look through is none a design has (`format::feature_budget`): it
@@ -1339,7 +1408,7 @@ fn rewrite(
     for (i, d) in drawings.iter_mut().enumerate() {
         let mut found = false;
         visit_drawing(d, &mut |s| found |= pass.takes(s.name).is_some());
-        if found {
+        if found && pass != Pass::Lost {
             drawn.push(i);
         }
         if let (Pass::All(_), Some(newer)) = (pass, &d.newer_file)
@@ -1376,7 +1445,10 @@ fn rewrite(
         (r.version, r.applied.clone())
     });
     let Ok(mut doc) = crate::format::typed_for_upgrade(text, version, applied.as_deref()) else {
-        wait_all(design, drawings, pass, warnings)?;
+        // A face marked to be picked again stays so.
+        if pass != Pass::Lost {
+            wait_all(design, drawings, pass, warnings)?;
+        }
         return Ok(None);
     };
     // A container keeps its imports' files beside the design: without them no import builds here,
@@ -1484,6 +1556,9 @@ fn rewrite(
             if taken.is_none() && !(beside.get() && seams.is_some()) {
                 return;
             }
+            if pass == Pass::Lost && !s.elsewhere {
+                return;
+            }
             let numbered = taken.is_some();
             let (set, bare) = taken.unwrap_or((0, s.name.as_str()));
             let bare = bare.to_string();
@@ -1505,18 +1580,34 @@ fn rewrite(
             };
             let frame = |b: &ModelBody, p: Vec3| {
                 let to = match s.frame {
+                    // A trim's tool in a part that was moved is cut with where it is shown.
+                    Frame::Body if s.elsewhere => {
+                        let f = doc.features.get(index)?;
+                        crate::eval::slot_body_frame(doc, &state, &f.kind, f.component, b).ok()?
+                    }
                     Frame::Body => None,
-                    Frame::Component => doc.model_body_offset(b),
-                    Frame::World => Some(&world??.1),
+                    Frame::Component => doc.model_body_offset(b).copied(),
+                    Frame::World => Some(world??.1),
                 };
                 match to {
-                    Some(m) => crate::mat_inverse(m).map(|m| crate::apply_point(&m, p)),
+                    Some(m) => crate::mat_inverse(&m).map(|m| crate::apply_point(&m, p)),
                     None => Some(p),
                 }
             };
             let pick = Follow { owner: &owner, name: &bare, at: s.at, frame: &frame, own_rules: s.own_rules, seams, gone_since: &gone_since };
             if !numbered {
                 if let Some(now) = unnumbered_now(&states, &pick) {
+                    (*s.name, changed) = (now, true);
+                }
+                return;
+            }
+            if pass == Pass::Lost {
+                if let Some(now) = found_elsewhere(&states, &pick, &places) {
+                    let to = match s.body {
+                        Some(body) => format!(" on {body}"),
+                        None => String::new(),
+                    };
+                    warnings.push(format!("{what}: the face it had lost, `{bare}`, was found again{to} by the point saved with it"));
                     (*s.name, changed) = (now, true);
                 }
                 return;
@@ -1557,7 +1648,7 @@ fn rewrite(
             *s.name = now;
         };
         if index < end {
-            let (what, points) = own.doc.features.get(index).map(|f| (f.name.clone(), f.kind.face_points())).unwrap_or_default();
+            let (what, picks) = own.doc.features.get(index).map(|f| (f.name.clone(), faces_at(&f.kind))).unwrap_or_default();
             let (mut turned, mut whole) = (false, None);
             design.edit(index, |slot| {
                 let held = kept_walls(slot);
@@ -1572,10 +1663,10 @@ fn rewrite(
                         }
                     }
                 }
-                visit_feature(slot, &points, &mut |s| one(&what, s));
+                visit_feature(slot, &picks, &mut |s| one(&what, s));
                 if seams.as_ref().is_some_and(|s| !s.found.borrow().is_empty()) {
                     beside.set(true);
-                    visit_feature(slot, &points, &mut |s| one(&what, s));
+                    visit_feature(slot, &picks, &mut |s| one(&what, s));
                 }
                 if let (Some(whole), Value::Object(o)) = (&whole, &mut *slot) {
                     o.insert("edge_names".into(), vec![whole.clone()].into());
@@ -1731,6 +1822,7 @@ fn visit_weld_pick(pick: &mut Map<String, Value>, f: &mut dyn FnMut(Saved<'_>)) 
                 own_rules: false,
                 chained: false,
                 certified: false,
+                elsewhere: false,
             });
         }
     };

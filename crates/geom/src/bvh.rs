@@ -743,6 +743,14 @@ impl MeshIndex {
         self.first_triangle(mesh, o, dir)
     }
 
+    /// Successive ray crossings through this mesh's triangle index, with the first
+    /// beyond `limit`, bounded by `maximum` hits. Shared with modelling mesh walls.
+    pub fn crossing_distances(&self, mesh: &Mesh, o: Vec3, dir: Vec3, limit: f64, tol: f64, maximum: usize) -> Vec<f64> {
+        crossing_distances(o, dir, limit, tol, maximum, |origin, direction| {
+            self.first_triangle(mesh, origin, direction).map(|(distance, _)| distance)
+        })
+    }
+
     fn first_triangle(&self, mesh: &Mesh, o: Vec3, dir: Vec3) -> Option<(f64, usize)> {
         let frame = crate::mesh::RayFrame::new(o, dir)?;
         if mesh.triangle_count() != self.triangle_count {
@@ -967,6 +975,26 @@ impl PointCloudIndex {
             }
         }
     }
+}
+
+/// Successive nearest crossings, including the first beyond `limit`. Advance by `tol`
+/// after each hit so the same surface is not returned again. `maximum` bounds work for
+/// hostile or open triangle soups. The caller supplies its existing nearest-hit index.
+fn crossing_distances(origin: Vec3, direction: Vec3, limit: f64, tol: f64, maximum: usize, nearest: impl Fn(Vec3, Vec3) -> Option<f64>) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut from = 0.0;
+    for _ in 0..maximum.min(4096) {
+        let Some(distance) = nearest(origin + direction * from, direction) else { break };
+        from += distance;
+        out.push(from);
+        // (a number that is none ends it too)
+        let within = from <= limit;
+        if !within {
+            break;
+        }
+        from += tol;
+    }
+    out
 }
 
 #[cfg(test)]

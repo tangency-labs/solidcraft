@@ -2740,7 +2740,7 @@ fn root(shell: &mut [usize], mut f: usize) -> usize {
 /// The other side's beads `far` added to the arrow side's `built`, with `cut` cut back where the
 /// arrow side's beads already fill (one plate's square face of a K groove is welded from both
 /// sides, and the two beads would run through each other). Where the other side does not build,
-/// the arrow side stays and the user is told why.
+/// or the cut leaves nothing of it, the arrow side stays and the user is told why.
 fn other_side_added(built: &mut BuiltWeld, far: Result<BuiltWeld>, cut: bool) {
     let far = match far {
         Ok(far) => far,
@@ -2750,6 +2750,7 @@ fn other_side_added(built: &mut BuiltWeld, far: Result<BuiltWeld>, cut: bool) {
         }
     };
     let Some(far) = not_twice(built, far) else { return };
+    let had = !far.bodies.is_empty();
     let mut kept = Vec::new();
     for body in far.bodies {
         let mut left = Some(body);
@@ -2762,9 +2763,15 @@ fn other_side_added(built: &mut BuiltWeld, far: Result<BuiltWeld>, cut: bool) {
         }
         kept.extend(left);
     }
+    if had && kept.is_empty() {
+        built.notices.push(WeldNotice::OtherSideNotBuilt { why: FAR_SIDE_IS_FILLED.to_owned() });
+    }
     built.bodies.extend(kept);
     built.notices.extend(far.notices);
 }
+
+/// Why nothing is left of a far side cut back by the arrow side's beads ([`other_side_added`]).
+const FAR_SIDE_IS_FILLED: &str = "the arrow side's bead already fills all of the place found for it";
 
 /// Why a far side found nothing of its own ([`not_twice`]).
 const FAR_SIDE_IS_ARROW_SIDE: &str = "the other side found here is the arrow side's corner again: these parts have no other side to weld here";

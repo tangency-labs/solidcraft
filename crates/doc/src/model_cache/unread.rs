@@ -18,6 +18,8 @@ pub struct ReadBody {
     pub same_faces: bool,
     /// Its history came with it.
     pub whole: bool,
+    /// The version that saved it showed it at another size than it has ([`solidcraft_kernel::SavedBody`]).
+    pub shown_wrong: bool,
 }
 
 /// A body of the final state whose saved shape could not be read.
@@ -64,7 +66,11 @@ impl SavedModel {
             });
         }
         for r in records.get_mut("model_bodies").and_then(Json::as_array_mut)? {
-            let changed = index(r.get("body"), read.len()).and_then(|k| read.get(k)?.as_ref()).is_some_and(|b| !b.same_faces);
+            let own = index(r.get("body"), read.len()).and_then(|k| read.get(k)?.as_ref());
+            let (changed, shown_wrong) = own.map_or((false, false), |b| (!b.same_faces, b.shown_wrong));
+            if let Some(r) = r.as_object_mut().filter(|_| shown_wrong) {
+                r.insert("shown_wrong".into(), json!(true));
+            }
             if let Some(r) = r.as_object_mut().filter(|_| changed) {
                 r.insert("faces_by_place".into(), json!(true));
                 for by_number in ["sketch_frames", "unchecked_faces"] {
@@ -103,19 +109,36 @@ impl SavedModel {
     pub fn is_partial(&self) -> bool {
         self.records.get("partial").and_then(Json::as_bool) == Some(true)
     }
+
+    /// The bodies of its final state that the version that saved it showed at another size than they
+    /// have ([`ReadBody::shown_wrong`]).
+    pub fn shown_wrong(&self) -> Vec<String> {
+        let model_bodies = list(&self.records, "model_bodies");
+        let last = model_bodies.and_then(|all| final_bodies(&self.records, all.len())).unwrap_or_default();
+        last.into_iter()
+            .filter_map(|m| model_bodies?.get(m))
+            .filter(|r| r.get("shown_wrong").and_then(Json::as_bool) == Some(true))
+            .filter_map(|r| r.get("name")?.as_str().map(str::to_string))
+            .collect()
+    }
 }
 
-/// The bodies of the final state whose kernel bodies are `unread`.
-fn unread_names(records: &Json, unread: &[bool]) -> Option<Vec<UnreadName>> {
-    let (states, model_bodies) = (list(records, "states")?, list(records, "model_bodies")?);
+/// The model bodies of the final state, of `len` in all; none where no feature was evaluated.
+fn final_bodies(records: &Json, len: usize) -> Option<Vec<usize>> {
+    let states = list(records, "states")?;
     let last = list(records, "features")?
         .iter()
         .rev()
         .find(|f| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true));
     let Some(last) = last else { return Some(Vec::new()) };
-    let state = states.get(index(last.get("state"), states.len())?)?;
+    bodies_of(states.get(index(last.get("state"), states.len())?)?, len)
+}
+
+/// The bodies of the final state whose kernel bodies are `unread`.
+fn unread_names(records: &Json, unread: &[bool]) -> Option<Vec<UnreadName>> {
+    let model_bodies = list(records, "model_bodies")?;
     let mut out = Vec::new();
-    for m in bodies_of(state, model_bodies.len())? {
+    for m in final_bodies(records, model_bodies.len())? {
         let r = model_bodies.get(m)?;
         let body = index(r.get("body"), unread.len())?;
         if unread.get(body) == Some(&true) {
@@ -195,7 +218,14 @@ mod tests {
         let read = saved
             .bodies
             .iter()
-            .map(|b| how(solidcraft_kernel::measure(b).unwrap().volume).map(|(same_faces, whole)| ReadBody { body: b.clone(), same_faces, whole }))
+            .map(|b| {
+                how(solidcraft_kernel::measure(b).unwrap().volume).map(|(same_faces, whole)| ReadBody {
+                    body: b.clone(),
+                    same_faces,
+                    whole,
+                    shown_wrong: false,
+                })
+            })
             .collect();
         let (model, unread) = SavedModel::of_read(saved.records, read).unwrap();
         (doc, model, unread)
@@ -258,7 +288,7 @@ mod tests {
         let saved = model.saved(&doc).unwrap();
         assert_eq!(saved.records["rounds"].as_array().unwrap().len(), 1);
         let faces = saved.bodies.iter().map(Body::face_count).max();
-        let read = saved.bodies.iter().map(|b| Some(ReadBody { body: b.clone(), same_faces: true, whole: false })).collect();
+        let read = saved.bodies.iter().map(|b| Some(ReadBody { body: b.clone(), same_faces: true, whole: false, shown_wrong: false })).collect();
         let (kept, _) = SavedModel::of_read(saved.records, read).unwrap();
         let kept = kept.unwrap();
         assert_eq!(kept.records["rounds"], json!([]));

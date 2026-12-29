@@ -1357,7 +1357,7 @@ fn loft_error(e: scx_make::MakeError, count: usize) -> KernelError {
 /// section ([`loft_shape::rail_off_section`]).
 fn railed_loft_error(e: scx_make::MakeError, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>]) -> KernelError {
     let given: Vec<(&Plane, &[Seg2])> = sections.iter().map(|(p, l)| (p, l.segs.as_slice())).collect();
-    loft_shape::rail_off_section(&e, &given, rails).unwrap_or_else(|| loft_error(e, sections.len()))
+    loft_shape::rail_off_section(&e, &given, rails, false).unwrap_or_else(|| loft_error(e, sections.len()))
 }
 
 /// The loft's sections checked as a loft takes them: 2…50, none empty or too large, no two
@@ -1427,9 +1427,19 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
 /// a plain loft's, `joins` as [`LoftJoins`] says (each drawn curve one wall). The first section is
 /// the base: its cap is the start cap and the walls are named after its segments.
 ///
+/// `point_first`: the point was picked first and the sections run last picked first, which only a
+/// refusal of a rail reads, to name a section by its number as picked (#36713).
+///
 /// # Errors
 /// As [`loft_with_rails`], and an apex in the base's plane or not past the last section.
-pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
+pub fn loft_sections_to_point(
+    sections: &[(Plane, Loop2)],
+    joins: &[bool],
+    apex: Vec3,
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    point_first: bool,
+) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft_sections_to_point");
     let (plane, base) = match sections {
         [] => return Err(KernelError::Invalid("loft to a point: no section".into())),
@@ -1460,6 +1470,13 @@ pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex:
     .map_err(|e| match &e {
         scx_make::MakeError::Loft(scx_make::loft::LoftError::Refused(scx_make::loft::LoftRefusal::ApexNotAhead)) => {
             KernelError::Invalid("loft to a point: the point must lie past the last section, on the side away from the section before it".into())
+        }
+        // The point is the list's first section, so the numbers run from the other end.
+        _ if point_first => {
+            let given: Vec<(&Plane, &[Seg2])> = sections.iter().map(|(p, l)| (p, l.segs.as_slice())).collect();
+            loft_shape::rail_off_section(&e, &given, drawn, true)
+                .or_else(|| loft_shape::rail_refusal(&e, sections.len() + 1, true))
+                .unwrap_or_else(|| loft_error(e, sections.len()))
         }
         _ => railed_loft_error(e, sections, drawn),
     })?;

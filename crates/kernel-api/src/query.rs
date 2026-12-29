@@ -6,6 +6,17 @@
 
 use solidcraft_values::Vec3;
 
+/// Where a point lies against a body (the router's `Body::classify_point`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PointClass {
+    /// In the body's material.
+    Inside,
+    /// Outside the material, or in a cavity.
+    Outside,
+    /// Within the body's tolerance of a face, an edge or a vertex.
+    OnBoundary,
+}
+
 /// One stretch of an edge on a body's outline ([`Queries::query_outline_stretches`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutlineStretch {
@@ -106,6 +117,9 @@ pub struct FaceHit {
     pub point: [f64; 3],
     /// The distance from the ray's origin to the point, along the ray.
     pub distance: f64,
+    /// Whether the ray goes into the material there (`true`) or out of it: told only for a clear
+    /// crossing inside the face. `None` where the kernel doesn't tell it.
+    pub enters: Option<bool>,
 }
 
 /// What a wall between two faces may be (the router's `Body::offset_walls`).

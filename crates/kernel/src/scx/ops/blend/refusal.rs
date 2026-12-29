@@ -8,6 +8,8 @@
 use scx_blend::{GeomError, InsertError, PlanError, TraceError};
 use scx_num::error::ErrorKind;
 
+use crate::failure::location::{Placed, Site, place};
+
 /// What became of a blend scx refused.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Refusal {
@@ -73,10 +75,11 @@ fn geometric(cause: &TraceError) -> bool {
 
 /// scx's refusal `e` of a blend (`what`: "fillet", "chamfer", "chord fillet", …), recorded as
 /// this thread's failed call. `scale`: a chamfer by two sides, whose largest fit is a scale of its
-/// distances rather than one size.
-pub(super) fn sort(what: &str, scale: bool, e: &InsertError) -> Refusal {
+/// distances rather than one size. `brep` is the body blended, for the place of the edge that a
+/// blend is too large for.
+pub(super) fn sort_on(brep: Option<&scx_brep::Brep>, what: &str, scale: bool, e: &InsertError) -> Refusal {
     crate::failure::record_blend(e);
-    let refusal = sorted(what, scale, e);
+    let refusal = sorted(brep, what, scale, e);
     // The words this failure becomes, kept with its code: only an error carrying them is it.
     if let Refusal::TooLarge { why, .. }
     | Refusal::TooSmall(why)
@@ -88,6 +91,38 @@ pub(super) fn sort(what: &str, scale: bool, e: &InsertError) -> Refusal {
         crate::failure::said(why);
     }
     refusal
+}
+
+/// [`sort_on`], where no body is at hand.
+#[cfg(test)]
+fn sort(what: &str, scale: bool, e: &InsertError) -> Refusal {
+    sort_on(None, what, scale, e)
+}
+
+/// A size (mm) scx names, as it is told: down to the six decimals shown, never up: a size above the
+/// limit is refused when it is typed, and the Fillet dialog's button reads it back off the words. The
+/// refusal keeps the size itself beside its words.
+fn readable(limit: f64) -> f64 {
+    let down = (limit * 1e6 * (1.0 + 1e-12)).floor() / 1e6;
+    if down.is_finite() && down > 0.0 { down } else { limit }
+}
+
+/// Which edge of `brep` is meant, in the words the application reads its place from:
+/// ", at the edge at (x, y, z)", its middle, and that place. Empty where that is not known.
+fn at_edge(brep: Option<&scx_brep::Brep>, edge: scx_brep::EdgeId) -> (String, Placed) {
+    let shown = |v: f64| if v.abs() < 5e-4 { 0.0 } else { v };
+    brep.and_then(|b| scx_bodyq::edge_middle(b, edge))
+        .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+        .map(|p| place(format!(", at the edge at ({:.3}, {:.3}, {:.3})", shown(p.x), shown(p.y), shown(p.z)), Site::at([p.x, p.y, p.z])))
+        .unwrap_or_default()
+}
+
+/// The place the words of a blend too large for its faces name ([`at_edge`]); none for any other refusal.
+pub(super) fn edge_place(brep: &scx_brep::Brep, e: &InsertError) -> Placed {
+    match e {
+        InsertError::TooLarge { edge, .. } => at_edge(Some(brep), *edge).1,
+        _ => Placed::default(),
+    }
 }
 
 thread_local! {
@@ -111,8 +146,8 @@ fn log_refused(what: &str, e: &InsertError) {
     }
 }
 
-/// [`sort`]'s refusal, before its words are kept.
-fn sorted(what: &str, scale: bool, e: &InsertError) -> Refusal {
+/// [`sort_on`]'s refusal, before its words are kept.
+fn sorted(brep: Option<&scx_brep::Brep>, what: &str, scale: bool, e: &InsertError) -> Refusal {
     // scx's plan row stays in the log and the failure's code, never in the user's words.
     log_refused(what, e);
     let shown = without_row_codes(&e.to_string());
@@ -120,15 +155,16 @@ fn sorted(what: &str, scale: bool, e: &InsertError) -> Refusal {
     let fit = |fits: f64| (!scale).then_some(fits);
     let too_large = |why: String, largest: Option<f64>| Refusal::TooLarge { why, largest };
     match e {
-        InsertError::TooLarge { fits, .. } => {
+        InsertError::TooLarge { edge, fits, .. } => {
             // scx names 0 where it knows no size that builds: then none is offered.
             let builds = (*fits > 0.0).then_some(*fits);
             let note = match builds {
                 Some(size) if scale => format!("; {} on the larger side", crate::blend::built_fit_note("size", size)),
-                Some(size) => format!("; {}", crate::blend::built_fit_note(word, size)),
+                Some(size) => format!("; {}", crate::blend::built_fit_note(word, readable(size))),
                 None => String::new(),
             };
-            too_large(format!("the {what} is larger than the faces beside its edges allow{note}"), builds)
+            let (at, _) = at_edge(brep, *edge);
+            too_large(format!("the {what} is larger than the faces beside its edges allow{at}{note}"), builds)
         }
         InsertError::BandsCross { .. } => too_large(
             format!("the {what} is larger than the faces beside its edges allow: the blends of two edges overlap on a face they share ({shown})"),
@@ -138,7 +174,7 @@ fn sorted(what: &str, scale: bool, e: &InsertError) -> Refusal {
             // scx names the opening radius less the pin's fit margin (BDF3, `BreaksThrough::fit`):
             // worded as the pin's NoRoom/TooLarge, a size it builds at.
             let largest = b.fit().map(scx_num::units::Length::mm);
-            let note = largest.map(|f| format!("; {}", crate::blend::built_fit_note(word, f))).unwrap_or_default();
+            let note = largest.map(|f| format!("; {}", crate::blend::built_fit_note(word, readable(f)))).unwrap_or_default();
             let at = b.at();
             let at = format!("({:.3}, {:.3}, {:.3})", at.x, at.y, at.z);
             too_large(
@@ -163,7 +199,7 @@ fn sorted(what: &str, scale: bool, e: &InsertError) -> Refusal {
             }
             | PlanError::IntoThePart { fits, .. },
         ) if *fits > 0.0 => {
-            let note = if scale { String::new() } else { format!("; {}", crate::blend::built_fit_note(word, *fits)) };
+            let note = if scale { String::new() } else { format!("; {}", crate::blend::built_fit_note(word, readable(*fits))) };
             too_large(format!("the {what} is larger than the faces beside its edges allow ({shown}){note}"), fit(*fits))
         }
         // The same refusals where scx names no size that builds (PF3343: a fit is named only
@@ -181,7 +217,7 @@ fn sorted(what: &str, scale: bool, e: &InsertError) -> Refusal {
         InsertError::Geom { cause: GeomError::PassesOverEndFace { fits, .. }, .. } if *fits > 0.0 => too_large(
             format!(
                 "the {what} is larger than the faces beside its edges allow: the round passes over the face it ends on ({shown}); {}",
-                crate::blend::built_fit_note(word, *fits)
+                crate::blend::built_fit_note(word, readable(*fits))
             ),
             Some(*fits),
         ),
@@ -549,6 +585,41 @@ mod tests {
         assert!(matches!(sort("fillet", false, &none), Refusal::Refused(_)));
     }
 
+    /// A blend too large for its faces says which edge it is too large for, by the edge's middle, in
+    /// the words the timeline reads the place from; the size it builds at follows.
+    #[test]
+    fn a_blend_too_large_names_the_edges_place() {
+        let cube = crate::box_solid(solidcraft_values::Vec3::new(0.0, 0.0, 0.0), solidcraft_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        let brep = cube.scx().unwrap();
+        for edge in brep.edges() {
+            let p = scx_bodyq::edge_middle(brep, edge.id()).unwrap();
+            let e = InsertError::TooLarge { edge: edge.id(), fits: 0.5, site: None };
+            let Refusal::TooLarge { why, largest } = sort_on(Some(brep), "fillet", false, &e) else { panic!() };
+            let at = format!("allow, at the edge at ({:.3}, {:.3}, {:.3}); it builds at a radius of 0.5 mm", p.x, p.y, p.z);
+            assert!(why.ends_with(&at), "{why}");
+            assert_eq!((largest, crate::named_fit(&why)), (Some(0.5), Some(0.5)), "{why}");
+        }
+    }
+
+    /// The size told is rounded down, never up, to six decimals; the refusal keeps scx's own.
+    #[test]
+    fn the_size_a_blend_builds_at_is_told_rounded_down() {
+        for (limit, told) in [
+            (2.9604993, "2.960499"),
+            (10.0 / 3.0, "3.333333"),
+            (20.0 / 3.0, "6.666666"),
+            (3.0, "3"),
+            (2.9999999, "2.999999"),
+            (0.3, "0.3"),
+            (123.96, "123.96"),
+        ] {
+            let e = InsertError::TooLarge { edge: an_edge(), fits: limit, site: None };
+            let Refusal::TooLarge { why, largest } = sort("fillet", false, &e) else { panic!() };
+            assert!(why.ends_with(&format!("it builds at a radius of {told} mm")), "{limit}: {why}");
+            assert_eq!(largest, Some(limit));
+        }
+    }
+
     /// scx's plan row is kept out of the words a timeline shows for a failed blend (the feature's
     /// error and Copy details), and kept in the failure's code: a refusal scx writes "(row BL14g)"
     /// into reads "unported (scx ScxRefuses): scx refuses the fillet (blend_crowded): ...", with
@@ -560,7 +631,7 @@ mod tests {
         let e = InsertError::Crowded { vertex };
         assert!(e.to_string().contains("(row BL14g)"), "scx writes the row into its message: {e}");
         crate::failure::clear();
-        let error = super::super::imp::refusal("fillet", false, &e);
+        let error = super::super::imp::refusal(cube.scx().unwrap(), "fillet", false, &e);
         let words = error.to_string();
         assert!(words.contains("blend_crowded") && words.contains("more than three edges"), "{words}");
         assert!(!words.contains("(row") && !words.contains("BL14g"), "no row code in the user's words: {words}");

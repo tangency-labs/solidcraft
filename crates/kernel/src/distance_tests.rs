@@ -258,7 +258,13 @@ fn an_edge_distance_is_exact_to_the_coordinates_rounding_and_not_when_cut_short(
 #[test]
 fn a_losing_search_that_stopped_short_leaves_the_least_distance_unproved() {
     let searched = |distance: f64, exact: bool, at_least: f64| Searched {
-        nearest: BodyDistance { distance, from: Vec3::ZERO, to: v(distance, 0.0, 0.0), exact, unproved: super::left_unproved(exact, distance, at_least) },
+        nearest: BodyDistance {
+            distance,
+            from: Vec3::ZERO,
+            to: v(distance, 0.0, 0.0),
+            exact,
+            unproved: super::left_unproved(exact, distance, at_least),
+        },
         at_least,
     };
     let done = searched(1.0, true, 1.0);
@@ -438,6 +444,58 @@ fn the_first_solids_that_share_material_are_found() {
     let two = crate::join_apart(&[a.clone(), far.clone()]).unwrap().unwrap();
     assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0), &rod(215.0, 4.0)], 0.0).unwrap(), Some([0, 2]));
     assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0)], 0.0).unwrap(), None);
+}
+
+/// Blocks that touch, and rods a few millimetres apart whose boxes touch, share nothing, whichever
+/// comes first.
+///
+/// Test change: main counts the polls of solidcore's work. Here the answer has to come within scx's
+/// budget for a first look ([`CERTIFY_WORK`]).
+#[test]
+fn blocks_that_touch_are_settled_by_the_first_look() {
+    let block = |x: f64, y: f64| box_solid(v(x, y, 0.0), v(x + 10.0, y + 10.0, 10.0)).unwrap();
+    let rod = |x: f64, y: f64| cylinder(v(x, y, 0.0), v(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+    for (what, a, b) in [
+        ("blocks side by side", block(0.0, 0.0), block(10.0, 0.0)),
+        ("blocks at an edge", block(0.0, 0.0), block(10.0, 10.0)),
+        ("rods 4 mm apart", rod(0.0, 0.0), rod(10.0, 10.0)),
+    ] {
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            assert_eq!(interiors_disjoint_measured(a, b), Some(true), "{what}");
+            assert!(!share_material(a, b, 0.0).unwrap(), "{what}");
+        }
+    }
+}
+
+/// Two stars left between touching circles of radius 10, their tips a ten-millionth of a mm apart:
+/// round walls that all but touch, where solidcore's certificate searched for seconds (#42836). They
+/// share nothing; a star 2 mm into the other (0.5 mm³) still overlaps it.
+///
+/// Test change: main counts the polls of solidcore's work. Here the answer has to come within scx's
+/// budget for a first look ([`CERTIFY_WORK`]).
+#[test]
+fn solids_whose_round_walls_all_but_touch_are_compared_with_little_work() {
+    use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2};
+    use std::f64::consts::FRAC_PI_2;
+    let star = |x: f64| {
+        let side = |(k, (dx, y)): (i32, (f64, f64))| Seg2::Arc {
+            center: Vec2::new(x + dx, y),
+            radius: 10.0,
+            start: f64::from(3 + k) * FRAC_PI_2,
+            sweep: -FRAC_PI_2,
+        };
+        let segs = (0..).zip([(10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0), (10.0, -10.0)]).map(side).collect();
+        crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 8.0).unwrap().remove(0)
+    };
+    let (a, b) = (star(0.0), star(20.0 + 1e-7));
+    for pair in [[&a, &b], [&b, &a]] {
+        assert_eq!(interiors_disjoint_measured(pair[0], pair[1]), Some(true));
+        assert_eq!(first_overlap(&pair, 0.0).unwrap(), None);
+    }
+    let c = star(18.0);
+    for pair in [[&a, &c], [&c, &a]] {
+        assert_eq!(first_overlap(&pair, 0.0).unwrap(), Some([0, 1]), "2 mm in");
+    }
 }
 
 /// Solids into each other by so little that a stitch still gives the right volume only touch, whether

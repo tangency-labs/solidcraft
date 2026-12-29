@@ -390,8 +390,11 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The body's own form, for the kernel's adapter to find its own type again.
     fn as_any(&self) -> &dyn std::any::Any;
 
-    /// The body in scx's neutral model, for another kernel to take over ([`crate::handover`]):
-    /// the first way the router tries. `None`: the kernel does not write it.
+    /// The body in scx's neutral model, for another kernel to take over
+    /// ([`HeldKernel::from_neutral`]): faces and edges by this body's ids
+    /// ([`HeldBody::topology`]), and what the model does not hold of it by name. The first way
+    /// the router tries. `None`: the kernel does not write the model.
+    #[allow(clippy::wrong_self_convention)]
     fn to_neutral(&self) -> Option<Result<NeutralBody, BackendError>> {
         None
     }
@@ -730,9 +733,10 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// The kernel's name, as the bodies it holds give it ([`HeldBody::backend`]).
     fn backend(&self) -> BackendId;
 
-    /// Another kernel's body, given in the neutral model ([`HeldBody::to_neutral`]), held by
-    /// this kernel. `None`: the kernel does not read the neutral model.
-    // The kernel reads it: `from_` names the body's way in, as `to_neutral` names its way out.
+    /// A body another kernel wrote in scx's neutral model ([`HeldBody::to_neutral`]), held by
+    /// this kernel, with the original's faces and edges against its own, the ones the reading
+    /// split or made, and each definition it could not make again. `None`: the kernel does not
+    /// read the model.
     #[allow(clippy::wrong_self_convention)]
     fn from_neutral(&self, _body: &NeutralBody) -> Option<Result<HandedOver, BackendError>> {
         None
