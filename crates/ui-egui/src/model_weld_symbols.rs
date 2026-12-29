@@ -19,6 +19,11 @@
 //! - The Annotations folder's Weld Symbols kind (its menu, and the group's eye) shows or hides
 //!   them all, and each weld's row has its own eye (W18, the design's
 //!   `visibility.hidden_weld_symbols`); they stay out of the way while a sketch is edited.
+//! - A fillet's, butt's, edge's or tack's symbol goes with its parts where components place
+//!   them. One found between two faces goes with a drag or a previewed motion too; where the two
+//!   parts move differently there, with the arrow-side part (the one the joint's first pick
+//!   names). One at a picked point (picked another way) is found again once the drag is over.
+//!   Spot, plug, stud, surfacing and seam symbols stay at their saved points.
 
 use cad_geom::det::DetMath;
 use std::cell::RefCell;
@@ -28,16 +33,19 @@ use std::sync::{Arc, Weak};
 use cad_values::Vec3;
 use egui::{FontFamily, FontId, Pos2, Shape, Stroke, vec2};
 use solidcraft_engine::doc::weld::{WeldRecord, WeldSettings};
+use solidcraft_engine::doc::weld_build::groove_other_plate;
+use solidcraft_engine::doc::weld_follow::follow_picks;
+use solidcraft_engine::doc::weld_joints::joint_group;
 use solidcraft_engine::doc::weld_path::float_tie;
 use solidcraft_engine::doc::weld_symbol_place::{Font, Look, Resolved, Tie, spot_ties, weld_tie};
-use solidcraft_engine::doc::{Document, ModelState};
+use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelBody, ModelState, apply_point, apply_vector};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Body;
 use solidcraft_feature_weld::symbol_drawing as weld;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
-use crate::viewport::Proj;
+use crate::viewport::{Proj, joint_motions};
 
 /// The type filter's kind for weld symbols, beside dimensions, frames, datums and notes.
 pub(crate) const WELDS: &str = "welds";
@@ -75,6 +83,9 @@ pub(crate) struct Shown {
     offset: Option<[f64; 3]>,
     /// Its own look (W79); what it leaves unset comes from the design's.
     look: Look,
+    /// The arrow-side part's place among the world's bodies, whose motion on the graphics card
+    /// the symbol is drawn with ([`joint_motions::moved_by`]); None: it is drawn where it is.
+    carrier: Option<usize>,
 }
 
 /// One place a symbol stands: its arrow and elbow, and the joint they are tied to.
@@ -84,10 +95,52 @@ struct Stand {
     tie: Tie,
 }
 
+impl Stand {
+    /// This place moved by `m`, a rigid motion.
+    fn moved(self, m: &Mat) -> Stand {
+        let at = Resolved {
+            arrow: point_moved(m, self.at.arrow),
+            elbow: self.at.elbow.map(|e| point_moved(m, e)),
+            side: direction_moved(m, self.at.side),
+            prepared: self.at.prepared.map(|d| direction_moved(m, d)),
+        };
+        Stand { at, tie: tie_moved(&self.tie, m) }
+    }
+}
+
+fn point_moved(m: &Mat, p: [f64; 3]) -> [f64; 3] {
+    let q = apply_point(m, Vec3::from(p));
+    [q.x, q.y, q.z]
+}
+
+fn direction_moved(m: &Mat, d: [f64; 3]) -> [f64; 3] {
+    let q = apply_vector(m, Vec3::from(d));
+    [q.x, q.y, q.z]
+}
+
+fn tie_moved(tie: &Tie, m: &Mat) -> Tie {
+    Tie { run: tie.run.map(|p| point_moved(m, p)), side: direction_moved(m, tie.side), prepared: tie.prepared.map(|d| direction_moved(m, d)) }
+}
+
+/// Whether `tie` is a joint found along a run, not a saved point.
+fn has_run(tie: &Tie) -> bool {
+    tie.run[0] != tie.run[1]
+}
+
+/// The arrow-side part of a weld made along a joint: the one the joint's first pick names. Its
+/// symbol goes with this part where the weld's parts move differently.
+fn arrow_part(settings: &WeldSettings) -> Option<&str> {
+    let (group, _) = joint_group(&settings.weld_type)?;
+    settings.picks.get(group)?.first()?.body.as_deref()
+}
+
+/// The welds as worked out, with the design, the model and the placed world they were worked out
+/// on (held weakly so that no other takes their place in memory).
+type Worked = (Weak<Document>, Weak<ModelState>, Weak<ModelState>, Arc<Vec<Shown>>);
+
 thread_local! {
-    /// The welds as last worked out, keyed by the design and the model they were worked out on
-    /// (held weakly so that no other takes their place in memory).
-    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
+    /// The welds as last worked out.
+    static WORKED: RefCell<Option<Worked>> = const { RefCell::new(None) };
     /// Each weld's tie as last found, by weld id, with what it was found from.
     static TIES: RefCell<BTreeMap<u64, Tied>> = const { RefCell::new(BTreeMap::new()) };
     /// How many times the kernel was asked for a tie, for tests.
@@ -113,31 +166,86 @@ struct Drawn {
     glow: bool,
 }
 
-/// A weld's tie and what it was found from: its settings and its parts by name. The parts are held
-/// so that their `solid_id`s (addresses) stay theirs.
+/// A weld's tie and what it was found from: its settings and its parts. The parts are held so
+/// that their `solid_id`s (addresses) stay theirs.
 struct Tied {
     settings: WeldSettings,
-    parts: Vec<(String, Body)>,
+    parts: Vec<ModelBody>,
+    /// Which of `parts` the tie's place depends on: all of them, or for a groove picked with one
+    /// click the picked plate and the one found across from it.
+    used: Vec<usize>,
     tie: Option<Tie>,
 }
 
-/// Where `record`'s joint is now between `parts`. Found again only when its settings or the parts
-/// it reads changed: each look copies a whole part in the kernel. A failure of the kernel is not
-/// kept: the next pass asks again.
-fn tie_of(record: &WeldRecord, parts: &[(&str, &Body)]) -> Option<Tie> {
-    let same = |t: &Tied| {
-        t.settings == record.settings
-            && t.parts.len() == parts.len()
-            && t.parts.iter().zip(parts).all(|((name, body), (n, b))| name == n && body.solid_id() == b.solid_id())
-    };
-    if let Some(tie) = TIES.with(|c| c.borrow().get(&record.id).filter(|t| same(t)).map(|t| t.tie)) {
+impl Tied {
+    /// The tie between `parts` as this one tells it, without asking the kernel; None: ask. It is
+    /// kept while every part is the same solid and those it depends on are where they were. While
+    /// a drag is shown (`dragged`) it goes with the arrow-side part, a saved point waiting for the
+    /// drop. Otherwise a joint goes with parts that all moved alike, a butt's only where they slid
+    /// without turning and both its plates were picked; else, and for a saved point, it is found
+    /// again, as reopening the design finds it.
+    fn now(&self, settings: &WeldSettings, parts: &[&ModelBody], dragged: bool) -> Option<Option<Tie>> {
+        if self.settings != *settings || self.parts.len() != parts.len() {
+            return None;
+        }
+        // how each part moved since, none where one is no longer the same solid
+        let moves = self.parts.iter().zip(parts).map(|(was, now)| {
+            if was.name == now.name && was.body.solid_id() == now.body.solid_id() { Some(IDENTITY) } else { now.display_moved_from(was) }
+        });
+        let moves: Vec<Mat> = moves.collect::<Option<_>>()?;
+        if self.used.iter().all(|&i| moves.get(i) == Some(&IDENTITY)) {
+            return Some(self.tie);
+        }
+        if self.tie.is_some_and(|tie| !has_run(&tie)) {
+            return dragged.then_some(self.tie);
+        }
+        let lead = arrow_part(settings).and_then(|name| parts.iter().position(|b| b.name == name)).and_then(|i| moves.get(i))?;
+        let alike = |m: &Mat| m.iter().flatten().zip(lead.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-6);
+        // a butt's tie can be read off the design's axes (a square gap's arrow side is its upper
+        // one), which a slide leaves as they were; and a one-click groove's other plate is looked
+        // for from a pick that may now be elsewhere on its face. `lead` is the whole move since the
+        // tie was found, so small turns add up; its first three columns are the turn.
+        let slid = lead.iter().take(3).zip(&IDENTITY).all(|(a, b)| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-6));
+        let kept_way = settings.weld_type != "butt" || (slid && !one_click_groove(settings));
+        let carried = dragged || (kept_way && self.used.iter().all(|&i| moves.get(i).is_some_and(alike)));
+        carried.then(|| self.tie.map(|tie| tie_moved(&tie, lead)))
+    }
+}
+
+/// Whether `settings` are a butt weld picked with one click, on one plate's face.
+fn one_click_groove(settings: &WeldSettings) -> bool {
+    settings.weld_type == "butt" && matches!(settings.picks.get("groove").map(Vec::as_slice), Some([a]) if a.face.is_some())
+}
+
+/// Where `record`'s joint is now between `parts`. Found again only when [`Tied::now`] cannot tell:
+/// each look copies a whole part in the kernel. A failure of the kernel is not kept: the next pass
+/// asks again.
+fn tie_of(record: &WeldRecord, parts: &[&ModelBody], dragged: bool) -> Option<Tie> {
+    if let Some(tie) = TIES.with(|c| c.borrow().get(&record.id).and_then(|t| t.now(&record.settings, parts, dragged))) {
         return tie;
     }
     #[cfg(test)]
     TIE_CALLS.with(|c| c.set(c.get() + 1));
-    let Ok(tie) = weld_tie(&record.settings, parts) else { return None };
-    let parts = parts.iter().map(|(n, b)| ((*n).to_owned(), (*b).clone())).collect();
-    TIES.with(|c| c.borrow_mut().insert(record.id, Tied { settings: record.settings.clone(), parts, tie }));
+    // The saved points stay where the picks were made: they are moved onto the faces and edges
+    // their names find on the parts now, as the bead build does; where one is lost they are read
+    // as saved. A seam reads unplaced parts and its saved points.
+    let followed = (record.settings.weld_type != "seam").then(|| follow_picks(&record.settings, parts).ok()).flatten();
+    let settings = followed.as_ref().unwrap_or(&record.settings);
+    let named: Vec<(&str, &Body)> = parts.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let Ok(tie) = weld_tie(settings, &named) else { return None };
+    let found = if one_click_groove(settings) { groove_other_plate(settings, &named).ok().flatten() } else { None };
+    // shortcut: a third plate moved nearer a one-click groove's picked plate than the one found is
+    // not noticed until the design is edited or reopened, though its bead goes to it at once; look
+    // again when any part moves if plates are slid into a groove's gap
+    let used: Vec<usize> = match found {
+        Some((other, _)) => {
+            let picked = arrow_part(settings).and_then(|name| parts.iter().position(|b| b.name == name));
+            picked.into_iter().chain([other]).collect()
+        }
+        None => (0..parts.len()).collect(),
+    };
+    let parts = parts.iter().map(|b| (*b).clone()).collect();
+    TIES.with(|c| c.borrow_mut().insert(record.id, Tied { settings: record.settings.clone(), parts, used, tie }));
     tie
 }
 
@@ -152,23 +260,59 @@ pub(crate) fn convention(record: &WeldRecord) -> weld::Convention {
     }
 }
 
-/// The welds with a symbol, each where it stands with the model now.
+/// The welds with a symbol for a list of them, which reads no place: as last worked out for this
+/// design and model, wherever the parts stood. The Browser is drawn before the view follows a
+/// drag's frame, so asking where they stand now would place every body for it.
+pub(crate) fn listed(app: &SolveApp) -> Arc<Vec<Shown>> {
+    let doc = Arc::downgrade(&app.session.doc);
+    let state = Arc::downgrade(&app.session.model.state());
+    let last = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _, _)| d.ptr_eq(&doc) && s.ptr_eq(&state)).map(|(_, _, _, w)| w.clone()));
+    last.unwrap_or_else(|| worked(app))
+}
+
+/// The welds with a symbol, each where it stands on the parts as they are placed now. While a drag
+/// or a previewed motion is drawn by moving its bodies on the graphics card, that is where they
+/// stood when it began: [`draw`] moves the symbols with them.
 pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let doc = &app.session.doc;
+    if doc.welds.is_empty() {
+        // no world is asked for, which would place a drag's frame for nothing
+        forget_ties();
+        return Arc::default();
+    }
     let state = app.session.model.state();
-    let key = (Arc::downgrade(doc), Arc::downgrade(&state));
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
+    // as the view draws it (`open_meshing::shown_world`): a study previewing configuration or
+    // parameter keys has a world of its own
+    let world = joint_motions::world(app)
+        .or_else(|| crate::dialogs_motion::preview_world(app))
+        .unwrap_or_else(|| crate::open_meshing::session_world(&app.session));
+    let key = (Arc::downgrade(doc), Arc::downgrade(&state), Arc::downgrade(&world));
+    let last = WORKED
+        .with(|c| c.borrow().as_ref().filter(|(d, s, p, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1) && p.ptr_eq(&key.2)).map(|(_, _, _, w)| w.clone()));
+    if let Some(hit) = last {
         return hit;
     }
+    let dragged = !app.session.drag_moves().is_empty();
+    // A seam's symbol reads only the design and the unplaced model, so it is kept while they are:
+    // a drag that places the world anew each frame does not ask the kernel again whether it is a
+    // stake.
+    let same_model = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, _, w)| w.clone()));
     let shown: Vec<Shown> = doc
         .welds
         .iter()
         // a symbol deleted from the model has no row and is not drawn (W87)
         .filter(|record| !record.symbol_deleted)
         .filter_map(|record| {
+            let seam = record.settings.weld_type == "seam" && record.settings.path.is_none();
+            if seam && let Some(kept) = same_model.iter().flat_map(|w| w.iter()).find(|w| w.id == record.id) {
+                return Some(kept.clone());
+            }
             let symbol = record.symbol.clone().or_else(|| record.settings.symbol().ok())?;
-            // The parts as they are placed now, every one as the bead build takes them.
-            let parts: Vec<(&str, &solidcraft_engine::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+            // The parts as they are placed now, every one as the bead build takes them. A seam is
+            // read from the points saved with its picks, which do not move with a component: it
+            // reads the parts unplaced.
+            let source: &ModelState = if seam { &state } else { &world };
+            let parts: Vec<(&str, &Body)> = source.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
             // a seam on a skin over a web is a stake weld: its own symbol, sized at the faying
             // surface as the parts stand now
             let symbol = if solidcraft_engine::doc::weld_build::seam_is_stake(&record.settings, &parts) {
@@ -179,12 +323,17 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             let placement = record.symbol_place.unwrap_or_default();
             let stand = |tie: Tie| Stand { at: tie.resolve(&placement), tie };
             // The tie is found from the parts its picks name, so a change to any other leaves it;
-            // where they name fewer than two, from every part: a groove picked on one plate finds
-            // the plate beside it among them (its broken arrow line).
+            // a groove picked on one plate that names fewer than two finds the plate beside it
+            // among every part. A sketch path's weld, and one of a type not made along a joint,
+            // is placed from its settings alone (a seam apart).
             let named: BTreeSet<&str> = record.settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref()).collect();
-            let read: Vec<(&str, &Body)> = if named.len() < 2 { parts } else { parts.into_iter().filter(|(n, _)| named.contains(n)).collect() };
-            // a floating weld (T79) is drawn on its sketch path
-            let place = tie_of(record, &read).or_else(|| float_tie(&record.settings, &state)).map(stand);
+            let settings_alone =
+                record.settings.path.is_some() || (record.settings.weld_type != "seam" && joint_group(&record.settings.weld_type).is_none());
+            let every = named.len() < 2 && one_click_groove(&record.settings);
+            let read: Vec<&ModelBody> = source.bodies.iter().filter(|b| !settings_alone && (every || named.contains(b.name.as_str()))).collect();
+            // a floating weld (T79) is drawn on its sketch path, where the world has the sketch
+            let place = tie_of(record, &read, dragged).or_else(|| float_tie(&record.settings, &world)).map(stand);
+            let carrier = arrow_part(&record.settings).and_then(|name| world.bodies.iter().position(|b| b.name == name));
             let spots = spot_ties(&record.settings).into_iter().map(stand).collect();
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
             let look = record.settings.symbol_look.clone().unwrap_or_default();
@@ -199,6 +348,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 spots,
                 offset: placement.offset,
                 look,
+                carrier,
             })
         })
         .collect();
@@ -206,7 +356,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let live: BTreeSet<u64> = shown.iter().map(|w| w.id).collect();
     TIES.with(|c| c.borrow_mut().retain(|id, _| live.contains(id)));
     let shown = Arc::new(shown);
-    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, shown.clone())));
+    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, key.2, shown.clone())));
     shown
 }
 
@@ -452,7 +602,14 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         let Ok(drawing) = symbol.draw(convention, style, format_number, measure) else { continue };
         let glow = lit(app, w.id);
         let mut all = egui::Rect::NOTHING;
+        // the move the graphics card draws its arrow-side part by, during a drag or a preview
+        let motion = w.carrier.and_then(|i| joint_motions::moved_by(app, i));
         for stand in places {
+            // moved here, so the press that picks it and the drag that follows read where it is
+            let stand = match &motion {
+                Some(m) if has_run(&stand.tie) => stand.moved(m),
+                _ => stand,
+            };
             let place = stand.at;
             let Some(arrow) = proj.to_screen(Vec3::from(place.arrow)) else { continue };
             // The elbow where its saved place puts it, else up and to the right of the arrow.
