@@ -6580,16 +6580,24 @@ fn shell_trying_splits(
 ///
 /// # Errors
 ///
-/// `retry` itself where it is no answer about the body: a cancellation, or a call that is not
-/// ported or asks its caller to prepare geometry ([`SolidError::is_port_failure`]).
+/// The answer of the shell, which no later try may hide (#35649 review): `retry` itself where it is
+/// a cancellation, or a call that is not ported or asks its caller to prepare geometry
+/// ([`SolidError::is_port_failure`]); the refusal with the fault where it is a defect.
 fn refused_beside_retry(refused: SolidError, retry: SolidError) -> Result<SolidError> {
+    // (a fault that the tries with the seams turned clear met stands beside the retry's own refusal,
+    // where no class of that one tells it: #39522 review)
+    let beside = retry.failure().and_then(|f| f.retry.as_ref());
+    let retry = match beside {
+        Some((_, fault)) if !is_fault(&retry) && is_fault(fault) => fault.clone(),
+        _ => retry,
+    };
     if retry.is_cancelled() || retry.is_port_failure() {
         return Err(retry);
     }
     if !retry.is_defect() {
         return Ok(refused);
     }
-    Ok(match refused {
+    Err(match refused {
         SolidError::Failed(_) => refused.with_retry("with its closing strips split", retry),
         _ => retry,
     })
@@ -6666,9 +6674,28 @@ fn shell_trying_clearances(
     match shell_with_rim_clearance(kernel, original, options, faces, splits) {
         Ok(Ok(shell)) => Ok(shell),
         Err(e) if e.is_cancelled() => Err(e),
-        Ok(Err(Some(retry))) => Err(refused.with_retry("with the seams turned clear", retry)),
-        _ => Err(refused),
+        Ok(Err(None)) => Err(refused),
+        Err(e) if !is_fault(&e) => Err(refused),
+        Ok(Err(Some(retry))) | Err(retry) => Err(match refused {
+            SolidError::Failed(_) => refused.with_retry("with the seams turned clear", retry),
+            // (no room for a second message: a fault goes before the refusal, #39522 review)
+            _ if is_fault(&retry) => retry,
+            _ => refused,
+        }),
     }
+}
+
+/// Whether `e` says something of the kernel and not of the body: a defect, or a call that is not
+/// ported or asks its caller to prepare geometry.
+fn is_fault(e: &SolidError) -> bool {
+    e.is_defect() || e.is_port_failure()
+}
+
+/// `refusal`, the last of the tries with the seams turned clear, after another one failed with `e`: a
+/// fault of the kernel stays, whatever is refused after it (#39522 review). Pinned by
+/// `a_fault_among_the_tries_with_seams_turned_is_kept`.
+fn last_refusal(refusal: Option<SolidError>, e: SolidError) -> Option<SolidError> {
+    refusal.filter(is_fault).or(Some(e))
 }
 
 /// Whether the full check finds faults in the shell `made` that `original` does not have. A check
@@ -6700,8 +6727,8 @@ fn fails_the_check(kernel: &mut Kernel, original: &Brep, made: &Brep) -> Result<
 /// [`Clearance::SlantedRims`] come after all of these, on a fresh copy too, so that a shell one
 /// of them builds keeps the seams it has (#36539); they are not tried where a shell with a
 /// pole on its rim was already made. `Ok(Err(_))` means no further
-/// shell was built: it holds the last retry's refusal, `None` where no clearance turned a seam
-/// to try or no try was refused for a reason of its own (an unported step, work given up).
+/// shell was built: it holds the last retry's refusal, or the first fault of the kernel among them
+/// ([`last_refusal`]), `None` where no clearance turned a seam to try or a try only gave its work up.
 fn shell_with_rim_clearance(
     kernel: &mut Kernel,
     original: &Brep,
@@ -6728,14 +6755,20 @@ fn shell_with_rim_clearance(
         }
         if fresh {
             (source, cleared) = match cleared_source(kernel, original, faces, clearance) {
-                Err(e) if !e.is_cancelled() => break,
+                Err(e) if !e.is_cancelled() => {
+                    refusal = faulted(refusal, e);
+                    break;
+                }
                 r => r?,
             };
             tried = cleared.features;
         }
         if clearance == tori || (fresh && tried > 0) {
             let more = match seams_clear_of_loops(kernel, &mut source, faces, tori) {
-                Err(e) if !e.is_cancelled() => break,
+                Err(e) if !e.is_cancelled() => {
+                    refusal = faulted(refusal, e);
+                    break;
+                }
                 r => r?,
             };
             if clearance == tori {
@@ -6762,12 +6795,25 @@ fn shell_with_rim_clearance(
             }
             Ok(made) => return Ok(Ok(made)),
             Err(e) if e.is_cancelled() => return Err(e),
-            Err(e @ SolidError::FaceTrimsUnavailable { .. }) => refusal = Some(e),
-            Err(e) if e.is_unported_or_cancelled() => break,
-            Err(e) => refusal = Some(e),
+            Err(e @ SolidError::FaceTrimsUnavailable { .. }) => refusal = last_refusal(refusal, e),
+            Err(e) if e.is_unported_or_cancelled() => {
+                refusal = faulted(refusal, e);
+                break;
+            }
+            Err(e) => refusal = last_refusal(refusal, e),
         }
     }
     Ok(pole_on_rim.ok_or(refusal))
+}
+
+/// [`last_refusal`] where `e` is a fault of the kernel, else `refusal` as it is: work given up, or a
+/// seam that cannot be turned, says nothing of the shell.
+fn faulted(refusal: Option<SolidError>, e: SolidError) -> Option<SolidError> {
+    if is_fault(&e) {
+        last_refusal(refusal, e)
+    } else {
+        refusal
+    }
 }
 
 /// [`shell_brep_simple_reporting`]'s working copy of `original`, with the seams of its cones
@@ -11797,13 +11843,49 @@ mod tests {
             refusal: crate::surface::extend::ExtendRefusal::PastApex,
             distance: None,
         };
-        assert_eq!(refused_beside_retry(bare, fault.clone()), Ok(fault.clone()));
-        let left = refused_beside_retry(refused(), fault).unwrap();
+        assert_eq!(
+            refused_beside_retry(bare, fault.clone()),
+            Err(fault.clone())
+        );
+        let left = refused_beside_retry(refused(), fault).unwrap_err();
         let (left, first) = (left.to_string(), refused().to_string());
         assert!(left.starts_with(&first) && left.contains(why), "{left}");
         let retry = failure(OffsetFailure::ShellTangentCurveUncertified);
         assert!(!retry.is_defect());
         assert_eq!(refused_beside_retry(refused(), retry), Ok(refused()));
+    }
+
+    /// (#39522 review) A fault of the kernel met by one of the tries with the seams turned clear is kept
+    /// through the refusals after it, and it comes out of the try with the strips split although it
+    /// only stands beside that try's refusal. Before, a later refusal took its place, an unported call
+    /// was dropped, and the class of the refusal it stood beside hid what was left.
+    #[test]
+    fn a_fault_among_the_tries_with_seams_turned_is_kept() {
+        let failure = |cause: OffsetFailure| Failure::new(OP_SHELL, cause).into_error();
+        let refused = || failure(OffsetFailure::LoopGapUncertified { face: None });
+        let later = || failure(OffsetFailure::ShellTangentCurveUncertified);
+        let why = "a face lost its loop";
+        let defect = failure(OffsetFailure::Defect { why });
+        let unported = SolidError::unported("a_call", "not ported");
+        assert_eq!(last_refusal(Some(refused()), later()), Some(later()));
+        assert_eq!(faulted(Some(refused()), later()), Some(refused()));
+        for fault in [defect.clone(), unported.clone()] {
+            let met = faulted(Some(refused()), fault.clone());
+            assert_eq!(met, Some(fault.clone()));
+            assert_eq!(last_refusal(met, later()), Some(fault.clone()));
+            let beside = later().with_retry("with the seams turned clear", fault.clone());
+            assert!(!is_fault(&beside), "the refusal's own class hides it");
+            let left = refused_beside_retry(refused(), beside).unwrap_err();
+            if fault == unported {
+                assert_eq!(left, unported);
+            } else {
+                let left = left.to_string();
+                assert!(
+                    left.starts_with(&refused().to_string()) && left.contains(why),
+                    "{left}"
+                );
+            }
+        }
     }
 
     /// (#34749 review) The observer of a shell hears nothing of the strips split on its working

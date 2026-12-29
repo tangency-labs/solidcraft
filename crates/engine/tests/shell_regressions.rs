@@ -1241,6 +1241,18 @@ fn every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume() {
         }
         let faces: serde_json::Value = serde_json::from_str(faces).map_err(|e| e.to_string())?;
         let before = s.model.state().bodies.first().map(|b| solidcraft_kernel::measure(&b.body)).ok_or("no body")?.map_err(|e| e.to_string())?;
+        // the middle of the solid, which the shell leaves empty: a body given back as it was has the
+        // volume of some of the open outward shells, but not their hollow (#35649 review)
+        let middle = |s: &Session| {
+            let st = s.model.state();
+            let b = &st.bodies.first().ok_or("no body")?.body;
+            Ok::<_, String>((b.exact_bounds().map_err(|e| e.to_string())?.center(), b.clone()))
+        };
+        let (inside, solid) = middle(&s)?;
+        let is_at = |b: &solidcraft_kernel::Body| b.classify_point(inside).map_err(|e| e.to_string());
+        if is_at(&solid)? != solidcraft_kernel::PointClass::Inside {
+            return Err(format!("{name}: {inside:?} is not inside the loft"));
+        }
         let shell = json!({"body": "Body1", "faces": faces, "thickness": format!("{t} mm"), "direction": direction});
         s.execute("solid.shell", &shell).map_err(|e| format!("{name}: refused: {e}"))?;
         let st = s.model.state();
@@ -1251,6 +1263,9 @@ fn every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume() {
         let shells = if faces.as_array().is_some_and(Vec::is_empty) { 2 } else { 1 };
         if b.body.shell_count() != shells || !b.body.validity().is_empty() {
             return Err(format!("{name}: {} shells, {:?}", b.body.shell_count(), b.body.validity()));
+        }
+        if is_at(&b.body)? != solidcraft_kernel::PointClass::Outside {
+            return Err(format!("{name}: no hollow at {inside:?}"));
         }
         let got = solidcraft_kernel::measure(&b.body).map_err(|e| e.to_string())?.volume;
         let &(_, [l, w, h], concave, bottom, top) = geometry.iter().find(|g| g.0 == body).ok_or("no geometry")?;

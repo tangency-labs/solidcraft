@@ -1849,6 +1849,43 @@ fn an_internal_failure_of_a_second_try_is_the_answer() {
     assert!(matches!(twice, Err(Error::Argument)));
 }
 
+/// #40645 review: a shell refused with a corner of the new rules is made by the rules for touching
+/// walls first, and only where those refuse it too as traced. Made as traced straight after the
+/// usual rules, one that both ways build came out as the older of them.
+#[test]
+fn a_shell_is_made_as_traced_after_every_other_rule() {
+    use crate::offset::{by_every_rule, ShellRules};
+    let run = |builds: fn(ShellRules, bool) -> bool| {
+        let tries = std::cell::RefCell::new(Vec::new());
+        let made = by_every_rule(|rules| {
+            let as_traced = CONTACTS.with(|c| {
+                let c = c.borrow();
+                let edges = c.offset_edges();
+                if !edges.are_as_traced() {
+                    edges.note_changed();
+                }
+                edges.are_as_traced()
+            });
+            tries.borrow_mut().push((rules, as_traced));
+            if builds(rules, as_traced) {
+                Ok(())
+            } else {
+                Err(Error::Argument)
+            }
+        });
+        (made.is_ok(), tries.into_inner())
+    };
+    let (usual, touching) = (ShellRules::Usual, ShellRules::TouchingWalls);
+    assert_eq!(
+        run(|rules, as_traced| as_traced || rules == ShellRules::TouchingWalls),
+        (true, vec![(usual, false), (touching, false)])
+    );
+    assert_eq!(
+        run(|_, as_traced| as_traced),
+        (true, vec![(usual, false), (touching, false), (usual, true)])
+    );
+}
+
 /// A ball met again turned about its centre (tangency-labs/solidcraft#32271) is the same ball
 /// with its poles elsewhere: what is left of it on one side of a plane half its radius from its
 /// centre is a cap of 5 pi r^3 / 24, or the ball less that, however it is turned, and its

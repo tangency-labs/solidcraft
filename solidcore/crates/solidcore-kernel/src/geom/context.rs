@@ -924,6 +924,9 @@ pub struct NotifyLease {
     pending: Option<Vec<CallbackEvent>>,
     pending_edit: Option<WaitsFor>,
     late: Vec<HeldCalls>,
+    /// Observers replaced in a stand-in that ends here, with calls of theirs among `late`
+    /// ([`Context::take_everything`]).
+    replaced: Vec<ReplacedObservers>,
     relay: Option<MetadataRelay>,
     identities: IdentityDomain,
 }
@@ -937,7 +940,7 @@ impl Drop for NotificationScope<'_> {
     fn drop(&mut self) {
         self.kernel
             .context
-            .install_lease(self.notifications.take_lease());
+            .install_lease(self.notifications.take_everything());
     }
 }
 
@@ -1724,9 +1727,24 @@ impl Context {
             pending: self.pending_notifications.take(),
             pending_edit: self.pending_edit.take(),
             late,
+            replaced: Vec::new(),
             relay: self.metadata_relay.take(),
             identities: core::mem::replace(&mut self.identities, IdentityDomain::new()),
         }
+    }
+
+    /// [`Context::take_lease`] of a stand-in that ends: the calls still held in it for observers that
+    /// were replaced there, and those observers, come along, as nobody could tell them later (#40645
+    /// review). Pinned by `an_observer_replaced_in_a_stand_in_that_unwinds_is_told_its_calls`.
+    fn take_everything(&mut self) -> NotifyLease {
+        let mut lease = self.take_lease();
+        lease.replaced = core::mem::take(&mut self.replaced_observers);
+        // (each observer's calls stay in their order, and the two observers of one setting are told
+        // the older event first: those of a replaced one were made before those of the one after it)
+        let mut late = core::mem::take(&mut self.late_notifications);
+        late.append(&mut lease.late);
+        lease.late = late;
+        lease
     }
 
     /// [`Context::restore_notify_lease`] without the lent check: a crate lending helper
@@ -1749,6 +1767,7 @@ impl Context {
             self.replaced_observers.push(replaced);
         }
         self.metadata_relay = lease.relay;
+        self.replaced_observers.extend(lease.replaced);
         self.late_notifications.extend(lease.late);
         if let Some(WaitsFor { edits, since }) = lease.pending_edit {
             // (where a stand-in gives them back after its own trial was refused, the edit they left
@@ -3526,6 +3545,76 @@ mod tests {
             ];
             assert_eq!(*log.lock().unwrap(), want, "{of_user}");
             assert!(context.late_notifications.is_empty() && context.replaced_observers.is_empty());
+        }
+    }
+
+    /// #40645 review: as `an_observer_replaced_while_a_panic_unwinds_is_told_its_calls`, in a stand-in
+    /// that the panic ends as well. The observer replaced there and its calls come back with the lease;
+    /// they went with the stand-in, and either observer lost both calls.
+    #[test]
+    fn an_observer_replaced_in_a_stand_in_that_unwinds_is_told_its_calls() {
+        type Log = Arc<Mutex<Vec<(&'static str, u64)>>>;
+        #[derive(Debug)]
+        struct Told(&'static str, Log);
+        impl NotifyCallback for Told {
+            fn execute(
+                &mut self,
+                _operation: object::NotifyOperation,
+                caller: object::ObjectRef,
+                _first: Option<object::ObjectRef>,
+                _second: Option<object::ObjectRef>,
+                _third: Option<object::ObjectRef>,
+            ) -> Result<()> {
+                self.1.lock().unwrap().push((self.0, caller.key.0));
+                Ok(())
+            }
+        }
+        struct Replaces<'a>(&'a mut Context, Option<CandidateScope>, bool, BoxedCallback);
+        impl Drop for Replaces<'_> {
+            fn drop(&mut self) {
+                self.0.close_candidate(self.1.take().unwrap(), true);
+                if self.2 {
+                    self.0.set_user_notify_callback(self.3.take());
+                } else {
+                    self.0.set_sys_notify_callback(self.3.take());
+                }
+            }
+        }
+        for of_user in [true, false] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let told = |name| -> BoxedCallback { Some(Box::new(Told(name, log.clone()))) };
+            let mut k = Kernel::default();
+            k.context.set_user_notify_callback(told("user"));
+            k.context.set_sys_notify_callback(told("system"));
+            let new = told("new");
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Context::with_notification_context(&mut k, |_, stand_in| {
+                    let trial = stand_in.open_candidate();
+                    relay_event(stand_in, 1);
+                    relay_event(stand_in, 2);
+                    let _replaces = Replaces(stand_in, Some(trial), of_user, new);
+                    panic!("an edit panics");
+                })
+            }));
+            assert!(run.is_err());
+            assert!(log.lock().unwrap().is_empty(), "told in the unwinding");
+            relay_event(&mut k.context, 3);
+            let told = log.lock().unwrap().clone();
+            let of = |name| -> Vec<u64> {
+                let its = told.iter().filter(|(by, _)| *by == name);
+                its.map(|(_, event)| *event).collect()
+            };
+            let (gone, stays) = if of_user {
+                ("user", "system")
+            } else {
+                ("system", "user")
+            };
+            assert_eq!(
+                (of(gone), of(stays), of("new")),
+                (vec![1, 2], vec![1, 2, 3], vec![3])
+            );
+            let left = &k.context;
+            assert!(left.late_notifications.is_empty() && left.replaced_observers.is_empty());
         }
     }
 

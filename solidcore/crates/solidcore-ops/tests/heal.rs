@@ -3479,6 +3479,63 @@ fn heal_curve_cusps_halves_the_edge_spans_until_a_smooth_trim_fits() {
     assert_eq!(after.failures, 0, "after:\n{}", after.text);
     let (after, _) = healed.body.to_record().unwrap();
     no_tolerance_grew(&rec, &after, 0.0);
+
+    // the trim still lies on the wavy edge, at the same parameters, within the edge's tolerance: an
+    // earlier fit is as smooth and up to 4e-5 off (#35649 review)
+    let at = |knots: &[f64], points: &[[f64; 3]], u: f64| -> [f64; 3] {
+        let degree = knots.len() - points.len() - 1;
+        let last = points.len() - 1;
+        let s = (degree..=last).rev().find(|&s| knots[s] <= u).unwrap();
+        let mut d = points[s - degree..=s].to_vec();
+        for r in 1..=degree {
+            for j in (r..=degree).rev() {
+                let i = s - degree + j;
+                let a = (u - knots[i]) / (knots[i + degree + 1 - r] - knots[i]);
+                d[j] = [0, 1, 2].map(|c| (1.0 - a) * d[j - 1][c] + a * d[j][c]);
+            }
+        }
+        d[degree]
+    };
+    let [face] = after.faces.as_slice() else {
+        panic!("{} faces", after.faces.len());
+    };
+    let (
+        Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        },
+        [Loop::Edges { edges }],
+    ) = (&face.surface, face.loops.as_slice())
+    else {
+        panic!("the plane and its one loop");
+    };
+    let mut wavy = 0;
+    for side in edges {
+        let Curve::Spline { knots, points } = &after.edges[side.edge as usize].curve else {
+            continue;
+        };
+        let Curve2::Spline {
+            knots: trim_knots,
+            points: trim,
+        } = &*side.pcurve
+        else {
+            panic!("a trim that is no spline");
+        };
+        if points.len() < SPANS {
+            continue;
+        }
+        wavy += 1;
+        let trim = flat(trim);
+        for i in 0..=4000 {
+            let u = i as f64 / 4000.0;
+            let [x, y, _] = at(trim_knots, &trim, u);
+            let on_plane = [0, 1, 2].map(|c| origin[c] + x * u_axis[c] + y * v_axis[c]);
+            let off = sub(on_plane, at(knots, points, u));
+            assert!(dot(off, off).sqrt() <= 1e-5, "{off:?} at {u}");
+        }
+    }
+    assert_eq!(wavy, 1);
 }
 
 #[test]

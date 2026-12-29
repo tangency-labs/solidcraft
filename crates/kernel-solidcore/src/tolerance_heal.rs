@@ -896,13 +896,15 @@ fn stopped() -> bool {
 /// A heal's error `e` (`what` names the heal) as the application's: stopped work, cancelled or
 /// out of fuel ([`crate::body::ops_stopped`]) or met while the token is stopped, is
 /// [`HealFailure::Stopped`]; a panic the session caught stays the kernel's internal error, as
-/// SMLib's do; the rest is a heal that could not run. Out of fuel is a stop as a cancel is
+/// SMLib's do, and so does a defect the kernel names itself (#39522 review); the rest is a heal that
+/// could not run. Out of fuel is a stop as a cancel is
 /// (#35649 review): read as a heal that could not run, the shell's cusp heal left the shell's
 /// refusal standing, and the shell then tried thinner walls instead of stopping.
 /// Pinned by `a_heal_out_of_fuel_is_stopped_as_a_cancelled_one`.
 fn heal_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
     match e {
         solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("{what}: {m}")),
+        e if e.is_own_defect() => KernelError::Internal(format!("{what}: {e}")),
         e if crate::body::ops_stopped(&e) || stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
     }
@@ -998,6 +1000,19 @@ mod tests {
         assert!(matches!(failed, KernelError::Heal(HealFailure::CouldNotRun(_))), "{failed:?}");
         let panicked = heal_failure("curve cusp heal", solidcore_ops::Error::Internal("x".into()));
         assert!(matches!(panicked, KernelError::Internal(_)), "{panicked:?}");
+    }
+
+    /// #39522 review: an invariant of the kernel that did not hold in the heal, its own fault, goes out
+    /// as one, so that a shell stops there; it was a heal that could not run, passed over for the
+    /// shell's next way. The same statement about the input still is.
+    #[test]
+    fn a_defect_of_the_cusp_heal_is_no_heal_that_could_not_run() {
+        let failed = |defect| {
+            let class = solidcore_ops::ErrorKind::PortInvariant;
+            heal_failure("curve cusp heal", solidcore_ops::Error::Invariant { class, defect, operation: "heal", reason: "a trim lost its edge" })
+        };
+        assert!(matches!(failed(true), KernelError::Internal(why) if why.contains("a trim lost its edge")));
+        assert!(matches!(failed(false), KernelError::Heal(HealFailure::CouldNotRun(_))));
     }
 
     /// Only a heal run ahead, under its caller's `unneeded`, starts a thread for its check and

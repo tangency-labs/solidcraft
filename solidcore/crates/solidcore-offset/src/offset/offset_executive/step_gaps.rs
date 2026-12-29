@@ -125,7 +125,7 @@ impl LoopGaps {
         [own, raised]: [f64; 2],
     ) -> bool {
         let covered = |tol, vertex_tolerance| self.covered(to_vertex, tol, vertex_tolerance);
-        gap > before && (gap <= after || (!covered(before, own) && covered(after, raised)))
+        gap > before && !covered(before, own) && (gap <= after || covered(after, raised))
     }
 }
 
@@ -7127,6 +7127,11 @@ mod tests {
         assert!(!hidden(past, 2.04e-4, [0.0, 2.04e-4], 1e-5), "bridged");
         assert!(!hidden(past, 2.04e-4, [1.02e-4; 2], 2e-4), "covered before");
         assert!(!hidden(past, 4.1e-4, [2.05e-4; 2], 1e-5), "past the vertex");
+        // (a gap within the raised tolerance that the vertex covered before was not seen before either,
+        // #35649 review)
+        let ten = LoopGaps::PastTenTolerances;
+        assert!(!hidden(ten, 2e-4, [1e-4; 2], 2e-4), "covered before");
+        assert!(hidden(ten, 2e-4, [1e-4; 2], 1e-5), "seen before");
         let bridged = LoopGaps::BridgedPastTenTolerances;
         assert!(!hidden(bridged, 2.04e-4, [1.02e-4; 2], 1e-5));
     }
@@ -8622,6 +8627,102 @@ mod tests {
             held_section(&k, &[held, leaving, other_held], ends, &off, tol).unwrap(),
             Held::Two
         ));
+    }
+
+    /// #39522 review: a plane that holds both ends of a gap, and two sections of the offset face
+    /// through them. Which one bridges the gap is not known, so the gap is refused there, whether the
+    /// plane is a face's or a cap's: not left to the constructions that follow. The face is
+    /// `z = y^2 - h(x)^2`, `h(x) = d + x (1 - x)`, so the plane `z = 0` cuts it in `y = h` and
+    /// `y = -h`, each `d` from both ends (the tolerance is five times that) and half a millimetre
+    /// apart between them.
+    #[test]
+    fn a_gap_that_two_held_sections_bridge_is_refused() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::object::ObjectRef;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::RegionId;
+
+        let (d, tol) = (0.002, 0.01);
+        let m = d + 0.5;
+        let heights = [d * d, d * m, (d * d + 2.0 * m * m) / 3.0, d * m, d * d];
+        let net: Vec<Vec<CPoint>> = heights
+            .iter()
+            .zip([0.0, 0.25, 0.5, 0.75, 1.0])
+            .map(|(&h, x)| {
+                [(-1.0, 1.0), (0.0, -1.0), (1.0, 1.0)]
+                    .iter()
+                    .map(|&(y, z)| CPoint::new(x, y, z - h, NOW))
+                    .collect()
+            })
+            .collect();
+        let knots = |p: usize| [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+        let nurb = NurbSurface::new(net, 4, 2, knots(4), knots(2)).unwrap();
+        let ext = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let ends = [Point3::ZERO, Point3::new(1.0, 0.0, 0.0)];
+
+        let mut kernel = Kernel::default();
+        let corner = Point3::new(-1.0, -2.0, 0.0);
+        let original = create_box(&mut kernel, corner, 3.0, 4.0, 1.0).unwrap();
+        let level = |f: FaceId, z: f64| {
+            let vertices = face::vertices(&original, f, None).unwrap();
+            let at = |&v: &VertexId| original.vertex(v).unwrap().point.z;
+            vertices.iter().all(|v| (at(v) - z).abs() < 1e-9)
+        };
+        let faces = bp1::faces(&original, None).unwrap();
+        let [plane, f] = [0.0, 1.0].map(|z| *faces.iter().find(|&&f| level(f, z)).unwrap());
+        let v0 = face::vertices(&original, plane, None).unwrap()[0];
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let dummy = ObjectRef {
+            key: ObjectKey(1),
+            type_code: 0,
+        };
+        let key_of = |_: EntityRef| dummy;
+        let curve_ref = |_: EdgeId, _: i64| dummy;
+        let source_lists = |_: bool, _: RegionId| [dummy, dummy];
+        let mut notifications = OffsetNotifications {
+            records: &mut records,
+            attributes: &mut attributes,
+            original_key_of: &key_of,
+            result_key_of: &key_of,
+            original_curve_ref: &curve_ref,
+            result_curve_ref: &curve_ref,
+            boolean_source_lists: &source_lists,
+            result_brep: dummy,
+            merge_identities: None,
+        };
+        for cap in [false, true] {
+            let mut exec =
+                OffsetExecutive::new(OffsetOperation::LocalOperation, -0.2, original.tolerance());
+            if cap {
+                exec.relate_vertex_face(v0, plane);
+            } else {
+                let fu = face::upward_faceuse(&original, plane).unwrap().unwrap();
+                exec.relate_faceuse(fu, plane);
+            }
+            let made = exec.section_bridge(
+                &mut kernel,
+                &original,
+                &original,
+                f,
+                &ext,
+                Some(v0),
+                ends,
+                None,
+                tol,
+                &mut notifications,
+            );
+            let refused = made.expect_err("no section is taken, and none is passed over");
+            let is_gap = matches!(
+                refused.failure().map(|f| &f.reason),
+                Some(crate::error::Reason::Offset(
+                    OffsetFailure::LoopGapUncertified { .. }
+                ))
+            );
+            assert!(is_gap && refused.cause().is_none(), "cap {cap}: {refused}");
+        }
     }
 
     /// Review r4674266691: only the typed empty result passes a plane over; any other
