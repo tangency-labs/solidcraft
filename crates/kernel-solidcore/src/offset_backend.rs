@@ -398,23 +398,39 @@ fn either_offset_edges(name: &str, b: &Body, mut attempt: impl FnMut() -> Result
 
 /// The code of the first try's refusal ([`crate::failure::code_for`]), kept while a second try runs:
 /// a thread keeps one error's code, so the second refusal took it, and the first, which is the one
-/// shown, was left with none (#35649 review).
+/// shown, was left with none (#35649 review). And the kernel's own defect that a later try met after a
+/// refusal: it is the answer where neither builds ([`is_the_answer`]), and was dropped for the refusal.
 #[derive(Default)]
-struct FirstCode(Option<(KernelError, Option<solidcraft_kernel_api::ErrorCode>)>);
+struct FirstCode {
+    first: Option<(KernelError, Option<solidcraft_kernel_api::ErrorCode>)>,
+    defect: Option<(KernelError, Option<solidcraft_kernel_api::ErrorCode>)>,
+}
 
 impl FirstCode {
-    /// `made`, one try, its refusal (`error` of what it failed with) noted where it is the first.
+    /// `made`, one try, its refusal (`error` of what it failed with) noted where it is the first, or the
+    /// first that is no refusal of the wall.
     fn noting<T, E>(&mut self, made: std::result::Result<T, E>, error: impl Fn(&E) -> &KernelError) -> std::result::Result<T, E> {
-        if let (Err(e), None) = (&made, &self.0) {
+        if let Err(e) = &made {
             let e = error(e);
-            self.0 = Some((e.clone(), crate::failure::code_for(e)));
+            let slot = match &self.first {
+                None => Some(&mut self.first),
+                Some((first, _)) if self.defect.is_none() && is_the_answer(e) && !is_the_answer(first) => Some(&mut self.defect),
+                Some(_) => None,
+            };
+            if let Some(slot) = slot {
+                *slot = Some((e.clone(), crate::failure::code_for(e)));
+            }
         }
         made
     }
 
-    /// `error`, the refusal shown, with its own code where it is the one noted.
+    /// `error`, the refusal shown, with its own code where it is the one noted; the defect a later try
+    /// met in its place. Pinned by `a_defect_of_a_later_try_goes_before_the_first_refusal`.
     fn given_back(self, error: KernelError) -> KernelError {
-        match self.0 {
+        if let Some((defect, code)) = self.defect {
+            return crate::failure::remember(defect, code);
+        }
+        match self.first {
             Some((first, code)) if first == error && crate::failure::code_for(&error) != code => crate::failure::remember(error, code),
             _ => error,
         }
@@ -1679,6 +1695,31 @@ mod tests {
         codes.noting(refused(1), |e| e).unwrap_err();
         let shown = codes.given_back(second);
         assert_eq!(code_for(&shown), None, "not the first one's code");
+    }
+
+    /// (#35649 review) A refusal of the wall and then the kernel's own defect in a later try: the defect
+    /// is the answer, with its code. After a defect the first one stays, and a later refusal hides none.
+    #[test]
+    fn a_defect_of_a_later_try_goes_before_the_first_refusal() {
+        use crate::failure::{ErrorCode, code_for, remember};
+        use solidcore_ops::{Error, ErrorKind, OffsetRefusal};
+        let phrase = |defect| Error::OffsetRefused {
+            face: None,
+            why: OffsetRefusal::Phrase { class: ErrorKind::StageFailed, defect, phrase: "a gap's ends".into() },
+        };
+        let refused = |defect, kind| {
+            let code = ErrorCode { call: "offset".into(), kind, operation: "offset".into(), class: "refusal".into() };
+            let error = crate::smlib_error("shell", solidcraft_smlib::Error::Refused(phrase(defect)));
+            Err::<(), KernelError>(remember(error, Some(code)))
+        };
+        for (first, second, shown) in [(false, true, 2), (true, false, 1), (true, true, 1), (false, false, 1)] {
+            let mut codes = FirstCode::default();
+            let error = codes.noting(refused(first, 1), |e| e).unwrap_err();
+            codes.noting(refused(second, 2), |e| e).unwrap_err();
+            let error = codes.given_back(error);
+            assert_eq!(is_the_answer(&error), first || second, "{first} {second}");
+            assert_eq!(code_for(&error).map(|c| c.kind), Some(shown), "{first} {second}");
+        }
     }
 
     /// [`require_volume`] refuses a body that encloses nothing (#38961), here a flat 10 × 10
