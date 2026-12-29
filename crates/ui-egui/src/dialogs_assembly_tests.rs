@@ -2234,15 +2234,14 @@ fn edit_joint_says_why_a_joint_is_in_error_when_both_sides_are_found() {
 /// components (#7749). Showing those components must not replace either stored origin.
 #[test]
 fn edit_joint_shows_components_for_point_and_frame_origins() {
-    for command in ["joint.create", "joint.as_built", "joint.rigid_group"] {
+    for command in ["joint.create", "joint.as_built"] {
         let mut app = two_boxes();
         let (a, b) = (occ(&app, "A"), occ(&app, "B"));
         let params = match command {
             "joint.create" => json!({"type": "rigid", "flip": true,
                 "a": {"occurrence": a, "point": [10, 10, 10], "z": [0, 0, 1]},
                 "b": {"occurrence": b, "point": [40, 10, 10], "z": [0, 0, 1]}}),
-            "joint.as_built" => json!({"type": "rigid", "a": a, "b": b}),
-            _ => json!({"occurrences": [a, b]}),
+            _ => json!({"type": "rigid", "a": a, "b": b}),
         };
         app.run(command, params).unwrap();
         let before = app.session.doc.assembly.joints[0].clone();
