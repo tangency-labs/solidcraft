@@ -2243,6 +2243,42 @@ pub(super) fn curve_plane_crossing(
     Ok(best.map(|(_, p)| p))
 }
 
+/// Every point where `curve` meets the plane through `origin` square to the unit `normal` on its
+/// interval `ivl`; of a stretch in the plane, its two ends.
+///
+/// # Errors
+/// Those of the plane's domain, the intersection and the evaluations.
+pub(super) fn curve_plane_crossings(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: &crate::geom::extent1d::Extent1d,
+    origin: Point3,
+    normal: Vec3,
+    tol: f64,
+) -> Result<Vec<Point3>> {
+    let plane = Surface::from(Plane::from_normal(origin, normal));
+    let domain = plane.natural_uv_domain_with_nurb(k)?;
+    let solutions = plane.global_curve_intersect(
+        k,
+        [
+            CapSectionOperand::Curve(*ivl),
+            CapSectionOperand::Plane(domain),
+        ],
+        &domain,
+        curve,
+        ivl,
+        tol,
+    )?;
+    let mut met = Vec::new();
+    for sol in solutions.as_slice() {
+        met.push(curve.evaluate_point(k, sol.start.param(0)?)?);
+        if sol.solution_type == SolutionType::RangeOfValues {
+            met.push(curve.evaluate_point(k, sol.end.param(0)?)?);
+        }
+    }
+    Ok(met)
+}
+
 /// Whether edge `e` of `sheet` lies along face `f` of `target`: on its surface within `on_tol`
 /// ([`edge_on_surface`]), and not only because it is short.
 ///

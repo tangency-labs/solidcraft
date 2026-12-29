@@ -49,9 +49,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, GapClosing,
-    Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds, PoleReading,
-    PoleReadings, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, DifferencedSpans,
+    Dip, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds,
+    PoleReading, PoleReadings, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -756,6 +756,31 @@ fn settling<T>(
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     (first, Some(false))
+}
+
+/// Whether this thread is in a blend that [`differencing`] runs.
+pub(crate) fn is_differencing() -> bool {
+    CONTACTS.with(|c| c.borrow().says_differenced())
+}
+
+/// Whether this thread is in a blend's second try of that kind: [`differencing`] on other spans than
+/// the first try's, the slivers alone.
+pub(crate) fn is_differenced_otherwise() -> bool {
+    CONTACTS.with(|c| c.borrow().differenced()) != DifferencedSpans::Slivers
+}
+
+/// Runs `f` with this thread's blends taking a spline face's derivatives from the differences of
+/// its control points on the spans `spans` ([`DifferencedSpans`]): its answer, and whether one of
+/// its stations was on a sliver span.
+pub(crate) fn differencing<T>(spans: DifferencedSpans, f: impl FnOnce() -> T) -> (T, bool) {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let readings = own.differencing(spans);
+    let answer = reading_contacts(readings.clone(), f);
+    if readings.met_sliver() {
+        // (a blend this one is part of met it too)
+        own.note_sliver();
+    }
+    (answer, readings.met_sliver())
 }
 
 /// `attempt`, an operation that reads its bodies or puts them back when it is refused, done once
@@ -2391,6 +2416,7 @@ pub fn with_body<T: Answer>(
         return Err(unfinished(call));
     }
     let mut stale = false;
+    let mut elsewhere = false;
     let r = run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
         // (not upstream) a retry that must find the body as its failed attempt left it
@@ -2405,13 +2431,20 @@ pub fn with_body<T: Answer>(
             b.with_rollback(
                 |br| f(k, br),
                 |result| {
-                    committed = kept(result) && !stale;
+                    // (solidcraft#41907) nor is a blend kept that ended on another edge
+                    let keeps = kept(result) && !stale;
+                    elsewhere = keeps && crate::body::refused_for_its_ends(body, edits);
+                    committed = keeps && !elsewhere;
                     committed
                 },
             )
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            if !elsewhere {
+                // (solidcraft#41907) a blend given up has no ends
+                solidcore::blend::fillet_executive::session::forget_ends_elsewhere();
+            }
             // put back as it was: as it was counted
             b.reset_edits(edits);
         } else {
@@ -2420,7 +2453,7 @@ pub fn with_body<T: Answer>(
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
     });
-    if stale {
+    if stale || elsewhere {
         return Err(Error::ChangedMeanwhile);
     }
     r
@@ -2452,6 +2485,7 @@ pub(crate) fn with_body_proof<T: Answer>(
         return Err(unfinished(call));
     }
     let mut stale = false;
+    let mut elsewhere = false;
     let r = run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
         // (not upstream) as [`with_body`]: a retry keeps nothing on a body changed since its attempt
@@ -2467,13 +2501,20 @@ pub(crate) fn with_body_proof<T: Answer>(
             brep.with_rollback(
                 |br| f(k, br, proof, &mut made),
                 |result| {
-                    committed = kept(result) && !stale;
+                    // (solidcraft#41907) nor is a blend kept that ended on another edge
+                    let keeps = kept(result) && !stale;
+                    elsewhere = keeps && crate::body::refused_for_its_ends(body, edits);
+                    committed = keeps && !elsewhere;
                     committed
                 },
             )
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            if !elsewhere {
+                // (solidcraft#41907) a blend given up has no ends
+                solidcore::blend::fillet_executive::session::forget_ends_elsewhere();
+            }
             k.work_counters.set_cylinder_rings(rings_before);
             b.reset_edits(edits);
         } else {
@@ -2483,7 +2524,7 @@ pub(crate) fn with_body_proof<T: Answer>(
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
     });
-    if stale {
+    if stale || elsewhere {
         return Err(Error::ChangedMeanwhile);
     }
     r
