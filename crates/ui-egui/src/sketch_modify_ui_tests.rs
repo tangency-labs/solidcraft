@@ -1634,6 +1634,41 @@ fn rectangular_sections_flip_and_center_independently_and_restore_even_counts_wh
     assert_eq!(commands[0].1["reversed2"], true);
 }
 
+/// #44106: in an inch design a spacing saved without a unit is in mm. The window shows it with the
+/// unit, so OK leaves the copy where it was; `p + 1/8` typed there is in inches.
+#[test]
+fn a_pattern_spacing_saved_without_a_unit_keeps_its_length_through_the_window() {
+    let copy = |h: &crate::scenario::Harness| {
+        let sid = h.app.session.active_sketch.unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let id = format!("{}.center", sk.patterns[0].instances[0].curves[0]);
+        sk.point(sk.resolve_point(&id).unwrap()).unwrap().x
+    };
+    let (mut h, id) = open("sketch.pattern.rectangular");
+    h.app.dialog = None;
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "p", "expression": "1"})).unwrap();
+    let out = h.app.run("sketch.pattern.rectangular", json!({"entities": [id], "count": 2, "spacing": "9 mm"})).unwrap();
+    let pattern = out["pattern"].as_str().unwrap().to_owned();
+    for (text, shown, x) in [("1/4", "(1/4) * 1 mm", 0.25), ("p + 1/8", "p + 1/8 mm", 25.525)] {
+        h.app.session.doc_mut().params.iter_mut().find(|p| p.model && p.name != "p").unwrap().expr = text.into();
+        h.app.run("parameters.change", json!({"name": "p", "expression": "1 in"})).unwrap();
+        assert!(crate::sketch_modify_ui::edit_pattern(&mut h.app, &pattern));
+        let d = h.app.dialog.take().unwrap();
+        assert!(matches!(&d.kind, Kind::SketchModify(Mod::PatternRect { spacing, .. }) if spacing == shown), "{:?}", d.kind);
+        let commands = apply_commands(&h.app, &d).unwrap();
+        h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+        assert!((copy(&h) - x).abs() < 1e-6, "{text}: {}", copy(&h));
+    }
+    assert!(crate::sketch_modify_ui::edit_pattern(&mut h.app, &pattern));
+    rect(&mut h, "2", "p + 1/8", "1", "10 mm");
+    let d = h.app.dialog.take().unwrap();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert!((copy(&h) - 28.575).abs() < 1e-6, "typed in the window: {}", copy(&h));
+}
+
 #[test]
 fn typed_counts_and_spacings_reach_the_command_with_the_second_direction() {
     let (mut h, id) = open("sketch.pattern.rectangular");

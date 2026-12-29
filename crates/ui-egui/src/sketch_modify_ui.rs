@@ -597,6 +597,9 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
     }
     let Some(pattern) = sk.patterns.iter().find(|p| p.id == id) else { return false };
     let input = |key: &str, fallback: String| pattern.expressions.get(key).cloned().unwrap_or(fallback);
+    // A length saved without a unit is in mm: in another design it shows it, so OK keeps its size.
+    let kept = |text: &str| app.session.kept_length_text(text, "mm");
+    let gaps = |list: &[String]| list.iter().map(|gap| kept(gap)).collect::<Vec<_>>().join("; ");
     let spacing_text = |second: bool, key: &str, value: f64| {
         sk.constraints
             .iter()
@@ -605,12 +608,12 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
                     c.param
                         .as_deref()
                         .and_then(|p| app.session.doc.param(p))
-                        .map(|p| p.expr.clone())
+                        .map(|p| app.session.kept_length_text(&p.expr, &p.unit))
                         .unwrap_or_else(|| app.session.doc.design_length(value).1),
                 ),
                 _ => None,
             })
-            .unwrap_or_else(|| input(key, format!("{value} mm")))
+            .unwrap_or_else(|| kept(&input(key, format!("{value} mm"))))
     };
     let kind = match &pattern.kind {
         SketchPatternKind::Circular { count, angle, alignment, reversed, .. } => Mod::PatternCirc {
@@ -623,10 +626,10 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
             Mod::PatternRect {
                 distance: row.distance,
                 distance2: row2.distance,
-                extent: row.extent.clone().unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
-                extent2: row2.extent.clone().unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
-                list: row.spacing_list.join("; "),
-                list2: row2.spacing_list.join("; "),
+                extent: row.extent.as_deref().map(kept).unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
+                extent2: row2.extent.as_deref().map(kept).unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
+                list: gaps(&row.spacing_list),
+                list2: gaps(&row2.spacing_list),
                 copy_at_end: row.copy_at_end,
                 copy_at_end2: row2.copy_at_end,
                 count: input("count", count.to_string()),
