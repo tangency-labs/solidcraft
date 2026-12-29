@@ -1970,7 +1970,7 @@ fn a_drawing_writes_the_unit_after_its_lengths_only_when_asked() {
     for (tolerance, plain) in [(uneven, "80 +0.2/-0.1"), (limits, "80.1/79.9")] {
         let (text, parts) = reads(Some(tolerance.clone()), None, length, "80", " mm");
         assert_eq!(text.replace('−', "-"), format!("{plain} mm"));
-        let (Some(ResolvedTolerance::Stacked { after, .. } | ResolvedTolerance::Limits { after, .. })) = parts else { panic!("{parts:?}") };
+        let Some(ResolvedTolerance::Stacked { after, .. } | ResolvedTolerance::Limits { after, .. }) = parts else { panic!("{parts:?}") };
         assert_eq!(after, " mm", "beside the pair, once");
         assert_eq!(reads(Some(tolerance), None, length, "80", "").0.replace('−', "-"), plain, "without: as before");
     }
