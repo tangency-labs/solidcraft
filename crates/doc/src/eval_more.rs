@@ -2136,10 +2136,17 @@ fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: 
 
 /// Where the model's edge name `name` finds the edge of sheet `sk`'s body nearest `near` (see
 /// [`named_free_edge`]): the edge's middle, where the body's edge of that index passes through
-/// the point the name found, and that point.
+/// the point the name found, and that point. On a sheet whose tabs name their walls (see
+/// [`crate::SurfaceSheet::names_tabs`]), a tab moved into an edge parts it, and a name no longer
+/// one edge's is the nearest of its pieces ([`crate::name_lookup::nearest_edge_piece`]): on a sheet
+/// saved before, one piece kept the whole edge's name.
 fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<(Option<Vec3>, Vec3)> {
     let body = st.body(&sk.body)?;
-    let hit = crate::naming::locate_edge(body, name, near).ok()?;
+    let hit = match crate::naming::locate_edge(body, name, near) {
+        Ok(hit) => hit,
+        Err(_) if sk.names_tabs() => crate::name_lookup::nearest_edge_piece(body, name, near)?,
+        Err(_) => return None,
+    };
     let reach = crate::name_lookup::pick_reach(body);
     let on_it = solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).ok().flatten().is_some_and(|d| d <= reach);
     let mid = on_it.then(|| solidcraft_kernel::edge_middle(&body.body, hit.edge).ok().flatten()).flatten();

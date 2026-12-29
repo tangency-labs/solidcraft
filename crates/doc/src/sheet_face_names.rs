@@ -777,6 +777,11 @@ impl SurfaceSheet {
         self.holes.push(HoleRecord { panel: panel.to_string(), feature, segs, drill_role: None, unnamed_before: false, tab: false });
     }
 
+    /// Whether a tab of the sheet names its walls after its sketch (see [`Self::name_tab`]).
+    pub(crate) fn names_tabs(&self) -> bool {
+        self.holes.iter().any(|h| h.tab)
+    }
+
     /// Keeps what names the walls of the tab the feature `feature` joined to panel `i`: the curves
     /// of its sketch `ss` its profiles `drawn` run along, in the panel's chart (see
     /// [`RimEdge::Tab`]). They are kept under the key of the panel a fold parted `i` from (see

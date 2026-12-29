@@ -1887,6 +1887,30 @@ fn exact_edge_through(b: &ModelBody, near: Vec3) -> Option<usize> {
     (d <= reach && clear_of_ends).then_some(i)
 }
 
+/// The edge nearest `near` of those whose name is `name` but for what tells the pieces of one face
+/// apart (`#[…]`, `#k`, `~k`): the piece of an edge parted since that a pick of the whole edge stands
+/// for. None where no edge has the name, or two are as near.
+pub(crate) fn nearest_edge_piece(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let whole = crate::piece_names::strip_edge_piece(name);
+    let edges = naming::edge_name_index(b);
+    let mut pieces = Vec::new();
+    for (i, _) in edges.names.iter().enumerate().filter(|(_, n)| crate::piece_names::strip_edge_piece(n) == whole) {
+        pieces.push((solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten()?, i));
+    }
+    pieces.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let reach = pick_reach(b);
+    let &(d, edge) = pieces.first()?;
+    if pieces.get(1).is_some_and(|(next, _)| next - d <= reach) {
+        return None;
+    }
+    let on_point = d <= reach;
+    let point = if on_point { near } else { LookupEdges::of(b).middle(edge)? };
+    Some(EdgeHit { edge, point, verified: false, on_point })
+}
+
 /// The edge a stored edge name `wanted` (without its number) meant when no edge's faces answer to
 /// it at all: one of its two faces is still found exactly, the other finds no face although the
 /// feature that named it still made faces of body `b`, and the reference's point `near` lies on an

@@ -697,6 +697,39 @@ fn a_flange_on_a_tab_stays_there_when_another_outline_of_the_sketch_changes() {
     assert_eq!(errors(&s).len(), 1, "the flange whose tab is gone says so, and stands on no other: {:?}", errors(&s));
 }
 
+/// A flange on the end of a wall beside a tab at the wall's corner stays on its side of the tab when the
+/// tab moves in from the corner and parts that end in two.
+#[test]
+fn a_flange_beside_a_tab_stays_on_its_side_when_the_tab_parts_the_edge() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [300, 300]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Base"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[120, 300, 0]], "height": 90}));
+    let wall = json!({"origin": [0, 300, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": wall, "name": "Tab"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, -80], "p1": [40, -107.5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.tab", json!({"sketch": "Tab"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[170, 300, -87.5]], "height": 8}));
+    let far = |s: &mut Session| {
+        let r = run(s, "model.faces", json!({"body": s.model.state().bodies[0].name.clone()}));
+        let faces = r["faces"].as_array().cloned().unwrap_or_default();
+        faces
+            .iter()
+            .filter(|f| f["name"].as_str() == Some("F6:far"))
+            .filter_map(|f| f["centroid"][0].as_f64())
+            .map(|x| x.round() as i64)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!((errors(&s), far(&mut s)), (vec![], vec![170]), "from the tab's side at 40 to the plate's at 300");
+    run(&mut s, "sketch.edit", json!({"sketch": "Tab"}));
+    run(&mut s, "sketch.move", json!({"entities": ["l1", "l2", "l3", "l4"], "translate": [60, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!((errors(&s), far(&mut s)), (vec![], vec![200]), "from the tab's side at 100 to the plate's at 300");
+}
+
 /// What stands on the flange of a tab stays too: its faces are named after the line of the tab it stands
 /// on, not after the first of the lines in one row.
 #[test]
