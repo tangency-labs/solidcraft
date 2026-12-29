@@ -2384,7 +2384,7 @@ fn pdf_pages(bytes: &[u8]) -> Vec<([f64; 4], String)> {
 /// returned text is a snapshot: check what a PDF reader gets from that note (#43555).
 #[test]
 fn callout_measurements_read_again_after_reopen_and_print_in_a_note() {
-    let mut s = crate::session();
+    let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 30}));
     let hole = run(
         &mut s,
