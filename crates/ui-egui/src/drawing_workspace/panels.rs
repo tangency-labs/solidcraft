@@ -1791,27 +1791,25 @@ fn settings_note(ui: &mut egui::Ui, key: &'static str) {
     ui.add(egui::Label::new(egui::RichText::new(tr(key)).size(t.font_small).color(t.form_dim)).wrap());
 }
 
-/// How the drawing's dimensions write a length: a decimal, or fractional inches rounded to a chosen
-/// fraction. The drawing's own setting, not the sheet's: `drawing.set`, one undo step.
+/// How the drawing's dimensions write a length: a decimal, fractional inches, or feet and inches, the
+/// last two rounded to a chosen fraction of an inch. The drawing's own setting, not the sheet's:
+/// `drawing.set`, one undo step.
 fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
     next_sheet_section(ui, "ui.drawing_panel.dimension_numbers");
-    let denominator = match drawing.length_format {
-        LengthFormat::FractionalInch { denominator } => Some(denominator),
-        LengthFormat::Decimal => None,
+    let current = match drawing.length_format {
+        LengthFormat::Decimal => 0,
+        LengthFormat::FractionalInch { .. } => 1,
+        LengthFormat::FeetInches { .. } => 2,
     };
-    let mut fractional = usize::from(denominator.is_some());
-    let changed = ui_kit::row(ui, tr!("ui.drawing_panel.length_format"), |ui| {
-        ui_kit::segmented(
-            ui,
-            &mut fractional,
-            &[tr!("ui.drawing_panel.length_decimal"), tr!("ui.drawing_panel.length_fraction")],
-            ui_kit::Segments { workspace_accent: true, ..Default::default() },
-        )
-    });
-    if changed {
-        change_drawing(app, "length_format", json!(if fractional == 0 { "decimal" } else { "fractional_inch" }));
+    let mut chosen = current;
+    let labels = [tr!("ui.drawing_panel.length_decimal"), tr!("ui.drawing_panel.length_fraction"), tr!("ui.drawing_panel.length_feet_inches")];
+    ui_kit::choice_row(ui, tr!("ui.drawing_panel.length_format"), "drawing:settings:length_format", &mut chosen, &labels);
+    if chosen != current
+        && let Some(next) = ["decimal", "fractional_inch", "feet_inches"].get(chosen)
+    {
+        change_drawing(app, "length_format", json!(next));
     }
-    if let Some(denominator) = denominator {
+    if let Some(denominator) = drawing.length_format.denominator() {
         let labels: Vec<String> = DENOMINATORS.iter().map(|d| format!("1/{d}")).collect();
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
         let current =
@@ -1825,6 +1823,7 @@ fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing
         }
     }
     settings_note(ui, "ui.drawing_settings.length_format_help");
+    settings_note(ui, "ui.drawing_settings.length_feet_inches_help");
     second_unit_fields(app, ui, drawing);
 }
 

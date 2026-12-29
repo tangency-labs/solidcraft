@@ -174,11 +174,12 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub view_letters_reuse: Option<bool>,
-    /// How a dimension writes its length: `decimal`, or `fractional_inch` (where the unit is the inch).
+    /// How a dimension writes its length: `decimal`, `fractional_inch` (where the unit is the inch) or
+    /// `feet_inches` (where it is the inch or the foot).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub length_format: Option<String>,
-    /// For `fractional_inch`: 2, 4, 8, 16, 32 or 64, the fraction a length is rounded to.
+    /// For `fractional_inch` and `feet_inches`: 2, 4, 8, 16, 32 or 64, the fraction a length is rounded to.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,

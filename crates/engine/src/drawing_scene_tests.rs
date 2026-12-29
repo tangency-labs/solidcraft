@@ -1687,7 +1687,7 @@ fn a_dimension_writes_its_length_in_a_format_of_its_own() {
         (json!({"length_format": "decimal", "fraction_denominator": 8}), "goes with"),
         (json!({"fraction_denominator": 8}), "needs length_format fractional_inch"),
         (json!({"length_format": null, "fraction_denominator": 8}), "goes with"),
-        (json!({"length_format": "thirds"}), "decimal or fractional_inch"),
+        (json!({"length_format": "thirds"}), "decimal, fractional_inch or feet_inches"),
     ] {
         let e = s.execute("drawing.dimension.edit", &json!({"dimension": ids::encode(own), "set": set.clone()})).unwrap_err().to_string();
         assert!(e.contains(why), "{set}: {e}");
@@ -1739,6 +1739,51 @@ fn a_fractions_tolerance_is_checked_from_the_fraction_it_shows() {
     // The drawing's own fractions are checked the same way.
     run(&mut s, "drawing.set", json!({"fraction_denominator": 2}));
     assert!(read(&mut s, sixteenths).1, "at halves the drawing's dimension reads 4");
+}
+
+/// Feet and inches (#35953) in a drawing in inches or in feet, for the whole drawing or one dimension,
+/// saved with it. The part is 10 ft 3 in long. Deviations are decimals of the drawing's unit: in
+/// inches they go beside feet and inches, in feet, where they would be taken for inches, the length
+/// they belong to stays a decimal of a foot.
+#[test]
+fn dimensions_read_in_feet_and_inches() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 123.0 * 25.4, "width": 400, "height": 200}));
+    run(&mut s, "drawing.create", json!({"name": "Beam", "units": "in"}));
+    let view =
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:20", "position_mm": [200, 150]}))["view"].clone();
+    let add = |s: &mut Session, offset: f64, extra: Value| {
+        let mut p = json!({"view": view, "kind": {"length": {"edge": [1562.1, 0, 200]}}, "offset_mm": offset});
+        if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(extra.clone());
+        }
+        run(s, "drawing.dimension.add", p)["dimension"].clone()
+    };
+    let text = |s: &mut Session, id: &Value| run(s, "drawing.dimension.inspect", json!({"dimension": id}))["text"].clone();
+    let follows = add(&mut s, 10.0, json!({}));
+    let own = add(&mut s, 20.0, json!({"length_format": "feet_inches", "fraction_denominator": 8}));
+    let toleranced = add(&mut s, 30.0, json!({"length_format": "feet_inches", "tolerance": {"plus": 0.03, "minus": 0.03}}));
+    assert_eq!(text(&mut s, &follows), json!("123.00"), "decimal unless told");
+    assert_eq!(text(&mut s, &own), json!("10' 3\""));
+    assert_eq!(text(&mut s, &toleranced), json!("10' 3\" ±0.03"));
+
+    run(&mut s, "drawing.set", json!({"length_format": "feet_inches"}));
+    assert_eq!(text(&mut s, &follows), json!("10' 3\""));
+    run(&mut s, "drawing.set", json!({"fraction_denominator": 32}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["length_format"], json!({"feet_inches": {"denominator": 32}}));
+    run(&mut s, "drawing.set", json!({"length_format": "fractional_inch"}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["length_format"], json!({"fractional_inch": {"denominator": 32}}), "the fraction is kept");
+    assert_eq!(text(&mut s, &follows), json!("123"));
+
+    run(&mut s, "drawing.set", json!({"length_format": "feet_inches", "units": "ft"}));
+    assert_eq!(text(&mut s, &follows), json!("10' 3\""), "in feet as well");
+    assert_eq!(text(&mut s, &toleranced), json!("10.25 ±0.0025"), "deviations in feet go with feet");
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "feet-inches.sc");
+    assert_eq!((text(&mut opened, &follows), text(&mut opened, &own)), (json!("10' 3\""), json!("10' 3\"")));
+
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    assert_eq!(text(&mut s, &follows), json!("3124.20"), "another unit stays a decimal");
 }
 
 /// A drawing's second unit is part of what its dimensions are drawn in (#22084): setting one draws

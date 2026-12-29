@@ -870,6 +870,34 @@ fn fractional_inches_apply_to_inch_lengths_only() {
     );
 }
 
+/// Feet and inches (#35953) change a length where the unit is the inch or the foot. Every other
+/// unit and an angle read as they do in decimals.
+#[test]
+fn feet_and_inches_apply_to_inch_and_foot_lengths_only() {
+    use crate::drawing::length_format::LengthFormat::FeetInches;
+    let sixteenths = FeetInches { denominator: 16 };
+    let ten_feet_three = 123.0 * 25.4;
+    for units in ["in", "inch", "ft"] {
+        let label = |kind, value| reading_label_in(kind, value, units, 2, sixteenths);
+        assert_eq!(label(LabelKind::Length, ten_feet_three), "10' 3\"", "{units}");
+        assert_eq!(label(LabelKind::Length, -ten_feet_three), "-10' 3\"", "{units}");
+        assert_eq!(label(LabelKind::Length, -0.1), "0\"", "{units}: never minus nothing");
+        assert_eq!(label(LabelKind::Diameter, 457.2), "⌀1' 6\"", "{units}");
+        assert_eq!(label(LabelKind::Radius, 12.7), "R1/2\"", "{units}");
+    }
+    for (kind, value, units) in [
+        (LabelKind::Length, ten_feet_three, "mm"),
+        (LabelKind::Length, ten_feet_three, "m"),
+        (LabelKind::Length, ten_feet_three, "yd"),
+        (LabelKind::Angle, 0.5, "ft"),
+        (LabelKind::Length, f64::NAN, "ft"),
+    ] {
+        assert_eq!(reading_label_in(kind, value, units, 2, sixteenths), reading_label(kind, value, units, 2), "{kind:?} {units}");
+    }
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} is not {b}");
+    near(length_shown_mm(ten_feet_three + 0.3, "ft", 2, sixteenths, &NumberFormat::default()), ten_feet_three);
+}
+
 /// A sphere's size reads S⌀ or SR, the diameter sign as a diameter's (ISO 129-1).
 #[test]
 fn a_spheres_label_is_sr_or_s_diameter() {

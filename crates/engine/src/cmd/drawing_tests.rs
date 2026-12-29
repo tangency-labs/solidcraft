@@ -886,7 +886,7 @@ fn a_drawing_chooses_decimal_or_fractional_inches() {
         (json!({"fraction_denominator": 128}), "1/2, 1/4"),
         (json!({"length_format": "fractional_inch", "fraction_denominator": 0}), "1/2, 1/4"),
         (json!({"length_format": "decimal", "fraction_denominator": 8}), "goes with"),
-        (json!({"length_format": "thirds"}), "decimal or fractional_inch"),
+        (json!({"length_format": "thirds"}), "decimal, fractional_inch or feet_inches"),
     ] {
         let e = refused(&mut s, "drawing.set", p.clone());
         assert!(e.contains(why), "{p}: {e}");

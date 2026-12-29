@@ -835,13 +835,14 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_height: Option<f64>,
-    /// How it writes its length, `decimal` (with its own `decimals`) or `fractional_inch` (where the
-    /// drawing's unit is the inch); the drawing's when not given.
+    /// How it writes its length, `decimal` (with its own `decimals`), `fractional_inch` (where the
+    /// drawing's unit is the inch) or `feet_inches` (where it is the inch or the foot); the drawing's
+    /// when not given.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub length_format: Option<String>,
-    /// For `fractional_inch`: 2, 4, 8, 16, 32 or 64, the fraction its length is rounded to (16 when
-    /// not given, or the drawing's when the drawing is fractional too).
+    /// For `fractional_inch` and `feet_inches`: 2, 4, 8, 16, 32 or 64, the fraction of an inch its
+    /// length is rounded to (16 when not given, or the drawing's when the drawing has one).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
@@ -983,12 +984,12 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_height: Option<Option<f64>>,
-    /// How it writes its length, `decimal` or `fractional_inch`, or `null` to write it as the
-    /// drawing does again.
+    /// How it writes its length, `decimal`, `fractional_inch` or `feet_inches`, or `null` to
+    /// write it as the drawing does again.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub length_format: Option<Option<String>>,
-    /// For `fractional_inch`: 2, 4, 8, 16, 32 or 64. Given alone, it changes the fraction of a
-    /// dimension that is written as fractional inches.
+    /// For `fractional_inch` and `feet_inches`: 2, 4, 8, 16, 32 or 64. Given alone, it changes the
+    /// fraction of a dimension that is written with one.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,

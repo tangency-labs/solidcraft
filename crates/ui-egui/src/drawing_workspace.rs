@@ -3851,6 +3851,36 @@ mod tests {
         assert_eq!(inspected["place"], serde_json::json!({"at":[310.0,180.0]}));
     }
 
+    /// The sheet settings' length format list (#35953): feet and inches, then what they round to,
+    /// each one undo step; a decimal drawing offers no fraction.
+    #[test]
+    fn the_length_format_list_sets_feet_and_inches() {
+        let mut h = Harness::new();
+        h.call("ui.resize", serde_json::json!({"width":1600,"height":1400}));
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", serde_json::json!({"units":"in"})).unwrap();
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(4);
+        let format = |h: &mut Harness| h.app.run("drawing.inspect", serde_json::json!({})).unwrap()["length_format"].clone();
+        let steps = h.app.session.undo.len();
+        for (list, choice, reads) in [
+            ("Length format", "Feet and inches", serde_json::json!({"feet_inches":{"denominator":16}})),
+            ("Round to", "1/8", serde_json::json!({"feet_inches":{"denominator":8}})),
+            ("Length format", "Fractional inches", serde_json::json!({"fractional_inch":{"denominator":8}})),
+            ("Length format", "Decimal", serde_json::json!("decimal")),
+        ] {
+            h.step(&serde_json::json!({"click":{"handle":format!("dialog:{list}")}})).unwrap();
+            h.frames(3);
+            h.step(&serde_json::json!({"click":{"handle":format!("dialog:{list}:{choice}")}})).unwrap();
+            h.frames(3);
+            assert_eq!(format(&mut h), reads, "{:?}", h.app.status);
+        }
+        assert_eq!(h.app.session.undo.len(), steps + 4);
+        assert!(h.step(&serde_json::json!({"click":{"handle":"dialog:Round to"}})).is_err(), "nothing to round in decimals");
+    }
+
     /// The sheet settings' "Title block reads the design": a new drawing's sheet reads it, unticking
     /// stops the sheet documenting the design, ticking it again starts; a linked design greys it out.
     #[test]
