@@ -274,14 +274,14 @@ fn collision_menu(app: &SolveApp, target: serde_json::Value) -> Item {
 
 /// The angles Select Linked ▸ offers as a limit, in degrees. The first takes what runs on
 /// smoothly; a script can give any other.
-const LINKED_ANGLES: [u8; 8] = [2, 10, 20, 30, 45, 60, 75, 90];
+const LINKED_ANGLES: [u8; 7] = [2, 10, 20, 30, 45, 60, 90];
 
 /// Select Linked ▸ everything connected, or only up to an angle (#18099).
 fn linked_menu(app: &SolveApp) -> Item {
     let mut menu = cmd(app, "select.linked", "Select Linked");
     let row = |label: String, params: serde_json::Value| {
         let mut item = cmd(app, "select.linked", "Select Linked").with(params);
-        item.label = label.into();
+        item.label = label;
         item.shortcut.clear();
         item
     };
@@ -1784,8 +1784,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         if one_flat {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
-        v.push(cmd(app, "select.boundary", "Select Boundary"));
         v.push(linked_menu(app));
+        v.push(cmd(app, "select.boundary", "Select Boundary"));
         v.push(cmd(app, "inspect.measure", "Measure"));
         // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
@@ -1804,9 +1804,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": touched_bodies(app) })));
         v.push(Item::sep());
         v.push(act("ui.tangentChain", "Select Tangent Chain", "chain"));
+        v.push(linked_menu(app));
         v.push(cmd(app, "select.edge_loop", "Select Edge Loop"));
         v.push(cmd(app, "select.parallel_edges", "Select Parallel Edges"));
-        v.push(linked_menu(app));
         v.push(cmd(app, "inspect.measure", "Measure"));
     } else if has(|s| matches!(s, Sel::Body { .. })) {
         let mut items = body_items(app, &sel_bodies(app), false);

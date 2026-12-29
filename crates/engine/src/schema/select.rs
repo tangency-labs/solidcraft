@@ -1,6 +1,6 @@
 //! Contracts and result types for the selection commands in `cmd/edit.rs`: `select.set`,
 //! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges` and
-//! `select.parallel_edges`, and for `select.linked` in `cmd/select_linked.rs`.
+//! `select.parallel_edges`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -398,10 +398,11 @@ pub struct BoundaryParams {
     pub add: Option<bool>,
 }
 
-/// Select everything connected to the selected faces and edges (`select.linked`): faces over the
-/// edges they share, edges over the corners they meet at, each within its own body. With
-/// `angle_deg` it stops where faces or edges turn by more than that. What was selected stays
-/// selected. Refused with no face or edge of a solid or surface body selected. Not an undo step.
+/// Select everything connected to the selected faces and edges (`select.linked`, in
+/// `cmd/select_linked.rs`): faces over the edges they share, edges over the corners they meet at,
+/// each within its own body. With `angle_deg` it stops where faces or edges turn by more than
+/// that. What was selected stays selected. Refused with no face or edge of a solid or surface
+/// body selected. Not an undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
