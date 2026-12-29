@@ -516,9 +516,16 @@ impl SolveApp {
     fn land_whole(&mut self, id: &str, params: &Value, whole: Whole) -> Result<Value, String> {
         let revision = self.session.revision;
         let selected_before = self.session.selection.clone();
+        let all_bodies = self.session.selection_all_bodies;
         let r = whole
             .and_then(|prepared| self.session.accept_commands(prepared).map_err(|e| e.to_string()))
             .and_then(|replies| replies.into_iter().next_back().map(|(_, reply)| reply).ok_or_else(|| NO_RESULT.to_string()));
+        if crate::drawing_workspace::selection_is_drawings(self) {
+            // The command selected in the model, and the picks here are those of a sheet that has the
+            // focus by now. Pinned by `a_paste_that_ends_leaves_the_picks_of_a_focused_sheet`.
+            self.session.selection.clone_from(&selected_before);
+            self.session.selection_all_bodies = all_bodies;
+        }
         self.after_command(id, params, revision, selected_before, r)
     }
 

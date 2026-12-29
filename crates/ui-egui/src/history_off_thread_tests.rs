@@ -4290,6 +4290,19 @@ fn a_paste_cancelled_midway_says_what_its_copy_left_behind() {
     assert!(said.0.starts_with("Pasted a new copy of Left:1. ") && said.0.contains("Seat") && !said.1, "{said:?}");
 }
 
+/// A paste of two is cancelled with one copy in, and nothing left behind: that copy is named as well
+/// (#42177 review).
+#[test]
+fn a_paste_cancelled_midway_names_the_copies_that_are_in() {
+    let mut h = two_copied_parts();
+    h.app.status = None;
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.cancel_computing();
+    h.frames(2);
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1".into(), false)));
+}
+
 /// The first of two copies is taken out again while the second computes: the second is selected. With
 /// one that is gone in the list, nothing was (#42177 review).
 #[test]

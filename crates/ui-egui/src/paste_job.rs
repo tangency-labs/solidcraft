@@ -4,9 +4,9 @@
 //! which the window did not answer.
 //!
 //! The paste runs whole on a copy of the design, as Break Link does ([`crate::deferred`]), with a
-//! row in the operations panel that counts what is done and has a Cancel. Cancel, or a paste that
-//! fails, leaves the design as it was. Several components pasted at once are a paste each, in
-//! order, and an undo step each, as before. Each copies the component as it is when that copy is
+//! row in the operations panel that counts what is done and has a Cancel. Cancel, or a copy that
+//! fails, leaves nothing half pasted. Several components pasted at once are a copy each, in
+//! order, and an undo step each, as before: those that are in by then stay, and are named. Each copies the component as it is when that copy is
 //! made: what is edited in a sketch opened between two of them is in the later ones.
 
 use std::sync::Arc;
@@ -155,16 +155,15 @@ pub(crate) fn forget_dropped(app: &mut SolveApp) {
     }
 }
 
-/// Forget the pastes whose computation was dropped (Cancel). What such a paste put in before stays;
-/// where that left something behind (a joint to a part not copied), what is in and what was left, for
-/// the caller to say. Pinned by `a_paste_cancelled_midway_says_what_its_copy_left_behind`.
+/// Forget the pastes whose computation was dropped (Cancel). What such a paste put in before stays:
+/// what is in, and what it left behind (a joint to a part not copied), for the caller to say. Pinned by `a_paste_cancelled_midway_says_what_its_copy_left_behind`.
 pub(crate) fn dropped(app: &mut SolveApp) -> Option<String> {
     let mut left = Vec::new();
     for mut paste in std::mem::take(&mut app.pastes) {
         paste.waiting.retain(|serial| app.heavy_waiting(*serial));
         if !paste.waiting.is_empty() {
             app.pastes.push(paste);
-        } else if !paste.notices.is_empty() {
+        } else if !paste.made.is_empty() {
             left.push(crate::i18n::tr_diagnostic(&paste.said()));
         }
     }
@@ -230,7 +229,9 @@ impl Paste {
             group["items"] = json!(bodies);
             if let Err(why) = app.run("browser.move", group) {
                 // The group went while the paste computed: the bodies are in, outside it.
-                return (format!("{}, but not into the group: {}", self.done(), crate::friendly_error("browser.move", &why)), true);
+                let done = crate::i18n::tr_diagnostic(&self.done());
+                let why = crate::friendly_error("browser.move", &why);
+                return (tr!("clipboard.not_into_group", done = &done, why = &why), true);
             }
         }
         (self.said(), false)
