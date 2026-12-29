@@ -121,7 +121,7 @@ macro_rules! graphics_preferences {
             viewport_status_details: bool = true, PAGE_GRAPHICS;
             viewport_status_summary: bool = true, PAGE_GRAPHICS;
             /// Linux: the window system the app opens with at its next start (#3083): `auto` (XWayland
-            /// whenever there is an X display, native Wayland on niri and Hyprland), `wayland` or `x11`.
+            /// whenever there is an X display, native Wayland on niri, Hyprland and Sway), `wayland` or `x11`.
             window_system: String = "auto".into(), PAGE_GRAPHICS;
         }
     };

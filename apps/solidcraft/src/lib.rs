@@ -3268,9 +3268,11 @@ fn window_system_override(preference: Option<&str>) -> Option<&'static str> {
 /// Whether to run through XWayland rather than native Wayland. winit has no file drag-and-drop
 /// on Wayland (only on X11), so dropping files from the file manager showed a "no" cursor: use
 /// XWayland when it's there. Except on compositors where XWayland is a worse default: niri
-/// (xwayland-satellite breaks maximize/restore) and Hyprland (fractional scale with
-/// `force_zero_scaling` plus `GDK_SCALE` makes the UI ~2.5× oversized, #10480). Those stay on
-/// native Wayland and give up file drops. `SOLIDCRAFT_WAYLAND=1` keeps native Wayland,
+/// (xwayland-satellite breaks maximize/restore), Hyprland (fractional scale with
+/// `force_zero_scaling` plus `GDK_SCALE` makes the UI ~2.5× oversized, #10480) and Sway (it
+/// doesn't tell X11 apps a scale, so winit guesses one from the monitor's size in millimetres,
+/// and a 4K monitor at 100 % gets a UI of about 150 %, #35965). Those stay on native Wayland
+/// and give up file drops. `SOLIDCRAFT_WAYLAND=1` keeps native Wayland,
 /// `SOLIDCRAFT_WAYLAND=0` forces XWayland.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn prefer_x11(display: bool, wayland_display: bool, desktop: Option<&str>, wayland_override: Option<&str>) -> bool {
@@ -3288,7 +3290,7 @@ fn native_wayland_desktop(desktop: Option<&str>) -> bool {
     desktop.is_some_and(|d| {
         d.split(':').any(|name| {
             let name = name.trim();
-            name.eq_ignore_ascii_case("niri") || name.eq_ignore_ascii_case("Hyprland")
+            ["niri", "Hyprland", "sway"].iter().any(|native| name.eq_ignore_ascii_case(native))
         })
     })
 }
@@ -3339,24 +3341,30 @@ mod backend_tests {
     use super::prefer_x11;
 
     #[test]
-    fn xwayland_by_default_native_wayland_on_niri_hyprland_and_the_override_wins() {
+    fn xwayland_by_default_native_wayland_on_niri_hyprland_sway_and_the_override_wins() {
         // XWayland whenever there's an X display, for file drag-and-drop.
         assert!(prefer_x11(true, true, Some("GNOME"), None));
         assert!(prefer_x11(true, false, None, None));
         assert!(!prefer_x11(false, true, Some("KDE"), None));
-        // niri / Hyprland (alone or in a desktop list) under Wayland stays native.
+        // niri / Hyprland / Sway (alone or in a desktop list) under Wayland stays native.
         assert!(!prefer_x11(true, true, Some("niri"), None));
         assert!(!prefer_x11(true, true, Some("niri:GNOME"), None));
         assert!(!prefer_x11(true, true, Some("Hyprland"), None));
         assert!(!prefer_x11(true, true, Some("hyprland"), None));
+        assert!(!prefer_x11(true, true, Some("sway"), None));
+        assert!(!prefer_x11(true, true, Some("sway:wlroots"), None));
+        // Only the whole name counts.
+        assert!(prefer_x11(true, true, Some("swaylike"), None));
         // Without a Wayland socket (nested X session) still uses X11.
         assert!(prefer_x11(true, false, Some("niri"), None));
         assert!(prefer_x11(true, false, Some("Hyprland"), None));
+        assert!(prefer_x11(true, false, Some("sway"), None));
         // SOLIDCRAFT_WAYLAND: anything but 0 keeps Wayland, 0 forces XWayland (when present).
         assert!(!prefer_x11(true, true, Some("GNOME"), Some("1")));
         assert!(!prefer_x11(true, true, Some("GNOME"), Some("")));
         assert!(prefer_x11(true, true, Some("niri"), Some("0")));
         assert!(prefer_x11(true, true, Some("Hyprland"), Some("0")));
+        assert!(prefer_x11(true, true, Some("sway"), Some("0")));
         assert!(!prefer_x11(false, true, Some("niri"), Some("0")));
     }
 

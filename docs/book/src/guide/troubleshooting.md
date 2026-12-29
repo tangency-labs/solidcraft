@@ -195,16 +195,18 @@ D300/D500/D700 (Mac Pro 2013). On another GPU that does this, start SolidCraft w
 ## The interface looks blurry on Linux with display scaling
 
 On Linux, SolidCraft runs through XWayland whenever an X display is available, because file
-drag and drop from a file manager only works there (niri and Hyprland stay on native Wayland
-when Automatic is selected). A compositor that doesn't let X11 apps scale themselves draws an
+drag and drop from a file manager only works there (niri, Hyprland and Sway stay on native
+Wayland when Automatic is selected). A compositor that doesn't let X11 apps scale themselves draws an
 XWayland window at 100 % and stretches it to the monitor's scale, so text and icons look soft.
 That happens with fractional scaling (125 %, 140 %), and on GNOME 47 (RHEL and Rocky Linux 10)
 at any scale, 200 % included. The diagnostics in a bug report show it as about 1 physical pixel
 per point at a scale of 200 %. On Hyprland with `force_zero_scaling` and `GDK_SCALE` set, an
-XWayland UI can instead look ~2.5× oversized relative to the desktop (#10480).
+XWayland UI can instead look ~2.5× oversized relative to the desktop (#10480). Sway tells X11
+apps no scale at all, so a 4K monitor at 100 % can show an XWayland UI at about 150 % (#35965).
 
 Run SolidCraft on native Wayland instead: Preferences › Graphics › **Window system** ›
-Wayland, which applies at the next start (Automatic already picks Wayland on niri and Hyprland).
+Wayland, which applies at the next start (Automatic already picks Wayland on niri,
+Hyprland and Sway).
 Versions without that setting (0.21.0 and earlier) take `SOLIDCRAFT_WAYLAND=1` in the
 environment:
 

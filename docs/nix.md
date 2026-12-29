@@ -91,11 +91,12 @@ If that window cannot show the settings dialog, edit only the `msaa` field to `1
 
 On Linux the app runs through XWayland whenever an X display is available, because
 winit only supports dragging files from a file manager into the window on X11. On
-niri and Hyprland (detected from `XDG_CURRENT_DESKTOP` with a Wayland socket present)
+niri, Hyprland and Sway (detected from `XDG_CURRENT_DESKTOP` with a Wayland socket present)
 it stays on native Wayland instead: niri's XWayland (xwayland-satellite) misbehaves
-for window management such as maximize/restore, and Hyprland's common
+for window management such as maximize/restore, Hyprland's common
 `force_zero_scaling` plus `GDK_SCALE` makes an XWayland UI ~2.5× oversized under
-fractional scale (#10480). The trade-off: **on native Wayland, dropping files onto the
+fractional scale (#10480), and Sway tells X11 apps no scale at all, so a 4K monitor at
+100 % can show an XWayland UI at about 150 % (#35965). The trade-off: **on native Wayland, dropping files onto the
 window does not work**; use File > Open or pass the file on the command line.
 This applies to every build, not only the Nix package.
 
