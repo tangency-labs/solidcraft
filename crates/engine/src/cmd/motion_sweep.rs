@@ -38,7 +38,7 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
      stopped_by: {a, b, at: [x,y,z] (where they touch, world), a_part, b_part: {component, path: [occurrence names], path_ids} \
      (where each touching body sits)} | \"loop\" | \"limit\" | \"budget\" (stopped_at: the last value checked clear) | null, \
      samples: [{value, min_gap_mm?, pair?, parts?}], min_gap? (report_gaps: {part: {mm, at_value, to}}, the nearest each part came to another), unit, gap_method \
-     (\"brep\": solid gaps; \"mesh\": at least one pair used contact triangles), gap_tolerance_mm (largest gap error allowance), \
+     (\"brep\": measured on the solids), gap_tolerance_mm (largest gap error allowance), \
      pairs (checked), touching_at_start: [[a, b]] (pairs already touching at `from`, such as parts joined face to face or a door \
      on its frame: these stop it only once they pass into each other deeper than they start), touching_parts (where their \
      bodies sit), turning_in_place: [[a, b]] (pairs of touching_at_start with bodies that only turned about their own axis of \
@@ -308,7 +308,7 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         stopped_by,
         samples: r.samples,
         refine_mm: refine,
-        gap_method: r.gap_accuracy.method(),
+        gap_method: "brep",
         gap_tolerance_mm: r.gap_accuracy.error,
         pairs: r.pairs,
         touching_at_start: r.touching,
@@ -436,7 +436,7 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
         name,
         values,
         refine_mm: refine,
-        gap_method: accuracy.method().into(),
+        gap_method: "brep".into(),
         gap_tolerance_mm: accuracy.error,
         pairs: first.as_ref().map_or(0, |f| f.pairs),
         touching_at_start: first.as_ref().map(|f| f.touching.clone()).unwrap_or_default(),
@@ -454,7 +454,7 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Drive the value `sw` names from `sw.from` toward `sw.to` on a copy of `s`, checking the pairs
 /// of `geometry` at each sample, and bisect the first contact. The pairs in `given_up` are measured
-/// on their triangles from the start.
+/// to their wider tolerance from the start.
 fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp, cmd: &str) -> Result<Swept> {
     let Sweep { id, index, from, to, step, refine, report_gaps, budget, deadline, free } = sw;
     let (dofs, angle) =

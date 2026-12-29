@@ -1011,7 +1011,7 @@ fn curved_clearance_sweep_finds_both_piston_limits_open() {
 }
 
 /// An O-ring (a torus of radii 10 and 2 mm) in a bore of radius 12.4 mm, sliding along it: 0.4 mm
-/// apart at every value. The solid search runs out of work on this pair.
+/// apart at every value, all round the ring: the last digit of the gap would take the search too long.
 fn ring_in_a_bore() -> Session {
     let mut s = Session::default();
     let axis = [0.0, 0.0, 1.0];
@@ -1024,9 +1024,9 @@ fn ring_in_a_bore() -> Session {
     s
 }
 
-/// A pair the solid search gave up on is measured on its triangles for the rest of the sweep. It
-/// was searched again at every position, which made the sweep several times as long for the same
-/// gaps.
+/// A pair whose gap the search settled for is measured to that tolerance for the rest of the sweep.
+/// It went for the last digit again at every position, which made the sweep several times as long for
+/// the same gaps.
 #[test]
 fn a_sweep_gives_up_the_solid_search_of_a_pair_once() {
     use crate::cmd::motion::contact_sweep::counts;
@@ -1034,24 +1034,27 @@ fn a_sweep_gives_up_the_solid_search_of_a_pair_once() {
     counts::take_solid_run_outs();
     let r = run(&mut s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 5, "step": 1, "report_gaps": true}));
     assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
-    assert!(r["stopped_by"].is_null() && r["gap_method"] == "mesh", "{r}");
+    assert!(r["stopped_by"].is_null() && r["gap_method"] == "brep", "{r}");
     let samples = r["samples"].as_array().unwrap();
     assert_eq!(samples.len(), 6, "{r}");
     let error = num(&r["gap_tolerance_mm"]);
     assert!((0.0..0.2).contains(&error), "{r}");
     for sample in samples {
-        assert!((num(&sample["min_gap_mm"]) - 0.4).abs() <= error, "{sample}: gap 0.4, reported error {error}");
+        // (between the two bodies' triangles it was up to 0.049 mm more)
+        let off = (num(&sample["min_gap_mm"]) - 0.4).abs();
+        assert!(off <= error && off < 1e-3, "{sample}: gap 0.4, reported error {error}");
     }
 }
 
-/// The way down of a limit search does not search a pair again that the way up gave up on.
+/// A limit search asks only whether the parts touch, so it never goes for the last digit of a gap. It
+/// did once each way, which took longer than the rest of the search.
 #[test]
-fn find_limits_gives_up_the_solid_search_of_a_pair_once() {
+fn find_limits_does_not_go_for_the_last_digit_of_a_gap() {
     use crate::cmd::motion::contact_sweep::counts;
     let mut s = ring_in_a_bore();
     counts::take_solid_run_outs();
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
-    assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
+    assert_eq!(counts::take_solid_run_outs(), 0, "{r}");
     let v = &r["values"][0];
     assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
 }

@@ -1264,22 +1264,40 @@ fn centre_left_out(centre: Vec3, left_out: f64, inner: &Body, outer: &Body) -> b
     to_outer < to_inner * (1.0 - 1e-6) && ball <= 2.0 * left_out
 }
 
+/// A solid whose gaps to others are measured at many placements ([`solid_gap_at`]). What the kernel
+/// makes ready of it for that stays with it.
+pub struct GapSolid {
+    body: Body,
+    ready: solidcore_ops::contact::GapReady,
+}
+
+impl GapSolid {
+    pub fn new(body: &Body) -> Self {
+        Self { body: body.clone(), ready: Default::default() }
+    }
+}
+
 /// Find the gap between two placed solids to an absolute precision in millimetres.
 /// The returned points are in world coordinates. A gap within the precision of zero
 /// can be reported as zero, including when the two solids overlap.
+/// `settle` is a wider tolerance and the steps after which the search settles for it: the
+/// gap's stated error is then up to that.
 pub fn solid_gap_at(
-    (a, frame_a): (&Body, &[[f64; 4]; 4]),
-    (b, frame_b): (&Body, &[[f64; 4]; 4]),
+    (solid_a, frame_a): (&GapSolid, &[[f64; 4]; 4]),
+    (solid_b, frame_b): (&GapSolid, &[[f64; 4]; 4]),
     precision: f64,
     cutoff: f64,
+    (wide, steps): (f64, usize),
     remaining: &mut usize,
 ) -> Result<BodyGap> {
     guard("solid_gap_at", || {
+        let (a, b) = (&solid_a.body, &solid_b.body);
         if a.is_mesh() || b.is_mesh() {
             return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
         }
         let placement = solidcore_ops::contact::GapPlacement::new(frame_a, frame_b, precision, cutoff)
-            .map_err(|_| KernelError::Invalid("a gap needs valid placements, positive precision and a non-negative cutoff".into()))?;
+            .map_err(|_| KernelError::Invalid("a gap needs valid placements, positive precision and a non-negative cutoff".into()))?
+            .settling_for(wide, steps);
         if cutoff.is_finite()
             && placement
                 .boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance()))
@@ -1290,13 +1308,10 @@ pub fn solid_gap_at(
         if *remaining == 0 || !placement.can_measure() {
             return Ok(BodyGap::WorkLimit);
         }
-        let [local_a, local_b] = placement.frames();
-        let a = crate::transform_matrix(a, local_a)?;
-        let b = crate::transform_matrix(b, local_b)?;
-        let (Some(a), Some(b)) = (exact_body(&a)?, exact_body(&b)?) else {
+        let (Some(a), Some(b)) = (exact_body(a)?, exact_body(b)?) else {
             return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
         };
-        match a.0.solid_gap(&b.0, &placement, remaining) {
+        match a.0.placed_gap(&solid_a.ready, (&b.0, &solid_b.ready), &placement, remaining) {
             Ok(Some(gap)) => {
                 let (distance, error, witness) = gap.into_parts();
                 Ok(BodyGap::Within { distance, error, at: witness.map(Vec3::from) })
