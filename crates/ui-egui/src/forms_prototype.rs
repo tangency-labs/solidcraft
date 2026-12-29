@@ -142,6 +142,8 @@ pub struct State {
     context: context::State,
     /// The section cut the view shows, taken once a frame ([`view_pre`]): picks stay on its kept side.
     section: Vec<solidcraft_engine::SectionPlane>,
+    /// The last frame a dialog was open over the Form in ([`dialog_had_keys`]).
+    dialog_frame: Option<u64>,
     curves: curves::State,
     diagnostics: diagnostics::State,
     extrusion: extrusion::State,
@@ -732,6 +734,7 @@ fn repair_entry_error(app: &mut SolveApp, feature: u64, error: String) {
 /// Form mode's work for the frame before the main view draws: the jobs and previews the Form
 /// runs, and Finish or Check pressed in the header. `false` when no Form is open.
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    note_dialog(app, ctx);
     if std::mem::take(&mut app.forms_prototype.finish_requested) && app.session.forms_prototype.is_some() && !finish_waits(app) {
         finish::start(app, ctx);
     }
@@ -765,6 +768,17 @@ pub(crate) fn open(app: &SolveApp) -> bool {
 fn takes_input(app: &SolveApp) -> bool {
     open(app) && app.dialog.is_none()
 }
+/// Notes that this frame's keys are the open dialog's.
+fn note_dialog(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.dialog.is_some() {
+        app.forms_prototype.dialog_frame = Some(ctx.cumulative_frame_nr());
+    }
+}
+/// Whether a dialog had this frame's keys, though it may be closed by now: the Escape that closed it
+/// is read again after it, and once more where egui lays the frame out twice.
+fn dialog_had_keys(app: &SolveApp, ctx: &egui::Context) -> bool {
+    app.forms_prototype.dialog_frame == Some(ctx.cumulative_frame_nr())
+}
 /// What Form mode found before the main view reads the pointer: the transform gizmo takes its
 /// drag first, as it did in the Form's own view.
 pub(crate) struct ViewPre {
@@ -795,7 +809,7 @@ pub(crate) fn view_pre(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) 
     }
     let busy = busy(app);
     face_press::before_input(app, ui);
-    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !dialog_had_keys(app, ui.ctx());
     let drag_id = transform_drag_id(app, ui);
     cage::follow_choice(app, ui.ctx(), drag_id);
     if escape {
@@ -1103,7 +1117,8 @@ pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
     if app.session.forms_prototype.is_none() {
         return false;
     }
-    if mods.is_none() && takes_input(app) && tools::active(app) && !busy(app) && tools::key(app, ctx, key) {
+    note_dialog(app, ctx);
+    if mods.is_none() && !dialog_had_keys(app, ctx) && tools::active(app) && !busy(app) && tools::key(app, ctx, key) {
         return true;
     }
     if (tools::active(app) || tool_panel::active(app) || transform_job::active(app))
