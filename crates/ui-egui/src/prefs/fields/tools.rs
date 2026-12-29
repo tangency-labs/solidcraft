@@ -80,6 +80,10 @@ macro_rules! tools_preferences {
             placement_handles: bool = false, PAGE_TOOLS => check_tr("ui.placement_handles");
             /// Reuse a command's safe values and options after it succeeds, until the app closes. Off by default: each dialog opens with its usual defaults.
             remember_dialog_values: bool = false, PAGE_TOOLS => check_id_help("prefs.remember_dialog_values", "prefs.remember_dialog_values.help");
+            /// Section Analysis turns each plane picked for a new cut so the cut face is in sight (#30096).
+            /// Off (the default): the cut keeps the side against the plane's normal, as before. Switched in
+            /// the tool's Options section, never in Preferences; remembered between uses.
+            section_faces_view: bool = false, PAGE_TOOLS;
             /// Snap points (#5912): wherever a point is picked (Move, Align and Measure so far, #5881),
             /// hovering an edge, face or sketch curve shows its centre, middle and end points to snap to. On by default; off, a pick takes only
             /// what is under the pointer, as before.

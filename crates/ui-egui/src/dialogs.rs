@@ -8938,6 +8938,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::sketch_text::sync_path(&mut d);
     auto::sync(app, &mut d);
+    // The viewport painted the cut before this: paint it again once it is turned.
+    if section::face_view(app, &mut d) {
+        ctx.request_repaint();
+    }
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     if let Kind::TextMove(k) = &d.kind
         && !crate::sketch_text_move::valid(app, k)
@@ -10866,15 +10870,19 @@ pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u
     Ok(())
 }
 
+/// Which side of the plane through `origin` the viewer is on: positive on its `normal`'s side.
+/// In perspective the eye's position counts, in orthographic only its direction.
+fn eye_side(app: &SolveApp, origin: Vec3, normal: Vec3) -> f64 {
+    let (from, to) = if app.cam.fov > 0.0 { (origin, app.cam.eye()) } else { (Vec3::ZERO, app.cam.basis().2) };
+    solidcraft_kernel::affine::distance_along(from.into(), normal.into(), to.into())
+}
+
 /// A new sketch on origin or construction plane `name` faces the viewer: when the camera is
 /// behind the plane's normal, the in-plane axis to turn the plane about (`"x"` or `"y"`), chosen
 /// so the sketch's y axis stays as upright on screen as it can (x then runs to the right).
 fn flip_toward_viewer(app: &SolveApp, name: &str) -> Option<&'static str> {
     let plane = plane_by_name(&app.session, name)?;
-    let n = plane.normal();
-    // Where the eye is: in perspective its position, in orthographic only its direction counts.
-    let side = if app.cam.fov > 0.0 { (app.cam.eye() - plane.origin).dot(n) } else { app.cam.basis().2.dot(n) };
-    if side >= -1e-9 {
+    if eye_side(app, plane.origin, plane.normal()) >= -1e-9 {
         return None;
     }
     let up = app.cam.up_dir();
@@ -20921,6 +20929,79 @@ mod section_plane_tests {
         let commands = dialog_commands(&h.app, d).unwrap();
         let (_, p) = commands.first().unwrap();
         assert_eq!(p["plane"], json!("XY"), "the design's own plane goes to the command by name: {p}");
+    }
+
+    /// Face the View (#30096) hides the side of a new cut that is towards the viewer, once for each
+    /// plane picked. Off, the default, every plane keeps the side against its normal.
+    #[test]
+    fn a_new_cut_faces_the_view_only_when_asked() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+        let pick = |h: &mut Harness, plane: &str| {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items.clear();
+            d.pick(&h.app.session, Sel::Plane { name: plane.into(), feature: None });
+            h.frames(2);
+        };
+        let flipped = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+            Kind::Section { flip, .. } => *flip,
+            _ => panic!("not a section"),
+        };
+        let mut turned = 0;
+        for fov in [0.0, 0.6] {
+            for view in ["front", "back", "left", "right", "top", "bottom", "iso"] {
+                h.call("ui.view", json!({"view": view}));
+                h.app.cam = h.app.settled_cam();
+                h.app.cam.fov = fov;
+                for plane in ["XY", "XZ", "YZ"] {
+                    for on in [false, true] {
+                        h.app.preferences.section_faces_view = on;
+                        h.step(&json!({"start": "inspect.section"})).unwrap();
+                        pick(&mut h, plane);
+                        let toward = h.app.cam.basis().2.dot(cad_values::Plane::named(plane).unwrap().normal());
+                        // Seen edge-on there is no side to choose.
+                        let want = on && toward < -0.1;
+                        if toward.abs() > 0.1 || !on {
+                            assert_eq!(flipped(&h), want, "{plane} from {view}, fov {fov}, on={on}");
+                        }
+                        turned += usize::from(want);
+                        let d = h.app.dialog.as_ref().unwrap();
+                        assert_eq!(dialog_commands(&h.app, d).unwrap()[0].1["flip"], json!(flipped(&h)), "the command cuts the same side");
+                        crate::dialogs::cancel(&mut h.app);
+                    }
+                }
+            }
+        }
+        assert!(turned >= 6, "{turned} cuts were turned");
+
+        // The side chosen by hand stays while the view turns, and the next plane is turned again.
+        h.call("ui.view", json!({"view": "bottom"}));
+        h.app.cam = h.app.settled_cam();
+        h.step(&json!({"start": "inspect.section"})).unwrap();
+        pick(&mut h, "XY");
+        assert!(flipped(&h), "seen from below, the lower side is cut away");
+        if let Kind::Section { flip, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *flip = false;
+        }
+        h.frames(2);
+        assert!(!flipped(&h), "Keep has the last word");
+        h.call("ui.view", json!({"view": "back"}));
+        h.app.cam = h.app.settled_cam();
+        h.frames(2);
+        assert!(!flipped(&h), "a turn of the view leaves the cut");
+        let toward = h.app.cam.basis().2.dot(cad_values::Plane::named("XZ").unwrap().normal());
+        h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Plane { name: "XZ".into(), feature: None });
+        h.frames(2);
+        assert_eq!(flipped(&h), toward < 0.0, "another plane is turned to the view");
+        cancel(&mut h.app);
+
+        // A cut that is there keeps its side when it is edited, also one hiding the far side.
+        h.call("ui.view", json!({"view": "bottom"}));
+        h.app.cam = h.app.settled_cam();
+        h.app.run("inspect.section", json!({"plane": "XY", "at": 5})).unwrap();
+        edit_section(&mut h.app);
+        h.frames(2);
+        assert!(!flipped(&h), "an existing cut is not turned");
     }
 
     /// The Browser lets a component's origin plane be picked while its Origin folder is hidden,

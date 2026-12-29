@@ -28,6 +28,8 @@ pub struct Placement {
     /// Text stays as typed until a point or handle moves the centre.
     xy: Option<[String; 2]>,
     replace: Option<usize>,
+    /// The normal of the plane already turned to the view ([`face_view`]): each is turned once.
+    faced: Option<Vec3>,
     /// Point labels live only as long as their picks in this inspection.
     point_types: Vec<(Sel, &'static str)>,
 }
@@ -303,6 +305,38 @@ pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
     if following && !sels(d, 0).is_empty() {
         follow::follow(s, d);
     }
+}
+
+/// With Face the View on, a new cut keeps the side away from the viewer, so its cut face is in
+/// sight (#30096). Each plane picked is turned once: Keep, the angles and a turn of the view
+/// afterwards leave the side as it is. Seen edge-on, the plane keeps its own side. Whether the
+/// kept side changed.
+pub(super) fn face_view(app: &SolveApp, d: &mut Dialog) -> bool {
+    let on = app.preferences.section_faces_view;
+    let Kind::Section { add, edit, offset, placement, .. } = &d.kind else { return false };
+    let faced = placement.faced;
+    if !on || !*add || edit.is_some() {
+        if faced.is_some()
+            && let Kind::Section { placement, .. } = &mut d.kind
+        {
+            placement.faced = None;
+        }
+        return false;
+    }
+    let s = &app.session;
+    let Ok(picked) = base(s, d, false).map(|plane| plane.normal()) else { return false };
+    if faced.is_some_and(|normal| super::same_cut((Vec3::ZERO, normal), (Vec3::ZERO, picked))) {
+        return false;
+    }
+    let (Ok((cut, _)), Ok(depth)) = (section_cut(s, d), crate::length_input::eval(&s.doc, offset, ValueKind::Length)) else { return false };
+    let side = super::eye_side(app, cut.offset(-depth).origin, cut.normal());
+    let Kind::Section { flip, slice, placement, .. } = &mut d.kind else { return false };
+    placement.faced = Some(picked);
+    let turned = side.abs() > 1e-9 && !*slice && *flip != (side < 0.0);
+    if turned {
+        *flip = !*flip;
+    }
+    turned
 }
 
 pub(super) fn set_pivot(d: &mut Dialog, p: Vec3) {
