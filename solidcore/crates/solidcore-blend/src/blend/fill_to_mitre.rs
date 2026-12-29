@@ -35,6 +35,7 @@ use crate::blend::straight_wedge::{flat_wedge, StraightWedge, CORNER};
 use crate::blend::wall_carried_down::{Prism, Stroke};
 use crate::eval::vec::VecExt;
 use crate::math::det;
+use crate::query::api_queries::face_get_boundary_loops;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
@@ -63,6 +64,44 @@ pub struct FillToMitre {
     /// The same of the wall that runs on down to that flat, where the two flats meet past the
     /// round's contact with it.
     pub wall: Option<[Vec3; 2]>,
+    /// The two walls of the corner, each as a point and its outward unit normal.
+    pub walls: [[Vec3; 2]; 2],
+    /// The rims of the openings in those walls and the two flats, each edge as points along it.
+    pub rims: Vec<Vec<Point3>>,
+}
+
+/// How many points stand for an edge of a rim, its ends with them.
+const RIM_POINTS: u8 = 25;
+
+/// The rims of the openings in the corner's walls and flats, `e` the edge between the walls: the
+/// loops that hold no edge of the corner. An opening that breaks out over a face's own outline is
+/// not among them.
+fn rims(k: &Kernel, b: &Brep, e: EdgeId, feet: [Foot; 2]) -> Result<Vec<Vec<Point3>>> {
+    let own = [e].into_iter().chain(feet.map(|foot| foot.edge));
+    let own: Vec<EdgeId> = own.collect();
+    let mut found = Vec::new();
+    for f in feet.into_iter().flat_map(|foot| [foot.wall, foot.flat]) {
+        let loops = face_get_boundary_loops(b, f)?;
+        let mut edges = loops.edges.into_iter();
+        for count in loops.edge_counts {
+            let rim: Vec<EdgeId> = edges.by_ref().take(count).collect();
+            if rim.iter().any(|x| own.contains(x)) {
+                continue;
+            }
+            for x in rim {
+                let Some(curve) = edge::curve(b, x)? else {
+                    continue;
+                };
+                let over = edge::interval(b, x)?;
+                let points = (0..RIM_POINTS).map(|i| {
+                    let part = f64::from(i) / f64::from(RIM_POINTS - 1);
+                    curve.evaluate_point(k, over.evaluate(part))
+                });
+                found.push(points.collect::<Result<Vec<_>>>()?);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// One wall of the corner where the edge ends: the wall, the flat its foot runs onto, and the
@@ -262,7 +301,7 @@ pub fn plan(
                 continue;
             };
             let before = found.len();
-            pieces(k, b, &w, v, feet, radius, tol, &mut found)?;
+            pieces(k, b, &w, v, feet, e, radius, tol, &mut found)?;
             for fill in found.iter_mut().skip(before) {
                 fill.edge = i;
             }
@@ -285,6 +324,7 @@ fn pieces(
     w: &StraightWedge,
     v: VertexId,
     feet: [Foot; 2],
+    e: EdgeId,
     radius: f64,
     tol: f64,
     found: &mut Vec<FillToMitre>,
@@ -363,7 +403,10 @@ fn pieces(
     };
     for (own, other) in [(w1, w0), (w0, w1)] {
         if let Some(p) = piece(section, own, other, tol) {
-            found.push(p);
+            found.push(FillToMitre {
+                rims: rims(k, b, e, feet)?,
+                ..p
+            });
         }
     }
     Ok(())
@@ -540,7 +583,71 @@ fn piece(section: Section, own: Wall, other: Wall, tol: f64) -> Option<FillToMit
         inside,
         end: [over.at, over.normal],
         wall,
+        walls: [own, other].map(|w| [at, w.normal]),
+        rims: Vec::new(),
     })
+}
+
+/// Whether a volume `missing` of a piece's `whole` one is no more than what the boolean and the
+/// measuring leave.
+#[must_use]
+pub fn is_leftover(missing: f64, whole: f64) -> bool {
+    missing <= whole * 1e-5
+}
+
+/// Points that show, where one of them lies in the material of the body as it was before the round,
+/// that the round lacks `missing`, a part of `fill`'s piece, and not only what an opening leaves
+/// out of it: each lies just behind a wall of the corner, under a corner or an edge's middle of
+/// `missing`, and away from the openings' rims.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and evaluations.
+pub fn behind_walls(k: &Kernel, missing: &Brep, fill: &FillToMitre) -> Result<Vec<Point3>> {
+    let mut points = Vec::new();
+    for &e in missing.edge_list() {
+        for v in [
+            edge::start_vertex(missing, e)?,
+            edge::end_vertex(missing, e)?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            points.push(vertex::point(missing, v)?);
+        }
+        if let Some(curve) = edge::curve(missing, e)? {
+            points.push(curve.evaluate_point(k, edge::interval(missing, e)?.evaluate(0.5))?);
+        }
+    }
+    let size = points
+        .iter()
+        .fold(0.0_f64, |m, &p| m.max((p - fill.inside).length()));
+    let (tol, step) = ((size * 1e-6).max(1e-9), size * 1e-3);
+    let mut behind = Vec::new();
+    for p in points {
+        let clear = fill
+            .rims
+            .iter()
+            .flat_map(|rim| rim.iter().zip(rim.iter().skip(1)))
+            .all(|(&a, &b)| to_segment(p, a, b) > 10.0 * step);
+        for [at, normal] in fill.walls {
+            if clear && (p - at).dot(normal).abs() <= tol {
+                behind.push(p - normal * step);
+            }
+        }
+    }
+    Ok(behind)
+}
+
+/// How far `p` is from the segment from `a` to `b`.
+fn to_segment(p: Point3, a: Point3, b: Point3) -> f64 {
+    let along = b - a;
+    let long = along.dot(along);
+    let part = if long > 0.0 {
+        ((p - a).dot(along) / long).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - a - along * part).length()
 }
 
 /// The faces of `piece`, `fill`'s piece as a body, by their place: those of its round, and those

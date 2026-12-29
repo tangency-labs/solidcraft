@@ -4695,25 +4695,55 @@ fn a_hopper_s_sloping_edge_and_its_outlet_s_are_rounded_in_one_call_as_in_two() 
     }
 }
 
-/// The issue's 1 and 0.8 with a small square duct through the wall `x = 0`, opening between the
-/// two chamfers' planes where the lower one runs on under the round: running it on would close
-/// the duct's mouth, so the round ends on the first chamfer alone, as it did.
-#[test]
-fn an_inside_corner_s_round_leaves_a_duct_between_its_foot_chamfers_open() {
+/// The L with the issue's chamfers 1 and 0.8, the wall `x = 0` with a duct `wide` in `y` and
+/// `high` in `z` through it; `slotted`, a slot high up in the other wall too.
+fn ell_with_a_duct(wide: [f64; 2], high: [f64; 2], slotted: bool) -> Body {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::BooleanOp;
-    all_fixes();
     let b = ell_with_chamfered_feet([1.0; 2], [0.8; 2]);
-    let duct = make_box([-11.0, 1.5, 1.3], [12.0, 0.4, 0.4]).unwrap();
+    let size = [12.0, wide[1] - wide[0], high[1] - high[0]];
+    let duct = make_box([-11.0, wide[0], high[0]], size).unwrap();
     let b = boolean(b, duct, BooleanOp::Subtract).unwrap().unwrap();
+    if !slotted {
+        return b;
+    }
+    let slot = make_box([3.5, -11.0, 5.0], [3.0, 12.0, 2.0]).unwrap();
+    boolean(b, slot, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// A duct through the wall `x = 0` whose mouth lies between the two chamfers' planes, where the
+/// lower one runs on under the round: on that wall the round's foot falls from `z = 1 + y` to
+/// `z = 0.8`. The round's end can't be run on over the mouth, and on the first chamfer alone the
+/// whole piece between the planes is left out, 0.98 mm^3 at a radius of 3, of which the duct's own
+/// room is a small part: the round is refused, and the part stays as it was. So it is with a
+/// slot in the other wall, clear of the round.
+#[test]
+fn an_inside_corner_s_round_is_refused_where_a_duct_opens_between_its_foot_chamfers() {
+    all_fixes();
+    for slotted in [false, true] {
+        let b = ell_with_a_duct([1.5, 1.9], [1.3, 1.7], slotted);
+        let before = b.to_record().unwrap().0;
+        let e = [edge_at(&b, [0.0, 0.0, 6.5])];
+        let refused = blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled).unwrap_err();
+        assert!(
+            refused.to_string().contains("then cut the opening"),
+            "slotted {slotted}: {refused}"
+        );
+        assert_eq!(b.to_record().unwrap().0, before);
+    }
+}
+
+/// A duct past the round's contact with its wall: the round ends on both, and is
+/// what it is without the duct.
+#[test]
+fn an_inside_corner_s_round_ends_on_both_chamfers_beside_a_duct_past_its_contact() {
+    all_fixes();
+    let b = ell_with_a_duct([3.5, 3.9], [1.3, 1.7], false);
     let before = b.volume(1e-12).unwrap();
     let e = [edge_at(&b, [0.0, 0.0, 6.5])];
     blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled).unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    // the first chamfer's plane under the whole round: `11 (1 - pi / 4) r^2` less the integral of
-    // `y` over the section, `(5 / 6 - pi / 4) r^3`
-    let quarter = std::f64::consts::FRAC_PI_4;
-    let want = 11.0 * 9.0 * (1.0 - quarter) - 27.0 * (5.0 / 6.0 - quarter);
+    let want = round_down_to_both(12.0, 3.0, [1.0; 2], [0.8; 2]);
     let added = b.volume(1e-12).unwrap() - before;
     assert!((added - want).abs() < 1e-6, "{added} vs {want}");
 }

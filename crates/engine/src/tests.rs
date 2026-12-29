@@ -3497,6 +3497,7 @@ mod ring_lost_saved;
 mod ring_sliver_saved;
 mod robustness;
 mod rods_and_caps_by_a_hair;
+mod round_beside_a_duct_refused_saved;
 mod round_beside_seam_saved;
 mod round_both_pieces_saved;
 mod round_end_at_square_crease_saved;

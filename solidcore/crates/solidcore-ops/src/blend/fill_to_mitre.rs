@@ -69,14 +69,18 @@ impl Planned {
             filled
         } else if self.fills.iter().any(|(_, must)| *must) {
             let must = self.fills.iter().filter(|(_, must)| *must);
-            join(&self.body, &blended, must.map(|(fill, _)| fill), options)?.ok_or(
-                Error::Unsupported(
+            let Some(filled) = join(&self.body, &blended, must.map(|(fill, _)| fill), options)?
+            else {
+                self.check_openings(body, options)?;
+                return Err(Error::Unsupported(
                     "a round of an inside corner ends on two faces, and its end cannot be run on to both",
-                ),
-            )?
+                ));
+            };
+            filled
         } else {
             blended
         };
+        self.check_openings(body, options)?;
         self.install(body)?;
         Ok(made)
     }
@@ -105,6 +109,88 @@ impl Planned {
             filled => filled,
         }
     }
+
+    /// Refuses the rounds made on [`Self::body`] where an opening of a face at the corner kept them
+    /// from ending on both flats, and they are short for certain: the opening's rim comes into the
+    /// piece, part of the piece is missing, and that part lies against a wall of `original`, the
+    /// body before the rounds, that is there. Where only the opening's own room is missing, the
+    /// round is whole; what cannot be shown refuses nothing.
+    ///
+    /// # Errors
+    /// A stop, and the refusal; `original` is unchanged.
+    fn check_openings(&self, original: &Body, options: BlendOptions) -> Result<()> {
+        for (fill, _) in self.fills.iter().filter(|(fill, _)| !fill.rims.is_empty()) {
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run("ops.blend.short_at_opening", || {
+                short_at_opening(original, &self.body, fill, options)
+            }) {
+                Ok(true) => return Err(Error::Unsupported(OPENING)),
+                Ok(false) => {}
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e);
+                }
+                Err(_) => crate::session::failure_back(failed),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Why [`Planned::check_openings`] refuses, and the way round it.
+const OPENING: &str =
+    "an opening in a wall lies where the fillet runs down onto the faces at its end; \
+    make the fillet first, then cut the opening";
+
+/// Whether `rounded` lacks a part of `fill`'s piece that is not only the room of an opening of
+/// `original`, the body before the round.
+fn short_at_opening(
+    original: &Body,
+    rounded: &Body,
+    fill: &FillToMitre,
+    options: BlendOptions,
+) -> Result<bool> {
+    let (section, between) = (prism(&fill.section)?, prism(&fill.between)?);
+    let Some(piece) = boolean_with(section, between, BooleanOp::Intersect, options.contract)?
+    else {
+        return Ok(false);
+    };
+    let rims: Vec<[f64; 3]> = fill
+        .rims
+        .iter()
+        .flatten()
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    if !any_at(&piece, &rims, |at| at != PointClass::Outside)? {
+        return Ok(false);
+    }
+    let whole = piece.volume(1e-6)?;
+    let Some(missing) = boolean_with(
+        piece,
+        rounded.copy()?,
+        BooleanOp::Subtract,
+        options.contract,
+    )?
+    else {
+        return Ok(false);
+    };
+    if kernel::is_leftover(missing.volume(1e-6)?, whole) {
+        return Ok(false);
+    }
+    let behind = read_body(CALL, &missing, |k, b| {
+        Ok(Ok::<_, Error>(kernel::behind_walls(k, b, fill)?))
+    })??;
+    let behind: Vec<[f64; 3]> = behind.iter().map(|p| [p.x, p.y, p.z]).collect();
+    any_at(&original.copy()?, &behind, |at| at == PointClass::Inside)
+}
+
+/// Whether `is` holds for where one of `points` lies in `body`.
+fn any_at(body: &Body, points: &[[f64; 3]], is: impl Fn(PointClass) -> bool) -> Result<bool> {
+    for at in body.classify_points(points)? {
+        if is(at?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The native edges at `edges` of `all`, if every one is there.
