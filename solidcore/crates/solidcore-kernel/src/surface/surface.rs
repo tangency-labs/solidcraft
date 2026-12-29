@@ -12,6 +12,7 @@ pub mod assert_valid;
 pub mod certified_line;
 pub mod exact_pieces;
 pub mod fold_certificate;
+mod lift_residual;
 pub mod p1;
 pub mod p10;
 pub mod p11;

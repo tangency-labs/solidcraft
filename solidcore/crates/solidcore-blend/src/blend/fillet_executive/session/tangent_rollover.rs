@@ -47,17 +47,19 @@ use crate::blend::edge_support::{
     LINE_SAMPLES,
 };
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
-use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId, FilletVertexType};
+use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomType, FilletSolverId, FilletVertexType};
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
     FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
+use crate::curve::curve::p9::CurveSolveOptions;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::ANG_TOL_RAD;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
@@ -195,6 +197,93 @@ pub(super) struct Inputs {
 }
 
 impl FilletSession<'_> {
+    /// Note the widths of completed chamfers after either pretrace or partial rollover.
+    /// The original edge's wedge does not change when a rail moves onto another support,
+    /// so measuring only that wedge misses the loss of setback (#41948).
+    ///
+    /// This is advisory: an unavailable distance must not refuse a solid that built.
+    /// Failed blend attempts discard their notes through `noting_narrow_rims`.
+    ///
+    /// # Errors
+    /// A cancellation of the distance query.
+    pub(super) fn note_rolled_chamfer_widths(&self, k: &Kernel) -> Result<()> {
+        for object in &self.executive.solvers {
+            let FilletObject::Solver(id) = *object else {
+                continue;
+            };
+            match self.note_rolled_chamfer_width(k, id) {
+                Err(error) if error.is_cancelled() => return Err(error),
+                Ok(()) | Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn note_rolled_chamfer_width(&self, k: &Kernel, id: FilletSolverId) -> Result<()> {
+        let base = self.objects.solver(id)?.base();
+        let Some(chamfer) = base.chamfer else {
+            return Ok(());
+        };
+        // Conics share the size preparation. A curved-section conversion stores equivalent
+        // planar sizes, not the asked setbacks, so those cannot be compared here either.
+        if base.chamfer_on_curves || base.fsg != Some(FilletSurfaceGenerator::Linear) {
+            return Ok(());
+        }
+        let Some(edgeuse) = base.edgeuse(0)? else {
+            return Ok(());
+        };
+        let Some(original) = eu1::edge(self.objects.target, edgeuse)? else {
+            return Ok(());
+        };
+        let Some(edge_curve) = edge::evaluation_curve(self.objects.target, original)? else {
+            return Ok(());
+        };
+        let edge_interval = edge::interval(self.objects.target, original)?;
+        for id in base.fillet_geoms() {
+            let geom = self.objects.pseudo.geom(id)?;
+            if geom.fillet_geom_type() != FilletGeomType::TangentRollover
+                && base.rolled_faces.iter().all(Option::is_none)
+            {
+                continue;
+            }
+            // Check both rails: replacing one support also moves the foot on the other.
+            // The preparation puts the definition's setbacks in this same rail order.
+            for (side, asked) in chamfer.setbacks().into_iter().enumerate() {
+                let others = if side == 0 {
+                    &geom.other_rails1
+                } else {
+                    &geom.other_rails2
+                };
+                for rail in geom.rail(side).into_iter().chain(others.iter().copied()) {
+                    let Some(curve) = edge::evaluation_curve(self.objects.pseudo.brep(), rail)?
+                    else {
+                        continue;
+                    };
+                    // Measure the topological rail, not any extension of its backing curve.
+                    // This also applies to the extra rails split off during recovery.
+                    let rail_interval = edge::interval(self.objects.pseudo.brep(), rail)?;
+                    let solutions = curve.global_curve_solve::<NoObject>(
+                        k,
+                        &rail_interval,
+                        &edge_curve,
+                        &edge_interval,
+                        SolverOperation::Minimize,
+                        base.approx_tol_3d,
+                        &CurveSolveOptions::default(),
+                        SolutionRequested::Single,
+                    )?;
+                    if let Some(solution) = solutions.get(0) {
+                        let width = solution.start.solution_value;
+                        if width.is_finite() && width >= 0.0 && width + base.approx_tol_3d < asked {
+                            super::note_narrow_rim_chamfer(width, asked);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A constant round of circular section, a curvature round or a chamfer (their sections on the
     /// same two offsets, #3465), whose ball's contact lies past a smooth far edge
     /// of a face beside it, all along its edge, rolls on the face beyond: that side's solver
@@ -1959,13 +2048,26 @@ fn sides_wholly_off(
             });
         }
     }
+    // where the round's own edge turns within the tangency, a piece of a split edge has smooth
+    // edges that lead to its own other face: the edge's other pieces, and those of a face beyond.
+    // Its two contacts lie on either side of that crease, so neither rolls onto the other's face
+    let own_smooth = inputs.seam_split
+        && tangency_of(k, target, inputs.edge, inputs.tangency, tangency)?
+            .is_some_and(|(tangent, _)| tangent);
+    let others = own_smooth.then_some([inputs.faces[1], inputs.faces[0]]);
+    if let Some(others) = others {
+        for (found, other) in candidates.iter_mut().zip(others) {
+            found.retain(|r| r.onto_edge || r.face != other);
+        }
+    }
+    let others = others.map_or([None; 2], |both| both.map(Some));
     // a face beyond a smooth far edge that is itself a sliver: the face across its own smooth
     // edges, after the faces next to the round's own. An edge split where its ball's contact
     // crosses a tangent seam ([`crate::blend::contact_crossings`]) has a piece whose contact
     // lies past both (a cone a sliver wide, then one piece of a loft held as two, the contact
     // on the other). Only such a piece (`inputs.seam_split`)
     if !onto_edge_only && inputs.seam_split {
-        for (found, &face) in candidates.iter_mut().zip(&inputs.faces) {
+        for ((found, &face), other) in candidates.iter_mut().zip(&inputs.faces).zip(others) {
             let first_hop: Vec<Rollover> = found.iter().copied().filter(|r| !r.onto_edge).collect();
             for hop in first_hop {
                 for e in face_p4::edges(target, hop.face, None, false, None)? {
@@ -1990,7 +2092,10 @@ fn sides_wholly_off(
                     else {
                         continue;
                     };
-                    if beyond == face || found.iter().any(|r| r.face == beyond) {
+                    if beyond == face
+                        || Some(beyond) == other
+                        || found.iter().any(|r| r.face == beyond)
+                    {
                         continue;
                     }
                     found.push(Rollover {
@@ -3504,7 +3609,7 @@ fn rail_on_edge(
             None,
             crate::math::BIG_DOUBLE,
             None,
-            crate::geom::global_solver::SolverOperation::Minimize,
+            SolverOperation::Minimize,
         )?;
         if !on.success || on.parameter < edge_ivl.min() || on.parameter > edge_ivl.max() {
             return Ok(false);
@@ -3702,6 +3807,17 @@ fn point_on_face(
     Ok(false)
 }
 
+/// Whether the fillet vertex `vertex` in `pseudo` is an end of a Join's shared section.
+///
+/// # Errors
+/// Those of the vertex lookup.
+fn is_shared_section(pseudo: &FilletBrep, vertex: VertexId) -> Result<bool> {
+    Ok(matches!(
+        pseudo.fillet_vertex(vertex)?.fillet_vertex_type(),
+        FilletVertexType::JoinSection | FilletVertexType::Mate
+    ))
+}
+
 /// Whether the fillet vertex `vertex` in `pseudo` is an end of a Join's shared section
 /// classified on a face other than `face` that shares an edge with it: the section where an
 /// edge split at a tangent seam its ball's contact crosses ([`crate::blend::contact_crossings`])
@@ -3715,14 +3831,10 @@ fn seam_section_end(
     vertex: VertexId,
     face: FaceId,
 ) -> Result<bool> {
-    let fv = pseudo.fillet_vertex(vertex)?;
-    if !matches!(
-        fv.fillet_vertex_type(),
-        FilletVertexType::JoinSection | FilletVertexType::Mate
-    ) {
+    if !is_shared_section(pseudo, vertex)? {
         return Ok(false);
     }
-    let Some(EntityRef::Face(f)) = fv.point_class_object() else {
+    let Some(EntityRef::Face(f)) = pseudo.fillet_vertex(vertex)?.point_class_object() else {
         return Ok(false);
     };
     if f == face {
@@ -3818,19 +3930,23 @@ fn end_inset_clear_of(
         // The old plane continues under a transferred rail. Measure
         // clearance from its trimmed boundary, as for the interior.
         if let Some(seam) = ctx.transferred.filter(|_| ctx.orig_face == Some(other)) {
-            let point = RailPiece {
-                h: vec![[q.x, q.y, q.z, 1.]],
-                err: 0.,
-                depth: 0,
-            };
-            if !clear_of_seam(k, target, seam, &[point], clear_want)? {
+            if !clear_of_seam(k, target, seam, &[point_piece(q)], clear_want)? {
                 continue;
             }
         } else {
             let lower = crate::query::distance_bound::face_distance_lower_bound(
                 k, target, other, q, bound_want,
             )?;
-            if lower.is_nan() || lower <= clear_want {
+            if (lower.is_nan() || lower <= clear_want)
+                && !clear_of_shared_edges(
+                    k,
+                    target,
+                    ctx.face,
+                    other,
+                    &[point_piece(q)],
+                    clear_want,
+                )?
+            {
                 continue;
             }
         }
@@ -4008,7 +4124,11 @@ fn rail_clear_with_end_touches(
     };
     let touches = |target: &Brep, v: VertexId, pt: Point3| -> Result<bool> {
         let at_end = if own && ctx.seam_split {
+            // the shared section lies on the seam, and is classified on the face on either side
             seam_section_end(target, pseudo, v, other)?
+                || (is_shared_section(pseudo, v)?
+                    && pseudo.fillet_vertex(v)?.point_class_object()
+                        == Some(EntityRef::Face(other)))
         } else {
             rail_end_touches_face(target, pseudo, v, other, ctx.seam_split)?
         };
@@ -4055,7 +4175,8 @@ fn rail_clear_with_end_touches(
         }
         return clear_of_seam(k, target, seam, &interior, ctx.gap);
     }
-    rail_clear_of(k, target, other, &interior, ctx.gap)
+    Ok(rail_clear_of(k, target, other, &interior, ctx.gap)?
+        || clear_of_shared_edges(k, target, ctx.face, other, &interior, ctx.gap)?)
 }
 
 /// A Bézier piece of a rail: its control points in homogeneous coordinates `(w x, w y, w z,
@@ -4690,6 +4811,44 @@ fn crossed_contacts(
         }
     }
     Ok(Some([left.0, right.0]))
+}
+
+/// The piece of a rail that is the one point `p`.
+fn point_piece(p: Point3) -> RailPiece {
+    RailPiece {
+        h: vec![[p.x, p.y, p.z, 1.]],
+        err: 0.,
+        depth: 0,
+    }
+}
+
+/// Whether every point of `pieces` is farther than `gap` from each edge between `face` and
+/// `other` ([`clear_of_seam`]). A rail that starts inside `face` and stays that far from those
+/// edges does not cross into `other`. The bound over `other`'s UV box does not show this where
+/// their seam runs across the box: the box then holds a part of `other`'s surface beyond the
+/// seam, which lies along `face` where the two are tangent. `false` where they share no edge.
+///
+/// # Errors
+/// Those of the topology lookups and of [`clear_of_seam`].
+fn clear_of_shared_edges(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    other: FaceId,
+    pieces: &[RailPiece],
+    gap: f64,
+) -> Result<bool> {
+    let mut found = false;
+    for e in face_p4::edges(target, face, None, false, None)? {
+        if !edge::faces(target, e, None)?.contains(&other) {
+            continue;
+        }
+        found = true;
+        if !clear_of_seam(k, target, e, pieces, gap)? {
+            return Ok(false);
+        }
+    }
+    Ok(found)
 }
 
 /// Bound the distance to the actual trim, since the unbounded tangent
