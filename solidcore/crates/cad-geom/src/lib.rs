@@ -125,6 +125,7 @@ pub mod round_step;
 pub mod run;
 pub mod runs_along;
 pub mod section;
+pub mod shadow_strips;
 pub mod sheet_crossing;
 pub mod sheet_round;
 pub mod sheet_section;

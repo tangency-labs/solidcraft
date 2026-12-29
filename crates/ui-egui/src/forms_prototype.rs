@@ -778,6 +778,14 @@ pub(crate) struct ViewPre {
     /// them again after the view's background and model, which would otherwise cover them.
     gizmo: Vec<egui::epaint::ClippedShape>,
 }
+/// Whether the Form waits for work under way, so its insert tool takes nothing.
+fn busy(app: &SolveApp) -> bool {
+    app.forms_prototype.pending.is_some()
+        || app.forms_prototype.interchange.is_some()
+        || extrusion::released(app)
+        || transform_job::released(app)
+        || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some())
+}
 /// The Form's part of the main view before its camera input (`viewport::show_view`). `None` while
 /// a dialog has the pointer: the view then picks for it, and [`view_behind_dialog`] draws the cage.
 pub(crate) fn view_pre(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) -> Option<ViewPre> {
@@ -785,11 +793,7 @@ pub(crate) fn view_pre(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) 
     if !takes_input(app) {
         return None;
     }
-    let busy = app.forms_prototype.pending.is_some()
-        || app.forms_prototype.interchange.is_some()
-        || extrusion::released(app)
-        || transform_job::released(app)
-        || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some());
+    let busy = busy(app);
     face_press::before_input(app, ui);
     let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let drag_id = transform_drag_id(app, ui);
@@ -1098,6 +1102,9 @@ fn selection_held(app: &SolveApp) -> bool {
 pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
     if app.session.forms_prototype.is_none() {
         return false;
+    }
+    if mods.is_none() && takes_input(app) && tools::active(app) && !busy(app) && tools::key(app, ctx, key) {
+        return true;
     }
     if (tools::active(app) || tool_panel::active(app) || transform_job::active(app))
         && (matches!(key, egui::Key::Delete | egui::Key::Backspace) || (mods.command && matches!(key, egui::Key::A | egui::Key::Z | egui::Key::Y)))
@@ -6226,6 +6233,18 @@ mod tests {
         h.frames(2);
         assert!(h.app.dialog.is_none() && open(&h.app));
         assert_eq!(h.app.session.section.len(), 1);
+        // Nor do the insert tool's own keys reach it while the dialog has them.
+        tools::toggle_insert(&mut h.app, true);
+        h.frames(2);
+        assert!(tools::active(&h.app));
+        h.app.start("inspect.section");
+        h.frames(3);
+        h.frame_with(crate::test_support::key(egui::Key::Escape));
+        h.frames(2);
+        assert!(h.app.dialog.is_none() && tools::active(&h.app), "Escape closes the dialog alone, not the tool under it");
+        h.frame_with(crate::test_support::key(egui::Key::Escape));
+        h.frames(2);
+        assert!(!tools::active(&h.app));
         // A tool that changes the design still waits, and the Form finishes with the section on show.
         h.app.start("solid.extrude");
         assert!(h.app.dialog.is_none());

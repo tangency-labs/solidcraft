@@ -2883,7 +2883,7 @@ pub(crate) fn handle_background_slot(
     // A change or a save takes the design with the part where a release still computing puts it;
     // one its scope refuses leaves the release computing.
     if !crate::control_job::is_read_only_request(req)
-        && request_scope_for_control(&slot.session, req).is_ok()
+        && request_scope_for_control(&slot.session, req).is_ok_and(|scope| !crate::control_job::is_refused_export(req, scope.as_ref()))
         && let Err(e) = crate::joint_drag::land_behind(slot)
     {
         log::warn!("a dragged part went back: {e}");
