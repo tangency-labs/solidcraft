@@ -6657,16 +6657,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scx-teeth"
-version = "0.1.0"
-dependencies = [
- "scx-algo",
- "scx-num",
- "scx-nurbs",
- "scx-planar",
-]
-
-[[package]]
 name = "scx-tess"
 version = "0.1.0"
 dependencies = [
@@ -7435,7 +7425,6 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-color",
  "solidcraft-derive",
- "solidcraft-feature-cam",
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
  "solidcraft-feature-fabrication",
@@ -7974,7 +7963,6 @@ dependencies = [
  "scx-surface",
  "scx-surfacing",
  "scx-taper",
- "scx-teeth",
  "scx-tess",
  "scx-threads",
  "scx-weld",

@@ -23,7 +23,6 @@ mesh-convert = []
 
 [dependencies]
 serde_with = { workspace = true }
-solidcraft-feature-cam = { workspace = true }
 solidcraft-feature-cell-grid = { workspace = true }
 solidcraft-feature-fabrication = { workspace = true }
 solidcraft-feature-frames = { workspace = true }

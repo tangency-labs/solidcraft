@@ -54,7 +54,6 @@ scx-sketch = { workspace = true }
 scx-ssi = { workspace = true }
 scx-stitch = { workspace = true }
 scx-surfacing = { workspace = true }
-scx-teeth = { workspace = true }
 scx-threads = { workspace = true }
 scx-weld = { workspace = true }
 serde_with = { workspace = true }
