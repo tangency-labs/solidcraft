@@ -1831,6 +1831,54 @@ fn a_fired_ray_meets_the_exact_face_edge_or_nothing() {
     );
 }
 
+/// #44192: a ray that starts on a flat face and runs along it meets the edge where the face ends. The
+/// edge does not tell which side the ray comes from, so the point classification refuses such a
+/// ray, but what it meets is known. On the top of a 10 mm box, from its middle: the edge x = 10
+/// at 5, and along (0.6, 0.8) the edge y = 10 at 5 / 0.8 = 6.25, before x = 10 at 5 / 0.6. On the
+/// top of a cylinder of radius 5: its rim at 5 from the middle, and from (1, 2) along +y at
+/// sqrt(25 - 1) - 2.
+#[test]
+fn a_ray_along_a_flat_face_meets_the_edge_where_the_face_ends() {
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let bx = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let rod = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    for (body, origin, direction, distance) in [
+        (&bx, [5.0, 5.0, 10.0], [1.0, 0.0, 0.0], 5.0),
+        (&bx, [5.0, 4.0, 10.0], [-1.0, 0.0, 0.0], 5.0),
+        (&bx, [5.0, 5.0, 10.0], [0.6, 0.8, 0.0], 6.25),
+        (&rod, [0.0, 0.0, 10.0], [1.0, 0.0, 0.0], 5.0),
+        (&rod, [1.0, 2.0, 10.0], [0.0, 1.0, 0.0], root(24.0) - 2.0),
+    ] {
+        let hit = body
+            .fire_ray(&body.own_order(), origin, direction)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(hit.entity, RayEntity::Edge(_)) && near(hit.distance, distance, 1e-9),
+            "{origin:?} {direction:?}: {hit:?}, not an edge at {distance}"
+        );
+    }
+}
+
+/// #44192: a ray tangent to a cylinder's rim meets the rim where it touches it: at (0, -5, 10), 20 from
+/// the start. The touch is found to the ray's tolerance `t` across the rim, so along the ray to
+/// `sqrt(2 t r)`: for r = 5 and t up to the default 1e-5, 0.01.
+#[test]
+fn a_ray_tangent_to_a_round_edge_meets_the_edge() {
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let rod = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let hit = rod
+        .fire_ray(&rod.own_order(), [-20.0, -5.0, 10.0], [1.0, 0.0, 0.0])
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(hit.entity, RayEntity::Edge(_)) && (hit.distance - 20.0).abs() <= 0.01,
+        "{hit:?}"
+    );
+}
+
 /// Rays fired together, over the search structure the body keeps, answer each as `fire_ray`
 /// answers it alone, in order: a face, an edge, misses, a ray that is no ray (its own error,
 /// the others still answered), on a box and on a sphere; no rays, no answers.

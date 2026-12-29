@@ -2275,8 +2275,9 @@ impl Body {
     /// unit ray. `None` where the ray meets nothing. At a tie the lowest-dimensional entity is
     /// the answer, so a ray through an edge names the edge, not one of its faces. A ray through
     /// a vertex names the vertex also where the vertex's edges and faces put the ray's start in
-    /// different regions, which the point classification refuses: the start's region is not
-    /// read here. The kernel's solve may add UV trim curves to the body, as a point
+    /// different regions, and a ray that reaches an edge along one of the edge's faces, or tangent
+    /// to the edge, names the edge. The point classification refuses those rays: the start's
+    /// region is not read here. The kernel's solve may add UV trim curves to the body, as a point
     /// classification does.
     ///
     /// [`Body::face_hit_by_ray`] answers the first face alone, with the point and its (u, v);

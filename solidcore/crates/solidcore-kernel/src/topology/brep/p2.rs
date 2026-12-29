@@ -2360,8 +2360,8 @@ pub(crate) fn cache_entity(object: CacheObject) -> Result<EntityRef> {
 /// ([`ray_grazes_edge`]), and (not upstream) [`QueryFailure::RayAlongFace`] when it reaches
 /// a non-wire edge in the surface of one of the edge's faces, and (not upstream)
 /// [`QueryFailure::VertexSectorsDisagree`] when it is on a vertex whose edges and faces vote
-/// for different regions ([`local_curve_sector`]; [`ray_fire_kept`] returns that hit with no
-/// region instead), so the caller fires another ray;
+/// for different regions ([`local_curve_sector`]), so the caller fires another ray
+/// ([`ray_fire_kept`] returns these three hits with no region instead);
 /// errors of the B-rep box, the solve, the classification load and [`local_curve_sector`];
 /// [`SolidError::Unported`] from the callees.
 #[allow(clippy::too_many_arguments)] // one upstream routine
@@ -2384,7 +2384,7 @@ pub fn ray_fire(
         direction,
         ray_zone_tol_3d,
         answer_limit,
-        SplitVertexVote::Refuse,
+        UnknownRegion::Refuse,
         |mut b, point, options| {
             let identity = crate::query::brep::BrepIdentity {
                 brep_id,
@@ -2408,14 +2408,15 @@ pub fn ray_fire(
 /// ([`crate::query::brep::solve_mutable_brep_point_kept`]; upstream's
 /// `smsurf_GetSurfaceCache` finds a face's cache an earlier ray fire made): the same answer,
 /// without each face's trimmed cache made again for each ray. (Not upstream) It answers the
-/// ray's hit: at a vertex hit whose votes name more than one region the hit is returned
-/// with no region (`region` `None`) instead of [`QueryFailure::VertexSectorsDisagree`]. Its
+/// ray's hit: a hit that does not tell the start's region (a vertex whose votes name more than
+/// one region, an edge the ray grazes or reaches along one of the edge's faces) is returned
+/// with no region (`region` `None`) instead of the refusal [`leaves_region_unknown`] names. Its
 /// caller, the body's ray fire, reads the hit alone; the point classification and region
 /// nesting, which read the region, fire their next ray on the refusal.
 ///
 /// # Errors
 ///
-/// As [`ray_fire`], except [`QueryFailure::VertexSectorsDisagree`].
+/// As [`ray_fire`], except the refusals [`leaves_region_unknown`] names.
 #[allow(clippy::too_many_arguments)] // one upstream routine
 pub fn ray_fire_kept<'e>(
     k: &Kernel,
@@ -2437,7 +2438,7 @@ pub fn ray_fire_kept<'e>(
         direction,
         ray_zone_tol_3d,
         answer_limit,
-        SplitVertexVote::KeepHit,
+        UnknownRegion::KeepHit,
         |b, point, options| {
             let identity = crate::query::brep::BrepIdentity {
                 brep_id,
@@ -2451,14 +2452,27 @@ pub fn ray_fire_kept<'e>(
     )
 }
 
-/// What a ray fire does at a vertex hit whose votes name more than one region
-/// ([`QueryFailure::VertexSectorsDisagree`] from [`local_curve_sector`]).
+/// What a ray fire does at a hit that does not tell the region of the ray's start
+/// ([`leaves_region_unknown`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SplitVertexVote {
+enum UnknownRegion {
     /// The fire fails, so a caller that reads the region fires its next ray.
     Refuse,
     /// The hit is returned with no region, for a caller that reads the hit alone.
     KeepHit,
+}
+
+/// Whether `e` refuses only the region of a ray's start, and not the ray's hit: the hit is
+/// found, and the edges and faces round it do not tell which side the ray comes from.
+fn leaves_region_unknown(e: &SolidError) -> bool {
+    matches!(
+        e.query_failure(),
+        Some(
+            QueryFailure::RayAlongFace
+                | QueryFailure::TangentAlongEdge
+                | QueryFailure::VertexSectorsDisagree
+        )
+    )
 }
 
 /// Shared numeric ray selection and sector classification; the caller supplies the
@@ -2470,7 +2484,7 @@ fn ray_fire_with_solver<'e>(
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
-    split_vote: SplitVertexVote,
+    unknown_region: UnknownRegion,
     solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
@@ -2480,7 +2494,7 @@ fn ray_fire_with_solver<'e>(
     let b = b.into();
     // (the loose box, `tight` off: it only reads the B-rep)
     let bbox = qbrep::calculate_bounding_box(k, &*b, BoundingBoxOptions::default())?;
-    ray_fire_split_vote(
+    ray_fire_unknown_region(
         k,
         b,
         bbox,
@@ -2488,7 +2502,7 @@ fn ray_fire_with_solver<'e>(
         direction,
         ray_zone_tol_3d,
         answer_limit,
-        split_vote,
+        unknown_region,
         solve,
     )
 }
@@ -2510,7 +2524,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
         TopologySolveOptions<'_>,
     ) -> Result<crate::geom::solution_array::SolutionArray<CacheObject>>,
 ) -> Result<RayFireResult> {
-    ray_fire_split_vote(
+    ray_fire_unknown_region(
         k,
         b,
         bbox,
@@ -2518,12 +2532,12 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
         direction,
         ray_zone_tol_3d,
         answer_limit,
-        SplitVertexVote::Refuse,
+        UnknownRegion::Refuse,
         solve,
     )
 }
 
-fn ray_fire_split_vote<'e>(
+fn ray_fire_unknown_region<'e>(
     k: &Kernel,
     b: impl Into<BrepEdit<'e>>,
     bbox: Extent3d,
@@ -2531,7 +2545,7 @@ fn ray_fire_split_vote<'e>(
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
-    split_vote: SplitVertexVote,
+    unknown_region: UnknownRegion,
     mut solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
@@ -2690,65 +2704,15 @@ fn ray_fire_split_vote<'e>(
         }
     }
 
-    // Not upstream (#22582): a ray that grazes a curved edge says nothing about the edge's
-    // sectors, and the next ray is fired instead.
-    if let (PointClassType::Edge, Some(EntityRef::Edge(e))) =
-        (intersection.point_class(), intersection.object())
-    {
-        if ray_grazes_edge(k, &b, e, intersection.t_param(), ray, hit_tol)? {
-            return Err(SolidError::query(OP, QueryFailure::TangentAlongEdge));
-        }
-    }
-
     // make temporary [StartPoint,IntersectionPoint] line segement
     let end = start + best.start.solution_value * ray;
     let line = Curve::from(BSplineCurve::create_line_segment(3, start, end)?);
     let ivl = line.natural_interval();
 
-    // Not upstream (solidcore#3662): a ray that reaches an edge in the surface of one of the
-    // edge's faces says nothing about the edge's sectors either. Stepping back from the hit runs
-    // in that surface, on the boundary between two sectors, where `local_curve_sector`'s forced
-    // sectoring takes whichever side rounding gives; the sectoring without the force finds the
-    // face coincident, and the next ray is fired instead. A wire edge classifies by its region
-    // alone (`local_curve_sector`).
-    let sectored_edge = match (intersection.point_class(), intersection.object()) {
-        (PointClassType::Edge, Some(EntityRef::Edge(e))) if !edge::is_wire(&b, e)? => Some(e),
-        _ => None,
-    };
-    if let Some(e) = sectored_edge {
-        let sector = edge::find_radial_sector_of_curve(
-            k,
-            b.edit()?,
-            e,
-            intersection.t_param(),
-            &line,
-            &ivl,
-            OrientType::Opposite,
-            false,
-        )?;
-        if sector.coincident_faceuse.is_some() {
-            return Err(SolidError::query(OP, QueryFailure::RayAlongFace));
-        }
-    }
-
-    // Classify from the end of the ray -- the point on the Edge -- back towards
-    // the ray point: Orientation is Opposite.
-    // (Not upstream) A vertex whose votes name more than one region leaves the start's region
-    // unknown, not the hit: a caller that reads the hit alone keeps it.
-    let region = match local_curve_sector(
-        k,
-        b.reborrow(),
-        &line,
-        &ivl,
-        OrientType::Opposite,
-        &intersection,
-    ) {
-        Err(e)
-            if split_vote == SplitVertexVote::KeepHit
-                && matches!(e.query_failure(), Some(QueryFailure::VertexSectorsDisagree)) =>
-        {
-            None
-        }
+    // (Not upstream) A hit that does not tell the start's region leaves the region unknown, not
+    // the hit: a caller that reads the hit alone keeps it.
+    let region = match ray_start_region(k, b.reborrow(), &line, &ivl, &intersection, ray, hit_tol) {
+        Err(e) if unknown_region == UnknownRegion::KeepHit && leaves_region_unknown(&e) => None,
         sectored => sectored?,
     };
 
@@ -2827,6 +2791,58 @@ fn ray_fire_split_vote<'e>(
         region,
         intersection,
     })
+}
+
+/// The region a ray's start lies in, read at its hit `hit` by stepping back from the end of
+/// `line`, the ray's stretch from the start to the hit over `ivl` ([`local_curve_sector`]).
+/// `ray` is the unit direction and `hit_tol` the tolerance the hit was found to.
+///
+/// # Errors
+///
+/// (Not upstream) Those [`leaves_region_unknown`] names, for a hit that does not tell the
+/// region; those of [`ray_grazes_edge`], the edge's radial sectoring and
+/// [`local_curve_sector`].
+fn ray_start_region(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    line: &Curve,
+    ivl: &Extent1d,
+    hit: &PointClassification<EntityRef>,
+    ray: Vec3,
+    hit_tol: f64,
+) -> Result<Option<RegionId>> {
+    if let (PointClassType::Edge, Some(EntityRef::Edge(e))) = (hit.point_class(), hit.object()) {
+        // Not upstream (#22582): a ray that grazes a curved edge says nothing about the edge's
+        // sectors, and the next ray is fired instead.
+        if ray_grazes_edge(k, &b, e, hit.t_param(), ray, hit_tol)? {
+            return Err(SolidError::query(OP, QueryFailure::TangentAlongEdge));
+        }
+        // Not upstream (solidcore#3662): a ray that reaches an edge in the surface of one of the
+        // edge's faces says nothing about the edge's sectors either. Stepping back from the hit
+        // runs in that surface, on the boundary between two sectors, where
+        // `local_curve_sector`'s forced sectoring takes whichever side rounding gives; the
+        // sectoring without the force finds the face coincident, and the next ray is fired
+        // instead. A wire edge classifies by its region alone (`local_curve_sector`).
+        if !edge::is_wire(&b, e)? {
+            let sector = edge::find_radial_sector_of_curve(
+                k,
+                b.edit()?,
+                e,
+                hit.t_param(),
+                line,
+                ivl,
+                OrientType::Opposite,
+                false,
+            )?;
+            if sector.coincident_faceuse.is_some() {
+                return Err(SolidError::query(OP, QueryFailure::RayAlongFace));
+            }
+        }
+    }
+
+    // Classify from the end of the ray -- the point on the Edge -- back towards
+    // the ray point: Orientation is Opposite.
+    local_curve_sector(k, b, line, ivl, OrientType::Opposite, hit)
 }
 
 /// The regions of material at the face, the edge or the vertex `object`: those its faces bound.
