@@ -962,6 +962,35 @@ fn arcs_at_two_heights_still_share_their_end() {
     assert!(gap.length() < 1e-11, "{:e}", gap.length());
 }
 
+/// Drawn ends too far apart to meet within the target are refused, by the curve that would be moved;
+/// ends less than a third of the target apart meet within it.
+#[test]
+fn ends_too_far_apart_for_the_target_are_refused() {
+    let k = Kernel::default();
+    let target = 1e-6;
+    let anchor = outside(&cylinder(0.1), 0.1, 0.0);
+    let whole = [0.0, 1.0];
+    let chain = |start: f64| {
+        [
+            (line([0.0, 0.0], [0.1, 6e-7]), whole),
+            (line([0.1, start], [0.1, 0.1]), whole),
+        ]
+    };
+    let refused = fold_chain(&k, &anchor, &chain(1.5e-6), false, target).unwrap_err();
+    assert!(
+        matches!(
+            refused.why.develop_failure(),
+            Some(DevelopFailure::NotCertified { bound, .. }) if *bound > target
+        ),
+        "{refused:?}"
+    );
+    for start in [6e-7, 9e-7, 3e-7] {
+        let made = fold_chain(&k, &anchor, &chain(start), false, target).unwrap();
+        assert!(made.iter().all(|one| one.bound <= target), "{start:e}");
+        assert_eq!(made[0].end(true), made[1].end(false));
+    }
+}
+
 /// How far round a curve reaches is read between its steps too: a circle's widest points lie at none
 /// of their ends.
 #[test]

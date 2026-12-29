@@ -4129,9 +4129,12 @@ fn tapered_sheet_regions(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curve
     Ok(regions)
 }
 
+/// How far apart two ends of sketch curves that are one point can be (mm).
+pub(crate) const CHAIN_ENDS_MEET: f64 = 1e-6;
+
 /// Whether two ends of sketch curves are one point, as [`curve_chains`] joins them.
 fn chain_ends_meet(p: Vec2, q: Vec2) -> bool {
-    p.dist(q) <= 1e-6
+    p.dist(q) <= CHAIN_ENDS_MEET
 }
 
 /// Most sketch curves one feature chains.

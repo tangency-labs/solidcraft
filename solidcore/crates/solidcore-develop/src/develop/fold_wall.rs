@@ -106,14 +106,17 @@ use crate::kernel::Kernel;
 use crate::math::{det, Vec2, Vec3, PI, TWO_PI};
 use crate::{Result, SolidError};
 
-/// Most Newton steps to a step's end.
-const SEEKS: usize = 12;
+/// Most Newton steps to a step's end, those that only halve finer included.
+const SEEKS: usize = 18;
+/// Most halvings of the way to a step's end that a stand is carried over it with. Its place is known
+/// by the fifth order of a part's length, so few are needed.
+const LEVELS: u32 = 6;
 /// Most boxes tried for a step.
 const BOXES: usize = 8;
 /// Most halvings of a step to the place where it meets a knot line: one per bit of its parameter.
 const HALVINGS: usize = 64;
 /// How near a step's end is sought, how near a knot line it is put on it, and the room each
-/// carried stand has, as shares of the target. Whatever is left is counted.
+/// carried stand has where halving gets it there, as shares of the target. Whatever is left is counted.
 const NEAR: f64 = 1e-5;
 const SNAP: f64 = 1e-3;
 const ROOM: f64 = 1e-5;
@@ -1099,6 +1102,11 @@ impl Wall {
         let [_, to] = ask.ends;
         let [lo, hi] = own.u;
         let (near, snap) = (NEAR * ask.target, SNAP * ask.target);
+        // What a carried stand is known to, and that beyond the start's own.
+        let known = |s: &Stand| s.pose.point.map(half_width).into_iter().sum::<f64>();
+        let grown = |s: &Stand| known(s) - known(&here.stand);
+        // The halvings a stand is carried with, and what one fewer left it known to.
+        let (mut level, mut before) = (0_u32, f64::INFINITY);
         let mut stand = here.stand;
         for _ in 0..SEEKS {
             let [u, v, _] = stand.ctrl;
@@ -1110,23 +1118,17 @@ impl Wall {
             let r = to.mid - about.at;
             let (past, along) = (r.dot(about.across), r.dot(about.ruling));
             // What is left can't be less than what the stand itself is known to.
-            let near = near + 2.0 * (stand.pose.point.map(half_width).into_iter().sum::<f64>());
+            let near = near + 2.0 * known(&stand);
             let top = u == hi && past >= -snap;
             let bottom = u == lo && past <= snap;
             let [mut du, mut dv] = about.toward(r);
+            let mut there = r.length() <= near;
+            let mut gone = None;
             if top || bottom {
-                if along.abs() <= near {
-                    let up = top && (past > 0.0 || !bottom);
-                    let gone = if up { past } else { -past };
-                    return Ok(Some(if gone > snap {
-                        Sought::Past { up, stand }
-                    } else {
-                        Sought::End(stand)
-                    }));
-                }
                 (du, dv) = (0.0, along / mid(local.sv).length());
-            } else if r.length() <= near {
-                return Ok(Some(Sought::End(stand)));
+                there = along.abs() <= near;
+                let up = top && (past > 0.0 || !bottom);
+                gone = ((if up { past } else { -past }) > snap).then_some(up);
             }
             let mut next = (u + du).clamp(lo, hi);
             if (hi - next) * speed <= snap {
@@ -1134,20 +1136,36 @@ impl Wall {
             } else if (next - lo) * speed <= snap {
                 next = lo;
             }
-            if (next == u && v + dv == v) || !(next + v + dv).is_finite() {
-                // No nearer in doubles: what is left is counted.
-                let close = r.length() <= snap;
-                return Ok(close.then_some(Sought::End(stand)));
+            if !(next + v + dv).is_finite() {
+                return Ok(None);
             }
-            let to = [next, v + dv, 1.0];
-            let room = ROOM * ask.target;
-            let join = Join::Connect { level: None };
-            let carried =
-                carry(ask.k, &self.flat, 0.0, &here.stand, to, room, join).and_then(Carry::joined);
-            stand = match carried {
-                Ok(carried) => carried.stand,
-                Err(e) if e.is_cancelled() => return Err(e),
-                Err(_) => return Ok(None),
+            // No nearer in doubles: what is left is counted.
+            let still = next == u && v + dv == v;
+            if !there && still && !(r.length() <= snap) {
+                return Ok(None);
+            }
+            let mut ctrl = [next, v + dv, 1.0];
+            if there || still {
+                let wide = grown(&stand);
+                let finer = level < LEVELS && wide > ROOM * ask.target && wide < 0.5 * before;
+                if !finer {
+                    return Ok(Some(match gone {
+                        Some(up) => Sought::Past { up, stand },
+                        None => Sought::End(stand),
+                    }));
+                }
+                (level, before, ctrl) = (level + 1, wide, stand.ctrl);
+            }
+            stand = loop {
+                let room = ROOM * ask.target;
+                let join = Join::Connect { level: Some(level) };
+                let carried = carry(ask.k, &self.flat, 0.0, &here.stand, ctrl, room, join);
+                match carried.and_then(Carry::joined) {
+                    Ok(carried) => break carried.stand,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) if level < LEVELS => level += 1,
+                    Err(_) => return Ok(None),
+                }
             };
         }
         Ok(None)
