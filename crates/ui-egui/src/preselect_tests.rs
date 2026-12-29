@@ -315,6 +315,100 @@ fn a_selected_sketch_circle_is_not_a_circular_patterns_axis() {
     assert!(axis.items.is_empty(), "{:?}", axis.items);
 }
 
+/// #39318: a line of a finished sketch selected in the view before the window opens is its axis or
+/// direction, as a click on it in the open window is.
+#[test]
+fn a_selected_sketch_line_fills_the_axis_or_direction() {
+    for (command, label) in [("solid.pattern.circular", "Axis"), ("solid.revolve", "Axis"), ("solid.pattern.rectangular", "Direction")] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Guide"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[40,0],[40,30]],"ids":["guide"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Guide").unwrap().id;
+        h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: "guide".into() }];
+        h.app.start(command);
+        h.frames(1);
+        let line = Sel::SketchCurve { id: "guide".into(), sketch: Some(sketch) };
+        let d = h.app.dialog.as_ref().unwrap();
+        let filled: Vec<_> = d.inputs.iter().filter(|i| i.items.contains(&line)).map(|i| i.label).collect();
+        assert_eq!(filled, [label], "{command}: {:?}", d.inputs);
+    }
+}
+
+/// #39318: a window that takes sketch curves as well as an axis keeps taking a selected line as
+/// its curve.
+#[test]
+fn a_selected_sketch_line_stays_the_curve_of_a_surface_revolve() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Guide"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[40,0],[40,30]],"ids":["guide"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Guide").unwrap().id;
+    h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: "guide".into() }];
+    h.app.start("surface.revolve");
+    h.frames(1);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::SketchCurve { id: "guide".into(), sketch: Some(sketch) }]);
+    assert!(d.inputs[1].items.is_empty(), "{:?}", d.inputs[1].items);
+}
+
+/// #39318: a point of a finished sketch selected before the window opens fills its point input.
+/// Editing a plane made without a point takes none from the selection.
+#[test]
+fn a_selected_sketch_point_fills_the_point_input() {
+    let mut app = app_with(json!([
+        {"command":"construct.plane.offset","params":{"base":"XY","offset":5,"name":"Shelf"}},
+        {"command":"sketch.create","params":{"plane":"XY","offset":10,"name":"Marks"}},
+        {"command":"sketch.point","params":{"point":[10,10],"id":"mark"}},
+        {"command":"sketch.finish","params":{}}
+    ]));
+    let sketch = app.session.doc.find_feature("Marks").unwrap().id;
+    let selected = Sel::ExternalSketchPoint { sketch, id: "mark".into() };
+    let point = Sel::SketchPoint { id: format!("{sketch}:mark") };
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+
+    let d = start(&mut app, vec![selected.clone(), xy.clone()], "construct.plane.offset");
+    assert_eq!(d.inputs[0].items, vec![xy]);
+    assert_eq!(d.inputs[1].items, vec![point.clone()], "Through point");
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1["through"], json!({"sketch": sketch, "point": "mark"}));
+
+    for (command, input) in [("construct.plane.tangent", 2), ("construct.point.vertex", 0), ("construct.axis.two_points", 0)] {
+        app.dialog = None;
+        let d = start(&mut app, vec![selected.clone()], command);
+        assert_eq!(d.inputs[input].items, vec![point.clone()], "{command}");
+    }
+
+    app.dialog = None;
+    app.session.selection = vec![selected];
+    let shelf = app.session.doc.find_feature("Shelf").unwrap().id;
+    let d = crate::dialogs::for_feature(&app, shelf, None).unwrap();
+    assert!(d.inputs[1].items.is_empty(), "{:?}", d.inputs[1].items);
+}
+
+/// #39318: a selected line is no joint alignment before the joint's sides are picked, one line or
+/// point is no datum of Align Scan, and a sketch's own origin is no loft section.
+#[test]
+fn a_selected_sketch_line_or_point_stays_out_of_inputs_that_cannot_use_it() {
+    let mut app = app_with(json!([
+        {"command":"sketch.create","params":{"plane":"XY","offset":10,"name":"Marks"}},
+        {"command":"sketch.line","params":{"points":[[40,0],[40,30]],"ids":["guide"]}},
+        {"command":"sketch.point","params":{"point":[10,10],"id":"mark"}},
+        {"command":"sketch.finish","params":{}}
+    ]));
+    let sketch = app.session.doc.find_feature("Marks").unwrap().id;
+    let line = Sel::ExternalSketchCurve { sketch, id: "guide".into() };
+    let point = |id: &str| Sel::ExternalSketchPoint { sketch, id: id.into() };
+    for (command, selection) in [("joint.create", vec![line.clone()]), ("scan.align", vec![line, point("mark")])] {
+        app.session.selection = selection;
+        let d = crate::dialogs::Dialog::for_command(&app, command).unwrap();
+        assert!(d.inputs.iter().all(|i| i.items.is_empty()), "{command}: {:?}", d.inputs);
+    }
+    app.session.selection = vec![point("origin"), point("mark")];
+    let d = crate::dialogs::Dialog::for_command(&app, "solid.loft").unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::SketchPoint { id: format!("{sketch}:mark") }]);
+}
+
 /// #31406: a line of a finished sketch selected in the view before Rib or Web opens is the
 /// window's curve.
 #[test]
@@ -1798,6 +1892,330 @@ fn press_pull_then_curved_face_offsets_it() {
     assert!(matches!(app.dialog.as_ref().unwrap().kind, Kind::Extrude { .. }));
 }
 
+/// A flat face and a fillet's round face both selected before Press Pull starts, in either order, open
+/// one offset of both; the round face alone reopens its fillet.
+#[test]
+fn a_round_face_selected_beside_a_flat_one_is_offset_with_it() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 20}},
+        {"command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 3}}
+    ]));
+    let st = app.session.model.state();
+    let index = st.body("Body1").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_none()).unwrap().index;
+    drop(st);
+    let half = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let round = Sel::Face { body: "Body1".into(), index, point: Vec3::new(20.0, 3.0 - half, 17.0 + half) };
+    let top = face(&app, Vec3::new(20.0, 16.5, 20.0));
+    for picks in [vec![top.clone(), round.clone()], vec![round.clone(), top]] {
+        let d = start(&mut app, picks, "solid.press_pull");
+        assert!(matches!(d.kind, Kind::OffsetFaces { .. }), "{:?}", d.kind);
+        assert!(d.editing.is_none(), "the fillet is not reopened");
+        assert_eq!(d.inputs[0].items.len(), 2);
+        let cmds = apply_commands(&app, &d).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].0, "solid.offset_face");
+        assert_eq!(cmds[0].1["faces"].as_array().unwrap().len(), 2);
+        crate::dialogs::cancel(&mut app);
+    }
+    let d = start(&mut app, vec![round], "solid.press_pull");
+    assert!(d.editing.is_some() && matches!(d.kind, Kind::Fillet { .. }), "{:?}", d.kind);
+}
+
+/// #20226: Press Pull on the flat along a round pin moves the flat, the round carried on beside it,
+/// rather than standing straight walls on its outline.
+#[test]
+fn press_pull_on_a_flat_along_a_pin_carries_the_round_on() {
+    let pin = |flat: f64| {
+        app_with(json!([
+            {"command": "solid.cylinder", "params": {"radius": 5, "height": 30, "base": [0, 0, 0], "axis": "X"}},
+            {"command": "solid.box", "params": {"corner": [-5, -10, -20], "length": 40, "width": 20, "height": 20.0 - flat, "operation": "cut"}}
+        ]))
+    };
+    let volume = |app: &mut SolveApp| app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let mut app = pin(2.1);
+    let flat = face(&app, Vec3::new(15.0, 0.0, -2.1));
+    let d = start(&mut app, vec![flat], "solid.press_pull");
+    assert!(d.press_pull);
+    let mut cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds[0].0, "solid.offset_face");
+    cmds[0].1["distance"] = json!(1.5);
+    app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let (got, want) = (volume(&mut app), volume(&mut pin(3.6)));
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+}
+
+/// Press Pull on faces with other faces beside them (#20226), outwards and inwards: a face between
+/// rounded edges keeps the rounds whole, and several faces picked at once all move, their shared
+/// edge with them.
+#[test]
+fn press_pull_moves_rounded_and_several_faces_both_ways() {
+    let block = |length: f64, height: f64, round: bool| {
+        let mut app = app_with(json!([{"command": "solid.box", "params": {"length": length, "width": 30, "height": height}}]));
+        if round {
+            app.run("solid.fillet", json!({"edges": [[length / 2.0, 0, height], [length / 2.0, 30, height]], "radius": 3})).unwrap();
+        }
+        app
+    };
+    let volume = |app: &mut SolveApp| app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    for by in [2.0, -2.0] {
+        for round in [true, false] {
+            let mut app = block(40.0, 20.0, round);
+            let mut picks = vec![face(&app, Vec3::new(20.0, 15.0, 20.0))];
+            if !round {
+                picks.push(face(&app, Vec3::new(40.0, 15.0, 10.0)));
+            }
+            let mut d = start(&mut app, picks, "solid.press_pull");
+            *d.primary().unwrap().2 = format!("{by} mm");
+            let (command, params) = apply_commands(&app, &d).unwrap()[0].clone();
+            assert_eq!(command, "solid.offset_face");
+            app.run(&command, params).unwrap();
+            // The same solid drawn at its new size, rounds and all.
+            let mut want = block(if round { 40.0 } else { 40.0 + by }, 20.0 + by, round);
+            let (got, want) = (volume(&mut app), volume(&mut want));
+            assert!((got - want).abs() < 1e-6, "by {by}, round {round}: {got} vs {want}");
+        }
+    }
+}
+
+/// Press Pull on a side of a flanged sheet moves it in the plane of the sheet, and the flat pattern
+/// follows (#33860). A 100 x 60 x 2 plate with a flange 15 high along y = 0 (R 2, K 0.44): the plate
+/// is 56 past the bend, the flange 11, the bend pi / 2 * 2.88 in the flat and a quarter ring of 3 pi
+/// in section.
+#[test]
+fn press_pull_on_a_side_of_a_flanged_sheet_keeps_its_flat_pattern() {
+    let flat = 56.0 + std::f64::consts::FRAC_PI_2 * 2.88 + 11.0;
+    let section = 2.0 * (56.0 + 11.0) + 3.0 * std::f64::consts::PI;
+    for by in [-1.0, 2.0] {
+        // The plate's far side, the flange's top edge, and the end they share with the bend.
+        for (at, wide, long) in [([50.0, 60.0, 1.0], by, 0.0), ([50.0, 1.0, 15.0], by, 0.0), ([100.0, 30.0, 1.0], 0.0, by)] {
+            let mut app = app_with(json!([
+                {"command": "sheet.manage_rules", "params": {"name": "Q", "thickness": 2, "k_factor": 0.44, "bend_radius": 2, "gap": 0.5, "active": true}},
+                {"command": "sketch.create", "params": {"plane": "XY", "name": "Base"}},
+                {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [100, 60]}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "sheet.flange", "params": {"sketch": "Base", "body_name": "Plate"}},
+                {"command": "sheet.flange", "params": {"edges": [[50, 0, 2]], "height": 15}},
+            ]));
+            let at = Vec3::from(at);
+            let index = app.session.model.state().body("Plate").unwrap().body.face_at_point(at).unwrap().unwrap();
+            let mut d = start(&mut app, vec![Sel::Face { body: "Plate".into(), index, point: at }], "solid.press_pull");
+            *d.primary().unwrap().2 = format!("{by} mm");
+            let (command, params) = apply_commands(&app, &d).unwrap()[0].clone();
+            assert_eq!(command, "solid.offset_face");
+            app.run(&command, params).unwrap();
+            let volume = app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+            let want = (100.0 + long) * (section + 2.0 * wide);
+            assert!((volume - want).abs() < 1e-6 * want, "{at:?} by {by}: {volume} vs {want}");
+            let size = app.run("sheet.flat_pattern", json!({})).unwrap()["flat_size_mm"].clone();
+            let (a, b) = (size[0].as_f64().unwrap(), size[1].as_f64().unwrap());
+            assert!((a.min(b) - flat - wide).abs() < 1e-5 && (a.max(b) - 100.0 - long).abs() < 1e-5, "{at:?} by {by}: {a} x {b}");
+        }
+    }
+}
+
+/// Which picks Press Pull moves (#20226): flat faces of one solid. Faces of two bodies (Offset Face
+/// takes one body's), an open body's and a profile are extruded as before.
+#[test]
+fn press_pull_moves_only_flat_faces_of_one_solid() {
+    let moves = |app: &mut SolveApp, picks: Vec<Sel>| {
+        let d = start(app, picks, "solid.press_pull");
+        assert!(d.press_pull && (matches!(d.kind, Kind::OffsetFaces { .. }) || matches!(d.kind, Kind::Extrude { .. })));
+        let offset = matches!(d.kind, Kind::OffsetFaces { .. });
+        assert_eq!(apply_commands(app, &d).unwrap()[0].0, if offset { "solid.offset_face" } else { "solid.extrude" });
+        crate::dialogs::cancel(app);
+        offset
+    };
+    let on = |app: &SolveApp, body: &str, c: Vec3| {
+        let st = app.session.model.state();
+        let index = st.body(body).unwrap().body.faces(0.01).unwrap().into_iter().find(|f| f.centroid.dist(c) < 1e-6).unwrap().index;
+        Sel::Face { body: body.into(), index, point: c }
+    };
+    let (top, side) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(10.0, 5.0, 5.0));
+    let cube = json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}});
+    let mut app = app_with(json!([
+        cube,
+        {"command": "solid.box", "params": {"corner": [30, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}},
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.circle.center", "params": {"center": [0, 30], "radius": 5}},
+        {"command": "sketch.finish", "params": {}}
+    ]));
+    let (a, b) = (on(&app, "Body1", top), on(&app, "Body2", Vec3::new(35.0, 5.0, 10.0)));
+    assert!(moves(&mut app, vec![a.clone()]));
+    let two = vec![a.clone(), on(&app, "Body1", side)];
+    assert!(moves(&mut app, two));
+    assert!(!moves(&mut app, vec![a, b]), "two bodies");
+    let sketch = app.session.doc.features.last().unwrap().id;
+    assert!(!moves(&mut app, vec![Sel::Profile { sketch, index: 0 }]), "a profile");
+
+    let mut app = app_with(json!([cube, {"command": "face.delete", "params": {"faces": [[5, 5, 0]], "heal": false}}]));
+    let open = on(&app, "Body1", top);
+    assert!(!moves(&mut app, vec![open]), "an open body");
+}
+
+/// A flat face clicked in a Press Pull window opened with nothing picked (#20226): the window turns
+/// to moving the face, by Offset Face's start distance or the one typed before the click. The feature
+/// made undoes as one step and opens from the History as Offset Face.
+#[test]
+fn press_pull_moves_a_flat_face_clicked_in_its_window() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "home"}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "solid.press_pull"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [10, 10, 10]}})).unwrap();
+    h.frames(3);
+    assert_eq!(press_pull_form(&h), (true, "2 mm".into(), 1), "untouched, it starts as Offset Face does");
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"start": "solid.press_pull"})).unwrap();
+    h.frames(2);
+    type_distance(&mut h, "4 mm");
+    h.step(&json!({"click": {"world": [10, 10, 10]}})).unwrap();
+    h.frames(3);
+    assert_eq!(press_pull_form(&h), (true, "4 mm".into(), 1), "the typed distance stays");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let volume = |h: &mut crate::scenario::Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume(&mut h) - 5600.0).abs() < 1e-6);
+
+    let made = h.app.session.doc.features.last().unwrap().id;
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": made}})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| !d.press_pull && matches!(&d.kind, Kind::OffsetFaces { distance } if distance == "4 mm")));
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    h.settle();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((volume(&mut h) - 4000.0).abs() < 1e-6, "one step undoes it");
+    assert_eq!(h.app.session.doc.features.len(), 1);
+}
+
+/// A face picked on a body that was hidden since can't be seen, so Press Pull leaves it out: the
+/// visible body's face alone moves, and the hidden body stays as it is.
+#[test]
+fn press_pull_moves_the_visible_face_beside_one_on_a_hidden_body() {
+    for visible_first in [true, false] {
+        let (mut h, first, second) = press_pull_on_a_top();
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.frames(2);
+        let Sel::Face { body: hidden, .. } = second.clone() else { panic!("{second:?}") };
+        let Sel::Face { body: seen, .. } = first.clone() else { panic!("{first:?}") };
+        h.app.run("browser.visibility", json!({"items": [hidden], "visible": false})).unwrap();
+        h.app.session.selection = if visible_first { vec![first, second] } else { vec![second, first] };
+        h.step(&json!({"start": "solid.press_pull"})).unwrap();
+        h.frames(3);
+        assert_eq!(press_pull_form(&h), (true, "2 mm".into(), 1), "visible first: {visible_first}");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none());
+        let volume = |name: &str| solidcraft_engine::doc::kernel::measure(&h.app.session.model.state().body(name).unwrap().body).unwrap().volume;
+        assert!((volume(&seen) - 4800.0).abs() < 1e-6 && (volume(&hidden) - 4000.0).abs() < 1e-6, "{} {}", volume(&seen), volume(&hidden));
+    }
+}
+
+/// Whether the Press Pull window moves its faces, its distance and how many picks it has.
+fn press_pull_form(h: &crate::scenario::Harness) -> (bool, String, usize) {
+    let d = h.app.dialog.as_ref().expect("the window is open");
+    assert!(d.press_pull);
+    let (moves, distance) = match &d.kind {
+        Kind::OffsetFaces { distance } => (true, distance.clone()),
+        Kind::Extrude { distance, .. } => (false, distance.clone()),
+        other => panic!("{other:?}"),
+    };
+    (moves, distance, d.inputs[0].items.len())
+}
+
+/// Two 20 × 20 × 10 boxes with the first one's top selected and Press Pull started on it. The tops
+/// of both: with the second's picked too the window extrudes, without it the window moves (#20226).
+fn press_pull_on_a_top() -> (crate::scenario::Harness, Sel, Sel) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new"})).unwrap();
+    let top = face(&h.app, Vec3::new(10.0, 10.0, 10.0));
+    let other = crate::dialogs::face_sel(&h.app.session, Vec3::new(50.0, 10.0, 10.0)).unwrap();
+    h.app.session.selection = vec![top.clone()];
+    h.step(&json!({"start": "solid.press_pull"})).unwrap();
+    h.frames(3);
+    (h, top, other)
+}
+
+/// Picks `sel` in the open window, or takes it out when it is picked, and checks that the window
+/// then moves its faces or not.
+fn toggle_pick(h: &mut crate::scenario::Harness, sel: &Sel, moves: bool) {
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, sel.clone());
+    h.frames(3);
+    assert_eq!(press_pull_form(h).0, moves);
+}
+
+/// Types `text` over the window's distance.
+fn type_distance(h: &mut crate::scenario::Harness, text: &str) {
+    h.step(&json!({"click": {"handle": "dialog:Distance"}})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": text})).unwrap();
+    h.frames(2);
+}
+
+/// Cancel after the picks switched the window puts back the selection Press Pull started from, not
+/// the picks made in the window (#20226).
+#[test]
+fn cancel_after_the_picks_switch_press_pull_restores_the_first_selection() {
+    for instead in [false, true] {
+        let (mut h, top, other) = press_pull_on_a_top();
+        toggle_pick(&mut h, &other, false);
+        if instead {
+            toggle_pick(&mut h, &top, true);
+        }
+        let picked = if instead { vec![other] } else { vec![top.clone(), other] };
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picked);
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.selection, vec![top], "instead {instead}");
+    }
+}
+
+/// A Press Pull window dragged aside stays there when its picks switch it (#20226).
+#[test]
+fn a_dragged_window_stays_put_when_the_picks_switch_press_pull() {
+    let (mut h, _, other) = press_pull_on_a_top();
+    let title = crate::scenario::handle_at("dialog:title").unwrap();
+    h.call("ui.drag", json!({"x0": title.x, "y0": title.y, "x1": title.x - 300.0, "y1": title.y, "steps": 8}));
+    h.frames(4);
+    let left = |h: &crate::scenario::Harness| h.app.viewport.dialog_rect.unwrap().min.x;
+    let dragged = left(&h);
+    for moves in [false, true] {
+        toggle_pick(&mut h, &other, moves);
+        assert!((left(&h) - dragged).abs() < 50.0, "moves {moves}: dragged to {dragged}, now at {}", left(&h));
+    }
+}
+
+/// A distance typed for a move that reads as Extrude's start distance is still a typed one: it
+/// stays when another body's face turns the window to Extrude, and back (#20226).
+#[test]
+fn a_typed_distance_like_extrude_s_start_survives_the_switch() {
+    let (mut h, _, other) = press_pull_on_a_top();
+    let start = crate::dialogs::extrude_start_distance(&h.app);
+    type_distance(&mut h, &start);
+    toggle_pick(&mut h, &other, false);
+    toggle_pick(&mut h, &other, true);
+    assert_eq!(press_pull_form(&h), (true, start, 1));
+}
+
+/// A reversed extrude's distance typed as a formula (`=3 mm`) moves the face 3 mm the other way
+/// (#20226).
+#[test]
+fn a_reversed_formula_distance_is_negated_for_move() {
+    let (mut h, _, other) = press_pull_on_a_top();
+    toggle_pick(&mut h, &other, false);
+    h.step(&json!({"widget": "Reverse Direction"})).unwrap();
+    h.frames(2);
+    type_distance(&mut h, "=3 mm");
+    toggle_pick(&mut h, &other, true);
+    let distance = press_pull_form(&h).1;
+    assert_eq!(h.app.session.doc.eval(&distance, ValueKind::Length).ok(), Some(-3.0), "{distance}");
+}
+
 /// Whether an accessibility node labeled `text` is drawn inside the published rect
 /// `rect_handle` ("dialog:header" is the dialog's heading band), so a same-named widget
 /// elsewhere on screen cannot satisfy the check.
@@ -1817,7 +2235,7 @@ fn press_pull_dialog_is_titled_press_pull() {
     let mut app = boxed();
     let top = face(&app, Vec3::new(20.0, 15.0, 20.0));
     let d = start(&mut app, vec![top], "solid.press_pull");
-    assert!(matches!(d.kind, Kind::Extrude { .. }));
+    assert!(matches!(d.kind, Kind::OffsetFaces { .. }));
     assert!(d.press_pull);
     assert_eq!(crate::dialogs::report_title(&d), "PRESS PULL");
 
@@ -2167,16 +2585,16 @@ fn path_pattern_editor(params: serde_json::Value) -> crate::scenario::Harness {
     h
 }
 
-/// An evenly spaced pattern's window shows no Distance Type choice and no step: the pattern works
-/// its step out from the path, so there is nothing there to type. OK keeps it evenly spaced.
+/// An evenly spaced pattern's window shows no step: the pattern works its step out from the path,
+/// so there is nothing there to type. OK keeps it evenly spaced.
 #[test]
 fn path_pattern_window_shows_no_step_for_even_spacing() {
     let mut h = path_pattern_editor(json!({"bodies":["Pin"],"even_spacing":true}));
     let id = h.app.session.doc.find_feature("Copies").unwrap().id;
     h.app.edit_feature(id);
     h.frames(4);
-    assert!(h.step(&json!({"widget":"Extent"})).is_err(), "no Distance Type choice");
-    assert!(h.step(&json!({"widget":"Spacing"})).is_err(), "no step field");
+    assert!(h.app.dialog.as_mut().unwrap().primary().is_none(), "no step field");
+    assert!(h.step(&json!({"widget":"Straight"})).is_err(), "nothing to measure");
     h.step(&json!({"widget":"OK"})).unwrap();
     h.frames(3);
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
@@ -2234,6 +2652,47 @@ fn path_pattern_window_switches_between_spacing_and_extent() {
         "{:?}",
         saved.kind
     );
+}
+
+/// #42920: Even in the Distance Type choice spreads the copies over the path, without a length to
+/// type. Spacing and Extent each get their own length back, and Straight, which Even has no use
+/// for, is not in its way.
+#[test]
+fn path_pattern_window_spreads_the_copies_evenly() {
+    let mut h = path_pattern_editor(json!({"bodies":["Pin"],"spacing":"pitch","spacing_measured":"straight"}));
+    let id = h.app.session.doc.find_feature("Copies").unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(4);
+    let sent = |h: &crate::scenario::Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"].clone();
+    let choose = |h: &mut crate::scenario::Harness, label: &str| {
+        h.step(&json!({"widget": label})).unwrap();
+        h.frames(3);
+        let p = sent(h);
+        (p["spacing"].clone(), p["distance"].clone(), p["even_spacing"].clone(), p["spacing_measured"].clone())
+    };
+    let none = serde_json::Value::Null;
+    assert_eq!(choose(&mut h, "Even"), (none.clone(), none.clone(), json!(true), json!("along_path")));
+    assert!(h.app.dialog.as_mut().unwrap().primary().is_none(), "no step field");
+    assert_eq!(choose(&mut h, "Extent"), (none.clone(), json!("20 mm"), none.clone(), json!("straight")));
+    assert_eq!(choose(&mut h, "Even"), (none.clone(), none.clone(), json!(true), json!("along_path")));
+    assert_eq!(choose(&mut h, "Spacing"), (json!("pitch"), none.clone(), none.clone(), json!("straight")));
+    choose(&mut h, "Even");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    // Three 4 mm pins, spread from the middle of the first, 2 mm along the 60 mm path, to its end.
+    let ends = |h: &crate::scenario::Harness| {
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let mut ends: Vec<f64> = world.bodies.iter().map(|b| b.mesh().bounds().max.x).collect();
+        ends.sort_by(f64::total_cmp);
+        ends
+    };
+    let found = ends(&h);
+    assert!(found.len() == 3 && found.iter().zip([4.0, 33.0, 62.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{found:?}");
+    // Edited again, Spacing starts at the dialog's own length: an even pattern saves none.
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert_eq!(choose(&mut h, "Spacing"), (json!("20 mm"), none.clone(), none, json!("along_path")));
 }
 
 #[test]
@@ -3824,6 +4283,7 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
         target: BodyName::from("Target"),
         edges: vec![Position(point)],
         order: Continuity::G3,
+        turned_side: true,
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
     let cmds = if let Kind::Surface(k) = kind {
@@ -4072,6 +4532,7 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
         target: BodyName::from("Target"),
         edges: vec![edge],
         order: Continuity::G2,
+        turned_side: true,
     };
     let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &matched, &IDENTITY, &[]).unwrap();
     assert!(matches!(inputs[0].items.as_slice(), [Sel::Face { body, .. }] if body == "Target"), "{:?}", inputs[0].items);
@@ -6099,6 +6560,15 @@ fn midplane_other_bisector_row_builds_and_reopens() {
     h.settle();
     h.frames(3);
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Midplane { other_bisector: true }));
+    // Unticked again, the command leaves the option out and OK gives the usual bisector.
+    h.step(&json!({"click":{"handle":"dialog:checkbox:Other bisector"}})).unwrap();
+    h.frames(3);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(!json!(commands).to_string().contains("\"other_bisector\":true"), "{commands:?}");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    let usual = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|(at, ..)| *at == id).map(|(_, _, pl)| pl).unwrap();
+    assert!((usual.normal().dot(Vec3::Z).abs() - 0.75_f64.sqrt()).abs() < 1e-9, "30° from XY: {usual:?}");
 }
 
 /// Offset Plane through a point: a vertex picked as well as the plane puts the plane through
@@ -8647,7 +9117,7 @@ fn press_pull_takes_every_profile_of_a_sketch_selected_in_the_browser_before_it_
 #[test]
 fn enter_after_a_sketch_clicked_in_the_browser_into_extrude_presses_ok() {
     let mut h = crate::scenario::Harness::new();
-    assert!(h.app.preferences.browser_arrow_keys, "the Browser takes Enter after a row click by default");
+    assert!(h.app.preferences.navigation.browser_arrow_keys, "the Browser takes Enter after a row click by default");
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
@@ -9678,6 +10148,7 @@ fn an_unchanged_ok_keeps_the_flat_tool_face_of_a_trim_or_a_split_face() {
 /// the triangle under the pointer.
 #[test]
 fn three_point_plane_dialog_takes_points_on_a_mesh_body() {
+    let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
     let mut h = crate::scenario::Harness::new();
     let path = h.dir.join("box.stl");
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]})).unwrap();

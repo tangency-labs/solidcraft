@@ -1311,6 +1311,74 @@ fn a_full_period_loop_is_centered_on_the_base_period() {
     }
 }
 
+/// A loop that starts on its closed surface's start lies on the surface's range, though the
+/// control points of one of its trims lie farther below that start than the fit tolerance: the
+/// trim itself runs 7.5 nm below it. The control points were taken for the trim, so the loop was
+/// put a whole period on, off the range, and the face measured there: a cut between two rings
+/// came out up to 20 % off. A trim that itself runs farther below than the tolerance is still
+/// placed by its lowest point.
+#[test]
+fn a_loop_is_put_on_the_range_by_its_curves_not_their_control_points() {
+    // A square tube of side 4 and height 3, closed in u (period 4), both parameters in mm.
+    let surface = Surface::Spline {
+        u_knots: vec![0., 0., 1., 2., 3., 4., 4.],
+        v_knots: vec![0., 0., 3., 3.],
+        points: [[-2., -2.], [2., -2.], [2., 2.], [-2., 2.], [-2., -2.]]
+            .map(|[x, y]| vec![[x, y, 0.], [x, y, 3.]])
+            .to_vec(),
+    };
+    let on = On::new(&surface).unwrap();
+    let line = |a, b| Curve2::Spline {
+        knots: vec![0., 0., 1., 1.],
+        points: vec![a, b],
+    };
+    // The bottom trim leaves (0, 0) at a slant of `dip` below u = 0 and turns to (1, 0): with
+    // u(t) = -3 dip t (1 - t)^2 + 3 t^2 (1 - t) + t^3 it dips lowest near t = dip / 2, by
+    // 3/4 dip^2 to first order. As a rational trim of equal weights too.
+    let given = |dip: f64, offset: f64, rational: bool| {
+        let low = [[0., 0.], [-dip, 0.], [1., 0.], [1., 0.]].map(|[u, v]| [u + offset, v]);
+        let knots = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+        let bottom = if rational {
+            Curve2::RationalSpline {
+                knots,
+                homogeneous: low.iter().map(|&[u, v]| [2. * u, 2. * v, 2.]).collect(),
+            }
+        } else {
+            Curve2::Spline {
+                knots,
+                points: low.to_vec(),
+            }
+        };
+        vec![
+            (bottom, true),
+            (line([offset + 1., 0.], [offset + 1., 3.]), true),
+            (line([offset + 1., 3.], [offset, 3.]), true),
+            (line([offset, 3.], [offset, 0.]), true),
+        ]
+    };
+    let tol = 1e-5;
+    for rational in [false, true] {
+        for offset in [0., 4., -8.] {
+            // The control point is 1e-4 below the start, the curve 7.5e-9.
+            let mut uses = given(1e-4, offset, rational);
+            on.close(&mut uses, tol).unwrap();
+            for ((got, _), (base, _)) in uses.iter().zip(given(1e-4, 0., rational)) {
+                for (p, q) in points(got).iter().zip(points(&base)) {
+                    assert!(
+                        (p[0] - q[0]).abs() < 1e-12 && p[1] == q[1],
+                        "given {offset} on, rational {rational}: {p:?}, not {q:?}"
+                    );
+                }
+            }
+            // The curve is 3/4 of 1e-4 below the start: more than the tolerance.
+            let far = 1e-2;
+            let mut uses = given(far, offset, rational);
+            on.close(&mut uses, tol).unwrap();
+            assert!((points(&uses[1].0)[0][0] - 5.).abs() < 1e-12, "{uses:?}");
+        }
+    }
+}
+
 /// A loop round a spline closed in u whose face is a little longer than the patch: its rims lie
 /// 5 µm past each end of the v range (a writer that holds a face on a longer patch than the one
 /// it writes leaves the face's trims there, on the patch continued). No pole is certified at
@@ -4888,6 +4956,61 @@ fn a_rational_trim_beside_a_pole_keeps_its_place_though_its_hull_is_wide() {
         }
         let (_, area) = walk(&l, pcs);
         assert!(area > 0., "area {area}");
+    }
+}
+
+/// A slice of a ball between two meridians, on a surface whose box is the whole period: a face
+/// has that box once a scale has made its surface a spline (#42759). The box says nothing of the
+/// slice's width, so the loop turns counter-clockwise within one period, whatever the width and
+/// wherever the trims are given. Slices of less than half a turn came out one period too wide.
+#[test]
+fn a_slice_from_pole_to_pole_keeps_its_width_in_a_box_of_the_whole_period() {
+    let radius = 15.;
+    let sphere = Surface::Sphere {
+        frame: about_z([0.; 3], false),
+        radius,
+    };
+    // (the trims are given, so the edges' curves are never read)
+    let curve = Curve::Line {
+        start: [0., 0., -radius],
+        end: [0., 0., radius],
+    };
+    let meridian = |u: f64| Curve2::Spline {
+        knots: vec![0., 0., 1., 1.],
+        points: vec![[u, -FRAC_PI_2], [u, FRAC_PI_2]],
+    };
+    let face_box = [[0., TAU], [-FRAC_PI_2, FRAC_PI_2]];
+    for width in [0.01, 0.5, 1., 1.9, 2., 2.1, 3., 3.99].map(|w| w * FRAC_PI_2) {
+        for start in [0., 1., 4., TAU - 0.5 * width, TAU - width] {
+            for turns in [[0., 0.], [-TAU, 0.], [0., TAU]] {
+                let far = meridian(start + width + turns[0]);
+                let near = meridian(start + turns[1]);
+                let part = |edge: u32, forward, given| EdgeUse {
+                    edge,
+                    curve: &curve,
+                    interval: [0., 1.],
+                    forward,
+                    tolerance: 2e-5,
+                    given: Some(given),
+                };
+                for l in [
+                    vec![part(0, true, &far), part(1, false, &near)],
+                    vec![part(1, false, &near), part(0, true, &far)],
+                ] {
+                    let case = format!("{width} wide from {start}, given {turns:?} on");
+                    let loops = std::slice::from_ref(&l);
+                    let pcs = &pcurves_within(&sphere, loops, 2e-5, Some(face_box)).unwrap()[0];
+                    let u = |edge: u32| {
+                        let at = l.iter().position(|use_| use_.edge == edge).unwrap();
+                        eval(&pcs[at], 0.5).unwrap()[0]
+                    };
+                    let span = u(0) - u(1);
+                    assert!((span - width).abs() < 1e-9, "{case}: {span} wide");
+                    let (_, area) = walk(&l, pcs);
+                    assert!(area > 0., "{case}: area {area}");
+                }
+            }
+        }
     }
 }
 
