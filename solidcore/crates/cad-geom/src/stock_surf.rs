@@ -420,9 +420,11 @@ const MET: f64 = 1e-6;
 #[must_use]
 pub fn meet(a: &Surf, b: &Surf, r: Vec3, tan: Vec3) -> Option<Vec3> {
     let mut x = r;
-    for _ in 0..6 {
+    for step in 0..12 {
         let f = [a.off(x), b.off(x), (x - r).dot(tan)];
-        if f.iter().all(|v| v.abs() < 1e-13) {
+        // (past the sixth step only where the surfaces cross so flat that it is not there yet)
+        let near = if step < 6 { 1e-13 } else { MET };
+        if f.iter().all(|v| v.abs() < near) {
             break;
         }
         let (na, nb) = (a.normal(x)?, b.normal(x)?);
@@ -500,7 +502,8 @@ mod tests {
     use super::*;
 
     /// A ball of radius 1 and a level plane: at 0.99 they meet where `x^2 + z^2` is 1 in the plane through
-    /// the root, at 1.001 nowhere, and a place off the ball is not given for one.
+    /// the root, at 1.001 nowhere, and a place off the ball is not given for one. At 0.999, looked for from
+    /// 0.9 along, the sixth step is 2.4e-5 off and the seventh 1.4e-7.
     #[test]
     fn two_surfaces_that_do_not_meet_give_no_point() {
         let ball = Surf::Round {
@@ -510,7 +513,7 @@ mod tests {
             },
             out: 1.0,
         };
-        let at = |z: f64| {
+        let from = |x: f64, z: f64| {
             let level = Surf::Plane {
                 point: Vec3::Z * z,
                 normal: Vec3::Z,
@@ -518,16 +521,21 @@ mod tests {
             meet(
                 &ball,
                 &level,
-                Vec3::new(0.03, 0.0, 0.9991_f64.sqrt()),
+                Vec3::new(x, 0.0, (1.0 - x * x).sqrt()),
                 Vec3::Y,
             )
         };
-        let met = at(0.99).unwrap();
+        let met = from(0.03, 0.99).unwrap();
         assert!(
             (met.len() - 1.0).abs() < 1e-9 && (met.z - 0.99).abs() < 1e-9,
             "{met:?}"
         );
-        assert!(at(1.001).is_none());
+        assert!(from(0.03, 1.001).is_none());
+        let far = from(0.9, 0.999).unwrap();
+        assert!(
+            (far.len() - 1.0).abs() <= MET && (far.z - 0.999).abs() <= MET,
+            "{far:?}"
+        );
     }
 
     #[test]
