@@ -3,14 +3,13 @@
 //! moves with its parts (see `weld_motion_tests.rs` for the check). Each weld's settings are
 //! saved and read back as a [`WeldRecord`] first, so what builds is what a file holds.
 
-use super::{BuiltWeld, presses_seam};
 use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp};
 
-use super::{BuiltWeld, WeldBuildRefusal, WeldEdit, WeldNotice, build_weld, fillet_picks_closed, sides_left_out};
+use super::{BuiltWeld, WeldBuildRefusal, WeldEdit, WeldNotice, build_weld, fillet_picks_closed, presses_seam, sides_left_out};
 use crate::weld::{WeldOtherSide, WeldPick, WeldRecord, WeldSection, WeldSettings, WeldSpans};
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
 use crate::weld_spot::SpotNotice;

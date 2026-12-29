@@ -55,7 +55,7 @@ pub fn pressed_sheets(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Press
     }
     match s.weld_type.as_str() {
         "spot" => {
-            let (points, top, places) = spot_places(s, parts).ok()?;
+            let (points, top, places, _) = spot_places(s, parts).ok()?;
             let area = picked(s, "area", parts).ok()?;
             let named_sheets = named(&[&points, &area]);
             let picked_below = named_sheets.iter().any(|&i| i != top);
