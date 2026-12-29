@@ -10397,7 +10397,7 @@ fn chamfered_groove() -> Body {
     b
 }
 
-/// A pocket, a through hole, a boss or a slot open at the slanted end on the upright face, inside the band of an inside round
+/// A pocket, a through hole or a boss on the upright face, inside the band of an inside round
 /// that runs on past an oblique end wall's tangent seam: refused, the body left as it was. The
 /// round carried on past the seam covered the pocket's mouth and filled it a tenth of the radius
 /// deep, with no error. The part is the notch `y < 0, z > 0` of a block along x, met with a wall
@@ -10448,7 +10448,8 @@ fn an_inside_round_past_an_oblique_seam_is_refused_over_a_feature_in_its_band() 
         let before = volume(&plain);
         let e = edge_at(&plain, [-3., 0., 0.]);
         blend(&plain, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
-        let per_length = (volume(&plain) - before) / ((1. - PI / 4.) * r * r);
+        let added = volume(&plain) - before;
+        let per_length = added / ((1. - PI / 4.) * r * r);
         assert!((17. ..20.).contains(&per_length), "{r}: {per_length}");
         for (what, corner, size, op) in [
             ("pocket", [2., -1., -4.], [2., 4., 2.], BooleanOp::Subtract),
@@ -10465,12 +10466,6 @@ fn an_inside_round_past_an_oblique_seam_is_refused_over_a_feature_in_its_band() 
                 BooleanOp::Subtract,
             ),
             ("boss", [2., -1., -4.], [2., 2., 2.], BooleanOp::Union),
-            (
-                "slot out through the end",
-                [2., -1., -4.],
-                [20., 4., 2.],
-                BooleanOp::Subtract,
-            ),
         ] {
             let b = boolean(part(), make_box(corner, size).unwrap(), op)
                 .unwrap()
@@ -10485,6 +10480,27 @@ fn an_inside_round_past_an_oblique_seam_is_refused_over_a_feature_in_its_band() 
             );
             assert_eq!(volume(&b).to_bits(), before.to_bits(), "{what}, {r}");
         }
+
+        // The slot opens through the end. Behind the support (0 <= y <= 3) it runs
+        // from x = 2 to the wall x = 9.25 - y/4. Its height is 2, so the empty
+        // volume is 2 * (7.25 * 3 - 9/8). The round adds material only at y < 0.
+        let cutter = make_box([2., -1., -4.], [20., 4., 2.]).unwrap();
+        let slotted = boolean(part(), cutter, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let cut = volume(&slotted);
+        assert!((before - cut - 41.25).abs() < 1e-5);
+        let e = edge_at(&slotted, [-3., 0., 0.]);
+        blend(&slotted, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+        assert!(slotted.check(CheckLevel::All).unwrap().is_valid());
+        assert!((volume(&slotted) - cut - added).abs() < 1e-5, "slot, R{r}");
+        let void = make_box([2., 0., -4.], [20., 3., 2.]).unwrap();
+        assert!(
+            boolean(slotted, void, BooleanOp::Intersect)
+                .unwrap()
+                .is_none(),
+            "R{r} filled part of the slot behind the wall"
+        );
     }
 }
 
