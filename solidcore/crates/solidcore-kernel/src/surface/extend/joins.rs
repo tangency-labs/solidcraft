@@ -27,7 +27,9 @@ use crate::surface::surface::{Surface, SurfaceKind};
 /// net's point farthest from the origin. What the removal of a join's knots finds on a cubic row grows
 /// with how many times longer the span before the join is than the extension: worked out apart in
 /// doubles, one to two units each time, 1500 for a span a thousand times as long. Past what this takes
-/// in the knot stays, and with it the surface as it was.
+/// in the knot stays, and with it the surface as it was. It is that measurement with some room, not a
+/// bound counted from the operations. What holds either way is how far a point may move: 9.1e-13 of
+/// the net's size a knot, so a crease lower than that goes as rounding does.
 const ROUNDINGS: f64 = 4096.0;
 
 /// `s` with every interior knot it has more than `max(1, p - 2)` times (`p` the degree in its
@@ -241,6 +243,24 @@ mod tests {
         let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
         let creased = surface(Net::new(points, 3, 3, u, v).expect("a creased patch"));
         assert!(with_plain_joins(&creased).expect("a refusal").is_none());
+    }
+
+    /// A crease 1e-12 high on that net, less than the 3.9e-11 its rounding is taken as, is not told from
+    /// one: the two spare knots go, and the surface is where it was to that.
+    #[test]
+    fn a_crease_within_the_rounding_goes_and_moves_nothing_farther() {
+        let net = insert_knots(&patch(), &[0.5, 0.5, 0.5], Direction::U).expect("knots");
+        let mut points = net.cpts();
+        for c in &mut points[3] {
+            c.z += 1e-12;
+        }
+        let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
+        let creased = surface(Net::new(points, 3, 3, u, v).expect("a creased patch"));
+        let plain = with_plain_joins(&creased)
+            .expect("a removal")
+            .expect("fewer knots");
+        assert_eq!(times(&knots(&plain)[0], 0.5), 1);
+        assert!(apart(&creased, &plain) < 1e-11);
     }
 
     /// Degree 3 by 1, `x = i / 2`, `y = j`, and a height only at `j = 1` from the sixth row on, over

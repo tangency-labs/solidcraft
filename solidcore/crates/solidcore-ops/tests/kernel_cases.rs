@@ -2772,6 +2772,81 @@ fn an_extension_is_replayed_by_the_rule_it_was_made_by() {
     );
 }
 
+/// Where the rules differ in whether they build at all, the replay does too. The half cylinder of radius
+/// 10 cut at z = 15 - y / 2 has the area `10 (15 pi - 10)`. Its top moved 25 folds, past its radius of
+/// curvature of 20 (unrolled it is `15 - 5 sin(s / 10)`). Releases to 0.75.0 refused that, and so does a
+/// record with `geodesics_only`; one without it goes 25 up each ruling, `250 pi` more.
+#[test]
+fn an_extension_only_the_new_rule_builds_is_refused_by_the_old_one() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let pi = std::f64::consts::PI;
+    let half = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 10.0,
+        start: 0.0,
+        end: pi,
+    };
+    let up = [0.0, 0.0, 1.0];
+    let wall = extrude(&[half], up, 20.0, 0.0, DraftCorner::default(), false).unwrap();
+    let at = [
+        [-20.0, -20.0, 25.0],
+        [20.0, -20.0, 25.0],
+        [20.0, 20.0, 5.0],
+        [-20.0, 20.0, 5.0],
+    ];
+    let sides = [0, 1, 2, 3].map(|i| Curve::Line {
+        start: at[i],
+        end: at[(i + 1) % 4],
+    });
+    let cut = solidcore_ops::sweep::planar_faces(&sides).unwrap();
+    let body = solidcore_ops::trim::trim_sheet(&wall, &cut, &[[0.0, 10.0, 1.0]]).unwrap();
+    let (record, order) = body.to_record().unwrap();
+    let top = (0..order.edges.len())
+        .find(|&i| {
+            let at = body.edge_closest_point(&order, i, [0.0, 10.0, 10.0]);
+            at.unwrap().is_some_and(|at| at.distance < 1e-9)
+        })
+        .unwrap();
+    let mut records = serde_json::Map::new();
+    records.insert("wall".to_owned(), serde_json::to_value(record).unwrap());
+    let run = |only: Option<bool>, refused: bool| {
+        let area = 10.0 * (15.0 * pi - 10.0) + 250.0 * pi;
+        let mut e = serde_json::json!({
+            "bodies": {"wall": {"trusted": true}},
+            "calls": [{"op": "extend_sheet", "inputs": ["wall"], "outputs": ["longer"], "params":
+                {"distance": 25.0, "how": "natural", "edge": {"kind": "edge", "picked": [{"index": top}]}}}],
+            "result": [{"made": "longer"}],
+            "expected": {"area_mm2": [area - 0.01, area + 0.01]}
+        });
+        if let Some(only) = only {
+            e["calls"][0]["params"]["geodesics_only"] = Value::Bool(only);
+        }
+        if refused {
+            e["calls"][0]["error"] = serde_json::json!("the moved edge folds over itself");
+        }
+        run_case_with_records(&e, || records.clone())
+    };
+    for only in [None, Some(false)] {
+        let made = run(only, false);
+        assert!(made.is_ok(), "{only:?}: {made:?}");
+    }
+    // the record of a refusal is met by one, that of a sheet is not
+    let old = run(Some(true), true);
+    assert!(old.is_ok(), "{old:?}");
+    let old = run(Some(true), false);
+    assert!(
+        matches!(&old, Err(Stop::Fail(why)) if why.contains("(extend_sheet) refused")),
+        "{old:?}"
+    );
+    let new = run(None, true);
+    assert!(
+        matches!(&new, Err(Stop::Fail(why)) if why.contains("ran where the rig's refused")),
+        "{new:?}"
+    );
+}
+
 /// A side kept for a neighbour that a point is near names it; one a point misses names none. A miss that
 /// is no reason, or that names an edge too, is a damaged record, not a miss.
 #[test]

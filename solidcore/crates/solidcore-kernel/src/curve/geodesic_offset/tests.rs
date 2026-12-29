@@ -1512,6 +1512,12 @@ fn a_curve_at_a_constant_angle_round_a_cylinder_is_the_helix() {
         on(&asked),
         Err(GeodesicError::Kernel(SolidError::OutOfFuel { .. }))
     ));
+    // one cancelled half way through says so
+    asked.set_cancel_token(CancelToken::after_polls(polls / 2));
+    assert!(matches!(
+        on(&asked),
+        Err(GeodesicError::Kernel(SolidError::Cancelled { .. }))
+    ));
     let past = high + 0.5 * (high - low);
     assert!(matches!(
         run(Vec3::new(0.0, ca, sa), past),
