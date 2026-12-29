@@ -2160,6 +2160,9 @@ pub struct Session {
     /// The view before the last Swap Shown and Hidden and the one it left
     /// (`browser.swap_visibility`), for a second swap to put back exactly. Not saved.
     pub(crate) swap_memory: Option<Box<cmd::browser::SwapMemory>>,
+    /// The bodies Show/Hide All Bodies hid last (`browser.toggle_bodies`), which it shows again
+    /// while they are all still hidden. Not saved.
+    pub(crate) bodies_hidden_together: std::collections::BTreeSet<String>,
     /// [`Session::design_hidden`]'s last answer (#22107).
     design_hidden_cache: std::sync::Mutex<Option<occurrences::DesignHiddenCache>>,
     /// The hidden joints, folders and bodies of the view, as sets: the browser asks about every
@@ -3489,6 +3492,7 @@ impl Session {
             opacity_base: Default::default(),
             disabled_cache: Default::default(),
             swap_memory: None,
+            bodies_hidden_together: Default::default(),
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
@@ -8033,6 +8037,7 @@ impl Session {
             opacity_base: self.visibility.opacity.clone(),
             disabled_cache: Default::default(),
             swap_memory: None,
+            bodies_hidden_together: Default::default(),
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
@@ -8337,6 +8342,7 @@ impl Session {
             opacity_base: Default::default(),
             disabled_cache: Default::default(),
             swap_memory: None,
+            bodies_hidden_together: Default::default(),
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
@@ -9126,9 +9132,11 @@ impl Session {
         let selection = std::mem::take(&mut computed.selection);
         // This session's inspection picks follow the computation's renames.
         computed.control_nets = std::mem::take(&mut self.control_nets);
+        computed.bodies_hidden_together = std::mem::take(&mut self.bodies_hidden_together);
         computed.comb = self.comb.take();
         computed.remap_hidden_bodies_map(&self.doc, &state, &renames);
         self.control_nets = std::mem::take(&mut computed.control_nets);
+        self.bodies_hidden_together = std::mem::take(&mut computed.bodies_hidden_together);
         self.comb = computed.comb.take();
         computed.selection = selection;
         let started =

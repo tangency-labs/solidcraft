@@ -1,0 +1,20 @@
+{
+  "en": {
+    "cmd.browser_toggle_bodies": "Show/Hide All Bodies"
+  },
+  "de": {
+    "cmd.browser_toggle_bodies": "Alle Körper ein-/ausblenden"
+  },
+  "es": {
+    "cmd.browser_toggle_bodies": "Mostrar/ocultar todos los cuerpos"
+  },
+  "fr": {
+    "cmd.browser_toggle_bodies": "Afficher/masquer tous les corps"
+  },
+  "ja": {
+    "cmd.browser_toggle_bodies": "すべてのボディを表示/非表示"
+  },
+  "zh": {
+    "cmd.browser_toggle_bodies": "显示/隐藏所有实体"
+  }
+}
