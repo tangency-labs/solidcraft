@@ -615,21 +615,48 @@ mod smlib {
         };
         let mut body = with_history(body, history, a, b);
         // A union's intersection curve can leave a tangent contact with a hook, or a 2D trim with
-        // an almost kink, inside its tolerance (`SmBSplineCurve` tests 13 and 14, #34109, #3421):
-        // SMLib's check refuses the result at the end of the feature, where the union can no
-        // longer answer. The certified cusp heal trims, splits or refits only such curves, within
-        // the tolerances the body already has and raising none, and is kept only where the check
-        // strictly improves; a body it cannot improve is the union's as before. A cut's cusp can
-        // be the near-tangent cut the check names to the user (`grazing_cut_face`), so a cut is
-        // left to that check rather than healed here.
+        // an almost kink, inside its tolerance (`SmBSplineCurve` tests 13 and 14, #34109,
+        // solidcore#3421): SMLib's check refuses the result at the end of the feature, where the
+        // union can no longer answer. The certified cusp heal trims, splits or refits only such
+        // curves, within the tolerances the body already has and raising none, and is kept only
+        // where the check strictly improves; a body it cannot improve is the union's as before. A
+        // cut's cusp can be the near-tangent cut the check names to the user (`grazing_cut_face`),
+        // so a cut is left to that check rather than healed here.
         if op == BoolOp::Union && step != crate::validation::Step::Skip {
             match crate::heal_curve_cusps(&body) {
-                Ok(Some((healed, _))) => {
-                    let history = body.history().cloned();
-                    body = healed.with_checked_history(history, &record::counts(&[a, b]));
+                Ok(Some((healed, heal))) => {
+                    // The heal edits curves in place, or splits an edge or removes a face: then
+                    // the healed body no longer has the boolean result's faces and edges in the
+                    // same order, and the boolean's history would describe the wrong entities.
+                    let same_entities = healed.face_count() == body.face_count()
+                        && healed.edge_count() == body.edge_count()
+                        && heal.face_source.iter().copied().eq(0..body.face_count());
+                    if same_entities {
+                        let history = body.history().cloned();
+                        body = healed.with_checked_history(history, &record::counts(&[a, b]));
+                    } else if heal.check.is_none() {
+                        // A split changes the edge count and no exact history is kept for the
+                        // healed body. It passes SMLib's check, so it needs none at the feature's
+                        // end; one that still fails keeps the boolean's history below, where it
+                        // can still be waived as an operand's own cusp.
+                        log::debug!(
+                            target: "smlib",
+                            "the union's cusp heal changed faces {} -> {} or edges {} -> {}; its history is not kept",
+                            body.face_count(),
+                            healed.face_count(),
+                            body.edge_count(),
+                            healed.edge_count()
+                        );
+                        body = healed.with_checked_history(None, &record::counts(&[a, b]));
+                    } else {
+                        log::debug!(target: "smlib", "the union's cusp heal changed topology and left failures; keeping the boolean result and its history");
+                    }
                 }
                 Ok(None) => {}
                 Err(e) if stopped(&e) || matches!(&e, KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+                Err(KernelError::Internal(e)) => {
+                    log::warn!(target: "smlib", "the cusp heal of a boolean result failed: kernel internal error: {e}");
+                }
                 Err(e) => log::debug!(target: "smlib", "the cusp heal of a boolean result could not run: {e}"),
             }
         }
