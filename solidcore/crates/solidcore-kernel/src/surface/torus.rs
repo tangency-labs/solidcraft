@@ -944,7 +944,10 @@ impl Torus {
         const STEPS: usize = 200;
         let (major, minor) = (self.major_radius, self.minor_radius);
         let axis = self.base.position().z_axis();
-        let from = origin - self.base.position().origin();
+        // distances from the line's point nearest the centre, so that a far origin costs no digits
+        let away = origin - self.base.position().origin();
+        let middle = -away.dot(direction);
+        let from = away + direction * middle;
         let known = [major, minor, reach, from.length(), direction.length()];
         if !known.iter().all(|x| x.is_finite())
             || minor <= 2.0 * reach
@@ -971,13 +974,12 @@ impl Torus {
         };
         // the stretch of the line inside the ball that holds every point within `reach`
         let ball = major + minor + reach;
-        let middle = -from.dot(direction);
-        let nearest = (from + direction * middle).length();
+        let nearest = from.length();
         if nearest > ball {
             return Some(Vec::new());
         }
-        let half = det::sqrt(ball * ball - nearest * nearest);
-        let (mut t, end) = (middle - half, middle + half);
+        let end = det::sqrt(ball * ball - nearest * nearest);
+        let mut t = -end;
         let mut crossings = Vec::new();
         for _ in 0..STEPS {
             if t >= end {
@@ -992,10 +994,11 @@ impl Torus {
                 t += clear.max(steady);
             } else if distance.abs() + reach < change {
                 // crossed once in the steady stretch, and left by more than `reach` at its end
-                crossings.push(crossing_within(t, t + steady, |t| {
+                let at = crossing_within(t, t + steady, |t| {
                     let (distance, slope, _) = tube(t);
                     (distance, slope)
-                }));
+                });
+                crossings.push(middle + at);
                 t += steady;
             } else if clear > 0.0 {
                 t += clear;
@@ -2661,6 +2664,16 @@ mod tests {
             (Vec3::new(7.0, 0.0, 30.0), Vec3::new(0.0, 0.0, -1.0)),
         ] {
             assert_eq!(torus.line_crossings(centre + o, d, 1e-3), None);
+        }
+        // from 1e10 away, where a distance's last digit is 2e-6
+        let far = Vec3::new(-1.0e10, 1.5, 0.0);
+        let at = torus
+            .line_crossings(centre + far, Vec3::new(1.0, 0.0, 0.0), 1e-3)
+            .unwrap();
+        let (outer, inner) = (166.75_f64.sqrt(), 46.75_f64.sqrt());
+        assert_eq!(at.len(), 4);
+        for (t, x) in at.iter().zip([-outer, -inner, inner, outer]) {
+            assert!((t - (1.0e10 + x)).abs() < 1e-5, "{at:?}");
         }
     }
 

@@ -1455,13 +1455,33 @@ impl Cone {
         }
         let (one, other) = (sum / a, c / sum);
         let (first, last) = (one.min(other), one.max(other));
+        // Where the radius at a zero is far smaller than at `p`, as near the apex, `b² - a c`
+        // loses the digits the zero needs: Newton's steps on `ρ - R` itself bring them back. The
+        // slope tells the two zeros apart: `ρ - R` falls to the first and rises from the last.
+        let settled = |mut t: f64, rises: bool| {
+            for _ in 0..8 {
+                let (qx, qy) = (px + t * dx, py + t * dy);
+                let rho = det::hypot(qx, qy);
+                let past = rho - (radius + widening * t);
+                let slope = (qx * dx + qy * dy) / rho - widening;
+                if !slope.is_finite() || slope == 0.0 || (slope > 0.0) != rises {
+                    return None;
+                }
+                let step = past / slope;
+                if step.abs() <= 1.0e-14 * (radius.abs() + t.abs() + rho) {
+                    return Some(start + t);
+                }
+                t -= step;
+            }
+            None
+        };
         Some(if a > 0.0 {
-            vec![start + first, start + last]
+            vec![settled(first, false)?, settled(last, true)?]
         } else if widening > 0.0 {
             // (the other zero is on the far side of the apex)
-            vec![start + last]
+            vec![settled(last, false)?]
         } else {
-            vec![start + first]
+            vec![settled(first, true)?]
         })
     }
 
@@ -2820,6 +2840,17 @@ mod tests {
         assert_eq!(
             cross(Vec3::new(6.0, 0.0, 0.0), Vec3::new(-0.5, 0.0, 1.0)),
             None
+        );
+        // beside the apex of a wide cone, where the radius is a hundred millionth of the base's
+        let wide =
+            crate::primitive::api_primitives::create_cone_surface(&k(), base, 5.0e4, 1.0, 99_998.0)
+                .unwrap();
+        let at = wide
+            .line_crossings(base + Vec3::new(0.0005, 0.0, -20.0), Vec3::Z, 1e-5)
+            .unwrap();
+        assert!(
+            at.len() == 1 && (at[0] - 100_019.999).abs() < 1e-8,
+            "{at:?}"
         );
         // slanted lines: on the side at every crossing, and the sign of `ρ - R` changes nowhere
         // else
