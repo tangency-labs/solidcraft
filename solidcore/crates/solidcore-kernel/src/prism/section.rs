@@ -168,7 +168,15 @@ pub fn plane_section_regions(
             .zip(&touching)
             .flat_map(|(run, &in_doubt)| run.iter().map(move |&seg| Candidate { seg, in_doubt }))
             .collect();
-        let (bounding, kept) = bounding_curves(k, b, frame, tol, &candidates, in_plane, &edges)?;
+        let (bounding, kept) = bounding_curves(
+            k,
+            (b, &mut scratch),
+            frame,
+            tol,
+            &candidates,
+            in_plane,
+            &edges,
+        )?;
         runs = bounding.into_iter().map(|seg| vec![seg]).collect();
         whole = kept;
     }
