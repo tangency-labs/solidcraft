@@ -221,15 +221,15 @@ to the left of the cursor, so it stays in view.
 
 ### Edges on shaded views
 
-Choose **Visual style › Shaded with sharp edges** on the navigation bar to hide
-the lines where a fillet meets the faces beside it. Sharp edges, hole rims and
-outlines stay visible. You can still select a hidden tangent edge. Choose
-**Shaded with edges** to see those lines again. The choice carries over to the
-next session and leaves drawing views unchanged.
+On the navigation bar, open **Visual style** and choose **Shaded with edges**.
+Open the menu again and use **Tangent edges** to choose how the lines where a
+fillet meets its neighbours appear. **Visible** draws them normally, **Faint**
+draws light continuous lines and **Hidden** leaves them out. Sharp edges, hole
+rims and outlines stay visible. You can still select a hidden tangent edge.
 
-Choose **Visual style › Shaded with faint tangents** to show the same transitions
-as light, continuous lines. Only tangent edges use the lighter stroke. Sharp
-edges and outlines keep their usual appearance.
+**Show hidden edges** reveals edges behind faces and restores normal tangent
+lines. Choosing **Faint** or **Hidden** switches off hidden edges. The style
+carries over to the next session and leaves drawing views unchanged.
 
 Shaded views omit certified smooth joins between spline spans on extruded
 walls. Real creases, cap outlines and authored face splits remain visible.

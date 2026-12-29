@@ -329,8 +329,13 @@ fn navigation_bar_buttons_run_registered_commands() {
     let echo = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language).format("ui.command_done", &[("command", label)]);
     assert!(h.app.session.log.iter().skip(log).any(|line| line == &echo));
     assert_eq!(h.app.ui.visual_style, 1);
+    h.step(&json!({"click":{"handle":"nav:slot:visual_style"}})).unwrap();
+    assert!(crate::scenario::rect_of("nav:style:tangent_edges").is_none());
+    h.step(&json!({"click":{"handle":"nav:style:shaded_with_edges"}})).unwrap();
+    assert_eq!(h.app.ui.visual_style, 0);
     for (style, index) in [("shaded_with_sharp_edges", 4), ("shaded_with_faint_tangents", 5)] {
         h.step(&json!({"click":{"handle":"nav:slot:visual_style"}})).unwrap();
+        h.step(&json!({"click":{"handle":"nav:style:tangent_edges"}})).unwrap();
         h.step(&json!({"click":{"handle":format!("nav:style:{style}")}})).unwrap();
         assert_eq!(h.app.ui.visual_style, index);
         let mut restored = crate::SolveApp::new(Default::default(), Default::default());

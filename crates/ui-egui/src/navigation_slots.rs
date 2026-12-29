@@ -39,6 +39,52 @@ pub(crate) const VISUAL_STYLES: [(&str, &str); 6] = [
     ("shaded_with_faint_tangents", "navbar.style.shaded_with_faint_tangents"),
 ];
 
+/// The navigation and ribbon menus share the same six saved styles. Showing hidden
+/// edges and changing the tangent stroke are alternatives, not independent layers.
+pub(crate) struct StyleChoice {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub style: &'static str,
+    pub icon: &'static str,
+    pub checked: bool,
+}
+
+pub(crate) struct StyleMenu {
+    pub modes: [StyleChoice; 3],
+    pub edges: Option<(StyleChoice, [StyleChoice; 3])>,
+}
+
+pub(crate) fn style_menu(current: u8) -> StyleMenu {
+    use solidcraft_engine::schema::view_navigation::VisualStyle::*;
+    let edged = ![Shaded.index(), Wireframe.index()].contains(&current);
+    let hidden = current == ShadedWithHiddenEdges.index();
+    let row = |key, label, style: solidcraft_engine::schema::view_navigation::VisualStyle, checked| StyleChoice {
+        key,
+        label,
+        style: VISUAL_STYLES[usize::from(style.index())].0,
+        icon: visual_style_icon(style.index()),
+        checked,
+    };
+    let modes = [
+        row("shaded", "navbar.style.shaded", Shaded, current == Shaded.index()),
+        row("shaded_with_edges", "navbar.style.shaded_with_edges", ShadedWithEdges, edged),
+        row("wireframe", "navbar.style.wireframe", Wireframe, current == Wireframe.index()),
+    ];
+    let edges = edged.then(|| {
+        let mut toggle = row("shaded_with_hidden_edges", "navbar.style.show_hidden", ShadedWithHiddenEdges, hidden);
+        if hidden {
+            toggle.style = VISUAL_STYLES[usize::from(ShadedWithEdges.index())].0;
+        }
+        let tangents = [
+            row("tangents_visible", "navbar.style.tangents_visible", ShadedWithEdges, current == ShadedWithEdges.index() || hidden),
+            row("shaded_with_faint_tangents", "navbar.style.tangents_faint", ShadedWithFaintTangents, current == ShadedWithFaintTangents.index()),
+            row("shaded_with_sharp_edges", "navbar.style.tangents_hidden", ShadedWithSharpEdges, current == ShadedWithSharpEdges.index()),
+        ];
+        (toggle, tangents)
+    });
+    StyleMenu { modes, edges }
+}
+
 /// Each visual style's icon, in [`VISUAL_STYLES`] order.
 const VISUAL_STYLE_ICONS: [&str; VISUAL_STYLES.len()] =
     ["style_shaded_edges", "style_shaded", "style_wireframe", "style_hidden_edges", "style_sharp_edges", "style_faint_tangents"];

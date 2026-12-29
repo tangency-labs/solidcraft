@@ -981,16 +981,30 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .chain(app.session.doc.named_views.iter().map(|v| act("ui.restoreView", &v.name, "camera").with(json!({"view": v.name, "saved": true}))))
             .collect(),
         Target::SetViewOrientation => vec![set_as_item(app), act("view.frame", tr!(app, "ui.reset"), "home").with(json!({"reset": true}))],
-        Target::VisualStyle => crate::navigation_slots::VISUAL_STYLES
-            .iter()
-            .enumerate()
-            .map(|(index, (style, label))| {
-                let current = crate::navigation_slots::VISUAL_STYLES.get(usize::from(app.ui.visual_style)).map(|(id, _)| id);
-                let mut item = choice(app, "view.visual_style", label, json!({"style": style}), &json!(current));
-                item.icon = crate::navigation_slots::visual_style_icon(u8::try_from(index).unwrap_or_default()).into();
+        Target::VisualStyle => {
+            let menu = crate::navigation_slots::style_menu(app.ui.visual_style);
+            let option = |row: crate::navigation_slots::StyleChoice| {
+                let mut item = cmd(app, "view.visual_style", app.tr_by_id(row.label)).with(json!({"style":row.style}));
+                item.shortcut.clear();
+                item.icon = row.icon.into();
+                item.checked = Some(row.checked);
+                item.radio = true;
                 item
-            })
-            .collect(),
+            };
+            let mut rows = Vec::from(menu.modes.map(option));
+            if let Some((hidden, tangents)) = menu.edges {
+                let mut toggle = option(hidden);
+                toggle.radio = false;
+                rows.push(Item::sep());
+                rows.push(toggle);
+                let mut group = group(tr!(app, "navbar.style.tangents"), "", tangents.map(option).into());
+                if let Some(active) = group.children.iter().find(|row| row.checked == Some(true)) {
+                    group.shortcut.clone_from(&active.label);
+                }
+                rows.push(group);
+            }
+            rows
+        }
         Target::DragScope => solidcraft_engine::schema::drag_scope::DragScope::ALL
             .into_iter()
             .map(|scope| {
@@ -5037,13 +5051,17 @@ mod tests {
         assert_eq!(h.app.menu.target, Target::VisualStyle);
         assert!(h.app.viewport.context_menu.is_some());
         let menu = describe(&h.app);
-        let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(
-            labels,
-            ["Shaded with edges", "Shaded", "Wireframe", "Shaded with hidden edges", "Shaded with sharp edges", "Shaded with faint tangents"]
-        );
+        let labels: Vec<_> = menu["items"].as_array().unwrap().iter().take(3).map(|i| i["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["Shaded", "Shaded with edges", "Wireframe"]);
         let rows = items(&h.app, &Target::VisualStyle);
         assert_eq!(rows.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Shaded with edges"]);
+        let tangents = &rows.iter().find(|row| row.label == "Tangent edges").unwrap().children;
+        assert_eq!(tangents.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Visible", "Faint", "Hidden"]);
+        for (label, style) in [("Faint", 5), ("Hidden", 4), ("Visible", 0), ("Show hidden edges", 3), ("Show hidden edges", 0)] {
+            h.call("ui.menuPick", json!({"item":label}));
+            assert_eq!(h.app.ui.visual_style, style, "{label}");
+            h.call("ui.start", json!({"command":"view.visual_style"}));
+        }
         h.call("ui.menuPick", json!({"item":"Wireframe"}));
         assert_eq!(h.app.ui.visual_style, 2);
         assert!(h.app.viewport.context_menu.is_none());
@@ -5056,6 +5074,7 @@ mod tests {
         assert!(!error(&h), "{:?}", h.app.status);
         assert_eq!(h.app.menu.target, Target::VisualStyle);
         assert!(h.app.viewport.context_menu.is_some());
+        assert_eq!(items(&h.app, &Target::VisualStyle).len(), 3);
         assert_eq!(items(&h.app, &Target::VisualStyle).iter().find(|i| i.label == "Wireframe").unwrap().checked, Some(true));
         // The drop-down closes on a pick, so the toggle is checked with the opener's rect directly.
         let button = egui::Rect::from_min_size(egui::pos2(40.0, 60.0), egui::vec2(28.0, 28.0));
