@@ -44023,6 +44023,7 @@ mod round_into_wall {
     use super::*;
     use solidcore_ops::blend::{blend, blend_with, Blend, BlendOptions, Corners};
     use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::revolve;
     use solidcore_ops::{make_cylinder, make_sphere, BooleanOp, CheckLevel};
 
     /// The disc's radius (5 thick, z 0 to 5) and the boss's (3 tall, under the disc).
@@ -45587,6 +45588,381 @@ mod round_into_wall {
         );
         assert!(refused.is_err(), "{refused:?}");
         assert!(rel(volume(&b), before) < 1e-12);
+    }
+
+    /// A flat arm x 0..20, y -6.3..6.3 running into a round hub of radius 7 about the z axis
+    /// (its top at z = 8.5), both on a plate, the arm's top `step` above the hub's. Over the hub
+    /// (x up to `sqrt(7^2 - 6.3^2)` = 3.05 on the arm's sides) an arm's side is only `step`
+    /// high; past it, it runs down to the plate.
+    fn arm_over_a_hub(step: f64) -> Body {
+        let plate = make_box([-20.0, -20.0, -2.0], [60.0, 40.0, 2.0]).unwrap();
+        let hub = make_cylinder([0.0, 0.0, 0.0], 7.0, 8.5).unwrap();
+        let arm = make_box([0.0, -6.3, 0.0], [20.0, 12.6, 8.5 + step]).unwrap();
+        let on = boolean(plate, hub, BooleanOp::Union).unwrap().unwrap();
+        boolean(on, arm, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// The round of the arm's top edge keeps its radius and stops on the hub's side and top carried
+    /// on into the arm: all of it is taken outside the hub, over the hub only what is above its top.
+    #[test]
+    fn a_round_past_a_low_step_onto_a_round_hub_stops_on_the_hub() {
+        all_fixes();
+        for (side, step, r) in [
+            (1.0, 0.0921, 1.2),
+            (-1.0, 0.0921, 1.2),
+            (1.0, 0.0921, 0.5),
+            (1.0, 0.4, 2.0),
+        ] {
+            let at = format!("side {side} step {step} r {r}");
+            let b = arm_over_a_hub(step);
+            let before = volume(&b);
+            let edge = edge_at(&b, [12.0, side * 6.3, 8.5 + step]);
+            blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+            let n = 400_000_u32;
+            let mut expect = 0.0;
+            for i in 0..n {
+                let theta = (f64::from(i) + 0.5) / f64::from(n) * std::f64::consts::FRAC_PI_2;
+                let y = 6.3 - r + r * theta.sin();
+                let deep = r * (1.0 - theta.cos());
+                let hub = (49.0 - y * y).sqrt();
+                expect += (deep * (20.0 - hub) + deep.min(step) * hub) * r * theta.cos();
+            }
+            expect *= std::f64::consts::FRAC_PI_2 / f64::from(n);
+            let got = before - volume(&b);
+            assert!(
+                rel(got, expect) < 1e-7,
+                "{at}: took {got}, the round stopped by the hub {expect}"
+            );
+        }
+    }
+
+    /// The plate's long edge or the arm's other top edge picked with the arm's edge, in one blend:
+    /// what each takes alone, the plate's `(1 - pi / 4) r^2 60`.
+    #[test]
+    fn a_round_that_stops_on_a_round_hub_leaves_the_other_picked_rounds_whole() {
+        all_fixes();
+        let r = 1.2;
+        let on_arm = [12.0, 6.3, 8.5921];
+        let takes = |picks: &[[f64; 3]]| {
+            let b = arm_over_a_hub(0.0921);
+            let before = volume(&b);
+            let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+            let sizes = vec![r; edges.len()];
+            blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{picks:?}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{picks:?}");
+            before - volume(&b)
+        };
+        let arm = takes(&[on_arm]);
+        let plate = (1.0 - PI / 4.0) * r * r * 60.0;
+        let other = [12.0, -6.3, 8.5921];
+        for (picks, expect) in [
+            (vec![on_arm, [10.0, 20.0, 0.0]], arm + plate),
+            (vec![[10.0, 20.0, 0.0], on_arm], arm + plate),
+            (vec![on_arm, [10.0, -20.0, 0.0]], arm + plate),
+            (vec![on_arm, other], 2.0 * arm),
+            (vec![on_arm, other, [10.0, 20.0, 0.0]], 2.0 * arm + plate),
+        ] {
+            let got = takes(&picks);
+            assert!(
+                rel(got, expect) < 1e-7,
+                "{picks:?}: took {got}, not {expect}"
+            );
+        }
+    }
+
+    /// The hub's own rim picked with the arm's edge, in one blend: what each takes alone. The arm's
+    /// round bares a little more of the hub's top, and a rim blended after it ran on along that. The
+    /// rim's round takes the quarter round's corner about the hub's axis, outside the arm: at `rho`
+    /// over all but `2 asin(half / rho)` of the turn.
+    #[test]
+    fn a_round_hubs_rim_picked_with_an_arms_edge_ends_at_the_arm() {
+        all_fixes();
+        for (half, step, r) in [
+            (4.0, 0.0921, 1.2),
+            (3.0, 0.0921, 2.0),
+            (5.0, 0.0921, 1.2),
+            (5.0, 0.4, 2.0),
+            (6.3, 0.0921, 0.5),
+        ] {
+            let plate = make_box([-20.0, -20.0, -2.0], [60.0, 40.0, 2.0]).unwrap();
+            let hub = make_cylinder([0.0, 0.0, 0.0], 7.0, 8.5).unwrap();
+            let arm = make_box([0.0, -half, 0.0], [20.0, 2.0 * half, 8.5 + step]).unwrap();
+            let on = boolean(plate, hub, BooleanOp::Union).unwrap().unwrap();
+            let part = boolean(on, arm, BooleanOp::Union).unwrap().unwrap();
+            let n = 400_000_u32;
+            let mut expect = 0.0;
+            for i in 0..n {
+                let theta = (f64::from(i) + 0.5) / f64::from(n) * std::f64::consts::FRAC_PI_2;
+                let deep = r * (1.0 - theta.cos());
+                let y = half - r + r * theta.sin();
+                let hub = (49.0 - y * y).sqrt();
+                let rho = 7.0 - r + r * theta.sin();
+                let turn = 2.0 * PI - 2.0 * (half / rho).asin();
+                let taken = deep * (20.0 - hub) + deep.min(step) * hub + deep * rho * turn;
+                expect += taken * r * theta.cos();
+            }
+            expect *= std::f64::consts::FRAC_PI_2 / f64::from(n);
+            let (on_arm, on_rim) = ([12.0, half, 8.5 + step], [-7.0, 0.0, 8.5]);
+            for picks in [[on_arm, on_rim], [on_rim, on_arm]] {
+                let at = format!("half {half} step {step} r {r} picks {picks:?}");
+                let b = part.copy().unwrap();
+                let before = volume(&b);
+                let edges = picks.map(|p| edge_at(&b, p));
+                blend(&b, Blend::Round, &edges, &[r; 2], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+                assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+                let got = before - volume(&b);
+                assert!(
+                    rel(got, expect) < 1e-7,
+                    "{at}: took {got}, each alone {expect}"
+                );
+            }
+        }
+    }
+
+    /// A round running in under a leaning block whose foot has a groove along it: the leaning wall
+    /// alone cuts it off, as beside the block without the groove. The whole round takes
+    /// `(1 - pi / 4) r^2 24.34`, 0.003 of it under the block.
+    #[test]
+    fn a_round_under_a_leaning_block_with_a_groove_in_its_foot_still_builds() {
+        all_fixes();
+        let corners = [
+            [0.72, 9.55, 0.0],
+            [12.73, 9.55, 0.0],
+            [15.61, 9.55, 9.6],
+            [-3.744514, 9.55, 9.6],
+        ];
+        let outline: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let mut block = extrude(
+            &outline,
+            [0.0, -1.0, 0.0],
+            19.1,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        for y in [9.55, -9.55] {
+            let groove = make_cylinder([0.0, 0.0, 0.0], 1.75, 150.0).unwrap();
+            // its axis turned from z to x
+            groove
+                .transform(&[
+                    [0.0, 0.0, -1.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [-60.0, y, 0.459, 1.0],
+                ])
+                .unwrap();
+            block = boolean(block, groove, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let plate = make_box([0.0, -12.17, -7.79], [17.93, 24.34, 7.79]).unwrap();
+        let b = boolean(plate, block, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&b);
+        let edge = edge_at(&b, [0.0, 11.77, 0.0]);
+        blend(&b, Blend::Round, &[edge], &[0.82], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let whole = (1.0 - PI / 4.0) * 0.82 * 0.82 * 24.34;
+        let left = whole - (before - volume(&b));
+        assert!(
+            (0.0025..0.0035).contains(&left),
+            "{left} left under the block"
+        );
+        assert!((volume(&b) - 6190.1235).abs() < 1e-3, "{}", volume(&b));
+    }
+
+    /// A round hub beside one picked edge is not planned because a wall leans over the face of
+    /// another: with the edge of [`block_with_an_overhang`] refused for no room in the same pick,
+    /// the arm's chamfer takes what it takes alone, `20 c^2 / 2`, and the block's its own,
+    /// `t^2 40^3 / 6 + 20 c^2 / 2`.
+    #[test]
+    fn a_chamfer_beside_a_round_hub_is_the_same_picked_with_one_under_an_overhang() {
+        all_fixes();
+        let t = 0.005;
+        for (step, c) in [(0.4, 0.5), (1.0, 1.2), (1.0, 2.0)] {
+            let at = format!("step {step} c {c}");
+            let arm = arm_over_a_hub(step);
+            arm.transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 60.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let link = make_box([-10.0, 25.0, 0.0], [10.0, 20.0, 1.0]).unwrap();
+            let on = boolean(block_with_an_overhang(t), link, BooleanOp::Union);
+            let b = boolean(on.unwrap().unwrap(), arm, BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let before = volume(&b);
+            let edges = [
+                edge_at(&b, [12.0, 66.3, 8.5 + step]),
+                edge_at(&b, [30.0, 0.0, 0.0]),
+            ];
+            let one = 10.0 * c * c;
+            let under = t * t * 40.0_f64.powi(3) / 6.0;
+            for (pick, expect) in [(&edges[..1], one), (&edges[..], 2.0 * one + under)] {
+                let b = b.copy().unwrap();
+                let sizes = vec![c; pick.len()];
+                blend(&b, Blend::Chamfer, pick, &sizes, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+                let got = before - volume(&b);
+                assert!(
+                    rel(got, expect) < 1e-9,
+                    "{at}: {} picked took {got}, expected {expect}",
+                    pick.len()
+                );
+            }
+        }
+    }
+
+    /// The arm of [`arm_over_a_hub`] under a top turned about the hub's axis: flat at the hub's
+    /// top out to the radius `flat`, then a hollow of radius 2 turning up through 32.6 degrees,
+    /// then a cone, out to x = 17. So the step over the hub tapers: 0 where the hollow begins and
+    /// `2 - sqrt(4 - (7 - flat)^2)` at the hub's side.
+    fn arm_rising_from_a_hub(flat: f64) -> Body {
+        let slope = 32.6_f64.to_radians();
+        let (foot, up) = (
+            [flat + 2.0 * slope.sin(), 0.0, 10.5 - 2.0 * slope.cos()],
+            slope.tan(),
+        );
+        let rim = [19.0, 0.0, foot[2] + (19.0 - foot[0]) * up];
+        let corners = [rim, [19.0, 0.0, 30.0], [0.0, 0.0, 30.0], [0.0, 0.0, 8.5]];
+        let mut above = vec![
+            Curve::Line {
+                start: [0.0, 0.0, 8.5],
+                end: [flat, 0.0, 8.5],
+            },
+            Curve::Arc {
+                center: [flat, 0.0, 10.5],
+                axis: [0.0, -1.0, 0.0],
+                reference: [0.0, 0.0, -1.0],
+                radius: 2.0,
+                start: 0.0,
+                end: slope,
+            },
+            Curve::Line {
+                start: foot,
+                end: rim,
+            },
+        ];
+        above.extend(corners.windows(2).map(|c| Curve::Line {
+            start: c[0],
+            end: c[1],
+        }));
+        let above = revolve(&above, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+        let plate = make_box([-20.0, -20.0, -2.0], [60.0, 40.0, 2.0]).unwrap();
+        let hub = make_cylinder([0.0, 0.0, 0.0], 7.0, 8.5).unwrap();
+        let arm = make_box([0.0, -6.3, 0.0], [17.0, 12.6, 18.0]).unwrap();
+        let on = boolean(plate, hub, BooleanOp::Union).unwrap().unwrap();
+        let on = boolean(on, arm, BooleanOp::Union).unwrap().unwrap();
+        boolean(on, above, BooleanOp::Subtract).unwrap().unwrap()
+    }
+
+    /// The height of the top of [`arm_rising_from_a_hub`], moved down square to itself by `d`, at
+    /// `q` from the hub's axis: a flat, a hollow of radius `2 + d` and a cone.
+    fn rising_top(flat: f64, d: f64, q: f64) -> f64 {
+        let slope = 32.6_f64.to_radians();
+        let end = flat + (2.0 + d) * slope.sin();
+        if q <= flat {
+            8.5 - d
+        } else if q <= end {
+            10.5 - ((2.0 + d) * (2.0 + d) - (q - flat) * (q - flat)).sqrt()
+        } else {
+            10.5 - (2.0 + d) * slope.cos() + (q - end) * slope.tan()
+        }
+    }
+
+    /// What the round `r` of a side's top edge takes off [`arm_rising_from_a_hub`], from the
+    /// ball alone: its centre runs in the plane `y = 6.3 - r` on the top's offset by `r`
+    /// ([`rising_top`]), and the round is the upper envelope of the
+    /// balls. A point of the top is taken where the ball touching the top there would have its
+    /// centre past that plane, down to the envelope, and over the hub not below the hub's top.
+    fn taken_rising(flat: f64, r: f64) -> f64 {
+        let slope = 32.6_f64.to_radians();
+        let top = |q: f64, d: f64| rising_top(flat, d, q);
+        let centre = 6.3 - r;
+        let (across, along, balls) = (240_u32, 850_u32, 240_u32);
+        let mut sum = 0.0;
+        for i in 0..across {
+            // y from 2 r in from the side, by a sine: the round is upright at the side
+            let theta = ((f64::from(i) + 0.5) / f64::from(across) - 0.5) * PI;
+            let y = centre + r * theta.sin();
+            for j in 0..along {
+                let x = (f64::from(j) + 0.5) / f64::from(along) * 17.0;
+                let q = x.hypot(y);
+                let lean = ((q - flat) / 2.0).clamp(0.0, slope.sin());
+                if y + r * lean * y / q <= centre {
+                    continue;
+                }
+                let half = (r * r - (y - centre) * (y - centre)).sqrt();
+                let ball = (0..=balls)
+                    .map(|s| {
+                        let s = f64::from(s) / f64::from(balls) * 2.0 - 1.0;
+                        top((x + s * half).hypot(centre), r) + half * (1.0 - s * s).sqrt()
+                    })
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let floor = if q < 7.0 { ball.max(8.5) } else { ball };
+                sum += (top(q, 0.0) - floor).max(0.0) * theta.cos();
+            }
+        }
+        sum * r * PI / f64::from(across) * 17.0 / f64::from(along)
+    }
+
+    /// The same where the step tapers to nothing: the round of the hollow's and the cone's edges
+    /// fades out on the hub's top where the arm's top comes down to it.
+    #[test]
+    fn a_round_along_a_step_that_tapers_out_on_a_round_hub_fades_out_on_its_top() {
+        all_fixes();
+        for (side, flat, r) in [
+            (1.0, 6.4, 1.2),
+            (-1.0, 6.4, 1.2),
+            (1.0, 6.4, 0.8),
+            (1.0, 6.4, 1.5),
+            (1.0, 6.35, 1.2),
+        ] {
+            let at = format!("side {side} flat {flat} r {r}");
+            let b = arm_rising_from_a_hub(flat);
+            let before = volume(&b);
+            let on = rising_top(flat, 0.0, 12.0_f64.hypot(6.3));
+            let cone = edge_at(&b, [12.0, side * 6.3, on]);
+            let chain = tangent_chain(&b, None, &[cone], &[], 2.0_f64.to_radians()).unwrap();
+            assert_eq!(
+                chain.members.len(),
+                2,
+                "{at}: the cone's edge and the hollow's"
+            );
+            let sizes = vec![r; chain.members.len()];
+            blend(
+                &b,
+                Blend::Round,
+                &chain.members,
+                &sizes,
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+            let got = before - volume(&b);
+            let expect = taken_rising(flat, r);
+            assert!(
+                (got - expect).abs() < 1e-3 * expect,
+                "{at}: took {got}, the balls' envelope {expect}"
+            );
+        }
     }
 }
 
@@ -52856,6 +53232,202 @@ fn an_inside_edge_rounds_past_a_leftover_vertex_on_the_next_edge() {
             (got_added - want_added).abs() < 1e-3,
             "radius {r}: added {got_added:.6}, want {want_added:.6}"
         );
+    }
+}
+
+/// How a recess of [`pocket_and_recess`] is bounded where it runs out into the pocket.
+#[derive(Clone, Copy, Debug)]
+enum RecessSide {
+    /// A straight wall through `(9, y)`, `y` given, in the direction `(3, -4) / 5`.
+    Slanted(f64),
+    /// A round wall of radius 3 about `(11, -3.5)`.
+    Round,
+}
+
+impl RecessSide {
+    /// A point of the picked top edge, on the side away from the pocket.
+    fn picked(self) -> [f64; 2] {
+        match self {
+            Self::Slanted(y) => [9.0 + 0.6 * 4.0, y - 0.8 * 4.0],
+            Self::Round => [14.0, -3.5],
+        }
+    }
+
+    /// How much of the line at the distance `s` from the wall lies outside the rectangle
+    /// `|x| <= 8 + g`, `|y| <= 5 + g`: the slanted wall ends 7 past
+    /// `(9, y)`, and the round wall's line is an arc.
+    fn outside(self, s: f64, g: f64) -> f64 {
+        let (x, y) = (8.0 + g, 5.0 + g);
+        match self {
+            // from (9, at) + s (-4, -3) / 5 along (3, -4) / 5 the line leaves the rectangle
+            // where it meets x first or -y first
+            Self::Slanted(at) => {
+                let (px, py) = (9.0 - 0.8 * s, at - 0.6 * s);
+                7.0 - ((x - px) / 0.6).min((py + y) / 0.8)
+            }
+            // of the circle of radius 3 + s, the arc with cos <= -(11 - x) / (3 + s) and
+            // sin >= -(y - 3.5) / (3 + s) is inside
+            Self::Round => {
+                let r = 3.0 + s;
+                let half = ((11.0 - x) / r).acos();
+                let down = ((y - 3.5) / r).min(1.0).asin();
+                r * (2.0 * PI - half - half.min(down))
+            }
+        }
+    }
+}
+
+/// A plate `x` -30 to 30, `y` -20 to 20 with its top at `z = 10`; a pocket 16 by 10 about the
+/// origin whose rim is chamfered at 1; and a recess 0.9 deep bounded by `side`, that runs out into
+/// the pocket at its corner `(8, -5)`. `hand` -1 mirrors it in `y`.
+fn pocket_and_recess(side: RecessSide, hand: f64) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    let cut = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let plate = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 10.0]).unwrap();
+    let plate = cut(
+        plate,
+        make_box([-8.0, -5.0, 5.0], [16.0, 10.0, 6.0]).unwrap(),
+    );
+    let rim = [[0.0, 5.0], [0.0, -5.0], [8.0, 0.0], [-8.0, 0.0]]
+        .map(|[x, y]| edge_at(&plate, [x, y, 10.0]));
+    blend(
+        &plate,
+        Blend::Chamfer,
+        &rim,
+        &[1.0; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let recess = match side {
+        RecessSide::Slanted(y) => {
+            let at = |along: f64, across: f64| {
+                [
+                    9.0 + 0.6 * along + 0.8 * across,
+                    hand * (y - 0.8 * along + 0.6 * across),
+                    9.1,
+                ]
+            };
+            let corners = [at(-3.0, 0.0), at(7.0, 0.0), at(7.0, 3.0), at(-3.0, 3.0)];
+            let profile: Vec<_> = (0..4)
+                .map(|i| Curve::Line {
+                    start: corners[i],
+                    end: corners[(i + 1) % 4],
+                })
+                .collect();
+            extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                2.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        }
+        RecessSide::Round => make_cylinder([11.0, -3.5 * hand, 9.1], 3.0, 2.0).unwrap(),
+    };
+    cut(plate, recess)
+}
+
+/// What a blend of size `d` takes off [`pocket_and_recess`] : at the depth `u` below the top it reaches `d - u` from the wall (a chamfer) or
+/// `d - sqrt(d^2 - (d - u)^2)` (a round), and there the rim's chamfers have opened the pocket by
+/// `1 - u`. [`RecessSide::outside`] over that section, by the midpoint rule in `t` with
+/// `u = d t^2`, in which the round's reach is smooth.
+fn beside_the_pocket(side: RecessSide, kind: Blend, d: f64) -> f64 {
+    let n = 800;
+    let h = 1.0 / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) * h;
+            let u = d * t * t;
+            let reach = match kind {
+                Blend::Chamfer => d - u,
+                _ => d - (u * (2.0 * d - u)).sqrt(),
+            };
+            let line: f64 = (0..n)
+                .map(|j| side.outside((f64::from(j) + 0.5) * h * reach, 1.0 - u))
+                .sum();
+            line * h * reach * 2.0 * t * h * d
+        })
+        .sum()
+}
+
+/// A blend whose line runs past the corner of a chamfered pocket goes on to the chamfer round that
+/// corner. The end was closed by a patch in the plane of the first chamfer, and a wedge stayed on
+/// the part between the two chamfers, the face the line runs on and the blend: 0.016 mm³ for the
+/// chamfer of 0.8 of the first wall. At the smallest sizes no line passes the corner.
+#[test]
+fn a_blend_past_the_corner_of_a_chamfered_pocket_leaves_no_wedge() {
+    all_fixes();
+    // On the top the corner is (9, -6). The line at d meets x = 9 at y - 5 d / 3 beside a slanted
+    // wall and at -3.5 - sqrt((3 + d)^2 - 4) beside the round one: past the corner from d = 0.42
+    // and 0.202. The second slanted wall's edge itself runs over the corner, at y = -6.2, and there
+    // the line on the wall, d below the top, passes the corner of the two chamfers from d = 0.6.
+    for (side, sizes) in [
+        (RecessSide::Slanted(-5.3), [0.3, 0.5, 0.8]),
+        (RecessSide::Slanted(-6.2), [0.3, 0.7, 0.8]),
+        (RecessSide::Round, [0.1, 0.4, 0.7]),
+    ] {
+        for hand in [1.0, -1.0] {
+            let start = pocket_and_recess(side, hand);
+            let before = volume(&start);
+            for kind in [Blend::Chamfer, Blend::Round] {
+                for d in sizes {
+                    let what = format!("{side:?} hand {hand} {kind:?} {d}");
+                    let b = start.copy().unwrap();
+                    let [x, y] = side.picked();
+                    let e = edge_at(&b, [x, y * hand, 10.0]);
+                    blend(&b, kind, &[e], &[d], &[], Corners::Filled)
+                        .unwrap_or_else(|err| panic!("{what}: {err}"));
+                    let report = b.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{what}: {}", report.text);
+                    let taken = before - volume(&b);
+                    let want = beside_the_pocket(side, kind, d);
+                    assert!(
+                        (taken - want).abs() < 2e-5,
+                        "{what}: {taken:.6}, want {want:.6}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A hollow inside the wedge that [`a_blend_past_the_corner_of_a_chamfered_pocket_leaves_no_wedge`]
+/// is about keeps the wedge: without it, the hollow's walls would be left outside the part. A
+/// hollow the blend opens does not.
+#[test]
+fn only_a_hollow_inside_the_wedge_past_a_corner_keeps_the_wedge() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::{make_sphere, PointClass};
+
+    all_fixes();
+    // The wedge's corners are (9, -6.633, 10), (9, -6, 10) and (8.525, -6, 10) on the top, and
+    // (8.683, -5.683, 9.683), where the chamfer z = 9.2 - 0.8 (x - 9) - 0.6 (y + 5.3) meets the two
+    // of the pocket, z = x + 1 and z = 4 - y. The first hollow lies round its middle. The second is
+    // a ball of 0.05 with its centre 0.04 below the middle of the chamfer's part under the wedge, so
+    // the chamfer cuts a cap of 0.01 off it.
+    let hollows = [
+        (None, false),
+        (Some(make_cylinder([8.802, -6.079, 9.9], 0.02, 0.03)), true),
+        (Some(make_sphere([8.7135, -6.1224, 9.8661], 0.05)), false),
+    ];
+    for (i, (hollow, kept)) in hollows.into_iter().enumerate() {
+        let mut b = pocket_and_recess(RecessSide::Slanted(-5.3), 1.0);
+        if let Some(hollow) = hollow {
+            b = boolean(b, hollow.unwrap(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let [x, y] = RecessSide::Slanted(-5.3).picked();
+        let e = edge_at(&b, [x, y, 10.0]);
+        blend(&b, Blend::Chamfer, &[e], &[0.8], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "hollow {i}");
+        // in the wedge, above both hollows
+        let there = b.classify_point([8.802, -6.079, 9.96]).unwrap();
+        assert_eq!(there == PointClass::Inside, kept, "hollow {i}: {there:?}");
     }
 }
 

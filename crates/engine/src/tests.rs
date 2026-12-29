@@ -3460,6 +3460,7 @@ mod loft_shell_inside_out_saved;
 mod loft_shell_refused_saved;
 mod loft_spacing;
 mod loft_spiral_shell_saved;
+mod lofted_bend_arc_on_a_loft_row_saved;
 mod loose_hole_rim_join_refused_saved;
 mod lost_piece_beside_rounded_bore_saved;
 mod match_surface_gap_saved;
@@ -3496,6 +3497,7 @@ mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod patch_half_discs_saved;
+mod patch_knots_beside_a_cut_saved;
 mod patch_plate_plug_saved;
 mod patch_round_holes;
 mod path_scope;

@@ -819,7 +819,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                 }
                 _ => first,
             };
-            return Err(crate::failure::remember(error, code));
+            return Err(crate::failure::remember(plain_check_refusal(error, thickness), code));
         }
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
@@ -832,6 +832,21 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     });
     let walls = walls.collect();
     Ok((r.with_checked_history(h, &record::counts(&[b])), walls))
+}
+
+/// A shell whose result SMLib's check refuses, said in words: the list of failed tests says
+/// nothing about the part (#43069), so it goes to the log. The check's phrase stays, as the
+/// evaluation reads it. Any other error as it is.
+fn plain_check_refusal(error: KernelError, thickness: f64) -> KernelError {
+    const PHRASE: &str = "SMLib's check refuses the result";
+    let KernelError::Failed(words) = &error else { return error };
+    let Some((head, rest)) = words.split_once(PHRASE) else { return error };
+    // what stands between the phrase and the list, such as that the body already fails the check
+    let Some((note, _)) = rest.split_once(": ").filter(|(_, list)| list.contains(" failed test")) else { return error };
+    log::warn!(target: "smlib", "{words}");
+    KernelError::Failed(format!(
+        "{head}{PHRASE}{note}: the hollow for a wall of {thickness} mm does not close into a valid solid; another wall thickness may work"
+    ))
 }
 
 /// The largest wall a fold refusal names for a wall of `thickness`: the smallest radius the
@@ -1803,6 +1818,27 @@ fn with_edge_walls(mut h: History, every_wall: bool) -> History {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod plain_check_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_shell_is_said_without_the_list_of_tests() {
+        let list = "8 failed tests:\nSmBrep::Test #71 Point: Edge endpoints within face domain\nAssertValid skipped";
+        let error = KernelError::Failed(format!("SMLib shell: SMLib's check refuses the result (the body already fails it): {list}"));
+        let said = plain_check_refusal(error, 0.202);
+        assert_eq!(
+            said,
+            KernelError::Failed(
+                "SMLib shell: SMLib's check refuses the result (the body already fails it): the hollow for a wall of 0.202 mm does not close into a valid solid; another wall thickness may work"
+                    .into()
+            )
+        );
+        let other = KernelError::Failed("SMLib shell: history: lost".into());
+        assert_eq!(plain_check_refusal(other.clone(), 1.0), other);
+    }
 }
 
 #[cfg(test)]

@@ -571,6 +571,9 @@ pub struct Assembly<'t> {
     /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
     /// ([`Assembly::cones_as_stored`]).
     pub(crate) cone_simplification: bool,
+    /// Most control points the pcurve of an edge that winds round its face's axis takes before
+    /// the edge is split ([`Assembly::split_long_wound_edges`]).
+    whole_wound_points: usize,
 }
 
 impl<'t> Assembly<'t> {
@@ -612,6 +615,7 @@ impl<'t> Assembly<'t> {
             beside: None,
             ahead: ahead::Ahead::default(),
             cone_simplification: true,
+            whole_wound_points: WOUND_PCURVE_PART,
         }
     }
 
@@ -629,6 +633,15 @@ impl<'t> Assembly<'t> {
     /// plane is still read as that plane.
     pub fn cones_as_stored(mut self) -> Self {
         self.cone_simplification = false;
+        self
+    }
+
+    /// This assembly, splitting an edge that winds round its face's axis (a thread's helix) only
+    /// when its pcurve there takes more than `points` control points, or more than a spline holds:
+    /// for a reader whose edges have to come out one to one. A file reader splits past
+    /// [`WOUND_PCURVE_PART`].
+    pub fn wound_edges_whole_to(mut self, points: usize) -> Self {
+        self.whole_wound_points = points.min(MAX_SPLINE_POINTS);
         self
     }
 
@@ -1337,8 +1350,22 @@ impl<'t> Assembly<'t> {
     /// margin would pass [`MAX_TOLERANCE`]. Only an edge whose gap its tolerance did not cover is
     /// named in the body's note.
     ///
+    /// A pcurve this reader made (not a producer's) whose gap would raise its edge's tolerance is
+    /// replaced by the boundary's line at the edge's own pace where the edge runs along a whole
+    /// side of the spline patch and that line is proved closer than the pcurve is at one of its
+    /// samples ([`pcurve::boundary_paced`]); the line's proved gap is then covered
+    /// [`PROVED_GAP_FACTOR`] times. A pcurve whose gap the tolerance holds stays as made, whatever
+    /// line runs along the side.
+    ///
     /// `measured`: [`Self::measure_edges`] has the edges' distances from this face, the nearest.
-    fn raise_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>], producers: bool, measured: bool) -> R<()> {
+    fn raise_edges(
+        &mut self,
+        surface: &BSurface,
+        edge_loops: &[Vec<(u32, bool)>],
+        pcs: &mut [Vec<Curve2>],
+        producers: bool,
+        measured: bool,
+    ) -> R<()> {
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
         // The surface the record's face evaluates as (its spline, its NURBS form or its plane),
         // made once for all the face's pcurves, over its natural box or, on a plane, the box the
@@ -1354,8 +1381,8 @@ impl<'t> Assembly<'t> {
             Some(Err(_)) | None => None,
         };
         let most = MAX_TOLERANCE.min(EDGE_GROWTH_RATIO * self.tol);
-        for (l, pc) in edge_loops.iter().zip(pcs) {
-            for (&(e, _), c) in l.iter().zip(pc) {
+        for (l, pc) in edge_loops.iter().zip(pcs.iter_mut()) {
+            for (&(e, _), c) in l.iter().zip(pc.iter_mut()) {
                 let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                 let (curve, [t0, t1]) = match &edge.form {
                     Some((c, i)) => (c, *i),
@@ -1378,35 +1405,41 @@ impl<'t> Assembly<'t> {
                     Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
                     _ => None,
                 };
+                // The largest distance between the edge and the pcurve's lift at the samples: a gap
+                // the pcurve does reach.
+                let sampled = |c: &Curve2| -> R<f64> {
+                    let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
+                    let (mut gap, mut even) = (0.0f64, 0.0f64);
+                    for (k, t) in gap_samples(curve, [t0, t1], true).into_iter().enumerate() {
+                        // A point a pcurve or surface lacks is the record check's to name.
+                        let (Some(q), Some(p)) = (solidcore_ops::pcurve::eval(c, t), eval.point(t)) else { continue };
+                        if let Some(s) = on.point(q) {
+                            let mut off = s.dist(p);
+                            // The knot spans' middles count how far the edge lies off the
+                            // surface, not how far its parameters run ahead of the pcurve's:
+                            // an edge that stays on its face there keeps its tolerance.
+                            if k > EDGE_GAP_SAMPLES
+                                && let Some(n) = on.project(p, Some(q), f64::INFINITY).and_then(|n| on.point(n))
+                            {
+                                off = off.min(n.dist(p));
+                            }
+                            gap = gap.max(off);
+                            if k <= EDGE_GAP_SAMPLES {
+                                even = even.max(off);
+                            }
+                        }
+                    }
+                    // A rise only the knot spans' middles show, past what an edge may hold: the
+                    // face is not refused for it. It reads as the even samples have it.
+                    if EDGE_GAP_MARGIN * gap > MAX_TOLERANCE && EDGE_GAP_MARGIN * even <= MAX_TOLERANCE {
+                        gap = even;
+                    }
+                    Ok(gap)
+                };
                 let (gap, margin) = match proved {
                     Some(bound) => (bound, PROVED_GAP_FACTOR),
                     None => {
-                        let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
-                        let (mut gap, mut even) = (0.0f64, 0.0f64);
-                        for (k, t) in gap_samples(curve, [t0, t1], true).into_iter().enumerate() {
-                            // A point a pcurve or surface lacks is the record check's to name.
-                            let (Some(q), Some(p)) = (solidcore_ops::pcurve::eval(c, t), eval.point(t)) else { continue };
-                            if let Some(s) = on.point(q) {
-                                let mut off = s.dist(p);
-                                // The knot spans' middles count how far the edge lies off the
-                                // surface, not how far its parameters run ahead of the pcurve's:
-                                // an edge that stays on its face there keeps its tolerance.
-                                if k > EDGE_GAP_SAMPLES
-                                    && let Some(n) = on.project(p, Some(q), f64::INFINITY).and_then(|n| on.point(n))
-                                {
-                                    off = off.min(n.dist(p));
-                                }
-                                gap = gap.max(off);
-                                if k <= EDGE_GAP_SAMPLES {
-                                    even = even.max(off);
-                                }
-                            }
-                        }
-                        // A rise only the knot spans' middles show, past what an edge may hold: the
-                        // face is not refused for it. It reads as the even samples have it.
-                        if EDGE_GAP_MARGIN * gap > MAX_TOLERANCE && EDGE_GAP_MARGIN * even <= MAX_TOLERANCE {
-                            gap = even;
-                        }
+                        let gap = sampled(c)?;
                         let margin = if gap <= 0.5 * tolerance {
                             EDGE_GAP_MARGIN
                         } else if pcurve::SURFACE_GAP_MARGIN * gap <= MAX_TOLERANCE {
@@ -1417,6 +1450,30 @@ impl<'t> Assembly<'t> {
                         };
                         (gap, margin)
                     }
+                };
+                // A pcurve this reader made whose gap would raise its edge's tolerance gives way to
+                // the boundary's line at the edge's own pace where that line is proved closer than
+                // the pcurve reaches at one of its samples (an arc along a loft's row, whose kernel
+                // trim is the row's straight line, off it between the parameters the kernel
+                // checks): so it raises the tolerance less than the pcurve would. A pcurve whose
+                // gap the tolerance holds, or one the line does not beat, is kept as made.
+                let (gap, margin) = if !producers && margin * gap > tolerance {
+                    match pcurve::boundary_paced(surface, curve, [t0, t1]) {
+                        Ok(Some((line, paced))) => {
+                            // The samples' gap: measured above where nothing was proved.
+                            let reached = if proved.is_some() { sampled(c)? } else { gap };
+                            if paced < reached {
+                                *c = line;
+                                (paced, PROVED_GAP_FACTOR)
+                            } else {
+                                (gap, margin)
+                            }
+                        }
+                        Err(pcurve::Error::Cancelled) => return Err(solidcore_ops::Error::Cancelled.to_string()),
+                        _ => (gap, margin),
+                    }
+                } else {
+                    (gap, margin)
                 };
                 // The note names edges that lie off their faces' surfaces: found so by
                 // `measure_edges` (the file's geometry), or a pcurve past its edge's tolerance
@@ -3000,7 +3057,7 @@ impl<'t> Assembly<'t> {
         // On a surface that closes on itself a pcurve may run past the seam by its fit's
         // rounding while the uses beside it end on it: put on the range ([`onto_seam`]).
         onto_seam(&surface, &edge_loops, &mut pcs);
-        self.raise_edges(&surface, &edge_loops, &pcs, took_given, nearest_in_closed_form(&label))?;
+        self.raise_edges(&surface, &edge_loops, &mut pcs, took_given, nearest_in_closed_form(&label))?;
         // Signed areas of the loops that close in (u, v).
         let periods = natural_periods(&surface);
         // Each use starts near where the one before it ends, along a bounded direction that
@@ -3316,7 +3373,8 @@ impl<'t> Assembly<'t> {
 
     /// Split each spline edge of a face that winds round its axis (a thread's helix, round it
     /// dozens of times) whose pcurve there ([`wound::pcurve`]) would take more control points than
-    /// [`WOUND_PCURVE_PART`]: into the fewest parts of at most that many each, at ends of its pieces
+    /// this assembly keeps whole ([`Assembly::wound_edges_whole_to`]; [`WOUND_PCURVE_PART`] when
+    /// not told): into the fewest parts of at most `WOUND_PCURVE_PART` each, at ends of its pieces
     /// spread evenly along it, so each part's pcurve fits with room to spare. The parts share
     /// their new vertices with every face the edge bounds. Returns how many edges were split. A
     /// pcurve that cannot be made is left for the face's own pcurves to refuse.
@@ -3344,6 +3402,9 @@ impl<'t> Assembly<'t> {
                 }
                 let Ok(ends) = wound::piece_ends(&label, &edge.curve, edge.interval, edge.pcurve_tolerance) else { continue };
                 let pieces = ends.len().saturating_sub(1);
+                if wound::points_of(pieces) <= self.whole_wound_points {
+                    continue;
+                }
                 let half = WOUND_PCURVE_PART;
                 let parts = wound::points_of(pieces).saturating_add(half.saturating_sub(1)).checked_div(half).unwrap_or(0);
                 if parts < 2 {

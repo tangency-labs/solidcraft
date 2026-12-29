@@ -150,16 +150,16 @@ use crate::error::Failure;
 /// A stretch of a loop of an offset face between two of its crossings with other loops
 /// or the ends of its edge use, in the loop's direction (`sm_LoopStretch`).
 #[derive(Debug, Clone)]
-struct LoopStretch {
+pub(super) struct LoopStretch {
     /// `lLoop`: its loop, 0 the outer loop.
     loop_index: usize,
     /// `pEU`: the edge use (of the face's `SM_OT_SAME` face use) it is a stretch of.
-    edgeuse: EdgeuseId,
+    pub(super) edgeuse: EdgeuseId,
     /// `pUV`: the index of that edge use's UV trim curve.
     uv: usize,
     /// `dLo`, `dHi`: its edge-parameter interval.
-    lo: f64,
-    hi: f64,
+    pub(super) lo: f64,
+    pub(super) hi: f64,
     /// `lStart`, `lEnd`: the nodes it starts and ends at, a crossing (`>= 0`) or the
     /// vertex ending edge use `k` of the face (`-1 - k`).
     start: i64,
@@ -1676,7 +1676,7 @@ fn defect(why: &'static str) -> SolidError {
 /// `value`, or the defect `why` ([`defect`]): a link or entity of the offset B-rep, or of
 /// the routine's own data, that is not there.
 #[track_caller]
-fn present<T>(value: Option<T>, why: &'static str) -> Result<T> {
+pub(super) fn present<T>(value: Option<T>, why: &'static str) -> Result<T> {
     match value {
         Some(v) => Ok(v),
         None => Err(defect(why)),
@@ -1728,7 +1728,7 @@ fn index_i64(i: usize) -> Result<i64> {
 const NO_OFFSET: &str = "the offset B-rep is not there, though the executive builds it before \
                          it resolves crossing loops";
 /// Why an offset face has no surface.
-const FACE_NO_SURFACE: &str =
+pub(super) const FACE_NO_SURFACE: &str =
     "an offset face has no surface, though the offset gives every face it builds one";
 /// Why an offset face has no face use.
 const FACE_NO_FACEUSE: &str =
@@ -1763,10 +1763,11 @@ const EDGE_NO_EU: &str =
 const EDGE_NO_CURVE: &str =
     "an offset edge has no curve, though the offset gives every edge it builds one";
 /// Why an edge has no vertex at an end.
-const EDGE_NO_VERTEX: &str =
+pub(super) const EDGE_NO_VERTEX: &str =
     "an offset edge has no vertex at an end, though the kernel bounds every edge by its vertices";
 /// Why a face just built is not returned.
-const NO_NEW_FACE: &str = "the face built from the kept stretches was not returned, though its \
+pub(super) const NO_NEW_FACE: &str =
+    "the face built from the kept stretches was not returned, though its \
                            construction succeeded";
 
 /// Why a new loop has no stretch.
@@ -2097,7 +2098,7 @@ fn bounds_only(b: &Brep, e: EdgeId, f: FaceId) -> Result<bool> {
     Ok(edge::faces(b, e, None)?.iter().all(|&g| g == f))
 }
 
-fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
+pub(super) fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
     present(eu::edge(b, edgeuse)?, EU_NO_EDGE)
 }
 
@@ -2116,7 +2117,7 @@ fn own_seam(b: &Brep, e: EdgeId, edgeuses: &[EdgeuseId]) -> Result<bool> {
 }
 
 #[track_caller]
-fn edge_curve(b: &Brep, e: EdgeId) -> Result<&Curve> {
+pub(super) fn edge_curve(b: &Brep, e: EdgeId) -> Result<&Curve> {
     present(b.edge(e)?.curve.as_ref(), EDGE_NO_CURVE)
 }
 
@@ -3416,6 +3417,18 @@ impl OffsetExecutive {
             if !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
                 continue;
             }
+            // (solidcraft#41714) beside an opening the region can lie within a wall all the same
+            if self.close_beside_opening(
+                kernel,
+                original,
+                b,
+                f,
+                &stretches,
+                chain,
+                notifications,
+            )? {
+                continue;
+            }
             let new_surface =
                 present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?.copy(kernel)?;
             let region = b.infinite_region();
@@ -3540,22 +3553,7 @@ impl OffsetExecutive {
                         Ok(())
                     },
                 )?;
-                let new_eus = b.edge(new_edge)?.edgeuses.clone();
-                for old in [Some(old_eu), eu::mate(b, old_eu)?] {
-                    let old = present(old, EU_NO_MATE)?;
-                    let old_orientation =
-                        eu::faceuse_orientation(b, present(eu::faceuse(b, old)?, EU_NO_FU)?)?;
-                    let originals = self.edgeuse_to_edgeuses.firsts(old);
-                    for &new_eu in &new_eus {
-                        let new_fu = present(eu::faceuse(b, new_eu)?, EU_NO_FU)?;
-                        if eu::faceuse_orientation(b, new_fu)? != old_orientation {
-                            continue;
-                        }
-                        for &original in &originals {
-                            self.edgeuse_to_edgeuses.relate_pair(original, new_eu)?;
-                        }
-                    }
-                }
+                self.relate_new_edge(b, new_edge, old_eu)?;
             }
         }
 
@@ -3727,7 +3725,7 @@ impl OffsetExecutive {
     /// (not in the fork, solidcraft#18374) The edges of the other offset faces across the
     /// edge of offset edge use `edgeuse` of face `f`: the offsets, on the faces beside it,
     /// of the original edge it comes from (the walls that edge bounds).
-    fn walls_across(
+    pub(super) fn walls_across(
         &self,
         original: &Brep,
         b: &Brep,
@@ -4961,6 +4959,33 @@ impl OffsetExecutive {
             }
         }
         Ok(false)
+    }
+
+    /// The original edge uses that lead to offset edge use `old` or its mate also lead to the uses
+    /// of `new_edge` on the same side.
+    pub(super) fn relate_new_edge(
+        &mut self,
+        b: &Brep,
+        new_edge: EdgeId,
+        old: EdgeuseId,
+    ) -> Result<()> {
+        let new_eus = b.edge(new_edge)?.edgeuses.clone();
+        for old in [Some(old), eu::mate(b, old)?] {
+            let old = present(old, EU_NO_MATE)?;
+            let old_orientation =
+                eu::faceuse_orientation(b, present(eu::faceuse(b, old)?, EU_NO_FU)?)?;
+            let originals = self.edgeuse_to_edgeuses.firsts(old);
+            for &new_eu in &new_eus {
+                let new_fu = present(eu::faceuse(b, new_eu)?, EU_NO_FU)?;
+                if eu::faceuse_orientation(b, new_fu)? != old_orientation {
+                    continue;
+                }
+                for &original in &originals {
+                    self.edgeuse_to_edgeuses.relate_pair(original, new_eu)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// (not in the fork, solidcraft#39735) The inside edge of the original whose faces' insets

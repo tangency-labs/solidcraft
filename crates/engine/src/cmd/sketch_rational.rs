@@ -14,6 +14,13 @@ pub(super) fn record(sk: &Sketch, ci: usize) -> Option<Curve> {
     nurbs.rational_record(&points, *degree)
 }
 
+/// [`record`] where it lies in space: the curve on the sketch's `plane`.
+pub(super) fn record_in_space(sk: &Sketch, ci: usize, plane: &cad_values::Plane) -> Option<Curve> {
+    let Curve::RationalSpline { knots, homogeneous } = record(sk, ci)? else { return None };
+    let placed = |[x, y, _, w]: [f64; 4]| cad_geom::sketch::plane_to_world_weighted(plane, Vec2::new(x / w, y / w), w);
+    Some(Curve::RationalSpline { knots, homogeneous: homogeneous.into_iter().map(placed).collect() })
+}
+
 /// Keep the actual boundary parameter, including one very near an interior knot.
 fn subcurve(curve: &Curve, a: f64, b: f64, cmd: &str) -> Result<Curve> {
     let Curve::RationalSpline { knots, homogeneous } = curve else { return Err(bad(cmd, "expected a rational sketch spline")) };
