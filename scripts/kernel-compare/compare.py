@@ -8,28 +8,42 @@ folders above such; parts.py writes the everyday parts. Each case runs in a proc
 crash or a hang costs that case only, with "Certify geometry" off, as the app builds a new design.
 
 Worse, as https://github.com/tangency-labs/solidcraft/issues/42580#issuecomment-8189219439 says:
-- wrong shape: built without a message, but its volume, area, size or place is off, or it isn't closed;
-- refused: a message, a crash or a time-out where the old build makes it right;
+- wrong shape: built without a message, but its volume, area, size or place is off where the case gives it,
+  or it isn't closed;
+- refused: a message, a crash or a time-out where the old build makes it right, or makes a shape that
+  only fails another check;
+- fell back: the new build handed work back to the old kernel, so neither its shape nor its time is its own;
 - slower: more than twice the time and at least 0.25 s more, the fastest of three runs on each.
 A different number of faces, edges or points, or another kind of surface, is not a fault. Neither is
-another wording of a refusal the case expects. Counted apart, to be looked at one by one: a part with
-the right shape that fails another check (a round that doesn't meet its faces smoothly, a reading), one
-the kernel's own check could not decide, one that builds where a refusal is expected, and one that is
-within the case's tolerance on both builds with volumes that differ by more than a millionth.
+another wording of a refusal the case expects, if the same step refuses on both builds. Counted apart, to
+be looked at one by one: a part that builds but fails another check (a round that doesn't meet its faces
+smoothly, a reading, an exported file), one the kernel's own check could not decide, one that builds where
+a refusal is expected, one refused at another step or as not supported where a refusal is expected, and one
+that passes on both builds with a volume, area, number of bodies or centre of mass that differs by more than
+a millionth. That last list is also where a feature in the wrong place shows, if the case gives no place.
 Some older cases expect a refusal, or a smaller radius, where a round or chamfer on outside edges runs
 over its neighbours. That builds now, so these are graded by the volume worked out for the whole round
-(OVERFLOW). A round in an inside corner that runs past its faces is still to be refused.
+(OVERFLOW). Two of them, "reduce-fit", used to accept a smaller radius: a build that still reduces is wrong
+here. A round in an inside corner that runs past its faces is still to be refused. A chamfer's distance on a
+curved face may be measured straight or along the face (ALONG): both volumes are accepted.
 A body that cannot be shown (no display mesh) is a wrong shape.
+
+A CASE may also be a saved design (.sc), or a folder of them. Both builds open it and rebuild it from its
+steps, and the rebuilt bodies are compared: number, volume, area and place. The app may keep a body as it was
+saved when a rebuild comes out differently, so the rebuilt ones are asked for (Use Rebuilt Body); otherwise
+the change would not show.
 
 "Common" parts use only the everyday commands, on lines, arcs and circles.
 
-Writes DIR/results.jsonl (one line a case) and DIR/report.md. Exit 1 when something is worse.
+Writes DIR/results.jsonl (one line a case, with what each build answered) and DIR/report.md. With --regrade
+RESULTS.jsonl nothing is run: the stored answers are graded again. Exit 1 when something is worse.
 """
 import argparse
 import collections
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -40,7 +54,7 @@ from pathlib import Path
 SLOWER, SLOWER_S, RERUNS = 2.0, 0.25, 2
 SAME_VOLUME = 1e-6
 # How a shape is cut into faces, not what it is.
-COUNTS = {"faces", "edges", "vertices", "surface_types", "splines", "boundary_edges"}
+COUNTS = {"faces", "edges", "vertices", "surface_types", "splines"}
 SHAPE = {"volume_mm3", "area_mm2", "bbox.min", "bbox.max", "center_of_mass", "body_count", "shells", "record_valid", "measure", "watertight", "mesh"}
 _R10 = 24000 - 23152.10911956762  # two R10 rounds on a 15 mm wide end, 20 high: the area under either, by Simpson
 OVERFLOW = {
@@ -51,8 +65,31 @@ OVERFLOW = {
     # The hole's block less a cone round the hole, cut off at the block's bottom, by Simpson.
     "1390-chamfer-hole-rim-touching-bottom": 8000 - 500 * math.pi - 139.69549530758127,
 }
+
+
+def _along(distance, radius, below):
+    """What a chamfer takes off or fills in the section, its foot `distance` along a circle that starts at the angle `below`."""
+    turn = distance / radius
+    return distance * radius * (math.sin(below + turn) - math.sin(below)) / 2 - radius**2 / 2 * (turn - math.sin(turn))
+
+
+def _tip(d):
+    """A plate 10 high whose wall R21 leaves the back face at the edge, tangent to it: d R (1 - cos turn) / 2 off, less the wall's segment."""
+    return 10 * (21 * (41.166666666666664 + 21) - math.pi * 21**2 / 4 - (d * 21 * (1 - math.cos(d / 21)) / 2 - 21**2 / 2 * (d / 21 - math.sin(d / 21))))
+
+
+# The volume with the chamfer's distance measured along the curved face, a turn of d/R, where the case has it straight.
+ALONG = {
+    # The pipe R10 dips 4 into the plate: the edge is at (8, -6) from its axis. 60 long.
+    "cov-fillet-section-chamfer-pipe-on-plate-2": 24000 + 60 * (100 * math.pi - (100 * math.acos(0.6) - 48) + _along(2, 10, math.atan2(-6, 8))),
+    "851-chamfer-knife-edge-tip-5": _tip(5),
+    "851-chamfer-knife-edge-tip-2-box-less-cylinder": _tip(2),
+    "851-chamfer-knife-edge-tip-2-sketched": _tip(2),
+}
 RIGHT, WRONG, REFUSED, CRASHED, LATE, NOT_RUN = "right", "wrong", "refused", "crashed", "timed out", "not run"
-OTHER, UNDECIDED, BUILT, DIFFERS = "another check fails", "not decided", "built, not refused", "volumes differ"
+OPENS_DIFFERENTLY = "saved design comes out differently"
+OTHER, UNDECIDED, BUILT, DIFFERS = "another check fails", "not decided", "built, not refused", "measures differ"
+REWORDED, FELL_BACK, LOST, CRASHES = "refused for another reason", "fell back", "refused, another check failed before", "crashes, not right before"
 COMMON = {"solid." + c for c in ("box cylinder sphere cone torus extrude revolve hole fillet chamfer shell draft split_body press_pull combine "
                                  "mirror sweep loft pattern.rectangular pattern.circular pattern.path remove").split()}
 
@@ -60,8 +97,11 @@ COMMON = {"solid." + c for c in ("box cylinder sphere cone torus extrude revolve
 def cases_in(folders):
     found = []
     for f in map(Path, folders):
-        found += [f] if (f / "recipe.json").is_file() else sorted(p.parent for p in f.rglob("recipe.json"))
-    return [c for c in found if (c / "expected.json").is_file()]
+        if f.suffix == ".sc" and f.is_file() or (f / "recipe.json").is_file():
+            found.append(f)
+        else:
+            found += sorted(p.parent for p in f.rglob("recipe.json")) + sorted(f.rglob("*.sc"))
+    return [c for c in found if c.suffix == ".sc" or (c / "expected.json").is_file()]
 
 
 def common(case, depth=0):
@@ -89,6 +129,22 @@ def commands(case):
     return (commands((case / recipe["base"]).resolve()) if recipe.get("base") else []) + recipe["commands"]
 
 
+def asked(case, folder):
+    """The case in `folder`, asking for the centre of mass too where it doesn't, so that the answer names it."""
+    want = json.loads((case / "expected.json").read_text(encoding="utf-8"))
+    if want.get("outcome") == "refused" or want.get("missing") or want.get("center_of_mass") is not None:
+        return case, False
+    copy = Path(folder) / "asked" / case.parent.name / case.name
+    copy.mkdir(parents=True)
+    here = json.dumps(str(case.resolve()))[1:-1]
+    recipe = json.loads((case / "recipe.json").read_text(encoding="utf-8").replace("$CASE", here))
+    if isinstance(recipe, dict) and recipe.get("base"):
+        recipe["base"] = str((case / recipe["base"]).resolve())
+    (copy / "recipe.json").write_text(json.dumps(recipe), encoding="utf-8")
+    (copy / "expected.json").write_text(json.dumps({**want, "center_of_mass": [0, 0, 0]}), encoding="utf-8")
+    return copy, True
+
+
 def by_volume(case, volume, folder):
     """A copy of the case in `folder` that asks for this volume and one closed body."""
     copy = Path(folder) / case.parent.name / case.name
@@ -108,19 +164,49 @@ def verdict(r):
         return NOT_RUN, error
     if error.startswith("succeeded where"):
         return BUILT, error
-    if status == "pass" and r.get("refused_with") or error.startswith("refused, but not because"):
-        return RIGHT, ""
+    if error.startswith("refused, but not because"):
+        return REWORDED, error
     if r.get("checks") is None:
         return (RIGHT, "") if status == "pass" else (REFUSED, error or "no reason given")
     bad = [c for c in r["checks"] if not c.get("ok") and c.get("check") not in COUNTS]
-    open_ = [c for c in bad if "0 defect(s)" in str(c.get("got")) and "undecided" in str(c.get("got"))]
-    off = [c for c in bad if c not in open_ and (c.get("check") in SHAPE or str(c.get("check")).endswith("_check"))]
+    open_ = [c for c in bad if re.search(r"\b0 defect", str(c.get("got"))) and "undecided" in str(c.get("got"))]
+    mesh = r.get("mesh") or {}
+    hole = bool(mesh.get("open_edges") or mesh.get("over_shared_edges") or mesh.get("unmeshed"))
+    off = [c for c in bad if c not in open_ and is_shape(c, hole)]
     why = "; ".join(f"{c.get('check')} {short(c.get('got'))} for {short(c.get('want'))}" for c in (off or bad)[:4])
     if off:
         return WRONG, why
     if len(open_) < len(bad):
         return OTHER, why
     return (UNDECIDED, why) if bad else (RIGHT, "")
+
+
+def is_shape(check, hole):
+    """Whether a check that fails means a wrong shape. Edges of one face only are a hole where none is wanted, if the mesh
+    is open too: a kernel may keep the seam of a whole ball or cylinder as such an edge."""
+    name = str(check.get("check"))
+    return name in SHAPE or name.endswith("_check") or name == "boundary_edges" and hole and check.get("want") in (0, [0, 0])
+
+
+def graded(r, name):
+    """What is kept of one build's answer to the case `name`: the grade, the measures and the answer itself."""
+    centre = next((c.get("got") for c in r.get("checks") or [] if c.get("check") == "center_of_mass"), None)
+    own, along = r, False
+    if r.get("checks") is not None:
+        checks = [c for c in r["checks"] if not (c.get("check") == "center_of_mass" and r.get("centre_added"))]
+        if name in ALONG:
+            for i, c in enumerate(checks):
+                off = abs(c["got"] - ALONG[name]) if c.get("check") == "volume_mm3" else math.inf
+                if off <= SAME_VOLUME * ALONG[name] and isinstance(c.get("want"), float) and off < abs(c["got"] - c["want"]):
+                    checks[i], along = {**c, "ok": True}, True
+        own = {**r, "checks": checks}
+    v, why = verdict(own)
+    m = r.get("measured") or {}
+    said = r.get("refused_with") or (r.get("error") or "" if v == REFUSED else "")
+    step = re.match(r"step (\d+) ", said)
+    return {"verdict": v, "why": why, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "along": along,
+            "refuses": bool(r.get("refused_with")), "step": int(step[1]) if step else None, "unsupported": "not supported yet" in said or "unported" in said,
+            "mesh": r.get("mesh"), "kernel": r.get("kernel"), "fallbacks": r.get("fallbacks") or {}, "raw": r}
 
 
 def short(v):
@@ -133,14 +219,15 @@ def short(v):
 
 def run(cli, case, timeout):
     """One case on one build, with an environment and settings of its own: nothing of the user's."""
-    start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="kernel-compare-") as home:
         env = {"PATH": os.environ.get("PATH", ""), "HOME": home, "TMPDIR": home, "SOLIDCRAFT_SETTINGS_DIR": home}
-        return run_in(cli, case, timeout, start, env)
+        copy, added = asked(case, home)
+        return run_in(cli, copy, timeout, env, added)
 
 
-def run_in(cli, case, timeout, start, env):
+def run_in(cli, case, timeout, env, added=False):
     command = [str(cli), "kernel-cases", "--json", "--certify=off", str(case)]
+    start = time.monotonic()
     try:
         p = subprocess.run(command, capture_output=True, text=True, timeout=timeout, errors="replace", env=env)
     except subprocess.TimeoutExpired:
@@ -150,9 +237,100 @@ def run_in(cli, case, timeout, start, env):
     except (ValueError, IndexError, KeyError):
         lines = p.stderr.strip().splitlines()
         return {"verdict": CRASHED, "why": f"exit {p.returncode}: {lines[-1][:300] if lines else ''}", "seconds": time.monotonic() - start}
-    v, why = verdict(r)
-    m = r.get("measured") or {}
-    return {"verdict": v, "why": why, "seconds": r.get("seconds"), "volume_mm3": m.get("volume_mm3"), "area_mm2": m.get("area_mm2"), "mesh": r.get("mesh"), "kernel": r.get("kernel")}
+    r.pop("result_versions", None)
+    return graded({**r, "centre_added": added}, case.name)
+
+
+def run_design(cli, path, timeout):
+    """A saved design, opened and rebuilt from its steps on one build."""
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="kernel-compare-") as home:
+        # Without the cache every body is built again, not read from the last run.
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": home, "TMPDIR": home, "SOLIDCRAFT_SETTINGS_DIR": home, "SOLIDCRAFT_NO_MODEL_CACHE": "1"}
+        opened, bodies, why = design_bodies(cli, path, timeout, home, env, [])
+        seconds = time.monotonic() - start
+        if opened and any("Saved Model" in w for w in opened.get("warnings", [])):
+            opened2, rebuilt, why = design_bodies(cli, path, timeout, home, env, [{"command": "timeline.use_rebuilt", "params": {}}])
+            if rebuilt is not None or "no body of this" not in why:
+                opened, bodies = opened2 or opened, rebuilt
+    if opened is None:
+        return {"verdict": LATE if why.startswith("over ") else REFUSED, "why": why, "seconds": seconds}
+    if bodies is None:
+        return {"verdict": LATE if why.startswith("over ") else REFUSED, "why": why or "its bodies could not be measured", "seconds": seconds, "errors": opened.get("errors") or 0}
+    errors = opened.get("errors") or 0
+    said = [w for w in opened.get("warnings", []) if "Saved Model" not in w and "kernel route" not in w]
+    return {"verdict": REFUSED if errors else RIGHT, "why": f"{errors} steps fail: {' '.join(said)}"[:600] if errors else "", "seconds": seconds, "errors": errors, "bodies": bodies,
+            "volume_mm3": sum(b.get("volume_mm3") or 0 for b in bodies), "area_mm2": sum(b.get("area_mm2") or 0 for b in bodies)}
+
+
+def design_bodies(cli, path, timeout, home, env, extra):
+    """What opening said, the bodies measured after `extra`, and what went wrong."""
+    recipe = Path(home) / "open.json"
+    recipe.write_text(json.dumps({"commands": [{"command": "doc.open", "params": {"path": str(Path(path).resolve())}}, *extra, {"command": "inspect.measure", "params": {}}]}))
+    try:
+        p = subprocess.run([str(cli), "run", str(recipe), "--results", "--allow-errors"], capture_output=True, text=True, timeout=timeout, errors="replace", env=env)
+    except subprocess.TimeoutExpired:
+        return None, None, f"over {timeout:g} s"
+    lines = p.stderr.strip().splitlines()
+    try:
+        said = json.loads(p.stdout)
+    except ValueError:
+        return None, None, f"exit {p.returncode}: {lines[-1][:300] if lines else ''}"
+    results = said if isinstance(said, list) else said.get("results") or []
+    why = str(said.get("error") or "") if isinstance(said, dict) else ""
+    bodies = results[-1].get("bodies") if len(results) == 2 + len(extra) and isinstance(results[-1], dict) else None
+    keep = ("name", "volume_mm3", "area_mm2", "closed", "bbox")
+    return results[0] if results else None, None if bodies is None else [{k: b.get(k) for k in keep} for b in bodies], why or (lines[-1][:300] if lines else "")
+
+
+def other_shape(old, new):
+    """How the rebuilt bodies differ, or an empty text. A body that could not be measured has no volume, not zero."""
+    a, b = old["bodies"], new["bodies"]
+    if len(a) != len(b):
+        return f"{len(a)} bodies, now {len(b)}"
+    if [x for x in a if x["volume_mm3"] is None] or [x for x in b if x["volume_mm3"] is None]:
+        if sum(x["volume_mm3"] is None for x in a) != sum(x["volume_mm3"] is None for x in b):
+            return "a body can be measured on one build only"
+    if sorted(str(x["closed"]) for x in a) != sorted(str(x["closed"]) for x in b):
+        return "a body is closed on one build only"
+    for what, unit in (("volume_mm3", "mm3"), ("area_mm2", "mm2")):
+        # Body by body, the smallest first: two changes must not cancel out.
+        for u, v in zip(sorted(x[what] or 0 for x in a), sorted(x[what] or 0 for x in b)):
+            if abs(u - v) > SAME_VOLUME * max(abs(u), abs(v), 1e-9):
+                return f"{'volume' if unit == 'mm3' else 'same volume, area'} {u:.9g}, now {v:.9g} {unit}"
+    corners = [[tuple((x.get("bbox") or {}).get(k) or ()) for k in ("min", "max")] for x in (*a, *b)]
+    size = max((abs(c) for box in corners for corner in box for c in corner), default=0)
+    def apart(u, v):
+        return max((abs(p - q) for m, n in zip(u, v) for p, q in zip(m, n)), default=0)
+
+    left = corners[len(a):]
+    for u in corners[: len(a)]:
+        # The nearest one: sorting would pair other bodies as soon as a 0 reads -1e-15.
+        v = min(left, key=lambda v: apart(u, v))
+        left.remove(v)
+        if apart(u, v) > max(1e-3, 1e-5 * size):
+            return f"in another place or of another size: {short(list(u[0]))} to {short(list(u[1]))}, now {short(list(v[0]))} to {short(list(v[1]))}"
+    return ""
+
+
+def design(path, clis, timeout):
+    old, new = (run_design(c, path, timeout) for c in clis)
+    if old["verdict"] == new["verdict"] == RIGHT and new["seconds"] >= SLOWER_S and slower(old, new):
+        for _ in range(RERUNS):
+            for r, c in zip((old, new), clis):
+                again = run_design(c, path, timeout)
+                if again["verdict"] == RIGHT:
+                    r["seconds"] = min(r["seconds"], again["seconds"])
+    return {"case": f"saved designs/{path.name}", "group": "saved designs", "common": True, "mesh_opened": False, "finding": design_finding(old, new), "old": old, "new": new, "worked_out_mm3": None, "path": str(path)}
+
+
+def design_finding(old, new):
+    if old["verdict"] == new["verdict"] == REFUSED:
+        return "refused" if (new.get("errors") or 0) > (old.get("errors") or 0) else "refused on both"
+    if old["verdict"] == new["verdict"] == RIGHT:
+        new["why"] = other_shape(old, new)
+        return OPENS_DIFFERENTLY if new["why"] else "slower" if slower(old, new) else "as good"
+    return finding(old, new)
 
 
 def slower(old, new):
@@ -168,26 +346,69 @@ def mesh_opened(old, new):
     return any(b.get(k) and not a.get(k) for k in ("open_edges", "over_shared_edges", "unmeshed"))
 
 
+def moved(old, new):
+    """How the measures of a part differ between the builds, or an empty text. Zero is a measure like any other."""
+    if old.get("along") != new.get("along"):
+        return ""  # Two accepted ways to measure the chamfer.
+    size = math.sqrt(max(old.get("area_mm2") or 0, new.get("area_mm2") or 0))
+    for k, what, noise in (("body_count", "bodies", 0), ("volume_mm3", "volume", 1e-12 * size**3), ("area_mm2", "area", 1e-12 * size**2)):
+        a, b = old.get(k), new.get(k)
+        if (a is None) != (b is None):
+            return f"{what} measured on one build only: {short(a)}, now {short(b)}"
+        if a is not None and abs(b - a) > SAME_VOLUME * max(abs(a), abs(b)) + noise:
+            return f"{what} {a:.9g}, now {b:.9g}"
+    a, b = old.get("centre"), new.get("centre")
+    if a and b and None not in (*a, *b) and math.dist(a, b) > SAME_VOLUME * size:
+        return f"centre of mass moved by {math.dist(a, b):.3g} mm"
+    return ""
+
+
 def finding(old, new):
-    if new["verdict"] == NOT_RUN or old["verdict"] == NOT_RUN:
+    what = finding_by_shape(old, new)
+    if new.get("fallbacks") and not old.get("fallbacks") and what in ("as good", "better", "slower", DIFFERS, OTHER, UNDECIDED, "wrong on both"):
+        new["why"] = "; ".join(f"{k} ({n})" for k, n in new["fallbacks"].items())
+        return FELL_BACK
+    return what
+
+
+def finding_by_shape(old, new):
+    was, now = old["verdict"], new["verdict"]
+    if NOT_RUN in (was, now):
         return "not run"
     if (new.get("mesh") or {}).get("unmeshed") and not (old.get("mesh") or {}).get("unmeshed"):
         return "wrong shape"
-    if new["verdict"] == WRONG:
-        return "wrong shape" if old["verdict"] != WRONG else "wrong on both"
-    if new["verdict"] in (OTHER, UNDECIDED, BUILT):
-        return "as good" if old["verdict"] == new["verdict"] else new["verdict"]
-    if new["verdict"] != RIGHT:
-        return "refused" if old["verdict"] == RIGHT else "refused on both" if old["verdict"] != WRONG else "refused, wrong before"
-    if old["verdict"] != RIGHT:
+    if now == WRONG:
+        return "wrong shape" if was != WRONG else "wrong on both"
+    if now == REWORDED:
+        same = old.get("refuses") and old.get("step") is not None and old.get("step") == new.get("step")
+        return "as good" if same and (old.get("unsupported") or not new.get("unsupported")) else REWORDED
+    if now in (OTHER, UNDECIDED, BUILT):
+        if was != now:
+            return now
+        new["moved"] = moved(old, new)
+        return DIFFERS if new["moved"] else "as good"
+    if now in (REFUSED, CRASHED, LATE):
+        if was == RIGHT:
+            return "refused"
+        if was in (OTHER, UNDECIDED):
+            return LOST
+        if now == CRASHED and was != CRASHED:
+            return CRASHES
+        return "refused, wrong before" if was in (WRONG, BUILT) else "refused on both"
+    if was == REWORDED:
+        return "as good"
+    if was != RIGHT:
         return "better"
-    a, b = old.get("volume_mm3"), new.get("volume_mm3")
-    if a and b and abs(b - a) > SAME_VOLUME * abs(a):
-        return DIFFERS
-    return "slower" if slower(old, new) else "as good"
+    if new.get("refuses") or old.get("refuses"):
+        # A case that allows a refusal or a shape: a refusal is worse than the shape the old build makes.
+        return "as good" if old.get("refuses") and new.get("refuses") else "refused" if new.get("refuses") else "better"
+    new["moved"] = moved(old, new)
+    return DIFFERS if new["moved"] else "slower" if slower(old, new) else "as good"
 
 
 def one(case, clis, timeout):
+    if case.suffix == ".sc":
+        return design(case, clis, timeout)
     if case.name in OVERFLOW:
         with tempfile.TemporaryDirectory(prefix="kernel-compare-case-") as folder:
             r = one_as_given(by_volume(case, OVERFLOW[case.name], folder), clis, timeout)
@@ -210,7 +431,17 @@ def one_as_given(case, clis, timeout):
             "worked_out_mm3": want.get("worked_out_mm3", want.get("volume_mm3")), "path": str(case)}
 
 
-WORSE = ("wrong shape", "refused", "slower")
+WORSE = ("wrong shape", OPENS_DIFFERENTLY, "refused", LOST, CRASHES, FELL_BACK, "slower")
+
+
+def regrade(row):
+    """A stored row graded again from what the builds answered."""
+    if row["group"] == "saved designs":
+        return {**row, "finding": design_finding(row["old"], row["new"])}
+    name = row["case"].rsplit("/", 1)[-1]
+    # A part that is run several times keeps its fastest time.
+    old, new = ({**graded(side["raw"], name), "seconds": side["seconds"]} if side.get("raw") else side for side in (row["old"], row["new"]))
+    return {**row, "old": old, "new": new, "mesh_opened": mesh_opened(old, new), "finding": finding(old, new)}
 
 
 def report(rows, names):
@@ -218,12 +449,15 @@ def report(rows, names):
     n, worse = collections.Counter(r["finding"] for r in rows), [r for r in rows if r["finding"] in WORSE]
     ran = len(rows) - n["not run"]
     out = [f"# {new} beside {old}: {ran:,} parts", ""]
-    out.append(f"**{len(worse):,} of {ran:,} are worse on {new}:** {n['wrong shape']} wrong without a message, {n['refused']} refused, {n['slower']} slower.")
+    out.append(f"**{len(worse):,} of {ran:,} are worse on {new}:** {n['wrong shape']} wrong without a message, {n[OPENS_DIFFERENTLY]} saved designs that come out differently, {n['refused'] + n[LOST] + n[CRASHES]} refused, {n[FELL_BACK]} that fell back to the old kernel, {n['slower']} slower.")
     out += ["", "| What | Parts | Common ones |", "|---|---|---|"]
     words = {"as good": "right on both, and not slower", "better": f"right only on {new}", "wrong shape": f"wrong on {new} without a message, not on {old}",
+             OPENS_DIFFERENTLY: f"saved design whose rebuilt bodies differ on {new}",
              "refused": f"right on {old}, refused on {new}", "slower": f"right on both, {new} more than twice as slow",
-             OTHER: f"right shape on {new}, but another check fails that passes on {old}", UNDECIDED: f"right shape, but {new}'s own check can't decide",
-             BUILT: f"{new} builds it, a refusal was expected", DIFFERS: "within the tolerance on both, but the volumes differ", "wrong on both": "not the expected shape on either: check the expected value first", "refused on both": "refused on both",
+             LOST: f"refused on {new}, built on {old} but for another check", CRASHES: f"crashes on {new}, not right on {old} either",
+             FELL_BACK: f"{new} handed work back to the old kernel", REWORDED: f"a refusal was expected, but {new} refuses at another step or doesn't support it",
+             OTHER: f"built on {new}, but a check fails that isn't about the shape", UNDECIDED: f"no measure is off, but {new}'s own check can't decide",
+             BUILT: f"{new} builds it, a refusal was expected", DIFFERS: "passes the same checks on both, but volume, area, bodies or centre differ", "wrong on both": "not the expected shape on either: check the expected value first", "refused on both": "refused on both",
              "refused, wrong before": f"refused on {new}, wrong on {old}", "not run": "the case itself could not be read"}
     usual = collections.Counter(r["finding"] for r in rows if r["common"])
     out += [f"| {w} | {n[k]:,} | {usual[k]:,} |" for k, w in words.items() if n[k]]
@@ -243,10 +477,10 @@ def report(rows, names):
         size = collections.Counter(r["group"] for r in rows)
         for r in worse:
             groups[r["group"]][r["finding"]] += 1
-        out += ["", "## By kind of part", "", "| Kind | Parts | Wrong | Refused | Slower |", "|---|---|---|---|---|"]
-        out += [f"| {g} | {size[g]} | {c['wrong shape']} | {c['refused']} | {c['slower']} |" for g, c in sorted(groups.items(), key=lambda x: (-sum(x[1].values()), x[0]))]
-    for k, title in (("wrong shape", "Wrong without a message"), ("refused", f"Refused, right on {old}"), ("slower", "Slower"), (OTHER, "Right shape, another check fails"),
-                     (UNDECIDED, "Right shape, the kernel's check can't decide"), (BUILT, "Built where a refusal was expected"), (DIFFERS, "Volumes differ, both within the tolerance"), ("wrong on both", "Not as expected on both")):
+        out += ["", "## By kind of part", "", "| Kind | Parts | Wrong or different | Refused | Slower |", "|---|---|---|---|---|"]
+        out += [f"| {g} | {size[g]} | {c['wrong shape'] + c[OPENS_DIFFERENTLY]} | {c['refused'] + c[LOST] + c[CRASHES]} | {c['slower']} |" for g, c in sorted(groups.items(), key=lambda x: (-sum(x[1].values()), x[0]))]
+    for k, title in (("wrong shape", "Wrong without a message"), (OPENS_DIFFERENTLY, "Saved designs that come out differently"), ("refused", f"Refused, right on {old}"), (LOST, f"Refused, built on {old} but for another check"), (CRASHES, f"Crashes, not right on {old} either"), (FELL_BACK, "Fell back to the old kernel"),
+                     ("slower", "Slower"), (OTHER, "Built, but another check fails"), (REWORDED, "Refused as expected, but at another step or as not supported"), (UNDECIDED, "The kernel's check can't decide"), (BUILT, "Built where a refusal was expected"), (DIFFERS, "Measures differ, same checks passed on both"), ("wrong on both", "Not as expected on both")):
         some = [r for r in rows if r["finding"] == k]
         if some:
             out += ["", f"## {title}", ""]
@@ -255,15 +489,18 @@ def report(rows, names):
             if k == "slower":
                 what = f"{a['seconds']:.2f} s, now {b['seconds']:.2f} s"
             elif k == DIFFERS:
-                what = f"{a['volume_mm3']:.9g}, now {b['volume_mm3']:.9g}, expected {short(r['worked_out_mm3'])}"
+                what = f"{b['moved']}, expected volume {short(r['worked_out_mm3'])}"
             else:
                 what = b["why"].replace("\n", " ")[:260] or "no display mesh"
             out.append(f"- `{r['case']}`{' (common)' if r['common'] else ''}: {what}")
         if len(some) > 200:
             out.append(f"- and {len(some) - 200} more, in results.jsonl")
-    out += ["", "## Which kernel answered", ""]
+    fell = sum(1 for r in rows if r["new"].get("fallbacks"))
+    out += ["", "## Which kernel answered", "", f"- Parts for which {new} reports work handed back to the old kernel: {fell:,}"]
     for side, name in (("old", old), ("new", new)):
-        kernels = collections.Counter(r[side].get("kernel") or f"none named ({r[side]['verdict']})" for r in rows)
+        named = [r for r in rows if r["group"] != "saved designs"]
+        kernels = collections.Counter(r[side].get("kernel") or f"none named ({r[side]['verdict']})" for r in named)
+        kernels.update({"saved designs, which name none": len(rows) - len(named)} if len(named) < len(rows) else {})
         sized = sum(1 for r in rows if r[side].get("volume_mm3") is not None)
         out.append(f"- {name}: " + ", ".join(f"{k} {c:,}" for k, c in kernels.most_common()) + f"; a volume measured in {sized:,} of {len(rows):,}")
     return "\n".join(out) + "\n", bool(worse)
@@ -271,27 +508,43 @@ def report(rows, names):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--old", required=True)
-    p.add_argument("--new", required=True)
+    p.add_argument("--old")
+    p.add_argument("--new")
     p.add_argument("--names", nargs=2, default=["solidcore", "scx"])
     p.add_argument("--out", required=True)
     p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     p.add_argument("--timeout", type=float, default=120)
-    p.add_argument("cases", nargs="+")
+    p.add_argument("--regrade", metavar="RESULTS.jsonl", help="grade the stored answers again, without running anything")
+    p.add_argument("cases", nargs="*")
     a = p.parse_args()
+    if a.regrade:
+        return written([regrade(json.loads(line)) for line in open(a.regrade, encoding="utf-8")], a)
+    if not a.old or not a.new:
+        p.error("--old and --new name the two builds")
     cases = cases_in(a.cases)
     if not cases:
         sys.exit("no case found: a case is a folder with recipe.json and expected.json")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     for cli in (a.old, a.new):
-        run(cli, cases[0], a.timeout)  # Not counted: reads the program from the disk.
+        (run_design if cases[0].suffix == ".sc" else run)(cli, cases[0], a.timeout)  # Not counted: reads the program from the disk.
     rows = []
     with ThreadPoolExecutor(a.jobs) as pool, open(out / "results.jsonl", "w", encoding="utf-8") as f:
         for r in pool.map(lambda c: one(c, (a.old, a.new), a.timeout), cases):
             rows.append(r)
             f.write(json.dumps(r) + "\n")
             f.flush()
+    # A time-out may be the busy machine's: those parts once more, one at a time.
+    late = [i for i, r in enumerate(rows) if LATE in (r["old"]["verdict"], r["new"]["verdict"])]
+    for i in late:
+        rows[i] = one(Path(rows[i]["path"]), (a.old, a.new), a.timeout)
+    return written(rows, a)
+
+
+def written(rows, a):
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     text, worse = report(rows, a.names)
     (out / "report.md").write_text(text, encoding="utf-8")
     print(text)

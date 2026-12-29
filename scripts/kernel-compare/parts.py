@@ -1065,7 +1065,7 @@ def write(out, per_family):
         make, method = FAMILIES[name]
         for i in range(per_family):
             commands, volume, size, feature, bodies, *shells = make(Draw(f"{name}:{i}"))
-            slack = max(1e-3 * abs(feature), 1e-6 * volume)
+            slack = min(max(1e-3 * abs(feature), 1e-6 * volume), abs(feature) / 2)
             want = {"sources": ["tangency-labs/solidcraft#42580"], "what": f"{name.replace('_', ' ')}, part {i}", "source": "analytic", "method": method,
                     "volume_mm3": [volume - slack, volume + slack], "worked_out_mm3": volume}
             if bodies is not None:

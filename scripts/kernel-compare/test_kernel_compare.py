@@ -34,8 +34,93 @@ class Grading(unittest.TestCase):
         undecided = {"check": "scx_check", "got": "check: 0 defect(s) [], 2 undecided [..]", "want": "ok", "ok": False}
         self.assertEqual(compare.verdict({"status": "fail", "checks": [undecided]})[0], compare.UNDECIDED)
 
-    def test_an_expected_refusal_may_be_worded_differently(self):
-        self.assertEqual(compare.verdict({"status": "fail", "error": 'refused, but not because "x": y'})[0], compare.RIGHT)
+    def test_ten_defects_are_not_none(self):
+        for n, want in ((0, compare.UNDECIDED), (1, compare.WRONG), (10, compare.WRONG), (100, compare.WRONG)):
+            check = {"check": "scx_check", "got": f"check: {n} defect(s) [..], 2 undecided [..]", "want": "ok", "ok": False}
+            self.assertEqual(compare.verdict({"status": "fail", "checks": [check]})[0], want, n)
+
+    def test_an_expected_refusal_may_be_worded_differently_at_the_same_step_only(self):
+        def refusal(text, right=False):
+            return compare.graded({"status": "pass" if right else "fail", "refused_with": text, **({} if right else {"error": f'refused, but not because "x": {text}'})}, "c")
+
+        old = refusal("step 2 (solid.fillet): too large", right=True)
+        self.assertEqual(compare.finding(old, refusal("step 2 (solid.fillet): the round does not fit")), "as good")
+        self.assertEqual(compare.finding(old, refusal("step 1 (solid.box): no such face")), compare.REWORDED)
+        self.assertEqual(compare.finding(old, refusal("step 2 (solid.fillet): not supported yet")), compare.REWORDED)
+        self.assertEqual(compare.finding({"verdict": compare.BUILT, "seconds": 1.0}, refusal("step 2 (solid.fillet): no")), compare.REWORDED)
+
+    def test_a_refusal_the_case_allows_is_worse_than_the_shape_made_before(self):
+        built = compare.graded({"status": "pass", "checks": [], "measured": {"volume_mm3": 5.0, "body_count": 1}, "seconds": 1.0}, "c")
+        refused = compare.graded({"status": "pass", "refused_with": "step 3 (solid.combine): touching", "seconds": 1.0}, "c")
+        self.assertEqual(compare.finding(built, refused), "refused")
+        self.assertEqual(compare.finding(refused, built), "better")
+        self.assertEqual(compare.finding(refused, refused), "as good")
+
+    def test_a_part_that_fell_back_is_neither_as_good_nor_better(self):
+        answer = {"status": "pass", "checks": [], "measured": {"volume_mm3": 5.0, "body_count": 1}, "seconds": 1.0}
+        old, new = compare.graded(answer, "c"), compare.graded({**answer, "fallbacks": {"fillet: not taken": 2}}, "c")
+        self.assertEqual(compare.finding(old, new), compare.FELL_BACK)
+        self.assertEqual(compare.finding({"verdict": compare.REFUSED}, new), compare.FELL_BACK)
+        self.assertIn(compare.FELL_BACK, compare.WORSE)
+        row = {"case": "g/c", "group": "g", "common": True, "mesh_opened": False, "old": old, "new": new, "finding": compare.FELL_BACK, "worked_out_mm3": 5.0, "path": "c"}
+        text, worse = compare.report([row], ("a", "b"))
+        self.assertTrue(worse)
+        self.assertIn("handed back to the old kernel: 1", text)
+
+    def test_a_part_that_only_failed_another_check_may_not_be_lost(self):
+        for was in (compare.OTHER, compare.UNDECIDED):
+            for now in (compare.REFUSED, compare.CRASHED, compare.LATE):
+                self.assertEqual(compare.finding({"verdict": was}, {"verdict": now}), compare.LOST)
+        self.assertEqual(compare.finding({"verdict": compare.REFUSED}, {"verdict": compare.CRASHED}), compare.CRASHES)
+        self.assertEqual(compare.finding({"verdict": compare.BUILT}, {"verdict": compare.REFUSED}), "refused, wrong before")
+        self.assertTrue({compare.LOST, compare.CRASHES} <= set(compare.WORSE))
+
+    def test_open_edges_are_a_hole_where_none_are_wanted(self):
+        def edges(got, want, open_edges=8):
+            return compare.verdict({"status": "fail", "mesh": {"open_edges": open_edges}, "checks": [{"check": "boundary_edges", "got": got, "want": want, "ok": False}]})[0]
+
+        self.assertEqual(edges(4, 0), compare.WRONG)
+        self.assertEqual(edges(4, 6), compare.OTHER)
+        self.assertEqual(edges(1, 0, open_edges=0), compare.OTHER, "the seam of a closed ball")
+
+    def test_a_stored_answer_is_graded_again(self):
+        good = {"status": "pass", "checks": [], "measured": {"volume_mm3": 5.0, "body_count": 1}, "seconds": 1.0}
+        bad = {**good, "status": "fail", "checks": [{"check": "scx_check", "got": "10 defect(s), 1 undecided", "want": "ok", "ok": False}]}
+        row = {"case": "g/c", "group": "g", "finding": "not decided", "old": {"seconds": 0.5, "raw": good}, "new": {"seconds": 0.4, "raw": bad}}
+        again = compare.regrade(json.loads(json.dumps(row)))
+        self.assertEqual((again["finding"], again["new"]["seconds"]), ("wrong shape", 0.4))
+
+    def test_the_centre_is_asked_for_without_being_graded(self):
+        with tempfile.TemporaryDirectory() as d:
+            case = Path(d) / "g" / "c"
+            case.mkdir(parents=True)
+            (case / "recipe.json").write_text(json.dumps({"base": "../b", "commands": [{"command": "doc.import", "params": {"path": "$CASE/x.step"}}]}))
+            (case / "expected.json").write_text(json.dumps({"volume_mm3": 5}))
+            copy, added = compare.asked(case, Path(d) / "home")
+            self.assertTrue(added)
+            recipe = json.loads((copy / "recipe.json").read_text())
+            self.assertEqual(recipe["base"], str((Path(d) / "g" / "b").resolve()))
+            self.assertEqual(recipe["commands"][0]["params"]["path"], str(case.resolve() / "x.step"))
+        centre = {"check": "center_of_mass", "got": [1, 2, 3], "want": [0, 0, 0], "ok": False}
+        self.assertEqual(compare.graded({"status": "fail", "checks": [centre], "centre_added": True}, "c")["verdict"], compare.RIGHT)
+        self.assertEqual(compare.graded({"status": "fail", "checks": [centre]}, "c")["verdict"], compare.WRONG)
+
+    def test_a_chamfer_may_be_measured_along_the_curved_face(self):
+        self.assertAlmostEqual(compare.ALONG["cov-fillet-section-chamfer-pipe-on-plate-2"], 40264.3299, places=3)
+        self.assertAlmostEqual(compare.ALONG["851-chamfer-knife-edge-tip-5"], 9581.5296, places=3)
+
+        def answer(volume):
+            check = {"check": "volume_mm3", "got": volume, "want": 9581.494715888108, "ok": abs(volume - 9581.494715888108) < 1e-3}
+            return compare.graded({"status": "fail", "checks": [check], "measured": {"volume_mm3": volume, "body_count": 1}, "seconds": 0.1}, "851-chamfer-knife-edge-tip-5")
+
+        self.assertEqual(compare.finding(answer(9581.4947159), answer(9581.5296)), "as good")
+        within = answer(9581.5296)
+        within["raw"]["checks"][0]["ok"] = True
+        again = compare.graded(within["raw"], "851-chamfer-knife-edge-tip-5")
+        self.assertEqual(compare.finding(answer(9581.4947159), again), "as good", "the case's own tolerance lets it pass")
+        self.assertEqual(compare.finding(answer(9581.4947159), answer(9581.6)), "wrong shape")
+
+    def test_a_refusal_expected_but_built(self):
         self.assertEqual(compare.verdict({"status": "fail", "error": "succeeded where the case expects a refusal"})[0], compare.BUILT)
 
     def test_findings(self):
@@ -58,6 +143,13 @@ class Grading(unittest.TestCase):
         self.assertEqual(compare.finding(old, {**old, "volume_mm3": 1000.0005}), "as good")
         self.assertEqual(compare.finding(old, {**old, "volume_mm3": 1000.5}), compare.DIFFERS)
         self.assertEqual(compare.finding(old, {**old, "mesh": {"unmeshed": 1}}), "wrong shape")
+        self.assertEqual(compare.finding(old, {**old, "volume_mm3": 0.0}), compare.DIFFERS)
+        sheet = {**old, "volume_mm3": 0.0, "area_mm2": 100.0, "body_count": 1, "centre": [0.0, 0.0, 0.0]}
+        self.assertEqual(compare.finding(sheet, {**sheet, "volume_mm3": 1e-13}), "as good")
+        for change in ({"area_mm2": 101.0}, {"body_count": 2}, {"centre": [0.0, 0.1, 0.0]}):
+            self.assertEqual(compare.finding(sheet, {**sheet, **change}), compare.DIFFERS)
+            failing = {**sheet, "verdict": compare.OTHER}
+            self.assertEqual(compare.finding(failing, {**failing, **change}), compare.DIFFERS)
 
 
     def test_an_outdated_case_asks_for_the_volume_of_the_whole_round(self):
@@ -70,6 +162,42 @@ class Grading(unittest.TestCase):
             self.assertEqual([c["command"] for c in json.loads((copy / "recipe.json").read_text())["commands"]], ["solid.box", "solid.fillet"])
             low, high = json.loads((copy / "expected.json").read_text())["volume_mm3"]
             self.assertTrue(low < 100 < high)
+
+
+    def test_a_saved_design_is_compared_body_by_body(self):
+        def body(volume, area=600.0, at=0.0, closed=True):
+            return {"name": "B", "volume_mm3": volume, "area_mm2": area, "closed": closed, "bbox": {"min": [at, 0, 0], "max": [at + 10, 10, 10]}}
+
+        def differs(a, b):
+            return compare.other_shape({"bodies": a}, {"bodies": b})
+
+        self.assertEqual(differs([body(1000.0), body(10.0)], [body(10.0), body(1000.0000001)]), "")
+        self.assertIn("2 bodies, now 1", differs([body(1.0), body(2.0)], [body(3.0)]))
+        self.assertIn("volume", differs([body(1000.0), body(500.0)], [body(1001.0), body(499.0)]))
+        self.assertIn("same volume, area", differs([body(1000.0)], [body(1000.0, 601.0)]))
+        self.assertIn("another place", differs([body(1000.0)], [body(1000.0, at=1.0)]))
+        thin, tall = body(5.0), body(5.0)
+        tall["bbox"] = {"min": [0, 0, 0], "max": [10, 10, 90]}
+        noisy = {**tall, "bbox": {"min": [-1e-15, 0, 0], "max": [10, 10, 90]}}
+        self.assertEqual(differs([thin, tall], [thin, noisy]), "")
+        self.assertIn("closed", differs([body(1000.0)], [body(1000.0, closed=False)]))
+        self.assertIn("measured", differs([body(1000.0)], [body(None)]))
+
+    def test_the_rebuilt_bodies_of_a_saved_design_are_asked_for(self):
+        fake = """#!/usr/bin/env python3
+import json, sys
+commands = [c["command"] for c in json.load(open(sys.argv[2]))["commands"]]
+volume = 900.0 if "timeline.use_rebuilt" in commands else 1000.0
+opened = {"errors": 0, "warnings": ["B came out differently. The body is kept, as the base feature B Saved Model"]}
+print(json.dumps({"results": [opened, *[{} for _ in commands[2:]], {"bodies": [{"name": "B", "volume_mm3": volume, "area_mm2": 1.0, "closed": True}]}]}))
+"""
+        with tempfile.TemporaryDirectory() as d:
+            cli, saved = Path(d) / "cli", Path(d) / "part.sc"
+            cli.write_text(fake)
+            cli.chmod(0o755)
+            saved.write_bytes(b"")
+            self.assertEqual(compare.run_design(cli, saved, 30)["volume_mm3"], 900.0)
+            self.assertEqual(compare.cases_in([d]), [saved])
 
 
 class Volumes(unittest.TestCase):
