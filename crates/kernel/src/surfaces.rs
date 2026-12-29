@@ -331,7 +331,13 @@ pub(crate) fn taken(body: &Body, picked: &[(usize, bool)]) -> Result<Body> {
             return made_body(brep, &changes, &[body]);
         }
         let mut draft = brep.edit();
-        draft.turn_over(cx.doc, &turn).map_err(|e| scx_err("turning faces over", format!("{e:?}")))?;
+        draft.turn_over(cx.doc, &turn).map_err(|e| match e {
+            // scx turns the faces of a sheet with one shell round both sides only (scx PF12274).
+            scx_brep::ReverseError::NotSheet { .. } => invalid(
+                "this surface is closed and belongs to a solid's skin, so its direction can't be turned yet. To thicken the other way, use a negative thickness",
+            ),
+            e => scx_err("turning faces over", format!("{e:?}")),
+        })?;
         let (turned, more) = draft.finish(cx.doc).map_err(|e| scx_err("turning faces over", format!("{e:?}")))?;
         // Each face is the body's own (turned over or not), each edge the body's.
         let mut held = ScxBody::hold(turned);
@@ -4752,26 +4758,25 @@ mod tests {
     }
 
     /// scx PF11450 (D196, behaviour decision 249): the faces of a 10 mm cube, holding nothing, grow by 1 to
-    /// their outside, 12^3 - 10^3, whichever way they look, one of them turned over too; a step from before
-    /// goes the way they look: turned over, inward, 10^3 - 8^3. Half each way is the same for all.
+    /// their outside, 12^3 - 10^3; a step from before
+    /// goes the way they look: outward here. Half each way is the same. Turning such faces over is refused in
+    /// plain words until scx allows it.
     #[test]
     fn a_closed_sheet_that_records_its_inside_grows_outward() {
         let cube = as_surface(&box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap()).unwrap();
-        let over = reverse_faces(&cube, &[]).unwrap();
-        let mixed = reverse_faces(&cube, &[Vec3::new(5.0, 5.0, 10.0)]).unwrap();
+        for picks in [&[][..], &[Vec3::new(5.0, 5.0, 10.0)]] {
+            let e = reverse_faces(&cube, picks).unwrap_err().to_string();
+            assert!(e.contains("use a negative thickness") && !e.contains("NotSheet"), "{e}");
+        }
         let grown = |b: &Body, t: f64, symmetric: bool, side: ThickenSide| measure(&thicken_to(b, t, symmetric, side).unwrap()).unwrap().volume;
         let (out, inward) = (1728.0 - 1000.0, 1000.0 - 512.0);
-        for (name, sheet, before) in
-            [("as made", &cube, [out, inward]), ("turned over", &over, [inward, out]), ("one face over", &mixed, [out, inward])]
-        {
-            for (side, want) in [(ThickenSide::Outside, [out, inward]), (ThickenSide::AsFacesLook, before)] {
-                for (t, want) in [(1.0, want[0]), (-1.0, want[1])] {
-                    let v = grown(sheet, t, false, side);
-                    assert!((v - want).abs() < 1e-6, "{name}, {side:?}, {t}: {v} not {want}");
-                }
-                let v = grown(sheet, 2.0, true, side);
-                assert!((v - (1728.0 - 512.0)).abs() < 1e-6, "{name}, {side:?}, each way: {v}");
+        for side in [ThickenSide::Outside, ThickenSide::AsFacesLook] {
+            for (t, want) in [(1.0, out), (-1.0, inward)] {
+                let v = grown(&cube, t, false, side);
+                assert!((v - want).abs() < 1e-6, "{side:?}, {t}: {v} not {want}");
             }
+            let v = grown(&cube, 2.0, true, side);
+            assert!((v - (1728.0 - 512.0)).abs() < 1e-6, "{side:?}, each way: {v}");
         }
     }
 

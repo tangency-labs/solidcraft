@@ -1822,7 +1822,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let closed = state
         .bodies
         .iter()
-        .filter(|b| (bodies.contains(&b.name) || body_features.contains(&b.feature)) && b.is_closed_sheet())
+        .filter(|b| (bodies.contains(&b.name) || body_features.iter().any(|f| f.0 == b.feature)) && b.is_closed_sheet())
         .map(|b| solidcraft_kernel::closed_sheet_records_its_inside(&b.body))
         .collect::<solidcraft_kernel::Result<Vec<_>>>()
         .map_err(solidcraft_doc::DocError::from)?;

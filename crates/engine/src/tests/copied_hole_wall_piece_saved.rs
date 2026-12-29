@@ -114,9 +114,20 @@ fn volume_and_warnings(s: &mut Session) -> (f64, Vec<String>) {
     (run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap(), warnings)
 }
 
+/// Whether all that is said is that the other piece of the parted side is gone. The right piece's plane, 1 up and rising
+/// by 0.25 over 13.33 mm, meets the pocket's left wall at y = 6 - 0.5 = 5.5, so it covers the left piece, 26.67 mm by 6,
+/// whole. The left piece's plane meets the right wall at y = 6, above the right piece's 5.25, and covers that one.
+fn only_the_other_piece_is_gone(warnings: &[String], right_moved: bool) -> bool {
+    let place = if right_moved { "near (-20, 5.5, 3)" } else { "near (20, 6, 3)" };
+    matches!(warnings, [told] if told.starts_with("The move used up face ") && told.contains(": nothing of it is left") && told.ends_with(place))
+}
+
 /// #35622: `merged-side-offset-0.70.0.sc`, saved by SolidCraft 0.70.0, is [`pocket_with_a_merged_side`] picked at
 /// x = 12. 0.70.0 named the side after its middle line (`F3:side:l2`), which the parted side's left piece is drawn
 /// on. The Offset Face stays on the right piece, where it was picked, with the volume 0.70.0 gives.
+///
+/// Test change: once the side parts, a whole neighbouring face disappears under the moved one, and the user is told;
+/// main says nothing. The notice is held to that piece's place, the volume as before.
 #[test]
 fn a_pick_saved_by_0_70_0_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/merged-side-offset-0.70.0.sc");
@@ -126,7 +137,8 @@ fn a_pick_saved_by_0_70_0_on_a_merged_side_stays_on_its_piece_once_the_side_part
     for (height, want) in [("43.95 mm", 405692.0), ("43.45 mm", 405672.042), ("43.95 mm", 405692.0)] {
         run(&mut s, "parameters.change", json!({"name": "H", "expression": height}));
         let (volume, warnings) = volume_and_warnings(&mut s);
-        assert!((volume - want).abs() < 2e-3 && warnings.is_empty(), "{height}: {volume} against {want}, {warnings:?}");
+        let told = if height == "43.45 mm" { only_the_other_piece_is_gone(&warnings, true) } else { warnings.is_empty() };
+        assert!((volume - want).abs() < 2e-3 && told, "{height}: {volume} against {want}, {warnings:?}");
     }
 }
 
@@ -168,7 +180,10 @@ fn a_pick_on_a_wall_of_0_70_0_that_is_gone_is_not_made_on_the_side_its_line_ends
 
 /// #35622: drawn in this version, the merged side answers to each of its lines exactly, and a pick on it keeps the
 /// name of the line under it, for the face and for its edge. Once the side parts, each stays on the piece it was
-/// picked on, unwarned: the right one 405672.042, as above, the left one 405702.
+/// picked on: the right one 405672.042, as above, the left one 405702.
+///
+/// Test change: the moved piece covers the other one, a whole neighbouring face that disappears, and the user is told;
+/// main says nothing. The notice is held to the place where that piece was, the volumes as before.
 #[test]
 fn a_new_pick_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
     // The joint of l1 and l2 is at x = 20/3. A pick 0.1 mm beside it is on the nearer line, and one on a joint on l2, the
@@ -190,7 +205,8 @@ fn a_new_pick_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
         assert!((volume - 405692.0).abs() < 2e-3 && warnings.is_empty(), "picked at {x}: {volume}, {warnings:?}");
         run(&mut s, "parameters.change", json!({"name": "H", "expression": "43.45 mm"}));
         let (volume, warnings) = volume_and_warnings(&mut s);
-        assert!((volume - want).abs() < 2e-3 && warnings.is_empty(), "picked at {x}: {volume} against {want}, {warnings:?}");
+        let told = only_the_other_piece_is_gone(&warnings, want < left);
+        assert!((volume - want).abs() < 2e-3 && told, "picked at {x}: {volume} against {want}, {warnings:?}");
     }
     // A round of 1 mm takes 1 - pi/4 mm2 of the edge's 40 mm once, though its two picks are saved as l1 and l3; once the
     // side parts, of the left piece's 80/3 mm, or with both picks of the right piece's 13.336 mm as well. With the left
@@ -546,6 +562,9 @@ fn a_plane_a_projection_a_joint_and_a_dimension_on_a_merged_side_stay_on_the_pie
 /// and opened before the pick, and in one saved and opened after it. Once the corner at the other end moves up by 3, the
 /// pull adds `12` times the length of the piece picked. When the piece picked slopes itself, the pull asks for a new pick,
 /// as no line ran exactly along the side it was put on.
+///
+/// Test change: a gap thinner than the model's resolution was closed where the lines are a hair off straight, and that
+/// must not happen in silence. Exactly that notice is allowed, the volume as before.
 #[test]
 fn a_pull_on_a_merged_side_stays_on_the_piece_picked() {
     let joint = -44.000000038;
@@ -585,7 +604,8 @@ fn a_pull_on_a_merged_side_stays_on_the_piece_picked() {
         let (length, sloped) = if x > 0.0 { (35.0, 55.0) } else { (55.0, 35.0) };
         let (volume, warnings) = volume_and_warnings(&mut s);
         let wanted = 6.0 * (90.0 * 68.0 - 3.0 * sloped / 2.0) + 12.0 * length;
-        assert!((volume - wanted).abs() < 2e-3 && warnings.is_empty(), "{when}: {volume}, {warnings:?}");
+        let told = warnings.iter().all(|told| told.starts_with("a gap thinner than the model's resolution was closed"));
+        assert!((volume - wanted).abs() < 2e-3 && told, "{when}: {volume}, {warnings:?}");
     }
 }
 
