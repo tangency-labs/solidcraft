@@ -912,8 +912,10 @@ fn bend_corners(bent: &[BendEdge], near: impl Fn(Vec3, Vec3) -> bool) -> Vec<Ben
 /// A tear at corner `k`, where a rip parts the bends' other panels: each bend's ends there, on
 /// its `a` and `b` sides, and the tear. On the panel the bends share, the bend ends where their
 /// tangent lines cross; on its other panel, where that panel's material, cut back by the rip,
-/// meets its tangent line; and between, it runs tight against the rip's plane. `None` at an open
-/// corner, where no rip parts the two panels.
+/// meets its tangent line; and between, it runs tight against the plane the two bends meet in
+/// (the one halving the corner through the crossing of their tangent lines, where they have one
+/// radius and turn alike; else the rip's plane). `None` at an open corner, where no rip parts the
+/// two panels.
 #[allow(clippy::too_many_arguments)]
 fn tear(
     bent: &[BendEdge],
@@ -942,8 +944,22 @@ fn tear(
     };
     let turn = if end == 0 { rip.turns.first() } else { rip.turns.last() };
     let cut = rip.lap.cuts(turn.copied().unwrap_or_default(), t);
+    // Bends of one radius that turn alike meet in the plane square to the panel they share that
+    // halves the corner between their tangent lines there, through their crossing (#43188): the
+    // rip's plane, halfway between their walls, misses that crossing where the bends turn by
+    // different angles. Its normal toward each bend's own side, and a point of it.
+    let halving = match (bi.on(k.panel), bj.on(k.panel), places.get(k.panel)) {
+        (Some(ai), Some(aj), Some(place)) if bi.toward == bj.toward && (bi.radius - bj.radius).abs() <= 1e-9 * bi.radius.abs().max(1.0) => {
+            let out = |(at, side): (Anchor, f64)| at.dir.perp() * -side;
+            cad_geom::sheet_tear::corner_halving_plane(bi.tangent(ai), out(ai), bj.tangent(aj), out(aj)).map(|(c, n)| {
+                let normal = place.vector(n.extend(0.0));
+                ([normal, -normal], place.point(c.extend(0.0)))
+            })
+        }
+        _ => None,
+    };
     let mut out = [(0.0, 0.0, Relief::None); 2];
-    for ((slot, (b, wall)), corner_at) in out.iter_mut().zip([(bi, wi), (bj, wj)]).zip(k.at) {
+    for (n, ((slot, (b, wall)), corner_at)) in out.iter_mut().zip([(bi, wi), (bj, wj)]).zip(k.at).enumerate() {
         // The wall's edge at the corner, cut back into its material (on the left of the rip's
         // way on its `a` panel, on the right on its `b` one), and the bend's tangent line on the
         // wall.
@@ -952,10 +968,13 @@ fn tear(
         let Some(wall_at) = cad_geom::sheet_tear::rip_tangent_at(wall.0.origin, wall.0.dir, b.tangent(wall).0, point, way, back) else {
             return Err("a bend runs along the rip".into());
         };
-        // The rip's plane through the corner, toward the bend's own wall, in the bend's frame
-        // at its `a` anchor.
-        let own = if joint.a.panel == wall.0.panel { m } else { -m };
-        let Some((normal, offset)) = anchor_plane(places, b.a, own, k.v) else { return Err("a bend's panel has no place".into()) };
+        // The plane halving the corner, else the rip's plane through the corner, toward the
+        // bend's own side, in the bend's frame at its `a` anchor.
+        let (own, through) = match halving {
+            Some((normals, point)) => (normals.get(n).copied().unwrap_or(m), point),
+            None => (if joint.a.panel == wall.0.panel { m } else { -m }, k.v),
+        };
+        let Some((normal, offset)) = anchor_plane(places, b.a, own, through) else { return Err("a bend's panel has no place".into()) };
         let (near_at, far_at) = if b.a.panel == k.panel { (corner_at, wall_at) } else { (wall_at, corner_at) };
         *slot = (near_at, far_at, Relief::Tear { normal, offset });
     }
