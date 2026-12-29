@@ -3527,7 +3527,7 @@ fn an_extrude_can_follow_what_is_drawn_in_its_sketch_later() {
         profiles.is_drawn_material()
     };
     let ticked = |h: &Harness| crate::follow_sketch::on(&h.app.session, h.app.dialog.as_ref().unwrap());
-    let tick = |h: &mut Harness| h.step(&json!({"click":{"handle":"dialog:follow_sketch"}})).unwrap();
+    let tick = |h: &mut Harness| h.step(&json!({"click":{"handle":"dialog:ui.follow_sketch"}})).unwrap();
     for follow in [false, true] {
         let mut h = Harness::new();
         h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
