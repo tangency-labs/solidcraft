@@ -2727,7 +2727,8 @@ fn sound_or_healed(
             Some((B_SPLINE_CURVE_TYPE, 13)) if !trims => {
                 trims = true;
                 edit_brep(k, b, |k, b, scope| {
-                    // 0: a trim within its edge's tolerance stays within it.
+                    // 0: an edge gets no more than the leave each has by its own tolerance
+                    // (`bridges::MOST_GROWTH`), taken only for a proved gap and where clear.
                     Ok(!heal_trims_where_clear(k, b, 0.0, scope.env)?.is_empty())
                 })
             }

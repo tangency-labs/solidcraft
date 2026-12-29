@@ -2727,10 +2727,21 @@ pub(super) fn line_meets_piece(
     Ok(Some((tau_piece, tau_mid)))
 }
 
+/// Whether the nets `a` and `b`, with the normals `na` and `nb` where they are tangent, are offsets
+/// that one distance moves apart: each is moved along its own normal, so two that face opposite ways go
+/// to either side, and what they meet at is not `|d|` away (#35649 review). Nets that are not moved may
+/// face either way. Where the sine between the normals is under one, the sign of their product is the
+/// same all along the edge, so it is read at one place. Pinned by
+/// `offsets_that_face_opposite_ways_are_not_tangent`.
+fn moved_apart(a: &Net, b: &Net, na: Vec3, nb: Vec3) -> bool {
+    let along = na.dot(nb) > 0.0;
+    a.offset.is_some() && b.offset.is_some() && !along
+}
+
 /// Whether the nets `a` and `b` are tangent at the point `p` of both (a vertex of their faces):
 /// the sine of the angle between their normals at the feet of `p` is at most `sine`, either
-/// way round (a face's net may run either way). `false` where a foot or a normal is not
-/// found.
+/// way round (a face's net may run either way) but for two offsets, which have to face one way
+/// ([`moved_apart`]). `false` where a foot or a normal is not found.
 ///
 /// # Errors
 ///
@@ -2752,7 +2763,7 @@ pub(super) fn nets_tangent_at(a: &Net, b: &Net, p: Vec3, sine: f64) -> Result<bo
     if !(scale.is_finite() && scale > 0.0) {
         return Ok(false);
     }
-    Ok(na.cross(nb).length() <= sine * scale)
+    Ok(na.cross(nb).length() <= sine * scale && !moved_apart(a, b, na, nb))
 }
 
 /// The most pieces [`nets_tangent_along_shared_row`] encloses for one pair of rows, over all
@@ -2949,7 +2960,7 @@ pub(super) fn edge_along_rows(
 /// Whether the nets `a` and `b` are tangent over one piece of the edge they meet at
 /// (`over`, `mid` and `h` as [`section_nets_meet`] takes them): the normals of both, each
 /// enclosed over the span of its own boundary row the piece runs over ([`Net::jet`]), are
-/// within the angle whose sine is `sine`.
+/// within the angle whose sine is `sine`, and two offsets face one way ([`moved_apart`]).
 ///
 /// The edge lies along a boundary row of each net, which the caller proves for the whole edge
 /// ([`edge_along_rows`]); the rows here are the ones the middle's foot is on. The piece
@@ -2997,7 +3008,8 @@ pub(super) fn nets_tangent_over_piece(
     let apart = length_bound(cross(na, nb));
     // `|na × nb| <= sine |na| |nb|`, squared, with a margin for the rounding of the products
     let room = sine * sine * least(na) * least(nb) * (1.0 - 1e-12);
-    Ok(apart.is_finite() && apart * apart <= room)
+    let tangent = apart.is_finite() && apart * apart <= room;
+    Ok(tangent && !moved_apart(a, b, middle(na), middle(nb)))
 }
 
 /// The jet of `n` over the span of the boundary row through the foot of `p` that holds every
@@ -4650,6 +4662,64 @@ mod tests {
             &mut |_, _| Ok(true)
         )
         .unwrap());
+    }
+
+    /// (#35649 review) Two halves of the plane z = 0 that meet along x = 0, the second's normal up as
+    /// the first's or down. Offsets by one distance run on into each other where both face up, and lie
+    /// on either side of the plane where one faces down: those are not tangent, at a point or over a
+    /// piece of the edge. The nets themselves are, whichever way they face. By the cross product alone
+    /// the offsets on either side were taken as well, and their reach was understated.
+    #[test]
+    fn offsets_that_face_opposite_ways_are_not_tangent() {
+        let k = Kernel::default();
+        let half = |from: f64, to: f64, offset| {
+            let row = |x| {
+                [-5.0, 0.0, 5.0]
+                    .map(|y| CPoint::new(x, y, 0.0, NOW))
+                    .to_vec()
+            };
+            let ends = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let patch = Patch::new(
+                vec![row(from), row(to)],
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                ends,
+            );
+            let surface = Surface::from(BSplineSurface::from_gw_nurb(&patch.unwrap()));
+            Net {
+                offset,
+                ..net(&k, &surface)
+            }
+        };
+        let zero = Ivl::from(0.0);
+        let at = |y: Ivl| Moving {
+            p: [zero, y, zero],
+            p_rate: [zero, Ivl::from(1.0), zero],
+            t: [zero, Ivl::from(1.0), zero],
+            t_rate: [zero; 3],
+        };
+        let piece = Ivl::from(-1.0).hull(Ivl::from(1.0));
+        let (over, mid) = (at(piece), at(zero));
+        for (offset, down, tangent) in [
+            (Some(0.5), false, true),
+            (Some(0.5), true, false),
+            (None, false, true),
+            (None, true, true),
+        ] {
+            let first = half(-1.0, 0.0, offset);
+            let second = if down {
+                half(1.0, 0.0, offset)
+            } else {
+                half(0.0, 1.0, offset)
+            };
+            let case = format!("{offset:?} {down}");
+            let point = nets_tangent_at(&first, &second, Vec3::ZERO, 1e-3).unwrap();
+            assert_eq!(point, tangent, "{case}");
+            let along =
+                nets_tangent_over_piece(&first, &second, &over, &mid, piece, 1e-3, 1e-5).unwrap();
+            assert_eq!(along, tangent, "{case}");
+        }
     }
 
     /// (#35649 review) The walls of the test above without a rise, tangent along the row x = 0,
