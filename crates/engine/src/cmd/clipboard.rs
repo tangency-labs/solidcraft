@@ -1032,8 +1032,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // An import has no point or plane of its own for `translate` to move (#44028).
         if translate.is_some_and(|t| t != Vec3::ZERO) && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
-            notices
-                .push(format!("`translate` doesn't move an import: the bodies of {new_name} lie where those of {} do; move them with Move", f.name));
+            notices.push(format!(
+                "`translate` doesn't move an import: it was not applied to {new_name}, the copy of {}; move its bodies with Move",
+                f.name
+            ));
         }
         if !split.is_empty() {
             splits.push((id, split));
@@ -2012,8 +2014,7 @@ mod tests {
         }
     }
 
-    /// An import has no point or plane for `translate` to move: the copy lies on its original, and
-    /// the reply says so (#44028). Without `translate`, or with a zero one, it says nothing.
+    /// An import has no point or plane for `translate` to move, and the reply says so (#44028). Without `translate`, or with a zero one, it says nothing.
     #[test]
     fn a_translated_paste_of_an_import_says_it_was_not_moved() {
         let path = three_box_step("notice", false);
@@ -2026,7 +2027,12 @@ mod tests {
         }
         let r = run(&mut s, "timeline.paste", json!({"translate": [0, 50, 0]}));
         let notices = r["notices"].as_array().unwrap();
-        assert!(notices.len() == 1 && notices[0].as_str().unwrap().starts_with("`translate` doesn't move an import"), "{r}");
+        assert_eq!(notices.len(), 1, "{r}");
+        let notice = notices[0].as_str().unwrap();
+        let copy = r["pasted"][0]["name"].as_str().unwrap();
+        let original = r["pasted"][0]["from"].as_str().unwrap();
+        assert!(notice.starts_with("`translate` doesn't move an import"), "{notice}");
+        assert!(notice.contains(&format!("applied to {copy}, the copy of {original}")) && notice.ends_with("with Move"), "{notice}");
     }
 
     /// A control: three solids with labels of their own. The pasted features act on the pasted bodies.
