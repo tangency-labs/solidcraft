@@ -895,6 +895,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             });
             // One that keeps the order of its original's pieces reads their names as that does (#42797).
             nf.numbered_piece_order = f.numbered_piece_order && !anew;
+            // In an older design the pieces of a face or a body are counted as the build that saved it
+            // counted them, and the copy's features name them by those numbers.
+            nf.kernel_piece_order = f.kernel_piece_order;
+            nf.shell_piece_order = f.shell_piece_order && !anew;
+            nf.least_face_piece_order = f.least_face_piece_order && !anew;
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.
@@ -2117,6 +2122,103 @@ mod tests {
         for body in ["Part", "Part (2)"] {
             let got = mass_x(&mut s, body);
             assert!((got - 20.864_130_435).abs() < 1e-6, "{body} at {got}, not 20.864130435");
+        }
+    }
+
+    /// `s` as an older build saved it: its features count the pieces of a face in the kernel's order, and
+    /// those of a body by their least face name or, `by_shell`, in the kernel's order too.
+    fn as_older(s: &Session, by_shell: bool) -> Session {
+        let mut doc = solidcraft_doc::Document::clone(&s.doc);
+        for f in &mut doc.features {
+            (f.kernel_piece_order, f.least_face_piece_order, f.shell_piece_order) = (true, true, by_shell);
+            f.name_kept_by = None;
+        }
+        Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap())
+    }
+
+    /// Everything in `s`, pasted 200 along y with nothing failing.
+    fn paste_all_aside(s: &mut Session) {
+        let names: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+        run(s, "timeline.copy", json!({"features": names}));
+        let r = run(s, "timeline.paste", json!({"translate": [0, 200, 0]}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+    }
+
+    /// The bodies of `s` past `from` along y and before `from` + 100, as volume and centre with `from`
+    /// taken off y, in order.
+    fn bodies_past(s: &mut Session, from: f64) -> Vec<[f64; 4]> {
+        let all = run(s, "inspect.measure", json!({}))["bodies"].as_array().cloned().unwrap_or_default();
+        let number = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
+        let mut out: Vec<[f64; 4]> = all
+            .iter()
+            .map(|b| (number(&b["volume_mm3"]), &b["center_of_mass"]))
+            .map(|(volume, c)| [volume, number(&c[0]), number(&c[1]) - from, number(&c[2])])
+            .filter(|b| (-50.0..50.0).contains(&b[2]))
+            .collect();
+        out.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        out
+    }
+
+    /// Whether `got` is `want` to a millionth.
+    fn alike(got: &[[f64; 4]], want: &[[f64; 4]]) -> bool {
+        got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6)
+    }
+
+    /// A disc of radius 20 whose top a groove along x splits into two pieces of one name, told apart by
+    /// their number alone, and an Offset Face of the piece at y > 0. An older design counts them the
+    /// other way round (`#1`, by place `#2`); its copy counts them as it does, or it offsets the
+    /// piece at y < 0 (#43004).
+    #[test]
+    fn an_older_designs_copy_counts_the_pieces_of_a_face_as_the_original_does() {
+        for older in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Disc"}));
+            let groove = json!({"axis": [1, 0, 0], "base": [-25, 0, 10], "radius": 3, "height": 60, "operation": "cut"});
+            run(&mut s, "solid.cylinder", groove);
+            if older {
+                s = as_older(&s, false);
+            }
+            run(&mut s, "solid.offset_face", json!({"faces": [[0, 11, 10]], "distance": 1, "name": "Raise"}));
+            let named = s.doc.find_feature("Raise").unwrap().face_names.clone();
+            assert!(named[0].ends_with(if older { "#1" } else { "#2" }), "the two counts differ here: {named:?}");
+            paste_all_aside(&mut s);
+            let (original, copy) = (bodies_past(&mut s, 0.0), bodies_past(&mut s, 200.0));
+            assert!(original.len() == 1 && original[0][2] > 0.4, "{original:?}");
+            assert!(alike(&copy, &original), "older {older}: {copy:?}, not {original:?}");
+        }
+    }
+
+    /// A bar 100 x 10 x 10 cut into pieces 20, 35 and 30 long, middles at x 10, 42.5 and 85, one of
+    /// which is moved up by 50. An older design gives the pieces their names in another order than one
+    /// made now; its copy gives them in the same, or it moves another piece than the original.
+    #[test]
+    fn an_older_designs_copy_names_the_pieces_of_a_body_as_the_original_does() {
+        let mut bar = Session::default();
+        run(&mut bar, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+        run(&mut bar, "sketch.create", json!({"plane": "XY", "name": "Slots"}));
+        for [from, to] in [[20, 25], [60, 70]] {
+            run(&mut bar, "sketch.rectangle.two_point", json!({"p0": [from, -5], "p1": [to, 15]}));
+        }
+        run(&mut bar, "sketch.finish", json!({}));
+        run(&mut bar, "solid.extrude", json!({"sketch": "Slots", "profiles": "all", "distance": 10, "operation": "cut"}));
+        let middles =
+            |s: &mut Session| ["Bar", "Bar (1)", "Bar (2)"].map(|b| measures(s, b)["center_of_mass"][0].as_f64().unwrap_or(f64::NAN).round());
+        let now = middles(&mut bar);
+        for by_shell in [false, true] {
+            let mut old = as_older(&bar, by_shell);
+            let order = middles(&mut old);
+            assert_ne!(order, now, "the two orders differ here, by shell {by_shell}");
+            for (name, middle) in ["Bar", "Bar (1)", "Bar (2)"].into_iter().zip(order) {
+                let mut s = as_older(&bar, by_shell);
+                run(&mut s, "solid.move", json!({"bodies": [name], "translate": [0, 0, 50]}));
+                paste_all_aside(&mut s);
+                let up = |x: f64| if (x - middle).abs() < 1.0 { 55.0 } else { 5.0 };
+                let want = [[2000.0, 10.0, 5.0, up(10.0)], [3000.0, 85.0, 5.0, up(85.0)], [3500.0, 42.5, 5.0, up(42.5)]];
+                for from in [0.0, 200.0] {
+                    let got = bodies_past(&mut s, from);
+                    assert!(alike(&got, &want), "{name} by shell {by_shell}, from {from}: {got:?}, not {want:?}");
+                }
+            }
         }
     }
 
