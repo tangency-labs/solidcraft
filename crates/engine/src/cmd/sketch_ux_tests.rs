@@ -2705,6 +2705,51 @@ fn finishing_a_sketch_reports_only_features_that_worked_when_it_was_opened() {
     }
 }
 
+/// Finish names the joined wall a sketch edit left floating (#36378), or on its plate again, since
+/// the sketch was opened: also when each sketch command rebuilds the wall, when the sketch was
+/// opened again on a worker, and only for a sketch that was there before.
+#[test]
+fn finishing_a_sketch_lists_the_warning_of_a_wall_it_leaves_floating() {
+    for (in_place, on_a_worker) in [(false, false), (true, false), (false, true)] {
+        let mut s = Session::default();
+        let id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Plate"}));
+        // On the plate at x = 30 to 34.
+        let wall = json!({"name": "Wall", "corner": [30, 5, 10], "length": 4, "width": 10, "height": 10, "operation": "join", "targets": "Plate"});
+        let wall = run(&mut s, "solid.box", wall)["feature"].as_u64().unwrap();
+        let edit = if in_place { json!({"sketch": id, "restore_marker": false}) } else { json!({"sketch": id}) };
+        for (length, floats) in [(20, true), (40, false), (20, true)] {
+            run(&mut s, "sketch.edit", edit.clone());
+            let lines: Vec<String> = s.doc.sketch(id).unwrap().curves.iter().map(|curve| curve.id.clone()).collect();
+            run(&mut s, "sketch.delete", json!({"entities": lines}));
+            if on_a_worker {
+                let mut worker = s.scratch();
+                run(&mut worker, "sketch.edit", json!({"sketch": id}));
+                s.accept_computed(worker).unwrap();
+            }
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [length, 20]}));
+            let finish = run(&mut s, "sketch.finish", json!({}));
+            let result = s.model.result(wall).unwrap();
+            assert!(!result.skipped && result.error.is_none(), "{length}: {:?}", result.error);
+            assert_eq!(result.warning.as_ref().is_some_and(|w| w.contains("`Plate` is now in 2 separate pieces")), floats, "{:?}", result.warning);
+            assert_eq!(finish["warnings"], json!([{"feature": "Wall", "warning": result.warning}]), "{length}: {finish}");
+        }
+        // The same warning as when it was opened, and with the wall left after the marker.
+        for restore in [true, false] {
+            run(&mut s, "sketch.edit", json!({"sketch": id}));
+            let finish = run(&mut s, "sketch.finish", json!({"restore_marker": restore}));
+            assert_eq!(s.model.result(wall).unwrap().skipped, !restore);
+            assert!(finish.get("warnings").is_none(), "{finish}");
+        }
+        run(&mut s, "timeline.roll_to", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let created = run(&mut s, "sketch.finish", json!({}));
+        assert!(created.get("warnings").is_none(), "nothing uses the new sketch: {created}");
+    }
+}
+
 #[test]
 fn finishing_a_sketch_opened_on_a_worker_reports_failures_and_keeps_the_undo_boundary() {
     let (mut s, id) = sketch_below_a_solid();
@@ -3274,6 +3319,207 @@ fn a_driven_dimension_made_driving_and_autoconstrain_dimensions_use_the_design_u
     let lengths: Vec<_> = s.doc.params.iter().filter(|p| p.model && p.unit != "deg").collect();
     assert!(!lengths.is_empty(), "AutoConstrain dimensioned the line");
     assert!(lengths.iter().all(|p| p.unit == "in" && p.expr.ends_with(" in")), "{lengths:?}");
+}
+
+/// A 1:10 diameter taper changes the radius by 5 mm over 100 mm, in either drawing direction.
+/// Placing the text in the obtuse sector must not turn the profile through half a turn.
+#[test]
+fn diametral_taper_follows_the_run_and_reverses_after_reopening() {
+    for (entities, points, fixed, free, kind) in
+        [(["l1", "x"], [[0, 0], [100, 5]], "l1.start", "l1.end", "auto"), (["x", "l1"], [[100, 8], [0, 0]], "l1.end", "l1.start", "angle")]
+    {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": points, "connect": false}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": fixed}));
+        let length = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "horizontal", "value": 100}));
+        let taper = run(&mut s, "sketch.dimension", json!({"entities": entities, "type": kind, "value": "1:10", "text_at": [50, 30]}));
+        assert_eq!(taper["expression"], "atan2((1) / 2; (10))");
+        let check = |s: &Session, x: f64, y: f64| {
+            let end = pt(s, free);
+            assert!((end.x - x).abs() < 1e-6 && (end.y - y).abs() < 1e-6, "{entities:?}: {end:?}");
+        };
+        check(&s, 100.0, 5.0);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        reopened.active_sketch = s.active_sketch;
+        assert_eq!(sketch(&reopened).diametral_tapers.len(), 1);
+        assert_eq!(reopened.doc.param(taper["param"].as_str().unwrap()).unwrap().expr, taper["expression"]);
+        run(&mut reopened, "parameters.change", json!({"name": length["param"], "expression": "120 mm"}));
+        check(&reopened, 120.0, 6.0);
+        run(&mut reopened, "parameters.change", json!({"name": taper["param"], "expression": "-1:10"}));
+        check(&reopened, 120.0, -6.0);
+        run(&mut reopened, "edit.undo", json!({}));
+        check(&reopened, 120.0, 6.0);
+    }
+}
+
+#[test]
+fn a_clockwise_taper_reports_the_signed_angle_and_can_replace_a_sector_angle() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, -5]], "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "horizontal", "value": 100}));
+    let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "value": "-1:10"}));
+    // Clockwise atan(5 / 100), in degrees to the six places the command reports.
+    assert_eq!(angle["measured"], -2.862405);
+    run(&mut s, "edit.undo", json!({}));
+    let sector = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "text_at": [60, 30]}));
+    assert!(sector["measured"].as_f64().unwrap() > 90.0);
+    let name = sector["param"].as_str().unwrap();
+    run(&mut s, "parameters.change", json!({"changes": {name: "1:10"}}));
+    let end = pt(&s, "l1.end");
+    assert!((end.x - 100.0).abs() < 1e-6 && (end.y - 5.0).abs() < 1e-6);
+}
+
+#[test]
+fn only_a_ratio_marks_an_angle_as_a_taper() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]], "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "horizontal", "value": 100}));
+    let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "value": "slope = 1:10"}));
+    assert_eq!(angle["expression"], "slope");
+    assert_eq!(sketch(&s).diametral_tapers.len(), 1);
+    run(&mut s, "parameters.change", json!({"name": angle["param"], "expression": "slope = −1:10"}));
+    let end = pt(&s, "l1.end");
+    assert!((end.x - 100.0).abs() < 1e-6 && (end.y + 5.0).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": "slope", "expression": "5 deg"}));
+    assert!(sketch(&s).diametral_tapers.is_empty());
+    run(&mut s, "parameters.change", json!({"changes": {"slope": "1:10"}}));
+    assert_eq!(sketch(&s).diametral_tapers.len(), 1);
+    assert!((pt(&s, "l1.end").y - 5.0).abs() < 1e-6);
+    let name = angle["param"].as_str().unwrap();
+    run(&mut s, "parameters.change", json!({"changes": {name: "5 deg", "slope": "1:20"}}));
+    assert!(sketch(&s).diametral_tapers.is_empty());
+    assert_eq!(s.doc.param(name).unwrap().expr, "5 deg");
+    run(&mut s, "parameters.change", json!({"changes": {name: "=slope", "slope": "1:10"}}));
+    assert_eq!(sketch(&s).diametral_tapers.len(), 1);
+    run(&mut s, "parameters.change", json!({"name": name, "expression": "slope = -1:10"}));
+    assert_eq!(s.doc.param(name).unwrap().expr, "=slope");
+    assert!((pt(&s, "l1.end").y + 5.0).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": name, "expression": "atan2((1) / 2; (10))"}));
+    assert!(sketch(&s).diametral_tapers.is_empty());
+}
+
+#[test]
+fn resubmitting_a_named_taper_keeps_its_ratio_until_a_degree_edit() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]], "infer": false}));
+    let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "value": "slope = 1:10"}));
+    let name = angle["param"].as_str().unwrap();
+    run(&mut s, "parameters.change", json!({"changes": {name: "=slope", "slope": "1:10"}}));
+    run(&mut s, "parameters.change", json!({"changes": {name: "=slope"}}));
+    assert_eq!(sketch(&s).diametral_tapers.len(), 1);
+    run(&mut s, "parameters.change", json!({"name": name, "expression": "slope = 5 deg"}));
+    assert!(sketch(&s).diametral_tapers.is_empty());
+    assert_eq!(s.doc.param(name).unwrap().expr, "=slope");
+    assert_eq!(s.doc.param("slope").unwrap().expr, "5 deg");
+}
+
+fn copied_profile(value: &str) -> (Session, String) {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l2"], "value": value}));
+    run(&mut s, "sketch.copy", json!({"entities": ["l1", "l2"]}));
+    let pasted = run(&mut s, "sketch.paste", json!({"translate": [0, 20]}));
+    (s, pasted["constraints"][0].as_str().unwrap().to_string())
+}
+
+#[test]
+fn a_pasted_taper_and_a_replaced_sketch_keep_the_ratio_on_the_new_dimensions() {
+    let (mut s, pasted) = copied_profile("1:10");
+    assert!(sketch(&s).diametral_tapers.contains(&pasted));
+    let source = s.active_sketch.unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.replace", json!({"from": source}));
+    let sk = sketch(&s);
+    assert_eq!(sk.diametral_tapers.len(), 2);
+    assert!(sk.constraints.iter().filter(|c| c.param.is_some()).all(|c| sk.diametral_tapers.contains(&c.id)));
+}
+
+#[test]
+fn a_named_taper_only_keeps_its_parameter_in_the_same_design() {
+    let (s, pasted) = copied_profile("slope = 1:10");
+    let local = sketch(&s);
+    let name = local.constraints.iter().find(|c| c.id == pasted).unwrap().param.as_deref().unwrap();
+    assert_eq!(s.doc.param(name).unwrap().expr, "slope");
+
+    let mut other = new_sketch();
+    other.sketch_clipboard = Some(s.sketch_clipboard.as_ref().unwrap().for_another_design());
+    run(&mut other, "sketch.paste", json!({}));
+    let foreign = sketch(&other);
+    let taper = foreign.constraints.iter().find(|c| foreign.diametral_tapers.contains(&c.id)).unwrap();
+    let param = other.doc.param(taper.param.as_deref().unwrap()).unwrap();
+    assert_eq!(param.expr, "atan2((1) / 2; (10))");
+    assert!(other.doc.param("slope").is_none());
+}
+
+#[test]
+fn a_shared_angle_becomes_a_taper_only_outside_a_closed_group() {
+    let (mut s, pasted) = copied_profile("slope = 5 deg");
+    run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2"]}));
+    let before = sketch(&s);
+    let held = before.constraints.iter().find(|c| c.param.is_some() && before.is_held(&c.id)).unwrap();
+    run(&mut s, "parameters.change", json!({"name": "slope", "expression": "1:10"}));
+    let after = sketch(&s);
+    assert!(after.diametral_tapers.contains(&pasted));
+    assert!(!after.diametral_tapers.contains(&held.id));
+    // The shared value still updates, but the group keeps the original rays and sector.
+    let mut expected = held.clone();
+    expected.kind.set_value(after.constraints.iter().find(|c| c.id == pasted).unwrap().kind.value().unwrap());
+    assert_eq!(after.constraints.iter().find(|c| c.id == held.id), Some(&expected));
+}
+
+#[test]
+fn a_paste_follows_a_shared_angle_converted_to_or_from_a_taper_since_copy() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]], "construction": true, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, -5]], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l2"], "text_at": [60, -2], "value": "slope = 5 deg"}));
+    run(&mut s, "sketch.copy", json!({"entities": ["l1", "l2"]}));
+    run(&mut s, "parameters.change", json!({"name": "slope", "expression": "1:10"}));
+    let pasted = run(&mut s, "sketch.paste", json!({"translate": [0, 30]}));
+    assert!(sketch(&s).diametral_tapers.contains(pasted["constraints"][0].as_str().unwrap()));
+    // Positive 1:10 must give +5 mm per 100 mm along the copied reference, even if it rotated.
+    let axis = pt(&s, "l3.end") - pt(&s, "l3.start");
+    let profile = pt(&s, "l4.end") - pt(&s, "l4.start");
+    let rise = axis.x * profile.y - axis.y * profile.x;
+    let run_length = axis.x * profile.x + axis.y * profile.y;
+    assert!((rise / run_length - 0.05).abs() < 1e-6);
+
+    run(&mut s, "sketch.copy", json!({"entities": ["l1", "l2"]}));
+    run(&mut s, "parameters.change", json!({"name": "slope", "expression": "5 deg"}));
+    run(&mut s, "sketch.paste", json!({"translate": [0, 60]}));
+    assert!(sketch(&s).diametral_tapers.is_empty());
+}
+
+#[test]
+fn diameter_tapers_accept_decimal_commas_on_either_side() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]], "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "horizontal", "value": 100}));
+    let angle = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "value": "1:2,5"}));
+    assert!((pt(&s, "l1.end").y - 20.0).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": angle["param"], "expression": "-0,5:2,5"}));
+    assert!((pt(&s, "l1.end").y + 10.0).abs() < 1e-6);
+    let expr = &s.doc.param(angle["param"].as_str().unwrap()).unwrap().expr;
+    assert_eq!(solidcraft_doc::expr::diametral_taper_ratio(expr).as_deref(), Some("-0,5:2,5"));
+    assert!(s.execute("parameters.change", &json!({"name": angle["param"], "expression": "1:2,5,6"})).is_err());
+}
+
+#[test]
+fn invalid_diametral_taper_leaves_the_sketch_unchanged() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 5]]}));
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    for value in ["1:0", "1:-10", "1:2:3", "NaN:10"] {
+        assert!(s.execute("sketch.dimension", &json!({"entities": ["l1", "x"], "value": value})).is_err(), "{value}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo.len(), undo);
+    }
 }
 
 /// #40734: a changed angle turns the second line of the dimension about the corner, and the first one
