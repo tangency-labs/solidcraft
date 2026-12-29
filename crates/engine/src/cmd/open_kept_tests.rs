@@ -1381,7 +1381,45 @@ fn a_piece_beside_a_kept_body_stays_under_a_new_name() {
             assert_eq!(s.model.state_before(remove).bodies.len(), pieces, "{command}: {x}");
             both(&s, "End", "the notch cut through");
         }
+        let notch = s.doc.features.iter().find(|f| f.name == "Notch").unwrap().id;
+        let remove = s.kept_as_saved()[0].remove.unwrap();
+        let before = s.model.state_before(remove);
+        let new = &before.bodies.iter().find(|b| b.feature == notch).unwrap().name;
+        let Some(solidcraft_doc::FeatureKind::Remove { bodies, .. }) = s.doc.feature(remove).map(|f| &f.kind) else { panic!("Remove") };
+        assert!(new == "A (1)" && bodies.iter().any(|b| b.0 == *new), "{command}: {new}, {bodies:?}");
     }
+    crate::wait_for_kept_designs();
+}
+
+/// Two pieces of one cut, one given a new name and the other its old one in one edit, both stay
+/// (#44280). A 30 x 10 x 10 block with a slot from x = 10 to 12 above z = 4, cut level from z = 4 to 5:
+/// the plate `A`, 1200, and on it `A (1)`, 18 x 10 x 5, and `A (2)`, 10 x 10 x 5. A notch 5 wide takes
+/// 100 of `A` from below, 50 when it was saved.
+#[test]
+fn two_pieces_beside_a_kept_body_stay_when_one_takes_the_others_name() {
+    let design = |depth: i32| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 30, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        for (name, [x, z], [length, height]) in [("Slot", [10, 4], [2, 7]), ("Level", [-1, 4], [32, 1]), ("Notch", [0, -1], [5, 1 + depth])] {
+            let cut =
+                json!({"name": name, "corner": [x, -1, z], "length": length, "width": 12, "height": height, "operation": "cut", "targets": ["A"]});
+            s.execute("solid.box", &cut).unwrap();
+        }
+        s
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (now, older) = (design(2), design(1));
+    let path = with_stale_model(dir.path(), "posts.sc", &now.doc, &older.model.saved(&older.doc).unwrap());
+    let three = |s: &Session, [longer, shorter]: [&str; 2], when: &str| {
+        let mut bodies: Vec<_> = volumes(s).into_iter().map(|(name, v)| (name, v.round() as i64)).collect();
+        bodies.sort_by_key(|(_, v)| *v);
+        assert_eq!(bodies, [(shorter.to_string(), 500), (longer.to_string(), 900), ("A".to_string(), 1150)], "{when}");
+    };
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    three(&s, ["A (1)", "A (2)"], "opened");
+    s.execute("timeline.edit", &json!({"feature": "Level", "set": {"body_names": ["Long", "A (1)"]}})).unwrap();
+    three(&s, ["Long", "A (1)"], "renamed");
     crate::wait_for_kept_designs();
 }
 

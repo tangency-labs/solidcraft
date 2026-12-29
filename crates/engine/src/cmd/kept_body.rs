@@ -160,7 +160,7 @@ impl Hidden {
         let mut now = state.bodies.iter().filter(|p| p.feature == b.feature && p.split_from.as_deref() == Some(from));
         let Some(at) = now.position(|p| p.name == b.name) else { return false };
         let was = self.pieces.iter().filter(|p| p.feature == b.feature && p.from == from).nth(at);
-        was.is_some_and(|p| p.stands && state.body(&p.name).is_none())
+        was.is_some_and(|p| p.stands)
     }
 }
 
