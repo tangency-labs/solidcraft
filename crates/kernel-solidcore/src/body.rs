@@ -3606,7 +3606,11 @@ impl Body {
     /// `query`'s answer, checked as [`Body::require_brep_query`] checks before it and again
     /// after it: a held body whose record a fallback read made and failed is refused with why,
     /// not answered from the empty record that stood in.
-    pub(crate) fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a mesh body; [`KernelError::Failed`] for a held body whose
+    /// record was made and failed; `query`'s own.
+    pub fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
         self.require_brep_query(what)?;
         let answer = query()?;
         self.record_failed(what)?;
@@ -7578,6 +7582,20 @@ fn straight(s: solidcore_ops::measure::Straight) -> crate::Straight {
         S::Unproved { face } => Straight::Unproved { face },
         S::Undecided => Straight::Undecided,
     }
+}
+
+/// Distance to the nearest solid along a ray, zero when already in contact.
+///
+/// # Errors
+/// A solid refused the classification or the ray query.
+pub fn first_support_distance<'a>(solids: impl IntoIterator<Item = &'a Body>, origin: Vec3, direction: Vec3) -> Result<Option<f64>> {
+    solidcore_ops::measure::first_support_distance(
+        solids,
+        origin,
+        direction,
+        |body, point| body.classify_point(point).map(|class| class == PointClass::Outside),
+        |body, at, along| body.face_hits_by_ray(at, along).map(|hits| hits.into_iter().map(|hit| hit.distance)),
+    )
 }
 
 /// Whether a run supported just inside a curve leaves the part at its tip.

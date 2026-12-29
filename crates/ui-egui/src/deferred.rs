@@ -519,7 +519,7 @@ impl SolveApp {
     }
 
     /// A file being read, picked or written, during which no command runs ([`Self::run`]).
-    fn file_operation_runs(&self) -> bool {
+    pub(crate) fn file_operation_runs(&self) -> bool {
         self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self)
     }
 
