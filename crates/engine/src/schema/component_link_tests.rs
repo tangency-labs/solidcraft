@@ -48,7 +48,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<SetLinkParametersParams>(), &["component", "merge", "parameters"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
     assert_keys(input_schema_for::<LinksParams>(), &["component"]);
-    assert_keys(input_schema_for::<ExtractParams>(), &["component", "path"]);
+    assert_keys(input_schema_for::<ExtractParams>(), &["component", "path", "structure"]);
     assert_keys(input_schema_for::<CopiesParams>(), &["component"]);
     assert_keys(input_schema_for::<ReplaceWithLinkParams>(), &["component", "components", "path", "with"]);
 }
@@ -446,5 +446,23 @@ fn extract_copies_and_replace_replies_match_the_output_schema() {
     assert!(replaced["component"] == plate && replaced["replaced"].as_array().is_some_and(|r| r.len() == 1), "{replaced}");
     matches(output_schema_for::<ReplaceWithLinkResult>(), "component.replace_with_link", &replaced);
     assert_eq!(run("component.copies", json!({"component": plate}))["copies"], json!([]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30404: Extract to File with `structure` is a call the schema knows, and its reply matches.
+#[test]
+fn extract_with_structure_matches_its_schemas() {
+    assert_eq!(crate::schema::issues("component.extract", &json!({"component": 1, "path": "plate.sc", "structure": true})).len(), 0);
+    assert_eq!(crate::schema::issues("component.extract", &json!({"component": 1, "path": "plate.sc", "structure": "yes"})).len(), 1);
+    let dir = folder("extract-structure");
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    let unit = run("component.create", json!({"name": "Unit"}))["component"].clone();
+    run("component.create", json!({"name": "Plate", "parent": unit}));
+    run("solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "PlateBody"}));
+    run("component.activate", json!({"component": 0}));
+    let extracted = run("component.extract", json!({"component": unit, "path": dir.join("unit.sc"), "structure": true}));
+    assert!(extracted.get("param_warnings").is_none(), "{extracted}");
+    matches(output_schema_for::<ExtractResult>(), "component.extract", &extracted);
     let _ = std::fs::remove_dir_all(&dir);
 }

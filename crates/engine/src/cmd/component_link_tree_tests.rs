@@ -4522,6 +4522,42 @@ fn update_links_keeps_step_bodies_with_their_parts_after_one_is_removed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A body the linked file no longer has leaves the records of this design's own body of that name,
+/// the piece of a suppressed join, alone, for a linked design and a STEP file (#40991).
+#[test]
+fn update_links_keeps_the_material_of_a_suppressed_join_piece_with_a_vanished_bodys_name() {
+    for step in [false, true] {
+        let dir = scratch(if step { "vanished-name-step" } else { "vanished-name-design" });
+        let file = dir.join(if step { "part.step" } else { "part.sc" });
+        let save = |bodies: &[(&str, i32)]| {
+            let mut p = Session::default();
+            for (name, x) in bodies {
+                run(&mut p, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [x, 50, 0], "operation": "new", "body_name": name}));
+            }
+            run(&mut p, if step { "file.export_step" } else { "file.save" }, json!({"path": file}));
+        };
+        save(&[("Plate", 0), ("Lug", 20)]);
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "operation": "new", "name": "Bar", "body_name": "Body1"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]}),
+        );
+        run(&mut s, "body.rename", json!({"body": "Body1 (1)", "name": "Lug"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Lug"], "material": "Steel"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Second", "suppressed": true}));
+        run(&mut s, if step { "file.insert_step" } else { "component.insert_design" }, json!({"path": file}));
+        save(&[("Plate", 0)]);
+        let reply = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(reply["updated"].as_array().map(Vec::len), Some(1), "{reply}");
+        run(&mut s, "timeline.suppress", json!({"feature": "Second", "suppressed": false}));
+        assert!(s.model.state().bodies.iter().any(|b| b.name == "Lug"), "step {step}");
+        assert_eq!(s.doc.materials.get("Lug").map(String::as_str), Some("Steel"), "step {step}: {reply}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A placement the design deleted stays deleted through Update Links, when another part changed
 /// and when the file moved the part's placements and added one, and through a second update
 /// (#37184).
