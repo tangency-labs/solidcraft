@@ -358,6 +358,15 @@ pub enum ClosingWall {
         /// The radius.
         radius: f64,
     },
+    /// A cone.
+    Cone {
+        /// The apex.
+        apex: [f64; 3],
+        /// The axis, pointing from the apex into the cone.
+        axis: [f64; 3],
+        /// The angle between the axis and the cone's side, radians.
+        half_angle: f64,
+    },
 }
 
 /// A straight edge two closing walls share, from one face of the wall to the other.
@@ -843,9 +852,10 @@ pub fn sides_of(corners: &[[f64; 2]], rims: &[RimPiece], slack: f64) -> Result<V
 }
 
 /// The exact loop of `outline` in the plane of `f`: every stretch of it that comes from a cylinder
-/// of `walls` is that cylinder's section, a circular arc or an ellipse's exact arcs, ending where
-/// the edges in `edges` cross the plane or on the straight side beside it. `None` when no stretch
-/// is replaced, so the polygon is all that is known.
+/// or a cone of `walls` is that wall's section, a circular arc or an ellipse's exact arcs, ending
+/// where the edges in `edges` cross the plane or on the straight side beside it; an outline of flat
+/// walls alone, not placed, runs through the points their edges cross it at. `None` when nothing is
+/// replaced, so the polygon is all that is known.
 ///
 /// # Errors
 /// [`MidRefused`]: values the kernel refuses; always in the stub build.
@@ -858,6 +868,7 @@ pub fn exact_outline(f: &Frame, walls: &[ClosingWall], edges: &[SharedEdge], out
                 .map(|w| match *w {
                     ClosingWall::Flat => mo::ClosingWall::Flat,
                     ClosingWall::Round { axis_point, axis, radius } => mo::ClosingWall::Round { axis_point, axis, radius },
+                    ClosingWall::Cone { apex, axis, half_angle } => mo::ClosingWall::Cone { apex, axis, half_angle },
                 })
                 .collect();
             let edges: Vec<mo::SharedEdge> = edges.iter().map(|e| mo::SharedEdge { walls: e.walls, ends: e.ends }).collect();
@@ -1006,6 +1017,20 @@ mod tests {
         if let Some(line) = line {
             let got = joint_lines(&sheets, &[Meeting { line, sheets: vec![0, 1] }]);
             assert!(got.as_ref().is_ok_and(|g| g.len() == 1 && g[0].meet == WallsMeet::Corner && g[0].sheets == [0, 1]), "{got:?}");
+        }
+        // An octagon read from a round and from a tapered hole of radius 2 at the frame's origin:
+        // both are the circle itself, two arcs.
+        let (o, d) = (2.0, std::f64::consts::SQRT_2);
+        let corners = [[o, 0.0], [d, d], [0.0, o], [-d, d], [-o, 0.0], [-d, -d], [0.0, -o], [d, -d]];
+        let rims: Vec<RimPiece> = (0..8).map(|k| RimPiece { from: corners[k], to: corners[(k + 1) % 8], wall: 0 }).collect();
+        let sides = sides_of(&corners, &rims, 1e-9);
+        assert_eq!(sides, Ok(vec![Some(0); 8]));
+        let bore = ClosingWall::Round { axis_point: frame.origin, axis: Z, radius: 2.0 };
+        let taper = ClosingWall::Cone { apex: [1.0, 2.0, 1.0], axis: Z, half_angle: std::f64::consts::FRAC_PI_4 };
+        for wall in [bore, taper] {
+            let outline = SheetOutline { corners: &corners, sides: &[Some(0); 8], placed: false };
+            let made = exact_outline(&frame, &[wall], &[], &outline);
+            assert!(made.as_ref().is_ok_and(|l| l.as_ref().is_some_and(|l| l.segs.len() == 2)), "{wall:?}: {made:?}");
         }
         // A refusal keeps the kernel's words.
         let flat = Wall::Flat { face: OutwardPlane { point: [0.0; 3], outward: [0.0; 3] }, thickness: 1.0 };

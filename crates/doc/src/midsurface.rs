@@ -16,7 +16,8 @@
 //! in: the round sheet's end is carried along its axis to the plane and the flat sheet ends on the
 //! circle ([`JointKind::Circle`]). A straight bore through a flat wall at a slant is carried as
 //! the exact ellipse it cuts the halfway plane in. A drafted wall's round holes and rounded corners
-//! are likewise the exact curves its halfway plane cuts their cylinders in ([`RoundEdges`]). Not joined yet, and said so
+//! are likewise the exact curves its halfway plane cuts their cylinders and cones in, and its
+//! straight-sided holes are as wide as they are on that plane ([`ClosingFaces`]). Not joined yet, and said so
 //! ([`JointKind::Open`]): a flat wall along a round wall's axis (a rib on a tube) or across it at
 //! a slant, a flat wall square to a round wall that does not go all the way round its axis (half
 //! a tube: the joint is an arc), and round walls meeting round walls. Flat walls are joined on the
@@ -114,6 +115,13 @@ impl Default for Options {
         Options { min_thickness: 0.0, max_thickness: 10.0, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0 }
     }
 }
+
+/// Minimum overlap share of the smaller face for a flat or drafted pair to be confident.
+const MIN_COVERAGE: f64 = 0.5;
+/// Relative slack for dimensionless confidence thresholds (`MIN_COVERAGE` and `min_aspect`), so
+/// exact boundary geometries (a 50% stepped plate or a 5:1 wall) do not flip under rigid
+/// rotations from floating-point rounding (#41483).
+const RATIO_TOL: f64 = 1e-6;
 
 /// The share of a freeform wall's thickness its sheet may lie off the true mid-surface by default.
 pub const FREE_TOLERANCE_SHARE: f64 = 0.01;
@@ -241,17 +249,17 @@ pub struct Pair {
     /// in it is the kernel's reading of its two faces ([`Body::offset_wall_holds`]).
     free: Option<Free>,
     /// Whether a face's curved edges were read as chords into `shared` (a drafted wall's are,
-    /// except where [`RoundEdges`] gives their exact curve), so a comparison of it is on chords even
+    /// except where [`ClosingFaces`] gives their exact curve), so a comparison of it is on chords even
     /// where `shared` has no curve of its own.
     chords: bool,
-    /// For a drafted wall whose faces have a curved edge: what its sheet's round edges are taken
-    /// from. `None` for any other wall.
-    rounds: Option<RoundEdges>,
+    /// For a drafted wall whose faces have a curved edge, or openings that meet: what its sheet's
+    /// round edges and holes are taken from. `None` for any other wall.
+    rounds: Option<ClosingFaces>,
 }
 
 impl Pair {
     /// What the sheet covers, as its joints are made on: `shared`, with a drafted wall's round
-    /// outline still the polygon it was read as ([`RoundEdges`]).
+    /// outline still the polygon it was read as ([`ClosingFaces`]).
     fn to_join(&self) -> &[Region2] {
         self.rounds.as_ref().map_or(&self.shared, |r| &r.polygons)
     }
@@ -272,13 +280,13 @@ impl Pair {
     }
 }
 
-/// Where a drafted wall's round edges come from. Its two faces lean from the halfway plane, so
+/// Where a drafted wall's round edges and its holes come from. Its two faces lean from the halfway plane, so
 /// their outlines are read there as polygons: enough to say which of the faces closing the wall
 /// each side of the sheet comes from. The sheet's own edge is then the exact curve the halfway
 /// plane cuts that face in, which the kernel gives ([`ms::exact_outline`]).
 #[derive(Clone, Debug, PartialEq)]
-struct RoundEdges {
-    /// The faces that close the wall, planes and cylinders bordering both of its faces.
+struct ClosingFaces {
+    /// The faces that close the wall: planes, cylinders, and cones bordering both of its faces.
     walls: Vec<ms::ClosingWall>,
     /// The straight edges two of them share.
     edges: Vec<ms::SharedEdge>,
@@ -295,18 +303,20 @@ struct RoundEdges {
     polygons: Vec<Region2>,
 }
 
-impl RoundEdges {
+impl ClosingFaces {
+    /// Whether a face closing the wall is round.
+    fn any_round(&self) -> bool {
+        self.walls.iter().any(|w| !matches!(w, ms::ClosingWall::Flat))
+    }
+
     /// The wall each side of the polygon `corners` comes from; `None` when the kernel cannot read
     /// it.
     fn sides_of(&self, corners: &[[f64; 2]], what: &str) -> Result<Option<Vec<Option<usize>>>> {
-        if !self.walls.iter().any(|w| matches!(w, ms::ClosingWall::Round { .. })) {
-            return Ok(None);
-        }
         or_stopped(ms::sides_of(corners, &self.rims, self.slack), what)
     }
 
     /// The exact loop of the polygon `lp`, read in `frame`, before any joint has moved it; `None`
-    /// when no part of it is known to be round.
+    /// when nothing better than the polygon is known.
     fn exact(&self, frame: &Frame, lp: &Loop2, what: &str) -> Result<Option<Loop2>> {
         let Some(corners) = polygon_corners(lp) else { return Ok(None) };
         let Some(sides) = self.sides_of(&corners, what)? else { return Ok(None) };
@@ -314,13 +324,14 @@ impl RoundEdges {
         Ok(or_stopped(ms::exact_outline(frame, &self.walls, &self.edges, &outline), what)?.flatten())
     }
 
-    /// Whether a straight side of `lp` stands for a part of a curved edge.
+    /// Whether a straight side of `lp` stands for a part of a curved edge, or may: a loop the
+    /// kernel cannot read is not known to have none.
     fn has_chord(&self, lp: &Loop2, what: &str) -> Result<bool> {
-        if lp.segs.len() < 3 || !lp.segs.iter().any(|s| matches!(s, Seg2::Line { .. })) {
+        if self.curved.is_empty() || lp.segs.len() < 3 || !lp.segs.iter().any(|s| matches!(s, Seg2::Line { .. })) {
             return Ok(false);
         }
         let corners: Vec<[f64; 2]> = lp.segs.iter().map(Seg2::start).map(|p| [p.x, p.y]).collect();
-        let on = or_stopped(ms::sides_of(&corners, &self.curved, self.slack), what)?.unwrap_or_default();
+        let Some(on) = or_stopped(ms::sides_of(&corners, &self.curved, self.slack), what)? else { return Ok(true) };
         Ok(lp.segs.iter().zip(&on).any(|(s, on)| on.is_some() && matches!(s, Seg2::Line { .. })))
     }
 }
@@ -1335,7 +1346,7 @@ fn round_pair(
     let (thinnest, thickest) = (thickness.min(facing.thickness - apart), thickness.max(facing.thickness + apart));
     let overlap_area = area * sheet_radius;
     let aspect = overlap_area.sqrt() / thickest;
-    if aspect < opts.min_aspect {
+    if aspect < opts.min_aspect * (1.0 - RATIO_TOL) {
         notes.push(format!(
             "chunky: spans about {:.1} times its thickness ({:.3} mm), below {:.1}; a shell may not represent it",
             aspect, thickest, opts.min_aspect
@@ -1553,7 +1564,7 @@ fn free_pair(look: &Look, w: &OffsetWall) -> Result<FreeRead> {
     let coverage = met_share(w);
     let overlap_area = area * coverage;
     let aspect = overlap_area.sqrt() / thickness;
-    if aspect < opts.min_aspect {
+    if aspect < opts.min_aspect * (1.0 - RATIO_TOL) {
         notes.push(format!(
             "chunky: spans about {aspect:.1} times its thickness ({thickness:.3} mm), below {:.1}; a shell may not represent it",
             opts.min_aspect
@@ -2907,13 +2918,13 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     let smaller = a.region.area().min(b_in_a.area()).max(f64::MIN_POSITIVE);
     let coverage = (exact / smaller).clamp(0.0, 1.0);
     let aspect = overlap_area.sqrt() / gap;
-    if aspect < opts.min_aspect {
+    if aspect < opts.min_aspect * (1.0 - RATIO_TOL) {
         notes.push(format!(
             "chunky: spans about {:.1} times its thickness ({:.3} mm), below {:.1}; a shell may not represent it",
             aspect, gap, opts.min_aspect
         ));
     }
-    if coverage < 0.5 {
+    if coverage < MIN_COVERAGE - RATIO_TOL {
         notes.push(format!("partial: the faces overlap on only {:.0}% of the smaller one", coverage * 100.0));
     }
     // Anything solid-side between the two faces, seen from the middle of the biggest overlap?
@@ -3175,8 +3186,8 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // not the sheet's own (each face shows it a little to its side), so each face is read as
     // polygons through its edges' exact points (a straight edge's two ends: exact), at the sag
     // face outlines are read at. They say which closing face each side of the sheet comes from;
-    // where that is a cylinder, the sheet's edge is the exact curve the bisector cuts it in
-    // ([`RoundEdges`]). Any other curved edge stays its points, a sample: an S-bend in a spline edge
+    // where that is a cylinder or a cone, the sheet's edge is the exact curve the bisector cuts it in
+    // ([`ClosingFaces`]). Any other curved edge stays its points, a sample: an S-bend in a spline edge
     // can stand off them by more than the sag, and the region, and the thickness the wall's
     // corners give, by as much (times the draft's tangent for the thickness).
     // A face that cannot be read so (an edge the kernel cannot read, a loop too small for three
@@ -3325,23 +3336,26 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         ));
     }
     let inner = [Wall::Drafted { first: ia, second: ib }];
-    // A plane or a cylinder that borders both faces spans the wall: an opening through it (a
-    // straight bore, a slot) or one of its ends, never material inside it, and never narrowing
-    // between the faces. Its edges are passed over: a bore square to one face is not square to
+    // A plane, a cylinder, or a cone that borders both faces spans the wall: an opening through it
+    // (a straight or a tapered bore, a slot) or one of its ends, never material inside it, and
+    // never narrower between the faces than at one of them. Its edges are passed over: a bore square to one face is not square to
     // the bisector, so seen along the bisector's normal its two mouths stand apart by the wall's
     // thickness times sin(draft / 2), and its own edges (a seam along it) would read as an edge
-    // inside the wall. Any other face that borders both (a cone, a sphere: an opening that may
+    // inside the wall. Any other face that borders both (a sphere, a torus: an opening that may
     // narrow between the faces) keeps its edges in the test.
     let borders = |f: usize| -> Vec<usize> { face_edges(q, f).into_iter().flat_map(|e| q.edge_faces(e)).filter(|g| *g != f).collect() };
     let near_b = borders(faces[1]);
-    let straight_through = |g: usize| matches!(face_surface(body, g), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. }));
+    let straight_through =
+        |g: usize| matches!(face_surface(body, g), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. }));
     let spanning: Vec<usize> = borders(faces[0]).into_iter().filter(|g| near_b.contains(g) && !faces.contains(g) && straight_through(*g)).collect();
     // The edges of the spanning faces (a bore's seam, its mouths' rims, an end face's edges), by
     // the body's topology, not by nearness: an edge of a void beside an end face is still looked
     // at. Read once for the candidate.
     let spanning_edges: std::collections::BTreeSet<usize> = spanning.iter().flat_map(|g| face_edges(q, *g)).collect();
     let on_spanning = |e: usize| spanning_edges.contains(&e);
-    let mut rounds = closing_walls(look, faces, &spanning, &spanning_edges, [rims_a, rims_b], slack * 2.0);
+    // Nothing to take from the closing faces where all is straight and no opening goes through.
+    let plain = mouths.is_empty() && straight_edged(q, faces[0]) && straight_edged(q, faces[1]);
+    let mut rounds = (!plain).then(|| closing_walls(look, &spanning, &spanning_edges, [rims_a, rims_b], slack * 2.0));
     // As for a flat wall: an opening through both faces is a hole only where nothing lies between
     // them along the bisector's normal, and no edge of the body stands inside its mouth.
     let mut through = Vec::new();
@@ -3439,7 +3453,9 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         }
     }
     // The sheet with its outline still a polygon, and as it is: its round sides on the curves the
-    // bisector cuts the faces closing the wall in.
+    // bisector cuts the faces closing the wall in. An outline of straight sides alone stays the
+    // part both faces share: its sheet's sides are moved onto the faces closing it as the joints
+    // are made.
     let polygons = if through.is_empty() { outline } else { boolean(&outline, &through, BoolOp::Cut)? };
     let polygon_area: f64 = polygons.iter().map(Region2::area).sum();
     if polygon_area <= tol * tol {
@@ -3449,7 +3465,8 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         Some(x) => {
             let mut exact = Vec::new();
             for r in &polygons {
-                let outer = x.exact(&frame, &r.outer, &what)?.unwrap_or_else(|| r.outer.clone());
+                let round = x.exact(&frame, &r.outer, &what)?.filter(|l| l.segs.iter().any(|s| !matches!(s, Seg2::Line { .. })));
+                let outer = round.unwrap_or_else(|| r.outer.clone());
                 exact.push(Region2 { outer, holes: r.holes.clone() });
             }
             exact
@@ -3492,13 +3509,13 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let smaller = ra.area().min(rb.area()).max(f64::MIN_POSITIVE);
     let coverage = (exact / smaller).clamp(0.0, 1.0);
     let aspect = overlap_area.sqrt() / thickest;
-    if aspect < opts.min_aspect {
+    if aspect < opts.min_aspect * (1.0 - RATIO_TOL) {
         notes.push(format!(
             "chunky: spans about {:.1} times its thickest ({:.3} mm), below {:.1}; a shell may not represent it",
             aspect, thickest, opts.min_aspect
         ));
     }
-    if coverage < 0.5 {
+    if coverage < MIN_COVERAGE - RATIO_TOL {
         notes.push(format!("partial: the faces overlap on only {:.0}% of the smaller one", coverage * 100.0));
     }
     // Probed where both faces have material (their openings left out), as the steep check is:
@@ -3576,22 +3593,17 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     })))
 }
 
-/// What the round edges of the sheet between drafted faces `faces` are taken from ([`RoundEdges`],
-/// its polygons not made yet): the faces `spanning` it, the straight ones among their edges that
-/// two of them share, and the sides `rims` of the two faces' polygons. `None` when neither face
-/// has a curved edge.
+/// What the round edges and the holes of the sheet between two drafted faces are taken from
+/// ([`ClosingFaces`], its polygons not made yet): the faces `spanning` it, the straight ones among their
+/// edges that two of them share, and the sides `rims` of the two faces' polygons.
 fn closing_walls(
     look: &Look,
-    faces: [usize; 2],
     spanning: &[usize],
     spanning_edges: &std::collections::BTreeSet<usize>,
     rims: [Vec<RimOn>; 2],
     slack: f64,
-) -> Option<RoundEdges> {
+) -> ClosingFaces {
     let Look { body, q, .. } = *look;
-    if faces.iter().all(|f| straight_edged(q, *f)) {
-        return None;
-    }
     let mut closing = spanning.to_vec();
     closing.sort_unstable();
     closing.dedup();
@@ -3602,8 +3614,8 @@ fn closing_walls(
         let mut lines: HashMap<usize, bool> = HashMap::new();
         rims.into_iter().flatten().map(|s| (s, *lines.entry(s.0).or_insert_with(|| q.edge_is_line(s.0)))).collect()
     };
-    // A cylinder the faces run along (a wall's end rounded over, whose edges are straight) shows
-    // no round edge: the bisector cuts it along its axis.
+    // A cylinder or a cone the faces run along (a wall's end rounded over, whose edges are
+    // straight) shows no round edge: the bisector cuts it along its axis.
     let mut along = vec![false; closing.len()];
     let mut walls_on: HashMap<usize, Option<usize>> = HashMap::new();
     let (mut on_walls, mut curved) = (Vec::new(), Vec::new());
@@ -3626,6 +3638,9 @@ fn closing_walls(
             Some(FaceSurface::Cylinder { origin, axis, radius }) if !along => {
                 ms::ClosingWall::Round { axis_point: array(origin), axis: array(*axis), radius }
             }
+            Some(FaceSurface::Cone { apex, axis, half_angle }) if !along => {
+                ms::ClosingWall::Cone { apex: array(apex), axis: array(*axis), half_angle }
+            }
             _ => ms::ClosingWall::Flat,
         })
         .collect();
@@ -3643,7 +3658,7 @@ fn closing_walls(
             Some(ms::SharedEdge { walls: [*i, *j], ends: [array(q.edge_at(*e, t0)?.0), array(q.edge_at(*e, t1)?.0)] })
         })
         .collect();
-    Some(RoundEdges { walls, edges, rims: on_walls, curved, slack, polygons: Vec::new() })
+    ClosingFaces { walls, edges, rims: on_walls, curved, slack, polygons: Vec::new() }
 }
 
 /// A mid-sheet: the part of the plane halfway between a pair of faces that the pair shares, as a
@@ -4258,7 +4273,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                 ));
             }
             from_walls.push(match (&p.rounds, polygon_corners(&region.outer), run) {
-                (Some(x), Some(at), Run::Build(_)) => x.sides_of(&at, "a drafted sheet's round edges")?,
+                (Some(x), Some(at), Run::Build(_)) if x.any_round() => x.sides_of(&at, "a drafted sheet's round edges")?,
                 _ => None,
             });
             built.push((
@@ -4382,11 +4397,11 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
 
 /// Drafted `sheet`, its joints made, with the round sides of its outline on the exact curves of
 /// the closing walls they come from (`sides`, by the outline's corners), up to its straight sides
-/// where the joints left them. Never silent: a curved edge no exact curve is known for (a cone's,
-/// a ball's, a spline's) stays a row of short straight sides, and the sheet says so. So does the
+/// where the joints left them. Never silent: a curved edge no exact curve is known for (a ball's,
+/// a spline's) stays a row of short straight sides, and the sheet says so. So does the
 /// outline of a sheet that runs on under a wall that starts at its edge ([`surface_bodies`]),
 /// whose slit is taken out of a polygon only.
-fn exact_rounds(sheet: &mut Sheet, rounds: &RoundEdges, sides: Option<&[Option<usize>]>) -> Result<()> {
+fn exact_rounds(sheet: &mut Sheet, rounds: &ClosingFaces, sides: Option<&[Option<usize>]>) -> Result<()> {
     let what = "a drafted sheet's round edges";
     let frame = frame_of(&sheet.frame);
     let mut corners = Vec::new();
@@ -9459,6 +9474,46 @@ mod tests {
     }
 
     #[test]
+    fn a_tapered_hole_through_a_drafted_wall_is_as_wide_as_on_the_halfway_plane() {
+        // The wall drafted 1.5 degrees on both sides (its halfway plane x = 0), with a hole about
+        // the x axis at z = 40 widening 1 in 20, of radius 10 at x = 0: its narrower opening, about
+        // 9.9 in radius, was the sheet's hole, and the cone's own edges read as edges inside the
+        // wall. The sheet's is the circle of radius 10.
+        let profile = Loop2::polygon(&[Vec2::new(-20.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 11.0), Vec2::new(-20.0, 9.0)]);
+        let at = Plane { origin: Vec3::new(0.0, 0.0, 40.0), ..Plane::XY };
+        let profile = Region2 { outer: profile, holes: vec![] };
+        let cone = solidcraft_kernel::revolve(&at, &[profile], Vec2::ZERO, Vec2::new(1.0, 0.0), 2.0 * PI).unwrap().pop().unwrap();
+        let (pair, built) = drafted_sheet(&cut(&leaning_wall([1.5; 2]), &cone));
+        let want = 8000.0 - 100.0 * PI;
+        assert!((pair.overlap_area - want).abs() < want * 1e-7, "{} against {want}", pair.overlap_area);
+        assert!((sheet_area(&built) - want).abs() < want * 1e-7, "{} against {want}", sheet_area(&built));
+        assert_eq!(surface_body(&built).unwrap().edge_count(), 6, "{built:?}");
+    }
+
+    #[test]
+    fn a_straight_sided_hole_through_a_drafted_wall_is_as_wide_as_on_the_halfway_plane() {
+        // A window z 30 to 50 through the wall drafted alike on both sides (halfway plane x = 0),
+        // its sides y = -(10 + x / 20) and 10 + x / 20: 20 x 20 at x = 0, where its narrower
+        // opening is about 19.8 wide.
+        let tapered = Loop2::polygon(&[Vec2::new(-20.0, -9.0), Vec2::new(20.0, -11.0), Vec2::new(20.0, 11.0), Vec2::new(-20.0, 9.0)]);
+        let window = extrude(&Plane::XY, &[Region2 { outer: tapered, holes: vec![] }], 30.0, 50.0).unwrap().pop().unwrap();
+        // And a straight one, 20 x 20, through the wall drafted 3 degrees on one side: every side
+        // runs along x, so on the halfway plane, leaning 1.5 degrees, all areas are those seen
+        // along x over cos 1.5 degrees. What both faces show open is less by the window's shift
+        // between them.
+        let straight = cuboid([-20.0, -10.0, 30.0], [20.0, 10.0, 50.0]);
+        for (lean, tool, l) in [([1.5, 1.5], window, 0.0_f64), ([3.0, 0.0], straight, 1.5)] {
+            let (pair, built) = drafted_sheet(&cut(&leaning_wall(lean), &tool));
+            let cos = l.to_radians().det_cos();
+            let want = 7600.0 / cos;
+            assert!((sheet_area(&built) - want).abs() < want * 1e-7, "{lean:?}: {} against {want}", sheet_area(&built));
+            let hole: f64 = built[0].holes.iter().map(|h| h.signed_area().abs()).sum();
+            assert!(built[0].holes.len() == 1 && (hole - 400.0 / cos).abs() < 1e-6, "{lean:?}: {hole}");
+            assert!(pair.notes.is_empty(), "{pair:?}");
+        }
+    }
+
+    #[test]
     fn a_steep_hole_through_a_drafted_wall_is_cut_out_though_its_openings_share_nothing() {
         // The wall drafted 1.5 degrees on both sides, 3.9 thick at z = 40, with a hole of radius 1
         // through (0, 0, 40) at 60 degrees from square: it opens the two sides about 3.9 tan 60 =
@@ -11118,6 +11173,71 @@ mod tests {
         assert_eq!(halves.len(), 2, "{built:?}");
         for half in halves {
             assert!(six.iter().any(|f| half.notes.iter().any(|n| n.contains(&format!("{f} was not made")))), "{:?}", half.notes);
+        }
+    }
+
+    /// #41483: a stepped plate whose top faces overlap each bottom half by exactly 50% (and a
+    /// wall whose aspect ratio sits exactly on `min_aspect`) must keep the same confidence and
+    /// full sheet area under arbitrary rigid rotations and translations, while genuinely smaller
+    /// overlaps or chunkier walls still report for review.
+    #[test]
+    fn a_stepped_plate_keeps_all_its_pairs_when_turned() {
+        let rect_at = |x0: f64, y0: f64, x1: f64, y1: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+            holes: vec![],
+        };
+        let build_stepped = |origin: Vec3, x_dir: Vec3, y_dir: Vec3, split: f64| -> Body {
+            let z_dir = x_dir.cross(y_dir);
+            let p0 = Plane { origin, x: x_dir, y: y_dir };
+            let p1 = Plane { origin: origin + z_dir, x: x_dir, y: y_dir };
+            let p3 = Plane { origin: origin + z_dir * 3.0, x: x_dir, y: y_dir };
+            let left = extrude(&p0, &[rect_at(0.0, 0.0, split, 60.0)], 0.0, 3.0).unwrap().pop().unwrap();
+            let right = extrude(&p1, &[rect_at(split, 0.0, 100.0, 60.0)], 0.0, 2.0).unwrap().pop().unwrap();
+            let wall = extrude(&p3, &[rect_at(0.0, 28.5, 100.0, 31.5)], 0.0, 20.0).unwrap().pop().unwrap();
+            union(&union(&left, &right), &wall)
+        };
+        // Exact 37 deg rotation about (1, 2, 3) from #41483, plus another translated 3D frame.
+        let turned_x = Vec3::new(0.8130186879010576, 0.5112918471750422, -0.2785341274170473);
+        let turned_y = Vec3::new(-0.45375913575998295, 0.856168221462352, 0.24714089761175967);
+        let other_x = Vec3::new(2.0, -1.0, 5.0).normalized().unwrap();
+        let other_y = Vec3::new(1.0, 3.0, 0.2).cross(other_x).normalized().unwrap();
+        let frames = [
+            ("aligned", Vec3::ZERO, Vec3::X, Vec3::Y),
+            ("turned-37", Vec3::ZERO, turned_x, turned_y),
+            ("translated-tilted", Vec3::new(1000.0, -500.0, 250.0), other_x, other_y),
+        ];
+        // Analytic total area: 6000 mm² for the 100 x 60 plate plus 2100 mm² for the 100 x 21 wall
+        // sheet joined to the 2 mm step's mid-plane = 8100 mm².
+        for (label, origin, x_dir, y_dir) in frames {
+            let part = build_stepped(origin, x_dir, y_dir, 50.0);
+            let a = analyze(&part, &Options::default()).unwrap();
+            assert_eq!(a.pairs.len(), 5, "{label}: {a:?}");
+            assert!(a.pairs.iter().all(|p| p.confidence == Confidence::High && p.notes.is_empty()), "{label}: {:?}", a.pairs);
+            let conf = confident(&a);
+            assert_eq!(conf.len(), 5, "{label}");
+            let built = sheets(&part, &conf).unwrap();
+            assert!((sheet_area(&built) - 8100.0).abs() < 1e-3, "{label}: area {}", sheet_area(&built));
+
+            // Safety control: genuinely below 50% overlap (split at 49.9 mm -> 49.9% on left half)
+            // still reports for review with a partial note in every orientation.
+            let partial = build_stepped(origin, x_dir, y_dir, 49.9);
+            let ap = analyze(&partial, &Options::default()).unwrap();
+            let partial_pairs: Vec<_> =
+                ap.pairs.iter().filter(|p| p.confidence == Confidence::Review && p.notes.iter().any(|n| n.starts_with("partial:"))).collect();
+            assert_eq!(partial_pairs.len(), 2, "{label}: left half (49.9%) has 2 partial pairs: {:?}", ap.pairs);
+
+            // Boundary aspect ratio: 10 x 10 x 2 mm has aspect = sqrt(100)/2 = 5.0 == min_aspect.
+            let p_sq = Plane { origin, x: x_dir, y: y_dir };
+            let exact_aspect = extrude(&p_sq, &[rect_at(0.0, 0.0, 10.0, 10.0)], 0.0, 2.0).unwrap().pop().unwrap();
+            let aa = analyze(&exact_aspect, &opts(5.0)).unwrap();
+            assert_eq!(aa.pairs.len(), 1, "{label}");
+            assert_eq!(aa.pairs[0].confidence, Confidence::High, "{label}: exact 5:1 wall stays high: {:?}", aa.pairs[0]);
+
+            // Safety control: 9.9 x 9.9 x 2 mm (aspect = 4.95 < 5.0) stays chunky in every frame.
+            let chunky = extrude(&p_sq, &[rect_at(0.0, 0.0, 9.9, 9.9)], 0.0, 2.0).unwrap().pop().unwrap();
+            let ac = analyze(&chunky, &opts(5.0)).unwrap();
+            assert_eq!(ac.pairs[0].confidence, Confidence::Review, "{label}: 4.95 wall stays chunky");
+            assert!(ac.pairs[0].notes.iter().any(|n| n.starts_with("chunky:")), "{label}: {:?}", ac.pairs[0].notes);
         }
     }
 }
