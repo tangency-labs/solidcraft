@@ -6886,7 +6886,6 @@
   "sketch_text.italic": "Itálico",
   "sketch_text.loading_fonts": "Procurando fontes instaladas…",
   "sketch_text.new_line_hint": "Shift+Enter inicia uma nova linha; Enter termina o texto.",
-  "sketch_text.no_bold": "A fonte integrada não tem negrito: escolha uma fonte instalada",
   "sketch_text.on_path": "O texto segue seu caminho: a curva o posiciona",
   "sketch_text.path_clear": "Tirar o texto da curva",
   "sketch_text.path_hint": "Uma curva do esboço que o texto segue: clique aqui e depois na curva",
