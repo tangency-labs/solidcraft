@@ -37,6 +37,7 @@ impl<'a> Measured<'a> {
     }
 
     /// The length of the polyline: zero with fewer than two points.
+    #[cfg(test)]
     pub(crate) fn length(&self) -> f64 {
         self.marks.last().copied().unwrap_or(0.0)
     }
