@@ -7889,7 +7889,7 @@ fn a_thin_cut_face_is_filled() {
 }
 
 #[test]
-fn thin_section_hatches_are_local_to_each_copy_and_unavailable_on_offset_views() {
+fn thin_section_hatches_are_local_to_each_copy() {
     use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
 
     let mut s = Session::default();
@@ -7898,23 +7898,60 @@ fn thin_section_hatches_are_local_to_each_copy_and_unavailable_on_offset_views()
     let cut = with_section(&mut s, front);
     let half = section_of(&mut s, front, SectionKind::Half, &[[-5.0, 2.0], [40.0, 2.0], [40.0, 22.0]], ArrowSide::Right);
     let offset = section_of(&mut s, front, SectionKind::Offset, &[[-5.0, 2.0], [40.0, 2.0], [40.0, 8.0], [110.0, 8.0]], ArrowSide::Right);
-    for other in [front, offset] {
-        assert!(inspect_view(&mut s, other).get("hatch_thin_faces").is_none());
-        assert!(edit_refused(&mut s, other, json!({"hatch_thin_faces": true})).contains("non-offset section"));
-    }
+    assert!(inspect_view(&mut s, front).get("hatch_thin_faces").is_none());
+    assert!(edit_refused(&mut s, front, json!({"hatch_thin_faces": true})).contains("only a section view"));
     edit_view(&mut s, half, json!({"hatch_thin_faces": true}));
     let (set, hatches) = drawn_hatches(&s, half);
     assert!(!hatch_of(&set, &hatches, "Plate").strokes.is_empty());
     for other in [cut, offset] {
+        assert_eq!(inspect_view(&mut s, other)["hatch_thin_faces"], false);
         let (set, hatches) = drawn_hatches(&s, other);
         assert!(hatch_of(&set, &hatches, "Plate").filled);
+        edit_view(&mut s, other, json!({"hatch_thin_faces": true}));
+        let copy = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(other), "sheet": "Sheet 1"})))[0];
+        assert_eq!(inspect_view(&mut s, copy)["hatch_thin_faces"], true);
+        edit_view(&mut s, copy, json!({"hatch_thin_faces": false}));
+        assert_eq!(inspect_view(&mut s, copy)["hatch_thin_faces"], false);
+        assert_eq!(inspect_view(&mut s, other)["hatch_thin_faces"], true);
     }
-    edit_view(&mut s, cut, json!({"hatch_thin_faces": true}));
-    let copy = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(cut), "sheet": "Sheet 1"})))[0];
-    assert_eq!(inspect_view(&mut s, copy)["hatch_thin_faces"], true);
-    edit_view(&mut s, copy, json!({"hatch_thin_faces": false}));
-    assert_eq!(inspect_view(&mut s, copy)["hatch_thin_faces"], false);
-    assert_eq!(inspect_view(&mut s, cut)["hatch_thin_faces"], true);
+}
+
+/// The cut steps at x = 40 and 70. Each leg cuts the 0.5 mm plate. A rectangular
+/// through hole lies inside the first leg alone. At 1:2 the plate is 0.25 mm wide.
+#[test]
+fn thin_offset_section_hatches_share_one_origin_across_legs_and_clear_the_hole() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 0.5, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 0.3, "height": 22, "corner": [10, 0.1, -1], "operation": "cut"}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    let points = [[-5.0, 2.0], [40.0, 2.0], [40.0, 8.0], [70.0, 8.0], [70.0, 12.0], [110.0, 12.0]];
+    let offset = section_of(&mut s, front, SectionKind::Offset, &points, ArrowSide::Right);
+    let steps = s.undo.len();
+    edit_view(&mut s, offset, json!({"hatch_thin_faces": true}));
+    assert_eq!(s.undo.len(), steps + 1);
+    let (set, hatches) = drawn_hatches(&s, offset);
+    let plate = hatch_of(&set, &hatches, "Plate");
+    assert!(!plate.filled && !plate.strokes.is_empty());
+    assert_eq!(plate.regions.len(), 3);
+    assert_eq!(plate.regions.iter().map(|r| r.holes.len()).sum::<usize>(), 1);
+    assert_hatching_inside(plate);
+    for region in &plate.regions {
+        assert!(plate.strokes.iter().any(|line| region.contains(line.point_at(0.5))), "no stroke in {region:?}");
+    }
+    let normal = Vec2::from_angle(plate.angle).perp();
+    let anchor = plate.strokes[0].start();
+    for (a, b) in plate.strokes.iter().map(stroke_ends) {
+        for point in [a, b] {
+            let index = normal.dot(point - anchor) / plate.spacing_mm;
+            assert!((index - index.round()).abs() < EPS, "a different pattern at {point:?}");
+        }
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect_view(&mut s, offset)["hatch_thin_faces"], false);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(drawn_hatches(&s, offset).1, hatches);
 }
 
 /// Only the bodies the section cuts are hatched: not a mesh body, which is drawn whole, nor a

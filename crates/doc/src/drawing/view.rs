@@ -996,7 +996,7 @@ impl Drawing {
     /// Only a section can choose this. Offset legs share a common pattern phase.
     pub fn hatch_thin_faces(&self, id: u64) -> Option<bool> {
         match &self.view(id)?.kind {
-            ViewKind::Section { line, .. } if line.kind() != SectionKind::Offset => Some(self.thin_section_hatches.contains(&HatchedSection(id))),
+            ViewKind::Section { .. } => Some(self.thin_section_hatches.contains(&HatchedSection(id))),
             _ => None,
         }
     }
