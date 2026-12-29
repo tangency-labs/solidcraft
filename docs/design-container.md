@@ -202,13 +202,6 @@ and the move's matrix, and its rounds are moved again as it is read
 later features pass through unchanged, its face names and a solved sketch are each
 recorded once. Face names are kept as worked out (saving works out any not asked
 for yet), so a body taken from the file is named exactly as when it was saved.
-The finished beads of the design's welds are kept beside the states (`weld_beads`), as
-exact B-rep in the same `cache/bodies.bin`: per weld its solids, what its builder told of
-them, the boxes it is watched by and the parts it touches. Opening with the same evaluation
-source takes them as built; another build's are drawn until this build has built its own. The
-weld records in `document.json` stay what a weld is: its beads follow its parts, and an edit
-builds them again. A weld without finished beads, or with one that does not read back exactly,
-is built on opening, and a cache without room for everything leaves the beads out first.
 A design whose stored names predate format 14 (marked `?`) saves without a model:
 those names find no face or edge, and the features holding them ask for their
 references to be picked again (a sketch names the projections it lost instead).

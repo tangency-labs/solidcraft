@@ -44,12 +44,6 @@ Pass that object to `weld.create`. It returns `{"id":42,"number":"W1"}`
 (the identity varies). `weld.delete` takes `{"id":42}`; both commands are
 undoable. They never open the form.
 
-A plate that steps back at an end of a fillet's joint, where the size asked does not
-fit on the narrow part, makes a weld for each part of the joint, also by an edit:
-the size asked on the wide part, the largest that fits on the narrow one. Each has
-its own number and symbol and a From/To at the plate's corners. A note gives the
-sizes. A notch, slot or hole along the joint, or a From/To given, leaves it one weld.
-
 The input and output schemas are published through `engine.describe`.
 The panel previews plain numeric sizes; the engine builds the supported symbol
 from evaluated settings after resolving size expressions on save.
