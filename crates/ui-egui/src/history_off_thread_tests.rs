@@ -94,6 +94,26 @@ fn a_command_computed_off_the_thread_is_not_evaluated_again() {
     assert!((v - (12500.0 - hole)).abs() < 1.0, "{v}");
 }
 
+/// #13480: a feature's value changed on the model computes off the window thread too, typed in its
+/// box or dragged by its arrowhead, and an expression that can't be read says so.
+#[test]
+fn a_value_changed_on_the_model_computes_off_the_window_thread() {
+    let mut h = block_boss_hole();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut h);
+    let rows = h.app.run("parameters.list", json!({})).unwrap();
+    let length = rows["parameters"].as_array().unwrap().iter().find(|r| r["value"] == 60.0).unwrap()["name"].as_str().unwrap().to_string();
+    crate::feature_dims::change(&mut h.app, &length, "70 mm".into());
+    assert!(h.app.computing_since().is_some(), "computing");
+    assert_eq!(volume(&mut h), before, "the design is as it was while it computes");
+    until_settled(&mut h);
+    let v = volume(&mut h);
+    assert!((v - before - 2000.0).abs() < 1.0, "{v}");
+    crate::feature_dims::change(&mut h.app, &length, "70 mm +".into());
+    until_settled(&mut h);
+    assert_eq!(volume(&mut h), v);
+}
+
 /// A parameter change computed off the window thread runs here without computing a feature
 /// again, even with the evaluation cache emptied meanwhile (a design whose states pass its
 /// budget): it evaluates once before its sketch stores the new solution and once after, and the

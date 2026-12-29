@@ -13,8 +13,9 @@
 //! replaces the move still waiting, so a drag computes where it ends rather than every slot it
 //! crossed. A parameter changed in the Parameters dialog and a configuration activated in the
 //! configurations table compute the same way (#6777), and so does a dimension's value typed in
-//! its box, which waits closed for the outcome (#29138), and a part drag's release, whose last
-//! frame stays shown until then ([`crate::joint_drag::Released`]).
+//! its box, which waits closed for the outcome (#29138), a feature's value changed on the model
+//! ([`crate::feature_dims`], #13480), and a part drag's release, whose last frame stays shown until
+//! then ([`crate::joint_drag::Released`]).
 //!
 //! Break Link opens the linked file as a design of its own, which running it again here would
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
