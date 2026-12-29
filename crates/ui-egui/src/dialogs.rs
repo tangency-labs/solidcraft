@@ -10184,7 +10184,17 @@ fn pick_first(input: &SelInput) -> String {
     tr!("dialog.right_click_pick", input = tr(input.label))
 }
 
-/// Close the dialog without applying it (Esc, Cancel). An edit puts the timeline marker back.
+/// Escape goes back to the paused Line chain. A replacement command that
+/// closes the same dialog must leave the viewport free for its own picks.
+pub(crate) fn escape(app: &mut SolveApp) {
+    let corner = app.dialog.as_mut().and_then(|d| d.line_corner.take());
+    cancel(app);
+    if let Some(corner) = corner {
+        corner.resume(app);
+    }
+}
+
+/// Close the dialog without applying it. An edit puts the timeline marker back.
 pub fn cancel(app: &mut SolveApp) {
     if let Some(mut d) = app.dialog.take() {
         if let Kind::Appearance(k) = &mut d.kind {
@@ -10207,9 +10217,6 @@ pub fn cancel(app: &mut SolveApp) {
     crate::command_sketch::closed(app, false);
     if let Some(mut d) = app.dialog.take() {
         crate::dialogs_motion::closed(app, &mut d, false);
-        if let Some(corner) = d.line_corner.take() {
-            corner.resume(app);
-        }
         if let Kind::InsertDrawing(p) = &d.kind {
             crate::dialogs_insert_drawing::cancel_open(app, p);
         }

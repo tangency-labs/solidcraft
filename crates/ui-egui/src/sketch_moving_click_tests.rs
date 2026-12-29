@@ -849,7 +849,7 @@ fn type_corner_radius(h: &mut Harness, radius: &str) {
 /// #41400: a quarter turn of radius 3 takes 3 mm off each leg of the 20 by 15 corner.
 #[test]
 fn round_last_corner_keeps_the_line_endpoint_through_undo_and_redo() {
-    for y in [10.0, -20.0] {
+    for (y, tangent_y) in [(10.0, -2.0), (-20.0, -8.0)] {
         let mut h = two_lines_to_round([10.0, y]);
         let end = first_point(&h).unwrap();
         let sharp = lines(&h);
@@ -868,9 +868,10 @@ fn round_last_corner_keeps_the_line_endpoint_through_undo_and_redo() {
         assert!(tangent_between(&sk, 0, 2) && tangent_between(&sk, 1, 2));
         assert!((last_arc(&sk).1 - 3.0).abs() < 1e-6);
         let legs = lines(&h);
-        assert!((legs[0][0].dist(legs[0][1]) - 17.0).abs() < 1e-6);
-        assert!((legs[1][0].dist(legs[1][1]) - 12.0).abs() < 1e-6);
-        assert!(legs[1][1].dist(sharp[1][1]) < 1e-6);
+        assert_eq!(legs[0][0], sharp[0][0]);
+        assert_eq!(legs[1][1], sharp[1][1]);
+        assert!((legs[0][1].x - 7.0).abs() < 1e-6 && (legs[0][1].y + 5.0).abs() < 1e-6);
+        assert!((legs[1][0].x - 10.0).abs() < 1e-6 && (legs[1][0].y - tangent_y).abs() < 1e-6);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(curves(&h), 2);
         assert_eq!(lines(&h), sharp);
@@ -904,6 +905,19 @@ fn round_last_corner_refusals_and_escape_leave_both_lines_intact() {
         assert_eq!(first_point(&h), Some(point));
         assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
     }
+}
+
+#[test]
+fn replacing_round_last_corner_gives_the_new_dialog_the_viewport() {
+    let mut h = two_lines_to_round([10.0, 10.0]);
+    h.step(&json!({"click":{"handle":"sketch_palette:round_last_corner"}})).unwrap();
+    // Dialogs such as the export options cancel the old window before opening their own.
+    crate::dialogs::cancel(&mut h.app);
+    assert!(h.app.tool.is_none());
+    h.step(&json!({"start":"sketch.offset"})).unwrap();
+    click_at(&mut h, [0.0, -5.0]);
+    assert!(!h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+    assert_eq!(curves(&h), 2);
 }
 
 /// A line back onto the chain's start only retraces the first line: the chain goes on.
