@@ -12244,3 +12244,39 @@ fn dimension_tool_measures_to_the_far_side_of_a_round_top() {
     }
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 2);
 }
+
+/// The note panel's Angle field turns a note, shows the turn when it is opened again, refuses what
+/// isn't a number of degrees, and levels the note when it is emptied (#34834).
+#[test]
+fn the_note_panel_turns_a_note_and_levels_it_again() {
+    let (mut h, _) = plate_sheet();
+    let made = h.app.run("drawing.note.add", json!({"anchor":{"sheet":"Sheet 1"},"at":[60,40],"content":"Fold line"})).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(made["note"].as_str().unwrap()).unwrap();
+    let saved = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap().rotation;
+    let click = |h: &mut Harness, name: &str| {
+        let at = crate::scenario::rect_of(name).unwrap().center();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        h.frames(2);
+    };
+    let open = |h: &mut Harness| {
+        crate::drawing_workspace::edit_object(&mut h.app, "note", id);
+        h.frames(4);
+        click(h, "dialog:widget:Angle");
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+    };
+    open(&mut h);
+    h.step(&json!({"text":"-30,5"})).unwrap();
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), 329.5);
+    open(&mut h);
+    h.step(&json!({"text":"steep"})).unwrap();
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), 329.5, "OK is off while the angle isn't a number");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    crate::drawing_workspace::close_panel(&mut h.app);
+    h.frames(2);
+    open(&mut h);
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), 0.0);
+}
