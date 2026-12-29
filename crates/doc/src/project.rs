@@ -397,7 +397,7 @@ struct BodyIdentity {
     name: String,
     body: solidcraft_kernel::WeakBodyIdentity,
     sheet: bool,
-    mesh_cell: std::sync::Weak<std::sync::OnceLock<std::sync::Arc<Mesh>>>,
+    mesh_cell: std::sync::Weak<crate::eval::MeshCell>,
     names_cell: std::sync::Weak<std::sync::OnceLock<std::sync::Arc<crate::history_names::Names>>>,
     placement_cell: crate::eval::PlacementCell,
 }
@@ -3061,9 +3061,8 @@ fn at_vertices(body: &crate::ModelBody, plane: &Plane, e: usize, g: &mut [LinkGe
 /// The persistent name of the edge an `Edge` reference resolved to, for its link to keep and
 /// be found by from then on. None on a mesh body, whose edges have no names.
 pub fn resolved_edge_name(st: &ModelState, r: &Resolved) -> Option<String> {
-    let (LinkSource::Edge { body, .. }, Some(index)) = (&r.source, r.edge_index) else { return None };
-    let body = st.body(body).filter(|body| !body.body.is_mesh())?;
-    crate::naming::edge_name_index(body).names.get(index).filter(|name| !name.is_empty()).cloned()
+    let (LinkSource::Edge { body, at }, Some(index)) = (&r.source, r.edge_index) else { return None };
+    st.body(body).filter(|body| !body.body.is_mesh())?.picked_edge_name(index, *at)
 }
 
 /// Whether the edge name `name` holds a face told apart from others by a number (`F2:top#2`). An
@@ -3076,9 +3075,10 @@ pub fn names_numbered_piece(name: &str) -> bool {
 /// The persistent name of the vertex a `Vertex` reference resolved to, for its link to keep and
 /// be found by from then on. None on a mesh body, whose vertices have no names.
 pub fn resolved_vertex_name(st: &ModelState, r: &Resolved) -> Option<String> {
-    let (LinkSource::Vertex { body, .. }, Some(index)) = (&r.source, r.vertex_index) else { return None };
+    let (LinkSource::Vertex { body, at }, Some(index)) = (&r.source, r.vertex_index) else { return None };
     let body = st.body(body).filter(|body| !body.body.is_mesh())?;
-    crate::naming::vertex_name_index(body).names.get(index).filter(|name| !name.is_empty()).cloned()
+    let names = crate::naming::vertex_name_index(body);
+    names.names.get(index).filter(|name| !name.is_empty()).map(|name| crate::merged_side_names::named_by_line_at(body, name, *at))
 }
 
 /// What `name`, saved with a curve that `link` projected, finds on the link's bodies now, for
@@ -4413,28 +4413,34 @@ pub(crate) fn refresh_sketch_links_with(
                         .and_then(|id| doc.sketch(id).ok())
                         .and_then(|stored| stored.link(&l.id))
                         .is_some_and(|stored| stored.source == source));
-            if let Ok(solidcraft_sketch::SavedTextGeometry { note: Some(note), .. }) = &outlines
+            // Bold made up here would replace them too, by letters of another shape (#5004).
+            let missing_glyphs = |out: &solidcraft_sketch::SavedTextGeometry| {
+                let active_font = if out.used_builtin { None } else { font.as_deref() };
+                solidcraft_sketch::missing_glyph_warning(active_font, &out.missing)
+                    .map(|w| format!("{}: {w}", source.describe_with(&|id| doc.feature_label(id))))
+            };
+            if let Ok(out) = &outlines
+                && (out.note.is_some() || out.heavier)
                 && source == l.source
                 && style.path.is_none()
                 && same_saved_source
                 && !l.lost
                 && !sk.link_curves(&l.id).is_empty()
             {
-                warn.push(format!("{}: kept saved outlines: {}", source.describe_with(&|id| doc.feature_label(id)), note.reason()));
+                match &out.note {
+                    Some(note) => {
+                        warn.push(format!("{}: kept saved outlines: {}", source.describe_with(&|id| doc.feature_label(id)), note.reason()));
+                    }
+                    None => warn.extend(missing_glyphs(out)),
+                }
                 continue;
             }
             outlines.map_err(DocError::from).and_then(|out| {
                 if out.geom.is_empty() {
                     return Err(DocError::Invalid(format!("the {} makes no outline", source.describe_with(&|id| doc.feature_label(id)))));
                 }
-                warn.extend(out.note.map(|note| format!("{}: {note}", source.describe_with(&|id| doc.feature_label(id)))));
-                if !out.missing.is_empty() {
-                    let active_font = if out.used_builtin { None } else { font.as_deref() };
-                    warn.extend(
-                        solidcraft_sketch::missing_glyph_warning(active_font, &out.missing)
-                            .map(|w| format!("{}: {w}", source.describe_with(&|id| doc.feature_label(id)))),
-                    );
-                }
+                warn.extend(out.note.as_ref().map(|note| format!("{}: {note}", source.describe_with(&|id| doc.feature_label(id)))));
+                warn.extend(missing_glyphs(&out));
                 Ok(Resolved { geom: out.geom, source: source.clone(), ..Default::default() })
             })
         } else if l.auto_face {
@@ -4837,7 +4843,7 @@ pub fn pick_planar_face(st: &ModelState, body: Option<&str>, at: Vec3) -> std::r
     if !found.iter().all(|(_, _, p, _)| solidcraft_kernel::planar::same_plane(p, plane)) {
         return Err("that point lies where faces on different planes meet: pick a point inside one planar face".into());
     }
-    let face = crate::naming::face_names(b).get(*index).cloned().ok_or_else(|| "that face has no name to keep it by".to_string())?;
+    let face = b.picked_face_name(*index, at).ok_or_else(|| "that face has no name to keep it by".to_string())?;
     Ok((name.clone(), face, *plane))
 }
 
@@ -9220,6 +9226,7 @@ mod projection_cache_tests {
         let report = solidcraft_sketch::solve(&mut sk);
         let ends = solidcraft_sketch::loose_ends(&sk);
         state.sketches.push(std::sync::Arc::new(crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 99,
             name: "Sketch3D".into(),
             plane: Plane::XY,

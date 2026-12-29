@@ -48,6 +48,7 @@ use crate::query::edge_turn;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::{global_point_solve_starts, NoObject};
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::{delete_face_with_body_identity, squeeze_edge, DeleteFaceOptions};
@@ -1264,6 +1265,35 @@ impl OffsetExecutive {
             return Ok(None);
         }
 
+        // (solidcraft#42828) At a corner of a thickened sheet's rim, the edge ends on the side
+        // wall of the face beside it where that wall crosses it.
+        let gap_end = match self.crossed_by_side_beside(
+            kernel,
+            original,
+            b,
+            u,
+            original_vertex,
+            (&curve, at_curve_start),
+            [vertex_point, gap_end],
+            tol,
+        )? {
+            Some(at) => {
+                let mut keep = if at_curve_start {
+                    Extent1d::from_min_max(at, ivl.max())
+                } else {
+                    Extent1d::from_min_max(ivl.min(), at)
+                };
+                curve.trim(kernel, &mut keep, TrimMode::Notify)?;
+                let kept = curve.natural_interval();
+                curve.evaluate_point(if at_curve_start {
+                    kept.min()
+                } else {
+                    kept.max()
+                })?
+            }
+            None => gap_end,
+        };
+
         // The straight segment must lie on the face's surface (as extended for the offset:
         // the face's own surface ends at its old boundary). Its far end is no farther past
         // the face than its length.
@@ -1290,15 +1320,9 @@ impl OffsetExecutive {
         // where there is one. Both faces take the chord within the same tolerance, so that they
         // close the gap alike.
         //
-        // A local operation must ask on its first try: a plane always holds the chord, but
-        // its curved neighbour may hold only the section. Choosing the chord here and the
-        // section on the neighbour leaves two different boundary edges. Shells retain their
-        // usual first try and ask for the shared section under the touching-wall rules.
-        let section = if pinched
-            || (straight
-                && self.operation() != OffsetOperation::LocalOperation
-                && !kernel.touching_wall_rules())
-        {
+        // Only by the rules of a shell's second try: without them the chord on this face is
+        // taken.
+        let section = if pinched || (straight && !kernel.touching_wall_rules()) {
             // (a face's outline touches itself at a pinched vertex: no section is sought there)
             None
         } else {
@@ -2048,6 +2072,120 @@ impl OffsetExecutive {
             Err(e) if e.is_cancelled() || e.is_defect() => Err(e),
             Ok(Held::None | Held::Two) | Err(_) => Ok(None),
         }
+    }
+
+    /// Not in the fork (solidcraft#42828): where the side wall of the face beside it crosses the
+    /// offset of a thickened sheet's rim edge, as the parameter on that offset's `curve`. `u` is
+    /// its edge use, whose end (at the curve's start or not) lies at the second of `ends`, off
+    /// the vertex at the first.
+    ///
+    /// At a corner of the rim where two faces meet along a crease, one face runs on past the
+    /// crease's end and the other stops there. On the side the two faces' offsets lean into each
+    /// other, the material of the one that stops covers a part of the other's side wall: where
+    /// its own side leans over the rim that runs on, all of it up to a line from the corner. The
+    /// rim's offset starts straight above the corner, in that material; begun on the line
+    /// instead, the two sides meet along it, and the triangle [`Self::cap_vertex_gaps`] closes
+    /// the corner with lies in the side of the face that stops, as it does where that side stands
+    /// square to the rim.
+    ///
+    /// Only for a flat face beside it with a straight rim edge, whose side wall is a plane, and a
+    /// straight `curve`. `None` where the corner is no such corner, the offsets lean apart, or
+    /// the plane does not cross the curve between its ends.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, the evaluations and the closest point solve.
+    #[allow(clippy::too_many_arguments)]
+    fn crossed_by_side_beside(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &Brep,
+        u: EdgeuseId,
+        original_vertex: Option<VertexId>,
+        (curve, at_curve_start): (&BSplineCurve, bool),
+        [vertex_point, gap_end]: [Point3; 2],
+        tol: f64,
+    ) -> Result<Option<f64>> {
+        let Some(v) = original_vertex.filter(|_| self.create_offset_solid()) else {
+            return Ok(None);
+        };
+        let edges = crate::topology::vertex::edges(original, v, None)?;
+        let (Some(corner), Some(own)) = (
+            rim_corner(original, v)?,
+            self.original_edge(original, b, u)?,
+        ) else {
+            return Ok(None);
+        };
+        // the two lamina edges and one crease between them
+        if edges.len() != 3 || !edges.contains(&own) || !eu::edge_is_lamina(original, own)? {
+            return Ok(None);
+        }
+        let (mut beside, mut crease) = (None, None);
+        for e in edges {
+            if e != own && eu::edge_is_lamina(original, e)? {
+                beside = Some(e);
+            } else if e != own {
+                crease = Some(e);
+            }
+        }
+        let (Some(beside), Some(crease)) = (beside, crease) else {
+            return Ok(None);
+        };
+        // The edge runs on straight past the crease's end: a step. Two rims that meet at one height
+        // end each other where they cross, a hair off this line at a gentle bend.
+        let (Some(on), Some(back)) = (
+            edge_turn::leaving(kernel, original, own, v)?,
+            edge_turn::leaving(kernel, original, crease, v)?,
+        ) else {
+            return Ok(None);
+        };
+        let (aside, reach) = (on.cross(back), corner.distance(gap_end));
+        if on.dot(back) >= 0.0 || aside.dot(aside) * reach * reach > tol * tol {
+            return Ok(None);
+        }
+        let [face] = edge::faces(original, beside, None)?[..] else {
+            return Ok(None);
+        };
+        let Some(SurfaceKind::Plane(plane)) =
+            original.face(face)?.surface.as_ref().map(Surface::kind)
+        else {
+            return Ok(None);
+        };
+        let straight = |c: &BSplineCurve| Ok::<_, SolidError>(c.is_line(5, tol)?.is_some());
+        let Some(rim) = edge::create_trimmed_nurbs_curve(kernel, original, beside)? else {
+            return Ok(None);
+        };
+        let CurveKind::BSpline(rim) = rim.kind() else {
+            return Ok(None);
+        };
+        if !straight(rim)? || !straight(curve)? {
+            return Ok(None);
+        }
+        let Some(along) = edge_turn::leaving(kernel, original, beside, v)? else {
+            return Ok(None);
+        };
+        // (the offsets lean apart: the material beside the corner is on the other side)
+        let leans_in = (gap_end - corner).dot(along) > tol;
+        let (_, normal, _) = plane.is_planar();
+        let Ok(across) = normal.cross(along).unitize() else {
+            return Ok(None);
+        };
+        let off = |p: Point3| (p - corner).dot(across);
+        if !leans_in || off(vertex_point).abs() > tol {
+            return Ok(None);
+        }
+        let ivl = curve.natural_interval();
+        let far = curve.evaluate_point(if at_curve_start { ivl.max() } else { ivl.min() })?;
+        let (near_off, far_off) = (off(gap_end), off(far));
+        let crosses = near_off.abs() > tol && far_off.abs() > tol && near_off * far_off < 0.0;
+        if !crosses {
+            return Ok(None);
+        }
+        let at = gap_end + (far - gap_end) * (near_off / (near_off - far_off));
+        Ok(closest_on(kernel, curve, &ivl, at, tol)?
+            .filter(|(_, away)| *away <= tol)
+            .map(|(at, _)| at))
     }
 
     /// `CloseLoopGap`'s closed edge (fork ccbf77a): when the edge's other vertex is at
@@ -3492,6 +3630,13 @@ impl OffsetExecutive {
     /// and the corner bound the same triangle, which is filled the same way
     /// (`runs_along_another_face`).
     ///
+    /// Where a face's own surface was moved as a whole ([`Self::set_moved_whole`]), a polygon at a
+    /// corner of three faces that all cross there at an angle is left open too
+    /// (solidcraft#39008): their surfaces meet in one point, so a gap says that one of
+    /// them ended before it. A cylinder ends at its own seam, and moved until its seam lies across
+    /// the corner of a round top, it left the corner to a flat of its own, without a message. The
+    /// body is then refused as open.
+    ///
     /// # Errors
     ///
     /// Those of the topology queries, the closest point solves and the face's construction.
@@ -3642,6 +3787,14 @@ impl OffsetExecutive {
             }
         }
         for polygon in polygons {
+            if self.moved_whole {
+                let sine = det::sin(self.tangency_tol_degrees().to_radians());
+                if let Some(v) = polygon.vertex {
+                    if three_faces_cross(kernel, original, v, sine)? {
+                        continue;
+                    }
+                }
+            }
             if let Some(e) = polygon.along.filter(|_| !polygon.pinched) {
                 let mut b = self
                     .take_offset_brep()
@@ -4359,6 +4512,51 @@ fn on_a_face_of(b: &Brep, v: VertexId, faces: &[FaceId]) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether `v` of `original` is a corner of three faces whose surfaces cross there at an angle:
+/// the volume of their unit normals more than `sine`. `false` where a normal is not told.
+///
+/// # Errors
+///
+/// Those of the topology queries; a cancelled or unported evaluation.
+fn three_faces_cross(k: &Kernel, original: &Brep, v: VertexId, sine: f64) -> Result<bool> {
+    let mut faces = crate::topology::vertex::faces(original, v)?;
+    faces.sort_unstable();
+    faces.dedup();
+    if faces.len() != 3 {
+        return Ok(false);
+    }
+    let corner = original.vertex(v)?.point;
+    let mut normals = Vec::with_capacity(3);
+    for f in faces {
+        let Some(surface) = face2::surface(original, f)? else {
+            return Ok(false);
+        };
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let at = match surface.drop_point::<NoObject>(
+            k,
+            corner,
+            &domain,
+            &DropPointOptions::default(),
+        ) {
+            Ok(found) if found.success => found.result_uv,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            _ => return Ok(false),
+        };
+        match surface.evaluate_normal(k, at, Side::Left, Side::Left) {
+            Ok(n) => match n.unitize() {
+                Ok(n) => normals.push(n),
+                Err(_) => return Ok(false),
+            },
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        }
+    }
+    let [a, b, c] = normals[..] else {
+        return Ok(false);
+    };
+    Ok(a.cross(b).dot(c).abs() > sine)
 }
 
 /// The index of the one segment of `open` not `used` that `meets`, if exactly one does.
