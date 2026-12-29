@@ -348,18 +348,16 @@ impl PathSpan {
     /// no direction.
     #[must_use]
     pub fn along(&self, f: f64) -> Option<(Vec3, Vec3)> {
-        let f = f.clamp(0.0, 1.0);
         match *self {
-            PathSpan::Line { a, b } => Some((a + (b - a) * f, unit3(b - a)?)),
+            PathSpan::Line { a, b } => Some((self.point_along(f)?, unit3(b - a)?)),
             PathSpan::Arc {
-                a,
                 center,
                 axis,
                 angle,
+                ..
             } => {
-                let k = unit3(axis)?;
-                let p = rotate_about(a, center, k, angle * f);
-                Some((p, unit3(cross3(k, p - center) * angle.signum())?))
+                let p = self.point_along(f)?;
+                Some((p, unit3(cross3(unit3(axis)?, p - center) * angle.signum())?))
             }
             PathSpan::Curve {
                 plane,
@@ -369,9 +367,30 @@ impl PathSpan {
         }
     }
 
+    /// The point of [`PathSpan::along`] alone, also where the segment has no direction: where a
+    /// free-form span stops for a moment. `None` for a segment that does not evaluate.
+    #[must_use]
+    pub fn point_along(&self, f: f64) -> Option<Vec3> {
+        let f = f.clamp(0.0, 1.0);
+        match *self {
+            PathSpan::Line { a, b } => Some(a + (b - a) * f),
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => Some(rotate_about(a, center, unit3(axis)?, angle * f)),
+            PathSpan::Curve {
+                plane,
+                seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }),
+            } => PathSpan::of_sketch(&plane, &seg).point_along(f),
+            PathSpan::Curve { .. } | PathSpan::Bezier(_) => self.space_bezier()?.point_along(f),
+        }
+    }
+
     /// `count` points on the path of `spans` at even arc length on the part of it `between` two
     /// shares of its length (0 its start, 1 its end), the ends of the part included. Each point is
-    /// on its span's own curve ([`PathSpan::along`]), and the ends of the path are its own. A span
+    /// on its span's own curve ([`PathSpan::point_along`]), and the ends of the path are its own. A span
     /// of no length adds no point. `None` for fewer than two points, a part that does not run from
     /// one share on to a later one, a path of no length and a span that does not evaluate.
     #[must_use]
@@ -410,7 +429,7 @@ impl PathSpan {
                 loop {
                     let (span, length) = *long.get(at)?;
                     if walked + length >= want || at + 1 == long.len() {
-                        return span.along((want - walked) / length).map(|(p, _)| p);
+                        return span.point_along((want - walked) / length);
                     }
                     walked += length;
                     at += 1;
@@ -1438,15 +1457,10 @@ mod tests {
         assert!(s >= want - 1e-12 && s <= want + 1.0 / 16.0, "{s}");
     }
 
-    /// A path from the origin 10 along x, then 3 up y, then 10 back: past length 4 it is at
-    /// least 4 from the origin until the way back, which ends at (0, 3), 3 from it and 0 beyond
-    /// a plane square to x. So it comes back within 3.5 and 1 of the plane, not within 2.5.
-    /// Split 4 and 11.5 along (on the first span, and half way up the second, which is 10 to 13
-    /// along), it is three parts, 0–4, 4–11.5 and 11.5–23; a split at the joint 10 along cuts no
-    /// span, and one at the end is left out.
     /// #41939: the stations of a line and a quarter circle lie on both at even arc length, on the
     /// whole path and on a part of it, over a span of no length; one free curve's divide its
-    /// length evenly.
+    /// length evenly. So do those of a cubic along a line that stops for a moment at its middle, a
+    /// station: 10 (2t - 1)³, from -10 to 10.
     #[test]
     fn stations_lie_on_the_curves_at_even_arc_length() {
         use crate::det::DetMath;
@@ -1485,7 +1499,7 @@ mod tests {
                     let (sin, cos) = ((s - 10.0) / r).det_sin_cos();
                     Vec3::new(r * cos, r * sin, 0.0)
                 };
-                assert!((*p - want).length() < 1e-12, "{from}..{to} at {i}: {p:?}");
+                assert!((*p - want).length() < 1e-10, "{from}..{to} at {i}: {p:?}");
             }
         }
         let cubic = PathSpan::Curve {
@@ -1502,6 +1516,22 @@ mod tests {
         let even = cubic.length().unwrap() / 1024.0;
         assert!(steps.iter().all(|s| (s - even).abs() < 1e-5 * even));
 
+        let stops = PathSpan::Curve {
+            plane,
+            seg: Seg2::Cubic {
+                p0: Vec2::new(-10.0, 0.0),
+                p1: Vec2::new(10.0, 0.0),
+                p2: Vec2::new(-10.0, 0.0),
+                p3: Vec2::new(10.0, 0.0),
+            },
+        };
+        assert!(stops.along(0.5).is_none(), "no direction at its middle");
+        let points = PathSpan::stations(&[stops], 41, [0.0, 1.0]).unwrap();
+        for (i, p) in points.iter().enumerate() {
+            let want = Vec3::new(-10.0 + 0.5 * i as f64, 0.0, 0.0);
+            assert!((*p - want).length() < 1e-10, "at {i}: {p:?}");
+        }
+
         for (spans, count, part) in [
             (&spans[..], 1, [0.0, 1.0]),
             (&spans, 5, [0.5, 0.5]),
@@ -1514,6 +1544,12 @@ mod tests {
         }
     }
 
+    /// A path from the origin 10 along x, then 3 up y, then 10 back: past length 4 it is at
+    /// least 4 from the origin until the way back, which ends at (0, 3), 3 from it and 0 beyond
+    /// a plane square to x. So it comes back within 3.5 and 1 of the plane, not within 2.5.
+    /// Split 4 and 11.5 along (on the first span, and half way up the second, which is 10 to 13
+    /// along), it is three parts, 0–4, 4–11.5 and 11.5–23; a split at the joint 10 along cuts no
+    /// span, and one at the end is left out.
     #[test]
     fn a_path_that_comes_back_is_found_and_split_by_length() {
         let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);

@@ -556,7 +556,20 @@ impl SpaceBezier {
     }
 
     /// The point `f` (0…1) of the way along the span by length, and the unit direction there.
+    /// `None` where the span stops for a moment, as it has no direction there.
     pub fn along(&self, f: f64) -> Option<(Vec3, Vec3)> {
+        let x = self.parameter_along(f)?;
+        Some((self.point(x)?, normalized(self.derivative(x)?)?))
+    }
+
+    /// The point `f` (0…1) of the way along the span by length, also where the span stops for a
+    /// moment (a zero derivative).
+    pub fn point_along(&self, f: f64) -> Option<Vec3> {
+        self.point(self.parameter_along(f)?)
+    }
+
+    /// The parameter `f` (0…1) of the way along the span by length.
+    fn parameter_along(&self, f: f64) -> Option<f64> {
         let table = self.lengths()?;
         let want = table.last()? * f.clamp(0.0, 1.0);
         let k = table
@@ -573,8 +586,7 @@ impl SpaceBezier {
                 hi = x;
             }
         }
-        let x = 0.5 * (lo + hi);
-        Some((self.point(x)?, normalized(self.derivative(x)?)?))
+        Some(0.5 * (lo + hi))
     }
 
     /// Number of uniform chord steps along the span that keep every chord within `tol` of it.
