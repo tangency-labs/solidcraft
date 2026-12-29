@@ -1306,10 +1306,31 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let solved = s.solved_sketches();
     let issues_before = s.joint_issues().clone();
+    let live_before = s.model.state().driven_params();
+    let before = s.doc.param_values_with(Some(&live_before)).0;
     let names = s.doc_mut().import_params(&text)?;
+    move_sketches_as_a_change(s, &names, &before);
     s.settle_value_edit(&solved)?;
     let mate_warnings = broken_mates(s, &issues_before);
     reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings })
+}
+
+/// Two sketch steps `parameters.change` takes before the rebuild, for the imported parameters
+/// whose value differs from `before`: a negative distance flips its side, and rounded corners
+/// keep their sides. A new parameter drives nothing yet.
+fn move_sketches_as_a_change(s: &mut Session, names: &[String], before: &std::collections::BTreeMap<String, expr::Value>) {
+    let after = s.doc.param_values().0;
+    let changed: std::collections::BTreeSet<&str> =
+        names.iter().map(String::as_str).filter(|n| before.get(*n).is_some_and(|old| after.get(*n) != Some(old))).collect();
+    if changed.is_empty() {
+        return;
+    }
+    for name in changed {
+        if let Some(expr) = s.doc.param(name).map(|p| p.expr.clone()) {
+            normalize_negative_dimension(s, name, &expr);
+        }
+    }
+    keep_lines_at_rounds(s);
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {

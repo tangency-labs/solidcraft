@@ -4250,3 +4250,40 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
         }
     }
 }
+
+/// An imported value moves a sketch as the same value typed in Parameters does: a rounded
+/// corner keeps its sides and a negative distance flips to the other side.
+#[test]
+fn an_imported_value_moves_a_sketch_as_a_change_does() {
+    let fillet: &[(&str, Value)] = &[
+        ("parameters.add", json!({"name": "R", "expression": "4 mm"})),
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [[10, 10], [50, 10], [50, 40]], "ids": ["a", "b"]})),
+        ("sketch.fillet", json!({"point": "a.end", "radius": "R"})),
+    ];
+    let distance: &[(&str, Value)] = &[
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [[10, 0], [10, 50]], "ids": ["ref"]})),
+        ("sketch.constraint.fix", json!({"entities": ["ref"]})),
+        ("sketch.point", json!({"point": [30, 20], "id": "p"})),
+        ("sketch.dimension", json!({"entities": ["p", "ref"], "value": "20"})),
+    ];
+    for (setup, name, value) in [(fillet, "R", "10"), (distance, "d1", "-15")] {
+        let solve = |command: &str, params: Value| {
+            let mut s = Session::default();
+            for (command, params) in setup {
+                run(&mut s, command, params.clone());
+            }
+            let sketch = s.active_sketch.unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, command, params);
+            s.doc.sketch(sketch).unwrap().points.iter().map(|p| (p.id.clone(), p.pos)).collect::<Vec<_>>()
+        };
+        let changed = solve("parameters.change", json!({"name": name, "expression": value}));
+        let imported = solve("parameters.import", json!({"text": format!("name,unit,expression\n{name},mm,{value}\n")}));
+        assert_eq!(imported.len(), changed.len(), "{name} = {value}");
+        for ((id, at), (_, want)) in imported.iter().zip(&changed) {
+            assert!(at.dist(*want) < 1e-6, "{name} = {value}: {id} at {at:?}, a change puts it at {want:?}");
+        }
+    }
+}
