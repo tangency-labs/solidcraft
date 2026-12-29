@@ -3323,10 +3323,15 @@ fn a_fillet_wider_than_both_its_faces_says_it_rolls_past_their_far_edges() {
             fit: Default::default(),
             corner: Default::default(),
             setbacks: Vec::new(),
+            corner_styles: Vec::new(),
             turn: Default::default(),
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow,
+            curved_end: crate::FilletEnd::NEW,
+            keeps_alone: false,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             saved_radii: Vec::new(),
         };
         let id = doc.add_feature(kind, None).unwrap();
@@ -3334,15 +3339,15 @@ fn a_fillet_wider_than_both_its_faces_says_it_rolls_past_their_far_edges() {
         m.evaluate(&doc);
         no_errors(&m);
         let warning = m.result(id).and_then(|r| r.warning.clone());
-        let record = m.state().bodies.first().map(|b| b.body.try_record().unwrap().clone()).unwrap();
-        (warning, record)
+        let body = m.state().bodies.first().map(|b| b.body.clone()).unwrap();
+        (warning, body)
     };
     let (keep, roll) = (crate::FilletOverflow::KeepEdges, crate::FilletOverflow::RollPast);
     let (warning, kept) = fillet("5", "10", keep);
     assert_eq!(warning.as_deref(), Some(crate::eval::KEEP_EDGES_ROLLED_PAST));
     let (rolled_warning, rolled) = fillet("5", "10", roll);
     assert_eq!(rolled_warning, None, "asked to roll past, it does as asked");
-    assert_eq!(kept, rolled, "the body is the `roll_past` body");
+    assert!(kept.same_exact(&rolled), "the body is the `roll_past` body");
     assert_eq!(fillet("5", "4", keep).0, None);
     assert_eq!(fillet("10", "6", keep).0, None);
 }
@@ -3381,10 +3386,15 @@ fn a_fillet_over_several_bodies_keeps_or_rolls_past_edges_on_each() {
             fit: Default::default(),
             corner: Default::default(),
             setbacks: Vec::new(),
+            corner_styles: Vec::new(),
             turn: Default::default(),
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow,
+            curved_end: crate::FilletEnd::NEW,
+            keeps_alone: false,
+            ends: crate::BlendEnd::NEW,
+            end_styles: Vec::new(),
             saved_radii: Vec::new(),
         };
         let id = doc.add_feature(kind, None).unwrap();
@@ -3392,8 +3402,8 @@ fn a_fillet_over_several_bodies_keeps_or_rolls_past_edges_on_each() {
         m.evaluate(&doc);
         no_errors(&m);
         let warning = m.result(id).and_then(|r| r.warning.clone());
-        let records: Vec<_> = m.state().bodies.iter().map(|b| b.body.try_record().unwrap().clone()).collect();
-        (warning, records)
+        let bodies: Vec<_> = m.state().bodies.iter().map(|b| b.body.clone()).collect();
+        (warning, bodies)
     };
     let (keep, roll) = (crate::FilletOverflow::KeepEdges, crate::FilletOverflow::RollPast);
     for (widths, says) in [(["10", "10", "10"], None), (["10", "10", "5"], Some(crate::eval::KEEP_EDGES_ROLLED_PAST))] {
@@ -3401,13 +3411,13 @@ fn a_fillet_over_several_bodies_keeps_or_rolls_past_edges_on_each() {
         assert_eq!(warning.as_deref(), says, "{widths:?}");
         for i in 0..widths.len() {
             let (_, alone) = fillet(&widths, &[i], keep);
-            assert_eq!(together.get(i), alone.get(i), "bar {i} of {widths:?} is what it is when rounded alone");
+            assert!(together[i].same_exact(&alone[i]), "bar {i} of {widths:?} is what it is when rounded alone");
         }
     }
     let (warning, rolled) = fillet(&["10", "10", "5"], &[0, 1, 2], roll);
     assert_eq!(warning, None, "asked to roll past, it does as asked");
     let (_, kept) = fillet(&["10", "10", "5"], &[0, 1, 2], keep);
-    assert_ne!(kept.get(1), rolled.get(1), "the round ends on the second bar's far edge");
+    assert!(!kept[1].same_exact(&rolled[1]), "the round ends on the second bar's far edge");
 }
 
 /// The same for a chamfer keeping its edges (#36390), in its own words.

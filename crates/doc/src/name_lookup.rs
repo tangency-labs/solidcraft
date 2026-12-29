@@ -2923,7 +2923,7 @@ fn resuffixed_edge(
         let [fa, fb] = fs.as_slice() else { continue };
         let mut matched: Option<bool> = None;
         // A caller that only needs the line takes a straight piece wherever it lies.
-        let any_piece = line_only && b.body.edge_line(i).is_some();
+        let any_piece = line_only && solidcraft_kernel::edge_line(&b.body, i).is_some();
         for &(x, y) in &splits {
             for (p, q) in [(*fa, *fb), (*fb, *fa)] {
                 if let Some(((sx, cx), (sy, cy))) = side(p as usize, x, y, any_piece).zip(side(q as usize, y, x, any_piece))

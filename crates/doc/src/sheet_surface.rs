@@ -685,7 +685,7 @@ impl SurfaceSheet {
         // Use the same grid and exact queries as the flat. Reading its boundaries
         // keeps even the holes carried past the booleans in `join_pieces` out of
         // the boolean's size cap.
-        let clip = solidcraft_math::profile::RegionClip { close: CLOSE, on_grid: ON_GRID, crossings, contains: region_holds };
+        let clip = solidcraft_math::RegionClip { close: CLOSE, on_grid: ON_GRID, crossings, contains: region_holds };
         let mut boxes = Vec::with_capacity(self.bends.len());
         for bend in &self.bends {
             let bounds = clip.bounds(&on_grid(&bend.zone), &self.regions);

@@ -5371,21 +5371,20 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane, closed
                     let Some(segs) = sk.exact_segs(ci) else {
                         return Ok(sampled());
                     };
-                    let pieces: Vec<solidcraft_kernel::projection::PlanarPiece> = segs
+                    let segs: Vec<Seg2> = segs
                         .into_iter()
-                        .map(|seg| {
-                            solidcraft_kernel::projection::PlanarPiece::Seg(match seg {
-                                Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: map(p0), p1: map(p1), p2: map(p2), p3: map(p3) },
-                                Seg2::Bezier { n, mut p } => {
-                                    for q in p.iter_mut().take(usize::from(n) + 1) {
-                                        *q = map(*q);
-                                    }
-                                    Seg2::Bezier { n, p }
+                        .map(|seg| match seg {
+                            Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: map(p0), p1: map(p1), p2: map(p2), p3: map(p3) },
+                            Seg2::Bezier { n, mut p } => {
+                                for q in p.iter_mut().take(usize::from(n) + 1) {
+                                    *q = map(*q);
                                 }
-                                other => other,
-                            })
+                                Seg2::Bezier { n, p }
+                            }
+                            other => other,
                         })
                         .collect();
+                    let pieces = solidcraft_kernel::projection::sketch_pieces(&segs).map_err(|e| DocError::Invalid(e.to_string()))?;
                     projection_links(
                         solidcraft_kernel::projection::classify_pieces(
                             to,
@@ -5396,10 +5395,8 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane, closed
                         .map_err(|e| DocError::Invalid(e.to_string()))?,
                     )?
                 } else {
-                    let projected = solidcraft_kernel::projection::project_points(from, to, &source);
-                    if projected.len() != source.len() {
-                        return Err(DocError::Invalid("exact projected spline points are unavailable without a kernel".into()));
-                    }
+                    let projected = solidcraft_kernel::projection::project_points(from, to, &source)
+                        .ok_or_else(|| DocError::Invalid("the spline's plane or the sketch's has no normal".into()))?;
                     if projected.iter().any(|p| {
                         !p.x.is_finite() || !p.y.is_finite() || p.x.abs() >= solidcraft_sketch::MAX_COORD || p.y.abs() >= solidcraft_sketch::MAX_COORD
                     }) {

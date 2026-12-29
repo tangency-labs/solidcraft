@@ -885,10 +885,8 @@ impl From<String> for Unread {
 pub(crate) fn opens(q: &Query, fibers: &dyn Fibers, walls: &[usize], tol: f64, sag: f64) -> DocResult<bool> {
     let mine: BTreeSet<usize> = walls.iter().copied().collect();
     for &f in walls {
-        for l in &face_loops(q, f)? {
-            let TopoLoop::Edges(edges) = l else { continue };
-            for oe in edges {
-                let e = oe.0 as usize;
+        for edges in loops_of(q, f)? {
+            for (e, _) in edges {
                 if q.edge_faces(e).iter().all(|g| mine.contains(g)) {
                     continue;
                 }

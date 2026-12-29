@@ -333,6 +333,8 @@ struct RoundEdges {
     curved: Vec<ms::RimPiece>,
     /// How far a side of a region made from the polygons may stand off the edge it came from.
     slack: f64,
+    /// How near is near on the body.
+    near: Near,
     /// What the sheet covers, its outline still a polygon: the joints with other walls' sheets
     /// move straight sides, and the exact curves are put back after them ([`exact_rounds`]).
     polygons: Vec<Region2>,
@@ -354,7 +356,7 @@ impl RoundEdges {
         let Some(corners) = polygon_corners(lp) else { return Ok(None) };
         let Some(sides) = self.sides_of(&corners, what)? else { return Ok(None) };
         let outline = ms::SheetOutline { corners: &corners, sides: &sides, placed: false };
-        Ok(or_stopped(ms::exact_outline(frame, &self.walls, &self.edges, &outline), what)?.flatten())
+        Ok(or_stopped(ms::exact_outline(frame, &self.walls, &self.edges, &outline, &self.near), what)?.flatten())
     }
 
     /// Whether a straight side of `lp` stands for a part of a curved edge.
@@ -378,7 +380,7 @@ fn polygon_corners(lp: &Loop2) -> Option<Vec<[f64; 2]>> {
 
 /// The kernel's answer `r`, or `None` for input it refuses: the caller keeps what it has. Work
 /// that was stopped is passed on.
-fn or_stopped<T>(r: std::result::Result<T, MidRefused>, what: &str) -> Result<Option<T>> {
+fn or_stopped<T>(r: ops::Result<T>, what: &str) -> Result<Option<T>> {
     match r {
         Ok(x) => Ok(Some(x)),
         Err(e) if stops(&e) => Err(ops_error(what, e)),
@@ -3562,7 +3564,7 @@ fn closing_walls(
             Some(ms::SharedEdge { walls: [*i, *j], ends: [array(q.edge_at(*e, t0)?.0), array(q.edge_at(*e, t1)?.0)] })
         })
         .collect();
-    Some(RoundEdges { walls, edges, rims: on_walls, curved, slack, polygons: Vec::new() })
+    Some(RoundEdges { walls, edges, rims: on_walls, curved, slack, near: *q.near().ok()?, polygons: Vec::new() })
 }
 
 /// A mid-sheet: the part of the plane halfway between a pair of faces that the pair shares, as a
@@ -4316,7 +4318,7 @@ fn exact_rounds(sheet: &mut Sheet, rounds: &RoundEdges, sides: Option<&[Option<u
         && matches!(ms::without_slits(&sheet.corners), Ok(None))
     {
         let outline = ms::SheetOutline { corners: &corners, sides, placed: true };
-        if let Some(exact) = or_stopped(ms::exact_outline(&frame, &rounds.walls, &rounds.edges, &outline), what)?.flatten() {
+        if let Some(exact) = or_stopped(ms::exact_outline(&frame, &rounds.walls, &rounds.edges, &outline, &rounds.near), what)?.flatten() {
             let mut starts = Vec::new();
             for s in &exact.segs {
                 let a = s.start();

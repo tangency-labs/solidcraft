@@ -42577,6 +42577,7 @@ fn eval_feature_kind(
                 previous_import,
                 history,
                 sources,
+                overflow_scope,
             )?;
         }
         *st = work;

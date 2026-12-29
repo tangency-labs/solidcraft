@@ -99,6 +99,7 @@ pub use profile::Loop2Geom;
 pub use profile::MAX_DERIVATIVE_ORDER;
 pub use profile::PreparedRegion2;
 pub use profile::Region2Geom;
+pub use profile::RegionClip;
 pub use profile::Seg2Geom;
 pub use profile::Similarity2;
 pub use profile::bezier;

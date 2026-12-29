@@ -140,6 +140,11 @@ pub fn project_arcs(source: &Plane, target: &Plane, arcs: &[Seg2], max_coord: f6
     scx_planar::project_arcs(&s, &t, &arcs, max_coord).map_err(refused)
 }
 
+/// `segs`, sketch segments in a plane, as the pieces [`classify_pieces`] takes.
+pub fn sketch_pieces(segs: &[Seg2]) -> Result<Vec<SketchPiece>, ProjectionRefused> {
+    segs.iter().map(|s| crate::prism::loose::seg(s).map(SketchPiece::Seg)).collect::<crate::Result<Vec<_>>>().map_err(refused)
+}
+
 /// Pieces read in `target` classified into sketch geometry, splines past `limit` points split.
 pub fn classify_pieces(target: &Plane, pieces: &[SketchPiece], limit: usize, max_coord: f64) -> Result<Vec<SketchImage>, ProjectionRefused> {
     let t = frame(target).ok_or_else(|| refused("the plane has no normal"))?;
