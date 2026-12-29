@@ -2124,7 +2124,7 @@ fn naming_a_thread_size_takes_the_keyboard_from_the_dialogs_own_window() {
     let prompt = |h: &mut Harness, name: Option<&str>| {
         let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Hole dialog") };
         let rows = opts.custom_rows.as_deref_mut().expect("the Custom series' rows");
-        rows.saved.prompt = name.map(|name| crate::tool_form::presets::NamePrompt { name: name.into(), renaming: false });
+        rows.saved.prompt = name.map(|name| crate::tool_form::presets::NamePrompt { name: name.into(), renaming: false, target: None });
     };
     prompt(&mut h, Some("Twelve"));
     assert_eq!(h.focus_asked(egui::ViewportId::ROOT, 3), [1, 0, 0], "the system's keyboard moves to the main window, once");
