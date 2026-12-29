@@ -3320,7 +3320,8 @@ pub(crate) fn paint_sketch(
     budget: &mut solidcraft_engine::render::SamplingBudget,
     place: Option<&crate::dialogs_insert_drawing::Place>,
 ) -> usize {
-    let stroke = egui::Stroke::new(2.5, if preview.failed { Tokens::get().error } else { Tokens::get().preview_sketch });
+    // A failed curve is a pick, highlighted under this: the wider line covers the highlight.
+    let stroke = if preview.failed { egui::Stroke::new(4.5, Tokens::get().error) } else { egui::Stroke::new(2.5, Tokens::get().preview_sketch) };
     let sketch = &preview.sketch;
     // An Insert SVG/DXF drawing's preview is imported at the sketch's origin and put down where
     // the window has it, so its curves and its points move together and stay what OK adds.
