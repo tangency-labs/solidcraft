@@ -5166,7 +5166,7 @@ struct FoldSetup {
 }
 
 /// What of `region` lies between the lines `x · n = from` and `x · n = to` (`n` a unit vector).
-fn band(region: &Region2, n: Vec2, from: f64, to: f64) -> Result<Vec<Region2>> {
+pub(crate) fn band(region: &Region2, n: Vec2, from: f64, to: f64) -> Result<Vec<Region2>> {
     let b = crate::sheet_surface_cuts::loop_box(&region.outer);
     let big = (b.size().len() + b.min.len() + b.max.len() + 1.0) * 4.0;
     let d = n.perp();
@@ -5213,7 +5213,7 @@ fn zone_start(position: &str, (l, n): (f64, Vec2), ba: f64, bend: &Bend, t: f64,
 
 /// Where the straight edges of a region's outline run along the line `x · n = level`, within
 /// `tol` of it: each one's stretch along `u`.
-fn edges_on(r: &Region2, (n, u): (Vec2, Vec2), level: f64, tol: f64) -> Vec<(f64, f64)> {
+pub(crate) fn edges_on(r: &Region2, (n, u): (Vec2, Vec2), level: f64, tol: f64) -> Vec<(f64, f64)> {
     r.outer
         .segs
         .iter()
@@ -5494,7 +5494,7 @@ fn bent_max(bent: &solidcraft_feature_sheet_metal::Bent, f: &dyn Fn(Vec3) -> f64
 
 /// The point where two lines, each a point and a direction, cross.
 /// What of `region` lies along `n` from the line `x . n = from` (n a unit vector).
-fn half(region: &Region2, n: Vec2, from: f64) -> Result<Vec<Region2>> {
+pub(crate) fn half(region: &Region2, n: Vec2, from: f64) -> Result<Vec<Region2>> {
     let b = crate::sheet_surface_cuts::loop_box(&region.outer);
     let big = (b.size().len() + b.min.len() + b.max.len() + 1.0) * 4.0;
     let (o, d) = (n * from, n.perp());
@@ -5504,7 +5504,7 @@ fn half(region: &Region2, n: Vec2, from: f64) -> Result<Vec<Region2>> {
     Ok(solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(region), std::slice::from_ref(&half), BoolOp::Intersect, tol)?)
 }
 
-fn area(r: &[Region2]) -> f64 {
+pub(crate) fn area(r: &[Region2]) -> f64 {
     r.iter().map(Region2::area).sum()
 }
 

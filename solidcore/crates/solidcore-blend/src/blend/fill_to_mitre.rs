@@ -13,8 +13,8 @@
 //! flats, on the side of the mitre's line where the other flat is the further one. [`plan`] finds
 //! such ends before the round is made and lays out that piece as two prisms to be intersected;
 //! the application makes the round and joins the piece on. As either flat may have been the cap,
-//! an end has a piece for each; the one the round left out is the one whose middle is open air
-//! once the round is made, and where a round ends on both flats already, neither is.
+//! an end has a piece for each; exact subtraction from the rounded body determines which
+//! pieces are missing. Where a round ends on both flats already, neither is missing.
 //!
 //! Two flats of one slope and size meet in the edge's end itself. Otherwise the edge ends on one
 //! flat, and a short edge of the other's wall leads backwards, away from the round, from there to
@@ -36,7 +36,8 @@ use crate::blend::wall_carried_down::{Prism, Stroke};
 use crate::eval::vec::VecExt;
 use crate::math::det;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
-use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
+use crate::surface::surface::SurfaceKind;
+use crate::topology::{edge, face, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
 use super::carried_face::plane_normal;
@@ -572,4 +573,105 @@ pub fn faces_of(k: &Kernel, piece: &Brep, fill: &FillToMitre) -> Result<[Vec<usi
         }
     }
     Ok([round, hidden])
+}
+
+/// One bounded opening with a straight rim in a plane.
+#[derive(Debug)]
+pub struct Opening {
+    /// Planes facing into the continued void.
+    pub(in crate::blend) walls: Vec<[Vec3; 2]>,
+}
+
+/// The convex planar openings whose continued void may remove a planned piece, each as
+/// planes `[origin, outward]`. These are the trim's own bounded openings, not separate cliffs.
+///
+/// # Errors
+/// The kernel's errors from reading the opening loops and their walls.
+pub fn openings(k: &Kernel, original: &Brep) -> Result<Vec<Opening>> {
+    super::fillet_executive::session::planar_openings(k, original)
+}
+
+/// Whether all of `missing` lies in one opening's continued void. Every bounding face, edge
+/// and vertex must be certified on the void's side of every wall of that same opening. A
+/// planar face is bounded by its boundary's hull; a curved face needs a certified surface
+/// hull over its entire trim domain. Where the opening cut `missing` off the rest, the two
+/// share the wall, so contact counts as inside, to the tolerance `missing`'s own vertices
+/// carry. Unknown bounds and nonfinite data refuse the certificate; no point is sampled.
+///
+/// # Errors
+/// The kernel's errors from topology, hulls and surface evaluation.
+pub fn in_opening(k: &Kernel, missing: &Brep, openings: &[Opening]) -> Result<bool> {
+    if missing.face_list().is_empty() || missing.edge_list().is_empty() {
+        return Ok(false);
+    }
+    let mut hull = Vec::new();
+    let mut contact = 0.0_f64;
+    for &e in missing.edge_list() {
+        k.check_cancelled(OP)?;
+        let Some(curve) = edge::curve(missing, e)? else {
+            return Ok(false);
+        };
+        let Some(points) = curve.piece_hull_points(&edge::interval(missing, e)?) else {
+            return Ok(false);
+        };
+        if points.is_empty() {
+            return Ok(false);
+        }
+        hull.extend(points);
+        let (Some(a), Some(b)) = edge::start_end_vertices(missing, e)? else {
+            return Ok(false);
+        };
+        for v in [a, b] {
+            hull.push((vertex::point(missing, v)?, 0.0));
+            contact = contact.max(vertex::tolerance(missing, v)?);
+        }
+    }
+    for &f in missing.face_list() {
+        k.check_cancelled(OP)?;
+        let Some(surface) = face::p2::surface(missing, f)? else {
+            return Ok(false);
+        };
+        if surface.net_is_fitted() {
+            return Ok(false);
+        }
+        if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            // Extrema of a linear functional over a bounded planar face lie on its boundary.
+            if crate::query::api_queries::face_get_boundary_loops(missing, f)?
+                .edges
+                .is_empty()
+            {
+                return Ok(false);
+            }
+        } else {
+            let domain = face::p2::uv_domain(missing, f)?;
+            let Some((points, error)) = surface.certified_hull(k, &domain)? else {
+                return Ok(false);
+            };
+            let mut any = false;
+            for p in points.into_iter().flatten() {
+                any = true;
+                hull.push((p, error));
+            }
+            if !any {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(openings.iter().any(|opening| {
+        opening.walls.len() >= 3
+            && opening.walls.iter().all(|&[at, normal]| {
+                hull.iter().all(|&(p, error)| {
+                    let scale = p.length() + at.length();
+                    let slack = error * (normal.x.abs() + normal.y.abs() + normal.z.abs())
+                        + 64.0 * f64::EPSILON * scale * normal.length();
+                    p.is_finite()
+                        && at.is_finite()
+                        && normal.is_finite()
+                        && error.is_finite()
+                        && error >= 0.0
+                        && slack.is_finite()
+                        && (p - at).dot(normal) > slack - contact * normal.length()
+                })
+            })
+    }))
 }
