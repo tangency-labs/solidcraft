@@ -2734,6 +2734,9 @@ impl<O: ClassObject> CurveClassification<O> {
             // Not upstream (#18065): a curved piece leaving the edge tangentially into the ball
             // of one of its vertices, past the band but within that vertex's tolerance
             if !straight {
+                // a classification that may not set tolerances (the seam checks) gets
+                // no raise: the interval is left for the face classification
+                let raises = first_raise.is_none() && self.ok_to_set_tolerance();
                 if let Some(gap) = tail_gap_within_vertex_ball(
                     k,
                     geometry,
@@ -2741,6 +2744,7 @@ impl<O: ClassObject> CurveClassification<O> {
                     curve,
                     &ivl.interval,
                     xsect_tol_3d,
+                    raises,
                 )? {
                     if gap < xsect_tol_3d {
                         // proved within the band after all (a finer cut than `curve_runs_along`'s)
@@ -2748,9 +2752,7 @@ impl<O: ClassObject> CurveClassification<O> {
                         k.work_counters.add_curved_edge_run();
                         return Ok(None);
                     }
-                    // a classification that may not set tolerances (the seam checks) gets
-                    // no raise: the interval is left for the face classification
-                    if first_raise.is_none() && self.ok_to_set_tolerance() {
+                    if raises {
                         first_raise = Some(EdgeToleranceRaise {
                             index,
                             edge,
@@ -3282,40 +3284,30 @@ fn piece_within_band(
     band: f64,
 ) -> Result<bool> {
     // written so that a NaN bound refuses
-    Ok(pieces_apart_bound(
-        k,
-        &Pieces::of(curve),
-        interval,
-        &Pieces::of(edge_curve),
-        edge_params,
-        band,
-    )?
-    .is_some_and(|d| d < band))
+    Ok(matches!(
+        pieces_apart_bound(
+            k,
+            &Pieces::of(curve),
+            interval,
+            &Pieces::of(edge_curve),
+            edge_params,
+            band,
+            band,
+            Some(band),
+        )?,
+        Apart::Within(d) if d < band
+    ))
 }
 
-/// A piece of a curve enclosed about its chord `[a, b]`: every point of the piece within
-/// `rho` of that segment and every point of the segment within `rho` of the piece, `a` and
-/// `b` within `ea` and `eb` of the piece's exact ends ([`piece_tube`]).
-#[derive(Clone, Copy)]
-struct Tube {
+/// The chord `[a, b]` a piece of a curve is enclosed about ([`piece_tube`]): `a` and `b` are
+/// within `ea` and `eb` of the piece's exact ends, and `hull` holds the points whose convex
+/// hull holds the piece, where the curve has certified control points ([`piece_chord`]).
+struct Chord {
     a: Point3,
     ea: f64,
     b: Point3,
     eb: f64,
-    rho: f64,
-}
-
-impl Tube {
-    /// The same tube with its ends swapped.
-    const fn reversed(self) -> Self {
-        Self {
-            a: self.b,
-            ea: self.eb,
-            b: self.a,
-            eb: self.ea,
-            rho: self.rho,
-        }
-    }
+    hull: Option<Vec<(Point3, f64)>>,
 }
 
 /// A curve whose pieces [`piece_tube`] encloses, one after another.
@@ -3339,8 +3331,42 @@ impl<'c> Pieces<'c> {
 /// refuses.
 const CRV_ON_SURF_TUBE_PIECES: usize = 256;
 
-/// Not upstream: the [`Tube`] of `curve` over `interval`, `None` when the piece is not
-/// enclosed. `tol` is the distance the caller compares the tube with.
+/// Not upstream: the [`Chord`] of `curve` over `interval`, what its [`piece_tube`] is worked
+/// out from; `None` for a curve of a kind with no enclosure or an empty `interval`.
+///
+/// # Errors
+///
+/// Those of the end evaluations.
+fn piece_chord(
+    k: &Kernel,
+    &Pieces { curve, hulls }: &Pieces<'_>,
+    interval: &Extent1d,
+) -> Result<Option<Chord>> {
+    if let Some(points) = hulls.and_then(|h| h.hull_points(interval)) {
+        let (Some(&(a, ea)), Some(&(b, eb))) = (points.first(), points.last()) else {
+            return Ok(None);
+        };
+        let hull = Some(points);
+        return Ok(Some(Chord { a, ea, b, eb, hull }));
+    }
+    let (t0, t1) = (interval.min(), interval.max());
+    let on_surface = matches!(curve.kind(), CurveKind::CrvOnSurf(_));
+    if !(on_surface && t0 < t1 && t0.is_finite() && t1.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(Chord {
+        a: curve.evaluate_point(k, t0)?,
+        ea: 0.0,
+        b: curve.evaluate_point(k, t1)?,
+        eb: 0.0,
+        hull: None,
+    }))
+}
+
+/// Not upstream: how far `curve` over `interval` strays from its chord ([`piece_chord`]): a
+/// `rho` such that every point of the piece is within `rho` of that segment and every point of
+/// the segment within `rho` of the piece; `None` when the piece is not enclosed. `tol` is the
+/// distance the caller compares it with.
 ///
 /// A curve with certified control points ([`Curve::piece_hull_points`]) lies in their convex
 /// hull, whose first and last points are its ends. Distance from a segment is convex, so every
@@ -3379,14 +3405,18 @@ const CRV_ON_SURF_TUBE_PIECES: usize = 256;
 /// Those of the end evaluations, of the surface's copy and of the enclosure.
 fn piece_tube(
     k: &Kernel,
-    &Pieces { curve, hulls }: &Pieces<'_>,
+    curve: &Curve,
     interval: &Extent1d,
+    &Chord {
+        a,
+        ea,
+        b,
+        eb,
+        ref hull,
+    }: &Chord,
     tol: f64,
-) -> Result<Option<Tube>> {
-    if let Some(points) = hulls.and_then(|h| h.hull_points(interval)) {
-        let (Some(&(a, ea)), Some(&(b, eb))) = (points.first(), points.last()) else {
-            return Ok(None);
-        };
+) -> Result<Option<f64>> {
+    if let Some(points) = hull {
         let e_ends = ea.max(eb);
         // NaN propagates (a NaN distance proves nothing)
         let rho = points.iter().fold(0.0_f64, |m, &(q, eq)| {
@@ -3397,16 +3427,12 @@ fn piece_tube(
                 m
             }
         });
-        return Ok(Some(Tube { a, ea, b, eb, rho }));
+        return Ok(Some(rho));
     }
     let CurveKind::CrvOnSurf(cos) = curve.kind() else {
         return Ok(None);
     };
     let (t0, t1) = (interval.min(), interval.max());
-    if !(t0 < t1 && t0.is_finite() && t1.is_finite()) {
-        return Ok(None);
-    }
-    let (a, b) = (curve.evaluate_point(k, t0)?, curve.evaluate_point(k, t1)?);
     let Some(chord) = chord_line(a, b, t0, t1, 3) else {
         return Ok(None);
     };
@@ -3438,7 +3464,7 @@ fn piece_tube(
     let _ = surface.set_owner(None);
     // (below a thousandth of the tolerance a tighter bound changes nothing)
     let floor = 1.0e-3 * tol;
-    let rho = crate::query::curve_surface_gap::trim_image_gap_bound_within(
+    crate::query::curve_surface_gap::trim_image_gap_bound_within(
         k,
         &surface,
         &chord,
@@ -3447,14 +3473,7 @@ fn piece_tube(
         floor,
         [floor, tol],
         Some(CRV_ON_SURF_TUBE_PIECES),
-    )?;
-    Ok(rho.map(|rho| Tube {
-        a,
-        ea: 0.0,
-        b,
-        eb: 0.0,
-        rho,
-    }))
+    )
 }
 
 /// The line of degree 1 from `a` at `t0` to `b` at `t1` (`t0 < t1`), as a B-spline of
@@ -3481,12 +3500,19 @@ fn chord_line(a: Point3, b: Point3, t0: f64, t1: f64, dim: u64) -> Option<Curve>
 /// |b - b'|)` of the point at `s` of the other (the distance is convex in `s`), each end gap
 /// widened by twice the ends' errors and for its rounding ([`segment_distance_bound`]). So
 /// every point of either piece is within `rho_c + max gap + rho_e` of the other, widened by
-/// `gamma(3)` for the sum. `None` when either piece has no [`Tube`]; NaN propagates. `tol` is
-/// the distance the caller compares the bound with ([`piece_tube`]).
+/// `gamma(3)` for the sum. [`Apart::Unenclosed`] when either piece has no `rho`; NaN
+/// propagates. `tol` is the distance the caller compares the bound with ([`piece_tube`]).
+///
+/// The ends are looked at first, since a `rho` of a curve on a surface can take thousands of
+/// times as long: [`Apart::EndsPast`] when the two pieces' starts, or their ends, are certainly
+/// farther than `past` from each other ([`points_past`]). With `below`, for a caller that only
+/// asks whether the bound is below it, no `rho` is worked out once the rest of the sum has
+/// reached `below` ([`Apart::NotBelow`]): each part is at least 0 and a rounded sum of such
+/// parts is at least each of them, so the bound would have reached it too.
 ///
 /// # Errors
 ///
-/// Those of [`piece_tube`].
+/// Those of [`piece_chord`] and [`piece_tube`].
 fn pieces_apart_bound(
     k: &Kernel,
     curve: &Pieces<'_>,
@@ -3494,30 +3520,83 @@ fn pieces_apart_bound(
     other: &Pieces<'_>,
     other_params: [f64; 2],
     tol: f64,
-) -> Result<Option<f64>> {
+    past: f64,
+    below: Option<f64>,
+) -> Result<Apart> {
     let [s0, s1] = other_params;
-    let Some(c) = piece_tube(k, curve, interval, tol)? else {
-        return Ok(None);
+    let other_interval = Extent1d::from_min_max(s0.min(s1), s0.max(s1));
+    let Some(c) = piece_chord(k, curve, interval)? else {
+        return Ok(Apart::Unenclosed);
     };
-    let Some(e) = piece_tube(
-        k,
-        other,
-        &Extent1d::from_min_max(s0.min(s1), s0.max(s1)),
-        tol,
-    )?
-    else {
-        return Ok(None);
+    let Some(e) = piece_chord(k, other, &other_interval)? else {
+        return Ok(Apart::Unenclosed);
     };
     // the other piece's end at the curve's start first
-    let e = if s0 <= s1 { e } else { e.reversed() };
-    let gap_a = segment_distance_bound(c.a, e.a, e.a) + 2.0 * (c.ea + e.ea);
-    let gap_b = segment_distance_bound(c.b, e.b, e.b) + 2.0 * (c.eb + e.eb);
+    let (e_a, e_b) = if s0 <= s1 {
+        ((e.a, e.ea), (e.b, e.eb))
+    } else {
+        ((e.b, e.eb), (e.a, e.ea))
+    };
+    if points_past((c.a, c.ea), e_a, past) || points_past((c.b, c.eb), e_b, past) {
+        return Ok(Apart::EndsPast);
+    }
+    let gap_a = segment_distance_bound(c.a, e_a.0, e_a.0) + 2.0 * (c.ea + e_a.1);
+    let gap_b = segment_distance_bound(c.b, e_b.0, e_b.0) + 2.0 * (c.eb + e_b.1);
     let ends = if gap_a.is_nan() || gap_a > gap_b {
         gap_a
     } else {
         gap_b
     };
-    Ok(Some((c.rho + ends + e.rho) * (1.0 + gamma(3))))
+    // (a NaN has not reached it)
+    let reached = |part: f64| below.is_some_and(|below| part >= below);
+    if reached(ends) {
+        return Ok(Apart::NotBelow);
+    }
+    let rho_c = || piece_tube(k, curve.curve, interval, &c, tol);
+    let rho_e = || piece_tube(k, other.curve, &other_interval, &e, tol);
+    // the one read off control points first
+    let (rho_c, rho_e) = if c.hull.is_none() && e.hull.is_some() {
+        let Some(rho_e) = rho_e()? else {
+            return Ok(Apart::Unenclosed);
+        };
+        if reached(ends + rho_e) {
+            return Ok(Apart::NotBelow);
+        }
+        (rho_c()?, Some(rho_e))
+    } else {
+        let Some(rho_c) = rho_c()? else {
+            return Ok(Apart::Unenclosed);
+        };
+        if reached(rho_c + ends) {
+            return Ok(Apart::NotBelow);
+        }
+        (Some(rho_c), rho_e()?)
+    };
+    let (Some(rho_c), Some(rho_e)) = (rho_c, rho_e) else {
+        return Ok(Apart::Unenclosed);
+    };
+    Ok(Apart::Within((rho_c + ends + rho_e) * (1.0 + gamma(3))))
+}
+
+/// What [`pieces_apart_bound`] finds of two pieces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Apart {
+    /// Each point of either is within this of the other (NaN proves nothing).
+    Within(f64),
+    /// The bound is not below the distance asked about.
+    NotBelow,
+    /// Two paired ends of the pieces are certainly farther apart than `past`.
+    EndsPast,
+    /// A piece has no enclosure.
+    Unenclosed,
+}
+
+/// Whether a point within `ep` of `p` in each coordinate and one within `eq` of `q` are
+/// certainly farther than `past` from each other: the computed distance of `p` and `q` is
+/// within `gamma(4)` of itself of the exact one, and each point within twice its coordinate
+/// error of its double. `false` for a NaN.
+fn points_past((p, ep): (Point3, f64), (q, eq): (Point3, f64), past: f64) -> bool {
+    p.distance(q) * (1.0 - gamma(8)) - 2.0 * (ep + eq) * (1.0 + gamma(4)) > past * (1.0 + gamma(4))
 }
 
 /// Pieces [`curve_runs_along`] bounds before it refuses.
@@ -3533,8 +3612,10 @@ const RUN_ALONG_PIECES: usize = 1024;
 /// whose bound is not below `tol` is halved: the curve at its middle parameter, `other` at the
 /// drop of the curve's middle point onto its piece. The drop only chooses where `other` is
 /// cut; any cut gives pieces that cover both curves, so the bound holds whatever it returns.
-/// Every pair proved, the curves are within `tol`. A pair that cannot be cut any further, a
-/// failed drop, a curve of a kind with no enclosure ([`piece_tube`]), or more than [`RUN_ALONG_PIECES`]
+/// Every pair proved, the curves are within `tol`. A cut at two points farther than `tol` from
+/// each other proves nothing either, at once: one of the pairs cut from there on has those two
+/// points as its ends, and its bound is at least their distance. A pair that cannot be cut any
+/// further, a failed drop, a curve of a kind with no enclosure ([`piece_tube`]), or more than [`RUN_ALONG_PIECES`]
 /// pairs bounded proves nothing: `false`.
 ///
 /// A pair the enclosures do not prove is also accepted when both are circle arcs in one plane
@@ -3618,13 +3699,18 @@ fn runs_along(
         let piece = Extent1d::from_min_max(t0, t1);
         // written so that a NaN bound refuses; two coplanar circles' arcs are proved in closed
         // form when their chords' enclosures are not tight enough
-        if pieces_apart_bound(k, &mine, &piece, &theirs, [s0, s1], tol)?.is_some_and(|d| d < tol)
+        let apart = pieces_apart_bound(k, &mine, &piece, &theirs, [s0, s1], tol, tol, Some(tol))?;
+        if matches!(apart, Apart::Within(d) if d < tol)
             || circle_pair
                 .get_or_insert_with(|| circles(curve, other, tol))
                 .as_mut()
                 .is_some_and(|pair| pair.arcs_within(curve, &piece, other, [s0, s1], tol))
         {
             continue;
+        }
+        // (two circles' arcs are proved a hair past `tol`, whatever their ends' distance)
+        if apart == Apart::EndsPast && matches!(circle_pair, Some(None)) {
+            return Ok(false);
         }
         bounded += 1;
         let tm = 0.5 * (t0 + t1);
@@ -4472,6 +4558,36 @@ fn run_along_gap_bound(
     other_interval: &Extent1d,
     tol: f64,
 ) -> Result<Option<f64>> {
+    run_along_gap_bound_up_to(
+        k,
+        curve,
+        interval,
+        other,
+        other_interval,
+        tol,
+        f64::INFINITY,
+    )
+}
+
+/// [`run_along_gap_bound`] for a caller that reads no bound past `past` (at least `tol`): the
+/// same bound where it is at most `past`, and an infinite one as soon as a cut falls at two
+/// points farther than that from each other. The pair that has those two points as its ends
+/// is only ever halved into others one of which has them too, so the widest bound is at least
+/// their distance however far the halving goes: without this, a curve that leaves the band and
+/// comes back was halved all the way down to the cut's two points.
+///
+/// # Errors
+///
+/// Those of [`run_along_gap_bound`].
+fn run_along_gap_bound_up_to(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    other: &Curve,
+    other_interval: &Extent1d,
+    tol: f64,
+    past: f64,
+) -> Result<Option<f64>> {
     let (t0, t1) = (interval.min(), interval.max());
     let (u0, u1) = (other_interval.min(), other_interval.max());
     let start = curve.evaluate_point(k, t0)?;
@@ -4479,21 +4595,24 @@ fn run_along_gap_bound(
         start.distance(other.evaluate_point(k, u1)?) < start.distance(other.evaluate_point(k, u0)?);
     let (s0, s1) = if reversed { (u1, u0) } else { (u0, u1) };
     let (mine, theirs) = (Pieces::of(curve), Pieces::of(other));
-    let bound = |t0: f64, t1: f64, s0: f64, s1: f64| -> Result<Option<f64>> {
-        let b = pieces_apart_bound(
+    let apart = |t0: f64, t1: f64, s0: f64, s1: f64| {
+        pieces_apart_bound(
             k,
             &mine,
             &Extent1d::from_min_max(t0, t1),
             &theirs,
             [s0, s1],
             tol,
-        )?;
-        Ok(b.filter(|b| !b.is_nan()))
+            past,
+            None,
+        )
     };
-    let Some(first) = bound(t0, t1, s0, s1)? else {
-        return Ok(None);
-    };
-    let mut pairs = vec![(first, t0, t1, s0, s1)];
+    let mut pairs = Vec::new();
+    match apart(t0, t1, s0, s1)? {
+        Apart::Within(b) if !b.is_nan() => pairs.push((b, t0, t1, s0, s1)),
+        Apart::EndsPast => return Ok(Some(f64::INFINITY)),
+        _ => return Ok(None),
+    }
     for _ in 0..RUN_ALONG_PIECES {
         let Some((i, &(widest, t0, t1, s0, s1))) = pairs
             .iter()
@@ -4521,12 +4640,14 @@ fn run_along_gap_bound(
         if !(dropped.success && lo < sm && sm < hi) {
             break;
         }
-        let (Some(a), Some(b)) = (bound(t0, tm, s0, sm)?, bound(tm, t1, sm, s1)?) else {
-            return Ok(None);
-        };
         pairs.swap_remove(i);
-        pairs.push((a, t0, tm, s0, sm));
-        pairs.push((b, tm, t1, sm, s1));
+        for (t0, t1, s0, s1) in [(t0, tm, s0, sm), (tm, t1, sm, s1)] {
+            match apart(t0, t1, s0, s1)? {
+                Apart::Within(b) if !b.is_nan() => pairs.push((b, t0, t1, s0, s1)),
+                Apart::EndsPast => return Ok(Some(f64::INFINITY)),
+                _ => return Ok(None),
+            }
+        }
     }
     Ok(pairs.iter().map(|p| p.0).max_by(f64::total_cmp))
 }
@@ -4925,6 +5046,9 @@ fn closed_edge<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Res
 /// [`runs_through_seam`]), the piece's ends are farther than `tol` apart and drop onto the edge
 /// at two parameters.
 ///
+/// `raises` tells that the caller may raise the edge to the bound. One that may not only asks
+/// whether the bound is below `tol`, so a piece shown past `tol` is not bounded further.
+///
 /// # Errors
 ///
 /// An unresolved handle; those of the evaluations and of the drops.
@@ -4935,6 +5059,7 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
     curve: &Curve,
     interval: &Extent1d,
     tol: f64,
+    raises: bool,
 ) -> Result<Option<f64>> {
     if closed_edge(geometry, edge)? {
         return Ok(None);
@@ -4976,13 +5101,14 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
     if ball.partial_cmp(&tol) != Some(core::cmp::Ordering::Greater) {
         return Ok(None);
     }
-    let gap = run_along_gap_bound(
+    let gap = run_along_gap_bound_up_to(
         k,
         curve,
         interval,
         edge_crv,
         &Extent1d::from_min_max(s0.min(s1), s0.max(s1)),
         tol,
+        if raises { ball } else { tol },
     )?;
     Ok(gap.filter(|&g| g <= ball))
 }
@@ -6636,6 +6762,95 @@ mod tests {
             cc.at(0).expect("interval").mid.point_class(),
             PointClassType::Unknown
         );
+    }
+
+    /// A curve on the bilinear patch `(u, v, u v)` that starts and ends on the patch's side
+    /// along x, a line, and that side. In between it bows off the side: its `v` over `u` in
+    /// `[0, 1]` is a quintic Bézier that rises to `bow` at the middle, where the curve is
+    /// `sqrt(1.25) bow` from the side.
+    fn bow_off_a_line(k: &Kernel, bow: f64) -> (Curve, Curve) {
+        use crate::curve::crv_on_surf::CrvOnSurf;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let patch = BSplineSurface::create_bilinear_surface(
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(1.0, 1.0, 1.0),
+        )
+        .expect("patch");
+        let h = 1.6 * bow;
+        let pw = [0.0, 0.0, h, h, 0.0, 0.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| CPoint::new(i as f64 / 5.0, v, 0.0, NOW))
+            .collect();
+        let knots = [[0.0; 6], [1.0; 6]].concat();
+        let uv = BSplineCurve::from_nurb(NurbCurve::new(pw, 5, knots).expect("curve"), 2, false);
+        let bowed = CrvOnSurf::new(k, uv.into(), patch.into(), None, 3).expect("curve");
+        let side = Line::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0), 3);
+        (Curve::from(bowed), Curve::from(side))
+    }
+
+    /// A curve on a surface that leaves the band of a line between two ends on it is told to
+    /// leave it at the first cut, at two points farther apart than the band. It was halved down
+    /// to those two points, each half enclosed anew: a cylinder cut 1e-5 inside a 10 mm ball
+    /// spent 25 s there.
+    #[test]
+    fn a_curve_shown_past_the_band_at_a_cut_is_not_halved_further() {
+        let tol = 2.0e-5;
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        let full = {
+            let k = Kernel::default();
+            let (curve, side) = bow_off_a_line(&k, 3.0e-5);
+            let gap = run_along_gap_bound(&k, &curve, &whole, &side, &whole, tol).expect("bound");
+            assert!(gap.is_none_or(|g| g > 3.0e-5), "not shown closer: {gap:?}");
+            k.work_counters.trim_bisection_pieces()
+        };
+        let k = Kernel::default();
+        let (curve, side) = bow_off_a_line(&k, 3.0e-5);
+        let gap =
+            run_along_gap_bound_up_to(&k, &curve, &whole, &side, &whole, tol, tol).expect("bound");
+        assert_eq!(gap, Some(f64::INFINITY));
+        assert!(!curve_runs_along(&k, &curve, &whole, &side, &whole, tol).expect("run"));
+        let pieces = k.work_counters.trim_bisection_pieces();
+        assert!(20 * pieces < full, "{pieces} pieces, {full} before");
+    }
+
+    /// A bound within `past` is the same as without it, bit for bit, and a curve within the band
+    /// still runs along the line.
+    #[test]
+    fn a_bound_within_the_distance_read_is_the_same() {
+        let tol = 2.0e-5;
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        for (bow, runs) in [
+            (1.0e-6, true),
+            (1.0e-5, true),
+            (1.5e-5, true),
+            (3.0e-5, false),
+        ] {
+            let bound = |past: f64| {
+                let k = Kernel::default();
+                let (curve, side) = bow_off_a_line(&k, bow);
+                run_along_gap_bound_up_to(&k, &curve, &whole, &side, &whole, tol, past)
+                    .expect("bound")
+            };
+            let (read, whole_bound) = (bound(1.0e-4), bound(f64::INFINITY));
+            assert_eq!(read, whole_bound, "bow {bow:e}");
+            if runs {
+                let within = |g: f64| 0.99 * bow <= g && g <= tol;
+                assert!(read.is_some_and(within), "bow {bow:e}: {read:?}");
+            }
+            let k = Kernel::default();
+            let (curve, side) = bow_off_a_line(&k, bow);
+            assert_eq!(
+                curve_runs_along(&k, &curve, &whole, &side, &whole, tol).expect("run"),
+                runs,
+                "bow {bow:e}"
+            );
+        }
     }
 
     /// The circles of #18065's half-torus seam test: a boss's top circle (its radius as the
