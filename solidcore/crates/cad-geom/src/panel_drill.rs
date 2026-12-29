@@ -479,6 +479,32 @@ mod tests {
         );
     }
 
+    /// The round end of radius 5 about (15, 1) as one weighted cubic, weights 1, 1/3, 1/3, 1: over
+    /// the drill's width, y = -2 to 2, it runs from 15 + 4 = 19 to 20, within the chords' 0.01.
+    #[test]
+    fn a_weighted_round_rim_is_read_as_the_arc_it_is() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        let poles = [
+            ([15.0, -4.0], 1.0),
+            ([25.0, -4.0], 1.0 / 3.0),
+            ([25.0, 6.0], 1.0 / 3.0),
+            ([15.0, 6.0], 1.0),
+        ];
+        for ((p, w), (at, weight)) in p.iter_mut().zip(&mut w).zip(poles) {
+            (*p, *w) = (at.into(), weight);
+        }
+        let rim = Seg2::Rational { n: 3, p, w };
+        let band = stretches_in_band(&[rim], Vec2::ZERO, Vec2::X, 2.0 - SIDE_SLACK, 0.01);
+        let from = band.iter().map(|s| s.from).fold(f64::MAX, f64::min);
+        let to = band.iter().map(|s| s.to).fold(f64::MIN, f64::max);
+        assert!(band.iter().any(|s| s.across), "{band:?}");
+        assert!(
+            (from - 19.0).abs() < 0.03 && (to - 20.0).abs() < 0.02,
+            "{from} {to}"
+        );
+    }
+
     /// A parabola x = 20 + y^2 / 4 over y = -4 to 4, a conic of weight 1 with its apex control at
     /// (16, 0): within the band it runs from 20 to 21.
     #[test]
