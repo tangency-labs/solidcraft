@@ -933,7 +933,12 @@ pub(super) fn bring(s: &mut Session, part: &Session, comp: u64, copied: &super::
     for weld in &part.doc.welds {
         let of_it = part.doc.weld_bodies.iter().filter(|b| b.weld == weld.id);
         let beads: Vec<(u64, BTreeSet<String>)> = of_it
-            .filter_map(|b| Some((*copied.config_maps.features.get(&b.feature)?, b.touched.iter().filter_map(|t| copied.config_maps.bodies.get(t).cloned()).collect())))
+            .filter_map(|b| {
+                Some((
+                    *copied.config_maps.features.get(&b.feature)?,
+                    b.touched.iter().filter_map(|t| copied.config_maps.bodies.get(t).cloned()).collect(),
+                ))
+            })
             .collect();
         if s.doc.weld_bodies.iter().any(|b| beads.iter().any(|(feature, _)| *feature == b.feature)) {
             continue;

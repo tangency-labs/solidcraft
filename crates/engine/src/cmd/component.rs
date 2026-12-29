@@ -1426,7 +1426,14 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     // The welds inside it come along (#24180 W59).
     let bodies = super::weld_along::copied_bodies(s, &[(from, to)], None);
     let along = super::weld_along::carry(s, &bodies);
-    reply(CopyResult { occurrence: id, component: comp, welds: along.welds, weld_notes: along.notes, independent: Vec::new(), param_warnings: Vec::new() })
+    reply(CopyResult {
+        occurrence: id,
+        component: comp,
+        welds: along.welds,
+        weld_notes: along.notes,
+        independent: Vec::new(),
+        param_warnings: Vec::new(),
+    })
 }
 
 fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {

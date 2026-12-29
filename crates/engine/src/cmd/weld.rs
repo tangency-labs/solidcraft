@@ -6,13 +6,11 @@ use crate::params::{bad, req_expr};
 use crate::schema::weld::{TestedWeld, WeldReviewParams, WeldReviewed, WeldTestEntry, WeldTestsParams, WeldTestsReply};
 use crate::schema::weld::{
     WeldBodyMade, WeldCopied, WeldCopyParams, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard,
-    WeldDesignStandardParams, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams, WeldLikeParams, WeldNotConverted, WeldSequence,
-    WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind,
-    WeldStatusNote, WeldStatusParams,
-    WeldStatuses, WeldStepParams, WeldStepped, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams,
-    WeldSymbolDeleted, WeldSymbolLookParams, WeldSymbolLooked,
-    WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility,
-    WeldSymbolVisibilityParams, WeldToBodiesParams, WeldsToBodies,
+    WeldDesignStandardParams, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams, WeldLikeParams, WeldNotConverted,
+    WeldSequence, WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote,
+    WeldStatusParams, WeldStatuses, WeldStepParams, WeldStepped, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted,
+    WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams,
+    WeldToBodiesParams, WeldsToBodies,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -1092,8 +1090,7 @@ fn built_to_place(
         return Err(bad(cmd, s.weld_text(&why)));
     } else {
         // the builder's words in the design's unit (item 18)
-        let (beads, mut told, notices) =
-            crate::weld_beads::build_saving_start(settings, &state).map_err(|why| bad(cmd, s.weld_text(&why)))?;
+        let (beads, mut told, notices) = crate::weld_beads::build_saving_start(settings, &state).map_err(|why| bad(cmd, s.weld_text(&why)))?;
         s.spot_notes_by_metal(&mut told, &notices, &state);
         let told = solidcraft_feature_weld::weld_grade::words_that_count(told, &notices, s.doc.weld_execution_class);
         notes = told.iter().map(|n| s.weld_text(n)).collect();
