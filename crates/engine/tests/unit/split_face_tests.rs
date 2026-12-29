@@ -1232,6 +1232,9 @@ fn a_loop_too_far_round_a_wall_is_refused() {
         let r = s.execute("solid.split_face", &json!({"faces": [at], "body": "B", "sketch": "W"}));
         let said = r.as_ref().err().map(ToString::to_string).unwrap_or_default();
         assert!(said.contains("too far round the faces") && said.contains("First split the faces along"), "{middle}: {r:?}");
+        // Only a saved split has the mark that lets it through: a command can't ask for it.
+        let asked = s.execute("solid.split_face", &json!({"faces": [at], "body": "B", "sketch": "W", "cuts_off_curve": true}));
+        assert!(asked.is_err(), "{middle}: {asked:?}");
         assert_eq!(s.doc.features.len(), n);
         assert_eq!(wall_pieces(&mut s).len(), 1, "nothing was split");
     }
@@ -1420,7 +1423,8 @@ fn an_old_split_by_planar_curves_does_not_take_a_wide_loop() {
         let mut s = round_wall();
         if planar {
             run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "First"}));
-            run(&mut s, "sketch.line", json!({"points": [[-30, 50], [30, 50]]}));
+            // The y axis of a sketch on XZ points down: z = 50.
+            run(&mut s, "sketch.line", json!({"points": [[-30, -50], [30, -50]]}));
             run(&mut s, "sketch.finish", json!({}));
         } else {
             loop_on_the_wall(&mut s, "First", 180.0, 40.0, 72);

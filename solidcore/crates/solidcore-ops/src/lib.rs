@@ -342,6 +342,7 @@ pub use measure::MaterialSides;
 pub use measure::MembersClosest;
 pub use measure::Normal;
 pub use measure::PointClass;
+pub use measure::PointFeet;
 pub use measure::PointLocation;
 pub use measure::PointNormalFace;
 pub use measure::PointSetSummary;

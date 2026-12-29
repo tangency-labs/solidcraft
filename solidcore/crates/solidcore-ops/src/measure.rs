@@ -1308,6 +1308,9 @@ pub fn line_meets_box(
     q::line_meets_box(min, max, origin, dir, share).map_err(status)
 }
 
+/// The faces a point is on ([`Body::points_on_faces`]), each with its point nearest that one.
+pub type PointFeet = Vec<(usize, [f64; 3])>;
+
 impl Body {
     /// Mass properties at `relative_accuracy` (the kernel's rule: finite and positive, clamped
     /// to [1e-8, 1e-1]): the sum over the body's material regions, so several lumps, or lumps
@@ -3357,7 +3360,7 @@ impl Body {
         faces: &[usize],
         points: &[[f64; 3]],
         tolerance: f64,
-    ) -> Result<Vec<Vec<(usize, [f64; 3])>>> {
+    ) -> Result<Vec<PointFeet>> {
         let faces = faces
             .iter()
             .map(|&face| Ok((face, order::face(order, face)?)))

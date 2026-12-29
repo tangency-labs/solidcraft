@@ -8607,6 +8607,11 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(Dir(d))
             }
         };
+        // A split saved before a cut that leaves its closed 3D curve was refused keeps its cut through
+        // an edit, by the sketch it has, until the edit gives it a direction. No parameter asks for it.
+        let edited = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind);
+        let cuts_off_curve =
+            direction.is_none() && matches!(edited, Some(FeatureKind::SplitFace { sketch: Some(was), cuts_off_curve: true, .. }) if was.0 == sketch);
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
             body,
@@ -8620,7 +8625,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             drawn_polylines: false,
             whole_curves: true,
             swept_through: false,
-            cuts_off_curve: false,
+            cuts_off_curve,
         }
     } else {
         let plane = plane_param(s, p.get("plane"), cmd)?;
