@@ -1248,6 +1248,35 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
 mod clone_tests {
     use super::*;
 
+    /// A copied wrap reads the copies: of the sketch, of its face's body, and of what it is placed by.
+    #[test]
+    fn a_wrap_and_what_it_is_placed_by_are_remapped() {
+        use solidcraft_sketch::{LinkSource, WrapPlace, WrapSense, WrapSide};
+        let wrap = |sketch: u64, body: &str, anchor: LinkSource| LinkSource::WrappedOnFace {
+            sketch,
+            curves: Vec::new(),
+            body: body.into(),
+            at: Default::default(),
+            place: Box::new(WrapPlace {
+                anchor: Some(Box::new(anchor)),
+                from: Default::default(),
+                angle: 0.0,
+                flip: false,
+                sense: WrapSense { up: cad_values::Vec3::Z, side: WrapSide::Front },
+            }),
+            made: Vec::new(),
+        };
+        let ids = BTreeMap::from([(7, 17), (8, 18)]);
+        let bodies = BTreeMap::from([("Bar".into(), "Bar 2".into()), ("Lid".into(), "Lid 2".into())]);
+        let corner = |body: &str| LinkSource::Vertex { body: body.into(), at: Default::default() };
+        let point = |sketch| LinkSource::SketchPoint { sketch, point: "p1".into() };
+        for (was, now) in [(corner("Lid"), corner("Lid 2")), (point(8), point(18))] {
+            let mut link = wrap(7, "Bar", was);
+            remap_link(&mut link, &ids, &bodies, 0);
+            assert_eq!(link, wrap(17, "Bar 2", now));
+        }
+    }
+
     #[test]
     fn remapping_in_place_keeps_mirror_datum_and_distinguishes_body_and_feature_sources() {
         use crate::construct::{DatumItem, DatumRef};

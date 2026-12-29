@@ -256,8 +256,7 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Wrap
 pub(crate) fn selected(app: &SolveApp) -> Option<String> {
     let [Sel::SketchCurve { id, sketch: None }] = app.session.selection.as_slice() else { return None };
     let sid = app.session.active_sketch?;
-    let state = crate::open_meshing::session_world(&app.session);
-    let sk = &state.sketch(sid)?.sketch;
+    let sk = app.session.doc.sketch(sid).ok()?;
     let link = sk.wires.get(sk.wire_index(id)?)?.link.clone()?;
     matches!(sk.link(&link)?.source, LinkSource::WrappedOnFace { .. }).then_some(link)
 }
@@ -266,8 +265,8 @@ pub(crate) fn selected(app: &SolveApp) -> Option<String> {
 /// changes that link. False when there is no such wrap.
 pub fn edit(app: &mut SolveApp, link: &str) -> bool {
     let Some(sid) = app.session.active_sketch else { return false };
-    let state = crate::open_meshing::session_world(&app.session);
-    let Some(source) = state.sketch(sid).and_then(|s| s.sketch.link(link)).map(|l| l.source.clone()) else { return false };
+    // The sketch as stored: one that fails because a pick is gone is still edited here.
+    let Some(source) = app.session.doc.sketch(sid).ok().and_then(|sk| sk.link(link)).map(|l| l.source.clone()) else { return false };
     let Some((o, ins)) = for_link(app, link, &source) else { return false };
     app.tool = None;
     app.dialog = Some(Dialog::new(Kind::Surface(Surf::Wrap(o)), ins));

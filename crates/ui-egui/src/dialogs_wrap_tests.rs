@@ -18,7 +18,8 @@ fn run(h: &mut Harness, command: &str, p: Value) -> Value {
 }
 
 /// A cylinder `Bar` of radius 10 from z = 0 to 40, the finished XY sketch `Flat` holding a rectangle
-/// `wide` across and a line above it, and the sketch `Marks` being edited.
+/// `wide` across and a line above it, and the sketch `Marks` being edited. Wrapped with no place picked,
+/// `Flat` lies on the bar's -Y side from z = 0 to 8.
 fn bar(wide: f64) -> Harness {
     let mut h = Harness::new();
     run(&mut h, "solid.cylinder", json!({"radius": 10, "height": 40, "body_name": "Bar"}));
@@ -45,6 +46,11 @@ fn pick(h: &mut Harness, label: &str, items: Vec<Sel>) {
 
 fn on_bar(h: &Harness, p: Vec3) -> Sel {
     crate::dialogs::face_sel_on(&h.app.session, Some("Bar"), p).unwrap()
+}
+
+/// The bar's rim at the top, as an edge pick.
+fn rim(h: &Harness) -> Sel {
+    crate::dialogs::edge_sel_on(&h.app.session, Some("Bar"), Vec3::new(0.0, 10.0, 40.0)).unwrap()
 }
 
 fn sketch_id(h: &Harness, name: &str) -> u64 {
@@ -110,12 +116,19 @@ fn the_window_sends_what_is_picked_and_ok_makes_the_wrap() {
     let plain = json!({"source": sketch_id(&h, "Flat"), "face": [at.x, at.y, at.z], "body": "Bar"});
     assert_eq!(sent(&h).unwrap(), plain);
 
-    let there = on_bar(&h, Vec3::new(0.0, 10.0, 5.0));
-    let Sel::Face { point: to, .. } = there.clone() else { panic!("a face") };
+    let mut want = plain.clone();
+    let to = Vec3::new(1.0, 2.0, 3.0);
+    pick(&mut h, ANCHOR, vec![Sel::Vertex { body: "Bar".into(), point: to }]);
+    want["anchor"] = json!({"vertex": [1.0, 2.0, 3.0], "body": "Bar"});
+    assert_eq!(sent(&h).unwrap(), want);
+    pick(&mut h, ANCHOR, vec![Sel::ExternalSketchPoint { sketch: 7, id: "p1".into() }]);
+    want["anchor"] = json!({"sketch": 7, "point": "p1"});
+    assert_eq!(sent(&h).unwrap(), want);
+    let there = rim(&h);
+    let Sel::Edge { point: to, .. } = there.clone() else { panic!("an edge") };
     pick(&mut h, ANCHOR, vec![there]);
     opts(&mut h).flip = true;
-    let mut want = plain.clone();
-    want["anchor"] = json!([to.x, to.y, to.z]);
+    want["anchor"] = json!({"edge": [to.x, to.y, to.z], "body": "Bar"});
     want["flip"] = json!(true);
     assert_eq!(sent(&h).unwrap(), want);
 
@@ -203,26 +216,26 @@ fn the_overlap_note_shows_in_the_window() {
 /// a whole turn, and the status line after OK. Moved back onto the face, it says nothing.
 #[test]
 fn the_window_says_that_the_curves_run_past_the_face() {
-    // The bar is 40 high; the sketch reaches 8 above its origin.
+    // The bar is 40 high; the sketch reaches 8 above its origin, which the rim puts at the top.
     let mut h = filled(12.0);
     let past = tr!("ui.wrap_past_face");
     assert!(!h.app.preview.wrap_past_face && h.widget(&past).is_none());
-    let at = |h: &mut Harness, z: f64| {
-        let face = on_bar(h, Vec3::new(10.0, 0.0, z));
-        pick(h, FACE, vec![face]);
+    let on_top = |h: &mut Harness, on: bool| {
+        let place = on.then(|| rim(h)).into_iter().collect();
+        pick(h, ANCHOR, place);
         h.settle();
     };
-    at(&mut h, 38.0);
+    on_top(&mut h, true);
     assert!(h.app.preview.wrap_past_face, "{:?}", h.app.preview.error);
     assert!(h.widget(&past).is_some());
-    at(&mut h, 20.0);
+    on_top(&mut h, false);
     assert!(!h.app.preview.wrap_past_face && h.widget(&past).is_none());
-    at(&mut h, 38.0);
+    on_top(&mut h, true);
     press(&mut h, "dialog:ok");
     assert_eq!(h.app.status.as_ref().map(|(s, ..)| s.clone()), Some(past.to_string()));
 
     let mut h = filled(70.0);
-    at(&mut h, 38.0);
+    on_top(&mut h, true);
     let note = h.app.preview.warning.clone().unwrap_or_default();
     assert!(note.contains("can lie over each other"), "{note}");
     assert!(h.widget(&crate::i18n::tr_diagnostic(&note)).is_some() && h.widget(&past).is_some());
@@ -235,7 +248,7 @@ fn the_window_says_that_the_curves_run_past_the_face() {
 #[test]
 fn edit_changes_the_wrap_in_place_and_keeps_its_turn() {
     let mut h = bar(12.0);
-    let p = json!({"source": "Flat", "face": [10, 0, 20], "anchor": [0, 10, 12.3], "from": [1.1, 2.2], "angle": 33.3000000001});
+    let p = json!({"source": "Flat", "face": [10, 0, 20], "anchor": [0, 10, 40], "from": [1.1, 2.2], "angle": 33.3000000001});
     let link = run(&mut h, COMMAND, p)["link"].as_str().unwrap().to_string();
     h.settle();
     let stored = wraps(&h).remove(0).2;
@@ -246,7 +259,7 @@ fn edit_changes_the_wrap_in_place_and_keeps_its_turn() {
     assert!(h.widget(&tr!("ui.wrap_turned", angle = "33.3000000001")).is_some());
     let p = sent(&h).unwrap();
     assert_eq!((&p["angle"], &p["from"], &p["link"]), (&json!(33.3000000001), &json!([1.1, 2.2]), &json!(link)));
-    assert_eq!(p["anchor"], json!([stored.anchor.x, stored.anchor.y, stored.anchor.z]));
+    assert_eq!((&p["face"], &p["anchor"]), (&json!([10.0, 0.0, 20.0]), &json!({"edge": [0.0, 10.0, 40.0], "body": "Bar"})), "as stored");
     assert!(p.get("curves").is_none(), "still the whole sketch: {p}");
     opts(&mut h).flip = true;
     press(&mut h, "dialog:ok");
@@ -279,27 +292,112 @@ fn edit_finds_the_picks_of_a_wrap_in_a_moved_component() {
     run(&mut h, "component.capture_position", json!({}));
     run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
     h.settle();
-    let link = run(&mut h, COMMAND, json!({"source": "Flat", "face": [110, 0, 20], "anchor": [100, 10, 12]}))["link"].as_str().unwrap().to_string();
+    let link = run(&mut h, COMMAND, json!({"source": "Flat", "face": [110, 0, 20], "anchor": [100, 10, 40]}))["link"].as_str().unwrap().to_string();
     h.settle();
-    let stored = wraps(&h).remove(0).2;
-    assert!((stored.anchor - Vec3::new(0.0, 10.0, 12.0)).len() < 1e-9, "in the component's frame: {:?}", stored.anchor);
+    let edge = |h: &Harness| {
+        let place = wraps(h).remove(0).2;
+        let Some(LinkSource::Edge { at, .. }) = place.anchor.as_deref() else { panic!("an edge: {place:?}") };
+        *at
+    };
+    let stored = edge(&h);
+    assert!((stored - Vec3::new(0.0, 10.0, 40.0)).len() < 1e-9, "in the component's frame: {stored:?}");
     assert!(edit(&mut h.app, &link));
     h.settle();
     assert!(h.app.dialog.as_ref().unwrap().inputs.iter().all(|i| i.items.len() == 1), "every pick is shown");
     let p = sent(&h).unwrap();
-    let sent_at = |key: &str| {
-        let at = |i: usize| p[key][i].as_f64().unwrap();
+    let sent_at = |v: &Value| {
+        let at = |i: usize| v[i].as_f64().unwrap();
         Vec3::new(at(0), at(1), at(2))
     };
-    assert!((sent_at("face") - Vec3::new(110.0, 0.0, 20.0)).len() < 1e-6, "{p}");
-    assert!((sent_at("anchor") - Vec3::new(100.0, 10.0, 12.0)).len() < 1e-9, "{p}");
+    assert!((sent_at(&p["face"]) - Vec3::new(110.0, 0.0, 20.0)).len() < 1e-9, "{p}");
+    assert!((sent_at(&p["anchor"]["edge"]) - Vec3::new(100.0, 10.0, 40.0)).len() < 1e-9, "{p}");
     press(&mut h, "dialog:ok");
     assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
-    let now = wraps(&h).remove(0).2;
-    assert!((now.anchor - stored.anchor).len() < 1e-9, "{:?} {:?}", now.anchor, stored.anchor);
+    assert!((edge(&h) - stored).len() < 1e-9, "{:?} {stored:?}", edge(&h));
 }
 
-/// The place on the face can stay empty: the first click on the face is not followed by a second.
+/// The model changed since the wrap was made: Edit shows each pick where its name finds it now, and
+/// sends it as stored. What it was placed by is gone: that pick is empty and the window says so, until
+/// another is picked.
+#[test]
+fn edit_shows_the_picks_where_they_are_now_and_says_which_is_gone() {
+    let mut h = bar(12.0);
+    run(&mut h, "sketch.finish", json!({}));
+    let quarter = |at: i32| json!({"corner": [at, at, -5]});
+    let mut cut = quarter(0);
+    for (k, v) in [
+        ("length", json!(30)),
+        ("width", json!(30)),
+        ("height", json!(80)),
+        ("operation", json!("cut")),
+        ("targets", json!(["Bar"])),
+        ("name", json!("Quarter")),
+    ] {
+        cut[k] = v;
+    }
+    run(&mut h, "solid.box", cut);
+    run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Late"}));
+    let p = json!({"source": "Flat", "face": [-10, 0, 20], "anchor": {"vertex": [0, 10, 40]}, "from": [0, 20]});
+    let link = run(&mut h, COMMAND, p)["link"].as_str().unwrap().to_string();
+    run(&mut h, "sketch.finish", json!({}));
+    let reopen = |h: &mut Harness| {
+        run(h, "sketch.edit", json!({"sketch": "Late"}));
+        h.settle();
+        assert!(edit(&mut h.app, &link));
+        h.settle();
+    };
+    let placed_by = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs[2].items.clone();
+
+    run(&mut h, "timeline.edit", json!({"feature": "Quarter", "set": quarter(3)}));
+    reopen(&mut h);
+    let shown = placed_by(&h);
+    let [Sel::Vertex { point, .. }] = shown.as_slice() else { panic!("a corner: {shown:?}") };
+    assert!((*point - Vec3::new(3.0, 91_f64.sqrt(), 40.0)).len() < 1e-6, "{point:?}");
+    assert_eq!(sent(&h).unwrap()["anchor"], json!({"vertex": [0.0, 10.0, 40.0], "body": "Bar"}));
+    assert!(h.widget(tr!("ui.wrap_anchor_lost")).is_none());
+    press(&mut h, "dialog:cancel");
+    run(&mut h, "sketch.finish", json!({}));
+
+    run(&mut h, "timeline.suppress", json!({"features": ["Quarter"], "suppressed": true}));
+    reopen(&mut h);
+    assert!(placed_by(&h).is_empty());
+    assert!(h.widget(tr!("ui.wrap_anchor_lost")).is_some());
+    assert_eq!(sent(&h).unwrap().get("anchor"), None);
+    let there = rim(&h);
+    pick(&mut h, ANCHOR, vec![there]);
+    h.settle();
+    assert!(h.widget(tr!("ui.wrap_anchor_lost")).is_none());
+    press(&mut h, "dialog:ok");
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    run(&mut h, "sketch.finish", json!({}));
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", h.app.session.model.results);
+}
+
+/// A click on the bare face gives no place, as nothing could find the spot again. It is no error: the
+/// window says what places the sketch, and where it lies without.
+#[test]
+fn a_click_on_the_bare_face_says_what_places_the_sketch() {
+    let mut h = filled(12.0);
+    h.step(&json!({"call": "ui.camera", "params": {"target": [0, 0, 20], "yaw": 0.0, "pitch": 0.2, "distance": 150}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:ui.wrap_anchor"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 2);
+    h.step(&json!({"click": {"world": [0, -10, 25]}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.inputs[2].items.is_empty(), "{:?}", d.inputs[2].items);
+    assert_eq!((d.pick_refused, d.error.as_ref()), (Some("ui.wrap_anchor_tip"), None));
+    assert_eq!(h.app.preview.error, None);
+    assert!(crate::scenario::rect_of("dialog:pick_refused").is_some(), "the note shows under the form");
+    // The rim, clicked the same way, is a place.
+    h.step(&json!({"click": {"world": [0, -10, 40]}})).unwrap();
+    h.settle();
+    let picked = &h.app.dialog.as_ref().unwrap().inputs[2].items;
+    assert!(matches!(picked.as_slice(), [Sel::Edge { .. }]), "{picked:?}");
+}
+
+/// What places the sketch can stay empty: the first click on the face is not followed by a second.
 #[test]
 fn the_place_on_the_face_is_optional() {
     let which: Vec<bool> = inputs().iter().map(optional).collect();
