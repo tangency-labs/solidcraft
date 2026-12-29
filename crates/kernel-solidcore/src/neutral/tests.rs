@@ -3564,16 +3564,50 @@ fn a_law_that_does_not_close_is_not_carried_on_where_its_spine_goes_round() {
     }
 }
 
+/// `d` with its spine's parameter `by` more, where a rounding of it has more places.
+fn further_along(d: &BlendDefinitionRecord, by: f64) -> BlendDefinitionRecord {
+    let mut d = d.clone();
+    let [a, b] = &mut d.seeds;
+    for c in [&mut d.leader, a, b] {
+        c.knots.iter_mut().for_each(|t| *t += by);
+    }
+    d.map.a[0] += by;
+    d
+}
+
+/// `net` with the parameter along its spine the other way about.
+fn turned_about(net: &NurbsSurfaceRecord, swapped: bool) -> NurbsSurfaceRecord {
+    let mut net = net.clone();
+    let knots = if swapped { &mut net.v_knots } else { &mut net.u_knots };
+    let sum = knots[0] + knots[knots.len() - 1];
+    knots.iter_mut().for_each(|k| *k = sum - *k);
+    knots.reverse();
+    let row = net.v_count as usize;
+    fn turn<T: Clone>(all: &mut Vec<T>, row: usize, swapped: bool) {
+        *all = if swapped {
+            all.chunks(row).flat_map(|r| r.iter().rev().cloned()).collect()
+        } else {
+            all.chunks(row).rev().flatten().cloned().collect()
+        };
+    }
+    turn(&mut net.points, row, swapped);
+    if let Some(w) = &mut net.weights {
+        turn(w, row, swapped);
+    }
+    net
+}
+
 #[test]
 fn feet_are_followed_over_all_of_the_net_and_past_the_stations() {
-    // A rod's rim, whose stations go all round. Its net is taken to run past them by a tenth of
-    // what is let pass for a rounding: at the one end, at the other, and at both; and from either.
+    // A rod's rim, whose stations go all round. Its net is taken to run past them by a rounding, which
+    // is all the kernel proves a net over: at the one end, at the other, and at both; and from either.
     let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 4.0).unwrap();
     let (d, net) = procedural(&crate::fillet_g2(&rod, &[v(5.0, 0.0, 4.0)], 1.0).unwrap());
-    let net = net_record(&net);
+    let (d, net) = (further_along(&d, 64.0), net_record(&net));
+    let about = turned_about(&net, d.map.swapped);
     let [from, to] = ends_of(if d.map.swapped { &net.v_knots } else { &net.u_knots });
     let stations = ends_of(&d.seeds[0].knots);
-    let short = 1e-10 * (stations[1] - stations[0]);
+    let short = 2.0 * f64::EPSILON * stations[0].abs().max(stations[1].abs());
     for (before, after) in [(0.0, 0.0), (short, 0.0), (0.0, short), (short, short)] {
         for turned in [false, true] {
             let what = format!("{before} before, {after} after, turned: {turned}");
@@ -3585,7 +3619,8 @@ fn feet_are_followed_over_all_of_the_net_and_past_the_stations() {
             let at = [from, to].map(|t| d.map.a[0] + d.map.b[0] * t);
             let at = [at[0].min(at[1]), at[0].max(at[1])];
             assert!((at[0] < stations[0] || before == 0.0) && (at[1] > stations[1] || after == 0.0), "{what}: {at:?}");
-            let parts = super::cover::followed(&d, &net).unwrap().unwrap_or_else(|why| panic!("{what}: {why}"));
+            let net = if turned { &about } else { &net };
+            let parts = super::cover::followed(&d, net).unwrap().unwrap_or_else(|why| panic!("{what}: {why}"));
             assert_eq!([parts[0][0], parts[parts.len() - 1][1]], at, "{what}: from end to end");
             assert!(parts.windows(2).all(|p| p[0][1] == p[1][0]), "{what}: nothing left out");
         }
@@ -3606,7 +3641,7 @@ fn a_spine_that_turns_past_its_stations_under_the_net_is_not_followed() {
     // 5e-10 of them, and the spine to turn off square 2e-10 past it: a knot under the net and at no
     // station, on whose far side the spine is another piece than the one between the stations.
     let (d, net) = procedural(&crate::fillet_g2(&block(), &[v(10.0, 5.0, 4.0)], 1.0).unwrap());
-    let net = net_record(&net);
+    let (d, net) = (further_along(&d, 16.0), net_record(&net));
     let [from, to] = ends_of(if d.map.swapped { &net.v_knots } else { &net.u_knots });
     let at = |c: &NurbsCurveRecord, t: f64| {
         assert!(c.weights.is_none());
@@ -3622,12 +3657,18 @@ fn a_spine_that_turns_past_its_stations_under_the_net_is_not_followed() {
         NurbsCurveRecord { degree: 1, knots: vec![first, first, last, last], points, ..c }
     });
     let on = |t: f64| at(&d.leader, t);
-    let (far, near) = (5e-10 * (last - first), 2e-10 * (last - first));
+    assert!(16.0 <= first && last < 32.0, "one size of rounding: {first} to {last}");
     let off = |t: f64| on(t).map(|x| x + 1.0);
-    for (at, knots, points, turn) in [
-        ([first - far, last], [first - far, first - near, last], [off(first), on(first), on(last)], first - near),
-        ([first, last + far], [first, last + near, last + far], [on(first), on(last), off(last)], last + near),
-    ] {
+    let turns = |far: f64, near: f64| {
+        [
+            ([first - far, last], [first - far, first - near, last], [off(first), on(first), on(last)], first - near),
+            ([first, last + far], [first, last + near, last + far], [on(first), on(last), off(last)], last + near),
+        ]
+    };
+    // By that much, and by the rounding a net can run past its stations and be proved.
+    let long = turns(5e-10 * (last - first), 2e-10 * (last - first)).map(|x| (x, false));
+    let least = turns(32.0 * f64::EPSILON, 16.0 * f64::EPSILON).map(|x| (x, true));
+    for ((at, knots, points, turn), proved) in long.into_iter().chain(least) {
         let mut d = d.clone();
         let slope = (at[1] - at[0]) / (to - from);
         (d.map.a[0], d.map.b[0]) = (at[0] - slope * from, slope);
@@ -3635,11 +3676,44 @@ fn a_spine_that_turns_past_its_stations_under_the_net_is_not_followed() {
         let plain = straight(vec![at[0], at[0], at[1], at[1]], vec![on(first), on(last)]);
         let turned = straight(vec![at[0], at[0], knots[1], at[1], at[1]], points.to_vec());
         (d.leader, d.seeds) = (plain, seeds.clone());
-        assert_eq!(super::cover::followed(&d, &net).unwrap().map(|_| ()), Ok(()), "straight on");
+        assert_eq!(super::cover::followed(&d, &net).unwrap().is_ok(), proved, "straight on");
         d.leader = turned;
         let said = super::cover::followed(&d, &net).unwrap();
         assert!(said.as_ref().is_err_and(|why| why.contains(&format!("its spine has a knot at {turn}, "))), "{said:?}");
     }
+}
+
+#[test]
+fn each_piece_of_the_proof_has_to_be_of_the_one_section_followed() {
+    use super::cover::followed_by;
+    // The arch's upper rim: the proof halves a span of it, so solves sections inside it anew.
+    let (d, net) = procedural(&crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap());
+    let net = net_record(&net);
+    let mut finer = None;
+    let as_it_is = followed_by(&d, &net, |proof| finer = proof.iter().position(|span| span.pieces.len() > 1)).unwrap();
+    assert!(as_it_is.is_ok(), "{as_it_is:?}");
+    let finer = finer.expect("a span the proof halves");
+    // A box of an eighth of 1e-10 about where the proof has the feet of its second piece, and one as
+    // wide 1e-10 beside it, nearer than two solved feet are told apart: the first has the section
+    // followed in it, the second not, though both may each have one solution.
+    let d10 = 1e-10;
+    let boxed = |by: f64| {
+        followed_by(&d, &net, |proof| {
+            let piece = &mut proof[finer].pieces[1];
+            piece.one = vec![piece.middle.1.map(|on| on.map(|x| [x + by - d10 / 8.0, x + by + d10 / 8.0]))];
+        })
+        .unwrap()
+    };
+    assert!(boxed(0.0).is_ok(), "{:?}", boxed(0.0));
+    for by in [-d10, d10] {
+        let said = boxed(by);
+        assert!(said.as_ref().is_err_and(|why| why.contains("not seen to be of one section")), "{by}: {said:?}");
+    }
+    // Where the proof says nothing of a piece, or of a span, there is nothing to go by.
+    let bare = followed_by(&d, &net, |proof| proof[finer].pieces[1].one.clear()).unwrap();
+    assert!(bare.as_ref().is_err_and(|why| why.contains("not seen to be of one section")), "{bare:?}");
+    let none = followed_by(&d, &net, |proof| proof[finer].ends[1] += 1.0).unwrap();
+    assert!(none.as_ref().is_err_and(|why| why.contains("no pieces to go by")), "{none:?}");
 }
 
 #[test]

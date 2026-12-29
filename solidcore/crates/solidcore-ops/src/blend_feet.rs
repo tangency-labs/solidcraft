@@ -7,15 +7,16 @@
 use std::cell::RefCell;
 
 use solidcore::blend::fillet_section::certificate::{
-    gn_enclose_over, law_series, EndContinuation, GnLaw, NurbsCurve, SpanAt,
+    gn_enclose_over, law_series, CertifiedLevel, CertifiedPiece, EndContinuation, GnLaw,
+    NurbsCurve, OneRoot, SpanAt,
 };
 use solidcore::blend::fillet_section::definition_box::{gn_def_face_of, GnDefs};
 use solidcore::blend::fillet_section::interval::Ivl;
+use solidcore::blend::fillet_section::recertify::recertify_certified;
 use solidcore::blend::fillet_section::series::Trunc;
 use solidcore::blend::fillet_section::shared_profile::SharedProfile;
 use solidcore::blend::fillet_section::station::{
-    as_b_spline, gn_solve_station_with, GnStation, Nurbs, StationOptions, STATION_ROUNDING_ULPS,
-    STATION_STEP,
+    as_b_spline, gn_solve_station_with, Nurbs, StationOptions,
 };
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::curve_enclosure::span;
@@ -39,42 +40,43 @@ pub fn piece_at((knots, degree): Knots<'_>, points: usize, x: f64) -> usize {
     span(knots, degree, points, x)
 }
 
-/// The feet of one section, solved.
-pub struct Stand(Box<GnStation>);
+/// Something of the feet of one section, or of many: for each support, by `u` and `v`.
+pub type OfFeet<T> = [[T; 2]; 2];
 
-impl Stand {
-    /// The spine's parameter it was solved at.
-    #[must_use]
-    pub fn at(&self) -> f64 {
-        self.0.s
-    }
-
-    /// Where on each support, as `[u, v]`.
-    #[must_use]
-    pub fn feet(&self) -> [[f64; 2]; 2] {
-        let [u0, v0, u1, v1] = self.0.x.each_ref().map(|x| x.at(0, 0));
-        [[u0, v0], [u1, v1]]
-    }
-}
-
-/// The feet of every section over a part of the spine, enclosed: for each support, by `u` and `v`.
+/// The feet of every section over a part of the spine, enclosed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FeetOver {
     /// Where they are, least and most.
-    pub on: [[[f64; 2]; 2]; 2],
-    /// Their derivative by the spine's parameter, least and most.
-    pub rates: [[[f64; 2]; 2]; 2],
+    pub on: OfFeet<[f64; 2]>,
+    /// The box the equations of the section were proved to have exactly one solution in, at every
+    /// place over the part. `on` is in it.
+    pub one: OfFeet<[f64; 2]>,
     /// The longest a support's first derivative is over `on`, on the piece taken.
-    pub speeds: [[f64; 2]; 2],
-    /// The least it is there.
-    pub least: [[f64; 2]; 2],
-    /// Where the feet are in space, least and most by each coordinate.
-    pub points: [[[f64; 2]; 3]; 2],
+    pub speeds: OfFeet<f64>,
 }
 
-/// What a section's solve stops at: its last step, of each of the feet's parameters and of 1, or,
-/// of a foot far from the origin, that many units in the last place of its coordinates.
-pub const STOPS: (f64, f64) = (STATION_STEP, STATION_ROUNDING_ULPS);
+/// A piece of a span between two stations, as the certificate that proved the net took it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProofPiece {
+    /// Each support's piece ([`piece_at`]).
+    pub on: OfFeet<usize>,
+    /// The spine's parameter half way, and about where the feet are there.
+    pub middle: (f64, OfFeet<f64>),
+    /// The boxes its enclosures were proved in, each with one solution at the middle. None where
+    /// the enclosures are not all on the pieces `on`: then nothing says they are of one solution.
+    pub one: Vec<OfFeet<[f64; 2]>>,
+}
+
+/// The certificate of the net over a span between two stations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProofSpan {
+    /// The two stations.
+    pub ends: [f64; 2],
+    /// The feet the certificate solved there, which the net's rows are of.
+    pub feet: [OfFeet<f64>; 2],
+    /// The pieces that took the net to its bound, in order, over all of the span.
+    pub pieces: Vec<ProofPiece>,
+}
 
 /// A round by its definition, to ask for its feet.
 pub struct Feet<'k> {
@@ -88,6 +90,7 @@ pub struct Feet<'k> {
     sides: [f64; 2],
     /// The first station and the last.
     ends: [f64; 2],
+    proof: Vec<ProofSpan>,
     nested: RefCell<GnDefs<'k>>,
     stopped: RefCell<Option<SolidError>>,
 }
@@ -107,71 +110,64 @@ impl Feet<'_> {
         (self.leader.u.as_slice(), self.leader.p)
     }
 
-    /// The section at `s`, or at the end of the stated feet that `s` is past, solved from the feet
-    /// stated there to within `near`; `None` where it is not.
+    /// What proved the net, span by span, in order; without a span that no one level proved. The
+    /// feet asked for here are of the round where it was proved: solidcore moves it to the origin
+    /// first, which rounds its numbers, so elsewhere the equations are not the same ones.
     #[must_use]
-    pub fn stand(&self, s: f64, near: f64) -> Option<Stand> {
+    pub fn proof(&self) -> &[ProofSpan] {
+        &self.proof
+    }
+
+    /// The feet of the section at `s`, or at the end of the stated feet that `s` is past, solved
+    /// from the feet stated there to within `near`; `None` where they are not.
+    #[must_use]
+    pub fn stand(&self, s: f64, near: f64) -> Option<OfFeet<f64>> {
         self.kept(self.solved(s, near))
     }
 
-    /// The section at `s`, solved from `feet` on the supports to within `near`; `None` where it is
-    /// not. The certificate solves those it cuts a span at so, from feet between those it has.
+    /// The feet of the section at `s`, solved from `feet` on the supports to within `near`; `None`
+    /// where they are not.
     #[must_use]
-    pub fn stand_from(&self, s: f64, feet: [[f64; 2]; 2], near: f64) -> Option<Stand> {
-        let [[u0, v0], [u1, v1]] = feet;
-        self.kept(self.solved_from(s, [u0, v0, u1, v1], near))
+    pub fn stand_from(&self, s: f64, feet: OfFeet<f64>, near: f64) -> Option<OfFeet<f64>> {
+        self.kept(self.solved_from(s, feet, near))
     }
 
-    /// The feet of every section over the whole of `s` of the spine, looked for about those of `a`
-    /// and `b`, with the spine on its piece `spine` and support `i` on its piece `[u, v]`,
-    /// `pieces[i]`, each carried on past its ends. What holds of them holds of the round's own feet
-    /// only as far as they stay on those pieces. `None` where they are not enclosed.
+    /// The feet of every section over the whole of `s` of the spine, looked for about `a` and `b`,
+    /// with the spine on its piece `spine` and support `i` on its piece `[u, v]`, `pieces[i]`, each
+    /// carried on past its ends. What holds of them holds of the round's own feet only as far as
+    /// they stay on those pieces. `None` where they are not enclosed.
     ///
-    /// # What the boxes hold
+    /// # Which solution it is
     ///
-    /// The certificate (solidcore-kernel, `blend/fillet_section/certificate.rs`) takes a net against
-    /// the sections of one solution. That the boxes here are of the same one goes by this:
+    /// The certificate proves a net against sections of one solution of the equations, and this
+    /// encloses one. That the two are the same goes by proved boxes only, never by how near two
+    /// solved feet are:
     ///
-    /// - *One solution to a box.* `enclose_over_cells` proves that the equations of the section
-    ///   have one solution in a box for every `s` it is asked over (`KVerdict::Inside`), so there
-    ///   the solution is one curve. That alone is local: it does not say which solution it is.
-    /// - *The solved sections are in it.* The first box (`guess_box`) is about the feet at the two
-    ///   ends and wider than both. Each later one is as wide as any solution of the one before can
-    ///   be off its middle, and half as much again (the loop's `1.5 * wi`; `wi` is a sum of 200
-    ///   terms, which is all of it but where the contraction is nearly none). So a solution at
-    ///   an end stays in the box the proof ends with. The kernel does not test that. So the caller
-    ///   has to, of what is returned: the sections solved at both ends of `s`, and the one half way
-    ///   as the certificate solves it ([`Feet::stand_from`]), are to be in [`FeetOver::on`] but for
-    ///   what a solve stops at ([`STOPS`]). Where one is not, the box may be of another solution,
-    ///   and says nothing of the certificate's.
-    /// - *From part to part.* Two parts that meet share the section between them, and it is in the
-    ///   boxes of both: one solution goes through all the parts of a span, from the section at its
-    ///   first station. The certificate's own pieces of the span, however often it halves it, hang
-    ///   together the same way from the same section where they are proved by boxes
-    ///   (`gn_certify_span_reusing`: each piece ends where the next one starts). Two curves of
-    ///   solutions of the same equations that start as one, one of them the only one in its boxes,
-    ///   are one all along. A piece proved by a Taylor model instead is of the solution its middle
-    ///   section is on, and that the kernel does test (`feet_tm.rs`, `gn_enclose_tm`, "the branch").
-    /// - *The rates* are the derivatives of that solution, and the room for a guess is about the
-    ///   sections solved on it, so what is made of either holds for the certificate's feet too.
-    /// - *Guesses held to the stations.* Past the first and the last station no section is solved,
-    ///   by the certificate or here: the box is looked for about the station's own feet, and is
-    ///   asked for that section where `s` has it.
+    /// - *One solution to a box.* Krawczyk's test proves that at each `s` asked for the equations
+    ///   have exactly one solution in [`FeetOver::one`]. Over a part that solution is one curve.
+    /// - *One solution to two boxes.* Asked at a single `s` (both ends the same), what comes back
+    ///   in [`FeetOver::on`] is a box that has a solution in it. Where it lies in two boxes that
+    ///   each have only one there, both have that one. Neither box is made wider for it. Two
+    ///   boxes that lie apart, however near, are never of one solution so.
+    /// - *Along the spine.* Two curves of solutions that meet once, each the only one in its boxes,
+    ///   are one as long as both go on: where they are the same is closed, and open too, as no
+    ///   other solution is near one of a box. So parts are tied by one solution where they meet,
+    ///   and a piece of the certificate by one anywhere in it, whichever of the two is the longer.
     ///
-    /// What is relied on and not proved: that a section the certificate solves inside a part, for
-    /// the ends and the middles of pieces more often halved than the part was, comes to the
-    /// solution in the part's box. It starts between feet that are on it. The caller sees to those
-    /// of the pieces no more often halved than its own parts, by solving them the same way.
+    /// The caller ties so its own parts to each other, the first and the last to the feet the
+    /// certificate solved at the stations ([`ProofSpan::feet`]), and every piece the certificate
+    /// used, however often it halved the span, at its middle ([`ProofPiece::one`]).
     ///
-    /// This holds for the very equations: the same pieces of the supports, and a spine and a
-    /// radius whose knots are at stations, so that over a part each is on one piece.
+    /// This holds for the very equations: the same pieces of the supports, in the frame of the
+    /// proof ([`Feet::proof`]), and a spine and a radius whose knots are at stations, so that over
+    /// a part each is on one piece.
     #[must_use]
     pub fn over(
         &self,
         s: [f64; 2],
-        [a, b]: [&Stand; 2],
+        [a, b]: [OfFeet<f64>; 2],
         spine: usize,
-        pieces: [[usize; 2]; 2],
+        pieces: OfFeet<usize>,
     ) -> Option<FeetOver> {
         self.kept(self.enclosed(s, [a, b], spine, pieces)).flatten()
     }
@@ -188,7 +184,7 @@ impl Feet<'_> {
         }
     }
 
-    fn solved(&self, s: f64, near: f64) -> solidcore::Result<Stand> {
+    fn solved(&self, s: f64, near: f64) -> solidcore::Result<OfFeet<f64>> {
         self.k.check_cancelled(OP)?;
         let [Some(on0), Some(on1)] = [0, 1].map(|i| self.blend.seed(i)) else {
             return Err(SolidError::invalid_input(OP, "a round without its feet"));
@@ -196,10 +192,10 @@ impl Feet<'_> {
         let [first, last] = self.ends;
         let s = s.max(first).min(last);
         let (p, q) = (on0.evaluate_point(s)?, on1.evaluate_point(s)?);
-        self.solved_from(s, [p.x, p.y, q.x, q.y], near)
+        self.solved_from(s, [[p.x, p.y], [q.x, q.y]], near)
     }
 
-    fn solved_from(&self, s: f64, feet: [f64; 4], near: f64) -> solidcore::Result<Stand> {
+    fn solved_from(&self, s: f64, feet: OfFeet<f64>, near: f64) -> solidcore::Result<OfFeet<f64>> {
         let law = law_series(self.law.as_ref(), s, 0, false)?;
         let options = StationOptions {
             law: law.as_ref(),
@@ -211,29 +207,29 @@ impl Feet<'_> {
             self.supports,
             self.blend.leader(),
             s,
-            feet,
+            flat(feet),
             self.offsets,
             self.sides,
             Trunc::new(0, 0)?,
             near,
             options,
         );
-        Ok(Stand(Box::new(made.0?.0)))
+        Ok(of_feet(made.0?.0.x.each_ref().map(|x| x.at(0, 0))))
     }
 
     fn enclosed(
         &self,
         s: [f64; 2],
-        [a, b]: [&Stand; 2],
+        [a, b]: [OfFeet<f64>; 2],
         spine: usize,
-        pieces: [[usize; 2]; 2],
+        pieces: OfFeet<usize>,
     ) -> solidcore::Result<Option<FeetOver>> {
         self.k.check_cancelled(OP)?;
         let [[u0, v0], [u1, v1]] = pieces;
         let at = SpanAt {
             s: Ivl::new(s[0], s[1]),
-            xa: a.0.x.each_ref().map(|x| x.at(0, 0)),
-            xb: b.0.x.each_ref().map(|x| x.at(0, 0)),
+            xa: flat(a),
+            xb: flat(b),
             ku: [u0, u1],
             kv: [v0, v1],
             leader: Some(spine),
@@ -250,43 +246,76 @@ impl Feet<'_> {
             self.offsets,
             self.sides,
             0,
-            1,
+            0,
             self.law.as_ref(),
             any.then_some(&mut *nested),
             [EndContinuation::default(); 2],
         )?;
-        Ok(made.map(|e| {
-            let of = |i: usize| {
-                let [u0, v0, u1, v1] = e.x.each_ref().map(|x| {
-                    let x = x.at(i, 0);
-                    [x.lo, x.hi]
-                });
-                [[u0, v0], [u1, v1]]
-            };
-            FeetOver {
-                on: of(0),
-                rates: of(1),
-                speeds: e.ds,
-                least: e.ds_lo,
-                points: e.f.each_ref().map(|f| {
-                    f.a.each_ref().map(|x| {
-                        let x = x.at(0, 0);
-                        [x.lo, x.hi]
-                    })
-                }),
-            }
+        Ok(made.map(|e| FeetOver {
+            on: boxes(e.x.each_ref().map(|x| x.at(0, 0))),
+            one: boxes(e.root.within),
+            speeds: e.ds,
         }))
     }
 }
 
+fn of_feet<T>([u0, v0, u1, v1]: [T; 4]) -> OfFeet<T> {
+    [[u0, v0], [u1, v1]]
+}
+
+fn flat<T>([[u0, v0], [u1, v1]]: OfFeet<T>) -> [T; 4] {
+    [u0, v0, u1, v1]
+}
+
+fn boxes(x: [Ivl; 4]) -> OfFeet<[f64; 2]> {
+    of_feet(x.map(|x| [x.lo, x.hi]))
+}
+
+/// What the certificate made of a span at the level that proved it.
+fn proof_of(level: &CertifiedLevel) -> Option<ProofSpan> {
+    // the enclosure over the piece, else the Taylor models' (which come after the middle's own):
+    // both are about the feet solved at its ends
+    let over = |p: &CertifiedPiece| {
+        let long = p.roots.iter().find(|r| r.at.s.lo < r.at.s.hi);
+        long.or(p.roots.get(1)).map(|r| r.at)
+    };
+    let (first, last) = (level.pieces.first()?, level.pieces.last()?);
+    let pieces = level.pieces.iter().map(|p| {
+        let of = over(p)?;
+        let at = p.roots.iter().find(|r| r.at.s.lo == r.at.s.hi)?;
+        let middle = at.at.s.lo;
+        // the enclosure at the middle has the supports on the pieces its own feet are on
+        let same = |r: &OneRoot| {
+            r.at.ku == of.ku && r.at.kv == of.kv && r.at.s.lo <= middle && middle <= r.at.s.hi
+        };
+        let one: Vec<_> = p.roots.iter().map(|r| boxes(r.within)).collect();
+        let ([u0, u1], [v0, v1]) = (of.ku, of.kv);
+        Some(ProofPiece {
+            on: [[u0, v0], [u1, v1]],
+            middle: (middle, of_feet(at.within.map(Ivl::mid))),
+            one: if p.roots.iter().all(same) {
+                one
+            } else {
+                Vec::new()
+            },
+        })
+    });
+    Some(ProofSpan {
+        ends: [first.s[0], last.s[1]],
+        feet: [of_feet(over(first)?.xa), of_feet(over(last)?.xb)],
+        pieces: pieces.collect::<Option<_>>()?,
+    })
+}
+
 const OP: &str = "blend_feet::feet";
 
-/// `look` at the feet of the round `definition`, a rolled one, on its net `net`.
+/// `look` at the feet of the round `definition`, a rolled one, where its net `net` is proved to be
+/// it, whether the kernel is asked to certify or not.
 ///
 /// # Errors
 ///
 /// [`Error::Argument`] for another definition or a net that is no spline; the kernel's refusals of
-/// the definition, and of a support its certificate does not enclose, as the operation's; a cancel
+/// the definition, and of a net not proved to be it, as the operation's; a cancel
 /// or the end of the fuel, whatever `look` made of it.
 pub fn feet<T>(
     definition: &BlendDefinition,
@@ -304,7 +333,11 @@ pub fn feet<T>(
     let seen = crate::session::run("blend_feet", |k| {
         let k: &Kernel = k;
         let blend = from_record(k, &record)?;
-        let feet = of(k, &blend)?;
+        let Some(proved) = recertify_certified(k, &blend)? else {
+            return Err(SolidError::invalid_input(OP, "a proof without its pieces"));
+        };
+        let mut feet = of(k, &proved.frame)?;
+        feet.proof = proved.levels.iter().filter_map(proof_of).collect();
         let seen = look(&feet);
         match feet.stopped.into_inner() {
             Some(e) => Err(e),
@@ -357,11 +390,13 @@ fn of<'k>(k: &'k Kernel, blend: &'k ProceduralBlend) -> solidcore::Result<Feet<'
     };
     let law = match (blend.law(), blend.chamfer()) {
         (Some(law), _) => Some(GnLaw::of(law)?),
-        (None, Some(chamfer)) => chamfer.station_size().map(GnLaw::from),
-        (None, None) if blend.order() == 1 => {
-            shared(k, blend, supports, sides)?.map(GnLaw::SharedProfile)
-        }
-        (None, None) => None,
+        (None, chamfer) => match chamfer.and_then(|c| c.station_size()) {
+            Some(size) => Some(GnLaw::from(size)),
+            None if blend.order() == 1 => {
+                shared(k, blend, supports, sides)?.map(GnLaw::SharedProfile)
+            }
+            None => None,
+        },
     };
     Ok(Feet {
         k,
@@ -373,6 +408,7 @@ fn of<'k>(k: &'k Kernel, blend: &'k ProceduralBlend) -> solidcore::Result<Feet<'
         offsets: first.map_or([d0, d1], |r| [r, r]),
         sides,
         ends,
+        proof: Vec::new(),
         nested: RefCell::new(nested),
         stopped: RefCell::new(None),
     })

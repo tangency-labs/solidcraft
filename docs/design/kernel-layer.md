@@ -786,20 +786,25 @@ a definition made from other surfaces and curves of the model.
   itself, so the writer makes the last pieces longer (the same polynomials, with no new knot) and
   has the kernel prove the net against the result before it writes it. It never does that to a
   freeform support, or where a weight or a radius is not seen to stay over 0.
-- **A section stays on its supports between the places it is solved at, too.** The kernel's proof
-  of a net carries a support's polynomial pieces on past their ends, and does not say that a foot
+- **A section stays on its supports between the places it is solved at, too.** The kernel's proof of
+  a net carries a support's polynomial pieces on past their ends, and does not say that a foot
   stayed on them. So for every rolled round written or read, and each it is made from, the kernel's
   own enclosure of the solved feet over the whole of a part of the spine is held to the piece of the
   support that proof takes there, for every part of what the net runs over, to its very ends. The
   stated feet are where a solve starts and shorten nothing. Where that is not seen, a part is
-  halved, up to a limit on the additional halvings of one round; what is still not seen loses the
-  definition by name, and the net builds the face. The sections solved at a part's ends and half way
-  have to be in the box over it, which else may be of another solution than the proof's. The knots
-  of the spine and of the radius under the net have to be stations. solidcore's own law may have one a
-  rounding from its station (0 for -8e-17), so the writer puts such a knot, 4 units in the last
-  place of the range off or less, on the station, writes the law so, and has the kernel prove the
-  net against that law. The reader moves none. An exact round says nothing of
-  its feet and is not asked.
+  halved, up to a limit on the halvings of one round; what is still not seen loses the definition by
+  name, and the net builds the face. The boxes have to be of the very solution the proof is of,
+  which is proved and not judged by how near two solved feet are. solidcore hands out the pieces its
+  proof took and the box in which each was proved to have one solution. The feet are followed where
+  that proof was run, which moves the round and so rounds its numbers. Where two parts meet, at the
+  stations, and in every piece of the proof however short, one enclosed solution has to lie inside
+  both boxes; without that the definition is lost by name. So a net has to be proved again before
+  its round is written, and by pieces, also where solidcore has a closed form for it. The knots of
+  the spine and of the radius under the net have to be stations. solidcore's own law may have one a
+  rounding from its station (0 for -8e-17), so the writer puts such a knot, off by no more than four
+  epsilons times the larger end's magnitude, on the nearest station, writes the law so, and has the
+  kernel prove the net against that law. The reader moves none. An exact round says nothing of its
+  feet and is not asked.
 - **A foot says only where a reader starts to solve.** It may be missing, a line, or on knots of its
   own. solidcore's record wants both feet on one row of knots, its stations, so the reader takes the
   stations from the net's knots along the spine, through the map. Each foot starts on the net's own

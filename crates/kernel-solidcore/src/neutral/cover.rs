@@ -20,13 +20,12 @@
 //! solved ones are is looked at by itself ([`solved`]), for every definition written or read: the
 //! kernel's proof of a net does not say it. That proof takes each support, over a span between two
 //! stations or an even part of one, on the polynomial piece at the middle of the two feet solved
-//! at its ends, and carries the piece on past its own ends. It asks only of the feet at the two
-//! stations that no knot of the support is between them. A foot that leaves the piece in between
-//! and comes back is one of the piece's, and not of the support.
+//! at its ends, and carries the piece on past its own ends. Which pieces it took is asked of the
+//! proof. It asks only of the feet at the two stations that no knot of the support is between them.
+//! A foot that leaves the piece in between and comes back is one of the piece's, and not of the
+//! support.
 
-use std::rc::Rc;
-
-use solidcore_ops::blend_feet::{Feet, FeetOver, STOPS, Stand, feet as kernel_feet};
+use solidcore_ops::blend_feet::{Feet, FeetOver, OfFeet, ProofSpan, feet as kernel_feet};
 use solidcore_record::brep::blend::{
     BlendDefinition, BlendDefinitionRecord, ExactRoundDefinition, NurbsCurveRecord, NurbsSurfaceRecord, ProceduralBlendRecord, RadiusRecord,
     RevolutionRecord, SupportKindRecord, SupportRecord,
@@ -669,12 +668,12 @@ pub(super) fn round(d: &mut BlendDefinitionRecord, net: &NurbsSurfaceRecord, sho
     if let RadiusRecord::Law(law) = &mut d.radius {
         let of = run(&law.knots, law.degree, 0.0, 1.0)?;
         if short == Short::Lengthened {
-            // Written, an inner knot that is a station but for its last places is that station. The
-            // net is proved against the law as it is then written ([`super::rebuild::as_written`]).
+            // Written, an inner knot that is a station but for four epsilons times the larger end's
+            // magnitude is that station, the nearest; one that is a station stays. The net is proved
+            // against the law as it is then written ([`super::rebuild::as_written`]).
             let near = 4.0 * f64::EPSILON * of[0].abs().max(of[1].abs());
             for t in law.knots.iter_mut().filter(|t| of[0] < **t && **t < of[1]) {
-                let station = stations.get(stations.partition_point(|s| *s < *t - near)).copied();
-                if let Some(s) = station.filter(|s| s != t && *s <= *t + near && of[0] < *s && *s < of[1]) {
+                if let Some(s) = nearest(stations, *t, near).filter(|s| s != t && of[0] < *s && *s < of[1]) {
                     (*t, changed) = (s, true);
                 }
             }
@@ -716,20 +715,13 @@ pub(super) fn round(d: &mut BlendDefinitionRecord, net: &NurbsSurfaceRecord, sho
     Ok(changed)
 }
 
-/// How often a part of the spine is halved to see its feet on their supports, and how many
-/// additional halvings one round is given for that: those every part is looked at in from the
-/// start ([`CLOSER_LOOKS`]) are not among them, and are bounded by themselves. A box over a part is wider than where the foot goes by a share of
+/// How often a part of the spine is halved to see its feet on their supports, and how many halvings
+/// one round is given for that. A box over a part is wider than where the foot goes by a share of
 /// the part's length, so one that comes to its support's edge at a station is seen on it when the
 /// part there is about as short as a section is solved near: 1e-9 of it, which is 30 halvings and
 /// some more for the size of things. It is a limit on the work, and says nothing of what is seen.
 const FOOT_HALVINGS: usize = 40;
 const ALL_FOOT_HALVINGS: usize = 4096;
-
-/// How often a span is halved at the most to see that a foot at a knot of its support goes off it.
-const CLOSER_LOOKS: usize = 5;
-/// The most combinations of the supports' pieces one span is looked at on: two of each of the four
-/// numbers its feet are.
-const MOST_PIECES: usize = 16;
 
 /// [`FOOT_HALVINGS`], or what a test puts in its place.
 #[cfg(test)]
@@ -755,14 +747,6 @@ fn foot_halvings() -> usize {
     FOOT_HALVINGS
 }
 
-/// How short the spans the kernel's certificate takes are, of one between two stations: it halves
-/// that up to ten times (solidcore-kernel, blend/fillet_section, `SPAN_MAX_LEVEL` and
-/// `DEEPER_LEVELS`), and the middle of the last is half as far from its end.
-const LEAST_SPAN: f64 = 1.0 / 2048.0;
-/// How far off a solved foot the kernel looks for the true one, of its parameter and of 1
-/// (solidcore-kernel, blend/fillet_section/certificate.rs, `guess_box`).
-const GUESSED: f64 = 1e-9;
-
 /// One direction of a support a foot goes along.
 struct Along<'a> {
     knots: &'a [f64],
@@ -772,19 +756,9 @@ struct Along<'a> {
     round: bool,
 }
 
-/// The places of the pieces before and after one that a span's middle may be on too.
-type Beside = [Option<usize>; 2];
-
 impl Along<'_> {
     fn points(&self) -> Option<usize> {
         self.knots.len().checked_sub(self.degree + 1)
-    }
-
-    /// The piece the kernel's certificate takes over a span whose feet at its ends, as solved, are
-    /// at `a` and `b`, by the knot it starts at ([`solidcore_ops::blend_feet::piece_at`]).
-    fn piece(&self, [a, b]: [f64; 2]) -> Option<usize> {
-        let middle = 0.5 * (a + b);
-        span_on(self.knots, self.degree, self.points()?, [middle; 2])
     }
 
     /// The piece at knot `k`, and whether the net starts and ends with it.
@@ -809,27 +783,6 @@ impl Along<'_> {
         let before = if first && !asked { 0.0 } else { (from - lo).max(0.0) };
         let after = if last && !asked { 0.0 } else { (hi - to).max(0.0) };
         ((before == 0.0 || from <= high) && (after == 0.0 || low <= to)).then(|| before.max(after))
-    }
-
-    /// The pieces beside the one at knot `k` the certificate may take for a span it cuts one `long`
-    /// between two stations into, whose feet are all in `on`, which is on the piece but for a
-    /// tolerance, and go at `rate`. A span's middle is off the piece only where both its feet are at
-    /// one inner knot. A foot that is nowhere near one is not, and one that goes one way and gets
-    /// clear of it between any two places of such a span is not; of another it is not known.
-    fn beside(&self, k: usize, on: [f64; 2], rate: [f64; 2], long: f64) -> Option<Beside> {
-        let ([from, to], [first, last]) = self.ends(k)?;
-        if self.round {
-            return Some([None; 2]);
-        }
-        let clear = rate[0].max(-rate[1]) * long * LEAST_SPAN;
-        // (either may be no number, and then is not clear)
-        let off = |knot: f64, inside: f64| {
-            let near = GUESSED * (1.0 + knot.abs());
-            inside > near || clear > near + (-inside).max(0.0)
-        };
-        let before = if first || off(from, on[0] - from) { None } else { Some(self.knots.partition_point(|t| *t < from).checked_sub(1)?) };
-        let after = if last || off(to, to - on[1]) { None } else { Some(self.knots.partition_point(|t| *t <= to).checked_sub(1)?) };
-        Some([before, after])
     }
 }
 
@@ -878,13 +831,14 @@ struct Span {
 /// ([`round`]), stay on its supports as they are stated, between the sections it solves too and
 /// not at those alone, and those of each round it is made from. An error is a stop.
 ///
-/// The kernel encloses the feet over a part of a span between two stations with each support on the
-/// one piece its certificate takes there, carried on; and on each other piece it may take there.
-/// Where the box of all of them is on that piece, but for what a section is solved to, they are the
-/// round's own; where it is not the part is halved, and what is still not seen after
-/// [`FOOT_HALVINGS`] is refused. Of a span the net needs only some of, the rest is looked at too
-/// ([`spans_of`]), for the certificate's piece goes by feet there; but there the support need not
-/// be, and its last pieces go on.
+/// The kernel proves the net to be the round's and says by which pieces it did. Over each span
+/// between two stations it encloses the feet, with each support on the piece that proof took,
+/// carried on; where it took several, on each. Where the box of all of them is on that piece, but
+/// for what a section is solved to, they are the round's own; where it is not the part is halved,
+/// and what is still not seen after [`FOOT_HALVINGS`] is refused. The boxes have to be proved to be
+/// of the one solution the proof is of ([`Over::see`]); where that is not seen it is refused too. Of
+/// a span the net needs only some of, the rest is looked at too ([`spans_of`]), for the proof is over
+/// all of it; but there the support need not be, and its last pieces go on.
 pub(super) fn solved(d: &BlendDefinitionRecord, net: &NurbsSurfaceRecord) -> crate::Result<Stated<()>> {
     Ok(followed(d, net)?.map(|_| ()))
 }
@@ -898,18 +852,81 @@ pub(super) fn followed(d: &BlendDefinitionRecord, net: &NurbsSurfaceRecord) -> c
             return Ok(Err(format!("the round it is made from is lost: {why}")));
         }
     }
+    match spans_under(d, net) {
+        Ok(spans) => kernel_seen(d, net, spans, |feet, spans| stay_on(feet, d, spans, feet.proof())),
+        Err(why) => Ok(Err(unseen_as(why))),
+    }
+}
+
+/// [`followed`], by another proof than the kernel's: what `change` makes of that one.
+#[cfg(test)]
+pub(super) fn followed_by(
+    d: &BlendDefinitionRecord,
+    net: &NurbsSurfaceRecord,
+    change: impl FnOnce(&mut [ProofSpan]),
+) -> crate::Result<Stated<Vec<[f64; 2]>>> {
+    kernel_seen(d, net, spans_under(d, net).unwrap(), |feet, spans| {
+        let mut proof = feet.proof().to_vec();
+        change(&mut proof);
+        stay_on(feet, d, spans, &proof)
+    })
+}
+
+fn unseen_as(why: String) -> String {
+    format!("its section is not seen to stay on its supports: {why}")
+}
+
+/// `look` at the round `d` by its feet, where the kernel proves `net` to be it, over `spans`.
+fn kernel_seen<T>(
+    d: &BlendDefinitionRecord,
+    net: &NurbsSurfaceRecord,
+    spans: Under,
+    look: impl FnOnce(&Feet<'_>, Under) -> Stated<T>,
+) -> crate::Result<Stated<T>> {
     let made = super::rebuild::spline(net);
     let label = BlendDefinition::Procedural(Box::new(d.clone()));
-    match kernel_feet(&label, &made, |feet| stay_on(feet, d, net)) {
-        Ok(seen) => Ok(seen.map_err(|why| format!("its section is not seen to stay on its supports: {why}"))),
+    match kernel_feet(&label, &made, |feet| look(feet, spans)) {
+        Ok(seen) => Ok(seen.map_err(unseen_as)),
         Err(e) => match crate::body::ops_failure("following a round on its supports", e) {
             stopped @ crate::KernelError::Stopped(_) => Err(stopped),
-            refused => Ok(Err(format!("its section could not be followed on its supports ({refused})"))),
+            refused => Ok(Err(format!("its net was not proved to be it ({refused})"))),
         },
     }
 }
 
-fn stay_on(kernel: &Feet<'_>, d: &BlendDefinitionRecord, net: &NurbsSurfaceRecord) -> Stated<Vec<[f64; 2]>> {
+/// What the net of a round needs of its spine.
+struct Under {
+    at: [f64; 2],
+    spans: Vec<Span>,
+}
+
+/// The spans of `d` under `net`. The proof takes the spine and the law over a span each on one piece
+/// too. So all over the parts looked at, what they run past the stations by too, their knots are to
+/// be stations.
+fn spans_under(d: &BlendDefinitionRecord, net: &NurbsSurfaceRecord) -> Stated<Under> {
+    let bad = || "it could not be followed".to_owned();
+    let [stations, others] = [0, 1].map(|i| {
+        let mut stations = d.seeds[i].knots.clone();
+        stations.dedup();
+        stations
+    });
+    if stations != others || !stations.is_sorted() {
+        return Err("its feet are not stated over one row of stations".into());
+    }
+    let at = along(net, d.map.swapped, d.map.a[0], d.map.b[0])?;
+    let spans = spans_of(at, &stations).ok_or_else(bad)?;
+    let law = if let RadiusRecord::Law(law) = &d.radius { Some(("radius", law)) } else { None };
+    let hull = spans.first().and_then(|s| s.parts.first()).zip(spans.last().and_then(|s| s.parts.last()));
+    let hull = hull.map(|(a, b)| [a[0], b[1]]).ok_or_else(bad)?;
+    for (what, c) in [("spine", &d.leader)].into_iter().chain(law) {
+        if let Some(t) = no_station(&c.knots, hull, &stations) {
+            return Err(format!("its {what} has a knot at {t}, where none of its stations is"));
+        }
+    }
+    Ok(Under { at, spans })
+}
+
+fn stay_on(kernel: &Feet<'_>, d: &BlendDefinitionRecord, Under { at, spans }: Under, proof: &[ProofSpan]) -> Stated<Vec<[f64; 2]>> {
     let bad = || "it could not be followed".to_owned();
     let ways = |i: usize| -> Option<[Along<'_>; 2]> {
         let turned = match &d.supports[i] {
@@ -932,80 +949,29 @@ fn stay_on(kernel: &Feet<'_>, d: &BlendDefinitionRecord, net: &NurbsSurfaceRecor
     if knots != d.leader.knots.as_slice() || p != d.leader.degree as usize {
         return Err(bad());
     }
-    let [stations, others] = [0, 1].map(|i| {
-        let mut stations = d.seeds[i].knots.clone();
-        stations.dedup();
-        stations
-    });
-    if stations != others || !stations.is_sorted() {
-        return Err("its feet are not stated over one row of stations".into());
-    }
-    let at = along(net, d.map.swapped, d.map.a[0], d.map.b[0])?;
-    let spans = spans_of(at, &stations).ok_or_else(bad)?;
-    // The certificate takes the spine and the law over a span each on one piece too, the spine on the
-    // one at the span's middle and the law on the one at the middle of each part of it. So all over
-    // the parts looked at, what they run past the stations by too, their knots are to be stations.
-    let law = if let RadiusRecord::Law(law) = &d.radius { Some(("radius", law)) } else { None };
-    let hull = spans.first().and_then(|s| s.parts.first()).zip(spans.last().and_then(|s| s.parts.last()));
-    let hull = hull.map(|(a, b)| [a[0], b[1]]).ok_or_else(bad)?;
-    for (what, c) in [("spine", &d.leader)].into_iter().chain(law) {
-        if let Some(t) = no_station(&c.knots, hull, &stations) {
-            return Err(format!("its {what} has a knot at {t}, where none of its stations is"));
-        }
-    }
-    let stand = |k: usize, s: f64| Some(Rc::new(kernel.stand(s, least_solved(&d.leader, &spine, k, [s, s])?)?));
     let (mut seen, mut room) = (Vec::new(), ALL_FOOT_HALVINGS);
     for span in spans {
         let lost = || format!("over {:?} of its spine", span.ends);
         let k = span_on(knots, p, spine.len(), [0.5 * (span.ends[0] + span.ends[1]); 2]).ok_or_else(lost)?;
-        let (a, b) = stand(k, span.ends[0]).zip(stand(k, span.ends[1])).ok_or_else(lost)?;
-        // The piece of each support the certificate takes over the whole of the span.
-        let (from, to) = (a.feet(), b.feet());
-        let mut on = [[0; 2]; 2];
-        for (i, row) in on.iter_mut().enumerate() {
-            for (j, on) in row.iter_mut().enumerate() {
-                *on = ways[i][j].piece([from[i][j], to[i][j]]).ok_or_else(lost)?;
+        let proof = proof.iter().find(|p| p.ends == span.ends).ok_or_else(|| format!("{}, where its proof has no pieces to go by", lost()))?;
+        // The supports' pieces the proof took, each combination once.
+        let mut all: Vec<OfFeet<usize>> = Vec::new();
+        for piece in &proof.pieces {
+            if !all.contains(&piece.on) {
+                all.push(piece.on);
             }
         }
-        // And each other it may take over a share of it, each combination once.
-        let (mut all, mut next) = (vec![on], 0);
-        while let Some(on) = all.get(next).copied() {
-            if all.len() > MOST_PIECES {
-                return Err(format!("{}, where it is by too many knots at once", lost()));
-            }
-            let over = Over { kernel, ways: &ways, leader: &d.leader, spine: &spine, k, on, at, ends: [&a, &b] };
-            // One box over all of the span says little of how its feet go: shorter ones are asked
-            // before a foot that is at a knot is taken to go along it.
-            let mut beside = Vec::new();
-            for least in 0..=CLOSER_LOOKS {
-                let hull = over.see(&span.parts, &stand, &mut room, least)?;
-                beside.clear();
-                for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                    let long = span.ends[1] - span.ends[0];
-                    let pieces = ways[i][j].beside(on[i][j], hull.on[i][j], hull.rates[i][j], long).ok_or_else(lost)?;
-                    beside.extend(pieces.into_iter().flatten().map(|piece| (i, j, piece)));
-                }
-                if beside.is_empty() {
-                    break;
-                }
-            }
-            if next == 0 {
-                seen.extend(span.parts.iter().filter(|q| over.asked(q)));
-            }
-            for (i, j, piece) in beside {
-                let mut other = on;
-                other[i][j] = piece;
-                if !all.contains(&other) {
-                    all.push(other);
-                }
-            }
-            next += 1;
+        for on in all {
+            let over = Over { kernel, ways: &ways, leader: &d.leader, spine: &spine, k, on, at, proof };
+            over.see(&span.parts, &mut room)?;
         }
+        seen.extend(span.parts.iter().filter(|q| at[0] <= q[0] && q[1] <= at[1]));
     }
     Ok(seen)
 }
 
-/// What a round's feet are looked at with over one span between two stations.
+/// What a round's feet are looked at with over one span between two stations, on one piece of each
+/// support.
 struct Over<'a, 'k> {
     kernel: &'a Feet<'k>,
     ways: &'a [[Along<'a>; 2]; 2],
@@ -1013,74 +979,96 @@ struct Over<'a, 'k> {
     spine: &'a [H],
     /// The spine's piece, by the knot it starts at, and each support's.
     k: usize,
-    on: [[usize; 2]; 2],
+    on: OfFeet<usize>,
     /// What the net runs over.
     at: [f64; 2],
-    /// The sections at the span's two stations.
-    ends: [&'a Stand; 2],
+    proof: &'a ProofSpan,
 }
 
-/// Whether the foot parameter `x`, as solved, is in the box `[lo, hi]`, but for `room`. What is no
+/// The section at one place of the spine.
+#[derive(Clone, Copy)]
+struct Section {
+    /// The spine's parameter.
+    s: f64,
+    /// Where its feet were solved to be. This is only where a box is looked for.
+    feet: OfFeet<f64>,
+    /// A box proved to have a solution in it.
+    root: OfFeet<[f64; 2]>,
+}
+
+/// Whether the solution known to be in `root` is the one that `one` has: a box that is proved to have
+/// exactly one in it. All of `root` has to be in it, by no more room than the numbers say. What is no
 /// number is not.
-fn holds([lo, hi]: [f64; 2], x: f64, room: f64) -> bool {
-    lo - room <= x && x <= hi + room
-}
-
-/// Whether the section `stand` is of the solution that `over` encloses, where it is one of those
-/// over `q`: its feet are in the boxes, but for what its solve stops at.
-fn of_one(over: &FeetOver, q: [f64; 2], stand: &Stand) -> bool {
-    let (step, places) = STOPS;
-    let feet = stand.feet();
-    let there = |i: usize, j: usize| {
-        let far = over.points[i].iter().flatten().fold(1.0_f64, |m, x| m.max(x.abs()));
-        let least = over.least[i][j];
-        let rounding = if least > 0.0 { places * f64::EPSILON * far / least } else { 0.0 };
-        holds(over.on[i][j], feet[i][j], step * (1.0 + feet[i][j].abs()) + rounding)
-    };
-    !(q[0] <= stand.at() && stand.at() <= q[1]) || (there(0, 0) && there(0, 1) && there(1, 0) && there(1, 1))
-}
-
-/// The feet `t` of the way from those of `a` to those of `b`.
-fn feet_between([a, b]: [&Stand; 2], t: f64) -> Box2 {
-    let (a, b) = (a.feet(), b.feet());
-    std::array::from_fn(|i| std::array::from_fn(|j| (1.0 - t) * a[i][j] + t * b[i][j]))
+fn is_the_one(root: &OfFeet<[f64; 2]>, one: &OfFeet<[f64; 2]>) -> bool {
+    root.iter().flatten().zip(one.iter().flatten()).all(|([a, b], [lo, hi])| lo <= a && a <= b && b <= hi)
 }
 
 impl Over<'_, '_> {
-    /// Whether the supports are asked to be there over `q`: over what the net runs over.
-    fn asked(&self, q: &[f64; 2]) -> bool {
-        self.at[0] <= q[0] && q[1] <= self.at[1]
+    fn section(&self, s: f64, feet: OfFeet<f64>) -> Option<Section> {
+        let root = self.kernel.over([s, s], [feet, feet], self.k, self.on)?.on;
+        Some(Section { s, feet, root })
     }
 
-    /// The section at `s`, half way from that of `a` to that of `b`, solved as the certificate solves
-    /// it as the middle of a piece and as the end of two: from the feet half way between the two, and
-    /// from those as far between the ones at the span's stations. The two are to be one.
-    /// Past the stations, where it solves none, it is the station's own.
-    fn half(&self, s: f64, [a, b]: [&Stand; 2], stand: &impl Fn(usize, f64) -> Option<Rc<Stand>>) -> Option<Rc<Stand>> {
-        let [from, to] = self.ends.map(Stand::at);
-        if !(from < s && s < to && a.at() < b.at()) {
-            return stand(self.k, s);
+    /// The section at `s`: at a station and past it, about the feet the proof solved there, for the
+    /// net is held to those.
+    fn stand(&self, s: f64) -> Option<Section> {
+        let ([from, to], [first, last]) = (self.proof.ends, self.proof.feet);
+        let feet = if s <= from {
+            first
+        } else if s >= to {
+            last
+        } else {
+            self.kernel.stand(s, least_solved(self.leader, self.spine, self.k, [s, s])?)?
+        };
+        self.section(s, feet)
+    }
+
+    /// The section at `s`, half way from `a` to `b`.
+    fn half(&self, s: f64, [a, b]: [&Section; 2]) -> Option<Section> {
+        let [from, to] = self.proof.ends;
+        if s <= from || s >= to {
+            return self.stand(s);
         }
         let near = least_solved(self.leader, self.spine, self.k, [s, s])?;
-        let share = |[a, b]: [&Stand; 2]| (s - a.at()) / (b.at() - a.at());
-        let [middle, end] = [[a, b], self.ends].map(|of| self.kernel.stand_from(s, feet_between(of, share(of)), near));
-        let (middle, end) = middle.zip(end)?;
-        // Within the room the kernel gives a guess, each is in the other's box, and there is one there.
-        let one = middle.feet().iter().flatten().zip(end.feet().iter().flatten()).all(|(x, y)| (x - y).abs() <= GUESSED * (1.0 + x.abs()));
-        one.then(|| Rc::new(middle))
+        let feet = std::array::from_fn(|i| std::array::from_fn(|j| 0.5 * (a.feet[i][j] + b.feet[i][j])));
+        self.section(s, self.kernel.stand_from(s, feet, near)?)
     }
 
-    /// The feet over all of `parts`, seen to stay on the supports' pieces over each: by one box over
-    /// the whole of it, or over the whole of each half, and so on, each halved `least` times at
-    /// least. `room`: how many additional halvings there may be past those.
-    fn see(&self, parts: &[[f64; 2]], stand: &impl Fn(usize, f64) -> Option<Rc<Stand>>, room: &mut usize, least: usize) -> Stated<FeetOver> {
+    /// A section in each piece the proof took on these pieces of the supports, rising: one solution
+    /// that all the boxes that piece was proved in have. The proof halves a span as often as it needs,
+    /// and each time solves anew where the shorter pieces end, so each is asked by itself.
+    fn proved(&self) -> Stated<Vec<Section>> {
+        let of = self.proof.pieces.iter().filter(|piece| piece.on == self.on);
+        of.map(|piece| {
+            let (s, feet) = piece.middle;
+            let made = self.section(s, feet).filter(|x| !piece.one.is_empty() && piece.one.iter().all(|one| is_the_one(&x.root, one)));
+            made.ok_or_else(|| format!("at {s} of its spine, where its proof is not seen to be of one section"))
+        })
+        .collect()
+    }
+
+    /// Sees the feet over all of `parts` to stay on the supports' pieces over each: by one box over the
+    /// whole of it, or over the whole of each half, and so on. `room`: how many halvings there may be.
+    ///
+    /// Each box counts only where it is proved to be of the proof's own solution
+    /// ([`solidcore_ops::blend_feet::Feet::over`]): the sections at its two ends, which the next box has
+    /// too, and those of the proof's pieces it has the middles of, are each the one solution in it. At
+    /// the stations that starts from the feet the net is held to.
+    fn see(&self, parts: &[[f64; 2]], room: &mut usize) -> Stated<()> {
         let unseen = |q: [f64; 2]| format!("over {q:?} of its spine");
-        let mut all: Option<FeetOver> = None;
+        let proved = self.proved()?;
+        let own = |over: &FeetOver, q: [f64; 2], [a, b]: [&Section; 2]| {
+            let from = proved.partition_point(|x| x.s < q[0]);
+            let inside = proved.iter().skip(from).take_while(|x| x.s <= q[1]);
+            [a, b].into_iter().chain(inside).all(|x| is_the_one(&x.root, &over.one))
+        };
         for part in parts {
-            let asked = self.asked(part);
-            let ends = stand(self.k, part[0]).zip(stand(self.k, part[1])).ok_or_else(|| unseen(*part))?;
-            let mut left = vec![(*part, ends.0, ends.1, 0, None::<FeetOver>)];
-            while let Some((q, a, b, depth, mut wide)) = left.pop() {
+            // Whether the supports are asked to be there: over what the net runs over.
+            let asked = self.at[0] <= part[0] && part[1] <= self.at[1];
+            let ends = self.stand(part[0]).zip(self.stand(part[1])).ok_or_else(|| unseen(*part))?;
+            let mut left = vec![(ends.0, ends.1, 0, None::<FeetOver>)];
+            while let Some((a, b, depth, mut wide)) = left.pop() {
+                let q = [a.s, b.s];
                 // The kernel takes the law on the piece the part's middle is on, so that has to be
                 // inside the part.
                 let middle = 0.5 * (q[0] + q[1]);
@@ -1088,13 +1076,8 @@ impl Over<'_, '_> {
                     return Err(unseen(q));
                 }
                 let near = least_solved(self.leader, self.spine, self.k, q).ok_or_else(|| unseen(q))?;
-                let half = self.half(middle, [&a, &b], stand).ok_or_else(|| unseen(q))?;
-                // What the box says is of the certificate's own feet where the sections solved over `q`
-                // are in it: what ties the two is at `Feet::over`.
-                let over = if depth < least { None } else { self.kernel.over(q, [&a, &b], self.k, self.on) };
-                let over = over.filter(|over| [&a, &half, &b].into_iter().all(|x| of_one(over, q, x)));
-                let known = |over: &FeetOver| over.rates.iter().flatten().flatten().all(|x| x.is_finite());
-                if let Some(over) = over.filter(known) {
+                let over = self.kernel.over(q, [a.feet, b.feet], self.k, self.on).filter(|over| own(over, q, [&a, &b]));
+                if let Some(over) = over {
                     // A foot that crosses a knot at a station may be past it by a rounding all over a
                     // short part: the way back to it is in the box of the longer part that is of.
                     let far = |wide: &FeetOver| -> Option<f64> {
@@ -1103,32 +1086,20 @@ impl Over<'_, '_> {
                     };
                     let own = far(&over);
                     if own.or_else(|| far(wide.as_ref()?)).is_some_and(|far| far <= near) {
-                        all = Some(all.map_or(over, |all| both(&all, &over)));
                         continue;
                     }
                     if own.is_some() {
                         wide = Some(over);
                     }
                 }
-                if depth >= least {
-                    *room = room.checked_sub(1).filter(|_| depth < foot_halvings()).ok_or_else(|| unseen(q))?;
-                }
-                left.push(([middle, q[1]], half.clone(), b, depth + 1, wide));
-                left.push(([q[0], middle], a, half, depth + 1, wide));
+                *room = room.checked_sub(1).filter(|_| depth < foot_halvings()).ok_or_else(|| unseen(q))?;
+                let half = self.half(middle, [&a, &b]).ok_or_else(|| unseen(q))?;
+                left.push((half, b, depth + 1, wide));
+                left.push((a, half, depth + 1, wide));
             }
         }
-        all.ok_or_else(|| "it could not be followed".to_owned())
+        Ok(())
     }
-}
-
-/// What holds over two parts of the spine, each with its feet.
-fn both(a: &FeetOver, b: &FeetOver) -> FeetOver {
-    let hull = |a: [f64; 2], b: [f64; 2]| [a[0].min(b[0]), a[1].max(b[1])];
-    let each = |a: &[[[f64; 2]; 2]; 2], b: &[[[f64; 2]; 2]; 2]| std::array::from_fn(|i| std::array::from_fn(|j| hull(a[i][j], b[i][j])));
-    let speeds = std::array::from_fn(|i| std::array::from_fn(|j| a.speeds[i][j].max(b.speeds[i][j])));
-    let least = std::array::from_fn(|i| std::array::from_fn(|j| a.least[i][j].min(b.least[i][j])));
-    let points = std::array::from_fn(|i| std::array::from_fn(|j| hull(a.points[i][j], b.points[i][j])));
-    FeetOver { on: each(&a.on, &b.on), rates: each(&a.rates, &b.rates), speeds, least, points }
 }
 
 /// Sees that the spine of a round of an exact class is stated over the whole of `net`, and each
@@ -1478,26 +1449,6 @@ mod tests {
     }
 
     #[test]
-    fn each_piece_the_certificate_may_take_is_followed() {
-        let free = Along { knots: &HALVES, degree: 1, round: false };
-        let beside = |k: usize, on: [f64; 2], rate: [f64; 2]| free.beside(k, on, rate, 1.0).unwrap();
-        // From the knot at 1 on, and up to it: over any span the middle is clear of it.
-        assert_eq!(beside(2, [1.0 - 1e-12, 2.0], [0.9, 1.1]), [None; 2]);
-        assert_eq!(beside(1, [0.0, 1.0 + 1e-12], [0.9, 1.1]), [None; 2]);
-        // Along it, or out from it and back: a span may have both its feet there, and its middle on
-        // the other piece.
-        assert_eq!((free.piece([1.0, 1.0]), free.piece([1.0, 1.0 - 1e-12])), (Some(2), Some(1)));
-        assert_eq!(beside(2, [1.0, 1.0], [0.0, 0.0]), [Some(1), None]);
-        assert_eq!(beside(1, [0.5, 1.0], [-2.0, 2.0]), [None, Some(2)]);
-        // Clear of it, whichever way it goes, and at the net's own ends, where there is no other.
-        assert_eq!(beside(1, [0.0, 0.9], [-2.0, 2.0]), [None; 2]);
-        assert_eq!(beside(2, [1.1, 2.0], [0.0, 0.0]), [None; 2]);
-        // A cylinder's pieces are all on it, all round it.
-        let turned = Along { knots: &HALVES, degree: 1, round: true };
-        assert_eq!(turned.beside(2, [1.0, 1.0], [0.0, 0.0], 1.0), Some([None; 2]));
-    }
-
-    #[test]
     fn a_dense_supports_piece_is_found_without_looking_at_every_one() {
         // 2^12 pieces, every eighth knot four times.
         let n = 4096_usize;
@@ -1507,7 +1458,7 @@ mod tests {
         let points = knots.len() - 4;
         let places: Vec<f64> = (0..=2 * n).map(|i| 0.5 * i as f64).chain([-1.0, n as f64 + 1.0]).collect();
         looks::taken();
-        let found: Vec<usize> = places.iter().map(|x| way.piece([x - 0.25, x + 0.25]).unwrap()).collect();
+        let found: Vec<usize> = places.iter().map(|x| span_on(way.knots, way.degree, points, [*x; 2]).unwrap()).collect();
         let looks = looks::taken();
         // Between 2^12 and 2^13 knots: fourteen looks at most each.
         assert!(looks > 0 && knots.len() < 8192 && looks <= 14 * places.len(), "{looks} looks for {} feet", places.len());
@@ -1561,15 +1512,48 @@ mod tests {
     }
 
     #[test]
-    fn a_solved_foot_off_the_box_is_not_on_its_solution() {
-        assert!(holds([1.0, 2.0], 1.0, 0.0) && holds([1.0, 2.0], 2.0, 0.0));
-        // Beside it, on either side, by more and by less than a solve stops at.
-        for x in [1.0 - 1e-9, 2.0 + 1e-9] {
-            assert!(!holds([1.0, 2.0], x, 1e-12) && holds([1.0, 2.0], x, 1e-8));
+    fn boxes_that_lie_apart_are_of_two_solutions_however_near() {
+        // u (u - d) = 0 has a solution at 0 and one at d = 1e-13, nearer than a section is solved to.
+        // About each, a box of d/8 to either side has only the one in it: there the slope 2u - d is
+        // within a quarter of -d, or of d.
+        let d = 1e-13;
+        let one = |at: f64| {
+            let slopes = [at - d / 8.0, at + d / 8.0].map(|u| (2.0 * u - d) / (2.0 * at - d));
+            assert!(slopes.iter().all(|x| (x - 1.0).abs() <= 0.26), "one solution to the box about {at}");
+            [[[at - d / 8.0, at + d / 8.0]; 2]; 2]
+        };
+        let known = |at: f64| [[[at - d / 64.0, at + d / 64.0]; 2]; 2];
+        for (at, other) in [(0.0, d), (d, 0.0)] {
+            assert!(is_the_one(&known(at), &one(at)));
+            assert!(!is_the_one(&known(at), &one(other)));
         }
-        for (on, x) in [([1.0, 2.0], f64::NAN), ([1.0, 2.0], f64::INFINITY), ([f64::NAN; 2], 1.0)] {
-            assert!(!holds(on, x, 1e-12));
+        // Two boxes over one another by some of it, and the solution known where both are.
+        let beside = [[[-d / 16.0, d / 4.0]; 2]; 2];
+        assert!(is_the_one(&known(0.0), &one(0.0)) && is_the_one(&known(0.0), &beside));
+        // One number out is out, by as little as there is, and what is no number is.
+        let whole = [[[1.0, 2.0]; 2]; 2];
+        for bad in [[1.0, 2.0_f64.next_up()], [1.0_f64.next_down(), 2.0], [f64::NAN, 1.5], [1.5, f64::NAN], [1.8, 1.2]] {
+            for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let mut known = whole;
+                assert!(is_the_one(&known, &whole));
+                known[i][j] = bad;
+                assert!(!is_the_one(&known, &whole), "{bad:?}");
+            }
         }
+        assert!(!is_the_one(&whole, &[[[f64::NAN; 2]; 2]; 2]));
+    }
+
+    #[test]
+    fn a_knot_goes_to_the_nearest_station_and_stays_on_one() {
+        let row = [0.0, 1.0, 1.0 + 1e-15, 2.0];
+        assert!(row.is_sorted_by(|a, b| a < b));
+        // Both are within reach of either: each is itself.
+        for t in row {
+            assert_eq!(nearest(&row, t, 4e-15), Some(t));
+        }
+        assert_eq!(nearest(&row, 1.0 + 3e-15, 4e-15), Some(1.0 + 1e-15));
+        assert_eq!(nearest(&row, 1.0 - 3e-15, 4e-15), Some(1.0));
+        assert_eq!((nearest(&row, 1.5, 4e-15), nearest(&[], 1.0, 1.0), nearest(&row, f64::NAN, 1.0)), (None, None, None));
     }
 
     #[test]
