@@ -1,0 +1,1 @@
+offset: a sheet thickened to one side whose free end lies inside another face's wall keeps its ends, the overlapping walls joined, in place of a wall running past the sheet (#43609)
