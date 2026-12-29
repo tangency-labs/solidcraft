@@ -92,8 +92,8 @@ If the kernel can't do an operation, the feature says so by name. It doesn't fal
 
 ## Rule 4 (with scx): a change that needs both
 - The scx part goes first, with its own test there. SolidCraft's part follows on the scx version that has it.
-- **How long that takes:** scx is to be published at least once a day, probably more often. SolidCraft takes it from crates.io, each crate at one exact version.
-- **Where we want to get:** you push a change to scx, and then the change to SolidCraft that depends on it. The agents of both projects bundle as many of these as they can, publish the scx part, and test everything together in SolidCraft. This isn't set up yet.
+- **How long that takes:** scx is published every 8 hours, or sooner when the maintainers ask for a fix. SolidCraft takes it from crates.io, each crate at one exact version. If a fix can't wait, there can be a patch release: the version SolidCraft uses plus only that fix.
+- **Moving to a new version:** you push a change to scx, and then the change to SolidCraft that depends on it. One SolidCraft pull request moves to the new scx version and brings the changes that waited for it. SolidCraft's full tests run there. If scx is at fault, SolidCraft stays on the version it has. This isn't set up yet.
 - **Fix a bug where the code is.** Nobody has to move a crate to fix something in it.
 - New features start in SolidCraft's `feature-*` crates until the trial with gears has settled rule 3.
 
