@@ -8,6 +8,8 @@
 //! (row-vector convention, `p' = p·A + t`); the fourth column is not read, so it is handed on
 //! as `(0, 0, 0, 1)`.
 
+use solidcore_ops::session::BallTurn;
+
 use super::Body;
 use super::call::ops_as;
 use crate::{Error, Result};
@@ -15,6 +17,12 @@ use crate::{Error, Result};
 /// `smlib_brep_copy`: `SmApiBrepCopy`.
 pub(crate) fn copy(body: &Body) -> Result<Body> {
     ops_as("SmApiBrepCopy", &[("brep", body)], super::blend::refused, || body.copy())
+}
+
+/// A copy of `body` turned about its centre where it is one whole ball, `None` where it is not
+/// ([`solidcore_ops::boolean::turned_ball`]). Not one of the C API's calls.
+pub(crate) fn turned_ball(body: &Body, turn: BallTurn) -> Result<Option<Body>> {
+    ops_as("turned_ball", &[("brep", body)], super::blend::refused, || solidcore_ops::boolean::turned_ball(body, turn))
 }
 
 /// `smlib_brep_transform`: `SmBrep::Transform(matrix, TRUE)` on a copy of `body`. Every entry of

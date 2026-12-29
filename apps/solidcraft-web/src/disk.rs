@@ -299,6 +299,33 @@ pub fn is_abort(error_name: &str) -> bool {
     error_name == "AbortError"
 }
 
+/// How a browser's file-dialog error reads for saving: the user closed the dialog, the browser
+/// refused to show it here (no fresh user gesture, a managed policy, an embedded view), or another
+/// failure. Only a refusal falls back to a download; other failures stay errors to show (#28017).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickerError {
+    Cancelled,
+    Refused,
+    Failed,
+}
+
+/// What a file-dialog error with this `name` means for saving.
+pub fn picker_error(error_name: &str) -> PickerError {
+    if is_abort(error_name) {
+        PickerError::Cancelled
+    } else if matches!(error_name, "NotAllowedError" | "SecurityError") {
+        PickerError::Refused
+    } else {
+        PickerError::Failed
+    }
+}
+
+/// Where a design is saved when the browser refuses its save dialog: a download of `name`, through
+/// the same route as Download design. The user gets a file on their computer, never nothing (#28017).
+pub fn refused_save_path(name: &str) -> String {
+    format!("{DOWNLOADS_PREFIX}{name}")
+}
+
 /// Why a design stored in the browser can't take the name `name` (trimmed), if it can't: a name
 /// with a slash, `.` or `..` (which the browser's storage refuses), or one SolidCraft keeps for its
 /// own files: `reserved` (the recovered design) and the kept copies.
@@ -436,7 +463,10 @@ mod web {
     use wasm_bindgen_futures::{JsFuture, spawn_local};
     use web_sys::{FileSystemFileHandle, FileSystemHandle, IdbDatabase, IdbObjectStore, IdbOpenDbRequest, IdbRequest, IdbTransactionMode};
 
-    use super::{HANDLE_MAX_AGE_MS, is_abort, make_id, parse, path, picker_extensions, plan_prune, same_file_repeats, same_name_pairs, save_type};
+    use super::{
+        HANDLE_MAX_AGE_MS, PickerError, make_id, parse, path, picker_error, picker_extensions, plan_prune, refused_save_path, same_file_repeats,
+        same_name_pairs, save_type,
+    };
     use crate::files::{Files, err, read_handle};
 
     const DB: &str = "solidcraft-disk-handles";
@@ -450,12 +480,20 @@ mod web {
     /// Why a dialog gave no file.
     enum Pick {
         Cancelled,
+        /// The browser refused to show the dialog here (no fresh user gesture, a managed policy, an
+        /// embedded view). Saving falls back to a download; opening still reports the error.
+        Refused(String),
         Failed(String),
     }
 
     fn failed(e: JsValue) -> Pick {
         let name = Reflect::get(&e, &"name".into()).ok().and_then(|n| n.as_string()).unwrap_or_default();
-        if is_abort(&name) { Pick::Cancelled } else { Pick::Failed(err(e)) }
+        let message = err(e);
+        match picker_error(&name) {
+            PickerError::Cancelled => Pick::Cancelled,
+            PickerError::Refused => Pick::Refused(message),
+            PickerError::Failed => Pick::Failed(message),
+        }
     }
 
     /// Can this page show the browser's file dialogs and write to the files they pick?
@@ -507,8 +545,8 @@ mod web {
     }
 
     /// "Save to computer…" for a design kept in the browser: write a copy of `bytes` to a file the
-    /// user picks (call in the click), or download it where the browser can't pick one. The design
-    /// itself stays where it is.
+    /// user picks (call in the click), or download it where the browser can't pick one or refuses
+    /// to. The design itself stays where it is.
     pub fn save_copy(files: &Rc<Files>, name: &str, bytes: Vec<u8>) {
         if !supported() {
             if let Err(e) = crate::files::download(name, &bytes) {
@@ -516,7 +554,8 @@ mod web {
             }
             return;
         }
-        let promise = start_picker("showSaveFilePicker", &save_options(name));
+        let name = name.to_string();
+        let promise = start_picker("showSaveFilePicker", &save_options(&name));
         let files = files.clone();
         spawn_local(async move {
             let r = async {
@@ -528,15 +567,26 @@ mod web {
             match r.await {
                 Ok(saved) => files.say(format!("Saved a copy to {saved}"), false),
                 Err(Pick::Cancelled) => {}
+                Err(Pick::Refused(e)) => {
+                    // The browser won't show its save dialog here: hand over the copy as a download.
+                    log::warn!("the browser refused its save dialog: {e}; saving {name} as a download instead");
+                    match crate::files::download(&name, &bytes) {
+                        Ok(()) => files.say(format!("Saved a copy as a download: {name}"), false),
+                        Err(error) => files.say(format!("save to computer: {e}; saving a download failed: {error}"), true),
+                    }
+                }
                 Err(Pick::Failed(e)) => files.say(format!("save to computer: {e}"), true),
             }
         });
     }
 
     /// Save As, step one: show the browser's save dialog (call in the click). The answer is the
-    /// engine path the design is saved to, `None` when the dialog was closed.
+    /// engine path the design is saved to, `None` when the dialog was closed. If the browser
+    /// refuses to show it here, the answer is a download path instead (#28017).
     pub fn pick_save(files: &Rc<Files>, name: &str) -> impl std::future::Future<Output = Option<String>> + use<> {
-        let promise = start_picker("showSaveFilePicker", &save_options(name));
+        let fallback = refused_save_path(name);
+        let name = name.to_string();
+        let promise = start_picker("showSaveFilePicker", &save_options(&name));
         let files = files.clone();
         async move {
             let handle = match promise {
@@ -549,6 +599,13 @@ mod web {
             match handle {
                 Ok(h) => Some(register(&h)),
                 Err(Pick::Cancelled) => None,
+                Err(Pick::Refused(e)) => {
+                    // The browser won't show its save dialog here: write the design as a download, so
+                    // the save is kept. The existing Save As flow marks it saved once that write ends.
+                    log::warn!("the browser refused its save dialog: {e}; saving {name} as a download instead");
+                    files.say(format!("The browser did not allow its save dialog here; saving {name} as a download instead."), false);
+                    Some(fallback)
+                }
                 Err(Pick::Failed(e)) => {
                     files.say(format!("save: {e}"), true);
                     None
@@ -574,6 +631,11 @@ mod web {
             match r.await {
                 Ok((h, bytes)) => Some(arrive(&h, bytes)),
                 Err(Pick::Cancelled) => None,
+                Err(Pick::Refused(e)) => {
+                    // Opening has no download fallback: a refused Open dialog is still an error.
+                    files.say(format!("open: {e}"), true);
+                    None
+                }
                 Err(Pick::Failed(e)) => {
                     files.say(format!("open: {e}"), true);
                     None
@@ -1183,5 +1245,25 @@ mod tests {
         assert!(is_abort("AbortError"));
         assert!(!is_abort("NotAllowedError"));
         assert!(!is_abort("SecurityError"));
+    }
+
+    /// #28017: the browser refusing its save dialog falls back to a download, while closing the
+    /// dialog stays a cancel and any other failure stays an error to show.
+    #[test]
+    fn a_refused_save_dialog_falls_back_to_a_download() {
+        use PickerError::{Cancelled, Failed, Refused};
+        assert_eq!(picker_error("NotAllowedError"), Refused);
+        assert_eq!(picker_error("SecurityError"), Refused);
+        assert_eq!(picker_error("AbortError"), Cancelled);
+        assert_eq!(picker_error("InvalidStateError"), Failed);
+        assert_eq!(picker_error(""), Failed);
+
+        let drawing = format!("Plan.{}", solidcraft_engine::io::DRAWING_EXT);
+        for name in ["Untitled.sc", "Plate.solidcraft", "Frame.scprt", "Frame.scasm", drawing.as_str()] {
+            let path = refused_save_path(name);
+            assert_eq!(path, format!("/downloads/{name}"));
+            assert_eq!(route(&path), WriteTo::Download, "{name} is a download");
+            assert_eq!(design_save_route(&path), Ok(WriteTo::Download), "{name} is saved as a download");
+        }
     }
 }
