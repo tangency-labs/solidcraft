@@ -247,8 +247,14 @@ impl Lineage {
 
     /// The names (without piece qualifiers) of the faces of the bodies `names` of the model `before`
     /// the feature that the body this is the lineage of holds, in whole or in part. Read from the
-    /// history alone, through every stage: a pattern has one for each copy.
-    fn faces_held(&self, names: &std::collections::BTreeSet<String>, before: &crate::ModelState) -> std::collections::BTreeSet<String> {
+    /// history alone, through every stage: a pattern has one for each copy. `named` gives a body's
+    /// face names.
+    fn faces_held(
+        &self,
+        names: &std::collections::BTreeSet<String>,
+        before: &crate::ModelState,
+        named: fn(&crate::ModelBody) -> Arc<Vec<String>>,
+    ) -> std::collections::BTreeSet<String> {
         let mut found = std::collections::BTreeSet::new();
         let mut open: Vec<(&Lineage, usize)> = (0..self.history.faces.len()).map(|face| (self, face)).collect();
         let mut seen = std::collections::HashSet::new();
@@ -261,8 +267,8 @@ impl Lineage {
                 match lineage.operands.get(operand).map(Arc::as_ref) {
                     Some(Operand::Stage(stage)) => open.push((&stage.lineage, face)),
                     Some(Operand::Body(name)) if names.contains(name) => {
-                        let named = before.body(name).map(crate::naming::face_names);
-                        found.extend(named.and_then(|n| n.get(face).map(|n| crate::naming::strip_piece(n).to_string())));
+                        let faces = before.body(name).map(named);
+                        found.extend(faces.and_then(|n| n.get(face).map(|n| crate::naming::strip_piece(n).to_string())));
                     }
                     _ => {}
                 }
@@ -1092,20 +1098,48 @@ pub(crate) fn linked_tool(body: Body, fid: u64, carried: &[String]) -> Traced {
 /// finds the same face, and one to a face the heal removed finds nothing.
 pub(crate) fn linked_tool_from(body: Body, fid: u64, carried: &[String], source: Option<&[usize]>) -> Traced {
     let roles = (0..body.face_count())
-        .map(|k| match source.map_or(Some(k), |s| s.get(k).copied()) {
-            None => Vec::new(),
-            Some(k) => {
-                let numbered = format!("face:{k}");
-                match carried.get(k).filter(|n| !n.is_empty()) {
-                    Some(name) => {
-                        let primary = link_role(fid, name, 0);
-                        let legacy = legacy_link_role(fid, name, 0);
-                        if legacy == primary { vec![primary, numbered] } else { vec![primary, legacy, numbered] }
-                    }
-                    None => vec![numbered],
-                }
+        .map(|k| source.map_or(Some(k), |s| s.get(k).copied()).map_or_else(Vec::new, |k| linked_roles(fid, carried, k)))
+        .collect();
+    Traced::made(body, Some(roles))
+}
+
+/// The roles of face `k` of a linked or imported body: the name it has in the linked design, where
+/// `carried` has one, and its number.
+fn linked_roles(fid: u64, carried: &[String], k: usize) -> Vec<String> {
+    let numbered = format!("face:{k}");
+    match carried.get(k).filter(|n| !n.is_empty()) {
+        Some(name) => {
+            let primary = link_role(fid, name, 0);
+            let legacy = legacy_link_role(fid, name, 0);
+            if legacy == primary { vec![primary, numbered] } else { vec![primary, legacy, numbered] }
+        }
+        None => vec![numbered],
+    }
+}
+
+/// [`linked_tool_from`] for an import whose file lists the body's shells in another order than the
+/// body has them (`numbers`: `solidcraft_kernel::ImportedBody::face_numbers`). Each face keeps its
+/// number in the file, by which a design saved while the body had that order picked it (#42564).
+///
+/// A face of a shell the body has after others the file lists later (a hollow, or a solid loose in
+/// one) is named `within:<number>`, and answers to its number too: pieces of a body are named by
+/// the least of their faces' names ([`order_lumps`]), so the outside keeps the body's name, not
+/// the wall a Shell puts round a hollow the file lists first.
+pub(crate) fn imported_tool(body: Body, fid: u64, carried: &[String], source: Option<&[usize]>, numbers: &[usize]) -> Traced {
+    let mut last = 0;
+    let read: Vec<Vec<String>> = numbers
+        .iter()
+        .map(|&number| {
+            let mut roles = linked_roles(fid, carried, number);
+            if number < last && roles.len() == 1 {
+                roles.insert(0, format!("within:{number}"));
             }
+            last = last.max(number);
+            roles
         })
+        .collect();
+    let roles = (0..body.face_count())
+        .map(|k| source.map_or(Some(k), |s| s.get(k).copied()).and_then(|k| read.get(k).cloned()).unwrap_or_default())
         .collect();
     Traced::made(body, Some(roles))
 }
@@ -1649,8 +1683,10 @@ impl crate::ModelBody {
         remade.source_name = self.source_name.clone();
         remade.source_transform = self.source_transform.clone();
         remade.support_frame = self.support_frame.clone();
-        // A surface stays a surface through a change to its shape (#21969).
-        remade.sheet = self.sheet;
+        // A surface stays a surface through a change to its shape (#21969). One read from a file
+        // that closes on itself is a surface by its record alone, which holds nothing inside, and
+        // the change may rebuild it around material (#40402).
+        remade.sheet = self.sheet || self.is_closed_sheet();
         remade
     }
 
@@ -1866,7 +1902,8 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 /// (#21552); the faces the feature made are named after the feature itself, so they stay where
 /// they are. A feature saved before then (`Feature::least_face_piece_order`), or one that split
 /// a body it made itself, orders its pieces by their least face name alone, as builds before
-/// then did.
+/// then did. One saved while bodies past [`crate::naming::MAX_DEPTH`] features had their faces
+/// numbered (`Feature::numbered_piece_order`) reads those numbers here.
 ///
 /// A cut made since #29302 (`Feature::name_kept_by`) that first splits one body puts its largest
 /// piece first, then the piece its record names, so the name stays on the main part; one that
@@ -1925,7 +1962,7 @@ pub(crate) fn order_lumps(
         }
         // The faces the body had before the feature, by stem (`None`: order by the least face
         // name alone).
-        let had = if origin.feature.least_face_piece_order { None } else { faces_before(bodies, &members, &origin.before) };
+        let had = if origin.feature.least_face_piece_order { None } else { faces_before(bodies, &members, origin) };
         let key = |b: &crate::ModelBody| piece_key(b, origin, had.as_ref());
         let keys: Option<Vec<(PieceKey, usize)>> = members.iter().map(|i| bodies.get(*i).and_then(key).map(|k| (k, *i))).collect();
         let Some(mut keys) = keys else { continue };
@@ -1944,7 +1981,7 @@ pub(crate) fn order_lumps(
                     .bodies
                     .iter()
                     .filter(|b| b.feature == source.feature && apart.contains(&b.name))
-                    .flat_map(|b| crate::naming::face_names(b).iter().map(|n| crate::naming::strip_piece(n).to_string()).collect::<Vec<_>>())
+                    .flat_map(|b| names_as_saved(b, &origin.feature).iter().map(|n| crate::naming::strip_piece(n).to_string()).collect::<Vec<_>>())
                     .collect(),
             ),
             (_, had) => had,
@@ -2094,7 +2131,7 @@ pub(crate) fn kept_split_piece(
     let record = f.name_kept_by.as_deref().filter(|_| parts.len() > 1)?;
     let own = || -> Vec<std::collections::BTreeSet<String>> {
         let body = std::collections::BTreeSet::from([source.name.clone()]);
-        parts.iter().map(|p| p.lineage.as_ref().map(|l| l.faces_held(&body, before)).unwrap_or_default()).collect()
+        parts.iter().map(|p| p.lineage.as_ref().map(|l| l.faces_held(&body, before, crate::naming::face_names)).unwrap_or_default()).collect()
     };
     if record.is_empty() {
         let pieces: Vec<crate::ModelBody> = parts.iter().map(|p| source.remade(p.clone())).collect();
@@ -2193,7 +2230,14 @@ fn faces_of_body(
     origin: &Arc<crate::naming::NamingOrigin>,
 ) -> std::collections::BTreeSet<String> {
     match b.lineage() {
-        Some(lineage) => lineage.faces_held(apart, &origin.before),
+        Some(lineage) => {
+            let mut held = lineage.faces_held(apart, &origin.before, crate::naming::face_names);
+            // What the join recorded is one of these names: a number, or a name of today.
+            if origin.feature.numbered_piece_order {
+                held.extend(lineage.faces_held(apart, &origin.before, crate::naming::names_with_numbers));
+            }
+            held
+        }
         None => named_faces(b, origin).iter().map(|n| crate::naming::strip_piece(n)).filter(|n| had.contains(*n)).map(str::to_string).collect(),
     }
 }
@@ -2248,8 +2292,10 @@ impl crate::ModelState {
             let was = family().find_map(|b| b.split_from.as_deref().and_then(|n| origin.before.body(n)));
             let Some(was) = was.or_else(|| family().find_map(|b| origin.before.body(&b.name))) else { continue };
             let apart = kept_apart(was, &origin.before);
-            let own: Vec<_> =
-                members.iter().map(|b| b.names.lineage().map(|lineage| lineage.faces_held(&apart, &origin.before)).unwrap_or_default()).collect();
+            let own: Vec<_> = members
+                .iter()
+                .map(|b| b.names.lineage().map(|lineage| lineage.faces_held(&apart, &origin.before, crate::naming::face_names)).unwrap_or_default())
+                .collect();
             out.push(SplitBody {
                 source: was.feature,
                 pieces: members.iter().enumerate().map(|(at, b)| (b.name.clone(), own_face(&own, at))).collect(),
@@ -2349,11 +2395,17 @@ fn stem_piece(bodies: &[crate::ModelBody], p: &Prepared, key: &str, origin: &Arc
     }
 }
 
+/// The face names of `b` that say which piece `feature` gives a body's name to
+/// ([`crate::Feature::numbered_piece_order`]).
+fn names_as_saved(b: &crate::ModelBody, feature: &crate::Feature) -> Arc<Vec<String>> {
+    if feature.numbered_piece_order { crate::naming::names_with_numbers(b) } else { crate::naming::face_names(b) }
+}
+
 /// The face names of piece `b` as `origin`, the feature that made it, names them.
 fn named_faces(b: &crate::ModelBody, origin: &Arc<crate::naming::NamingOrigin>) -> Arc<Vec<String>> {
     let mut named = b.clone();
     named.names = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
-    crate::naming::face_names(&named)
+    names_as_saved(&named, &origin.feature)
 }
 
 /// What [`order_lumps`] sorts a piece by: whether it holds none of the faces of the body it was
@@ -2387,12 +2439,12 @@ fn piece_key(b: &crate::ModelBody, origin: &Arc<crate::naming::NamingOrigin>, ha
 }
 
 /// The stems of the face names (`naming::strip_piece`) of the body that the pieces `members` of
-/// `bodies` were split from, as it was in `before`: the body a piece past the first says it was
+/// `bodies` were split from, as it was before `origin`'s feature: the body a piece past the first says it was
 /// split off, else the one whose name a piece kept. `None` where it was no body then: the feature
 /// made it itself, and its faces are all the feature's.
-fn faces_before(bodies: &[crate::ModelBody], members: &[usize], before: &crate::ModelState) -> Option<std::collections::BTreeSet<String>> {
-    let source = source_body(bodies, members, before)?;
-    Some(crate::naming::face_names(source).iter().map(|n| crate::naming::strip_piece(n).to_string()).collect())
+fn faces_before(bodies: &[crate::ModelBody], members: &[usize], origin: &crate::naming::NamingOrigin) -> Option<std::collections::BTreeSet<String>> {
+    let source = source_body(bodies, members, &origin.before)?;
+    Some(names_as_saved(source, &origin.feature).iter().map(|n| crate::naming::strip_piece(n).to_string()).collect())
 }
 
 /// The body in `before` that the pieces `members` of `bodies` were split from: the one a piece
