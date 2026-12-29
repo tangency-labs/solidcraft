@@ -765,6 +765,7 @@ fn a_slot_does_not_take_its_overall_length_from_another_sketchs_body() {
 /// The edges of a body the view leaves out don't stand in the way of the slot it draws: a slot built
 /// twice, 5 tall and from 0 to 20 with its foot in a plate 10 thick, so its drawn edges are at 10 and
 /// 20 and the left-out body's, at 0 and 5, are nearer the sketch. With both left out it is not drawn.
+/// A block away from the slot stays in the view, which can't leave out everything.
 #[test]
 fn a_slots_overall_length_comes_in_beside_a_body_the_view_leaves_out() {
     let mut s = Session::default();
@@ -772,6 +773,8 @@ fn a_slots_overall_length_comes_in_beside_a_body_the_view_leaves_out() {
     let [overall, _] = dimensioned_slot(&mut s, "Slot", 0.0, 50.0, 10.0);
     run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 20, "operation": "join", "targets": ["Plate"]}));
     run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 5, "operation": "new", "body_name": "Low"}));
+    let block = json!({"length": 10, "width": 10, "height": 10, "center": [90, 90, 25], "operation": "new", "body_name": "Block"});
+    run(&mut s, "solid.box", block);
     let top = view(&mut s, json!("top"), [150.0, 150.0]);
     let hide = |s: &mut Session, bodies: &[&str]| {
         let bodies: Vec<Value> = bodies.iter().map(|body| json!({"path": [], "body": body})).collect();
