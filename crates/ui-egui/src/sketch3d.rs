@@ -736,7 +736,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
         "sketch.line" => {
             if let Some(a) = chain().last().copied() {
                 let r = match (on_plane(app, a), on_plane(app, p)) {
-                    (Some(qa), Some(qb)) => app.run("sketch.line", json!({"points": [[qa.x, qa.y], [qb.x, qb.y]], "infer": true})),
+                    (Some(qa), Some(qb)) => {
+                        let infer = app.preferences.sketch_infer_constraints;
+                        app.run("sketch.line", json!({"points": [[qa.x, qa.y], [qb.x, qb.y]], "infer": infer}))
+                    }
                     _ => app.run("sketch.line3d", json!({"points": [[a.x, a.y, a.z], [p.x, p.y, p.z]]})),
                 };
                 report(app, r);
@@ -963,13 +966,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
             painter.galley(hint.min, galley, tk.text);
             crate::scenario::publish_rect("viewport:snap_hint", hint);
         }
-        painter.text(
-            crate::tool_cursor::readout_at(painter, proj.rect, s),
-            egui::Align2::LEFT_TOP,
-            format!("{}, {}, {}", crate::prefs::show_mm(app, h.x, 1), crate::prefs::show_mm(app, h.y, 1), crate::prefs::show_mm(app, h.z, 1)),
-            egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small),
-            tk.text_dim,
-        );
+        let start = crate::tool_cursor::readout_at(painter, proj.rect, s);
+        let xyz = format!("{}, {}, {}", crate::prefs::show_mm(app, h.x, 1), crate::prefs::show_mm(app, h.y, 1), crate::prefs::show_mm(app, h.z, 1));
+        crate::sketch_cursor_readout::paint(painter, start, xyz);
     }
     if matches!(t.cmd, "sketch.arc.three_point" | "sketch.arc3d") && pts.len() == 2 {
         // The arc the third click would finish: from the first point to the second, through the cursor.

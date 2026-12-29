@@ -65,7 +65,8 @@ impl Form {
         self.adopt_hierarchy(hierarchy, true)
     }
     /// Bridge the two openings picked by `edges` or `vertices`. The opening whose first point has the
-    /// lower number is the first of `options`' pairing.
+    /// lower number is the first of `options`' pairing. With symmetry on the copies of the two
+    /// openings are bridged too, or the bridge is one that is its own copy.
     pub fn bridge_boundaries(&mut self, edges: &[[usize; 2]], vertices: &[usize], options: BridgeOptions) -> Result<()> {
         if self.hierarchy.as_ref().is_some_and(Hierarchy::has_quad_cap_history) {
             return Err(error("Bridge would replace the reserved or retired quad cap face slots"));
@@ -108,10 +109,54 @@ impl Form {
         }
         let a = *seeds.first().ok_or_else(|| error("missing first boundary"))?;
         let b = *seeds.get(1).ok_or_else(|| error("missing second boundary"))?;
-        // The bridge only adds faces between kept points and puts its rings after them, so the
-        // materialized numbers stay.
-        self.adopt_base(cage.bridge_with([a, b], options).map_err(error)?, Some(&remap))
+        let bridged = match &self.symmetry {
+            // The partners in the cage the bridge is built on, which is not the refined Form's own.
+            Some(symmetry) => cage.bridge_symmetric([a, b], options, &symmetry.rederive(&cage).map_err(error)?),
+            None => cage.bridge_with([a, b], options),
+        };
+        // The bridge only adds faces between kept points and puts its rings, and with symmetry
+        // those of its copies, after them, so the materialized numbers stay.
+        self.adopt_base(bridged.map_err(error)?, Some(&remap))
     }
+}
+
+/// An Insert Point chain on a mirrored Form: the chain as it is inserted, and its mirror image.
+/// Where the chain and its image ask for a point on the same edge, the point goes midway between
+/// the two requests, as two moved partners meet at their mean: that is the middle of an edge that
+/// crosses the mirror plane. `Form::insert_points` refuses circular symmetry before this.
+pub(super) fn mirrored_chain(records: &[InsertRecord], symmetry: &Symmetry) -> Result<[Vec<InsertRecord>; 2]> {
+    // A request on the mirrored edge, measured from that edge's lower point as every request is.
+    let image = |(edge, fraction): InsertRecord| -> Result<InsertRecord> {
+        let [Some(&a), Some(&b)] = loop_key(edge).map(|id| symmetry.partners.get(id)) else {
+            return Err(error("missing mirrored insertion control"));
+        };
+        Ok((loop_key([a, b]), loop_fraction([a, b], fraction)))
+    };
+    let mut requested = BTreeMap::new();
+    for &(edge, fraction) in records {
+        requested.entry(loop_key(edge)).or_insert(fraction);
+    }
+    let settled = |(edge, fraction): InsertRecord| -> Result<InsertRecord> {
+        let edge = loop_key(edge);
+        let (other, mirrored) = image((edge, fraction))?;
+        // What the chain's mirror image asks for on this edge.
+        let Some(&there) = requested.get(&other) else { return Ok((edge, fraction)) };
+        let (_, back) = image((other, there))?;
+        Ok((
+            edge,
+            match edge.cmp(&other) {
+                // An edge in the mirror plane keeps the request; one across it is cut in its middle.
+                std::cmp::Ordering::Equal if back == fraction => fraction,
+                std::cmp::Ordering::Equal => 0.5,
+                std::cmp::Ordering::Less => (fraction + back) / 2.0,
+                // Exactly the image of what the other edge of the pair gets.
+                std::cmp::Ordering::Greater => image((other, (there + mirrored) / 2.0))?.1,
+            },
+        ))
+    };
+    let chain = records.iter().copied().map(settled).collect::<Result<Vec<_>>>()?;
+    let mirrored = chain.iter().copied().map(image).collect::<Result<Vec<_>>>()?;
+    Ok([chain, mirrored])
 }
 
 impl Form {
@@ -450,9 +495,9 @@ impl Form {
         tolerance: f64,
     ) -> Result<()> {
         let Some(original) = &source.symmetry else { return Ok(()) };
-        let symmetry = self.symmetry.as_ref().ok_or_else(|| error("Insert Loop lost its mirror correspondence"))?;
+        let symmetry = self.symmetry.as_ref().ok_or_else(|| error("the insertion lost its mirror correspondence"))?;
         if symmetry.partners.get(..original.partners.len()) != Some(original.partners.as_slice()) {
-            return Err(error("Insert Loop changed an existing mirror partner identity"));
+            return Err(error("the insertion changed an existing mirror partner"));
         }
         let mut endpoints = BTreeMap::<_, Vec<_>>::new();
         for ((&(edge, fraction), &vertex), &target) in records.iter().zip(inserted).zip(targets) {

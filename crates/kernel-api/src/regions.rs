@@ -127,6 +127,18 @@ pub trait Regions: Backend {
     /// read exactly, does not close or whose loops' places are not decided.
     fn plane_section_regions(&self, body: &Self::Form, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>, Self::Error>;
 
+    /// [`Regions::plane_section_regions`], kept to what every one of `half_spaces` keeps: each is a
+    /// point of its own plane and that plane's normal, which points away from what is kept. A
+    /// half-space whose plane is `plane` keeps the whole section. Errors as there, and for a
+    /// half-space whose point is not finite or whose normal has no direction.
+    fn plane_section_regions_within(
+        &self,
+        body: &Self::Form,
+        plane: &Plane,
+        half_spaces: &[(Vec3, Vec3)],
+        tolerance: f64,
+    ) -> Result<Vec<Region2>, Self::Error>;
+
     /// `body`'s faces seen along `plane`'s normal: every planar face parallel to the plane read
     /// exactly as regions in the plane's coordinates, with its level along the normal and whether
     /// it faces along it, and the counts of the walls along the normal and of the other faces,
