@@ -1452,6 +1452,18 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_narrow_piece_covered_from_side_to_side_is_covered() {
+        let region = piece(0.0, false, [3.0, 3.001], true);
+        let under = |from: f64, to: f64| {
+            let lid = rect(5.0, 0.0, 10.0, from, to, false);
+            under(&region, &[lid], &square_on(), 1.0).blocked
+        };
+        // 0.001 × 10, under a lid no wider than itself. One over half of it is a sliver.
+        near(under(3.0, 3.001), 0.01, 1e-9);
+        near(under(3.0, 3.0005), 0.0, 0.0);
+    }
+
+    #[test]
     fn narrow_pieces_a_hair_apart_cover_together() {
         let region = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
         let (wide, gap) = (0.0015, 1e-6);

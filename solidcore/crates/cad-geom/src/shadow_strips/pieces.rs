@@ -9,7 +9,9 @@
 //!
 //! The work is bounded: [`COLUMNS`] columns are each halved at most [`MOST_HALVINGS`] times, by
 //! an explicit stack of no more than the sum of the two, so a face has at most 32,769 lines; and
-//! each span of a line has at most [`MOST_STEPS`] steps.
+//! each span of a line has at most [`MOST_STEPS`] steps. The caller says how many triangles it
+//! takes at most. How many the lines give is worked out before any is made, and before a line is
+//! read finer, so about five corners at most are held for each triangle allowed.
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
@@ -78,6 +80,9 @@ pub struct Corner {
 /// Where two neighbouring lines, as close as they get, still differ in their number of spans,
 /// what lies between them is left out: compare the area with the face's own.
 ///
+/// `Ok(None)` too when it would take more than `most` triangles, or lines with more than `most`
+/// spans between them: such a face can't be told. It is never cut short.
+///
 /// It counts one step for each line and for each place read.
 ///
 /// # Errors
@@ -87,9 +92,10 @@ pub fn triangles(
     face: &mut dyn Trimmed,
     chord: f64,
     turn: f64,
+    most: usize,
     poll: &mut Poll<'_>,
 ) -> Result<Option<Vec<[Corner; 3]>>, Halt> {
-    match cut(face, chord, turn, poll) {
+    match cut(face, chord, turn, most, poll) {
         Ok(found) => Ok(Some(found)),
         Err(End::Unreadable) => Ok(None),
         Err(End::Halt(halt)) => Err(halt),
@@ -98,6 +104,7 @@ pub fn triangles(
 
 /// Why a face was not read to its end.
 enum End {
+    /// It can't be read, or takes more triangles than allowed.
     Unreadable,
     Halt(Halt),
 }
@@ -112,17 +119,18 @@ fn cut(
     face: &mut dyn Trimmed,
     chord: f64,
     turn: f64,
+    most: usize,
     poll: &mut Poll<'_>,
 ) -> Result<Vec<[Corner; 3]>, End> {
     let usable = |x: f64| x.is_finite() && x > 0.0;
-    if !(usable(chord) && usable(turn)) {
+    if !(usable(chord) && usable(turn) && most > 0) {
         return Err(End::Unreadable);
     }
     let flat = Flat {
         chord,
         cos: det::cos(turn.min(PI)),
     };
-    let mut surface = Surface::new(face, poll)?;
+    let mut surface = Surface::new(face, most, poll)?;
     let lines = surface.lines(&flat, poll)?;
     let (lines, stride) = surface.steps(lines, &flat, poll)?;
 
@@ -206,10 +214,16 @@ struct Surface<'a> {
     /// The largest scale found inside: next to nothing of it is a place where the surface runs
     /// together.
     usual: f64,
+    /// The most triangles it may take.
+    most: usize,
 }
 
 impl<'a> Surface<'a> {
-    fn new(face: &'a mut dyn Trimmed, poll: &mut Poll<'_>) -> Result<Surface<'a>, End> {
+    fn new(
+        face: &'a mut dyn Trimmed,
+        most: usize,
+        poll: &mut Poll<'_>,
+    ) -> Result<Surface<'a>, End> {
         let bounds = face.bounds();
         let proper = |[from, to]: [f64; 2]| from < to && (to - from).is_finite();
         if !bounds.into_iter().all(proper) {
@@ -219,6 +233,7 @@ impl<'a> Surface<'a> {
             face,
             bounds,
             usual: 0.0,
+            most,
         };
         // Off the middle and off each other, or a surface that repeats could hide itself.
         for along_u in [0.21, 0.5, 0.83] {
@@ -254,7 +269,7 @@ impl<'a> Surface<'a> {
         // along `u`.
         let inward = |[from, to]: [f64; 2], at: f64| {
             let step = (to - from) * 1e-3;
-            if at < 0.5 * (from + to) {
+            if at < part([from, to], 0.5) {
                 at + step
             } else {
                 at - step
@@ -293,6 +308,9 @@ impl<'a> Surface<'a> {
                 break;
             }
         }
+        if inside.len() > self.most {
+            return Err(End::Unreadable);
+        }
         let mut spans = Vec::new();
         for span @ [from, to] in inside {
             if !(from.is_finite() && to.is_finite()) {
@@ -323,18 +341,30 @@ impl<'a> Surface<'a> {
             };
             stack.push((self.line(u, if last { -1.0 } else { 0.0 }, poll)?, 0));
         }
+        // The columns so far, and the spans of all the lines kept.
+        let mut found = 0_usize;
+        let mut held = lines.iter().map(|line| line.spans.len()).sum::<usize>();
         while let (Some(left), Some((right, halved))) = (lines.last(), stack.pop()) {
-            if halved == MOST_HALVINGS {
-                lines.push(right);
-                continue;
-            }
-            let middle = self.line(0.5 * (left.u + right.u), 0.0, poll)?;
-            if between(left, &middle, &right, flat) {
-                lines.push(right);
+            let middle = if halved == MOST_HALVINGS {
+                None
             } else {
+                Some(self.line(part([left.u, right.u], 0.5), 0.0, poll)?)
+            };
+            if let Some(middle) = middle.filter(|middle| !between(left, middle, &right, flat)) {
                 stack.push((right, halved + 1));
                 stack.push((middle, halved + 1));
+                continue;
             }
+            let spans = right.spans.len();
+            if spans == left.spans.len() {
+                found = found.saturating_add(spans);
+            }
+            held = held.saturating_add(spans);
+            // Each column gives two triangles at least.
+            if held > self.most || found.saturating_mul(2) > self.most {
+                return Err(End::Unreadable);
+            }
+            lines.push(right);
         }
         Ok(lines)
     }
@@ -347,8 +377,24 @@ impl<'a> Surface<'a> {
         flat: &Flat,
         poll: &mut Poll<'_>,
     ) -> Result<(Vec<Line>, usize), End> {
+        let sides: Vec<usize> = lines.iter().map(|line| line.spans.len()).collect();
+        for (i, line) in lines.iter_mut().enumerate() {
+            // A line unlike both its neighbours is in no column, and need not be read finer.
+            let beside = [i.checked_sub(1), i.checked_add(1)];
+            let alike = |j: Option<usize>| j.and_then(|j| sides.get(j)) == sides.get(i);
+            if !beside.into_iter().any(alike) {
+                line.spans.clear();
+            }
+        }
+        let each = columns(&lines).count().saturating_mul(2);
         let (mut stored, mut steps) = (FIRST_STEPS, 1);
-        while steps < MOST_STEPS {
+        loop {
+            if each.saturating_mul(steps) > self.most {
+                return Err(End::Unreadable);
+            }
+            if steps >= MOST_STEPS {
+                break;
+            }
             // The middle of each step must be there to look at.
             if stored < 2 * steps {
                 for line in &mut lines {
@@ -426,6 +472,10 @@ fn between(left: &Line, middle: &Line, right: &Line, flat: &Flat) -> bool {
 /// A corner exactly on that line belongs to both sides, so a triangle with no corner past it on
 /// one side is not cut. One with all three on it is a wall. What is no wider than a hair is left
 /// out: it has no direction of its own.
+///
+/// A triangle with a number that can't be used, or an `up` without a direction, can't be told: it
+/// becomes a [`Shape::Box`], which [`shade`](super::shade) leaves unread. An `error` that is not
+/// a finite number leaves every patch unread there.
 #[must_use]
 pub fn patches(
     face: usize,
@@ -435,9 +485,26 @@ pub fn patches(
     error: f64,
 ) -> Vec<Patch> {
     let mut found = Vec::new();
+    let level = up.normalized();
     for corners in triangles {
         let [a, b, c] = corners;
-        let Some(normal) = (b.at - a.at).cross(c.at - a.at).normalized() else {
+        let shares = corners.map(|corner| (corner.at, corner.normal.dot(up)));
+        let across = (b.at - a.at).cross(c.at - a.at);
+        let told = level.is_some()
+            && across.len().is_finite()
+            && corners.iter().all(|c| finite(c.at) && finite(c.normal))
+            && shares.iter().all(|(_, share)| share.is_finite());
+        if !told {
+            found.push(Patch {
+                face,
+                solid,
+                shape: Shape::Box,
+                rings: vec![corners.map(|corner| corner.at).to_vec()],
+                error,
+            });
+            continue;
+        }
+        let Some(normal) = across.normalized() else {
             continue;
         };
         // Out of the material, whichever way round the corners run.
@@ -457,7 +524,6 @@ pub fn patches(
                 });
             }
         };
-        let shares = corners.map(|corner| (corner.at, corner.normal.dot(up)));
         let mut edge_on = true;
         for side in [1.0, -1.0] {
             if shares.iter().any(|(_, share)| share * side > 0.0) {
@@ -467,7 +533,7 @@ pub fn patches(
         }
         if edge_on {
             // Its own plane may lean where the surface doesn't.
-            let across = up.normalized().map(|up| normal - up * normal.dot(up));
+            let across = level.map(|up| normal - up * normal.dot(up));
             let normal = across.and_then(Vec3::normalized).unwrap_or(normal);
             add(normal, normal, corners.map(|corner| corner.at).to_vec());
         }
@@ -520,6 +586,7 @@ mod tests {
 
     const CHORD: f64 = 0.05;
     const TURN: f64 = 10.0 * PI / 180.0;
+    const MOST: usize = 10_000;
 
     /// A surface by its formula: the point, the normal and the area to a unit of (u, v).
     type Formula = Box<dyn Fn(f64, f64) -> (Vec3, Vec3, f64)>;
@@ -600,7 +667,7 @@ mod tests {
 
     fn read(mut face: Face) -> Option<Vec<[Corner; 3]>> {
         let stopped = || false;
-        triangles(&mut face, CHORD, TURN, &mut Poll::new(&stopped, None)).unwrap()
+        triangles(&mut face, CHORD, TURN, MOST, &mut Poll::new(&stopped, None)).unwrap()
     }
 
     fn area(triangles: &[[Corner; 3]]) -> f64 {
@@ -780,7 +847,7 @@ mod tests {
 
     #[test]
     fn reading_counts_its_steps_and_can_be_stopped() {
-        let run = |poll: &mut Poll<'_>| triangles(&mut ball(15.0, 1.0), CHORD, TURN, poll);
+        let run = |poll: &mut Poll<'_>| triangles(&mut ball(15.0, 1.0), CHORD, TURN, MOST, poll);
         let (running, stopped) = (|| false, || true);
         let mut poll = Poll::new(&running, None);
         let full = run(&mut poll).unwrap().unwrap();
@@ -806,9 +873,113 @@ mod tests {
         ] {
             let mut poll = Poll::new(&running, None);
             assert_eq!(
-                triangles(&mut ball(15.0, 1.0), chord, turn, &mut poll),
+                triangles(&mut ball(15.0, 1.0), chord, turn, MOST, &mut poll),
                 Ok(None)
             );
+        }
+    }
+
+    /// The triangles, if there are no more than `most`, and the steps it took.
+    fn at_most(mut face: Face, most: usize) -> (Option<usize>, u64) {
+        let running = || false;
+        let mut poll = Poll::new(&running, None);
+        let got = triangles(&mut face, CHORD, TURN, most, &mut poll).unwrap();
+        (got.map(|t| t.len()), poll.used())
+    }
+
+    #[test]
+    fn a_face_of_too_many_pieces_is_not_told() {
+        // 64 columns of 32 steps, and not one triangle fewer.
+        for (most, want) in [
+            (10_000, Some(4096)),
+            (4096, Some(4096)),
+            (4095, None),
+            (0, None),
+        ] {
+            assert_eq!(at_most(ball(15.0, 1.0), most).0, want, "{most}");
+        }
+
+        // Its normals are noise everywhere, or along v only. The squares keep the noise from
+        // repeating at the places read.
+        let noisy = |along_u: f64| {
+            let mut face = square(|_| Some(vec![[0.0, 10.0]]));
+            face.surface = Box::new(move |x, y| {
+                let (s, c) = det::sin_cos(x * x * along_u + y * y * 9876.54);
+                (v(x, y, 0.0), v(s, c, 0.0), 1.0)
+            });
+            at_most(face, 100)
+        };
+        // 9 places for the scale, then 6 steps a line: its spans and 5 places. The two lines on
+        // the ends ask for their spans twice. Of the lines, 9 are there at first.
+        let first = 9 + 9 * 6 + 2;
+        // The 51st column is one too many. With all of them halved 12 times, from the left, no
+        // more than 50 + 12 lines were put in the middle of one.
+        let (got, used) = noisy(12_345.678);
+        assert!(got.is_none() && used <= first + 62 * 6, "{used}");
+        // 8 columns, each looked at once in its middle. At 4 steps the 9 lines are read in 8, 4
+        // places more; 8 steps would be 128 triangles.
+        let (got, used) = noisy(0.0);
+        assert!(got.is_none() && used <= first + 8 * 6 + 9 * 4, "{used}");
+    }
+
+    #[test]
+    fn a_line_of_too_many_spans_is_not_read() {
+        let many = |_| {
+            Some(
+                (0..1000)
+                    .map(|i| [f64::from(i), f64::from(i) + 0.5])
+                    .collect(),
+            )
+        };
+        let mut face = square(many);
+        face.bounds[1] = [0.0, 1000.0];
+        let (got, used) = at_most(face, 100);
+        // The places for the scale, and the spans of the first line, asked for twice.
+        assert!(got.is_none() && used <= 9 + 2, "{used}");
+    }
+
+    #[test]
+    fn a_range_near_the_largest_number_is_read_as_any_other() {
+        let mut face = square(|_| Some(vec![[0.9e308, 1.7e308]]));
+        face.bounds = [[0.9e308, 1.7e308]; 2];
+        face.surface = Box::new(|x, y| {
+            let [x, y] = [x, y].map(|c| (c - 0.9e308) / 0.8e308 * 10.0);
+            (v(x, y, 0.0), v(0.0, 0.0, 1.0), 1.0)
+        });
+        let got = read(face).unwrap();
+        assert_eq!(got.len(), 16);
+        near(area(&got), 100.0, 1e-9);
+    }
+
+    #[test]
+    fn a_number_that_cannot_be_used_is_never_a_free_piece() {
+        let up = v(0.0, 0.0, 1.0);
+        let good = sloped([1.0, 0.5, -1.0]);
+        let with = |change: fn(&mut Corner)| {
+            let mut bad = good;
+            change(&mut bad[1]);
+            bad
+        };
+        let nan = f64::NAN;
+        let cases = [
+            (good, v(0.0, 0.0, 0.0), CHORD),
+            (good, v(nan, 0.0, 1.0), CHORD),
+            (good, v(0.0, 0.0, f64::INFINITY), CHORD),
+            (good, up, nan),
+            (good, up, f64::INFINITY),
+            (with(|c| c.normal.z = f64::NAN), up, CHORD),
+            (with(|c| c.normal.x = f64::INFINITY), up, CHORD),
+            (with(|c| c.at.y = f64::NAN), up, CHORD),
+            (with(|c| c.at.y = 1e200), up, CHORD),
+        ];
+        for (i, (triangle, along, error)) in cases.into_iter().enumerate() {
+            let got = patches(0, 0, &[triangle], along, error);
+            assert!(!got.is_empty(), "case {i} is lost");
+            let parts: Vec<Part> = got.into_iter().map(Part::Exact).collect();
+            let running = || false;
+            let mut poll = Poll::new(&running, None);
+            let got = shade(&parts, up, &tolerances(), &mut poll).unwrap();
+            assert!(got.parts.iter().all(|p| *p == Shade::Unread), "case {i}");
         }
     }
 
@@ -843,6 +1014,9 @@ mod tests {
             let [_, _, covered] = shaded(ball(8.0, -1.0), up);
             let within = if up.x == 0.0 { 8.04 } else { rim };
             near(covered, 804.248, within);
+            // That is far more than it comes to. A face covered all over is known to read low by
+            // 1 to 4%, an approximation of this method: no more than that may be lost.
+            assert!(covered > 0.96 * 804.248, "{up:?}: {covered}");
         }
     }
 }
