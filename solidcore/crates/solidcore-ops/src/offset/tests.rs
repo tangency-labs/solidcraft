@@ -30026,27 +30026,32 @@ fn a_thread_moved_in_part_or_with_a_cross_hole_is_built_right_or_refused() {
 }
 
 /// The work of moving a thread with its chamfers, in fuel (a count of the kernel's work, not a
-/// time), grows no faster than the thread: 16 mm of it costs at most 4 times what 4 mm costs. The
-/// longer move stops at that limit.
+/// time), grows no faster than the thread: from 16 to 24 mm a millimetre costs at most 1.3 times
+/// what it costs from 12 to 16 mm. It is 6,788 to 5,805, 1.17 times. Work that grew with the square
+/// of the length would cost (24^2 - 16^2) / 8 = 40 to (16^2 - 12^2) / 4 = 28, 1.43 times. The limit
+/// of 150,000 keeps all of it from getting dearer together: 24 mm costs 125,388, and a fifth more
+/// is 150,466. Moving every turn by itself costs 3,702,544.
 #[test]
 fn moving_a_chamfered_thread_costs_work_in_proportion_to_its_length() {
     use crate::fuel::{counting, within, Fuel};
     all_fixes();
-    let work = |height: f64, limit: Fuel| {
+    let work = |height: f64| {
         let b = chamfered_thread(height, false);
         let o = order(&b);
         let faces = ThreadFaces::of(&b, &o, height).all();
-        counting(|| {
-            within(limit, || {
+        let (moved, spent) = counting(|| {
+            within(Fuel::Limit(150_000), || {
                 offset_faces_with(&b, &o, &faces, -0.05, Contract::Closed)
             })
-        })
+        });
+        moved.unwrap_or_else(|e| panic!("{height} mm, over the limit after {spent} fuel: {e:?}"));
+        spent
     };
-    let (moved, short) = work(4.0, Fuel::Unlimited);
-    moved.unwrap();
-    let (moved, long) = work(16.0, Fuel::Limit(4 * short));
-    println!("fuel: 4 mm {short}, 16 mm {long}");
-    moved.unwrap_or_else(|e| panic!("over 4 times {short} fuel: {e:?}"));
+    let [short, middle, long] = [12.0, 16.0, 24.0].map(work);
+    println!("fuel: 12 mm {short}, 16 mm {middle}, 24 mm {long}");
+    // (long - middle) / 8 <= 1.3 (middle - short) / 4
+    let (first, second) = (middle.saturating_sub(short), long.saturating_sub(middle));
+    assert!(10 * second <= 26 * first, "{short}, {middle}, {long}");
 }
 
 /// Moving a thread with its chamfers takes at most 4 times the fuel of making it (the hole, the
