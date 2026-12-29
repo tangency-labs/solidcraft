@@ -1,0 +1,1 @@
+blend: a chamfer that turns just before a face's end, between two patched faces and the next ones, is carried on to that end and builds at its first try (#39433)
