@@ -1,0 +1,71 @@
+{
+  "ar": {
+    "cmd.sketch_rectangle_rounded_center": "مستطيل مستدير الزوايا من المركز",
+    "cmd.sketch_rectangle_rounded_three_point": "مستطيل مستدير الزوايا بثلاث نقاط",
+    "help.sketch.rectangle.rounded_center": "يرسم مستطيلًا بأركان أربعة مدوّرة بنصف قطر واحد، من مركزه وأحد أركانه. استخدمه للألواح والفتحات المتمركزة على نقطة، مثل نقطة الأصل.",
+    "help.sketch.rectangle.rounded_three_point": "يرسم مستطيلًا بأركان أربعة مدوّرة بنصف قطر واحد، من حافة واحدة ونقطة على الجانب المقابل. استخدمه للمستطيلات المدوّرة المائلة عن محاور الرسم.",
+    "sketch.hint.rectangle.rounded_center": "مستطيل مستدير الزوايا من المركز: انقر المركز، ثم زاوية (اضغط Tab للانتقال إلى خانة نصف القطر وكتابة نصف قطر الزوايا)",
+    "sketch.hint.rectangle.rounded_three_point": "مستطيل مستدير الزوايا بثلاث نقاط: انقر نقطتين على أحد الأضلاع، ثم العرض (اضغط Tab للانتقال إلى خانة نصف القطر وكتابة نصف قطر الزوايا)"
+  },
+  "de": {
+    "cmd.sketch_rectangle_rounded_center": "Rechteck – Abgerundet, Mittelpunkt",
+    "cmd.sketch_rectangle_rounded_three_point": "Rechteck – Abgerundet, 3 Punkte",
+    "help.sketch.rectangle.rounded_center": "Zeichnet ein Rechteck, dessen vier Ecken mit einem Radius gerundet sind, aus Mittelpunkt und einer Ecke. Für Platten und Öffnungen, die mittig auf einem Punkt liegen, etwa dem Ursprung.",
+    "help.sketch.rectangle.rounded_three_point": "Zeichnet ein Rechteck, dessen vier Ecken mit einem Radius gerundet sind, aus einer Kante und einem Punkt auf der gegenüberliegenden Seite. Für abgerundete Rechtecke, die schräg zu den Skizzenachsen liegen.",
+    "sketch.hint.rectangle.rounded_center": "Rechteck – Abgerundet, Mittelpunkt: Mittelpunkt und dann eine Ecke anklicken (mit Tab zum Radiusfeld wechseln, um den Eckenradius einzugeben)",
+    "sketch.hint.rectangle.rounded_three_point": "Rechteck – Abgerundet, 3 Punkte: Zwei Punkte einer Kante anklicken, dann die Breite festlegen (mit Tab zum Radiusfeld wechseln, um den Eckenradius einzugeben)"
+  },
+  "en": {
+    "cmd.sketch_rectangle_rounded_center": "Rounded Center Rectangle",
+    "cmd.sketch_rectangle_rounded_three_point": "Rounded 3-Point Rectangle",
+    "help.sketch.rectangle.rounded_center": "Draws a rectangle with all four corners rounded to one radius, from its center and one corner. Use it for plates and openings centered on a point, such as the origin.",
+    "help.sketch.rectangle.rounded_three_point": "Draws a rectangle with all four corners rounded to one radius, from one edge and a point on the opposite side. Use it for rounded rectangles at an angle to the sketch axes.",
+    "sketch.hint.rectangle.rounded_center": "Rounded center rectangle: click the center, then a corner (Tab to the radius box to type the corner radius)",
+    "sketch.hint.rectangle.rounded_three_point": "Rounded 3-point rectangle: click two points of one edge, then the width (Tab to the radius box to type the corner radius)"
+  },
+  "en-GB": {
+    "cmd.sketch_rectangle_rounded_center": "Rounded Centre Rectangle",
+    "help.sketch.rectangle.rounded_center": "Draws a rectangle with all four corners rounded to one radius, from its centre and one corner. Use it for plates and openings centreed on a point, such as the origin.",
+    "sketch.hint.rectangle.rounded_center": "Rounded centre rectangle: click the centre, then a corner (Tab to the radius box to type the corner radius)"
+  },
+  "he": {
+    "cmd.sketch_rectangle_rounded_center": "מלבן מעוגל ממרכז",
+    "cmd.sketch_rectangle_rounded_three_point": "מלבן מעוגל 3 נקודות",
+    "help.sketch.rectangle.rounded_center": "משרטט מלבן ובו ארבע פינות מעוגלות ברדיוס אחד, לפי מרכזו ואחת מפינותיו. מתאים ללוחות ולפתחים הממורכזים סביב נקודה, כמו הראשית.",
+    "help.sketch.rectangle.rounded_three_point": "משרטט מלבן ובו ארבע פינות מעוגלות ברדיוס אחד, לפי צלע אחת ונקודה בצד הנגדי. מתאים למלבנים מעוגלים שנטויים ביחס לצירי הסקיצה.",
+    "sketch.hint.rectangle.rounded_center": "מלבן מעוגל ממרכז: לחצו על המרכז ואז על פינה (Tab למעבר לשדה רדיוס הפינה ולהקלדתו)",
+    "sketch.hint.rectangle.rounded_three_point": "מלבן מעוגל 3 נקודות: לחצו על שתי נקודות של אחת הצלעות ואז הגדירו את הרוחב (Tab למעבר לשדה רדיוס הפינה ולהקלדתו)"
+  },
+  "ja": {
+    "cmd.sketch_rectangle_rounded_center": "中心指定の角丸長方形",
+    "cmd.sketch_rectangle_rounded_three_point": "3点指定の角丸長方形",
+    "help.sketch.rectangle.rounded_center": "中心と1つの角から、4つの角をすべて同じ半径で丸めた長方形を描きます。原点など、点を中心にしたプレートや開口部に使います。",
+    "help.sketch.rectangle.rounded_three_point": "1辺と、反対側の1点から、4つの角をすべて同じ半径で丸めた長方形を描きます。スケッチ軸に対して傾いた角丸長方形に使います。",
+    "sketch.hint.rectangle.rounded_center": "中心指定の角丸長方形: 中心をクリックし、次に角をクリックします（Tab で半径の欄に移り、コーナー半径を入力できます）",
+    "sketch.hint.rectangle.rounded_three_point": "3点指定の角丸長方形: 1 辺の 2 点をクリックし、次に幅を指定します（Tab で半径の欄に移り、コーナー半径を入力できます）"
+  },
+  "ko": {
+    "cmd.sketch_rectangle_rounded_center": "중심 둥근 사각형",
+    "cmd.sketch_rectangle_rounded_three_point": "3점 둥근 사각형",
+    "help.sketch.rectangle.rounded_center": "중심과 한 코너로 네 코너를 하나의 반지름으로 둥글게 한 직사각형을 그립니다. 원점처럼 한 점을 중심으로 하는 판과 개구부에 사용합니다.",
+    "help.sketch.rectangle.rounded_three_point": "한 변과 반대쪽의 한 점으로 네 코너를 하나의 반지름으로 둥글게 한 직사각형을 그립니다. 스케치 축에 대해 기울어진 둥근 직사각형에 사용합니다.",
+    "sketch.hint.rectangle.rounded_center": "중심 둥근 사각형: 중심을 클릭한 다음 코너를 클릭하세요(코너 반지름을 입력하려면 Tab으로 반지름 상자로 이동)",
+    "sketch.hint.rectangle.rounded_three_point": "3점 둥근 사각형: 한 변의 두 점을 클릭한 다음 너비를 클릭하세요(코너 반지름을 입력하려면 Tab으로 반지름 상자로 이동)"
+  },
+  "vi": {
+    "cmd.sketch_rectangle_rounded_center": "Hình chữ nhật bo góc từ tâm",
+    "cmd.sketch_rectangle_rounded_three_point": "Hình chữ nhật bo góc qua 3 điểm",
+    "help.sketch.rectangle.rounded_center": "Vẽ hình chữ nhật có cả bốn góc bo tròn cùng một bán kính, từ tâm và một góc. Dùng cho tấm và lỗ mở có tâm tại một điểm, như gốc tọa độ.",
+    "help.sketch.rectangle.rounded_three_point": "Vẽ hình chữ nhật có cả bốn góc bo tròn cùng một bán kính, từ một cạnh và một điểm ở phía đối diện. Dùng cho hình chữ nhật bo góc nghiêng so với trục phác thảo.",
+    "sketch.hint.rectangle.rounded_center": "Hình chữ nhật bo góc từ tâm: nhấp vào tâm, rồi một góc (nhấn Tab để đến ô bán kính và nhập bán kính góc)",
+    "sketch.hint.rectangle.rounded_three_point": "Hình chữ nhật bo góc qua 3 điểm: nhấp vào hai điểm của một cạnh, rồi chiều rộng (nhấn Tab để đến ô bán kính và nhập bán kính góc)"
+  },
+  "zh": {
+    "cmd.sketch_rectangle_rounded_center": "中心圆角矩形",
+    "cmd.sketch_rectangle_rounded_three_point": "三点圆角矩形",
+    "help.sketch.rectangle.rounded_center": "根据中心和一个角点绘制四个角都倒成同一半径圆角的矩形。用于以某点（如原点）为中心的板和开口。",
+    "help.sketch.rectangle.rounded_three_point": "根据一条边和对侧的一个点绘制四个角都倒成同一半径圆角的矩形。用于与草图坐标轴成角度的圆角矩形。",
+    "sketch.hint.rectangle.rounded_center": "中心圆角矩形：单击中心，再单击一个角点（按 Tab 切换到半径框，输入圆角半径）",
+    "sketch.hint.rectangle.rounded_three_point": "三点圆角矩形：单击一条边的两个端点，再确定宽度（按 Tab 切换到半径框，输入圆角半径）"
+  }
+}

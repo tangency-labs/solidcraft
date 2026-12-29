@@ -2396,7 +2396,6 @@ crates/ui-egui/src/sketch_dims.rs:live components=14,cross=3,dot=3,powi=1
 crates/ui-egui/src/sketch_dims.rs:off_pointer components=2
 crates/ui-egui/src/sketch_dims.rs:on_curve_axis dot=1
 crates/ui-egui/src/sketch_dims.rs:polygon_input_positions components=4
-crates/ui-egui/src/sketch_dims.rs:rounded_radius components=2
 crates/ui-egui/src/sketch_display.rs:display_segs_of dot=3,normalized=1
 crates/ui-egui/src/sketch_display.rs:fill_triangles components=1
 crates/ui-egui/src/sketch_line_arc.rs:follow_pointer distance=2
@@ -2455,7 +2454,6 @@ crates/ui-egui/src/tools.rs:midpoint_of distance=1
 crates/ui-egui/src/tools.rs:polygon_outline normalized=1
 crates/ui-egui/src/tools.rs:preview components=8
 crates/ui-egui/src/tools.rs:preview_curve cross=2,dot=1,normalized=2,powi=1
-crates/ui-egui/src/tools.rs:rounded_outline components=2
 crates/ui-egui/src/tools.rs:run_shape cross=1,dot=1,normalized=2
 crates/ui-egui/src/view_angles.rs:show components=1
 crates/ui-egui/src/view_gizmo.rs:Shape::face_normal cross=2,dot=1,normalized=3,triangles=2

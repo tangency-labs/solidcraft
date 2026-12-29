@@ -4618,14 +4618,22 @@ fn sheet_batch_fillet_chamfer_and_rounded_rectangle_are_drawing_local() {
         ("sketch.chamfer.two_distance", Some(["3 mm", "4 mm"])),
         ("sketch.chamfer.distance_angle", Some(["4 mm", "45 deg"])),
         ("sketch.rectangle.rounded", None),
+        ("sketch.rectangle.rounded_center", None),
+        ("sketch.rectangle.rounded_three_point", None),
     ] {
         let (mut s, drawing, sketch, _) = sheet_editor();
         s.doc_mut().set_param("Inset", "1", Some("in"), None).unwrap();
         let before = s.doc.clone();
         let model = s.model.state();
         let evals = s.evaluations;
-        let result = if command == "sketch.rectangle.rounded" {
-            run(&mut s, command, json!({"p0": [20, 20], "p1": [90, 60], "radius": "Inset / 5"}))
+        let rounded = match command {
+            "sketch.rectangle.rounded" => Some(json!({"p0": [20, 20], "p1": [90, 60], "radius": "Inset / 5"})),
+            "sketch.rectangle.rounded_center" => Some(json!({"center": [55, 40], "corner": [90, 60], "radius": "Inset / 5"})),
+            "sketch.rectangle.rounded_three_point" => Some(json!({"p0": [20, 20], "p1": [80, 40], "p2": [60, 80], "radius": "Inset / 5"})),
+            _ => None,
+        };
+        let result = if let Some(params) = rounded {
+            run(&mut s, command, params)
         } else {
             let sides = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 20], "p1": [90, 60]}))["curves"].as_array().unwrap().clone();
             let mut request = json!({"a": sides[0], "b": sides[1]});
@@ -4894,6 +4902,8 @@ fn sheet_batch_command_capability_matrix_refuses_unsafe_record_families() {
         "sketch.centerline",
         "sketch.infinite",
         "sketch.rectangle.rounded",
+        "sketch.rectangle.rounded_center",
+        "sketch.rectangle.rounded_three_point",
         "sketch.draw.dimensioned",
         "sketch.fillet",
         "sketch.chamfer.equal_distance",

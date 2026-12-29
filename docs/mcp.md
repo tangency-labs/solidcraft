@@ -1454,7 +1454,8 @@ Parameters dialog. `record_ui.sh` records it and draws the pointer and the capti
 ## Equal-sided rectangles
 
 The `execute` and `batch` tools accept `equal: true` on `sketch.rectangle.two_point`,
-`sketch.rectangle.center`, `sketch.rectangle.three_point` and `sketch.rectangle.rounded`.
+`sketch.rectangle.center`, `sketch.rectangle.three_point`, `sketch.rectangle.rounded`,
+`sketch.rectangle.rounded_center` and `sketch.rectangle.rounded_three_point`.
 The option defaults to false. The command creates a square and keeps adjacent straight sides equal,
 so one side dimension can size the square later.
 

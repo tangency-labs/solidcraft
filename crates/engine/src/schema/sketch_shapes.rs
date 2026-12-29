@@ -984,6 +984,72 @@ pub struct RectRoundedParams {
     pub connect: Option<bool>,
 }
 
+/// Draw an axis-aligned rectangle from its centre and one corner, its four corners rounded alike,
+/// as one undo step (#8255).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RectRoundedCenterParams {
+    /// The sketch to draw in: its feature id or name. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+    /// The centre. A coordinate typed as an expression holds the centre where the parameters put
+    /// it. A snap is not taken.
+    pub center: CornerPoint,
+    /// One corner of the rectangle before rounding, in any quadrant round the centre, given as
+    /// `center` is. It must differ from `center` in both x and y, or in at least one coordinate
+    /// when `equal` is true.
+    pub corner: CornerPoint,
+    /// The corner radius, in mm: a number or an expression over the design's parameters. Positive
+    /// and less than half the shorter side. One radius dimension holds it; the other arcs are
+    /// equal to it.
+    pub radius: LengthExpr,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The larger centre-to-corner offset sets half the side length, retaining its quadrant.
+    #[serde(default)]
+    pub equal: Option<bool>,
+    /// Draw construction geometry, which is not part of a profile. Default: false.
+    #[serde(default)]
+    pub construction: Option<bool>,
+    /// Make a new point that lands exactly on an existing point (the origin too) coincident with
+    /// it. Default: true.
+    #[serde(default)]
+    pub connect: Option<bool>,
+}
+
+/// Draw a rectangle from one edge and a point on the opposite edge, at any angle, its four corners
+/// rounded alike, as one undo step (#8255).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RectRoundedThreePointParams {
+    /// The sketch to draw in: its feature id or name. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+    /// One end of the first edge before rounding, as [x, y] or {x, y} in mm. An expression, a
+    /// point's id or a snap is not taken.
+    pub p0: PlainPoint,
+    /// The other end of the first edge. Not the same point as `p0`.
+    pub p1: PlainPoint,
+    /// A point on the opposite edge: its distance from the first edge is the rectangle's width.
+    /// Not on the first edge's line, unless `equal` is true (then a point on the line selects
+    /// the left side, looking from `p0` to `p1`).
+    pub p2: PlainPoint,
+    /// The corner radius, in mm: a number or an expression over the design's parameters. Positive
+    /// and less than half the shorter side. One radius dimension holds it; the other arcs are
+    /// equal to it.
+    pub radius: LengthExpr,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The first edge keeps its length and direction; `p2` chooses the side of that edge.
+    #[serde(default)]
+    pub equal: Option<bool>,
+    /// Draw construction geometry, which is not part of a profile. Default: false.
+    #[serde(default)]
+    pub construction: Option<bool>,
+    /// Make a new point that lands exactly on an existing point (the origin too) coincident with
+    /// it. Default: true.
+    #[serde(default)]
+    pub connect: Option<bool>,
+}
+
 /// Draw a regular polygon whose corners lie on a circle round its centre.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1169,7 +1235,8 @@ pub struct EdgeCenterRectResult {
     pub param_warnings: Vec<String>,
 }
 
-/// What `sketch.rectangle.rounded` returns.
+/// What `sketch.rectangle.rounded`, `sketch.rectangle.rounded_center` and
+/// `sketch.rectangle.rounded_three_point` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RoundedRectResult {
     /// The construction diagonal between opposite corner-arc centres.
@@ -1183,7 +1250,9 @@ pub struct RoundedRectResult {
     pub constraints: Vec<String>,
     /// The sketch's solve after the rounding: `{solved, dof}`.
     pub sketch: Value,
-    /// The sides by place. They end at the arcs now; there are no sharp corners to name.
+    /// The sides by place. They end at the arcs now; there are no sharp corners to name. After
+    /// `sketch.rectangle.rounded_three_point` the first edge is the bottom one, `right` starts at
+    /// its second point.
     pub sides: RectSides,
     /// The corner arcs: bottom-left, bottom-right, top-right, top-left.
     pub arcs: Vec<String>,

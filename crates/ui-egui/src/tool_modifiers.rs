@@ -851,7 +851,9 @@ mod tests {
     fn rounded_and_three_point_rectangles_share_the_square_action() {
         let held = Held { shift: true, ..Default::default() };
         let scopes = [Scope::SketchDraw, Scope::SketchDrag];
-        for tool in ["sketch.rectangle.rounded", "sketch.rectangle.three_point"] {
+        for tool in
+            ["sketch.rectangle.rounded", "sketch.rectangle.rounded_center", "sketch.rectangle.rounded_three_point", "sketch.rectangle.three_point"]
+        {
             let live = resolve(&scopes, descriptor(tool), held, Trigger::Live);
             assert!(live.contains(ModAction::SquareRectangle), "{tool}");
             assert!(!live.contains(ModAction::TargetMidpoint), "{tool}");

@@ -62,6 +62,8 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "sketch.rectangle.two_point", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.center", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.rounded", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
+    ToolModifiers { tool: "sketch.rectangle.rounded_center", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
+    ToolModifiers { tool: "sketch.rectangle.rounded_three_point", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.three_point", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.edge_center", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.circle.center", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
@@ -203,6 +205,8 @@ impl Tool {
             "sketch.rectangle.two_point" => ("sketch.rectangle.two_point", Kind::Draw(2)),
             "sketch.rectangle.center" => ("sketch.rectangle.center", Kind::Draw(2)),
             "sketch.rectangle.rounded" => ("sketch.rectangle.rounded", Kind::Draw(2)),
+            "sketch.rectangle.rounded_center" => ("sketch.rectangle.rounded_center", Kind::Draw(2)),
+            "sketch.rectangle.rounded_three_point" => ("sketch.rectangle.rounded_three_point", Kind::Draw(3)),
             "sketch.rectangle.three_point" => ("sketch.rectangle.three_point", Kind::Draw(3)),
             "sketch.rectangle.edge_center" => ("sketch.rectangle.edge_center", Kind::Draw(3)),
             "sketch.circle.center" => ("sketch.circle.center", Kind::Draw(2)),
@@ -277,6 +281,8 @@ pub fn hint(id: &str) -> String {
         "sketch.rectangle.two_point" => tr!("sketch.hint.rectangle.two_point").into(),
         "sketch.rectangle.center" => tr!("sketch.hint.rectangle.center").into(),
         "sketch.rectangle.rounded" => tr!("sketch.hint.rectangle.rounded").into(),
+        "sketch.rectangle.rounded_center" => tr!("sketch.hint.rectangle.rounded_center").into(),
+        "sketch.rectangle.rounded_three_point" => tr!("sketch.hint.rectangle.rounded_three_point").into(),
         "sketch.rectangle.three_point" => tr!("sketch.hint.rectangle.three_point").into(),
         "sketch.rectangle.edge_center" => tr!("sketch.hint.rectangle.edge_center").into(),
         "sketch.circle.center" => tr!("sketch.hint.circle.center").into(),
@@ -393,10 +399,10 @@ fn squared(t: &Tool, p: (Vec2, Option<String>)) -> (Vec2, Option<String>) {
     }
     let point = [p.0.x, p.0.y];
     let corner = match (t.cmd, t.pts.as_slice()) {
-        ("sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded", [first]) => {
-            solidcraft_engine::kernel::affine::rectangle_corner([first.0.x, first.0.y], point, t.cmd == "sketch.rectangle.center", true, None, None)
+        (cmd, [first]) if !crate::sketch_dims::from_first_edge(cmd) => {
+            solidcraft_engine::kernel::affine::rectangle_corner([first.0.x, first.0.y], point, crate::sketch_dims::from_centre(cmd), true, None, None)
         }
-        ("sketch.rectangle.three_point", [a, b]) => {
+        (cmd, [a, b]) if crate::sketch_dims::from_first_edge(cmd) => {
             solidcraft_engine::kernel::affine::rectangle_three_point([a.0.x, a.0.y], [b.0.x, b.0.y], point, true).map(|corners| corners[2])
         }
         _ => None,
@@ -1117,7 +1123,14 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             json!({"center": held(app, &p[0]), "corner": held(app, &p[1]), "rotatable": t.rotatable})
         }
         "sketch.rectangle.rounded" => {
-            json!({"p0": xy(&p[0]), "p1": xy(&p[1]), "radius": crate::sketch_dims::rounded_radius_value(app, t, p[0].0, p[1].0)})
+            json!({"p0": xy(&p[0]), "p1": xy(&p[1]), "radius": crate::sketch_dims::rounded_radius_value(app, t, &[p[0].0, p[1].0])})
+        }
+        "sketch.rectangle.rounded_center" => {
+            json!({"center": xy(&p[0]), "corner": xy(&p[1]), "radius": crate::sketch_dims::rounded_radius_value(app, t, &[p[0].0, p[1].0])})
+        }
+        "sketch.rectangle.rounded_three_point" => {
+            let radius = crate::sketch_dims::rounded_radius_value(app, t, &[p[0].0, p[1].0, p[2].0]);
+            json!({"p0": xy(&p[0]), "p1": xy(&p[1]), "p2": xy(&p[2]), "radius": radius})
         }
         "sketch.rectangle.three_point" => json!({"p0": xy(&p[0]), "p1": xy(&p[1]), "p2": xy(&p[2])}),
         "sketch.rectangle.edge_center" => {
@@ -1192,7 +1205,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
         },
         _ => return Err(format!("drawing {} is not supported", t.cmd)),
     };
-    if matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" | "sketch.rectangle.three_point") {
+    if crate::sketch_dims::squarable(t.cmd) {
         // The creator adds Equal before typed or automatic dimensions, in the same undo step.
         params["equal"] = json!(crate::sketch_dims::square_rectangle(t));
     }
@@ -2487,10 +2500,25 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             line(h, c);
             line(c, *a);
         }
-        ("sketch.rectangle.rounded", [a]) => {
-            let r = crate::sketch_dims::rounded_radius(app, t, *a, h);
-            let outline: Vec<_> = rounded_outline(*a, h, r).into_iter().map(|q| ss.plane.to_world(q)).collect();
-            paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+        ("sketch.rectangle.rounded" | "sketch.rectangle.rounded_center", [_]) | ("sketch.rectangle.rounded_three_point", [_, _]) => {
+            let mut drawn = pts.clone();
+            drawn.push(h);
+            let r = crate::sketch_dims::rounded_radius(app, t, &drawn);
+            let outline = crate::sketch_dims::rounded_corners(t, &drawn)
+                .and_then(|corners| solidcraft_engine::kernel::affine::rounded_rectangle_outline(corners, r));
+            if let Some(outline) = outline {
+                let outline: Vec<_> = outline.into_iter().map(|q| ss.plane.to_world(Vec2::from(q))).collect();
+                paint_sketch_path(&outline, crate::sketch_palette::mode(app), 0.0, painter, proj, stroke);
+                crate::scenario::publish_count("rounded_rectangle_preview", (outline.len() - 1) as f64);
+            } else {
+                // Not a rectangle yet, the pointer on a level with the last point or on the first edge's
+                // line: that line stays in view.
+                match pts[..] {
+                    [a, b] => line(a, b),
+                    [a] => line(a, h),
+                    _ => {}
+                }
+            }
         }
         ("sketch.rectangle.three_point", [a, b]) if crate::sketch_dims::square_rectangle(t) => {
             if let Some(corners) = solidcraft_engine::kernel::affine::rectangle_three_point([a.x, a.y], [b.x, b.y], [h.x, h.y], true) {
@@ -2548,31 +2576,6 @@ fn edge_center_outline(a: Vec2, e: Vec2, c: Vec2) -> Option<[Vec2; 4]> {
     let w = (c - a).dot(n);
     let (c0, c1) = (a * 2.0 - e, e);
     Some([c0, c1, c1 + n * w, c0 + n * w])
-}
-
-/// The closed outline of the rectangle with corners `a`, `b` and corner radius `r` (clamped to
-/// fit), as points for a preview: counter-clockwise, arcs sampled, first point repeated last.
-pub(crate) fn rounded_outline(a: Vec2, b: Vec2, r: f64) -> Vec<Vec2> {
-    let (lo, hi) = (Vec2::new(a.x.min(b.x), a.y.min(b.y)), Vec2::new(a.x.max(b.x), a.y.max(b.y)));
-    let r = if r.is_finite() { r.clamp(0.0, 0.5 * (hi.x - lo.x).min(hi.y - lo.y)) } else { 0.0 };
-    let q = std::f64::consts::FRAC_PI_2;
-    // Corner centres and the angle each arc starts at, CCW from the bottom-right corner.
-    let corners = [
-        (Vec2::new(hi.x - r, lo.y + r), -q),
-        (Vec2::new(hi.x - r, hi.y - r), 0.0),
-        (Vec2::new(lo.x + r, hi.y - r), q),
-        (Vec2::new(lo.x + r, lo.y + r), 2.0 * q),
-    ];
-    let mut pts = Vec::with_capacity(4 * 9 + 1);
-    for (c, a0) in corners {
-        for i in 0..=8 {
-            pts.push(c + Vec2::from_angle(a0 + q * f64::from(i) / 8.0) * r);
-        }
-    }
-    if let Some(first) = pts.first().copied() {
-        pts.push(first);
-    }
-    pts
 }
 
 #[cfg(test)]

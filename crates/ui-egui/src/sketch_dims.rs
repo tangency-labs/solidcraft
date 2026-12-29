@@ -60,7 +60,7 @@ pub fn boxes_for(cmd: &str, n: usize) -> Vec<DimBox> {
         ("sketch.construction_line.perpendicular", 0 | 1) => vec![b("Length", Length)],
         ("sketch.line" | "sketch.line.midpoint", n) if n >= 1 => vec![b("Length", Length), b("Angle", Angle)],
         ("sketch.rectangle.two_point" | "sketch.rectangle.center", 1) => vec![b("Width", Length), b("Height", Length)],
-        ("sketch.rectangle.rounded", 1) => vec![b("Width", Length), b("Height", Length), b("Radius", Length)],
+        ("sketch.rectangle.rounded" | "sketch.rectangle.rounded_center", 1) => vec![b("Width", Length), b("Height", Length), b("Radius", Length)],
         ("sketch.circle.center", 1) => vec![b("Diameter", Length)],
         // The two points are a diameter's ends (#3278).
         ("sketch.circle.two_point", 1) => vec![b("Diameter", Length)],
@@ -79,8 +79,9 @@ pub fn boxes_for(cmd: &str, n: usize) -> Vec<DimBox> {
         ("sketch.rectangle.edge_center", 1) => vec![b("Length", Length)],
         ("sketch.rectangle.edge_center", 2) => vec![b("Width", Length)],
         // The first edge by its length and angle, then the width across from it (#29733).
-        ("sketch.rectangle.three_point", 1) => vec![b("Length", Length), b("Angle", Angle)],
+        ("sketch.rectangle.three_point" | "sketch.rectangle.rounded_three_point", 1) => vec![b("Length", Length), b("Angle", Angle)],
         ("sketch.rectangle.three_point", 2) => vec![b("Width", Length)],
+        ("sketch.rectangle.rounded_three_point", 2) => vec![b("Width", Length), b("Radius", Length)],
         ("sketch.conic", 2) => vec![b("Rho", Unitless)],
         ("sketch.slot.center_to_center" | "sketch.slot.overall" | "sketch.slot.center_point", 2)
         | ("sketch.slot.arc_center" | "sketch.slot.arc_three_point", 3) => vec![b("Width", Length)],
@@ -171,7 +172,28 @@ fn is_dimension(t: &Tool, label: &str) -> bool {
                 | ("sketch.construction_line.parallel" | "sketch.construction_line.horizontal" | "sketch.construction_line.vertical", "Offset")
         ) || label == "Length";
     }
-    !matches!(label, "Sides" | "Rho") && !(t.cmd == "sketch.rectangle.rounded" && label == "Radius")
+    !matches!(label, "Sides" | "Rho") && !(rounded_rectangle(t.cmd) && label == "Radius")
+}
+
+/// The Rounded Rectangle tools: from two corners, from the centre, and from three points (#8255).
+fn rounded_rectangle(cmd: &str) -> bool {
+    matches!(cmd, "sketch.rectangle.rounded" | "sketch.rectangle.rounded_center" | "sketch.rectangle.rounded_three_point")
+}
+
+/// The tools whose second point (from the first edge, the third) makes a square while the modifier
+/// is held.
+pub(crate) fn squarable(cmd: &str) -> bool {
+    matches!(cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.three_point") || rounded_rectangle(cmd)
+}
+
+/// A rectangle drawn from its first edge, at any angle.
+pub(crate) fn from_first_edge(cmd: &str) -> bool {
+    matches!(cmd, "sketch.rectangle.three_point" | "sketch.rectangle.rounded_three_point")
+}
+
+/// A rectangle drawn from its centre.
+pub(crate) fn from_centre(cmd: &str) -> bool {
+    matches!(cmd, "sketch.rectangle.center" | "sketch.rectangle.rounded_center")
 }
 
 fn dir_or_x(v: Vec2) -> Vec2 {
@@ -211,10 +233,10 @@ fn arc_through(s: Vec2, e: Vec2, h: Vec2, radius: Option<f64>, sweep: Option<f64
 /// sides define their own rectangle, so no Equal constraint should compete with them.
 pub(crate) fn square_rectangle(t: &Tool) -> bool {
     (t.square || crate::tool_modifiers::square_rectangle())
-        && matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" | "sketch.rectangle.three_point")
+        && squarable(t.cmd)
         && !(has_locked(t, "Width") && has_locked(t, "Height"))
         // A 3-Point Rectangle has no Height box: a typed Width already fixes the shape (#29733).
-        && !(t.cmd == "sketch.rectangle.three_point" && has_locked(t, "Width"))
+        && !(from_first_edge(t.cmd) && has_locked(t, "Width"))
 }
 
 /// The next point the tool would place for the cursor at `h`, honouring locked values.
@@ -227,9 +249,9 @@ pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
     match (t.cmd, t.pts.len()) {
         ("sketch.construction_line.angle", 1) => a + Vec2::from_angle(lk("Angle").unwrap_or_else(|| (h - a).angle())) * (h - a).len().max(1.0),
         // The first edge of a 3-Point Rectangle is drawn like a line (#29733).
-        ("sketch.line", _) | ("sketch.slot.center_to_center" | "sketch.slot.overall", 1) | ("sketch.rectangle.three_point", 1) => {
-            line_end(app, a, h, lk("Length"), lk("Angle"))
-        }
+        ("sketch.line", _)
+        | ("sketch.slot.center_to_center" | "sketch.slot.overall", 1)
+        | ("sketch.rectangle.three_point" | "sketch.rectangle.rounded_three_point", 1) => line_end(app, a, h, lk("Length"), lk("Angle")),
         // A midpoint line runs from the end's mirror image through the midpoint to the end, so
         // the midpoint is the middle of the line: a typed length is half of it on each side.
         ("sketch.line.midpoint", 1) => {
@@ -238,11 +260,11 @@ pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
             let ang = lk("Angle").unwrap_or_else(|| v.angle());
             a + Vec2::from_angle(ang) * half
         }
-        ("sketch.rectangle.two_point" | "sketch.rectangle.rounded" | "sketch.rectangle.center", 1) => {
+        ("sketch.rectangle.two_point" | "sketch.rectangle.rounded" | "sketch.rectangle.center" | "sketch.rectangle.rounded_center", 1) => {
             solidcraft_engine::kernel::affine::rectangle_corner(
                 [a.x, a.y],
                 [h.x, h.y],
-                t.cmd == "sketch.rectangle.center",
+                from_centre(t.cmd),
                 square_rectangle(t),
                 lk("Width"),
                 lk("Height"),
@@ -252,7 +274,7 @@ pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
         // The third click sets the rectangle's width across the first edge (#29733): a typed
         // Width keeps the cursor's place along the edge and fixes its distance across, on the
         // cursor's side. Without one, the square modifier keeps the first edge's length.
-        ("sketch.rectangle.three_point", 2) => match lk("Width") {
+        ("sketch.rectangle.three_point" | "sketch.rectangle.rounded_three_point", 2) => match lk("Width") {
             Some(w) => {
                 let first = t.pts.first().map_or(a, |p| p.0);
                 corner_at_width(first, a, h, w)
@@ -527,7 +549,7 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
         ) => line_boxes(a, crate::sketch_construction::segment_end(app, t, e).unwrap_or(e), px, off).into_iter().take(1).collect(),
         ("sketch.line", _) | ("sketch.slot.center_to_center" | "sketch.slot.overall", 1) => line_boxes(a, e, px, off),
         // A 3-Point Rectangle's first edge shows its length and angle as a line does (#29733).
-        ("sketch.rectangle.three_point", 1) => line_boxes(a, e, px, off),
+        ("sketch.rectangle.three_point" | "sketch.rectangle.rounded_three_point", 1) => line_boxes(a, e, px, off),
         // The midpoint line runs from the end's mirror image through the midpoint to the end,
         // so its length is the whole line: twice the distance from the midpoint to the cursor.
         ("sketch.line.midpoint", 1) => line_boxes(a * 2.0 - e, e, px, off),
@@ -541,7 +563,7 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
         }
         ("sketch.rectangle.rounded", 1) => {
             let (sx, sy) = (sign(e.x - a.x), sign(e.y - a.y));
-            let r = rounded_radius(app, t, a, e);
+            let r = rounded_radius(app, t, &[a, e]);
             vec![
                 ((e.x - a.x).abs(), Vec2::new((a.x + e.x) * 0.5, a.y - sy * off)),
                 ((e.y - a.y).abs(), Vec2::new(e.x + sx * 2.0 * off, (a.y + e.y) * 0.5)),
@@ -549,10 +571,16 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
                 (r, Vec2::new(a.x - sx * 2.0 * off, a.y - sy * off)),
             ]
         }
-        ("sketch.rectangle.center", 1) => {
+        ("sketch.rectangle.center" | "sketch.rectangle.rounded_center", 1) => {
             let d = e - a;
             let (sx, sy) = (sign(d.x), sign(d.y));
-            vec![(2.0 * d.x.abs(), Vec2::new(a.x, a.y - d.y - sy * off)), (2.0 * d.y.abs(), Vec2::new(a.x + d.x + sx * 2.0 * off, a.y))]
+            let mut sides =
+                vec![(2.0 * d.x.abs(), Vec2::new(a.x, a.y - d.y - sy * off)), (2.0 * d.y.abs(), Vec2::new(a.x + d.x + sx * 2.0 * off, a.y))];
+            if rounded_rectangle(t.cmd) {
+                // Outside the corner opposite the cursor, as the Rounded Rectangle shows it.
+                sides.push((rounded_radius(app, t, &[a, e]), a - d - Vec2::new(sx * 2.0 * off, sy * off)));
+            }
+            sides
         }
         ("sketch.rectangle.edge_center", 1) => {
             let n = dir_or_x(e - a).perp();
@@ -565,10 +593,16 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
         }
         // A 3-Point Rectangle's width box waits beside the cursor, across the first edge
         // (#29733), as the Edge-Center Rectangle shows it.
-        ("sketch.rectangle.three_point", 2) => {
-            let n = dir_or_x(a - first).perp();
+        ("sketch.rectangle.three_point" | "sketch.rectangle.rounded_three_point", 2) => {
+            let along = dir_or_x(a - first);
+            let n = along.perp();
             let w = width_across(first, a, e);
-            vec![(w.abs(), e + n * (sign(w) * 2.5 * off))]
+            let mut sides = vec![(w.abs(), e + n * (sign(w) * 2.5 * off))];
+            if rounded_rectangle(t.cmd) {
+                // Outside the first corner, away from the cursor.
+                sides.push((rounded_radius(app, t, &[first, a, e]), first - along * (2.0 * off) - n * (sign(w) * off)));
+            }
+            sides
         }
         ("sketch.circle.center", 1) => vec![(2.0 * (e - a).len(), (a + e) * 0.5 + dir_or_x(e - a).perp() * off)],
         ("sketch.circle.two_point", 1) => vec![((e - a).len(), (a + e) * 0.5 + dir_or_x(e - a).perp() * off)],
@@ -758,6 +792,7 @@ pub fn sync(t: &mut Tool) {
                     | "sketch.ellipse"
                     | "sketch.rectangle.edge_center"
                     | "sketch.rectangle.three_point"
+                    | "sketch.rectangle.rounded_three_point"
                     | "sketch.slot.center_to_center"
                     | "sketch.slot.overall"
                     | "sketch.slot.center_point"
@@ -895,18 +930,37 @@ pub fn validate(app: &SolveApp, t: &Tool) -> Result<(), String> {
     Ok(())
 }
 
-/// The corner radius a rounded rectangle from `a` to `b` gets: the typed Radius, or a fifth of
-/// the shorter side.
-pub fn rounded_radius(app: &SolveApp, t: &Tool, a: Vec2, b: Vec2) -> f64 {
-    locked(app, t, "Radius").unwrap_or_else(|| 0.2 * (b.x - a.x).abs().min((b.y - a.y).abs()))
+/// The corners, before rounding, of the rounded rectangle the tool `t` makes from its points `pts`
+/// (its last one may be the cursor), in order round it. None while they make none.
+pub(crate) fn rounded_corners(t: &Tool, pts: &[Vec2]) -> Option<[[f64; 2]; 4]> {
+    match (t.cmd, pts) {
+        ("sketch.rectangle.rounded" | "sketch.rectangle.rounded_center", [a, b]) => {
+            solidcraft_engine::kernel::affine::rectangle_corners([a.x, a.y], [b.x, b.y], from_centre(t.cmd))
+        }
+        ("sketch.rectangle.rounded_three_point", [a, b, c]) => {
+            solidcraft_engine::kernel::affine::rectangle_three_point([a.x, a.y], [b.x, b.y], [c.x, c.y], square_rectangle(t))
+        }
+        _ => None,
+    }
+}
+
+/// The corner radius of a rounded rectangle drawn through `pts`: the typed one, or a fifth of the
+/// shorter side.
+pub fn rounded_radius(app: &SolveApp, t: &Tool, pts: &[Vec2]) -> f64 {
+    locked(app, t, "Radius").unwrap_or_else(|| {
+        rounded_corners(t, pts).map_or(0.0, |[a, b, c, _]| {
+            let (a, b, c) = (Vec2::from(a), Vec2::from(b), Vec2::from(c));
+            0.2 * a.dist(b).min(b.dist(c))
+        })
+    })
 }
 
 /// The radius to send with the rounded rectangle: the typed expression (it becomes the radius
 /// parameter as written, "d1 / 2" included), or the default as a number.
-pub fn rounded_radius_value(app: &SolveApp, t: &Tool, a: Vec2, b: Vec2) -> Value {
+pub fn rounded_radius_value(app: &SolveApp, t: &Tool, pts: &[Vec2]) -> Value {
     match t.dims.iter().chain(&t.dim_history).find(|d| d.label == "Radius" && is_typed(d)) {
         Some(d) => json!(d.value),
-        None => json!(rounded_radius(app, t, a, b)),
+        None => json!(rounded_radius(app, t, pts)),
     }
 }
 
@@ -1109,12 +1163,14 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
         .collect();
     // Rectangle dimensions belong to their edges, not to the pointer. Keep them near
     // those anchors when a border or panel leaves no room at the preferred position.
-    let rectangle_positions = if matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded") {
-        let anchors: Option<Vec<_>> = lv.iter().map(|(_, at)| proj.to_screen(plane.to_world(*at)).map(|p| p + vec2(-34.0, -11.0))).collect();
-        anchors.map(|anchors| rectangle_input_positions(&anchors, &sizes, view, ui.ctx().pointer_latest_pos()))
-    } else {
-        None
-    };
+    let rectangle_positions =
+        if matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" | "sketch.rectangle.rounded_center")
+        {
+            let anchors: Option<Vec<_>> = lv.iter().map(|(_, at)| proj.to_screen(plane.to_world(*at)).map(|p| p + vec2(-34.0, -11.0))).collect();
+            anchors.map(|anchors| rectangle_input_positions(&anchors, &sizes, view, ui.ctx().pointer_latest_pos()))
+        } else {
+            None
+        };
     // Polygon values used to sit inside the radius, so both boxes covered a small polygon
     // and each other. Place them together outside its projected outline, in screen space:
     // their separation must not shrink with the shape or a tilted sketch plane.

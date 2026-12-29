@@ -28,6 +28,8 @@ pub const CREATORS: &[&str] = &[
     "sketch.rectangle.center",
     "sketch.rectangle.three_point",
     "sketch.rectangle.rounded",
+    "sketch.rectangle.rounded_center",
+    "sketch.rectangle.rounded_three_point",
     "sketch.rectangle.edge_center",
     "sketch.circle.center",
     "sketch.circle.two_point",
