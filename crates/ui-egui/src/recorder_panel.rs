@@ -32,6 +32,8 @@ pub struct RecorderPanel {
     pub preflight_issues: Vec<String>,
     /// Last status or error banner `(is_error, message)`.
     pub feedback: Option<(bool, String)>,
+    /// True when the user clicked Record with unsaved steps present and must confirm overwriting.
+    confirm_overwrite: bool,
 }
 
 impl RecorderPanel {
@@ -110,6 +112,9 @@ enum FooterAction {
 
 enum TransportAction {
     Record,
+    ConfirmOverwriteStart,
+    ConfirmOverwriteSaveAndStart,
+    ConfirmOverwriteCancel,
     Pause,
     Resume,
     Stop,
@@ -224,6 +229,37 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel) {
 
     if app.session.recorder.truncated {
         ui_kit::text(ui, tr!("recorder.truncated"), ui_kit::Text::Note("recorder-truncated"));
+    }
+
+    if p.confirm_overwrite {
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(t.input_fill())
+            .stroke(egui::Stroke::new(1.0, t.warning))
+            .corner_radius(t.radius_sm)
+            .inner_margin(egui::Margin::same(t.form_inset as i8))
+            .show(ui, |ui| {
+                let count = total.to_string();
+                ui.label(RichText::new(tr!("recorder.overwrite_warning", count = &count)).color(t.warning));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let save_btn = ui_kit::button(ui, tr!("recorder.overwrite_save"), ui_kit::Button::Primary);
+                    solidcraft_ui_registry::publish_target("recorder:overwrite_save", save_btn.rect);
+                    if save_btn.clicked() {
+                        action = Some(TransportAction::ConfirmOverwriteSaveAndStart);
+                    }
+                    let erase_btn = ui_kit::button(ui, tr!("recorder.overwrite_discard"), ui_kit::Button::Normal);
+                    solidcraft_ui_registry::publish_target("recorder:overwrite_discard", erase_btn.rect);
+                    if erase_btn.clicked() {
+                        action = Some(TransportAction::ConfirmOverwriteStart);
+                    }
+                    let cancel_btn = ui_kit::button(ui, tr!("recorder.overwrite_cancel"), ui_kit::Button::Ghost);
+                    solidcraft_ui_registry::publish_target("recorder:overwrite_cancel", cancel_btn.rect);
+                    if cancel_btn.clicked() {
+                        action = Some(TransportAction::ConfirmOverwriteCancel);
+                    }
+                });
+            });
     }
 
     ui.separator();
@@ -384,31 +420,42 @@ fn handle_transport(app: &mut SolveApp, p: &mut RecorderPanel, act: TransportAct
     p.preflight_issues.clear();
     match act {
         TransportAction::Record => {
-            p.code_dirty = false;
-            let params = json!({
-                "include_reads": app.session.recorder.include_reads,
-                "collapse_undo": app.session.recorder.collapse_undo,
-            });
-            if let Err(e) = app.run("recorder.start", params) {
-                p.feedback = Some((true, e));
+            if !app.session.recorder.steps.is_empty() || p.code_dirty {
+                p.confirm_overwrite = true;
+            } else {
+                start_fresh_recording(app, p);
             }
         }
+        TransportAction::ConfirmOverwriteStart => {
+            p.confirm_overwrite = false;
+            start_fresh_recording(app, p);
+        }
+        TransportAction::ConfirmOverwriteSaveAndStart => {
+            export_file(app, p, "ts_script", "recorded-script.ts", "ts", true);
+        }
+        TransportAction::ConfirmOverwriteCancel => {
+            p.confirm_overwrite = false;
+        }
         TransportAction::Pause => {
+            p.confirm_overwrite = false;
             if let Err(e) = app.run("recorder.pause", json!({})) {
                 p.feedback = Some((true, e));
             }
         }
         TransportAction::Resume => {
+            p.confirm_overwrite = false;
             if let Err(e) = app.run("recorder.resume", json!({})) {
                 p.feedback = Some((true, e));
             }
         }
         TransportAction::Stop => {
+            p.confirm_overwrite = false;
             if let Err(e) = app.run("recorder.stop", json!({})) {
                 p.feedback = Some((true, e));
             }
         }
         TransportAction::Clear => {
+            p.confirm_overwrite = false;
             p.code_dirty = false;
             if let Err(e) = app.run("recorder.discard", json!({})) {
                 p.feedback = Some((true, e));
@@ -482,12 +529,23 @@ fn handle_footer(app: &mut SolveApp, ui: &mut egui::Ui, p: &mut RecorderPanel, a
             ui.ctx().copy_text(p.code_draft.clone());
             p.feedback = Some((false, tr!("recorder.copied").to_owned()));
         }
-        FooterAction::ExportTs => export_file(app, p, "ts_script", "recorded-script.ts", "ts"),
-        FooterAction::ExportJson => export_file(app, p, "script_json", "recorded-script.json", "json"),
+        FooterAction::ExportTs => export_file(app, p, "ts_script", "recorded-script.ts", "ts", false),
+        FooterAction::ExportJson => export_file(app, p, "script_json", "recorded-script.json", "json", false),
     }
 }
 
-fn export_file(app: &mut SolveApp, p: &RecorderPanel, format: &'static str, default_name: &str, ext: &'static str) {
+fn start_fresh_recording(app: &mut SolveApp, p: &mut RecorderPanel) {
+    p.code_dirty = false;
+    let params = json!({
+        "include_reads": app.session.recorder.include_reads,
+        "collapse_undo": app.session.recorder.collapse_undo,
+    });
+    if let Err(e) = app.run("recorder.start", params) {
+        p.feedback = Some((true, e));
+    }
+}
+
+fn export_file(app: &mut SolveApp, p: &RecorderPanel, format: &'static str, default_name: &str, ext: &'static str, start_after: bool) {
     let document = p.document.clone();
     let custom_source = (format == "ts_script" && p.code_dirty).then(|| p.code_draft.clone());
     app.pick_save(default_name, &[ext], move |app, path| {
@@ -502,7 +560,34 @@ fn export_file(app: &mut SolveApp, p: &RecorderPanel, format: &'static str, defa
                 Ok(reply) => {
                     let saved = reply["path"].as_str().unwrap_or_default();
                     let msg = tr!("recorder.exported", path = saved);
-                    if let Some(panel) = &mut app.recorder_panel
+                    if start_after {
+                        let start_params = json!({
+                            "include_reads": app.session.recorder.include_reads,
+                            "collapse_undo": app.session.recorder.collapse_undo,
+                        });
+                        if let Some(panel) = &mut app.recorder_panel
+                            && panel.document == document
+                        {
+                            panel.confirm_overwrite = false;
+                            panel.code_dirty = false;
+                        }
+                        match app.run("recorder.start", start_params) {
+                            Ok(_) => {
+                                if let Some(panel) = &mut app.recorder_panel
+                                    && panel.document == document
+                                {
+                                    panel.feedback = Some((false, msg));
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(panel) = &mut app.recorder_panel
+                                    && panel.document == document
+                                {
+                                    panel.feedback = Some((true, e));
+                                }
+                            }
+                        }
+                    } else if let Some(panel) = &mut app.recorder_panel
                         && panel.document == document
                     {
                         panel.feedback = Some((false, msg));
@@ -579,5 +664,40 @@ mod tests {
         h.step(&json!({ "click": { "handle": "recorder:stop" } })).unwrap();
         h.frames(2);
         assert_eq!(h.app.session.recorder.state, solidcraft_engine::recorder::RecorderState::Idle);
+    }
+
+    #[test]
+    fn clicking_record_with_existing_steps_warns_before_erasing() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({ "width": 1280, "height": 720 }));
+        h.step(&json!({ "start": "recorder.start" })).unwrap();
+        h.frames(2);
+        h.step(&json!({ "click": { "handle": "recorder:record" } })).unwrap();
+        h.app.run("solid.box", json!({ "length": 10, "width": 10, "height": 10 })).unwrap();
+        h.step(&json!({ "click": { "handle": "recorder:stop" } })).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.recorder.steps.len(), 1);
+
+        // Clicking Record with existing steps shows the overwrite warning and keeps steps intact.
+        h.step(&json!({ "click": { "handle": "recorder:record" } })).unwrap();
+        h.frames(2);
+        assert!(h.app.recorder_panel.as_ref().unwrap().confirm_overwrite);
+        assert_eq!(h.app.session.recorder.state, solidcraft_engine::recorder::RecorderState::Idle);
+        assert_eq!(h.app.session.recorder.steps.len(), 1);
+
+        // Cancel dismisses the warning without erasing.
+        h.step(&json!({ "click": { "handle": "recorder:overwrite_cancel" } })).unwrap();
+        h.frames(2);
+        assert!(!h.app.recorder_panel.as_ref().unwrap().confirm_overwrite);
+        assert_eq!(h.app.session.recorder.steps.len(), 1);
+
+        // Erase & Record starts a fresh empty recording.
+        h.step(&json!({ "click": { "handle": "recorder:record" } })).unwrap();
+        h.frames(2);
+        h.step(&json!({ "click": { "handle": "recorder:overwrite_discard" } })).unwrap();
+        h.frames(2);
+        assert!(!h.app.recorder_panel.as_ref().unwrap().confirm_overwrite);
+        assert_eq!(h.app.session.recorder.state, solidcraft_engine::recorder::RecorderState::Recording);
+        assert!(h.app.session.recorder.steps.is_empty());
     }
 }
