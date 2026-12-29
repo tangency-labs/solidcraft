@@ -1209,6 +1209,92 @@ fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
     assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
 }
 
+/// #40044: sweeping a wide rectangle round a closed path with three round corners and one sharp
+/// corner builds the full solid (32,401.57 mm³), not a notched one (29,725.42 mm³).
+#[test]
+fn sweep_round_closed_path_with_round_and_sharp_corners_keeps_full_volume() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [66.21, 0]], "ids": ["p0"], "infer": false}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [66.21, 0], "through": [71.54158513, 2.20841487], "end": [73.75, 7.54], "id": "p1"}));
+    run(&mut s, "sketch.line", json!({"points": [[73.75, 7.54], [73.75, 59.69]], "ids": ["p2"], "infer": false}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [73.75, 59.69], "through": [71.54158513, 65.02158513], "end": [66.21, 67.23], "id": "p3"}));
+    run(&mut s, "sketch.line", json!({"points": [[66.21, 67.23], [7.54, 67.23]], "ids": ["p4"], "infer": false}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [7.54, 67.23], "through": [2.20841487, 65.02158513], "end": [0, 59.69], "id": "p5"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 59.69], [0, 0]], "ids": ["p6"], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [33.105, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [33.279, 0], [33.279, 6.59], [0, 6.59]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({"sketch": "Prof", "path_sketch": "Path", "path": ["p0", "p1", "p2", "p3", "p4", "p5", "p6"], "operation": "new", "body_name": "S"}),
+    );
+    let m = measure(&s, "S");
+    let exact = ((73.75 * 67.23 - 3.0 * (1.0 - PI / 4.0) * 7.54 * 7.54) - (73.75 - 2.0 * 33.279) * (67.23 - 2.0 * 33.279)) * 6.59;
+    assert!((m.volume - exact).abs() <= 1e-3, "got {} vs exact {exact}", m.volume);
+}
+
+/// #40044: a crooked path of a line and two tight arcs, the first of them between two sharp
+/// corners, with a profile far wider than either arc. Every piece is cut on the planes that halve
+/// its corners; the area those pieces cover together, added up in thin strips apart from the
+/// kernel, times the height is 1019.19985 mm³.
+#[test]
+fn sweep_crooked_path_with_a_tight_arc_between_sharp_corners_builds() {
+    let mut s = crate::session();
+    let (p1, p2) = ([7.256082481621928, 0.0], [-0.9379431983842759, -4.170497724632993]);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], p1], "ids": ["p0"], "infer": false}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": p1, "through": [4.437546590108225, -4.597148793430828], "end": p2, "id": "p1"}));
+    let (through, end) = ([-0.5607620291709718, 0.5817076998857371], [-4.62487456459602, 3.0734362827444954]);
+    run(&mut s, "sketch.arc.three_point", json!({"start": p2, "through": through, "end": end, "id": "p2"}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let (v, h) = (-12.238156672114851, 4.335074135219329);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": [[v, 0], [0, 0], [0, h], [v, h]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "solid.sweep", json!({"sketch": "Prof", "path_sketch": "Path", "path": ["p0", "p1", "p2"], "operation": "new", "body_name": "S"}));
+    let m = measure(&s, "S");
+    assert!((m.volume - 1019.19985).abs() <= 1e-3, "got {}", m.volume);
+}
+
+/// #40044: a profile far wider than the bends of a crooked path can leave nothing of the stretch
+/// between two of its corners. The refusal says so and names the corner; the same profile a
+/// quarter as large across builds, each piece cut on the planes that halve its corners (their
+/// area together, added up in thin strips apart from the kernel, times the height).
+#[test]
+fn sweep_profile_too_wide_between_two_corners_names_the_corner() {
+    let sweep = |s: &mut Session, share: f64| {
+        let (p1, p2) = ([22.118202724956767, 0.0], [4.90898142423535, -29.80724565154607]);
+        let (p3, p4) = ([6.622454209768548, -33.1444008239338], [10.265709694698524, -30.861628889850916]);
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], p1], "ids": ["p0"], "infer": false}));
+        run(s, "sketch.line", json!({"points": [p1, p2], "ids": ["p1"], "infer": false}));
+        run(s, "sketch.arc.three_point", json!({"start": p2, "through": [4.856388257621198, -31.942721350830965], "end": p3, "id": "p2"}));
+        run(s, "sketch.arc.three_point", json!({"start": p3, "through": [7.883853647338363, -31.108902390312394], "end": p4, "id": "p3"}));
+        run(s, "sketch.finish", json!({}));
+        let (v0, v1, h) = (1.6241788927652672 * share, 10.92135165819702 * share, 1.6316259849062709);
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+        run(s, "sketch.line", json!({"points": [[v0, 0], [v1, 0], [v1, h], [v0, h]], "closed": true, "infer": false}));
+        run(s, "sketch.finish", json!({}));
+        let params = json!({"sketch": "Prof", "path_sketch": "Path", "path": ["p0", "p1", "p2", "p3"], "operation": "new", "body_name": "S"});
+        s.execute("solid.sweep", &params)
+    };
+    let said = sweep(&mut crate::session(), 1.0).unwrap_err().to_string();
+    assert!(said.contains("too wide for the path at its corner at (6.622454, -33.144401, 0) mm"), "{said}");
+    assert!(!said.contains("SMLib") && !said.contains("mitre"), "{said}");
+
+    let mut s = crate::session();
+    sweep(&mut s, 0.25).unwrap();
+    let m = measure(&s, "S");
+    assert!((m.volume - 250.31102).abs() <= 1e-3, "got {}", m.volume);
+}
+
 /// The issue's command path: a one-sided square reaches the radius-2 fillet's axis.
 #[test]
 fn sweep_profile_touching_round_centre_cuts() {

@@ -572,6 +572,15 @@ mod tests {
         let thin_recipe = dialogs_parts::picture_recipe(thin).expect("hex_nut_thin picture recipe");
         assert!(s.scratch().execute("parts.insert", &thin_recipe).is_ok());
 
+        let flange = lib.iter().find(|f| f.id == "hex_nut_flange").expect("hex_nut_flange in gallery");
+        assert!(in_system(flange, 1) && !in_system(flange, 2));
+        assert_eq!((dialogs_parts::family_name(flange), pill_standard(&flange.standard)), ("Hex flange nut".into(), "ISO 4161"));
+        assert_eq!(size_range(flange), "M5 – M20");
+        assert_eq!(flange.materials, thin.materials);
+        assert_eq!(match_family(flange, "flange nut m8"), Some(Some("M8".into())));
+        let flange_recipe = dialogs_parts::picture_recipe(flange).expect("hex_nut_flange picture recipe");
+        assert!(s.scratch().execute("parts.insert", &flange_recipe).is_ok());
+
         let pin = lib.iter().find(|f| f.id == "parallel_pin_unhardened").expect("parallel_pin_unhardened in gallery");
         assert!(in_system(pin, 0) && in_system(pin, 1) && !in_system(pin, 2));
         assert_eq!(dialogs_parts::family_name(pin), "Parallel pin, unhardened");
@@ -605,6 +614,28 @@ mod tests {
             let size = if id == "lock_washer_inch" { "#10" } else { "#10-32 UNF" };
             assert_eq!(match_family(f, search), Some(Some(size.into())), "{id}: {search}");
             assert!(f.materials.is_empty(), "{id}: the metric classes are not an inch part's");
+            let recipe = dialogs_parts::picture_recipe(f).unwrap_or_else(|| panic!("{id} picture recipe"));
+            assert!(s.scratch().execute("parts.insert", &recipe).is_ok(), "{id}");
+        }
+    }
+
+    /// The large and extra large washers and the coupling nut appear in the gallery with their name,
+    /// standard and sizes, are found by both standards' names, and have a picture.
+    #[test]
+    fn large_washers_and_coupling_nuts_appear_in_gallery() {
+        let mut s = solidcraft_engine_app::session();
+        let lib = dialogs_parts::families(&s.execute("parts.library", &json!({})).unwrap());
+        for (id, name, standard, range, searches) in [
+            ("washer_large", "Plain washer, large series", "ISO 7093-1", "M3 – M36", &["M6 iso7093-1", "M6 din9021", "M6 large washer"][..]),
+            ("washer_extra_large", "Plain washer, extra large series", "ISO 7094", "M5 – M36", &["M6 iso7094", "M6 extra large washer"][..]),
+            ("coupling_nut", "Coupling nut", "DIN 6334", "M6 – M36", &["M6 din6334", "M6 coupling nut"][..]),
+        ] {
+            let f = lib.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id} in gallery"));
+            assert!(in_system(f, 0) && in_system(f, 1) && !in_system(f, 2), "{id}");
+            assert_eq!((dialogs_parts::family_name(f).as_str(), pill_standard(&f.standard), size_range(f).as_str()), (name, standard, range), "{id}");
+            for search in searches {
+                assert_eq!(match_family(f, search), Some(Some("M6".into())), "{id}: {search}");
+            }
             let recipe = dialogs_parts::picture_recipe(f).unwrap_or_else(|| panic!("{id} picture recipe"));
             assert!(s.scratch().execute("parts.insert", &recipe).is_ok(), "{id}");
         }
