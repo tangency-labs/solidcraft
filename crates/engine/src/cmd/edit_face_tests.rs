@@ -1386,13 +1386,12 @@ fn an_open_triangle_edit_saved_by_0_72_0_rebuilds_with_its_upright_edge() {
     assert!((length - 39.0).abs() <= 1e-9, "{length}");
 }
 
-/// SolidCraft 0.69.0 saved `edit-face-flat-wall-refused-0.69.0.sc` from a flat 10 by 20 loft with
-/// an Edit Face raising its net point (1, 1) by 1, the loft then redefined with its sections the
-/// other way round, where that release refused the Edit Face (vertices out of canonical order)
-/// and left the wall flat, area 200. This build makes the edit: point (1, 1) is now the corner
-/// (0, 0, 0), so the left side is 19 long and the right 20, 10 apart: area 195. Opened, the
-/// design is shown as saved, its recheck says the wall came out differently, and Undo shows it
-/// rebuilt.
+/// SolidCraft 0.69.0 saved `edit-face-flat-wall-refused-0.69.0.sc` from a flat 10 by 20 loft with an
+/// Edit Face raising its net point (1, 1) by 1, the loft then redefined with its sections the other way
+/// round, where that release refused the Edit Face (vertices out of canonical order) and left the wall
+/// flat, area 200. This build makes the edit: point (1, 1) is now the corner (0, 0, 0), so the left
+/// side is 19 long and the right 20, 10 apart: area 195. Opened, the design is shown as saved; the
+/// recheck shows the wall rebuilt, naming the edit that builds now, and Undo shows it as saved.
 #[test]
 fn a_refused_wall_edit_saved_by_0_69_0_says_it_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-flat-wall-refused-0.69.0.sc");
@@ -1401,13 +1400,13 @@ fn a_refused_wall_edit_saved_by_0_69_0_says_it_came_out_differently() {
     let saved = face_area(&mut opened, "Wall", "F4:side:l1");
     assert!((saved - 200.0).abs() <= 1e-6, "shown as 0.69.0 saved it at first: {saved}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Wall came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Wall");
     // Kept as saved, the wall is a base feature's body, whose one face has that feature's name.
     let faces = run(&mut opened, "model.faces", json!({"body": "Wall"}));
     assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
     let kept = faces["faces"][0]["area"].as_f64().unwrap();
     assert!((kept - 200.0).abs() <= 1e-6, "kept as saved: {kept}");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     let rebuilt = face_area(&mut opened, "Wall", "F4:side:l1");
     assert!((rebuilt - 195.0).abs() <= 1e-6, "rebuilt with the edit: {rebuilt}");
 }

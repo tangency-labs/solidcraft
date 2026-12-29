@@ -10189,6 +10189,95 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
     }
 }
 
+#[test]
+fn feature_body_selection_tab_slot_plate_features() {
+    let mut s = crate::session();
+    let bottom = s
+        .execute("solid.box", &json!({"corner": [0, 0, 0], "length": 160, "width": 100, "height": 6, "body_name": "Bottom", "operation": "new"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    s.execute("solid.box", &json!({"corner": [20, 15, 6], "length": 120, "width": 6, "height": 60, "body_name": "Wall", "operation": "new"}))
+        .unwrap();
+    let pat =
+        s.execute("solid.pattern.rectangular", &json!({"bodies": ["Wall"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+
+    let ts =
+        s.execute("solid.tab_slot", &json!({"tab_plate_features": [pat], "slot_plate_features": [bottom]})).unwrap()["feature"].as_u64().unwrap();
+    assert!(s.model.result(ts).unwrap().error.is_none());
+    assert!(s.doc.feature(ts).unwrap().kind.has_feature_body_inputs());
+    assert_eq!(s.doc.feature(ts).unwrap().kind.feature_body_ids().iter().map(|id| id.0).collect::<Vec<_>>(), vec![pat, bottom]);
+    let vol_2 = solidcraft_kernel::measure(&s.model.state().body("Bottom").unwrap().body).unwrap().volume;
+
+    // Growing pattern count1 2 -> 3 adds a 2nd patterned wall, cutting more slots in Bottom.
+    s.execute("timeline.edit", &json!({"feature": pat, "set": {"pattern.count1": 3}})).unwrap();
+    assert!(s.model.result(ts).unwrap().error.is_none());
+    let vol_3 = solidcraft_kernel::measure(&s.model.state().body("Bottom").unwrap().body).unwrap().volume;
+    assert!(vol_3 < vol_2 - 1.0, "expected 2nd patterned wall to cut additional slots in Bottom: before={vol_2}, after={vol_3}");
+
+    // Save/reload round-trip preserves tab_plate_features and slot_plate_features.
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let loaded = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(loaded.feature(ts).unwrap().kind.feature_body_ids().iter().map(|id| id.0).collect::<Vec<_>>(), vec![pat, bottom]);
+
+    // Suppressing the tab plate feature errors naming it; unsuppressing recovers cleanly.
+    s.execute("timeline.suppress", &json!({"feature": pat, "suppressed": true})).unwrap();
+    assert!(s.model.result(ts).unwrap().error.as_deref().is_some_and(|e| e.contains("suppressed")));
+    s.execute("timeline.suppress", &json!({"feature": pat, "suppressed": false})).unwrap();
+    assert!(s.model.result(ts).unwrap().error.is_none());
+
+    // Width jitter stability across body rename and copy/paste.
+    let make_jitter_design = || {
+        let mut d = crate::session();
+        let floor = d
+            .execute("solid.box", &json!({"corner": [0, 0, 0], "length": 160, "width": 100, "height": 6, "body_name": "Floor", "operation": "new"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let wall = d
+            .execute("solid.box", &json!({"corner": [20, 15, 6], "length": 120, "width": 6, "height": 60, "body_name": "Wall", "operation": "new"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let ribs =
+            d.execute("solid.pattern.rectangular", &json!({"bodies": ["Wall"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 30})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+        let joint = d
+            .execute("solid.tab_slot", &json!({"tab_plate_features": [ribs], "slot_plate_features": [floor], "width_jitter": "4 mm", "seed": 5}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        (d, floor, wall, ribs, joint)
+    };
+    let (mut s_plain, _, wall_plain, ribs_plain, _) = make_jitter_design();
+    let rib2_name = s_plain.model.state().feature_body_names(ribs_plain)[1].to_string();
+    s_plain.execute("timeline.edit", &json!({"feature": wall_plain, "set": {"height": "50 mm"}})).unwrap();
+    let vol_plain = solidcraft_kernel::measure(&s_plain.model.state().body(&rib2_name).unwrap().body).unwrap().volume;
+
+    let (mut s_ren, floor_ren, wall_ren, ribs_ren, joint_ren) = make_jitter_design();
+    let rib2_orig = s_ren.model.state().feature_body_names(ribs_ren)[1].to_string();
+    s_ren.execute("body.rename", &json!({"body": rib2_orig, "name": "RibRenamed"})).unwrap();
+    s_ren.execute("timeline.edit", &json!({"feature": wall_ren, "set": {"height": "50 mm"}})).unwrap();
+    let vol_renamed = solidcraft_kernel::measure(&s_ren.model.state().body("RibRenamed").unwrap().body).unwrap().volume;
+    assert!((vol_plain - vol_renamed).abs() < 1e-3, "renaming a rib must keep identical width_jitter tabs: {vol_plain} vs {vol_renamed}");
+
+    // Copy and paste floor, wall, pattern, and joint: pasted floor volume matches original.
+    let floor_vol_orig = solidcraft_kernel::measure(&s_ren.model.state().body("Floor").unwrap().body).unwrap().volume;
+    let before_len = s_ren.doc.features.len();
+    s_ren.execute("timeline.copy", &json!({"features": [floor_ren, wall_ren, ribs_ren, joint_ren]})).unwrap();
+    s_ren.execute("timeline.paste", &json!({})).unwrap();
+    let pasted_floor_id = s_ren.doc.features[before_len].id;
+    let pasted_floor_name = s_ren.model.state().feature_body_names(pasted_floor_id)[0].to_string();
+    let floor_vol_pasted = solidcraft_kernel::measure(&s_ren.model.state().body(&pasted_floor_name).unwrap().body).unwrap().volume;
+    assert!(
+        (floor_vol_orig - floor_vol_pasted).abs() < 1e-3,
+        "pasted joint must keep identical width_jitter slots: {floor_vol_orig} vs {floor_vol_pasted}"
+    );
+}
+
 /// #32271: a quarter notch cut out of a ball along the axis its poles lie on, the notch's corner
 /// line a gap g to one side of both poles, as modelled and with ball and notch turned and moved
 /// far off. Beside the poles and the seam between them the cut was refused; the ball is turned
@@ -10273,6 +10362,81 @@ fn a_ball_notched_beside_its_poles_keeps_its_names_and_colours() {
             assert_eq!(made(g, target, tool), plain, "g = {g}, target {target}");
         }
     }
+}
+
+#[test]
+fn feature_body_selection_sketch_project_and_intersect() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "A", "operation": "new"})).unwrap();
+    let pat = s.execute("solid.pattern.rectangular", &json!({"bodies": ["A"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    // 1. Sketch Project referencing upstream pattern feature tracks body count growth.
+    let sk_proj = s.execute("sketch.create", &json!({"plane": "XY", "name": "SkProj"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.project", &json!({"refs": [{"feature": pat}]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch(sk_proj).unwrap().links[0].source, solidcraft_sketch::LinkSource::FeatureBodies { feature: pat });
+    let curves_2 = s.model.state().sketch(sk_proj).unwrap().sketch.curves.len();
+    assert_eq!(curves_2, 4, "expected 1 projected rectangle (4 curves) for count1=2");
+
+    // Growing pattern count1 from 2 -> 3 adds the new copy's silhouette automatically.
+    s.execute("timeline.edit", &json!({"feature": pat, "set": {"pattern.count1": 3}})).unwrap();
+    let curves_3 = s.model.state().sketch(sk_proj).unwrap().sketch.curves.len();
+    assert_eq!(curves_3, 8, "expected 2 projected rectangles (8 curves) after count1=3");
+
+    // 2. Sketch Intersect referencing upstream pattern feature tracks body count shrink.
+    let plane_z5 = s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 5})).unwrap()["feature"].as_u64().unwrap();
+    let sk_int = s.execute("sketch.create", &json!({"plane": plane_z5, "name": "SkInt"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.intersect", &json!({"refs": [{"feature": pat}]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    assert_eq!(s.model.state().sketch(sk_int).unwrap().sketch.curves.len(), 8);
+
+    s.execute("timeline.edit", &json!({"feature": pat, "set": {"pattern.count1": 2}})).unwrap();
+    assert_eq!(s.model.state().sketch(sk_int).unwrap().sketch.curves.len(), 4);
+
+    // Save/reload round-trip preserves LinkSource::FeatureBodies.
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let loaded = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(loaded.sketch(sk_proj).unwrap().links[0].source, solidcraft_sketch::LinkSource::FeatureBodies { feature: pat });
+
+    // Refuses a feature that does not supply bodies (a sketch).
+    s.execute("sketch.edit", &json!({"sketch": sk_int})).unwrap();
+    assert!(s.execute("sketch.project", &json!({"refs": [{"feature": sk_proj}]})).is_err());
+    s.execute("sketch.finish", &json!({})).unwrap();
+
+    // 3. Singly-placed component projects cleanly; multi-placed component is refused with placement error.
+    let mut s_comp = crate::session();
+    let comp_a = s_comp.execute("component.create", &json!({"name": "PartA", "activate": true})).unwrap()["component"].as_u64().unwrap();
+    let stock_a = s_comp
+        .execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Stock", "body_name": "PartABox", "operation": "new"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    s_comp.execute("component.activate", &json!({"component": 0})).unwrap();
+    let sk_once = s_comp.execute("sketch.create", &json!({"plane": "XY", "name": "SkOnce"})).unwrap()["sketch"].as_u64().unwrap();
+    s_comp.execute("sketch.project", &json!({"refs": [{"feature": stock_a}]})).unwrap();
+    s_comp.execute("sketch.finish", &json!({})).unwrap();
+    assert_eq!(s_comp.model.state().sketch(sk_once).unwrap().sketch.curves.len(), 4);
+
+    // Place PartA a second time: projecting its feature from outside must be refused.
+    s_comp.execute("occurrence.copy", &json!({"component": comp_a, "translate": [30, 0, 0]})).unwrap();
+    let _sk_twice = s_comp.execute("sketch.create", &json!({"plane": "XY", "name": "SkTwice"})).unwrap()["sketch"].as_u64().unwrap();
+    let err = s_comp.execute("sketch.project", &json!({"refs": [{"feature": stock_a}]})).unwrap_err().to_string();
+    assert!(err.contains("placed more than once"), "expected multi-placement refusal: {err}");
+    s_comp.execute("sketch.finish", &json!({})).unwrap();
+
+    // 4. Component-scoped name lookup: component B's sketch projecting `"Stock"` picks B's Stock, not A's.
+    let _comp_b = s_comp.execute("component.create", &json!({"name": "PartB", "activate": true})).unwrap()["component"].as_u64().unwrap();
+    let stock_b = s_comp
+        .execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Stock", "body_name": "PartBBox", "operation": "new"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let sk_b = s_comp.execute("sketch.create", &json!({"plane": "XY", "name": "SkB"})).unwrap()["sketch"].as_u64().unwrap();
+    s_comp.execute("sketch.project", &json!({"refs": [{"feature": "Stock"}]})).unwrap();
+    s_comp.execute("sketch.finish", &json!({})).unwrap();
+    assert_eq!(s_comp.doc.sketch(sk_b).unwrap().links[0].source, solidcraft_sketch::LinkSource::FeatureBodies { feature: stock_b });
 }
 
 /// A Draft that 0.72.0 builds and that #39690 refused until #40736 took it out. Two L-shaped floors,
