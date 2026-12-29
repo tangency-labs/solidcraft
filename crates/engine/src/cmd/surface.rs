@@ -7266,7 +7266,7 @@ mod tests {
         let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
         check(&Session::new(doc.clone()), "evaluated again");
         let axis = doc.features.iter_mut().find(|f| f.name == "Ax5").unwrap();
-        let solidcraft_doc::FeatureKind::ConstructionAxis { def: AxisDef::Edge { edge: GeoRef::Edge { name, .. } } } = &mut axis.kind else {
+        let solidcraft_doc::FeatureKind::ConstructionAxis { def: AxisDef::Edge { edge: GeoRef::Edge { name, .. } }, .. } = &mut axis.kind else {
             panic!("Ax5 is not on an edge")
         };
         *name = Some("F2:face:0~1".into());
