@@ -178,6 +178,11 @@ impl AppPanelRuntime {
         self.with_adapters(|runtime, _native, services| runtime.set_environment(environment, services.local))
     }
 
+    /// The Browser rows of a view window's own panels holding the keyboard in window `viewport`.
+    pub(crate) fn pop_out_keyboard(&self, viewport: egui::ViewportId) -> Option<&crate::ui_kit::browser::BrowserState> {
+        self.detached_content.keyboard_in(viewport)
+    }
+
     pub(crate) fn set_keyboard_shortcuts(&mut self, shortcuts: Vec<(ContextualPanelAction, egui::KeyboardShortcut)>) {
         if let Some(host) = &mut self.host {
             host.set_keyboard_shortcuts(shortcuts);
@@ -1694,6 +1699,12 @@ pub(crate) struct PopOutPanels {
 }
 
 impl PopOutPanels {
+    /// Whether one of these panels has the keyboard in window `viewport` (for tests).
+    #[cfg(test)]
+    pub(crate) fn browser_focused(&self, viewport: egui::ViewportId) -> bool {
+        self.runtime.as_ref().is_some_and(|runtime| runtime.pop_out_keyboard(viewport).is_some())
+    }
+
     pub(crate) fn load(&mut self, record: &Option<serde_json::Value>) {
         if &self.record != record {
             self.runtime = None;
@@ -1788,6 +1799,13 @@ pub(crate) fn prepare_pop_out_panels(
         runtime.last_error = Some(reason.clone());
     }
     result.is_ok()
+}
+
+/// A view window that draws no panels: none of its own keeps the keyboard.
+pub(crate) fn release_pop_out_keyboard(app: &mut crate::SolveApp) {
+    if let Some(integration) = &mut app.panel_runtime {
+        integration.detached_content.release_keyboard();
+    }
 }
 
 pub(crate) fn paint_pop_out_panels(app: &mut crate::SolveApp, ui: &mut egui::Ui) {

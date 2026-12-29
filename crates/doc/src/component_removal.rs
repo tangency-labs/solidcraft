@@ -303,7 +303,7 @@ impl Document {
         }
         let features: Vec<u64> = self.features.iter().filter(|f| inside.contains(&f.component)).map(|f| f.id).collect();
         let feature_bodies: Vec<(u64, Vec<String>)> =
-            self.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
+            self.features.iter().map(|f| (f.id, f.stored_body_names().cloned().collect::<Vec<_>>())).filter(|(_, names)| !names.is_empty()).collect();
         // A Pattern of components outside the tree that places only removed components has nothing
         // left to place: it goes with them rather than stay in the timeline placing nothing.
         let emptied_patterns = self.features.iter().filter(|f| !inside.contains(&f.component)).filter(|f| {
@@ -347,7 +347,7 @@ impl Document {
         self.annotations.standards.retain(|c, _| !removed_components.contains(c));
         self.notes.retain(|n| !removed_components.contains(&n.component) && !n.plane.is_some_and(|p| gone_planes.contains(&p)));
         let surviving: BTreeSet<String> =
-            self.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(self.body_components.keys().cloned()).collect();
+            self.features.iter().flat_map(|f| f.stored_body_names().cloned()).chain(self.body_components.keys().cloned()).collect();
         {
             let deleted_ids: BTreeSet<u64> = deleted.iter().copied().collect();
             for (id, names) in feature_bodies {
