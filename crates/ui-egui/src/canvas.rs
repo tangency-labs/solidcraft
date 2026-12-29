@@ -3335,7 +3335,9 @@ fn drag_arrow_to(
     };
     let start = start(tail, ts);
     if let Some(style) = placement_style {
-        style.paint_span_at(painter, start, ts, hot, r.dragged());
+        if !placement_grips.iter().any(|area| area.contains(ts)) {
+            style.paint_span_at(painter, start, ts, hot, r.dragged());
+        }
     } else {
         arrow_wide(painter, start, ts, col, width);
     }

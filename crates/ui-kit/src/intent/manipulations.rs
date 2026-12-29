@@ -83,6 +83,10 @@ impl HandleStyle {
 
     /// Paint a host-owned fallback without relocating its existing grip.
     pub fn paint_span_at(self, p: &Painter, pivot: Pos2, grip: Pos2, hover: bool, dragging: bool) {
+        if separation(pivot, grip) < Tokens::get().space_8 * self.scale() {
+            self.paint_fixed_base(p, pivot);
+            return;
+        }
         let Some(dir) = direction(grip - pivot) else { return };
         let t = Tokens::get();
         let state = if dragging {
@@ -95,15 +99,25 @@ impl HandleStyle {
         let short = Mark::short_span(pivot, grip, self, &t);
         let arrow = self.arrow(grip, dir, ArrowRecipe::span(short, &t), state, HandleInk::Neutral, &t);
         let color = self.color(HandleInk::Neutral, state, &t);
-        arrow.paint(p, &[pivot, grip], None, color);
-        self.paint_base(p, pivot, color, &t);
+        arrow.paint_fixed(p, &[pivot, grip], None, pivot, color, self);
     }
 
-    fn paint_base(self, p: &Painter, pivot: Pos2, ring: Color32, t: &Tokens) {
-        let radius = t.space_3 * self.scale();
-        let stroke = Stroke::new(t.space_2 * 0.5 * self.scale(), ring);
-        p.circle_filled(pivot, radius + stroke.width * 0.5 + visible_width(self.casing(t)), self.border_color);
-        p.circle(pivot, radius, t.input_fill(), stroke);
+    fn base_radius(self, t: &Tokens) -> f32 {
+        t.space_4 * 1.125 * self.scale()
+    }
+
+    fn paint_base_core(self, p: &Painter, pivot: Pos2, t: &Tokens) {
+        p.circle_filled(pivot, self.base_radius(t) * 0.54, t.handle_outline);
+    }
+
+    /// End-on lengths retain a stationary base without a directional tip.
+    fn paint_fixed_base(self, p: &Painter, pivot: Pos2) {
+        let t = Tokens::get();
+        let casing = self.casing(&t);
+        let radius = self.base_radius(&t);
+        p.circle_filled(pivot, radius + visible_width(casing), casing.color);
+        p.circle_filled(pivot, radius, self.color(HandleInk::Neutral, HandleState::Idle, &t));
+        self.paint_base_core(p, pivot, &t);
     }
 
     /// A dashed visual connection to the unchanged model anchor.
@@ -201,6 +215,26 @@ impl Arrow {
         self.paint_halo(p, path, measured);
         self.paint_casing(p, path, measured);
         self.paint_ink(p, path, measured, ink);
+    }
+
+    fn paint_fixed(self, p: &Painter, path: &[Pos2], measured: Option<[Pos2; 2]>, pivot: Pos2, ink: Color32, style: HandleStyle) {
+        let t = Tokens::get();
+        let border = visible_width(self.casing);
+        let radius = style.base_radius(&t);
+        let layer = |color: Color32, rim| {
+            let mut coverage = coverage::Coverage::default();
+            coverage.circle(pivot, radius + rim);
+            self.add_layer(&mut coverage, path, measured, rim);
+            coverage.paint(p, color);
+        };
+        if self.halo.width > 0.0 {
+            layer(self.halo.color, border + self.halo.width);
+        }
+        if border > 0.0 {
+            layer(self.casing.color, border);
+        }
+        layer(ink, 0.0);
+        style.paint_base_core(p, pivot, &t);
     }
 
     fn paint_halo(self, p: &Painter, path: &[Pos2], measured: Option<[Pos2; 2]>) {
@@ -390,6 +424,21 @@ impl Mark {
             separation(projected, point) <= reach
         })
     }
+
+    /// Keep a Turn shaft continuous from its tip back to the last obstruction.
+    /// Trim the shared path so the covered section also stops taking presses.
+    pub fn clear_turn_shaft(&mut self, obstruction: Rect) {
+        let Some(grip) = self.grip() else { return };
+        let t = Tokens::get();
+        let Some(arrow) = self.arrows(grip, HandleState::Drag, &t)[0] else { return };
+        let Self::Turn { arc, guide, .. } = self else { return };
+        let protected = obstruction.expand(arrow.stroke_extent() + t.space_2);
+        if let Some(last) = arc.windows(2).rposition(|pair| Rect::from_two_pos(pair[0], pair[1]).intersects(protected)) {
+            arc.drain(..=last);
+            guide.clear();
+        }
+    }
+
     pub fn grip_radius(&self, precision: PointerPrecision) -> f32 {
         let radius = hit_radius(precision) * self.style().scale().max(1.0);
         if let Self::Surface { style, .. } = self { radius.max(Self::surface_radius(*style, &Tokens::get())) } else { radius }
@@ -416,7 +465,7 @@ impl Mark {
         let [a, b, _, _] = arrows;
         match self {
             Self::Span { pivot, end, .. } => {
-                let base = t.space_3 * self.style().scale() + t.space_2 * 0.25 * self.style().scale() + visible_width(self.style().casing(&t));
+                let base = self.style().base_radius(&t) + visible_width(self.style().casing(&t));
                 bounds.push(Rect::from_center_size(*pivot, Vec2::splat(2.0 * base)));
                 if let Some(arrow) = a
                     && let Some(neck) = Self::span_neck(*pivot, *end, grip, self.style(), &t)
@@ -622,8 +671,7 @@ impl Mark {
                             round_guide(p, &[from, to], guide, arrow.casing, t.space_2 * scale, t.space_3 * scale);
                         }
                     }
-                    arrow.paint(p, &[neck, grip], (short && *end != *pivot).then_some([*pivot, *end]), color);
-                    style.paint_base(p, *pivot, color, &t);
+                    arrow.paint_fixed(p, &[neck, grip], (short && *end != *pivot).then_some([*pivot, *end]), *pivot, color, style);
                 }
             }
             Self::Turn { arc, guide, ink, .. } => {

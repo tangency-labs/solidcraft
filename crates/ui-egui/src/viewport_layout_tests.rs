@@ -1916,6 +1916,27 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
     assert_eq!(queue.drain().len(), 3);
 }
 
+#[test]
+fn viewport_manipulation_span_retains_visible_length_from_both_near_axial_views() {
+    use crate::viewport::Proj;
+    use crate::viewport_manipulation::span_direction_visible;
+
+    for view in [StandardView::Top, StandardView::Bottom] {
+        let mut cam = Camera::default();
+        cam.set_view(view);
+        cam.distance = 1000.0;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 640.0));
+        let proj = Proj { cam, vp: cam.view_proj(1.0, 1000.0), rect, bounds: None };
+        let pivot = rect.center();
+        for side in [-1.0, 1.0] {
+            let axis = [0.03 * f64::from(side), 0.0, 1.0];
+            assert!(!span_direction_visible(&proj, pivot, pivot + vec2(side * 2.5, 0.0), axis));
+            assert!(span_direction_visible(&proj, pivot, pivot + vec2(side * 28.5, 0.0), axis));
+        }
+        assert!(span_direction_visible(&proj, pivot, pivot, [1.0, 0.0, 0.0]), "a side-on zero value keeps its draggable tip");
+    }
+}
+
 #[cfg(feature = "solidcore")]
 #[test]
 fn viewport_manipulation_handle_style_stays_fixed_during_capture() {

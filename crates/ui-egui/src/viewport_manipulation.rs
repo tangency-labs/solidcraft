@@ -39,6 +39,7 @@ struct Target {
     span: Option<Span>,
     turn: Option<[f64; 3]>,
     turn_offset: egui::Vec2,
+    turn_clearance: Option<egui::Rect>,
     mark: Option<Mark>,
 }
 
@@ -74,6 +75,17 @@ fn span_leader(mark: &Mark, span: Option<&Span>) -> Option<[Pos2; 2]> {
     let span = span.filter(|span| span.offset != egui::Vec2::ZERO)?;
     let pivot = mark.pivot();
     Some([pivot - span.offset, pivot])
+}
+
+/// Use the actual shaft whenever it projects far enough to distinguish its ends.
+pub(crate) fn span_direction_visible(proj: &Proj, pivot: Pos2, end: Pos2, axis: [f64; 3]) -> bool {
+    let delta = end - pivot;
+    let reach = Tokens::get().space_8;
+    if vector::length_squared([delta.x.into(), delta.y.into(), 0.0]) >= f64::from(reach * reach) {
+        return true;
+    }
+    let (_, ray) = proj.ray(pivot);
+    vector::unit(axis).zip(vector::unit(ray.into())).is_some_and(|(axis, ray)| vector::length_squared(vector::cross(axis, ray)) >= 0.01)
 }
 
 fn project(proj: &Proj, op: &Operation, initial: &Candidate, zero: Option<[f64; 3]>, handle_style: HandleStyle) -> Option<Mark> {
@@ -230,6 +242,7 @@ impl Index {
                 span: None,
                 turn: None,
                 turn_offset: egui::Vec2::ZERO,
+                turn_clearance: None,
                 mark,
             });
         }
@@ -274,7 +287,10 @@ impl Index {
         let op = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?;
         let Candidate::Span(n) = target.initial else { return Err("expected span".into()) };
         let shown = map.display(n).ok_or("invalid span")?;
-        target.mark = project(&self.proj, op, &Candidate::Span(shown), None, self.handle_style);
+        target.mark = project(&self.proj, op, &Candidate::Span(shown), None, self.handle_style).filter(|mark| {
+            let (Mark::Span { pivot, end, .. }, Motion::Span { direction, .. }) = (mark, &op.motion) else { return false };
+            span_direction_visible(&self.proj, *pivot, *end, *direction)
+        });
         target.mark.as_ref().ok_or("projection unavailable")?;
         target.span = Some(Span { map, offset: egui::Vec2::ZERO, stem, reserved, nearest: Arc::new(nearest) });
         Ok(())
@@ -332,6 +348,10 @@ impl Index {
         let Some(tip) = mark.grip() else { return };
         let reach = mark.grip_radius(PointerPrecision::Fine);
         if !collision.intersects(egui::Rect::from_center_size(tip, egui::Vec2::splat(2.0 * reach))) {
+            if let Some(mark) = &mut target.mark {
+                mark.clear_turn_shaft(collision);
+            }
+            target.turn_clearance = Some(collision);
             return;
         }
         let Some([x, y, _]) = arc
@@ -500,6 +520,7 @@ impl Index {
             span: target.span.clone(),
             zero: target.turn,
             turn_offset: target.turn_offset,
+            turn_clearance: target.turn_clearance,
             sequence: 0,
             mark: mark.clone(),
             last: target.initial.clone(),
@@ -542,6 +563,7 @@ pub struct Drag {
     span: Option<Span>,
     zero: Option<[f64; 3]>,
     turn_offset: egui::Vec2,
+    turn_clearance: Option<egui::Rect>,
     sequence: u64,
     last: Candidate,
     mark: Mark,
@@ -615,7 +637,7 @@ impl Drag {
                     _ => None,
                 };
                 let display = mapped.as_ref().unwrap_or(&value);
-                let Some(mark) = project(&self.proj, &self.operation, display, self.zero, self.handle_style)
+                let Some(mut mark) = project(&self.proj, &self.operation, display, self.zero, self.handle_style)
                     .map(|mark| offset_span(mark, span_offset))
                     .map(|mark| offset_turn(mark, self.turn_offset))
                     .filter(|m| m.grip().is_some())
@@ -623,6 +645,9 @@ impl Drag {
                     self.stop()?;
                     return Err("projection unavailable".into());
                 };
+                if let Some(clearance) = self.turn_clearance {
+                    mark.clear_turn_shaft(clearance);
+                }
                 (value, Some(mark))
             }
             // A geometric miss consumes no live edit or sequence number.

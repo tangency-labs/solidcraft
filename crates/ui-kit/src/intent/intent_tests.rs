@@ -1122,7 +1122,7 @@ fn viewport_handle_style_rounds_caps_joins_and_short_guides() {
         }
         if i == 0 {
             assert!(shapes.iter().any(|shape| matches!(shape, Shape::Circle(c) if c.center == pivot
-                && c.fill == tokens.input_fill() && c.stroke.color == ink)));
+                && c.fill == tokens.handle_outline)));
             assert!(shapes.iter().any(|shape| matches!(shape, Shape::LineSegment { stroke, .. } if stroke.color == ink && stroke.width < 2.0)));
         }
     }
@@ -1238,6 +1238,64 @@ fn viewport_handle_style_turn_uses_the_visible_approach_past_a_grazing_cusp() {
     assert_eq!(mark.grip(), Some(tip));
     assert!(mark.hit(tip, PointerPrecision::Fine));
     assert!(mark.obstacle_bounds(PointerPrecision::Fine, None).iter().any(|bounds| bounds.contains(tip)));
+}
+
+#[test]
+fn viewport_handle_style_fixed_base_joins_the_shaft_at_fractional_positions() {
+    use egui::{Rect, Shape, pos2, vec2};
+    use manipulations::{HandleInk, HandleStyle, Mark};
+
+    let tokens = solidcraft_theme::Tokens::get();
+    let pivot = pos2(40.375, 64.375);
+    let mark = Mark::Span { pivot, end: pivot + vec2(50.0, 0.0), axis: vec2(1.0, 0.0), ink: HandleInk::Neutral, style: HandleStyle::themed(&tokens) };
+    let cx = context();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(140.0, 120.0));
+    let out = cx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| mark.paint(ui.painter(), false, None));
+    let color = tokens.handle_neutral[0];
+    let ink = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == color) => Some(mesh),
+            _ => None,
+        })
+        .unwrap();
+    for x in [43.5, 44.5, 45.5, 46.5] {
+        let at = pos2(x, 64.5);
+        assert!(
+            ink.vertices
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|quad| { quad[0].color == color && Rect::from_two_pos(quad[0].pos, quad[3].pos).contains(at) }),
+            "light ink must remain continuous through the base/shaft join"
+        );
+    }
+}
+
+#[test]
+fn viewport_handle_style_turn_clears_the_covered_shaft_for_paint_and_hit() {
+    use egui::{Rect, pos2, vec2};
+    use manipulations::{HandleInk, HandleStyle, Mark};
+
+    let mut mark = Mark::Turn {
+        pivot: pos2(45.0, 60.0),
+        arc: (1..=16).map(|i| pos2(i as f32 * 7.0, 60.0)).collect(),
+        guide: Vec::new(),
+        tangent: Some(vec2(1.0, 0.0)),
+        ink: HandleInk::Neutral,
+        style: HandleStyle::themed(&solidcraft_theme::Tokens::get()),
+    };
+    let hidden = pos2(21.0, 60.0);
+    let visible = pos2(84.0, 60.0);
+    assert!(mark.hit_turn_arc(hidden, PointerPrecision::Fine));
+    let grip = mark.grip();
+    let obstruction = Rect::from_center_size(mark.pivot(), vec2(34.0, 34.0));
+    mark.clear_turn_shaft(obstruction);
+    assert_eq!(mark.grip(), grip);
+    assert!(!mark.hit_turn_arc(hidden, PointerPrecision::Fine));
+    assert!(mark.hit_turn_arc(visible, PointerPrecision::Fine));
+    assert!(mark.obstacle_bounds(PointerPrecision::Fine, None).iter().all(|bounds| !bounds.intersects(obstruction)));
 }
 #[test]
 fn viewport_manipulation_labels_clamp_in_their_own_pane() {
