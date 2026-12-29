@@ -993,6 +993,28 @@ fn rays_meet_a_boss_foot_round_where_its_section_says() {
     }
 }
 
+/// A little above the foot round of the boss, which ends at z = 5, its torus carried on is still
+/// within a thousandth of the boss's side: `3 + h² / 2` from the axis at the height `h`. A level
+/// ray there meets the side alone, at 3, and goes in and out through it.
+#[test]
+fn a_ray_just_past_the_end_of_a_boss_foot_round_meets_the_boss_alone() {
+    use solidcore::math::Vec3;
+    use solidcore::query::brep::{face_hits, Ray};
+    let (k, mut b) = plate_and_boss_body(true);
+    let round = tori(&k, &b)[0].0;
+    for height in [0.005, 0.01, 0.02, 0.04] {
+        let from = Point3::new(-30.0, 0.0, 5.0 + height);
+        let ray = Ray::new(from, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+        let hits = face_hits(&k, &mut b, ray).unwrap();
+        assert_eq!(hits.len(), 2, "{height}: {hits:?}");
+        for (hit, (want, enters)) in hits.iter().zip([(27.0, true), (33.0, false)]) {
+            assert!(hit.face != round, "{height}: {hits:?}");
+            assert!((hit.distance - want).abs() < 1e-9, "{height}: {hits:?}");
+            assert_eq!(hit.enters, Some(enters), "{height}: {hits:?}");
+        }
+    }
+}
+
 /// A 20 x 20 x 4 plate with a hole of radius `hole` through its middle, tilted `tilt_deg`
 /// about x, the hole's rim on the top rounded r1: the plate, its volume before the round and
 /// the round's result.

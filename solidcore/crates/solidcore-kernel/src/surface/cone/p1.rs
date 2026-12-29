@@ -2806,7 +2806,7 @@ mod tests {
     #[test]
     fn a_line_crosses_a_cone_where_its_circles_say() {
         let placement = Axis2Placement::new(Vec3::new(3.0, -2.0, 5.0), Vec3::X, Vec3::Y);
-        let half = crate::math::det::atan(0.5).to_degrees();
+        let half = det::atan(0.5).to_degrees();
         let base = placement.origin();
         let cone = crate::primitive::api_primitives::create_cone_surface(&k(), base, 6.0, 2.0, 8.0)
             .unwrap();
