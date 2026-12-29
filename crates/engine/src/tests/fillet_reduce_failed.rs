@@ -64,20 +64,22 @@ fn oval_tray_rounded([a, b, h, w]: [f64; 4], r: f64) -> f64 {
 /// #43873: with Certify geometry off the fast run refuses every round of this foot over 0.071. As
 /// asked for exactly it is built by the certified run; with "reduce" it was taken as the largest
 /// that fits. It is now the round asked for where that fits, and otherwise the height of the
-/// wall inside, 5.
+/// wall inside, 5. The larger tray's inner wall, made with Certify geometry off too, can't be
+/// proved as its record states it: the search with the proofs takes it as it is and ends on 9.
 #[cfg(feature = "solidcore")]
 #[test]
 fn a_round_only_the_proofs_build_is_not_reduced_to_a_sliver() {
-    let tray = [20.0, 16.0, 7.0, 2.0];
+    let (small, large) = ([20.0, 16.0, 7.0, 2.0], [50.0, 42.0, 12.0, 3.0]);
     solidcraft_kernel::rigor::following_designs(|| {
-        for (asked, fits) in [(4.0, 4.0), (7.0, 5.0)] {
+        for (tray, asked, fits) in [(small, 4.0, 4.0), (small, 7.0, 5.0), (large, 11.0, 9.0)] {
             let mut s = oval_tray(tray);
-            run(&mut s, "solid.fillet", json!({"edges": [[-18, 0, 2]], "radius": asked, "fit": "reduce", "name": "Round"}));
+            let [a, _, _, w] = tray;
+            run(&mut s, "solid.fillet", json!({"edges": [[w - a, 0, w]], "radius": asked, "fit": "reduce", "name": "Round"}));
             let (got, want) = (volume(&mut s), oval_tray_rounded(tray, fits));
             assert!((got - want).abs() < 0.01, "asked for {asked}: {got}, want {want}");
             let warning = s.model.results.iter().find(|r| r.name == "Round").and_then(|r| r.warning.clone()).unwrap_or_default();
             assert_eq!(warning.contains("reduced"), fits < asked, "asked for {asked}: {warning}");
-            assert_eq!(warning.contains("the radius is reduced to 5 mm"), fits < asked, "asked for {asked}: {warning}");
+            assert_eq!(warning.contains(&format!("the radius is reduced to {fits} mm")), fits < asked, "asked for {asked}: {warning}");
         }
     });
 }

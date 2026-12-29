@@ -1247,9 +1247,11 @@ mod imp {
             // Checked here when the evaluation's validation mode checks each step
             // (`crate::validation`), on the decoded record every later operation imports (#22138),
             // with its history: what the blend carried over untouched may keep the warnings its
-            // input came with (solidcore#3653).
+            // input came with (solidcore#3653). On the form the body keeps, which takes the faces
+            // of `body` built with "Certify geometry" off as they are: the record read without them
+            // refused every size of a search with the proofs over a shelled wall (#43873).
             if step == crate::validation::Step::Check
-                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
+                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_imported(&format!("SMLib {what}"), &out)?
             {
                 // as the boolean checks its operands: `sb` may be the body's kept form, which later operations share
                 let input = [crate::validation::operand_check(crate::validation::Judged::Open(&sb), &detail)];
