@@ -7097,6 +7097,25 @@ mod tests {
         assert!(fresh.model.results.iter().all(|r| r.error.is_none()), "the remove also works after a full evaluation");
     }
 
+    /// `piece-follows-rename-r51.sc`, saved by the scx port's prerelease round 51, where renaming a split
+    /// body renamed the piece named after it (decision 34, withdrawn): a box split at z = 0, its other
+    /// piece moved down 5, and `Top` renamed `Upper`. Both names stay as saved, shown and
+    /// evaluated anew, and the piece keeps its name when the body is renamed now.
+    #[test]
+    fn names_a_split_body_s_rename_gave_its_piece_stay_as_saved() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/piece-follows-rename-r51.sc");
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert_eq!(names(&s), vec!["Upper", "Upper (1)"]);
+        let mut fresh = Session::new((*s.doc).clone());
+        fresh.refresh();
+        assert_eq!(names(&fresh), vec!["Upper", "Upper (1)"]);
+        assert!(fresh.model.results.iter().all(|r| r.error.is_none()), "the move finds the piece");
+        run(&mut fresh, "body.rename", json!({"body": "Upper", "name": "Lid"}));
+        assert_eq!(names(&fresh), vec!["Lid", "Upper (1)"]);
+        assert!(fresh.model.results.iter().all(|r| r.error.is_none()), "{:?}", fresh.model.results);
+    }
+
     /// #3510: each piece of a split is renamed on its own. Renaming the split body leaves the
     /// other piece, and the features that use it, as they were.
     #[test]

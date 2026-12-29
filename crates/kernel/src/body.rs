@@ -4484,7 +4484,7 @@ impl Body {
             let (mut free, mut point, mut touched) = (None, None, area > 0.0);
             for p in inside.into_iter().chain(tried) {
                 if crate::watch::cancelled() {
-                    return Err(KernelError::Stopped(format!("{WHAT}: stopped")));
+                    return Err(crate::watch::cancelled_error(WHAT));
                 }
                 // The exact point of the face there: a mesh point of a curved face lies off it.
                 let Some(near) = self.closest_to_point(&[face], &[], [p.x, p.y, p.z])? else { continue };
