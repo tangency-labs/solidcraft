@@ -815,8 +815,7 @@ fn exporter_up(import: &solidcraft_kernel::StepImport) -> Option<(&'static str, 
     if import.system.trim().starts_with("SolidCraft") {
         return Some(("z", "SolidCraft"));
     }
-    let named = [&import.system, &import.preprocessor, &import.description].iter().any(|h| h.to_ascii_lowercase().contains("solidworks"));
-    named.then_some(("y", "SolidWorks"))
+    solidcraft_io::written_by_solidworks(import).then_some(("y", "SolidWorks"))
 }
 
 /// A quarter turn about X through the origin: a file's Y up becomes Z up.
@@ -871,7 +870,8 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
     let bytes =
         solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     let warning = warning.or_else(|| packed_memory_warning(path, &bytes));
-    let reply = add_step_bytes(s, path, name, options, &bytes, profiled)?;
+    let mut file_names = None;
+    let reply = add_step_bytes(s, path, name, options, &bytes, profiled, &mut file_names)?;
     // STEP XML has no link, and neither has a packed file under a plain name: links hold plain files only.
     if keep_link && !solidcraft_io::step_xml::is_xml(&bytes) && !solidcraft_io::step_package::is_packed(&bytes) {
         let (Some(component), Some(feature)) = (reply["component"].as_u64(), reply["feature"].as_u64()) else {
@@ -883,7 +883,7 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
             solidcraft_io::StepNames::Product => "product",
             solidcraft_io::StepNames::Instance => "instance",
         };
-        let source_names = s.doc.feature(feature).map(|f| f.body_names.clone()).unwrap_or_default();
+        let source_names = file_names.or_else(|| s.doc.feature(feature).map(|f| f.body_names.clone())).unwrap_or_default();
         s.doc_mut().links.insert(
             component,
             solidcraft_doc::DesignLink {
@@ -902,6 +902,8 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
 /// Add a STEP, IGES or native CAD file's `bytes`. A FreeCAD file's sketches and features come in
 /// when they can all be rebuilt and build what the file holds; else its solids, saying why. XML is
 /// told by its bytes, whatever the file is called.
+/// `file_names` is set to the names a link finds the bodies by, where they are not the bodies'
+/// names ([`super::component_link::file_names`]).
 fn add_step_bytes(
     s: &mut Session,
     path: &str,
@@ -909,6 +911,7 @@ fn add_step_bytes(
     options: &StepOptions,
     bytes: &[u8],
     profiled: Option<solidcraft_profile::Mark>,
+    file_names: &mut Option<Vec<String>>,
 ) -> Result<Value> {
     if solidcraft_io::step_xml::is_xml(bytes) {
         return step_xml::add(s, path, name, options, bytes, profiled);
@@ -943,6 +946,7 @@ fn add_step_bytes(
     };
     let freecad_history = not_rebuilt.is_some();
     sf.warnings.splice(0..0, not_rebuilt);
+    *file_names = super::component_link::file_names(&sf.import, options.names, options.flatten);
     let mut reply = add_read_step(s, path, name, options, sf, bytes, profiled)?;
     if freecad_history {
         add_freecad_sketches(s, path, bytes, &mut reply);
@@ -1182,7 +1186,7 @@ fn open_step(
     }
     let mut fresh = Session::new(Document::new(&stem));
     fresh.set_validation(validation);
-    let mut reply = add_step_bytes(&mut fresh, path, None, &options, &bytes, profiled)?;
+    let mut reply = add_step_bytes(&mut fresh, path, None, &options, &bytes, profiled, &mut None)?;
     reply["import_reused"] = json!(false);
     if let Some(cache) = cache
         && let Some((saved, pending)) = saved_geometry_now(&fresh, &fresh.doc)
@@ -15616,30 +15620,36 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// `combine-cut-cones-0.69.0.sc`, saved by the 0.69.0 release with its model: a cone frustum
     /// `A` (radius 7.4167701846236325 at z = -6, 3.0472465482640554 at its top, 10.30351358956114
-    /// tall), less the same frustum `B` moved 0.001 along X. This version refuses that Combine. The
-    /// design opens with `A` alone, as saved, says that the Combine no longer builds, and Undo shows
-    /// the rebuild with `B` back.
+    /// tall), less the same frustum `B` moved 0.001 along X. Later versions refused that Combine; it
+    /// builds again (solidcraft#41734). The design opens with `A` as saved and says that `A` came out
+    /// differently, and Undo shows the rebuilt `A`.
+    ///
+    /// Both are the same crescent, and only a corner differs. The top rims, circles of radius
+    /// r = 3.0472 whose centres lie s = 0.001 apart, cross at x = s / 2. From x = 0 to x = s they are
+    /// at most s² / (2 r) = 1.6e-7 mm apart, less than the body's own tolerance, so the crescent's
+    /// corner is as right at one end of that stretch as at the other.
     ///
     /// What is left of `A` is the shift times the frustum's area seen along X, a trapezium:
     /// 0.001 (R + r) h = 0.001 × 10.4640167 × 10.3035136 = 0.10782 mm³, to terms in the shift
-    /// squared. The whole frustum is π h (R² + R r + r²) / 3 = 937.580 mm³.
+    /// squared.
     #[test]
-    fn a_refused_combine_saved_by_0_69_0_opens_without_the_tool_it_used_up() {
+    fn a_hairline_combine_saved_by_0_69_0_builds_again_and_reports_its_moved_corner() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/combine-cut-cones-0.69.0.sc");
         let mut opened = Session::default();
         let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
         let said = format!("{reply} {}", opened.settle_recheck(true).join(" "));
-        assert!(said.contains("Combine1 built when this design was saved and no longer builds"), "{said}");
-        assert!(said.contains("B is left out"), "{said}");
-        let kept = volumes(&opened);
-        assert_eq!(kept.len(), 1, "{kept:?} {said}");
-        assert!(kept[0].0 == "A" && (kept[0].1 - 0.10782).abs() < 1e-4, "{kept:?}");
+        assert!(!said.contains("no longer builds") && !said.contains("is left out"), "{said}");
+        assert!(said.contains("A came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        let crescent = |s: &Session| {
+            let bodies = volumes(s);
+            assert_eq!(bodies.len(), 1, "{bodies:?} {said}");
+            assert!(bodies[0].0 == "A" && (bodies[0].1 - 0.10782).abs() < 1e-4, "{bodies:?}");
+        };
+        crescent(&opened);
         assert_eq!(opened.undo.len(), 1, "one undo step");
 
         opened.execute("edit.undo", &json!({})).unwrap();
-        let rebuilt = volumes(&opened);
-        assert_eq!(rebuilt.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
-        assert!(rebuilt.iter().all(|(_, volume)| (volume - 937.580).abs() < 1e-2), "{rebuilt:?}");
+        crescent(&opened);
     }
 
     /// #33627 / PR #33858 review: `step-1e-7-gap-2e-6-join-0.69.0.sc`, saved by the 0.69.0

@@ -1584,6 +1584,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `navigator_style` (`axes` (default), `custom`: the body chosen with `view.navigator`, the signed axes until one is chosen; a value this version doesn't know loads as `axes`)
 - `navigator_turn_around` (default true: show the axes navigator's Turn Around button; false restores the previous layout)
 - `navigator_texture` (`themed` (default): the custom view navigator in the theme's navigator colours; `modeled`: in its body's own appearance and edge colour)
+- `number_pad` (default true: a value field tapped with a finger or a pen, and the sketch dimension box, show a number pad; false: no pad, and a tapped field asks for the system keyboard, #33837)
 - `offer_stand_up`
 - `orbit_around` (`view_centre` (default: what Pan moves and Fit frames), `origin` (the world origin stays still on screen), `cursor` (the model point under the pointer when the drag began); the older `orbit_cursor` boolean still sets `cursor` when true)
 - `orbit_cursor_wrap` (default true: an orbit drag that reaches the edge of the view moves the cursor to the opposite edge and keeps turning)
