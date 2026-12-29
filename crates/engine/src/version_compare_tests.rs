@@ -369,3 +369,14 @@ fn version_compare_a_tiny_change_on_a_big_body_is_found() {
     let r = compare(&plate(false), &plate(true), Some(0.01)).unwrap();
     assert_eq!(r.bodies[0].change, Change::Changed, "{:?}", r.bodies);
 }
+
+/// The boxes are grown by the widest tolerance, a vertex's or an edge's, and there is no box to rule
+/// a face out by where one is not known (#43925).
+#[test]
+fn a_tolerance_not_known_gives_no_box_to_rule_a_face_out_by() {
+    assert_eq!(widest(1e-5, [Some(1e-6), Some(3e-3), Some(2e-4)].into_iter()), Some(3e-3));
+    assert_eq!(widest(1e-5, [Some(1e-6)].into_iter()), Some(1e-5));
+    assert_eq!(widest(1e-5, [Some(3e-3), None].into_iter()), None);
+    let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+    assert_eq!(Faces::of(&block, 1e-3).boxes.map(|b| b.len()), Some(6));
+}
