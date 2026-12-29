@@ -1829,6 +1829,18 @@ fn an_internal_failure_of_a_second_try_is_the_answer() {
         let made = settling_by(first, || Ok(()), is_the_answer);
         assert_eq!(made, if defect { Err(named(true)) } else { Ok(()) });
     }
+    // and so is one of its invariants that did not hold (#40645 review)
+    let broken = |defect| Error::Invariant {
+        class: solidcore::error::ErrorKind::PortInvariant,
+        defect,
+        operation: "shell",
+        reason: "the second",
+    };
+    for defect in [true, false] {
+        let first = settling_by(refused(), || Err(broken(defect)), is_the_answer);
+        let made = settling_by(first, || Ok(()), is_the_answer);
+        assert_eq!(made, if defect { Err(broken(true)) } else { Ok(()) });
+    }
     let twice = settling_by(
         refused(),
         || Err(Error::Record("the second".into())),

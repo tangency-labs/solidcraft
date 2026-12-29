@@ -844,6 +844,7 @@ pub(crate) const fn is_the_answer(made: &Result<()>) -> bool {
             | Err(Error::Cancelled
                 | Error::OutOfFuel { .. }
                 | Error::Internal(_)
+                | Error::Invariant { defect: true, .. }
                 | Error::OffsetRefused {
                     why: OffsetRefusal::Phrase { defect: true, .. },
                     ..
