@@ -316,7 +316,7 @@ crates/doc/src/eval.rs:pattern_total_extent vector_fn=3
 crates/doc/src/eval.rs:pick_lies_on_a_round_axis dot=1,normalized=1
 crates/doc/src/eval.rs:replay_planned normalized=2,vector_fn=6
 crates/doc/src/eval.rs:resolve_edges cross=1
-crates/doc/src/eval.rs:revolve_axis dot=3
+crates/doc/src/eval.rs:revolve_axis dot=2
 crates/doc/src/eval.rs:revolve_extent_for_handle cross=2,dot=10,normalized=2
 crates/doc/src/eval.rs:revolve_extent_to_plane vector_fn=1
 crates/doc/src/eval.rs:revolve_plane_holds_axis vector_fn=1

@@ -434,6 +434,48 @@ fn chamfers_saved_too_large_by_0_73_0_that_are_refused_now_open_as_saved_and_say
     assert!((got - want).abs() < 1e-4, "{got} against {want}");
 }
 
+/// #41948: the command keeps the offset chamfer, but names its smallest straight setback.
+/// The boxes, unit concave round and blind bore have volume `21640 - 410*pi` before it.
+/// At y=0 the upper foot is `(34/3,0,9-2*sqrt(2)/3)`, so its distance from `(10,0,8)`
+/// is `sqrt((11-4*sqrt(2))/3)`, between 1.33 and 1.34 mm. The warning truncates to 1.33.
+/// The unequal pair also builds with its inputs swapped and flip set. Without the fix
+/// these successful commands lack the warning.
+///
+/// Volume oracle: put `R=12`, `K=1+b`, `q=R*cos(t)-11`, `h=sqrt(K*K-q*q)`.
+/// The rolled feet are `B=(10*cos(t),10*sin(t),9-h)` and
+/// `U=(11+q/K,R*sin(t),9-h/K)`. On their chord `B+v*(U-B)` the xy Jacobian is
+/// `J0+v*J1`, where `L=11*(1-1/K)`, `A=R/K-10`,
+/// `J0=10*((L+A*cos(t))*cos(t)+2*sin(t)^2)`, `J1=2*(L*cos(t)+A)`.
+/// Integrating depth `H-v*Z`, `H=h-1`, `Z=h*(1-1/K)`, over v gives
+/// `H*J0+(H*J1-Z*J0)/2-Z*J1/3`. Add the round above z=8:
+/// `R*cos(t)*(x-(x*sqrt(1-x*x)+asin(x))/2)`, `x=q/K`.
+/// Integrate that sum from 0 to `t0=acos(11/R)`, add
+/// `(pi-t0)*2*b*(5+2/6)`, and double by symmetry. This gives the two cut volumes
+/// below, independently of the kernel; the ops test evaluates the same derived integral.
+/// Point classification is unavailable on this blend definition, so volume grades the body.
+#[test]
+fn a_bore_chamfer_beside_a_concave_round_says_how_narrow_it_is() {
+    for (first, second, flip, least, cut) in
+        [(2.0, 2.0, false, "1.33", 129.245_575_093_001), (2.0, 3.9, false, "1.2", 251.551_380_248_250), (3.9, 2.0, true, "1.2", 251.551_380_248_250)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "corner": [-30, -20, 0], "operation": "new", "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 40, "height": 20, "corner": [12, -20, 0], "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[12, 0, 8]], "radius": 1}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 4], "diameter": 20, "height": 10, "operation": "cut"}));
+        let before = volume(&mut s);
+        let expected = 21640.0 - 410.0 * PI;
+        assert!((before - expected).abs() < 1e-5, "{before} against {expected}");
+        run(&mut s, "solid.chamfer", json!({"name": "BoreChamfer", "edges": [[0, 10, 8]], "distance": first, "distance2": second, "flip": flip}));
+        let result = s.model.results.iter().find(|r| r.name == "BoreChamfer").expect("the chamfer");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let warning = result.warning.as_deref().unwrap_or_default();
+        assert!(warning.contains(&format!("the chamfer is {least} mm at its narrowest, 2 mm asked")), "{warning}");
+        let removed = before - volume(&mut s);
+        assert!((removed - cut).abs() < 1e-4, "{first}, {second}, {flip}: {removed} against {cut}");
+    }
+}
+
 /// A bar of radius 13.55 between flats at y = 7.07 and y = -3.79, 18.3 long, and the middle of the
 /// edge between the lower flat and the round face that is left on the +x side.
 fn bar_between_flats() -> (Session, [f64; 3]) {

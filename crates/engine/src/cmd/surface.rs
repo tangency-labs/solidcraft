@@ -11642,6 +11642,37 @@ mod tests {
         }
     }
 
+    /// #40871: a strip wider than its edge's tightest bend folds over itself, and a flat one runs into
+    /// itself at the neck of a horseshoe. The arch's edge bends to a radius of 100 / 24 = 4.1666 at its
+    /// top, so 6 is too wide there and 4 fits. Off the outside of either bend 6 fits too.
+    ///
+    /// Test change (decision 228): main builds the two folded strips and warns. scx refuses a strip
+    /// that isn't the asked width all along, and the refusal says why; the strips that fit build
+    /// without a word, as in main.
+    #[test]
+    fn a_ruled_strip_wider_than_its_edge_bends_says_so() {
+        let horseshoe = json!([[-12, 27.8], [-5, 14.6], [-7.7, 9.2], [-11.3, -4.1], [0, -12], [11.3, -4.1], [7.7, 9.2], [5, 14.6], [12, 27.8]]);
+        for (points, at, flip, why) in [
+            (json!([[0, 0], [10, 8], [20, 0]]), json!([10, 8, 20]), false, "fold over itself"),
+            (horseshoe, json!([0, -12, 20]), true, "run into itself"),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "K", "curves": ["s1"], "distance": 20, "body_name": "P"}));
+            let strip = |d: f64, flip: bool| json!({"body": "P", "edges": [at], "mode": "normal", "distance": d, "flip": flip, "body_name": "R"});
+            let refused = s.execute("surface.ruled", &strip(6.0, flip)).unwrap_err().to_string();
+            assert!(refused.contains(why), "{refused}");
+            let reply = run(&mut s, "surface.ruled", strip(4.0, flip));
+            assert!(reply["warning"].is_null(), "{reply}");
+            let feature = reply["feature"].as_u64().unwrap();
+            run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.ruled", "params": strip(6.0, !flip)}));
+            let result = s.model.result(feature).unwrap();
+            assert_eq!((&result.error, &result.warning), (&None, &None));
+        }
+    }
+
     /// A lip off the long edge of a skin lofted through three 3D sketch curves (at x = 0, 300 and
     /// 600, each through five points), 20 wide, along the skin's normal and continuing the skin.
     /// The skin's run repeats a knot at the middle curve, and the lip's far edge crosses it
@@ -18477,6 +18508,160 @@ mod tests {
         );
         run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 1, "body_name": "T"}));
         close(volume(&s, "T"), 400.0 + 5.0 * PI * (5.0 * 3.0_f64.sqrt() / 2.0 + 0.25));
+    }
+
+    /// Two flat sheets in one plane, 10 x 10 and 15 x 10, 0.0001 apart along x = 0 and stitched at
+    /// 0.00001, so the seam stays open (#39232). Facing one way, their walls by `t` hold
+    /// `(100 + 150) t`. With the second turned over they stand on opposite sides of the plane and hold
+    /// the same, where Thicken to one side gave a closed body of `(150 - 100) t` with nothing said.
+    #[test]
+    fn thicken_keeps_both_walls_of_flat_sheets_across_an_open_seam() {
+        let sheets = |turned: bool| {
+            let mut s = Session::default();
+            for (name, x0, x1) in [("A", -10.0, 0.0), ("B", 1e-4, 15.0001)] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("{name} sketch")}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, 0], "p1": [x1, 10]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": format!("{name} sketch"), "body_name": name}));
+            }
+            if turned {
+                run(&mut s, "surface.reverse_normal", json!({"body": "B"}));
+            }
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true, "tolerance": "0.00001"}));
+            s
+        };
+        for (turned, symmetric) in [(false, false), (false, true), (true, false), (true, true)] {
+            for t in [1.0_f64, -1.0, 2.0] {
+                let mut s = sheets(turned);
+                run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": t, "symmetric": symmetric, "body_name": "W"}));
+                let (got, want) = (volume(&s, "W"), 250.0 * t.abs());
+                assert!((got - want).abs() < 1e-6, "turned {turned}, {t}, symmetric {symmetric}: {got} vs {want}");
+            }
+        }
+    }
+
+    /// A spiral wall of one face, 2.5 turns 4 apart and 10 tall, stitched beside a flat sheet far from
+    /// it. Thickened by 2.2 to one side the turns stay 1.8 apart, so a turn's moved skin is nearer the
+    /// next turn's back than its own face: that is no wall inside out (#39232), and both sheets keep
+    /// theirs. Up and down together they hold `2 A t`: an extruded sheet has no Gaussian curvature,
+    /// and the mean curvature's term cancels.
+    #[test]
+    fn thicken_keeps_a_spiral_wall_nearer_its_next_turn_than_its_thickness() {
+        let points: Vec<[f64; 2]> = (0..=60)
+            .map(|k| {
+                let turns = 2.5 * f64::from(k) / 60.0;
+                let (sin, cos) = (turns * std::f64::consts::TAU).det_sin_cos();
+                [(5.0 + 4.0 * turns) * cos, (5.0 + 4.0 * turns) * sin]
+            })
+            .collect();
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points, "degree": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Sketch1", "curves": ["s1"], "distance": 10, "body_name": "A"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B sketch"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [50, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "B sketch", "body_name": "B"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true, "tolerance": "0.00001"}));
+        let twice = 2.0 * area(&s, "A") * 2.2;
+        run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": 2.2, "body_name": "Up"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": -2.2, "body_name": "Down"}));
+        let both = volume(&s, "Up") + volume(&s, "Down");
+        assert!((both - twice).abs() < 1e-5 * twice, "{both} vs {twice}");
+    }
+
+    /// The design of #39232: two walls, each a spline extruded 13.488, and a tangent Boundary Surface
+    /// between them, stitched. At 0.0000155 mm the seam at x = 0 stays open, and the wall beyond it
+    /// faces the other way: Thicken by 1.982 gave 586.19 mm³, the walls of the two joined sheets
+    /// less the third's. The walls stand on opposite sides of the seam, so together they hold what
+    /// the two sheets give when each is thickened as a body of its own. To the side of the issue
+    /// Thicken can still refuse, as the walls' union fails the kernel's check; what it builds is held
+    /// to the same volume there.
+    ///
+    /// Stitched at 0.001 the sheet of area `A` is one, and its walls by `t` and `-t` hold `2 A t`
+    /// and two thirds of `t³` times its total Gaussian curvature together (Steiner; the mean
+    /// curvature's term cancels). The extruded walls have none, and the normals of the surface
+    /// between turn a quarter turn in plan, so that total is at most pi. 0.05% of `2 A t` more is
+    /// for the fitted surfaces.
+    #[test]
+    fn thicken_across_a_smooth_seam_left_open_keeps_every_wall() {
+        const H: f64 = 13.488060963824932;
+        let sheet = |stitched: &[&str], tolerance: &str| {
+            let mut s = Session::default();
+            let mut spline = |plane: Value, points: [[f64; 2]; 4]| {
+                run(&mut s, "sketch.create", json!({"plane": plane}));
+                run(&mut s, "sketch.spline.control_point", json!({"points": points, "degree": 3}));
+                run(&mut s, "sketch.finish", json!({}));
+            };
+            spline(
+                json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}),
+                [
+                    [-12.735674298895814, H],
+                    [-8.156466249747815, 9.441642674677453],
+                    [-12.98801004190727, 5.395224385529973],
+                    [-18.222284625590827, 0.0],
+                ],
+            );
+            spline(
+                json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}),
+                [[8.66082341509566, H], [5.313996031492059, 9.441642674677453], [8.444809312660832, 5.395224385529973], [12.455836444652938, 0.0]],
+            );
+            spline(
+                json!({"origin": [0, 0, H], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}),
+                [
+                    [0.0, -12.735674298895814],
+                    [4.33041170754783, -12.735674298895814],
+                    [8.66082341509566, -7.004620864392699],
+                    [8.66082341509566, 0.0],
+                ],
+            );
+            spline(
+                json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}),
+                [
+                    [0.0, -18.222284625590827],
+                    [6.227918222326469, -18.222284625590827],
+                    [12.455836444652938, -10.022256544074956],
+                    [12.455836444652938, 0.0],
+                ],
+            );
+            for (sketch, name) in [("Sketch1", "WA"), ("Sketch2", "WB")] {
+                run(&mut s, "surface.extrude", json!({"sketch": sketch, "curves": ["s1"], "distance": -H, "body_name": name}));
+            }
+            run(
+                &mut s,
+                "surface.boundary",
+                json!({
+                    "u": [
+                        {"body": "WA", "edges": [[0, -11.798923474931486, 7.249832768055901]], "continuity": "g1"},
+                        {"body": "WB", "edges": [[7.799134486525909, 0, 7.249832768055901]], "continuity": "g1"}
+                    ],
+                    "v": [{"sketch": "Sketch3", "curves": ["s1"]}, {"sketch": "Sketch4", "curves": ["s1"]}],
+                    "body_name": "MID"
+                }),
+            );
+            run(&mut s, "surface.stitch", json!({"bodies": stitched, "allow_open": true, "tolerance": tolerance}));
+            s
+        };
+        let t = 1.9820559791661738;
+        for t in [-1.0, -t, t] {
+            let thicken = |s: &mut Session, body: &str, name: &str| {
+                s.execute("surface.thicken", &json!({"bodies": [body], "thickness": t, "body_name": name})).map(|_| volume(s, name))
+            };
+            let mut apart = sheet(&["WB", "MID"], "0.0000155");
+            let want = thicken(&mut apart, "WB", "X").unwrap() + thicken(&mut apart, "WA", "Y").unwrap();
+            match thicken(&mut sheet(&["WB", "MID", "WA"], "0.0000155"), "WB", "W") {
+                Ok(got) => assert!((got - want).abs() < 1e-5 * want, "{t}: {got} vs {want}"),
+                Err(e) => assert!(t > 0.0, "{t}: {e}"),
+            }
+        }
+
+        let mut s = sheet(&["WB", "MID", "WA"], "0.001");
+        let twice = 2.0 * area(&s, "WB") * t;
+        run(&mut s, "surface.thicken", json!({"bodies": ["WB"], "thickness": t, "body_name": "Up"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["WB"], "thickness": -t, "body_name": "Down"}));
+        let both = volume(&s, "Up") + volume(&s, "Down");
+        assert!((both - twice).abs() < 2.0 / 3.0 * std::f64::consts::PI * t * t * t + 5e-4 * twice, "{both} vs {twice}");
     }
 
     /// A Thicken that cuts or joins a solid in another component meets it where it is shown, as

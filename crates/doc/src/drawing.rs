@@ -101,6 +101,7 @@ pub mod measure;
 mod newer;
 pub mod note;
 pub mod projection_symbol;
+pub mod remade;
 pub mod sheet_set;
 mod sketch;
 pub mod symbol;
@@ -1838,61 +1839,89 @@ impl Drawing {
     /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
     /// rename.
     pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
-        self.each_reference(&mut |r| {
+        self.each_reference_mut(&mut |r| {
             if let Some(&new) = renames.get(r.body.as_str()) {
                 *r.body = new.to_string();
             }
         });
     }
 
-    /// Visit every reference to the model the drawing's records keep, to rewrite it where it
-    /// stands: nothing else of the drawing changes, what a newer build saved in it included.
-    pub(crate) fn each_reference(&mut self, f: &mut dyn FnMut(SavedReference<'_>)) {
+    /// Call `f` with each saved reference to a body of the model, to change in place: those of
+    /// the dimensions, balloons, centre annotations, notes, placed symbols, frames, datum features
+    /// and weld symbols, and the edges a view's centre marks leave out. A centre annotation used as
+    /// a point names no body itself. A view's hidden bodies and a flat view's body are not given.
+    /// Nothing else of the drawing changes, what a newer build saved in it included.
+    pub(crate) fn each_reference_mut(&mut self, f: &mut dyn FnMut(BodyReference<'_>)) {
         use crate::model_ref::{AngleArm, ModelEdge, ModelFace, ModelLine, ModelPoint};
         use dimension::{AngleLine, CentreEnd, DimensionKind as K};
         use note::{Anchor, Branch};
-        type Visit<'a> = &'a mut dyn FnMut(SavedReference<'_>);
-        fn edge(e: &mut ModelEdge, near: Option<Vec3>, f: Visit<'_>) {
-            f(SavedReference { body: &mut e.body, names: std::slice::from_mut(&mut e.name), path: &e.path, near });
+        type Visit<'v> = dyn FnMut(BodyReference<'_>) + 'v;
+        fn edge(e: &mut ModelEdge, f: &mut Visit<'_>) {
+            edge_near(e, None, f);
         }
-        fn face(e: &mut ModelFace, f: Visit<'_>) {
-            f(SavedReference { body: &mut e.body, names: std::slice::from_mut(&mut e.name), path: &e.path, near: None });
+        fn edge_near(e: &mut ModelEdge, near: Option<Vec3>, f: &mut Visit<'_>) {
+            f(BodyReference { body: &mut e.body, feature: Some(&mut e.origin_feature), path: Some(&mut e.path), names: vec![&mut e.name], near });
         }
-        fn point(p: &mut ModelPoint, f: Visit<'_>) {
-            match p {
-                ModelPoint::Body(p) => f(SavedReference { body: &mut p.body, names: &mut p.edges, path: &p.path, near: None }),
-                ModelPoint::Intersection(p) => {
-                    for line in [&mut p.intersection.a, &mut p.intersection.b] {
-                        match line {
-                            ModelLine::Edge(e) => edge(e, None, f),
-                            ModelLine::Axis(a) => face(a, f),
-                        }
-                    }
-                }
-                // A centre annotation names no body: its own references are visited with it.
-                ModelPoint::Centre(_) => {}
-                ModelPoint::Crossing(p) => edge(&mut p.crossing.edge, Some(p.crossing.near), f),
+        fn face(e: &mut ModelFace, f: &mut Visit<'_>) {
+            f(BodyReference {
+                body: &mut e.body,
+                feature: Some(&mut e.origin_feature),
+                path: Some(&mut e.path),
+                names: vec![&mut e.name],
+                near: None,
+            });
+        }
+        fn line(l: &mut ModelLine, f: &mut Visit<'_>) {
+            match l {
+                ModelLine::Edge(e) => edge(e, f),
+                ModelLine::Axis(a) => face(a, f),
             }
         }
-        fn anchor(a: &mut Anchor, f: Visit<'_>) {
+        fn point(p: &mut ModelPoint, f: &mut Visit<'_>) {
+            match p {
+                ModelPoint::Body(p) => f(BodyReference {
+                    body: &mut p.body,
+                    feature: Some(&mut p.origin_feature),
+                    path: Some(&mut p.path),
+                    names: p.edges.iter_mut().collect(),
+                    near: None,
+                }),
+                ModelPoint::Intersection(p) => {
+                    line(&mut p.intersection.a, f);
+                    line(&mut p.intersection.b, f);
+                }
+                // A centre annotation names no body: its own references are given with it.
+                ModelPoint::Centre(_) => {}
+                ModelPoint::Crossing(p) => edge_near(&mut p.crossing.edge, Some(p.crossing.near), f),
+            }
+        }
+        fn arm(a: &mut AngleArm, f: &mut Visit<'_>) {
             match a {
-                Anchor::Edge { edge: e, .. } => edge(e, None, f),
+                AngleArm::Edge(e) => edge(e, f),
+                AngleArm::Axis(l) => face(&mut l.axis, f),
+            }
+        }
+        fn anchor(a: &mut Anchor, f: &mut Visit<'_>) {
+            match a {
+                Anchor::Edge { edge: e, .. } => edge(e, f),
                 Anchor::Corner { point: p, .. } => point(p, f),
-                // A centre annotation's references are visited with the annotation.
+                // A centre annotation is given with the annotation.
                 Anchor::Sheet(_) | Anchor::View(_) | Anchor::Centre { .. } => {}
             }
         }
-        fn controls(c: &mut gdt::Controls, f: Visit<'_>) {
+        fn controls(c: &mut gdt::Controls, f: &mut Visit<'_>) {
             match c {
-                gdt::Controls::Edge { edge: e, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge: e, .. }) => edge(e, None, f),
-                gdt::Controls::Face { face: a, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face: a, .. }) => face(a, f),
+                gdt::Controls::Edge { edge: e, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge: e, .. }) => edge(e, f),
+                gdt::Controls::Face { face: e, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face: e, .. }) => face(e, f),
                 gdt::Controls::Dimension(_) => {}
             }
         }
         for view in &mut self.views {
             let v = Arc::make_mut(view);
             if let Some(marks) = &mut v.centre_marks {
-                marks.exclude.iter_mut().for_each(|e| edge(e, None, f));
+                for e in &mut marks.exclude {
+                    edge(e, f);
+                }
             }
         }
         for d in &mut self.dimensions {
@@ -1901,21 +1930,23 @@ impl Drawing {
                     point(a, f);
                     point(b, f);
                 }
-                K::Length { edge: e, .. } | K::Radial { edge: e, .. } => edge(e, None, f),
+                K::Length { edge: e, .. } | K::Radial { edge: e, .. } => edge(e, f),
                 K::Angle { a, b, .. } => {
-                    for arm in [a, b] {
-                        match arm {
-                            AngleArm::Edge(e) => edge(e, None, f),
-                            AngleArm::Axis(line) => face(&mut line.axis, f),
-                        }
+                    arm(a, f);
+                    arm(b, f);
+                }
+                K::Chain { points, .. } => {
+                    for p in points {
+                        point(p, f);
                     }
                 }
-                K::Chain { points, .. } => points.iter_mut().for_each(|p| point(p, f)),
                 K::Baseline { origin, targets, .. } | K::Ordinate { origin, targets, .. } => {
                     point(origin, f);
-                    targets.iter_mut().for_each(|p| point(p, f));
+                    for p in targets {
+                        point(p, f);
+                    }
                 }
-                K::Cylinder { face: a } | K::Sphere { face: a } | K::Cone { face: a } | K::Torus { face: a } => face(a, f),
+                K::Cylinder { face: e } | K::Sphere { face: e } | K::Cone { face: e } | K::Torus { face: e } => face(e, f),
                 K::Faces { a, b, .. } => {
                     face(a, f);
                     face(b, f);
@@ -1924,40 +1955,44 @@ impl Drawing {
                     face(&mut a.face, f);
                     face(&mut b.face, f);
                 }
-                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => {
-                    f(SavedReference { body, names: &mut [], path: &[], near: None });
-                }
-                // Its circle's holes are visited with the circle.
+                // Its circle's holes are given with the circle.
                 K::Pitch { .. } => {}
-                // A centre annotation end is visited with the annotation.
+                // A centre annotation end is given with the annotation.
                 K::Centres { a, b, .. } => {
                     for end in [a, b] {
                         match end {
                             CentreEnd::Point(p) => point(p, f),
-                            CentreEnd::Edge(e) => edge(e, None, f),
+                            CentreEnd::Edge(e) => edge(e, f),
                             _ => {}
                         }
                     }
                 }
                 K::CentreAngle { a, b, .. } => {
-                    for line in [a, b] {
-                        if let AngleLine::Edge(e) | AngleLine::Radius { hole: e, .. } = line {
-                            edge(e, None, f);
+                    for l in [a, b] {
+                        if let AngleLine::Edge(e) | AngleLine::Radius { hole: e, .. } = l {
+                            edge(e, f);
                         }
                     }
                 }
+                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => {
+                    f(BodyReference { body, feature: None, path: None, names: Vec::new(), near: None });
+                }
             }
         }
-        self.balloons.iter_mut().for_each(|b| edge(&mut Arc::make_mut(b).edge, None, f));
+        for b in self.balloons.iter_mut() {
+            edge(&mut Arc::make_mut(b).edge, f);
+        }
         for m in self.centre_marks.iter_mut() {
             let m = Arc::make_mut(m);
-            edge(&mut m.edge, None, f);
+            edge(&mut m.edge, f);
             if let Some(along) = &mut m.along {
-                edge(along, None, f);
+                edge(along, f);
             }
         }
         for c in self.centre_circles.iter_mut() {
-            Arc::make_mut(c).holes.iter_mut().for_each(|hole| edge(hole, None, f));
+            for hole in &mut Arc::make_mut(c).holes {
+                edge(hole, f);
+            }
         }
         for l in self.centre_lines.iter_mut() {
             match &mut Arc::make_mut(l).runs {
@@ -1966,8 +2001,8 @@ impl Drawing {
                     point(b, f);
                 }
                 centre_line::LineEnds::Between { a, b } => {
-                    edge(a, None, f);
-                    edge(b, None, f);
+                    edge(a, f);
+                    edge(b, f);
                 }
             }
         }
@@ -1976,27 +2011,38 @@ impl Drawing {
             anchor(&mut n.anchor, f);
             for b in &mut n.branches {
                 match b {
-                    Branch::Edge(e) => edge(e, None, f),
+                    Branch::Edge(e) => edge(e, f),
                     Branch::Corner(p) => point(p, f),
                     Branch::Centre(_) => {}
                 }
             }
         }
-        self.placed_symbols.iter_mut().for_each(|s| anchor(&mut Arc::make_mut(s).anchor, f));
-        self.feature_frames.iter_mut().for_each(|c| controls(&mut Arc::make_mut(c).controls, f));
-        self.datum_features.iter_mut().for_each(|c| controls(&mut Arc::make_mut(c).controls, f));
-        self.weld_annotations.iter_mut().for_each(|w| controls(&mut Arc::make_mut(w).controls, f));
+        for s in self.placed_symbols.iter_mut() {
+            anchor(&mut Arc::make_mut(s).anchor, f);
+        }
+        for fr in self.feature_frames.iter_mut() {
+            controls(&mut Arc::make_mut(fr).controls, f);
+        }
+        for d in self.datum_features.iter_mut() {
+            controls(&mut Arc::make_mut(d).controls, f);
+        }
+        for w in self.weld_annotations.iter_mut() {
+            controls(&mut Arc::make_mut(w).controls, f);
+        }
     }
 }
 
-/// One reference a drawing's record keeps ([`Drawing::each_reference`]), to rewrite.
-pub(crate) struct SavedReference<'a> {
+/// One saved reference of a drawing to a body of the model ([`Drawing::each_reference_mut`]), to
+/// change in place.
+pub(crate) struct BodyReference<'a> {
+    /// The body's name.
     pub body: &'a mut String,
-    /// The edge's or the face's name; of a corner, those of the edges that meet there; none of a
-    /// place on a flat pattern.
-    pub names: &'a mut [String],
-    /// The occurrences its body is placed through ([`crate::model_ref::ModelEdge::path`]).
-    pub path: &'a [u64],
+    /// The feature that made the body; `None` for a flat view's dimension, which names the body only.
+    pub feature: Option<&'a mut u64>,
+    /// The occurrences the body is placed through, from the top; `None` as for `feature`.
+    pub path: Option<&'a mut Vec<u64>>,
+    /// The persistent names of its faces or edges it names.
+    pub names: Vec<&'a mut String>,
     /// Where it was picked, for a record that says.
     pub near: Option<Vec3>,
 }

@@ -211,11 +211,26 @@ pub(super) fn eval(
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
                 let surfaces: Vec<bool> = idx.iter().map(|&i| st.bodies.get(i).is_some_and(ModelBody::is_surface)).collect();
-                stitched(&resolved_bodies, &refs, stays_surface.then_some(&surfaces), tol, |bodies| match (*stays_surface, *faces_one_way) {
-                    (true, one_way) => kernel::stitch_as_surface(bodies, tol, true, one_way),
-                    (false, true) => kernel::stitch_sheets_at_requested_tolerance(bodies, tol),
-                    (false, false) => kernel::stitch_at_requested_tolerance(bodies, tol),
-                })?
+                let sewn =
+                    stitched(&resolved_bodies, &refs, stays_surface.then_some(&surfaces), tol, |bodies| match (*stays_surface, *faces_one_way) {
+                        (true, one_way) => kernel::stitch_as_surface(bodies, tol, true, one_way),
+                        (false, true) => kernel::stitch_sheets_at_requested_tolerance(bodies, tol),
+                        (false, false) => kernel::stitch_at_requested_tolerance(bodies, tol),
+                    })?;
+                // The kernel's history is over the bodies in this order, each as it was sewn, so a
+                // face keeps the name it had on its own body (#20633).
+                let sources: Vec<Traced> = idx
+                    .iter()
+                    .zip(placed)
+                    .filter_map(|(&i, p)| {
+                        let kept = st.bodies.get(i)?.traced();
+                        Some(match p {
+                            Some(moved) => Traced::step(moved, &[&kept]),
+                            None => kept,
+                        })
+                    })
+                    .collect();
+                Traced::step(sewn, &sources.iter().collect::<Vec<_>>())
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -244,11 +259,11 @@ pub(super) fn eval(
                 }
                 None => (mb.name, mb.feature),
             };
-            let open = sewn.open_edge_count()?;
+            let open = sewn.body.open_edge_count()?;
             if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
             }
-            let mut out = ModelBody::new(name, sewn, creator);
+            let mut out = ModelBody::traced_new(name, sewn, creator);
             // Sewn closed, the result is a solid unless the Stitch keeps it a surface body.
             out.sheet = *stays_surface;
             out.component = mb.component;
@@ -961,11 +976,18 @@ pub(super) fn eval(
                 }
                 return Ok(());
             }
-            let name = new_name(st, f, 0);
-            st.bodies.push(ModelBody::new(name, made, f.id));
+            // Its face named by its place from history, so a sketch on a flat one keeps it. One saved
+            // before that (`Feature::network_face_history`) is named from geometry, as its stored
+            // names mean.
+            if f.network_face_history {
+                push_sheet(st, f, numbered(made));
+            } else {
+                let name = new_name(st, f, 0);
+                st.bodies.push(ModelBody::new(name, made, f.id));
+            }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?.body.clone();
@@ -981,7 +1003,7 @@ pub(super) fn eval(
             };
             // A trim at the kept side the match could not keep is named in the warning: the face
             // is rebuilt without it, as before such trims were carried (#34302).
-            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order, *turned_side)?;
             if let Some(trims) = trims {
                 append_warning(warning, trims);
             }
@@ -2213,9 +2235,9 @@ fn stays_a_surface(st: &mut ModelState, stays_surface: bool) -> Result<()> {
 }
 
 /// A surface the feature built whose faces have no role of their own (a Patch, a Boundary Surface
-/// through a loop): each face named by its place in it (`face:<k>`), the name geometry gives a
-/// face that lies on no other body, but from exact history, so a sketch on a flat one finds it
-/// again when the surface is rebuilt (#5054).
+/// through a loop or a curve network): each face named by its place in it (`face:<k>`), the name
+/// geometry gives a face that lies on no other body, but from exact history, so a sketch on a flat
+/// one finds it again when the surface is rebuilt (#5054).
 fn numbered(body: kernel::Body) -> crate::lineage::Traced {
     let roles = (0..body.face_count()).map(|k| vec![format!("face:{k}")]).collect();
     crate::lineage::Traced::made(body, Some(roles))
@@ -5520,6 +5542,7 @@ mod tests {
             profiles: solidcraft_sketch::find_profiles(sketch),
             profiles_3d: Vec::new(),
             ends: Default::default(),
+            guessed_side_names: false,
         };
         let smooth = |ss: &SolvedSketch, profiles: Option<ProfileSel>, curves: &[&str]| {
             let curves = curves.iter().map(|c| c.to_string()).collect();

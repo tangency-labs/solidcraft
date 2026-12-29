@@ -16,7 +16,8 @@ use solidcraft_sketch::Sketch;
 use solidcraft_values::{Plane, Vec2, Vec3};
 
 use crate::eval::{
-    DESIGN_LEN, ImportDigests, PlacementReads, Value, body_world, fingerprint, hash_feature_json, hash_placement, param_names, placement_digest,
+    DESIGN_LEN, ImportDigests, ImportHeal, PlacementReads, Value, body_world, fingerprint, hash_feature_json, hash_placement, param_names,
+    placement_digest,
 };
 use crate::*;
 
@@ -2245,6 +2246,139 @@ fn an_import_held_for_its_feature_is_not_read_ahead() {
     let mut fresh = Model::new();
     fresh.evaluate(&doc);
     assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+}
+
+/// A copy of `model` set up as a live preview's is: without checks.
+fn unchecked_preview(model: &Model) -> Model {
+    let mut preview = model.clone();
+    preview.set_preview(true);
+    preview.set_validation(kernel::Validation::Off);
+    preview
+}
+
+/// A live preview of a feature after imported parts in components of their own reads none of
+/// their files: the timeline takes everything before the feature as it is, and the work ahead of
+/// it must see that too. (A preview evaluates without checks, so every result was taken as made
+/// in another context, each component was evaluated again beside every preview, and its import's
+/// file was read again for nothing, #42602.)
+#[test]
+fn a_preview_after_imports_in_components_reads_no_file_ahead() {
+    let mut doc = Document::new("preview beside imported parts");
+    for (i, part) in ["A", "B"].into_iter().enumerate() {
+        let x = 40.0 * i as f64;
+        let (comp, _) = add_imported_part(&mut doc, &format!("Part{part}"), &format!("Block{part}"), x, 10.0);
+        block(&mut doc, &format!("Pad{part}"), Vec3::new(x + 15.0, 0.0, 0.0), [5.0, 5.0, 5.0]);
+        doc.features.last_mut().unwrap().component = comp;
+    }
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(initial.imports_read, 2, "{initial:?}");
+
+    for height in [3.0, 4.0, 5.0] {
+        let mut edited = doc.clone();
+        block(&mut edited, "New", Vec3::new(0.0, 30.0, 0.0), [5.0, 5.0, height]);
+        let mut preview = unchecked_preview(&model);
+        // Two cores at least, so the work ahead of the timeline runs on any machine.
+        let work = counted(|| super::parallel::with_cores(2, || preview.evaluate(&edited)));
+        assert!(preview.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(work.imports_read, 0, "height {height}: {work:?}");
+        assert_eq!(work.imports_prefetched, 0, "height {height}: {work:?}");
+        assert_eq!(preview.last_recomputed, 1, "only the new block is made");
+    }
+}
+
+/// A live preview of an edit before a repaired import shows the repaired part and doesn't read
+/// the file: the import's change was made with checks and stands for the preview. The change a
+/// preview makes never stands for a checked one, and another file is read.
+#[test]
+fn a_preview_takes_a_repaired_import_from_the_checked_design() {
+    let _on = kernel::heal_preference_for_tests(true);
+    let mut doc = Document::new("preview before a repaired import");
+    block(&mut doc, "Spacer", Vec3::new(0.0, 30.0, 0.0), [5.0, 5.0, 5.0]);
+    let (_, import) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    // The import's check repairs the part: a smaller block, to tell it from the part as read.
+    let healed = kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+    let n = healed.face_count();
+    let issue = kernel::ImportIssue {
+        kind: kernel::IssueKind::Repaired,
+        item: Some(1),
+        part: String::new(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "healed SMLib's check failures".into(),
+    };
+    let checks = kernel::ImportChecks::ended_for_tests(
+        vec![issue],
+        vec![kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() }],
+    );
+    let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
+    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 1, solids: 1, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+    assert!(model.settle_import_checks_under(true));
+    model.evaluate(&doc);
+    for report in model.results.iter().filter_map(|r| r.import_report.as_ref()) {
+        report.checks.wait();
+    }
+    let part = |m: &Model| m.state().bodies.iter().find(|b| b.name == "BlockA").unwrap().body.volume_at(1e-6).unwrap();
+    assert!((part(&model) - 27.0).abs() < 1e-6, "the design holds the repaired part");
+
+    let edit = |height: &str| {
+        let mut edited = doc.clone();
+        let FeatureKind::Box { height: h, .. } = &mut edited.features[0].kind else { panic!("another kind of feature") };
+        *h = height.into();
+        edited
+    };
+    for height in ["6", "7"] {
+        let mut preview = unchecked_preview(&model);
+        let work = counted(|| preview.evaluate(&edit(height)));
+        assert!(preview.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(work.imports_read, 0, "height {height}: {work:?}");
+        assert!((part(&preview) - 27.0).abs() < 1e-6, "the preview shows the repaired part: {}", part(&preview));
+    }
+
+    // Another file is read, by a preview too.
+    let mut other = edit("6");
+    let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0)).unwrap();
+    let FeatureKind::Import { step, .. } = &mut other.feature_mut(import).unwrap().kind else { panic!("another kind of feature") };
+    *step = kernel::step_export(&[&solid], "Other").unwrap().into();
+    let mut preview = unchecked_preview(&model);
+    let work = counted(|| preview.evaluate(&other));
+    assert_eq!(work.imports_read, 1, "{work:?}");
+    assert!((part(&preview) - 64.0).abs() < 1e-6, "{}", part(&preview));
+    // What that preview read was not checked: the design reads the file for itself.
+    let work = counted(|| model.evaluate(&other));
+    assert_eq!(work.imports_read, 1, "{work:?}");
+}
+
+/// A design opened from its saved model knows an import's repair by its digest alone. Where the
+/// import's own result is gone too, the first live preview has to read the file; the ones after
+/// it take what that one read, though each starts from the design's model, which still holds the
+/// digest.
+#[test]
+fn previews_after_a_repair_known_by_its_digest_read_the_file_once() {
+    let _on = kernel::heal_preference_for_tests(true);
+    let mut doc = Document::new("a repair known by its digest");
+    block(&mut doc, "Spacer", Vec3::new(0.0, 30.0, 0.0), [5.0, 5.0, 5.0]);
+    let (_, import) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let text = model.import_digests.steps.get(&import).unwrap().1;
+    model.import_digests.heals.insert(import, (text, ImportHeal::Digest(7)));
+    *model.cache.lock().unwrap() = EvalCache::default();
+
+    let mut read = Vec::new();
+    for height in ["6", "7", "8"] {
+        let mut edited = doc.clone();
+        let FeatureKind::Box { height: h, .. } = &mut edited.features[0].kind else { panic!("another kind of feature") };
+        *h = height.into();
+        let mut preview = unchecked_preview(&model);
+        read.push(counted(|| preview.evaluate(&edited)).imports_read);
+        assert!(preview.results.iter().all(|r| r.error.is_none()));
+    }
+    assert_eq!(read, [1, 0, 0]);
 }
 
 /// Snapshot of a model's bodies (name, cache key, owning component, quantized volume, face names)
@@ -11200,6 +11334,30 @@ fn name_feature_inputs_and_param_defs_preserve_order_and_units() {
     assert_eq!(mm.literal_reads, 0);
 }
 
+#[test]
+fn frame_joint_stock_is_charged_once_and_keeps_its_naming_source_alive() {
+    let post = |height| ModelBody::new("Post".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(50.0, 50.0, height)).unwrap(), 1);
+    let source = post(500.0);
+    let mut stock = post(450.0);
+    stock.names = crate::naming::NameCell::same(&source);
+    let bytes = stock.body.retained_bytes();
+    let plain = ModelState { bodies: vec![post(400.0)], ..ModelState::default() };
+    let mut fitted = plain.clone();
+    fitted.frame_members.push(crate::frame::MemberRecord {
+        feature: 1,
+        line: "L1".into(),
+        body: "Post".into(),
+        ends: [None; 2],
+        fitted: [None, None],
+        joint_stock: Some(Arc::new(stock)),
+        built: Some(plain.bodies[0].body.clone()),
+    });
+    assert_eq!(fitted.retained_bytes(), plain.retained_bytes() + bytes);
+    assert_eq!(fitted.added_bytes(&plain), bytes);
+    assert_eq!(fitted.added_bytes(&fitted.clone()), 0);
+    assert_eq!(super::ancestry::Ancestry::default().pinned(&fitted), source.body.retained_bytes());
+}
+
 /// A Rebuild Surface's report is held by every state after it, each a copy of its own (the map
 /// is cloned, sharing nothing), so the cache's estimates count it, and count it in full in what
 /// a state adds over the one before it, even when that one holds the same report.
@@ -19247,6 +19405,7 @@ mod chain_order_tests {
         }
         let report = solidcraft_sketch::solve(&mut sketch);
         SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "ChainSketch".into(),
             plane: Plane::XY,
@@ -19279,6 +19438,7 @@ mod chain_order_tests {
         }
         let report = solidcraft_sketch::solve(&mut sketch);
         let ss = SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "ChainSketch".into(),
             plane: Plane::XY,
@@ -19800,6 +19960,57 @@ fn copies_of_a_round_on_one_shared_face_blended_together_give_the_one_by_one_bod
             "copy {k}'s round (of {round}) at {at:?}, not at its rim: {names:?}"
         );
     }
+}
+
+/// #34783: two copies of a round that land on one tangent chain, as on the two long sides of a
+/// slot, count as one, and the chains are blended in one call though they differ in length. Here
+/// three square pockets have the round on one side (one edge each) and a slot with rounded corners
+/// beside each takes two copies on its rim of 8 edges. The pattern makes 8 copies on 5 chains: the
+/// first on its own, 4 in one call. The body is the one the copies make one by one.
+#[test]
+fn copies_of_a_round_on_shared_tangent_chains_are_blended_together_as_one_by_one_would() {
+    let json = |v: serde_json::Value| -> FeatureKind { serde_json::from_value(v).unwrap() };
+    let made = |together: bool| {
+        let mut doc = Document::new("pockets and slots");
+        block(&mut doc, "Plate", Vec3::new(-20.0, -30.0, 0.0), [120.0, 50.0, 10.0]);
+        let mut corners = Vec::new();
+        for x in [0.0, 40.0, 80.0] {
+            for (y, z, height) in [(-20.0, 5.0, "5"), (0.0, 0.0, "10")] {
+                let cut = serde_json::json!({
+                    "type": "box", "corner": [x - 10.0, y, z], "length": "20", "width": "10", "height": height, "operation": "cut",
+                });
+                doc.add_feature(json(cut), None).unwrap();
+            }
+            corners.extend([(-10.0, 0.0), (10.0, 0.0), (10.0, 10.0), (-10.0, 10.0)].map(|(dx, y)| [x + dx, y, 5.0]));
+        }
+        doc.add_feature(json(serde_json::json!({"type": "fillet", "edges": corners, "radius": "3"})), None).unwrap();
+        let round = json(serde_json::json!({"type": "fillet", "edges": [[0, -10, 10]], "radius": "1", "tangent_chain": true}));
+        let round = doc.add_feature(round, Some("Round")).unwrap();
+        let pattern = serde_json::json!({
+            "type": "pattern", "features": [round],
+            "pattern": {
+                "type": "rectangular", "dir1": [1, 0, 0], "count1": "3", "spacing1": "40", "dir2": [0, 1, 0], "count2": "3", "spacing2": "10",
+            },
+            "blend_copies_together": together,
+        });
+        doc.add_feature(json(pattern), Some("Rounds")).unwrap();
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "together {together}: {:?}", m.results);
+        let body = &m.state().bodies[0].body;
+        let tried = (super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), super::FILLET_FIRST_COPIES_REDONE.with(Cell::get));
+        (body.face_count(), body.volume_at(1e-3).unwrap(), tried)
+    };
+    let (faces_one, volume_one, tried_one) = made(false);
+    let (faces, volume, tried) = made(true);
+    assert_eq!(tried_one, (0, 0), "off, each copy is blended on its own");
+    assert_eq!(tried, (4, 0), "on, the 4 chains after the first are blended in one call");
+    // the plate's 6 faces, each pocket's 5, each slot's 8 walls, and one round for each edge of the rims
+    assert_eq!(faces_one, 6 + 3 * 5 + 3 * 8 + 3 + 3 * 8);
+    assert_eq!(faces, faces_one, "the same faces");
+    assert!((volume - volume_one).abs() <= 1e-9 * volume_one, "the same volume: {volume} against {volume_one}");
 }
 
 /// Copies of a chamfer that meet cannot be chamfered together. The pattern then chamfers them one

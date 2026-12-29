@@ -236,7 +236,12 @@ impl ProbeBox {
                 tolerance: Some(TOLERANCE),
             });
         }
-        Ok(NeutralBody { model, faces: (0..6).map(|f| (face_id(f), face(f))).collect(), edges: (0..12).map(|e| (edge_id(e), edge(e))).collect() })
+        Ok(NeutralBody {
+            model,
+            faces: (0..6).map(|f| (face_id(f), face(f))).collect(),
+            edges: (0..12).map(|e| (edge_id(e), edge(e))).collect(),
+            not_kept: Vec::new(),
+        })
     }
 }
 

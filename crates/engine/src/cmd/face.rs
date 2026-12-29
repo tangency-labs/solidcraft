@@ -548,7 +548,8 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
         return Err(bad(cmd, "faces exceed the 1024-face limit"));
     }
     let state = s.model.state();
-    let mut picked = Vec::new();
+    // Each face: its index, a point inside it and where it was picked.
+    let mut picked: Vec<(usize, Vec3, Vec3)> = Vec::new();
     let mut common: Option<(String, solidcraft_values::Plane)> = None;
     for &point in points {
         if !point.is_finite() {
@@ -571,11 +572,11 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
         } else {
             common = Some((name.clone(), plane));
         }
-        if picked.iter().any(|(face, _)| *face == index as usize) {
+        if picked.iter().any(|(face, ..)| *face == index as usize) {
             continue;
         }
         let inside = point_inside(body, index).unwrap_or(point);
-        picked.push((index as usize, inside));
+        picked.push((index as usize, inside, point));
     }
     let (id, first_inside, _) = sketch_of_face(s, first, cmd, face_body, fixed)?;
     let (body, _) = common.ok_or_else(|| bad(cmd, "no faces selected"))?;
@@ -598,12 +599,12 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
     let inverse = mat_inverse(&author).ok_or_else(|| bad(cmd, "invalid face profile author frame"))?;
     let into_author = mat_mul(&inverse, &placement);
     drop(doc);
-    let indices: Vec<_> = picked.iter().skip(1).map(|(index, _)| *index).collect();
-    super::sketch_project::project_internal_faces(s, id, &body, &indices)?;
+    let others: Vec<_> = picked.iter().skip(1).map(|(index, _, point)| (*index, *point)).collect();
+    super::sketch_project::project_internal_faces(s, id, &body, &others)?;
     s.refresh();
     let plane = s.model.state().sketch(id).map(|sketch| sketch.plane).ok_or_else(|| bad(cmd, "face profile sketch disappeared"))?;
     let mut selected = vec![first_inside];
-    selected.extend(picked.iter().skip(1).map(|(_, point)| plane.to_local(apply_point(&into_author, *point))));
+    selected.extend(picked.iter().skip(1).map(|(_, point, _)| plane.to_local(apply_point(&into_author, *point))));
     Ok((id, selected, body))
 }
 
@@ -722,6 +723,7 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
         &json!({"plane": {"face": [world_inside.x, world_inside.y, world_inside.z], "body": world_body, "index": f, "path":path, "fixed": fixed}, "project_edges": true}),
         &body,
         f as usize,
+        point,
     );
     s.project_construction = construction;
     let r = r?;

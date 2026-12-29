@@ -3,7 +3,7 @@
 //! STEP text when that is not given or not read.
 
 use scx_brep::{EdgeId, Entity, FaceId};
-use solidcraft_kernel_api::handover::{HandedOver, NeutralBody, StepBody};
+use solidcraft_kernel_api::handover::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason, StepBody};
 use solidcraft_kernel_api::{BackendError, HeldBody};
 
 use super::{ScxBody, failed, with_cx};
@@ -100,19 +100,58 @@ pub fn from_step(s: &StepBody) -> Result<Received, BackendError> {
 /// order (its id in [`HeldBody::topology`]).
 pub fn handed_over(r: Received) -> HandedOver {
     let ids = r.body.ids().clone();
-    let faces = r.faces.iter().filter_map(|&(o, f)| Some((o, ids.face_index(f)? as u64))).collect();
-    let edges = r.edges.iter().filter_map(|&(o, e)| Some((o, ids.edge_index(e)? as u64))).collect();
-    HandedOver { body: std::sync::Arc::new(r.body), faces, edges }
+    let faces: Vec<(u64, u64)> = r.faces.iter().filter_map(|&(o, f)| Some((o, ids.face_index(f)? as u64))).collect();
+    let edges: Vec<(u64, u64)> = r.edges.iter().filter_map(|&(o, e)| Some((o, ids.edge_index(e)? as u64))).collect();
+    // What comes from nothing the giver named: a seam the reading made.
+    let made = |count: usize, named: &[(u64, u64)]| {
+        let named: std::collections::BTreeSet<u64> = named.iter().map(|(_, to)| *to).collect();
+        (0..count as u64).filter(|i| !named.contains(i)).collect::<Vec<_>>()
+    };
+    let (made_faces, made_edges) = (made(r.body.brep().faces().count(), &faces), made(r.body.brep().edges().count(), &edges));
+    // scx reads every form of the model or refuses the body, so the reading loses no definition.
+    HandedOver { body: std::sync::Arc::new(r.body), faces, edges, made_faces, made_edges, not_kept: Vec::new() }
 }
 
 /// An scx body in the neutral model, each face and edge named by its index (its id in
-/// [`HeldBody::topology`]).
+/// [`HeldBody::topology`]). A face on a procedural surface crosses as the surface's net and is named
+/// in [`NeutralBody::not_kept`].
 pub fn to_neutral(b: &ScxBody) -> Result<NeutralBody, BackendError> {
     let written = with_cx(|cx| scx_cadir::write(b.brep(), cx)).map_err(|e| failed("neutral model write", e.name()))?;
     let ids = b.ids();
-    let faces = written.faces.iter().filter_map(|(f, name)| Some((ids.face_index(*f)? as u64, name.clone()))).collect();
+    let faces: Vec<(u64, String)> = written.faces.iter().filter_map(|(f, name)| Some((ids.face_index(*f)? as u64, name.clone()))).collect();
+    let nets: Vec<(u64, DefinitionKind)> =
+        written.approximations.iter().filter_map(|a| Some((ids.face_index(a.face)? as u64, definition(a.of)))).collect();
     let edges = written.edges.iter().filter_map(|(e, name)| Some((ids.edge_index(*e)? as u64, name.clone()))).collect();
-    Ok(NeutralBody { model: written.into_parts().0, faces, edges })
+    let model = written.into_parts().0;
+    let not_kept = not_carried(&model, &faces, &nets);
+    Ok(NeutralBody { model, faces, edges, not_kept })
+}
+
+/// What a surface written as its net was.
+fn definition(of: scx_cadir::Source) -> DefinitionKind {
+    use scx_cadir::Source;
+    match of {
+        Source::Revolution => DefinitionKind::Revolution,
+        Source::Extrusion => DefinitionKind::Extrusion,
+        Source::Sweep => DefinitionKind::ScrewWall,
+        Source::Blend => DefinitionKind::Blend,
+        Source::Offset => DefinitionKind::Offset,
+        // (a drafted wall, a surface carried through a volume map, and what scx adds later)
+        _ => DefinitionKind::Construction,
+    }
+}
+
+/// Every face on a surface that crossed as a net: `nets` names the first face of each surface, and
+/// the other faces written on the same one are named with it.
+fn not_carried(model: &scx_cadir::Model, faces: &[(u64, String)], nets: &[(u64, DefinitionKind)]) -> Vec<NotKept> {
+    let surface: std::collections::HashMap<&str, &str> = model.faces.iter().map(|f| (f.id.as_str(), f.surface.as_str())).collect();
+    let on = |name: &str| surface.get(name).copied();
+    let kinds: std::collections::HashMap<&str, DefinitionKind> =
+        nets.iter().filter_map(|(id, kind)| Some((on(&faces.iter().find(|(face, _)| face == id)?.1)?, *kind))).collect();
+    faces
+        .iter()
+        .filter_map(|(id, name)| Some(NotKept { item: Item::Face(*id), kind: *kinds.get(on(name)?)?, reason: NotKeptReason::NotCarried }))
+        .collect()
 }
 
 /// An scx body as STEP text, each face named by its index. The writer does not say which

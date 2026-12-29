@@ -1320,8 +1320,8 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
         .iter()
         .map(|f| {
             let spot = spots.get(f.index).copied().flatten();
-            // The spot already asked the kernel for the face's analytic surface; a face with no
-            // spot (no triangles) asks it here.
+            // The spot already asked the kernel for the face's analytic surface; when there
+            // is no spot, ask here.
             let found = match spot {
                 Some(x) => x.surface,
                 None => solidcraft_kernel::face_surface(&b.body, f.index),
@@ -1627,16 +1627,13 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() && faces.is_empty() && comps.is_empty() {
         return Err(bad(cmd, "give `bodies`, `faces` or `components`"));
     }
-    // Persistent names of the picked faces.
-    let st_names: Vec<(String, solidcraft_values::Vec3, Option<String>)> = faces
-        .iter()
-        .map(|(b, pt)| {
-            let n = st.body(b).and_then(|mb| {
-                solidcraft_doc::appearance::face_index_at(mb, *pt).and_then(|i| solidcraft_doc::naming::face_names(mb).get(i).cloned())
-            });
-            (b.clone(), *pt, n)
-        })
-        .collect();
+    // Persistent names of the picked faces: of a side made from several sketch lines, the line's
+    // under the pick (#35622).
+    let mut st_names: Vec<(String, solidcraft_values::Vec3, Option<String>)> = Vec::with_capacity(faces.len());
+    for (b, pt) in &faces {
+        let face = st.body(b).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, *pt).map(|i| (mb, i)));
+        st_names.push((b.clone(), *pt, face.and_then(|(mb, i)| mb.picked_face_name(i, *pt))));
+    }
     // Faces that already show the look, by an entry of their own at that spot: left as they are,
     // so a repeat changes nothing. Any other assignment goes to the end, where it wins over an
     // earlier one on the same face.

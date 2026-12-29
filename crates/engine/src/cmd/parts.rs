@@ -3793,11 +3793,16 @@ fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, 
     if !direct_hits.is_empty() {
         return nearest_hole(direct_hits);
     }
+    // A pick deep inside a shaft, nearer its axis than its wall, names the hole the shaft stands in, not
+    // the shaft, whose wall a step of its radius lands on (an M4 bolt's 2 mm).
+    let in_shaft = |c: &solidcraft_kernel::CylinderFace| {
+        !c.internal && solidcraft_math::vec_geom::line_point_distance(c.axis_point, c.axis.vec(), a) < 0.5 * c.radius
+    };
     for step in steps {
         for (b, _, path, _) in &bodies {
             for d in dirs {
                 let q = a + d * step;
-                if let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, q) {
+                if let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, q).filter(|c| !in_shaft(c)) {
                     let v = q - c.axis_point;
                     let along = v.dot(c.axis);
                     let on_wall = ((v - c.axis * along).len() - c.radius).abs() < 1e-3 && along > c.start && along < c.end;

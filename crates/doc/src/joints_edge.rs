@@ -203,9 +203,6 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
         .ok_or_else(|| DocError::Invalid("joint origin: no edge there".into()))?;
     // The picks in the body's own coordinates; the snap keeps the pick as given.
     let (local, on, corner) = (apply_point(&inv, pick), on.map(|p| apply_point(&inv, p)), corner.map(|c| apply_point(&inv, c)));
-    let edges = crate::naming::edge_name_index(b);
-    let names = &edges.names;
-    let face_names = crate::naming::face_names(b);
     let m = b.mesh();
     let beside: Vec<usize> = m.edge_faces.get(i).map(|fs| fs.iter().map(|f| *f as usize).collect()).unwrap_or_default();
     let face_index = match on {
@@ -221,7 +218,7 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
         }
         None => face_of(b, i, None, local)?.0,
     };
-    let face = face_names.get(face_index).cloned().filter(|n| !n.is_empty());
+    let face = b.picked_face_name(face_index, on.unwrap_or(local));
     let corner = match corner {
         None => None,
         Some(c) => {
@@ -241,16 +238,10 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
                 .find(|(_, f)| meeting(&[end], f, t).is_some())
                 .map(|(j, _)| j)
                 .ok_or_else(|| DocError::Invalid("joint origin: no other edge of the face meets that end (a round edge has no corner)".into()))?;
-            Some(
-                names
-                    .get(other)
-                    .cloned()
-                    .filter(|n| !n.is_empty())
-                    .ok_or_else(|| DocError::Invalid("joint origin: the corner's other edge has no name".into()))?,
-            )
+            Some(b.picked_edge_name(other, end).ok_or_else(|| DocError::Invalid("joint origin: the corner's other edge has no name".into()))?)
         }
     };
-    Ok(Snap::Edge { pick, edge: names.get(i).cloned().filter(|n| !n.is_empty()), face, corner, axis: None })
+    Ok(Snap::Edge { pick, edge: b.picked_edge_name(i, local), face, corner, axis: None })
 }
 
 /// Edge snap `snap` of component `comp` given z `z` (component coordinates) of its own: along the

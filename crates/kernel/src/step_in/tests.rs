@@ -6162,8 +6162,9 @@ fn countersink_exports_one_cone() {
 #[test]
 fn faces_with_too_many_bounds_are_refused() {
     let good = step_export(&[&box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap()], "t").unwrap();
-    // One extra face on the cube's shell, listing its outer bound 100,000 times.
-    let bounds = std::iter::repeat_n("#900001", 100_000).collect::<Vec<_>>().join(",");
+    // One extra face on the cube's shell, listing its outer bound 100,001 times: one more than a
+    // face may have.
+    let bounds = std::iter::repeat_n("#900001", 100_001).collect::<Vec<_>>().join(",");
     let mut extra = format!("#900000=ADVANCED_FACE('',({bounds}),#900010,.T.);\n");
     extra += "#900001=FACE_OUTER_BOUND('',#900002,.T.);\n#900002=EDGE_LOOP('',(#900003));\n";
     extra += "#900003=ORIENTED_EDGE('',*,*,#900004,.T.);\n#900004=EDGE_CURVE('',#900005,#900005,#900007,.T.);\n";

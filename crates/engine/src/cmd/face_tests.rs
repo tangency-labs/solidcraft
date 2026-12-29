@@ -219,7 +219,7 @@ fn internal_capture_does_not_bypass_missing_ambiguous_or_invalid_path_picks() {
     assert!(s.execute("solid.extrude", &json!({"face":[5,5,20],"distance":10,"operation":"new"})).is_err());
     assert_eq!(s.doc.to_json(), before);
     for pick in [json!({"face":[5,5,20]}), json!({"face":[500,5,20]}), json!({"face":[5,5,20],"body":"A","index":0,"path":[999999]})] {
-        assert!(super::super::sketch::face::capture_internal(&s, &pick, "internal").is_err(), "{pick}");
+        assert!(super::super::sketch::face::capture_internal(&s, &pick, "internal", None).is_err(), "{pick}");
     }
 }
 
@@ -323,6 +323,7 @@ fn internal_capture_in_another_component_anchors_an_offset_face_by_its_history_n
         &s,
         &json!({"face":[40,15,25],"body":"Stock","index":end.index,"path":[occurrence]}),
         "internal",
+        None,
     )
     .unwrap();
     let anchor = super::super::sketch::face::anchor(&plane).expect("an exact attachment");
@@ -3524,6 +3525,63 @@ fn a_plate_raised_past_the_head_of_a_pin_on_it_leaves_no_pit() {
                 Ok(out) if out["error"].is_null() => assert!((got - want).abs() < 1e-4, "{command} by {up}: {got}, wanted {want}"),
                 refused => assert!(may_refuse && (got - before).abs() < 1e-6, "{command} by {up}: {got}, {refused:?}"),
             }
+        }
+    }
+}
+
+/// The area under the circle of radius `r` about (25, 0) from 10 to 40: by Pappus the part of
+/// [`turned_under_an_arc`] is 25 times its angle times this, as what is odd about 25 cancels.
+fn under_the_arc(r: f64) -> f64 {
+    15.0 * (r * r - 225.0).sqrt() + r * r * (15.0 / r).det_asin()
+}
+
+/// #36371's part: an arc of radius 25 through (40, 20), (25, 25) and (10, 20), closed by three lines
+/// and turned `degrees` about Z. It hangs below the XY plane.
+fn turned_under_an_arc(degrees: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [10, 0], [40, 0], [40, 20]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [40, 20], "through": [25, 25], "end": [10, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": format!("{degrees} deg")}));
+    s
+}
+
+/// Moves the top of [`turned_under_an_arc`] at `pick` by `d` and checks the part: its six faces, and
+/// the volume under the arc of radius `25 + d`, which carries on round its circle to both walls. The
+/// moved face is held to 1e-5 mm over an area under 50 · 33 times the angle.
+#[track_caller]
+fn moves_the_arc_top(degrees: f64, pick: [f64; 3], d: f64) {
+    let mut s = turned_under_an_arc(degrees);
+    run(&mut s, "solid.offset_face", json!({"body": "Body1", "faces": [pick], "distance": d}));
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{degrees}, {d}: {:?}", s.model.results);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1, "{degrees}, {d}");
+    let body = &state.body("Body1").unwrap().body;
+    assert_eq!(body.face_count(), 6, "{degrees}, {d}");
+    let angle = degrees.to_radians();
+    let (v, want) = (solidcraft_kernel::measure(body).unwrap().volume, 25.0 * angle * under_the_arc(25.0 + d));
+    assert!((v - want).abs() < 0.02 * angle, "{degrees}, {d}: {v} vs {want}");
+}
+
+/// #36371: the torus-like top of a quarter turn, moved by itself, was refused at every distance,
+/// while the full turn built. The issue's part and pick, out 1 and in 1: 28834.40 and 26306.94 mm³.
+#[test]
+fn offset_face_moves_the_torus_like_top_of_a_quarter_turn() {
+    for d in [1.0, -1.0] {
+        moves_the_arc_top(90.0, [27.522139848351216, 23.31402341013513, -22.41573637096966], d);
+    }
+}
+
+/// #36371: the same top at other angles, out 1, in 1 and out 0.01, picked 35.5 from the axis in the
+/// middle of the turn.
+#[test]
+fn offset_face_moves_the_torus_like_top_of_every_part_turn() {
+    for d in [1.0, -1.0, 0.01] {
+        for degrees in [30.0_f64, 155.0, 180.0, 270.0] {
+            let (at, high) = (degrees.to_radians() / 2.0, (625.0_f64 - 110.25).sqrt());
+            moves_the_arc_top(degrees, [35.5 * at.det_cos(), 35.5 * at.det_sin(), -high], d);
         }
     }
 }

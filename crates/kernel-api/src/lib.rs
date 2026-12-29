@@ -53,7 +53,7 @@ pub use affine::{AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, 
 pub use curves::{CurveRefused, CurveSample};
 pub use developables::DevelopRefused;
 pub use exchange::StepRefused;
-pub use handover::{HandedOver, Handover, NeutralBody, StepBody, hand_over, hand_to};
+pub use handover::{DefinitionKind, HandedOver, Handover, Item, NeutralBody, NotKept, NotKeptReason, StepBody, hand_over, hand_to, neutral};
 pub use held::{Certainty, Rigor};
 pub use held::{
     EdgeTaper, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane,

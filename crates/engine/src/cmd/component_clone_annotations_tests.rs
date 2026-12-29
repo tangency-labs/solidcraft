@@ -215,3 +215,97 @@ fn a_part_pasted_into_another_design_keeps_its_annotations() {
     let standard = |s: &Session, component: u64| s.doc.annotations.standard_in_use(component, &s.doc.units);
     assert_eq!(standard(&target, copy.component), standard(&s, part));
 }
+
+/// Datum B is on another part, so it stays: the copied frame that names it is named too. Datum C was deleted, so the
+/// original's frame misses it as the copy's does: no notice.
+#[test]
+fn a_copied_frame_whose_datum_stays_is_named() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, "Plate", "P", 0);
+    plate(&mut s, "Other", "Far", 300);
+    let front = plane(&mut s, part, "Front", json!({"view": "front"}));
+    datum(&mut s, front, "A", json!({"face": [30, 20, 0]}));
+    datum(&mut s, front, "B", json!({"face": [330, 20, 0]}));
+    datum(&mut s, front, "C", json!({"face": [0, 20, 4]}));
+    frame(&mut s, front, "surface_profile", [30, 20, 8], &["A", "B"]);
+    frame(&mut s, front, "surface_profile", [60, 20, 4], &["A", "C"]);
+    let c = s.doc.annotations.datum_lettered(part, "C").unwrap().id;
+    run(&mut s, "annotation.datum.delete", json!({"datum": c}));
+
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+    let profile = solidcraft_geom::gdt::Characteristic::SurfaceProfile.text();
+    let want = [
+        "datum B on Front stays with the original: what it is on could not be copied".to_string(),
+        format!("the {profile} frame on Front names datum B, which the copy does not have"),
+    ];
+    assert_eq!(reply["notices"], json!(want), "{reply}");
+    let copy = planes(&s, reply["component"].as_u64().unwrap());
+    assert_eq!((copy[0].datums.len(), copy[0].frames.len()), (1, 2));
+}
+
+/// Fill the design up to `planes` annotation planes and `notes` notes of its own.
+fn fill(s: &mut Session, planes: usize, notes: usize) {
+    plane(s, 0, "Own", json!({"view": "front"}));
+    run(s, "note.add", json!({"anchor": [0, 0, 0], "text": "Own"}));
+    let (own, note) = (s.doc.annotations.planes.last().unwrap().clone(), s.doc.notes.last().unwrap().clone());
+    let doc = s.doc_mut();
+    while doc.annotations.planes.len() < planes {
+        let id = doc.allocate_id().unwrap();
+        doc.annotations.planes.push(AnnotationPlane { id, ..own.clone() });
+    }
+    while doc.notes.len() < notes {
+        let id = doc.new_object_id().unwrap();
+        doc.notes.push(solidcraft_doc::notes::Note { id, ..note.clone() });
+    }
+}
+
+/// A design holds 1,000 annotation planes and 1,000 notes. With room for one more of each, a part is pasted with
+/// the first of its planes and notes, and the reply counts the rest.
+#[test]
+fn annotations_past_the_limit_of_a_design_stay_and_the_part_is_pasted() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, "Plate", "P", 0);
+    for name in ["First", "Second", "Third"] {
+        plane(&mut s, part, name, json!({"view": "front"}));
+    }
+    for text in ["One", "Two"] {
+        run(&mut s, "note.add", json!({"anchor": [30, 20, 8], "text": text, "component": part}));
+    }
+    fill(&mut s, 999, 999);
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+    let want = [
+        "1 note stays with the original: a design has at most 1000 notes",
+        "2 annotation planes stay with the original: a design has at most 1000 annotation planes",
+    ];
+    let mut notices: Vec<String> = serde_json::from_value(reply["notices"].clone()).unwrap();
+    notices.sort();
+    assert_eq!(notices, want, "{reply}");
+    let new = reply["component"].as_u64().unwrap();
+    let names: Vec<String> = planes(&s, new).into_iter().map(|p| p.name).collect();
+    let notes: Vec<&str> = s.doc.notes.iter().filter(|n| n.component == new).map(|n| n.text.as_str()).collect();
+    assert_eq!((names, notes), (vec!["First".to_string()], vec!["One"]));
+    assert_eq!((s.doc.annotations.planes.len(), s.doc.notes.len()), (1000, 1000));
+}
+
+/// Break Link into a design with no room for the note of a part inside the linked one: the history comes in, the note
+/// stays, and the reply says so.
+#[test]
+fn break_link_brings_the_history_in_where_a_note_has_no_room() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-annotation-limit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("part.sc");
+    let mut part = Session::default();
+    let (inner, _) = plate(&mut part, "Inner", "P", 0);
+    run(&mut part, "note.add", json!({"anchor": [30, 20, 8], "text": "Deburr", "component": inner}));
+    run(&mut part, "file.save", json!({"path": path}));
+    for (notes, arrives) in [(999, true), (1000, false)] {
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": path, "name": "Part"}))["component"].as_u64().unwrap();
+        fill(&mut s, 1, notes);
+        let reply = run(&mut s, "component.break_link", json!({"component": linked}));
+        assert_eq!(reply["history"], true, "{notes} notes: {reply}");
+        let said = reply["notices"].to_string().contains("1 note stays with the original: a design has at most 1000 notes");
+        assert_eq!((s.doc.notes.iter().any(|n| n.text == "Deburr"), said), (arrives, !arrives), "{notes} notes: {reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

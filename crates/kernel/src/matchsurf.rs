@@ -90,6 +90,7 @@ pub fn match_surface_with_warning(
     target: &Body,
     target_pick: &[Vec3],
     order: Continuity,
+    turned_side: bool,
 ) -> Result<(Body, Option<String>)> {
     body.require_brep("match")?;
     target.require_brep("match")?;
@@ -165,7 +166,12 @@ pub fn match_surface_with_warning(
     // The rebuilt face takes the target's own sense at the seam: the two surfaces then meet the
     // same way round, which is what a stitch, a thicken or a display of the result reads. It is
     // turned where its normal at the seam's middle opposes the target's there.
-    let target_normal = Patch::of(target, target_face)?.normal_near(mid_near).map(|(t, _)| t);
+    // The sense counts: a target turned over (Reverse Normal) points against its surface's own
+    // normal (#42459).
+    let target_patch = Patch::of(target, target_face)?;
+    let turned = turned_side && target_patch.turned_over(target, target_face, mid_near)?;
+    let target_sense = if turned { -1.0 } else { 1.0 };
+    let target_normal = target_patch.normal_near(mid_near).map(|(t, _)| t * target_sense);
     let opposes = |m: Vec3| target_normal.is_some_and(|t| m.dot(t) < 0.0);
     // The seam, whose stations read what the target does there along the direction the match
     // leaves in.
@@ -381,7 +387,9 @@ impl Seam<'_> {
             return Err(KernelError::Failed("match: no crown built a surface".into()));
         };
         // The rebuilt face takes the target's own sense at the seam.
-        let turn = Patch::of(&made, 0)?.normal_near(self.mid).is_some_and(|(m, _)| (self.opposes)(m));
+        let patch = Patch::of(&made, 0)?;
+        let sense = if patch.turned_over(&made, 0, self.mid)? { -1.0 } else { 1.0 };
+        let turn = patch.normal_near(self.mid).is_some_and(|(m, _)| (self.opposes)(m * sense));
         let sheet = if turn {
             let mut draft = made.scx()?.edit();
             crate::scx::with_cx(|cx| -> Result<scx_brep::Brep> {
@@ -913,6 +921,13 @@ impl Patch {
         let uv = self.surface.project(p, None, f64::INFINITY)?;
         let (q, su, sv) = self.surface.derivs(uv[0], uv[1])?;
         Some((su.cross(sv).normalized()?, q.dist(p)))
+    }
+
+    /// Whether face `face` of `body`, whose surface this is, points against the surface's own
+    /// normal at the point nearest `p` (a sheet turned over by Reverse Normal does).
+    fn turned_over(&self, body: &Body, face: usize, p: Vec3) -> Result<bool> {
+        let Some((normal, _)) = self.normal_near(p) else { return Ok(false) };
+        Ok(body.face_normal_at(face, p)?.is_some_and(|out| out.dot(normal) < 0.0))
     }
 
     /// The parameters of the point nearest `p`.

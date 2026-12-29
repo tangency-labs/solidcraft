@@ -1102,7 +1102,7 @@ fn a_renumbered_drawing_of_a_newer_build_loses_nothing() {
         assert!(v["dimensions"].as_array().unwrap().contains(&unread), "{}", v["dimensions"]);
         // Their ids are still taken: an object given one is refused.
         let mut clash = (*doc.drawings[0]).clone();
-        clash.each_reference(&mut |_| {});
+        clash.each_reference_mut(&mut |_| {});
         Arc::make_mut(&mut clash.dimensions[0]).id = 77;
         assert!(clash.to_json().is_err());
     }

@@ -32,7 +32,7 @@
 //!   only asks where the face lies ([`crate::FeatureKind::asks_where_a_face_lies`]).
 //!
 //! Only fields that hold references are read ([`visit`]), so a label spelled like a name stays. A
-//! drawing's are rewritten where they stand ([`Drawing::each_reference`]), so nothing a newer build
+//! drawing's are rewritten where they stand ([`Drawing::each_reference_mut`]), so nothing a newer build
 //! saved in it is lost.
 
 use std::cell::RefCell;
@@ -576,9 +576,9 @@ fn holds(v: &Value, pass: Pass, walk: impl FnOnce(&mut Value, &mut dyn FnMut(Sav
 
 /// [`visit`] a drawing's references, where they stand.
 fn visit_drawing(d: &mut Drawing, f: &mut dyn FnMut(Saved<'_>)) {
-    d.each_reference(&mut |r| {
+    d.each_reference_mut(&mut |r| {
+        let at = r.near.filter(|_| r.path.is_none_or(|path| path.is_empty()));
         for name in r.names {
-            let at = r.near.filter(|_| r.path.is_empty());
             f(Saved {
                 name,
                 body: Some(r.body.as_str()),

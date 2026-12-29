@@ -416,8 +416,11 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let mut taken: BTreeSet<_> = copy_parameter_names(&scratch.doc);
         let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
+            added.continuous_pipe_seat = feature.continuous_pipe_seat;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             added.plate_face_history = feature.plate_face_history;
+            // A copied Boundary Surface through a curve network names its face as its original does.
+            added.network_face_history = feature.network_face_history;
             // A copied Import reads its file as its original does (#35269, behaviour decision 177).
             added.set_step_read_as(feature.step_read_as());
             // A pasted cut or join chooses anew which piece keeps a body's name (#29302).

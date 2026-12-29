@@ -183,7 +183,21 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
         super::super::print_face::copies_keep_print_faces(s, &reply, &sources);
         super::super::features::copies_keep_looks(s, &reply, &sources)?;
     }
-    let reply = MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, param_warnings: Vec::new() };
+    // An image of a part a Combine used up a body of is a copy of the part of its own.
+    let made: Vec<u64> = mirrored.iter().filter(|m| m.feature.is_none()).map(|m| m.occurrence).collect();
+    let apart = super::super::features::place_used_parts_apart(s, cmd, &made, None)?;
+    if !apart.is_empty() {
+        for m in &mut mirrored {
+            m.occurrence = super::super::features::PlacedApart::now(&apart, m.occurrence);
+            if let Some(o) = s.doc.occurrences.iter().find(|o| o.id == m.occurrence) {
+                (m.component, m.name) = (o.component, o.name.clone());
+            }
+            m.follows &= s.doc.assembly.mirrors.iter().any(|r| r.occurrence == m.occurrence);
+        }
+    }
+    let independent = apart.into_iter().map(|a| a.said).collect();
+    let reply =
+        MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, independent, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 

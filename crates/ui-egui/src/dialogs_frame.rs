@@ -987,8 +987,9 @@ pub(crate) fn member_ends(app: &SolveApp) -> Vec<Hit> {
         // A copy names its bodies by position among its members (under Auto, each line's pieces), as
         // `end_cap::member` finds them. When they don't pair up (a piece left with no body), they
         // aren't looked up: every end is offered.
-        let made = s.model.result(f.id).map_or(0, |r| r.state.bodies.iter().filter(|b| b.feature == f.id).count());
-        let members = frame::member_line_ids(&before, &f.kind).ok().filter(|ids| ids.len() == made);
+        let Some(state) = s.model.result(f.id).map(|r| &r.state) else { continue };
+        let made: Vec<&String> = state.bodies.iter().filter(|b| b.feature == f.id).map(|b| &b.name).collect();
+        let members = if f.body_names.is_empty() { None } else { frame::copy_line_ids(state, f).ok().flatten() };
         for (line, a, b) in segments {
             // A hidden member (its body, component or occurrence) offers no end to pick: the
             // markers are drawn over everything and would take a click meant for what is shown.
@@ -997,7 +998,7 @@ pub(crate) fn member_ends(app: &SolveApp) -> Vec<Hit> {
             let shown = if f.body_names.is_empty() {
                 visible(names.get(&line))
             } else {
-                members.as_ref().is_none_or(|ids| visible(ids.iter().position(|id| *id == line).and_then(|k| f.body_names.get(k))))
+                members.as_ref().is_none_or(|ids| visible(ids.iter().position(|id| *id == line).and_then(|k| made.get(k).copied())))
             };
             if !shown {
                 continue;

@@ -2984,6 +2984,35 @@ pub fn tangent_chain_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     picked_chain(body, picks).map(|(_, chain, _)| chain)
 }
 
+/// [`tangent_chain`] of each of `groups` on its own, each point with the edge it takes: a pattern's
+/// copies, every one with its picks. The picks are looked up and the body is made ready for the walk
+/// once for all of them, where a [`tangent_chain`] for each does both again.
+pub fn tangent_chains(body: &Body, groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usize, Vec3)>>> {
+    let picks: Vec<Vec3> = groups.iter().flatten().copied().collect();
+    if groups.iter().any(Vec::is_empty) || picks.is_empty() || picks.len() > MAX_BLEND_EDGES || picks.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges by finite points")));
+    }
+    let rec = Faces::of(body)?;
+    let (edges, hidden) = crate::scx::ops::blend::picked_edges(body, &picks)?;
+    let mut taken = edges.into_iter().zip(picks);
+    let mut out = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut points: Vec<(usize, Vec3)> = taken.by_ref().take(group.len()).collect();
+        let mut seeds: Vec<usize> = Vec::with_capacity(points.len());
+        for (e, _) in &points {
+            if !seeds.contains(e) {
+                seeds.push(*e);
+            }
+        }
+        let (chain, _) = chain_of(&rec, &seeds, &hidden)?;
+        for e in chain.into_iter().skip(seeds.len()) {
+            points.push((e, edge_middle(&rec, e).ok_or_else(|| KernelError::Failed("a point on a chain edge".into()))?));
+        }
+        out.push(points);
+    }
+    Ok(out)
+}
+
 /// Whether the tangent chain of the edge at `pick` ([`tangent_chain`]) closes on itself: each
 /// vertex of its edges is an end of two of them, as on a rim rounded at every corner. One radius
 /// law runs along an open chain only ([`crate::fillet_variable_spline_chain`]).
@@ -4127,31 +4156,34 @@ mod tests {
     }
 
     /// A round of the edge a ledge makes with a wall it stands out of, 0.004 wider than the ledge,
-    /// and its faces say where they came from.
-    ///
-    /// Test change (decision 48): main's expects the plain fillet to refuse it, and builds the round
-    /// of a carried-on ledge cut off at the ledge's side, `r^2 (1 - pi/4)` over the ledge's 20. Here
-    /// the ball touches the wall and rolls along the ledge's outer edge, so the plain fillet builds
-    /// too. With `w` the ledge's width and `d = r - w`, the ball's centre is `h = sqrt(r^2 - d^2)`
-    /// over the ledge, and the section is `w h` less the ball's part over it,
-    /// `pi r^2 / 4 - (d h + r^2 asin(d / r)) / 2`: 8e-6 less than main's.
+    /// rolls onto the ledge's far edge, and its faces say where they came from
+    /// (tangency-labs/solidcraft#41435: it was built on the ledge carried on and cut off there, up
+    /// to a step 3e-6 high, 1.6e-4 mm³ too much). By hand: its centre is `h` over the ledge, with
+    /// `h^2 + 0.004^2 = r^2`, and its section is the 2.496 x `h` under the centre less the part of the
+    /// ball's disc in it, over the ledge's 20.
+    /// A chamfer as wide runs on past the ledge as if that went on, less the 0.004 cut off there.
     #[test]
-    fn a_round_hardly_wider_than_its_ledge_keeps_where_every_face_came_from() {
+    fn a_blend_hardly_wider_than_its_ledge_keeps_where_every_face_came_from() {
+        let (wide, r) = (2.496_f64, 2.5_f64);
         let wall = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
-        let (w, r) = (2.496, 2.5);
-        let ledge = crate::box_solid(Vec3::new(-w, 10.0, 1.5), Vec3::new(5.0, 30.0, 16.8)).unwrap();
+        let ledge = crate::box_solid(Vec3::new(-wide, 10.0, 1.5), Vec3::new(5.0, 30.0, 16.8)).unwrap();
         let body = crate::boolean(&wall, &ledge, crate::BoolOp::Union).unwrap().unwrap();
         let pick = Vec3::new(0.0, 20.0, 16.8);
-        let d: f64 = r - w;
-        let h = (r * r - d * d).sqrt();
-        let want = 20.0 * (w * h - PI * r * r / 4.0 + (d * h + r * r * (d / r).det_asin()) / 2.0);
-        let (removing, gone) = fillet_removing(&body, &[pick], r, FilletTurn::Mitre).unwrap();
+        let before = crate::measure(&body).unwrap().volume;
+        let past = r - wide;
+        let h = (r * r - past * past).sqrt();
+        let disc = 0.5 * (r * r * (PI / 2.0 - (past / r).det_asin()) - past * h);
+        let (round, gone) = fillet_removing(&body, &[pick], r, FilletTurn::Mitre).unwrap();
         assert!(gone.is_empty());
-        for out in [fillet(&body, &[pick], r).unwrap(), removing] {
-            assert!(out.validity().is_empty(), "{:?}", out.validity());
-            let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
-            assert!((added - want).abs() < 1e-6, "{added} not {want}");
-            assert_faces_known("ledge", &body, &out, &[pick], r, 1.01 * r);
+        let chamfered = chamfer_carrying_face(&body, &[pick], r).unwrap();
+        let long = r * 2.0_f64.sqrt();
+        for (case, out, section, [made, grown]) in
+            [("round", round, wide * h - disc, [r, 1.01 * r]), ("chamfer", chamfered, (r * r - past * past) / 2.0, [long, long])]
+        {
+            assert!(out.validity().is_empty(), "{case}: {:?}", out.validity());
+            let added = crate::measure(&out).unwrap().volume - before;
+            assert!((added - 20.0 * section).abs() < 1e-6, "{case}: {added} against {}", 20.0 * section);
+            assert_faces_known(case, &body, &out, &[pick], made, grown);
         }
     }
 
@@ -4756,12 +4788,14 @@ mod tests {
     /// Blends of [`walled_plate`]'s inside edge through where they run past the top's end at
     /// x 30. A chamfer `d` is the triangle of its two sides, `d^2 sin(wedge) / 2`, and past the
     /// end it loses its tip there, `d - 10` long and as high as its line stands off the top at
-    /// x 30. Up to 10 it is the plain chamfer; past it carrying the top on builds it.
-    /// A round whose contacts would be `c` from the edge (radius `c tan(wedge / 2)`) with `c`
-    /// past 10 cannot touch the top past its end at x 30: its ball rolls on the end, tangent to
-    /// the wall and through (30, 10), at every `c` > 10 ([`wall_round_on_the_tops_end`]). Each
-    /// blend is in one shell and none stands past x 30; the chamfers and the round 12 from the
-    /// edge are one face each.
+    /// x 30. Past 10 the chamfer is wider than the top, which it
+    /// fills up to the top's end continued (the same body carrying the top on builds).
+    /// A round whose contacts would be `c` from the edge (radius `c tan(wedge / 2)`), past the
+    /// top's end, rolls onto that end from the first hair past it, with the section
+    /// [`wall_round_on_the_tops_end`] works out (tangency-labs/solidcraft#41435: up to half a
+    /// degree past it, at 10.01 and 10.02, the round was built on the top carried on and cut off
+    /// at x 30, 0.001 mm³ too much at 90 degrees and 10.01). Each blend is in one shell and one
+    /// face, and none stands past x 30.
     fn wall_blends_run_on_past_the_tops_end(wedge: f64) {
         let body = walled_plate(wedge);
         let before = crate::measure(&body).unwrap().volume;
@@ -4796,37 +4830,15 @@ mod tests {
         let mut last = before;
         let case = format!("blend_wall_round_{wedge}deg");
         crate::test_repro::dump(&case, &[("walled_plate", &body)]);
-        for c in [10.01, 10.02, 12.0] {
+        for c in [10.0001, 10.01, 10.02, 10.1, 12.0] {
             let r = c * half.det_tan();
-            crate::failure::clear();
-            let plain = fillet(&body, &[WALL_EDGE], r);
-            let plain_row = last_row();
-            // in the 60° wedge the ball 12 from the edge reaches the top's sharp end and rolls on it
-            let onto_edge = wedge == 60.0 && c == 12.0;
-            match &plain {
-                Ok(_) if onto_edge => {}
-                // scx builds the round run on past the top's end itself (before the port to scx,
-                // the old kernel sized it too large): the body checked below is scx's
-                Ok(_) => {}
-                Err(e) if !onto_edge && scx_overflow_gap(e, plain_row.as_deref()) => {}
-                other => panic!("{wedge}°, r {r}: the plain round gave {:?}", other.as_ref().map(|_| ())),
-            }
+            // the ball reaches the top's sharp end and rolls on it (#24374: at 12 its direction
+            // from that end is 15.5°, 9.6° and 5.7° off the top's normal in the 60°, 90° and 120°
+            // wedges; #41435: within the kernel's angle tolerance of that normal, 0.5°, as well)
+            let plain = fillet(&body, &[WALL_EDGE], r).unwrap_or_else(|e| panic!("{wedge}°, r {r}: the plain round gave {e}"));
             let (out, gone) = fillet_removing(&body, &[WALL_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{wedge}°, r {r}: {e}"));
             assert!(gone.is_empty());
-            if onto_edge {
-                let plain = plain.unwrap();
-                assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{wedge}°, r {r}");
-            }
-            // Test change (PF1798, closed by design 12-07; scx docs/12
-            // `wall-round-just-past-face-end-carried`): every contact here lies past the top's end
-            // (c > 10), where a constant-radius ball cannot touch the top, so it rolls on the end
-            // (30, 10): its circle is tangent to the wall and passes through the end, and the
-            // section is [`wall_round_on_the_tops_end`] at every c, by construction. The pin
-            // rolled it only from about 0.09 mm past the end (its angle tolerance) and below that
-            // carried the top on and cut the full round off at x 30, a lip about e^2 / 2r high
-            // that is not the round asked (10 e^2 mm3 over the 20 mm wall: 1e-3 at c 10.01). The
-            // bound stays 1e-6.
-            assert!(c > 10.0, "{wedge}°: the contact {c} is past the top's end");
+            assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{wedge}°, r {r}");
             let full = 20.0 * wall_round_on_the_tops_end(wedge, r);
             let m = crate::measure(&out).unwrap();
             crate::test_repro::note(&case, &format!("c {c}: round r {r} at {WALL_EDGE:?}: added {} mm3, closed form {full}", m.volume - before));
@@ -4837,9 +4849,7 @@ mod tests {
             );
             // nothing of it stands past the top's end
             assert!(m.bbox.min.dist(bbox.min) < 1e-9 && m.bbox.max.dist(bbox.max) < 1e-9, "{wedge}°, r {r}: {:?}", m.bbox);
-            if c == 12.0 {
-                assert_eq!(faces_from_edge(&out, &body, WALL_EDGE), 1, "{wedge}°, r {r}");
-            }
+            assert_eq!(faces_from_edge(&out, &body, WALL_EDGE), 1, "{wedge}°, r {r}");
             last = m.volume;
         }
     }
@@ -4867,17 +4877,17 @@ mod tests {
     }
 
     /// With the wall's side leaning back 30° (a wedge of 120°) a blend stands over the wall's
-    /// foot, behind the line of the edge, and is whole there; past the top's end a round's ball
-    /// rolls on the end (PF1798).
+    /// foot, behind the line of the edge, and is whole there: where it runs past the top's end,
+    /// a chamfer continues the one below it, and a round rolls on the top's
+    /// sharp end ([`wall_round_on_the_tops_end`]).
     #[test]
     fn a_blend_in_a_wedge_wider_than_square_is_whole_over_the_other_face() {
         wall_blends_run_on_past_the_tops_end(120.0);
     }
 
     /// With the wall's side upright, or leaning 30° over the top (wedges of 90° and 60°), no
-    /// blend stands behind the line of the edge; the chamfers run on past the top's end, and a
-    /// round whose contact would lie past it rolls its ball on the top's sharp end
-    /// ([`wall_round_on_the_tops_end`], PF1798).
+    /// blend stands behind the line of the edge: the chamfers run on past the top's end, and the
+    /// rounds roll on its sharp end ([`wall_round_on_the_tops_end`]).
     #[test]
     fn a_blend_in_a_wedge_up_to_square_runs_on_past_its_face() {
         for wedge in [90.0, 60.0] {
@@ -6354,6 +6364,18 @@ mod tests {
                 assert_eq!(chain.len(), expected, "{name}: {chain:?}");
             }
         }
+        // several groups at once: each gives the points its own chain gives, with their edges
+        let groups =
+            vec![vec![Vec3::new(20.0, 30.0, 20.0)], vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 30.0, 0.0)], vec![corners[0], corners[1]]];
+        let chains = tangent_chains(&one_round, &groups).unwrap();
+        assert_eq!(chains.len(), groups.len());
+        for (group, chain) in groups.iter().zip(&chains) {
+            let points: Vec<Vec3> = chain.iter().map(|(_, p)| *p).collect();
+            assert_eq!(points, tangent_chain(&one_round, group).unwrap(), "{group:?}");
+            let edges: Vec<usize> = chain.iter().map(|(e, _)| *e).collect();
+            assert_eq!(edges, blend_edges(&one_round, &points).unwrap(), "{group:?}");
+        }
+        assert!(tangent_chains(&one_round, &[vec![], groups[0].clone()]).is_err(), "a group with no pick");
         // A very flat pyramid over 8 base corners in near-opposite pairs: at the apex every
         // lateral edge runs on into two others (each within 2°), so the chain's order there
         // depends on the order the walk takes them in. From every lateral edge and every ordered

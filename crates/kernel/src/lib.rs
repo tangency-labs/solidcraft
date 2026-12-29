@@ -196,7 +196,9 @@ pub mod axis_geom;
 pub mod box_pose;
 /// main's cad-geom `buffer` (#33402: a solder mask's openings; #30481 KiCad pads), app maths.
 pub mod buffer;
-/// main's cad-geom `cage_profile` (Forms: a cage extruded from a profile), app maths.
+/// main's cad-geom `cage_limit` (#36222: which rule weighs a control of a Form's cage), over scx's weights.
+pub mod cage_limit;
+/// main's cad-geom `cage_profile` (Forms: a cage extruded or revolved from a profile), app maths.
 pub mod cage_profile;
 /// main's cad-geom `dimension_snap` (#29986: a drawing dimension dragged on paper), app maths.
 pub mod dimension_snap;
@@ -209,6 +211,8 @@ pub mod in_line;
 pub mod junction;
 /// main's cad-geom `mesh_radius` (a triangle mesh's least radius of curvature), app maths.
 pub mod mesh_radius;
+/// main's cad-geom `passing` (#41817: a member's section passing beside or across another), app maths.
+pub mod passing;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
@@ -242,6 +246,10 @@ mod seam_ends_tests;
 mod seam_faces_tests;
 pub mod services;
 mod sew;
+/// main's cad-geom `sheet_round` (sheet conversion: a round's angles and motions), app maths.
+pub mod sheet_round;
+/// main's cad-geom `sheet_section` (sheet conversion: clearance of flat and bent pieces cut by a plane), app maths.
+pub mod sheet_section;
 mod smooth_edges;
 #[cfg(test)]
 mod sphere_area_tests;
@@ -343,6 +351,7 @@ pub use blend::tangent_chain_beyond_points;
 pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
 pub use blend::tangent_chain_sampled;
+pub use blend::tangent_chains;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
 pub use blend::{EdgeBeside, EdgeSought};
@@ -1219,9 +1228,9 @@ pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
 pub use surface_ruled::RuledMode;
+pub use surface_ruled::ruled_chain_ways;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
-pub use surface_ruled::ruled_chain_ways;
 pub use surface_ruled::ruled_surface_with;
 pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;

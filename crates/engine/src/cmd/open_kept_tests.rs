@@ -371,6 +371,35 @@ fn a_drafted_midsurface_0_70_0_saved_with_a_straight_edged_hole_is_kept_and_told
     crate::wait_for_kept_designs();
 }
 
+/// `midsurface-drafted-window-0.76.0.sc`, saved by SolidCraft 0.76.0 (`solidcraft-cli run --save`):
+/// a 100 x 6 x 80 wall drafted 3 degrees on one side with a 20 x 20 window straight through it, and
+/// its Midsurface `Mid`. 0.76.0 cut out only what both faces show open, about 2 mm² less than the
+/// window. It opens as saved, says that Mid came out differently, and Undo shows this build's sheet:
+/// the plane halfway leans 1.5 degrees, and the wall and the window run straight through it, so it is
+/// `(100 x 80 - 20 x 20) / cos 1.5` with the wall's four sides and the window's for edges.
+#[test]
+fn a_drafted_midsurface_0_76_0_saved_with_a_window_too_small_is_kept_and_told() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/midsurface-drafted-window-0.76.0.sc");
+    let sheet = |s: &Session| {
+        let state = s.model.state();
+        let body = &state.body("Mid").unwrap().body;
+        (solidcraft_kernel::measure(body).unwrap().area, body.edge_count())
+    };
+    // 7600 / cos(1.5 degrees)
+    let want = 7_602.605_223;
+    let mut window = windowed();
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    let saved = sheet(&window);
+    assert!((saved.0 - 7_604.648_768).abs() < 1e-3 && saved.1 == 8, "shown as saved: {saved:?}");
+    let said = window.settle_recheck(true).join(" ");
+    assert!(said.contains("Mid, the midsurface of Midsurface1, came out differently"), "{said}");
+    assert!((sheet(&window).0 - saved.0).abs() < 1e-9, "kept as saved");
+    window.execute("edit.undo", &json!({})).unwrap();
+    let rebuilt = sheet(&window);
+    assert!((rebuilt.0 - want).abs() < 1e-3 && rebuilt.1 == 8, "Undo shows the whole window: {rebuilt:?}");
+    crate::wait_for_kept_designs();
+}
+
 /// A 10 x 20 x 30 `Block` (`w` long) beside a 5 mm cube `Other`, saved by a build that made `Block`
 /// 40 tall: an open here keeps that one. Its path.
 fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {

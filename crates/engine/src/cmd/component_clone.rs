@@ -2466,7 +2466,7 @@ fn build_to(
             return Err(bad(CMD, format!("copied feature failed: {error}")));
         }
     }
-    notices.extend(annotations::drop_lost(&mut scratch, annotation_planes_before));
+    notices.extend(annotations::drop_lost(&mut scratch, annotation_planes_before, source, &components));
     let copied = scratch.model.state();
     let copied_bodies: BTreeMap<_, _> = copied.bodies.iter().map(|body| (body.name.as_str(), body)).collect();
     // Adding placements can invalidate cached source evaluation. Compare clone effects

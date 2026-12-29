@@ -997,26 +997,38 @@ pub fn faces_within(b: &crate::ModelBody, p: Vec3, tolerance: f64) -> Vec<usize>
 
 /// The face of `b` nearest `p` and how far it is (up to a hundred times the body's size): by each
 /// face's exact distance, on its surface and trim ([`solidcraft_kernel::Body::nearest_face`]), the lower face
-/// of two equally near. A mesh body's by its triangles.
+/// of two equally near. A mesh body's by its triangles. A click's point is put on the exact face (decision
+/// 58), but one that could not be, or a script's, can lie on a display triangle, inside a convex wall by the
+/// triangle's sag, where the exact far side of a thin wall can be nearer: where no exact face holds the
+/// point, the triangle under it comes first and names its face, at no less than the body's tolerance.
 pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
-    if b.body.is_mesh() {
-        return nearest_mesh_body_face(b, p);
-    }
-    b.body.nearest_face(p)
-}
-
-/// The face of mesh body `b` nearest `p` and how far it is, however far, by its triangles.
-fn nearest_mesh_body_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
-    let m = b.mesh();
-    let mut best: Option<(f64, u32)> = None;
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        let Some([a, bb, c]) = m.tri(t) else { continue };
-        let d = solidcraft_math::simplify::closest_on_triangle(p, a, bb, c).dist(p);
-        if best.is_none_or(|(x, _)| d < x) {
-            best = Some((d, *f));
+    let on_triangles = || {
+        let m = b.mesh();
+        let mut best: Option<(f64, usize)> = None;
+        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+            let Some([a, bb, c]) = m.tri(t) else { continue };
+            let d = solidcraft_math::simplify::closest_on_triangle(p, a, bb, c).dist(p);
+            if best.is_none_or(|(x, _)| d < x) {
+                best = Some((d, *f as usize));
+            }
         }
+        best
+    };
+    if b.body.is_mesh() {
+        return on_triangles();
     }
-    best.map(|(d, f)| (d, f as usize))
+    let exact = b.body.nearest_face(p);
+    let tolerance = b.body.tolerance();
+    // No triangle lies as far off its face as a pick may, so a point further off is no click.
+    if exact.is_some_and(|(d, _)| d > pick_tolerance(b)) {
+        return exact;
+    }
+    // Held by an exact face, as a click's point is once it is put there: no mesh is made to ask.
+    if exact.is_some_and(|(d, _)| d <= tolerance) {
+        return exact;
+    }
+    let rounding = 1e-9 * (b.body.size() + p.length());
+    on_triangles().filter(|&(d, _)| d <= rounding).map(|(d, face)| (d.max(tolerance), face)).or(exact)
 }
 
 /// How far from a face of `b` a picked point may lie and still pick it (`face_index_at`).
