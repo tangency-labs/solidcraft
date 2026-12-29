@@ -42,6 +42,11 @@ The operating system's window title automatically shows the active design, such 
 Taskbars and window switchers use this title; the application bar itself is unchanged.
 With no design open, the title is `SolidCraft`.
 
+On Linux, work that takes longer than a second shows a progress bar on the app's icon in the
+taskbar or dock, also while the window is minimized. Work that can't tell how far it is shows an
+empty bar. This needs a desktop that shows such bars, such as KDE Plasma or Ubuntu's dock, and
+an installed app with a menu entry; the Snap package can't do it yet.
+
 ### Quick-access bar
 
 Right-click any ribbon button, a row of a section's drop-down or a command

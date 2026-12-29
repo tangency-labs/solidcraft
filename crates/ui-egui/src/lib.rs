@@ -530,6 +530,7 @@ mod status_bar;
 pub(crate) mod surface_types_view;
 #[cfg(test)]
 mod sweep_dialog_tests;
+pub mod taskbar;
 pub(crate) mod test_boat;
 pub mod theme;
 pub use solidcraft_ui_kit::theme_accent;
@@ -899,6 +900,9 @@ pub struct Services {
     /// The system keychain, for API agents' keys; None: keys can't be stored.
     pub secrets: Option<std::sync::Arc<dyn agent_chat::backend::Secrets>>,
     pub show_in_folder: Option<Box<dyn Fn(&str)>>,
+    /// Shows how far long work is on the app's icon on the taskbar or dock ([`taskbar`]), told when
+    /// that changes; it must not wait for the desktop, except as the app quits. None: no such icon.
+    pub taskbar: Option<Box<dyn Fn(taskbar::Taskbar)>>,
     /// Where the ticket server's sign-in is kept: the system keyring (the browser's storage on
     /// the web). Never a plain file.
     pub ticket_secrets: Option<std::sync::Arc<dyn agent_chat::backend::Secrets>>,
@@ -1477,6 +1481,8 @@ pub struct SolveApp {
     pub frame_rate: frame_rate::FrameRate,
     /// The operations under way, in the view's corner ([`operations`]).
     pub operations: operations::Panel,
+    /// What the taskbar icon shows ([`taskbar`]).
+    pub(crate) taskbar: taskbar::Follow,
     pub synthetic: Vec<egui::Event>,
     /// The window's time and the time egui was given in the last frame that took queued input
     /// ([`SolveApp::synthetic_input`]); none between bursts.
@@ -1938,6 +1944,7 @@ impl SolveApp {
             unknown_inner_prefs: std::collections::BTreeMap::new(),
             portable_prefs: std::sync::Mutex::new(None),
             operations: operations::Panel::default(),
+            taskbar: taskbar::Follow::default(),
             synthetic: Vec::new(),
             synthetic_clock: None,
             synthetic_primary_press: false,
@@ -6838,6 +6845,7 @@ impl SolveApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         dialogs_weld::tell_news(self);
+        taskbar::tick(self, ctx);
         // Routing survives a layout re-pass, but never the next input frame. The legacy
         // policy retains its original per-pass cancellation flag behavior.
         if fresh_input {

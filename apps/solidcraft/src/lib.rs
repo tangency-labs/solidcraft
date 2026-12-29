@@ -36,6 +36,8 @@ mod desktop_transparency;
 mod device_lost;
 mod device_recovery;
 mod gpu_probe;
+#[cfg(target_os = "linux")]
+mod launcher_entry;
 #[cfg(target_os = "windows")]
 mod local_zone;
 #[cfg(target_os = "windows")]
@@ -673,6 +675,8 @@ impl eframe::App for App {
         // nothing from the 3D mouse driver (`solidcraft_3dx_client::stop`).
         #[cfg(target_os = "macos")]
         solidcraft_3dx_client::stop();
+        // The desktop would keep a bar this process left on its icon.
+        solidcraft_ui_egui::taskbar::quit(&mut self.solve);
         solidcraft_engine::crash::end_session();
         // The next start (after a lost device, or into an update) begins once the window is gone
         // (`App::start_next`), when the settings are on disk. The Windows installer's command has
@@ -1494,6 +1498,11 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         reduce_transparency: Some(desktop_transparency::cached(&cc.egui_ctx)),
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         reduce_transparency: None,
+        // Linux: how far long work is, on the taskbar icon (#14787).
+        #[cfg(target_os = "linux")]
+        taskbar: launcher_entry::start(),
+        #[cfg(not(target_os = "linux"))]
+        taskbar: None,
         http_get: Some(std::sync::Arc::new(http_get)),
         http_download: Some(std::sync::Arc::new(http_download)),
         // Already an installed app: only the browser build offers to install.

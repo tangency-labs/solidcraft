@@ -76,6 +76,18 @@ pub(super) fn busy(app: &SolveApp) -> bool {
         .is_some_and(|s| matches!(s.progress.phase, Phase::Queued | Phase::Preparing | Phase::Running | Phase::Encoding | Phase::Cancelling))
 }
 
+/// How far the picture being rendered is (0 to 1), as the row above it says; `None` where none is.
+pub(crate) fn picture_progress(app: &SolveApp) -> Option<Option<f32>> {
+    let job = app.render_workspace.view.job?;
+    let progress = app.session.render_job_handle(job).ok()?.status().ok()?.progress;
+    match progress.phase {
+        Phase::Preparing | Phase::Running | Phase::Encoding | Phase::Cancelling => {
+            Some((progress.total > 0).then(|| progress.done as f32 / progress.total as f32))
+        }
+        _ => None,
+    }
+}
+
 /// Reads only current host/job metadata and the numerical draft. No preflight,
 /// scene preparation, device discovery, resource IO or rendering during painting.
 pub(super) fn action_ready(app: &SolveApp, id: &str) -> Result<(), String> {

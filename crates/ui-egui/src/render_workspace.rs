@@ -29,6 +29,7 @@ const MAX_GEOMETRY_BYTES: usize =
 
 #[path = "render_workspace_ribbon.rs"]
 mod ribbon;
+pub(crate) use ribbon::picture_progress;
 
 #[path = "render_workspace_compare.rs"]
 mod compare;
